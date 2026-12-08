@@ -3,7 +3,7 @@ import type { Doc, Id } from './_generated/dataModel'
 import type { QueryCtx } from './_generated/server'
 import { internalQuery } from './lib/pilotSpaceFunctions'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
-import { createLiveFolderChecker } from './lib/folderAncestry'
+import { createLiveFolderChecker, MAX_FOLDER_ANCESTRY_DEPTH } from './lib/folderAncestry'
 import { documentMatchesSnapshot } from './lib/learnV2BackingSource'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { LEARN_REPORT_APPROVALS } from './lib/learnV2MeasurementReportAccess'
@@ -17,9 +17,12 @@ import {
 import {
   aggregateScoringExecutionConfigs,
   classifyCandidateExposureHistory,
+  decodeInventoryTableCursor,
   decodeScorerReportCursor,
+  encodeInventoryTableCursor,
   encodeScorerReportCursor,
   INVENTORY_LIMITS,
+  inventoryBatchScopeDigest,
   inventoryCandidateRef,
   inventoryScopeDigest,
   isCreatedAfterAsOf,
@@ -228,6 +231,10 @@ const candidateReadinessEntryValidator = v.object({
     reasonCodes: v.array(v.string()),
     exposureCount: v.number(),
     pilotStimulusExposureCount: v.number(),
+    activityCount: v.number(),
+    opportunityCount: v.number(),
+    responseSlotCount: v.number(),
+    assignmentCount: v.number(),
     sessionCount: v.number(),
     attemptCount: v.number(),
     scansTruncated: v.boolean(),
@@ -259,6 +266,8 @@ const candidateReadinessEntryValidator = v.object({
 const candidateReadinessResultValidator = v.object({
   inventoryVersion: inventoryVersionValidator,
   asOf: v.number(),
+  scopeDigest: v.string(),
+  pageCursor: nullableString,
   mode: v.union(v.literal('indexed_users'), v.literal('explicit_batch')),
   pageSize: v.number(),
   skippedAfterAsOfCount: v.number(),
@@ -325,6 +334,7 @@ const measurementFamilyEntryValidator = v.object({
     promptVersion: nullableString,
     evidenceStatus: v.union(v.literal('available'), v.literal('evidence_unavailable'), v.literal('unknown')),
     invalidated: v.boolean(),
+    pinsMatch: v.boolean(),
     hasCoverageWatermark: v.boolean(),
   }),
   pilotBinding: v.object({
@@ -397,6 +407,8 @@ const measurementFamilyEntryValidator = v.object({
 const measurementFamiliesResultValidator = v.object({
   inventoryVersion: inventoryVersionValidator,
   asOf: v.number(),
+  scopeDigest: v.string(),
+  pageCursor: nullableString,
   pageSize: v.number(),
   skippedAfterAsOfCount: v.number(),
   families: v.array(measurementFamilyEntryValidator),
@@ -429,12 +441,14 @@ const scorerAndReportRunsResultValidator = v.object({
   reportRuns: v.object({
     scannedCount: v.number(),
     skippedAfterAsOfCount: v.number(),
+    postAsOfSettlementCount: v.number(),
     complete: v.boolean(),
     statusCounts: v.object({
       building: v.number(),
       sealed: v.number(),
       failed: v.number(),
       stale: v.number(),
+      unknown: v.number(),
     }),
     missingApprovalDigestCount: v.number(),
     presentApprovalDigestCount: v.number(),
@@ -452,7 +466,13 @@ const scorerAndReportRunsResultValidator = v.object({
       queryVersion: v.string(),
       adapterVersion: v.string(),
       codeVersion: v.string(),
-      status: v.union(v.literal('building'), v.literal('sealed'), v.literal('failed'), v.literal('stale')),
+      status: v.union(
+        v.literal('building'),
+        v.literal('sealed'),
+        v.literal('failed'),
+        v.literal('stale'),
+        v.literal('unknown'),
+      ),
       hasApprovalDigest: v.boolean(),
       approvalDigest: nullableString,
       sourceCoverage: v.union(v.literal('complete'), v.literal('unknown')),
@@ -464,11 +484,13 @@ const scorerAndReportRunsResultValidator = v.object({
       createdAt: v.number(),
       reasonCode: nullableString,
       syntheticEvidence: booleanOrUnknown,
+      settledAfterAsOf: v.boolean(),
     })),
   }),
   scoringExecutions: v.object({
     scannedCount: v.number(),
     skippedAfterAsOfCount: v.number(),
+    postAsOfSettlementCount: v.number(),
     complete: v.boolean(),
     outcomeCounts: v.object({
       pending: v.number(),
@@ -492,6 +514,7 @@ const scorerAndReportRunsResultValidator = v.object({
       configurationDigest: v.string(),
       frozenConfigurationDigest: v.string(),
       frozenConfigurationMatchesBinding: v.boolean(),
+      bindingRequestedModel: nullableString,
       requestedModel: nullableString,
       configuredModel: nullableString,
       returnedModel: nullableString,
@@ -540,6 +563,13 @@ const scorerAndReportRunsResultValidator = v.object({
   }),
 })
 
+async function hasInventoryReadHeadroom(ctx: QueryCtx): Promise<boolean> {
+  const metrics = await ctx.meta.getTransactionMetrics()
+  return metrics.bytesRead.remaining >= INVENTORY_LIMITS.minTransactionBytesRemaining
+    && metrics.documentsRead.remaining >= INVENTORY_LIMITS.minTransactionDocumentsRemaining
+    && metrics.databaseQueries.remaining >= INVENTORY_LIMITS.minTransactionQueriesRemaining
+}
+
 async function inspectCandidateAcceptedT0(ctx: QueryCtx, userId: string, asOf: number) {
   const snapshots = await ctx.db
     .query('learnSourceSnapshots')
@@ -560,8 +590,11 @@ async function inspectCandidateAcceptedT0(ctx: QueryCtx, userId: string, asOf: n
 
   const identityCheckTruncated = candidateAccepted.length > INVENTORY_LIMITS.maxCandidateIdentityChecks
   const voidCache = new Map<Id<'learningVoids'>, Doc<'learningVoids'> | null>()
+  const folderAsOfCache = new Map<Id<'folders'>, boolean>()
   const liveFolders = createLiveFolderChecker(ctx, userId)
   let excerptScanTruncated = false
+  let budgetTruncated = false
+  let folderAndExcerptOps = 0
 
   const getLearningVoid = async (learningVoidId: Id<'learningVoids'>) => {
     if (voidCache.has(learningVoidId)) return voidCache.get(learningVoidId) ?? null
@@ -570,8 +603,46 @@ async function inspectCandidateAcceptedT0(ctx: QueryCtx, userId: string, asOf: n
     return loaded
   }
 
+  const isFolderLiveAtAsOf = async (folderId: Id<'folders'>): Promise<boolean> => {
+    if (folderAsOfCache.has(folderId)) return folderAsOfCache.get(folderId)!
+    folderAndExcerptOps++
+    const leaf = await liveFolders.getLiveFolder(folderId)
+    if (!leaf) {
+      folderAsOfCache.set(folderId, false)
+      return false
+    }
+    let current: Doc<'folders'> | null = leaf
+    let depth = 0
+    while (current) {
+      if (isCreatedAfterAsOf(current._creationTime, asOf)) {
+        folderAsOfCache.set(folderId, false)
+        return false
+      }
+      if (!current.parentId) break
+      if (++depth >= MAX_FOLDER_ANCESTRY_DEPTH) {
+        folderAsOfCache.set(folderId, false)
+        return false
+      }
+      current = await liveFolders.getLiveFolder(current.parentId)
+      if (!current) {
+        folderAsOfCache.set(folderId, false)
+        return false
+      }
+    }
+    folderAsOfCache.set(folderId, true)
+    return true
+  }
+
   let verifiedAcceptedCount = 0
   for (const snapshot of candidateAccepted.slice(0, INVENTORY_LIMITS.maxCandidateIdentityChecks)) {
+    if (
+      folderAndExcerptOps >= INVENTORY_LIMITS.maxCandidateFolderAndExcerptOps
+      || !(await hasInventoryReadHeadroom(ctx))
+    ) {
+      budgetTruncated = true
+      break
+    }
+
     const learningVoid = await getLearningVoid(snapshot.learningVoidId)
     if (
       !learningVoid
@@ -581,8 +652,7 @@ async function inspectCandidateAcceptedT0(ctx: QueryCtx, userId: string, asOf: n
     ) {
       continue
     }
-    const voidFolder = await liveFolders.getLiveFolder(learningVoid.folderId)
-    if (!voidFolder || isCreatedAfterAsOf(voidFolder._creationTime, asOf)) continue
+    if (!(await isFolderLiveAtAsOf(learningVoid.folderId))) continue
 
     const identity = await ctx.db.get(snapshot.sourceIdentityId)
     if (
@@ -606,18 +676,32 @@ async function inspectCandidateAcceptedT0(ctx: QueryCtx, userId: string, asOf: n
       ) {
         continue
       }
-      const docFolder = await liveFolders.getLiveFolder(document.folderId)
-      if (!docFolder || isCreatedAfterAsOf(docFolder._creationTime, asOf)) continue
+      if (!(await isFolderLiveAtAsOf(document.folderId))) continue
     }
 
     if (identity.origin === 'folder_document') {
-      if (identity.folderDocumentId && snapshot.contentHash && snapshot.sourceRevision) {
-        verifiedAcceptedCount++
+      if (!identity.folderDocumentId || !snapshot.contentHash || !snapshot.sourceRevision) {
+        continue
       }
+      folderAndExcerptOps++
+      const earliestPurgedExcerpt = await ctx.db
+        .query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
+          q.eq('userId', userId).eq('sourceSnapshotId', snapshot._id).gt('evidencePurgedAt', undefined))
+        .first()
+      if (
+        earliestPurgedExcerpt
+        && earliestPurgedExcerpt.evidencePurgedAt !== undefined
+        && earliestPurgedExcerpt.evidencePurgedAt <= asOf
+      ) {
+        continue
+      }
+      verifiedAcceptedCount++
       continue
     }
 
     if (snapshot.rightsStatus !== 'permitted') continue
+    folderAndExcerptOps++
     const excerpts = await ctx.db
       .query('learnSourceExcerpts')
       .withIndex('by_userId_and_sourceSnapshotId', q =>
@@ -637,7 +721,10 @@ async function inspectCandidateAcceptedT0(ctx: QueryCtx, userId: string, asOf: n
     }
   }
 
-  const scanTruncated = snapshotScanTruncated || identityCheckTruncated || excerptScanTruncated
+  const scanTruncated = snapshotScanTruncated
+    || identityCheckTruncated
+    || excerptScanTruncated
+    || budgetTruncated
   const availability: 'available' | 'unavailable' | 'unknown' = verifiedAcceptedCount > 0
     ? 'available'
     : scanTruncated
@@ -667,6 +754,10 @@ async function inspectCandidateReadiness(
     acceptedT0,
     exposureRows,
     pilotStimulusExposureRows,
+    activityRows,
+    opportunityRows,
+    responseSlotRows,
+    assignmentRows,
     sessionRows,
     attemptRows,
   ] = await Promise.all([
@@ -679,6 +770,14 @@ async function inspectCandidateReadiness(
       .take(INVENTORY_LIMITS.maxCandidateExposuresScanned + 1),
     ctx.db.query('learnPilotStimulusExposures').withIndex('by_userId', q => q.eq('userId', userId))
       .take(INVENTORY_LIMITS.maxCandidatePilotStimulusExposuresScanned + 1),
+    ctx.db.query('learningThreadActivities').withIndex('by_userId', q => q.eq('userId', userId))
+      .take(INVENTORY_LIMITS.maxCandidateActivitiesScanned + 1),
+    ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId', q => q.eq('userId', userId))
+      .take(INVENTORY_LIMITS.maxCandidateOpportunitiesScanned + 1),
+    ctx.db.query('learnResponseSlots').withIndex('by_userId', q => q.eq('userId', userId))
+      .take(INVENTORY_LIMITS.maxCandidateResponseSlotsScanned + 1),
+    ctx.db.query('learnMeasurementAssignments').withIndex('by_userId', q => q.eq('userId', userId))
+      .take(INVENTORY_LIMITS.maxCandidateAssignmentsScanned + 1),
     ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId))
       .take(INVENTORY_LIMITS.maxCandidateSessionsScanned + 1),
     ctx.db.query('masteryAttempts').withIndex('by_userId', q => q.eq('userId', userId))
@@ -700,6 +799,14 @@ async function inspectCandidateReadiness(
     exposuresTruncated: exposureRows.length > INVENTORY_LIMITS.maxCandidateExposuresScanned,
     pilotStimulusExposures: pilotStimulusExposureRows.slice(0, INVENTORY_LIMITS.maxCandidatePilotStimulusExposuresScanned),
     pilotStimulusExposuresTruncated: pilotStimulusExposureRows.length > INVENTORY_LIMITS.maxCandidatePilotStimulusExposuresScanned,
+    activities: activityRows.slice(0, INVENTORY_LIMITS.maxCandidateActivitiesScanned),
+    activitiesTruncated: activityRows.length > INVENTORY_LIMITS.maxCandidateActivitiesScanned,
+    opportunities: opportunityRows.slice(0, INVENTORY_LIMITS.maxCandidateOpportunitiesScanned),
+    opportunitiesTruncated: opportunityRows.length > INVENTORY_LIMITS.maxCandidateOpportunitiesScanned,
+    responseSlots: responseSlotRows.slice(0, INVENTORY_LIMITS.maxCandidateResponseSlotsScanned),
+    responseSlotsTruncated: responseSlotRows.length > INVENTORY_LIMITS.maxCandidateResponseSlotsScanned,
+    assignments: assignmentRows.slice(0, INVENTORY_LIMITS.maxCandidateAssignmentsScanned),
+    assignmentsTruncated: assignmentRows.length > INVENTORY_LIMITS.maxCandidateAssignmentsScanned,
     sessions: sessionRows.slice(0, INVENTORY_LIMITS.maxCandidateSessionsScanned),
     sessionsTruncated: sessionRows.length > INVENTORY_LIMITS.maxCandidateSessionsScanned,
     attempts: attemptRows.slice(0, INVENTORY_LIMITS.maxCandidateAttemptsScanned),
@@ -739,6 +846,7 @@ async function inspectCandidateReadiness(
     if (watermark.updatedAt === null) gaps.push('watermark_updated_after_as_of')
     if (watermark.historyCoverage !== 'complete') gaps.push('watermark_history_coverage_unknown')
     if (watermark.reportRevoked === true) gaps.push('watermark_report_revoked')
+    else if (watermark.reportRevoked === 'unknown') gaps.push('watermark_report_revocation_unknown')
   }
   gaps.sort()
 
@@ -792,15 +900,17 @@ export const inventoryCandidateReadiness = internalQuery({
   returns: candidateReadinessResultValidator,
   handler: async (ctx, args) => {
     const asOf = resolveAsOfTimestamp(args.asOf)
+    const pageCursor = args.cursor ?? null
     const candidates = []
     let mode: 'indexed_users' | 'explicit_batch' = 'indexed_users'
+    let scopeDigest: string
     let pageSize: number
     let isDone = true
     let nextCursor: string | null = null
     let skippedAfterAsOfCount = 0
 
     if (args.userIds !== undefined) {
-      if (args.cursor !== undefined && args.cursor !== null) {
+      if (pageCursor !== null) {
         throw new Error('Cannot combine explicit userIds batch with cursor pagination')
       }
       if (args.userIds.length > INVENTORY_LIMITS.maxCandidatePageSize) {
@@ -809,6 +919,7 @@ export const inventoryCandidateReadiness = internalQuery({
         )
       }
       mode = 'explicit_batch'
+      scopeDigest = await inventoryBatchScopeDigest(args.userIds)
       pageSize = args.userIds.length
       for (let index = 0; index < args.userIds.length; index++) {
         const userId = args.userIds[index]!
@@ -819,6 +930,12 @@ export const inventoryCandidateReadiness = internalQuery({
         candidates.push(await inspectCandidateReadiness(ctx, userId, user, index, asOf))
       }
     } else {
+      scopeDigest = await inventoryScopeDigest(undefined)
+      const cursorState = decodeInventoryTableCursor(pageCursor, {
+        query: 'candidate_readiness',
+        scopeDigest,
+        asOf,
+      })
       pageSize = resolveBoundedPageSize(
         args.limit,
         INVENTORY_LIMITS.defaultCandidatePageSize,
@@ -826,10 +943,22 @@ export const inventoryCandidateReadiness = internalQuery({
       )
       const page = await ctx.db
         .query('users')
-        .withIndex('by_tokenIdentifier')
-        .paginate({ cursor: args.cursor ?? null, numItems: pageSize })
+        .withIndex('by_creation_time')
+        .paginate({
+          cursor: cursorState.tableCursor,
+          numItems: pageSize,
+          maximumBytesRead: INVENTORY_LIMITS.maxPaginationBytesRead,
+        })
       isDone = page.isDone
-      nextCursor = page.isDone ? null : page.continueCursor
+      nextCursor = page.isDone
+        ? null
+        : encodeInventoryTableCursor({
+            version: cursorState.version,
+            query: 'candidate_readiness',
+            tableCursor: page.continueCursor,
+            scopeDigest,
+            asOf,
+          })
       for (const user of page.page) {
         if (isCreatedAfterAsOf(user._creationTime, asOf)) {
           skippedAfterAsOfCount++
@@ -872,6 +1001,8 @@ export const inventoryCandidateReadiness = internalQuery({
     return {
       inventoryVersion: LEARN_MEASUREMENT_INVENTORY_VERSION,
       asOf,
+      scopeDigest,
+      pageCursor,
       mode,
       pageSize,
       skippedAfterAsOfCount,
@@ -893,6 +1024,13 @@ export const inventoryMeasurementFamilies = internalQuery({
   returns: measurementFamiliesResultValidator,
   handler: async (ctx, args) => {
     const asOf = resolveAsOfTimestamp(args.asOf)
+    const scopeDigest = await inventoryScopeDigest(args.userId)
+    const pageCursor = args.cursor ?? null
+    const cursorState = decodeInventoryTableCursor(pageCursor, {
+      query: 'measurement_families',
+      scopeDigest,
+      asOf,
+    })
     const pageSize = resolveBoundedPageSize(
       args.limit,
       INVENTORY_LIMITS.defaultFamilyPageSize,
@@ -900,8 +1038,12 @@ export const inventoryMeasurementFamilies = internalQuery({
     )
     const familyQuery = args.userId !== undefined
       ? ctx.db.query('learnMeasurementFamilies').withIndex('by_userId', q => q.eq('userId', args.userId!))
-      : ctx.db.query('learnMeasurementFamilies').withIndex('by_userId')
-    const page = await familyQuery.paginate({ cursor: args.cursor ?? null, numItems: pageSize })
+      : ctx.db.query('learnMeasurementFamilies').withIndex('by_creation_time')
+    const page = await familyQuery.paginate({
+      cursor: cursorState.tableCursor,
+      numItems: pageSize,
+      maximumBytesRead: INVENTORY_LIMITS.maxPaginationBytesRead,
+    })
 
     const families = []
     let skippedAfterAsOfCount = 0
@@ -984,6 +1126,8 @@ export const inventoryMeasurementFamilies = internalQuery({
     return {
       inventoryVersion: LEARN_MEASUREMENT_INVENTORY_VERSION,
       asOf,
+      scopeDigest,
+      pageCursor,
       pageSize,
       skippedAfterAsOfCount,
       families,
@@ -995,7 +1139,15 @@ export const inventoryMeasurementFamilies = internalQuery({
         familiesWithGapsCount,
       },
       isDone: page.isDone,
-      nextCursor: page.isDone ? null : page.continueCursor,
+      nextCursor: page.isDone
+        ? null
+        : encodeInventoryTableCursor({
+            version: cursorState.version,
+            query: 'measurement_families',
+            tableCursor: page.continueCursor,
+            scopeDigest,
+            asOf,
+          }),
     }
   },
 })
@@ -1022,7 +1174,8 @@ export const inventoryScorerAndReportRuns = internalQuery({
 
     let reportRunsComplete = cursorState.phase === 'scoring_executions'
     let reportSkippedAfterAsOfCount = 0
-    const reportStatusCounts = { building: 0, sealed: 0, failed: 0, stale: 0 }
+    let reportPostAsOfSettlementCount = 0
+    const reportStatusCounts = { building: 0, sealed: 0, failed: 0, stale: 0, unknown: 0 }
     let missingApprovalDigestCount = 0
     let presentApprovalDigestCount = 0
     const missingApprovalDigestRunIds: Id<'learnMeasurementReportRuns'>[] = []
@@ -1030,6 +1183,7 @@ export const inventoryScorerAndReportRuns = internalQuery({
 
     let scoringExecutionsComplete = false
     let scoringSkippedAfterAsOfCount = 0
+    let scoringPostAsOfSettlementCount = 0
     const scoringOutcomeCounts = {
       pending: 0,
       validated: 0,
@@ -1052,10 +1206,11 @@ export const inventoryScorerAndReportRuns = internalQuery({
     if (cursorState.phase === 'report_runs') {
       const runsQuery = args.userId !== undefined
         ? ctx.db.query('learnMeasurementReportRuns').withIndex('by_userId', q => q.eq('userId', args.userId!))
-        : ctx.db.query('learnMeasurementReportRuns').withIndex('by_userId')
+        : ctx.db.query('learnMeasurementReportRuns').withIndex('by_creation_time')
       const runsPage = await runsQuery.paginate({
         cursor: cursorState.tableCursor,
         numItems: pageSize,
+        maximumBytesRead: INVENTORY_LIMITS.maxPaginationBytesRead,
       })
       reportRunsComplete = runsPage.isDone
       nextCursor = runsPage.isDone
@@ -1078,9 +1233,10 @@ export const inventoryScorerAndReportRuns = internalQuery({
           reportSkippedAfterAsOfCount++
           continue
         }
-        const projected = await projectReportRunMetadata(run)
+        const projected = await projectReportRunMetadata(run, asOf)
         projectedRuns.push(projected)
         reportStatusCounts[projected.status]++
+        if (projected.settledAfterAsOf) reportPostAsOfSettlementCount++
         if (projected.hasApprovalDigest) {
           presentApprovalDigestCount++
         } else {
@@ -1091,10 +1247,11 @@ export const inventoryScorerAndReportRuns = internalQuery({
     } else {
       const executionsQuery = args.userId !== undefined
         ? ctx.db.query('learnScoringExecutions').withIndex('by_userId', q => q.eq('userId', args.userId!))
-        : ctx.db.query('learnScoringExecutions').withIndex('by_userId')
+        : ctx.db.query('learnScoringExecutions').withIndex('by_creation_time')
       const executionsPage = await executionsQuery.paginate({
         cursor: cursorState.tableCursor,
         numItems: pageSize,
+        maximumBytesRead: INVENTORY_LIMITS.maxPaginationBytesRead,
       })
       scoringExecutionsComplete = executionsPage.isDone
       nextCursor = executionsPage.isDone
@@ -1111,10 +1268,11 @@ export const inventoryScorerAndReportRuns = internalQuery({
           scoringSkippedAfterAsOfCount++
           continue
         }
-        const projected = await projectScoringExecutionMetadata(execution)
+        const projected = await projectScoringExecutionMetadata(execution, asOf)
         projectedExecutions.push(projected)
         scoringOutcomeCounts[projected.outcome]++
         scoringIdentityStatusCounts[projected.observedIdentityStatus]++
+        if (projected.settledAfterAsOf) scoringPostAsOfSettlementCount++
       }
     }
 
@@ -1139,6 +1297,7 @@ export const inventoryScorerAndReportRuns = internalQuery({
       reportRuns: {
         scannedCount: projectedRuns.length,
         skippedAfterAsOfCount: reportSkippedAfterAsOfCount,
+        postAsOfSettlementCount: reportPostAsOfSettlementCount,
         complete: reportRunsComplete,
         statusCounts: reportStatusCounts,
         missingApprovalDigestCount,
@@ -1151,6 +1310,7 @@ export const inventoryScorerAndReportRuns = internalQuery({
       scoringExecutions: {
         scannedCount: projectedExecutions.length,
         skippedAfterAsOfCount: scoringSkippedAfterAsOfCount,
+        postAsOfSettlementCount: scoringPostAsOfSettlementCount,
         complete: scoringExecutionsComplete,
         outcomeCounts: scoringOutcomeCounts,
         identityStatusCounts: scoringIdentityStatusCounts,

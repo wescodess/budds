@@ -32,19 +32,29 @@ import type { LearnTeachingEpoch, LearnTeachingEpochRef } from './learnV2Teachin
 
 export const LEARN_MEASUREMENT_INVENTORY_VERSION = 'learn-v2.measurement-metadata-inventory.v1' as const
 export const LEARN_MEASUREMENT_INVENTORY_CURSOR_VERSION = 'learn-v2.inventory-scorer-report-cursor.v1' as const
+export const LEARN_MEASUREMENT_INVENTORY_TABLE_CURSOR_VERSION = 'learn-v2.inventory-table-cursor.v1' as const
 
 export const INVENTORY_LIMITS = Object.freeze({
-  defaultCandidatePageSize: 8,
-  maxCandidatePageSize: 8,
+  defaultCandidatePageSize: 4,
+  maxCandidatePageSize: 4,
   defaultFamilyPageSize: 4,
-  maxFamilyPageSize: 8,
+  maxFamilyPageSize: 4,
   defaultRunPageSize: 16,
   maxRunPageSize: 32,
+  maxPaginationBytesRead: 4 * 1024 * 1024,
+  minTransactionBytesRemaining: 2 * 1024 * 1024,
+  minTransactionDocumentsRemaining: 128,
+  minTransactionQueriesRemaining: 64,
   maxCandidateSourcesScanned: 32,
   maxCandidateIdentityChecks: 16,
+  maxCandidateFolderAndExcerptOps: 24,
   maxCandidateExcerptsPerSnapshot: 16,
   maxCandidateExposuresScanned: 64,
   maxCandidatePilotStimulusExposuresScanned: 8,
+  maxCandidateActivitiesScanned: 16,
+  maxCandidateOpportunitiesScanned: 16,
+  maxCandidateResponseSlotsScanned: 16,
+  maxCandidateAssignmentsScanned: 16,
   maxCandidateSessionsScanned: 32,
   maxCandidateAttemptsScanned: 8,
   maxFamilyItemsScanned: 6,
@@ -82,7 +92,9 @@ export const DISALLOWED_INVENTORY_KEYS = Object.freeze([
   'name',
   'avatarUrl',
   'tokenIdentifier',
+  'userId',
   'owners',
+  'subjectHashes',
   'accessToken',
   'refreshToken',
   'password',
@@ -90,11 +102,18 @@ export const DISALLOWED_INVENTORY_KEYS = Object.freeze([
   'apiKey',
   'privateLocator',
   'publicLocator',
+  'canonicalUrl',
+  'externalKey',
+  'sourceUrl',
   'filename',
   'objectKey',
   'r2Key',
   'cursor',
   'randomizationSeed',
+  'bootstrapSeed',
+  'stimulusHash',
+  'scenarioFingerprint',
+  'solutionFingerprint',
   'leaseIdentityHash',
   'upstreamRequestId',
   'generationId',
@@ -196,6 +215,7 @@ export const INVENTORY_FIELD_ALLOWLISTS = Object.freeze({
     'createdAt',
     'reasonCode',
     'syntheticEvidence',
+    'settledAfterAsOf',
   ]),
   scorerConfigurationSummary: Object.freeze([
     'configurationKey',
@@ -205,6 +225,7 @@ export const INVENTORY_FIELD_ALLOWLISTS = Object.freeze({
     'configurationDigest',
     'frozenConfigurationDigest',
     'frozenConfigurationMatchesBinding',
+    'bindingRequestedModel',
     'requestedModel',
     'configuredModel',
     'returnedModel',
@@ -275,6 +296,53 @@ export async function inventoryCandidateRef(tokenIdentifier: string): Promise<st
 
 export async function inventoryScopeDigest(userId: string | undefined): Promise<string> {
   return await privacyDigest(['learn-v2.measurement-inventory-scope.v1', userId ?? null])
+}
+
+export async function inventoryBatchScopeDigest(userIds: readonly string[]): Promise<string> {
+  return await privacyDigest(['learn-v2.measurement-inventory-batch-scope.v1', ...userIds])
+}
+
+const tableCursorSchema = z.strictObject({
+  version: z.literal(LEARN_MEASUREMENT_INVENTORY_TABLE_CURSOR_VERSION),
+  query: z.union([z.literal('candidate_readiness'), z.literal('measurement_families')]),
+  tableCursor: z.string().nullable(),
+  scopeDigest: z.string().regex(SHA256_DIGEST_PATTERN),
+  asOf: z.number().int().nonnegative(),
+})
+
+export type InventoryTableCursorState = z.infer<typeof tableCursorSchema>
+
+export function encodeInventoryTableCursor(state: InventoryTableCursorState): string {
+  return JSON.stringify(tableCursorSchema.parse(state))
+}
+
+export function decodeInventoryTableCursor(
+  raw: string | null | undefined,
+  expected: { query: InventoryTableCursorState['query'], scopeDigest: string, asOf: number },
+): InventoryTableCursorState {
+  if (raw === null || raw === undefined) {
+    return {
+      version: LEARN_MEASUREMENT_INVENTORY_TABLE_CURSOR_VERSION,
+      query: expected.query,
+      tableCursor: null,
+      scopeDigest: expected.scopeDigest,
+      asOf: expected.asOf,
+    }
+  }
+  let parsed: InventoryTableCursorState
+  try {
+    parsed = tableCursorSchema.parse(JSON.parse(raw))
+  } catch {
+    throw new Error('Invalid inventory continuation cursor')
+  }
+  if (
+    parsed.query !== expected.query
+    || parsed.scopeDigest !== expected.scopeDigest
+    || parsed.asOf !== expected.asOf
+  ) {
+    throw new Error('Inventory continuation cursor does not match request scope or asOf')
+  }
+  return parsed
 }
 
 const scorerReportCursorSchema = z.strictObject({
@@ -754,10 +822,10 @@ export function projectCandidateCatalog(
         : 'disabled',
     measurementCapabilityEnabled: capability ? capability.enabled : null,
     catalogRevision: catalog.catalogRevision,
-    instrumentationEpoch: catalog.instrumentationEpoch || null,
+    instrumentationEpoch: catalog.instrumentationEpoch.trim() || null,
     historyCompleteness: catalog.historyCompleteness,
-    historyBasisVersion: catalog.historyBasisVersion || null,
-    historyCoverageWatermark: catalog.historyCoverageWatermark || null,
+    historyBasisVersion: catalog.historyBasisVersion.trim() || null,
+    historyCoverageWatermark: catalog.historyCoverageWatermark.trim() || null,
     createdAt: catalog.createdAt,
   }
 }
@@ -800,7 +868,11 @@ export function projectCandidateWatermark(
     }
   }
   const watermark = observed[0]!
-  const reportRevoked = watermark.reportRevokedAt !== undefined && watermark.reportRevokedAt <= asOf
+  const reportRevoked: boolean | 'unknown' = watermark.reportRevokedAt === undefined
+    ? false
+    : watermark.reportRevokedAt <= asOf
+      ? true
+      : 'unknown'
   if (watermark.updatedAt > asOf) {
     return {
       present: true,
@@ -830,6 +902,10 @@ export type CandidateExposureHistoryProjection = {
   reasonCodes: string[]
   exposureCount: number
   pilotStimulusExposureCount: number
+  activityCount: number
+  opportunityCount: number
+  responseSlotCount: number
+  assignmentCount: number
   sessionCount: number
   attemptCount: number
   scansTruncated: boolean
@@ -841,6 +917,14 @@ export function classifyCandidateExposureHistory(input: {
   exposuresTruncated: boolean
   pilotStimulusExposures: readonly Pick<Doc<'learnPilotStimulusExposures'>, '_creationTime'>[]
   pilotStimulusExposuresTruncated: boolean
+  activities: readonly Pick<Doc<'learningThreadActivities'>, 'createdAt' | 'status' | 'submittedResponse' | 'masteryAttemptId'>[]
+  activitiesTruncated: boolean
+  opportunities: readonly Pick<Doc<'learnAssessmentOpportunities'>, 'createdAt'>[]
+  opportunitiesTruncated: boolean
+  responseSlots: readonly Pick<Doc<'learnResponseSlots'>, 'createdAt'>[]
+  responseSlotsTruncated: boolean
+  assignments: readonly Pick<Doc<'learnMeasurementAssignments'>, 'createdAt'>[]
+  assignmentsTruncated: boolean
   sessions: readonly Pick<Doc<'studySessions'>, '_creationTime' | 'status' | 'startedSessionContentId'>[]
   sessionsTruncated: boolean
   attempts: readonly Pick<Doc<'masteryAttempts'>, 'attemptedAt'>[]
@@ -853,10 +937,18 @@ export function classifyCandidateExposureHistory(input: {
   const observedPilotStimulusExposures = input.pilotStimulusExposures.filter(
     row => !isCreatedAfterAsOf(row._creationTime, input.asOf),
   )
+  const observedActivities = input.activities.filter(row => row.createdAt <= input.asOf)
+  const observedOpportunities = input.opportunities.filter(row => row.createdAt <= input.asOf)
+  const observedResponseSlots = input.responseSlots.filter(row => row.createdAt <= input.asOf)
+  const observedAssignments = input.assignments.filter(row => row.createdAt <= input.asOf)
   const observedSessions = input.sessions.filter(row => !isCreatedAfterAsOf(row._creationTime, input.asOf))
   const observedAttempts = input.attempts.filter(row => row.attemptedAt <= input.asOf)
   const scansTruncated = input.exposuresTruncated
     || input.pilotStimulusExposuresTruncated
+    || input.activitiesTruncated
+    || input.opportunitiesTruncated
+    || input.responseSlotsTruncated
+    || input.assignmentsTruncated
     || input.sessionsTruncated
     || input.attemptsTruncated
 
@@ -874,6 +966,23 @@ export function classifyCandidateExposureHistory(input: {
     if (observedSessions.some(row => Math.floor(row._creationTime) < catalogCreatedAt)) {
       priorExposureReasons.push('pre_catalog_session_history')
     }
+    if (observedActivities.some(row => row.createdAt < catalogCreatedAt)) {
+      priorExposureReasons.push('pre_catalog_canvas_activity')
+    }
+  }
+  if (observedActivities.some(
+    row => row.status !== 'eligible' || row.submittedResponse !== undefined || row.masteryAttemptId !== undefined,
+  )) {
+    priorExposureReasons.push('prior_canvas_activity')
+  }
+  if (observedOpportunities.length > 0) {
+    priorExposureReasons.push('prior_assessment_opportunity')
+  }
+  if (observedResponseSlots.length > 0) {
+    priorExposureReasons.push('prior_response_slot')
+  }
+  if (observedAssignments.length > 0) {
+    priorExposureReasons.push('prior_measurement_assignment')
   }
   if (observedSessions.some(
     row => row.startedSessionContentId !== undefined || ['in_progress', 'completed', 'missed'].includes(row.status),
@@ -884,15 +993,23 @@ export function classifyCandidateExposureHistory(input: {
     priorExposureReasons.push('prior_mastery_attempt')
   }
 
+  const baseCounts = {
+    exposureCount: observedExposures.length,
+    pilotStimulusExposureCount: observedPilotStimulusExposures.length,
+    activityCount: observedActivities.length,
+    opportunityCount: observedOpportunities.length,
+    responseSlotCount: observedResponseSlots.length,
+    assignmentCount: observedAssignments.length,
+    sessionCount: observedSessions.length,
+    attemptCount: observedAttempts.length,
+    scansTruncated,
+  }
+
   if (priorExposureReasons.length > 0) {
     return {
       classification: 'legacy_or_exposed',
       reasonCodes: priorExposureReasons.sort(),
-      exposureCount: observedExposures.length,
-      pilotStimulusExposureCount: observedPilotStimulusExposures.length,
-      sessionCount: observedSessions.length,
-      attemptCount: observedAttempts.length,
-      scansTruncated,
+      ...baseCounts,
     }
   }
 
@@ -908,6 +1025,10 @@ export function classifyCandidateExposureHistory(input: {
 
   if (input.exposuresTruncated) reasons.push('exposure_scan_truncated')
   if (input.pilotStimulusExposuresTruncated) reasons.push('pilot_stimulus_exposure_scan_truncated')
+  if (input.activitiesTruncated) reasons.push('activity_scan_truncated')
+  if (input.opportunitiesTruncated) reasons.push('opportunity_scan_truncated')
+  if (input.responseSlotsTruncated) reasons.push('response_slot_scan_truncated')
+  if (input.assignmentsTruncated) reasons.push('assignment_scan_truncated')
   if (input.sessionsTruncated) reasons.push('session_scan_truncated')
   if (input.attemptsTruncated) reasons.push('attempt_scan_truncated')
   if (observedExposures.some(row => row.status === 'unknown' || row.status === 'possible')) {
@@ -918,22 +1039,14 @@ export function classifyCandidateExposureHistory(input: {
     return {
       classification: 'unknown',
       reasonCodes: reasons.sort(),
-      exposureCount: observedExposures.length,
-      pilotStimulusExposureCount: observedPilotStimulusExposures.length,
-      sessionCount: observedSessions.length,
-      attemptCount: observedAttempts.length,
-      scansTruncated,
+      ...baseCounts,
     }
   }
 
   return {
     classification: 'prospective_clean',
     reasonCodes: [],
-    exposureCount: observedExposures.length,
-    pilotStimulusExposureCount: observedPilotStimulusExposures.length,
-    sessionCount: observedSessions.length,
-    attemptCount: observedAttempts.length,
-    scansTruncated,
+    ...baseCounts,
   }
 }
 
@@ -1014,6 +1127,7 @@ export type ProjectedMeasurementFamily = {
     promptVersion: string | null
     evidenceStatus: Doc<'learnMeasurementValidations'>['evidenceStatus'] | 'unknown'
     invalidated: boolean
+    pinsMatch: boolean
     hasCoverageWatermark: boolean
   }
   pilotBinding: {
@@ -1097,6 +1211,14 @@ export async function projectMeasurementFamilyMetadata(input: {
   const validationInvalidated = familyValidation !== null
     && familyValidation.invalidatedAt !== undefined
     && familyValidation.invalidatedAt <= asOf
+  const validationPinsMatch = familyValidation !== null
+    && familyValidation.subject.kind === 'family'
+    && familyValidation.subject.familyId === family._id
+    && familyValidation.check === 'comparable_forms'
+    && familyValidation.subjectRevision === family.revision
+    && familyValidation.harnessArtifactDigest === family.validationArtifactDigest
+  const validationHasCoverageWatermark = familyValidation !== null
+    && familyValidation.coverageWatermark.trim().length > 0
   const familyInvalidated = family.invalidatedAt !== undefined && family.invalidatedAt <= asOf
   const isPilotBound = family.pilotSpaceId !== undefined
 
@@ -1166,6 +1288,12 @@ export async function projectMeasurementFamilyMetadata(input: {
     if (familyValidation.decision !== 'pass' || validationInvalidated || familyValidation.evidenceStatus !== 'available') {
       gaps.push('family_validation_not_passed')
     }
+    if (!validationPinsMatch) {
+      gaps.push('family_validation_pins_mismatch')
+    }
+    if (!validationHasCoverageWatermark) {
+      gaps.push('family_validation_missing_coverage_watermark')
+    }
     if (familyValidation.reasonCode !== 'validated_inventory') {
       gaps.push('family_validation_non_validated_reason')
     }
@@ -1216,7 +1344,8 @@ export async function projectMeasurementFamilyMetadata(input: {
           promptVersion: familyValidation.promptVersion,
           evidenceStatus: familyValidation.evidenceStatus,
           invalidated: validationInvalidated,
-          hasCoverageWatermark: familyValidation.coverageWatermark.trim().length > 0,
+          pinsMatch: validationPinsMatch,
+          hasCoverageWatermark: validationHasCoverageWatermark,
         }
       : {
           present: false,
@@ -1227,6 +1356,7 @@ export async function projectMeasurementFamilyMetadata(input: {
           promptVersion: null,
           evidenceStatus: 'unknown',
           invalidated: false,
+          pinsMatch: false,
           hasCoverageWatermark: false,
         },
     pilotBinding: {
@@ -1288,7 +1418,7 @@ export type ProjectedReportRun = {
   queryVersion: string
   adapterVersion: string
   codeVersion: string
-  status: Doc<'learnMeasurementReportRuns'>['status']
+  status: Doc<'learnMeasurementReportRuns'>['status'] | 'unknown'
   hasApprovalDigest: boolean
   approvalDigest: string | null
   sourceCoverage: Doc<'learnMeasurementReportRuns'>['sourceCoverage']
@@ -1300,14 +1430,18 @@ export type ProjectedReportRun = {
   createdAt: number
   reasonCode: string | null
   syntheticEvidence: boolean | 'unknown'
+  settledAfterAsOf: boolean
 }
 
 export async function projectReportRunMetadata(
   run: Doc<'learnMeasurementReportRuns'>,
+  asOf: number,
 ): Promise<ProjectedReportRun> {
-  const normalizedDigest = typeof run.approvalDigest === 'string' && run.approvalDigest.trim().length > 0
+  const normalizedDigest = typeof run.approvalDigest === 'string' && SHA256_DIGEST_PATTERN.test(run.approvalDigest)
     ? run.approvalDigest
     : null
+  const settledAfterAsOf = run.extractionStartedAt > asOf
+    || (run.extractionEndedAt !== undefined && run.extractionEndedAt > asOf)
   return {
     reportRunId: run._id,
     ownerRef: await inventoryCandidateRef(run.userId),
@@ -1319,18 +1453,19 @@ export async function projectReportRunMetadata(
     queryVersion: run.queryVersion,
     adapterVersion: run.adapterVersion,
     codeVersion: run.codeVersion,
-    status: run.status,
+    status: settledAfterAsOf ? 'unknown' : run.status,
     hasApprovalDigest: normalizedDigest !== null,
     approvalDigest: normalizedDigest,
-    sourceCoverage: run.sourceCoverage,
+    sourceCoverage: settledAfterAsOf ? 'unknown' : run.sourceCoverage,
     rowCount: run.rowCount,
     inputBytes: run.inputBytes,
     enrollmentStartAt: run.enrollmentStartAt,
     enrollmentEndAt: run.enrollmentEndAt,
     cutoff: run.cutoff,
     createdAt: run.createdAt,
-    reasonCode: run.reasonCode ?? null,
-    syntheticEvidence: parseReportSyntheticEvidence(run.cursor),
+    reasonCode: settledAfterAsOf ? null : (run.reasonCode ?? null),
+    syntheticEvidence: settledAfterAsOf ? 'unknown' : parseReportSyntheticEvidence(run.cursor),
+    settledAfterAsOf,
   }
 }
 
@@ -1366,6 +1501,7 @@ export type ProjectedScoringExecutionRow = {
   configurationDigest: string
   frozenConfigurationDigest: string
   frozenConfigurationMatchesBinding: boolean
+  bindingRequestedModel: string | null
   requestedModel: string | null
   configuredModel: string | null
   returnedModel: string | null
@@ -1394,9 +1530,10 @@ export type ProjectedScoringExecutionRow = {
   }
   outcome: Doc<'learnScoringExecutions'>['outcome']
   evidenceStatus: Doc<'learnScoringExecutions'>['evidenceStatus']
+  settledAfterAsOf: boolean
 }
 
-export type ScorerConfigurationCountEntry = Omit<ProjectedScoringExecutionRow, 'outcome' | 'evidenceStatus'> & {
+export type ScorerConfigurationCountEntry = Omit<ProjectedScoringExecutionRow, 'outcome' | 'evidenceStatus' | 'settledAfterAsOf'> & {
   count: number
   outcomeCounts: {
     pending: number
@@ -1413,6 +1550,7 @@ export type ScorerConfigurationCountEntry = Omit<ProjectedScoringExecutionRow, '
 
 export async function projectScoringExecutionMetadata(
   execution: Doc<'learnScoringExecutions'>,
+  asOf: number,
 ): Promise<ProjectedScoringExecutionRow> {
   const binding = execution.scoringBinding
   let configurationDigest: string
@@ -1425,6 +1563,10 @@ export async function projectScoringExecutionMetadata(
   const observed = execution.observedIdentity
   const isModel = binding.kind === 'model'
   const isModelObserved = observed.status !== 'deterministic'
+  const observedAfterAsOf = isModelObserved && observed.observedAt > asOf
+  const committedAfterAsOf = execution.committedAt !== undefined && execution.committedAt > asOf
+  const settledAfterAsOf = observedAfterAsOf || committedAfterAsOf
+  const canUseObservedIdentity = isModelObserved && !settledAfterAsOf
 
   const base = {
     scoringKind: binding.kind,
@@ -1435,19 +1577,28 @@ export async function projectScoringExecutionMetadata(
     frozenConfigurationMatchesBinding: isModel
       ? execution.frozenConfiguration.digest === binding.configurationDigest
       : execution.frozenConfiguration.digest === configurationDigest,
-    requestedModel: isModel ? binding.requestedModel : isModelObserved ? observed.requestedScorerModel : null,
-    configuredModel: snapshotPins.configuredModel ?? (isModel ? binding.requestedModel : null),
-    returnedModel: isModelObserved ? observed.returnedScorerModel : null,
-    observedIdentityStatus: observed.status,
-    verifiedUpstream: observed.status === 'verified' ? observed.servingProvider : null,
-    observedUpstream: isModelObserved ? observed.servingProvider : null,
+    bindingRequestedModel: isModel ? binding.requestedModel : null,
+    requestedModel: canUseObservedIdentity
+      ? observed.requestedScorerModel
+      : isModel
+        ? binding.requestedModel
+        : null,
+    configuredModel: snapshotPins.configuredModel,
+    returnedModel: canUseObservedIdentity ? observed.returnedScorerModel : null,
+    observedIdentityStatus: observed.status === 'deterministic'
+      ? 'deterministic' as const
+      : settledAfterAsOf
+        ? 'unknown' as const
+        : observed.status,
+    verifiedUpstream: canUseObservedIdentity && observed.status === 'verified' ? observed.servingProvider : null,
+    observedUpstream: canUseObservedIdentity ? observed.servingProvider : null,
     routingMode: isModel ? binding.routingMode : null,
     configuredEndpoint: isModel ? binding.endpoint : null,
-    observedEndpoint: isModelObserved ? observed.endpoint : null,
-    observedRevision: isModelObserved ? observed.revision : null,
-    observedFingerprint: isModelObserved ? observed.fingerprint : null,
-    observationSource: isModelObserved ? observed.observationSource : null,
-    observationVersion: isModelObserved ? observed.observationVersion : null,
+    observedEndpoint: canUseObservedIdentity ? observed.endpoint : null,
+    observedRevision: canUseObservedIdentity ? observed.revision : null,
+    observedFingerprint: canUseObservedIdentity ? observed.fingerprint : null,
+    observationSource: canUseObservedIdentity ? observed.observationSource : null,
+    observationVersion: canUseObservedIdentity ? observed.observationVersion : null,
     pins: {
       engineVersion: binding.kind === 'deterministic' ? binding.engineVersion : null,
       scorerVersion: isModel ? binding.scorerVersion : null,
@@ -1466,8 +1617,9 @@ export async function projectScoringExecutionMetadata(
   return {
     configurationKey: await privacyDigest(base),
     ...base,
-    outcome: execution.outcome,
+    outcome: settledAfterAsOf ? 'pending' : execution.outcome,
     evidenceStatus: execution.evidenceStatus,
+    settledAfterAsOf,
   }
 }
 
@@ -1478,7 +1630,7 @@ export function aggregateScoringExecutionConfigs(
   for (const row of rows) {
     let entry = byKey.get(row.configurationKey)
     if (!entry) {
-      const { outcome: _outcome, evidenceStatus: _evidenceStatus, ...config } = row
+      const { outcome: _outcome, evidenceStatus: _evidenceStatus, settledAfterAsOf: _settled, ...config } = row
       entry = {
         ...config,
         count: 0,
@@ -1516,12 +1668,14 @@ export type ScorerAndReportInventoryPage = {
   reportRuns: {
     scannedCount: number
     skippedAfterAsOfCount: number
+    postAsOfSettlementCount: number
     complete: boolean
     statusCounts: {
       building: number
       sealed: number
       failed: number
       stale: number
+      unknown: number
     }
     missingApprovalDigestCount: number
     presentApprovalDigestCount: number
@@ -1533,6 +1687,7 @@ export type ScorerAndReportInventoryPage = {
   scoringExecutions: {
     scannedCount: number
     skippedAfterAsOfCount: number
+    postAsOfSettlementCount: number
     complete: boolean
     outcomeCounts: {
       pending: number
@@ -1555,6 +1710,7 @@ export type ScorerAndReportInventoryPage = {
 export function mergeScorerAndReportInventoryPages(
   pages: readonly ScorerAndReportInventoryPage[],
 ): {
+  inventoryVersion: typeof LEARN_MEASUREMENT_INVENTORY_VERSION
   asOf: number
   scopeDigest: string
   complete: boolean
@@ -1562,12 +1718,14 @@ export function mergeScorerAndReportInventoryPages(
   scoringExecutionsComplete: boolean
   totalReportRunsScanned: number
   totalReportRunsSkippedAfterAsOfCount: number
+  totalReportRunsPostAsOfSettlementCount: number
   totalMissingApprovalDigestCount: number
   missingApprovalDigestRunIds: Id<'learnMeasurementReportRuns'>[]
   allRunsHaveApprovalDigest: boolean | 'unknown'
-  reportStatusCounts: { building: number, sealed: number, failed: number, stale: number }
+  reportStatusCounts: { building: number, sealed: number, failed: number, stale: number, unknown: number }
   totalScoringExecutionsScanned: number
   totalScoringExecutionsSkippedAfterAsOfCount: number
+  totalScoringExecutionsPostAsOfSettlementCount: number
   scoringOutcomeCounts: { pending: number, validated: number, refused: number, error: number, reconciliation_required: number }
   scoringIdentityStatusCounts: { deterministic: number, verified: number, unknown: number, mismatch: number, unverified_legacy: number }
   configurations: ScorerConfigurationCountEntry[]
@@ -1579,10 +1737,14 @@ export function mergeScorerAndReportInventoryPages(
   if (firstPage.pageCursor !== null) {
     throw new Error('Inventory page sequence must begin with the initial page (pageCursor: null)')
   }
+  if (firstPage.phase !== 'report_runs') {
+    throw new Error('Inventory page sequence must begin with the report_runs phase')
+  }
+  const expectedVersion = firstPage.inventoryVersion
   const expectedAsOf = firstPage.asOf
   const expectedScopeDigest = firstPage.scopeDigest
 
-  const reportStatusCounts = { building: 0, sealed: 0, failed: 0, stale: 0 }
+  const reportStatusCounts = { building: 0, sealed: 0, failed: 0, stale: 0, unknown: 0 }
   const scoringOutcomeCounts = { pending: 0, validated: 0, refused: 0, error: 0, reconciliation_required: 0 }
   const scoringIdentityStatusCounts = { deterministic: 0, verified: 0, unknown: 0, mismatch: 0, unverified_legacy: 0 }
   const missingRunIds: Id<'learnMeasurementReportRuns'>[] = []
@@ -1590,14 +1752,19 @@ export function mergeScorerAndReportInventoryPages(
 
   let totalReportRunsScanned = 0
   let totalReportRunsSkippedAfterAsOfCount = 0
+  let totalReportRunsPostAsOfSettlementCount = 0
   let totalMissingApprovalDigestCount = 0
   let totalScoringExecutionsScanned = 0
   let totalScoringExecutionsSkippedAfterAsOfCount = 0
+  let totalScoringExecutionsPostAsOfSettlementCount = 0
   let reportRunsComplete = false
   let scoringExecutionsComplete = false
 
   for (let index = 0; index < pages.length; index++) {
     const page = pages[index]!
+    if (page.inventoryVersion !== expectedVersion) {
+      throw new Error('Inventory page sequence has mismatched inventoryVersion')
+    }
     if (page.asOf !== expectedAsOf) {
       throw new Error('Inventory page sequence has mismatched asOf timestamp')
     }
@@ -1616,16 +1783,19 @@ export function mergeScorerAndReportInventoryPages(
 
     totalReportRunsScanned += page.reportRuns.scannedCount
     totalReportRunsSkippedAfterAsOfCount += page.reportRuns.skippedAfterAsOfCount
+    totalReportRunsPostAsOfSettlementCount += page.reportRuns.postAsOfSettlementCount
     totalMissingApprovalDigestCount += page.reportRuns.missingApprovalDigestCount
     missingRunIds.push(...page.reportRuns.missingApprovalDigestRunIds)
     reportStatusCounts.building += page.reportRuns.statusCounts.building
     reportStatusCounts.sealed += page.reportRuns.statusCounts.sealed
     reportStatusCounts.failed += page.reportRuns.statusCounts.failed
     reportStatusCounts.stale += page.reportRuns.statusCounts.stale
+    reportStatusCounts.unknown += page.reportRuns.statusCounts.unknown
     if (page.phase === 'report_runs' && page.reportRuns.complete) reportRunsComplete = true
 
     totalScoringExecutionsScanned += page.scoringExecutions.scannedCount
     totalScoringExecutionsSkippedAfterAsOfCount += page.scoringExecutions.skippedAfterAsOfCount
+    totalScoringExecutionsPostAsOfSettlementCount += page.scoringExecutions.postAsOfSettlementCount
     scoringOutcomeCounts.pending += page.scoringExecutions.outcomeCounts.pending
     scoringOutcomeCounts.validated += page.scoringExecutions.outcomeCounts.validated
     scoringOutcomeCounts.refused += page.scoringExecutions.outcomeCounts.refused
@@ -1668,6 +1838,7 @@ export function mergeScorerAndReportInventoryPages(
       : 'unknown'
 
   return {
+    inventoryVersion: expectedVersion,
     asOf: expectedAsOf,
     scopeDigest: expectedScopeDigest,
     complete,
@@ -1675,12 +1846,14 @@ export function mergeScorerAndReportInventoryPages(
     scoringExecutionsComplete,
     totalReportRunsScanned,
     totalReportRunsSkippedAfterAsOfCount,
+    totalReportRunsPostAsOfSettlementCount,
     totalMissingApprovalDigestCount,
     missingApprovalDigestRunIds: missingRunIds,
     allRunsHaveApprovalDigest,
     reportStatusCounts,
     totalScoringExecutionsScanned,
     totalScoringExecutionsSkippedAfterAsOfCount,
+    totalScoringExecutionsPostAsOfSettlementCount,
     scoringOutcomeCounts,
     scoringIdentityStatusCounts,
     configurations: [...configMap.values()].sort((left, right) => left.configurationKey.localeCompare(right.configurationKey)),

@@ -62,6 +62,7 @@ const CANARIES = {
   fallbackAuthSecret: 'CANARY_FALLBACK_AUTH_SECRET_DO_NOT_LEAK',
   approvalViewerPrincipal: 'https://auth.example|CANARY_APPROVAL_VIEWER_PRINCIPAL',
   approvalOwnerPrincipal: 'https://auth.example|CANARY_APPROVAL_OWNER_PRINCIPAL',
+  stimulusHash: 'sha256:cafe0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab',
 } as const
 
 function assertPayloadFree(result: unknown, label: string) {
@@ -150,6 +151,10 @@ async function seedRichCandidateWithCanaries(ctx: Pick<MutationCtx, 'db'>, userI
     updatedAt: now,
     lastError: CANARIES.deletionLastError,
   })
+  await ctx.db.insert('learnPilotStimulusExposures', {
+    userId,
+    stimulusHash: CANARIES.stimulusHash,
+  })
   return f
 }
 
@@ -192,45 +197,104 @@ describe('learnV2MeasurementInventory security, allowlist, and internal-only gua
     const t = convexTest({ schema, modules, transactionLimits: true })
     await t.run(async ctx => {
       await seedRichCandidateWithCanaries(ctx, CANARIES.rawPrincipal, BASE_TIME)
+      // Seed a second candidate, family, report run, and scoring execution so multi-page
+      // non-null continuation cursors are exercised and inspected by assertPayloadFree.
+      await seedRichCandidateWithCanaries(ctx, 'https://auth.example|secondary-canary-peer', BASE_TIME)
     })
 
     const asOf = BASE_TIME + 1_000
-    const [config, candidatesIndexed, candidatesBatch, families, runsPhase1, runsPhase2] = await t.query(async ctx => {
+    const [
+      config,
+      candidatesPage1,
+      candidatesPage2,
+      candidatesBatch,
+      familiesPage1,
+      familiesPage2,
+      runsPage1,
+      runsPage2,
+      runsPage3,
+    ] = await t.query(async ctx => {
       const config = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryDeploymentConfiguration, { asOf })
-      const candidatesIndexed = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, { asOf })
+      const candidatesPage1 = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
+        asOf,
+        limit: 1,
+      })
+      const candidatesPage2 = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
+        asOf,
+        limit: 1,
+        cursor: candidatesPage1.nextCursor,
+      })
       const candidatesBatch = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
         userIds: [CANARIES.rawPrincipal],
         asOf,
       })
-      const families = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryMeasurementFamilies, { asOf })
-      const runsPhase1 = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryScorerAndReportRuns, { asOf })
-      const runsPhase2 = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryScorerAndReportRuns, {
+      const familiesPage1 = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryMeasurementFamilies, {
         asOf,
-        cursor: runsPhase1.nextCursor,
+        limit: 1,
+      })
+      const familiesPage2 = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryMeasurementFamilies, {
+        asOf,
+        limit: 1,
+        cursor: familiesPage1.nextCursor,
+      })
+      const runsPage1 = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryScorerAndReportRuns, {
+        asOf,
+        limit: 1,
+      })
+      const runsPage2 = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryScorerAndReportRuns, {
+        asOf,
+        limit: 2,
+        cursor: runsPage1.nextCursor,
+      })
+      const runsPage3 = await ctx.runQuery(internal.learnV2MeasurementInventory.inventoryScorerAndReportRuns, {
+        asOf,
+        limit: 2,
+        cursor: runsPage2.nextCursor,
       })
       const metrics = await ctx.meta.getTransactionMetrics()
       expect(metrics.documentsWritten.used).toBe(0)
       expect(metrics.functionsScheduled.used).toBe(0)
-      return [config, candidatesIndexed, candidatesBatch, families, runsPhase1, runsPhase2] as const
+      return [
+        config,
+        candidatesPage1,
+        candidatesPage2,
+        candidatesBatch,
+        familiesPage1,
+        familiesPage2,
+        runsPage1,
+        runsPage2,
+        runsPage3,
+      ] as const
     })
 
+    expect(candidatesPage1.nextCursor).not.toBeNull()
+    expect(candidatesPage2.pageCursor).toBe(candidatesPage1.nextCursor)
+    expect(familiesPage1.nextCursor).not.toBeNull()
+    expect(familiesPage2.pageCursor).toBe(familiesPage1.nextCursor)
+    expect(runsPage1.nextCursor).not.toBeNull()
+    expect(runsPage2.pageCursor).toBe(runsPage1.nextCursor)
+    expect(runsPage3.pageCursor).toBe(runsPage2.nextCursor)
+
     assertPayloadFree(config, 'inventoryDeploymentConfiguration')
-    assertPayloadFree(candidatesIndexed, 'inventoryCandidateReadiness (indexed)')
+    assertPayloadFree(candidatesPage1, 'inventoryCandidateReadiness (page 1)')
+    assertPayloadFree(candidatesPage2, 'inventoryCandidateReadiness (page 2)')
     assertPayloadFree(candidatesBatch, 'inventoryCandidateReadiness (batch)')
-    assertPayloadFree(families, 'inventoryMeasurementFamilies')
-    assertPayloadFree(runsPhase1, 'inventoryScorerAndReportRuns (report_runs)')
-    assertPayloadFree(runsPhase2, 'inventoryScorerAndReportRuns (scoring_executions)')
-    expect(runsPhase1.phase).toBe('report_runs')
-    expect(runsPhase2.phase).toBe('scoring_executions')
-    expect(runsPhase2.complete).toBe(true)
+    assertPayloadFree(familiesPage1, 'inventoryMeasurementFamilies (page 1)')
+    assertPayloadFree(familiesPage2, 'inventoryMeasurementFamilies (page 2)')
+    assertPayloadFree(runsPage1, 'inventoryScorerAndReportRuns (report_runs page 1)')
+    assertPayloadFree(runsPage2, 'inventoryScorerAndReportRuns (report_runs page 2)')
+    assertPayloadFree(runsPage3, 'inventoryScorerAndReportRuns (scoring_executions)')
+    expect(runsPage1.phase).toBe('report_runs')
+    expect(runsPage3.phase).toBe('scoring_executions')
+    expect(runsPage3.complete).toBe(true)
 
     // Assert exact top-level allowlisted key sets.
     expect(Object.keys(config).sort()).toEqual([...INVENTORY_FIELD_ALLOWLISTS.deploymentConfiguration].sort())
-    expect(Object.keys(candidatesIndexed.candidates[0]!).sort()).toEqual([...INVENTORY_FIELD_ALLOWLISTS.candidateReadiness].sort())
-    expect(Object.keys(families.families[0]!).sort()).toEqual([...INVENTORY_FIELD_ALLOWLISTS.measurementFamily].sort())
-    expect(Object.keys(families.families[0]!.items.forms[0]!).sort()).toEqual([...INVENTORY_FIELD_ALLOWLISTS.measurementItem].sort())
-    expect(Object.keys(runsPhase1.reportRuns.runs[0]!).sort()).toEqual([...INVENTORY_FIELD_ALLOWLISTS.reportRun].sort())
-    expect(Object.keys(runsPhase2.scoringExecutions.configurations[0]!).sort()).toEqual([...INVENTORY_FIELD_ALLOWLISTS.scorerConfigurationSummary].sort())
+    expect(Object.keys(candidatesPage1.candidates[0]!).sort()).toEqual([...INVENTORY_FIELD_ALLOWLISTS.candidateReadiness].sort())
+    expect(Object.keys(familiesPage1.families[0]!).sort()).toEqual([...INVENTORY_FIELD_ALLOWLISTS.measurementFamily].sort())
+    expect(Object.keys(familiesPage1.families[0]!.items.forms[0]!).sort()).toEqual([...INVENTORY_FIELD_ALLOWLISTS.measurementItem].sort())
+    expect(Object.keys(runsPage1.reportRuns.runs[0]!).sort()).toEqual([...INVENTORY_FIELD_ALLOWLISTS.reportRun].sort())
+    expect(Object.keys(runsPage3.scoringExecutions.configurations[0]!).sort()).toEqual([...INVENTORY_FIELD_ALLOWLISTS.scorerConfigurationSummary].sort())
 
     // Verify boolean credential presence is true without revealing secret strings.
     expect(config.credentialPresence).toEqual({
@@ -506,16 +570,21 @@ describe('inventoryCandidateReadiness', () => {
     })
 
     const batchAtBase = await t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
-      userIds: [cleanUser, exposedUser, unknownUser, revokedUser, missingUser],
+      userIds: [cleanUser, exposedUser, unknownUser, revokedUser],
+      asOf: BASE_TIME,
+    })
+    const missingBatchAtBase = await t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
+      userIds: [missingUser],
       asOf: BASE_TIME,
     })
 
     expect(batchAtBase.mode).toBe('explicit_batch')
     expect(batchAtBase.isDone).toBe(true)
     expect(batchAtBase.nextCursor).toBeNull()
-    expect(batchAtBase.candidates).toHaveLength(5)
+    expect(batchAtBase.candidates).toHaveLength(4)
 
-    const [clean, exposed, unknown, revokedBefore, missing] = batchAtBase.candidates
+    const [clean, exposed, unknown, revokedBefore] = batchAtBase.candidates
+    const [missing] = missingBatchAtBase.candidates
     expect(clean).toMatchObject({
       candidateRef: await inventoryCandidateRef(cleanUser),
       inputIndex: 0,
@@ -547,18 +616,21 @@ describe('inventoryCandidateReadiness', () => {
     expect(unknown?.watermark).toMatchObject({ present: false, historyCoverage: 'unknown', reportRevoked: 'unknown' })
     expect(unknown?.exposureHistory.classification).toBe('unknown')
 
-    // At BASE_TIME, revocation at BASE_TIME + 5000 has not taken effect yet, and
-    // mutable watermark fields updated after asOf fail closed with an explicit gap.
+    // At BASE_TIME, revocation timestamp > asOf fails closed to 'unknown' (cannot prove it
+    // was not overwritten after asOf), and mutable watermark fields fail closed with gaps.
     expect(revokedBefore?.watermark).toEqual({
       present: true,
       integrity: 'valid',
       sequence: null,
       historyCoverage: 'unknown',
       dueWorkThrough: null,
-      reportRevoked: false,
+      reportRevoked: 'unknown',
       updatedAt: null,
     })
-    expect(revokedBefore?.gaps).toContain('watermark_updated_after_as_of')
+    expect(revokedBefore?.gaps).toEqual(expect.arrayContaining([
+      'watermark_updated_after_as_of',
+      'watermark_report_revocation_unknown',
+    ]))
     expect(revokedBefore?.catalog.measurementCapabilityStatus).toBe('disabled')
     expect(revokedBefore?.exposureHistory.classification).toBe('unknown')
 
@@ -575,10 +647,11 @@ describe('inventoryCandidateReadiness', () => {
     })
     expect(batchAfterRevocation.candidates[0]?.gaps).toContain('watermark_report_revoked')
     expect(batchAfterRevocation.candidates[0]?.gaps).not.toContain('watermark_updated_after_as_of')
+    expect(batchAfterRevocation.candidates[0]?.gaps).not.toContain('watermark_report_revocation_unknown')
 
     // Missing user explicitly flagged as unknown, never guessed.
     expect(missing).toMatchObject({
-      inputIndex: 4,
+      inputIndex: 0,
       userRecordPresent: false,
       entitlement: { learnV2Status: 'unknown' },
       gaps: expect.arrayContaining(['user_record_missing', 'catalog_missing', 'watermark_missing']),
@@ -827,12 +900,17 @@ describe('inventoryCandidateReadiness', () => {
       })
     })
 
-    const batch = await t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
+    const batch1 = await t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
       userIds: [
         deletedDocUser,
         failedDocUser,
         mismatchedDocUser,
         archivedVoidUser,
+      ],
+      asOf: BASE_TIME,
+    })
+    const batch2 = await t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
+      userIds: [
         purgedExcerptUser,
         validExcerptUser,
         stimulusExposedUser,
@@ -840,18 +918,21 @@ describe('inventoryCandidateReadiness', () => {
       ],
       asOf: BASE_TIME,
     })
-    assertPayloadFree(batch, 'T0 integrity and pilot stimulus regression batch')
+    assertPayloadFree(batch1, 'T0 integrity regression batch 1')
+    assertPayloadFree(batch2, 'T0 integrity and pilot stimulus regression batch 2')
 
     const [
       deletedRes,
       failedRes,
       mismatchedRes,
       archivedRes,
+    ] = batch1.candidates
+    const [
       purgedRes,
       validRes,
       stimulusRes,
       postAsOfRes,
-    ] = batch.candidates
+    ] = batch2.candidates
 
     expect(deletedRes?.acceptedT0).toMatchObject({ availability: 'unavailable', verifiedAcceptedCount: 0 })
     expect(failedRes?.acceptedT0).toMatchObject({ availability: 'unavailable', verifiedAcceptedCount: 0 })
@@ -893,6 +974,243 @@ describe('inventoryCandidateReadiness', () => {
     })
     expect(afterFolderDelete.candidates[0]?.acceptedT0).toMatchObject({ availability: 'unavailable', verifiedAcceptedCount: 0 })
   })
+
+  test('detects prior Canvas activities, opportunities, response slots, assignments, whitespace catalogs, folder-doc purged excerpts, ancestor folder asOf, and cursor scope/asOf mismatches', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    const t = convexTest({ schema, modules, transactionLimits: true })
+
+    const activityUser = 'https://auth.example|prior-activity'
+    const opportunityUser = 'https://auth.example|prior-opportunity'
+    const slotUser = 'https://auth.example|prior-slot'
+    const assignmentUser = 'https://auth.example|prior-assignment'
+    const truncatedActivitiesUser = 'https://auth.example|truncated-activities'
+    const whitespaceCatalogUser = 'https://auth.example|whitespace-catalog'
+    const purgedFolderDocUser = 'https://auth.example|purged-folder-doc'
+    const postAsOfAncestorUser = 'https://auth.example|post-asof-ancestor'
+
+    await t.run(async ctx => {
+      // Seed clean base users + prospective_complete catalogs.
+      const seedCleanBase = async (userId: string) => {
+        await ctx.db.insert('users', {
+          tokenIdentifier: userId,
+          name: `Learner ${userId}`,
+          learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
+        })
+        await ctx.db.insert('learnAssessmentCatalogs', {
+          userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: BASE_TIME - 1_000,
+          catalogRevision: 1, instrumentationEpoch: 'epoch.v1', historyCompleteness: 'prospective_complete',
+          historyBasisVersion: 'basis.v1', historyCoverageWatermark: 'wm.v1', measurementCapability: { enabled: true },
+        })
+      }
+
+      // 1. Active Canvas activity -> prior_canvas_activity.
+      const fActivity = await seedMeasurementStorage(ctx, activityUser)
+      await ctx.db.insert('users', {
+        tokenIdentifier: activityUser,
+        name: 'Activity Learner',
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
+      })
+      // Remove exposure/opportunity/slot/assignment so ONLY learningThreadActivities triggers!
+      await ctx.db.delete(fActivity.rows.learnAssessmentExposures)
+      await ctx.db.delete(fActivity.rows.learnAssessmentOpportunities)
+      await ctx.db.delete(fActivity.rows.learnResponseSlots)
+      await ctx.db.delete(fActivity.rows.learnMeasurementAssignments)
+      await ctx.db.patch(fActivity.studySessionId, { status: 'planned' })
+
+      // 2. Prior assessment opportunity only -> prior_assessment_opportunity.
+      const fOpp = await seedMeasurementStorage(ctx, opportunityUser)
+      await ctx.db.insert('users', {
+        tokenIdentifier: opportunityUser,
+        name: 'Opportunity Learner',
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
+      })
+      await ctx.db.delete(fOpp.rows.learnAssessmentExposures)
+      await ctx.db.delete(fOpp.activityId)
+      await ctx.db.delete(fOpp.rows.learnResponseSlots)
+      await ctx.db.delete(fOpp.rows.learnMeasurementAssignments)
+      await ctx.db.patch(fOpp.studySessionId, { status: 'planned' })
+
+      // 3. Prior response slot only -> prior_response_slot.
+      const fSlot = await seedMeasurementStorage(ctx, slotUser)
+      await ctx.db.insert('users', {
+        tokenIdentifier: slotUser,
+        name: 'Slot Learner',
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
+      })
+      await ctx.db.delete(fSlot.rows.learnAssessmentExposures)
+      await ctx.db.delete(fSlot.activityId)
+      await ctx.db.delete(fSlot.rows.learnAssessmentOpportunities)
+      await ctx.db.delete(fSlot.rows.learnMeasurementAssignments)
+      await ctx.db.patch(fSlot.studySessionId, { status: 'planned' })
+
+      // 4. Prior measurement assignment only -> prior_measurement_assignment.
+      const fAssign = await seedMeasurementStorage(ctx, assignmentUser)
+      await ctx.db.insert('users', {
+        tokenIdentifier: assignmentUser,
+        name: 'Assignment Learner',
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
+      })
+      await ctx.db.delete(fAssign.rows.learnAssessmentExposures)
+      await ctx.db.delete(fAssign.activityId)
+      await ctx.db.delete(fAssign.rows.learnAssessmentOpportunities)
+      await ctx.db.delete(fAssign.rows.learnResponseSlots)
+      await ctx.db.patch(fAssign.studySessionId, { status: 'planned' })
+
+      // 5. Truncated eligible-only Canvas activities -> unknown with activity_scan_truncated.
+      const fTrunc = await seedMeasurementStorage(ctx, truncatedActivitiesUser)
+      await ctx.db.insert('users', {
+        tokenIdentifier: truncatedActivitiesUser,
+        name: 'Truncated Activities Learner',
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
+      })
+      await ctx.db.delete(fTrunc.rows.learnAssessmentExposures)
+      await ctx.db.delete(fTrunc.rows.learnAssessmentOpportunities)
+      await ctx.db.delete(fTrunc.rows.learnResponseSlots)
+      await ctx.db.delete(fTrunc.rows.learnMeasurementAssignments)
+      await ctx.db.patch(fTrunc.studySessionId, { status: 'planned' })
+      await ctx.db.patch(fTrunc.rows.learnAssessmentCatalogs, { createdAt: BASE_TIME - 1_000 })
+      const baseActivity = (await ctx.db.get(fTrunc.activityId))!
+      await ctx.db.patch(fTrunc.activityId, { status: 'eligible', createdAt: BASE_TIME })
+      const { _id: _aid, _creationTime: _act, ...activityTemplate } = baseActivity
+      for (let idx = 0; idx < INVENTORY_LIMITS.maxCandidateActivitiesScanned + 1; idx++) {
+        await ctx.db.insert('learningThreadActivities', {
+          ...activityTemplate,
+          activityId: `eligible-activity-${idx}`,
+          boundaryOrdinal: idx + 2,
+          status: 'eligible',
+          createdAt: BASE_TIME,
+        })
+      }
+
+      // 6. Whitespace-only catalog metadata -> normalized to null & unknown exposure history.
+      await ctx.db.insert('users', {
+        tokenIdentifier: whitespaceCatalogUser,
+        name: 'Whitespace Catalog Learner',
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
+      })
+      await ctx.db.insert('learnAssessmentCatalogs', {
+        userId: whitespaceCatalogUser, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: BASE_TIME - 1_000,
+        catalogRevision: 1, instrumentationEpoch: '   ', historyCompleteness: 'prospective_complete',
+        historyBasisVersion: '\t ', historyCoverageWatermark: '  ', measurementCapability: { enabled: true },
+      })
+
+      // 7. Folder-document snapshot whose associated excerpt was purged at <= asOf -> unavailable.
+      await seedCleanBase(purgedFolderDocUser)
+      const pf = await ctx.db.insert('folders', { userId: purgedFolderDocUser, name: 'PF', documentCount: 1 })
+      const pd = await ctx.db.insert('documents', {
+        userId: purgedFolderDocUser, folderId: pf, filename: 'p.txt', fileSize: 10, status: 'success',
+        sourceRevision: 'pr1', contentHash: 'ph1',
+      })
+      const pv = await ctx.db.insert('learningVoids', {
+        userId: purgedFolderDocUser, folderId: pf, title: 'PV', status: 'active', revision: 1, createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      const pid = await ctx.db.insert('learnSourceIdentities', {
+        userId: purgedFolderDocUser, learningVoidId: pv, origin: 'folder_document', externalKey: 'pk1', folderDocumentId: pd,
+      })
+      const psnap = await ctx.db.insert('learnSourceSnapshots', {
+        userId: purgedFolderDocUser, learningVoidId: pv, sourceIdentityId: pid, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        contentHash: 'ph1', sourceRevision: 'pr1', createdAt: BASE_TIME, acceptedAt: BASE_TIME,
+      })
+      await ctx.db.insert('learnSourceExcerpts', {
+        userId: purgedFolderDocUser, sourceSnapshotId: psnap, locator: 'p1', excerpt: CANARIES.sourceExcerpt,
+        rightsStatus: 'permitted', evidencePurgedAt: BASE_TIME,
+      })
+
+      // 8. Leaf folder exists at BASE_TIME, but ancestor folder was created AFTER BASE_TIME -> unavailable at BASE_TIME.
+      await seedCleanBase(postAsOfAncestorUser)
+      const leafFolder = await ctx.db.insert('folders', { userId: postAsOfAncestorUser, name: 'Leaf', documentCount: 1 })
+      const adoc = await ctx.db.insert('documents', {
+        userId: postAsOfAncestorUser, folderId: leafFolder, filename: 'a.txt', fileSize: 10, status: 'success',
+        sourceRevision: 'ar1', contentHash: 'ah1',
+      })
+      const avoid = await ctx.db.insert('learningVoids', {
+        userId: postAsOfAncestorUser, folderId: leafFolder, title: 'AV', status: 'active', revision: 1, createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      const aid = await ctx.db.insert('learnSourceIdentities', {
+        userId: postAsOfAncestorUser, learningVoidId: avoid, origin: 'folder_document', externalKey: 'ak1', folderDocumentId: adoc,
+      })
+      await ctx.db.insert('learnSourceSnapshots', {
+        userId: postAsOfAncestorUser, learningVoidId: avoid, sourceIdentityId: aid, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        contentHash: 'ah1', sourceRevision: 'ar1', createdAt: BASE_TIME, acceptedAt: BASE_TIME,
+      })
+      vi.setSystemTime(BASE_TIME + 5_000)
+      const futureParentFolder = await ctx.db.insert('folders', { userId: postAsOfAncestorUser, name: 'FutureParent', documentCount: 0 })
+      await ctx.db.patch(leafFolder, { parentId: futureParentFolder })
+    })
+
+    const witnessBatch = await t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
+      userIds: [activityUser, opportunityUser, slotUser, assignmentUser],
+      asOf: BASE_TIME,
+    })
+    assertPayloadFree(witnessBatch, 'exposure witness batch')
+    const [actRes, oppRes, slotRes, assignRes] = witnessBatch.candidates
+    expect(actRes?.exposureHistory).toMatchObject({
+      classification: 'legacy_or_exposed',
+      activityCount: 1,
+      reasonCodes: expect.arrayContaining(['prior_canvas_activity']),
+    })
+    expect(oppRes?.exposureHistory).toMatchObject({
+      classification: 'legacy_or_exposed',
+      opportunityCount: 1,
+      reasonCodes: ['prior_assessment_opportunity'],
+    })
+    expect(slotRes?.exposureHistory).toMatchObject({
+      classification: 'legacy_or_exposed',
+      responseSlotCount: 1,
+      reasonCodes: ['prior_response_slot'],
+    })
+    expect(assignRes?.exposureHistory).toMatchObject({
+      classification: 'legacy_or_exposed',
+      assignmentCount: 1,
+      reasonCodes: ['prior_measurement_assignment'],
+    })
+
+    const edgeBatch = await t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
+      userIds: [truncatedActivitiesUser, whitespaceCatalogUser, purgedFolderDocUser, postAsOfAncestorUser],
+      asOf: BASE_TIME,
+    })
+    assertPayloadFree(edgeBatch, 'edge batch')
+    const [truncRes, wsRes, purgedFolderRes, ancestorRes] = edgeBatch.candidates
+    expect(truncRes?.exposureHistory).toMatchObject({
+      classification: 'unknown',
+      scansTruncated: true,
+      reasonCodes: expect.arrayContaining(['activity_scan_truncated']),
+    })
+    expect(wsRes?.catalog).toMatchObject({
+      instrumentationEpoch: null,
+      historyBasisVersion: null,
+      historyCoverageWatermark: null,
+    })
+    expect(wsRes?.exposureHistory).toMatchObject({
+      classification: 'unknown',
+      reasonCodes: expect.arrayContaining([
+        'missing_instrumentation_epoch',
+        'missing_history_basis_version',
+        'missing_history_coverage_watermark',
+      ]),
+    })
+    expect(purgedFolderRes?.acceptedT0).toMatchObject({ availability: 'unavailable', verifiedAcceptedCount: 0 })
+    expect(ancestorRes?.acceptedT0).toMatchObject({ availability: 'unavailable', verifiedAcceptedCount: 0 })
+
+    // Verify candidate cursor fails closed on asOf mismatch and cross-query replay into families.
+    const candPage1 = await t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
+      limit: 1,
+      asOf: BASE_TIME,
+    })
+    expect(candPage1.nextCursor).not.toBeNull()
+    await expect(t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
+      cursor: candPage1.nextCursor,
+      limit: 1,
+      asOf: BASE_TIME + 999,
+    })).rejects.toThrow(/does not match request scope or asOf/u)
+    await expect(t.query(internal.learnV2MeasurementInventory.inventoryMeasurementFamilies, {
+      cursor: candPage1.nextCursor,
+      asOf: BASE_TIME,
+    })).rejects.toThrow(/does not match request scope or asOf/u)
+  })
 })
 
 describe('inventoryMeasurementFamilies', () => {
@@ -913,6 +1231,10 @@ describe('inventoryMeasurementFamilies', () => {
         reasonCode: 'validated_inventory',
       })
       await ctx.db.patch(f.rows.learnMeasurementValidations, {
+        subject: { kind: 'family', familyId: f.rows.learnMeasurementFamilies },
+        check: 'comparable_forms',
+        subjectRevision: 1,
+        harnessArtifactDigest: 'artifact-hash',
         reasonCode: 'validated_inventory',
       })
       await ctx.db.patch(f.rows.learnArtifactLineages, {
@@ -1064,7 +1386,13 @@ describe('inventoryMeasurementFamilies', () => {
         status: 'empirically_supported',
         reasonCode: 'validated_inventory',
       })
-      await ctx.db.patch(validationId, { reasonCode: 'validated_inventory' })
+      await ctx.db.patch(validationId, {
+        subject: { kind: 'family', familyId: f.rows.learnMeasurementFamilies },
+        check: 'comparable_forms',
+        subjectRevision: 1,
+        harnessArtifactDigest: 'artifact-hash',
+        reasonCode: 'validated_inventory',
+      })
       await ctx.db.insert('learnPilotFolderTombstones', {
         userId: ownerId,
         folderId: f.folderId,
@@ -1154,6 +1482,13 @@ describe('inventoryMeasurementFamilies', () => {
       separationCoverage: 'complete',
       evidenceWithdrawn: false,
     })
+    expect(fullPage.families[0]?.validation).toMatchObject({
+      present: true,
+      decision: 'pass',
+      check: 'comparable_forms',
+      pinsMatch: true,
+      hasCoverageWatermark: true,
+    })
     expect(fullPage.families[0]?.gaps).toEqual([])
 
     // 2. At BASE_TIME + 5_000: 5th teaching lineage is active with no proofs -> partial + gap!
@@ -1225,6 +1560,29 @@ describe('inventoryMeasurementFamilies', () => {
       evidenceWithdrawn: true,
     })
     expect(afterWithdrawal.families[0]?.gaps).toContain('pilot_evidence_withdrawn')
+
+    // 4. Family validation pin mismatch (wrong check / subjectRevision / harnessArtifactDigest)
+    //    and whitespace-only coverageWatermark emit explicit validation gaps.
+    await t.run(async ctx => {
+      await ctx.db.patch(validationId, {
+        check: 'publication',
+        subjectRevision: 99,
+        harnessArtifactDigest: 'wrong-digest',
+        coverageWatermark: '   ',
+      })
+    })
+    const mismatchedValPage = await t.query(internal.learnV2MeasurementInventory.inventoryMeasurementFamilies, {
+      userId: ownerId,
+      asOf: BASE_TIME,
+    })
+    expect(mismatchedValPage.families[0]?.validation).toMatchObject({
+      pinsMatch: false,
+      hasCoverageWatermark: false,
+    })
+    expect(mismatchedValPage.families[0]?.gaps).toEqual(expect.arrayContaining([
+      'family_validation_pins_mismatch',
+      'family_validation_missing_coverage_watermark',
+    ]))
   })
 })
 
@@ -1426,7 +1784,7 @@ describe('inventoryScorerAndReportRuns', () => {
     expect(merged.totalMissingApprovalDigestCount).toBe(1)
     expect(merged.missingApprovalDigestRunIds).toEqual([missingDigestRunId])
     expect(merged.allRunsHaveApprovalDigest).toBe(false)
-    expect(merged.reportStatusCounts).toEqual({ building: 1, sealed: 1, failed: 1, stale: 0 })
+    expect(merged.reportStatusCounts).toEqual({ building: 1, sealed: 1, failed: 1, stale: 0, unknown: 0 })
     expect(merged.totalScoringExecutionsScanned).toBe(5)
     expect(merged.scoringIdentityStatusCounts).toEqual({
       deterministic: 2,
@@ -1439,6 +1797,7 @@ describe('inventoryScorerAndReportRuns', () => {
     const verifiedConfig = merged.configurations.find(c => c.observedIdentityStatus === 'verified')!
     expect(verifiedConfig).toMatchObject({
       scoringKind: 'model',
+      bindingRequestedModel: 'fixture-model',
       requestedModel: 'fixture-model',
       configuredModel: 'fixture-model',
       returnedModel: 'fixture-model-2026',
@@ -1523,16 +1882,48 @@ describe('inventoryScorerAndReportRuns', () => {
       ...pages,
       { ...pages[4]!, pageCursor: 'extra' },
     ])).toThrow(/continues past completion/u)
+    expect(() => mergeScorerAndReportInventoryPages([
+      { ...pages[2]!, pageCursor: null },
+    ])).toThrow(/report_runs phase/u)
+    expect(() => mergeScorerAndReportInventoryPages([
+      pages[0]!,
+      { ...pages[1]!, inventoryVersion: 'wrong.version' as typeof LEARN_MEASUREMENT_INVENTORY_VERSION },
+    ])).toThrow(/mismatched inventoryVersion/u)
   })
 
-  test('surfaces frozen snapshot configuredModel drift against scoringBinding.requestedModel on model scorers', async () => {
+  test('surfaces observed requestedScorerModel drift, corrupt snapshot configuredModel=null, malformed approvalDigest, and post-asOf settlements', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(BASE_TIME)
     const t = convexTest({ schema, modules, transactionLimits: true })
     const ownerId = 'https://auth.example|scorer-drift-owner'
 
+    let malformedDigestRunId!: Id<'learnMeasurementReportRuns'>
+    let postAsOfRunId!: Id<'learnMeasurementReportRuns'>
     await t.run(async ctx => {
       const f = await seedMeasurementStorage(ctx, ownerId)
+      const baseRun = (await ctx.db.get(f.rows.learnMeasurementReportRuns))!
+      const { _id: _rid, _creationTime: _rct, ...runTemplate } = baseRun
+      // 1. Whitespace-padded approvalDigest fails strict SHA256_DIGEST_PATTERN.
+      malformedDigestRunId = f.rows.learnMeasurementReportRuns
+      await ctx.db.patch(malformedDigestRunId, {
+        approvalDigest: ` sha256:${'a'.repeat(64)} `,
+        extractionStartedAt: BASE_TIME,
+        extractionEndedAt: BASE_TIME,
+      })
+      // 2. Report run created at BASE_TIME whose extractionEndedAt settled AFTER BASE_TIME.
+      postAsOfRunId = await ctx.db.insert('learnMeasurementReportRuns', {
+        ...runTemplate,
+        status: 'sealed',
+        sourceCoverage: 'complete',
+        approvalDigest: `sha256:${'b'.repeat(64)}`,
+        createdAt: BASE_TIME,
+        extractionStartedAt: BASE_TIME,
+        extractionEndedAt: BASE_TIME + 5_000,
+      })
+
+      // 3. Model execution with distinct bindingRequestedModel, observed requestedScorerModel, and snapshot configuredModel.
+      const baseExec = (await ctx.db.get(f.rows.learnScoringExecutions))!
+      const { _id: _eid, _creationTime: _ect, ...execTemplate } = baseExec
       await ctx.db.patch(f.rows.learnScoringExecutions, {
         frozenConfiguration: {
           digest: `sha256:${'d'.repeat(64)}`,
@@ -1543,7 +1934,7 @@ describe('inventoryScorerAndReportRuns', () => {
         },
         observedIdentity: {
           status: 'verified',
-          requestedScorerModel: 'fixture-model',
+          requestedScorerModel: 'observed-requested-model-v3',
           returnedScorerModel: 'fixture-model-2026',
           generationId: 'gen-drift',
           servingProvider: 'openrouter-verified',
@@ -1555,6 +1946,58 @@ describe('inventoryScorerAndReportRuns', () => {
           observationVersion: 'obs.v1',
           observedAt: BASE_TIME,
         },
+        outcome: 'validated',
+        committedAt: BASE_TIME,
+      })
+      // 4. Corrupt non-JSON frozenConfiguration.snapshot on a model scorer -> configuredModel must be null!
+      await ctx.db.insert('learnScoringExecutions', {
+        ...execTemplate,
+        dispatchOrdinal: 2,
+        frozenConfiguration: {
+          digest: `sha256:${'e'.repeat(64)}`,
+          snapshot: 'corrupt-non-json-snapshot',
+        },
+        observedIdentity: {
+          status: 'verified',
+          requestedScorerModel: 'fixture-model',
+          returnedScorerModel: 'fixture-model-2026',
+          generationId: 'gen-corrupt',
+          servingProvider: 'openrouter-verified',
+          upstreamRequestId: 'up-corrupt',
+          endpoint: 'endpoint.v1',
+          revision: 'rev-1',
+          fingerprint: 'fp-1',
+          observationSource: 'gateway',
+          observationVersion: 'obs.v1',
+          observedAt: BASE_TIME,
+        },
+        outcome: 'validated',
+        committedAt: BASE_TIME,
+      })
+      // 5. Post-asOf settled model execution (observedAt & committedAt > BASE_TIME) -> fails closed to unknown/pending!
+      await ctx.db.insert('learnScoringExecutions', {
+        ...execTemplate,
+        dispatchOrdinal: 3,
+        frozenConfiguration: {
+          digest: `sha256:${'f'.repeat(64)}`,
+          snapshot: JSON.stringify({ requestedModel: 'fixture-model' }),
+        },
+        observedIdentity: {
+          status: 'verified',
+          requestedScorerModel: 'post-asof-observed-model',
+          returnedScorerModel: 'post-asof-returned-model',
+          generationId: 'gen-post-asof',
+          servingProvider: 'post-asof-upstream',
+          upstreamRequestId: 'up-post-asof',
+          endpoint: 'endpoint.v1',
+          revision: 'rev-1',
+          fingerprint: 'fp-1',
+          observationSource: 'gateway',
+          observationVersion: 'obs.v1',
+          observedAt: BASE_TIME + 5_000,
+        },
+        outcome: 'validated',
+        committedAt: BASE_TIME + 5_000,
       })
     })
 
@@ -1567,12 +2010,51 @@ describe('inventoryScorerAndReportRuns', () => {
       cursor: phase1.nextCursor,
       asOf: BASE_TIME,
     })
-    assertPayloadFree(phase2, 'scorer snapshot drift page')
-    expect(phase2.scoringExecutions.configurations[0]).toMatchObject({
+    assertPayloadFree(phase1, 'drift/malformed/post-asof report runs page')
+    assertPayloadFree(phase2, 'drift/corrupt/post-asof scoring executions page')
+
+    expect(phase1.missingApprovalDigestCount).toBe(1)
+    expect(phase1.reportRuns.missingApprovalDigestRunIds).toEqual([malformedDigestRunId])
+    expect(phase1.reportRuns.postAsOfSettlementCount).toBe(1)
+    expect(phase1.reportRuns.statusCounts.unknown).toBe(1)
+    const settledRun = phase1.reportRuns.runs.find(r => r.reportRunId === postAsOfRunId)!
+    expect(settledRun).toMatchObject({
+      status: 'unknown',
+      sourceCoverage: 'unknown',
+      reasonCode: null,
+      settledAfterAsOf: true,
+      hasApprovalDigest: true,
+    })
+
+    expect(phase2.scoringExecutions.postAsOfSettlementCount).toBe(1)
+    const driftConfig = phase2.scoringExecutions.configurations.find(c => c.configuredModel === 'frozen-snapshot-model-v2')!
+    expect(driftConfig).toMatchObject({
       scoringKind: 'model',
-      requestedModel: 'fixture-model',
+      bindingRequestedModel: 'fixture-model',
+      requestedModel: 'observed-requested-model-v3',
       configuredModel: 'frozen-snapshot-model-v2',
       returnedModel: 'fixture-model-2026',
     })
+    const corruptConfig = phase2.scoringExecutions.configurations.find(c => c.configuredModel === null && c.observedIdentityStatus === 'verified')!
+    expect(corruptConfig).toMatchObject({
+      bindingRequestedModel: 'fixture-model',
+      requestedModel: 'fixture-model',
+      configuredModel: null,
+      pins: { requestSettingsDigest: null },
+    })
+    const postAsOfConfig = phase2.scoringExecutions.configurations.find(c => c.observedIdentityStatus === 'unknown')!
+    expect(postAsOfConfig).toMatchObject({
+      bindingRequestedModel: 'fixture-model',
+      requestedModel: 'fixture-model',
+      returnedModel: null,
+      verifiedUpstream: null,
+      observedUpstream: null,
+      outcomeCounts: { pending: 1, validated: 0, refused: 0, error: 0, reconciliation_required: 0 },
+    })
+    expect(new Set([driftConfig.configurationKey, corruptConfig.configurationKey, postAsOfConfig.configurationKey]).size).toBe(3)
+
+    const merged = mergeScorerAndReportInventoryPages([phase1, phase2])
+    expect(merged.totalReportRunsPostAsOfSettlementCount).toBe(1)
+    expect(merged.totalScoringExecutionsPostAsOfSettlementCount).toBe(1)
   })
 })
