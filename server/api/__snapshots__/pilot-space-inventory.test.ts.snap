@@ -631,6 +631,12 @@ learnV2MeasurementDueWork
   retryTodayCheckAdmission [specific authority]: userId -> identifier or key
   sweepDelayedCheckEligibility [specific authority]
 
+learnV2MeasurementInventory
+  inventoryCandidateReadiness [shared guard]: userIds -> identifier or key
+  inventoryDeploymentConfiguration [shared guard]
+  inventoryMeasurementFamilies [shared guard]: userId -> identifier or key
+  inventoryScorerAndReportRuns [shared guard]: userId -> identifier or key
+
 learnV2MeasurementItems
   beginFamilyGeneration [specific authority]: familyKey -> identifier or key, idempotencyKey -> identifier or key, studySessionId -> studySessions
   generateFamilyCandidates [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key

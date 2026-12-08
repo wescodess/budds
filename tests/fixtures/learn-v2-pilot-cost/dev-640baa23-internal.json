@@ -1553,6 +1553,10 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2MeasurementInventory:inventoryCandidateReadiness": null,
+  "learnV2MeasurementInventory:inventoryDeploymentConfiguration": null,
+  "learnV2MeasurementInventory:inventoryMeasurementFamilies": null,
+  "learnV2MeasurementInventory:inventoryScorerAndReportRuns": null,
   "learnV2MeasurementItems:beginFamilyGeneration": {
     "status": "error",
     "sha256": "1d04c9067a6608af30b32d47bd9341b3aa93da3f832188d0dcdee27f643ddb95",
