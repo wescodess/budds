@@ -30,7 +30,8 @@ import { observedTodayAdmission } from './lib/learnV2Access'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
 import { loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
-import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady'
+import { isLearnV2ContentEvidenceReady, readLearnV2ContentEvidenceSources } from './lib/learnV2ContentEvidenceReady'
+import { validateLearnRichContent } from '../shared/learn-rich-content'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION, ADAPTIVE_ACTIVITY_REPLAY_VERSION, ADAPTIVE_ASSESSMENT_PLAN_VERSION, canonicalAdaptiveActivityJson, composeAdaptiveActivityPlan, readAdaptiveAssessmentReference, replayAdaptiveActivityPlan, type AdaptiveEvidenceState, type ComposedAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 import { localDateAt } from '../shared/learn-v2-mastery'
@@ -808,7 +809,14 @@ async function isCompletedPhaseDCanvasSessionValid(
     || blueprintRevision.learningVoidId !== learningVoid._id
     || blueprintRevision.status !== 'accepted'
     || learningVoid.activeBlueprintRevisionId !== blueprintRevision._id
+    || studyPlan.userId !== userId
+    || studyPlan.learningVoidId !== learningVoid._id
+    || studyPlanRevision.userId !== userId
+    || studyPlanRevision.learningVoidId !== learningVoid._id
+    || studyPlanRevision.studyPlanId !== studyPlan._id
+    || studyPlanRevision.blueprintRevisionId !== blueprintRevision._id
     || studyPlanRevision.blueprintRecordRevision !== blueprintRevision.recordRevision
+    || !isLegacyTeachingAllowed([studyPlan.teachingExecutionRef, studyPlanRevision.teachingExecutionRef], { surface: 'canvas' })
   ) {
     return false
   }
@@ -894,10 +902,15 @@ async function verifyPhaseDCanvasOpportunityAuthority(
     const proofs = await readPilotSessionProofs(ctx, userId, content)
     if (proofs === 'incomplete' || !proofs) return false
   }
+  const planAuthority = await readLearnSessionPlanAuthority(ctx, userId, session, studyPlanRevision, studyPlan)
+  if (!planAuthority || opportunity.contextPins.planRecordRevision !== planAuthority.recordRevision) {
+    return false
+  }
   if (
     !objective.assessmentContract
     || typeof objective.assessmentContract !== 'object'
     || objective.assessmentContract.version !== opportunity.assessmentContractVersion
+    || opportunity.assessmentPins.rubricVersion !== objective.assessmentContract.version
     || await privacyDigest(objective.assessmentContract) !== opportunity.assessmentContractDigest
   ) {
     return false
@@ -913,6 +926,29 @@ async function verifyPhaseDCanvasOpportunityAuthority(
   if (!rubric || await privacyDigest(rubric) !== opportunity.assessmentPins.rubricDigest) {
     return false
   }
+  const verifiedEvidenceSources = await readLearnV2ContentEvidenceSources(
+    ctx,
+    userId,
+    content,
+    learningVoid._id,
+    opportunity.assessmentPins.supportManifestDigest,
+    true,
+  )
+  if (!verifiedEvidenceSources) {
+    return false
+  }
+  const expectedCasePilotSpaceId = hasStoredPilotScope(opportunity) ? learningVoid._id : undefined
+  const caseRow = await ctx.db.get(opportunity.assessmentPins.caseId)
+  if (
+    !caseRow
+    || caseRow.userId !== userId
+    || caseRow.usageClass !== 'instructional'
+    || caseRow.reservedAt !== undefined
+    || Boolean(caseRow.pilotSpaceId) !== hasStoredPilotScope(opportunity)
+    || caseRow.pilotSpaceId !== expectedCasePilotSpaceId
+  ) {
+    return false
+  }
   const blocks = await ctx.db.query('sessionContentBlocks')
     .withIndex('by_userId_and_sessionContentId_and_order', q =>
       q.eq('userId', userId).eq('sessionContentId', content._id))
@@ -920,13 +956,27 @@ async function verifyPhaseDCanvasOpportunityAuthority(
   const prompts = blocks.filter(block =>
     (block.kind === 'independent_application' || block.kind === 'transfer_challenge') && Boolean(block.content),
   )
+  const promptBlock = prompts.length === 1 ? prompts[0]! : null
   if (
     blocks.length > 16
-    || prompts.length !== 1
-    || await privacyDigest(prompts[0]!.content) !== opportunity.assessmentPins.promptDigest
-    || !assessmentPrimitive(prompts[0]!.content).ok
+    || !promptBlock
+    || !promptBlock.content?.trim()
+    || await privacyDigest(promptBlock.content) !== opportunity.assessmentPins.promptDigest
   ) {
     return false
+  }
+  if (promptBlock.richBodyJson !== undefined) {
+    let parsedRichBody: unknown
+    try {
+      parsedRichBody = JSON.parse(promptBlock.richBodyJson)
+    }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+      return false
+    }
+    if (!validateLearnRichContent(parsedRichBody).ok) {
+      return false
+    }
   }
   const grant = await ctx.db.get(opportunity.deliveryGrantId)
   if (
@@ -940,6 +990,7 @@ async function verifyPhaseDCanvasOpportunityAuthority(
     || grant.threadId !== opportunity.contextPins.canvas.threadId
     || grant.activityId !== opportunity.contextPins.canvas.activityId
     || grant.caseId !== opportunity.assessmentPins.caseId
+    || grant.itemId !== undefined
     || grant.projectionDigest !== opportunity.assessmentPins.promptDigest
     || grant.purpose !== 'practice'
     || !['granted', 'acknowledged'].includes(grant.status)
@@ -955,6 +1006,9 @@ async function verifyPhaseDCanvasOpportunityAuthority(
     const now = Date.now()
     return opportunity.submissionId === undefined
       && opportunity.authoritativeAttemptId === undefined
+      && !session.formativeStageState?.sealed
+      && !phaseDTeaching.formativeStage.applicationSealed
+      && phaseDTeaching.applicationSubmissionId === null
       && session.status === 'in_progress'
       && session.revision === opportunity.contextPins.sessionRevision
       && opportunity.operationalEligibility === 'eligible'
@@ -986,6 +1040,7 @@ async function verifyPhaseDCanvasOpportunityAuthority(
     || submission.learningVoidId !== opportunity.learningVoidId
     || submission.blueprintRevisionId !== opportunity.blueprintRevisionId
     || submission.objectiveId !== opportunity.objectiveId
+    || submission.blueprintRecordRevision !== opportunity.blueprintRecordRevision
     || submission.flow !== 'canvas'
     || submission.evidenceStatus !== 'available'
     || submission.invalidatedAt !== undefined
@@ -993,6 +1048,8 @@ async function verifyPhaseDCanvasOpportunityAuthority(
     || submission.contextPins.studySessionId !== session._id
     || submission.contextPins.sessionContentId !== content._id
     || submission.contextPins.contentRevision !== content.revision
+    || canonicalPrivacyJson(submission.assessmentPins) !== canonicalPrivacyJson(opportunity.assessmentPins)
+    || canonicalPrivacyJson(submission.scoringBinding) !== canonicalPrivacyJson(opportunity.scoringBinding)
     || !isLegacyTeachingAllowed([submission.teachingExecutionRef], { surface: 'canvas' })
     || !sameStoredTeachingRef(session.teachingExecutionRef, submission.teachingExecutionRef)
     || hasStoredPilotScope(submission) !== hasStoredPilotScope(opportunity)
@@ -1022,7 +1079,7 @@ async function verifyPhaseDCanvasOpportunityAuthority(
     return false
   }
   if (isScoredPhase) {
-    if (opportunity.authoritativeAttemptId === undefined) return false
+    if (opportunity.authoritativeAttemptId === undefined || opportunity.scoringJobId === undefined) return false
     const attempt = await ctx.db.get(opportunity.authoritativeAttemptId)
     if (
       !attempt
@@ -1035,18 +1092,50 @@ async function verifyPhaseDCanvasOpportunityAuthority(
       || attempt.studyPlanRevisionId !== opportunity.contextPins.studyPlanRevisionId
       || attempt.blueprintRevisionId !== opportunity.blueprintRevisionId
       || attempt.objectiveId !== opportunity.objectiveId
+      || attempt.scoringExecutionId === undefined
       || attempt.acceptedAt !== submission.acceptedAt
       || typeof attempt.scoreCommittedAt !== 'number'
       || !Number.isFinite(attempt.scoreCommittedAt)
       || attempt.scoreCommittedAt < submission.acceptedAt
+      || attempt.scoreCommittedAt > Date.now()
       || typeof attempt.serverScorePercent !== 'number'
       || !Number.isFinite(attempt.serverScorePercent)
       || attempt.serverScorePercent < 0
       || attempt.serverScorePercent > 100
       || (attempt.serverScorePercent >= 80) !== (opportunity.phase === 'scored_pass')
+      || canonicalPrivacyJson(attempt.assistanceSnapshot ?? null) !== canonicalPrivacyJson(submission.assistanceSnapshot)
+      || canonicalPrivacyJson(attempt.validitySnapshot ?? null) !== canonicalPrivacyJson(submission.validitySnapshot)
       || !isLegacyTeachingAllowed([attempt.teachingExecutionRef], { surface: 'canvas' })
       || !sameStoredTeachingRef(session.teachingExecutionRef, attempt.teachingExecutionRef)
       || hasStoredPilotScope(attempt) !== hasStoredPilotScope(opportunity)
+    ) {
+      return false
+    }
+    const [execution, job] = await Promise.all([
+      ctx.db.get(attempt.scoringExecutionId),
+      ctx.db.get(opportunity.scoringJobId),
+    ])
+    if (
+      !execution
+      || !job
+      || execution.userId !== userId
+      || job.userId !== userId
+      || execution.assessmentOpportunityId !== opportunity._id
+      || execution.submissionId !== submission._id
+      || execution.authoritativeAttemptId !== attempt._id
+      || execution.committedAt !== attempt.scoreCommittedAt
+      || execution.jobId !== job._id
+      || execution.responseDigest !== submission.payloadDigest
+      || job.type !== 'sealed_response_scoring'
+      || job.status !== 'succeeded'
+      || job.assessmentOpportunityId !== opportunity._id
+      || job.submissionId !== submission._id
+      || job.requestFingerprint !== submission.payloadDigest
+      || !isLegacyTeachingAllowed([execution.teachingExecutionRef, job.teachingExecutionRef], { surface: 'canvas' })
+      || !sameStoredTeachingRef(session.teachingExecutionRef, execution.teachingExecutionRef)
+      || !sameStoredTeachingRef(session.teachingExecutionRef, job.teachingExecutionRef)
+      || hasStoredPilotScope(execution) !== hasStoredPilotScope(opportunity)
+      || hasStoredPilotScope(job) !== hasStoredPilotScope(opportunity)
     ) {
       return false
     }
@@ -2723,7 +2812,9 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
     phaseDCanvasEnabled
     && !isMeasurementOnlyPurpose(opportunity.purpose.kind)
   ) {
-    ctx = measurementReadContext(ctx, userId)
+    ctx = options.includeStartReason || !ungranted
+      ? measurementReadContext(ctx, userId)
+      : responsePrivacyReadContext(ctx, userId)
     const planRev = await ctx.db.get(session.studyPlanRevisionId)
     const stablePlan = planRev ? await ctx.db.get(planRev.studyPlanId) : null
     const learningVoid = await ctx.db.get(opportunity.learningVoidId)
