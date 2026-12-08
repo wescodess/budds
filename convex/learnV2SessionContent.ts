@@ -155,6 +155,7 @@ import {
   buildTodayTeachingProjection,
   isPhaseDTeachingRuntimeActive,
   loadPhaseDSessionProjectionForOwner,
+  shouldFailClosedOnPhaseDRecord,
 } from "./lib/learnV2PhaseDCanvasProjection";
 import type { LearnTodayTeachingProjection } from "../shared/learn-v2-teaching-api";
 import { LEARN_MEASUREMENT_CAPABILITIES } from "../shared/learn-v2-measurement-storage-manifest";
@@ -1730,7 +1731,7 @@ export async function projectPhaseDV2SessionContentForOwner(
     activeTestOpen: boolean;
   };
 
-  if (session.status === "in_progress") {
+  if (session.status === "in_progress" || session.status === "completed") {
     const stageState = await readFormativeStageStateForOwner(
       ctx as QueryCtx,
       userId,
@@ -7070,7 +7071,14 @@ const getSessionContentRead = defineTeachingRead({
       if (!LEARN_MEASUREMENT_CAPABILITIES.responses && hasStoredPilotScope(session)) pilotDeliveryRefusals.set(ctx.meta, userId);
       return null;
     }
-    if (session.status !== "ready" && session.status !== "in_progress") return null;
+    const phaseDRuntimeActive = isPhaseDTeachingRuntimeActive();
+    if (
+      session.status !== "ready"
+      && session.status !== "in_progress"
+      && !(phaseDRuntimeActive && session.status === "completed")
+    ) {
+      return null;
+    }
     const plan = await ctx.db.get(session.studyPlanRevisionId);
     if (!plan || plan.userId !== userId || !isLegacyTeachingAllowed([plan.teachingExecutionRef])) return null;
     const hasWorkReference = session.workPlanPinId !== undefined || session.assessmentOpportunityId !== undefined || session.carriedPlanRevisionId !== undefined;
@@ -7103,14 +7111,24 @@ const getSessionContentRead = defineTeachingRead({
       pilotDeliveryRefusals.set(ctx.meta, userId);
       return null;
     }
-    const content = session.status === "in_progress"
+    const isStartedStatus = session.status === "in_progress" || session.status === "completed";
+    if (
+      isStartedStatus
+      && (session.startedSessionContentId === undefined || session.startedSessionContentRevision === undefined)
+    ) {
+      return null;
+    }
+    const content = isStartedStatus
       ? await ctx.db.query("sessionContent").withIndex("by_userId_and_studySessionId_and_revision", (q) => q.eq("userId", userId).eq("studySessionId", session._id).eq("revision", session.startedSessionContentRevision!)).unique()
       : await ctx.db.query("sessionContent").withIndex("by_userId_and_studySessionId_and_revision", (q) => q.eq("userId", userId).eq("studySessionId", session._id)).order("desc").first();
     if (!content || content.status !== "published"
       || !isLegacyTeachingAllowed([content.teachingExecutionRef])
       || isTestOnlyMeasurementSession(content)
       || content.studyPlanRevisionId !== plan._id || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== session.primaryObjectiveId
-      || (session.status === "in_progress" && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) return null;
+      || (isStartedStatus && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) return null;
+    if (session.status === "completed" && content.contentVersion !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+      return null;
+    }
     if (pilot) {
       const proofs = await readPilotSessionProofs(ctx, userId, content);
       if (proofs === 'incomplete') throw new ConvexError(SEPARATION_VERIFICATION_INCOMPLETE);
@@ -7150,9 +7168,15 @@ const getSessionContentRead = defineTeachingRead({
           sessionContent: content,
         })) return null;
       }
+      else if (session.status === 'completed') {
+        if (
+          learningVoid.status === 'archived'
+          || learningVoid.status === 'failed'
+          || (pilot && await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId))
+        ) return null;
+      }
     }
     if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
-      const phaseDRuntimeActive = isPhaseDTeachingRuntimeActive();
       let projectionInternals: PhaseDV2ProjectionInternals | null = null;
       const projected = await projectPhaseDV2SessionContentForOwner(ctx, userId, {
         session,
@@ -7171,7 +7195,12 @@ const getSessionContentRead = defineTeachingRead({
         const owner = await ctx.db.query("users")
           .withIndex("by_tokenIdentifier", q => q.eq("tokenIdentifier", userId))
           .unique();
-        if (owner) {
+        if (!owner) {
+          if (session.status === "completed" || shouldFailClosedOnPhaseDRecord(null, 'today', session, content)) {
+            return null;
+          }
+        }
+        else {
           const shared = await loadPhaseDSessionProjectionForOwner(ctx, userId, {
             flow: 'today',
             owner,
@@ -7187,12 +7216,12 @@ const getSessionContentRead = defineTeachingRead({
               internals: capturedInternals,
             },
           });
-          if (shared) {
-            teachingProjection = buildTodayTeachingProjection(shared, {
-              studySessionId: session._id,
-              sessionStatus: session.status,
-            });
-          }
+          if (!shared) return null;
+          teachingProjection = buildTodayTeachingProjection(shared, {
+            studySessionId: session._id,
+            sessionStatus: session.status,
+          });
+          if (!teachingProjection) return null;
         }
       }
       const { providerRequestId: _providerRequestId, providerModel, ...publicContent } = content;

@@ -276,6 +276,7 @@ export const getIndependentApplicationPromptResultValidator = v.union(
     caseId: v.id('learnAssessmentCases'),
     prompt: v.string(),
     promptDigest: v.string(),
+    assistanceState: v.optional(v.union(v.literal('unassisted'), v.literal('assisted'), v.literal('unknown'))),
   }),
   v.object({
     status: v.literal('withheld'),
@@ -1996,6 +1997,37 @@ export async function readIndependentApplicationPromptForOwner(
     }
   }
 
+  const opportunityExposures = await ctx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId_and_assessmentOpportunityId', q =>
+      q.eq('userId', userId).eq('assessmentOpportunityId', opportunity._id))
+    .take(MAX_EXPOSURES_READ + 1)
+  const oppPilotScoped = hasStoredPilotScope(opportunity)
+  let assistanceState: 'unassisted' | 'assisted' | 'unknown' = opportunityExposures.length > MAX_EXPOSURES_READ
+    ? 'unknown'
+    : 'unassisted'
+  for (const exposure of opportunityExposures) {
+    if (exposure._id === opportunity.deliveryGrantId) continue
+    if (
+      hasStoredPilotScope(exposure) !== oppPilotScoped
+      || !sameStoredTeachingRef(teachingRef, exposure.teachingExecutionRef)
+    ) {
+      continue
+    }
+    if (exposure.status === 'requested_denied' || exposure.purpose === 'assistance_requested_denied') {
+      continue
+    }
+    if (
+      ['granted', 'acknowledged', 'known'].includes(exposure.status)
+      && ['teaching', 'practice', 'feedback'].includes(exposure.purpose)
+    ) {
+      assistanceState = 'assisted'
+      break
+    }
+    if (exposure.status === 'possible' || exposure.status === 'unknown') {
+      assistanceState = 'unknown'
+    }
+  }
+
   return {
     status: 'available',
     studySessionId: session._id,
@@ -2007,6 +2039,7 @@ export async function readIndependentApplicationPromptForOwner(
     caseId: applicationPins.caseId,
     prompt: matchedPrompt,
     promptDigest: applicationPins.promptDigest,
+    assistanceState,
   }
 }
 

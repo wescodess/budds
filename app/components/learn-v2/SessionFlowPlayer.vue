@@ -161,6 +161,7 @@ const unavailableProjection = computed<LearnUnavailableTeachingProjection | null
 const localSessionRevision = ref(props.sessionRevision)
 const slotRevisions = reactive<Record<string, number>>({})
 const hydratedSlotIds = new Set<string>()
+const attemptedTeachBackRecoveryKeys = new Set<string>()
 const grantedApplicationPrompt = shallowRef<GrantedApplicationPromptState | null>(null)
 const cachedWorkedExampleTitle = ref<string | null>(null)
 watch(() => props.sessionRevision, (rev) => {
@@ -174,12 +175,16 @@ watch(() => props.studySessionId, () => {
   grantedApplicationPrompt.value = null
   cachedWorkedExampleTitle.value = null
   hydratedSlotIds.clear()
+  attemptedTeachBackRecoveryKeys.clear()
   for (const key of Object.keys(slotRevisions)) {
     Reflect.deleteProperty(slotRevisions, key)
   }
   pendingFeedbackGrant.retrieval = null
   pendingFeedbackGrant.prediction = null
   pendingFeedbackGrant.practice = null
+  pendingOpenCaseCommand.value = null
+  pendingHelpCommand.worked_example = null
+  pendingHelpCommand.progressive_hint = null
 })
 
 const applicationGrant = shallowRef<LearnSessionApplicationGrant | null>(props.initialApplicationGrant ?? null)
@@ -270,7 +275,15 @@ const applicationSubmitError = ref<SubmitErrorState | null>(null)
 const applicationSubmitKey = ref<string | null>(null)
 let applicationUnwrittenPayload: string | null = null
 const applicationSubmitRetry = useVerificationRetry(isOnline)
-const openCaseKey = ref<string | null>(null)
+const pendingOpenCaseCommand = ref<{ key: string, expectedSessionRevision: number } | null>(null)
+const pendingHelpCommand = reactive<Record<'worked_example' | 'progressive_hint', {
+  key: string
+  expectedSessionRevision: number
+  opportunityId: string
+} | null>>({
+  worked_example: null,
+  progressive_hint: null,
+})
 const localApplicationSealed = ref(false)
 const sealedSubmissionId = ref<string | null>(null)
 const sealedApplicationBody = shallowRef<SavedBodyState | null>(null)
@@ -768,6 +781,13 @@ async function loadGrantedApplicationPrompt(gen: number, expectedOpportunityId?:
           replayed: true,
         }
       }
+      if (res.assistanceState === 'assisted') {
+        markAssistedFromServer()
+      }
+      else if (res.assistanceState === 'unknown' && assistanceState.value === 'unassisted') {
+        assistanceState.value = 'unknown'
+      }
+      pendingOpenCaseCommand.value = null
       applicationRevision.value = Math.max(applicationRevision.value ?? 0, res.revision)
       grantedApplicationPrompt.value = buildGrantedApplicationPromptState(res)
       return true
@@ -850,9 +870,17 @@ async function hydrateCanonicalResponses() {
     if (!isFlowActive(gen)) return
     const teachBackEntry = proj.stageState.stages.teach_back
     const teachBackSlotId = teachBackEntry.responseSlotId
-    const needsTeachBackBody = proj.stageState.applicationSealed && !sealedTeachBackBody.value
+    const needsTeachBackBody = isApplicationSealed.value && !sealedTeachBackBody.value
     const needsTeachBackRevision = Boolean(teachBackSlotId) && slotRevisions[teachBackSlotId!] === undefined && !hydratedSlotIds.has(teachBackSlotId!)
-    if (teachBackSlotId && (needsTeachBackBody || needsTeachBackRevision)) {
+    const needsTeachBackGuideRecovery = Boolean(
+      teachBackSlotId
+      && isApplicationSealed.value
+      && teachBackApplicable.value
+      && !teachBackGuideSurface.value
+      && teachBackEntry.status !== 'response_accepted_guide_released'
+      && effectiveCommands.value.deliverFormativeFeedback,
+    )
+    if (teachBackSlotId && (needsTeachBackBody || needsTeachBackRevision || needsTeachBackGuideRecovery)) {
       try {
         const res = await reader({
           version: LEARN_SESSION_PUBLIC_API_VERSION,
@@ -870,6 +898,34 @@ async function hydrateCanonicalResponses() {
                 ? res.work.body.payload.text
                 : null,
               submissionId: res.work.submissionId,
+            }
+          }
+          if (needsTeachBackGuideRecovery && res.state === 'accepted' && effectiveCommands.value.deliverFormativeFeedback) {
+            const expectedSlotRevision = typeof res.revision === 'number' && res.revision >= 1
+              ? res.revision
+              : (slotRevisions[teachBackSlotId] ?? 2)
+            const rawRecoveryKey = `tb_recover_${teachBackSlotId}_r${expectedSlotRevision}`.replace(/[^A-Za-z0-9._~-]/g, '_')
+            const recoveryKey = rawRecoveryKey.length >= 16 ? rawRecoveryKey.slice(0, 128) : rawRecoveryKey.padEnd(16, '0')
+            if (!attemptedTeachBackRecoveryKeys.has(recoveryKey)) {
+              attemptedTeachBackRecoveryKeys.add(recoveryKey)
+              try {
+                const fbRes = await effectiveCommands.value.deliverFormativeFeedback({
+                  version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+                  idempotencyKey: recoveryKey,
+                  responseSlotId: teachBackSlotId,
+                  expectedSlotRevision,
+                  flow: props.host,
+                })
+                if (!isFlowActive(gen)) return
+                if (fbRes.status === 'granted') {
+                  try {
+                    await effectiveCommands.value.refreshProjection?.()
+                  }
+                  catch { /* non-fatal post-recovery refresh */ }
+                  if (!isFlowActive(gen)) return
+                }
+              }
+              catch { /* non-fatal teach-back guide recovery */ }
             }
           }
         }
@@ -994,6 +1050,9 @@ watch(
     }
     if (proj.stageState.applicationSealed) {
       grantedApplicationPrompt.value = null
+      pendingOpenCaseCommand.value = null
+      pendingHelpCommand.worked_example = null
+      pendingHelpCommand.progressive_hint = null
       if (!localApplicationSealed.value) {
         purgeHelpDrawer()
       }
@@ -1439,7 +1498,6 @@ async function startNewCase() {
   busy.value = true
   thresholdError.value = null
   viewStep.value = 'opening'
-  openCaseKey.value ??= createSessionCommandKey('learn-open-case')
   const candidateCaseRef = applicationPromptSurface.value?.surfaceId ?? `case:${proj.sessionContentId}:${proj.contentRevision}`
   const teachingEpisodeId = `episode:${props.studySessionId}:${proj.contentRevision}`
 
@@ -1458,9 +1516,14 @@ async function startNewCase() {
         return
       }
     }
-    const dispatchedSessionRevision = localSessionRevision.value
+    pendingOpenCaseCommand.value ??= {
+      key: createSessionCommandKey('learn-open-case'),
+      expectedSessionRevision: localSessionRevision.value,
+    }
+    const dispatchedCommand = pendingOpenCaseCommand.value
+    const dispatchedSessionRevision = dispatchedCommand.expectedSessionRevision
     const request = buildOpenIndependentApplicationRequest({
-      idempotencyKey: openCaseKey.value,
+      idempotencyKey: dispatchedCommand.key,
       studySessionId: props.studySessionId,
       expectedSessionRevision: dispatchedSessionRevision,
       expectedContentRevision: proj.contentRevision,
@@ -1475,7 +1538,7 @@ async function startNewCase() {
       applicationGrant.value = result
       applicationRevision.value = Math.max(applicationRevision.value ?? 0, result.revision)
       localSessionRevision.value = Math.max(localSessionRevision.value, dispatchedSessionRevision + 1)
-      openCaseKey.value = null
+      pendingOpenCaseCommand.value = null
       if (!applicationPromptSurface.value) {
         await loadGrantedApplicationPrompt(gen, result.assessmentOpportunityId)
         if (!isFlowActive(gen)) return
@@ -1495,7 +1558,7 @@ async function startNewCase() {
       return
     }
 
-    openCaseKey.value = null
+    pendingOpenCaseCommand.value = null
     if (result.status === 'blocked') {
       if (result.code === 'already_sealed') {
         try {
@@ -1621,22 +1684,33 @@ async function requestHelpFromServer(supportKind: 'worked_example' | 'progressiv
         return
       }
     }
-    const dispatchedSessionRevision = localSessionRevision.value
+    const existingPendingHelp = pendingHelpCommand[supportKind]
+    const dispatchedHelp = existingPendingHelp && existingPendingHelp.opportunityId === grant.assessmentOpportunityId
+      ? existingPendingHelp
+      : {
+          key: createSessionCommandKey(`learn-help-${supportKind}`),
+          expectedSessionRevision: localSessionRevision.value,
+          opportunityId: grant.assessmentOpportunityId,
+        }
+    pendingHelpCommand[supportKind] = dispatchedHelp
+    const dispatchedSessionRevision = dispatchedHelp.expectedSessionRevision
     const response = await requester({
       assessmentOpportunityId: grant.assessmentOpportunityId,
       studySessionId: props.studySessionId,
       expectedSessionRevision: dispatchedSessionRevision,
       supportKind,
-      idempotencyKey: createSessionCommandKey(`learn-help-${supportKind}`),
+      idempotencyKey: dispatchedHelp.key,
     })
     if (helpRequestStale()) return
 
     if (response.result.status !== 'delivered') {
+      pendingHelpCommand[supportKind] = null
       // Denied or unavailable help NEVER adds the "Had help" marker!
       helpError.value = 'Could not load support. Try again.'
       return
     }
 
+    pendingHelpCommand[supportKind] = null
     // Server recorded substantive support: monotonically mark assisted
     markAssistedFromServer()
     localSessionRevision.value = Math.max(localSessionRevision.value, dispatchedSessionRevision + 1)
@@ -1926,6 +2000,7 @@ async function refreshSession() {
   formativeErrors.prediction = null
   formativeErrors.practice = null
   hydratedSlotIds.clear()
+  attemptedTeachBackRecoveryKeys.clear()
   for (const key of Object.keys(slotRevisions)) {
     Reflect.deleteProperty(slotRevisions, key)
   }

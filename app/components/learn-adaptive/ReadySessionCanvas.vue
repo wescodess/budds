@@ -508,16 +508,25 @@ async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedRe
         expectedSessionRevision: dispatchedRevision,
         expectedContentRevision: props.canvas.session.contentRevision,
         idempotencyKey: startKey.value!,
-      }) as { sessionContentRevision?: number, status?: string, code?: string, reasonCode?: string } | null
+      }) as {
+        sessionContentRevision?: number
+        status?: string
+        code?: string
+        reasonCode?: string
+        assessment?: { kind?: string, reasonCode?: string }
+      } | null
       if (isUnmounted) {
         return { started: false, reason: 'unmounted' }
       }
       if (props.canvas.session.studySessionId !== targetSessionId) {
         return { started: false, reason: 'session_changed' }
       }
-      if (result?.status === 'blocked' || result?.status === 'unavailable') {
+      if (result?.status === 'blocked' || result?.status === 'unavailable' || result?.status === 'assessment') {
         startKey.value = null
-        return { started: false, reason: result.reasonCode ?? result.code ?? result.status }
+        return {
+          started: false,
+          reason: result.reasonCode ?? result.code ?? result.assessment?.reasonCode ?? result.assessment?.kind ?? result.status,
+        }
       }
       const nextSessionRevision = Math.max(sessionRevision.value, dispatchedRevision + 1)
       sessionRevision.value = nextSessionRevision

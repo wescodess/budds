@@ -136,6 +136,7 @@ export type LearnIndependentApplicationPromptResult =
     caseId: string
     prompt: string
     promptDigest: string
+    assistanceState?: 'unassisted' | 'assisted' | 'unknown'
   }
   | {
     status: 'withheld' | 'unavailable'

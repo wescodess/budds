@@ -5438,6 +5438,7 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
     expect(grantedPrompt.status).toBe('available')
     if (grantedPrompt.status !== 'available') throw new Error('Expected available prompt')
     expect(grantedPrompt.prompt).toContain(CANARY_APPLICATION_PROMPT)
+    expect(grantedPrompt.assistanceState).toBe('unassisted')
 
     // While unassisted case is open, getSessionContent withholds worked_example_body with reasonCode: test_open
     const duringOpen = await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })
@@ -5459,13 +5460,21 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
     })
     expect(helped.status).toBe('delivered')
 
-    // After assistance, getSessionContent re-releases worked_example_body!
-    const afterHelp = await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })
+    // After assistance, getSessionContent re-releases worked_example_body AND getIndependentApplicationPrompt reports assistanceState: 'assisted' (Stage B P2-5)!
+    const [afterHelp, promptAfterHelp] = await Promise.all([
+      owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId }),
+      owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+        studySessionId: ids.sessionId,
+        assessmentOpportunityId: opened.assessmentOpportunityId,
+        flow: 'today',
+      }),
+    ])
     const parsedAfterHelp = learnTodayTeachingProjectionSchema.parse(
       afterHelp && 'teachingProjection' in afterHelp ? afterHelp.teachingProjection : null,
     )
     expect(parsedAfterHelp.status === 'available'
       && parsedAfterHelp.surfaces.some(s => s.role === 'worked_example_body')).toBe(true)
+    expect(promptAfterHelp).toMatchObject({ status: 'available', assistanceState: 'assisted' })
 
     // Atomic final bundle (teachBack slot revision 1 + application opportunity revision 2) seals cleanly!
     const sealed = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
@@ -5496,8 +5505,115 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
     })
     expect(tbGranted.status).toBe('granted')
 
-    // 3. Default-off parity: when Phase D controls are off, getSessionContent omits teachingProjection and getToday omits sessionStatus!
+    // Stage B P0-1: Completed Phase D v2 session still projects post-seal teach_back_guide via getSessionContent matching getSessionCandidate!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.sessionId, { status: 'completed' })
+    })
+    const [completedContent, completedCandidate] = await Promise.all([
+      owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId }),
+      owner.query(api.learnV2Journey.getSessionCandidate, {
+        learningVoidId: ids.voidId,
+        studySessionId: ids.sessionId,
+      }),
+    ])
+    const parsedCompletedContent = learnTodayTeachingProjectionSchema.parse(
+      completedContent && 'teachingProjection' in completedContent ? completedContent.teachingProjection : null,
+    )
+    const parsedCompletedCandidate = learnTodayTeachingProjectionSchema.parse(completedCandidate?.teachingProjection)
+    expect(parsedCompletedContent).toEqual(parsedCompletedCandidate)
+    expect(parsedCompletedContent.status === 'available'
+      && parsedCompletedContent.stageState.applicationSealed === true
+      && parsedCompletedContent.surfaces.some(s => s.role === 'teach_back_guide')).toBe(true)
+
+    // Stage B P0-1 (post-seal revocation): archiving the void on a completed Phase D session immediately returns null!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.voidId, { status: 'archived' })
+    })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.voidId, { status: 'active' })
+    })
+
+    // Stage B P0-1 (legacy v1 completed parity): a completed non-v2 session returns null even when Phase D runtime is active!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.contentId, { contentVersion: undefined })
+    })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.contentId, { contentVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION })
+    })
+
+    // Stage B P1-2: When Phase D projection validation fails (baseline_locked, mismatched teachingExecutionRef, or tampered T1 attribution),
+    // getSessionContent MUST fail closed (return null) instead of silently omitting teachingProjection!
+    const snapshotBeforeFailClosed = await t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique()
+      const content = await ctx.db.get(ids.contentId)
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', ids.contentId))
+        .take(16)
+      const explBlock = blocks.find(b => b.surfaceRole === 'explanation_body')!
+      return {
+        userId: user!._id,
+        membership: user!.learnTeachingMembership,
+        contentRef: content!.teachingExecutionRef,
+        explBlockId: explBlock._id,
+        explTier: explBlock.provenanceTier,
+        explBindingJson: explBlock.bindingManifestJson,
+      }
+    })
+    // (a) baseline_locked account -> null
+    await t.run(async (ctx) => {
+      await ctx.db.patch(snapshotBeforeFailClosed.userId, {
+        learnTeachingMembership: {
+          version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+          arm: 'baseline',
+          epochId: snapshotBeforeFailClosed.membership?.epochId ?? 'd12.baseline.epoch.v1',
+          digest: snapshotBeforeFailClosed.membership?.digest ?? 'sha256:baseline_digest_0001',
+          boundAt: BASE_NOW - 10_000,
+        },
+      })
+    })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(snapshotBeforeFailClosed.userId, { learnTeachingMembership: snapshotBeforeFailClosed.membership })
+    })
+    // (b) mismatched teachingExecutionRef between session and content -> null
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.contentId, {
+        teachingExecutionRef: {
+          version: 'learn-v2.teaching-execution.v1',
+          kind: 'treatment',
+          epochId: 'd12.mismatch.epoch',
+          digest: 'sha256:mismatch_ref_0001',
+        },
+      })
+    })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.contentId, { teachingExecutionRef: snapshotBeforeFailClosed.contentRef })
+    })
+    // (c) tampered T1 attribution on a released surface block -> null
+    await t.run(async (ctx) => {
+      await ctx.db.patch(snapshotBeforeFailClosed.explBlockId, {
+        provenanceTier: 'T1_fetched_attributed',
+        bindingManifestJson: '{"tampered":true}',
+      })
+    })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(snapshotBeforeFailClosed.explBlockId, {
+        provenanceTier: snapshotBeforeFailClosed.explTier,
+        bindingManifestJson: snapshotBeforeFailClosed.explBindingJson,
+      })
+    })
+
+    // 3. Default-off parity: when Phase D controls are off, completed session returns null (0 extra reads),
+    //    and in_progress getSessionContent omits teachingProjection while getToday omits sessionStatus!
     setFlags({ hasEpochs: false, phaseDAdmission: false, phaseDCanvasAdmission: false, responses: false })
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.sessionId, { status: 'in_progress' })
+    })
     const [offContent, offToday] = await Promise.all([
       owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId }),
       owner.query(api.learnV2Today.getToday, {}),

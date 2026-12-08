@@ -1229,7 +1229,9 @@ export async function loadPhaseDSessionProjectionForOwner(
     return null
   }
 
-  const precomputedInProgress = flow === 'today' && session.status === 'in_progress' && precomputed?.internals.stageState
+  const precomputedInProgress = flow === 'today'
+    && (session.status === 'in_progress' || session.status === 'completed')
+    && precomputed?.internals.stageState
     ? precomputed.internals
     : null
 

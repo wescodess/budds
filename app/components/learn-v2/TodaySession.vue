@@ -212,7 +212,6 @@ watch(contentRevoked, (revoked) => {
   if (feedback.value?.feedback) feedback.value = { ...feedback.value, feedback: undefined }
 }, { flush: 'sync' })
 
-const playerCompletedSessionId = ref<string | null>(null)
 const retainedQueryProjection = shallowRef<{
   studySessionId: string
   projection: LearnTodayTeachingProjection
@@ -247,23 +246,17 @@ const contentQuerySettledNull = computed(() =>
 const projectionHardRevoked = computed(() =>
   contentRevoked.value || contentEnvelopeBlocked.value || candidateNonPlayable.value,
 )
-const sessionSealedOrCompleted = computed(() =>
-  !projectionHardRevoked.value
-  && (candidate.status === 'completed' || playerCompletedSessionId.value === candidate.studySessionId),
-)
 watch(
   projectionHardRevoked,
   (revoked) => {
     if (!revoked) return
     retainedQueryProjection.value = null
-    playerCompletedSessionId.value = null
   },
   { immediate: true, flush: 'sync' },
 )
 watch(
   () => candidate.studySessionId,
   (studySessionId) => {
-    playerCompletedSessionId.value = null
     if (retainedQueryProjection.value?.studySessionId !== studySessionId) {
       retainedQueryProjection.value = null
     }
@@ -280,10 +273,9 @@ watch(
     () => contentQuery.data?.value,
     contentQueryPending,
     contentQuerySettledNull,
-    sessionSealedOrCompleted,
     projectionHardRevoked,
   ],
-  ([nextQuery, rawData, isPending, isSettledNull, isCompleted, isHardRevoked]) => {
+  ([nextQuery, rawData, isPending, isSettledNull, isHardRevoked]) => {
     if (isHardRevoked) {
       retainedQueryProjection.value = null
       return
@@ -293,14 +285,11 @@ watch(
       return
     }
     if (isSettledNull) {
-      if (!isCompleted) {
-        retainedQueryProjection.value = null
-      }
+      retainedQueryProjection.value = null
       return
     }
     if (
       !isPending
-      && !isCompleted
       && rawData !== undefined
       && contentQuery.status?.value !== 'idle'
       && contentQuery.status?.value !== 'error'
@@ -314,14 +303,13 @@ watch(
 const resolvedTodayProjection = computed<LearnTodayTeachingProjection | null>(() => {
   if (projectionHardRevoked.value) return null
   if (queryTodayProjection.value) return queryTodayProjection.value
-  if (contentQuerySettledNull.value && !sessionSealedOrCompleted.value) return null
+  if (contentQuerySettledNull.value) return null
   const retained = retainedQueryProjection.value
   if (
     retained
     && retained.studySessionId === candidate.studySessionId
     && (
       contentQueryPending.value
-      || sessionSealedOrCompleted.value
       || (contentQuery.status?.value === 'error' && !contentRevoked.value)
     )
   ) {
@@ -329,12 +317,6 @@ const resolvedTodayProjection = computed<LearnTodayTeachingProjection | null>(()
   }
   return propTodayProjection.value
 })
-function onPlayerCompleted() {
-  if (!projectionHardRevoked.value) {
-    playerCompletedSessionId.value = candidate.studySessionId
-  }
-  emit('completed')
-}
 const phaseDSessionProjection = computed(() => {
   if (lessonLock.value) return null
   const proj = resolvedTodayProjection.value
@@ -439,7 +421,7 @@ async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedRe
         status?: string
         code?: string
         reasonCode?: string
-        assessment?: { kind?: string, check?: unknown }
+        assessment?: { kind?: string, reasonCode?: string, check?: unknown }
         deliveryGrant?: { status: string, assessmentOpportunityId?: string } | null
       } | null
       if (isUnmounted) {
@@ -457,9 +439,12 @@ async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedRe
         }
         return { started: false, reason: 'check_lock' }
       }
-      if (result?.status === 'blocked' || result?.status === 'unavailable') {
+      if (result?.status === 'blocked' || result?.status === 'unavailable' || result?.status === 'assessment') {
         startKey.value = null
-        return { started: false, reason: result.reasonCode ?? result.code ?? result.status }
+        return {
+          started: false,
+          reason: result.reasonCode ?? result.code ?? result.assessment?.reasonCode ?? result.assessment?.kind ?? result.status,
+        }
       }
       const nextSessionRevision = Math.max(sessionRevision.value, dispatchedRevision + 1)
       sessionRevision.value = nextSessionRevision
@@ -765,7 +750,7 @@ async function retryScore() { await submit() }
       :forbidden-link-origins="forbiddenLinkOrigins"
       :plain-text-fallback-only="plainTextFallbackOnly"
       @leave="emit('leave')"
-      @completed="onPlayerCompleted"
+      @completed="emit('completed')"
       @citation-select="emit('citationSelect', $event)"
       @delivery-change="emit('deliveryChange', $event)"
     />

@@ -508,4 +508,38 @@ describe('ReadySessionCanvas Phase D approved session flow (D14)', () => {
     resolveDeferredStart({ sessionContentRevision: 1 })
     await flushPromises()
   })
+
+  it('Stage B P1-3 (Canvas): refuses startStudySession assessment results without setting started or fabricating sessionRevision + 1', async () => {
+    startMutation.mockResolvedValueOnce({
+      status: 'assessment',
+      assessment: { kind: 'blocked', reasonCode: 'check_required' },
+      deliveryGrant: null,
+    })
+    const openIndependentApplication = vi.fn()
+
+    const wrapper = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: { ...baseCanvas, status: 'ready', session: { ...baseCanvas.session, revision: 2 } },
+        teachingProjection: fixtures.canvas.directIndependentApplication,
+        flowCommands: { openIndependentApplication },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(startMutation).toHaveBeenCalledTimes(1)
+
+    // Clicking Start Case retries startStudySession with the original revision (2, NOT fabricated 3!) and does not open the case while still assessment-blocked
+    startMutation.mockResolvedValueOnce({
+      status: 'assessment',
+      assessment: { kind: 'unprepared', reasonCode: 'check_unprepared' },
+      deliveryGrant: null,
+    })
+    await wrapper.get('[data-testid="learn-session-start-case"]').trigger('click')
+    await flushPromises()
+
+    expect(startMutation).toHaveBeenCalledTimes(2)
+    expect(startMutation).toHaveBeenNthCalledWith(2, expect.objectContaining({ expectedSessionRevision: 2 }))
+    expect(openIndependentApplication).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 })
