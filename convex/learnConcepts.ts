@@ -1,6 +1,12 @@
 import { v } from 'convex/values'
 import { LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
-import { LEARN_CONCEPT_MAPPING_POLICY_VERSION } from '../shared/learn-concept-identity'
+import {
+  LEARN_CONCEPT_IDENTITY_LIMITS,
+  LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+  type LearnCapabilityContractInput,
+} from '../shared/learn-concept-identity'
+import type { Id } from './_generated/dataModel'
+import type { MutationCtx } from './_generated/server'
 import { requireAuth } from './lib/auth'
 import {
   approveConceptMappingInTx,
@@ -160,6 +166,33 @@ const getConceptMappingsResponseValidator = v.union(
   }),
 )
 
+async function resolveExclusiveCapabilityIdInTx(
+  ctx: MutationCtx,
+  userId: string,
+  input: {
+    conceptId: Id<'learnConcepts'>
+    capabilityId?: Id<'learnConceptCapabilities'>
+    capabilityContract?: LearnCapabilityContractInput
+    learningVoidId?: Id<'learningVoids'>
+  },
+): Promise<Id<'learnConceptCapabilities'>> {
+  if (input.capabilityId !== undefined && input.capabilityContract !== undefined) {
+    throw new LearnInputValidationError('Provide either capabilityId or capabilityContract, not both')
+  }
+  if (input.capabilityId !== undefined) {
+    return input.capabilityId
+  }
+  if (!input.capabilityContract) {
+    throw new LearnInputValidationError('Either capabilityId or capabilityContract is required')
+  }
+  const ensured = await ensureCapabilityContractInTx(ctx, userId, {
+    conceptId: input.conceptId,
+    contract: input.capabilityContract,
+    learningVoidId: input.learningVoidId,
+  })
+  return ensured.capabilityId
+}
+
 export const createConcept = mutation({
   args: {
     label: v.string(),
@@ -181,12 +214,28 @@ export const createConcept = mutation({
       return CONCEPT_IDENTITY_DISABLED_RESPONSE
     }
     const userId = await requireAuth(ctx)
-    const result = args.supersedesConceptId && args.relationToPrior && args.expectedPriorRevision !== undefined
+    if (args.markPriorSuperseded === true) {
+      if (!args.supersedesConceptId) {
+        throw new LearnInputValidationError('markPriorSuperseded requires supersedesConceptId')
+      }
+      if (!args.relationToPrior) {
+        throw new LearnInputValidationError('Superseding a concept requires an explicit non-exact relationToPrior')
+      }
+      if (args.expectedPriorRevision === undefined) {
+        throw new LearnInputValidationError('expectedPriorRevision is required when markPriorSuperseded is true')
+      }
+    }
+    const useMeaningChangeMode = Boolean(
+      args.supersedesConceptId
+      && args.relationToPrior
+      && (args.markPriorSuperseded === true || args.expectedPriorRevision !== undefined),
+    )
+    const result = useMeaningChangeMode
       ? await createOrUpdateConceptInTx(ctx, userId, {
           mode: 'meaning_change',
-          conceptId: args.supersedesConceptId,
-          expectedRevision: args.expectedPriorRevision,
-          relation: args.relationToPrior,
+          conceptId: args.supersedesConceptId!,
+          expectedRevision: args.expectedPriorRevision!,
+          relation: args.relationToPrior!,
           label: args.label,
           aliases: args.aliases,
           canonicalDefinition: args.canonicalDefinition,
@@ -299,18 +348,12 @@ export const proposeConceptMapping = mutation({
       return CONCEPT_IDENTITY_DISABLED_RESPONSE
     }
     const userId = await requireAuth(ctx)
-    let capabilityId = args.capabilityId
-    if (!capabilityId) {
-      if (!args.capabilityContract) {
-        throw new LearnInputValidationError('Either capabilityId or capabilityContract is required')
-      }
-      const ensured = await ensureCapabilityContractInTx(ctx, userId, {
-        conceptId: args.conceptId,
-        contract: args.capabilityContract,
-        learningVoidId: args.learningVoidId,
-      })
-      capabilityId = ensured.capabilityId
-    }
+    const capabilityId = await resolveExclusiveCapabilityIdInTx(ctx, userId, {
+      conceptId: args.conceptId,
+      capabilityId: args.capabilityId,
+      capabilityContract: args.capabilityContract,
+      learningVoidId: args.learningVoidId,
+    })
     const receipt = await proposeConceptMappingInTx(ctx, userId, {
       subjectKind: args.subjectKind,
       subjectKey: args.subjectKey,
@@ -371,6 +414,24 @@ export const approveConceptMapping = mutation({
       if (args.expectedMappingRevision === undefined) {
         throw new LearnInputValidationError('expectedMappingRevision is required when approving an existing mapping')
       }
+      if (
+        args.subjectKind !== undefined
+        || args.subjectKey !== undefined
+        || args.subjectRevision !== undefined
+        || args.subjectDigest !== undefined
+        || args.learningVoidId !== undefined
+        || args.blueprintRevisionId !== undefined
+        || args.objectiveId !== undefined
+        || args.threadId !== undefined
+        || args.contributionId !== undefined
+        || args.submissionId !== undefined
+        || args.conceptId !== undefined
+        || args.capabilityId !== undefined
+        || args.capabilityContract !== undefined
+        || args.relation !== undefined
+      ) {
+        throw new LearnInputValidationError('Cannot mix mappingId with direct-approval subject or concept fields')
+      }
       const receipt = await approveConceptMappingInTx(ctx, userId, {
         mode: 'existing',
         mappingId: args.mappingId,
@@ -387,6 +448,10 @@ export const approveConceptMapping = mutation({
       }
     }
 
+    if (args.expectedMappingRevision !== undefined) {
+      throw new LearnInputValidationError('expectedMappingRevision is only valid when approving an existing mappingId')
+    }
+
     if (
       !args.subjectKind
       || !args.subjectKey
@@ -400,18 +465,12 @@ export const approveConceptMapping = mutation({
       )
     }
 
-    let capabilityId = args.capabilityId
-    if (!capabilityId) {
-      if (!args.capabilityContract) {
-        throw new LearnInputValidationError('Either capabilityId or capabilityContract is required for direct approval')
-      }
-      const ensured = await ensureCapabilityContractInTx(ctx, userId, {
-        conceptId: args.conceptId,
-        contract: args.capabilityContract,
-        learningVoidId: args.learningVoidId,
-      })
-      capabilityId = ensured.capabilityId
-    }
+    const capabilityId = await resolveExclusiveCapabilityIdInTx(ctx, userId, {
+      conceptId: args.conceptId,
+      capabilityId: args.capabilityId,
+      capabilityContract: args.capabilityContract,
+      learningVoidId: args.learningVoidId,
+    })
 
     const receipt = await approveConceptMappingInTx(ctx, userId, {
       mode: 'direct',
@@ -548,19 +607,29 @@ export const correctConceptMapping = mutation({
       return CONCEPT_IDENTITY_DISABLED_RESPONSE
     }
     const userId = await requireAuth(ctx)
+    if (
+      args.replacements.length === 0
+      || args.replacements.length > LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject
+    ) {
+      throw new LearnInputValidationError(
+        `Correction requires between 1 and ${LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject} replacement mappings`,
+      )
+    }
+    for (const replacement of args.replacements) {
+      if (replacement.capabilityId !== undefined && replacement.capabilityContract !== undefined) {
+        throw new LearnInputValidationError('Provide either capabilityId or capabilityContract, not both')
+      }
+      if (replacement.capabilityId === undefined && !replacement.capabilityContract) {
+        throw new LearnInputValidationError('Each replacement requires capabilityId or capabilityContract')
+      }
+    }
     const resolvedReplacements = []
     for (const replacement of args.replacements) {
-      let capabilityId = replacement.capabilityId
-      if (!capabilityId) {
-        if (!replacement.capabilityContract) {
-          throw new LearnInputValidationError('Each replacement requires capabilityId or capabilityContract')
-        }
-        const ensured = await ensureCapabilityContractInTx(ctx, userId, {
-          conceptId: replacement.conceptId,
-          contract: replacement.capabilityContract,
-        })
-        capabilityId = ensured.capabilityId
-      }
+      const capabilityId = await resolveExclusiveCapabilityIdInTx(ctx, userId, {
+        conceptId: replacement.conceptId,
+        capabilityId: replacement.capabilityId,
+        capabilityContract: replacement.capabilityContract,
+      })
       resolvedReplacements.push({
         conceptId: replacement.conceptId,
         capabilityId,

@@ -343,6 +343,20 @@ export async function createOrUpdateConceptInTx(
       )
     }
 
+    if (
+      input.mode === 'rename'
+      && (
+        input.canonicalDefinition !== undefined
+        || input.disambiguators !== undefined
+        || input.inclusions !== undefined
+        || input.exclusions !== undefined
+      )
+    ) {
+      throw new LearnInputValidationError(
+        'Rename mode cannot modify definition fields; use clarify for non-substantive clarifications or meaning_change for semantic changes',
+      )
+    }
+
     const label = normalizeBoundedText(input.label, 'label', LEARN_CONCEPT_IDENTITY_LIMITS.maxLabelCodeUnits)
     const aliases = input.aliases !== undefined
       ? normalizeBoundedList(input.aliases, 'aliases', LEARN_CONCEPT_IDENTITY_LIMITS.maxAliases, LEARN_CONCEPT_IDENTITY_LIMITS.maxLabelCodeUnits)
@@ -413,6 +427,10 @@ export async function createOrUpdateConceptInTx(
     ? input.markPriorSuperseded !== false
     : input.markPriorSuperseded === true
 
+  if (markPriorSuperseded && !priorConceptId) {
+    throw new LearnInputValidationError('markPriorSuperseded requires supersedesConceptId')
+  }
+
   let priorConcept: Doc<'learnConcepts'> | null = null
   if (priorConceptId) {
     if (!relationToPrior) {
@@ -422,7 +440,15 @@ export async function createOrUpdateConceptInTx(
     if (!priorConcept || priorConcept.userId !== userId) {
       throw new LearnAccessError('Prior concept not found for authenticated owner')
     }
+    if (markPriorSuperseded && priorConcept.status !== 'active') {
+      throw new LearnInputValidationError(
+        `Cannot supersede a prior concept with status "${priorConcept.status}"`,
+      )
+    }
     const expectedPriorRev = isMeaningChange ? input.expectedRevision : input.expectedPriorRevision
+    if (markPriorSuperseded && expectedPriorRev === undefined) {
+      throw new LearnInputValidationError('expectedPriorRevision is required when marking prior concept superseded')
+    }
     if (expectedPriorRev !== undefined) {
       assertPositiveInt(expectedPriorRev, 'expectedPriorRevision')
       if (priorConcept.currentRevision !== expectedPriorRev) {
@@ -448,7 +474,7 @@ export async function createOrUpdateConceptInTx(
     exclusions,
   })
 
-  if (isMeaningChange && priorConcept && definitionDigest === priorConcept.definitionDigest) {
+  if ((isMeaningChange || markPriorSuperseded) && priorConcept && definitionDigest === priorConcept.definitionDigest) {
     throw new LearnInputValidationError('Meaning change requires an updated semantic definition; use rename for label-only changes')
   }
 
@@ -735,14 +761,26 @@ async function verifyOwnedSubjectPinsInTx(
     }
   }
 
+  const reconcileThreadVoid = async (thread: Doc<'learningThreads'>) => {
+    if (!thread.learningVoidId) return
+    if (learningVoidId && thread.learningVoidId !== learningVoidId) {
+      throw new LearnInputValidationError('Learning thread does not belong to the specified Learning Void')
+    }
+    if (!learningVoidId) {
+      const threadVoid = await ctx.db.get(thread.learningVoidId)
+      if (!threadVoid || threadVoid.userId !== userId) {
+        throw new LearnAccessError('Learning Void not found for authenticated owner')
+      }
+      learningVoidId = thread.learningVoidId
+    }
+  }
+
   if (threadId) {
     const thread = await ctx.db.get(threadId)
     if (!thread || thread.userId !== userId) {
       throw new LearnAccessError('Learning thread not found for authenticated owner')
     }
-    if (learningVoidId && thread.learningVoidId && thread.learningVoidId !== learningVoidId) {
-      throw new LearnInputValidationError('Learning thread does not belong to the specified Learning Void')
-    }
+    await reconcileThreadVoid(thread)
   }
 
   if (contributionId) {
@@ -759,6 +797,7 @@ async function verifyOwnedSubjectPinsInTx(
         throw new LearnAccessError('Learning thread not found for authenticated owner')
       }
       threadId = thread._id
+      await reconcileThreadVoid(thread)
     }
   }
 
@@ -776,7 +815,12 @@ async function verifyOwnedSubjectPinsInTx(
       if (threadId && submission.threadId !== threadId) {
         throw new LearnInputValidationError('Submission does not belong to the specified thread')
       }
+      const thread = await ctx.db.get(submission.threadId)
+      if (!thread || thread.userId !== userId) {
+        throw new LearnAccessError('Learning thread not found for authenticated owner')
+      }
       threadId = submission.threadId
+      await reconcileThreadVoid(thread)
     }
   }
 
@@ -843,6 +887,7 @@ async function checkIdempotencyReplayInTx(
   readonly idempotencyKeyHash: string
   readonly replay?: {
     readonly event: Doc<'learnConceptMappingEvents'>
+    readonly events: readonly Doc<'learnConceptMappingEvents'>[]
     readonly mapping: Doc<'learnConceptMappings'> | null
   }
 }> {
@@ -853,21 +898,23 @@ async function checkIdempotencyReplayInTx(
     .withIndex('by_userId_and_idempotencyKeyHash', q =>
       q.eq('userId', userId).eq('idempotencyKeyHash', idempotencyKeyHash),
     )
-    .take(2)
+    .take(LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject + 1)
 
   if (existingEvents.length === 0) {
     return { idempotencyKeyHash }
   }
 
-  const existing = existingEvents[0]!
-  if (existing.requestDigest !== requestDigest) {
-    throw new LearnInputValidationError('Idempotency key conflict: request payload does not match original command')
+  for (const event of existingEvents) {
+    if (event.requestDigest !== requestDigest) {
+      throw new LearnInputValidationError('Idempotency key conflict: request payload does not match original command')
+    }
   }
 
+  const existing = existingEvents[0]!
   const mapping = await ctx.db.get(existing.mappingId)
   return {
     idempotencyKeyHash,
-    replay: { event: existing, mapping },
+    replay: { event: existing, events: existingEvents, mapping },
   }
 }
 
@@ -970,6 +1017,27 @@ async function insertMappingDependenciesInTx(
   }
 }
 
+const LIVE_MAPPING_STATE_LIST = ['suggested', 'approved', 'disputed'] as const
+
+async function loadLiveMappingsForSubjectInTx(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  subjectKey: string,
+): Promise<Doc<'learnConceptMappings'>[]> {
+  const liveRows: Doc<'learnConceptMappings'>[] = []
+  const perStateLimit = LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject + 1
+  for (const state of LIVE_MAPPING_STATE_LIST) {
+    const rows = await ctx.db
+      .query('learnConceptMappings')
+      .withIndex('by_userId_and_subjectKey_and_state', q =>
+        q.eq('userId', userId).eq('subjectKey', subjectKey).eq('state', state),
+      )
+      .take(perStateLimit)
+    liveRows.push(...rows)
+  }
+  return liveRows
+}
+
 async function assertSubjectLinkBoundsAndUniquenessInTx(
   ctx: MutationCtx,
   userId: string,
@@ -981,15 +1049,11 @@ async function assertSubjectLinkBoundsAndUniquenessInTx(
     additionalNewLinks?: number
   } = {},
 ): Promise<void> {
-  const existing = await ctx.db
-    .query('learnConceptMappings')
-    .withIndex('by_userId_and_subjectKey', q => q.eq('userId', userId).eq('subjectKey', subjectKey))
-    .take(MAX_DEPENDENCY_INVALIDATION_BATCH)
+  const liveRows = await loadLiveMappingsForSubjectInTx(ctx, userId, subjectKey)
 
   let liveCount = 0
-  for (const row of existing) {
+  for (const row of liveRows) {
     if (options.excludeMappingId && row._id === options.excludeMappingId) continue
-    if (!LIVE_MAPPING_STATES.has(row.state)) continue
     liveCount++
     if (row.conceptId === conceptId && row.capabilityId === capabilityId) {
       throw new LearnInputValidationError(
@@ -1034,12 +1098,9 @@ export async function invalidateMappingDependentsInTx(
   assertValidOwnerUserId(userId)
 
   let invalidatedDependencies = 0
-  const dependencies = await ctx.db
+  for await (const dep of ctx.db
     .query('learnConceptDependencies')
-    .withIndex('by_userId_and_mappingId', q => q.eq('userId', userId).eq('mappingId', mapping._id))
-    .take(MAX_DEPENDENCY_INVALIDATION_BATCH)
-
-  for (const dep of dependencies) {
+    .withIndex('by_userId_and_mappingId', q => q.eq('userId', userId).eq('mappingId', mapping._id))) {
     if (dep.invalidatedAt !== undefined) continue
     await ctx.db.patch(dep._id, {
       invalidatedAt: now,
@@ -1049,13 +1110,10 @@ export async function invalidateMappingDependentsInTx(
   }
 
   let invalidatedObservationLinks = 0
-  const obsLinks = await ctx.db
-    .query('learnConceptObservationLinks')
-    .withIndex('by_userId_and_mappingId', q => q.eq('userId', userId).eq('mappingId', mapping._id))
-    .take(MAX_DEPENDENCY_INVALIDATION_BATCH)
-
   const nextObsStatus = reason === 'mapping_disputed' ? 'disputed' : 'invalidated'
-  for (const link of obsLinks) {
+  for await (const link of ctx.db
+    .query('learnConceptObservationLinks')
+    .withIndex('by_userId_and_mappingId', q => q.eq('userId', userId).eq('mappingId', mapping._id))) {
     if (link.status !== 'admitted' && !(nextObsStatus === 'invalidated' && link.status === 'disputed')) {
       continue
     }
@@ -1080,6 +1138,13 @@ export async function invalidateMappingDependentsInTx(
       knowledgeUncertainty: 'unavailable',
       knowledgeDirection: 'none',
       knowledgeReasonCode: reason,
+      supportAvailability: 'unavailable',
+      supportHelpActionable: false,
+      supportErrorActionable: false,
+      supportActionableReasonCodes: [],
+      ...(reason === 'mapping_disputed'
+        ? { openDisputeCount: projection.openDisputeCount + 1 }
+        : {}),
       updatedAt: now,
     })
     invalidatedProjections++
@@ -1114,13 +1179,11 @@ export async function invalidateMappingDependentsInTx(
       invalidatedAt: snapshot.invalidatedAt ?? now,
       updatedAt: now,
     })
-    const briefDeps = await ctx.db
+    for await (const briefDep of ctx.db
       .query('learnLearnerBriefDependencies')
       .withIndex('by_userId_and_briefSnapshotId', q =>
         q.eq('userId', userId).eq('briefSnapshotId', snapshot._id),
-      )
-      .take(LEARN_CONCEPT_IDENTITY_LIMITS.cleanupBatchSize)
-    for (const briefDep of briefDeps) {
+      )) {
       if (briefDep.invalidatedAt === undefined) {
         await ctx.db.patch(briefDep._id, {
           invalidatedAt: now,
@@ -1143,12 +1206,9 @@ export async function invalidateMappingDependentsInTx(
     }
   }
 
-  const frozenSnapshots = await ctx.db
+  for await (const snapshot of ctx.db
     .query('learnLearnerBriefSnapshots')
-    .withIndex('by_userId_and_status', q => q.eq('userId', userId).eq('status', 'frozen'))
-    .take(16)
-
-  for (const snapshot of frozenSnapshots) {
+    .withIndex('by_userId_and_status', q => q.eq('userId', userId).eq('status', 'frozen'))) {
     const matchesObjective = mapping.objectiveId !== undefined && (
       snapshot.primaryObjectiveId === mapping.objectiveId
       || snapshot.retrievalObjectiveId === mapping.objectiveId
@@ -1203,13 +1263,14 @@ export async function proposeConceptMappingInTx(
 ): Promise<ConceptMappingReceipt> {
   assertValidOwnerUserId(userId)
   const now = input.now ?? Date.now()
+  const subjectKey = normalizeBoundedText(input.subjectKey, 'subjectKey', LEARN_CONCEPT_IDENTITY_LIMITS.maxKeyCodeUnits)
   const reasonCode = normalizeReasonCode(input.reasonCode, 'model_suggestion')
   const coveredCriterionKeys = [...(input.coveredCriterionKeys ?? [])].sort()
 
   const requestDigest = sha256LearnDigest({
     command: 'proposeConceptMapping',
     subjectKind: input.subjectKind,
-    subjectKey: input.subjectKey,
+    subjectKey,
     subjectRevision: input.subjectRevision,
     subjectDigest: input.subjectDigest,
     learningVoidId: input.learningVoidId ?? null,
@@ -1255,7 +1316,10 @@ export async function proposeConceptMappingInTx(
     throw new LearnInputValidationError('Model suggestion demandDigest does not match capability demandDigest')
   }
 
-  const verifiedSubject = await verifyOwnedSubjectPinsInTx(ctx, userId, input)
+  const verifiedSubject = await verifyOwnedSubjectPinsInTx(ctx, userId, {
+    ...input,
+    subjectKey,
+  })
   assertCriterionCoverage({
     subjectKind: input.subjectKind,
     relation: input.relation,
@@ -1269,7 +1333,7 @@ export async function proposeConceptMappingInTx(
     validated = validateConceptMapping({
       policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
       subjectKind: input.subjectKind,
-      subjectKey: input.subjectKey,
+      subjectKey,
       subjectRevision: input.subjectRevision,
       subjectDigest: input.subjectDigest,
       conceptId: concept._id,
@@ -1574,11 +1638,12 @@ export async function approveConceptMappingInTx(
   }
 
   // Direct owner approval without prior suggestion
+  const subjectKey = normalizeBoundedText(input.subjectKey, 'subjectKey', LEARN_CONCEPT_IDENTITY_LIMITS.maxKeyCodeUnits)
   const coveredCriterionKeys = [...(input.coveredCriterionKeys ?? [])].sort()
   const requestDigest = sha256LearnDigest({
     command: 'approveConceptMapping:direct',
     subjectKind: input.subjectKind,
-    subjectKey: input.subjectKey,
+    subjectKey,
     subjectRevision: input.subjectRevision,
     subjectDigest: input.subjectDigest,
     learningVoidId: input.learningVoidId ?? null,
@@ -1617,7 +1682,10 @@ export async function approveConceptMappingInTx(
     throw new LearnAccessError('Capability contract not found for authenticated owner and concept')
   }
 
-  const verifiedSubject = await verifyOwnedSubjectPinsInTx(ctx, userId, input)
+  const verifiedSubject = await verifyOwnedSubjectPinsInTx(ctx, userId, {
+    ...input,
+    subjectKey,
+  })
   assertCriterionCoverage({
     subjectKind: input.subjectKind,
     relation: input.relation,
@@ -1631,7 +1699,7 @@ export async function approveConceptMappingInTx(
     validated = validateConceptMapping({
       policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
       subjectKind: input.subjectKind,
-      subjectKey: input.subjectKey,
+      subjectKey,
       subjectRevision: input.subjectRevision,
       subjectDigest: input.subjectDigest,
       conceptId: concept._id,
@@ -1747,6 +1815,7 @@ export async function inheritApprovedConceptMappingInTx(
 ): Promise<ConceptMappingReceipt> {
   assertValidOwnerUserId(userId)
   const now = input.now ?? Date.now()
+  const targetSubjectKey = normalizeBoundedText(input.targetSubjectKey, 'targetSubjectKey', LEARN_CONCEPT_IDENTITY_LIMITS.maxKeyCodeUnits)
   const coveredCriterionKeys = [...(input.coveredCriterionKeys ?? [])].sort()
 
   const requestDigest = sha256LearnDigest({
@@ -1754,7 +1823,7 @@ export async function inheritApprovedConceptMappingInTx(
     sourceMappingId: input.sourceMappingId,
     sourceObjectiveId: input.sourceObjectiveId,
     targetObjectiveId: input.targetObjectiveId,
-    targetSubjectKey: input.targetSubjectKey,
+    targetSubjectKey,
     targetSubjectRevision: input.targetSubjectRevision,
     targetSubjectDigest: input.targetSubjectDigest,
     targetDemandDigest: input.targetDemandDigest,
@@ -1782,9 +1851,36 @@ export async function inheritApprovedConceptMappingInTx(
     throw new LearnInputValidationError('sourceObjectiveId does not match source mapping objectiveId')
   }
 
+  const sourceObjective = await ctx.db.get(input.sourceObjectiveId)
+  if (!sourceObjective || sourceObjective.userId !== userId) {
+    throw new LearnAccessError('Source objective not found for authenticated owner')
+  }
+  const targetObjective = await ctx.db.get(input.targetObjectiveId)
+  if (!targetObjective || targetObjective.userId !== userId) {
+    throw new LearnAccessError('Target objective not found for authenticated owner')
+  }
+  if (sourceObjective._id === targetObjective._id) {
+    throw new LearnInputValidationError('Clone inheritance requires a distinct target objective')
+  }
+  if (targetObjective.sourceClonedFromObjectiveId !== sourceObjective._id) {
+    throw new LearnInputValidationError('Clone inheritance requires recorded sourceClonedFromObjectiveId lineage matching sourceObjectiveId')
+  }
+  if ((targetObjective.depth ?? 'unknown') !== (sourceObjective.depth ?? 'unknown')) {
+    throw new LearnInputValidationError('Clone inheritance denied: objective depth changed')
+  }
+
   const concept = await ctx.db.get(sourceMapping.conceptId)
   if (!concept || concept.userId !== userId || concept.status !== 'active') {
     throw new LearnAccessError('Source concept is unavailable for clone inheritance')
+  }
+  const pinnedConceptRevision = await ctx.db
+    .query('learnConceptRevisions')
+    .withIndex('by_userId_and_conceptId_and_revision', q =>
+      q.eq('userId', userId).eq('conceptId', concept._id).eq('revision', sourceMapping.conceptRevision),
+    )
+    .unique()
+  if (!pinnedConceptRevision || pinnedConceptRevision.definitionDigest !== concept.definitionDigest) {
+    throw new LearnInputValidationError('Clone inheritance denied: concept definition changed since source mapping revision')
   }
   const capability = await ctx.db.get(sourceMapping.capabilityId)
   if (!capability || capability.userId !== userId || capability.conceptId !== concept._id) {
@@ -1799,7 +1895,7 @@ export async function inheritApprovedConceptMappingInTx(
 
   const verifiedTarget = await verifyOwnedSubjectPinsInTx(ctx, userId, {
     subjectKind: 'blueprint_objective',
-    subjectKey: input.targetSubjectKey,
+    subjectKey: targetSubjectKey,
     subjectRevision: input.targetSubjectRevision,
     subjectDigest: input.targetSubjectDigest,
     objectiveId: input.targetObjectiveId,
@@ -1819,7 +1915,7 @@ export async function inheritApprovedConceptMappingInTx(
     validated = validateConceptMapping({
       policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
       subjectKind: 'blueprint_objective',
-      subjectKey: input.targetSubjectKey,
+      subjectKey: targetSubjectKey,
       subjectRevision: input.targetSubjectRevision,
       subjectDigest: input.targetSubjectDigest,
       conceptId: concept._id,
@@ -2066,7 +2162,7 @@ export async function rejectConceptMappingInTx(
     command: 'rejectConceptMapping',
     targetState: 'rejected',
     eventKind: 'rejected',
-    allowedPreviousStates: ['suggested', 'disputed'],
+    allowedPreviousStates: ['suggested'],
     defaultAuthority: 'learner_rejection',
     allowedAuthorities: ['learner_rejection', 'learner_correction'],
     defaultReasonCode: 'learner_rejected',
@@ -2195,33 +2291,16 @@ export async function correctConceptMappingInTx(
 
   const idempotency = await checkIdempotencyReplayInTx(ctx, userId, input.idempotencyKey, requestDigest)
   if (idempotency.replay) {
-    const priorMapping = await ctx.db.get(input.mappingId)
-    const subjectMappings = priorMapping
-      ? await ctx.db
-          .query('learnConceptMappings')
-          .withIndex('by_userId_and_subjectKey', q =>
-            q.eq('userId', userId).eq('subjectKey', priorMapping.subjectKey),
-          )
-          .take(MAX_DEPENDENCY_INVALIDATION_BATCH)
-      : []
-    const expectedEpoch = (priorMapping?.mappingEpoch ?? 1)
-    const replacementIds = subjectMappings
-      .filter(row =>
-        row._id !== input.mappingId
-        && row.authority === 'learner_correction'
-        && row.mappingEpoch === expectedEpoch
-        && pairKeys.has(`${row.conceptId}:${row.capabilityId}`),
-      )
-      .map(row => row._id)
+    const replacementIds = idempotency.replay.events.map(event => event.mappingId)
     return {
       receipt: formatSafeEventReceipt(
         idempotency.replay.event,
         idempotency.replay.mapping?.mappingRevision ?? 1,
-        idempotency.replay.mapping?.mappingEpoch ?? expectedEpoch,
+        idempotency.replay.mapping?.mappingEpoch ?? 1,
         true,
       ),
       revokedMappingId: input.mappingId,
-      replacementMappingIds: replacementIds.length > 0 ? replacementIds : [idempotency.replay.event.mappingId],
+      replacementMappingIds: replacementIds,
     }
   }
 
@@ -2234,8 +2313,10 @@ export async function correctConceptMappingInTx(
       `Optimistic mapping revision conflict: expected ${input.expectedMappingRevision}, found ${priorMapping.mappingRevision}`,
     )
   }
-  if (priorMapping.state === 'rejected') {
-    throw new LearnInputValidationError('Cannot correct a rejected mapping; create or approve a new mapping instead')
+  if (priorMapping.state === 'rejected' || priorMapping.state === 'revoked') {
+    throw new LearnInputValidationError(
+      `Cannot correct a mapping with status "${priorMapping.state}"; approve a new mapping instead`,
+    )
   }
 
   const verifiedSubject = await verifyOwnedSubjectPinsInTx(ctx, userId, {
@@ -2259,16 +2340,8 @@ export async function correctConceptMappingInTx(
     equivalenceBasis?: string
   }> = []
 
-  const existingSubjectMappings = await ctx.db
-    .query('learnConceptMappings')
-    .withIndex('by_userId_and_subjectKey', q =>
-      q.eq('userId', userId).eq('subjectKey', priorMapping.subjectKey),
-    )
-    .take(MAX_DEPENDENCY_INVALIDATION_BATCH)
-
-  const otherLiveMappings = existingSubjectMappings.filter(
-    row => row._id !== priorMapping._id && LIVE_MAPPING_STATES.has(row.state),
-  )
+  const liveSubjectMappings = await loadLiveMappingsForSubjectInTx(ctx, userId, priorMapping.subjectKey)
+  const otherLiveMappings = liveSubjectMappings.filter(row => row._id !== priorMapping._id)
   if (
     otherLiveMappings.length + normalizedReplacements.length
     > LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject
@@ -2335,43 +2408,39 @@ export async function correctConceptMappingInTx(
 
   const priorLastEvent = await latestMappingEventInTx(ctx, userId, priorMapping)
   const nextEpoch = priorMapping.mappingEpoch + 1
-  let supersededEventId: Id<'learnConceptMappingEvents'> | undefined = priorLastEvent?._id
-
-  if (priorMapping.state !== 'revoked') {
-    const revokedRevision = priorMapping.mappingRevision + 1
-    const revokedSequence = priorMapping.lastEventSequence + 1
-    await ctx.db.patch(priorMapping._id, {
-      state: 'revoked',
-      authority: 'learner_correction',
-      mappingRevision: revokedRevision,
-      mappingEpoch: nextEpoch,
-      lastEventSequence: revokedSequence,
-      updatedAt: now,
-    })
-    supersededEventId = await ctx.db.insert('learnConceptMappingEvents', {
-      userId,
-      policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
-      mappingId: priorMapping._id,
-      conceptId: priorMapping.conceptId,
-      capabilityId: priorMapping.capabilityId,
-      ...(priorMapping.learningVoidId ? { learningVoidId: priorMapping.learningVoidId } : {}),
-      sequence: revokedSequence,
-      eventKind: 'revoked',
-      actor: 'owner',
-      authority: 'learner_correction',
-      previousState: priorMapping.state,
-      nextState: 'revoked',
-      relation: priorMapping.relation,
-      reasonCode,
-      subjectKey: priorMapping.subjectKey,
-      subjectRevision: priorMapping.subjectRevision,
-      subjectDigest: priorMapping.subjectDigest,
-      conceptRevision: priorMapping.conceptRevision,
-      capabilityDemandDigest: priorMapping.capabilityDemandDigest,
-      ...(priorLastEvent ? { supersededEventId: priorLastEvent._id } : {}),
-      createdAt: now,
-    })
-  }
+  const revokedRevision = priorMapping.mappingRevision + 1
+  const revokedSequence = priorMapping.lastEventSequence + 1
+  await ctx.db.patch(priorMapping._id, {
+    state: 'revoked',
+    authority: 'learner_correction',
+    mappingRevision: revokedRevision,
+    mappingEpoch: nextEpoch,
+    lastEventSequence: revokedSequence,
+    updatedAt: now,
+  })
+  const supersededEventId = await ctx.db.insert('learnConceptMappingEvents', {
+    userId,
+    policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+    mappingId: priorMapping._id,
+    conceptId: priorMapping.conceptId,
+    capabilityId: priorMapping.capabilityId,
+    ...(priorMapping.learningVoidId ? { learningVoidId: priorMapping.learningVoidId } : {}),
+    sequence: revokedSequence,
+    eventKind: 'revoked',
+    actor: 'owner',
+    authority: 'learner_correction',
+    previousState: priorMapping.state,
+    nextState: 'revoked',
+    relation: priorMapping.relation,
+    reasonCode,
+    subjectKey: priorMapping.subjectKey,
+    subjectRevision: priorMapping.subjectRevision,
+    subjectDigest: priorMapping.subjectDigest,
+    conceptRevision: priorMapping.conceptRevision,
+    capabilityDemandDigest: priorMapping.capabilityDemandDigest,
+    ...(priorLastEvent ? { supersededEventId: priorLastEvent._id } : {}),
+    createdAt: now,
+  })
 
   const invalidation = await invalidateMappingDependentsInTx(
     ctx,
@@ -2437,7 +2506,8 @@ export async function correctConceptMappingInTx(
       conceptRevision: item.concept.currentRevision,
       capabilityDemandDigest: item.capability.demandDigest,
       ...(supersededEventId ? { supersededEventId } : {}),
-      ...(idx === 0 ? { idempotencyKeyHash: idempotency.idempotencyKeyHash, requestDigest } : {}),
+      idempotencyKeyHash: idempotency.idempotencyKeyHash,
+      requestDigest,
       createdAt: now,
     })
     if (idx === 0) primaryEventId = eventId
@@ -2512,7 +2582,12 @@ export async function resolveApprovedConceptMappingInTx(
 
   const resolved: ResolvedConceptMappingEntry[] = []
   for (const mapping of candidates) {
-    if (mapping.userId !== userId || mapping.state !== 'approved' || mapping.relation !== 'exact') {
+    if (
+      mapping.userId !== userId
+      || mapping.state !== 'approved'
+      || mapping.relation !== 'exact'
+      || mapping.subjectKind === 'cross_feature_contribution'
+    ) {
       continue
     }
     if (input.conceptId && mapping.conceptId !== input.conceptId) continue
@@ -2640,6 +2715,21 @@ export async function linkConceptObservationForOwnerInTx(
       `componentRosterSize must be an integer between 1 and ${LEARN_CONCEPT_IDENTITY_LIMITS.maxRubricCriteriaPerComponent}`,
     )
   }
+  if (!Number.isSafeInteger(input.acceptedAt) || input.acceptedAt < 0) {
+    throw new LearnInputValidationError('acceptedAt must be a non-negative integer timestamp')
+  }
+  if (!Number.isSafeInteger(input.availableAt) || input.availableAt < 0) {
+    throw new LearnInputValidationError('availableAt must be a non-negative integer timestamp')
+  }
+  if (
+    input.confidenceRating !== undefined
+    && (!Number.isFinite(input.confidenceRating) || input.confidenceRating < 1 || input.confidenceRating > 5)
+  ) {
+    throw new LearnInputValidationError('confidenceRating must be a finite number between 1 and 5')
+  }
+  const sanitizedMisconceptionTags = input.misconceptionTags !== undefined
+    ? normalizeBoundedList(input.misconceptionTags, 'misconceptionTags', 8, 64)
+    : undefined
 
   const submission = await ctx.db.get(input.submissionId)
   if (!submission || submission.userId !== userId) {
@@ -2648,6 +2738,19 @@ export async function linkConceptObservationForOwnerInTx(
   const mapping = await ctx.db.get(input.mappingId)
   if (!mapping || mapping.userId !== userId) {
     throw new LearnAccessError('Concept mapping not found for authenticated owner')
+  }
+  if (mapping.subjectKind === 'assessed_response_component' && mapping.submissionId !== submission._id) {
+    throw new LearnInputValidationError('Submission does not match assessed_response_component mapping submissionId')
+  }
+  if (submission.scopeKind === 'v2') {
+    if (input.learningVoidId && input.learningVoidId !== submission.learningVoidId) {
+      throw new LearnInputValidationError('learningVoidId does not match submission learningVoidId')
+    }
+    if (mapping.learningVoidId && mapping.learningVoidId !== submission.learningVoidId) {
+      throw new LearnInputValidationError('Mapping learningVoidId does not match submission learningVoidId')
+    }
+  } else if (input.threadId && input.threadId !== submission.threadId) {
+    throw new LearnInputValidationError('threadId does not match submission threadId')
   }
   const concept = await ctx.db.get(mapping.conceptId)
   if (!concept || concept.userId !== userId) {
@@ -2777,16 +2880,18 @@ export async function linkConceptObservationForOwnerInTx(
 
   const targetKey = buildConceptTargetKey(concept._id, capability._id)
 
-  // Canonical deduplication by (submissionId, resultId, componentKey) within owner
+  // Canonical deduplication by (submissionId, resultId, componentKey, targetKey) within owner
   const existingLinks = await ctx.db
     .query('learnConceptObservationLinks')
     .withIndex('by_userId_and_submissionId_and_componentKey', q =>
       q.eq('userId', userId).eq('submissionId', submission._id).eq('componentKey', componentKey),
     )
+    .order('desc')
     .take(16)
 
   const duplicate = existingLinks.find(link =>
     link.status === 'admitted'
+    && link.targetKey === targetKey
     && link.useKind === input.useKind
     && (link.scoringExecutionId ?? null) === (input.scoringExecutionId ?? null)
     && (link.attemptId ?? null) === (input.attemptId ?? null),
@@ -2841,7 +2946,7 @@ export async function linkConceptObservationForOwnerInTx(
     ...(input.passed !== undefined ? { passed: input.passed } : {}),
     ...(input.usedSubstantiveHelp !== undefined ? { usedSubstantiveHelp: input.usedSubstantiveHelp } : {}),
     ...(input.confidenceRating !== undefined ? { confidenceRating: input.confidenceRating } : {}),
-    ...(input.misconceptionTags !== undefined ? { misconceptionTags: [...input.misconceptionTags] } : {}),
+    ...(sanitizedMisconceptionTags !== undefined ? { misconceptionTags: sanitizedMisconceptionTags } : {}),
     heldOutMeasurement: input.heldOutMeasurement,
     knowledgeResetEpoch: modelState?.knowledgeResetEpoch ?? 0,
     supportResetEpoch: modelState?.supportResetEpoch ?? 0,
@@ -2962,12 +3067,14 @@ export async function getConceptMappingsForSubjectInTx(
         .withIndex('by_userId_and_subjectKey_and_state', q =>
           q.eq('userId', userId).eq('subjectKey', subjectKey).eq('state', input.state!),
         )
+        .order('desc')
         .take(MAX_DEPENDENCY_INVALIDATION_BATCH)
     : await ctx.db
         .query('learnConceptMappings')
         .withIndex('by_userId_and_subjectKey', q =>
           q.eq('userId', userId).eq('subjectKey', subjectKey),
         )
+        .order('desc')
         .take(MAX_DEPENDENCY_INVALIDATION_BATCH)
 
   const resolution = await resolveApprovedConceptMappingInTx(ctx, userId, { subjectKey })
