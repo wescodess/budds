@@ -1,15 +1,33 @@
 <script setup lang="ts">
+import { toValue } from 'vue'
 import { useLearnV2Journey } from '~/composables/useLearnV2Journey'
 import type { LearnScheduleInput, LearnWorkspaceSection } from '~/types/learn-v2-journey'
+import { isInvalidLearnDeepLinkParam, resolveLearnDeepLinkState } from '~/utils/learn-deep-link-recovery'
 import { selectWorkspaceStartSession } from '~/utils/learn-v2-workspace-session'
 
 const route = useRoute()
 const router = useRouter()
-const id = computed(() => String(route.params.learningVoidId))
+const id = computed(() => String(route.params.learningVoidId ?? ''))
 const rawSection = computed(() => String(route.query.section ?? 'overview'))
 const activeSection = computed<LearnWorkspaceSection>(() => ['overview', 'sources', 'map', 'plan', 'progress'].includes(rawSection.value) ? rawSection.value as LearnWorkspaceSection : 'overview')
 const journey = useLearnV2Journey(id)
 const { allowed, checkingAccess, mission, readFailure, snapshot, sources, objectives, readiness, plan, busy, error, generation, generationIsActive, canResearch, researching, researchResults } = journey
+const missionPending = computed(() => 'missionPending' in journey ? Boolean(toValue(journey.missionPending)) : (!mission.value && !readFailure.value))
+const missionError = computed(() => ('missionError' in journey ? toValue(journey.missionError) : null) ?? null)
+const deepLinkState = computed(() => resolveLearnDeepLinkState({
+  pending: missionPending.value,
+  hasRecord: Boolean(mission.value && snapshot.value),
+  pauseDenied: Boolean(readFailure.value && !readFailure.value.retryable),
+  error: missionError.value ?? (readFailure.value?.retryable ? new Error('Could not load this study link.') : null),
+  invalidParam: isInvalidLearnDeepLinkParam(id.value),
+}))
+const retryingRead = ref(false)
+async function retryMissionRead() {
+  if (retryingRead.value) return
+  retryingRead.value = true
+  try { await journey.retryRead() }
+  finally { retryingRead.value = false }
+}
 const editingPlan = ref(false)
 const selectedSourceId = ref<string | null>(null)
 function generationStatusLabel(status: string) { return ({ queued: 'Queued', leased: 'Preparing', running: 'Generating', awaiting_approval: 'Ready for review', completed: 'Completed', failed: 'Needs attention' } as Record<string, string>)[status] ?? status.replaceAll('_', ' ') }
@@ -38,9 +56,10 @@ function nextAction() {
   <main>
     <section v-if="checkingAccess" class="mx-auto max-w-2xl p-6" aria-live="polite">Checking learning access…</section>
     <section v-else-if="!allowed" class="mx-auto max-w-2xl p-6">This learning experience is not available for this account.</section>
-    <section v-else-if="readFailure && !mission" class="mx-auto max-w-2xl p-6"><template v-if="readFailure"><LearnOpenCheckNotice v-if="!readFailure.retryable" :failure="readFailure" density="page" data-testid="learn-v2-workspace-read-paused" /><div v-else role="alert" data-testid="learn-v2-workspace-read-error" class="rounded-lg border border-destructive/40 p-3 text-sm text-destructive"><p>Could not load this learning workspace.</p><button type="button" data-testid="learn-v2-workspace-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="journey.retryRead">Try again</button></div></template></section>
-    <section v-else-if="!mission" class="mx-auto max-w-2xl p-6" aria-live="polite">Loading learning workspace…</section>
-    <section v-else-if="!snapshot" class="mx-auto max-w-2xl p-6">Learning workspace not found.</section>
+    <section v-else-if="deepLinkState === 'paused' && readFailure" class="mx-auto max-w-2xl p-6"><LearnOpenCheckNotice :failure="readFailure" density="page" data-testid="learn-v2-workspace-read-paused" /></section>
+    <LearnDeepLinkRecovery v-else-if="deepLinkState === 'error'" mode="error" :retrying="retryingRead" data-testid="learn-v2-workspace-read-error" retry-test-id="learn-v2-workspace-read-retry" @retry="retryMissionRead" />
+    <section v-else-if="deepLinkState === 'loading'" class="mx-auto max-w-2xl p-6" aria-live="polite">Loading learning workspace…</section>
+    <LearnDeepLinkRecovery v-else-if="deepLinkState === 'unavailable' || !snapshot" mode="unavailable" data-testid="learn-v2-workspace-unavailable" />
     <LearnV2MissionWorkspaceShell v-else :mission="snapshot" :active-section="activeSection" :readiness="readiness" @navigate="navigate" @act="nextAction">
       <template v-if="readFailure"><LearnOpenCheckNotice v-if="!readFailure.retryable" :failure="readFailure" density="page" class="mb-4" data-testid="learn-v2-workspace-sources-read-paused" /><div v-else role="alert" data-testid="learn-v2-workspace-sources-read-error" class="rounded-lg border border-destructive/40 p-3 text-sm text-destructive mb-4"><p>Could not load the sources for this workspace.</p><button type="button" data-testid="learn-v2-workspace-sources-read-retry" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" @click="journey.retryRead">Try again</button></div></template>
       <p v-if="error" role="alert" class="mb-4 rounded-lg border border-destructive/40 p-3 text-sm text-destructive">{{ error }} Refresh this workspace before retrying if another change was made.</p>

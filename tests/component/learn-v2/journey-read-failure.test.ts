@@ -51,7 +51,7 @@ describe('Learn V2 workspace reads', () => {
     retryRead.mockImplementation(() => { readFailure.value = null })
     const Page = await import(page('[learningVoidId]', 'index.vue'))
     const wrapper = await mountSuspended(Page.default)
-    expect(wrapper.get('[data-testid="learn-v2-workspace-read-error"]').text()).toContain('Could not load this learning workspace.')
+    expect(wrapper.get('[data-testid="learn-v2-workspace-read-error"]').text()).toContain('Couldn’t load this study link')
     await wrapper.get('[data-testid="learn-v2-workspace-read-retry"]').trigger('click')
     expect(retryRead).toHaveBeenCalledTimes(1)
     await nextTick()

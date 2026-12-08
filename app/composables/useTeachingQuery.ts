@@ -4,6 +4,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-sto
 import { normalizeOpenCheckDestination, type OpenCheckDestination } from '#shared/learn-open-check-destination'
 import { isTeachingMutationDeniedError } from '#shared/learn-v2-teaching-mutation'
 import type { LearnHelpAdmission } from '../../convex/lib/learnV2HelpContract'
+import { useLearnDeepLinkQuery } from '~/composables/useLearnDeepLinkQuery'
 
 type Query = FunctionReference<'query'>
 
@@ -67,8 +68,17 @@ function withFailure<T extends { error: Ref<Error | null> }>(result: T) {
   return Object.assign(result, { failure: computed(() => teachingReadFailure(result.error.value)) })
 }
 
-export function useTeachingQuery<Q extends Query>(query: Q, args: MaybeRefOrGetter<FunctionArgs<Q>>, options: Parameters<typeof useConvexQuery>[2] = {}) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || import.meta.server) return Object.assign(useConvexQuery(query, args, options), { failure: computed<TeachingReadFailure | null>(() => null) })
+export type TeachingQueryOptions = Parameters<typeof useConvexQuery>[2] & {
+  deepLinkRecovery?: boolean
+}
+
+export function useTeachingQuery<Q extends Query>(query: Q, args: MaybeRefOrGetter<FunctionArgs<Q>>, options: TeachingQueryOptions = {}) {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses || import.meta.server) {
+    const baseQuery = options.deepLinkRecovery && import.meta.client
+      ? useLearnDeepLinkQuery(query, args, options)
+      : useConvexQuery(query, args, options)
+    return Object.assign(baseQuery, { failure: computed<TeachingReadFailure | null>(() => null) })
+  }
   const client = useConvex()
   const data = shallowRef<FunctionReturnType<Q> | null>(null)
   const error = shallowRef<Error | null>(null)

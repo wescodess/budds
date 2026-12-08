@@ -390,7 +390,7 @@ describe('adaptive thread route isolation', () => {
     for (const [name, args] of calls.mock.calls) {
       if (name !== 'users:getUser') expect(isRef(args) ? args.value : args).toMatchObject({ threadId: 'k57learningvoid' })
     }
-    expect(wrapper.get('[data-testid="learn-adaptive-thread-unavailable"]').text()).toContain('unavailable')
+    expect(wrapper.get('[data-testid="learn-adaptive-thread-unavailable"]').text()).toContain('This study link isn’t available')
     expect(wrapper.get('[data-testid="learn-adaptive-safe-destination"]').attributes('href')).toBe('/app/learn')
     expect(mutationCalls).not.toHaveBeenCalled()
   })
@@ -401,7 +401,7 @@ describe('adaptive thread route isolation', () => {
     expect(calls).toHaveBeenCalledWith('learnAdaptiveCanvas:getCanvas', expect.anything())
     expect(calls).toHaveBeenCalledWith('learnAdaptiveRecovery:getDiagnosticCanvas', expect.anything())
     expect(calls).toHaveBeenCalledWith('learnAdaptive:getThread', expect.anything())
-    expect(wrapper.get('[data-testid="learn-adaptive-thread-unavailable"]').text()).toContain('unavailable')
+    expect(wrapper.get('[data-testid="learn-adaptive-thread-unavailable"]').text()).toContain('This study link isn’t available')
     expect(wrapper.get('[data-testid="learn-adaptive-safe-destination"]').attributes('href')).toBe('/app/learn')
     expect(wrapper.find('[data-testid="learn-v2-session"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="learn-v1-course"]').exists()).toBe(false)

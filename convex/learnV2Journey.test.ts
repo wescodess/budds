@@ -107,14 +107,14 @@ describe('Learn V2 public journey read model', () => {
     expect(await setupResult.asOwner.query(api.learnV2Journey.getCurrentMission, {})).toMatchObject({ learningVoid: { _id: setupResult.learningVoid._id } })
   })
 
-  test('rejects a V1 course ID while the owned V2 destination still loads', async () => {
+  test('returns null for a V1 course ID without throwing while the owned V2 destination still loads', async () => {
     const { asOwner, folderId, learningVoid } = await setup()
     const { courseId } = await asOwner.mutation(api.courses.create, {
       title: 'V1 source', sourceType: 'web-only', folderId,
     })
     await expect(asOwner.query(api.learnV2Journey.getMission, {
-      learningVoidId: courseId as never,
-    })).rejects.toThrow()
+      learningVoidId: courseId,
+    })).resolves.toBeNull()
     expect(await asOwner.query(api.learnV2Journey.getMission, { learningVoidId: learningVoid._id }))
       .toMatchObject({ learningVoid: { _id: learningVoid._id } })
   })

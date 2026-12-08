@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
+import { useLearnDeepLinkQuery } from '~/composables/useLearnDeepLinkQuery'
+import { isInvalidLearnDeepLinkParam, resolveLearnDeepLinkState } from '~/utils/learn-deep-link-recovery'
 
 import { CircleAlert } from '@lucide/vue'
 import { api } from '#convex/api'
@@ -11,27 +13,16 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-sto
 
 const route = useRoute()
 const router = useRouter()
-const threadId = computed(() => String(route.params.threadId))
+const threadId = computed(() => String(route.params.threadId ?? ''))
+const invalidThreadId = computed(() => isInvalidLearnDeepLinkParam(threadId.value))
 const checkReference = computed(() => LEARN_MEASUREMENT_CAPABILITIES.responses && typeof route.query.check === 'string' && route.query.check ? route.query.check : null)
 const { allowed, checkingAccess, fallbackRoute } = useLearnAdaptiveAccess()
 const threadQuery = import.meta.client
-  ? useConvexQuery(api.learnAdaptive.getThread, computed(() => ({ threadId: threadId.value as never })), { enabled: allowed })
-  : { data: ref(null), pending: ref(false) }
-const canvasQuery = import.meta.client
-  ? useTeachingQuery(api.learnAdaptiveCanvas.getCanvas, computed(() => checkReference.value ? { threadId: threadId.value as never, checkReference: checkReference.value } : { threadId: threadId.value as never }), { enabled: allowed })
-  : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
-const diagnosticQuery = import.meta.client
-  ? useConvexQuery(api.learnAdaptiveRecovery.getDiagnosticCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: allowed })
-  : { data: ref(null), pending: ref(false) }
-const artifactQuery = import.meta.client
-  ? useTeachingQuery(api.learnAdaptive.getArtifactCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: allowed })
-  : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
-const reflectionQuery = import.meta.client
-  ? useTeachingQuery(api.learnAdaptive.getReflectionCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: allowed })
-  : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
+  ? useLearnDeepLinkQuery(api.learnAdaptive.getThread, computed(() => ({ threadId: threadId.value as never })), { enabled: computed(() => allowed.value && !invalidThreadId.value) })
+  : { data: ref(null), pending: ref(false), error: ref<Error | null>(null), status: ref<'idle'>('idle'), refresh: async () => {} }
 const userQuery = import.meta.client
-  ? useConvexQuery(api.users.getUser, {}, { enabled: allowed })
-  : { data: ref(null), pending: ref(false) }
+  ? useLearnDeepLinkQuery(api.users.getUser, {}, { enabled: allowed })
+  : { data: ref(null), pending: ref(false), error: ref<Error | null>(null), status: ref<'idle'>('idle'), refresh: async () => {} }
 const convex = import.meta.client ? useConvex() : null
 
 const ownerId = computed(() => userQuery.data.value?._id)
@@ -39,6 +30,19 @@ const thread = computed(() => {
   const value = threadQuery.data.value
   return allowed.value && value?.thread.id === threadId.value && value.ownerId === ownerId.value ? value : null
 })
+const threadDetailEnabled = computed(() => allowed.value && !invalidThreadId.value && Boolean(thread.value))
+const canvasQuery = import.meta.client
+  ? useTeachingQuery(api.learnAdaptiveCanvas.getCanvas, computed(() => checkReference.value ? { threadId: threadId.value as never, checkReference: checkReference.value } : { threadId: threadId.value as never }), { enabled: threadDetailEnabled, deepLinkRecovery: true })
+  : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
+const diagnosticQuery = import.meta.client
+  ? useLearnDeepLinkQuery(api.learnAdaptiveRecovery.getDiagnosticCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: threadDetailEnabled })
+  : { data: ref(null), pending: ref(false) }
+const artifactQuery = import.meta.client
+  ? useTeachingQuery(api.learnAdaptive.getArtifactCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: threadDetailEnabled, deepLinkRecovery: true })
+  : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
+const reflectionQuery = import.meta.client
+  ? useTeachingQuery(api.learnAdaptive.getReflectionCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: threadDetailEnabled, deepLinkRecovery: true })
+  : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
 const CONTRIBUTION_FEATURE_LABELS: Record<string, string> = { chat: 'Chat', quiz: 'Quiz', flashcards: 'Flashcards', podcast: 'Audio Overview', documents: 'Document' }
 function contributionOrigin(feature: string, classification: string, sourceStatus: string) {
   const kind = classification === 'non_factual' ? 'non-factual context'
@@ -47,7 +51,7 @@ function contributionOrigin(feature: string, classification: string, sourceStatu
   return `From ${CONTRIBUTION_FEATURE_LABELS[feature] ?? 'another feature'} · ${kind}${sourceStatus === 'available' ? '' : sourceStatus === 'source_revision_changed' ? ' · source changed' : ' · source unavailable'}`
 }
 const memoryQuery = import.meta.client
-  ? useConvexQuery(api.learnAdaptive.getMemory, computed(() => ({ threadId: threadId.value as never })), { enabled: computed(() => allowed.value && Boolean(thread.value)) })
+  ? useLearnDeepLinkQuery(api.learnAdaptive.getMemory, computed(() => ({ threadId: threadId.value as never })), { enabled: threadDetailEnabled })
   : { data: ref(null), pending: ref(false) }
 const memory = computed(() => {
   const value = memoryQuery.data.value
@@ -58,9 +62,9 @@ const memory = computed(() => {
 type ContributionRow = { _id: string, threadId: string, sourceFeature: string, contributionKind: string, classification: string, sourceStatus: string, evidenceIntegrity: 'not_required' | 'accepted' | 'conflict' | 'unavailable', createdAt: number }
 type ContributionPage = { page: ContributionRow[], isDone: boolean, continueCursor: string }
 const contributionsQuery = import.meta.client
-  ? useConvexQuery(api.learnAdaptive.listThreadContributions,
+  ? useLearnDeepLinkQuery(api.learnAdaptive.listThreadContributions,
     computed(() => ({ threadId: threadId.value as never, paginationOpts: { numItems: 20, cursor: null } })),
-    { enabled: computed(() => allowed.value && Boolean(thread.value)) })
+    { enabled: threadDetailEnabled })
   : { data: ref<ContributionPage | null>(null), pending: ref(false) }
 const contributions = computed(() => {
   const current = thread.value
@@ -425,6 +429,26 @@ const detailPending = computed(() => thread.value?.thread.authorityKind === 'v2_
   ? canvasQuery.pending.value || artifactQuery.pending.value || reflectionQuery.pending.value
   : thread.value?.thread.authorityKind === 'standalone' ? diagnosticQuery.pending.value || artifactQuery.pending.value || reflectionQuery.pending.value : false)
 const shellReady = computed(() => Boolean(thread.value))
+const threadRouteError = computed(() => threadQuery.error.value ?? userQuery.error.value ?? null)
+const threadDeepLinkState = computed(() => resolveLearnDeepLinkState({
+  pending: projectionPending.value,
+  hasRecord: shellReady.value,
+  error: threadRouteError.value,
+  invalidParam: invalidThreadId.value,
+}))
+const retryingThread = ref(false)
+async function retryThread() {
+  if (retryingThread.value) return
+  retryingThread.value = true
+  try {
+    const refreshes: Promise<unknown>[] = []
+    if (threadQuery.error.value) refreshes.push(threadQuery.refresh())
+    if (userQuery.error.value) refreshes.push(userQuery.refresh())
+    if (refreshes.length === 0) refreshes.push(threadQuery.refresh())
+    await Promise.all(refreshes)
+  }
+  finally { retryingThread.value = false }
+}
 const detailQueries = computed(() => thread.value?.thread.authorityKind === 'v2_mission' ? [canvasQuery, artifactQuery, reflectionQuery] : thread.value?.thread.authorityKind === 'standalone' ? [artifactQuery, reflectionQuery] : [])
 const detailFailure = computed(() => detailQueries.value.map(query => query.failure.value).find(Boolean) ?? null)
 function retryDetail() { for (const query of detailQueries.value) if (query.failure.value) void query.refresh() }
@@ -452,7 +476,7 @@ function activityRoute(activityId: string) {
 }
 const evidenceActivityId = computed(() => checkBound.value ? null : selectedHistory.value?.id ?? (showCurrent.value ? thread.value?.currentActivity?.id : null))
 const evidenceQuery = import.meta.client
-  ? useTeachingQuery(api.learnAdaptiveEvidence.getThreadActivityEvidence, computed(() => ({ threadId: threadId.value as never, activityId: evidenceActivityId.value ?? '' })), { enabled: computed(() => allowed.value && Boolean(thread.value && evidenceActivityId.value)) })
+  ? useTeachingQuery(api.learnAdaptiveEvidence.getThreadActivityEvidence, computed(() => ({ threadId: threadId.value as never, activityId: evidenceActivityId.value ?? '' })), { enabled: computed(() => threadDetailEnabled.value && Boolean(evidenceActivityId.value)), deepLinkRecovery: true })
   : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
 const evidence = computed(() => {
   const value = evidenceQuery.data.value
@@ -518,11 +542,22 @@ function goToday() { void router.push('/app/learn/today') }
       <NuxtLink v-if="fallbackRoute" :to="{ name: fallbackRoute.name, query: fallbackRoute.name === 'app-learn' ? { legacy: 'v2' } : {} }" data-testid="learn-adaptive-safe-destination" class="mt-4 inline-flex min-h-11 items-center text-primary underline">{{ fallbackRoute.label }}</NuxtLink>
       <NuxtLink v-else :to="{ name: 'index' }" data-testid="learn-adaptive-safe-destination" class="mt-4 inline-flex min-h-11 items-center text-primary underline">Open your folders for classic Voids</NuxtLink>
     </section>
-    <section v-else-if="projectionPending && !thread" class="mx-auto max-w-3xl p-6" aria-live="polite">Loading your Void…</section>
-    <section v-else-if="!shellReady" class="mx-auto max-w-3xl p-6" data-testid="learn-adaptive-thread-unavailable">
-      <p role="status">This Void is unavailable.</p>
-      <NuxtLink :to="safeDestination" data-testid="learn-adaptive-safe-destination" class="mt-4 inline-flex min-h-11 items-center text-primary underline">{{ safeDestinationLabel }}</NuxtLink>
-    </section>
+    <section v-else-if="threadDeepLinkState === 'loading'" class="mx-auto max-w-3xl p-6" aria-live="polite">Loading your Void…</section>
+    <LearnDeepLinkRecovery
+      v-else-if="threadDeepLinkState === 'error'"
+      mode="error"
+      :retrying="retryingThread"
+      data-testid="learn-adaptive-thread-error"
+      learn-link-test-id="learn-adaptive-safe-destination"
+      retry-test-id="learn-adaptive-thread-retry"
+      @retry="retryThread"
+    />
+    <LearnDeepLinkRecovery
+      v-else-if="threadDeepLinkState === 'unavailable'"
+      mode="unavailable"
+      data-testid="learn-adaptive-thread-unavailable"
+      learn-link-test-id="learn-adaptive-safe-destination"
+    />
     <div v-else-if="thread" :class="checkBound ? 'mx-auto w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-8' : 'mx-auto w-full max-w-3xl px-4 py-8 sm:px-6'" data-testid="learn-adaptive-thread-shell">
       <header>
         <p :class="checkBound ? 'font-inter text-xs font-medium text-muted-foreground' : 'text-xs font-medium uppercase tracking-wide text-primary'">{{ checkOpen ? 'Check' : 'Void' }} · {{ thread.thread.intent }}</p>
