@@ -54,10 +54,26 @@ export const LEARN_PHASE_E_POLICY_VERSIONS = Object.freeze({
 } as const)
 
 /**
- * Child-first ordered list of all 18 additive Phase E tables.
- * Verified by unit tests to match the union of the four Phase E storage manifests.
+ * Child-first ordered list of all 18 additive Phase E tables for bounded
+ * account deletion. Tables referencing Concept Identity rows (Learner Model
+ * events/projections, FSRS-7 clocks) strictly precede Concept Identity tables.
+ * Verified by unit tests to match the concatenation of the four Phase E storage manifests.
  */
 export const LEARN_PHASE_E_COLLECTIONS = Object.freeze([
+  // Learner Model (#474) — 4 tables (references learnConceptObservationLinks, learnConcepts, learnConceptCapabilities)
+  'learnLearnerModelEvents',
+  'learnLearnerModelPreferences',
+  'learnLearnerModelProjections',
+  'learnLearnerModelState',
+  // Mastery Ladder (#476) — 4 tables
+  'learnMasteryLadderDependencies',
+  'learnMasteryLadderAuditSlots',
+  'learnMasteryLadderDecisions',
+  'learnMasteryLadderRecords',
+  // FSRS-7 Review Clock (#475) — 3 tables (references learnConcepts, learnConceptCapabilities)
+  'learnReviewClockEvents',
+  'learnReviewClocks',
+  'learnReviewClockPolicies',
   // Concept Identity (#473) — 7 tables
   'learnConceptDependencies',
   'learnConceptObservationLinks',
@@ -66,20 +82,6 @@ export const LEARN_PHASE_E_COLLECTIONS = Object.freeze([
   'learnConceptCapabilities',
   'learnConceptRevisions',
   'learnConcepts',
-  // FSRS-7 Review Clock (#475) — 3 tables
-  'learnReviewClockEvents',
-  'learnReviewClocks',
-  'learnReviewClockPolicies',
-  // Mastery Ladder (#476) — 4 tables
-  'learnMasteryLadderDependencies',
-  'learnMasteryLadderAuditSlots',
-  'learnMasteryLadderDecisions',
-  'learnMasteryLadderRecords',
-  // Learner Model (#474) — 4 tables
-  'learnLearnerModelEvents',
-  'learnLearnerModelPreferences',
-  'learnLearnerModelProjections',
-  'learnLearnerModelState',
 ] as const)
 
 export type LearnPhaseECollection = typeof LEARN_PHASE_E_COLLECTIONS[number]

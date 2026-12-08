@@ -1248,7 +1248,14 @@ export async function getTreatmentCalibrationScoringInputInTx(
     })
     if (blueprint.status !== 'accepted' || learningVoid.status !== 'calibration') throw new Error('Blueprint is not in calibration')
     const objective = await ctx.db.get(args.objectiveId)
-    if (!objective || objective.userId !== args.tokenIdentifier || objective.blueprintRevisionId !== blueprint._id || !objective.assessmentContract || typeof objective.assessmentContract !== 'object') {
+    if (
+      !objective
+      || objective.userId !== args.tokenIdentifier
+      || objective.blueprintRevisionId !== blueprint._id
+      || !objective.assessmentContract
+      || typeof objective.assessmentContract !== 'object'
+      || objective.assessmentContract.version !== 'learn-v2.assessment.v1'
+    ) {
       throw new Error('Calibration objective not found')
     }
     const pins = await calibrationEvidence(ctx, args.tokenIdentifier, objective._id)

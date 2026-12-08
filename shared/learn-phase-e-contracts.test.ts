@@ -748,16 +748,25 @@ describe('Phase E storage manifests, LEARN_V2_CONTRACT, and inert post-commit se
     expect(validateLearnV2Contract(LEARN_V2_CONTRACT)).toEqual([])
 
     const combined = [
-      ...LEARN_CONCEPT_COLLECTIONS,
-      ...LEARN_REVIEW_CLOCK_COLLECTIONS,
-      ...LEARN_MASTERY_LADDER_COLLECTIONS,
       ...LEARN_LEARNER_MODEL_COLLECTIONS,
+      ...LEARN_MASTERY_LADDER_COLLECTIONS,
+      ...LEARN_REVIEW_CLOCK_COLLECTIONS,
+      ...LEARN_CONCEPT_COLLECTIONS,
     ]
     expect(combined).toHaveLength(18)
     expect(LEARN_PHASE_E_COLLECTIONS).toEqual(combined)
     expect(new Set(combined).size).toBe(18)
     for (const tableName of combined) {
       expect(isLearnPhaseECollection(tableName)).toBe(true)
+    }
+
+    // Cross-manifest child-first deletion order: Learner Model and Review Clock
+    // rows referencing Concept Identity tables strictly precede them.
+    const indexOf = (table: typeof LEARN_PHASE_E_COLLECTIONS[number]) => LEARN_PHASE_E_COLLECTIONS.indexOf(table)
+    for (const dependent of ['learnLearnerModelEvents', 'learnLearnerModelProjections', 'learnReviewClocks'] as const) {
+      for (const referenced of ['learnConceptObservationLinks', 'learnConceptCapabilities', 'learnConcepts'] as const) {
+        expect(indexOf(dependent), `${dependent} must precede ${referenced}`).toBeLessThan(indexOf(referenced))
+      }
     }
 
     const contractByName = new Map(LEARN_V2_CONTRACT.persistence.tables.map(item => [item.name, item]))

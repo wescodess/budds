@@ -3156,7 +3156,10 @@ export async function getSessionContentGenerationInputInTx(
     )
       throw new LearnSessionContentInputError("input_revision_conflict");
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
-    if (!objective?.assessmentContract)
+    if (
+      !objective?.assessmentContract
+      || (typeof objective.assessmentContract !== "string" && objective.assessmentContract.version !== "learn-v2.assessment.v1")
+    )
       throw new LearnSessionContentInputError("objective_rubric_unavailable");
     if (job.briefSnapshotId !== undefined && isPhaseDTeachingJobActive(input.session, job)) {
       const phaseDCtx = await loadPhaseDGenerationContextForOwner(ctx, args.tokenIdentifier, input, job);
@@ -3285,7 +3288,10 @@ export const getSessionContentGenerationInput = internalQuery({
     )
       throw new LearnSessionContentInputError("input_revision_conflict");
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
-    if (!objective?.assessmentContract)
+    if (
+      !objective?.assessmentContract
+      || (typeof objective.assessmentContract !== "string" && objective.assessmentContract.version !== "learn-v2.assessment.v1")
+    )
       throw new LearnSessionContentInputError("objective_rubric_unavailable");
     if (job.briefSnapshotId !== undefined && isPhaseDTeachingJobActive(input.session, job)) {
       const phaseDCtx = await loadPhaseDGenerationContextForOwner(ctx, args.tokenIdentifier, input, job);
