@@ -783,6 +783,11 @@ async function isCompletedPhaseDCanvasSessionValid(
     studyPlanRevision: Doc<'studyPlanRevisions'>
     studySession: Doc<'studySessions'>
     sessionContent: Doc<'sessionContent'>
+    preverified?: {
+      liveFolder?: boolean
+      planAuthority?: boolean
+      contentEvidenceReady?: boolean
+    }
   },
 ): Promise<boolean> {
   const {
@@ -792,27 +797,24 @@ async function isCompletedPhaseDCanvasSessionValid(
     studyPlanRevision,
     studySession,
     sessionContent,
+    preverified,
   } = args
   if (studySession.status !== 'completed') return false
   if (learningVoid.userId !== userId || learningVoid.status === 'archived' || learningVoid.status === 'failed') return false
   if (hasStoredPilotScope(learningVoid) && await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)) return false
-  if (!await getLiveFolder(ctx, userId, learningVoid.folderId)) return false
+  if (!preverified?.liveFolder && !await getLiveFolder(ctx, userId, learningVoid.folderId)) return false
   if (
     blueprintRevision.userId !== userId
     || blueprintRevision.learningVoidId !== learningVoid._id
     || blueprintRevision.status !== 'accepted'
+    || learningVoid.activeBlueprintRevisionId !== blueprintRevision._id
     || studyPlanRevision.blueprintRecordRevision !== blueprintRevision.recordRevision
   ) {
     return false
   }
-  try {
-    await requireActiveBlueprint(ctx, userId, learningVoid, blueprintRevision._id)
-  }
-  catch {
+  if (!preverified?.planAuthority && !await readLearnSessionPlanAuthority(ctx, userId, studySession, studyPlanRevision, studyPlan)) {
     return false
   }
-  const planAuthority = await readLearnSessionPlanAuthority(ctx, userId, studySession, studyPlanRevision, studyPlan)
-  if (!planAuthority) return false
   if (
     sessionContent.userId !== userId
     || sessionContent.status !== 'published'
@@ -827,12 +829,15 @@ async function isCompletedPhaseDCanvasSessionValid(
   }
   if (
     isProspectivePhaseDSession(studySession, sessionContent)
-    && sessionContent.contentVersion !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+    && (
+      sessionContent.contentVersion !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+      || (sessionContent.teachingAvailability !== undefined && sessionContent.teachingAvailability !== 't0_backed')
+    )
   ) {
     return false
   }
   if (
-    sessionContent.teachingAvailability !== 'teaching_only_t1_t2'
+    !preverified?.contentEvidenceReady
     && !await isLearnV2ContentEvidenceReady(ctx, userId, sessionContent, learningVoid._id, undefined, true)
   ) {
     return false
@@ -847,18 +852,33 @@ async function verifyPhaseDCanvasOpportunityAuthority(
     session: Doc<'studySessions'>
     content: Doc<'sessionContent'>
     opportunity: Doc<'learnAssessmentOpportunities'>
+    studyPlan: Doc<'studyPlans'>
+    studyPlanRevision: Doc<'studyPlanRevisions'>
     learningVoid: Doc<'learningVoids'>
     blueprint: Doc<'learnBlueprintRevisions'>
     objective: Doc<'learnObjectives'>
     phaseDTeaching: PhaseDCanvasTeachingProjection
   },
 ): Promise<boolean> {
-  const { session, content, opportunity, learningVoid, blueprint, objective, phaseDTeaching } = args
+  const {
+    session,
+    content,
+    opportunity,
+    studyPlan,
+    studyPlanRevision,
+    learningVoid,
+    blueprint,
+    objective,
+    phaseDTeaching,
+  } = args
   if (
     opportunity.purpose.kind !== 'independent_application'
     || opportunity.assessmentPins.kind !== 'session_application'
     || opportunity.contextPins.kind !== 'session'
     || !opportunity.contextPins.canvas
+    || opportunity.contextPins.studyPlanId !== studyPlan._id
+    || opportunity.contextPins.studyPlanRevisionId !== studyPlanRevision._id
+    || opportunity.contextPins.planRevision !== studyPlanRevision.revision
     || opportunity.pilotLearnerCancelledAt !== undefined
     || opportunity.evidenceStatus !== 'available'
     || opportunity.invalidatedAt !== undefined
@@ -934,16 +954,25 @@ async function verifyPhaseDCanvasOpportunityAuthority(
   if (opportunity.phase === 'test_open') {
     const now = Date.now()
     return opportunity.submissionId === undefined
+      && opportunity.authoritativeAttemptId === undefined
       && session.status === 'in_progress'
       && session.revision === opportunity.contextPins.sessionRevision
       && opportunity.operationalEligibility === 'eligible'
       && now >= opportunity.openAt
       && now < opportunity.closeAt
   }
+  const isScoredPhase = opportunity.phase === 'scored_pass' || opportunity.phase === 'scored_fail'
+  const isNonScoredSealedPhase = opportunity.phase === 'submitted_sealed'
+    || opportunity.phase === 'scoring_pending'
+    || opportunity.phase === 'retryable_failure'
+    || opportunity.phase === 'reconciliation_required'
   if (
-    !['submitted_sealed', 'scoring_pending', 'reconciliation_required', 'scored_pass', 'scored_fail'].includes(opportunity.phase)
+    (!isScoredPhase && !isNonScoredSealedPhase)
     || opportunity.submissionId === undefined
   ) {
+    return false
+  }
+  if (isNonScoredSealedPhase && opportunity.authoritativeAttemptId !== undefined) {
     return false
   }
   const submission = await ctx.db.get(opportunity.submissionId)
@@ -957,6 +986,7 @@ async function verifyPhaseDCanvasOpportunityAuthority(
     || submission.learningVoidId !== opportunity.learningVoidId
     || submission.blueprintRevisionId !== opportunity.blueprintRevisionId
     || submission.objectiveId !== opportunity.objectiveId
+    || submission.flow !== 'canvas'
     || submission.evidenceStatus !== 'available'
     || submission.invalidatedAt !== undefined
     || submission.contextPins.kind !== 'session'
@@ -970,30 +1000,50 @@ async function verifyPhaseDCanvasOpportunityAuthority(
     return false
   }
   const acceptedSessionRevision = submission.contextPins.sessionRevision
-  const revisionMatches = session.status === 'in_progress'
-    ? session.revision === acceptedSessionRevision && opportunity.contextPins.sessionRevision === acceptedSessionRevision
+  if (
+    canonicalPrivacyJson({ ...opportunity.contextPins, sessionRevision: acceptedSessionRevision })
+    !== canonicalPrivacyJson(submission.contextPins)
+  ) {
+    return false
+  }
+  const revisionMatches = isNonScoredSealedPhase
+    ? session.status === 'in_progress'
+      && session.revision === acceptedSessionRevision
+      && opportunity.contextPins.sessionRevision === acceptedSessionRevision
     : session.status === 'completed'
-      ? (session.revision === acceptedSessionRevision && opportunity.contextPins.sessionRevision === acceptedSessionRevision)
-        || (session.revision === acceptedSessionRevision + 1
-          && (opportunity.contextPins.sessionRevision === acceptedSessionRevision
-            || opportunity.contextPins.sessionRevision === session.revision))
-      : false
+      ? session.revision === acceptedSessionRevision + 1
+        && (opportunity.contextPins.sessionRevision === acceptedSessionRevision
+          || opportunity.contextPins.sessionRevision === session.revision)
+      : session.status === 'in_progress'
+        && session.revision === acceptedSessionRevision
+        && opportunity.contextPins.sessionRevision === acceptedSessionRevision
   if (!revisionMatches) return false
   if (!phaseDTeaching.formativeStage.applicationSealed || phaseDTeaching.applicationSubmissionId !== submission._id) {
     return false
   }
-  if (opportunity.phase === 'scored_pass' || opportunity.phase === 'scored_fail') {
+  if (isScoredPhase) {
     if (opportunity.authoritativeAttemptId === undefined) return false
     const attempt = await ctx.db.get(opportunity.authoritativeAttemptId)
     if (
       !attempt
       || attempt.userId !== userId
+      || attempt.kind !== 'independent_application'
       || attempt.submissionId !== submission._id
       || attempt.assessmentOpportunityId !== opportunity._id
       || attempt.studySessionId !== session._id
       || attempt.sessionContentId !== content._id
+      || attempt.studyPlanRevisionId !== opportunity.contextPins.studyPlanRevisionId
       || attempt.blueprintRevisionId !== opportunity.blueprintRevisionId
       || attempt.objectiveId !== opportunity.objectiveId
+      || attempt.acceptedAt !== submission.acceptedAt
+      || typeof attempt.scoreCommittedAt !== 'number'
+      || !Number.isFinite(attempt.scoreCommittedAt)
+      || attempt.scoreCommittedAt < submission.acceptedAt
+      || typeof attempt.serverScorePercent !== 'number'
+      || !Number.isFinite(attempt.serverScorePercent)
+      || attempt.serverScorePercent < 0
+      || attempt.serverScorePercent > 100
+      || (attempt.serverScorePercent >= 80) !== (opportunity.phase === 'scored_pass')
       || !isLegacyTeachingAllowed([attempt.teachingExecutionRef], { surface: 'canvas' })
       || !sameStoredTeachingRef(session.teachingExecutionRef, attempt.teachingExecutionRef)
       || hasStoredPilotScope(attempt) !== hasStoredPilotScope(opportunity)
@@ -2058,6 +2108,11 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
           studyPlanRevision: plan,
           studySession: session,
           sessionContent: content,
+          preverified: {
+            liveFolder: true,
+            planAuthority: true,
+            contentEvidenceReady: content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION && contentEvidenceReady,
+          },
         })) {
           continuationBlocked = true
         }
@@ -2659,6 +2714,7 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   let continuationBlocked = false
   let phaseDScopeRecords: {
     planRev: Doc<'studyPlanRevisions'>
+    stablePlan: Doc<'studyPlans'>
     learningVoid: Doc<'learningVoids'>
     blueprint: Doc<'learnBlueprintRevisions'>
     objective: Doc<'learnObjectives'>
@@ -2667,6 +2723,7 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
     phaseDCanvasEnabled
     && !isMeasurementOnlyPurpose(opportunity.purpose.kind)
   ) {
+    ctx = measurementReadContext(ctx, userId)
     const planRev = await ctx.db.get(session.studyPlanRevisionId)
     const stablePlan = planRev ? await ctx.db.get(planRev.studyPlanId) : null
     const learningVoid = await ctx.db.get(opportunity.learningVoidId)
@@ -2676,7 +2733,7 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
       || planRev.userId !== userId || stablePlan.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId || objective.userId !== userId) {
       return null
     }
-    phaseDScopeRecords = { planRev, learningVoid, blueprint, objective }
+    phaseDScopeRecords = { planRev, stablePlan, learningVoid, blueprint, objective }
     if (session.status === 'ready') {
       const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
         flow: 'canvas',
@@ -2713,6 +2770,9 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
         studyPlanRevision: planRev,
         studySession: session,
         sessionContent: content,
+        preverified: allowed && !paused && isPhaseDAssessmentSession
+          ? { contentEvidenceReady: true }
+          : undefined,
       })) {
         continuationBlocked = true
       }
@@ -2764,6 +2824,8 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
         session,
         content,
         opportunity,
+        studyPlan: phaseDScopeRecords.stablePlan,
+        studyPlanRevision: phaseDScopeRecords.planRev,
         learningVoid: phaseDScopeRecords.learningVoid,
         blueprint: phaseDScopeRecords.blueprint,
         objective: phaseDScopeRecords.objective,
@@ -2781,6 +2843,8 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   const awaitingStart = startReason === null
   const delivered = !admissionDenied && !phaseDProjectionFailed && assessment?.status === 'delivered' && assessment.responseSpec.kind === 'bounded_rubric' ? assessment : null
   const state = options.includeSavedResponse !== false && allowed && !admissionDenied && !phaseDProjectionFailed
+    && (!isOrdinaryPhaseDCanvasAssessment || phaseDAssessmentVerified)
+    && !(isPhaseDAssessmentSession && paused)
     ? await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id }) : null
   const work = state?.status === 'available' ? state.work : null
   const payload = work?.body.bodyAvailability === 'available' ? work.body.payload : null
