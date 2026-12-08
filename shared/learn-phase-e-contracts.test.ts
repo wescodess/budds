@@ -333,6 +333,53 @@ describe('Concept Identity contract (#473)', () => {
       state: 'approved' as const,
       relation: 'exact' as const,
     }).authority).toBe('learner_correction')
+
+    // Contradictory non-approved (state, authority) pairs are rejected across all states.
+    const validSuggestionPayload = {
+      modelVersion: 'model.v1',
+      policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+      inputDigest: DIGEST_A,
+      definitionDigest: DIGEST_B,
+      demandDigest: DIGEST_C,
+      confidence: 0.72,
+    }
+    for (const invalidState of ['rejected', 'disputed', 'revoked'] as const) {
+      expect(() => validateConceptMapping({
+        ...baseMapping,
+        state: invalidState,
+        authority: 'model_suggestion',
+        modelSuggestion: validSuggestionPayload,
+      })).toThrow()
+    }
+    for (const invalidState of ['suggested', 'rejected', 'disputed', 'revoked'] as const) {
+      expect(() => validateConceptMapping({
+        ...baseMapping,
+        state: invalidState,
+        authority: 'learner_approval',
+      })).toThrow()
+      expect(() => validateConceptMapping({
+        ...validClone,
+        state: invalidState,
+        authority: 'clone_inheritance',
+      })).toThrow()
+    }
+    expect(() => validateConceptMapping({
+      ...baseMapping,
+      state: 'suggested',
+      authority: 'learner_revocation',
+    })).toThrow()
+    expect(() => validateConceptMapping({
+      ...baseMapping,
+      state: 'disputed',
+      authority: 'learner_rejection',
+    })).toThrow()
+
+    // Valid non-approved (state, authority) pairs pass.
+    expect(validateConceptMapping({ ...baseMapping, state: 'rejected', authority: 'learner_rejection' }).state).toBe('rejected')
+    expect(validateConceptMapping({ ...baseMapping, state: 'disputed', authority: 'learner_dispute' }).state).toBe('disputed')
+    expect(validateConceptMapping({ ...baseMapping, state: 'disputed', authority: 'system_invalidation' }).state).toBe('disputed')
+    expect(validateConceptMapping({ ...baseMapping, state: 'revoked', authority: 'learner_revocation' }).state).toBe('revoked')
+    expect(validateConceptMapping({ ...baseMapping, state: 'revoked', authority: 'system_invalidation' }).state).toBe('revoked')
   })
 
   test('admits only approved exact T0-backed unassisted clean-case observations', () => {

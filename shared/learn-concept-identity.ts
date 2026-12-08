@@ -255,6 +255,16 @@ export function canonicalizeCapabilityContract(input: LearnCapabilityContractInp
   }
 }
 
+const ALLOWED_AUTHORITIES_BY_MAPPING_STATE: Readonly<
+  Record<LearnConceptMappingState, readonly LearnConceptMappingAuthority[]>
+> = Object.freeze({
+  suggested: Object.freeze(['model_suggestion'] as const),
+  approved: Object.freeze(['clone_inheritance', 'learner_approval', 'learner_correction'] as const),
+  rejected: Object.freeze(['learner_rejection', 'learner_correction'] as const),
+  disputed: Object.freeze(['learner_dispute', 'system_invalidation'] as const),
+  revoked: Object.freeze(['learner_revocation', 'system_invalidation', 'learner_correction'] as const),
+})
+
 export const learnConceptMappingInputSchema = z.strictObject({
   policyVersion: z.literal(LEARN_CONCEPT_MAPPING_POLICY_VERSION),
   subjectKind: learnConceptSubjectKindSchema,
@@ -290,20 +300,15 @@ export const learnConceptMappingInputSchema = z.strictObject({
   }).optional(),
   equivalenceBasis: boundedTextSchema(LEARN_CONCEPT_IDENTITY_LIMITS.maxReasonCodeUnits).optional(),
 }).superRefine((value, ctx) => {
-  const approvedAuthorities = new Set<LearnConceptMappingAuthority>([
-    'clone_inheritance',
-    'learner_approval',
-    'learner_correction',
-  ])
-
-  // #473: Only clone inheritance or explicit learner approval/correction may hold state 'approved'.
-  if (value.state === 'approved' && !approvedAuthorities.has(value.authority)) {
+  // #473: Enforce valid (state, authority) pairs across every mapping decision state.
+  const allowedAuthorities = ALLOWED_AUTHORITIES_BY_MAPPING_STATE[value.state]
+  if (!allowedAuthorities.includes(value.authority)) {
     ctx.addIssue({
       code: 'custom',
       path: ['authority'],
-      message: value.authority === 'model_suggestion'
+      message: value.state === 'approved' && value.authority === 'model_suggestion'
         ? 'Model suggestions cannot auto-approve concept mappings'
-        : `Authority "${value.authority}" cannot approve concept mappings`,
+        : `Authority "${value.authority}" is not permitted for mapping state "${value.state}"`,
     })
   }
   if (value.authority === 'model_suggestion' && !value.modelSuggestion) {
