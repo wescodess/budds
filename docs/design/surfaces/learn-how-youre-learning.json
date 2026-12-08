@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "kind": "html",
+  "file": "docs/design/learn-how-youre-learning/approved.html",
+  "notes": "Approved design \"Concept 2 — Split Notebook (Index + Reading Desk)\" for #477 (round 1 of the gate, merged in PR #771). An html surface loads one static file without scripting clicks, so the single case captures the initial populated Split Notebook view (Enzyme kinetics — Retained, with the left Demonstrated knowledge / Adaptation & controls index and right reading desk) across dark and light themes at desktop (1280x832) and phone (390x844) viewports. The same self-contained file also includes interactive toggles for Unavailable & sparse states (Check open, Disputed, Source removed, Unknown / No T0 source), additional populated concepts (Needs review, Independent, Practising / Sparse, Stale / Text purged), Layer 2 Support Budds noticed, Layer 3 Preferences & Learner Model controls, and inline consequence strips; those interactive states will be captured individually by the route-based build surface harness. Synthetic copy only, with no learner data, held-out keys, private rubrics, or sibling forms. The dashed preview-only control bar above the app shell is not product UI. Fill separation compares the evidence summary card with the page.",
+  "themes": [
+    "dark",
+    "light"
+  ],
+  "viewports": [
+    {
+      "width": 1280,
+      "height": 832
+    },
+    {
+      "width": 390,
+      "height": 844
+    }
+  ],
+  "readySelector": "body[data-mode=populated] main.c2-shell [data-c2-pane=enzyme].is-active",
+  "contentSelector": "main.c2-shell",
+  "requiredFonts": [
+    "DM Sans",
+    "Inter"
+  ],
+  "surfaceSeparation": [
+    {
+      "selectors": [
+        "[data-c2-pane=enzyme] .card-flat",
+        "body"
+      ],
+      "minContrast": 1.06
+    }
+  ],
+  "cases": [
+    {
+      "kind": "concept",
+      "state": "populated"
+    }
+  ]
+}
