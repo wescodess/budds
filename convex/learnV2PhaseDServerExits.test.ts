@@ -8,8 +8,11 @@ import type { GenerateParams, GenerateResponse } from '../server/utils/ai-gatewa
 import type { retrieveLearnV2TargetedFolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 import {
   LEARN_RICH_CONTENT_VERSION,
+  canonicalLearnRichContentText,
   type LearnRichContentBody,
 } from '../shared/learn-rich-content'
+import { loadReadyCanvas } from './learnAdaptiveCanvas'
+import { createResponsePrivacyReadContext, propagatesResponseReadBudget } from './lib/learnV2PrivacyReadContext'
 import {
   LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
   LEARN_V2_FORMATIVE_PRACTICE_VERSION,
@@ -21,6 +24,7 @@ import {
   type LearnV2RemediationRepairStrategy,
   type LearnV2TeachingPurpose,
 } from '../shared/learn-v2-learner-brief'
+import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_V2_MASTERY_TRANSITION_VERSION } from '../shared/learn-v2-mastery'
 import {
   LEARN_V2_PRIOR_INSTRUCTION_PIN_VERSION,
@@ -5622,6 +5626,988 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
     expect(offToday.status === 'ready' && 'sessionStatus' in offToday ? offToday.sessionStatus : undefined).toBeUndefined()
     }
     finally {
+      scorerSpy.mockRestore()
+    }
+  })
+
+  test('Full Canvas Phase D lifecycle through getCanvas: openIndependentApplication, deliverOpportunityAssistance, acceptMasterySubmission, scoreMasterySubmission (pass & fail), teach_back_guide, post-seal revocations, and default-off zero-extra-read parity', async () => {
+    const savedManifest = structuredClone(ADAPTIVE_V2_PILOT_MANIFEST)
+    const scorerDef = {
+      configurationId: 'd15.canvas.lifecycle.scorer.v1',
+      configurationVersion: 'd15.canvas.lifecycle.scorer.v1',
+      kind: 'legacy_baseline' as const,
+      requestedModel: 'openai/gpt-4o-mini',
+      endpoint: null,
+      identity: {
+        mappingVersion: 'd15.canvas.identity.v1',
+        canonicalModel: 'openai/gpt-4o-mini',
+        family: 'gpt-4o',
+        snapshotAssurance: 'documented_snapshot' as const,
+        verifiedReturnedModels: ['openai/gpt-4o-mini'],
+      },
+    }
+    const sealedScorer = await sealLearnScorerConfiguration(scorerDef)
+    const scorerRegistry = await createLearnScorerRegistry({
+      epoch: 'd15.canvas.epoch.v1',
+      configurations: [{ definition: scorerDef, expectedDigest: sealedScorer.binding.configurationDigest }],
+      legacyAllowlist: [scorerDef.configurationId],
+      prospectiveConfigurationId: null,
+    })
+    const scorerSpy = vi.spyOn(measurementScorerInventory, 'getLearnMeasurementScorer').mockResolvedValue({
+      registry: scorerRegistry,
+      saved: sealedScorer,
+    })
+    const runCanvasPhaseDLifecycle = async (options: {
+      awarded: boolean
+      tag: string
+      useAssistance: boolean
+      richMultiLinePrompt?: boolean
+    }) => {
+      setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: false })
+      const seeded = await seedSharedPhaseDGraph({
+        sessionStatus: 'ready',
+        objectiveAMastery: 'independent',
+      })
+      const { t, owner, ids } = seeded
+
+      await t.run(async (ctx) => {
+        await ctx.db.patch(ids.contentId, { providerModel: 'openai/gpt-4o-mini' })
+        const blocks = await ctx.db.query('sessionContentBlocks')
+          .withIndex('by_userId_and_sessionContentId_and_order', q =>
+            q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', ids.contentId))
+          .take(16)
+        const appBlock = blocks.find(b => b.surfaceRole === 'independent_application_prompt')!
+        const workedBlock = blocks.find(b => b.surfaceRole === 'worked_example_body')!
+        let appContent = appBlock.content!
+        if (options.richMultiLinePrompt) {
+          const richAppBody = makeMarkdownBody(
+            [
+              `Independent application (${CANARY_APPLICATION_PROMPT}): analyze two coupled lab carts moving along a frictionless horizontal track with no net external horizontal impulse.`,
+              '',
+              'Paragraph two explains the complete boundary conditions, initial velocities, mass ratios, and conservation invariants across multiple lines so the prompt exceeds one thousand characters and includes structured markdown formatting.',
+              '',
+              '```ts',
+              'function combineMomentum<T extends number>(m1: T, v1: T, m2: T, v2: T): number {',
+              '  return (m1 * v1 + m2 * v2) / (m1 + m2)',
+              '}',
+              '```',
+              '',
+              `Extended scenario details: ${'Explain every step of isolating the closed system, verifying zero net external impulse over the contact interval, summing initial vector momenta, and dividing by combined mass to determine post-collision velocity. '.repeat(4)}`,
+            ].join('\n'),
+            [8],
+          )
+          appContent = canonicalLearnRichContentText(richAppBody)
+          expect(appContent.length).toBeGreaterThan(1000)
+          expect(appContent).toContain('\n\n')
+          expect(appContent).toContain('<T extends number>')
+          await ctx.db.patch(appBlock._id, {
+            content: appContent,
+            richBodyJson: JSON.stringify(richAppBody),
+            canonicalTextDigest: sha256LearnDigest(appContent),
+          })
+        }
+        const caseAlias = appBlock.caseAlias ?? `case_app_canvas_${options.tag}`
+        if (!appBlock.caseAlias) {
+          await ctx.db.patch(appBlock._id, { caseAlias })
+        }
+        const catalogs = await ctx.db.query('learnAssessmentCatalogs').collect()
+        const fpA = await normalizedInstructionalCaseFingerprints(workedBlock.content!, workedBlock.content!)
+        const fpB = await normalizedInstructionalCaseFingerprints(appContent, appContent)
+        const caseBId = await ctx.db.insert('learnAssessmentCases', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: BASE_NOW,
+          caseKey: caseAlias,
+          scenarioFingerprint: fpB.scenarioFingerprint,
+          solutionFingerprint: fpB.solutionFingerprint,
+          identityPolicyVersion: 'learn-v2.case-identity.v1',
+          usageClass: 'unknown',
+        })
+        const validationId = await ctx.db.insert('learnMeasurementValidations', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          learningVoidId: ids.voidId,
+          blueprintRevisionId: ids.blueprintRevisionId,
+          objectiveId: ids.targetObjectiveId,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: STANDARD_RUBRIC.version,
+          assessmentContractDigest: sha256LearnDigest(STANDARD_RUBRIC),
+          depth: 'working',
+          subject: { kind: 'case', caseId: caseBId },
+          subjectRevision: 1,
+          subjectDigest: fpB.scenarioFingerprint,
+          check: 'same_case_novelty',
+          decision: 'pass',
+          reasonCode: 'novel_verified',
+          validatorVersion: 'novelty-verifier.v1',
+          validatorModel: null,
+          promptVersion: 'novelty-prompt.v1',
+          harnessArtifactDigest: fpB.solutionFingerprint,
+          comparedCatalogRevision: 1,
+          corpusDigest: fpA.scenarioFingerprint,
+          coverageWatermark: catalogs[0]!.historyCoverageWatermark ?? 'wm:d15:v1',
+          evidenceStatus: 'available',
+          createdAt: BASE_NOW,
+        })
+        await ctx.db.patch(caseBId, { identityValidationId: validationId, usageClass: 'instructional' })
+      })
+
+      // 1. Attach Canvas on ready session -> getCanvas returns ready with schema-valid teachingProjection and zero leaks.
+      const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+        studySessionId: ids.sessionId,
+        expectedSessionRevision: 1,
+        idempotencyKey: `d15-canvas-attach-${options.tag}-0001`,
+      })
+      expect(attached.kind).toBe('attached')
+      if (attached.kind !== 'attached') throw new Error('Expected Canvas attach')
+
+      const canvasReady = await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
+      expect(canvasReady?.status).toBe('ready')
+      expect(canvasReady?.responsePrompt).toBeNull()
+      const parsedReady = learnCanvasTeachingProjectionSchema.parse(canvasReady?.teachingProjection)
+      expect(parsedReady.status).toBe('available')
+      expect(JSON.stringify(canvasReady)).not.toContain(CANARY_APPLICATION_PROMPT)
+
+      // 2. Start session + complete pre-application formative stages on Canvas.
+      setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: true, delivery: true, scoring: true })
+      const started = await owner.mutation(api.learnV2SessionContent.startStudySession, {
+        studySessionId: ids.sessionId,
+        expectedSessionRevision: 1,
+        expectedContentRevision: 1,
+        idempotencyKey: `d15-canvas-start-${options.tag}-0001`,
+      })
+      expect(started).toMatchObject({ status: 'in_progress' })
+
+      for (const [stage, slotId, text] of [
+        ['retrieval', ids.slotIds.retrieval, 'Impulse transfers momentum across a contact interval.'],
+        ['prediction', ids.slotIds.prediction, 'Total momentum stays constant without external net force.'],
+        ['practice', ids.slotIds.practice, 'Divide total momentum by total mass to solve coupled speed.'],
+      ] as const) {
+        const accepted = await owner.mutation(api.learnV2Responses.acceptResponse, {
+          version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+          idempotencyKey: `d15-canvas-${options.tag}-${stage}-accept-0001`,
+          response: {
+            target: { responseSlotId: slotId },
+            expectedRevision: 1,
+            payload: { kind: 'text', text },
+          },
+        })
+        expect(accepted).toMatchObject({ kind: 'accepted', revision: 2 })
+        const granted = await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+          version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+          idempotencyKey: `d15-canvas-${options.tag}-${stage}-grant-0001`,
+          responseSlotId: slotId,
+          expectedSlotRevision: 2,
+          flow: 'canvas',
+        })
+        expect(granted.status).toBe('granted')
+      }
+
+      // 3. Open independent application on Canvas -> getCanvas returns non-null with teachingProjection,
+      //    test_open withholding intact, and independent_application_prompt NEVER leaked in getCanvas!
+      const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+        version: LEARN_V2_OPEN_APPLICATION_VERSION,
+        idempotencyKey: `d15-canvas-open-${options.tag}-0001`,
+        studySessionId: ids.sessionId,
+        expectedSessionRevision: 2,
+        expectedContentRevision: 1,
+        teachingEpisodeId: `episode:${ids.sessionId}:1`,
+        candidateCaseRef: `case:${ids.contentId}:1`,
+        flow: 'canvas',
+      })
+      expect(opened.status).toBe('opened')
+      if (opened.status !== 'opened') throw new Error('Expected opened Canvas application')
+
+      const [canvasOpened, grantedPrompt] = await Promise.all([
+        owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId }),
+        owner.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+          studySessionId: ids.sessionId,
+          assessmentOpportunityId: opened.assessmentOpportunityId,
+          flow: 'canvas',
+        }),
+      ])
+      expect(canvasOpened).not.toBeNull()
+      expect(canvasOpened?.status).toBe('started')
+      expect(canvasOpened?.responsePrompt).toBeNull()
+      expect(canvasOpened?.activity.primitive).toBeNull()
+      expect(canvasOpened?.savedResponse).toBeNull()
+      expect(canvasOpened?.assessment?.assessmentOpportunityId).toBe(opened.assessmentOpportunityId)
+      expect(canvasOpened?.assessment?.phase).toBe('test_open')
+      expect(canvasOpened?.assessment?.assessmentPurpose).toBeUndefined()
+      const parsedOpened = learnCanvasTeachingProjectionSchema.parse(canvasOpened?.teachingProjection)
+      expect(parsedOpened.status).toBe('available')
+      if (parsedOpened.status !== 'available') throw new Error('Expected available opened Canvas projection')
+      expect(parsedOpened.surfaces.map(s => s.role)).toEqual(['teach_back_prompt'])
+      expect(parsedOpened.withheldSurfaces.some(w => w.role === 'worked_example_body' && w.reasonCode === 'test_open')).toBe(true)
+      expect(parsedOpened.withheldSurfaces.some(w => w.role === 'explanation_body' && w.reasonCode === 'test_open')).toBe(true)
+      expect(parsedOpened.withheldSurfaces.some(w => w.role === 'practice_guide' && w.reasonCode === 'test_open')).toBe(true)
+      expect(parsedOpened.withheldSurfaces.some(w => w.role === 'independent_application_prompt')).toBe(true)
+      const openedSerialized = JSON.stringify(canvasOpened)
+      for (const canary of [
+        CANARY_APPLICATION_PROMPT,
+        CANARY_WORKED_T2,
+        CANARY_EXPLANATION_PROSE,
+        CANARY_PRACTICE_GUIDE,
+        CANARY_TEACH_BACK_GUIDE,
+      ]) {
+        expect(openedSerialized).not.toContain(canary)
+      }
+      expect(grantedPrompt).toMatchObject({ status: 'available', assistanceState: 'unassisted' })
+      if (grantedPrompt.status === 'available') {
+        expect(grantedPrompt.prompt).toContain(CANARY_APPLICATION_PROMPT)
+      }
+
+      // 4. Optional assistance -> deliverOpportunityAssistance re-releases worked_example_body through getCanvas while still NOT leaking independent_application_prompt!
+      let expectedAppRevision = 1
+      if (options.useAssistance) {
+        const helped = await owner.mutation(api.learnV2Mastery.deliverOpportunityAssistance, {
+          version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
+          idempotencyKey: `d15-canvas-help-${options.tag}-0001`,
+          studySessionId: ids.sessionId,
+          expectedSessionRevision: 3,
+          assessmentOpportunityId: opened.assessmentOpportunityId,
+          supportKind: 'worked_example',
+          flow: 'canvas',
+        })
+        expect(helped.status).toBe('delivered')
+        expectedAppRevision = 2
+
+        const canvasAssisted = await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
+        expect(canvasAssisted).not.toBeNull()
+        expect(canvasAssisted?.status).toBe('started')
+        expect(canvasAssisted?.session.revision).toBe(4)
+        expect(canvasAssisted?.responsePrompt).toBeNull()
+        expect(canvasAssisted?.activity.primitive).toBeNull()
+        const parsedAssisted = learnCanvasTeachingProjectionSchema.parse(canvasAssisted?.teachingProjection)
+        expect(parsedAssisted.status).toBe('available')
+        if (parsedAssisted.status !== 'available') throw new Error('Expected available assisted Canvas projection')
+        expect(parsedAssisted.surfaces.some(s => s.role === 'worked_example_body')).toBe(true)
+        expect(JSON.stringify(parsedAssisted)).toContain(CANARY_WORKED_T2)
+        expect(JSON.stringify(canvasAssisted)).not.toContain(CANARY_APPLICATION_PROMPT)
+        expect(JSON.stringify(canvasAssisted)).not.toContain(CANARY_TEACH_BACK_GUIDE)
+      }
+
+      // 5. Seal atomic final bundle (teachBack + application) -> getCanvas reflects submitted_sealed!
+      const sealed = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+        submission: {
+          version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+          idempotencyKey: `d15-canvas-seal-${options.tag}-0001`,
+          teachBack: {
+            target: { responseSlotId: ids.slotIds.teach_back },
+            expectedRevision: 1,
+            payload: { kind: 'text', text: 'Zero net external impulse keeps total momentum invariant.' },
+          },
+          application: {
+            target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+            expectedRevision: expectedAppRevision,
+            payload: { kind: 'text', text: 'Divide combined initial momentum by combined mass to compute final velocity.' },
+            confidence: 4,
+          },
+        },
+      })
+      expect(sealed).toMatchObject({ kind: 'accepted', phase: 'submitted_sealed' })
+      if (sealed.kind !== 'accepted') throw new Error('Expected accepted Canvas final bundle')
+
+      const canvasSubmitted = await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
+      expect(canvasSubmitted).not.toBeNull()
+      expect(canvasSubmitted?.status).toBe('submitted')
+      expect(canvasSubmitted?.assessment?.phase).toBe('submitted_sealed')
+      expect(canvasSubmitted?.responsePrompt).toBeNull()
+      expect(canvasSubmitted?.activity.primitive).toBeNull()
+      const parsedSubmitted = learnCanvasTeachingProjectionSchema.parse(canvasSubmitted?.teachingProjection)
+      expect(parsedSubmitted.status).toBe('available')
+      if (parsedSubmitted.status !== 'available') throw new Error('Expected available submitted Canvas projection')
+      expect(parsedSubmitted.stageState.applicationSealed).toBe(true)
+      expect(parsedSubmitted.stageState.applicationSubmissionId).toBe(sealed.submissionId)
+      expect(JSON.stringify(canvasSubmitted)).not.toContain(CANARY_APPLICATION_PROMPT)
+
+      // 5b. Verify retryable_failure sealed phase and premature-completed rejection before scoring.
+      if (options.tag === 'pass') {
+        const preScoreState = await t.run(async (ctx) => {
+          const [sessionRow, oppRow] = await Promise.all([
+            ctx.db.get(ids.sessionId),
+            ctx.db.get(opened.assessmentOpportunityId),
+          ])
+          return { sessionRow, oppRow }
+        })
+        const acceptedSessionRev = preScoreState.sessionRow!.revision
+
+        // P1-1: Valid sealed retryable_failure returns status 'submitted' with post-seal teachingProjection intact.
+        await t.run(ctx => ctx.db.patch(opened.assessmentOpportunityId, { phase: 'retryable_failure' }))
+        const canvasRetryable = await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
+        expect(canvasRetryable).not.toBeNull()
+        expect(canvasRetryable?.status).toBe('submitted')
+        expect(canvasRetryable?.assessment?.phase).toBe('retryable_failure')
+        expect(canvasRetryable?.responsePrompt).toBeNull()
+        expect(canvasRetryable?.activity.primitive).toBeNull()
+        const parsedRetryable = learnCanvasTeachingProjectionSchema.parse(canvasRetryable?.teachingProjection)
+        expect(parsedRetryable.status).toBe('available')
+        if (parsedRetryable.status !== 'available') throw new Error('Expected available retryable_failure Canvas projection')
+        expect(parsedRetryable.stageState.applicationSealed).toBe(true)
+        expect(parsedRetryable.stageState.applicationSubmissionId).toBe(sealed.submissionId)
+        expect(JSON.stringify(canvasRetryable)).not.toContain(CANARY_APPLICATION_PROMPT)
+
+        // P1-2: Premature completed session in non-scored sealed phases MUST fail closed.
+        await t.run(ctx => ctx.db.patch(ids.sessionId, { status: 'completed', revision: acceptedSessionRev + 1 }))
+        const prematureRetryable = await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
+        expect(prematureRetryable?.status).toBe('blocked')
+        expect(prematureRetryable?.phaseDTeaching).toBeUndefined()
+        expect(prematureRetryable?.teachingProjection).toBeUndefined()
+
+        await t.run(ctx => ctx.db.patch(opened.assessmentOpportunityId, { phase: 'submitted_sealed' }))
+        const prematureSealed = await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
+        expect(prematureSealed?.status).toBe('blocked')
+        expect(prematureSealed?.phaseDTeaching).toBeUndefined()
+        expect(prematureSealed?.teachingProjection).toBeUndefined()
+
+        await t.run(ctx => ctx.db.patch(ids.sessionId, { status: 'completed', revision: acceptedSessionRev }))
+        const prematureSealedSameRev = await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
+        expect(prematureSealedSameRev?.status).toBe('blocked')
+        expect(prematureSealedSameRev?.phaseDTeaching).toBeUndefined()
+        expect(prematureSealedSameRev?.teachingProjection).toBeUndefined()
+
+        // Restore valid submitted_sealed in_progress state before scoring.
+        await t.run(async (ctx) => {
+          await ctx.db.patch(ids.sessionId, { status: 'in_progress', revision: acceptedSessionRev })
+          await ctx.db.patch(opened.assessmentOpportunityId, { phase: preScoreState.oppRow!.phase })
+        })
+      }
+
+      // 6. Score sealed submission via real scoreMasterySubmission action -> transitions opportunity to scored_pass/scored_fail and session to completed (session.revision + 1)!
+      flags.generateCompletionMock.mockResolvedValueOnce({
+        id: `gen-d15-canvas-${options.tag}`,
+        model: 'openai/gpt-4o-mini',
+        choices: [{
+          message: {
+            role: 'assistant',
+            content: JSON.stringify({
+              criterionResults: [
+                { key: 'accuracy', awarded: options.awarded },
+                { key: 'application', awarded: options.awarded },
+              ],
+              misconceptionTags: [],
+            }),
+          },
+          finish_reason: 'stop',
+        }],
+        scoringProvenance: {
+          requestedModel: 'openai/gpt-4o-mini',
+          selectedModel: 'openai/gpt-4o-mini',
+          servingProvider: 'openai',
+          upstreamRequestId: `req-d15-canvas-${options.tag}`,
+          endpoint: null,
+          revision: null,
+          fingerprint: `fp-d15-canvas-${options.tag}`,
+          finishReason: 'stop',
+          refused: false,
+          errored: false,
+          metadataValid: true,
+          attemptCount: 1,
+          attempts: [{ model: 'openai/gpt-4o-mini', provider: 'openai', status: 200 }],
+          pipelineTypes: [],
+          strategy: 'direct',
+        },
+      } as unknown as GenerateResponse)
+
+      const scored = await owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: LEARN_V2_PUBLIC_API_VERSION,
+        submissionId: sealed.submissionId,
+        idempotencyKey: `d15-canvas-score-${options.tag}-0001`,
+      })
+      expect(scored.status).toBe('scored')
+      if (scored.status !== 'scored') throw new Error(`Expected scored result, got ${JSON.stringify(scored)}`)
+
+      // Verify real DB state: session is completed with revision incremented past opportunity acceptance pin!
+      const completedState = await t.run(async (ctx) => {
+        const [sessionRow, oppRow, contentRow] = await Promise.all([
+          ctx.db.get(ids.sessionId),
+          ctx.db.get(opened.assessmentOpportunityId),
+          ctx.db.get(ids.contentId),
+        ])
+        return { sessionRow, oppRow, contentRow }
+      })
+      expect(completedState.sessionRow?.status).toBe('completed')
+      expect(completedState.sessionRow?.canvasColdCheckId).toBeUndefined()
+      expect(completedState.contentRow?.assessmentOpportunityId).toBeUndefined()
+      expect(completedState.oppRow?.phase).toBe(options.awarded ? 'scored_pass' : 'scored_fail')
+      expect(completedState.oppRow?.contextPins.kind === 'session'
+        && completedState.sessionRow?.revision === completedState.oppRow.contextPins.sessionRevision + 1).toBe(true)
+
+      // 7. Deliver post-seal teach_back feedback on Canvas -> getCanvas on completed session returns non-null with post-seal teachingProjection & teach_back_guide!
+      const tbGranted = await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+        version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+        idempotencyKey: `d15-canvas-tb-grant-${options.tag}-0001`,
+        responseSlotId: ids.slotIds.teach_back,
+        expectedSlotRevision: 2,
+        flow: 'canvas',
+      })
+      expect(tbGranted.status).toBe('granted')
+
+      const canvasCompleted = await owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attached.threadId })
+      expect(canvasCompleted).not.toBeNull()
+      expect(canvasCompleted?.status).toBe('feedback')
+      expect(canvasCompleted?.assessment?.phase).toBe(options.awarded ? 'scored_pass' : 'scored_fail')
+      expect(canvasCompleted?.responsePrompt).toBeNull()
+      expect(canvasCompleted?.activity.primitive).toBeNull()
+      expect(canvasCompleted?.phaseDTeaching).toBeDefined()
+      const parsedCompleted = learnCanvasTeachingProjectionSchema.parse(canvasCompleted?.teachingProjection)
+      expect(parsedCompleted.status).toBe('available')
+      if (parsedCompleted.status !== 'available') throw new Error('Expected available completed Canvas projection')
+      expect(parsedCompleted.stageState.applicationSealed).toBe(true)
+      expect(parsedCompleted.stageState.applicationSubmissionId).toBe(sealed.submissionId)
+      expect(parsedCompleted.surfaces.some(s => s.role === 'teach_back_guide')).toBe(true)
+      expect(JSON.stringify(parsedCompleted)).toContain(CANARY_TEACH_BACK_GUIDE)
+      expect(JSON.stringify(canvasCompleted)).not.toContain(CANARY_APPLICATION_PROMPT)
+
+      const teachBackSlot = await t.run(ctx => ctx.db.get(ids.slotIds.teach_back))
+      return {
+        t,
+        owner,
+        ids,
+        threadId: attached.threadId,
+        opportunityId: opened.assessmentOpportunityId,
+        submissionId: sealed.submissionId,
+        attemptId: completedState.oppRow!.authoritativeAttemptId!,
+        teachBackSubmissionId: teachBackSlot!.submissionId!,
+      }
+    }
+
+    try {
+      vi.stubEnv('LEARN_ADAPTIVE_V2_PILOT_MANIFEST', ADAPTIVE_V2_PILOT_MANIFEST.version)
+      vi.stubEnv('OPENROUTER_API_KEY', 'synthetic-unused')
+      vi.stubEnv('CF_ACCOUNT_ID', 'synthetic-unused')
+      vi.stubEnv('CLOUDFLARE_AI_GATEWAY_ID', 'synthetic-unused')
+      Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, {
+        pilotApproved: true,
+        startsAt: new Date(BASE_NOW - 86_400_000).toISOString(),
+        endsAt: new Date(BASE_NOW + 86_400_000).toISOString(),
+        cohort: {
+          ...savedManifest.cohort,
+          subjectHashes: [await privacyDigest(['adaptive-v2-pilot-cohort.v1', OWNER.tokenIdentifier])],
+        },
+        modelPolicies: [{
+          model: 'openai/gpt-4o-mini',
+          inputUsdPerMillionTokens: 0.1,
+          outputUsdPerMillionTokens: 0.1,
+        }],
+        productControls: {
+          ...savedManifest.productControls,
+          maxDispatchesPerHour: 8,
+          maxDispatchesPerDay: 16,
+          maxConcurrent: 2,
+          maxReservedMicroUsdPerDay: 100_000,
+        },
+        rollback: {
+          ...savedManifest.rollback,
+          ownerSubjectHash: await privacyDigest(['adaptive-v2-rollback-owner.tokenIdentifier-sha256.v1', OWNER.tokenIdentifier]),
+        },
+      })
+
+      // A. Full scored_pass lifecycle (with assistance)
+      const passRun = await runCanvasPhaseDLifecycle({ awarded: true, tag: 'pass', useAssistance: true })
+
+      // B. Full scored_fail lifecycle (unassisted) with multi-line (>1,000-char, \n\n, code-fenced <T>) rich Phase D application prompt (Stage B P1-1)
+      const failRun = await runCanvasPhaseDLifecycle({ awarded: false, tag: 'fail', useAssistance: false, richMultiLinePrompt: true })
+
+      // C. Post-seal revocations on the completed Canvas Phase D session MUST ALL fail closed!
+      // C1. Archived void -> blocked, no phaseDTeaching, no teachingProjection
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.voidId, { status: 'archived' }))
+      const archivedCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(archivedCanvas?.status).toBe('blocked')
+      expect(archivedCanvas?.phaseDTeaching).toBeUndefined()
+      expect(archivedCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.voidId, { status: 'active' }))
+
+      // C2. Failed void -> blocked, no phaseDTeaching, no teachingProjection
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.voidId, { status: 'failed' }))
+      const failedVoidCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(failedVoidCanvas?.status).toBe('blocked')
+      expect(failedVoidCanvas?.phaseDTeaching).toBeUndefined()
+      expect(failedVoidCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.voidId, { status: 'active' }))
+
+      // C3. Revoked backing source (effectiveStatus unavailable) -> blocked, no phaseDTeaching, no teachingProjection
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.srcSnapshotB, { effectiveStatus: 'unavailable' }))
+      const revokedSourceCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(revokedSourceCanvas?.status).toBe('blocked')
+      expect(revokedSourceCanvas?.phaseDTeaching).toBeUndefined()
+      expect(revokedSourceCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.srcSnapshotB, { effectiveStatus: 'user_accepted' }))
+
+      // C4. Deleted folder (on failRun) -> blocked, no phaseDTeaching, no teachingProjection
+      await failRun.t.run(ctx => ctx.db.delete(failRun.ids.folderId))
+      const deletedFolderCanvas = await failRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: failRun.threadId })
+      expect(deletedFolderCanvas?.status).toBe('blocked')
+      expect(deletedFolderCanvas?.phaseDTeaching).toBeUndefined()
+      expect(deletedFolderCanvas?.teachingProjection).toBeUndefined()
+
+      // C5. Mismatched startedSessionContentRevision -> blocked, no phaseDTeaching, no teachingProjection
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.sessionId, { startedSessionContentRevision: 99 }))
+      const mismatchRevCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(mismatchRevCanvas?.status).toBe('blocked')
+      expect(mismatchRevCanvas?.phaseDTeaching).toBeUndefined()
+      expect(mismatchRevCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.sessionId, { startedSessionContentRevision: 1 }))
+
+      // C6. Paused thread -> paused, no phaseDTeaching, no teachingProjection
+      await passRun.t.run(ctx => ctx.db.patch(passRun.threadId, { lifecycle: 'paused' }))
+      const pausedCompletedCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(pausedCompletedCanvas?.status).toBe('paused')
+      expect(pausedCompletedCanvas?.phaseDTeaching).toBeUndefined()
+      expect(pausedCompletedCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.threadId, { lifecycle: 'ready' }))
+
+      // C7. Invalidated opportunity -> blocked, no phaseDTeaching, no teachingProjection
+      await passRun.t.run(ctx => ctx.db.patch(passRun.opportunityId, { evidenceStatus: 'evidence_unavailable' }))
+      const invalidatedOppCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(invalidatedOppCanvas?.status).toBe('blocked')
+      expect(invalidatedOppCanvas?.phaseDTeaching).toBeUndefined()
+      expect(invalidatedOppCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.opportunityId, { evidenceStatus: 'available' }))
+
+      // C8. Baseline learner account hitting prospective Phase D Canvas session -> returns null!
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.ids.userId, {
+          learnTeachingMembership: {
+            version: LEARN_TEACHING_MEMBERSHIP_VERSION,
+            arm: 'baseline',
+            epochId: 'd15.baseline.epoch.v1',
+            digest: sha256LearnDigest('d15-baseline'),
+            boundAt: BASE_NOW - 10_000,
+          },
+        })
+      })
+      expect(await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })).toBeNull()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.userId, { learnTeachingMembership: undefined }))
+
+      // C9. P1-2: authoritativeAttemptId MUST be rejected in test_open and non-scored sealed phases.
+      const passSnapshot = await passRun.t.run(async (ctx) => {
+        const [sessionRow, oppRow, subRow, attemptRow] = await Promise.all([
+          ctx.db.get(passRun.ids.sessionId),
+          ctx.db.get(passRun.opportunityId),
+          ctx.db.get(passRun.submissionId),
+          ctx.db.get(passRun.attemptId),
+        ])
+        return { sessionRow: sessionRow!, oppRow: oppRow!, subRow: subRow!, attemptRow: attemptRow! }
+      })
+      if (passSnapshot.subRow.scopeKind !== 'v2' || !('assessmentOpportunityId' in passSnapshot.subRow) || passSnapshot.subRow.contextPins.kind !== 'session') {
+        throw new Error('Expected v2 session submission on passRun')
+      }
+      const passSubPins = passSnapshot.subRow.contextPins
+      const passSubBlueprintRecordRevision = passSnapshot.subRow.blueprintRecordRevision
+      const passAcceptedSessionRevision = passSubPins.sessionRevision
+      // Control check: test_open without authoritativeAttemptId returns 'started', then with authoritativeAttemptId fails closed.
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.ids.sessionId, {
+          status: 'in_progress',
+          revision: passAcceptedSessionRevision,
+          formativeStageState: {
+            ...passSnapshot.sessionRow.formativeStageState!,
+            sealed: false,
+          },
+        })
+        await ctx.db.patch(passRun.opportunityId, {
+          phase: 'test_open',
+          submissionId: undefined,
+          authoritativeAttemptId: undefined,
+        })
+      })
+      const testOpenControl = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(testOpenControl?.status).toBe('started')
+      await passRun.t.run(ctx => ctx.db.patch(passRun.opportunityId, { authoritativeAttemptId: passRun.attemptId }))
+      const testOpenWithAttempt = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(testOpenWithAttempt?.status).toBe('blocked')
+      expect(testOpenWithAttempt?.phaseDTeaching).toBeUndefined()
+      expect(testOpenWithAttempt?.teachingProjection).toBeUndefined()
+
+      // Non-scored sealed phases (submitted_sealed & retryable_failure) with authoritativeAttemptId MUST fail closed.
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.ids.sessionId, {
+          status: 'in_progress',
+          revision: passAcceptedSessionRevision,
+          formativeStageState: passSnapshot.sessionRow.formativeStageState,
+        })
+        await ctx.db.patch(passRun.opportunityId, {
+          phase: 'submitted_sealed',
+          submissionId: passRun.submissionId,
+          authoritativeAttemptId: undefined,
+        })
+      })
+      const sealedControl = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(sealedControl?.status).toBe('submitted')
+      await passRun.t.run(ctx => ctx.db.patch(passRun.opportunityId, { authoritativeAttemptId: passRun.attemptId }))
+      const sealedWithAttempt = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(sealedWithAttempt?.status).toBe('blocked')
+      expect(sealedWithAttempt?.phaseDTeaching).toBeUndefined()
+      expect(sealedWithAttempt?.teachingProjection).toBeUndefined()
+
+      await passRun.t.run(ctx => ctx.db.patch(passRun.opportunityId, { phase: 'retryable_failure' }))
+      const retryableWithAttempt = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(retryableWithAttempt?.status).toBe('blocked')
+      expect(retryableWithAttempt?.phaseDTeaching).toBeUndefined()
+      expect(retryableWithAttempt?.teachingProjection).toBeUndefined()
+
+      // Restore valid scored_pass completed state.
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.ids.sessionId, {
+          status: 'completed',
+          revision: passSnapshot.sessionRow.revision,
+          formativeStageState: passSnapshot.sessionRow.formativeStageState,
+        })
+        await ctx.db.patch(passRun.opportunityId, {
+          phase: 'scored_pass',
+          submissionId: passRun.submissionId,
+          authoritativeAttemptId: passRun.attemptId,
+        })
+      })
+
+      // C10. P1-2: Tampered score polarity & attempt timestamps MUST fail closed.
+      await passRun.t.run(ctx => ctx.db.patch(passRun.attemptId, { serverScorePercent: 40 }))
+      const tamperedPassScore = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(tamperedPassScore?.status).toBe('blocked')
+      expect(tamperedPassScore?.phaseDTeaching).toBeUndefined()
+      expect(tamperedPassScore?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.attemptId, { serverScorePercent: passSnapshot.attemptRow.serverScorePercent }))
+
+      await passRun.t.run(ctx => ctx.db.patch(passRun.opportunityId, { phase: 'scored_fail' }))
+      const tamperedFailPhase = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(tamperedFailPhase?.status).toBe('blocked')
+      expect(tamperedFailPhase?.phaseDTeaching).toBeUndefined()
+      expect(tamperedFailPhase?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.opportunityId, { phase: 'scored_pass' }))
+
+      await passRun.t.run(ctx => ctx.db.patch(passRun.attemptId, { scoreCommittedAt: passSnapshot.subRow.acceptedAt - 1 }))
+      const tamperedCommitTime = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(tamperedCommitTime?.status).toBe('blocked')
+      expect(tamperedCommitTime?.phaseDTeaching).toBeUndefined()
+      expect(tamperedCommitTime?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.attemptId, { scoreCommittedAt: passSnapshot.attemptRow.scoreCommittedAt }))
+
+      // C11. P1-2: Mismatched submission flow, submission contextPins, and planRevision MUST fail closed.
+      await passRun.t.run(ctx => ctx.db.patch(passRun.submissionId, { flow: 'today' }))
+      const wrongFlowCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(wrongFlowCanvas?.status).toBe('blocked')
+      expect(wrongFlowCanvas?.phaseDTeaching).toBeUndefined()
+      expect(wrongFlowCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.submissionId, { flow: 'canvas' }))
+
+      await passRun.t.run(ctx => ctx.db.patch(passRun.submissionId, {
+        contextPins: { ...passSubPins, planRecordRevision: 999 },
+      }))
+      const mismatchedSubPinsCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(mismatchedSubPinsCanvas?.status).toBe('blocked')
+      expect(mismatchedSubPinsCanvas?.phaseDTeaching).toBeUndefined()
+      expect(mismatchedSubPinsCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.submissionId, { contextPins: passSubPins }))
+
+      if (passSnapshot.oppRow.contextPins.kind === 'session') {
+        const oppPins = passSnapshot.oppRow.contextPins
+        await passRun.t.run(async (ctx) => {
+          await ctx.db.patch(passRun.opportunityId, { contextPins: { ...oppPins, planRevision: 999 } })
+          await ctx.db.patch(passRun.submissionId, { contextPins: { ...passSubPins, planRevision: 999 } })
+        })
+        const wrongPlanRevCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+        expect(wrongPlanRevCanvas?.status).toBe('blocked')
+        expect(wrongPlanRevCanvas?.phaseDTeaching).toBeUndefined()
+        expect(wrongPlanRevCanvas?.teachingProjection).toBeUndefined()
+        await passRun.t.run(async (ctx) => {
+          await ctx.db.patch(passRun.opportunityId, { contextPins: oppPins })
+          await ctx.db.patch(passRun.submissionId, { contextPins: passSubPins })
+        })
+      }
+
+      // C12. P1-3: Completed assessment session tampered with teachingAvailability='teaching_only_t1_t2'
+      //      MUST NEVER bypass T0 evidence verification (both with revoked and live T0 evidence),
+      //      and revoked T0 evidence while paused MUST still fail closed as blocked.
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.ids.contentId, { teachingAvailability: 'teaching_only_t1_t2' })
+        await ctx.db.patch(passRun.ids.srcSnapshotB, { effectiveStatus: 'unavailable' })
+      })
+      const tamperedTeachingOnlyRevoked = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(tamperedTeachingOnlyRevoked?.status).toBe('blocked')
+      expect(tamperedTeachingOnlyRevoked?.phaseDTeaching).toBeUndefined()
+      expect(tamperedTeachingOnlyRevoked?.teachingProjection).toBeUndefined()
+
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.srcSnapshotB, { effectiveStatus: 'user_accepted' }))
+      const tamperedTeachingOnlyLive = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(tamperedTeachingOnlyLive?.status).toBe('blocked')
+      expect(tamperedTeachingOnlyLive?.phaseDTeaching).toBeUndefined()
+      expect(tamperedTeachingOnlyLive?.teachingProjection).toBeUndefined()
+
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.ids.contentId, { teachingAvailability: 't0_backed' })
+        await ctx.db.patch(passRun.ids.srcSnapshotB, { effectiveStatus: 'unavailable' })
+        await ctx.db.patch(passRun.threadId, { lifecycle: 'paused' })
+      })
+      const pausedRevokedT0 = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(pausedRevokedT0?.status).toBe('blocked')
+      expect(pausedRevokedT0?.phaseDTeaching).toBeUndefined()
+      expect(pausedRevokedT0?.teachingProjection).toBeUndefined()
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.ids.srcSnapshotB, { effectiveStatus: 'user_accepted' })
+        await ctx.db.patch(passRun.threadId, { lifecycle: 'ready' })
+      })
+
+      // C13. P3-5: Corrupted sealed submission fails closed as blocked (does NOT throw in getLearnResponseStateForOwner),
+      //      and paused Phase D session skips getLearnResponseStateForOwner cleanly.
+      await passRun.t.run(ctx => ctx.db.patch(passRun.opportunityId, { submissionId: passRun.teachBackSubmissionId }))
+      const corruptedSubCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(corruptedSubCanvas?.status).toBe('blocked')
+      expect(corruptedSubCanvas?.phaseDTeaching).toBeUndefined()
+      expect(corruptedSubCanvas?.teachingProjection).toBeUndefined()
+
+      await passRun.t.run(ctx => ctx.db.patch(passRun.threadId, { lifecycle: 'paused' }))
+      const pausedCorruptedSubCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(pausedCorruptedSubCanvas?.status).toBe('paused')
+      expect(pausedCorruptedSubCanvas?.phaseDTeaching).toBeUndefined()
+      expect(pausedCorruptedSubCanvas?.teachingProjection).toBeUndefined()
+
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.threadId, { lifecycle: 'ready' })
+        await ctx.db.patch(passRun.opportunityId, { submissionId: passRun.submissionId })
+      })
+
+      // C14. Stage B P1-1: Corrupted richBodyJson on independent_application_prompt MUST fail closed.
+      const passAppBlock = await passRun.t.run(async (ctx) => {
+        const blocks = await ctx.db.query('sessionContentBlocks')
+          .withIndex('by_userId_and_sessionContentId_and_order', q =>
+            q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', passRun.ids.contentId))
+          .take(16)
+        return blocks.find(b => b.surfaceRole === 'independent_application_prompt')!
+      })
+      await passRun.t.run(ctx => ctx.db.patch(passAppBlock._id, { richBodyJson: '{invalid-json' }))
+      const corruptRichPromptCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(corruptRichPromptCanvas?.status).toBe('blocked')
+      expect(corruptRichPromptCanvas?.phaseDTeaching).toBeUndefined()
+      expect(corruptRichPromptCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passAppBlock._id, { richBodyJson: passAppBlock.richBodyJson }))
+
+      // C15. Stage B P1-2: Unverified opportunity.contextPins.planRecordRevision MUST fail closed.
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.studyPlanRevisionId, { recordRevision: 2 }))
+      const stalePlanRecordRevCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(stalePlanRecordRevCanvas?.status).toBe('blocked')
+      expect(stalePlanRecordRevCanvas?.phaseDTeaching).toBeUndefined()
+      expect(stalePlanRecordRevCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.ids.studyPlanRevisionId, { recordRevision: 1 }))
+
+      if (passSnapshot.oppRow.contextPins.kind === 'session') {
+        const oppPins = passSnapshot.oppRow.contextPins
+        await passRun.t.run(async (ctx) => {
+          await ctx.db.patch(passRun.opportunityId, { contextPins: { ...oppPins, planRecordRevision: 99 } })
+          await ctx.db.patch(passRun.submissionId, { contextPins: { ...passSubPins, planRecordRevision: 99 } })
+        })
+        const tamperedPlanRecordRevCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+        expect(tamperedPlanRecordRevCanvas?.status).toBe('blocked')
+        expect(tamperedPlanRecordRevCanvas?.phaseDTeaching).toBeUndefined()
+        expect(tamperedPlanRecordRevCanvas?.teachingProjection).toBeUndefined()
+        await passRun.t.run(async (ctx) => {
+          await ctx.db.patch(passRun.opportunityId, { contextPins: oppPins })
+          await ctx.db.patch(passRun.submissionId, { contextPins: passSubPins })
+        })
+      }
+
+      // C16. Stage B P2-3: Mismatched supportManifestDigest, rubricVersion, and invalid/reserved/pilot-mismatched caseId MUST fail closed.
+      if (passSnapshot.oppRow.assessmentPins.kind === 'session_application') {
+        const oppAssessmentPins = passSnapshot.oppRow.assessmentPins
+        await passRun.t.run(async (ctx) => {
+          const badManifestPins = { ...oppAssessmentPins, supportManifestDigest: `sha256:${'0'.repeat(64)}` }
+          await ctx.db.patch(passRun.opportunityId, { assessmentPins: badManifestPins })
+          await ctx.db.patch(passRun.submissionId, { assessmentPins: badManifestPins })
+        })
+        const badManifestCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+        expect(badManifestCanvas?.status).toBe('blocked')
+        expect(badManifestCanvas?.phaseDTeaching).toBeUndefined()
+        expect(badManifestCanvas?.teachingProjection).toBeUndefined()
+
+        await passRun.t.run(async (ctx) => {
+          const badRubricVersionPins = { ...oppAssessmentPins, rubricVersion: 'learn-v2.assessment.tampered.v9' }
+          await ctx.db.patch(passRun.opportunityId, { assessmentPins: badRubricVersionPins })
+          await ctx.db.patch(passRun.submissionId, { assessmentPins: badRubricVersionPins })
+        })
+        const badRubricVersionCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+        expect(badRubricVersionCanvas?.status).toBe('blocked')
+        expect(badRubricVersionCanvas?.phaseDTeaching).toBeUndefined()
+        expect(badRubricVersionCanvas?.teachingProjection).toBeUndefined()
+
+        await passRun.t.run(async (ctx) => {
+          await ctx.db.patch(passRun.opportunityId, { assessmentPins: oppAssessmentPins })
+          await ctx.db.patch(passRun.submissionId, { assessmentPins: oppAssessmentPins })
+        })
+
+        const origCase = await passRun.t.run(ctx => ctx.db.get(oppAssessmentPins.caseId))
+        await passRun.t.run(ctx => ctx.db.patch(oppAssessmentPins.caseId, { usageClass: 'measurement_reserved', reservedAt: BASE_NOW }))
+        const reservedCaseCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+        expect(reservedCaseCanvas?.status).toBe('blocked')
+        expect(reservedCaseCanvas?.phaseDTeaching).toBeUndefined()
+        expect(reservedCaseCanvas?.teachingProjection).toBeUndefined()
+
+        await passRun.t.run(ctx => ctx.db.patch(oppAssessmentPins.caseId, { usageClass: 'instructional', reservedAt: undefined, pilotSpaceId: passRun.ids.voidId }))
+        const pilotMismatchCaseCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+        expect(pilotMismatchCaseCanvas?.status).toBe('blocked')
+        expect(pilotMismatchCaseCanvas?.phaseDTeaching).toBeUndefined()
+        expect(pilotMismatchCaseCanvas?.teachingProjection).toBeUndefined()
+
+        await passRun.t.run(ctx => ctx.db.patch(oppAssessmentPins.caseId, {
+          usageClass: origCase!.usageClass,
+          reservedAt: origCase!.reservedAt,
+          pilotSpaceId: origCase!.pilotSpaceId,
+        }))
+      }
+
+      // C17. Stage B P2-4 & P2-5: test_open with sealed stageState OR a co-existing sealed opportunity fails closed,
+      //      and loadReadyCanvas without includeStartReason on an ungranted opportunity MUST NOT mutate outer non-strict privacy scope to strict-throw.
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.ids.sessionId, { status: 'in_progress', revision: passAcceptedSessionRevision })
+        await ctx.db.patch(passRun.opportunityId, {
+          phase: 'test_open',
+          submissionId: undefined,
+          authoritativeAttemptId: undefined,
+        })
+      })
+      const testOpenWithSealedStage = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(testOpenWithSealedStage?.status).toBe('blocked')
+      expect(testOpenWithSealedStage?.phaseDTeaching).toBeUndefined()
+      expect(testOpenWithSealedStage?.teachingProjection).toBeUndefined()
+
+      const extraSealedOppId = await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.ids.sessionId, {
+          formativeStageState: {
+            ...passSnapshot.sessionRow.formativeStageState!,
+            sealed: false,
+          },
+        })
+        const { _id: _omitId, _creationTime: _omitCreated, ...oppBase } = passSnapshot.oppRow
+        return await ctx.db.insert('learnAssessmentOpportunities', {
+          ...oppBase,
+          delayedCheckId: `${oppBase.delayedCheckId}:dup-sealed`,
+          phase: 'submitted_sealed',
+          submissionId: passRun.submissionId,
+          authoritativeAttemptId: undefined,
+        })
+      })
+      const testOpenWithCoexistingSealedOpp = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(testOpenWithCoexistingSealedOpp?.status).toBe('blocked')
+      expect(testOpenWithCoexistingSealedOpp?.phaseDTeaching).toBeUndefined()
+      expect(testOpenWithCoexistingSealedOpp?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.delete(extraSealedOppId))
+
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.opportunityId, {
+          phase: 'ready',
+          deliveryGrantId: undefined,
+          submissionId: undefined,
+          authoritativeAttemptId: undefined,
+        })
+        const scoped = createResponsePrivacyReadContext(ctx, OWNER.tokenIdentifier).ctx
+        expect(propagatesResponseReadBudget(scoped)).toBe(false)
+        await loadReadyCanvas(scoped, OWNER.tokenIdentifier, passRun.threadId, { includeSavedResponse: false })
+        expect(propagatesResponseReadBudget(scoped)).toBe(false)
+      })
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.ids.sessionId, {
+          status: 'completed',
+          revision: passSnapshot.sessionRow.revision,
+          formativeStageState: passSnapshot.sessionRow.formativeStageState,
+        })
+        await ctx.db.patch(passRun.opportunityId, {
+          phase: 'scored_pass',
+          deliveryGrantId: passSnapshot.oppRow.deliveryGrantId,
+          submissionId: passRun.submissionId,
+          authoritativeAttemptId: passRun.attemptId,
+        })
+      })
+
+      // C18. Stage B P3-6: Scored-phase execution/job parity, future scoreCommittedAt, and submission.blueprintRecordRevision parity MUST fail closed.
+      const passExecAndJob = await passRun.t.run(async (ctx) => {
+        const [executionRow, jobRow] = await Promise.all([
+          ctx.db.get(passSnapshot.attemptRow.scoringExecutionId!),
+          ctx.db.get(passSnapshot.oppRow.scoringJobId!),
+        ])
+        return { executionRow: executionRow!, jobRow: jobRow! }
+      })
+      await passRun.t.run(ctx => ctx.db.patch(passExecAndJob.jobRow._id, { status: 'running' }))
+      const nonSucceededJobCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(nonSucceededJobCanvas?.status).toBe('blocked')
+      expect(nonSucceededJobCanvas?.phaseDTeaching).toBeUndefined()
+      expect(nonSucceededJobCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passExecAndJob.jobRow._id, { status: passExecAndJob.jobRow.status }))
+
+      await passRun.t.run(ctx => ctx.db.patch(passExecAndJob.executionRow._id, { responseDigest: `sha256:${'f'.repeat(64)}` }))
+      const mismatchedExecDigestCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(mismatchedExecDigestCanvas?.status).toBe('blocked')
+      expect(mismatchedExecDigestCanvas?.phaseDTeaching).toBeUndefined()
+      expect(mismatchedExecDigestCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passExecAndJob.executionRow._id, { responseDigest: passExecAndJob.executionRow.responseDigest }))
+
+      const futureCommitAt = Date.now() + 60_000
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.attemptId, { scoreCommittedAt: futureCommitAt })
+        await ctx.db.patch(passExecAndJob.executionRow._id, { committedAt: futureCommitAt })
+      })
+      const futureCommitCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(futureCommitCanvas?.status).toBe('blocked')
+      expect(futureCommitCanvas?.phaseDTeaching).toBeUndefined()
+      expect(futureCommitCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.attemptId, { scoreCommittedAt: passSnapshot.attemptRow.scoreCommittedAt })
+        await ctx.db.patch(passExecAndJob.executionRow._id, { committedAt: passExecAndJob.executionRow.committedAt })
+      })
+
+      await passRun.t.run(ctx => ctx.db.patch(passRun.submissionId, { blueprintRecordRevision: 999 }))
+      const wrongSubBpRevCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(wrongSubBpRevCanvas?.status).toBe('blocked')
+      expect(wrongSubBpRevCanvas?.phaseDTeaching).toBeUndefined()
+      expect(wrongSubBpRevCanvas?.teachingProjection).toBeUndefined()
+      await passRun.t.run(ctx => ctx.db.patch(passRun.submissionId, { blueprintRecordRevision: passSubBlueprintRecordRevision }))
+
+      // Sanity: restoring valid state brings back post-seal teachingProjection with teach_back_guide.
+      const restoredCanvas = await passRun.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+      expect(restoredCanvas?.status).toBe('feedback')
+      expect(restoredCanvas?.teachingProjection?.status === 'available'
+        && restoredCanvas.teachingProjection.surfaces.some(s => s.role === 'teach_back_guide')).toBe(true)
+
+      // D. Default-off parity: when Phase D Canvas is off (or all Phase D controls are off),
+      //    opened/completed prospective Phase D Canvas sessions fail closed (return null at assessmentContentBound)
+      //    with ZERO extra DB reads (measured via getTransactionMetrics).
+      const measureGetCanvas = async () => await passRun.owner.query(async (ctx) => {
+        const value = await ctx.runQuery(api.learnAdaptiveCanvas.getCanvas, { threadId: passRun.threadId })
+        const metrics = await ctx.meta.getTransactionMetrics()
+        return {
+          value,
+          documentsRead: metrics.documentsRead.used,
+          databaseQueries: metrics.databaseQueries.used,
+          bytesRead: metrics.bytesRead.used,
+        }
+      })
+
+      setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: false, responses: true })
+      const canvasOffPhaseD = await measureGetCanvas()
+      expect(canvasOffPhaseD.value).toBeNull()
+
+      setFlags({ hasEpochs: false, phaseDAdmission: false, phaseDCanvasAdmission: false, responses: true })
+      const allOffPhaseD = await measureGetCanvas()
+      expect(allOffPhaseD.value).toBeNull()
+      expect(allOffPhaseD.documentsRead).toBe(canvasOffPhaseD.documentsRead)
+      expect(allOffPhaseD.databaseQueries).toBe(canvasOffPhaseD.databaseQueries)
+
+      // Non-cold-check legacy session (not prospective Phase D, no content.assessmentOpportunityId) still fails closed
+      // with identical zero-extra-DB-read transaction metrics whether Phase D is off or on!
+      await passRun.t.run(async (ctx) => {
+        await ctx.db.patch(passRun.ids.contentId, { contentVersion: undefined })
+        await ctx.db.patch(passRun.ids.sessionId, { teachingPurpose: undefined, formativeStageState: undefined })
+      })
+      setFlags({ hasEpochs: false, phaseDAdmission: false, phaseDCanvasAdmission: false, responses: true })
+      const offLegacy = await measureGetCanvas()
+      expect(offLegacy.value).toBeNull()
+      setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: true })
+      const onLegacy = await measureGetCanvas()
+      expect(onLegacy.value).toBeNull()
+      expect(offLegacy.documentsRead).toBe(onLegacy.documentsRead)
+      expect(offLegacy.databaseQueries).toBe(onLegacy.databaseQueries)
+      expect(offLegacy.bytesRead).toBe(onLegacy.bytesRead)
+    }
+    finally {
+      Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, savedManifest)
       scorerSpy.mockRestore()
     }
   })

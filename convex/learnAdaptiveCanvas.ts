@@ -30,7 +30,8 @@ import { observedTodayAdmission } from './lib/learnV2Access'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
 import { loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
-import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady'
+import { isLearnV2ContentEvidenceReady, readLearnV2ContentEvidenceSources } from './lib/learnV2ContentEvidenceReady'
+import { validateLearnRichContent } from '../shared/learn-rich-content'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION, ADAPTIVE_ACTIVITY_REPLAY_VERSION, ADAPTIVE_ASSESSMENT_PLAN_VERSION, canonicalAdaptiveActivityJson, composeAdaptiveActivityPlan, readAdaptiveAssessmentReference, replayAdaptiveActivityPlan, type AdaptiveEvidenceState, type ComposedAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 import { localDateAt } from '../shared/learn-v2-mastery'
@@ -77,7 +78,7 @@ import { canvasPilotDecision as todayCanvasPilotDecision, hasTodayReadRoom, isTo
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { bindSessionApplication } from './lib/learnV2SessionApplication'
 import { postSealApplicationAdmissionForOwner, readPostSealTeachingForOwner } from './lib/learnV2PostSealTeaching'
-import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessment-disclosure'
+import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessment-disclosure'
 import { sha256LearnDigest } from '../shared/learn-v2-learner-brief'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
 import {
@@ -98,6 +99,8 @@ import {
   type SessionAdmissionEvaluation,
 } from './lib/learnV2PrerequisiteReadiness'
 import { isProspectivePhaseDSession } from './lib/learnV2ApplicationAuthority'
+import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
+import { sameStoredTeachingRef } from './lib/learnV2TeachingErrors'
 import type { LearnCanvasTeachingProjection } from '../shared/learn-v2-teaching-api'
 import {
   buildCanvasTeachingProjection,
@@ -763,10 +766,381 @@ export const listDueChecks = query({
 function assessmentContentBound(session: Doc<'studySessions'>, content: Doc<'sessionContent'>, opportunity: Doc<'learnAssessmentOpportunities'>) {
   if (content.assessmentOpportunityId !== undefined) return content.assessmentOpportunityId === opportunity._id
   const pins = opportunity.contextPins
-  return session.canvasColdCheckId !== undefined && content.assessmentPurpose === undefined && opportunity.purpose.kind === 'independent_application'
+  const boundWithoutContentOpportunityId = session.canvasColdCheckId !== undefined
+    || (isPhaseDProgressionEnabled('canvas') && isProspectivePhaseDSession(session, content))
+  return boundWithoutContentOpportunityId && content.assessmentPurpose === undefined && opportunity.purpose.kind === 'independent_application'
     && opportunity.assessmentPins.kind === 'session_application' && pins.kind === 'session'
     && pins.studySessionId === content.studySessionId && pins.sessionContentId === content._id
     && pins.contentRevision === content.revision && pins.contentInputDigest === content.inputDigest && pins.generatorVersion === content.generatorVersion
+}
+
+async function isCompletedPhaseDCanvasSessionValid(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  args: {
+    learningVoid: Doc<'learningVoids'>
+    blueprintRevision: Doc<'learnBlueprintRevisions'>
+    studyPlan: Doc<'studyPlans'>
+    studyPlanRevision: Doc<'studyPlanRevisions'>
+    studySession: Doc<'studySessions'>
+    sessionContent: Doc<'sessionContent'>
+    preverified?: {
+      liveFolder?: boolean
+      planAuthority?: boolean
+      contentEvidenceReady?: boolean
+    }
+  },
+): Promise<boolean> {
+  const {
+    learningVoid,
+    blueprintRevision,
+    studyPlan,
+    studyPlanRevision,
+    studySession,
+    sessionContent,
+    preverified,
+  } = args
+  if (studySession.status !== 'completed') return false
+  if (learningVoid.userId !== userId || learningVoid.status === 'archived' || learningVoid.status === 'failed') return false
+  if (hasStoredPilotScope(learningVoid) && await isRetiringPilot(ctx, { learningVoidId: learningVoid._id }, userId)) return false
+  if (!preverified?.liveFolder && !await getLiveFolder(ctx, userId, learningVoid.folderId)) return false
+  if (
+    blueprintRevision.userId !== userId
+    || blueprintRevision.learningVoidId !== learningVoid._id
+    || blueprintRevision.status !== 'accepted'
+    || learningVoid.activeBlueprintRevisionId !== blueprintRevision._id
+    || studyPlan.userId !== userId
+    || studyPlan.learningVoidId !== learningVoid._id
+    || studyPlanRevision.userId !== userId
+    || studyPlanRevision.learningVoidId !== learningVoid._id
+    || studyPlanRevision.studyPlanId !== studyPlan._id
+    || studyPlanRevision.blueprintRevisionId !== blueprintRevision._id
+    || studyPlanRevision.blueprintRecordRevision !== blueprintRevision.recordRevision
+    || !isLegacyTeachingAllowed([studyPlan.teachingExecutionRef, studyPlanRevision.teachingExecutionRef], { surface: 'canvas' })
+  ) {
+    return false
+  }
+  if (!preverified?.planAuthority && !await readLearnSessionPlanAuthority(ctx, userId, studySession, studyPlanRevision, studyPlan)) {
+    return false
+  }
+  if (
+    sessionContent.userId !== userId
+    || sessionContent.status !== 'published'
+    || sessionContent.studySessionId !== studySession._id
+    || sessionContent.studyPlanRevisionId !== studyPlanRevision._id
+    || sessionContent.blueprintRevisionId !== blueprintRevision._id
+    || sessionContent.objectiveId !== studySession.primaryObjectiveId
+    || studySession.startedSessionContentId !== sessionContent._id
+    || studySession.startedSessionContentRevision !== sessionContent.revision
+  ) {
+    return false
+  }
+  if (
+    isProspectivePhaseDSession(studySession, sessionContent)
+    && (
+      sessionContent.contentVersion !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+      || (sessionContent.teachingAvailability !== undefined && sessionContent.teachingAvailability !== 't0_backed')
+    )
+  ) {
+    return false
+  }
+  if (
+    !preverified?.contentEvidenceReady
+    && !await isLearnV2ContentEvidenceReady(ctx, userId, sessionContent, learningVoid._id, undefined, true)
+  ) {
+    return false
+  }
+  return true
+}
+
+async function verifyPhaseDCanvasOpportunityAuthority(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  args: {
+    session: Doc<'studySessions'>
+    content: Doc<'sessionContent'>
+    opportunity: Doc<'learnAssessmentOpportunities'>
+    studyPlan: Doc<'studyPlans'>
+    studyPlanRevision: Doc<'studyPlanRevisions'>
+    learningVoid: Doc<'learningVoids'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    objective: Doc<'learnObjectives'>
+    phaseDTeaching: PhaseDCanvasTeachingProjection
+  },
+): Promise<boolean> {
+  const {
+    session,
+    content,
+    opportunity,
+    studyPlan,
+    studyPlanRevision,
+    learningVoid,
+    blueprint,
+    objective,
+    phaseDTeaching,
+  } = args
+  if (
+    opportunity.purpose.kind !== 'independent_application'
+    || opportunity.assessmentPins.kind !== 'session_application'
+    || opportunity.contextPins.kind !== 'session'
+    || !opportunity.contextPins.canvas
+    || opportunity.contextPins.studyPlanId !== studyPlan._id
+    || opportunity.contextPins.studyPlanRevisionId !== studyPlanRevision._id
+    || opportunity.contextPins.planRevision !== studyPlanRevision.revision
+    || opportunity.pilotLearnerCancelledAt !== undefined
+    || opportunity.evidenceStatus !== 'available'
+    || opportunity.invalidatedAt !== undefined
+    || opportunity.deliveryGrantId === undefined
+    || opportunity.blueprintRecordRevision !== blueprint.recordRevision
+    || opportunity.depth !== (objective.depth ?? 'working')
+    || !sameStoredTeachingRef(session.teachingExecutionRef, opportunity.teachingExecutionRef)
+    || hasStoredPilotScope(opportunity) !== hasStoredPilotScope(learningVoid)
+  ) {
+    return false
+  }
+  if (hasStoredPilotScope(opportunity)) {
+    const proofs = await readPilotSessionProofs(ctx, userId, content)
+    if (proofs === 'incomplete' || !proofs) return false
+  }
+  const planAuthority = await readLearnSessionPlanAuthority(ctx, userId, session, studyPlanRevision, studyPlan)
+  if (!planAuthority || opportunity.contextPins.planRecordRevision !== planAuthority.recordRevision) {
+    return false
+  }
+  if (
+    !objective.assessmentContract
+    || typeof objective.assessmentContract !== 'object'
+    || objective.assessmentContract.version !== opportunity.assessmentContractVersion
+    || opportunity.assessmentPins.rubricVersion !== objective.assessmentContract.version
+    || await privacyDigest(objective.assessmentContract) !== opportunity.assessmentContractDigest
+  ) {
+    return false
+  }
+  let rubric: unknown
+  try {
+    rubric = JSON.parse(content.assessmentRubricSnapshot ?? '')
+  }
+  catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    return false
+  }
+  if (!rubric || await privacyDigest(rubric) !== opportunity.assessmentPins.rubricDigest) {
+    return false
+  }
+  const verifiedEvidenceSources = await readLearnV2ContentEvidenceSources(
+    ctx,
+    userId,
+    content,
+    learningVoid._id,
+    opportunity.assessmentPins.supportManifestDigest,
+    true,
+  )
+  if (!verifiedEvidenceSources) {
+    return false
+  }
+  const expectedCasePilotSpaceId = hasStoredPilotScope(opportunity) ? learningVoid._id : undefined
+  const caseRow = await ctx.db.get(opportunity.assessmentPins.caseId)
+  if (
+    !caseRow
+    || caseRow.userId !== userId
+    || caseRow.usageClass !== 'instructional'
+    || caseRow.reservedAt !== undefined
+    || Boolean(caseRow.pilotSpaceId) !== hasStoredPilotScope(opportunity)
+    || caseRow.pilotSpaceId !== expectedCasePilotSpaceId
+  ) {
+    return false
+  }
+  const blocks = await ctx.db.query('sessionContentBlocks')
+    .withIndex('by_userId_and_sessionContentId_and_order', q =>
+      q.eq('userId', userId).eq('sessionContentId', content._id))
+    .take(17)
+  const prompts = blocks.filter(block =>
+    (block.kind === 'independent_application' || block.kind === 'transfer_challenge') && Boolean(block.content),
+  )
+  const promptBlock = prompts.length === 1 ? prompts[0]! : null
+  if (
+    blocks.length > 16
+    || !promptBlock
+    || !promptBlock.content?.trim()
+    || await privacyDigest(promptBlock.content) !== opportunity.assessmentPins.promptDigest
+  ) {
+    return false
+  }
+  if (promptBlock.richBodyJson !== undefined) {
+    let parsedRichBody: unknown
+    try {
+      parsedRichBody = JSON.parse(promptBlock.richBodyJson)
+    }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+      return false
+    }
+    if (!validateLearnRichContent(parsedRichBody).ok) {
+      return false
+    }
+  }
+  const grant = await ctx.db.get(opportunity.deliveryGrantId)
+  if (
+    !grant
+    || grant.userId !== userId
+    || grant.assessmentOpportunityId !== opportunity._id
+    || grant.learningVoidId !== opportunity.learningVoidId
+    || grant.blueprintRevisionId !== opportunity.blueprintRevisionId
+    || grant.objectiveId !== opportunity.objectiveId
+    || grant.studySessionId !== session._id
+    || grant.threadId !== opportunity.contextPins.canvas.threadId
+    || grant.activityId !== opportunity.contextPins.canvas.activityId
+    || grant.caseId !== opportunity.assessmentPins.caseId
+    || grant.itemId !== undefined
+    || grant.projectionDigest !== opportunity.assessmentPins.promptDigest
+    || grant.purpose !== 'practice'
+    || !['granted', 'acknowledged'].includes(grant.status)
+    || grant.policyVersion !== LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION
+    || grant.provenanceVersion !== 'learn-v2.assessment-delivery.canvas.v1'
+    || !isLegacyTeachingAllowed([grant.teachingExecutionRef], { surface: 'canvas' })
+    || !sameStoredTeachingRef(session.teachingExecutionRef, grant.teachingExecutionRef)
+    || hasStoredPilotScope(grant) !== hasStoredPilotScope(opportunity)
+  ) {
+    return false
+  }
+  if (opportunity.phase === 'test_open') {
+    const now = Date.now()
+    return opportunity.submissionId === undefined
+      && opportunity.authoritativeAttemptId === undefined
+      && !session.formativeStageState?.sealed
+      && !phaseDTeaching.formativeStage.applicationSealed
+      && phaseDTeaching.applicationSubmissionId === null
+      && session.status === 'in_progress'
+      && session.revision === opportunity.contextPins.sessionRevision
+      && opportunity.operationalEligibility === 'eligible'
+      && now >= opportunity.openAt
+      && now < opportunity.closeAt
+  }
+  const isScoredPhase = opportunity.phase === 'scored_pass' || opportunity.phase === 'scored_fail'
+  const isNonScoredSealedPhase = opportunity.phase === 'submitted_sealed'
+    || opportunity.phase === 'scoring_pending'
+    || opportunity.phase === 'retryable_failure'
+    || opportunity.phase === 'reconciliation_required'
+  if (
+    (!isScoredPhase && !isNonScoredSealedPhase)
+    || opportunity.submissionId === undefined
+  ) {
+    return false
+  }
+  if (isNonScoredSealedPhase && opportunity.authoritativeAttemptId !== undefined) {
+    return false
+  }
+  const submission = await ctx.db.get(opportunity.submissionId)
+  if (
+    !submission
+    || submission.userId !== userId
+    || submission.scopeKind !== 'v2'
+    || !('assessmentOpportunityId' in submission)
+    || submission.assessmentOpportunityId !== opportunity._id
+    || submission.deliveryGrantId !== opportunity.deliveryGrantId
+    || submission.learningVoidId !== opportunity.learningVoidId
+    || submission.blueprintRevisionId !== opportunity.blueprintRevisionId
+    || submission.objectiveId !== opportunity.objectiveId
+    || submission.blueprintRecordRevision !== opportunity.blueprintRecordRevision
+    || submission.flow !== 'canvas'
+    || submission.evidenceStatus !== 'available'
+    || submission.invalidatedAt !== undefined
+    || submission.contextPins.kind !== 'session'
+    || submission.contextPins.studySessionId !== session._id
+    || submission.contextPins.sessionContentId !== content._id
+    || submission.contextPins.contentRevision !== content.revision
+    || canonicalPrivacyJson(submission.assessmentPins) !== canonicalPrivacyJson(opportunity.assessmentPins)
+    || canonicalPrivacyJson(submission.scoringBinding) !== canonicalPrivacyJson(opportunity.scoringBinding)
+    || !isLegacyTeachingAllowed([submission.teachingExecutionRef], { surface: 'canvas' })
+    || !sameStoredTeachingRef(session.teachingExecutionRef, submission.teachingExecutionRef)
+    || hasStoredPilotScope(submission) !== hasStoredPilotScope(opportunity)
+  ) {
+    return false
+  }
+  const acceptedSessionRevision = submission.contextPins.sessionRevision
+  if (
+    canonicalPrivacyJson({ ...opportunity.contextPins, sessionRevision: acceptedSessionRevision })
+    !== canonicalPrivacyJson(submission.contextPins)
+  ) {
+    return false
+  }
+  const revisionMatches = isNonScoredSealedPhase
+    ? session.status === 'in_progress'
+      && session.revision === acceptedSessionRevision
+      && opportunity.contextPins.sessionRevision === acceptedSessionRevision
+    : session.status === 'completed'
+      ? session.revision === acceptedSessionRevision + 1
+        && (opportunity.contextPins.sessionRevision === acceptedSessionRevision
+          || opportunity.contextPins.sessionRevision === session.revision)
+      : session.status === 'in_progress'
+        && session.revision === acceptedSessionRevision
+        && opportunity.contextPins.sessionRevision === acceptedSessionRevision
+  if (!revisionMatches) return false
+  if (!phaseDTeaching.formativeStage.applicationSealed || phaseDTeaching.applicationSubmissionId !== submission._id) {
+    return false
+  }
+  if (isScoredPhase) {
+    if (opportunity.authoritativeAttemptId === undefined || opportunity.scoringJobId === undefined) return false
+    const attempt = await ctx.db.get(opportunity.authoritativeAttemptId)
+    if (
+      !attempt
+      || attempt.userId !== userId
+      || attempt.kind !== 'independent_application'
+      || attempt.submissionId !== submission._id
+      || attempt.assessmentOpportunityId !== opportunity._id
+      || attempt.studySessionId !== session._id
+      || attempt.sessionContentId !== content._id
+      || attempt.studyPlanRevisionId !== opportunity.contextPins.studyPlanRevisionId
+      || attempt.blueprintRevisionId !== opportunity.blueprintRevisionId
+      || attempt.objectiveId !== opportunity.objectiveId
+      || attempt.scoringExecutionId === undefined
+      || attempt.acceptedAt !== submission.acceptedAt
+      || typeof attempt.scoreCommittedAt !== 'number'
+      || !Number.isFinite(attempt.scoreCommittedAt)
+      || attempt.scoreCommittedAt < submission.acceptedAt
+      || attempt.scoreCommittedAt > Date.now()
+      || typeof attempt.serverScorePercent !== 'number'
+      || !Number.isFinite(attempt.serverScorePercent)
+      || attempt.serverScorePercent < 0
+      || attempt.serverScorePercent > 100
+      || (attempt.serverScorePercent >= 80) !== (opportunity.phase === 'scored_pass')
+      || canonicalPrivacyJson(attempt.assistanceSnapshot ?? null) !== canonicalPrivacyJson(submission.assistanceSnapshot)
+      || canonicalPrivacyJson(attempt.validitySnapshot ?? null) !== canonicalPrivacyJson(submission.validitySnapshot)
+      || !isLegacyTeachingAllowed([attempt.teachingExecutionRef], { surface: 'canvas' })
+      || !sameStoredTeachingRef(session.teachingExecutionRef, attempt.teachingExecutionRef)
+      || hasStoredPilotScope(attempt) !== hasStoredPilotScope(opportunity)
+    ) {
+      return false
+    }
+    const [execution, job] = await Promise.all([
+      ctx.db.get(attempt.scoringExecutionId),
+      ctx.db.get(opportunity.scoringJobId),
+    ])
+    if (
+      !execution
+      || !job
+      || execution.userId !== userId
+      || job.userId !== userId
+      || execution.assessmentOpportunityId !== opportunity._id
+      || execution.submissionId !== submission._id
+      || execution.authoritativeAttemptId !== attempt._id
+      || execution.committedAt !== attempt.scoreCommittedAt
+      || execution.jobId !== job._id
+      || execution.responseDigest !== submission.payloadDigest
+      || job.type !== 'sealed_response_scoring'
+      || job.status !== 'succeeded'
+      || job.assessmentOpportunityId !== opportunity._id
+      || job.submissionId !== submission._id
+      || job.requestFingerprint !== submission.payloadDigest
+      || !isLegacyTeachingAllowed([execution.teachingExecutionRef, job.teachingExecutionRef], { surface: 'canvas' })
+      || !sameStoredTeachingRef(session.teachingExecutionRef, execution.teachingExecutionRef)
+      || !sameStoredTeachingRef(session.teachingExecutionRef, job.teachingExecutionRef)
+      || hasStoredPilotScope(execution) !== hasStoredPilotScope(opportunity)
+      || hasStoredPilotScope(job) !== hasStoredPilotScope(opportunity)
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 async function canvasAssessmentAttachmentScope(ctx: QueryCtx | MutationCtx, userId: string, studySessionId: Id<'studySessions'>) {
@@ -913,6 +1287,9 @@ async function attachAssessmentCanvas(ctx: MutationCtx, args: CanvasAttachmentRe
       })) {
         return unavailable('evidence_unavailable')
       }
+    }
+    else {
+      return unavailable('session_unavailable')
     }
   }
   const separation = opportunity.assignmentId ? await pilotCheckSeparationStatus(ctx, userId, opportunity) : 'available'
@@ -1812,6 +2189,23 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
           continuationBlocked = true
         }
       }
+      else if (session.status === 'completed') {
+        if (!await isCompletedPhaseDCanvasSessionValid(ctx, userId, {
+          learningVoid,
+          blueprintRevision: blueprint,
+          studyPlan: stablePlan,
+          studyPlanRevision: plan,
+          studySession: session,
+          sessionContent: content,
+          preverified: {
+            liveFolder: true,
+            planAuthority: true,
+            contentEvidenceReady: content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION && contentEvidenceReady,
+          },
+        })) {
+          continuationBlocked = true
+        }
+      }
     }
     const pausedPhaseD = isPhaseDV2 && thread.lifecycle === 'paused'
     let phaseDTeaching: PhaseDCanvasTeachingProjection | undefined
@@ -2396,15 +2790,20 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
     return null
   }
   const phaseDCanvasEnabled = resolveCallerPhaseDEligibility(owner, 'canvas').phaseDEnabled
+  const isPhaseDAssessmentSession = phaseDCanvasEnabled
+    && !isMeasurementOnlyPurpose(opportunity.purpose.kind)
+    && isProspectivePhaseDSession(session, content)
+  const isOrdinaryPhaseDCanvasAssessment = isPhaseDAssessmentSession && session.canvasColdCheckId === undefined
   const replay = await replayAdaptiveActivityPlan(storedPlan(activity))
   const allowed = LEARN_MEASUREMENT_CAPABILITIES.responses && replay.ok
     && (!opportunity.submissionId && opportunity.todayAdmission === 'open' || await canvasPilotAllowed(ctx, userId, scope))
   const ungranted = canvasAssessmentUngranted(opportunity)
-  const paused = isLearnCanvasAssessmentPaused(thread, opportunity)
+  const paused = isLearnCanvasAssessmentPaused(thread, opportunity) || (isPhaseDAssessmentSession && thread.lifecycle === 'paused')
   let readinessBlock: LearnSessionAdmissionBlock | undefined
   let continuationBlocked = false
   let phaseDScopeRecords: {
     planRev: Doc<'studyPlanRevisions'>
+    stablePlan: Doc<'studyPlans'>
     learningVoid: Doc<'learningVoids'>
     blueprint: Doc<'learnBlueprintRevisions'>
     objective: Doc<'learnObjectives'>
@@ -2413,6 +2812,9 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
     phaseDCanvasEnabled
     && !isMeasurementOnlyPurpose(opportunity.purpose.kind)
   ) {
+    ctx = options.includeStartReason || !ungranted
+      ? measurementReadContext(ctx, userId)
+      : responsePrivacyReadContext(ctx, userId)
     const planRev = await ctx.db.get(session.studyPlanRevisionId)
     const stablePlan = planRev ? await ctx.db.get(planRev.studyPlanId) : null
     const learningVoid = await ctx.db.get(opportunity.learningVoidId)
@@ -2422,7 +2824,7 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
       || planRev.userId !== userId || stablePlan.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId || objective.userId !== userId) {
       return null
     }
-    phaseDScopeRecords = { planRev, learningVoid, blueprint, objective }
+    phaseDScopeRecords = { planRev, stablePlan, learningVoid, blueprint, objective }
     if (session.status === 'ready') {
       const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
         flow: 'canvas',
@@ -2451,11 +2853,26 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
         continuationBlocked = true
       }
     }
+    else if (session.status === 'completed') {
+      if (!await isCompletedPhaseDCanvasSessionValid(ctx, userId, {
+        learningVoid,
+        blueprintRevision: blueprint,
+        studyPlan: stablePlan,
+        studyPlanRevision: planRev,
+        studySession: session,
+        sessionContent: content,
+        preverified: allowed && !paused && isPhaseDAssessmentSession
+          ? { contentEvidenceReady: true }
+          : undefined,
+      })) {
+        continuationBlocked = true
+      }
+    }
+    else {
+      continuationBlocked = true
+    }
   }
   const admissionDenied = readinessBlock !== undefined || continuationBlocked
-  const isPhaseDAssessmentSession = phaseDCanvasEnabled
-    && !isMeasurementOnlyPurpose(opportunity.purpose.kind)
-    && isProspectivePhaseDSession(session, content)
   let phaseDTeaching: PhaseDCanvasTeachingProjection | undefined
   let canvasTeachingProjection: Extract<LearnCanvasTeachingProjection, { status: 'available' }> | undefined
   let phaseDProjectionFailed = false
@@ -2485,7 +2902,30 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
       canvasTeachingProjection = apiProjection
     }
   }
-  const assessment: LearnV2AssessmentDelivery | null = allowed && !ungranted && !admissionDenied && !phaseDProjectionFailed ? await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas') : null
+  const phaseDAssessmentVerified = isOrdinaryPhaseDCanvasAssessment
+    && allowed
+    && phaseDScopeRecords !== null
+    && !ungranted
+    && !paused
+    && !admissionDenied
+    && !phaseDProjectionFailed
+    && phaseDTeaching !== undefined
+    && canvasTeachingProjection !== undefined
+    ? await verifyPhaseDCanvasOpportunityAuthority(ctx, userId, {
+        session,
+        content,
+        opportunity,
+        studyPlan: phaseDScopeRecords.stablePlan,
+        studyPlanRevision: phaseDScopeRecords.planRev,
+        learningVoid: phaseDScopeRecords.learningVoid,
+        blueprint: phaseDScopeRecords.blueprint,
+        objective: phaseDScopeRecords.objective,
+        phaseDTeaching,
+      })
+    : false
+  const assessment: LearnV2AssessmentDelivery | null = !isOrdinaryPhaseDCanvasAssessment && allowed && !ungranted && !admissionDenied && !phaseDProjectionFailed
+    ? await readLearnAssessmentForOwner(ctx, userId, opportunity._id, 'canvas')
+    : null
   const startReason = options.includeStartReason && LEARN_MEASUREMENT_CAPABILITIES.responses && ungranted && !paused && !admissionDenied && !phaseDProjectionFailed
     ? await canvasAssessmentStartReason(ctx, userId, scope).catch(error => {
       if (error instanceof LearnInputValidationError || error instanceof ZodError || error instanceof SyntaxError) return 'disclosure_unknown'
@@ -2494,12 +2934,17 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   const awaitingStart = startReason === null
   const delivered = !admissionDenied && !phaseDProjectionFailed && assessment?.status === 'delivered' && assessment.responseSpec.kind === 'bounded_rubric' ? assessment : null
   const state = options.includeSavedResponse !== false && allowed && !admissionDenied && !phaseDProjectionFailed
+    && (!isOrdinaryPhaseDCanvasAssessment || phaseDAssessmentVerified)
+    && !(isPhaseDAssessmentSession && paused)
     ? await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id }) : null
   const work = state?.status === 'available' ? state.work : null
   const payload = work?.body.bodyAvailability === 'available' ? work.body.payload : null
   const primitive = delivered ? assessmentPrimitive(delivered.prompt) : null
+  const deliveryReady = isOrdinaryPhaseDCanvasAssessment
+    ? phaseDAssessmentVerified
+    : Boolean(delivered && primitive?.ok)
   const status = admissionDenied || phaseDProjectionFailed ? 'blocked' as const
-    : paused ? 'paused' as const : !delivered || !primitive?.ok ? 'blocked' as const
+    : paused ? 'paused' as const : !deliveryReady ? 'blocked' as const
       : opportunity.phase === 'test_open' ? 'started' as const
         : opportunity.phase === 'scored_pass' || opportunity.phase === 'scored_fail' ? 'feedback' as const
           : opportunity.phase === 'reconciliation_required' ? 'reconciling' as const
@@ -2508,7 +2953,7 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
   const purpose = 'Complete the assigned check.'
   return {
     status, ownerId: owner._id,
-    thread: { id: thread._id, outcome: 'Assigned check', intent: thread.intent, revision: thread.revision },
+    thread: { id: thread._id, outcome: isOrdinaryPhaseDCanvasAssessment ? (thread.outcome ?? thread.originalNeed) : 'Assigned check', intent: thread.intent, revision: thread.revision },
     recoveryState: status === 'blocked' ? 'blocked' as const : null, recoveryEvidenceIssue: null,
     recovery: status === 'blocked' ? adaptiveRecoveryCopy('blocked') : null,
     ...(readinessBlock ? { readiness: readinessBlock } : {}),
@@ -2520,15 +2965,17 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
       evidenceScope: { version: 'learn-adaptive.canvas-evidence-scope.v1' as const, integrityState: status === 'blocked' ? 'blocked' as const : 'accepted' as const, sourceRefs: [] as string[] },
       controls: projectAdaptiveControls({ activityClass: 'factual', activityStatus: 'blocked', lifecycle: thread.lifecycle,
         evidenceReady: false, sourceCount: 0, currentTime: thread.availableTime, purpose, reasonCode: 'assessment_check', sourceState: 'blocked' }),
-      primitive: status !== 'blocked' && !paused && primitive?.ok ? primitive.value : null,
+      primitive: !isPhaseDAssessmentSession && status !== 'blocked' && !paused && primitive?.ok ? primitive.value : null,
       fallback: { version: 'learn-adaptive.text-card-fallback.v1' as const, kind: 'text_card' as const,
         testId: 'learn-activity-fallback' as const, title: 'Assigned check', body: '', primaryAction: { type: 'continue_safe' as const, label: 'Continue' } },
       requiredAction: paused ? { kind: 'resume_thread', label: 'Resume' } : { kind: 'submit_response', label: 'Submit response' } },
     session: { studySessionId: session._id, revision: session.revision, contentRevision: content.revision,
       planRecordRevision: opportunity.contextPins.kind === 'session' ? opportunity.contextPins.planRecordRevision : 1, blueprintRecordRevision: opportunity.blueprintRecordRevision,
       scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt ?? null, timezone: session.timezone ?? 'UTC' },
-    responsePrompt: delivered?.prompt ?? null, declaredStimulus: delivered?.declaredStimulus ?? null, responseSpec: paused ? null : delivered?.responseSpec ?? null,
-    savedResponse: work?.confidence !== undefined && (payload?.kind === 'text' || payload?.kind === 'source_comparison')
+    responsePrompt: isPhaseDAssessmentSession ? null : delivered?.prompt ?? null,
+    declaredStimulus: isPhaseDAssessmentSession ? null : delivered?.declaredStimulus ?? null,
+    responseSpec: isPhaseDAssessmentSession || paused ? null : delivered?.responseSpec ?? null,
+    savedResponse: !isPhaseDAssessmentSession && work?.confidence !== undefined && (payload?.kind === 'text' || payload?.kind === 'source_comparison')
       ? { response: payload.kind === 'text' ? payload.text : encodeSourceComparisonResponse(payload.sourceRef, payload.comparison), confidence: work.confidence } : null,
     assessment: { assessmentOpportunityId: opportunity._id, phase: opportunity.phase, revision: opportunity.revision,
       ...canvasAssessmentPurpose(opportunity),
@@ -2536,8 +2983,8 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
       ...await canvasCheckTiming(ctx, userId, opportunity),
       submissionId: opportunity.submissionId ?? null, bodyAvailability: work?.body.bodyAvailability ?? 'unavailable',
       currentEligibility: work?.currentEligibility ?? 'unknown',
-      reasonCode: paused ? 'paused' : delivered ? opportunity.reasonCode ?? null : awaitingStart ? 'awaiting_start' : 'not_admitted',
-      ...(delivered || awaitingStart || paused ? {} : { observations: 'no_observations' as const }) },
+      reasonCode: paused ? 'paused' : deliveryReady ? opportunity.reasonCode ?? null : awaitingStart ? 'awaiting_start' : 'not_admitted',
+      ...(deliveryReady || awaitingStart || paused ? {} : { observations: 'no_observations' as const }) },
   }
 }
 
