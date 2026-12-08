@@ -47,7 +47,12 @@ import {
   isMeasurementOnlyPurpose,
   isMeasurementOnlySession,
 } from './lib/learnV2PrerequisiteReadiness'
-import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
+import { isProspectivePhaseDSession } from './lib/learnV2ApplicationAuthority'
+import {
+  resolveCallerPhaseDEligibility,
+  shouldFailClosedOnPhaseDRecord,
+} from './lib/learnV2PhaseDCanvasProjection'
+import { observeRootTeachingAccount } from './lib/learnV2TeachingExecution'
 
 const memoryPreferenceKeyValidator = v.union(v.literal('representation'), v.literal('pace'), v.literal('practice_style'))
 const memoryPreferenceOperationValidator = v.union(v.literal('set'), v.literal('disable'), v.literal('clear'))
@@ -1137,7 +1142,18 @@ export const resumeThread = mutation({
       return { value: { lifecycle, changedAt }, revision }
     },
   }, async (userId) => {
-    if (!isPhaseDProgressionEnabled('canvas')) return null
+    const owner = await ctx.db.query('users')
+      .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
+      .unique()
+    if (!owner || observeRootTeachingAccount(owner) === 'invalid') {
+      return {
+        kind: 'blocked' as const,
+        code: 'unavailable',
+        message: 'Thread is not available to resume',
+        retryable: false,
+      }
+    }
+    const callerPhaseD = resolveCallerPhaseDEligibility(owner, 'canvas')
     const thread = await ctx.db.get(args.threadId)
     if (
       !thread
@@ -1176,6 +1192,17 @@ export const resumeThread = mutation({
     }
     const content = await ctx.db.get(activity.sessionContentId)
     const session = content ? await getLearnSession(ctx, content.studySessionId) : null
+    if (content && session && content.userId === userId && session.userId === userId
+      && isProspectivePhaseDSession(session, content)
+      && shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content)) {
+      return {
+        kind: 'blocked' as const,
+        code: 'phase_d_teaching_disabled',
+        message: 'Thread is not available to resume',
+        retryable: false,
+      }
+    }
+    if (!callerPhaseD.phaseDEnabled) return null
     if (!content || !session || content.userId !== userId || session.userId !== userId) {
       return {
         kind: 'blocked' as const,
@@ -1432,10 +1459,17 @@ function unavailableThreadProjection(thread: Doc<'learningThreads'>, ownerId: Id
 
 async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learningThreads'>) {
   const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
-  if (!owner) return null
+  if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
   const activity = thread.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
   if (activity && (activity.userId !== userId || activity.threadId !== thread._id
     || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' }))) return null
+  if (activity?.activityClass === 'factual' && activity.sessionContentId) {
+    const content = await ctx.db.get(activity.sessionContentId)
+    const session = content && content.userId === userId ? await getLearnSession(ctx, content.studySessionId) : null
+    if (content && session && session.userId === userId && shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content)) {
+      return null
+    }
+  }
   if (thread.authorityKind === 'v2_mission') {
     const learningVoid = thread.learningVoidId && await ctx.db.get(thread.learningVoidId)
     if (!learningVoid || learningVoid.userId !== userId
@@ -1508,7 +1542,7 @@ export const getThread = query({
     const thread = await ctx.db.get(args.threadId)
     if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return null
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
-    if (!owner) return null
+    if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
     return await privacyRead<Awaited<ReturnType<typeof projectThread>>>(ctx, userId, ['thread-projection', thread._id], unavailableThreadProjection(thread, owner._id), async ctx => await projectThread(ctx, userId, thread))
   },
 })
@@ -1527,7 +1561,7 @@ export const listResumeCandidates = query({
     const userId = await requireAdaptiveQueryAccess(ctx)
     ctx = createResponsePrivacyReadContext(ctx, userId).ctx
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
-    if (!owner) return []
+    if (!owner || observeRootTeachingAccount(owner) === 'invalid') return []
     const pilotVoid = owner.pilotLearningVoidId
     const recent = ctx.db.query('learningThreads')
     const recentThreads = pilotVoid ? await takeWithoutLegacyPilotRows(recent.withIndex('by_owner_pilot_updatedAt', q =>

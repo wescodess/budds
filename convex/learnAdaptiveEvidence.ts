@@ -1,18 +1,31 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
+import {
+  learnClaimEvidenceGroupValidator,
+  learnClaimProvenanceTierValidator,
+  learnSurfaceRoleValidator,
+} from '../shared/learn-v2-teaching-storage-manifest'
+import type { LearnTeachingSurfaceRole } from '../shared/learn-v2-formative'
 import { mutation } from './lib/pilotSpaceFunctions'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v } from 'convex/values'
 import { internalQuery, query, type QueryCtx } from './lib/pilotSpaceFunctions'
-import type { Id } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
 import { requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
-import { loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
+import { loadAdaptiveClaimProjection, loadPhaseDAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
 import { liveEvidenceState } from './learnAdaptiveRecovery'
 import type { AdaptiveEvidenceIntegrityState } from '../shared/adaptive-claim-adapter'
 import { canReadActivityTeaching, disclosureLiterals } from './lib/learnV2AssessmentDisclosure'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
+import { observeRootTeachingAccount } from './lib/learnV2TeachingExecution'
+import { isProspectivePhaseDSession } from './lib/learnV2ApplicationAuthority'
+import { getLearnSession } from './lib/learnV2SessionStates'
+import {
+  loadPhaseDCanvasProjectionForOwner,
+  shouldFailClosedOnPhaseDRecord,
+} from './lib/learnV2PhaseDCanvasProjection'
 
 const integrity = disclosureLiterals(['accepted', 'insufficient', 'conflicting', 'stale', 'deleted', 'unavailable'])
 const evidenceFields = {
@@ -23,12 +36,28 @@ const evidenceFields = {
     claimStatus: disclosureLiterals(['fact', 'synthesis', 'inference', 'unknown']), integrityState: integrity,
     source: v.object({ origin: v.union(disclosureLiterals(['folder_document', 'user_url', 'open_database', 'general_web_search']), v.null()),
       locator: v.union(v.string(), v.null()), sourceSnapshotId: v.string(), sourceSnapshotRevision: v.number(), sourceRecordRevision: v.number() }),
+    order: v.optional(v.number()),
+    provenanceTier: v.optional(learnClaimProvenanceTierValidator),
+    evidenceGroup: v.optional(learnClaimEvidenceGroupValidator),
+    targetObjectiveId: v.optional(v.id('learnObjectives')),
+    surfaceRoles: v.optional(v.array(learnSurfaceRoleValidator)),
   })),
 }
 
 // Both internal consumers and the drawer use this single owner-scoped
 // projection; the public wrapper additionally binds the selected thread.
-async function readActivityEvidence(ctx: QueryCtx, userId: string, activityId: string, expectedThreadId?: Id<'learningThreads'>) {
+async function readActivityEvidence(
+  ctx: QueryCtx,
+  userId: string,
+  activityId: string,
+  expectedThreadId?: Id<'learningThreads'>,
+  knownOwner?: Doc<'users'> | null,
+) {
+  const owner = knownOwner !== undefined
+    ? knownOwner
+    : await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+  if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
+
   const activity = await ctx.db.query('learningThreadActivities')
     .withIndex('by_userId_and_activityId', q => q.eq('userId', userId).eq('activityId', activityId))
     .unique()
@@ -52,6 +81,127 @@ async function readActivityEvidence(ctx: QueryCtx, userId: string, activityId: s
       readOnly: historical,
       integrityState: null,
       claims: [],
+    }
+  }
+
+  if (activity.sessionContentId) {
+    const content = await ctx.db.get(activity.sessionContentId)
+    const session = content && content.userId === userId ? await getLearnSession(ctx, content.studySessionId) : null
+    if (content && session && session.userId === userId && isProspectivePhaseDSession(session, content)) {
+      const blockedResult = (integrityState: AdaptiveEvidenceIntegrityState = 'unavailable') => ({
+        kind: 'factual' as const,
+        activityId: activity.activityId,
+        eligibility: historical ? 'historical' as const : 'blocked' as const,
+        readOnly: historical,
+        integrityState,
+        claims: [],
+      })
+      if (shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content)) {
+        return blockedResult('unavailable')
+      }
+      if (thread.lifecycle === 'paused' || !await canReadActivityTeaching(ctx, thread, activity)) {
+        return blockedResult('unavailable')
+      }
+      if (sourceState !== 'ready') {
+        const sourceIntegrity: AdaptiveEvidenceIntegrityState = sourceState === 'invalidated'
+          ? 'deleted'
+          : sourceState === 'stale' || sourceState === 'unavailable'
+            ? sourceState
+            : 'insufficient'
+        return blockedResult(sourceIntegrity)
+      }
+      if (
+        activity.generationInputs.sessionContentRevision === null
+        || activity.generationInputs.sessionContentRevision !== content.revision
+      ) {
+        return blockedResult('stale')
+      }
+      const [plan, objective] = await Promise.all([
+        ctx.db.get(session.studyPlanRevisionId),
+        ctx.db.get(session.primaryObjectiveId),
+      ])
+      const [learningVoid, blueprint] = await Promise.all([
+        plan ? ctx.db.get(plan.learningVoidId) : Promise.resolve(null),
+        plan?.blueprintRevisionId ? ctx.db.get(plan.blueprintRevisionId) : Promise.resolve(null),
+      ])
+      if (
+        !plan || !learningVoid || !blueprint || !objective
+        || plan.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
+        || !isLegacyTeachingAllowed([
+          learningVoid.teachingExecutionRef,
+          blueprint.teachingExecutionRef,
+          plan.teachingExecutionRef,
+          session.teachingExecutionRef,
+          content.teachingExecutionRef,
+        ], { surface: 'canvas' })
+      ) {
+        return blockedResult('unavailable')
+      }
+      const projection = await loadPhaseDCanvasProjectionForOwner(ctx, userId, {
+        owner,
+        session,
+        plan,
+        learningVoid,
+        blueprint,
+        objective,
+        content,
+        includeSavedResponse: false,
+      })
+      if (!projection) {
+        return blockedResult('unavailable')
+      }
+      const surfaceRolesByOrder = new Map<number, LearnTeachingSurfaceRole[]>()
+      for (const surface of projection.surfaces) {
+        for (const order of surface.claimOrders) {
+          const existing = surfaceRolesByOrder.get(order) ?? []
+          if (!existing.includes(surface.role)) existing.push(surface.role)
+          surfaceRolesByOrder.set(order, existing)
+        }
+      }
+      const releasedClaimOrders = [...surfaceRolesByOrder.keys()].sort((a, b) => a - b)
+      if (releasedClaimOrders.length === 0) {
+        return blockedResult('unavailable')
+      }
+      const phaseDClaims = await loadPhaseDAdaptiveClaimProjection(ctx, {
+        userId,
+        historical,
+        learningVoidId: learningVoid._id,
+        sessionContentId: content._id,
+        sessionContentRevision: content.revision,
+        primaryObjectiveId: session.primaryObjectiveId,
+        releasedClaimOrders,
+        surfaceRolesByOrder,
+      })
+      const statusAllowsEligibility = !['blocked', 'ended', 'replaced'].includes(activity.status)
+      return {
+        kind: 'factual' as const,
+        activityId: activity.activityId,
+        eligibility: historical
+          ? 'historical' as const
+          : phaseDClaims.integrityState === 'accepted' && statusAllowsEligibility
+            ? 'eligible' as const
+            : 'blocked' as const,
+        readOnly: historical,
+        integrityState: phaseDClaims.integrityState,
+        claims: phaseDClaims.claims.map(claim => ({
+          claimId: claim.claimId,
+          claimText: claim.integrityState === 'accepted' ? claim.claimText : null,
+          claimStatus: claim.claimStatus,
+          integrityState: claim.integrityState,
+          source: {
+            origin: claim.source.origin,
+            sourceSnapshotId: claim.source.sourceSnapshotId,
+            sourceSnapshotRevision: claim.source.sourceSnapshotRevision,
+            sourceRecordRevision: claim.source.sourceRecordRevision,
+            locator: claim.integrityState === 'accepted' ? sanitizePublicSourceLocator(claim.source.locator ?? undefined) ?? null : null,
+          },
+          order: claim.order,
+          provenanceTier: claim.provenanceTier,
+          evidenceGroup: claim.evidenceGroup,
+          targetObjectiveId: claim.targetObjectiveId,
+          surfaceRoles: claim.surfaceRoles,
+        })),
+      }
     }
   }
 
@@ -131,8 +281,8 @@ const getThreadActivityEvidenceRead = defineTeachingRead({
     const userId = await requireAdaptiveQueryAccess(ctx)
     const owner = await ctx.db.query('users')
       .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
-    if (!owner) return null
-    const projection = await readActivityEvidence(ctx, userId, args.activityId, args.threadId)
+    if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
+    const projection = await readActivityEvidence(ctx, userId, args.activityId, args.threadId, owner)
     return projection ? { ...projection, ownerId: owner._id, threadId: args.threadId } : null
   },
 
