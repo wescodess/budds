@@ -338,8 +338,12 @@ export const learnBriefModelTargetContextSchema = z.strictObject({
   inputRevision: learnRevisionSchema,
   knowledgeUncertainty: learnKnowledgeUncertaintySchema,
   knowledgeDirection: learnKnowledgeDirectionSchema,
-  supportReasonCodes: z.array(learnCodeSchema).max(4),
-  recurringMisconceptionTags: z.array(learnCodeSchema).max(LEARN_LEARNER_MODEL_LIMITS.maxRecurringMisconceptions),
+  supportReasonCodes: z.array(learnCodeSchema)
+    .max(4)
+    .refine(values => new Set(values).size === values.length, 'Duplicate support reason codes'),
+  recurringMisconceptionTags: z.array(learnCodeSchema)
+    .max(LEARN_LEARNER_MODEL_LIMITS.maxRecurringMisconceptions)
+    .refine(values => new Set(values).size === values.length, 'Duplicate recurring misconception tags'),
 }).superRefine((value, ctx) => {
   if (value.knowledgeUncertainty !== 'ready' && value.knowledgeDirection !== 'none') {
     ctx.addIssue({
@@ -369,11 +373,19 @@ export const learnBriefModelContextSchema = z.strictObject({
     practiceStyle: learnVersionSchema.optional(),
     pace: learnExplicitPaceSchema.optional(),
     exampleInterests: z.array(learnExampleInterestSchema)
+      .min(1)
       .max(LEARN_LEARNER_MODEL_LIMITS.maxExampleInterests)
+      .refine(
+        values => new Set(values.map(item => item.trim().toLowerCase())).size === values.length,
+        'Duplicate example interests',
+      )
       .optional(),
   }).readonly(),
   preferenceRevisionsDigest: learnDigestSchema,
-}).readonly()
+}).refine(
+  value => value.expiresAtUtcMs >= value.asOfUtcMs,
+  { path: ['expiresAtUtcMs'], message: 'Brief model context expiry must be at or after asOfUtcMs' },
+).readonly()
 
 export type LearnBriefModelContextContract = z.output<typeof learnBriefModelContextSchema>
 

@@ -525,6 +525,11 @@ describe('Phase E additive Convex schema and LEARN_V2_CONTRACT alignment', () =>
         expectedIndexes.sort((a, b) => a.name.localeCompare(b.name)),
       )
     }
+
+    // Policy document validator persists learningSteps and relearningSteps matching learnReviewClockPolicySchema.
+    const policyFields = schema.tables.learnReviewClockPolicies.validator.fields
+    expect(policyFields.learningSteps).toBeDefined()
+    expect(policyFields.relearningSteps).toBeDefined()
   })
 
   test('supports optional additive Phase E fields on users, learningVoids, learnObjectives (v1 & v2), reviewItems, and learnLearnerBriefSnapshots', async () => {

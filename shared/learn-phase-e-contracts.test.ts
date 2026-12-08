@@ -193,6 +193,22 @@ describe('Concept Identity contract (#473)', () => {
     expect(minimal.normalized.permittedSupport).toBe('unknown')
     expect(minimal.normalized.coverageSummary).toBe('unknown')
     expect(minimal.normalized.operation).toBe('Explain momentum conservation')
+    const expectedAlphabeticalKeys = [
+      'assessmentContractVersion',
+      'assumptionsContext',
+      'coverageSummary',
+      'criterionKeys',
+      'depth',
+      'exclusions',
+      'operation',
+      'permittedSupport',
+      'policyVersion',
+      'responseRequirement',
+      'scoringDemandDigest',
+      'transferDemand',
+    ]
+    expect(Object.keys(minimal.normalized)).toEqual(expectedAlphabeticalKeys)
+    expect(Object.keys(JSON.parse(minimal.canonicalJson) as Record<string, unknown>)).toEqual(expectedAlphabeticalKeys)
 
     const orderedA = canonicalizeCapabilityContract({
       operation: 'Apply conservation of momentum',
@@ -265,6 +281,58 @@ describe('Concept Identity contract (#473)', () => {
     // Transitive exactness and extra fields are rejected.
     expect(() => validateConceptMapping({ ...baseMapping, transitivelyDerived: true })).toThrow()
     expect(() => validateConceptMapping({ ...baseMapping, unknownField: 123 })).toThrow()
+
+    // Non-approval authorities cannot hold state 'approved'.
+    for (const nonApprovalAuthority of ['system_invalidation', 'learner_dispute', 'learner_revocation', 'learner_rejection'] as const) {
+      expect(() => validateConceptMapping({
+        ...baseMapping,
+        state: 'approved',
+        authority: nonApprovalAuthority,
+      })).toThrow()
+    }
+
+    // Clone inheritance requires blueprint_objective + matching sourceDemandDigest.
+    const validClone = {
+      ...baseMapping,
+      authority: 'clone_inheritance' as const,
+      equivalenceBasis: undefined,
+      cloneLineage: {
+        sourceObjectiveId: 'obj_source' as Id<'learnObjectives'>,
+        sourceMappingId: 'map_source' as Id<'learnConceptMappings'>,
+        sourceDefinitionDigest: DIGEST_A,
+        sourceDemandDigest: DIGEST_B,
+        sourceApprovalVerified: true as const,
+      },
+    }
+    expect(validateConceptMapping(validClone).authority).toBe('clone_inheritance')
+    expect(() => validateConceptMapping({
+      ...validClone,
+      cloneLineage: { ...validClone.cloneLineage, sourceDemandDigest: DIGEST_C },
+    })).toThrow()
+    expect(() => validateConceptMapping({
+      ...validClone,
+      subjectKind: 'assessed_response_component' as const,
+      coveredCriterionKeys: ['setup'],
+    })).toThrow()
+    expect(() => validateConceptMapping({
+      ...validClone,
+      subjectKind: 'cross_feature_contribution' as const,
+    })).toThrow()
+
+    // learner_correction with approved exact requires equivalenceBasis.
+    const { equivalenceBasis: _omittedBasis, ...withoutBasis } = baseMapping
+    expect(() => validateConceptMapping({
+      ...withoutBasis,
+      authority: 'learner_correction' as const,
+      state: 'approved' as const,
+      relation: 'exact' as const,
+    })).toThrow()
+    expect(validateConceptMapping({
+      ...baseMapping,
+      authority: 'learner_correction' as const,
+      state: 'approved' as const,
+      relation: 'exact' as const,
+    }).authority).toBe('learner_correction')
   })
 
   test('admits only approved exact T0-backed unassisted clean-case observations', () => {
@@ -541,6 +609,90 @@ describe('Learner Model 3-layer & Brief context contracts (#474)', () => {
     }
     expect(parseLearnBriefModelContext(validBriefContext).targets).toHaveLength(1)
     expect(() => parseLearnBriefModelContext({ ...validBriefContext, unexpected: 'x' })).toThrow()
+
+    // Expiry, empty/duplicate exampleInterests, and duplicate target tags/reasons are rejected.
+    expect(() => parseLearnBriefModelContext({
+      ...validBriefContext,
+      expiresAtUtcMs: validBriefContext.asOfUtcMs - 1,
+    })).toThrow()
+    expect(() => parseLearnBriefModelContext({
+      ...validBriefContext,
+      activePreferences: { ...validBriefContext.activePreferences, exampleInterests: [] },
+    })).toThrow()
+    expect(() => parseLearnBriefModelContext({
+      ...validBriefContext,
+      activePreferences: { ...validBriefContext.activePreferences, exampleInterests: ['Astronomy', ' astronomy '] },
+    })).toThrow()
+    expect(() => parseLearnBriefModelContext({
+      ...validBriefContext,
+      targets: [{ ...validBriefContext.targets[0]!, supportReasonCodes: ['high_help_rate', 'high_help_rate'] }],
+    })).toThrow()
+    expect(() => parseLearnBriefModelContext({
+      ...validBriefContext,
+      targets: [{ ...validBriefContext.targets[0]!, recurringMisconceptionTags: ['sign-error', 'sign-error'] }],
+    })).toThrow()
+
+    // ASCII > 2048 bytes overflow is rejected.
+    const asciiOverflow = {
+      ...validBriefContext,
+      targets: [
+        {
+          ...validBriefContext.targets[0]!,
+          role: 'primary' as const,
+          conceptId: 'c'.repeat(180) as Id<'learnConcepts'>,
+          capabilityId: 'k'.repeat(180) as Id<'learnConceptCapabilities'>,
+          supportReasonCodes: ['a'.repeat(90), 'b'.repeat(90), 'c'.repeat(90), 'd'.repeat(90)],
+          recurringMisconceptionTags: ['e'.repeat(90), 'f'.repeat(90)],
+        },
+        {
+          ...validBriefContext.targets[0]!,
+          role: 'retrieval' as const,
+          conceptId: 'g'.repeat(180) as Id<'learnConcepts'>,
+          capabilityId: 'h'.repeat(180) as Id<'learnConceptCapabilities'>,
+          supportReasonCodes: ['i'.repeat(90), 'j'.repeat(90), 'k'.repeat(90), 'l'.repeat(90)],
+          recurringMisconceptionTags: ['m'.repeat(90), 'n'.repeat(90)],
+        },
+      ],
+    }
+    expect(new TextEncoder().encode(JSON.stringify(asciiOverflow)).byteLength).toBeGreaterThan(2048)
+    expect(() => parseLearnBriefModelContext(asciiOverflow)).toThrow()
+
+    // Multi-byte UTF-8 overflow: <= 2048 UTF-16 code units in JSON string, but > 2048 UTF-8 bytes.
+    const multibyteOverflow = {
+      ...validBriefContext,
+      targets: [
+        {
+          ...validBriefContext.targets[0]!,
+          role: 'primary' as const,
+          conceptId: 'p'.repeat(80) as Id<'learnConcepts'>,
+          capabilityId: 'q'.repeat(80) as Id<'learnConceptCapabilities'>,
+          supportReasonCodes: ['r'.repeat(40), 's'.repeat(40), 't'.repeat(40)],
+          recurringMisconceptionTags: ['v'.repeat(40), 'w'.repeat(40)],
+        },
+        {
+          ...validBriefContext.targets[0]!,
+          role: 'retrieval' as const,
+          conceptId: 'x'.repeat(80) as Id<'learnConcepts'>,
+          capabilityId: 'y'.repeat(80) as Id<'learnConceptCapabilities'>,
+          supportReasonCodes: ['a'.repeat(40)],
+          recurringMisconceptionTags: ['c'.repeat(40)],
+        },
+      ],
+      activePreferences: {
+        representation: 'v'.repeat(60),
+        practiceStyle: 'w'.repeat(60),
+        pace: 'shorter_steps' as const,
+        exampleInterests: [
+          `1${'漢'.repeat(119)}`,
+          `2${'漢'.repeat(119)}`,
+          `3${'漢'.repeat(119)}`,
+        ],
+      },
+    }
+    const serializedMultibyte = JSON.stringify(multibyteOverflow)
+    expect(serializedMultibyte.length).toBeLessThanOrEqual(2048)
+    expect(new TextEncoder().encode(serializedMultibyte).byteLength).toBeGreaterThan(2048)
+    expect(() => parseLearnBriefModelContext(multibyteOverflow)).toThrow()
   })
 })
 
@@ -562,6 +714,10 @@ describe('Phase E storage manifests, LEARN_V2_CONTRACT, and inert post-commit se
     }
 
     const contractByName = new Map(LEARN_V2_CONTRACT.persistence.tables.map(item => [item.name, item]))
+    const auditSlotsEntry = LEARN_MASTERY_LADDER_STORAGE_MANIFEST.find(entry => entry.table === 'learnMasteryLadderAuditSlots')
+    expect(auditSlotsEntry?.parentField).toBe('ladderRecordId')
+    expect(auditSlotsEntry?.parentIndex).toBe('by_userId_and_ladderRecordId')
+    expect(auditSlotsEntry?.indexes).toContainEqual(['userId', 'ladderRecordId'])
     const manifestChecks = [
       ...LEARN_CONCEPT_STORAGE_MANIFEST.map(entry => ({ entry, indexName: (fields: readonly string[]) => learnConceptIndexName(entry.table, fields) })),
       ...LEARN_REVIEW_CLOCK_STORAGE_MANIFEST.map(entry => ({ entry, indexName: (fields: readonly string[]) => learnReviewClockIndexName(entry.table, fields) })),

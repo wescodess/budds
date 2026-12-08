@@ -278,6 +278,8 @@ export const learnReviewClockPolicyFields = {
   enableFuzz: v.boolean(),
   fractionalDays: v.boolean(),
   enableShortTerm: v.boolean(),
+  learningSteps: v.array(v.string()),
+  relearningSteps: v.array(v.string()),
   graduatingInterval: v.number(),
   allowModelOverride: v.boolean(),
   createdAt: v.number(),

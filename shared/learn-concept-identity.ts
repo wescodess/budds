@@ -190,19 +190,28 @@ export const learnCapabilityContractInputSchema = z.strictObject({
 export type LearnCapabilityContractInput = z.input<typeof learnCapabilityContractInputSchema>
 
 export type CanonicalCapabilityContract = Readonly<{
-  policyVersion: typeof LEARN_CONCEPT_MAPPING_POLICY_VERSION
-  operation: string
-  coverageSummary: string
-  exclusions: readonly string[]
-  depth: LearnConceptDepth
+  assessmentContractVersion: string
   assumptionsContext: string
-  transferDemand: LearnConceptTransferDemand
+  coverageSummary: string
+  criterionKeys: readonly string[]
+  depth: LearnConceptDepth
+  exclusions: readonly string[]
+  operation: string
   permittedSupport: LearnConceptSupportMode
+  policyVersion: typeof LEARN_CONCEPT_MAPPING_POLICY_VERSION
   responseRequirement: string
   scoringDemandDigest: string
-  assessmentContractVersion: string
-  criterionKeys: readonly string[]
+  transferDemand: LearnConceptTransferDemand
 }>
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    return `{${Object.keys(record).filter(key => record[key] !== undefined).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
 
 function normalizeToken(value: string | undefined): string {
   if (value === undefined) return 'unknown'
@@ -218,6 +227,8 @@ function normalizeStringList(values: readonly string[] | undefined): readonly st
 /**
  * Canonicalizes a Capability Contract descriptor per #473.
  * Missing depth or demand fields always resolve to `'unknown'`, never a default.
+ * Keys are ordered alphabetically and serialized via key-sorted canonical JSON
+ * to align with `canonicalPrivacyJson` / `privacyDigest` / `sha256LearnDigest`.
  */
 export function canonicalizeCapabilityContract(input: LearnCapabilityContractInput): {
   readonly normalized: CanonicalCapabilityContract
@@ -225,22 +236,22 @@ export function canonicalizeCapabilityContract(input: LearnCapabilityContractInp
 } {
   const parsed = learnCapabilityContractInputSchema.parse(input)
   const normalized: CanonicalCapabilityContract = Object.freeze({
-    policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
-    operation: normalizeToken(parsed.operation),
-    coverageSummary: normalizeToken(parsed.coverageSummary),
-    exclusions: normalizeStringList(parsed.exclusions),
-    depth: parsed.depth ?? 'unknown',
+    assessmentContractVersion: parsed.assessmentContractVersion ?? 'unknown',
     assumptionsContext: normalizeToken(parsed.assumptionsContext),
-    transferDemand: parsed.transferDemand ?? 'unknown',
+    coverageSummary: normalizeToken(parsed.coverageSummary),
+    criterionKeys: parsed.criterionKeys ? Object.freeze([...parsed.criterionKeys].sort()) : Object.freeze([]),
+    depth: parsed.depth ?? 'unknown',
+    exclusions: normalizeStringList(parsed.exclusions),
+    operation: normalizeToken(parsed.operation),
     permittedSupport: parsed.permittedSupport ?? 'unknown',
+    policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
     responseRequirement: normalizeToken(parsed.responseRequirement),
     scoringDemandDigest: parsed.scoringDemandDigest ?? 'unknown',
-    assessmentContractVersion: parsed.assessmentContractVersion ?? 'unknown',
-    criterionKeys: parsed.criterionKeys ? Object.freeze([...parsed.criterionKeys].sort()) : Object.freeze([]),
+    transferDemand: parsed.transferDemand ?? 'unknown',
   })
   return {
     normalized,
-    canonicalJson: JSON.stringify(normalized),
+    canonicalJson: canonicalJson(normalized),
   }
 }
 
@@ -279,12 +290,20 @@ export const learnConceptMappingInputSchema = z.strictObject({
   }).optional(),
   equivalenceBasis: boundedTextSchema(LEARN_CONCEPT_IDENTITY_LIMITS.maxReasonCodeUnits).optional(),
 }).superRefine((value, ctx) => {
-  // #473: A model semantic suggestion can NEVER auto-approve.
-  if (value.authority === 'model_suggestion' && value.state === 'approved') {
+  const approvedAuthorities = new Set<LearnConceptMappingAuthority>([
+    'clone_inheritance',
+    'learner_approval',
+    'learner_correction',
+  ])
+
+  // #473: Only clone inheritance or explicit learner approval/correction may hold state 'approved'.
+  if (value.state === 'approved' && !approvedAuthorities.has(value.authority)) {
     ctx.addIssue({
       code: 'custom',
-      path: ['state'],
-      message: 'Model suggestions cannot auto-approve concept mappings',
+      path: ['authority'],
+      message: value.authority === 'model_suggestion'
+        ? 'Model suggestions cannot auto-approve concept mappings'
+        : `Authority "${value.authority}" cannot approve concept mappings`,
     })
   }
   if (value.authority === 'model_suggestion' && !value.modelSuggestion) {
@@ -294,18 +313,38 @@ export const learnConceptMappingInputSchema = z.strictObject({
       message: 'Model suggestions must record input, definition, demand digests, model/policy version, and confidence',
     })
   }
-  if (value.authority === 'clone_inheritance' && !value.cloneLineage) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['cloneLineage'],
-      message: 'Clone-inherited approval must record source lineage and verified demand equality',
-    })
+  if (value.authority === 'clone_inheritance') {
+    if (value.subjectKind !== 'blueprint_objective') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['subjectKind'],
+        message: 'Clone-inherited approval is only permitted for blueprint_objective subjects',
+      })
+    }
+    if (!value.cloneLineage) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['cloneLineage'],
+        message: 'Clone-inherited approval must record source lineage and verified demand equality',
+      })
+    } else if (value.cloneLineage.sourceDemandDigest !== value.capabilityDemandDigest) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['cloneLineage', 'sourceDemandDigest'],
+        message: 'Clone-inherited approval requires sourceDemandDigest to match capabilityDemandDigest',
+      })
+    }
   }
-  if (value.state === 'approved' && value.relation === 'exact' && value.authority === 'learner_approval' && !value.equivalenceBasis) {
+  if (
+    value.state === 'approved'
+    && value.relation === 'exact'
+    && (value.authority === 'learner_approval' || value.authority === 'learner_correction')
+    && !value.equivalenceBasis
+  ) {
     ctx.addIssue({
       code: 'custom',
       path: ['equivalenceBasis'],
-      message: 'Learner-approved exact mapping must record an equivalence basis',
+      message: 'Learner-approved or corrected exact mapping must record an equivalence basis',
     })
   }
   if (value.subjectKind === 'assessed_response_component' && value.coveredCriterionKeys.length === 0) {

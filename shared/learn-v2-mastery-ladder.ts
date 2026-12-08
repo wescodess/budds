@@ -416,13 +416,14 @@ export const LEARN_MASTERY_LADDER_STORAGE_MANIFEST = [
   {
     table: 'learnMasteryLadderAuditSlots',
     parentField: 'ladderRecordId',
-    parentIndex: 'by_userId_and_scopeKey',
+    parentIndex: 'by_userId_and_ladderRecordId',
     retention: 'report_source',
     export: 'metadata_only',
     withheldFields: ['epochId', 'epochDigest', 'assessmentDemandDigest'],
     voidDeletion: 'delete',
     accountDeletion: 'delete',
     indexes: [
+      ['userId', 'ladderRecordId'],
       ['userId', 'scopeKey'],
       ['userId', 'learningVoidId'],
       ['userId', 'blueprintRevisionId', 'objectiveId'],
