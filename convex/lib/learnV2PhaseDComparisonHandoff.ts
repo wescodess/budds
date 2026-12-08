@@ -11,7 +11,10 @@ import {
   learnPublishedReportMetricSchema,
   type LearnPublishedReportMetric,
 } from '../../shared/learn-v2-measurement-report'
+import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { learnDigestSchema, learnVersionSchema } from '../../shared/learn-v2-responses'
+import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
+import { LEARN_TEACHING_OWNER_DEFAULTS } from './learnV2TeachingEpochContract'
 import {
   APPROVED_LEARN_TEACHING_EPOCHS,
   LEARN_TEACHING_ADMISSION_CONTROLS,
@@ -21,6 +24,28 @@ import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
 export const LEARN_V2_PHASE_D_COMPARISON_HANDOFF_VERSION = 'learn-v2.phase-d-comparison-handoff.v1' as const
 
 export const PHASE_D_LIVE_EVIDENCE_UNVERIFIED_STATUS = 'unverified_ready_to_run' as const
+
+export const OWNER_APPROVED_TODAY_BASELINE_PROTOCOL = Object.freeze({
+  ownerDecisionReference: '#362#issuecomment-7386018386',
+  protocolDetailReference: '#362#issuecomment-6652407646',
+  approvedOn: '2026-12-03',
+  flow: 'v2_today',
+  enrollmentWindowHours: 14 * 24,
+  rosterCap: 20,
+  captureFloors: Object.freeze({
+    distinctEnrolledLearners: 12,
+    distinctValidColdScores: 12,
+    distinctAcceptedAndScoredApplicationChecks: 10,
+  }),
+  descriptiveReportingFloors: Object.freeze({
+    day7ValidPairsDistinctLearners: 8,
+    day30ValidPairsDistinctLearners: 6,
+    firstNextDelayedAuditDistinctIndependentLearners: 5,
+  }),
+  operationalOnlyNotPowerOrEfficacyCriteria: true,
+} as const)
+
+export type OwnerApprovedTodayBaselineProtocol = typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL
 
 const phaseDFlowSchema = z.enum(['v2_today', 'v2_canvas'])
 export type PhaseDComparisonFlow = z.infer<typeof phaseDFlowSchema>
@@ -120,6 +145,55 @@ export type PhaseDComparisonArmStratum = {
   metrics: PhaseDComparisonMetricSlice[]
 }
 
+export type PhaseDBaselineOperationalProtocolGovernance =
+  | {
+    ownerProtocolReference: '#362'
+    ownerDecisionReference: typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.ownerDecisionReference
+    protocolDetailReference: typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.protocolDetailReference
+    approvedOn: typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.approvedOn
+    flow: 'v2_today'
+    status: 'approved_operational_protocol'
+    runtimeProtocolFrozenInCode: true
+    approvedOperationalFloors: OwnerApprovedTodayBaselineProtocol
+  }
+  | {
+    ownerProtocolReference: '#362'
+    ownerDecisionReference: typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.ownerDecisionReference
+    protocolDetailReference: typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.protocolDetailReference
+    approvedOn: typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.approvedOn
+    flow: 'v2_today'
+    status: 'approved_operational_protocol_pending_runtime_freeze'
+    runtimeProtocolFrozenInCode: false
+    approvedOperationalFloors: OwnerApprovedTodayBaselineProtocol
+  }
+  | {
+    ownerProtocolReference: '#362'
+    ownerDecisionReference: typeof OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.ownerDecisionReference
+    protocolDetailReference: null
+    approvedOn: null
+    flow: 'v2_canvas'
+    status: 'deferred_by_owner'
+    runtimeProtocolFrozenInCode: false
+    approvedOperationalFloors: null
+  }
+
+export type PhaseDTreatmentComparisonProtocolGovernance = {
+  ownerDecisionReference: '#644'
+  status: 'unapproved_pending_owner_signoff'
+  treatmentMeasurementEnrollmentDefault: typeof LEARN_TEACHING_OWNER_DEFAULTS.treatmentMeasurementEnrollment
+  minimumSampleFloors: null
+  comparativeEfficacyCriteriaApproved: false
+}
+
+export type PhaseDProductionActivationGovernance = {
+  activationGateReference: '#642'
+  activationGateMet: false
+  measurementCapabilitiesAllOffInCode: boolean
+  phaseDDefaultOffInCode: boolean
+  liveEnrollmentAuthorized: false
+  paidProvidersInvoked: false
+}
+
 export type PhaseDLiveComparisonHandoff = {
   version: typeof LEARN_V2_PHASE_D_COMPARISON_HANDOFF_VERSION
   payloadFree: true
@@ -141,15 +215,15 @@ export type PhaseDLiveComparisonHandoff = {
     realCaseEquivalence: typeof PHASE_D_LIVE_EVIDENCE_UNVERIFIED_STATUS
   }
   protocolGovernance: {
-    ownerProtocolReference: '#362'
-    ownerProtocolFloorsStatus: 'unapproved_pending_owner_signoff'
-    minimumSampleFloors: null
-    liveEnrollmentAuthorized: false
-    paidProvidersInvoked: false
-    phaseDDefaultOffInCode: boolean
+    baselineOperationalProtocol: PhaseDBaselineOperationalProtocolGovernance
+    treatmentComparisonProtocol: PhaseDTreatmentComparisonProtocolGovernance
+    productionActivation: PhaseDProductionActivationGovernance
   }
   serverExitVerificationScope: 'synthetic_fixtures_only'
+  reportInputsReady: boolean
   readyToRunComparison: boolean
+  reportBlockingReasons: string[]
+  governanceBlockingReasons: string[]
   blockingReasons: string[]
 }
 
@@ -192,10 +266,17 @@ function projectArmStratum(
   flow: PhaseDComparisonFlow,
   bundle: PhaseDReportBundleInput,
 ): PhaseDComparisonArmStratum {
+  const expectedCheckSurface = flow === 'v2_canvas' ? 'canvas' : 'today'
   for (const cell of bundle.cells) {
     if (cell.stratum.flow !== flow) {
       throw new Error(
         `Phase D live-data comparison forbids flow pooling: expected ${flow} cell, received ${cell.stratum.flow}`,
+      )
+    }
+    const resolvedCheckSurface = cell.stratum.checkSurface ?? expectedCheckSurface
+    if (resolvedCheckSurface !== expectedCheckSurface) {
+      throw new Error(
+        `Phase D live-data comparison forbids checkSurface mismatch for ${flow}: expected ${expectedCheckSurface}, received ${resolvedCheckSurface}`,
       )
     }
     if (cell.metric !== VERIFIED_LEARNING_GAIN_VERSION && cell.metric !== FALSE_MASTERY_NEXT_DELAYED_VERSION) {
@@ -223,7 +304,7 @@ function projectArmStratum(
       horizonDays: cell.horizonDays,
       weighting: cell.weighting,
       flow,
-      checkSurface: cell.stratum.checkSurface ?? (flow === 'v2_canvas' ? 'canvas' : 'today'),
+      checkSurface: expectedCheckSurface,
       entryPoint: cell.stratum.entryPoint,
       depth: cell.stratum.depth,
       startingBand: cell.stratum.startingBand,
@@ -248,9 +329,11 @@ function projectArmStratum(
  *
  * Strictly separates `v2_today` vs `v2_canvas` (rejects pooling) and `baseline`
  * vs pinned `treatment` epochs, preserves every Phase C eligible/missing/excluded
- * denominator untouched, and records real baseline capture, semantic correctness,
- * and delayed benefit as `unverified_ready_to_run` (never passed, zero invented
- * sample floors, zero live enrollment, zero paid providers).
+ * denominator untouched, separates baseline Today operational protocol approval
+ * (`#362`) from unapproved treatment-comparison criteria (`#644`) and unmet
+ * production activation (`#642`), and records real baseline capture, semantic
+ * correctness, and delayed benefit as `unverified_ready_to_run` (never passed,
+ * zero invented treatment floors, zero live enrollment, zero paid providers).
  */
 export function buildPhaseDLiveComparisonHandoff(
   rawInput: PhaseDComparisonHandoffInput,
@@ -259,44 +342,103 @@ export function buildPhaseDLiveComparisonHandoff(
   const baseline = input.baseline ? projectArmStratum(input.flow, input.baseline) : null
   const treatment = input.treatment ? projectArmStratum(input.flow, input.treatment) : null
 
-  const blockingReasons: string[] = ['owner_protocol_floors_unapproved']
-  if (!baseline) blockingReasons.push('missing_sealed_baseline_report')
-  if (!treatment) blockingReasons.push('missing_sealed_treatment_report')
+  const rawReportBlockingReasons: string[] = []
+  if (!baseline) rawReportBlockingReasons.push('missing_sealed_baseline_report')
+  if (!treatment) rawReportBlockingReasons.push('missing_sealed_treatment_report')
   if (baseline?.syntheticEvidence || treatment?.syntheticEvidence) {
-    blockingReasons.push('synthetic_report_not_live_evidence')
+    rawReportBlockingReasons.push('synthetic_report_not_live_evidence')
   }
   if (baseline && baseline.metrics.length === 0) {
-    blockingReasons.push('empty_baseline_report_cells')
+    rawReportBlockingReasons.push('empty_baseline_report_cells')
   }
   if (treatment && treatment.metrics.length === 0) {
-    blockingReasons.push('empty_treatment_report_cells')
+    rawReportBlockingReasons.push('empty_treatment_report_cells')
   }
   if (baseline && baseline.provenance.sourceCoverage !== 'complete') {
-    blockingReasons.push('incomplete_baseline_source_coverage')
+    rawReportBlockingReasons.push('incomplete_baseline_source_coverage')
   }
   if (treatment && treatment.provenance.sourceCoverage !== 'complete') {
-    blockingReasons.push('incomplete_treatment_source_coverage')
+    rawReportBlockingReasons.push('incomplete_treatment_source_coverage')
   }
   if (baseline && baseline.provenance.codeVersion !== LEARN_V2_MEASUREMENT_REPORT_CODE_VERSION) {
-    blockingReasons.push('baseline_code_version_unpinned')
+    rawReportBlockingReasons.push('baseline_code_version_unpinned')
   }
   if (treatment && treatment.provenance.codeVersion !== LEARN_V2_MEASUREMENT_REPORT_CODE_VERSION) {
-    blockingReasons.push('treatment_code_version_unpinned')
+    rawReportBlockingReasons.push('treatment_code_version_unpinned')
   }
   if (baseline && treatment) {
     if (baseline.reportRunId === treatment.reportRunId) {
-      blockingReasons.push('duplicate_baseline_and_treatment_report_run')
+      rawReportBlockingReasons.push('duplicate_baseline_and_treatment_report_run')
     }
     if (baseline.query.protocolVersion !== treatment.query.protocolVersion) {
-      blockingReasons.push('protocol_version_mismatch')
+      rawReportBlockingReasons.push('protocol_version_mismatch')
     }
     if (baseline.query.cohortVersion !== treatment.query.cohortVersion) {
-      blockingReasons.push('cohort_version_mismatch')
+      rawReportBlockingReasons.push('cohort_version_mismatch')
     }
     if (baseline.provenance.codeVersion !== treatment.provenance.codeVersion) {
-      blockingReasons.push('code_version_mismatch')
+      rawReportBlockingReasons.push('code_version_mismatch')
     }
   }
+
+  const frozenProtocol = getFrozenLearnMeasurementProtocol()
+  const runtimeProtocolFrozenInCode = input.flow === 'v2_today'
+    && frozenProtocol !== null
+    && frozenProtocol.flows.includes('v2_today')
+
+  const baselineOperationalProtocol: PhaseDBaselineOperationalProtocolGovernance = input.flow === 'v2_today'
+    ? runtimeProtocolFrozenInCode
+      ? {
+          ownerProtocolReference: '#362',
+          ownerDecisionReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.ownerDecisionReference,
+          protocolDetailReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.protocolDetailReference,
+          approvedOn: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.approvedOn,
+          flow: 'v2_today',
+          status: 'approved_operational_protocol',
+          runtimeProtocolFrozenInCode: true,
+          approvedOperationalFloors: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL,
+        }
+      : {
+          ownerProtocolReference: '#362',
+          ownerDecisionReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.ownerDecisionReference,
+          protocolDetailReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.protocolDetailReference,
+          approvedOn: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.approvedOn,
+          flow: 'v2_today',
+          status: 'approved_operational_protocol_pending_runtime_freeze',
+          runtimeProtocolFrozenInCode: false,
+          approvedOperationalFloors: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL,
+        }
+    : {
+        ownerProtocolReference: '#362',
+        ownerDecisionReference: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL.ownerDecisionReference,
+        protocolDetailReference: null,
+        approvedOn: null,
+        flow: 'v2_canvas',
+        status: 'deferred_by_owner',
+        runtimeProtocolFrozenInCode: false,
+        approvedOperationalFloors: null,
+      }
+
+  const rawGovernanceBlockingReasons: string[] = [
+    'treatment_comparison_floors_unapproved',
+    'production_activation_gate_unmet',
+  ]
+  if (input.flow === 'v2_canvas') {
+    rawGovernanceBlockingReasons.push('canvas_flow_deferred_by_owner')
+  }
+  else if (!runtimeProtocolFrozenInCode) {
+    rawGovernanceBlockingReasons.push('baseline_runtime_protocol_not_frozen')
+  }
+
+  const reportBlockingReasons = [...new Set(rawReportBlockingReasons)].sort()
+  const governanceBlockingReasons = [...new Set(rawGovernanceBlockingReasons)].sort()
+  const blockingReasons = [...new Set([
+    ...reportBlockingReasons,
+    ...governanceBlockingReasons,
+  ])].sort()
+
+  const measurementCapabilitiesAllOffInCode = Object.values(LEARN_MEASUREMENT_CAPABILITIES)
+    .every(enabled => enabled === false)
 
   const phaseDDefaultOffInCode = !HAS_APPROVED_LEARN_TEACHING_EPOCHS
     && APPROVED_LEARN_TEACHING_EPOCHS.length === 0
@@ -324,15 +466,28 @@ export function buildPhaseDLiveComparisonHandoff(
       realCaseEquivalence: PHASE_D_LIVE_EVIDENCE_UNVERIFIED_STATUS,
     },
     protocolGovernance: {
-      ownerProtocolReference: '#362',
-      ownerProtocolFloorsStatus: 'unapproved_pending_owner_signoff',
-      minimumSampleFloors: null,
-      liveEnrollmentAuthorized: false,
-      paidProvidersInvoked: false,
-      phaseDDefaultOffInCode,
+      baselineOperationalProtocol,
+      treatmentComparisonProtocol: {
+        ownerDecisionReference: '#644',
+        status: 'unapproved_pending_owner_signoff',
+        treatmentMeasurementEnrollmentDefault: LEARN_TEACHING_OWNER_DEFAULTS.treatmentMeasurementEnrollment,
+        minimumSampleFloors: null,
+        comparativeEfficacyCriteriaApproved: false,
+      },
+      productionActivation: {
+        activationGateReference: '#642',
+        activationGateMet: false,
+        measurementCapabilitiesAllOffInCode,
+        phaseDDefaultOffInCode,
+        liveEnrollmentAuthorized: false,
+        paidProvidersInvoked: false,
+      },
     },
     serverExitVerificationScope: 'synthetic_fixtures_only',
-    readyToRunComparison: blockingReasons.length === 1 && blockingReasons[0] === 'owner_protocol_floors_unapproved',
-    blockingReasons: [...new Set(blockingReasons)].sort(),
+    reportInputsReady: reportBlockingReasons.length === 0,
+    readyToRunComparison: blockingReasons.length === 0,
+    reportBlockingReasons,
+    governanceBlockingReasons,
+    blockingReasons,
   }
 }
