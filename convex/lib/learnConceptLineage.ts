@@ -441,7 +441,11 @@ export async function bindCommittedBlueprintConceptLineageInTx(
     return { invalidatedCount: 0 }
   }
 
-  if (input.objectiveCount > LEARN_CONCEPT_IDENTITY_LIMITS.maxObjectivesPerBlueprint) {
+  const uniqueCommittedObjectiveIds = [...new Set(input.committedObjectiveIds)]
+  if (
+    input.objectiveCount > LEARN_CONCEPT_IDENTITY_LIMITS.maxObjectivesPerBlueprint
+    || uniqueCommittedObjectiveIds.length > LEARN_CONCEPT_IDENTITY_LIMITS.maxObjectivesPerBlueprint
+  ) {
     throw new LearnInputValidationError(
       `Blueprint revision exceeds hard bound of ${LEARN_CONCEPT_IDENTITY_LIMITS.maxObjectivesPerBlueprint} objectives`,
     )
@@ -453,42 +457,37 @@ export async function bindCommittedBlueprintConceptLineageInTx(
   }
 
   const now = input.now ?? Date.now()
-  const committedSet = new Set(input.committedObjectiveIds.map(String))
-  // Exceeds the hard bound of live mappings possible on committed objectives (15 * 8 = 120)
-  // so every live-state batch is guaranteed to surface obsolete live rows until none remain.
-  const batchLimit = LEARN_CONCEPT_IDENTITY_LIMITS.maxObjectivesPerBlueprint
-    * LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject
-    + INVALIDATION_QUERY_BATCH_SIZE
-
   let invalidatedCount = 0
   while (true) {
-    const liveBatch = await ctx.db
+    const obsoleteBatch = await ctx.db
       .query('learnConceptMappings')
       .withIndex('by_userId_and_blueprintRevisionId', q =>
         q.eq('userId', userId).eq('blueprintRevisionId', input.blueprintRevisionId),
       )
-      .filter(q =>
-        q.or(
+      .filter((q) => {
+        const isLive = q.or(
           q.eq(q.field('state'), 'suggested'),
           q.eq(q.field('state'), 'approved'),
           q.eq(q.field('state'), 'disputed'),
-        ),
-      )
-      .take(batchLimit)
+        )
+        if (uniqueCommittedObjectiveIds.length === 0) return isLive
+        return q.and(
+          isLive,
+          ...uniqueCommittedObjectiveIds.map(id => q.neq(q.field('objectiveId'), id)),
+        )
+      })
+      .take(INVALIDATION_QUERY_BATCH_SIZE)
 
-    const obsolete = liveBatch.filter(
-      mapping => !(mapping.objectiveId && committedSet.has(String(mapping.objectiveId))),
-    )
-    if (obsolete.length === 0) break
+    if (obsoleteBatch.length === 0) break
 
     let invalidatedInPass = 0
-    for (const mapping of obsolete) {
+    for (const mapping of obsoleteBatch) {
       if (await systemInvalidateConceptMappingInTx(ctx, userId, mapping, 'blueprint_commit_superseded', now)) {
         invalidatedCount++
         invalidatedInPass++
       }
     }
-    if (invalidatedInPass === 0) break
+    if (invalidatedInPass === 0 || obsoleteBatch.length < INVALIDATION_QUERY_BATCH_SIZE) break
   }
 
   return { invalidatedCount }
@@ -549,7 +548,7 @@ export async function invalidateDraftBlueprintConceptMappingsInTx(
         invalidatedInPass++
       }
     }
-    if (invalidatedInPass === 0) break
+    if (invalidatedInPass === 0 || liveBlueprintBatch.length < INVALIDATION_QUERY_BATCH_SIZE) break
   }
 
   // Drain any remaining live mappings bound directly to each replaced draft objective.
@@ -589,7 +588,7 @@ export async function invalidateDraftBlueprintConceptMappingsInTx(
           invalidatedInPass++
         }
       }
-      if (invalidatedInPass === 0) break
+      if (invalidatedInPass === 0 || liveObjectiveBatch.length < INVALIDATION_QUERY_BATCH_SIZE) break
     }
   }
 
@@ -1224,6 +1223,30 @@ export async function linkCanonicalAssessedResultForContributionInTx(
           : 'mapping_not_approved',
       observationLinkId: null,
       created: false,
+    }
+  }
+
+  if (mapping.subjectKind === 'assessed_response_component' && mapping.submissionId !== submission._id) {
+    throw new LearnInputValidationError('Submission does not match assessed_response_component mapping submissionId')
+  }
+  if (submission.scopeKind === 'v2') {
+    if (mapping.learningVoidId && mapping.learningVoidId !== submission.learningVoidId) {
+      throw new LearnInputValidationError('Mapping learningVoidId does not match submission learningVoidId')
+    }
+  } else {
+    if (mapping.threadId && mapping.threadId !== submission.threadId) {
+      throw new LearnInputValidationError('Mapping threadId does not match submission threadId')
+    }
+    const submissionThread = await ctx.db.get(submission.threadId)
+    if (!submissionThread || submissionThread.userId !== userId) {
+      throw new LearnAccessError('Submission learning thread not found for authenticated owner')
+    }
+    if (
+      submissionThread.learningVoidId
+      && mapping.learningVoidId
+      && mapping.learningVoidId !== submissionThread.learningVoidId
+    ) {
+      throw new LearnInputValidationError('Mapping learningVoidId does not match submission thread learningVoidId')
     }
   }
 

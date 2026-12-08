@@ -3146,6 +3146,255 @@ describe('Phase E4 Concept Lineage — Blueprint Clone, Commit, Draft Replacemen
     expect(check.coverageBlocked.inheritedMappingIds).toHaveLength(0)
     expect(check.coverageBlocked.skippedCount).toBe(2)
   })
+
+  test('14. bindCommittedBlueprintConceptLineageInTx enforces <=15 unique committedObjectiveIds and filters out kept rows; linkCanonicalAssessedResultForContributionInTx fails closed on scope-pin mismatch before dedup', async () => {
+    capabilityFlags.conceptIdentity = true
+    const f = await setupBlueprintFixture({
+      blueprintStatus: 'accepted',
+      voidStatus: 'calibration',
+    })
+    await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+
+    const threadRes = await f.owner.mutation(api.learnAdaptiveDrafts.createThreadDraft, {
+      need: 'Verify commit filter exclusion and scope mismatch fail-closed',
+      outcome: 'Ensure mismatched mappings never deduplicate',
+      intent: 'understand',
+      availableTime: '15',
+      sourceScope: { kind: 'none' },
+      idempotencyKey: 'scope-mismatch-thread-1',
+    })
+    if (threadRes.kind !== 'created') throw new Error('Expected thread')
+
+    const concept = await f.t.run(ctx =>
+      seedConceptAndCapability(ctx, OWNER.tokenIdentifier, {
+        label: 'Scope Pin & Commit Bound Concept',
+        definition: 'Tests unique committedObjectiveIds bound and scope mismatch before dedup.',
+        operation: 'Validate scope pins before dedup',
+        depth: 'working',
+        learningVoidId: f.learningVoidId,
+      }),
+    )
+
+    // 14A. Reject >15 unique committedObjectiveIds even when objectiveCount <= 15
+    await expect(f.t.run(async (ctx) => {
+      const extraObjectiveIds: Id<'learnObjectives'>[] = [...f.objectiveIds]
+      for (let i = extraObjectiveIds.length; i < 16; i++) {
+        const id = await ctx.db.insert('learnObjectives', {
+          userId: OWNER.tokenIdentifier,
+          blueprintRevisionId: f.blueprintRevisionId,
+          stableKey: `extra-bound-${i}`,
+          order: 100 + i,
+          title: `Extra ${i}`,
+          depth: 'working',
+          coverage: 'strong',
+        })
+        extraObjectiveIds.push(id)
+      }
+      return await bindCommittedBlueprintConceptLineageInTx(ctx, OWNER.tokenIdentifier, {
+        blueprintRevisionId: f.blueprintRevisionId,
+        committedObjectiveIds: extraObjectiveIds,
+        objectiveCount: 6,
+        maxCriteriaCount: 2,
+        now: NOW,
+      })
+    })).rejects.toThrow(/exceeds hard bound of 15 objectives/)
+
+    // 14B. Scope-pin mismatches fail closed BEFORE canonical dedup
+    const approved = await f.owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${f.objectiveIds[0]!}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: f.objectiveIds[0]!,
+      conceptId: concept.conceptId,
+      capabilityId: concept.capabilityId,
+      relation: 'exact',
+      coveredCriterionKeys: ['system-boundary', 'equation-setup'],
+      equivalenceBasis: 'Valid exact mapping on Void 1.',
+      idempotencyKey: 'scope-mismatch-approve-1',
+    })
+    if (approved.status !== 'ok') throw new Error('Expected ok')
+
+    const scopeCheck = await f.t.run(async (ctx) => {
+      const sub1 = await seedVerifiedCalibrationSubmission(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: f.learningVoidId,
+        blueprintRevisionId: f.blueprintRevisionId,
+        objectiveId: f.objectiveIds[0]!,
+        sourceSnapshotId: f.sourceSnapshotId,
+        depth: 'working',
+        idSuffix: 'scope-1',
+      })
+      const sub2 = await seedVerifiedCalibrationSubmission(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: f.learningVoidId,
+        blueprintRevisionId: f.blueprintRevisionId,
+        objectiveId: f.objectiveIds[1]!,
+        sourceSnapshotId: f.sourceSnapshotId,
+        depth: 'working',
+        idSuffix: 'scope-2',
+      })
+      const contribId = await ctx.db.insert('learningThreadContributions', {
+        userId: OWNER.tokenIdentifier,
+        threadId: threadRes.thread.id,
+        sourceFeature: 'documents',
+        sourceIdentity: 'doc-scope-1',
+        sourceRevision: 'rev-1',
+        contributionKind: 'context',
+        provenanceVersion: 'learn-adaptive.contribution.v1',
+        provenanceKey: 'documents:doc-scope-1:rev-1',
+        classification: 'non_factual',
+        sourceStatus: 'available',
+        idempotencyKeyHash: DIGEST_INPUT,
+        requestFingerprint: DIGEST_SUBJECT,
+        metadata: { role: 'background' },
+        createdAt: NOW,
+      })
+
+      // First admit canonical observation for sub1
+      const first = await linkCanonicalAssessedResultForContributionInTx(ctx, OWNER.tokenIdentifier, {
+        contributionId: contribId,
+        mappingId: approved.receipt.mappingId,
+        submissionId: sub1.submissionId,
+        componentKey: 'scope:component-1',
+        componentRosterSize: 2,
+        useKind: 'knowledge',
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: true,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+        now: NOW + 100,
+      })
+
+      // Create an assessed_response_component mapping pinned to sub2 (NOT sub1) for the SAME (conceptId, capabilityId)
+      const wrongSubmissionMappingId = await ctx.db.insert('learnConceptMappings', {
+        userId: OWNER.tokenIdentifier,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        subjectKind: 'assessed_response_component',
+        subjectKey: `submission:${sub2.submissionId}:component:scope:component-1`,
+        subjectRevision: 1,
+        subjectDigest: DIGEST_SUBJECT,
+        learningVoidId: f.learningVoidId,
+        submissionId: sub2.submissionId,
+        conceptId: concept.conceptId,
+        conceptRevision: 1,
+        capabilityId: concept.capabilityId,
+        capabilityDemandDigest: concept.demandDigest,
+        relation: 'exact',
+        state: 'approved',
+        authority: 'learner_approval',
+        equivalenceBasis: 'Pinned to sub2.',
+        mappingRevision: 1,
+        mappingEpoch: 1,
+        coveredCriterionKeys: ['system-boundary'],
+        lastEventSequence: 1,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+
+      // Create a second Void and a mapping pinned to that different Void for the SAME (conceptId, capabilityId)
+      const otherFolderId = await ctx.db.insert('folders', {
+        userId: OWNER.tokenIdentifier,
+        name: 'Other Void Folder',
+        color: '#3b82f6',
+        documentCount: 0,
+      })
+      const otherVoidId = await ctx.db.insert('learningVoids', {
+        userId: OWNER.tokenIdentifier,
+        folderId: otherFolderId,
+        title: 'Other Void',
+        status: 'map_review',
+        revision: 1,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+      const wrongVoidMappingId = await ctx.db.insert('learnConceptMappings', {
+        userId: OWNER.tokenIdentifier,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        subjectKind: 'blueprint_objective',
+        subjectKey: `objective:other-void-obj`,
+        subjectRevision: 1,
+        subjectDigest: DIGEST_SUBJECT,
+        learningVoidId: otherVoidId,
+        conceptId: concept.conceptId,
+        conceptRevision: 1,
+        capabilityId: concept.capabilityId,
+        capabilityDemandDigest: concept.demandDigest,
+        relation: 'exact',
+        state: 'approved',
+        authority: 'learner_approval',
+        equivalenceBasis: 'Pinned to other Void.',
+        mappingRevision: 1,
+        mappingEpoch: 1,
+        coveredCriterionKeys: ['system-boundary'],
+        lastEventSequence: 1,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+
+      let wrongSubmissionError: string | null = null
+      try {
+        await linkCanonicalAssessedResultForContributionInTx(ctx, OWNER.tokenIdentifier, {
+          contributionId: contribId,
+          mappingId: wrongSubmissionMappingId,
+          submissionId: sub1.submissionId,
+          componentKey: 'scope:component-1',
+          componentRosterSize: 2,
+          useKind: 'knowledge',
+          passed: true,
+          heldOutMeasurement: false,
+          acceptedAt: NOW,
+          availableAt: NOW,
+          assessedCapability: true,
+          t0Backed: true,
+          unassisted: true,
+          serverScoredValid: true,
+          completePins: true,
+          caseClean: true,
+          now: NOW + 200,
+        })
+      } catch (err) {
+        wrongSubmissionError = err instanceof Error ? err.message : String(err)
+      }
+
+      let wrongVoidError: string | null = null
+      try {
+        await linkCanonicalAssessedResultForContributionInTx(ctx, OWNER.tokenIdentifier, {
+          contributionId: contribId,
+          mappingId: wrongVoidMappingId,
+          submissionId: sub1.submissionId,
+          componentKey: 'scope:component-1',
+          componentRosterSize: 2,
+          useKind: 'knowledge',
+          passed: true,
+          heldOutMeasurement: false,
+          acceptedAt: NOW,
+          availableAt: NOW,
+          assessedCapability: true,
+          t0Backed: true,
+          unassisted: true,
+          serverScoredValid: true,
+          completePins: true,
+          caseClean: true,
+          now: NOW + 300,
+        })
+      } catch (err) {
+        wrongVoidError = err instanceof Error ? err.message : String(err)
+      }
+
+      return { first, wrongSubmissionError, wrongVoidError }
+    })
+
+    expect(scopeCheck.first.status).toBe('admitted')
+    expect(scopeCheck.wrongSubmissionError).toMatch(/Submission does not match assessed_response_component mapping submissionId/)
+    expect(scopeCheck.wrongVoidError).toMatch(/Mapping learningVoidId does not match submission learningVoidId/)
+  })
 })
 
 test('computeObjectiveSubjectDigest stays deterministic across key orderings', () => {
