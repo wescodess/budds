@@ -39,7 +39,7 @@ import { readLearnReportInventory } from './lib/learnV2MeasurementReportSource'
 import { buildLearningMeasurementReport, fingerprintLearnReportInput, LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION,
   LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION, type LearnReportInputSnapshot } from '../shared/learn-v2-measurement-report'
 import { pilotMutation } from './lib/pilotSpaceFunctions'
-import { PERSONAL_EXPORT_COLLECTIONS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
 import { LEARN_MEASUREMENT_STORAGE_MANIFEST } from '../shared/learn-v2-measurement-storage-manifest'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import devGolden from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
@@ -3279,17 +3279,19 @@ test('owner export pages preserve ordinary data and read costs with a published 
   const todayCollections = new Set(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents'])
   const progressionCollections = new Set<string>(Object.keys(PROGRESSION_EXPORT_FLAGS))
   const teachingBriefCollections = new Set<string>(Object.keys(TEACHING_BRIEF_EXPORT_FLAGS))
+  const phaseECollections = new Set<string>(Object.keys(PHASE_E_EXPORT_FLAGS))
   const ordinaryBaseline = [...baseline.values()].filter(({ collection }) =>
     collection !== 'learnSeparationProofs'
     && collection !== 'learnPilotStimulusExposures'
     && !todayCollections.has(collection)
     && !progressionCollections.has(collection)
-    && !teachingBriefCollections.has(collection))
+    && !teachingBriefCollections.has(collection)
+    && !phaseECollections.has(collection))
   expect(await privacyDigest(ordinaryBaseline.map(({ collection, result: { page, isDone } }) => ({ collection, page, isDone })))).toBe(pinned.resultDigest)
   const folderDeletionProbeCollections = new Set<PersonalExportCollection>(['documents', 'audioOverviews', 'learningVoids'])
   for (const { collection, result, ranges, rows } of baseline.values()) {
     if (collection === 'learnSeparationProofs' || collection === 'learnPilotStimulusExposures') continue
-    if (todayCollections.has(collection) || progressionCollections.has(collection) || teachingBriefCollections.has(collection)) expect(result, collection).toMatchObject({ page: [], isDone: true })
+    if (todayCollections.has(collection) || progressionCollections.has(collection) || teachingBriefCollections.has(collection) || phaseECollections.has(collection)) expect(result, collection).toMatchObject({ page: [], isDone: true })
     const budget = pinned.exceptions.find(entry => entry.collections.includes(collection)) ?? pinned.default
     expect(ranges, collection).toBeLessThanOrEqual(budget.ranges + (folderDeletionProbeCollections.has(collection) ? 1 : 0))
     expect(rows, collection).toBeLessThanOrEqual(budget.rows)

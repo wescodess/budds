@@ -1,5 +1,6 @@
 import type { ADAPTIVE_LEARN_EXPORT_COLLECTIONS, LEARN_PROGRESSION_COLLECTIONS, LEARN_TEACHING_BRIEF_COLLECTIONS } from '../../shared/adaptive-learn-storage-manifest'
 import type { LEARN_MEASUREMENT_COLLECTIONS } from '../../shared/learn-v2-measurement-storage-manifest'
+import type { LEARN_PHASE_E_COLLECTIONS } from '../../shared/learn-phase-e-capabilities'
 import type { Doc } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 
@@ -8,6 +9,7 @@ type RegisteredCollection =
   | typeof LEARN_MEASUREMENT_COLLECTIONS[number]
   | typeof LEARN_PROGRESSION_COLLECTIONS[number]
   | typeof LEARN_TEACHING_BRIEF_COLLECTIONS[number]
+  | typeof LEARN_PHASE_E_COLLECTIONS[number]
 type ContentKind = 'metadata' | 'content' | 'response_body' | 'legacy_response'
 
 export const PILOT_EXPORT_FLAGS = {
@@ -28,6 +30,31 @@ export const TEACHING_BRIEF_EXPORT_FLAGS = {
   learnLearnerBriefDependencies: 'hasTeachingBriefRecords',
   learnLearnerBriefSnapshots: 'hasTeachingBriefRecords',
 } as const satisfies Record<typeof LEARN_TEACHING_BRIEF_COLLECTIONS[number], keyof Doc<'users'>>
+
+export const PHASE_E_EXPORT_FLAGS = {
+  // Learner Model (#474) — 4 tables
+  learnLearnerModelEvents: 'hasLearnerModelRecords',
+  learnLearnerModelPreferences: 'hasLearnerModelRecords',
+  learnLearnerModelProjections: 'hasLearnerModelRecords',
+  learnLearnerModelState: 'hasLearnerModelRecords',
+  // Mastery Ladder (#476) — 4 tables
+  learnMasteryLadderDependencies: 'hasMasteryLadderRecords',
+  learnMasteryLadderAuditSlots: 'hasMasteryLadderRecords',
+  learnMasteryLadderDecisions: 'hasMasteryLadderRecords',
+  learnMasteryLadderRecords: 'hasMasteryLadderRecords',
+  // FSRS-7 Review Clock (#475) — 3 tables
+  learnReviewClockEvents: 'hasReviewClockRecords',
+  learnReviewClocks: 'hasReviewClockRecords',
+  learnReviewClockPolicies: 'hasReviewClockRecords',
+  // Concept Identity (#473) — 7 tables
+  learnConceptDependencies: 'hasConceptRecords',
+  learnConceptObservationLinks: 'hasConceptRecords',
+  learnConceptMappingEvents: 'hasConceptRecords',
+  learnConceptMappings: 'hasConceptRecords',
+  learnConceptCapabilities: 'hasConceptRecords',
+  learnConceptRevisions: 'hasConceptRecords',
+  learnConcepts: 'hasConceptRecords',
+} as const satisfies Record<typeof LEARN_PHASE_E_COLLECTIONS[number], keyof Doc<'users'>>
 
 export async function setPilotExportFlag(ctx: Pick<MutationCtx, 'db'>, userId: string, collection: keyof typeof PILOT_EXPORT_FLAGS, present: true | undefined) {
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
@@ -186,6 +213,24 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   learnVoidReplacementGuards: 'metadata',
   learnLearnerBriefDependencies: 'metadata',
   learnLearnerBriefSnapshots: 'metadata',
+  learnLearnerModelEvents: 'metadata',
+  learnLearnerModelPreferences: 'metadata',
+  learnLearnerModelProjections: 'metadata',
+  learnLearnerModelState: 'metadata',
+  learnMasteryLadderDependencies: 'metadata',
+  learnMasteryLadderAuditSlots: 'metadata',
+  learnMasteryLadderDecisions: 'metadata',
+  learnMasteryLadderRecords: 'metadata',
+  learnReviewClockEvents: 'metadata',
+  learnReviewClocks: 'metadata',
+  learnReviewClockPolicies: 'metadata',
+  learnConceptDependencies: 'metadata',
+  learnConceptObservationLinks: 'metadata',
+  learnConceptMappingEvents: 'metadata',
+  learnConceptMappings: 'metadata',
+  learnConceptCapabilities: 'metadata',
+  learnConceptRevisions: 'metadata',
+  learnConcepts: 'metadata',
 } as const satisfies Record<RegisteredCollection, ContentKind> & Record<string, ContentKind>
 
 export type PersonalExportCollection = keyof typeof PERSONAL_EXPORT_COLLECTION_POLICY

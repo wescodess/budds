@@ -4,6 +4,7 @@ import { convexToJson, jsonToConvex, type JSONValue, type Value } from 'convex/v
 import type { TestConvex } from 'convex-test'
 import type schema from '../../convex/schema'
 import { isLearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
+import { PHASE_E_PLANE_TABLES } from './inert'
 import type { OutboundRequest } from './model'
 
 export type Backend = TestConvex<typeof schema>
@@ -273,7 +274,7 @@ export function assertOrdinaryState(initial: Snapshot) {
   const tables = initial.components['']?.tables ?? {}
   for (const [table, rows] of Object.entries(tables)) {
     const entries = Object.values(rows)
-    if ((isLearnMeasurementCollection(table) || extraMeasurementTables.has(table)) && entries.length) {
+    if ((isLearnMeasurementCollection(table) || extraMeasurementTables.has(table) || PHASE_E_PLANE_TABLES.has(table)) && entries.length) {
       const allowed = table === 'learnAssessmentExposures' && entries.every(isOrdinaryPersonalExportExposure)
       if (!allowed) {
         throw new Error(`Ordinary fixtures cannot start with stored measurement work in ${table}`)

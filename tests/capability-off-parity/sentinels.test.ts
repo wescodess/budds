@@ -32,7 +32,7 @@ import {
 import { CLOCK, CONVEX, environment, matchOutboundResponse, serializeOutboundRequest, validateOutboundResponders, withPinnedEnvironment } from './environment'
 import { createNitroFetchContext, executeFromSnapshot, installFetch, withCaseClock } from './execution'
 import { runGate } from './gate.mjs'
-import { assertInertReplay, inertProof, isBoundedEmptyMeasurementRead, isDisabledResponse, isMeasurementPlaneTable, matchDisabledError, measurementPlaneTables, requiredMeasurementIds } from './inert'
+import { assertInertReplay, inertProof, isBoundedEmptyMeasurementRead, isDisabledResponse, isMeasurementPlaneTable, matchDisabledError, measurementPlaneTables, PHASE_E_PLANE_TABLES, requiredMeasurementIds } from './inert'
 import { createServerUnimportFromDirs, resolveNitroRuntime, type NitroRegistration } from './nitro-config'
 import { markNitroHandler } from './nitro-runtime'
 import { analyseSource, assertIsolatedEfforts, dispositionResolver, isRuntimeChange } from './reachability'
@@ -6221,6 +6221,10 @@ test('inert Proofs (b) and (c) exclude learnAssessmentExposures even when passed
   expect(measurementTables.has('learnAssessmentExposures')).toBe(false)
   expect(isMeasurementPlaneTable('learnAssessmentCases')).toBe(true)
   expect(measurementTables.has('learnAssessmentCases')).toBe(true)
+  expect(PHASE_E_PLANE_TABLES.size).toBe(18)
+  for (const table of PHASE_E_PLANE_TABLES) {
+    expect(isMeasurementPlaneTable(table), table).toBe(true)
+  }
 
   const forcedTables = new Set([...measurementTables, 'learnAssessmentExposures'])
   const exposureIdValidator: JSONValue = {

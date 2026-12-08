@@ -23,6 +23,13 @@ import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } fro
 import { LEARN_PROGRESSION_COLLECTIONS } from '../shared/learn-v2-progression-storage-manifest'
 import { LEARN_TEACHING_BRIEF_COLLECTIONS } from '../shared/learn-v2-teaching-storage-manifest'
 import { invalidateLearnerBriefDependenciesBatch } from './lib/learnV2LearnerBriefInvalidation'
+import {
+  deletePhaseEVoidBatch,
+  invalidatePhaseEResponseBatch,
+  invalidatePhaseESourceExcerptBatch,
+  invalidatePhaseESourceSnapshotBatch,
+  isAnyPhaseECapabilityEnabled,
+} from './lib/learnPhaseERetention'
 
 // This deliberately stays below the account-deletion batch. Folder deletion
 // only has live lifecycle producers today; later producers must add their
@@ -82,6 +89,19 @@ export const purgeResponseCopies = internalMutation({
     if (!args.phase) {
       if (response.hasLearnerBriefDependencies) {
         if (await invalidateLearnerBriefDependenciesBatch(ctx, args.userId, { kind: 'response', id: response._id }, 'response_dependency_purged', now)) {
+          await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeResponseCopies, args)
+          return
+        }
+      }
+      if (isAnyPhaseECapabilityEnabled() || response.hasLearnerBriefDependencies) {
+        if (await invalidatePhaseEResponseBatch(
+          ctx,
+          args.userId,
+          response._id,
+          response.scopeKind === 'v2' ? response.learningVoidId : undefined,
+          'response_dependency_purged',
+          now,
+        )) {
           await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeResponseCopies, args)
           return
         }
@@ -494,7 +514,16 @@ async function deleteVoidFoundation(
   hasTodayAuthorities?: true,
   hasProgressionRecords?: boolean,
   hasTeachingBriefRecords?: boolean,
+  hasConceptRecords?: boolean,
+  hasMasteryLadderRecords?: boolean,
 ) {
+  if (
+    (hasConceptRecords || hasMasteryLadderRecords)
+    && await deletePhaseEVoidBatch(ctx, userId, learningVoidId, {
+      hasConceptRecords: hasConceptRecords === true,
+      hasMasteryLadderRecords: hasMasteryLadderRecords === true,
+    })
+  ) return true
   if (hasTeachingBriefRecords && await deleteTeachingBriefVoidBatch(ctx, userId, learningVoidId)) return true
   if (hasProgressionRecords && await deleteProgressionVoidBatch(ctx, userId, learningVoidId)) return true
   if (await deleteMeasurementVoidBatch(ctx, userId, learningVoidId, hasTodayAuthorities)) return true
@@ -752,6 +781,8 @@ export const deleteFolderFoundation = internalMutation({
         learningVoid.hasTodayAuthorities,
         learningVoid.hasProgressionRecords === true || learningVoid.replacementGuardRevision !== undefined,
         learningVoid.hasTeachingBriefRecords === true,
+        learningVoid.hasConceptRecords === true,
+        learningVoid.hasMasteryLadderRecords === true,
       )
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.deleteFolderFoundation, args)
       return { deleted: 1, hasMore: true }
@@ -761,9 +792,17 @@ export const deleteFolderFoundation = internalMutation({
   },
 })
 
-async function purgeExcerpt(ctx: MutationCtx, excerpt: Doc<'learnSourceExcerpts'>) {
+async function purgeExcerpt(
+  ctx: MutationCtx,
+  excerpt: Doc<'learnSourceExcerpts'>,
+  learningVoidId?: Id<'learningVoids'>,
+  reason: 'access_lost' | 'policy_denied' | 'source_deleted' = 'source_deleted',
+) {
   if (excerpt.hasLearnerBriefDependencies) {
     if (await invalidateLearnerBriefDependenciesBatch(ctx, excerpt.userId, { kind: 'source_excerpt', id: excerpt._id }, 'source_dependency_purged')) return true
+  }
+  if (isAnyPhaseECapabilityEnabled() || excerpt.hasLearnerBriefDependencies) {
+    if (await invalidatePhaseESourceExcerptBatch(ctx, excerpt.userId, excerpt._id, learningVoidId, reason)) return true
   }
   if (await purgeResponseSourceBatch(ctx, excerpt.userId, { kind: 'excerpt', id: excerpt._id })) return true
 
@@ -877,6 +916,12 @@ export const purgeSourceEvidence = internalMutation({
           return { pending: true }
         }
       }
+      if (isAnyPhaseECapabilityEnabled() || snapshot.hasLearnerBriefDependencies || snapshot.hasReadinessSnapshots) {
+        if (await invalidatePhaseESourceSnapshotBatch(ctx, args.userId, snapshot._id, snapshot.learningVoidId, reason)) {
+          await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
+          return { pending: true }
+        }
+      }
       if (snapshot.hasReadinessSnapshots) {
         const snapshotSources = await ctx.db.query('learnReadinessSnapshotSources')
           .withIndex('by_userId_and_sourceSnapshotId_and_invalidatedAt', q => q
@@ -933,7 +978,7 @@ export const purgeSourceEvidence = internalMutation({
           .eq('userId', args.userId).eq('sourceSnapshotId', snapshot._id).eq('evidencePurgedAt', undefined))
         .take(BATCH_SIZE)
       for (const excerpt of excerpts) {
-        if (await purgeExcerpt(ctx, excerpt)) {
+        if (await purgeExcerpt(ctx, excerpt, snapshot.learningVoidId, reason)) {
           await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
           return { pending: true }
         }

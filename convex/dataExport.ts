@@ -2,14 +2,16 @@ import { readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
 import { paginationOptsValidator, type PaginationResult } from 'convex/server'
 import { v } from 'convex/values'
 import { isLearnMeasurementCollection, LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
+import { isLearnPhaseECollection } from '../shared/learn-phase-e-capabilities'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
+import { exportPhaseEPage } from './lib/learnPhaseEExport'
 import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
 import { createLiveFolderChecker, filterLiveFolders, getLiveFolder } from './lib/folderAncestry'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
-import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
 import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
@@ -68,12 +70,15 @@ export const getExportMetadata = pilotQuery({
       .filter(collection => userRow?.[PROGRESSION_EXPORT_FLAGS[collection]] === true)
     const teachingBriefCollections = (Object.keys(TEACHING_BRIEF_EXPORT_FLAGS) as (keyof typeof TEACHING_BRIEF_EXPORT_FLAGS)[])
       .filter(collection => userRow?.[TEACHING_BRIEF_EXPORT_FLAGS[collection]] === true)
+    const phaseECollections = (Object.keys(PHASE_E_EXPORT_FLAGS) as (keyof typeof PHASE_E_EXPORT_FLAGS)[])
+      .filter(collection => userRow?.[PHASE_E_EXPORT_FLAGS[collection]] === true)
 
     return {
       userId,
       ...(pilotCollections.length ? { pilotCollections } : {}),
       ...(progressionCollections.length ? { progressionCollections } : {}),
       ...(teachingBriefCollections.length ? { teachingBriefCollections } : {}),
+      ...(phaseECollections.length ? { phaseECollections } : {}),
       user: userRow
         ? {
             name: userRow.name,
@@ -128,6 +133,9 @@ export const getUserDataPage = pilotQuery({
       const result = await exportMeasurementPage(ctx, userId, args.collection, paginationOpts, authority.pilotPartition)
       if (args.collection === 'learnAssessmentExposures') result.page = result.page.filter(row => row.assessmentOpportunityId !== undefined || row.policyVersion !== 'learn-v2.personal-export.v1')
       return result
+    }
+    if (isLearnPhaseECollection(args.collection)) {
+      return await exportPhaseEPage(ctx, userId, args.collection, paginationOpts, authority)
     }
     if (args.collection === 'messages') {
       const page = await ordinaryPage('messages')
