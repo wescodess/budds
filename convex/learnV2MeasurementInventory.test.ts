@@ -55,7 +55,7 @@ const CANARIES = {
   reportCursorKey: 'CANARY_REPORT_CURSOR_KEY_DO_NOT_LEAK',
   bootstrapSeed: 'CANARY_BOOTSTRAP_SEED_DO_NOT_LEAK',
   deletionLastError: 'CANARY_DELETION_ERROR_DO_NOT_LEAK',
-  openrouterSecret: 'sk-or-v1-CANARY_OPENROUTER_SECRET_DO_NOT_LEAK',
+  openrouterSecret: 'canary-openrouter-value-do-not-leak',
   cfAccountIdSecret: 'CANARY_CF_ACCOUNT_ID_DO_NOT_LEAK',
   cfGatewayIdSecret: 'CANARY_CF_GATEWAY_ID_DO_NOT_LEAK',
   betterAuthSecret: 'CANARY_BETTER_AUTH_SECRET_DO_NOT_LEAK',
@@ -296,6 +296,7 @@ describe('inventoryDeploymentConfiguration', () => {
       'deployment_ids_unknown',
       'measurement_delivery_credentials_missing',
       'protocol_unconfigured',
+      'release_shas_unknown',
       'report_approval_catalogue_unconfigured',
       'scorer_registry_unconfigured',
       'settings_revision_unknown',
@@ -379,6 +380,9 @@ describe('inventoryDeploymentConfiguration', () => {
     })
 
     assertPayloadFree(projected, 'configured deployment projection')
+    expect(projected.deployment.frontendReleaseSha).toBe('unknown')
+    expect(projected.deployment.backendReleaseSha).toBe('unknown')
+    expect(projected.protocol.baselineSha).toBe('a'.repeat(40))
     expect(projected.protocol.status).toBe('configured')
     expect(projected.protocol.windowHorizons).toEqual([7, 30])
     expect(projected.protocol.windowPolicyDigest).toMatch(/^sha256:[a-f0-9]{64}$/u)
@@ -394,7 +398,11 @@ describe('inventoryDeploymentConfiguration', () => {
     expect(projected.reportApprovalCatalogue.entries[0]?.viewerPrincipalDigest).toBe(
       await inventoryCandidateRef(CANARIES.approvalViewerPrincipal),
     )
-    expect(projected.gaps).toEqual(['deployment_ids_unknown', 'settings_revision_unknown'])
+    expect(projected.gaps).toEqual([
+      'deployment_ids_unknown',
+      'release_shas_unknown',
+      'settings_revision_unknown',
+    ])
   })
 })
 
@@ -539,18 +547,34 @@ describe('inventoryCandidateReadiness', () => {
     expect(unknown?.watermark).toMatchObject({ present: false, historyCoverage: 'unknown', reportRevoked: 'unknown' })
     expect(unknown?.exposureHistory.classification).toBe('unknown')
 
-    // At BASE_TIME, revocation at BASE_TIME + 5000 has not taken effect yet!
-    expect(revokedBefore?.watermark.reportRevoked).toBe(false)
+    // At BASE_TIME, revocation at BASE_TIME + 5000 has not taken effect yet, and
+    // mutable watermark fields updated after asOf fail closed with an explicit gap.
+    expect(revokedBefore?.watermark).toEqual({
+      present: true,
+      integrity: 'valid',
+      sequence: null,
+      historyCoverage: 'unknown',
+      dueWorkThrough: null,
+      reportRevoked: false,
+      updatedAt: null,
+    })
+    expect(revokedBefore?.gaps).toContain('watermark_updated_after_as_of')
     expect(revokedBefore?.catalog.measurementCapabilityStatus).toBe('disabled')
     expect(revokedBefore?.exposureHistory.classification).toBe('unknown')
 
-    // At BASE_TIME + 5000, revocation IS visible.
+    // At BASE_TIME + 5000, revocation IS visible and watermark mutable fields resolve.
     const batchAfterRevocation = await t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
       userIds: [revokedUser],
       asOf: BASE_TIME + 5_000,
     })
-    expect(batchAfterRevocation.candidates[0]?.watermark.reportRevoked).toBe(true)
+    expect(batchAfterRevocation.candidates[0]?.watermark).toMatchObject({
+      present: true,
+      sequence: 9,
+      reportRevoked: true,
+      updatedAt: BASE_TIME + 5_000,
+    })
     expect(batchAfterRevocation.candidates[0]?.gaps).toContain('watermark_report_revoked')
+    expect(batchAfterRevocation.candidates[0]?.gaps).not.toContain('watermark_updated_after_as_of')
 
     // Missing user explicitly flagged as unknown, never guessed.
     expect(missing).toMatchObject({
@@ -636,6 +660,239 @@ describe('inventoryCandidateReadiness', () => {
       cursor: 'some-cursor',
     })).rejects.toThrow(/Cannot combine/u)
   })
+
+  test('verifies live backing documents, live folders, non-archived voids, non-purged excerpts, pilot stimulus exposures, and post-asOf entitlement mutations', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    const t = convexTest({ schema, modules, transactionLimits: true })
+
+    const deletedDocUser = 'https://auth.example|t0-deleted-doc'
+    const failedDocUser = 'https://auth.example|t0-failed-doc'
+    const mismatchedDocUser = 'https://auth.example|t0-mismatched-doc'
+    const archivedVoidUser = 'https://auth.example|t0-archived-void'
+    const purgedExcerptUser = 'https://auth.example|t0-purged-excerpt'
+    const validExcerptUser = 'https://auth.example|t0-valid-excerpt'
+    const stimulusExposedUser = 'https://auth.example|pilot-stimulus-exposed'
+    const postAsOfMutationUser = 'https://auth.example|post-asof-mutation'
+
+    await t.run(async ctx => {
+      const seedUser = async (userId: string) => {
+        await ctx.db.insert('users', {
+          tokenIdentifier: userId,
+          name: `Learner ${userId}`,
+          learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
+        })
+        await ctx.db.insert('learnAssessmentCatalogs', {
+          userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: BASE_TIME - 1_000,
+          catalogRevision: 1, instrumentationEpoch: 'epoch.v1', historyCompleteness: 'prospective_complete',
+          historyBasisVersion: 'basis.v1', historyCoverageWatermark: 'wm.v1', measurementCapability: { enabled: true },
+        })
+      }
+
+      // 1. Deleted backing document -> acceptedT0 unavailable.
+      await seedUser(deletedDocUser)
+      const f1 = await ctx.db.insert('folders', { userId: deletedDocUser, name: 'F1', documentCount: 1 })
+      const d1 = await ctx.db.insert('documents', {
+        userId: deletedDocUser, folderId: f1, filename: 'a.txt', fileSize: 10, status: 'success',
+        sourceRevision: 'r1', contentHash: 'h1',
+      })
+      const v1 = await ctx.db.insert('learningVoids', {
+        userId: deletedDocUser, folderId: f1, title: 'V1', status: 'active', revision: 1, createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      const id1 = await ctx.db.insert('learnSourceIdentities', {
+        userId: deletedDocUser, learningVoidId: v1, origin: 'folder_document', externalKey: 'k1', folderDocumentId: d1,
+      })
+      await ctx.db.insert('learnSourceSnapshots', {
+        userId: deletedDocUser, learningVoidId: v1, sourceIdentityId: id1, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        contentHash: 'h1', sourceRevision: 'r1', createdAt: BASE_TIME, acceptedAt: BASE_TIME,
+      })
+      await ctx.db.delete(d1)
+
+      // 2. Failed backing document -> acceptedT0 unavailable.
+      await seedUser(failedDocUser)
+      const f2 = await ctx.db.insert('folders', { userId: failedDocUser, name: 'F2', documentCount: 1 })
+      const d2 = await ctx.db.insert('documents', {
+        userId: failedDocUser, folderId: f2, filename: 'b.txt', fileSize: 10, status: 'failed',
+        sourceRevision: 'r2', contentHash: 'h2',
+      })
+      const v2 = await ctx.db.insert('learningVoids', {
+        userId: failedDocUser, folderId: f2, title: 'V2', status: 'active', revision: 1, createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      const id2 = await ctx.db.insert('learnSourceIdentities', {
+        userId: failedDocUser, learningVoidId: v2, origin: 'folder_document', externalKey: 'k2', folderDocumentId: d2,
+      })
+      await ctx.db.insert('learnSourceSnapshots', {
+        userId: failedDocUser, learningVoidId: v2, sourceIdentityId: id2, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        contentHash: 'h2', sourceRevision: 'r2', createdAt: BASE_TIME, acceptedAt: BASE_TIME,
+      })
+
+      // 3. Mismatched backing document contentHash/sourceRevision -> acceptedT0 unavailable.
+      await seedUser(mismatchedDocUser)
+      const f3 = await ctx.db.insert('folders', { userId: mismatchedDocUser, name: 'F3', documentCount: 1 })
+      const d3 = await ctx.db.insert('documents', {
+        userId: mismatchedDocUser, folderId: f3, filename: 'c.txt', fileSize: 10, status: 'success',
+        sourceRevision: 'r3-new', contentHash: 'h3-new',
+      })
+      const v3 = await ctx.db.insert('learningVoids', {
+        userId: mismatchedDocUser, folderId: f3, title: 'V3', status: 'active', revision: 1, createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      const id3 = await ctx.db.insert('learnSourceIdentities', {
+        userId: mismatchedDocUser, learningVoidId: v3, origin: 'folder_document', externalKey: 'k3', folderDocumentId: d3,
+      })
+      await ctx.db.insert('learnSourceSnapshots', {
+        userId: mismatchedDocUser, learningVoidId: v3, sourceIdentityId: id3, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        contentHash: 'h3-old', sourceRevision: 'r3-old', createdAt: BASE_TIME, acceptedAt: BASE_TIME,
+      })
+
+      // 4. Archived learningVoid -> acceptedT0 unavailable.
+      await seedUser(archivedVoidUser)
+      const f4 = await ctx.db.insert('folders', { userId: archivedVoidUser, name: 'F4', documentCount: 1 })
+      const d4 = await ctx.db.insert('documents', {
+        userId: archivedVoidUser, folderId: f4, filename: 'd.txt', fileSize: 10, status: 'success',
+        sourceRevision: 'r4', contentHash: 'h4',
+      })
+      const v4 = await ctx.db.insert('learningVoids', {
+        userId: archivedVoidUser, folderId: f4, title: 'V4', status: 'archived', revision: 1, createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      const id4 = await ctx.db.insert('learnSourceIdentities', {
+        userId: archivedVoidUser, learningVoidId: v4, origin: 'folder_document', externalKey: 'k4', folderDocumentId: d4,
+      })
+      await ctx.db.insert('learnSourceSnapshots', {
+        userId: archivedVoidUser, learningVoidId: v4, sourceIdentityId: id4, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        contentHash: 'h4', sourceRevision: 'r4', createdAt: BASE_TIME, acceptedAt: BASE_TIME,
+      })
+
+      // 5. Non-folder-backed permitted snapshot whose excerpt was purged at <= asOf -> unavailable.
+      await seedUser(purgedExcerptUser)
+      const f5 = await ctx.db.insert('folders', { userId: purgedExcerptUser, name: 'F5', documentCount: 0 })
+      const v5 = await ctx.db.insert('learningVoids', {
+        userId: purgedExcerptUser, folderId: f5, title: 'V5', status: 'active', revision: 1, createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      const id5 = await ctx.db.insert('learnSourceIdentities', {
+        userId: purgedExcerptUser, learningVoidId: v5, origin: 'user_url', externalKey: 'https://example.test/5',
+      })
+      const snap5 = await ctx.db.insert('learnSourceSnapshots', {
+        userId: purgedExcerptUser, learningVoidId: v5, sourceIdentityId: id5, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        createdAt: BASE_TIME, acceptedAt: BASE_TIME,
+      })
+      await ctx.db.insert('learnSourceExcerpts', {
+        userId: purgedExcerptUser, sourceSnapshotId: snap5, locator: 'p1', excerpt: CANARIES.sourceExcerpt,
+        rightsStatus: 'permitted', evidencePurgedAt: BASE_TIME,
+      })
+
+      // 6. Non-folder-backed permitted snapshot with live permitted excerpt -> available (and never leaks excerpt).
+      await seedUser(validExcerptUser)
+      const f6 = await ctx.db.insert('folders', { userId: validExcerptUser, name: 'F6', documentCount: 0 })
+      const v6 = await ctx.db.insert('learningVoids', {
+        userId: validExcerptUser, folderId: f6, title: 'V6', status: 'active', revision: 1, createdAt: BASE_TIME, updatedAt: BASE_TIME,
+      })
+      const id6 = await ctx.db.insert('learnSourceIdentities', {
+        userId: validExcerptUser, learningVoidId: v6, origin: 'user_url', externalKey: 'https://example.test/6',
+      })
+      const snap6 = await ctx.db.insert('learnSourceSnapshots', {
+        userId: validExcerptUser, learningVoidId: v6, sourceIdentityId: id6, revision: 1, recordRevision: 1,
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear',
+        createdAt: BASE_TIME, acceptedAt: BASE_TIME,
+      })
+      await ctx.db.insert('learnSourceExcerpts', {
+        userId: validExcerptUser, sourceSnapshotId: snap6, locator: 'p1', excerpt: CANARIES.sourceExcerpt,
+        rightsStatus: 'permitted',
+      })
+
+      // 7. Retired pilot stimulus exposure -> classified as legacy_or_exposed even without active exposures.
+      await seedUser(stimulusExposedUser)
+      await ctx.db.insert('learnPilotStimulusExposures', {
+        userId: stimulusExposedUser,
+        stimulusHash: `sha256:${'9'.repeat(64)}`,
+      })
+
+      // 8. User with post-asOf entitlement and teaching membership mutations -> unknown, never unconfigured/none.
+      await ctx.db.insert('users', {
+        tokenIdentifier: postAsOfMutationUser,
+        name: 'Post-asOf Learner',
+        learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME + 5_000 },
+        learnAdaptiveExperienceEntitlement: { enabled: false, updatedAt: BASE_TIME + 5_000 },
+        learnTeachingMembership: {
+          version: 'learn-v2.teaching-membership.v1',
+          arm: 'treatment',
+          epochId: 'epoch.v1',
+          digest: `sha256:${'7'.repeat(64)}`,
+          boundAt: BASE_TIME + 5_000,
+        },
+      })
+    })
+
+    const batch = await t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
+      userIds: [
+        deletedDocUser,
+        failedDocUser,
+        mismatchedDocUser,
+        archivedVoidUser,
+        purgedExcerptUser,
+        validExcerptUser,
+        stimulusExposedUser,
+        postAsOfMutationUser,
+      ],
+      asOf: BASE_TIME,
+    })
+    assertPayloadFree(batch, 'T0 integrity and pilot stimulus regression batch')
+
+    const [
+      deletedRes,
+      failedRes,
+      mismatchedRes,
+      archivedRes,
+      purgedRes,
+      validRes,
+      stimulusRes,
+      postAsOfRes,
+    ] = batch.candidates
+
+    expect(deletedRes?.acceptedT0).toMatchObject({ availability: 'unavailable', verifiedAcceptedCount: 0 })
+    expect(failedRes?.acceptedT0).toMatchObject({ availability: 'unavailable', verifiedAcceptedCount: 0 })
+    expect(mismatchedRes?.acceptedT0).toMatchObject({ availability: 'unavailable', verifiedAcceptedCount: 0 })
+    expect(archivedRes?.acceptedT0).toMatchObject({ availability: 'unavailable', verifiedAcceptedCount: 0 })
+    expect(purgedRes?.acceptedT0).toMatchObject({ availability: 'unavailable', verifiedAcceptedCount: 0 })
+    expect(validRes?.acceptedT0).toMatchObject({ availability: 'available', verifiedAcceptedCount: 1 })
+
+    expect(stimulusRes?.exposureHistory).toMatchObject({
+      classification: 'legacy_or_exposed',
+      pilotStimulusExposureCount: 1,
+      reasonCodes: ['prior_pilot_stimulus_exposure'],
+    })
+
+    expect(postAsOfRes?.entitlement).toEqual({
+      learnV2Status: 'unknown',
+      learnV2Enabled: null,
+      learnV2UpdatedAt: null,
+      adaptiveExperienceStatus: 'unknown',
+      adaptiveExperienceEnabled: null,
+      adaptiveExperienceUpdatedAt: null,
+      teachingMembershipArm: 'unknown',
+      teachingMembershipEpochId: null,
+    })
+    expect(postAsOfRes?.gaps).toEqual(expect.arrayContaining([
+      'learn_v2_entitlement_updated_after_as_of',
+      'adaptive_experience_entitlement_updated_after_as_of',
+      'teaching_membership_bound_after_as_of',
+    ]))
+
+    // Deleting the Void's folder invalidates acceptedT0 via getLiveFolder.
+    await t.run(async ctx => {
+      const folder = await ctx.db.query('folders').withIndex('by_userId', q => q.eq('userId', validExcerptUser)).unique()
+      if (folder) await ctx.db.delete(folder._id)
+    })
+    const afterFolderDelete = await t.query(internal.learnV2MeasurementInventory.inventoryCandidateReadiness, {
+      userIds: [validExcerptUser],
+      asOf: BASE_TIME,
+    })
+    expect(afterFolderDelete.candidates[0]?.acceptedT0).toMatchObject({ availability: 'unavailable', verifiedAcceptedCount: 0 })
+  })
 })
 
 describe('inventoryMeasurementFamilies', () => {
@@ -647,12 +904,20 @@ describe('inventoryMeasurementFamilies', () => {
 
     await t.run(async ctx => {
       const f = await seedMeasurementStorage(ctx, ownerId)
-      // Bind family 1 to a pilot space with an active marker and separation proofs for all 3 items.
+      // Bind family 1 to a pilot space with an active marker, teaching lineage, validated_inventory
+      // validation, and separation proofs for all 3 items.
       await ctx.db.patch(f.rows.learnMeasurementFamilies, {
         pilotSpaceId: f.learningVoidId,
         pilotScoped: true,
         status: 'empirically_supported',
         reasonCode: 'validated_inventory',
+      })
+      await ctx.db.patch(f.rows.learnMeasurementValidations, {
+        reasonCode: 'validated_inventory',
+      })
+      await ctx.db.patch(f.rows.learnArtifactLineages, {
+        classification: 'teaching',
+        pilotSpaceId: f.learningVoidId,
       })
       await ctx.db.insert('learnPilotFolderTombstones', {
         userId: ownerId,
@@ -746,6 +1011,8 @@ describe('inventoryMeasurementFamilies', () => {
         markerPresent: true,
         retiring: false,
         evidenceWithdrawn: false,
+        activeTeachingLineageCount: 1,
+        requiredSeparationPairCount: 3,
         activeSeparationProofCount: 3,
         separationCoverage: 'complete',
       },
@@ -774,6 +1041,190 @@ describe('inventoryMeasurementFamilies', () => {
       'missing_family_validation',
       'total_form_count_mismatch',
     ]))
+  })
+
+  test('verifies >6 separation proofs, multi-lineage/revision coverage, withdrawn proof rows without marker timestamp, and unavailable/non-validated family gaps', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const ownerId = 'https://auth.example|pilot-separation-owner'
+
+    let extraLineageId!: Id<'learnArtifactLineages'>
+    let staleProofId!: Id<'learnSeparationProofs'>
+    let withdrawnProofId!: Id<'learnSeparationProofs'>
+    let secondItemId!: Id<'learnMeasurementItems'>
+    let validationId!: Id<'learnMeasurementValidations'>
+
+    await t.run(async ctx => {
+      const f = await seedMeasurementStorage(ctx, ownerId)
+      validationId = f.rows.learnMeasurementValidations
+      await ctx.db.patch(f.rows.learnMeasurementFamilies, {
+        pilotSpaceId: f.learningVoidId,
+        pilotScoped: true,
+        status: 'empirically_supported',
+        reasonCode: 'validated_inventory',
+      })
+      await ctx.db.patch(validationId, { reasonCode: 'validated_inventory' })
+      await ctx.db.insert('learnPilotFolderTombstones', {
+        userId: ownerId,
+        folderId: f.folderId,
+        learningVoidId: f.learningVoidId,
+        objectiveId: f.scope.objectiveId,
+        creationKey: 'pilot-sep-regression',
+      })
+
+      // Create 4 active teaching lineages (4 lineages x 3 items = 12 active proofs > old bound of 6).
+      const baseLineage = (await ctx.db.get(f.rows.learnArtifactLineages))!
+      await ctx.db.patch(f.rows.learnArtifactLineages, {
+        classification: 'teaching',
+        pilotSpaceId: f.learningVoidId,
+      })
+      const lineageIds: Id<'learnArtifactLineages'>[] = [f.rows.learnArtifactLineages]
+      const { _id: _lid, _creationTime: _lct, ...lineageTemplate } = baseLineage
+      for (let idx = 1; idx < 4; idx++) {
+        const lid = await ctx.db.insert('learnArtifactLineages', {
+          ...lineageTemplate,
+          classification: 'teaching',
+          pilotSpaceId: f.learningVoidId,
+          key: `teaching-block-${idx}`,
+        })
+        lineageIds.push(lid)
+      }
+
+      const items = await ctx.db
+        .query('learnMeasurementItems')
+        .withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q =>
+          q.eq('userId', ownerId).eq('familyId', f.rows.learnMeasurementFamilies).eq('familyRevision', 1))
+        .take(6)
+      secondItemId = items[1]!._id
+
+      for (const lineageId of lineageIds) {
+        for (const item of items) {
+          const proofId = await seedSeparationProof(ctx, f)
+          await ctx.db.patch(proofId, {
+            teaching: {
+              lineageId,
+              artifactId: `art-${lineageId}`,
+              artifactRevision: '1',
+              payloadDigest: 'p-digest',
+              lineageManifestDigest: 'm-digest',
+              teachingInventoryDigest: 'i-digest',
+              sourceManifestDigest: 's-digest',
+            },
+            check: {
+              caseId: item.caseId,
+              familyId: f.rows.learnMeasurementFamilies,
+              familyRevision: 1,
+              itemId: item._id,
+              itemRevision: item.revision,
+              scoringSpecId: item.scoringSpecId!,
+              scoringSpecRevision: item.scoringSpecRevision,
+              promptDigest: item.promptDigest,
+              scoringDigest: item.scoringSpecDigest,
+              supportManifestDigest: item.supportManifestDigest,
+              sourceDigest: 'src-digest',
+              rendererVersion: 'renderer.v1',
+            },
+          })
+          if (lineageId === lineageIds[0] && item._id === secondItemId) staleProofId = proofId
+          if (lineageId === lineageIds[3] && item._id === items[2]!._id) withdrawnProofId = proofId
+        }
+      }
+
+      // Add a 5th teaching lineage created AFTER BASE_TIME to test asOf + uncovered lineage transitions.
+      extraLineageId = await ctx.db.insert('learnArtifactLineages', {
+        ...lineageTemplate,
+        classification: 'teaching',
+        pilotSpaceId: f.learningVoidId,
+        key: 'teaching-block-uncovered',
+        createdAt: BASE_TIME + 5_000,
+      })
+    })
+
+    // 1. At BASE_TIME: 4 lineages x 3 items = 12 active proofs -> complete without truncation!
+    const fullPage = await t.query(internal.learnV2MeasurementInventory.inventoryMeasurementFamilies, {
+      userId: ownerId,
+      asOf: BASE_TIME,
+    })
+    assertPayloadFree(fullPage, '12-proof pilot separation coverage')
+    expect(fullPage.families[0]?.pilotBinding).toMatchObject({
+      activeTeachingLineageCount: 4,
+      requiredSeparationPairCount: 12,
+      activeSeparationProofCount: 12,
+      separationCoverage: 'complete',
+      evidenceWithdrawn: false,
+    })
+    expect(fullPage.families[0]?.gaps).toEqual([])
+
+    // 2. At BASE_TIME + 5_000: 5th teaching lineage is active with no proofs -> partial + gap!
+    const uncoveredLineagePage = await t.query(internal.learnV2MeasurementInventory.inventoryMeasurementFamilies, {
+      userId: ownerId,
+      asOf: BASE_TIME + 5_000,
+    })
+    expect(uncoveredLineagePage.families[0]?.pilotBinding).toMatchObject({
+      activeTeachingLineageCount: 5,
+      requiredSeparationPairCount: 15,
+      activeSeparationProofCount: 12,
+      separationCoverage: 'partial',
+    })
+    expect(uncoveredLineagePage.families[0]?.gaps).toContain('pilot_separation_incomplete')
+
+    // 3. Stale itemRevision on a proof + withdrawn proof row (WITHOUT pilotMarker.evidenceWithdrawnAt)
+    //    + invalidated published item + non-validated family validation reasonCode.
+    await t.run(async ctx => {
+      await ctx.db.delete(extraLineageId)
+      const staleProof = (await ctx.db.get(staleProofId))!
+      await ctx.db.patch(staleProofId, {
+        check: { ...staleProof.check, itemRevision: 99 },
+      })
+      await ctx.db.patch(withdrawnProofId, {
+        withdrawnAt: BASE_TIME + 2_000,
+      })
+      await ctx.db.patch(secondItemId, {
+        evidenceStatus: 'evidence_unavailable',
+        invalidatedAt: BASE_TIME + 2_000,
+      })
+      await ctx.db.patch(validationId, {
+        reasonCode: 'fixture_only',
+      })
+    })
+
+    // At BASE_TIME: withdrawnProofId has withdrawnAt > asOf so it is still active at asOf,
+    // while staleProofId has mismatched itemRevision -> 11/12 partial coverage, NOT withdrawn!
+    const atBaseAfterPatches = await t.query(internal.learnV2MeasurementInventory.inventoryMeasurementFamilies, {
+      userId: ownerId,
+      asOf: BASE_TIME,
+    })
+    expect(atBaseAfterPatches.families[0]?.pilotBinding).toMatchObject({
+      activeTeachingLineageCount: 4,
+      requiredSeparationPairCount: 12,
+      activeSeparationProofCount: 11,
+      separationCoverage: 'partial',
+      evidenceWithdrawn: false,
+    })
+    expect(atBaseAfterPatches.families[0]?.items.publishedCoreCount).toBe(2)
+    expect(atBaseAfterPatches.families[0]?.gaps).toEqual(expect.arrayContaining([
+      'family_validation_non_validated_reason',
+      'incomplete_published_core_forms',
+      'pilot_separation_incomplete',
+      'published_item_evidence_unavailable',
+    ]))
+    expect(atBaseAfterPatches.families[0]?.gaps).not.toContain('pilot_evidence_withdrawn')
+
+    // At BASE_TIME + 2_000: withdrawnProofId is withdrawn even though pilotMarker.evidenceWithdrawnAt is unset ->
+    // evidenceWithdrawn becomes true, coverage drops to 10/12, and pilot_evidence_withdrawn gap is emitted!
+    const afterWithdrawal = await t.query(internal.learnV2MeasurementInventory.inventoryMeasurementFamilies, {
+      userId: ownerId,
+      asOf: BASE_TIME + 2_000,
+    })
+    expect(afterWithdrawal.families[0]?.pilotBinding).toMatchObject({
+      activeTeachingLineageCount: 4,
+      requiredSeparationPairCount: 12,
+      activeSeparationProofCount: 10,
+      separationCoverage: 'partial',
+      evidenceWithdrawn: true,
+    })
+    expect(afterWithdrawal.families[0]?.gaps).toContain('pilot_evidence_withdrawn')
   })
 })
 
@@ -968,7 +1419,10 @@ describe('inventoryScorerAndReportRuns', () => {
 
     const merged = mergeScorerAndReportInventoryPages(pages)
     expect(merged.complete).toBe(true)
+    expect(merged.asOf).toBe(BASE_TIME + 100)
     expect(merged.totalReportRunsScanned).toBe(3)
+    expect(merged.totalReportRunsSkippedAfterAsOfCount).toBe(1)
+    expect(merged.totalScoringExecutionsSkippedAfterAsOfCount).toBe(0)
     expect(merged.totalMissingApprovalDigestCount).toBe(1)
     expect(merged.missingApprovalDigestRunIds).toEqual([missingDigestRunId])
     expect(merged.allRunsHaveApprovalDigest).toBe(false)
@@ -1039,12 +1493,86 @@ describe('inventoryScorerAndReportRuns', () => {
     expect(mergedClean.allRunsHaveApprovalDigest).toBe(true)
     expect(mergedClean.totalMissingApprovalDigestCount).toBe(0)
 
-    // Invalid cursors and out-of-range page sizes fail closed.
+    // Invalid cursors, cross-scope/cross-asOf phase-transition cursors, broken merge chains, and out-of-range page sizes fail closed.
     await expect(t.query(internal.learnV2MeasurementInventory.inventoryScorerAndReportRuns, {
       cursor: 'not-valid-json',
     })).rejects.toThrow(/Invalid inventory continuation cursor/u)
     await expect(t.query(internal.learnV2MeasurementInventory.inventoryScorerAndReportRuns, {
+      userId: 'https://auth.example|different-owner',
+      cursor: cleanAuditReportPhase.nextCursor,
+      asOf: BASE_TIME + 100,
+    })).rejects.toThrow(/does not match request scope or asOf/u)
+    await expect(t.query(internal.learnV2MeasurementInventory.inventoryScorerAndReportRuns, {
+      userId: ownerId,
+      cursor: cleanAuditReportPhase.nextCursor,
+      asOf: BASE_TIME + 999,
+    })).rejects.toThrow(/does not match request scope or asOf/u)
+    await expect(t.query(internal.learnV2MeasurementInventory.inventoryScorerAndReportRuns, {
       limit: INVENTORY_LIMITS.maxRunPageSize + 1,
     })).rejects.toThrow(/Inventory page size/u)
+
+    expect(() => mergeScorerAndReportInventoryPages([])).toThrow(/empty/u)
+    expect(() => mergeScorerAndReportInventoryPages(pages.slice(1))).toThrow(/initial page/u)
+    expect(() => mergeScorerAndReportInventoryPages([pages[0]!, pages[0]!])).toThrow(/broken, duplicate, or out-of-order/u)
+    expect(() => mergeScorerAndReportInventoryPages([pages[0]!, pages[2]!])).toThrow(/broken, duplicate, or out-of-order/u)
+    expect(() => mergeScorerAndReportInventoryPages([
+      pages[0]!,
+      { ...pages[1]!, asOf: BASE_TIME + 200 },
+    ])).toThrow(/mismatched asOf/u)
+    expect(() => mergeScorerAndReportInventoryPages([
+      ...pages,
+      { ...pages[4]!, pageCursor: 'extra' },
+    ])).toThrow(/continues past completion/u)
+  })
+
+  test('surfaces frozen snapshot configuredModel drift against scoringBinding.requestedModel on model scorers', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_TIME)
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const ownerId = 'https://auth.example|scorer-drift-owner'
+
+    await t.run(async ctx => {
+      const f = await seedMeasurementStorage(ctx, ownerId)
+      await ctx.db.patch(f.rows.learnScoringExecutions, {
+        frozenConfiguration: {
+          digest: `sha256:${'d'.repeat(64)}`,
+          snapshot: JSON.stringify({
+            requestedModel: 'frozen-snapshot-model-v2',
+            components: { requestSettingsDigest: `sha256:${'c'.repeat(64)}` },
+          }),
+        },
+        observedIdentity: {
+          status: 'verified',
+          requestedScorerModel: 'fixture-model',
+          returnedScorerModel: 'fixture-model-2026',
+          generationId: 'gen-drift',
+          servingProvider: 'openrouter-verified',
+          upstreamRequestId: 'up-drift',
+          endpoint: 'endpoint.v1',
+          revision: 'rev-1',
+          fingerprint: 'fp-1',
+          observationSource: 'gateway',
+          observationVersion: 'obs.v1',
+          observedAt: BASE_TIME,
+        },
+      })
+    })
+
+    const phase1 = await t.query(internal.learnV2MeasurementInventory.inventoryScorerAndReportRuns, {
+      userId: ownerId,
+      asOf: BASE_TIME,
+    })
+    const phase2 = await t.query(internal.learnV2MeasurementInventory.inventoryScorerAndReportRuns, {
+      userId: ownerId,
+      cursor: phase1.nextCursor,
+      asOf: BASE_TIME,
+    })
+    assertPayloadFree(phase2, 'scorer snapshot drift page')
+    expect(phase2.scoringExecutions.configurations[0]).toMatchObject({
+      scoringKind: 'model',
+      requestedModel: 'fixture-model',
+      configuredModel: 'frozen-snapshot-model-v2',
+      returnedModel: 'fixture-model-2026',
+    })
   })
 })

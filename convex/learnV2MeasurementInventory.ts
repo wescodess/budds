@@ -3,6 +3,8 @@ import type { Doc, Id } from './_generated/dataModel'
 import type { QueryCtx } from './_generated/server'
 import { internalQuery } from './lib/pilotSpaceFunctions'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
+import { createLiveFolderChecker } from './lib/folderAncestry'
+import { documentMatchesSnapshot } from './lib/learnV2BackingSource'
 import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssignment'
 import { LEARN_REPORT_APPROVALS } from './lib/learnV2MeasurementReportAccess'
 import { getLearnMeasurementScorer } from './lib/learnV2MeasurementScorerInventory'
@@ -19,6 +21,7 @@ import {
   encodeScorerReportCursor,
   INVENTORY_LIMITS,
   inventoryCandidateRef,
+  inventoryScopeDigest,
   isCreatedAfterAsOf,
   LEARN_MEASUREMENT_INVENTORY_VERSION,
   projectCandidateCatalog,
@@ -63,8 +66,8 @@ const deploymentConfigurationResultValidator = v.object({
   deployment: v.object({
     frontendDeploymentId: v.literal('unknown'),
     backendDeploymentId: v.literal('unknown'),
-    frontendReleaseSha: v.string(),
-    backendReleaseSha: v.string(),
+    frontendReleaseSha: v.literal('unknown'),
+    backendReleaseSha: v.literal('unknown'),
     settingsRevision: v.literal('unknown'),
     storageVersion: v.string(),
     postSealStorageVersion: v.string(),
@@ -224,6 +227,7 @@ const candidateReadinessEntryValidator = v.object({
     classification: v.union(v.literal('prospective_clean'), v.literal('legacy_or_exposed'), v.literal('unknown')),
     reasonCodes: v.array(v.string()),
     exposureCount: v.number(),
+    pilotStimulusExposureCount: v.number(),
     sessionCount: v.number(),
     attemptCount: v.number(),
     scansTruncated: v.boolean(),
@@ -332,6 +336,8 @@ const measurementFamilyEntryValidator = v.object({
     provisionedOnly: v.boolean(),
     retiring: v.boolean(),
     evidenceWithdrawn: v.boolean(),
+    activeTeachingLineageCount: v.number(),
+    requiredSeparationPairCount: v.number(),
     activeSeparationProofCount: v.number(),
     separationCoverage: v.union(
       v.literal('complete'),
@@ -413,6 +419,8 @@ const measurementFamiliesResultValidator = v.object({
 const scorerAndReportRunsResultValidator = v.object({
   inventoryVersion: inventoryVersionValidator,
   asOf: v.number(),
+  scopeDigest: v.string(),
+  pageCursor: nullableString,
   phase: v.union(v.literal('report_runs'), v.literal('scoring_executions')),
   missingApprovalDigestCount: v.number(),
   allRunsHaveApprovalDigest: booleanOrUnknown,
@@ -551,18 +559,85 @@ async function inspectCandidateAcceptedT0(ctx: QueryCtx, userId: string, asOf: n
   )
 
   const identityCheckTruncated = candidateAccepted.length > INVENTORY_LIMITS.maxCandidateIdentityChecks
-  let verifiedAcceptedCount = 0
-  for (const snapshot of candidateAccepted.slice(0, INVENTORY_LIMITS.maxCandidateIdentityChecks)) {
-    const identity = await ctx.db.get(snapshot.sourceIdentityId)
-    if (!identity || identity.userId !== userId || identity.learningVoidId !== snapshot.learningVoidId) continue
-    if (identity.tombstonedAt !== undefined && identity.tombstonedAt <= asOf) continue
-    const permittedSnapshot = snapshot.rightsStatus === 'permitted'
-    const folderBacked = identity.origin === 'folder_document'
-      && Boolean(identity.folderDocumentId && snapshot.contentHash && snapshot.sourceRevision)
-    if (permittedSnapshot || folderBacked) verifiedAcceptedCount++
+  const voidCache = new Map<Id<'learningVoids'>, Doc<'learningVoids'> | null>()
+  const liveFolders = createLiveFolderChecker(ctx, userId)
+  let excerptScanTruncated = false
+
+  const getLearningVoid = async (learningVoidId: Id<'learningVoids'>) => {
+    if (voidCache.has(learningVoidId)) return voidCache.get(learningVoidId) ?? null
+    const loaded = await ctx.db.get(learningVoidId)
+    voidCache.set(learningVoidId, loaded)
+    return loaded
   }
 
-  const scanTruncated = snapshotScanTruncated || identityCheckTruncated
+  let verifiedAcceptedCount = 0
+  for (const snapshot of candidateAccepted.slice(0, INVENTORY_LIMITS.maxCandidateIdentityChecks)) {
+    const learningVoid = await getLearningVoid(snapshot.learningVoidId)
+    if (
+      !learningVoid
+      || learningVoid.userId !== userId
+      || learningVoid.status === 'archived'
+      || learningVoid.createdAt > asOf
+    ) {
+      continue
+    }
+    const voidFolder = await liveFolders.getLiveFolder(learningVoid.folderId)
+    if (!voidFolder || isCreatedAfterAsOf(voidFolder._creationTime, asOf)) continue
+
+    const identity = await ctx.db.get(snapshot.sourceIdentityId)
+    if (
+      !identity
+      || identity.userId !== userId
+      || identity.learningVoidId !== snapshot.learningVoidId
+      || isCreatedAfterAsOf(identity._creationTime, asOf)
+    ) {
+      continue
+    }
+    if (identity.tombstonedAt !== undefined && identity.tombstonedAt <= asOf) continue
+
+    if (identity.folderDocumentId !== undefined) {
+      const document = await ctx.db.get(identity.folderDocumentId)
+      if (
+        !document
+        || document.userId !== userId
+        || document.status !== 'success'
+        || isCreatedAfterAsOf(document._creationTime, asOf)
+        || !documentMatchesSnapshot(document, snapshot)
+      ) {
+        continue
+      }
+      const docFolder = await liveFolders.getLiveFolder(document.folderId)
+      if (!docFolder || isCreatedAfterAsOf(docFolder._creationTime, asOf)) continue
+    }
+
+    if (identity.origin === 'folder_document') {
+      if (identity.folderDocumentId && snapshot.contentHash && snapshot.sourceRevision) {
+        verifiedAcceptedCount++
+      }
+      continue
+    }
+
+    if (snapshot.rightsStatus !== 'permitted') continue
+    const excerpts = await ctx.db
+      .query('learnSourceExcerpts')
+      .withIndex('by_userId_and_sourceSnapshotId', q =>
+        q.eq('userId', userId).eq('sourceSnapshotId', snapshot._id))
+      .take(INVENTORY_LIMITS.maxCandidateExcerptsPerSnapshot + 1)
+    const boundedExcerpts = excerpts.slice(0, INVENTORY_LIMITS.maxCandidateExcerptsPerSnapshot)
+    const hasUsableExcerpt = boundedExcerpts.some(excerpt =>
+      !isCreatedAfterAsOf(excerpt._creationTime, asOf)
+      && excerpt.rightsStatus === 'permitted'
+      && (excerpt.evidencePurgedAt === undefined || excerpt.evidencePurgedAt > asOf)
+      && Boolean(excerpt.excerpt?.trim()),
+    )
+    if (hasUsableExcerpt) {
+      verifiedAcceptedCount++
+    } else if (excerpts.length > INVENTORY_LIMITS.maxCandidateExcerptsPerSnapshot) {
+      excerptScanTruncated = true
+    }
+  }
+
+  const scanTruncated = snapshotScanTruncated || identityCheckTruncated || excerptScanTruncated
   const availability: 'available' | 'unavailable' | 'unknown' = verifiedAcceptedCount > 0
     ? 'available'
     : scanTruncated
@@ -591,6 +666,7 @@ async function inspectCandidateReadiness(
     watermarkRows,
     acceptedT0,
     exposureRows,
+    pilotStimulusExposureRows,
     sessionRows,
     attemptRows,
   ] = await Promise.all([
@@ -601,6 +677,8 @@ async function inspectCandidateReadiness(
     inspectCandidateAcceptedT0(ctx, userId, asOf),
     ctx.db.query('learnAssessmentExposures').withIndex('by_userId', q => q.eq('userId', userId))
       .take(INVENTORY_LIMITS.maxCandidateExposuresScanned + 1),
+    ctx.db.query('learnPilotStimulusExposures').withIndex('by_userId', q => q.eq('userId', userId))
+      .take(INVENTORY_LIMITS.maxCandidatePilotStimulusExposuresScanned + 1),
     ctx.db.query('studySessions').withIndex('by_userId', q => q.eq('userId', userId))
       .take(INVENTORY_LIMITS.maxCandidateSessionsScanned + 1),
     ctx.db.query('masteryAttempts').withIndex('by_userId', q => q.eq('userId', userId))
@@ -620,6 +698,8 @@ async function inspectCandidateReadiness(
     catalog,
     exposures: exposureRows.slice(0, INVENTORY_LIMITS.maxCandidateExposuresScanned),
     exposuresTruncated: exposureRows.length > INVENTORY_LIMITS.maxCandidateExposuresScanned,
+    pilotStimulusExposures: pilotStimulusExposureRows.slice(0, INVENTORY_LIMITS.maxCandidatePilotStimulusExposuresScanned),
+    pilotStimulusExposuresTruncated: pilotStimulusExposureRows.length > INVENTORY_LIMITS.maxCandidatePilotStimulusExposuresScanned,
     sessions: sessionRows.slice(0, INVENTORY_LIMITS.maxCandidateSessionsScanned),
     sessionsTruncated: sessionRows.length > INVENTORY_LIMITS.maxCandidateSessionsScanned,
     attempts: attemptRows.slice(0, INVENTORY_LIMITS.maxCandidateAttemptsScanned),
@@ -629,6 +709,17 @@ async function inspectCandidateReadiness(
 
   const gaps: string[] = []
   if (!userRecordPresent) gaps.push(userRow ? 'user_created_after_as_of' : 'user_record_missing')
+  else {
+    if (userRow?.learnV2Entitlement && userRow.learnV2Entitlement.updatedAt > asOf) {
+      gaps.push('learn_v2_entitlement_updated_after_as_of')
+    }
+    if (userRow?.learnAdaptiveExperienceEntitlement && userRow.learnAdaptiveExperienceEntitlement.updatedAt > asOf) {
+      gaps.push('adaptive_experience_entitlement_updated_after_as_of')
+    }
+    if (userRow?.learnTeachingMembership && userRow.learnTeachingMembership.boundAt > asOf) {
+      gaps.push('teaching_membership_bound_after_as_of')
+    }
+  }
   if (entitlement.learnV2Status !== 'enabled') gaps.push('learn_v2_entitlement_not_enabled')
   if (tombstone.present) gaps.push('account_deletion_tombstone_present')
   if (acceptedT0.availability === 'unknown') gaps.push('t0_source_availability_unknown')
@@ -645,6 +736,7 @@ async function inspectCandidateReadiness(
   if (!watermark.present) gaps.push('watermark_missing')
   else if (watermark.integrity === 'duplicate') gaps.push('watermark_duplicate')
   else {
+    if (watermark.updatedAt === null) gaps.push('watermark_updated_after_as_of')
     if (watermark.historyCoverage !== 'complete') gaps.push('watermark_history_coverage_unknown')
     if (watermark.reportRevoked === true) gaps.push('watermark_report_revoked')
   }
@@ -818,7 +910,7 @@ export const inventoryMeasurementFamilies = internalQuery({
         skippedAfterAsOfCount++
         continue
       }
-      const [itemRows, rawValidation, pilotMarker, proofRows] = await Promise.all([
+      const [itemRows, rawValidation, pilotMarker, activeProofRows, withdrawnProofRows, teachingLineageRows] = await Promise.all([
         ctx.db
           .query('learnMeasurementItems')
           .withIndex('by_userId_and_familyId_and_familyRevision_and_formLabel', q =>
@@ -838,6 +930,20 @@ export const inventoryMeasurementFamilies = internalQuery({
               q.eq('userId', family.userId).eq('pilotSpaceId', family.pilotSpaceId!).eq('withdrawnAt', undefined))
             .take(INVENTORY_LIMITS.maxFamilySeparationProofsScanned + 1)
           : Promise.resolve([]),
+        family.pilotSpaceId !== undefined
+          ? ctx.db
+            .query('learnSeparationProofs')
+            .withIndex('by_userId_and_pilotSpaceId_and_withdrawnAt', q =>
+              q.eq('userId', family.userId).eq('pilotSpaceId', family.pilotSpaceId!).gt('withdrawnAt', undefined))
+            .take(INVENTORY_LIMITS.maxFamilySeparationProofsScanned + 1)
+          : Promise.resolve([]),
+        family.pilotSpaceId !== undefined
+          ? ctx.db
+            .query('learnArtifactLineages')
+            .withIndex('by_userId_and_pilotSpaceId_and_classification', q =>
+              q.eq('userId', family.userId).eq('pilotSpaceId', family.pilotSpaceId!).eq('classification', 'teaching'))
+            .take(INVENTORY_LIMITS.maxFamilyTeachingLineagesScanned + 1)
+          : Promise.resolve([]),
       ])
 
       const validation = rawValidation && rawValidation.userId === family.userId ? rawValidation : null
@@ -848,8 +954,12 @@ export const inventoryMeasurementFamilies = internalQuery({
         itemScanTruncated: itemRows.length > INVENTORY_LIMITS.maxFamilyItemsScanned,
         validation,
         pilotMarker: ownedPilotMarker,
-        activeSeparationProofs: proofRows.slice(0, INVENTORY_LIMITS.maxFamilySeparationProofsScanned),
-        separationScanTruncated: proofRows.length > INVENTORY_LIMITS.maxFamilySeparationProofsScanned,
+        activeSeparationProofs: activeProofRows.slice(0, INVENTORY_LIMITS.maxFamilySeparationProofsScanned),
+        separationScanTruncated: activeProofRows.length > INVENTORY_LIMITS.maxFamilySeparationProofsScanned,
+        withdrawnSeparationProofs: withdrawnProofRows.slice(0, INVENTORY_LIMITS.maxFamilySeparationProofsScanned),
+        withdrawnSeparationScanTruncated: withdrawnProofRows.length > INVENTORY_LIMITS.maxFamilySeparationProofsScanned,
+        teachingLineages: teachingLineageRows.slice(0, INVENTORY_LIMITS.maxFamilyTeachingLineagesScanned),
+        teachingLineageScanTruncated: teachingLineageRows.length > INVENTORY_LIMITS.maxFamilyTeachingLineagesScanned,
         asOf,
       }))
     }
@@ -905,7 +1015,9 @@ export const inventoryScorerAndReportRuns = internalQuery({
       INVENTORY_LIMITS.defaultRunPageSize,
       INVENTORY_LIMITS.maxRunPageSize,
     )
-    const cursorState = decodeScorerReportCursor(args.cursor)
+    const scopeDigest = await inventoryScopeDigest(args.userId)
+    const pageCursor = args.cursor ?? null
+    const cursorState = decodeScorerReportCursor(pageCursor, { scopeDigest, asOf })
     const resumedReportRuns = cursorState.phase !== 'report_runs' || cursorState.tableCursor !== null
 
     let reportRunsComplete = cursorState.phase === 'scoring_executions'
@@ -951,11 +1063,15 @@ export const inventoryScorerAndReportRuns = internalQuery({
             version: cursorState.version,
             phase: 'scoring_executions',
             tableCursor: null,
+            scopeDigest,
+            asOf,
           })
         : encodeScorerReportCursor({
             version: cursorState.version,
             phase: 'report_runs',
             tableCursor: runsPage.continueCursor,
+            scopeDigest,
+            asOf,
           })
       for (const run of runsPage.page) {
         if (run.createdAt > asOf) {
@@ -987,6 +1103,8 @@ export const inventoryScorerAndReportRuns = internalQuery({
             version: cursorState.version,
             phase: 'scoring_executions',
             tableCursor: executionsPage.continueCursor,
+            scopeDigest,
+            asOf,
           })
       for (const execution of executionsPage.page) {
         if (execution.createdAt > asOf || execution.dispatchedAt > asOf) {
@@ -1011,6 +1129,8 @@ export const inventoryScorerAndReportRuns = internalQuery({
     return {
       inventoryVersion: LEARN_MEASUREMENT_INVENTORY_VERSION,
       asOf,
+      scopeDigest,
+      pageCursor,
       phase: cursorState.phase,
       missingApprovalDigestCount,
       allRunsHaveApprovalDigest,
