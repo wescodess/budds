@@ -790,6 +790,7 @@ async function seedFullPhaseEGraph(
   }
 
   return {
+    scope,
     userDocId,
     folderId,
     learningVoidId,
@@ -1253,5 +1254,674 @@ test('response purge invalidates submission-linked Phase E dependencies and adva
     expect(clockEvent?.status).toBe('retracted')
     // Exposure tombstones never cleared.
     expect(await ctx.db.get(g.exposureId)).not.toBeNull()
+  })
+})
+
+async function insertFrozenBrief(
+  ctx: MutationCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  scope: {
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    objectiveId: Id<'learnObjectives'>
+    contextPins: {
+      studyPlanRevisionId: Id<'studyPlanRevisions'>
+      studySessionId: Id<'studySessions'>
+    }
+  },
+  index: number,
+  withModelContext: boolean,
+) {
+  return await ctx.db.insert('learnLearnerBriefSnapshots', {
+    userId,
+    learningVoidId,
+    blueprintRevisionId: scope.blueprintRevisionId,
+    blueprintRecordRevision: 1,
+    studyPlanRevisionId: scope.contextPins.studyPlanRevisionId,
+    studySessionId: scope.contextPins.studySessionId,
+    primaryObjectiveId: scope.objectiveId,
+    version: LEARN_V2_LEARNER_BRIEF_VERSION,
+    asOfUtcMs: NOW + index,
+    recentWindowCutoffUtcMs: NOW - 86_400_000,
+    purpose: 'continuing_lesson',
+    followUpReason: 'continuation',
+    workload: 'standard',
+    effectiveScheduledMinutes: 25,
+    retrievalStatus: 'not_applicable_no_prior_teaching',
+    retrievalMarker: 'no_prior_target',
+    staleContext: false,
+    measurementContextWithheld: false,
+    catalogRevision: 1,
+    historyCoverageWatermark: `wm-extra-${index}`,
+    selectedPins: {
+      sourceSnapshotPins: [],
+      observationSubmissionIds: [],
+      priorContentPins: [],
+      preferencePins: [],
+      omissions: [],
+    },
+    policyVersions: {
+      briefVersion: LEARN_V2_LEARNER_BRIEF_VERSION,
+      generationPayloadVersion: 'learn-v2.generation-payload.v1',
+      freshnessVersion: 'learn-v2.brief-freshness.v1',
+      reconciliationVersion: 'learn-v2.brief-reconciliation.v1',
+      misconceptionTaxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1',
+      richContentVersion: 'learn.rich-content.v1',
+    },
+    commandIntentDigest: DIGEST('f'),
+    briefDigest: DIGEST('f'),
+    executionInputDigest: DIGEST('f'),
+    status: 'frozen',
+    ...(withModelContext
+      ? {
+          modelContextVersion: LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION,
+          modelContextDigest: DIGEST('f'),
+          modelContextExpiryAt: NOW + 86_400_000,
+          modelContextReasonCode: 'included' as const,
+        }
+      : {}),
+    createdAt: NOW + index,
+    updatedAt: NOW + index,
+  })
+}
+
+async function insertExtraClockEvent(
+  ctx: MutationCtx,
+  userId: string,
+  clockId: Id<'learnReviewClocks'>,
+  policyId: Id<'learnReviewClockPolicies'>,
+  submissionId: Id<'learnResponses'>,
+  sequence: number,
+  status: 'applied' | 'retracted',
+) {
+  const snap = {
+    stability: 4.5,
+    stabilityFast: 2.1,
+    difficulty: 5.0,
+    state: 'review' as const,
+    scheduleStatus: 'scheduled' as const,
+    lastReviewAtUtcMs: NOW - 86_400_000,
+    dueAtUtcMs: NOW + 86_400_000,
+    reps: sequence,
+    lapses: 0,
+    scheduledDays: 2,
+    step: null,
+  }
+  return await ctx.db.insert('learnReviewClockEvents', {
+    userId,
+    clockId,
+    policyId,
+    policyVersion: LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+    evidenceKind: 'concept_assessment',
+    sequence,
+    status,
+    ...(status === 'retracted'
+      ? { retractedAtUtcMs: NOW - 5_000, retractionReason: 'already_retracted_before_purge' }
+      : {}),
+    canonicalEvidenceKey: `${CANARIES.canonicalEvidenceKey}:${sequence}`,
+    submissionId,
+    mappedGrade: 3,
+    timeBasis: 'sealed_server_accepted_at',
+    performedAtUtcMs: NOW - 86_400_000,
+    committedAtUtcMs: NOW - 86_400_000,
+    elapsedDays: 0,
+    scheduledDays: 2,
+    preSnapshot: snap,
+    postSnapshot: snap,
+    validityDigest: CANARIES.validityDigest,
+    createdAt: NOW + sequence,
+  })
+}
+
+async function insertExtraProjection(
+  ctx: MutationCtx,
+  userId: string,
+  conceptId: Id<'learnConcepts'>,
+  index: number,
+  stale: boolean,
+) {
+  const capabilityId = await ctx.db.insert('learnConceptCapabilities', {
+    userId,
+    conceptId,
+    capabilityKey: `cap:${userId}:extra:${index}`,
+    policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+    operation: `Extra operation ${index}`,
+    coverageSummary: 'Coverage',
+    exclusions: [],
+    depth: 'working',
+    assumptionsContext: 'Biology',
+    transferDemand: 'near',
+    permittedSupport: 'unassisted',
+    responseRequirement: 'Short explanation',
+    scoringDemandDigest: CANARIES.scoringDemandDigest,
+    assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+    criterionKeys: ['light-input'],
+    demandDigest: CANARIES.demandDigest,
+    createdAt: NOW + index,
+  })
+  return await ctx.db.insert('learnLearnerModelProjections', {
+    userId,
+    targetKey: `${conceptId}:${capabilityId}`,
+    conceptId,
+    capabilityId,
+    modelPolicyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+    knowledgePolicyVersion: LEARN_V2_KNOWLEDGE_ESTIMATE_VERSION,
+    supportPolicyVersion: LEARN_V2_SUPPORT_ESTIMATE_VERSION,
+    appliedUseEpoch: 1,
+    appliedKnowledgeResetEpoch: 0,
+    appliedSupportResetEpoch: 0,
+    appliedInvalidationEpoch: 1,
+    inputRevision: 1,
+    inputDigest: CANARIES.inputDigest,
+    asOfUtcMs: NOW + index,
+    knowledgeUncertainty: 'ready',
+    knowledgeDirection: 'more_passes',
+    knowledgePositiveWeightUnits: 6720,
+    knowledgeNegativeWeightUnits: 0,
+    knowledgeFreshWeightUnits: 6720,
+    knowledgePosteriorMean: 0.75,
+    knowledgePosteriorDispersion: 0.15,
+    knowledgeGroupCount: 2,
+    knowledgeDistinctCaseCount: 2,
+    knowledgeFreshDistinctCaseCount: 2,
+    knowledgeLatestAcceptedAtUtcMs: NOW - 500,
+    knowledgeReasonCode: 'ready',
+    supportAvailability: 'sparse',
+    supportObservationCount: 1,
+    supportHelpObservationCount: 1,
+    supportHelpUsedCount: 0,
+    supportHelpActionable: false,
+    supportErrorObservationCount: 1,
+    supportErrorCount: 0,
+    supportErrorActionable: false,
+    supportConfidencePairCount: 1,
+    supportRecurringMisconceptionTags: [],
+    supportActionableReasonCodes: [],
+    openDisputeCount: 0,
+    stale,
+    createdAt: NOW + index,
+    updatedAt: NOW + index,
+  })
+}
+
+test('drains more than 8 applied review-clock events across bounded batches on both source and response purges', async () => {
+  // 1. Source purge via concept dependency path with 13 applied + 2 already-retracted clock events.
+  const t1 = convexTest({ schema, modules, transactionLimits: true })
+  const g1 = await t1.run(async (ctx) => {
+    const graph = await seedFullPhaseEGraph(ctx, OWNER.tokenIdentifier)
+    await ctx.db.patch(graph.sourceSnapshotId, { hasPhaseEDependencies: true })
+    const preRetractedIds: Id<'learnReviewClockEvents'>[] = []
+    for (let seq = 2; seq <= 3; seq++) {
+      preRetractedIds.push(await insertExtraClockEvent(ctx, OWNER.tokenIdentifier, graph.reviewClockId, graph.reviewClockPolicyId, graph.submissionId, seq, 'retracted'))
+    }
+    const appliedIds: Id<'learnReviewClockEvents'>[] = [graph.reviewClockEventId]
+    for (let seq = 4; seq <= 15; seq++) {
+      appliedIds.push(await insertExtraClockEvent(ctx, OWNER.tokenIdentifier, graph.reviewClockId, graph.reviewClockPolicyId, graph.submissionId, seq, 'applied'))
+    }
+    return { ...graph, appliedIds, preRetractedIds }
+  })
+
+  let pending = true
+  for (let step = 0; step < 30 && pending; step++) {
+    const res = await t1.mutation(internal.learnV2Retention.purgeSourceEvidence, {
+      userId: OWNER.tokenIdentifier,
+      sourceIdentityId: g1.sourceIdentityId,
+      reason: 'access_lost',
+    })
+    pending = res.pending
+  }
+  expect(pending).toBe(false)
+
+  await t1.run(async (ctx) => {
+    for (const eventId of g1.appliedIds) {
+      const event = await ctx.db.get(eventId)
+      expect(event?.status).toBe('retracted')
+      expect(event?.retractionReason).toBe('access_lost')
+    }
+    for (const eventId of g1.preRetractedIds) {
+      const event = await ctx.db.get(eventId)
+      expect(event?.status).toBe('retracted')
+      expect(event?.retractionReason).toBe('already_retracted_before_purge')
+    }
+    const depSnap = await ctx.db.get(g1.conceptDepSnapshotId)
+    expect(depSnap?.invalidatedAt).toBeDefined()
+  })
+
+  // 2. Direct response purge path (no concept/ladder deps) with 12 applied + 2 pre-retracted clock events.
+  const t2 = convexTest({ schema, modules, transactionLimits: true })
+  const g2 = await t2.run(async (ctx) => {
+    const graph = await seedFullPhaseEGraph(ctx, OWNER.tokenIdentifier)
+    await ctx.db.delete(graph.conceptDepSubmissionId)
+    await ctx.db.patch(graph.submissionId, { hasPhaseEDependencies: true })
+    const appliedIds: Id<'learnReviewClockEvents'>[] = [graph.reviewClockEventId]
+    for (let seq = 2; seq <= 3; seq++) {
+      await insertExtraClockEvent(ctx, OWNER.tokenIdentifier, graph.reviewClockId, graph.reviewClockPolicyId, graph.submissionId, seq, 'retracted')
+    }
+    for (let seq = 4; seq <= 14; seq++) {
+      appliedIds.push(await insertExtraClockEvent(ctx, OWNER.tokenIdentifier, graph.reviewClockId, graph.reviewClockPolicyId, graph.submissionId, seq, 'applied'))
+    }
+    return { ...graph, appliedIds }
+  })
+
+  for (let step = 0; step < 10; step++) {
+    await t2.mutation(internal.learnV2Retention.purgeResponseCopies, {
+      userId: OWNER.tokenIdentifier,
+      submissionId: g2.submissionId,
+    })
+    const resp = await t2.run(ctx => ctx.db.get(g2.submissionId))
+    if (resp?.bodyAvailability === 'purged') break
+  }
+
+  await t2.run(async (ctx) => {
+    const resp = await ctx.db.get(g2.submissionId)
+    expect(resp?.bodyAvailability).toBe('purged')
+    for (const eventId of g2.appliedIds) {
+      const event = await ctx.db.get(eventId)
+      expect(event?.status).toBe('retracted')
+      expect(event?.retractionReason).toBe('response_dependency_purged')
+    }
+  })
+})
+
+test('invalidates all model-context frozen Briefs across 8 Phase D frozen Briefs and >8 Phase E frozen Briefs', async () => {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const seeded = await t.run(async (ctx) => {
+    const graph = await seedFullPhaseEGraph(ctx, OWNER.tokenIdentifier, { secondVoid: true })
+    await ctx.db.patch(graph.sourceSnapshotId, { hasPhaseEDependencies: true })
+    const phaseDBriefIds: Id<'learnLearnerBriefSnapshots'>[] = []
+    for (let i = 0; i < 8; i++) {
+      phaseDBriefIds.push(await insertFrozenBrief(ctx, OWNER.tokenIdentifier, graph.secondVoid!.learningVoidId, graph.scope, i, false))
+    }
+    const phaseEBriefIds: Id<'learnLearnerBriefSnapshots'>[] = [graph.secondVoid!.briefSnapshotId]
+    for (let i = 8; i < 18; i++) {
+      phaseEBriefIds.push(await insertFrozenBrief(ctx, OWNER.tokenIdentifier, graph.secondVoid!.learningVoidId, graph.scope, i, true))
+    }
+    return { ...graph, phaseDBriefIds, phaseEBriefIds }
+  })
+
+  let pending = true
+  for (let step = 0; step < 30 && pending; step++) {
+    const res = await t.mutation(internal.learnV2Retention.purgeSourceEvidence, {
+      userId: OWNER.tokenIdentifier,
+      sourceIdentityId: seeded.sourceIdentityId,
+      reason: 'source_deleted',
+    })
+    pending = res.pending
+  }
+  expect(pending).toBe(false)
+
+  await t.run(async (ctx) => {
+    for (const briefId of seeded.phaseEBriefIds) {
+      const brief = await ctx.db.get(briefId)
+      expect(brief?.status).toBe('invalidated')
+      expect(brief?.invalidationReason).toBe('source_dependency_purged')
+    }
+    for (const briefId of seeded.phaseDBriefIds) {
+      const brief = await ctx.db.get(briefId)
+      expect(brief?.status).toBe('frozen')
+    }
+  })
+})
+
+test('post-rollback source, excerpt, and response purges run with all Phase E flags off via hasPhaseEDependencies without leaking the flag in export', async () => {
+  // All LEARN_PHASE_E_CAPABILITIES remain false throughout this test.
+  expect(Object.values(LEARN_PHASE_E_CAPABILITIES).every(flag => flag === false)).toBe(true)
+
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const g = await t.run(async (ctx) => {
+    const graph = await seedFullPhaseEGraph(ctx, OWNER.tokenIdentifier, { secondVoid: true })
+    await ctx.db.patch(graph.sourceSnapshotId, { hasPhaseEDependencies: true })
+    await ctx.db.patch(graph.sourceExcerptId, {
+      hasPhaseEDependencies: true,
+      excerpt: 'POST-ROLLBACK-PROTECTED-PROSE',
+    })
+    await ctx.db.patch(graph.submissionId, { hasPhaseEDependencies: true })
+    return graph
+  })
+
+  // Verify Phase D flags are completely unset and export never exposes hasPhaseEDependencies.
+  await t.run(async (ctx) => {
+    const snap = await ctx.db.get(g.sourceSnapshotId)
+    const excerpt = await ctx.db.get(g.sourceExcerptId)
+    const resp = await ctx.db.get(g.submissionId)
+    expect(snap?.hasLearnerBriefDependencies).toBeUndefined()
+    expect(snap?.hasReadinessSnapshots).toBeUndefined()
+    expect(excerpt?.hasLearnerBriefDependencies).toBeUndefined()
+    expect(resp?.hasLearnerBriefDependencies).toBeUndefined()
+  })
+
+  const owner = t.withIdentity(OWNER)
+  const authId = await authorizeExport(owner)
+  for (const collection of ['learnSourceSnapshots', 'learnSourceExcerpts', 'learnResponses'] as const) {
+    const page = await owner.query(api.dataExport.getUserDataPage, {
+      collection,
+      authorizationId: authId,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(page.page.length).toBeGreaterThan(0)
+    for (const row of page.page) {
+      expect(row).not.toHaveProperty('hasPhaseEDependencies')
+      expect(row).not.toHaveProperty('hasLearnerBriefDependencies')
+    }
+  }
+
+  // Source + excerpt purge works after rollback with all Phase E flags false.
+  let pending = true
+  for (let step = 0; step < 30 && pending; step++) {
+    const res = await t.mutation(internal.learnV2Retention.purgeSourceEvidence, {
+      userId: OWNER.tokenIdentifier,
+      sourceIdentityId: g.sourceIdentityId,
+      reason: 'policy_denied',
+    })
+    pending = res.pending
+  }
+  expect(pending).toBe(false)
+
+  await t.run(async (ctx) => {
+    expect((await ctx.db.get(g.conceptDepSnapshotId))?.invalidatedAt).toBeDefined()
+    expect((await ctx.db.get(g.conceptDepExcerptId))?.invalidatedAt).toBeDefined()
+    expect((await ctx.db.get(g.ladderDepSnapshotId))?.invalidatedAt).toBeDefined()
+    expect((await ctx.db.get(g.ladderDepExcerptId))?.invalidatedAt).toBeDefined()
+    expect((await ctx.db.get(g.obsNormalId))?.status).toBe('invalidated')
+    expect((await ctx.db.get(g.ladderRecordId))?.liveReadiness).toBe(false)
+    expect((await ctx.db.get(g.modelProjectionId))?.stale).toBe(true)
+    expect((await ctx.db.get(g.modelStateId))!.invalidationEpoch).toBeGreaterThan(1)
+    expect((await ctx.db.get(g.reviewClockEventId))?.status).toBe('retracted')
+    expect((await ctx.db.get(g.secondVoid!.briefSnapshotId))?.status).toBe('invalidated')
+  })
+
+  // Response purge also works after rollback with all Phase E flags false and Phase D flags unset.
+  const tResp = convexTest({ schema, modules, transactionLimits: true })
+  const gResp = await tResp.run(async (ctx) => {
+    const graph = await seedFullPhaseEGraph(ctx, OWNER.tokenIdentifier, { secondVoid: true })
+    await ctx.db.patch(graph.submissionId, { hasPhaseEDependencies: true })
+    return graph
+  })
+
+  for (let step = 0; step < 10; step++) {
+    await tResp.mutation(internal.learnV2Retention.purgeResponseCopies, {
+      userId: OWNER.tokenIdentifier,
+      submissionId: gResp.submissionId,
+    })
+    const resp = await tResp.run(ctx => ctx.db.get(gResp.submissionId))
+    if (resp?.bodyAvailability === 'purged') break
+  }
+
+  await tResp.run(async (ctx) => {
+    expect((await ctx.db.get(gResp.conceptDepSubmissionId))?.invalidatedAt).toBeDefined()
+    expect((await ctx.db.get(gResp.obsNormalId))?.status).toBe('invalidated')
+    expect((await ctx.db.get(gResp.reviewClockEventId))?.status).toBe('retracted')
+    expect((await ctx.db.get(gResp.modelProjectionId))?.stale).toBe(true)
+    expect((await ctx.db.get(gResp.modelStateId))!.invalidationEpoch).toBeGreaterThan(1)
+    expect((await ctx.db.get(gResp.secondVoid!.briefSnapshotId))?.status).toBe('invalidated')
+  })
+})
+
+test('Void deletion with only hasMasteryLadderRecords advances invalidationEpoch and invalidates model-context frozen Briefs', async () => {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const g = await t.run(async (ctx) => {
+    const graph = await seedFullPhaseEGraph(ctx, OWNER.tokenIdentifier, { secondVoid: true })
+    await ctx.db.patch(graph.learningVoidId, {
+      hasConceptRecords: undefined,
+      hasMasteryLadderRecords: true,
+    })
+    const extraBriefIds: Id<'learnLearnerBriefSnapshots'>[] = [graph.secondVoid!.briefSnapshotId]
+    for (let i = 0; i < 9; i++) {
+      extraBriefIds.push(await insertFrozenBrief(ctx, OWNER.tokenIdentifier, graph.secondVoid!.learningVoidId, graph.scope, i, true))
+    }
+    return { ...graph, extraBriefIds }
+  })
+
+  for (let step = 0; step < 40; step++) {
+    const res = await t.mutation(internal.learnV2Retention.deleteFolderFoundation, {
+      userId: OWNER.tokenIdentifier,
+      folderId: g.folderId,
+    })
+    if (!res.hasMore) break
+  }
+
+  await t.run(async (ctx) => {
+    expect(await ctx.db.get(g.learningVoidId)).toBeNull()
+    expect(await ctx.db.get(g.ladderRecordId)).toBeNull()
+    const state = await ctx.db.get(g.modelStateId)
+    expect(state!.invalidationEpoch).toBeGreaterThan(1)
+    const invalidationEvents = await ctx.db
+      .query('learnLearnerModelEvents')
+      .withIndex('by_userId_and_eventKind_and_createdAt', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('eventKind', 'invalidation_epoch_advanced'))
+      .collect()
+    expect(invalidationEvents.some(e => e.reasonCode === 'void_deleted')).toBe(true)
+    for (const briefId of g.extraBriefIds) {
+      const brief = await ctx.db.get(briefId)
+      expect(brief?.status).toBe('invalidated')
+      expect(brief?.invalidationReason).toBe('source_dependency_purged')
+    }
+  })
+})
+
+test('accountDeletion reviewItems enforces at most 8 deletes per batch across ordinary and FSRS-linked items', async () => {
+  const t = convexTest({ schema, modules, transactionLimits: true })
+  const g = await t.run(async (ctx) => {
+    const graph = await seedFullPhaseEGraph(ctx, OWNER.tokenIdentifier)
+    const courseId = await ctx.db.insert('courses', {
+      userId: OWNER.tokenIdentifier,
+      folderId: graph.folderId,
+      title: 'Bounded Batch Course',
+      status: 'ready',
+      sourceType: 'folder',
+      sourceConfidence: { docCount: 1, webPercent: 0 },
+      pace: 'steady',
+      outlineSections: [],
+      completedSectionCount: 0,
+      totalSectionCount: 1,
+      webSearchEnabled: false,
+      createdAt: NOW,
+      updatedAt: NOW,
+    })
+    const sectionId = await ctx.db.insert('courseSections', {
+      userId: OWNER.tokenIdentifier,
+      courseId,
+      order: 0,
+      title: 'Section 1',
+      knowledgeType: 'conceptual',
+      status: 'ready',
+      contentBlocks: [],
+      masteryLevel: 'learning',
+    })
+
+    // 3 ordinary SM-2 items (no reviewClockId).
+    for (let i = 0; i < 3; i++) {
+      await ctx.db.insert('reviewItems', {
+        userId: OWNER.tokenIdentifier,
+        courseId,
+        sectionId,
+        prompt: `SM-2 prompt ${i}`,
+        answer: `Answer ${i}`,
+        easeFactor: 2.5,
+        interval: 1,
+        repetitions: 1,
+        nextReviewDate: '2026-12-09',
+        flagged: false,
+        createdAt: NOW + i,
+      })
+    }
+
+    // 1 FSRS-linked item with 11 clock events (1 seeded + 10 extra) + 5 more FSRS-linked items with their own clocks.
+    for (let seq = 2; seq <= 11; seq++) {
+      await insertExtraClockEvent(ctx, OWNER.tokenIdentifier, graph.reviewClockId, graph.reviewClockPolicyId, graph.submissionId, seq, 'applied')
+    }
+    await ctx.db.insert('reviewItems', {
+      userId: OWNER.tokenIdentifier,
+      courseId,
+      sectionId,
+      prompt: 'FSRS heavy item',
+      answer: 'Answer heavy',
+      easeFactor: 2.5,
+      interval: 1,
+      repetitions: 1,
+      nextReviewDate: '2026-12-09',
+      flagged: false,
+      reviewEngine: 'fsrs7',
+      reviewClockId: graph.reviewClockId,
+      dueAtUtcMs: NOW + 86_400_000,
+      createdAt: NOW + 10,
+    })
+
+    for (let i = 0; i < 5; i++) {
+      const clockId = await ctx.db.insert('learnReviewClocks', {
+        userId: OWNER.tokenIdentifier,
+        policyId: graph.reviewClockPolicyId,
+        policyVersion: LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+        targetKind: 'review_item',
+        targetKey: `review_item:extra:${i}`,
+        targetRevision: 1,
+        evidenceKind: 'self_rated_recall',
+        clockRevision: 1,
+        resetEpoch: 0,
+        initializationProvenance: 'prospective_new',
+        pinnedTimezone: 'UTC',
+        stability: 2.0,
+        stabilityFast: 1.0,
+        difficulty: 5.0,
+        state: 'review',
+        scheduleStatus: 'scheduled',
+        lastReviewAtUtcMs: NOW - 86_400_000,
+        dueAtUtcMs: NOW + 86_400_000,
+        projectedDueLocalDate: '2026-12-09',
+        reps: 1,
+        lapses: 0,
+        scheduledDays: 1,
+        step: null,
+        lastEventSequence: 0,
+        createdAt: NOW + 20 + i,
+        updatedAt: NOW + 20 + i,
+      })
+      await ctx.db.insert('reviewItems', {
+        userId: OWNER.tokenIdentifier,
+        courseId,
+        sectionId,
+        prompt: `FSRS item ${i}`,
+        answer: `FSRS answer ${i}`,
+        easeFactor: 2.5,
+        interval: 1,
+        repetitions: 1,
+        nextReviewDate: '2026-12-09',
+        flagged: false,
+        reviewEngine: 'fsrs7',
+        reviewClockId: clockId,
+        dueAtUtcMs: NOW + 86_400_000,
+        createdAt: NOW + 20 + i,
+      })
+    }
+    return graph
+  })
+
+  await t.mutation(internal.accountDeletion.deleteAccountCascade, { userId: OWNER.tokenIdentifier })
+
+  const countReviewGraph = async () => await t.run(async (ctx) => {
+    const items = await ctx.db.query('reviewItems').withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier)).collect()
+    const clocks = await ctx.db.query('learnReviewClocks').withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier)).collect()
+    const events = await ctx.db.query('learnReviewClockEvents').withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier)).collect()
+    return items.length + clocks.length + events.length
+  })
+
+  let prevCount = await countReviewGraph()
+  let state: string = 'running'
+  for (let step = 0; step < 120; step++) {
+    const res = await t.mutation(internal.accountDeletion.runDeletionBatch, { userId: OWNER.tokenIdentifier })
+    const nextCount = await countReviewGraph()
+    const deletedThisBatch = prevCount - nextCount
+    expect(deletedThisBatch).toBeLessThanOrEqual(8)
+    prevCount = nextCount
+    state = res.state
+    if (state === 'complete' || state === 'inactive') break
+    if (res.phase === 'waitingExternal') {
+      await t.run(async (ctx) => {
+        const pending = await ctx.db.query('pendingCleanup').withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier)).collect()
+        for (const row of pending) await ctx.db.delete(row._id)
+      })
+    }
+  }
+  expect(['complete', 'inactive']).toContain(state)
+  expect(await countReviewGraph()).toBe(0)
+  expect(g.reviewClockId).toBeDefined()
+})
+
+test('marks >8 non-stale Learner Model projections stale across bounded batches without starving on already-stale rows', async () => {
+  // 1. Source purge path with 3 already-stale + 12 non-stale projections (13 total non-stale including seeded).
+  const t1 = convexTest({ schema, modules, transactionLimits: true })
+  const g1 = await t1.run(async (ctx) => {
+    const graph = await seedFullPhaseEGraph(ctx, OWNER.tokenIdentifier)
+    await ctx.db.patch(graph.sourceSnapshotId, { hasPhaseEDependencies: true })
+    for (let i = 0; i < 3; i++) {
+      await insertExtraProjection(ctx, OWNER.tokenIdentifier, graph.conceptId, i, true)
+    }
+    const nonStaleIds: Id<'learnLearnerModelProjections'>[] = [graph.modelProjectionId]
+    for (let i = 3; i < 15; i++) {
+      nonStaleIds.push(await insertExtraProjection(ctx, OWNER.tokenIdentifier, graph.conceptId, i, false))
+    }
+    return { ...graph, nonStaleIds }
+  })
+
+  const countNonStale = async (testInstance: typeof t1) => await testInstance.run(async (ctx) => {
+    const all = await ctx.db.query('learnLearnerModelProjections').withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier)).collect()
+    return all.filter(p => !p.stale).length
+  })
+
+  let prevNonStale = await countNonStale(t1)
+  let pending = true
+  for (let step = 0; step < 30 && pending; step++) {
+    const res = await t1.mutation(internal.learnV2Retention.purgeSourceEvidence, {
+      userId: OWNER.tokenIdentifier,
+      sourceIdentityId: g1.sourceIdentityId,
+      reason: 'source_deleted',
+    })
+    const nextNonStale = await countNonStale(t1)
+    expect(prevNonStale - nextNonStale).toBeLessThanOrEqual(8)
+    prevNonStale = nextNonStale
+    pending = res.pending
+  }
+  expect(pending).toBe(false)
+  expect(await countNonStale(t1)).toBe(0)
+
+  await t1.run(async (ctx) => {
+    for (const id of g1.nonStaleIds) {
+      expect((await ctx.db.get(id))?.stale).toBe(true)
+    }
+    expect((await ctx.db.get(g1.modelStateId))!.invalidationEpoch).toBeGreaterThan(1)
+  })
+
+  // 2. Void deletion path with 3 already-stale + 12 non-stale projections.
+  const t2 = convexTest({ schema, modules, transactionLimits: true })
+  const g2 = await t2.run(async (ctx) => {
+    const graph = await seedFullPhaseEGraph(ctx, OWNER.tokenIdentifier)
+    for (let i = 0; i < 3; i++) {
+      await insertExtraProjection(ctx, OWNER.tokenIdentifier, graph.conceptId, i, true)
+    }
+    const nonStaleIds: Id<'learnLearnerModelProjections'>[] = [graph.modelProjectionId]
+    for (let i = 3; i < 15; i++) {
+      nonStaleIds.push(await insertExtraProjection(ctx, OWNER.tokenIdentifier, graph.conceptId, i, false))
+    }
+    return { ...graph, nonStaleIds }
+  })
+
+  let prevVoidNonStale = await countNonStale(t2)
+  for (let step = 0; step < 40; step++) {
+    const res = await t2.mutation(internal.learnV2Retention.deleteFolderFoundation, {
+      userId: OWNER.tokenIdentifier,
+      folderId: g2.folderId,
+    })
+    const nextVoidNonStale = await countNonStale(t2)
+    expect(prevVoidNonStale - nextVoidNonStale).toBeLessThanOrEqual(8)
+    prevVoidNonStale = nextVoidNonStale
+    if (!res.hasMore) break
+  }
+  expect(await countNonStale(t2)).toBe(0)
+  await t2.run(async (ctx) => {
+    expect(await ctx.db.get(g2.learningVoidId)).toBeNull()
+    for (const id of g2.nonStaleIds) {
+      expect((await ctx.db.get(id))?.stale).toBe(true)
+    }
+    expect((await ctx.db.get(g2.modelStateId))!.invalidationEpoch).toBeGreaterThan(1)
   })
 })

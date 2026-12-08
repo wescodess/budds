@@ -363,18 +363,29 @@ async function deleteDirectUserBatch(ctx: MutationCtx, table: DirectUserTable, u
     case 'learnProfile': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
     case 'reviewItems': {
       const items = await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
+      let deleted = 0
       for (const item of items) {
+        if (deleted >= DELETE_BATCH_SIZE) break
         if (item.reviewClockId) {
+          const remaining = DELETE_BATCH_SIZE - deleted
           const events = await ctx.db.query('learnReviewClockEvents')
             .withIndex('by_userId_and_clockId_and_sequence', q => q.eq('userId', userId).eq('clockId', item.reviewClockId!))
-            .take(DELETE_BATCH_SIZE)
-          if (events.length > 0) return await deleteRows(ctx, events)
+            .take(remaining)
+          if (events.length > 0) {
+            deleted += await deleteRows(ctx, events)
+            return deleted
+          }
           const clock = await ctx.db.get(item.reviewClockId)
-          if (clock && clock.userId === userId) await ctx.db.delete(clock._id)
+          if (clock && clock.userId === userId) {
+            await ctx.db.delete(clock._id)
+            deleted++
+            if (deleted >= DELETE_BATCH_SIZE) return deleted
+          }
         }
         await ctx.db.delete(item._id)
+        deleted++
       }
-      return items.length
+      return deleted
     }
     case 'reviewSessions': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
     case 'courseSourceDocs': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))

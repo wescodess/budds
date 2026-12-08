@@ -104,22 +104,26 @@ async function markProjectionsStaleForConcepts(
   userId: string,
   conceptIds: ReadonlySet<Id<'learnConcepts'>>,
   now: number,
-): Promise<void> {
+): Promise<boolean> {
+  let remaining = BATCH_SIZE
   for (const conceptId of conceptIds) {
+    if (remaining <= 0) return true
     const projections = await ctx.db
       .query('learnLearnerModelProjections')
       .withIndex('by_userId_and_conceptId_and_capabilityId', q =>
         q.eq('userId', userId).eq('conceptId', conceptId))
-      .take(BATCH_SIZE)
+      .filter(q => q.eq(q.field('stale'), false))
+      .take(remaining)
     for (const projection of projections) {
-      if (!projection.stale) {
-        await ctx.db.patch(projection._id, {
-          stale: true,
-          updatedAt: now,
-        })
-      }
+      await ctx.db.patch(projection._id, {
+        stale: true,
+        updatedAt: now,
+      })
     }
+    remaining -= projections.length
+    if (remaining <= 0) return true
   }
+  return false
 }
 
 async function invalidateModelContextBriefsBatch(
@@ -127,21 +131,21 @@ async function invalidateModelContextBriefsBatch(
   userId: string,
   reason: LearnV2BriefStaleReason,
   now: number,
-): Promise<void> {
+): Promise<number> {
   const frozenBriefs = await ctx.db
     .query('learnLearnerBriefSnapshots')
     .withIndex('by_userId_and_status', q => q.eq('userId', userId).eq('status', 'frozen'))
+    .filter(q => q.neq(q.field('modelContextVersion'), undefined))
     .take(BATCH_SIZE)
   for (const brief of frozenBriefs) {
-    if (brief.modelContextVersion !== undefined) {
-      await ctx.db.patch(brief._id, {
-        status: 'invalidated',
-        invalidationReason: reason,
-        invalidatedAt: brief.invalidatedAt ?? now,
-        updatedAt: now,
-      })
-    }
+    await ctx.db.patch(brief._id, {
+      status: 'invalidated',
+      invalidationReason: reason,
+      invalidatedAt: brief.invalidatedAt ?? now,
+      updatedAt: now,
+    })
   }
+  return frozenBriefs.length
 }
 
 async function retractReviewClockEventsForSubmission(
@@ -150,23 +154,22 @@ async function retractReviewClockEventsForSubmission(
   submissionId: Id<'learnResponses'>,
   reason: string,
   now: number,
-): Promise<boolean> {
+  limit = BATCH_SIZE,
+): Promise<number> {
+  if (limit <= 0) return 0
   const events = await ctx.db
     .query('learnReviewClockEvents')
     .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', submissionId))
-    .take(BATCH_SIZE)
-  let retracted = false
+    .filter(q => q.eq(q.field('status'), 'applied'))
+    .take(limit)
   for (const event of events) {
-    if (event.status === 'applied') {
-      await ctx.db.patch(event._id, {
-        status: 'retracted',
-        retractedAtUtcMs: now,
-        retractionReason: reason,
-      })
-      retracted = true
-    }
+    await ctx.db.patch(event._id, {
+      status: 'retracted',
+      retractedAtUtcMs: now,
+      retractionReason: reason,
+    })
   }
-  return retracted
+  return events.length
 }
 
 /**
@@ -198,7 +201,18 @@ export async function deletePhaseEVoidBatch(
           q.eq('userId', userId).eq('learningVoidId', learningVoidId))
         .take(BATCH_SIZE)
       if (rows.length > 0) {
+        const userRow = await ctx.db
+          .query('users')
+          .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
+          .unique()
+        if (userRow?.hasTeachingBriefRecords === true) {
+          const invalidatedBriefs = await invalidateModelContextBriefsBatch(ctx, userId, 'source_dependency_purged', now)
+          if (invalidatedBriefs >= BATCH_SIZE) return true
+        }
         for (const row of rows) await ctx.db.delete(row._id)
+        if (userRow?.hasLearnerModelRecords === true) {
+          await advanceOwnerLearnerModelInvalidationEpoch(ctx, userId, 'void_deleted', now)
+        }
         return true
       }
     }
@@ -213,20 +227,23 @@ export async function deletePhaseEVoidBatch(
         .take(BATCH_SIZE)
       if (rows.length > 0) {
         const affectedConceptIds = new Set<Id<'learnConcepts'>>()
-        for (const row of rows) {
-          affectedConceptIds.add(row.conceptId)
-          await ctx.db.delete(row._id)
-        }
+        for (const row of rows) affectedConceptIds.add(row.conceptId)
         const userRow = await ctx.db
           .query('users')
           .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
           .unique()
         if (userRow?.hasLearnerModelRecords === true) {
-          await markProjectionsStaleForConcepts(ctx, userId, affectedConceptIds, now)
-          await advanceOwnerLearnerModelInvalidationEpoch(ctx, userId, 'void_deleted', now)
+          if (await markProjectionsStaleForConcepts(ctx, userId, affectedConceptIds, now)) {
+            return true
+          }
         }
         if (userRow?.hasTeachingBriefRecords === true) {
-          await invalidateModelContextBriefsBatch(ctx, userId, 'source_dependency_purged', now)
+          const invalidatedBriefs = await invalidateModelContextBriefsBatch(ctx, userId, 'source_dependency_purged', now)
+          if (invalidatedBriefs >= BATCH_SIZE) return true
+        }
+        for (const row of rows) await ctx.db.delete(row._id)
+        if (userRow?.hasLearnerModelRecords === true) {
+          await advanceOwnerLearnerModelInvalidationEpoch(ctx, userId, 'void_deleted', now)
         }
         return true
       }
@@ -247,35 +264,42 @@ async function applyConceptDependencyInvalidations(
 ): Promise<boolean> {
   if (deps.length === 0) return false
   const affectedConceptIds = new Set<Id<'learnConcepts'>>()
+  for (const dep of deps) affectedConceptIds.add(dep.conceptId)
+
+  if (flags.hasLearnerModelRecords) {
+    if (await markProjectionsStaleForConcepts(ctx, userId, affectedConceptIds, now)) {
+      return true
+    }
+  }
+  if (flags.hasTeachingBriefRecords) {
+    const invalidatedBriefs = await invalidateModelContextBriefsBatch(ctx, userId, briefReason, now)
+    if (invalidatedBriefs >= BATCH_SIZE) return true
+  }
+
+  let clockBudget = BATCH_SIZE
   for (const dep of deps) {
-    affectedConceptIds.add(dep.conceptId)
+    const obs = dep.observationLinkId ? await ctx.db.get(dep.observationLinkId) : null
+    const submissionId = (obs?.userId === userId ? obs.submissionId : undefined) ?? dep.submissionId
+    if (flags.hasReviewClockRecords && submissionId) {
+      if (clockBudget <= 0) return true
+      const retracted = await retractReviewClockEventsForSubmission(ctx, userId, submissionId, reason, now, clockBudget)
+      clockBudget -= retracted
+      if (retracted > 0 && clockBudget <= 0) return true
+    }
+    if (obs && obs.userId === userId && obs.status !== 'invalidated') {
+      await ctx.db.patch(obs._id, {
+        status: 'invalidated',
+        invalidatedAt: obs.invalidatedAt ?? now,
+        invalidationReason: reason,
+      })
+    }
     await ctx.db.patch(dep._id, {
       invalidatedAt: now,
       invalidationReason: reason,
     })
-    if (dep.observationLinkId) {
-      const obs = await ctx.db.get(dep.observationLinkId)
-      if (obs && obs.userId === userId && obs.status !== 'invalidated') {
-        await ctx.db.patch(obs._id, {
-          status: 'invalidated',
-          invalidatedAt: obs.invalidatedAt ?? now,
-          invalidationReason: reason,
-        })
-      }
-      if (flags.hasReviewClockRecords && obs?.userId === userId) {
-        await retractReviewClockEventsForSubmission(ctx, userId, obs.submissionId, reason, now)
-      }
-    }
-    else if (flags.hasReviewClockRecords && dep.submissionId) {
-      await retractReviewClockEventsForSubmission(ctx, userId, dep.submissionId, reason, now)
-    }
   }
   if (flags.hasLearnerModelRecords) {
-    await markProjectionsStaleForConcepts(ctx, userId, affectedConceptIds, now)
     await advanceOwnerLearnerModelInvalidationEpoch(ctx, userId, reason, now)
-  }
-  if (flags.hasTeachingBriefRecords) {
-    await invalidateModelContextBriefsBatch(ctx, userId, briefReason, now)
   }
   return true
 }
@@ -290,6 +314,10 @@ async function applyLadderDependencyInvalidations(
   now: number,
 ): Promise<boolean> {
   if (deps.length === 0) return false
+  if (flags.hasTeachingBriefRecords) {
+    const invalidatedBriefs = await invalidateModelContextBriefsBatch(ctx, userId, briefReason, now)
+    if (invalidatedBriefs >= BATCH_SIZE) return true
+  }
   for (const dep of deps) {
     await ctx.db.patch(dep._id, {
       invalidatedAt: now,
@@ -308,9 +336,6 @@ async function applyLadderDependencyInvalidations(
   }
   if (flags.hasLearnerModelRecords) {
     await advanceOwnerLearnerModelInvalidationEpoch(ctx, userId, reason, now)
-  }
-  if (flags.hasTeachingBriefRecords) {
-    await invalidateModelContextBriefsBatch(ctx, userId, briefReason, now)
   }
   return true
 }
@@ -433,7 +458,7 @@ export async function invalidatePhaseEResponseBatch(
   }
 
   if (flags.hasReviewClockRecords) {
-    if (await retractReviewClockEventsForSubmission(ctx, userId, submissionId, reason, now)) {
+    if (await retractReviewClockEventsForSubmission(ctx, userId, submissionId, reason, now) > 0) {
       return true
     }
   }

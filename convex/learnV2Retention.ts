@@ -93,7 +93,7 @@ export const purgeResponseCopies = internalMutation({
           return
         }
       }
-      if (isAnyPhaseECapabilityEnabled() || response.hasLearnerBriefDependencies) {
+      if (isAnyPhaseECapabilityEnabled() || response.hasPhaseEDependencies) {
         if (await invalidatePhaseEResponseBatch(
           ctx,
           args.userId,
@@ -801,7 +801,7 @@ async function purgeExcerpt(
   if (excerpt.hasLearnerBriefDependencies) {
     if (await invalidateLearnerBriefDependenciesBatch(ctx, excerpt.userId, { kind: 'source_excerpt', id: excerpt._id }, 'source_dependency_purged')) return true
   }
-  if (isAnyPhaseECapabilityEnabled() || excerpt.hasLearnerBriefDependencies) {
+  if (isAnyPhaseECapabilityEnabled() || excerpt.hasPhaseEDependencies) {
     if (await invalidatePhaseESourceExcerptBatch(ctx, excerpt.userId, excerpt._id, learningVoidId, reason)) return true
   }
   if (await purgeResponseSourceBatch(ctx, excerpt.userId, { kind: 'excerpt', id: excerpt._id })) return true
@@ -916,7 +916,7 @@ export const purgeSourceEvidence = internalMutation({
           return { pending: true }
         }
       }
-      if (isAnyPhaseECapabilityEnabled() || snapshot.hasLearnerBriefDependencies || snapshot.hasReadinessSnapshots) {
+      if (isAnyPhaseECapabilityEnabled() || snapshot.hasPhaseEDependencies) {
         if (await invalidatePhaseESourceSnapshotBatch(ctx, args.userId, snapshot._id, snapshot.learningVoidId, reason)) {
           await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
           return { pending: true }

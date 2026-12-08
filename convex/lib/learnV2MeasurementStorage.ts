@@ -371,6 +371,7 @@ const responseBase = {
   assistanceSnapshot, validitySnapshot, ...currentResponseState,
   responseContractVersion: v.string(), disclosurePolicyVersion: v.string(), receiptId: v.id('learnResponseCommandReceipts'),
   hasLearnerBriefDependencies: v.optional(v.literal(true)),
+  hasPhaseEDependencies: v.optional(v.literal(true)),
   teachingExecutionRef: teachingExecutionRefField,
 }
 const assessmentResponseFields = {
