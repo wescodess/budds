@@ -265,6 +265,24 @@ export function buildPhaseDLiveComparisonHandoff(
   if (baseline?.syntheticEvidence || treatment?.syntheticEvidence) {
     blockingReasons.push('synthetic_report_not_live_evidence')
   }
+  if (baseline && baseline.metrics.length === 0) {
+    blockingReasons.push('empty_baseline_report_cells')
+  }
+  if (treatment && treatment.metrics.length === 0) {
+    blockingReasons.push('empty_treatment_report_cells')
+  }
+  if (baseline && baseline.provenance.sourceCoverage !== 'complete') {
+    blockingReasons.push('incomplete_baseline_source_coverage')
+  }
+  if (treatment && treatment.provenance.sourceCoverage !== 'complete') {
+    blockingReasons.push('incomplete_treatment_source_coverage')
+  }
+  if (baseline && baseline.provenance.codeVersion !== LEARN_V2_MEASUREMENT_REPORT_CODE_VERSION) {
+    blockingReasons.push('baseline_code_version_unpinned')
+  }
+  if (treatment && treatment.provenance.codeVersion !== LEARN_V2_MEASUREMENT_REPORT_CODE_VERSION) {
+    blockingReasons.push('treatment_code_version_unpinned')
+  }
   if (baseline && treatment) {
     if (baseline.reportRunId === treatment.reportRunId) {
       blockingReasons.push('duplicate_baseline_and_treatment_report_run')
@@ -274,6 +292,9 @@ export function buildPhaseDLiveComparisonHandoff(
     }
     if (baseline.query.cohortVersion !== treatment.query.cohortVersion) {
       blockingReasons.push('cohort_version_mismatch')
+    }
+    if (baseline.provenance.codeVersion !== treatment.provenance.codeVersion) {
+      blockingReasons.push('code_version_mismatch')
     }
   }
 

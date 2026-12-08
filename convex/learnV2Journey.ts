@@ -35,9 +35,14 @@ import {
   resolveEffectiveSessionDurationMinutes,
 } from './lib/learnV2PrerequisiteReadiness'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
-import { projectPhaseDV2SessionContentForOwner } from './learnV2SessionContent'
+import type { LearnTodayTeachingProjection } from '../shared/learn-v2-teaching-api'
+import { isProspectivePhaseDSession } from './lib/learnV2ApplicationAuthority'
 import {
+  buildTodayTeachingProjection,
+  isPhaseDTeachingRuntimeActive,
+  learnTodayTeachingAvailableValidator,
   learnV2JourneyPhaseDSummaryValidator,
+  loadPhaseDSessionProjectionForOwner,
   resolveCallerPhaseDEligibility,
   shouldFailClosedOnPhaseDRecord,
 } from './lib/learnV2PhaseDCanvasProjection'
@@ -244,8 +249,10 @@ function nextAction(voidRow: VoidRow, blueprint: BlueprintRow | null, sourceCoun
 }
 
 async function journey(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, voidRow: VoidRow, folder: Doc<'folders'>, requireBrokenCarry = false) {
-  const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
-  if (owner && observeRootTeachingAccount(owner) === 'invalid') return null
+  if (isPhaseDTeachingRuntimeActive()) {
+    const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+    if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
+  }
   const blueprint = await currentBlueprint(ctx, userId, voidRow)
   if (blueprint && !isLegacyTeachingAllowed([voidRow.teachingExecutionRef, blueprint.teachingExecutionRef])) return null
   const projection = LEARN_MEASUREMENT_CAPABILITIES.responses
@@ -329,6 +336,10 @@ export const listHub = query({
     try {
       if (enabled) ctx = learnReadContext(ctx)
       const userId = await requireLearnV2QueryAccess(ctx)
+      if (isPhaseDTeachingRuntimeActive()) {
+        const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+        if (!owner || observeRootTeachingAccount(owner) === 'invalid') return { items: [] }
+      }
       ctx = createResponsePrivacyReadContext(ctx, userId).ctx
       const range = ctx.db.query('learningVoids').withIndex('by_owner_pilot', q =>
         q.eq('userId', userId).eq('pilotScoped', undefined)).order('desc')
@@ -415,11 +426,14 @@ export const getSessionCandidate = query({
     objective: v.object({ title: v.string(), capability: v.optional(v.string()), estimatedMinutes: v.union(v.number(), v.null()) }),
     plan: v.object({ recordRevision: v.number() }), blueprint: v.object({ recordRevision: v.number() }), content: v.union(v.object({ revision: v.number() }), v.null()),
     readiness: v.optional(learnSessionAdmissionBlockValidator),
-    teachingPhaseD: v.optional(learnV2JourneyPhaseDSummaryValidator) }), v.null()),
+    teachingPhaseD: v.optional(learnV2JourneyPhaseDSummaryValidator),
+    teachingProjection: v.optional(learnTodayTeachingAvailableValidator) }), v.null()),
   handler: async (ctx, args) => await withLearnReadBudget(ctx, async ctx => {
     const userId = await requireLearnV2QueryAccess(ctx)
-    const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
-    if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
+    const owner = isPhaseDTeachingRuntimeActive()
+      ? await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+      : undefined
+    if (owner === null || (owner !== undefined && observeRootTeachingAccount(owner) === 'invalid')) return null
     const owned = await ownedVoid(ctx, userId, args.learningVoidId)
     if (!owned) return null
     const session = await getLearnSession(ctx, args.studySessionId)
@@ -441,18 +455,26 @@ export const getSessionCandidate = query({
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnBlueprintAuthorityError)) throw error
       return null
     }
-    const content = session.status === 'in_progress' && session.startedSessionContentRevision !== undefined
+    const usesStartedContent = (session.status === 'in_progress' || session.status === 'completed')
+      && session.startedSessionContentRevision !== undefined
+    const content = usesStartedContent
       ? await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id).eq('revision', session.startedSessionContentRevision!)).unique()
       : await ctx.db.query('sessionContent').withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', userId).eq('studySessionId', session._id)).order('desc').first()
+    const requireStartedPin = session.status === 'in_progress'
+      || (session.status === 'completed' && (
+        session.startedSessionContentId !== undefined
+        || session.startedSessionContentRevision !== undefined
+        || isProspectivePhaseDSession(session, content)
+      ))
     const contentIsPinned = Boolean(content?.status === 'published'
       && isLegacyTeachingAllowed([content.teachingExecutionRef])
       && content.studyPlanRevisionId === plan._id
       && content.blueprintRevisionId === blueprint._id
       && content.objectiveId === objective._id
-      && (session.status !== 'in_progress'
+      && (!requireStartedPin
         || session.startedSessionContentId === content._id && session.startedSessionContentRevision === content.revision))
     if (shouldFailClosedOnPhaseDRecord(owner, 'today', session, content)) return null
-    const phaseDEnabled = resolveCallerPhaseDEligibility(owner, 'today').phaseDEnabled
+    const phaseDEnabled = owner !== undefined && resolveCallerPhaseDEligibility(owner, 'today').phaseDEnabled
     let exposeContent = contentIsPinned
     let readinessBlock: LearnSessionAdmissionBlock | undefined
     const pendingMeasurementCheck = phaseDEnabled && !isMeasurementOnlySession(session)
@@ -514,22 +536,38 @@ export const getSessionCandidate = query({
       }
     }
     let teachingPhaseD: Infer<typeof learnV2JourneyPhaseDSummaryValidator> | undefined
+    let teachingProjection: Extract<LearnTodayTeachingProjection, { status: 'available' }> | undefined
+    const projectableSessionStatus = session.status === 'ready'
+      || session.status === 'in_progress'
+      || session.status === 'completed'
     if (
       phaseDEnabled
+      && owner
+      && projectableSessionStatus
       && exposeContent
       && content
       && content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
       && !isMeasurementOnlySession(session)
       && !pendingMeasurementCheck
     ) {
-      const projected = await projectPhaseDV2SessionContentForOwner(ctx, userId, {
+      const projected = await loadPhaseDSessionProjectionForOwner(ctx, userId, {
+        flow: 'today',
+        owner,
         session,
         plan,
         learningVoid: owned.row,
         blueprint,
+        objective,
         content,
+        includeSavedResponse: false,
       })
-      if (!projected) {
+      const apiProjection = projected
+        ? buildTodayTeachingProjection(projected, {
+            studySessionId: session._id,
+            sessionStatus: session.status,
+          })
+        : null
+      if (!projected || !apiProjection) {
         exposeContent = false
       }
       else {
@@ -542,13 +580,19 @@ export const getSessionCandidate = query({
           teachingAvailability: projected.teachingAvailability,
           assessmentEligibility: projected.assessmentEligibility,
           retrievalState: projected.retrievalState,
-          formativeStage: projected.formativeStage,
+          formativeStage: {
+            currentStage: projected.formativeStage.currentStage,
+            retrievalApplicability: projected.formativeStage.retrievalApplicability,
+            applicationReady: projected.formativeStage.applicationReady,
+            applicationBlockingReasons: projected.formativeStage.applicationBlockingReasons,
+            applicationSealed: projected.formativeStage.applicationSealed,
+            activeTestOpen: projected.formativeStage.activeTestOpen,
+          },
           releasedSurfaceRoles: projected.surfaces.map(surface => surface.role),
           withheldSurfaceRoles: projected.withheldSurfaces.map(surface => surface.role),
-          teachingEpoch: session.teachingExecutionRef
-            ? { epochId: session.teachingExecutionRef.epochId, digest: session.teachingExecutionRef.digest }
-            : null,
+          teachingEpoch: projected.teachingEpoch,
         }
+        teachingProjection = apiProjection
       }
     }
     const projectedEstimatedMinutes = teachingPhaseD
@@ -560,6 +604,7 @@ export const getSessionCandidate = query({
     return { status: session.status, studySessionId: session._id, sessionRevision: session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, objective: { title: objective.title, capability: objective.capability, estimatedMinutes: projectedEstimatedMinutes }, plan: { recordRevision: authority.recordRevision ?? 1 }, blueprint: { recordRevision: blueprint.recordRevision }, content: exposeContent && content ? { revision: content.revision } : null,
       ...(readinessBlock ? { readiness: readinessBlock } : {}),
       ...(teachingPhaseD ? { teachingPhaseD } : {}),
+      ...(teachingProjection ? { teachingProjection } : {}),
       ...(admission && !admission.canvasThreadId && admission.opportunityId === session.assessmentOpportunityId
         ? { assessmentOpportunityId: admission.opportunityId } : {}) }
   }, null),

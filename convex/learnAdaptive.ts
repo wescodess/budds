@@ -49,6 +49,7 @@ import {
 } from './lib/learnV2PrerequisiteReadiness'
 import { isProspectivePhaseDSession } from './lib/learnV2ApplicationAuthority'
 import {
+  isPhaseDTeachingRuntimeActive,
   resolveCallerPhaseDEligibility,
   shouldFailClosedOnPhaseDRecord,
 } from './lib/learnV2PhaseDCanvasProjection'
@@ -1130,6 +1131,16 @@ export const resumeThread = mutation({
       if (thread.lifecycle !== 'paused' || !thread.lifecycleBeforePause) {
         throw new AdaptiveCommandRejection('blocked', 'lifecycle_unavailable', 'Thread is not available to resume')
       }
+      if (
+        !isPhaseDTeachingRuntimeActive()
+        && activity
+        && (
+          activity.teachingExecutionRef !== undefined
+          || activity.generationInputs.generatorVersion === 'learn-v2.session-content-generator.v2'
+        )
+      ) {
+        throw new AdaptiveCommandRejection('blocked', 'phase_d_teaching_disabled', 'Thread is not available to resume')
+      }
       const lifecycle = thread.lifecycleBeforePause
       const changedAt = Date.now()
       const revision = thread.revision + 1
@@ -1142,6 +1153,7 @@ export const resumeThread = mutation({
       return { value: { lifecycle, changedAt }, revision }
     },
   }, async (userId) => {
+    if (!isPhaseDTeachingRuntimeActive()) return null
     const owner = await ctx.db.query('users')
       .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
       .unique()
@@ -1652,6 +1664,14 @@ export const listThreadHistory = query({
   returns: v.object({ page: v.array(v.object({ threadId: v.id('learningThreads'), outcome: v.string(), lifecycle: adaptiveLifecycle, updatedAt: v.number() })), ...pageFields }),
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
+    if (isPhaseDTeachingRuntimeActive()) {
+      const owner = await ctx.db.query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
+        .unique()
+      if (!owner || observeRootTeachingAccount(owner) === 'invalid') {
+        return { page: [], continueCursor: '', isDone: true }
+      }
+    }
     const paging = pilotPartitionPage(args.cursor, hasObservedPilotAuthority(ctx, userId))
     const pilotVoid = observedPilotVoidId(ctx, userId)
     const history = ctx.db.query('learningThreads')

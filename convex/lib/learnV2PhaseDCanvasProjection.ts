@@ -3,11 +3,14 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import {
   LEARN_RICH_CONTENT_VERSION,
+  learnRichContentToPlainText,
   type LearnRichContentBody,
 } from '../../shared/learn-rich-content'
 import {
   LEARN_V2_FORMATIVE_PRACTICE_VERSION,
   LEARN_V2_FORMATIVE_STAGES,
+  type LearnFormativeStageDeliveryEntry,
+  type LearnSessionStageDeliveryState,
   type LearnTeachingSurfaceRole,
   type LearnV2FormativeStage,
 } from '../../shared/learn-v2-formative'
@@ -20,7 +23,18 @@ import {
 } from '../../shared/learn-v2-session-content'
 import { learnWorkloadTreatmentValidator } from '../../shared/learn-v2-scheduling'
 import {
+  LEARN_V2_TEACHING_API_VERSION,
+  learnCanvasTeachingProjectionSchema,
+  learnTodayTeachingProjectionSchema,
+  type LearnCanvasTeachingProjection,
+  type LearnTodayTeachingProjection,
+} from '../../shared/learn-v2-teaching-api'
+import {
+  learnClaimEvidenceGroupValidator,
+  learnClaimProvenanceTierValidator,
   learnRetrievalStatusValidator,
+  learnSurfaceCaseRoleValidator,
+  learnSurfaceReleaseBoundaryValidator,
   learnSurfaceRoleValidator,
   learnTeachingPurposeValidator,
 } from '../../shared/learn-v2-teaching-storage-manifest'
@@ -29,15 +43,19 @@ import { getLiveFolder } from './folderAncestry'
 import { isProspectivePhaseDSession } from './learnV2ApplicationAuthority'
 import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
 import { readFormativeStageStateForOwner } from './learnV2FormativeFeedback'
+import { hasStoredPilotScope } from './learnV2PilotBoundary'
 import { retainedResponsePayload } from './learnV2ResponsePrivacy'
 import { isPhaseDProgressionEnabled } from './learnV2RevisionReplacement'
 import { sameStoredTeachingRef } from './learnV2TeachingErrors'
+import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
 import {
   observeRootTeachingAccount,
-  sameTeachingExecutionRef,
   type StoredLearnTeachingExecutionRef,
 } from './learnV2TeachingExecution'
-import { getFrozenLearnTeachingEpoch } from './learnV2TeachingEpochRegistry'
+import {
+  getFrozenLearnTeachingEpoch,
+  LEARN_TEACHING_ADMISSION_CONTROLS,
+} from './learnV2TeachingEpochRegistry'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Flow = 'today' | 'canvas'
@@ -46,8 +64,19 @@ const MAX_FORMATIVE_SLOTS_READ = 16
 const MAX_SESSION_BLOCKS_READ = 16
 const MAX_SESSION_CLAIMS_READ = 32
 const MAX_SUPPORTS_PER_CLAIM = 8
+const MAX_SESSION_OPPORTUNITIES_READ = 16
 
 const FORMATIVE_STAGE_SET = new Set<string>(LEARN_V2_FORMATIVE_STAGES)
+
+/**
+ * True whenever Phase D teaching epochs or Phase D progression admission are
+ * active in this runtime. When false (default-off), ordinary non-Phase-D paths
+ * MUST avoid extra `users` / Phase D DB reads to preserve strict zero-cost-delta
+ * off-parity while still failing closed on any prospective Phase D record.
+ */
+export function isPhaseDTeachingRuntimeActive(): boolean {
+  return Boolean(HAS_APPROVED_LEARN_TEACHING_EPOCHS || LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission)
+}
 
 export type CallerPhaseDEligibility =
   | { readonly kind: 'corrupt_membership', readonly phaseDEnabled: false }
@@ -116,17 +145,38 @@ export function shouldFailClosedOnPhaseDRecord(
   session: Pick<Doc<'studySessions'>, 'formativeStageState' | 'teachingPurpose' | 'teachingExecutionRef'> | null | undefined,
   content?: Pick<Doc<'sessionContent'>, 'contentVersion' | 'teachingAvailability' | 'assessmentEligibility' | 'teachingExecutionRef'> | null,
 ): boolean {
+  // Default-off zero-extra-read path: caller omitted `owner` lookup while runtime is off.
+  // Ordinary legacy records pass with zero extra DB reads; prospective Phase D records still fail closed.
+  if (owner === undefined && !isPhaseDTeachingRuntimeActive()) {
+    return Boolean(session && isProspectivePhaseDSession(session, content))
+  }
   const eligibility = resolveCallerPhaseDEligibility(owner, flow)
   if (eligibility.kind === 'corrupt_membership') return true
   if (!session || !isProspectivePhaseDSession(session, content)) {
     return false
   }
   if (!eligibility.phaseDEnabled) return true
-  if (eligibility.treatmentRef) {
-    if (session.teachingExecutionRef && !sameTeachingExecutionRef(session.teachingExecutionRef, eligibility.treatmentRef)) {
+  if (
+    content !== null
+    && content !== undefined
+    && !sameStoredTeachingRef(session.teachingExecutionRef, content.teachingExecutionRef)
+  ) {
+    return true
+  }
+  if (eligibility.treatmentRef !== null) {
+    if (!sameStoredTeachingRef(session.teachingExecutionRef, eligibility.treatmentRef)) {
       return true
     }
-    if (content?.teachingExecutionRef && !sameTeachingExecutionRef(content.teachingExecutionRef, eligibility.treatmentRef)) {
+    if (
+      content !== null
+      && content !== undefined
+      && !sameStoredTeachingRef(content.teachingExecutionRef, eligibility.treatmentRef)
+    ) {
+      return true
+    }
+  }
+  else {
+    if (session.teachingExecutionRef !== undefined || content?.teachingExecutionRef !== undefined) {
       return true
     }
   }
@@ -239,12 +289,170 @@ export type PhaseDCanvasTeachingProjection = {
     compactStageState: NonNullable<Doc<'studySessions'>['formativeStageState']> | null
   }
   teachingEpoch: { epochId: string, digest: string } | null
+  applicationSubmissionId: Id<'learnResponses'> | null
   surfaces: PhaseDProjectedSurface[]
   withheldSurfaces: PhaseDWithheldSurface[]
   claims: PhaseDPublicClaim[]
   formativeSlots: PhaseDProjectedFormativeSlot[]
   releasedSourceSnapshotIds: Id<'learnSourceSnapshots'>[]
 }
+
+const learnRichContentSegmentValidator = v.union(
+  v.object({
+    kind: v.literal('markdown'),
+    source: v.string(),
+    claimOrders: v.array(v.number()),
+  }),
+  v.object({
+    kind: v.literal('mermaid'),
+    source: v.string(),
+    description: v.string(),
+    claimOrders: v.array(v.number()),
+  }),
+)
+
+const learnRichContentBodyValidator = v.object({
+  version: v.literal(LEARN_RICH_CONTENT_VERSION),
+  segments: v.array(learnRichContentSegmentValidator),
+})
+
+const learnPublicT1AttributionValidator = v.object({
+  canonicalLocator: v.string(),
+  attributionLabel: v.string(),
+})
+
+const learnPublicComparisonGuideValidator = v.object({
+  feedbackMode: v.literal('reference_comparison'),
+  evaluationStatus: v.literal('not_evaluated'),
+  essentialPoints: v.array(v.string()),
+})
+
+const learnPublicFadedPracticePromptValidator = v.object({
+  totalSteps: v.number(),
+  suppliedStepCount: v.number(),
+  omittedStepIndexes: v.array(v.number()),
+})
+
+const learnPublicFadedPracticeGuideValidator = v.object({
+  totalSteps: v.number(),
+  suppliedStepCount: v.number(),
+  omittedStepIndexes: v.array(v.number()),
+  finalStepSummary: v.string(),
+})
+
+const learnFormativeStageDeliveryEntryValidator = v.object({
+  status: v.union(
+    v.literal('not_applicable'),
+    v.literal('pending_delivery'),
+    v.literal('delivered_awaiting_response'),
+    v.literal('response_accepted_guide_released'),
+    v.literal('awaiting_application_seal'),
+    v.literal('blocked_unknown_target'),
+    v.literal('withheld_test_open'),
+  ),
+  responseSlotId: v.optional(v.id('learnResponseSlots')),
+  submissionId: v.optional(v.id('learnResponses')),
+  guideReleasedAt: v.optional(v.number()),
+  guideDeliveryExposureId: v.optional(v.id('learnAssessmentExposures')),
+})
+
+const learnSessionStageDeliveryStateValidator = v.object({
+  version: v.literal(LEARN_V2_FORMATIVE_PRACTICE_VERSION),
+  currentStage: v.union(
+    v.literal('retrieval'),
+    v.literal('prediction'),
+    v.literal('explanation'),
+    v.literal('worked_example'),
+    v.literal('practice'),
+    v.literal('independent_application'),
+    v.literal('teach_back'),
+    v.literal('completed'),
+  ),
+  retrievalApplicability: learnRetrievalStatusValidator,
+  activeTestOpen: v.boolean(),
+  applicationSealed: v.boolean(),
+  applicationSubmissionId: v.optional(v.id('learnResponses')),
+  stages: v.object({
+    retrieval: learnFormativeStageDeliveryEntryValidator,
+    prediction: learnFormativeStageDeliveryEntryValidator,
+    practice: learnFormativeStageDeliveryEntryValidator,
+    teach_back: learnFormativeStageDeliveryEntryValidator,
+  }),
+})
+
+export const learnTodayTeachingAvailableValidator = v.object({
+  version: v.literal(LEARN_V2_TEACHING_API_VERSION),
+  player: v.literal('today'),
+  status: v.literal('available'),
+  studySessionId: v.id('studySessions'),
+  contentVersion: v.literal(LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION),
+  sessionContentId: v.id('sessionContent'),
+  contentRevision: v.number(),
+  purpose: learnTeachingPurposeValidator,
+  workload: learnWorkloadTreatmentValidator,
+  teachingAvailability: v.union(v.literal('t0_backed'), v.literal('teaching_only_t1_t2')),
+  assessmentEligibility: v.union(v.literal('eligible_t0'), v.literal('ineligible_no_t0')),
+  objectiveMetadata: v.object({
+    objectiveId: v.id('learnObjectives'),
+    title: v.string(),
+    capability: v.string(),
+  }),
+  scheduleMetadata: v.object({
+    nextReviewAt: v.union(v.number(), v.null()),
+    reviewState: v.union(v.literal('scheduled'), v.literal('not_scheduled'), v.literal('completed')),
+  }),
+  retrievalState: v.union(
+    v.object({ status: v.literal('selected'), targetObjectiveId: v.id('learnObjectives') }),
+    v.object({
+      status: v.literal('not_applicable_no_prior_teaching'),
+      briefMarker: v.union(v.literal('no_prior_target'), v.literal('entry_recall')),
+    }),
+    v.object({ status: v.literal('retrieval_target_unknown') }),
+  ),
+  stageState: learnSessionStageDeliveryStateValidator,
+  surfaces: v.array(v.object({
+    surfaceId: v.string(),
+    role: learnSurfaceRoleValidator,
+    path: v.string(),
+    targetObjectiveId: v.id('learnObjectives'),
+    caseRole: learnSurfaceCaseRoleValidator,
+    releaseBoundary: learnSurfaceReleaseBoundaryValidator,
+    provenanceTier: learnClaimProvenanceTierValidator,
+    provenanceLabel: v.union(
+      v.literal('source_checked'),
+      v.literal('fetched_attributed'),
+      v.literal('not_source_checked'),
+    ),
+    t1Attribution: v.union(learnPublicT1AttributionValidator, v.null()),
+    richContentVersion: v.literal(LEARN_RICH_CONTENT_VERSION),
+    body: learnRichContentBodyValidator,
+    plainText: v.string(),
+    claimOrders: v.array(v.number()),
+    comparisonGuide: v.union(learnPublicComparisonGuideValidator, v.null()),
+    fadedPracticePrompt: v.union(learnPublicFadedPracticePromptValidator, v.null()),
+    fadedPracticeGuide: v.union(learnPublicFadedPracticeGuideValidator, v.null()),
+  })),
+  withheldSurfaces: v.array(v.object({
+    role: learnSurfaceRoleValidator,
+    releaseBoundary: learnSurfaceReleaseBoundaryValidator,
+    reasonCode: v.union(
+      v.literal('test_open'),
+      v.literal('not_delivered'),
+      v.literal('retrieval_target_unknown'),
+      v.literal('retrieval_evidence_unavailable'),
+      v.literal('unavailable'),
+    ),
+  })),
+  claims: v.array(v.object({
+    order: v.number(),
+    claim: v.string(),
+    provenanceTier: learnClaimProvenanceTierValidator,
+    evidenceGroup: learnClaimEvidenceGroupValidator,
+    targetObjectiveId: v.id('learnObjectives'),
+    sourceCount: v.number(),
+    t1Attribution: v.union(learnPublicT1AttributionValidator, v.null()),
+  })),
+})
 
 export const learnV2JourneyPhaseDSummaryValidator = v.object({
   contentVersion: v.literal(LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION),
@@ -441,17 +649,283 @@ async function loadCanonicalFormativeSlotsForSession(
   return projected
 }
 
+async function loadSealedApplicationSubmissionId(
+  ctx: ReadCtx,
+  userId: string,
+  session: Doc<'studySessions'>,
+  learningVoid: Doc<'learningVoids'>,
+): Promise<{ overflow: boolean, submissionId: Id<'learnResponses'> | null }> {
+  const voidPilotScoped = hasStoredPilotScope(learningVoid) ? true : undefined
+  const rows = await ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId_and_contextPins_studySessionId', q =>
+      q.eq('userId', userId).eq('contextPins.studySessionId', session._id))
+    .take(MAX_SESSION_OPPORTUNITIES_READ + 1)
+  if (rows.length > MAX_SESSION_OPPORTUNITIES_READ) {
+    return { overflow: true, submissionId: null }
+  }
+  for (const row of rows) {
+    if (row.purpose.kind !== 'independent_application') continue
+    if (row.pilotScoped !== voidPilotScoped) continue
+    if (!sameStoredTeachingRef(session.teachingExecutionRef, row.teachingExecutionRef)) continue
+    if (row.submissionId !== undefined) {
+      return { overflow: false, submissionId: row.submissionId }
+    }
+  }
+  return { overflow: false, submissionId: null }
+}
+
+function promptRoleForStage(stage: LearnV2FormativeStage): LearnTeachingSurfaceRole {
+  if (stage === 'retrieval') return 'retrieval_prompt'
+  if (stage === 'prediction') return 'prediction_prompt'
+  if (stage === 'practice') return 'practice_prompt'
+  return 'teach_back_prompt'
+}
+
+const VALID_CURRENT_STAGES = new Set<LearnSessionStageDeliveryState['currentStage']>([
+  'retrieval',
+  'prediction',
+  'explanation',
+  'worked_example',
+  'practice',
+  'independent_application',
+  'teach_back',
+  'completed',
+])
+
+function buildStageDeliveryStateForTeachingApi(
+  projection: PhaseDCanvasTeachingProjection,
+): LearnSessionStageDeliveryState {
+  const releasedRoles = new Set(projection.surfaces.map(surface => surface.role))
+  const withheldRoles = new Set(projection.withheldSurfaces.map(surface => surface.role))
+  const slotByStage = new Map<LearnV2FormativeStage, PhaseDProjectedFormativeSlot>()
+  for (const slot of projection.formativeSlots) {
+    if (!slotByStage.has(slot.stage)) slotByStage.set(slot.stage, slot)
+  }
+
+  const retrievalApplicability = projection.formativeStage.retrievalApplicability
+  const activeTestOpen = projection.formativeStage.activeTestOpen
+  const applicationSealed = projection.formativeStage.applicationSealed && projection.applicationSubmissionId !== null
+
+  const buildEntry = (stage: LearnV2FormativeStage): LearnFormativeStageDeliveryEntry => {
+    if (stage === 'retrieval') {
+      if (retrievalApplicability === 'not_applicable_no_prior_teaching' || retrievalApplicability === 'retrieval_evidence_unavailable') {
+        return { status: 'not_applicable' }
+      }
+      if (retrievalApplicability === 'retrieval_target_unknown') {
+        return { status: 'blocked_unknown_target' }
+      }
+    }
+    const slot = slotByStage.get(stage)
+    const promptRole = promptRoleForStage(stage)
+    const guideRole = guideRoleForStage(stage)
+    if (activeTestOpen) {
+      return {
+        status: 'withheld_test_open',
+        ...(slot ? { responseSlotId: slot.responseSlotId } : {}),
+        ...(slot?.submissionId ? { submissionId: slot.submissionId } : {}),
+      }
+    }
+    if (
+      slot
+      && slot.submissionId
+      && slot.guideGrant
+      && (stage !== 'teach_back' || applicationSealed)
+    ) {
+      return {
+        status: 'response_accepted_guide_released',
+        responseSlotId: slot.responseSlotId,
+        submissionId: slot.submissionId,
+        guideReleasedAt: slot.guideGrant.releasedAt,
+        guideDeliveryExposureId: slot.guideGrant.deliveryExposureId,
+      }
+    }
+    if (stage === 'teach_back' && !applicationSealed) {
+      return {
+        status: 'awaiting_application_seal',
+        ...(slot ? { responseSlotId: slot.responseSlotId } : {}),
+      }
+    }
+    if (releasedRoles.has(promptRole)) {
+      return {
+        status: 'delivered_awaiting_response',
+        ...(slot ? { responseSlotId: slot.responseSlotId } : {}),
+        ...(slot?.submissionId ? { submissionId: slot.submissionId } : {}),
+      }
+    }
+    if (slot || withheldRoles.has(promptRole) || withheldRoles.has(guideRole)) {
+      return {
+        status: 'pending_delivery',
+        ...(slot ? { responseSlotId: slot.responseSlotId } : {}),
+      }
+    }
+    return { status: 'not_applicable' }
+  }
+
+  const rawStage = projection.formativeStage.currentStage as LearnSessionStageDeliveryState['currentStage']
+  const currentStage: LearnSessionStageDeliveryState['currentStage'] = VALID_CURRENT_STAGES.has(rawStage)
+    ? rawStage
+    : retrievalApplicability === 'selected'
+      ? 'retrieval'
+      : 'prediction'
+
+  return {
+    version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+    currentStage,
+    retrievalApplicability,
+    activeTestOpen,
+    applicationSealed,
+    ...(applicationSealed && projection.applicationSubmissionId
+      ? { applicationSubmissionId: projection.applicationSubmissionId }
+      : {}),
+    stages: {
+      retrieval: buildEntry('retrieval'),
+      prediction: buildEntry('prediction'),
+      practice: buildEntry('practice'),
+      teach_back: buildEntry('teach_back'),
+    },
+  }
+}
+
+function buildSharedTeachingApiBase(
+  projection: PhaseDCanvasTeachingProjection,
+  sessionStatus: Doc<'studySessions'>['status'],
+) {
+  const stageState = buildStageDeliveryStateForTeachingApi(projection)
+  const surfaces = projection.surfaces.map(surface => ({
+    surfaceId: surface.surfaceId,
+    role: surface.role,
+    path: surface.path,
+    targetObjectiveId: surface.targetObjectiveId,
+    caseRole: surface.caseRole,
+    releaseBoundary: surface.releaseBoundary,
+    provenanceTier: surface.provenanceTier,
+    provenanceLabel: surface.provenanceLabel,
+    t1Attribution: null,
+    richContentVersion: LEARN_RICH_CONTENT_VERSION,
+    body: surface.body,
+    plainText: learnRichContentToPlainText(surface.body),
+    claimOrders: [...surface.claimOrders],
+    comparisonGuide: surface.comparisonGuide,
+    fadedPracticePrompt: surface.fadedPracticePrompt,
+    fadedPracticeGuide: surface.fadedPracticeGuide,
+  }))
+  const releasedClaimOrders = new Set<number>(surfaces.flatMap(surface => surface.claimOrders))
+  const claims = projection.claims
+    .filter(claim => releasedClaimOrders.has(claim.order))
+    .map(claim => ({
+      order: claim.order,
+      claim: claim.claim,
+      provenanceTier: claim.provenanceTier,
+      evidenceGroup: claim.evidenceGroup,
+      targetObjectiveId: claim.targetObjectiveId,
+      sourceCount: claim.sourceCount,
+      t1Attribution: null,
+    }))
+  const retrievalState = projection.retrievalState.status === 'selected'
+    ? { status: 'selected' as const, targetObjectiveId: projection.retrievalState.targetObjectiveId }
+    : projection.retrievalState.status === 'not_applicable_no_prior_teaching'
+      ? {
+          status: 'not_applicable_no_prior_teaching' as const,
+          briefMarker: projection.retrievalState.marker === 'entry_recall'
+            ? 'entry_recall' as const
+            : 'no_prior_target' as const,
+        }
+      : { status: 'retrieval_target_unknown' as const }
+
+  return {
+    version: LEARN_V2_TEACHING_API_VERSION,
+    status: 'available' as const,
+    contentVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+    sessionContentId: projection.sessionContentId,
+    contentRevision: projection.contentRevision,
+    purpose: projection.purpose,
+    workload: projection.workload.treatment,
+    teachingAvailability: projection.teachingAvailability,
+    assessmentEligibility: projection.assessmentEligibility,
+    objectiveMetadata: {
+      objectiveId: projection.objectiveMetadata.objectiveId,
+      title: projection.objectiveMetadata.title.slice(0, 240),
+      capability: projection.objectiveMetadata.capability.slice(0, 600),
+    },
+    scheduleMetadata: {
+      nextReviewAt: sessionStatus === 'completed' ? null : projection.scheduleMetadata.scheduledStartAt,
+      reviewState: sessionStatus === 'completed' ? 'completed' as const : 'scheduled' as const,
+    },
+    retrievalState,
+    stageState,
+    surfaces,
+    withheldSurfaces: projection.withheldSurfaces.map(withheld => ({
+      role: withheld.role,
+      releaseBoundary: withheld.releaseBoundary,
+      reasonCode: withheld.reasonCode,
+    })),
+    claims,
+  }
+}
+
 /**
- * Shared Canvas projection adapter for Phase D v2 sessions.
+ * Builds and validates D14's frozen `LearnCanvasTeachingProjection` (`status: 'available'`)
+ * from the already-verified shared Phase D session projection. Returns null (fail-closed)
+ * if any schema or stage-release invariant does not hold.
+ */
+export function buildCanvasTeachingProjection(
+  projection: PhaseDCanvasTeachingProjection,
+  context: {
+    threadId: Id<'learningThreads'>
+    activityId: string
+    sessionStatus: Doc<'studySessions'>['status']
+  },
+): Extract<LearnCanvasTeachingProjection, { status: 'available' }> | null {
+  const candidate = {
+    ...buildSharedTeachingApiBase(projection, context.sessionStatus),
+    player: 'canvas' as const,
+    threadId: context.threadId,
+    activityId: context.activityId,
+    rendererVersion: 'learn-adaptive.renderer.rich.v1' as const,
+  }
+  const parsed = learnCanvasTeachingProjectionSchema.safeParse(candidate)
+  if (!parsed.success || parsed.data.status !== 'available') {
+    return null
+  }
+  return parsed.data
+}
+
+/**
+ * Builds and validates D14's frozen `LearnTodayTeachingProjection` (`status: 'available'`)
+ * from the already-verified shared Phase D session projection. Returns null (fail-closed)
+ * if any schema or stage-release invariant does not hold.
+ */
+export function buildTodayTeachingProjection(
+  projection: PhaseDCanvasTeachingProjection,
+  context: {
+    studySessionId: Id<'studySessions'>
+    sessionStatus: Doc<'studySessions'>['status']
+  },
+): Extract<LearnTodayTeachingProjection, { status: 'available' }> | null {
+  const candidate = {
+    ...buildSharedTeachingApiBase(projection, context.sessionStatus),
+    player: 'today' as const,
+    studySessionId: context.studySessionId,
+  }
+  const parsed = learnTodayTeachingProjectionSchema.safeParse(candidate)
+  if (!parsed.success || parsed.data.status !== 'available') {
+    return null
+  }
+  return parsed.data
+}
+
+/**
+ * Shared projection adapter for Phase D v2 sessions across Today and Canvas.
  * Recovers stage, surfaces (rich segments + Mermaid descriptions + plainText),
  * withheld surfaces, per-surface public claims, canonical formative responses
  * and delivery grants, retrieval target, workload/duration treatment, and epoch
  * strictly from the single V2 authorities (D10 + D11 + response/exposure tables).
  */
-export async function loadPhaseDCanvasProjectionForOwner(
+export async function loadPhaseDSessionProjectionForOwner(
   ctx: ReadCtx,
   userId: string,
   params: {
+    flow: Flow
     owner: Doc<'users'>
     session: Doc<'studySessions'>
     plan: Doc<'studyPlanRevisions'>
@@ -462,10 +936,10 @@ export async function loadPhaseDCanvasProjectionForOwner(
     includeSavedResponse?: boolean
   },
 ): Promise<PhaseDCanvasTeachingProjection | null> {
-  const { owner, session, plan, learningVoid, blueprint, objective, content } = params
+  const { flow, owner, session, plan, learningVoid, blueprint, objective, content } = params
   if (content.contentVersion !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) return null
-  if (shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content)) return null
-  if (!resolveCallerPhaseDEligibility(owner, 'canvas').phaseDEnabled) return null
+  if (shouldFailClosedOnPhaseDRecord(owner, flow, session, content)) return null
+  if (!resolveCallerPhaseDEligibility(owner, flow).phaseDEnabled) return null
 
   const includeSavedResponse = params.includeSavedResponse !== false
   const teachingEpoch = session.teachingExecutionRef
@@ -545,6 +1019,7 @@ export async function loadPhaseDCanvasProjectionForOwner(
         compactStageState: session.formativeStageState ?? null,
       },
       teachingEpoch,
+      applicationSubmissionId: null,
       surfaces,
       withheldSurfaces: readyProjection.withheldSurfaces,
       claims,
@@ -575,7 +1050,7 @@ export async function loadPhaseDCanvasProjectionForOwner(
     {
       version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
       studySessionId: session._id,
-      flow: 'canvas',
+      flow,
     },
   )
   if (stageState.status !== 'available') return null
@@ -645,6 +1120,13 @@ export async function loadPhaseDCanvasProjectionForOwner(
   })
   if (formativeSlots === null) return null
 
+  let applicationSubmissionId: Id<'learnResponses'> | null = null
+  if (stageState.applicationSealed) {
+    const sealed = await loadSealedApplicationSubmissionId(ctx, userId, session, learningVoid)
+    if (sealed.overflow) return null
+    applicationSubmissionId = sealed.submissionId
+  }
+
   const retrievalApplicability = stageState.retrievalApplicability
   const retrievalState: PhaseDCanvasTeachingProjection['retrievalState'] =
     retrievalApplicability === 'selected' && briefSnapshot?.retrievalObjectiveId
@@ -695,10 +1177,31 @@ export async function loadPhaseDCanvasProjectionForOwner(
       compactStageState: stageState.compactStageState,
     },
     teachingEpoch,
+    applicationSubmissionId,
     surfaces,
     withheldSurfaces: stageState.withheldSurfaces,
     claims,
     formativeSlots,
     releasedSourceSnapshotIds,
   }
+}
+
+export async function loadPhaseDCanvasProjectionForOwner(
+  ctx: ReadCtx,
+  userId: string,
+  params: {
+    owner: Doc<'users'>
+    session: Doc<'studySessions'>
+    plan: Doc<'studyPlanRevisions'>
+    learningVoid: Doc<'learningVoids'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    objective: Doc<'learnObjectives'>
+    content: Doc<'sessionContent'>
+    includeSavedResponse?: boolean
+  },
+): Promise<PhaseDCanvasTeachingProjection | null> {
+  return await loadPhaseDSessionProjectionForOwner(ctx, userId, {
+    ...params,
+    flow: 'canvas',
+  })
 }

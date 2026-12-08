@@ -21,8 +21,15 @@ import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { observeRootTeachingAccount } from './lib/learnV2TeachingExecution'
 import { isProspectivePhaseDSession } from './lib/learnV2ApplicationAuthority'
+import { readLearnSessionPlanAuthority } from './lib/learnV2FixedChecks'
+import {
+  evaluateSessionAdmissionForOwner,
+  isAdmittedSessionContinuationValid,
+  isMeasurementOnlySession,
+} from './lib/learnV2PrerequisiteReadiness'
 import { getLearnSession } from './lib/learnV2SessionStates'
 import {
+  isPhaseDTeachingRuntimeActive,
   loadPhaseDCanvasProjectionForOwner,
   shouldFailClosedOnPhaseDRecord,
 } from './lib/learnV2PhaseDCanvasProjection'
@@ -53,10 +60,13 @@ async function readActivityEvidence(
   expectedThreadId?: Id<'learningThreads'>,
   knownOwner?: Doc<'users'> | null,
 ) {
+  const runtimeActive = isPhaseDTeachingRuntimeActive()
   const owner = knownOwner !== undefined
     ? knownOwner
-    : await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
-  if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
+    : runtimeActive
+      ? await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+      : undefined
+  if (owner === null || (owner !== undefined && observeRootTeachingAccount(owner) === 'invalid')) return null
 
   const activity = await ctx.db.query('learningThreadActivities')
     .withIndex('by_userId_and_activityId', q => q.eq('userId', userId).eq('activityId', activityId))
@@ -84,7 +94,15 @@ async function readActivityEvidence(
     }
   }
 
-  if (activity.sessionContentId) {
+  const shouldCheckPhaseD = Boolean(
+    activity.sessionContentId
+    && (
+      runtimeActive
+      || activity.teachingExecutionRef !== undefined
+      || activity.generationInputs.generatorVersion === 'learn-v2.session-content-generator.v2'
+    ),
+  )
+  if (shouldCheckPhaseD && activity.sessionContentId) {
     const content = await ctx.db.get(activity.sessionContentId)
     const session = content && content.userId === userId ? await getLearnSession(ctx, content.studySessionId) : null
     if (content && session && session.userId === userId && isProspectivePhaseDSession(session, content)) {
@@ -96,7 +114,7 @@ async function readActivityEvidence(
         integrityState,
         claims: [],
       })
-      if (shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content)) {
+      if (shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content) || !owner) {
         return blockedResult('unavailable')
       }
       if (thread.lifecycle === 'paused' || !await canReadActivityTeaching(ctx, thread, activity)) {
@@ -120,22 +138,79 @@ async function readActivityEvidence(
         ctx.db.get(session.studyPlanRevisionId),
         ctx.db.get(session.primaryObjectiveId),
       ])
-      const [learningVoid, blueprint] = await Promise.all([
+      const [stablePlan, learningVoid, blueprint] = await Promise.all([
+        plan ? ctx.db.get(plan.studyPlanId) : Promise.resolve(null),
         plan ? ctx.db.get(plan.learningVoidId) : Promise.resolve(null),
         plan?.blueprintRevisionId ? ctx.db.get(plan.blueprintRevisionId) : Promise.resolve(null),
       ])
       if (
-        !plan || !learningVoid || !blueprint || !objective
-        || plan.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
+        !plan || !stablePlan || !learningVoid || !blueprint || !objective
+        || plan.userId !== userId || stablePlan.userId !== userId || learningVoid.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
+        || plan.learningVoidId !== learningVoid._id || stablePlan.learningVoidId !== learningVoid._id || blueprint.learningVoidId !== learningVoid._id
+        || blueprint.status !== 'accepted'
+        || plan.blueprintRecordRevision !== blueprint.recordRevision
+        || learningVoid.activeBlueprintRevisionId !== blueprint._id
+        || objective.blueprintRevisionId !== blueprint._id
+        || content.status !== 'published'
+        || content.studyPlanRevisionId !== plan._id
+        || content.blueprintRevisionId !== blueprint._id
+        || content.objectiveId !== objective._id
+        || activity.learningVoidId !== learningVoid._id
+        || activity.blueprintRevisionId !== blueprint._id
+        || activity.objectiveId !== objective._id
         || !isLegacyTeachingAllowed([
           learningVoid.teachingExecutionRef,
           blueprint.teachingExecutionRef,
+          stablePlan.teachingExecutionRef,
           plan.teachingExecutionRef,
           session.teachingExecutionRef,
           content.teachingExecutionRef,
         ], { surface: 'canvas' })
       ) {
         return blockedResult('unavailable')
+      }
+      const planAuthority = await readLearnSessionPlanAuthority(ctx, userId, session, plan, stablePlan)
+      if (!planAuthority) {
+        return blockedResult('unavailable')
+      }
+      if (
+        (session.status === 'in_progress' || session.status === 'completed')
+        && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision)
+      ) {
+        return blockedResult('unavailable')
+      }
+      if (!isMeasurementOnlySession(session)) {
+        if (session.status === 'ready') {
+          const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
+            flow: 'canvas',
+            learningVoid,
+            blueprintRevision: blueprint,
+            studyPlan: stablePlan,
+            studyPlanRevision: plan,
+            studySession: session,
+            primaryObjective: objective,
+            sessionContent: content,
+            expectedTeachingExecutionRef: session.teachingExecutionRef,
+          })
+          if (admission.status === 'blocked') {
+            return blockedResult('unavailable')
+          }
+        }
+        else if (session.status === 'in_progress') {
+          if (!await isAdmittedSessionContinuationValid(ctx, userId, {
+            learningVoid,
+            blueprintRevision: blueprint,
+            studyPlan: stablePlan,
+            studyPlanRevision: plan,
+            studySession: session,
+            sessionContent: content,
+          })) {
+            return blockedResult('unavailable')
+          }
+        }
+        else if (session.status !== 'completed') {
+          return blockedResult('unavailable')
+        }
       }
       const projection = await loadPhaseDCanvasProjectionForOwner(ctx, userId, {
         owner,
