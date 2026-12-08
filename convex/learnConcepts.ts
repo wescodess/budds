@@ -18,6 +18,7 @@ import {
   correctConceptMappingInTx,
   createOrUpdateConceptInTx,
   disputeConceptMappingInTx,
+  drainMappingInvalidationBatchInTx,
   ensureCapabilityContractInTx,
   getConceptMappingsForSubjectInTx,
   learnConceptDepthValidator,
@@ -29,12 +30,14 @@ import {
   learnConceptSupportModeValidator,
   learnConceptTransferDemandValidator,
   listOwnerConceptsInTx,
+  mappingInvalidationReasonValidator,
+  mappingInvalidationStageValidator,
   modelSuggestionInputValidator,
   proposeConceptMappingInTx,
   rejectConceptMappingInTx,
   revokeConceptMappingInTx,
 } from './lib/learnConceptIdentity'
-import { mutation, query } from './lib/pilotSpaceFunctions'
+import { internalMutation, mutation, query } from './lib/pilotSpaceFunctions'
 import { LearnInputValidationError } from '../shared/learn-v2-errors'
 
 const conceptMutationResultValidator = v.union(
@@ -76,6 +79,7 @@ const invalidationSummaryValidator = v.object({
   invalidatedProjections: v.number(),
   invalidatedBriefSnapshots: v.number(),
   learnerModelEpochAdvanced: v.boolean(),
+  continuationScheduled: v.boolean(),
 })
 
 const mappingInvalidationResponseValidator = v.union(
@@ -684,5 +688,31 @@ export const getConceptMappingsForSubject = query({
     }
     const userId = await requireAuth(ctx)
     return await getConceptMappingsForSubjectInTx(ctx, userId, args)
+  },
+})
+
+export const drainMappingInvalidationBatch = internalMutation({
+  args: {
+    userId: v.string(),
+    mappingId: v.id('learnConceptMappings'),
+    reason: mappingInvalidationReasonValidator,
+    stage: mappingInvalidationStageValidator,
+    cursor: v.union(v.string(), v.null()),
+    drainObservations: v.boolean(),
+    drainBriefSnapshots: v.boolean(),
+    pendingBriefDepSnapshotIds: v.array(v.id('learnLearnerBriefSnapshots')),
+    resumeBriefSnapshotsCursor: v.optional(v.union(v.string(), v.null())),
+    now: v.number(),
+  },
+  returns: v.object({
+    done: v.boolean(),
+    patched: v.number(),
+    scheduledNext: v.boolean(),
+  }),
+  handler: async (ctx, args) => {
+    if (!LEARN_PHASE_E_CAPABILITIES.conceptIdentity) {
+      return { done: true, patched: 0, scheduledNext: false }
+    }
+    return await drainMappingInvalidationBatchInTx(ctx, args)
   },
 })

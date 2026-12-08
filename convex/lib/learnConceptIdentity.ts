@@ -30,6 +30,7 @@ import {
   sha256LearnDigest,
   sha256LearnHex,
 } from '../../shared/learn-v2-learner-brief'
+import { internal } from '../_generated/api'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 
@@ -1070,19 +1071,119 @@ async function assertSubjectLinkBoundsAndUniquenessInTx(
   }
 }
 
+export const INVALIDATION_BATCH_SIZE = 8
+
+export const mappingInvalidationReasonValidator = v.union(
+  v.literal('mapping_disputed'),
+  v.literal('mapping_revoked'),
+  v.literal('mapping_corrected'),
+  v.literal('source_invalidated'),
+)
+
+export type MappingInvalidationReason =
+  | 'mapping_disputed'
+  | 'mapping_revoked'
+  | 'mapping_corrected'
+  | 'source_invalidated'
+
+export const mappingInvalidationStageValidator = v.union(
+  v.literal('dependencies'),
+  v.literal('observations'),
+  v.literal('brief_snapshots'),
+  v.literal('brief_dependencies'),
+)
+
+export type MappingInvalidationStage =
+  | 'dependencies'
+  | 'observations'
+  | 'brief_snapshots'
+  | 'brief_dependencies'
+
 export type InvalidateMappingDependentsSummary = {
   readonly invalidatedDependencies: number
   readonly invalidatedObservationLinks: number
   readonly invalidatedProjections: number
   readonly invalidatedBriefSnapshots: number
   readonly learnerModelEpochAdvanced: boolean
+  readonly continuationScheduled: boolean
+}
+
+function doesBriefSnapshotMatchMapping(
+  snapshot: Doc<'learnLearnerBriefSnapshots'>,
+  mapping: Pick<Doc<'learnConceptMappings'>, 'objectiveId' | 'learningVoidId' | 'threadId' | 'submissionId'>,
+): boolean {
+  const matchesObjective = mapping.objectiveId !== undefined && (
+    snapshot.primaryObjectiveId === mapping.objectiveId
+    || snapshot.retrievalObjectiveId === mapping.objectiveId
+  )
+  const matchesVoid = mapping.learningVoidId !== undefined && snapshot.learningVoidId === mapping.learningVoidId
+  const matchesThread = mapping.threadId !== undefined && snapshot.originatingThreadId === mapping.threadId
+  const matchesSubmission = mapping.submissionId !== undefined && (
+    snapshot.basisSubmissionId === mapping.submissionId
+    || snapshot.selectedPins.observationSubmissionIds.includes(mapping.submissionId)
+  )
+  const usesPhaseEModelContext = (
+    snapshot.modelContextVersion !== undefined
+    || snapshot.modelContextDigest !== undefined
+  )
+  return matchesObjective || matchesVoid || matchesThread || matchesSubmission || usesPhaseEModelContext
+}
+
+async function invalidateFrozenBriefSnapshotBoundedInTx(
+  ctx: MutationCtx,
+  userId: string,
+  snapshot: Doc<'learnLearnerBriefSnapshots'>,
+  now: number,
+): Promise<{ readonly invalidated: boolean, readonly hasMoreBriefDeps: boolean }> {
+  if (snapshot.userId !== userId || snapshot.status !== 'frozen') {
+    return { invalidated: false, hasMoreBriefDeps: false }
+  }
+  await ctx.db.patch(snapshot._id, {
+    status: 'invalidated',
+    invalidationReason: 'authority_changed',
+    invalidatedAt: snapshot.invalidatedAt ?? now,
+    updatedAt: now,
+  })
+  const briefDeps = await ctx.db
+    .query('learnLearnerBriefDependencies')
+    .withIndex('by_userId_and_briefSnapshotId', q =>
+      q.eq('userId', userId).eq('briefSnapshotId', snapshot._id),
+    )
+    .take(INVALIDATION_BATCH_SIZE + 1)
+  const hasMoreBriefDeps = briefDeps.length > INVALIDATION_BATCH_SIZE
+  for (const briefDep of briefDeps.slice(0, INVALIDATION_BATCH_SIZE)) {
+    if (briefDep.invalidatedAt === undefined) {
+      await ctx.db.patch(briefDep._id, {
+        invalidatedAt: now,
+        invalidationReason: 'authority_changed',
+      })
+    }
+  }
+  if (snapshot.generationJobId) {
+    const job = await ctx.db.get(snapshot.generationJobId)
+    if (job && job.userId === userId && (job.status === 'queued' || job.status === 'leased')) {
+      await ctx.db.patch(job._id, {
+        status: 'blocked',
+        leaseToken: undefined,
+        leaseExpiresAt: undefined,
+        terminalReason: 'stale_brief_input',
+        revision: job.revision + 1,
+        updatedAt: now,
+      })
+    }
+  }
+  return { invalidated: true, hasMoreBriefDeps }
 }
 
 /**
- * Immediately marks dependent `learnConceptDependencies`, admitted
- * `learnConceptObservationLinks`, `learnLearnerModelProjections`, owner
- * `learnLearnerModelState.invalidationEpoch`, and affected future (`frozen`)
- * Learner Brief snapshots/dependencies/unstarted jobs unavailable/stale.
+ * Immediately marks `learnLearnerModelProjections` unavailable/stale, updates
+ * `openDisputeCount`, advances `learnLearnerModelState.invalidationEpoch`, and
+ * drains a strictly bounded first batch of `learnConceptDependencies`,
+ * `learnConceptObservationLinks`, and future (`frozen`) Learner Brief snapshots.
+ *
+ * When any dependent table has additional rows beyond the synchronous batch
+ * cap, schedules `internal.learnConcepts.drainMappingInvalidationBatch` to
+ * finish draining in bounded paginated batches.
  *
  * Strictly preserves already-started (`consumed`) Briefs, `masteryAttempts`,
  * `masteryRecords`, `learnResponses`, `learnAssessmentCases`, and
@@ -1092,15 +1193,18 @@ export async function invalidateMappingDependentsInTx(
   ctx: MutationCtx,
   userId: string,
   mapping: Doc<'learnConceptMappings'>,
-  reason: 'mapping_disputed' | 'mapping_revoked' | 'mapping_corrected' | 'source_invalidated',
+  reason: MappingInvalidationReason,
   now = Date.now(),
 ): Promise<InvalidateMappingDependentsSummary> {
   assertValidOwnerUserId(userId)
 
   let invalidatedDependencies = 0
-  for await (const dep of ctx.db
+  const depRows = await ctx.db
     .query('learnConceptDependencies')
-    .withIndex('by_userId_and_mappingId', q => q.eq('userId', userId).eq('mappingId', mapping._id))) {
+    .withIndex('by_userId_and_mappingId', q => q.eq('userId', userId).eq('mappingId', mapping._id))
+    .take(INVALIDATION_BATCH_SIZE + 1)
+  const hasMoreDependencies = depRows.length > INVALIDATION_BATCH_SIZE
+  for (const dep of depRows.slice(0, INVALIDATION_BATCH_SIZE)) {
     if (dep.invalidatedAt !== undefined) continue
     await ctx.db.patch(dep._id, {
       invalidatedAt: now,
@@ -1111,9 +1215,12 @@ export async function invalidateMappingDependentsInTx(
 
   let invalidatedObservationLinks = 0
   const nextObsStatus = reason === 'mapping_disputed' ? 'disputed' : 'invalidated'
-  for await (const link of ctx.db
+  const obsRows = await ctx.db
     .query('learnConceptObservationLinks')
-    .withIndex('by_userId_and_mappingId', q => q.eq('userId', userId).eq('mappingId', mapping._id))) {
+    .withIndex('by_userId_and_mappingId', q => q.eq('userId', userId).eq('mappingId', mapping._id))
+    .take(INVALIDATION_BATCH_SIZE + 1)
+  const hasMoreObservations = obsRows.length > INVALIDATION_BATCH_SIZE
+  for (const link of obsRows.slice(0, INVALIDATION_BATCH_SIZE)) {
     if (link.status !== 'admitted' && !(nextObsStatus === 'invalidated' && link.status === 'disputed')) {
       continue
     }
@@ -1132,6 +1239,12 @@ export async function invalidateMappingDependentsInTx(
     .withIndex('by_userId_and_targetKey', q => q.eq('userId', userId).eq('targetKey', targetKey))
     .take(8)
 
+  const disputeDelta = reason === 'mapping_disputed' && mapping.state !== 'disputed'
+    ? 1
+    : mapping.state === 'disputed' && (reason === 'mapping_revoked' || reason === 'mapping_corrected')
+      ? -1
+      : 0
+
   for (const projection of projections) {
     await ctx.db.patch(projection._id, {
       stale: true,
@@ -1142,8 +1255,9 @@ export async function invalidateMappingDependentsInTx(
       supportHelpActionable: false,
       supportErrorActionable: false,
       supportActionableReasonCodes: [],
-      ...(reason === 'mapping_disputed'
-        ? { openDisputeCount: projection.openDisputeCount + 1 }
+      supportRecurringMisconceptionTags: [],
+      ...(disputeDelta !== 0
+        ? { openDisputeCount: Math.max(0, projection.openDisputeCount + disputeDelta) }
         : {}),
       updatedAt: now,
     })
@@ -1164,74 +1278,274 @@ export async function invalidateMappingDependentsInTx(
     learnerModelEpochAdvanced = true
   }
 
-  // Invalidate affected future (`frozen`) Learner Brief snapshots & dependencies
-  // while strictly preserving already-started (`consumed`) Briefs and sealed work.
-  const invalidatedSnapshotIds = new Set<Id<'learnLearnerBriefSnapshots'>>()
+  // Read a bounded page of frozen Brief snapshots into memory BEFORE patching
+  // any snapshot.status so no cursor is mutated mid-iteration.
+  const frozenSnapshots = await ctx.db
+    .query('learnLearnerBriefSnapshots')
+    .withIndex('by_userId_and_status', q => q.eq('userId', userId).eq('status', 'frozen'))
+    .take(INVALIDATION_BATCH_SIZE + 1)
+  const hasMoreBriefSnapshots = frozenSnapshots.length > INVALIDATION_BATCH_SIZE
+  let invalidatedBriefSnapshots = 0
+  const pendingBriefDepSnapshotIds: Id<'learnLearnerBriefSnapshots'>[] = []
 
-  const invalidateFrozenSnapshot = async (snapshot: Doc<'learnLearnerBriefSnapshots'>) => {
-    if (snapshot.userId !== userId || snapshot.status !== 'frozen' || invalidatedSnapshotIds.has(snapshot._id)) {
-      return
-    }
-    invalidatedSnapshotIds.add(snapshot._id)
-    await ctx.db.patch(snapshot._id, {
-      status: 'invalidated',
-      invalidationReason: 'authority_changed',
-      invalidatedAt: snapshot.invalidatedAt ?? now,
-      updatedAt: now,
-    })
-    for await (const briefDep of ctx.db
-      .query('learnLearnerBriefDependencies')
-      .withIndex('by_userId_and_briefSnapshotId', q =>
-        q.eq('userId', userId).eq('briefSnapshotId', snapshot._id),
-      )) {
-      if (briefDep.invalidatedAt === undefined) {
-        await ctx.db.patch(briefDep._id, {
-          invalidatedAt: now,
-          invalidationReason: 'authority_changed',
-        })
-      }
-    }
-    if (snapshot.generationJobId) {
-      const job = await ctx.db.get(snapshot.generationJobId)
-      if (job && job.userId === userId && (job.status === 'queued' || job.status === 'leased')) {
-        await ctx.db.patch(job._id, {
-          status: 'blocked',
-          leaseToken: undefined,
-          leaseExpiresAt: undefined,
-          terminalReason: 'stale_brief_input',
-          revision: job.revision + 1,
-          updatedAt: now,
-        })
-      }
-    }
+  for (const snapshot of frozenSnapshots.slice(0, INVALIDATION_BATCH_SIZE)) {
+    if (!doesBriefSnapshotMatchMapping(snapshot, mapping)) continue
+    const result = await invalidateFrozenBriefSnapshotBoundedInTx(ctx, userId, snapshot, now)
+    if (result.invalidated) invalidatedBriefSnapshots++
+    if (result.hasMoreBriefDeps) pendingBriefDepSnapshotIds.push(snapshot._id)
   }
 
-  for await (const snapshot of ctx.db
-    .query('learnLearnerBriefSnapshots')
-    .withIndex('by_userId_and_status', q => q.eq('userId', userId).eq('status', 'frozen'))) {
-    const matchesObjective = mapping.objectiveId !== undefined && (
-      snapshot.primaryObjectiveId === mapping.objectiveId
-      || snapshot.retrievalObjectiveId === mapping.objectiveId
-    )
-    const matchesVoid = mapping.learningVoidId !== undefined && snapshot.learningVoidId === mapping.learningVoidId
-    const matchesThread = mapping.threadId !== undefined && snapshot.originatingThreadId === mapping.threadId
-    const matchesSubmission = mapping.submissionId !== undefined && (
-      snapshot.basisSubmissionId === mapping.submissionId
-      || snapshot.selectedPins.observationSubmissionIds.includes(mapping.submissionId)
-    )
-    const usesPhaseEModelContext = snapshot.modelContextDigest !== undefined
-    if (matchesObjective || matchesVoid || matchesThread || matchesSubmission || usesPhaseEModelContext) {
-      await invalidateFrozenSnapshot(snapshot)
-    }
+  const firstContinuationStage: MappingInvalidationStage | null = hasMoreDependencies
+    ? 'dependencies'
+    : hasMoreObservations
+      ? 'observations'
+      : hasMoreBriefSnapshots
+        ? 'brief_snapshots'
+        : pendingBriefDepSnapshotIds.length > 0
+          ? 'brief_dependencies'
+          : null
+
+  let continuationScheduled = false
+  if (firstContinuationStage !== null) {
+    await ctx.scheduler.runAfter(0, internal.learnConcepts.drainMappingInvalidationBatch, {
+      userId,
+      mappingId: mapping._id,
+      reason,
+      stage: firstContinuationStage,
+      cursor: null,
+      drainObservations: hasMoreObservations,
+      drainBriefSnapshots: hasMoreBriefSnapshots,
+      pendingBriefDepSnapshotIds,
+      now,
+    })
+    continuationScheduled = true
   }
 
   return {
     invalidatedDependencies,
     invalidatedObservationLinks,
     invalidatedProjections,
-    invalidatedBriefSnapshots: invalidatedSnapshotIds.size,
+    invalidatedBriefSnapshots,
     learnerModelEpochAdvanced,
+    continuationScheduled,
   }
+}
+
+export type DrainMappingInvalidationBatchInput = {
+  userId: string
+  mappingId: Id<'learnConceptMappings'>
+  reason: MappingInvalidationReason
+  stage: MappingInvalidationStage
+  cursor: string | null
+  drainObservations: boolean
+  drainBriefSnapshots: boolean
+  pendingBriefDepSnapshotIds: readonly Id<'learnLearnerBriefSnapshots'>[]
+  resumeBriefSnapshotsCursor?: string | null
+  now: number
+}
+
+export type DrainMappingInvalidationBatchResult = {
+  readonly done: boolean
+  readonly patched: number
+  readonly scheduledNext: boolean
+}
+
+/**
+ * Resumable bounded continuation for `invalidateMappingDependentsInTx`.
+ * Performs at most one `.paginate()` call per invocation over an immutable
+ * index key (`by_userId_and_mappingId`, `by_userId`, or
+ * `by_userId_and_briefSnapshotId`) so indexed fields are never mutated while
+ * paginating.
+ */
+export async function drainMappingInvalidationBatchInTx(
+  ctx: MutationCtx,
+  input: DrainMappingInvalidationBatchInput,
+): Promise<DrainMappingInvalidationBatchResult> {
+  assertValidOwnerUserId(input.userId)
+  const mapping = await ctx.db.get(input.mappingId)
+  if (!mapping || mapping.userId !== input.userId) {
+    return { done: true, patched: 0, scheduledNext: false }
+  }
+
+  const scheduleNext = async (next: {
+    stage: MappingInvalidationStage
+    cursor: string | null
+    pendingBriefDepSnapshotIds?: readonly Id<'learnLearnerBriefSnapshots'>[]
+    resumeBriefSnapshotsCursor?: string | null
+  }) => {
+    await ctx.scheduler.runAfter(0, internal.learnConcepts.drainMappingInvalidationBatch, {
+      userId: input.userId,
+      mappingId: input.mappingId,
+      reason: input.reason,
+      stage: next.stage,
+      cursor: next.cursor,
+      drainObservations: input.drainObservations,
+      drainBriefSnapshots: input.drainBriefSnapshots,
+      pendingBriefDepSnapshotIds: [...(next.pendingBriefDepSnapshotIds ?? input.pendingBriefDepSnapshotIds)],
+      ...(next.resumeBriefSnapshotsCursor !== undefined
+        ? { resumeBriefSnapshotsCursor: next.resumeBriefSnapshotsCursor }
+        : {}),
+      now: input.now,
+    })
+  }
+
+  let patched = 0
+
+  if (input.stage === 'dependencies') {
+    const page = await ctx.db
+      .query('learnConceptDependencies')
+      .withIndex('by_userId_and_mappingId', q => q.eq('userId', input.userId).eq('mappingId', mapping._id))
+      .paginate({ numItems: INVALIDATION_BATCH_SIZE, cursor: input.cursor })
+    for (const dep of page.page) {
+      if (dep.invalidatedAt !== undefined) continue
+      await ctx.db.patch(dep._id, {
+        invalidatedAt: input.now,
+        invalidationReason: input.reason,
+      })
+      patched++
+    }
+    if (!page.isDone) {
+      await scheduleNext({ stage: 'dependencies', cursor: page.continueCursor })
+      return { done: false, patched, scheduledNext: true }
+    }
+    if (input.drainObservations) {
+      await scheduleNext({ stage: 'observations', cursor: null })
+      return { done: false, patched, scheduledNext: true }
+    }
+    if (input.drainBriefSnapshots) {
+      await scheduleNext({ stage: 'brief_snapshots', cursor: null })
+      return { done: false, patched, scheduledNext: true }
+    }
+    if (input.pendingBriefDepSnapshotIds.length > 0) {
+      await scheduleNext({ stage: 'brief_dependencies', cursor: null })
+      return { done: false, patched, scheduledNext: true }
+    }
+    return { done: true, patched, scheduledNext: false }
+  }
+
+  if (input.stage === 'observations') {
+    const nextObsStatus = input.reason === 'mapping_disputed' ? 'disputed' : 'invalidated'
+    const page = await ctx.db
+      .query('learnConceptObservationLinks')
+      .withIndex('by_userId_and_mappingId', q => q.eq('userId', input.userId).eq('mappingId', mapping._id))
+      .paginate({ numItems: INVALIDATION_BATCH_SIZE, cursor: input.cursor })
+    for (const link of page.page) {
+      if (link.status !== 'admitted' && !(nextObsStatus === 'invalidated' && link.status === 'disputed')) {
+        continue
+      }
+      await ctx.db.patch(link._id, {
+        status: nextObsStatus,
+        invalidatedAt: link.invalidatedAt ?? input.now,
+        invalidationReason: input.reason,
+      })
+      patched++
+    }
+    if (!page.isDone) {
+      await scheduleNext({ stage: 'observations', cursor: page.continueCursor })
+      return { done: false, patched, scheduledNext: true }
+    }
+    if (input.drainBriefSnapshots) {
+      await scheduleNext({ stage: 'brief_snapshots', cursor: null })
+      return { done: false, patched, scheduledNext: true }
+    }
+    if (input.pendingBriefDepSnapshotIds.length > 0) {
+      await scheduleNext({ stage: 'brief_dependencies', cursor: null })
+      return { done: false, patched, scheduledNext: true }
+    }
+    return { done: true, patched, scheduledNext: false }
+  }
+
+  if (input.stage === 'brief_snapshots') {
+    // Paginate over immutable `by_userId` index so patching `snapshot.status`
+    // never mutates the iterated index key.
+    const page = await ctx.db
+      .query('learnLearnerBriefSnapshots')
+      .withIndex('by_userId', q => q.eq('userId', input.userId))
+      .paginate({ numItems: INVALIDATION_BATCH_SIZE, cursor: input.cursor })
+    const nextPendingBriefDeps = new Set<Id<'learnLearnerBriefSnapshots'>>(input.pendingBriefDepSnapshotIds)
+    for (const snapshot of page.page) {
+      if (snapshot.status !== 'frozen' || !doesBriefSnapshotMatchMapping(snapshot, mapping)) continue
+      const result = await invalidateFrozenBriefSnapshotBoundedInTx(ctx, input.userId, snapshot, input.now)
+      if (result.invalidated) patched++
+      if (result.hasMoreBriefDeps) nextPendingBriefDeps.add(snapshot._id)
+    }
+    const pendingList = [...nextPendingBriefDeps]
+    if (pendingList.length > 0) {
+      await scheduleNext({
+        stage: 'brief_dependencies',
+        cursor: null,
+        pendingBriefDepSnapshotIds: pendingList,
+        resumeBriefSnapshotsCursor: page.isDone ? undefined : page.continueCursor,
+      })
+      return { done: false, patched, scheduledNext: true }
+    }
+    if (!page.isDone) {
+      await scheduleNext({
+        stage: 'brief_snapshots',
+        cursor: page.continueCursor,
+        pendingBriefDepSnapshotIds: [],
+      })
+      return { done: false, patched, scheduledNext: true }
+    }
+    return { done: true, patched, scheduledNext: false }
+  }
+
+  // stage === 'brief_dependencies'
+  const [currentSnapshotId, ...restSnapshotIds] = input.pendingBriefDepSnapshotIds
+  if (!currentSnapshotId) {
+    if (input.resumeBriefSnapshotsCursor !== undefined) {
+      await scheduleNext({
+        stage: 'brief_snapshots',
+        cursor: input.resumeBriefSnapshotsCursor,
+        pendingBriefDepSnapshotIds: [],
+      })
+      return { done: false, patched, scheduledNext: true }
+    }
+    return { done: true, patched, scheduledNext: false }
+  }
+
+  const page = await ctx.db
+    .query('learnLearnerBriefDependencies')
+    .withIndex('by_userId_and_briefSnapshotId', q =>
+      q.eq('userId', input.userId).eq('briefSnapshotId', currentSnapshotId),
+    )
+    .paginate({ numItems: INVALIDATION_BATCH_SIZE, cursor: input.cursor })
+  for (const briefDep of page.page) {
+    if (briefDep.invalidatedAt !== undefined) continue
+    await ctx.db.patch(briefDep._id, {
+      invalidatedAt: input.now,
+      invalidationReason: 'authority_changed',
+    })
+    patched++
+  }
+
+  if (!page.isDone) {
+    await scheduleNext({
+      stage: 'brief_dependencies',
+      cursor: page.continueCursor,
+      pendingBriefDepSnapshotIds: input.pendingBriefDepSnapshotIds,
+      resumeBriefSnapshotsCursor: input.resumeBriefSnapshotsCursor,
+    })
+    return { done: false, patched, scheduledNext: true }
+  }
+  if (restSnapshotIds.length > 0) {
+    await scheduleNext({
+      stage: 'brief_dependencies',
+      cursor: null,
+      pendingBriefDepSnapshotIds: restSnapshotIds,
+      resumeBriefSnapshotsCursor: input.resumeBriefSnapshotsCursor,
+    })
+    return { done: false, patched, scheduledNext: true }
+  }
+  if (input.resumeBriefSnapshotsCursor !== undefined) {
+    await scheduleNext({
+      stage: 'brief_snapshots',
+      cursor: input.resumeBriefSnapshotsCursor,
+      pendingBriefDepSnapshotIds: [],
+    })
+    return { done: false, patched, scheduledNext: true }
+  }
+  return { done: true, patched, scheduledNext: false }
 }
 
 export type ProposeConceptMappingInput = MappingSubjectPins & {
@@ -1631,6 +1945,35 @@ export async function approveConceptMappingInTx(
         submissionId: verifiedSubject.submissionId,
         pinnedRevision: nextRevision,
       }, now)
+    }
+
+    // Resolving a disputed mapping back to approved clears its open dispute
+    // count on target projections and advances the owner invalidation epoch so
+    // downstream projections rebuild cleanly.
+    if (mapping.state === 'disputed') {
+      const targetKey = buildConceptTargetKey(concept._id, capability._id)
+      const projections = await ctx.db
+        .query('learnLearnerModelProjections')
+        .withIndex('by_userId_and_targetKey', q => q.eq('userId', userId).eq('targetKey', targetKey))
+        .take(8)
+      for (const projection of projections) {
+        await ctx.db.patch(projection._id, {
+          openDisputeCount: Math.max(0, projection.openDisputeCount - 1),
+          stale: true,
+          updatedAt: now,
+        })
+      }
+      const modelState = await ctx.db
+        .query('learnLearnerModelState')
+        .withIndex('by_userId', q => q.eq('userId', userId))
+        .first()
+      if (modelState) {
+        await ctx.db.patch(modelState._id, {
+          invalidationEpoch: modelState.invalidationEpoch + 1,
+          stateRevision: modelState.stateRevision + 1,
+          updatedAt: now,
+        })
+      }
     }
 
     const event = (await ctx.db.get(eventId))!
@@ -2749,8 +3092,13 @@ export async function linkConceptObservationForOwnerInTx(
     if (mapping.learningVoidId && mapping.learningVoidId !== submission.learningVoidId) {
       throw new LearnInputValidationError('Mapping learningVoidId does not match submission learningVoidId')
     }
-  } else if (input.threadId && input.threadId !== submission.threadId) {
-    throw new LearnInputValidationError('threadId does not match submission threadId')
+  } else {
+    if (input.threadId && input.threadId !== submission.threadId) {
+      throw new LearnInputValidationError('threadId does not match submission threadId')
+    }
+    if (mapping.threadId && mapping.threadId !== submission.threadId) {
+      throw new LearnInputValidationError('Mapping threadId does not match submission threadId')
+    }
   }
   const concept = await ctx.db.get(mapping.conceptId)
   if (!concept || concept.userId !== userId) {
@@ -2911,7 +3259,12 @@ export async function linkConceptObservationForOwnerInTx(
     .withIndex('by_userId', q => q.eq('userId', userId))
     .first()
 
-  const effectiveVoidId = input.learningVoidId ?? mapping.learningVoidId
+  const effectiveVoidId = input.learningVoidId
+    ?? mapping.learningVoidId
+    ?? (submission.scopeKind === 'v2' ? submission.learningVoidId : undefined)
+  const effectiveThreadId = input.threadId
+    ?? mapping.threadId
+    ?? (submission.scopeKind !== 'v2' ? submission.threadId : undefined)
   await ensureOwnerConceptPresenceInTx(ctx, userId, effectiveVoidId)
 
   const observationLinkId = await ctx.db.insert('learnConceptObservationLinks', {
@@ -2934,9 +3287,7 @@ export async function linkConceptObservationForOwnerInTx(
     ...(input.objectiveId ?? mapping.objectiveId
       ? { objectiveId: input.objectiveId ?? mapping.objectiveId }
       : {}),
-    ...(input.threadId ?? mapping.threadId
-      ? { threadId: input.threadId ?? mapping.threadId }
-      : {}),
+    ...(effectiveThreadId ? { threadId: effectiveThreadId } : {}),
     submissionId: submission._id,
     ...(input.scoringExecutionId ? { scoringExecutionId: input.scoringExecutionId } : {}),
     ...(input.attemptId ? { attemptId: input.attemptId } : {}),

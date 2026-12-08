@@ -1987,7 +1987,8 @@ describe('Phase E3 Concept Identity — Stage A Round 1 hardening regressions', 
     expect(objView.mappings[0]!.subjectKey).toBe('objective:padded-1')
   })
 
-  test('F3 & F4: enforces live link bound past 65 revoked mappings and drains >64 obs links, >8 brief deps, and support/dispute projection fields', async () => {
+  test('F3 & F4: enforces live link bound past 65 revoked mappings and drains >64 obs links, >8 brief snapshots/deps via bounded continuation', async () => {
+    vi.useFakeTimers()
     capabilityFlags.conceptIdentity = true
     const t = convexTest({ schema, modules, transactionLimits: true })
     const owner = t.withIdentity({ tokenIdentifier: OWNER_A })
@@ -2165,7 +2166,16 @@ describe('Phase E3 Concept Identity — Stage A Round 1 hardening regressions', 
           createdAt: NOW + i,
         }))
       }
-      return { projectionId, obsIds, briefDepIds }
+
+      // Seed 10 additional frozen Brief snapshots (> INVALIDATION_BATCH_SIZE) so
+      // brief_snapshots pagination continuation is also exercised end-to-end.
+      const extraFrozenSnapshotIds: Id<'learnLearnerBriefSnapshots'>[] = []
+      for (let i = 0; i < 10; i++) {
+        const extra = await seedBriefSnapshot(ctx, fixture, OWNER_A, 'frozen', { withModelContext: true })
+        extraFrozenSnapshotIds.push(extra.snapshotId)
+      }
+
+      return { projectionId, obsIds, briefDepIds, frozenBriefId: frozenBrief.snapshotId, extraFrozenSnapshotIds }
     })
 
     const disputed = await owner.mutation(api.learnConcepts.disputeConceptMapping, {
@@ -2174,7 +2184,24 @@ describe('Phase E3 Concept Identity — Stage A Round 1 hardening regressions', 
       idempotencyKey: 'f4-dispute-drain',
     })
     if (disputed.status !== 'ok') throw new Error('Expected ok')
-    expect(disputed.invalidation?.invalidatedObservationLinks).toBe(66)
+    // Synchronous pass is strictly bounded (8 per table) and schedules continuation.
+    expect(disputed.invalidation?.invalidatedObservationLinks).toBe(8)
+    expect(disputed.invalidation?.invalidatedBriefSnapshots).toBe(8)
+    expect(disputed.invalidation?.continuationScheduled).toBe(true)
+
+    // Projections are updated synchronously before scheduled continuation drains.
+    await t.run(async (ctx) => {
+      const proj = (await ctx.db.get(seededF4.projectionId))!
+      expect(proj.supportAvailability).toBe('unavailable')
+      expect(proj.supportHelpActionable).toBe(false)
+      expect(proj.supportErrorActionable).toBe(false)
+      expect(proj.supportActionableReasonCodes).toEqual([])
+      expect(proj.supportRecurringMisconceptionTags).toEqual([])
+      expect(proj.openDisputeCount).toBe(1)
+    })
+
+    // Run scheduled bounded continuation batches to completion.
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
 
     await t.run(async (ctx) => {
       for (const obsId of seededF4.obsIds) {
@@ -2183,12 +2210,10 @@ describe('Phase E3 Concept Identity — Stage A Round 1 hardening regressions', 
       for (const depId of seededF4.briefDepIds) {
         expect((await ctx.db.get(depId))?.invalidatedAt).toBeDefined()
       }
-      const proj = (await ctx.db.get(seededF4.projectionId))!
-      expect(proj.supportAvailability).toBe('unavailable')
-      expect(proj.supportHelpActionable).toBe(false)
-      expect(proj.supportErrorActionable).toBe(false)
-      expect(proj.supportActionableReasonCodes).toEqual([])
-      expect(proj.openDisputeCount).toBe(1)
+      expect((await ctx.db.get(seededF4.frozenBriefId))?.status).toBe('invalidated')
+      for (const snapId of seededF4.extraFrozenSnapshotIds) {
+        expect((await ctx.db.get(snapId))?.status).toBe('invalidated')
+      }
     })
   })
 
@@ -2587,5 +2612,596 @@ describe('Phase E3 Concept Identity — Stage A Round 1 hardening regressions', 
       expect(obsADup.status).toBe('deduplicated')
       expect(obsADup.observationLinkId).toBe(obsA.observationLinkId)
     })
+  })
+})
+
+describe('Phase E3 Concept Identity — Stage A Round 2 hardening regressions', () => {
+  test('R2-F1 & R2-F2: tracks openDisputeCount 0->1->0 across disputed->revoked, disputed->corrected, and disputed->approved->disputed, clears misconception tags, and invalidates modelContextVersion-only frozen Briefs past non-matching snapshots', async () => {
+    vi.useFakeTimers()
+    capabilityFlags.conceptIdentity = true
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const owner = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const fixture = await t.run(ctx => seedOwnerFixture(ctx, OWNER_A))
+
+    const c1 = await owner.mutation(api.learnConcepts.createConcept, {
+      label: 'Dispute Lifecycle Concept',
+      canonicalDefinition: 'Verifies projection openDisputeCount transitions.',
+      initialCapability: { operation: 'Apply lifecycle', depth: 'working' },
+    })
+    const c2 = await owner.mutation(api.learnConcepts.createConcept, {
+      label: 'Replacement Concept',
+      canonicalDefinition: 'Target for correction replacement.',
+      initialCapability: { operation: 'Apply replacement', depth: 'working' },
+    })
+    if (c1.status !== 'ok' || c2.status !== 'ok') throw new Error('Expected ok')
+
+    const { modelStateId, projectionId, unrelatedBriefIds, versionOnlyBriefId } = await t.run(async (ctx) => {
+      const targetKey = buildConceptTargetKey(c1.conceptId, c1.capabilityId!)
+      const modelStateId = await ctx.db.insert('learnLearnerModelState', {
+        userId: OWNER_A,
+        policyVersion: 'learn-v2.learner-model.v1',
+        enabled: true,
+        useEpoch: 1,
+        knowledgeResetEpoch: 0,
+        supportResetEpoch: 0,
+        invalidationEpoch: 0,
+        appliedInvalidationEpoch: 0,
+        stateRevision: 1,
+        lastEventSequence: 0,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+      const projectionId = await ctx.db.insert('learnLearnerModelProjections', {
+        userId: OWNER_A,
+        targetKey,
+        conceptId: c1.conceptId,
+        capabilityId: c1.capabilityId!,
+        modelPolicyVersion: 'learn-v2.learner-model.v1',
+        knowledgePolicyVersion: 'learn-v2.knowledge-estimate.v1',
+        supportPolicyVersion: 'learn-v2.support-estimate.v1',
+        appliedUseEpoch: 1,
+        appliedKnowledgeResetEpoch: 0,
+        appliedSupportResetEpoch: 0,
+        appliedInvalidationEpoch: 0,
+        inputRevision: 1,
+        inputDigest: DIGEST_BRIEF,
+        asOfUtcMs: NOW,
+        knowledgeUncertainty: 'ready',
+        knowledgeDirection: 'more_passes',
+        knowledgePositiveWeightUnits: 6720,
+        knowledgeNegativeWeightUnits: 0,
+        knowledgeFreshWeightUnits: 6720,
+        knowledgePosteriorMean: 0.75,
+        knowledgePosteriorDispersion: 0.0375,
+        knowledgeGroupCount: 2,
+        knowledgeDistinctCaseCount: 2,
+        knowledgeFreshDistinctCaseCount: 2,
+        knowledgeReasonCode: 'ready',
+        supportAvailability: 'ready',
+        supportObservationCount: 3,
+        supportHelpObservationCount: 3,
+        supportHelpUsedCount: 2,
+        supportHelpRate: 0.666667,
+        supportHelpActionable: true,
+        supportErrorObservationCount: 3,
+        supportErrorCount: 2,
+        supportErrorRate: 0.666667,
+        supportErrorActionable: true,
+        supportConfidencePairCount: 2,
+        supportRecurringMisconceptionTags: ['sign-error', 'unit-drift'],
+        supportActionableReasonCodes: ['high_help_rate'],
+        openDisputeCount: 0,
+        stale: false,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+
+      // Seed 9 unrelated frozen Briefs (different void & objective, no modelContext)
+      // BEFORE 1 frozen Brief that only has `modelContextVersion` (no `modelContextDigest`),
+      // proving continuation scans past non-matching frozen Briefs without looping.
+      const existingVoid = (await ctx.db.get(fixture.learningVoidId))!
+      const { _id: _voidId, _creationTime: _voidTime, ...voidFields } = existingVoid
+      const otherVoidId = await ctx.db.insert('learningVoids', {
+        ...voidFields,
+        title: 'Unrelated Void',
+      })
+      const existingBlueprint = (await ctx.db.get(fixture.blueprintRevisionId))!
+      const { _id: _bpId, _creationTime: _bpTime, ...bpFields } = existingBlueprint
+      const otherBlueprintId = await ctx.db.insert('learnBlueprintRevisions', {
+        ...bpFields,
+        learningVoidId: otherVoidId,
+      })
+      const otherObjectiveId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: otherBlueprintId,
+        order: 1,
+        title: 'Unrelated objective',
+        depth: 'foundational',
+      })
+      const unrelatedBriefIds: Id<'learnLearnerBriefSnapshots'>[] = []
+      const baseBrief = {
+        userId: OWNER_A,
+        learningVoidId: otherVoidId,
+        blueprintRevisionId: otherBlueprintId,
+        blueprintRecordRevision: 1,
+        studyPlanRevisionId: fixture.studyPlanRevisionId,
+        studySessionId: fixture.studySessionId,
+        primaryObjectiveId: otherObjectiveId,
+        version: 'learn-v2.learner-brief.v1' as const,
+        asOfUtcMs: NOW,
+        recentWindowCutoffUtcMs: NOW - 30 * 86_400_000,
+        purpose: 'first_lesson' as const,
+        followUpReason: 'initial_sequence' as const,
+        workload: 'standard' as const,
+        effectiveScheduledMinutes: 25,
+        retrievalStatus: 'not_applicable_no_prior_teaching' as const,
+        retrievalMarker: 'no_prior_target' as const,
+        staleContext: false,
+        measurementContextWithheld: false,
+        catalogRevision: 1,
+        historyCoverageWatermark: 'watermark.v1',
+        selectedPins: {
+          sourceSnapshotPins: [],
+          observationSubmissionIds: [],
+          priorContentPins: [],
+          preferencePins: [],
+          omissions: [],
+        },
+        policyVersions: {
+          briefVersion: 'learn-v2.learner-brief.v1',
+          generationPayloadVersion: 'learn-v2.generation-minimized-payload.v1',
+          freshnessVersion: 'learn-v2.generation-freshness.v1',
+          reconciliationVersion: 'learn-v2.generation-reconciliation.v1',
+          misconceptionTaxonomyVersion: 'adaptive-misconception.v1',
+          richContentVersion: 'learn.rich-content.v1',
+        },
+        commandIntentDigest: DIGEST_BRIEF,
+        briefDigest: DIGEST_BRIEF,
+        executionInputDigest: DIGEST_BRIEF,
+        status: 'frozen' as const,
+        createdAt: NOW,
+        updatedAt: NOW,
+      }
+      for (let i = 0; i < 9; i++) {
+        unrelatedBriefIds.push(await ctx.db.insert('learnLearnerBriefSnapshots', baseBrief))
+      }
+      const versionOnlyBriefId = await ctx.db.insert('learnLearnerBriefSnapshots', {
+        ...baseBrief,
+        modelContextVersion: 'learn-v2.learner-brief-model-context.v1',
+      })
+
+      return { modelStateId, projectionId, unrelatedBriefIds, versionOnlyBriefId }
+    })
+
+    // 1) approved -> disputed -> revoked (openDisputeCount: 0 -> 1 -> 0)
+    const mRevoke = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${fixture.objectiveId}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: fixture.objectiveId,
+      conceptId: c1.conceptId,
+      capabilityId: c1.capabilityId,
+      relation: 'exact',
+      equivalenceBasis: 'Path 1 exact mapping.',
+      idempotencyKey: 'r2-f2-approve-1',
+    })
+    if (mRevoke.status !== 'ok') throw new Error('Expected ok')
+
+    const d1 = await owner.mutation(api.learnConcepts.disputeConceptMapping, {
+      mappingId: mRevoke.receipt.mappingId,
+      expectedMappingRevision: 1,
+      idempotencyKey: 'r2-f2-dispute-1',
+    })
+    if (d1.status !== 'ok') throw new Error('Expected ok')
+    expect(d1.invalidation?.continuationScheduled).toBe(true)
+
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    await t.run(async (ctx) => {
+      const proj = (await ctx.db.get(projectionId))!
+      expect(proj.openDisputeCount).toBe(1)
+      expect(proj.supportRecurringMisconceptionTags).toEqual([])
+      expect((await ctx.db.get(versionOnlyBriefId))?.status).toBe('invalidated')
+      for (const unrelatedId of unrelatedBriefIds) {
+        expect((await ctx.db.get(unrelatedId))?.status).toBe('frozen')
+      }
+    })
+
+    await owner.mutation(api.learnConcepts.revokeConceptMapping, {
+      mappingId: mRevoke.receipt.mappingId,
+      expectedMappingRevision: 2,
+      idempotencyKey: 'r2-f2-revoke-1',
+    })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    expect((await t.run(ctx => ctx.db.get(projectionId)))?.openDisputeCount).toBe(0)
+
+    // 2) approved -> disputed -> corrected (openDisputeCount: 0 -> 1 -> 0)
+    const mCorrect = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${fixture.objectiveId}:corr`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: fixture.objectiveId,
+      conceptId: c1.conceptId,
+      capabilityId: c1.capabilityId,
+      relation: 'exact',
+      equivalenceBasis: 'Path 2 exact mapping.',
+      idempotencyKey: 'r2-f2-approve-2',
+    })
+    if (mCorrect.status !== 'ok') throw new Error('Expected ok')
+
+    await owner.mutation(api.learnConcepts.disputeConceptMapping, {
+      mappingId: mCorrect.receipt.mappingId,
+      expectedMappingRevision: 1,
+      idempotencyKey: 'r2-f2-dispute-2',
+    })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    expect((await t.run(ctx => ctx.db.get(projectionId)))?.openDisputeCount).toBe(1)
+
+    await owner.mutation(api.learnConcepts.correctConceptMapping, {
+      mappingId: mCorrect.receipt.mappingId,
+      expectedMappingRevision: 2,
+      replacements: [{
+        conceptId: c2.conceptId,
+        capabilityId: c2.capabilityId,
+        relation: 'exact',
+        equivalenceBasis: 'Replaced disputed mapping.',
+      }],
+      idempotencyKey: 'r2-f2-correct-2',
+    })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    expect((await t.run(ctx => ctx.db.get(projectionId)))?.openDisputeCount).toBe(0)
+
+    // 3) approved -> disputed -> approved -> disputed (openDisputeCount: 0 -> 1 -> 0 -> 1)
+    const mReapprove = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${fixture.objectiveId}:reapprove`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: fixture.objectiveId,
+      conceptId: c1.conceptId,
+      capabilityId: c1.capabilityId,
+      relation: 'exact',
+      equivalenceBasis: 'Path 3 exact mapping.',
+      idempotencyKey: 'r2-f2-approve-3',
+    })
+    if (mReapprove.status !== 'ok') throw new Error('Expected ok')
+
+    await owner.mutation(api.learnConcepts.disputeConceptMapping, {
+      mappingId: mReapprove.receipt.mappingId,
+      expectedMappingRevision: 1,
+      idempotencyKey: 'r2-f2-dispute-3a',
+    })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    const beforeReapprove = await t.run(async ctx => ({
+      proj: (await ctx.db.get(projectionId))!,
+      state: (await ctx.db.get(modelStateId))!,
+    }))
+    expect(beforeReapprove.proj.openDisputeCount).toBe(1)
+
+    // Mark projection fresh to prove disputed -> approved sets stale: true + advances epoch + updates updatedAt
+    await t.run(ctx => ctx.db.patch(projectionId, { stale: false, updatedAt: 1 }))
+
+    await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      mappingId: mReapprove.receipt.mappingId,
+      expectedMappingRevision: 2,
+      equivalenceBasis: 'Dispute resolved in favor of approval.',
+      idempotencyKey: 'r2-f2-reapprove-3',
+    })
+    const afterReapprove = await t.run(async ctx => ({
+      proj: (await ctx.db.get(projectionId))!,
+      state: (await ctx.db.get(modelStateId))!,
+    }))
+    expect(afterReapprove.proj.openDisputeCount).toBe(0)
+    expect(afterReapprove.proj.stale).toBe(true)
+    expect(afterReapprove.proj.updatedAt).toBeGreaterThan(1)
+    expect(afterReapprove.state.invalidationEpoch).toBe(beforeReapprove.state.invalidationEpoch + 1)
+
+    await owner.mutation(api.learnConcepts.disputeConceptMapping, {
+      mappingId: mReapprove.receipt.mappingId,
+      expectedMappingRevision: 3,
+      idempotencyKey: 'r2-f2-dispute-3b',
+    })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    expect((await t.run(ctx => ctx.db.get(projectionId)))?.openDisputeCount).toBe(1)
+  })
+
+  test('R2-F3: rejects mapping.threadId mismatch on standalone submissions and preserves submission learningVoidId/threadId fallbacks', async () => {
+    capabilityFlags.conceptIdentity = true
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const owner = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    const seeded = await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: OWNER_A, name: 'Standalone Tester' })
+      const f = await seedMeasurementStorage(ctx, OWNER_A)
+      // Create a second standalone thread for mismatch testing
+      const otherThreadId = await ctx.db.insert('learningThreads', {
+        userId: OWNER_A,
+        authorityKind: 'standalone',
+        originalNeed: 'Separate standalone thread',
+        outcomeProvenance: 'need_fallback',
+        intent: 'understand',
+        availableTime: '15',
+        sourceScope: { kind: 'none' },
+        evidenceState: 'none',
+        lifecycle: 'ready',
+        revision: 1,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+      const standaloneSlotId = await ctx.db.insert('learnResponseSlots', {
+        ...f.base,
+        evidenceStatus: 'available',
+        scopeKind: 'standalone',
+        threadId: f.threadId,
+        activityId: f.activityId,
+        threadRevision: 1,
+        activityRevision: 1,
+        activityContractVersion: 'diagnostic.v1',
+        stage: 'diagnostic',
+        slotKey: 'standalone-slot',
+        blockId: 'block-1',
+        promptDigest: DIGEST_SUBJECT,
+        promptRevision: 1,
+        responseFormatVersion: 'text.v1',
+        deliveryExposureId: f.rows.learnAssessmentExposures,
+        revision: 1,
+        status: 'accepted',
+      })
+      const standaloneSubmissionId = await ctx.db.insert('learnResponses', {
+        ...f.base,
+        evidenceStatus: 'available',
+        scopeKind: 'standalone',
+        threadId: f.threadId,
+        activityId: f.activityId,
+        threadRevision: 1,
+        activityRevision: 1,
+        activityContractVersion: 'diagnostic.v1',
+        responseSlotId: standaloneSlotId,
+        acceptedAt: NOW,
+        payloadDigest: DIGEST_SUBJECT,
+        assistanceSnapshot: f.assistanceSnapshot,
+        validitySnapshot: { ...f.validitySnapshot, measurementEligible: false },
+        bodyAvailability: 'available',
+        currentEligibility: 'eligible',
+        responseContractVersion: 'response.v1',
+        disclosurePolicyVersion: 'disclosure.v1',
+        receiptId: f.rows.learnResponseCommandReceipts,
+      })
+      const otherContributionId = await ctx.db.insert('learningThreadContributions', {
+        userId: OWNER_A,
+        threadId: otherThreadId,
+        sourceFeature: 'chat',
+        sourceIdentity: 'chat-msg-other',
+        sourceRevision: `sha256:${'a'.repeat(64)}`,
+        contributionKind: 'context',
+        provenanceVersion: 'learn-adaptive.contribution.v1',
+        provenanceKey: `contrib:${OWNER_A}:chat-msg-other`,
+        classification: 'non_factual',
+        idempotencyKeyHash: `sha256:${'b'.repeat(64)}`,
+        requestFingerprint: `sha256:${'c'.repeat(64)}`,
+        metadata: {},
+        sourceStatus: 'available',
+        createdAt: NOW,
+      })
+      return {
+        v2VoidId: f.scope.learningVoidId,
+        v2SubmissionId: f.rows.learnResponses,
+        standaloneThreadId: f.threadId,
+        otherThreadId,
+        otherContributionId,
+        standaloneSubmissionId,
+      }
+    })
+
+    const concept = await owner.mutation(api.learnConcepts.createConcept, {
+      label: 'Standalone Fallback Concept',
+      canonicalDefinition: 'Tests standalone threadId validation and scope fallbacks.',
+      initialCapability: { operation: 'Apply fallback', depth: 'working', criterionKeys: ['criterion-1'] },
+    })
+    if (concept.status !== 'ok') throw new Error('Expected ok')
+
+    // 1) Mapping pinned to otherThreadId fails against standaloneSubmissionId (on standaloneThreadId)
+    const wrongThreadMapping = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'cross_feature_contribution',
+      subjectKey: `contribution:${seeded.otherContributionId}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      threadId: seeded.otherThreadId,
+      contributionId: seeded.otherContributionId,
+      conceptId: concept.conceptId,
+      capabilityId: concept.capabilityId,
+      relation: 'related',
+      idempotencyKey: 'r2-f3-wrong-thread',
+    })
+    if (wrongThreadMapping.status !== 'ok') throw new Error('Expected ok')
+
+    await expect(t.run(ctx => linkConceptObservationForOwnerInTx(ctx, OWNER_A, {
+      mappingId: wrongThreadMapping.receipt.mappingId,
+      useKind: 'support_only',
+      submissionId: seeded.standaloneSubmissionId,
+      componentKey: 'comp-mismatch',
+      componentRosterSize: 1,
+      heldOutMeasurement: false,
+      acceptedAt: NOW,
+      availableAt: NOW,
+      assessedCapability: true,
+      t0Backed: false,
+      unassisted: true,
+      serverScoredValid: true,
+      completePins: true,
+      caseClean: true,
+    }))).rejects.toThrow('Mapping threadId does not match submission threadId')
+
+    // 2) Mapping without threadId/learningVoidId persists fallback threadId on standalone submission
+    //    and fallback learningVoidId on v2 submission (both observation link and dependency row).
+    const cleanStandaloneMapping = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'assessed_response_component',
+      subjectKey: `submission:${seeded.standaloneSubmissionId}:clean`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT_2,
+      submissionId: seeded.standaloneSubmissionId,
+      conceptId: concept.conceptId,
+      capabilityId: concept.capabilityId,
+      relation: 'exact',
+      coveredCriterionKeys: ['criterion-1'],
+      equivalenceBasis: 'Clean standalone mapping without explicit threadId.',
+      idempotencyKey: 'r2-f3-clean-standalone',
+    })
+    const cleanV2Mapping = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'assessed_response_component',
+      subjectKey: `submission:${seeded.v2SubmissionId}:clean`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      submissionId: seeded.v2SubmissionId,
+      conceptId: concept.conceptId,
+      capabilityId: concept.capabilityId,
+      relation: 'exact',
+      coveredCriterionKeys: ['criterion-1'],
+      equivalenceBasis: 'Clean v2 mapping.',
+      idempotencyKey: 'r2-f3-clean-v2',
+    })
+    if (cleanStandaloneMapping.status !== 'ok' || cleanV2Mapping.status !== 'ok') {
+      throw new Error('Expected ok')
+    }
+
+    await t.run(async (ctx) => {
+      // Clear mapping.learningVoidId & mapping.threadId to verify submission fallback path directly
+      await ctx.db.patch(cleanStandaloneMapping.receipt.mappingId, { threadId: undefined, learningVoidId: undefined })
+      await ctx.db.patch(cleanV2Mapping.receipt.mappingId, { learningVoidId: undefined })
+
+      const standaloneObs = await linkConceptObservationForOwnerInTx(ctx, OWNER_A, {
+        mappingId: cleanStandaloneMapping.receipt.mappingId,
+        useKind: 'support_only',
+        submissionId: seeded.standaloneSubmissionId,
+        componentKey: 'standalone-comp',
+        componentRosterSize: 1,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: false,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+      })
+      expect(standaloneObs.status).toBe('admitted')
+      const standaloneLink = (await ctx.db.get(standaloneObs.observationLinkId!))!
+      expect(standaloneLink.threadId).toBe(seeded.standaloneThreadId)
+
+      const v2Obs = await linkConceptObservationForOwnerInTx(ctx, OWNER_A, {
+        mappingId: cleanV2Mapping.receipt.mappingId,
+        useKind: 'knowledge',
+        submissionId: seeded.v2SubmissionId,
+        componentKey: 'v2-comp',
+        componentRosterSize: 1,
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: true,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+      })
+      expect(v2Obs.status).toBe('admitted')
+      const v2Link = (await ctx.db.get(v2Obs.observationLinkId!))!
+      expect(v2Link.learningVoidId).toBe(seeded.v2VoidId)
+
+      const depRows = await ctx.db
+        .query('learnConceptDependencies')
+        .withIndex('by_userId_and_mappingId', q =>
+          q.eq('userId', OWNER_A).eq('mappingId', cleanV2Mapping.receipt.mappingId),
+        )
+        .collect()
+      const obsDep = depRows.find(d => d.observationLinkId === v2Obs.observationLinkId)
+      expect(obsDep?.learningVoidId).toBe(seeded.v2VoidId)
+    })
+  })
+
+  test('R2-F4: multi-replacement (>= 2) correction replay returns all original replacementMappingIds in order after mutating/revoking one replacement', async () => {
+    capabilityFlags.conceptIdentity = true
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const owner = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const fixture = await t.run(ctx => seedOwnerFixture(ctx, OWNER_A))
+
+    const bundled = await owner.mutation(api.learnConcepts.createConcept, {
+      label: 'Bundled Concept',
+      canonicalDefinition: 'Original bundled concept.',
+      initialCapability: { operation: 'Bundled op', depth: 'working' },
+    })
+    const partA = await owner.mutation(api.learnConcepts.createConcept, {
+      label: 'Split Part A',
+      canonicalDefinition: 'First split part.',
+      initialCapability: { operation: 'Part A op', depth: 'working' },
+    })
+    const partB = await owner.mutation(api.learnConcepts.createConcept, {
+      label: 'Split Part B',
+      canonicalDefinition: 'Second split part.',
+      initialCapability: { operation: 'Part B op', depth: 'working' },
+    })
+    if (bundled.status !== 'ok' || partA.status !== 'ok' || partB.status !== 'ok') {
+      throw new Error('Expected ok')
+    }
+
+    const orig = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${fixture.objectiveId}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: fixture.objectiveId,
+      conceptId: bundled.conceptId,
+      capabilityId: bundled.capabilityId,
+      relation: 'exact',
+      equivalenceBasis: 'Original bundled mapping.',
+      idempotencyKey: 'r2-f4-orig',
+    })
+    if (orig.status !== 'ok') throw new Error('Expected ok')
+
+    const splitPayload = {
+      mappingId: orig.receipt.mappingId,
+      expectedMappingRevision: 1,
+      replacements: [
+        {
+          conceptId: partA.conceptId,
+          capabilityId: partA.capabilityId,
+          relation: 'narrower' as const,
+        },
+        {
+          conceptId: partB.conceptId,
+          capabilityId: partB.capabilityId,
+          relation: 'narrower' as const,
+        },
+      ],
+      idempotencyKey: 'r2-f4-split-2',
+    }
+
+    const corrected = await owner.mutation(api.learnConcepts.correctConceptMapping, splitPayload)
+    if (corrected.status !== 'ok') throw new Error('Expected ok')
+    expect(corrected.replacementMappingIds).toHaveLength(2)
+    const [firstReplacementId, secondReplacementId] = corrected.replacementMappingIds
+
+    // Mutate and revoke the first replacement mapping
+    await owner.mutation(api.learnConcepts.disputeConceptMapping, {
+      mappingId: firstReplacementId!,
+      expectedMappingRevision: 1,
+      idempotencyKey: 'r2-f4-dispute-first',
+    })
+    await owner.mutation(api.learnConcepts.revokeConceptMapping, {
+      mappingId: firstReplacementId!,
+      expectedMappingRevision: 2,
+      idempotencyKey: 'r2-f4-revoke-first',
+    })
+
+    // Replay original multi-replacement correction -> must return BOTH original IDs in exact order
+    const replayed = await owner.mutation(api.learnConcepts.correctConceptMapping, splitPayload)
+    if (replayed.status !== 'ok') throw new Error('Expected ok')
+    expect(replayed.receipt.replayed).toBe(true)
+    expect(replayed.revokedMappingId).toBe(orig.receipt.mappingId)
+    expect(replayed.replacementMappingIds).toEqual([firstReplacementId, secondReplacementId])
   })
 })

@@ -914,6 +914,7 @@
   "learnConcepts:correctConceptMapping": null,
   "learnConcepts:createConcept": null,
   "learnConcepts:disputeConceptMapping": null,
+  "learnConcepts:drainMappingInvalidationBatch": null,
   "learnConcepts:getConceptMappingsForSubject": null,
   "learnConcepts:listOwnerConcepts": null,
   "learnConcepts:proposeConceptMapping": null,
