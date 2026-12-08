@@ -15,6 +15,11 @@ import { getScopedMasteryRecord, transitionScopedMasteryRecord } from './lib/lea
 import { digestLegacyFingerprint, matchesLegacyFingerprint, sourceBodyAvailable, privacyDigest } from './lib/learnV2ResponsePrivacy'
 
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
+import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
+import {
+  invalidateDraftBlueprintConceptMappingsInTx,
+  linkVerifiedCalibrationConceptObservationsInTx,
+} from './lib/learnConceptLineage'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '../shared/learn-v2-responses'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import {
@@ -291,6 +296,13 @@ export async function replaceDraftMapInTx(
   for (const source of sources) if (await sourceCanSupport(ctx, userId, blueprint, source)) supportingSourceIds.push(String(source._id))
   const gapSourceIds = sources.filter(source => source.evidencePurgedAt === undefined && source.status !== 'rejected').map(source => String(source._id))
   const candidate = await resolveMapEditCandidate(ctx, userId, blueprint._id, args.candidate, supportingSourceIds, gapSourceIds)
+  if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity) {
+    await invalidateDraftBlueprintConceptMappingsInTx(ctx, userId, {
+      blueprintRevisionId: blueprint._id,
+      reasonCode: 'draft_map_replaced',
+      now: Date.now(),
+    })
+  }
   await clearMap(ctx, userId, blueprint._id)
   const milestoneIds = new Map<string, Id<'learnMilestones'>>()
   for (const milestone of candidate.milestones) {
@@ -793,6 +805,20 @@ export async function recordLegacyCalibrationAttemptForOwner(ctx: MutationCtx, a
     const masteryRecordRevision = (record?.recordRevision ?? 0) + 1
     const attemptId = await ctx.db.insert('masteryAttempts', { userId: args.tokenIdentifier, blueprintRevisionId: blueprint._id, objectiveId: objective._id, kind: 'calibration', activityContractVersion: 'learn-v2.calibration-attempt.v1', providerVersion: args.scorerModel ? 'openrouter-via-cloudflare-ai-gateway.v1' : undefined, attemptedAt: now, idempotencyKey: args.idempotencyKey, requestFingerprint, serverScorePercent: args.serverScorePercent, usedHint: args.usedHint, usedReveal: args.usedReveal, confidence: args.confidence, rubricVersion: args.rubricVersion, response: args.response, scorerVersion: args.scorerVersion, scorerModel: args.scorerModel, criterionResultsJson: args.criterionResultsJson, rubricSnapshot: args.rubricSnapshot, verifierVersionsJson: JSON.stringify(evidencePins.verifierVersions), sourceSnapshotIdsJson: JSON.stringify(evidencePins.sourceSnapshotIds), contentRevisionPinsJson: JSON.stringify(evidencePins.contentRevisionPins), blueprintRecordRevision: blueprint.recordRevision, masteryStateBefore: outcome.previousState, masteryStateAfter: outcome.state, masteryTransitionReason: outcome.reason, masteryTransitionVersion: outcome.transitionVersion, masteryRecordRevision, result })
     await transitionScopedMasteryRecord(ctx, { userId: args.tokenIdentifier, blueprintRevisionId: blueprint._id, objectiveId: objective._id, historyAttemptId: attemptId, transition: { state: result, schedulingPriority, recordRevision: masteryRecordRevision, updatedAt: now } })
+    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity) {
+      await linkVerifiedCalibrationConceptObservationsInTx(ctx, args.tokenIdentifier, {
+        learningVoidId: learningVoid._id,
+        blueprintRevisionId: blueprint._id,
+        objective,
+        attemptId,
+        serverScorePercent: args.serverScorePercent,
+        confidence: args.confidence,
+        scoringJob: scoringJob ?? null,
+        sourceSnapshotIds: evidencePins.sourceSnapshotIds,
+        contentRevisionPins: evidencePins.contentRevisionPins,
+        now,
+      })
+    }
     await observePilotTodayRouteLoss(ctx, args.tokenIdentifier)
     if (scoringJob && args.scoringLeaseToken) await ctx.db.patch(scoringJob._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: 'recorded', providerResponseId: args.providerResponseId, providerResponseModel: args.scorerModel, revision: scoringJob.revision + 1, updatedAt: now })
     if (scoringJob && isRevisionReplacementGuardActive(learningVoid)) {
@@ -1356,6 +1382,20 @@ export async function recordTreatmentCalibrationAttemptInTx(
       masteryRecordRevision, result, teachingExecutionRef: teachingRef,
     })
     await transitionScopedMasteryRecord(ctx, { userId: args.tokenIdentifier, blueprintRevisionId: blueprint._id, objectiveId: objective._id, historyAttemptId: attemptId, transition: { state: result, schedulingPriority, recordRevision: masteryRecordRevision, updatedAt: now } })
+    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity) {
+      await linkVerifiedCalibrationConceptObservationsInTx(ctx, args.tokenIdentifier, {
+        learningVoidId: learningVoid._id,
+        blueprintRevisionId: blueprint._id,
+        objective,
+        attemptId,
+        serverScorePercent: args.serverScorePercent,
+        confidence: args.confidence,
+        scoringJob,
+        sourceSnapshotIds: evidencePins.sourceSnapshotIds,
+        contentRevisionPins: evidencePins.contentRevisionPins,
+        now,
+      })
+    }
     await ctx.db.patch(scoringJob._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: 'recorded', providerResponseId: args.providerResponseId, providerResponseModel: args.scorerModel, revision: scoringJob.revision + 1, updatedAt: now })
     if (isRevisionReplacementGuardActive(learningVoid)) {
       await settleCalibrationScoringProtectedWork(ctx, {
