@@ -62,7 +62,10 @@ import {
   type PhaseDSealedPublishedReport,
 } from './lib/learnV2PhaseDComparisonHandoff'
 import {
+  buildCanvasTeachingProjection,
+  buildTodayTeachingProjection,
   loadPhaseDCanvasProjectionForOwner,
+  loadPhaseDSessionProjectionForOwner,
   shouldFailClosedOnPhaseDRecord,
 } from './lib/learnV2PhaseDCanvasProjection'
 import {
@@ -4102,5 +4105,477 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
     ])
     expect(hubCorrupt).toEqual({ items: [] })
     expect(historyCorrupt).toEqual({ page: [], continueCursor: '', isDone: true })
+  })
+
+  test('Stage A Round 2 P1-1: T1_fetched_attributed surfaces and claims emit verified t1Attribution on Today and Canvas and fail closed when missing or tampered', async () => {
+    setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: false })
+
+    const fullT1Attr = {
+      fetchedSourceId: 'fetched_t1_openstax_momentum_v1',
+      fetchedRevision: 2,
+      canonicalLocator: 'https://openstax.org/books/university-physics-volume-1/pages/9-3-conservation-of-linear-momentum',
+      contentDigest: sha256LearnDigest('openstax-9-3-linear-momentum-v2'),
+      attributionLabel: 'OpenStax University Physics Vol. 1, Sec. 9.3 (fetched, not user-accepted)',
+    }
+    const expectedPublicT1 = {
+      canonicalLocator: fullT1Attr.canonicalLocator,
+      attributionLabel: fullT1Attr.attributionLabel,
+    }
+    const t1Digest = sha256LearnDigest(fullT1Attr)
+
+    // Seed a teaching_only_t1_t2 session (assessmentEligibility: 'ineligible_no_t0', zero T0 supports, no application)
+    // with one T1_fetched_attributed surface (explanation_body, claim 4) and one T2_illustrative_synthesis surface (worked_example_body, claim 5).
+    const t1Only = await seedSharedPhaseDGraph({ sessionStatus: 'ready' })
+    let t1ClaimId!: Id<'sessionContentClaims'>
+    let t1ExplBlockId!: Id<'sessionContentBlocks'>
+    let originalExplManifest = ''
+    await t1Only.t.run(async (ctx) => {
+      for (const slotId of Object.values(t1Only.ids.slotIds)) {
+        await ctx.db.delete(slotId)
+      }
+      await ctx.db.patch(t1Only.ids.contentId, {
+        teachingAvailability: 'teaching_only_t1_t2',
+        assessmentEligibility: 'ineligible_no_t0',
+        retrievalApplicability: 'not_applicable_no_prior_teaching',
+      })
+      const content = (await ctx.db.get(t1Only.ids.contentId))!
+      if (content.briefSnapshotId) {
+        await ctx.db.patch(content.briefSnapshotId, {
+          retrievalStatus: 'not_applicable_no_prior_teaching',
+          retrievalMarker: 'no_prior_target',
+          retrievalObjectiveId: undefined,
+        })
+      }
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', t1Only.ids.contentId))
+        .take(16)
+      for (const block of blocks) {
+        if (block.surfaceRole === 'explanation_body') {
+          t1ExplBlockId = block._id
+          originalExplManifest = JSON.stringify({
+            ranges: [{ startCodeUnit: 0, endCodeUnit: (block.content ?? '').length, kind: 'assertion', claimOrders: [4] }],
+            t1Attribution: fullT1Attr,
+          })
+          await ctx.db.patch(block._id, {
+            provenanceTier: 'T1_fetched_attributed',
+            bindingManifestJson: originalExplManifest,
+          })
+        }
+        else if (block.surfaceRole === 'worked_example_body') {
+          await ctx.db.patch(block._id, {
+            provenanceTier: 'T2_illustrative_synthesis',
+            bindingManifestJson: JSON.stringify({
+              ranges: [{ startCodeUnit: 0, endCodeUnit: (block.content ?? '').length, kind: 'assertion', claimOrders: [5] }],
+            }),
+          })
+        }
+        else {
+          await ctx.db.delete(block._id)
+        }
+      }
+      const claims = await ctx.db.query('sessionContentClaims')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', t1Only.ids.contentId))
+        .take(32)
+      for (const claim of claims) {
+        const supports = await ctx.db.query('learnClaimSupports')
+          .withIndex('by_userId_and_sessionContentClaimId', q =>
+            q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentClaimId', claim._id))
+          .take(8)
+        for (const sup of supports) await ctx.db.delete(sup._id)
+        if (claim.order === 4) {
+          t1ClaimId = claim._id
+          await ctx.db.patch(claim._id, {
+            provenanceTier: 'T1_fetched_attributed',
+            t1AttributionDigest: t1Digest,
+          })
+        }
+        else if (claim.order === 5) {
+          await ctx.db.patch(claim._id, {
+            provenanceTier: 'T2_illustrative_synthesis',
+            t1AttributionDigest: undefined,
+          })
+        }
+        else {
+          await ctx.db.delete(claim._id)
+        }
+      }
+    })
+
+    const fakeThreadId = await t1Only.t.run(async (ctx) => {
+      const threadId = await ctx.db.insert('learningThreads', {
+        userId: OWNER.tokenIdentifier,
+        originalNeed: 'Teaching-only T1 review',
+        outcome: 'Teaching-only T1 review',
+        outcomeProvenance: 'explicit',
+        intent: 'understand',
+        availableTime: '25',
+        authorityKind: 'v2_mission',
+        learningVoidId: t1Only.ids.voidId,
+        sourceScope: { kind: 'folder', sourceId: String(t1Only.ids.folderId) },
+        evidenceState: 'ready',
+        lifecycle: 'active',
+        revision: 1,
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      const actId = await ctx.db.insert('learningThreadActivities', {
+        userId: OWNER.tokenIdentifier,
+        threadId,
+        activityId: 'act_t1_only',
+        boundaryOrdinal: 1,
+        planRevision: 1,
+        activityClass: 'factual',
+        status: 'started',
+        planVersion: 'learn-adaptive.activity-plan.v1',
+        replayVersion: 'learn-adaptive.activity-replay.v1',
+        contractVersion: 'learn-adaptive.activity-contract.v1',
+        rendererVersion: 'learn-adaptive.renderer.v1',
+        validationVersion: 'learn-adaptive.primitive-validation.v1',
+        sequenceValidationVersion: 'learn-adaptive.primitive-sequence-validation.v1',
+        fallbackVersion: 'learn-adaptive.text-card-fallback.v1',
+        intent: 'understand',
+        objectiveId: t1Only.ids.targetObjectiveId,
+        purpose: 'Study attributed T1 explanation.',
+        reasonCode: 'ready_v2_session',
+        primitivePlan: [{
+          contractVersion: 'learn-adaptive.activity-contract.v1',
+          rendererVersion: 'learn-adaptive.renderer.v1',
+          type: 'cited_explanation',
+          action: 'continue',
+          props: { heading: 'Momentum Conservation', explanation: 'Summary', sourceRefs: [] },
+          testId: 'learn-primitive-cited-explanation',
+        }],
+        requiredAction: { kind: 'continue', label: 'Continue' },
+        evaluationContract: { version: 'learn-adaptive.evaluation.v1', kind: 'server_scored', responseFormat: 'short_text', passingScorePercent: 80 },
+        fallback: { version: 'learn-adaptive.text-card-fallback.v1', kind: 'text_card', title: 'Momentum', body: '', primaryAction: { type: 'continue_safe', label: 'Continue' }, testId: 'learn-activity-fallback' },
+        accessibilityMetadata: { heading: 'Momentum', instructions: 'Continue.', focusTargetTestId: 'learn-primitive-cited-explanation', liveRegionMode: 'polite' },
+        learningVoidId: t1Only.ids.voidId,
+        blueprintRevisionId: t1Only.ids.blueprintRevisionId,
+        sessionContentId: t1Only.ids.contentId,
+        evidenceReferences: [],
+        generationInputs: { sessionContentRevision: 1, sessionContentInputDigest: sha256LearnDigest('t1-only'), generatorVersion: 'learn-v2.session-content-generator.v2' },
+        decisionInputs: { intentRevision: 1, routerVersion: 'learn-adaptive.router.v1', availableTime: '25', sourceState: 'ready', sourceInputs: [], priorActivityId: null, priorAttemptId: null, priorOutcome: null, assistance: 'none', confidence: null },
+        replacesActivityId: null,
+        canonicalInputSnapshot: '{}',
+        inputDigest: sha256LearnDigest('act-t1-only'),
+        createdAt: BASE_NOW,
+        updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(threadId, { currentActivityId: actId })
+      return threadId
+    })
+
+    const loadBothProjections = async () => await t1Only.t.run(async (ctx) => {
+      const [ownerDoc, session, plan, learningVoid, blueprint, objective, content] = await Promise.all([
+        ctx.db.get(t1Only.ids.userId),
+        ctx.db.get(t1Only.ids.sessionId),
+        ctx.db.get(t1Only.ids.studyPlanRevisionId),
+        ctx.db.get(t1Only.ids.voidId),
+        ctx.db.get(t1Only.ids.blueprintRevisionId),
+        ctx.db.get(t1Only.ids.targetObjectiveId),
+        ctx.db.get(t1Only.ids.contentId),
+      ])
+      const todayProj = await loadPhaseDSessionProjectionForOwner(ctx, OWNER.tokenIdentifier, {
+        flow: 'today',
+        owner: ownerDoc!,
+        session: session!,
+        plan: plan!,
+        learningVoid: learningVoid!,
+        blueprint: blueprint!,
+        objective: objective!,
+        content: content!,
+      })
+      const canvasProj = await loadPhaseDSessionProjectionForOwner(ctx, OWNER.tokenIdentifier, {
+        flow: 'canvas',
+        owner: ownerDoc!,
+        session: session!,
+        plan: plan!,
+        learningVoid: learningVoid!,
+        blueprint: blueprint!,
+        objective: objective!,
+        content: content!,
+      })
+      return {
+        todayProj,
+        canvasProj,
+        todayApi: todayProj
+          ? buildTodayTeachingProjection(todayProj, { studySessionId: session!._id, sessionStatus: session!.status })
+          : null,
+        canvasApi: canvasProj
+          ? buildCanvasTeachingProjection(canvasProj, { threadId: fakeThreadId, activityId: 'act_t1_only', sessionStatus: session!.status })
+          : null,
+      }
+    })
+
+    // 1. Verify BOTH `ready` and `in_progress` emit valid T1 attribution on T1 surface & claim (and null on T2)
+    // and fail closed on tampered digest, missing attribution, and unsafe URL!
+    for (const status of ['ready', 'in_progress'] as const) {
+      if (status === 'in_progress') {
+        await t1Only.t.run(async (ctx) => {
+          await ctx.db.patch(t1Only.ids.sessionId, {
+            status: 'in_progress',
+            startedSessionContentId: t1Only.ids.contentId,
+            startedSessionContentRevision: 1,
+          })
+        })
+      }
+      const valid = await loadBothProjections()
+      expect(valid.todayApi).not.toBeNull()
+      expect(valid.canvasApi).not.toBeNull()
+      const parsedToday = learnTodayTeachingProjectionSchema.parse(valid.todayApi)
+      const parsedCanvas = learnCanvasTeachingProjectionSchema.parse(valid.canvasApi)
+      if (parsedToday.status !== 'available' || parsedCanvas.status !== 'available') {
+        throw new Error(`Expected available teaching_only_t1_t2 projection in ${status}`)
+      }
+      for (const proj of [parsedToday, parsedCanvas]) {
+        expect(proj.teachingAvailability).toBe('teaching_only_t1_t2')
+        expect(proj.assessmentEligibility).toBe('ineligible_no_t0')
+        expect(proj.stageState.stages.teach_back).toEqual({ status: 'not_applicable' })
+        const explSurface = proj.surfaces.find(s => s.role === 'explanation_body')
+        const workedSurface = proj.surfaces.find(s => s.role === 'worked_example_body')
+        expect(explSurface?.provenanceTier).toBe('T1_fetched_attributed')
+        expect(explSurface?.t1Attribution).toEqual(expectedPublicT1)
+        expect(Object.keys(explSurface!.t1Attribution!).sort()).toEqual(['attributionLabel', 'canonicalLocator'])
+        expect(workedSurface?.provenanceTier).toBe('T2_illustrative_synthesis')
+        expect(workedSurface?.t1Attribution).toBeNull()
+        const t1Claim = proj.claims.find(c => c.order === 4)
+        const t2Claim = proj.claims.find(c => c.order === 5)
+        expect(t1Claim?.provenanceTier).toBe('T1_fetched_attributed')
+        expect(t1Claim?.sourceCount).toBe(0)
+        expect(t1Claim?.t1Attribution).toEqual(expectedPublicT1)
+        expect(t2Claim?.provenanceTier).toBe('T2_illustrative_synthesis')
+        expect(t2Claim?.sourceCount).toBe(0)
+        expect(t2Claim?.t1Attribution).toBeNull()
+      }
+
+      // Tampered claim.t1AttributionDigest -> fails closed!
+      await t1Only.t.run(async (ctx) => {
+        await ctx.db.patch(t1ClaimId, { t1AttributionDigest: sha256LearnDigest('tampered-t1-digest') })
+      })
+      const tampered = await loadBothProjections()
+      expect(tampered.todayProj).toBeNull()
+      expect(tampered.canvasProj).toBeNull()
+
+      // Missing bindingManifestJson.t1Attribution -> fails closed!
+      await t1Only.t.run(async (ctx) => {
+        await ctx.db.patch(t1ClaimId, { t1AttributionDigest: t1Digest })
+        await ctx.db.patch(t1ExplBlockId, { bindingManifestJson: JSON.stringify({ ranges: [] }) })
+      })
+      const missingBlockAttr = await loadBothProjections()
+      expect(missingBlockAttr.todayProj).toBeNull()
+      expect(missingBlockAttr.canvasProj).toBeNull()
+
+      // Unsafe canonicalLocator URL (even with matching digest) -> fails closed!
+      const unsafeT1 = { ...fullT1Attr, canonicalLocator: 'javascript:alert(1)' }
+      await t1Only.t.run(async (ctx) => {
+        await ctx.db.patch(t1ExplBlockId, { bindingManifestJson: JSON.stringify({ ranges: [], t1Attribution: unsafeT1 }) })
+        await ctx.db.patch(t1ClaimId, { t1AttributionDigest: sha256LearnDigest(unsafeT1) })
+      })
+      const unsafeUrl = await loadBothProjections()
+      expect(unsafeUrl.todayProj).toBeNull()
+      expect(unsafeUrl.canvasProj).toBeNull()
+
+      // Restore valid T1 attribution before next status iteration.
+      await t1Only.t.run(async (ctx) => {
+        await ctx.db.patch(t1ExplBlockId, { bindingManifestJson: originalExplManifest })
+        await ctx.db.patch(t1ClaimId, { t1AttributionDigest: t1Digest })
+      })
+    }
+
+    // 2. End-to-end public Today `getSessionCandidate` query on completed teaching_only_t1_t2 session:
+    // valid attribution succeeds; tampered digest fails closed (`content: null`, `teachingProjection: undefined`).
+    await t1Only.t.run(async (ctx) => {
+      await ctx.db.patch(t1Only.ids.sessionId, {
+        status: 'completed',
+        startedSessionContentId: t1Only.ids.contentId,
+        startedSessionContentRevision: 1,
+      })
+    })
+    const completedToday = await t1Only.owner.query(api.learnV2Journey.getSessionCandidate, {
+      learningVoidId: t1Only.ids.voidId,
+      studySessionId: t1Only.ids.sessionId,
+    })
+    expect(completedToday?.teachingProjection).toBeDefined()
+    const parsedCompletedToday = learnTodayTeachingProjectionSchema.parse(completedToday!.teachingProjection)
+    if (parsedCompletedToday.status !== 'available') throw new Error('Expected available Today T1 completed projection')
+    expect(parsedCompletedToday.surfaces.find(s => s.role === 'explanation_body')?.t1Attribution).toEqual(expectedPublicT1)
+    expect(parsedCompletedToday.claims.find(c => c.order === 4)?.t1Attribution).toEqual(expectedPublicT1)
+
+    await t1Only.t.run(async (ctx) => {
+      await ctx.db.patch(t1ClaimId, { t1AttributionDigest: undefined })
+    })
+    const completedTampered = await t1Only.owner.query(api.learnV2Journey.getSessionCandidate, {
+      learningVoidId: t1Only.ids.voidId,
+      studySessionId: t1Only.ids.sessionId,
+    })
+    expect(completedTampered?.content).toBeNull()
+    expect(completedTampered?.teachingProjection).toBeUndefined()
+    expect(completedTampered?.teachingPhaseD).toBeUndefined()
+  })
+
+  test('Stage A Round 2 P1-2 & P2-1: sessions without teach_back emit stages.teach_back not_applicable (even unsealed or activeTestOpen) and projectThread stays fail-closed on Phase D records when default-off', async () => {
+    setFlags({ hasEpochs: true, phaseDAdmission: true, phaseDCanvasAdmission: true, responses: false })
+
+    // Seed a Phase D session with NO teach_back_prompt, NO teach_back_guide, and NO teach_back slot,
+    // keeping verificationReceipt cryptographically aligned with the 9 remaining blocks & claims.
+    const noTb = await seedSharedPhaseDGraph({ sessionStatus: 'ready' })
+    await noTb.t.run(async (ctx) => {
+      await ctx.db.delete(noTb.ids.slotIds.teach_back)
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', noTb.ids.contentId))
+        .take(16)
+      for (const block of blocks) {
+        if (block.surfaceRole === 'teach_back_prompt' || block.surfaceRole === 'teach_back_guide') {
+          await ctx.db.delete(block._id)
+        }
+      }
+      const claims = await ctx.db.query('sessionContentClaims')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', noTb.ids.contentId))
+        .take(32)
+      for (const claim of claims) {
+        if (claim.order === 9 || claim.order === 10) {
+          const supports = await ctx.db.query('learnClaimSupports')
+            .withIndex('by_userId_and_sessionContentClaimId', q =>
+              q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentClaimId', claim._id))
+            .take(8)
+          for (const sup of supports) await ctx.db.delete(sup._id)
+          await ctx.db.delete(claim._id)
+        }
+      }
+      const content = (await ctx.db.get(noTb.ids.contentId))!
+      const receipt = content.verificationReceipt!
+      const receiptBase = {
+        version: receipt.version,
+        verifierVersion: receipt.verifierVersion,
+        verifierModel: receipt.verifierModel,
+        verifierRequestDigest: receipt.verifierRequestDigest,
+        verifierResponseId: receipt.verifierResponseId,
+        verifiedAt: receipt.verifiedAt,
+        entailmentPairCount: 9,
+        surfaceVerdictCount: 9,
+        retrievalTargetVerified: receipt.retrievalTargetVerified,
+        remediationChangeVerified: receipt.remediationChangeVerified,
+      }
+      await ctx.db.patch(noTb.ids.contentId, {
+        verificationReceipt: {
+          ...receiptBase,
+          receiptDigest: sha256LearnDigest({
+            ...receiptBase,
+            surfaceManifestDigest: content.surfaceManifestDigest,
+          }),
+        },
+      })
+    })
+
+    // 1. Ready state (applicationSealed === false): Today & Canvas both emit teach_back: not_applicable!
+    const readyToday = await noTb.owner.query(api.learnV2Journey.getSessionCandidate, {
+      learningVoidId: noTb.ids.voidId,
+      studySessionId: noTb.ids.sessionId,
+    })
+    expect(readyToday?.teachingProjection).toBeDefined()
+    const parsedReadyToday = learnTodayTeachingProjectionSchema.parse(readyToday!.teachingProjection)
+    if (parsedReadyToday.status !== 'available') throw new Error('Expected available Today ready projection without teach_back')
+    expect(parsedReadyToday.stageState.applicationSealed).toBe(false)
+    expect(parsedReadyToday.stageState.stages.teach_back).toEqual({ status: 'not_applicable' })
+
+    const attach = await noTb.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+      studySessionId: noTb.ids.sessionId,
+      expectedSessionRevision: 1,
+      idempotencyKey: 'd12-round2-notb-attach',
+    })
+    expect(attach.kind).toBe('attached')
+    if (attach.kind !== 'attached') throw new Error('Expected Canvas attach without teach_back')
+    const readyCanvas = await noTb.owner.query(api.learnAdaptiveCanvas.getCanvas, {
+      threadId: attach.threadId,
+    })
+    expect(readyCanvas?.status).toBe('ready')
+    expect(readyCanvas?.teachingProjection).toBeDefined()
+    const parsedReadyCanvas = learnCanvasTeachingProjectionSchema.parse(readyCanvas!.teachingProjection)
+    if (parsedReadyCanvas.status !== 'available') throw new Error('Expected available Canvas ready projection without teach_back')
+    expect(parsedReadyCanvas.stageState.applicationSealed).toBe(false)
+    expect(parsedReadyCanvas.stageState.stages.teach_back).toEqual({ status: 'not_applicable' })
+
+    // 2. Started / in_progress state (applicationSealed === false): Today & Canvas still emit teach_back: not_applicable!
+    await noTb.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: noTb.ids.sessionId,
+      expectedSessionRevision: 1,
+      expectedContentRevision: 1,
+      idempotencyKey: 'd12-round2-notb-start',
+    })
+    await noTb.t.run(async (ctx) => {
+      const act = (await ctx.db.query('learningThreadActivities')
+        .withIndex('by_userId_and_activityId', q => q.eq('userId', OWNER.tokenIdentifier).eq('activityId', attach.activityId))
+        .unique())!
+      await ctx.db.patch(act._id, { status: 'started' })
+    })
+    const [inProgToday, inProgCanvas] = await Promise.all([
+      noTb.owner.query(api.learnV2Journey.getSessionCandidate, {
+        learningVoidId: noTb.ids.voidId,
+        studySessionId: noTb.ids.sessionId,
+      }),
+      noTb.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId: attach.threadId }),
+    ])
+    const parsedInProgToday = learnTodayTeachingProjectionSchema.parse(inProgToday!.teachingProjection)
+    const parsedInProgCanvas = learnCanvasTeachingProjectionSchema.parse(inProgCanvas!.teachingProjection)
+    if (parsedInProgToday.status !== 'available' || parsedInProgCanvas.status !== 'available') {
+      throw new Error('Expected available in_progress projections without teach_back')
+    }
+    expect(parsedInProgToday.stageState.applicationSealed).toBe(false)
+    expect(parsedInProgToday.stageState.stages.teach_back).toEqual({ status: 'not_applicable' })
+    expect(parsedInProgCanvas.stageState.applicationSealed).toBe(false)
+    expect(parsedInProgCanvas.stageState.stages.teach_back).toEqual({ status: 'not_applicable' })
+
+    // 3. Even when activeTestOpen === true, absent teach_back stays not_applicable (never withheld_test_open or awaiting_application_seal)!
+    const activeTestProjection = await noTb.t.run(async (ctx) => {
+      const [ownerDoc, session, plan, learningVoid, blueprint, objective, content] = await Promise.all([
+        ctx.db.get(noTb.ids.userId),
+        ctx.db.get(noTb.ids.sessionId),
+        ctx.db.get(noTb.ids.studyPlanRevisionId),
+        ctx.db.get(noTb.ids.voidId),
+        ctx.db.get(noTb.ids.blueprintRevisionId),
+        ctx.db.get(noTb.ids.targetObjectiveId),
+        ctx.db.get(noTb.ids.contentId),
+      ])
+      const loaded = await loadPhaseDSessionProjectionForOwner(ctx, OWNER.tokenIdentifier, {
+        flow: 'canvas',
+        owner: ownerDoc!,
+        session: session!,
+        plan: plan!,
+        learningVoid: learningVoid!,
+        blueprint: blueprint!,
+        objective: objective!,
+        content: content!,
+      })
+      if (!loaded) return null
+      const syntheticTestOpen = {
+        ...loaded,
+        surfaces: [],
+        withheldSurfaces: loaded.withheldSurfaces.filter(
+          w => w.role !== 'teach_back_prompt' && w.role !== 'teach_back_guide',
+        ),
+        claims: [],
+        formativeStage: {
+          ...loaded.formativeStage,
+          activeTestOpen: true,
+        },
+      }
+      return {
+        today: buildTodayTeachingProjection(syntheticTestOpen, { studySessionId: session!._id, sessionStatus: session!.status }),
+        canvas: buildCanvasTeachingProjection(syntheticTestOpen, { threadId: attach.threadId, activityId: attach.activityId, sessionStatus: session!.status }),
+      }
+    })
+    expect(activeTestProjection?.today?.stageState.stages.teach_back).toEqual({ status: 'not_applicable' })
+    expect(activeTestProjection?.today?.stageState.stages.practice.status).toBe('withheld_test_open')
+    expect(activeTestProjection?.canvas?.stageState.stages.teach_back).toEqual({ status: 'not_applicable' })
+    expect(activeTestProjection?.canvas?.stageState.stages.practice.status).toBe('withheld_test_open')
+
+    // 4. P2-1 check: when Phase D runtime is default-off, getThread STILL fails closed on a prospective Phase D factual thread!
+    setFlags({ hasEpochs: false, approvedEpochs: [], phaseDAdmission: false, phaseDCanvasAdmission: false, responses: false })
+    const threadWhenOff = await noTb.owner.query(api.learnAdaptive.getThread, { threadId: attach.threadId })
+    expect(threadWhenOff).toBeNull()
   })
 })

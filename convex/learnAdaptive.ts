@@ -1475,7 +1475,15 @@ async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learnin
   const activity = thread.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
   if (activity && (activity.userId !== userId || activity.threadId !== thread._id
     || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' }))) return null
-  if (activity?.activityClass === 'factual' && activity.sessionContentId) {
+  if (
+    activity?.activityClass === 'factual'
+    && activity.sessionContentId
+    && (
+      isPhaseDTeachingRuntimeActive()
+      || activity.teachingExecutionRef !== undefined
+      || activity.generationInputs.generatorVersion === 'learn-v2.session-content-generator.v2'
+    )
+  ) {
     const content = await ctx.db.get(activity.sessionContentId)
     const session = content && content.userId === userId ? await getLearnSession(ctx, content.studySessionId) : null
     if (content && session && session.userId === userId && shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content)) {

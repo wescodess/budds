@@ -14,6 +14,7 @@ import {
   type LearnTeachingSurfaceRole,
   type LearnV2FormativeStage,
 } from '../../shared/learn-v2-formative'
+import { sha256LearnDigest } from '../../shared/learn-v2-learner-brief'
 import {
   LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
   LEARN_V2_SURFACE_REGISTRY,
@@ -25,6 +26,7 @@ import { learnWorkloadTreatmentValidator } from '../../shared/learn-v2-schedulin
 import {
   LEARN_V2_TEACHING_API_VERSION,
   learnCanvasTeachingProjectionSchema,
+  learnPublicT1AttributionSchema,
   learnTodayTeachingProjectionSchema,
   type LearnCanvasTeachingProjection,
   type LearnTodayTeachingProjection,
@@ -195,6 +197,11 @@ export function shouldFailClosedOnPhaseDRecord(
   return false
 }
 
+export type PhaseDPublicT1Attribution = {
+  canonicalLocator: string
+  attributionLabel: string
+}
+
 export type PhaseDProjectedSurface = {
   surfaceId: string
   role: LearnTeachingSurfaceRole
@@ -205,6 +212,7 @@ export type PhaseDProjectedSurface = {
   releaseBoundary: Doc<'sessionContentBlocks'>['releaseBoundary']
   provenanceTier: 'T0_accepted_evidence' | 'T1_fetched_attributed' | 'T2_illustrative_synthesis'
   provenanceLabel: 'source_checked' | 'fetched_attributed' | 'not_source_checked'
+  t1Attribution: PhaseDPublicT1Attribution | null
   richContentVersion: typeof LEARN_RICH_CONTENT_VERSION
   body: LearnRichContentBody
   plainText: string
@@ -227,6 +235,7 @@ export type PhaseDPublicClaim = {
   evidenceGroup: 'primary' | 'retrieval'
   targetObjectiveId: Id<'learnObjectives'>
   sourceCount: number
+  t1Attribution: PhaseDPublicT1Attribution | null
   surfaceRoles: LearnTeachingSurfaceRole[]
 }
 
@@ -496,6 +505,62 @@ function guideRoleForStage(stage: LearnV2FormativeStage): LearnTeachingSurfaceRo
   return 'teach_back_guide'
 }
 
+type ParsedBlockT1Attribution = {
+  publicAttribution: PhaseDPublicT1Attribution
+  digest: string
+}
+
+function parseBlockT1Attribution(
+  block: Doc<'sessionContentBlocks'> | undefined,
+): ParsedBlockT1Attribution | null {
+  if (!block?.bindingManifestJson) return null
+  let parsedJson: unknown
+  try {
+    parsedJson = JSON.parse(block.bindingManifestJson)
+  }
+  catch {
+    return null
+  }
+  if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+    return null
+  }
+  const rawT1 = (parsedJson as Record<string, unknown>).t1Attribution
+  if (!rawT1 || typeof rawT1 !== 'object' || Array.isArray(rawT1)) {
+    return null
+  }
+  const record = rawT1 as Record<string, unknown>
+  const publicParsed = learnPublicT1AttributionSchema.safeParse({
+    canonicalLocator: record.canonicalLocator,
+    attributionLabel: record.attributionLabel,
+  })
+  if (!publicParsed.success) {
+    return null
+  }
+  return {
+    publicAttribution: publicParsed.data,
+    digest: sha256LearnDigest(rawT1),
+  }
+}
+
+function resolveReleasedT1ClaimAttribution(
+  claimOrder: number,
+  t1AttributionDigest: string | undefined,
+  rolesByOrder: ReadonlyMap<number, LearnTeachingSurfaceRole[]>,
+  parsedT1ByRole: ReadonlyMap<LearnTeachingSurfaceRole, ParsedBlockT1Attribution>,
+): PhaseDPublicT1Attribution | null {
+  if (typeof t1AttributionDigest !== 'string' || t1AttributionDigest.length === 0) {
+    return null
+  }
+  const referencingRoles = rolesByOrder.get(claimOrder) ?? []
+  for (const role of referencingRoles) {
+    const parsed = parsedT1ByRole.get(role)
+    if (parsed && parsed.digest === t1AttributionDigest) {
+      return parsed.publicAttribution
+    }
+  }
+  return null
+}
+
 function buildSurfaceRolesByClaimOrder(
   surfaces: readonly Pick<PhaseDProjectedSurface, 'role' | 'claimOrders'>[],
 ): Map<number, LearnTeachingSurfaceRole[]> {
@@ -515,9 +580,10 @@ async function resolveReleasedSourceSnapshotIds(
   userId: string,
   contentId: Id<'sessionContent'>,
   releasedClaimOrders: ReadonlySet<number>,
+  preloadedClaims?: readonly Doc<'sessionContentClaims'>[],
 ): Promise<Id<'learnSourceSnapshots'>[] | null> {
   if (releasedClaimOrders.size === 0) return []
-  const claims = await ctx.db.query('sessionContentClaims')
+  const claims = preloadedClaims ?? await ctx.db.query('sessionContentClaims')
     .withIndex('by_userId_and_sessionContentId_and_order', q =>
       q.eq('userId', userId).eq('sessionContentId', contentId))
     .take(MAX_SESSION_CLAIMS_READ + 1)
@@ -718,6 +784,16 @@ function buildStageDeliveryStateForTeachingApi(
     const slot = slotByStage.get(stage)
     const promptRole = promptRoleForStage(stage)
     const guideRole = guideRoleForStage(stage)
+    const hasStage = Boolean(
+      slot
+      || releasedRoles.has(promptRole)
+      || releasedRoles.has(guideRole)
+      || withheldRoles.has(promptRole)
+      || withheldRoles.has(guideRole),
+    )
+    if (stage !== 'retrieval' && !hasStage) {
+      return { status: 'not_applicable' }
+    }
     if (activeTestOpen) {
       return {
         status: 'withheld_test_open',
@@ -800,7 +876,12 @@ function buildSharedTeachingApiBase(
     releaseBoundary: surface.releaseBoundary,
     provenanceTier: surface.provenanceTier,
     provenanceLabel: surface.provenanceLabel,
-    t1Attribution: null,
+    t1Attribution: surface.t1Attribution
+      ? {
+          canonicalLocator: surface.t1Attribution.canonicalLocator,
+          attributionLabel: surface.t1Attribution.attributionLabel,
+        }
+      : null,
     richContentVersion: LEARN_RICH_CONTENT_VERSION,
     body: surface.body,
     plainText: learnRichContentToPlainText(surface.body),
@@ -819,7 +900,12 @@ function buildSharedTeachingApiBase(
       evidenceGroup: claim.evidenceGroup,
       targetObjectiveId: claim.targetObjectiveId,
       sourceCount: claim.sourceCount,
-      t1Attribution: null,
+      t1Attribution: claim.t1Attribution
+        ? {
+            canonicalLocator: claim.t1Attribution.canonicalLocator,
+            attributionLabel: claim.t1Attribution.attributionLabel,
+          }
+        : null,
     }))
   const retrievalState = projection.retrievalState.status === 'selected'
     ? { status: 'selected' as const, targetObjectiveId: projection.retrievalState.targetObjectiveId }
@@ -956,24 +1042,58 @@ export async function loadPhaseDSessionProjectionForOwner(
     })
     if (!readyProjection) return null
 
-    const surfaces: PhaseDProjectedSurface[] = readyProjection.surfaces.map(surface => ({
-      surfaceId: surface.surfaceId,
-      role: surface.role,
-      path: surface.path,
-      targetObjectiveId: surface.targetObjectiveId,
-      caseRole: surface.caseRole,
-      ...(surface.caseAlias ? { caseAlias: surface.caseAlias } : {}),
-      releaseBoundary: surface.releaseBoundary,
-      provenanceTier: surface.provenanceTier,
-      provenanceLabel: surface.provenanceLabel,
-      richContentVersion: LEARN_RICH_CONTENT_VERSION,
-      body: surface.body,
-      plainText: surface.plainText,
-      claimOrders: [...surface.claimOrders],
-      comparisonGuide: surface.comparisonGuide,
-      fadedPracticePrompt: surface.fadedPracticePrompt ?? null,
-      fadedPracticeGuide: surface.fadedPracticeGuide ?? null,
-    }))
+    const needsT1BlockAttribution = readyProjection.surfaces.some(surface => surface.provenanceTier === 'T1_fetched_attributed')
+      || readyProjection.claims.some(claim => claim.provenanceTier === 'T1_fetched_attributed')
+    const blockByRole = new Map<LearnTeachingSurfaceRole, Doc<'sessionContentBlocks'>>()
+    if (needsT1BlockAttribution) {
+      const rawBlocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', userId).eq('sessionContentId', content._id))
+        .take(MAX_SESSION_BLOCKS_READ + 1)
+      if (rawBlocks.length === 0 || rawBlocks.length > MAX_SESSION_BLOCKS_READ) return null
+      const roleCounts = new Map<LearnTeachingSurfaceRole, number>()
+      for (const block of rawBlocks) {
+        if (block.surfaceRole) {
+          roleCounts.set(block.surfaceRole, (roleCounts.get(block.surfaceRole) ?? 0) + 1)
+        }
+      }
+      for (const block of rawBlocks) {
+        if (block.surfaceRole && roleCounts.get(block.surfaceRole) === 1) {
+          blockByRole.set(block.surfaceRole, block)
+        }
+      }
+    }
+
+    const parsedT1ByRole = new Map<LearnTeachingSurfaceRole, ParsedBlockT1Attribution>()
+    const surfaces: PhaseDProjectedSurface[] = []
+    for (const surface of readyProjection.surfaces) {
+      let t1Attribution: PhaseDPublicT1Attribution | null = null
+      if (surface.provenanceTier === 'T1_fetched_attributed') {
+        const parsedT1 = parseBlockT1Attribution(blockByRole.get(surface.role))
+        if (!parsedT1) return null
+        parsedT1ByRole.set(surface.role, parsedT1)
+        t1Attribution = parsedT1.publicAttribution
+      }
+      surfaces.push({
+        surfaceId: surface.surfaceId,
+        role: surface.role,
+        path: surface.path,
+        targetObjectiveId: surface.targetObjectiveId,
+        caseRole: surface.caseRole,
+        ...(surface.caseAlias ? { caseAlias: surface.caseAlias } : {}),
+        releaseBoundary: surface.releaseBoundary,
+        provenanceTier: surface.provenanceTier,
+        provenanceLabel: surface.provenanceLabel,
+        t1Attribution,
+        richContentVersion: LEARN_RICH_CONTENT_VERSION,
+        body: surface.body,
+        plainText: surface.plainText,
+        claimOrders: [...surface.claimOrders],
+        comparisonGuide: surface.comparisonGuide,
+        fadedPracticePrompt: surface.fadedPracticePrompt ?? null,
+        fadedPracticeGuide: surface.fadedPracticeGuide ?? null,
+      })
+    }
     const releasedRoles = new Set(surfaces.map(surface => surface.role))
     const rolesByOrder = buildSurfaceRolesByClaimOrder(surfaces)
     const releasedOrderSet = new Set(rolesByOrder.keys())
@@ -984,16 +1104,37 @@ export async function loadPhaseDSessionProjectionForOwner(
       if (support.sourceSnapshotId) set.add(String(support.sourceSnapshotId))
       supportsByClaimId.set(key, set)
     }
-    const claims: PhaseDPublicClaim[] = readyProjection.claims.map(claim => ({
-      order: claim.order,
-      claim: claim.claim,
-      provenanceTier: claim.provenanceTier ?? 'T0_accepted_evidence',
-      evidenceGroup: claim.evidenceGroup ?? 'primary',
-      targetObjectiveId: claim.targetObjectiveId ?? session.primaryObjectiveId,
-      sourceCount: supportsByClaimId.get(String(claim._id))?.size ?? 0,
-      surfaceRoles: rolesByOrder.get(claim.order) ?? [],
-    }))
-    const releasedSourceSnapshotIds = await resolveReleasedSourceSnapshotIds(ctx, userId, content._id, releasedOrderSet)
+    const claims: PhaseDPublicClaim[] = []
+    for (const claim of readyProjection.claims) {
+      const provenanceTier = claim.provenanceTier ?? 'T0_accepted_evidence'
+      let t1Attribution: PhaseDPublicT1Attribution | null = null
+      if (provenanceTier === 'T1_fetched_attributed') {
+        t1Attribution = resolveReleasedT1ClaimAttribution(
+          claim.order,
+          claim.t1AttributionDigest,
+          rolesByOrder,
+          parsedT1ByRole,
+        )
+        if (!t1Attribution) return null
+      }
+      claims.push({
+        order: claim.order,
+        claim: claim.claim,
+        provenanceTier,
+        evidenceGroup: claim.evidenceGroup ?? 'primary',
+        targetObjectiveId: claim.targetObjectiveId ?? session.primaryObjectiveId,
+        sourceCount: supportsByClaimId.get(String(claim._id))?.size ?? 0,
+        t1Attribution,
+        surfaceRoles: rolesByOrder.get(claim.order) ?? [],
+      })
+    }
+    const releasedSourceSnapshotIds = await resolveReleasedSourceSnapshotIds(
+      ctx,
+      userId,
+      content._id,
+      releasedOrderSet,
+      readyProjection.claims,
+    )
     if (releasedSourceSnapshotIds === null) return null
     const formativeSlots = await loadCanonicalFormativeSlotsForSession(ctx, userId, {
       session,
@@ -1067,16 +1208,31 @@ export async function loadPhaseDSessionProjectionForOwner(
     return null
   }
 
+  const roleCounts = new Map<LearnTeachingSurfaceRole, number>()
+  for (const block of rawBlocks) {
+    if (block.surfaceRole) {
+      roleCounts.set(block.surfaceRole, (roleCounts.get(block.surfaceRole) ?? 0) + 1)
+    }
+  }
   const blockByRole = new Map<LearnTeachingSurfaceRole, Doc<'sessionContentBlocks'>>()
   for (const block of rawBlocks) {
-    if (block.surfaceRole && !blockByRole.has(block.surfaceRole)) {
+    if (block.surfaceRole && roleCounts.get(block.surfaceRole) === 1) {
       blockByRole.set(block.surfaceRole, block)
     }
   }
 
-  const surfaces: PhaseDProjectedSurface[] = stageState.surfaces.map((surface) => {
+  const parsedT1ByRole = new Map<LearnTeachingSurfaceRole, ParsedBlockT1Attribution>()
+  const surfaces: PhaseDProjectedSurface[] = []
+  for (const surface of stageState.surfaces) {
     const sourceBlock = blockByRole.get(surface.role)
-    return {
+    let t1Attribution: PhaseDPublicT1Attribution | null = null
+    if (surface.provenanceTier === 'T1_fetched_attributed') {
+      const parsedT1 = parseBlockT1Attribution(sourceBlock)
+      if (!parsedT1) return null
+      parsedT1ByRole.set(surface.role, parsedT1)
+      t1Attribution = parsedT1.publicAttribution
+    }
+    surfaces.push({
       surfaceId: surface.surfaceId,
       role: surface.role,
       path: sourceBlock?.surfacePath ?? LEARN_V2_SURFACE_REGISTRY[surface.role].path,
@@ -1086,6 +1242,7 @@ export async function loadPhaseDSessionProjectionForOwner(
       releaseBoundary: surface.releaseBoundary,
       provenanceTier: surface.provenanceTier,
       provenanceLabel: surface.provenanceLabel,
+      t1Attribution,
       richContentVersion: surface.richContentVersion,
       body: surface.body as LearnRichContentBody,
       plainText: surface.plainText,
@@ -1093,23 +1250,57 @@ export async function loadPhaseDSessionProjectionForOwner(
       comparisonGuide: surface.comparisonGuide,
       fadedPracticePrompt: surface.fadedPracticePrompt,
       fadedPracticeGuide: surface.fadedPracticeGuide,
-    }
-  })
+    })
+  }
 
   const releasedRoles = new Set(surfaces.map(surface => surface.role))
   const rolesByOrder = buildSurfaceRolesByClaimOrder(surfaces)
   const releasedOrderSet = new Set(rolesByOrder.keys())
-  const claims: PhaseDPublicClaim[] = stageState.claims.map(claim => ({
-    order: claim.order,
-    claim: claim.claim,
-    provenanceTier: claim.provenanceTier,
-    evidenceGroup: claim.evidenceGroup,
-    targetObjectiveId: claim.targetObjectiveId,
-    sourceCount: claim.sourceCount,
-    surfaceRoles: rolesByOrder.get(claim.order) ?? [],
-  }))
+  const hasT1Claim = stageState.claims.some(claim => claim.provenanceTier === 'T1_fetched_attributed')
+  let preloadedClaims: Doc<'sessionContentClaims'>[] | undefined
+  const t1DigestByClaimOrder = new Map<number, string | undefined>()
+  if (hasT1Claim) {
+    const rawClaims = await ctx.db.query('sessionContentClaims')
+      .withIndex('by_userId_and_sessionContentId_and_order', q =>
+        q.eq('userId', userId).eq('sessionContentId', content._id))
+      .take(MAX_SESSION_CLAIMS_READ + 1)
+    if (rawClaims.length > MAX_SESSION_CLAIMS_READ) return null
+    preloadedClaims = rawClaims
+    for (const rawClaim of rawClaims) {
+      t1DigestByClaimOrder.set(rawClaim.order, rawClaim.t1AttributionDigest)
+    }
+  }
+  const claims: PhaseDPublicClaim[] = []
+  for (const claim of stageState.claims) {
+    let t1Attribution: PhaseDPublicT1Attribution | null = null
+    if (claim.provenanceTier === 'T1_fetched_attributed') {
+      t1Attribution = resolveReleasedT1ClaimAttribution(
+        claim.order,
+        t1DigestByClaimOrder.get(claim.order),
+        rolesByOrder,
+        parsedT1ByRole,
+      )
+      if (!t1Attribution) return null
+    }
+    claims.push({
+      order: claim.order,
+      claim: claim.claim,
+      provenanceTier: claim.provenanceTier,
+      evidenceGroup: claim.evidenceGroup,
+      targetObjectiveId: claim.targetObjectiveId,
+      sourceCount: claim.sourceCount,
+      t1Attribution,
+      surfaceRoles: rolesByOrder.get(claim.order) ?? [],
+    })
+  }
 
-  const releasedSourceSnapshotIds = await resolveReleasedSourceSnapshotIds(ctx, userId, content._id, releasedOrderSet)
+  const releasedSourceSnapshotIds = await resolveReleasedSourceSnapshotIds(
+    ctx,
+    userId,
+    content._id,
+    releasedOrderSet,
+    preloadedClaims,
+  )
   if (releasedSourceSnapshotIds === null) return null
 
   const formativeSlots = await loadCanonicalFormativeSlotsForSession(ctx, userId, {
