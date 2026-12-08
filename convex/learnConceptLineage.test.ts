@@ -23,8 +23,13 @@ import {
   resolveApprovedConceptMappingInTx,
 } from './lib/learnConceptIdentity'
 import {
+  bindCommittedBlueprintConceptLineageInTx,
   computeObjectiveSubjectDigest,
+  inheritConceptMappingsForClonedObjectiveInTx,
   linkCanonicalAssessedResultForContributionInTx,
+  linkVerifiedCalibrationConceptObservationsInTx,
+  syncConvertedContributionConceptLineageInTx,
+  syncRecordedContributionConceptLineageInTx,
 } from './lib/learnConceptLineage'
 import { loadContributionSource } from './learnAdaptive'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
@@ -2169,6 +2174,977 @@ describe('Phase E4 Concept Lineage — Blueprint Clone, Commit, Draft Replacemen
     expect(offCheck.mappings).toHaveLength(0)
     expect(offCheck.obs).toHaveLength(0)
     expect(offCheck.deps).toHaveLength(0)
+  })
+
+  test('10. active mappings, invalidation, calibration, contribution sync, and canonical dedup survive 45+ preceding historical terminal rows', async () => {
+    capabilityFlags.conceptIdentity = true
+    const f = await setupBlueprintFixture({
+      blueprintStatus: 'map_review',
+      voidStatus: 'map_review',
+    })
+
+    const concept = await f.t.run(ctx =>
+      seedConceptAndCapability(ctx, OWNER.tokenIdentifier, {
+        label: 'Bounded History Concept',
+        definition: 'Concept behind extensive revoked/rejected history.',
+        operation: 'Apply bounded-history rule',
+        depth: 'working',
+        learningVoidId: f.learningVoidId,
+      }),
+    )
+
+    // Seed 45 preceding revoked/rejected rows on objective[0] and blueprintRevisionId BEFORE the active approved row
+    const seededHistory = await f.t.run(async (ctx) => {
+      for (let i = 0; i < 45; i++) {
+        const state = i % 2 === 0 ? 'revoked' : 'rejected'
+        const authority = state === 'revoked' ? 'system_invalidation' : 'learner_rejection'
+        await ctx.db.insert('learnConceptMappings', {
+          userId: OWNER.tokenIdentifier,
+          policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+          subjectKind: 'blueprint_objective',
+          subjectKey: `objective:${f.objectiveIds[0]!}`,
+          subjectRevision: 1,
+          subjectDigest: DIGEST_SUBJECT,
+          learningVoidId: f.learningVoidId,
+          blueprintRevisionId: f.blueprintRevisionId,
+          objectiveId: f.objectiveIds[0]!,
+          conceptId: concept.conceptId,
+          conceptRevision: 1,
+          capabilityId: concept.capabilityId,
+          capabilityDemandDigest: concept.demandDigest,
+          relation: 'exact',
+          state,
+          authority,
+          mappingRevision: 1,
+          mappingEpoch: 1,
+          coveredCriterionKeys: ['system-boundary', 'equation-setup'],
+          lastEventSequence: 1,
+          createdAt: NOW - 50_000 + i,
+          updatedAt: NOW - 50_000 + i,
+        })
+      }
+
+      // Also seed an obsolete live mapping on the blueprintRevisionId behind the 45 terminal rows
+      const obsoleteLiveId = await ctx.db.insert('learnConceptMappings', {
+        userId: OWNER.tokenIdentifier,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        subjectKind: 'blueprint_objective',
+        subjectKey: 'objective:obsolete-removed-draft-obj',
+        subjectRevision: 1,
+        subjectDigest: DIGEST_SUBJECT,
+        learningVoidId: f.learningVoidId,
+        blueprintRevisionId: f.blueprintRevisionId,
+        conceptId: concept.conceptId,
+        conceptRevision: 1,
+        capabilityId: concept.capabilityId,
+        capabilityDemandDigest: concept.demandDigest,
+        relation: 'exact',
+        state: 'approved',
+        authority: 'learner_approval',
+        equivalenceBasis: 'Obsolete draft mapping behind terminal rows.',
+        mappingRevision: 1,
+        mappingEpoch: 1,
+        coveredCriterionKeys: ['system-boundary', 'equation-setup'],
+        lastEventSequence: 1,
+        createdAt: NOW - 10,
+        updatedAt: NOW - 10,
+      })
+      return { obsoleteLiveId }
+    })
+
+    // Approve the live exact mapping AFTER the 45 historical terminal rows
+    const liveApproved = await f.owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${f.objectiveIds[0]!}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: f.objectiveIds[0]!,
+      conceptId: concept.conceptId,
+      capabilityId: concept.capabilityId,
+      relation: 'exact',
+      coveredCriterionKeys: ['system-boundary', 'equation-setup'],
+      equivalenceBasis: 'Active exact mapping after 45 terminal rows.',
+      idempotencyKey: 'hist-live-approve-1',
+    })
+    if (liveApproved.status !== 'ok') throw new Error('Expected ok')
+
+    // 10A. bindCommittedBlueprintConceptLineageInTx finds and revokes obsolete live row behind 45 terminal rows
+    const bindRes = await f.t.run(ctx =>
+      bindCommittedBlueprintConceptLineageInTx(ctx, OWNER.tokenIdentifier, {
+        blueprintRevisionId: f.blueprintRevisionId,
+        committedObjectiveIds: f.objectiveIds,
+        objectiveCount: f.objectiveIds.length,
+        maxCriteriaCount: 2,
+        now: NOW + 100,
+      }),
+    )
+    expect(bindRes.invalidatedCount).toBe(1)
+    const afterBind = await f.t.run(async ctx => ({
+      obsolete: await ctx.db.get(seededHistory.obsoleteLiveId),
+      live: await ctx.db.get(liveApproved.receipt.mappingId),
+    }))
+    expect(afterBind.obsolete?.state).toBe('revoked')
+    expect(afterBind.live?.state).toBe('approved')
+
+    // 10B. forkBlueprintDraft still inherits the live approved exact mapping behind 45 terminal rows
+    const forked = await f.owner.mutation(api.learnV2Lifecycle.forkBlueprintDraft, {
+      blueprintRevisionId: f.blueprintRevisionId,
+      expectedRecordRevision: 1,
+      expectedVoidRevision: 2,
+      idempotencyKey: 'hist-fork-1',
+    })
+    const forkedCheck = await f.t.run(async (ctx) => {
+      const clonedObjs = await ctx.db
+        .query('learnObjectives')
+        .withIndex('by_userId_and_blueprintRevisionId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('blueprintRevisionId', forked._id),
+        )
+        .collect()
+      const clonedObj0 = clonedObjs.find(o => o.stableKey === 'objective-1')!
+      const inherited = await ctx.db
+        .query('learnConceptMappings')
+        .withIndex('by_userId_and_subjectKey_and_state', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('subjectKey', `objective:${clonedObj0._id}`).eq('state', 'approved'),
+        )
+        .collect()
+      return { clonedObj0, inherited }
+    })
+    expect(forkedCheck.inherited).toHaveLength(1)
+    expect(forkedCheck.inherited[0]?.authority).toBe('clone_inheritance')
+
+    // 10C. linkVerifiedCalibrationConceptObservationsInTx still finds and admits behind 45 terminal rows
+    const calCheck = await f.t.run(async (ctx) => {
+      const objective = (await ctx.db.get(f.objectiveIds[0]!))!
+      const sub = await seedVerifiedCalibrationSubmission(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: f.learningVoidId,
+        blueprintRevisionId: f.blueprintRevisionId,
+        objectiveId: f.objectiveIds[0]!,
+        sourceSnapshotId: f.sourceSnapshotId,
+        depth: 'working',
+        idSuffix: 'hist-cal',
+      })
+      const jobId = await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier,
+        type: 'calibration_scoring',
+        status: 'running',
+        learningVoidId: f.learningVoidId,
+        blueprintRevisionId: f.blueprintRevisionId,
+        submissionId: sub.submissionId,
+        assessmentOpportunityId: sub.opportunityId,
+        idempotencyKey: 'hist-cal-job',
+        revision: 1,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+      const attemptId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: f.blueprintRevisionId,
+        objectiveId: f.objectiveIds[0]!,
+        kind: 'calibration',
+        attemptedAt: NOW,
+        idempotencyKey: 'hist-cal-attempt-1',
+        serverScorePercent: 95,
+        confidence: 4,
+        usedHint: false,
+        usedReveal: false,
+        rubricVersion: 'learn-v2.assessment.v1',
+      })
+      const job = (await ctx.db.get(jobId))!
+      const excerpt = (await ctx.db.get(f.sourceExcerptId))!
+      const snapshot = (await ctx.db.get(f.sourceSnapshotId))!
+      return await linkVerifiedCalibrationConceptObservationsInTx(ctx, OWNER.tokenIdentifier, {
+        learningVoidId: f.learningVoidId,
+        blueprintRevisionId: f.blueprintRevisionId,
+        objective,
+        attemptId,
+        serverScorePercent: 95,
+        confidence: 4,
+        scoringJob: job,
+        sourceSnapshotIds: [snapshot._id],
+        contentRevisionPins: [{
+          sourceSnapshotId: String(snapshot._id),
+          sourceExcerptId: String(excerpt._id),
+          locator: excerpt.locator,
+          revision: snapshot.revision,
+          recordRevision: snapshot.recordRevision ?? 1,
+          sourceRevision: snapshot.sourceRevision ?? null,
+          evidenceContentHash: DIGEST_INPUT,
+        }],
+        now: NOW + 200,
+      })
+    })
+    expect(calCheck.linkedObservationIds).toHaveLength(1)
+
+    // 10D. replaceDraftMap invalidates ALL live mappings behind 45 terminal rows (including >32 live rows across batches)
+    await f.t.run(async (ctx) => {
+      for (let i = 0; i < 36; i++) {
+        await ctx.db.insert('learnConceptMappings', {
+          userId: OWNER.tokenIdentifier,
+          policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+          subjectKind: 'blueprint_objective',
+          subjectKey: `objective:${forkedCheck.clonedObj0._id}:extra-${i}`,
+          subjectRevision: 1,
+          subjectDigest: DIGEST_SUBJECT,
+          learningVoidId: f.learningVoidId,
+          blueprintRevisionId: forked._id,
+          objectiveId: forkedCheck.clonedObj0._id,
+          conceptId: concept.conceptId,
+          conceptRevision: 1,
+          capabilityId: concept.capabilityId,
+          capabilityDemandDigest: concept.demandDigest,
+          relation: 'exact',
+          state: 'suggested',
+          authority: 'model_suggestion',
+          modelSuggestion: {
+            modelVersion: 'mapper.v1',
+            policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+            inputDigest: DIGEST_INPUT,
+            definitionDigest: concept.definitionDigest,
+            demandDigest: concept.demandDigest,
+            confidence: 0.7,
+          },
+          mappingRevision: 1,
+          mappingEpoch: 1,
+          coveredCriterionKeys: ['system-boundary'],
+          lastEventSequence: 1,
+          createdAt: NOW + 300 + i,
+          updatedAt: NOW + 300 + i,
+        })
+      }
+    })
+
+    const forkedSnapshot = await f.t.run(ctx =>
+      ctx.db
+        .query('learnSourceSnapshots')
+        .withIndex('by_userId_and_blueprintRevisionId', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('blueprintRevisionId', forked._id),
+        )
+        .first(),
+    )
+    await f.owner.mutation(api.learnV2MapCalibration.replaceDraftMap, {
+      blueprintRevisionId: forked._id,
+      expectedRecordRevision: 1,
+      expectedVoidRevision: 3,
+      idempotencyKey: 'hist-replace-draft',
+      candidate: buildMapEditCandidate(forkedSnapshot!._id, [
+        'advanced', 'working', 'working', 'working', 'working', 'working',
+      ]),
+    })
+
+    const remainingLiveOnFork = await f.t.run(ctx =>
+      ctx.db
+        .query('learnConceptMappings')
+        .withIndex('by_userId_and_blueprintRevisionId', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('blueprintRevisionId', forked._id),
+        )
+        .filter(q =>
+          q.or(
+            q.eq(q.field('state'), 'suggested'),
+            q.eq(q.field('state'), 'approved'),
+            q.eq(q.field('state'), 'disputed'),
+          ),
+        )
+        .collect(),
+    )
+    expect(remainingLiveOnFork).toHaveLength(0)
+
+    // 10E. syncConvertedContributionConceptLineageInTx and canonical dedup survive 40+ preceding terminal rows
+    await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+    const threadRes = await f.owner.mutation(api.learnAdaptiveDrafts.createThreadDraft, {
+      need: 'Check history bounds on contributions',
+      outcome: 'Verify live rows found',
+      intent: 'understand',
+      availableTime: '15',
+      sourceScope: { kind: 'none' },
+      idempotencyKey: 'hist-thread-0001',
+    })
+    if (threadRes.kind !== 'created') throw new Error('Expected thread')
+    await f.owner.mutation(api.learnAdaptiveClarifications.prepareInitialDecision, {
+      threadId: threadRes.thread.id,
+      expectedRevision: 1,
+      idempotencyKey: 'hist-decision-0001',
+    })
+    await f.owner.mutation(api.learnAdaptiveRecovery.continueDraft, {
+      threadId: threadRes.thread.id,
+      expectedRevision: 2,
+      idempotencyKey: 'hist-continue-0001',
+    })
+
+    const contribCheck = await f.t.run(async (ctx) => {
+      const thread = (await ctx.db.get(threadRes.thread.id))!
+      const contribId = await ctx.db.insert('learningThreadContributions', {
+        userId: OWNER.tokenIdentifier,
+        threadId: thread._id,
+        sourceFeature: 'chat',
+        sourceIdentity: 'msg-hist-1',
+        sourceRevision: 'rev-1',
+        contributionKind: 'context',
+        provenanceVersion: 'learn-adaptive.contribution.v1',
+        provenanceKey: 'chat:msg-hist-1:rev-1',
+        classification: 'non_factual',
+        idempotencyKeyHash: DIGEST_INPUT,
+        requestFingerprint: DIGEST_SUBJECT,
+        metadata: { role: 'background' },
+        sourceStatus: 'available',
+        createdAt: NOW,
+      })
+
+      // 45 preceding terminal contribution mappings on threadId + subjectKey
+      for (let i = 0; i < 45; i++) {
+        await ctx.db.insert('learnConceptMappings', {
+          userId: OWNER.tokenIdentifier,
+          policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+          subjectKind: 'cross_feature_contribution',
+          subjectKey: `contribution:${contribId}`,
+          subjectRevision: 1,
+          subjectDigest: DIGEST_SUBJECT,
+          threadId: thread._id,
+          contributionId: contribId,
+          conceptId: concept.conceptId,
+          conceptRevision: 1,
+          capabilityId: concept.capabilityId,
+          capabilityDemandDigest: concept.demandDigest,
+          relation: 'exact',
+          state: 'revoked',
+          authority: 'system_invalidation',
+          mappingRevision: 1,
+          mappingEpoch: 1,
+          coveredCriterionKeys: ['system-boundary'],
+          lastEventSequence: 1,
+          createdAt: NOW - 40_000 + i,
+          updatedAt: NOW - 40_000 + i,
+        })
+      }
+
+      // Live contribution mapping after 45 revoked rows
+      await ctx.db.insert('learnConceptMappings', {
+        userId: OWNER.tokenIdentifier,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        subjectKind: 'cross_feature_contribution',
+        subjectKey: `contribution:${contribId}`,
+        subjectRevision: 1,
+        subjectDigest: DIGEST_SUBJECT,
+        threadId: thread._id,
+        contributionId: contribId,
+        conceptId: concept.conceptId,
+        conceptRevision: 1,
+        capabilityId: concept.capabilityId,
+        capabilityDemandDigest: concept.demandDigest,
+        relation: 'exact',
+        state: 'approved',
+        authority: 'learner_approval',
+        equivalenceBasis: 'Live contribution mapping behind 45 revoked rows.',
+        mappingRevision: 1,
+        mappingEpoch: 1,
+        coveredCriterionKeys: ['system-boundary'],
+        lastEventSequence: 1,
+        createdAt: NOW + 1,
+        updatedAt: NOW + 1,
+      })
+
+      const contribution = (await ctx.db.get(contribId))!
+      const syncRes = await syncConvertedContributionConceptLineageInTx(ctx, OWNER.tokenIdentifier, {
+        contribution,
+        thread,
+        now: NOW + 500,
+      })
+
+      // Seed 25 invalidated/withdrawn observation links BEFORE an admitted canonical observation
+      const sub = await seedVerifiedCalibrationSubmission(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: f.learningVoidId,
+        blueprintRevisionId: f.blueprintRevisionId,
+        objectiveId: f.objectiveIds[0]!,
+        sourceSnapshotId: f.sourceSnapshotId,
+        depth: 'working',
+        idSuffix: 'hist-dedup',
+      })
+      const targetKey = buildConceptTargetKey(concept.conceptId, concept.capabilityId)
+      for (let i = 0; i < 25; i++) {
+        await ctx.db.insert('learnConceptObservationLinks', {
+          userId: OWNER.tokenIdentifier,
+          policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+          conceptId: concept.conceptId,
+          conceptRevision: 1,
+          capabilityId: concept.capabilityId,
+          capabilityDemandDigest: concept.demandDigest,
+          targetKey,
+          mappingId: liveApproved.receipt.mappingId,
+          mappingRevision: 1,
+          mappingEpoch: 1,
+          useKind: 'knowledge',
+          status: i % 2 === 0 ? 'invalidated' : 'withdrawn',
+          submissionId: sub.submissionId,
+          componentKey: 'hist:component-1',
+          componentRosterSize: 2,
+          passed: true,
+          heldOutMeasurement: false,
+          knowledgeResetEpoch: 1,
+          supportResetEpoch: 1,
+          acceptedAt: NOW - 1000 + i,
+          availableAt: NOW - 1000 + i,
+          createdAt: NOW - 1000 + i,
+          invalidatedAt: NOW - 500 + i,
+          invalidationReason: 'historical_test_row',
+        })
+      }
+
+      const firstAdmit = await linkCanonicalAssessedResultForContributionInTx(ctx, OWNER.tokenIdentifier, {
+        contributionId: contribId,
+        mappingId: liveApproved.receipt.mappingId,
+        submissionId: sub.submissionId,
+        componentKey: 'hist:component-1',
+        componentRosterSize: 2,
+        useKind: 'knowledge',
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: true,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+        now: NOW + 600,
+      })
+      const secondDedup = await linkCanonicalAssessedResultForContributionInTx(ctx, OWNER.tokenIdentifier, {
+        contributionId: contribId,
+        mappingId: liveApproved.receipt.mappingId,
+        submissionId: sub.submissionId,
+        componentKey: 'hist:component-1',
+        componentRosterSize: 2,
+        useKind: 'knowledge',
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: true,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+        now: NOW + 700,
+      })
+      return { syncRes, firstAdmit, secondDedup }
+    })
+
+    expect(contribCheck.syncRes.contextMappingCount).toBe(1)
+    expect(contribCheck.syncRes.knowledgeObservationCount).toBe(0)
+    expect(contribCheck.firstAdmit.status).toBe('admitted')
+    expect(contribCheck.secondDedup.status).toBe('deduplicated')
+    expect(contribCheck.secondDedup.observationLinkId).toBe(contribCheck.firstAdmit.observationLinkId)
+  })
+
+  test('11. standalone Adaptive thread referencing a Void evidenceSnapshotId propagates learningVoidId to source_excerpt deps, stamps hasConceptRecords, and deleteVoidFoundation cleans up both', async () => {
+    capabilityFlags.conceptIdentity = true
+    const f = await setupBlueprintFixture({
+      blueprintStatus: 'map_review',
+      voidStatus: 'map_review',
+    })
+    await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+
+    // Create a standalone Adaptive thread (thread.learningVoidId === undefined)
+    const threadRes = await f.owner.mutation(api.learnAdaptiveDrafts.createThreadDraft, {
+      need: 'Standalone thread referencing Void evidence',
+      outcome: 'Verify Void deletion removes both snapshot and excerpt dependencies',
+      intent: 'understand',
+      availableTime: '15',
+      sourceScope: { kind: 'none' },
+      idempotencyKey: 'void-prop-thread-1',
+    })
+    if (threadRes.kind !== 'created') throw new Error('Expected standalone thread')
+
+    const setup = await f.t.run(async (ctx) => {
+      const thread = (await ctx.db.get(threadRes.thread.id))!
+      expect(thread.learningVoidId).toBeUndefined()
+
+      // Ensure learningVoid.hasConceptRecords starts unset/false
+      await ctx.db.patch(f.learningVoidId, { hasConceptRecords: undefined })
+
+      const concept = await seedConceptAndCapability(ctx, OWNER.tokenIdentifier, {
+        label: 'Standalone Void Evidence Concept',
+        definition: 'Concept tagged on standalone thread contribution with Void snapshot.',
+        operation: 'Track Void evidence lineage',
+        depth: 'working',
+        // No learningVoidId on concept/mapping; Void comes solely from evidenceSnapshotId!
+      })
+
+      const contribId = await ctx.db.insert('learningThreadContributions', {
+        userId: OWNER.tokenIdentifier,
+        threadId: thread._id,
+        sourceFeature: 'documents',
+        sourceIdentity: 'doc-void-1',
+        sourceRevision: 'rev-1',
+        contributionKind: 'context',
+        provenanceVersion: 'learn-adaptive.contribution.v1',
+        provenanceKey: 'documents:doc-void-1:rev-1',
+        classification: 'non_factual',
+        sourceStatus: 'available',
+        evidenceSnapshotId: f.sourceSnapshotId,
+        idempotencyKeyHash: DIGEST_INPUT,
+        requestFingerprint: DIGEST_SUBJECT,
+        metadata: { role: 'background' },
+        createdAt: NOW,
+      })
+
+      const mappingId = await ctx.db.insert('learnConceptMappings', {
+        userId: OWNER.tokenIdentifier,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        subjectKind: 'cross_feature_contribution',
+        subjectKey: `contribution:${contribId}`,
+        subjectRevision: 1,
+        subjectDigest: DIGEST_SUBJECT,
+        threadId: thread._id,
+        contributionId: contribId,
+        conceptId: concept.conceptId,
+        conceptRevision: 1,
+        capabilityId: concept.capabilityId,
+        capabilityDemandDigest: concept.demandDigest,
+        relation: 'exact',
+        state: 'approved',
+        authority: 'learner_approval',
+        equivalenceBasis: 'Standalone thread context mapping.',
+        mappingRevision: 1,
+        mappingEpoch: 1,
+        coveredCriterionKeys: ['system-boundary'],
+        lastEventSequence: 1,
+        createdAt: NOW,
+        updatedAt: NOW,
+      })
+
+      const synced = await syncRecordedContributionConceptLineageInTx(ctx, OWNER.tokenIdentifier, {
+        contributionId: contribId,
+        threadId: thread._id,
+        learningVoidId: undefined,
+        evidenceSnapshotId: f.sourceSnapshotId,
+        now: NOW + 100,
+      })
+
+      const voidAfterSync = await ctx.db.get(f.learningVoidId)
+      const depsBeforeDelete = await ctx.db
+        .query('learnConceptDependencies')
+        .withIndex('by_userId_and_mappingId', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('mappingId', mappingId),
+        )
+        .collect()
+      return { synced, voidAfterSync, depsBeforeDelete, mappingId }
+    })
+
+    expect(setup.synced.attachedDependencies).toBe(1)
+    expect(setup.voidAfterSync?.hasConceptRecords).toBe(true)
+
+    const snapshotDep = setup.depsBeforeDelete.find(d => d.dependencyKind === 'source_snapshot')
+    const excerptDep = setup.depsBeforeDelete.find(d => d.dependencyKind === 'source_excerpt')
+    expect(snapshotDep?.learningVoidId).toBe(f.learningVoidId)
+    expect(excerptDep?.learningVoidId).toBe(f.learningVoidId)
+
+    // Simulate rollback before deleting the Void — hasConceptRecords ensures Void deletion still cleans up BOTH deps!
+    capabilityFlags.conceptIdentity = false
+    await f.t.mutation(internal.learnV2Retention.deleteFolderFoundation, {
+      userId: OWNER.tokenIdentifier,
+      folderId: f.folderId,
+    })
+    await f.t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    const depsAfterDelete = await f.t.run(ctx =>
+      ctx.db
+        .query('learnConceptDependencies')
+        .withIndex('by_userId_and_mappingId', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('mappingId', setup.mappingId),
+        )
+        .collect(),
+    )
+    expect(depsAfterDelete).toHaveLength(0)
+  })
+
+  test('12. linkCanonicalAssessedResultForContributionInTx validates eligibility BEFORE deduplication and attaches live excerpt for contribution.evidenceSnapshotId', async () => {
+    capabilityFlags.conceptIdentity = true
+    const f = await setupBlueprintFixture({
+      blueprintStatus: 'accepted',
+      voidStatus: 'calibration',
+    })
+    await f.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+
+    const threadRes = await f.owner.mutation(api.learnAdaptiveDrafts.createThreadDraft, {
+      need: 'Validate eligibility order and excerpt attachment',
+      outcome: 'Verify excluded results never deduplicate',
+      intent: 'understand',
+      availableTime: '15',
+      sourceScope: { kind: 'none' },
+      idempotencyKey: 'elig-order-thread-1',
+    })
+    if (threadRes.kind !== 'created') throw new Error('Expected thread')
+
+    const concept = await f.t.run(ctx =>
+      seedConceptAndCapability(ctx, OWNER.tokenIdentifier, {
+        label: 'Eligibility Order Concept',
+        definition: 'Verifies eligibility runs before canonical dedup.',
+        operation: 'Verify eligibility ordering',
+        depth: 'working',
+        learningVoidId: f.learningVoidId,
+      }),
+    )
+
+    const approved = await f.owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${f.objectiveIds[0]!}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: f.objectiveIds[0]!,
+      conceptId: concept.conceptId,
+      capabilityId: concept.capabilityId,
+      relation: 'exact',
+      coveredCriterionKeys: ['system-boundary', 'equation-setup'],
+      equivalenceBasis: 'Approved exact mapping for eligibility ordering test.',
+      idempotencyKey: 'elig-order-approve-1',
+    })
+    if (approved.status !== 'ok') throw new Error('Expected ok')
+
+    // Also create a suggested mapping and a narrower approved mapping for the same (conceptId, capabilityId)
+    const suggested = await f.owner.mutation(api.learnConcepts.proposeConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${f.objectiveIds[1]!}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: f.objectiveIds[1]!,
+      conceptId: concept.conceptId,
+      capabilityId: concept.capabilityId,
+      relation: 'exact',
+      coveredCriterionKeys: ['system-boundary', 'equation-setup'],
+      modelSuggestion: {
+        modelVersion: 'mapper.v1',
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        inputDigest: DIGEST_INPUT,
+        definitionDigest: concept.definitionDigest,
+        demandDigest: concept.demandDigest,
+        confidence: 0.9,
+      },
+      idempotencyKey: 'elig-order-suggest-1',
+    })
+    if (suggested.status !== 'ok') throw new Error('Expected ok')
+
+    const narrower = await f.owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${f.objectiveIds[2]!}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: f.objectiveIds[2]!,
+      conceptId: concept.conceptId,
+      capabilityId: concept.capabilityId,
+      relation: 'narrower',
+      coveredCriterionKeys: ['system-boundary'],
+      equivalenceBasis: 'Narrower relation.',
+      idempotencyKey: 'elig-order-narrower-1',
+    })
+    if (narrower.status !== 'ok') throw new Error('Expected ok')
+
+    const check = await f.t.run(async (ctx) => {
+      const sub = await seedVerifiedCalibrationSubmission(ctx, {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: f.learningVoidId,
+        blueprintRevisionId: f.blueprintRevisionId,
+        objectiveId: f.objectiveIds[0]!,
+        sourceSnapshotId: f.sourceSnapshotId,
+        depth: 'working',
+        idSuffix: 'elig-order',
+      })
+
+      const contribId = await ctx.db.insert('learningThreadContributions', {
+        userId: OWNER.tokenIdentifier,
+        threadId: threadRes.thread.id,
+        sourceFeature: 'documents',
+        sourceIdentity: 'doc-elig-1',
+        sourceRevision: 'rev-1',
+        contributionKind: 'context',
+        provenanceVersion: 'learn-adaptive.contribution.v1',
+        provenanceKey: 'documents:doc-elig-1:rev-1',
+        classification: 'non_factual',
+        sourceStatus: 'available',
+        evidenceSnapshotId: f.sourceSnapshotId,
+        idempotencyKeyHash: DIGEST_INPUT,
+        requestFingerprint: DIGEST_SUBJECT,
+        metadata: { role: 'background' },
+        createdAt: NOW,
+      })
+
+      // 12A. Admit initial canonical observation WITHOUT passing sourceExcerptIds — must auto-attach live excerpt!
+      const admitted = await linkCanonicalAssessedResultForContributionInTx(ctx, OWNER.tokenIdentifier, {
+        contributionId: contribId,
+        mappingId: approved.receipt.mappingId,
+        submissionId: sub.submissionId,
+        componentKey: 'elig:component-1',
+        componentRosterSize: 2,
+        useKind: 'knowledge',
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: true,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+        now: NOW + 100,
+      })
+
+      const excerptAfterAdmit = await ctx.db.get(f.sourceExcerptId)
+      const obsDeps = admitted.observationLinkId
+        ? await ctx.db
+            .query('learnConceptDependencies')
+            .withIndex('by_userId_and_sourceExcerptId_and_invalidatedAt', q =>
+              q.eq('userId', OWNER.tokenIdentifier)
+                .eq('sourceExcerptId', f.sourceExcerptId)
+                .eq('invalidatedAt', undefined),
+            )
+            .collect()
+        : []
+
+      // 12B. Calling again with disqualified pins (unassisted: false / t0Backed: false) MUST exclude, NEVER deduplicate
+      const assistedCall = await linkCanonicalAssessedResultForContributionInTx(ctx, OWNER.tokenIdentifier, {
+        contributionId: contribId,
+        mappingId: approved.receipt.mappingId,
+        submissionId: sub.submissionId,
+        componentKey: 'elig:component-1',
+        componentRosterSize: 2,
+        useKind: 'knowledge',
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: true,
+        unassisted: false,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+        now: NOW + 200,
+      })
+
+      const suggestedCall = await linkCanonicalAssessedResultForContributionInTx(ctx, OWNER.tokenIdentifier, {
+        contributionId: contribId,
+        mappingId: suggested.receipt.mappingId,
+        submissionId: sub.submissionId,
+        componentKey: 'elig:component-1',
+        componentRosterSize: 2,
+        useKind: 'knowledge',
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: true,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+        now: NOW + 300,
+      })
+
+      const narrowerCall = await linkCanonicalAssessedResultForContributionInTx(ctx, OWNER.tokenIdentifier, {
+        contributionId: contribId,
+        mappingId: narrower.receipt.mappingId,
+        submissionId: sub.submissionId,
+        componentKey: 'elig:component-1',
+        componentRosterSize: 2,
+        useKind: 'knowledge',
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: true,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+        now: NOW + 400,
+      })
+
+      // Now dispute then revoke the approved mapping and verify calls return excluded (not deduplicated)
+      await ctx.db.patch(approved.receipt.mappingId, { state: 'disputed' })
+      const disputedCall = await linkCanonicalAssessedResultForContributionInTx(ctx, OWNER.tokenIdentifier, {
+        contributionId: contribId,
+        mappingId: approved.receipt.mappingId,
+        submissionId: sub.submissionId,
+        componentKey: 'elig:component-1',
+        componentRosterSize: 2,
+        useKind: 'knowledge',
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: true,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+        now: NOW + 500,
+      })
+
+      await ctx.db.patch(approved.receipt.mappingId, { state: 'revoked' })
+      const revokedCall = await linkCanonicalAssessedResultForContributionInTx(ctx, OWNER.tokenIdentifier, {
+        contributionId: contribId,
+        mappingId: approved.receipt.mappingId,
+        submissionId: sub.submissionId,
+        componentKey: 'elig:component-1',
+        componentRosterSize: 2,
+        useKind: 'knowledge',
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: NOW,
+        availableAt: NOW,
+        assessedCapability: true,
+        t0Backed: true,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+        now: NOW + 600,
+      })
+
+      return {
+        admitted,
+        excerptAfterAdmit,
+        obsDeps,
+        assistedCall,
+        suggestedCall,
+        narrowerCall,
+        disputedCall,
+        revokedCall,
+      }
+    })
+
+    expect(check.admitted.status).toBe('admitted')
+    expect(check.excerptAfterAdmit?.hasPhaseEDependencies).toBe(true)
+    expect(check.obsDeps.some(d => d.observationLinkId === check.admitted.observationLinkId)).toBe(true)
+
+    expect(check.assistedCall).toMatchObject({ status: 'excluded', reasonCode: 'assisted_excluded', observationLinkId: null })
+    expect(check.suggestedCall).toMatchObject({ status: 'excluded', reasonCode: 'mapping_not_approved', observationLinkId: null })
+    expect(check.narrowerCall).toMatchObject({ status: 'excluded', reasonCode: 'mapping_not_exact', observationLinkId: null })
+    expect(check.disputedCall).toMatchObject({ status: 'excluded', reasonCode: 'mapping_disputed', observationLinkId: null })
+    expect(check.revokedCall).toMatchObject({ status: 'excluded', reasonCode: 'mapping_revoked', observationLinkId: null })
+  })
+
+  test('13. clone inheritance deduplicates duplicate (conceptId, capabilityId) targets across subjectKeys and blocks inheritance when coverage changes', async () => {
+    capabilityFlags.conceptIdentity = true
+    const f = await setupBlueprintFixture({
+      blueprintStatus: 'map_review',
+      voidStatus: 'map_review',
+    })
+
+    const concept = await f.t.run(ctx =>
+      seedConceptAndCapability(ctx, OWNER.tokenIdentifier, {
+        label: 'Clone Dedup & Coverage Concept',
+        definition: 'Verifies targetKey deduplication and coverage guard.',
+        operation: 'Check clone dedup & coverage',
+        depth: 'working',
+        learningVoidId: f.learningVoidId,
+      }),
+    )
+
+    // Approve two exact mappings for the SAME sourceObjectiveId & (conceptId, capabilityId) under two distinct subjectKeys
+    const approvedPrimary = await f.owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${f.objectiveIds[0]!}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: f.objectiveIds[0]!,
+      conceptId: concept.conceptId,
+      capabilityId: concept.capabilityId,
+      relation: 'exact',
+      coveredCriterionKeys: ['system-boundary', 'equation-setup'],
+      equivalenceBasis: 'Primary exact mapping.',
+      idempotencyKey: 'dedup-clone-primary',
+    })
+    if (approvedPrimary.status !== 'ok') throw new Error('Expected ok')
+
+    const approvedAlias = await f.owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${f.objectiveIds[0]!}:alias`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: f.objectiveIds[0]!,
+      conceptId: concept.conceptId,
+      capabilityId: concept.capabilityId,
+      relation: 'exact',
+      coveredCriterionKeys: ['system-boundary', 'equation-setup'],
+      equivalenceBasis: 'Duplicate targetKey under distinct subjectKey.',
+      idempotencyKey: 'dedup-clone-alias',
+    })
+    if (approvedAlias.status !== 'ok') throw new Error('Expected ok')
+
+    const check = await f.t.run(async (ctx) => {
+      const sourceBp = (await ctx.db.get(f.blueprintRevisionId))!
+      const sourceObj = (await ctx.db.get(f.objectiveIds[0]!))!
+
+      const targetBp1Id = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: OWNER.tokenIdentifier,
+        blueprintId: sourceBp.blueprintId,
+        learningVoidId: f.learningVoidId,
+        revision: 2,
+        recordRevision: 1,
+        status: 'draft',
+        createdAt: NOW + 1000,
+        updatedAt: NOW + 1000,
+      })
+      const targetSameCoverageId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: targetBp1Id,
+        stableKey: sourceObj.stableKey,
+        order: sourceObj.order,
+        title: sourceObj.title,
+        capability: sourceObj.capability,
+        depth: sourceObj.depth,
+        coverage: sourceObj.coverage,
+        assessmentContract: sourceObj.assessmentContract,
+        sourceClonedFromObjectiveId: sourceObj._id,
+      })
+      const targetSameObj = (await ctx.db.get(targetSameCoverageId))!
+
+      // 13A. Duplicate (conceptId, capabilityId) across distinct subjectKeys inherits ONCE and counts duplicate in skippedCount
+      const dedupResult = await inheritConceptMappingsForClonedObjectiveInTx(ctx, OWNER.tokenIdentifier, {
+        sourceObjective: sourceObj,
+        targetObjective: targetSameObj,
+        targetBlueprintRecordRevision: 1,
+        learningVoidId: f.learningVoidId,
+        now: NOW + 1000,
+      })
+
+      // 13B. Changed coverage ('strong' -> 'partial') blocks inheritance completely
+      const targetChangedCoverageId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: targetBp1Id,
+        stableKey: 'objective-coverage-changed',
+        order: 99,
+        title: sourceObj.title,
+        capability: sourceObj.capability,
+        depth: sourceObj.depth,
+        coverage: 'partial',
+        assessmentContract: sourceObj.assessmentContract,
+        sourceClonedFromObjectiveId: sourceObj._id,
+      })
+      const targetChangedObj = (await ctx.db.get(targetChangedCoverageId))!
+      const coverageBlocked = await inheritConceptMappingsForClonedObjectiveInTx(ctx, OWNER.tokenIdentifier, {
+        sourceObjective: sourceObj,
+        targetObjective: targetChangedObj,
+        targetBlueprintRecordRevision: 1,
+        learningVoidId: f.learningVoidId,
+        now: NOW + 1001,
+      })
+
+      return { dedupResult, coverageBlocked }
+    })
+
+    expect(check.dedupResult.inheritedMappingIds).toHaveLength(1)
+    expect(check.dedupResult.skippedCount).toBe(1)
+
+    expect(check.coverageBlocked.inheritedMappingIds).toHaveLength(0)
+    expect(check.coverageBlocked.skippedCount).toBe(2)
   })
 })
 

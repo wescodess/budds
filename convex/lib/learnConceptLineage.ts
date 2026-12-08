@@ -5,6 +5,8 @@ import {
 import {
   LEARN_CONCEPT_IDENTITY_LIMITS,
   LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+  qualifiesConceptObservation,
+  type LearnConceptMappingState,
 } from '../../shared/learn-concept-identity'
 import { LEARN_V2_BLUEPRINT_LIMITS } from '../../shared/learn-v2-blueprint'
 import { LearnAccessError, LearnInputValidationError } from '../../shared/learn-v2-errors'
@@ -21,10 +23,32 @@ import {
   type LinkConceptObservationResult,
 } from './learnConceptIdentity'
 
-const LIVE_MAPPING_STATES = new Set(['suggested', 'approved', 'disputed'])
+const LIVE_MAPPING_STATES = new Set<LearnConceptMappingState>(['suggested', 'approved', 'disputed'])
+const LIVE_MAPPING_STATE_LIST = ['suggested', 'approved', 'disputed'] as const
+const INVALIDATION_QUERY_BATCH_SIZE = 32
 
 export function isConceptIdentityLineageEnabled(): boolean {
   return HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity
+}
+
+async function loadMappingsBySubjectKeyAndStatesInTx(
+  ctx: MutationCtx,
+  userId: string,
+  subjectKey: string,
+  states: readonly LearnConceptMappingState[],
+): Promise<Doc<'learnConceptMappings'>[]> {
+  const perStateLimit = LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject + 1
+  const results: Doc<'learnConceptMappings'>[] = []
+  for (const state of states) {
+    const rows = await ctx.db
+      .query('learnConceptMappings')
+      .withIndex('by_userId_and_subjectKey_and_state', q =>
+        q.eq('userId', userId).eq('subjectKey', subjectKey).eq('state', state),
+      )
+      .take(perStateLimit)
+    results.push(...rows)
+  }
+  return results
 }
 
 function canonicalValue(value: unknown): unknown {
@@ -95,6 +119,12 @@ async function stampSourceAndExcerptDependenciesInTx(
     now: number
   },
 ): Promise<void> {
+  const snapshotVoidIds = new Map<string, Id<'learningVoids'>>()
+  const resolvedVoidIds = new Map<string, Id<'learningVoids'>>()
+  if (input.learningVoidId) {
+    resolvedVoidIds.set(String(input.learningVoidId), input.learningVoidId)
+  }
+
   const seenSnapshots = new Set<string>()
   for (const sourceSnapshotId of input.sourceSnapshotIds) {
     const key = String(sourceSnapshotId)
@@ -102,14 +132,15 @@ async function stampSourceAndExcerptDependenciesInTx(
     seenSnapshots.add(key)
     const snapshot = await ctx.db.get(sourceSnapshotId)
     if (!snapshot || snapshot.userId !== userId) continue
+    snapshotVoidIds.set(String(snapshot._id), snapshot.learningVoidId)
+    const effectiveVoidId = input.learningVoidId ?? snapshot.learningVoidId
+    resolvedVoidIds.set(String(effectiveVoidId), effectiveVoidId)
     await ctx.db.insert('learnConceptDependencies', {
       userId,
       conceptId: input.conceptId,
       mappingId: input.mappingId,
       ...(input.observationLinkId ? { observationLinkId: input.observationLinkId } : {}),
-      ...(input.learningVoidId ?? snapshot.learningVoidId
-        ? { learningVoidId: input.learningVoidId ?? snapshot.learningVoidId }
-        : {}),
+      learningVoidId: effectiveVoidId,
       dependencyKind: 'source_snapshot',
       sourceSnapshotId: snapshot._id,
       pinnedRevision: input.pinnedRevision,
@@ -127,12 +158,23 @@ async function stampSourceAndExcerptDependenciesInTx(
     seenExcerpts.add(key)
     const excerpt = await ctx.db.get(sourceExcerptId)
     if (!excerpt || excerpt.userId !== userId) continue
+    let effectiveVoidId = input.learningVoidId ?? snapshotVoidIds.get(String(excerpt.sourceSnapshotId))
+    if (!effectiveVoidId) {
+      const parentSnapshot = await ctx.db.get(excerpt.sourceSnapshotId)
+      if (parentSnapshot && parentSnapshot.userId === userId) {
+        snapshotVoidIds.set(String(parentSnapshot._id), parentSnapshot.learningVoidId)
+        effectiveVoidId = parentSnapshot.learningVoidId
+      }
+    }
+    if (effectiveVoidId) {
+      resolvedVoidIds.set(String(effectiveVoidId), effectiveVoidId)
+    }
     await ctx.db.insert('learnConceptDependencies', {
       userId,
       conceptId: input.conceptId,
       mappingId: input.mappingId,
       ...(input.observationLinkId ? { observationLinkId: input.observationLinkId } : {}),
-      ...(input.learningVoidId ? { learningVoidId: input.learningVoidId } : {}),
+      ...(effectiveVoidId ? { learningVoidId: effectiveVoidId } : {}),
       dependencyKind: 'source_excerpt',
       sourceExcerptId: excerpt._id,
       pinnedRevision: input.pinnedRevision,
@@ -140,6 +182,13 @@ async function stampSourceAndExcerptDependenciesInTx(
     })
     if (excerpt.hasPhaseEDependencies !== true) {
       await ctx.db.patch(excerpt._id, { hasPhaseEDependencies: true })
+    }
+  }
+
+  for (const voidId of resolvedVoidIds.values()) {
+    const voidRow = await ctx.db.get(voidId)
+    if (voidRow && voidRow.userId === userId && voidRow.hasConceptRecords !== true) {
+      await ctx.db.patch(voidRow._id, { hasConceptRecords: true })
     }
   }
 }
@@ -173,21 +222,36 @@ export async function inheritConceptMappingsForClonedObjectiveInTx(
     return { inheritedMappingIds: [], skippedCount: 0 }
   }
 
-  const sourceMappings = await ctx.db
-    .query('learnConceptMappings')
-    .withIndex('by_userId_and_objectiveId', q =>
-      q.eq('userId', userId).eq('objectiveId', sourceObjective._id),
-    )
-    .take(LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject * 4 + 1)
+  const [canonicalApproved, objectiveApproved] = await Promise.all([
+    loadMappingsBySubjectKeyAndStatesInTx(ctx, userId, `objective:${sourceObjective._id}`, ['approved']),
+    ctx.db
+      .query('learnConceptMappings')
+      .withIndex('by_userId_and_objectiveId', q =>
+        q.eq('userId', userId).eq('objectiveId', sourceObjective._id),
+      )
+      .filter(q =>
+        q.and(
+          q.eq(q.field('state'), 'approved'),
+          q.eq(q.field('relation'), 'exact'),
+          q.eq(q.field('subjectKind'), 'blueprint_objective'),
+        ),
+      )
+      .take(LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject * 4 + 1),
+  ])
 
-  const approvedExactMappings = sourceMappings.filter(
-    mapping =>
+  const approvedExactById = new Map<string, Doc<'learnConceptMappings'>>()
+  for (const mapping of [...canonicalApproved, ...objectiveApproved]) {
+    if (
       mapping.userId === userId
       && mapping.state === 'approved'
       && mapping.relation === 'exact'
       && mapping.subjectKind === 'blueprint_objective'
-      && mapping.objectiveId === sourceObjective._id,
-  )
+      && mapping.objectiveId === sourceObjective._id
+    ) {
+      approvedExactById.set(String(mapping._id), mapping)
+    }
+  }
+  const approvedExactMappings = [...approvedExactById.values()]
 
   if (approvedExactMappings.length === 0) {
     return { inheritedMappingIds: [], skippedCount: 0 }
@@ -198,8 +262,12 @@ export async function inheritConceptMappingsForClonedObjectiveInTx(
   const sourceDepth = sourceObjective.depth ?? 'unknown'
   const targetDepth = targetObjective.depth ?? 'unknown'
 
-  // Any semantic, capability, depth, or assessment demand change prevents clone inheritance.
-  if (sourceDepth !== targetDepth || sourceDigest !== targetDigest) {
+  // Any semantic, capability, depth, coverage, or assessment demand change prevents clone inheritance.
+  if (
+    sourceDepth !== targetDepth
+    || (sourceObjective.coverage ?? null) !== (targetObjective.coverage ?? null)
+    || sourceDigest !== targetDigest
+  ) {
     return {
       inheritedMappingIds: [],
       skippedCount: approvedExactMappings.length,
@@ -211,10 +279,17 @@ export async function inheritConceptMappingsForClonedObjectiveInTx(
   const targetContractVersion = objectiveAssessmentContractVersion(targetObjective.assessmentContract)
 
   const inheritedMappingIds: Id<'learnConceptMappings'>[] = []
+  const seenTargetKeys = new Set<string>()
   let skippedCount = 0
 
   for (const sourceMapping of approvedExactMappings) {
     if (inheritedMappingIds.length >= LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject) {
+      skippedCount++
+      continue
+    }
+
+    const targetKey = buildConceptTargetKey(sourceMapping.conceptId, sourceMapping.capabilityId)
+    if (seenTargetKeys.has(targetKey)) {
       skippedCount++
       continue
     }
@@ -269,6 +344,7 @@ export async function inheritConceptMappingsForClonedObjectiveInTx(
       }
     }
 
+    seenTargetKeys.add(targetKey)
     const idempotencyKey = `clone:${sha256LearnHex(`${userId}:${sourceMapping._id}:${targetObjective._id}`).slice(0, 48)}`
     const receipt = await inheritApprovedConceptMappingInTx(ctx, userId, {
       sourceMappingId: sourceMapping._id,
@@ -378,24 +454,41 @@ export async function bindCommittedBlueprintConceptLineageInTx(
 
   const now = input.now ?? Date.now()
   const committedSet = new Set(input.committedObjectiveIds.map(String))
-  const bound = LEARN_CONCEPT_IDENTITY_LIMITS.maxObjectivesPerBlueprint
+  // Exceeds the hard bound of live mappings possible on committed objectives (15 * 8 = 120)
+  // so every live-state batch is guaranteed to surface obsolete live rows until none remain.
+  const batchLimit = LEARN_CONCEPT_IDENTITY_LIMITS.maxObjectivesPerBlueprint
     * LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject
-    + 1
-
-  const existingMappings = await ctx.db
-    .query('learnConceptMappings')
-    .withIndex('by_userId_and_blueprintRevisionId', q =>
-      q.eq('userId', userId).eq('blueprintRevisionId', input.blueprintRevisionId),
-    )
-    .take(bound)
+    + INVALIDATION_QUERY_BATCH_SIZE
 
   let invalidatedCount = 0
-  for (const mapping of existingMappings) {
-    if (!LIVE_MAPPING_STATES.has(mapping.state)) continue
-    if (mapping.objectiveId && committedSet.has(String(mapping.objectiveId))) continue
-    if (await systemInvalidateConceptMappingInTx(ctx, userId, mapping, 'blueprint_commit_superseded', now)) {
-      invalidatedCount++
+  while (true) {
+    const liveBatch = await ctx.db
+      .query('learnConceptMappings')
+      .withIndex('by_userId_and_blueprintRevisionId', q =>
+        q.eq('userId', userId).eq('blueprintRevisionId', input.blueprintRevisionId),
+      )
+      .filter(q =>
+        q.or(
+          q.eq(q.field('state'), 'suggested'),
+          q.eq(q.field('state'), 'approved'),
+          q.eq(q.field('state'), 'disputed'),
+        ),
+      )
+      .take(batchLimit)
+
+    const obsolete = liveBatch.filter(
+      mapping => !(mapping.objectiveId && committedSet.has(String(mapping.objectiveId))),
+    )
+    if (obsolete.length === 0) break
+
+    let invalidatedInPass = 0
+    for (const mapping of obsolete) {
+      if (await systemInvalidateConceptMappingInTx(ctx, userId, mapping, 'blueprint_commit_superseded', now)) {
+        invalidatedCount++
+        invalidatedInPass++
+      }
     }
+    if (invalidatedInPass === 0) break
   }
 
   return { invalidatedCount }
@@ -430,42 +523,73 @@ export async function invalidateDraftBlueprintConceptMappingsInTx(
     )
     .take(LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives + 1)
 
-  const liveMappingsById = new Map<string, Doc<'learnConceptMappings'>>()
+  let invalidatedCount = 0
 
-  const blueprintBound = LEARN_CONCEPT_IDENTITY_LIMITS.maxObjectivesPerBlueprint
-    * LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject
-    + 1
-  const blueprintMappings = await ctx.db
-    .query('learnConceptMappings')
-    .withIndex('by_userId_and_blueprintRevisionId', q =>
-      q.eq('userId', userId).eq('blueprintRevisionId', input.blueprintRevisionId),
-    )
-    .take(blueprintBound)
-
-  for (const mapping of blueprintMappings) {
-    if (LIVE_MAPPING_STATES.has(mapping.state)) {
-      liveMappingsById.set(String(mapping._id), mapping)
-    }
-  }
-
-  for (const objective of existingObjectives) {
-    const objectiveMappings = await ctx.db
+  // Drain all live mappings indexed by blueprintRevisionId in bounded batches.
+  while (true) {
+    const liveBlueprintBatch = await ctx.db
       .query('learnConceptMappings')
-      .withIndex('by_userId_and_objectiveId', q =>
-        q.eq('userId', userId).eq('objectiveId', objective._id),
+      .withIndex('by_userId_and_blueprintRevisionId', q =>
+        q.eq('userId', userId).eq('blueprintRevisionId', input.blueprintRevisionId),
       )
-      .take(LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject * 4 + 1)
-    for (const mapping of objectiveMappings) {
-      if (LIVE_MAPPING_STATES.has(mapping.state)) {
-        liveMappingsById.set(String(mapping._id), mapping)
+      .filter(q =>
+        q.or(
+          q.eq(q.field('state'), 'suggested'),
+          q.eq(q.field('state'), 'approved'),
+          q.eq(q.field('state'), 'disputed'),
+        ),
+      )
+      .take(INVALIDATION_QUERY_BATCH_SIZE)
+
+    if (liveBlueprintBatch.length === 0) break
+    let invalidatedInPass = 0
+    for (const mapping of liveBlueprintBatch) {
+      if (await systemInvalidateConceptMappingInTx(ctx, userId, mapping, reasonCode, now)) {
+        invalidatedCount++
+        invalidatedInPass++
       }
     }
+    if (invalidatedInPass === 0) break
   }
 
-  let invalidatedCount = 0
-  for (const mapping of liveMappingsById.values()) {
-    if (await systemInvalidateConceptMappingInTx(ctx, userId, mapping, reasonCode, now)) {
-      invalidatedCount++
+  // Drain any remaining live mappings bound directly to each replaced draft objective.
+  for (const objective of existingObjectives) {
+    const canonicalLive = await loadMappingsBySubjectKeyAndStatesInTx(
+      ctx,
+      userId,
+      `objective:${objective._id}`,
+      LIVE_MAPPING_STATE_LIST,
+    )
+    for (const mapping of canonicalLive) {
+      if (await systemInvalidateConceptMappingInTx(ctx, userId, mapping, reasonCode, now)) {
+        invalidatedCount++
+      }
+    }
+
+    while (true) {
+      const liveObjectiveBatch = await ctx.db
+        .query('learnConceptMappings')
+        .withIndex('by_userId_and_objectiveId', q =>
+          q.eq('userId', userId).eq('objectiveId', objective._id),
+        )
+        .filter(q =>
+          q.or(
+            q.eq(q.field('state'), 'suggested'),
+            q.eq(q.field('state'), 'approved'),
+            q.eq(q.field('state'), 'disputed'),
+          ),
+        )
+        .take(INVALIDATION_QUERY_BATCH_SIZE)
+
+      if (liveObjectiveBatch.length === 0) break
+      let invalidatedInPass = 0
+      for (const mapping of liveObjectiveBatch) {
+        if (await systemInvalidateConceptMappingInTx(ctx, userId, mapping, reasonCode, now)) {
+          invalidatedCount++
+          invalidatedInPass++
+        }
+      }
+      if (invalidatedInPass === 0) break
     }
   }
 
@@ -650,21 +774,32 @@ export async function linkVerifiedCalibrationConceptObservationsInTx(
     }
   }
 
-  // Locate active approved exact blueprint_objective mappings for this objective.
-  const candidateMappings = await ctx.db
-    .query('learnConceptMappings')
-    .withIndex('by_userId_and_objectiveId', q =>
-      q.eq('userId', userId).eq('objectiveId', input.objective._id),
-    )
-    .take(LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject * 4 + 1)
+  // Locate active approved exact blueprint_objective mappings without truncation behind terminal rows.
+  const [canonicalApproved, objectiveApproved] = await Promise.all([
+    loadMappingsBySubjectKeyAndStatesInTx(ctx, userId, `objective:${input.objective._id}`, ['approved']),
+    ctx.db
+      .query('learnConceptMappings')
+      .withIndex('by_userId_and_objectiveId', q =>
+        q.eq('userId', userId).eq('objectiveId', input.objective._id),
+      )
+      .filter(q =>
+        q.and(
+          q.eq(q.field('state'), 'approved'),
+          q.eq(q.field('relation'), 'exact'),
+          q.eq(q.field('subjectKind'), 'blueprint_objective'),
+        ),
+      )
+      .take(LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject * 4 + 1),
+  ])
 
   const approvedExactSubjectKeys = new Set<string>()
-  for (const mapping of candidateMappings) {
+  for (const mapping of [...canonicalApproved, ...objectiveApproved]) {
     if (
       mapping.userId === userId
       && mapping.state === 'approved'
       && mapping.relation === 'exact'
       && mapping.subjectKind === 'blueprint_objective'
+      && mapping.objectiveId === input.objective._id
     ) {
       approvedExactSubjectKeys.add(mapping.subjectKey)
     }
@@ -679,6 +814,7 @@ export async function linkVerifiedCalibrationConceptObservationsInTx(
 
   const objectiveDepth = input.objective.depth ?? 'unknown'
   const linkedObservationIds: Id<'learnConceptObservationLinks'>[] = []
+  let submissionStamped = submission.hasPhaseEDependencies === true
   let lastExcludedReason: string | undefined
 
   for (const subjectKey of approvedExactSubjectKeys) {
@@ -728,8 +864,9 @@ export async function linkVerifiedCalibrationConceptObservationsInTx(
 
     if (linkResult.status === 'admitted') {
       linkedObservationIds.push(linkResult.observationLinkId)
-      if (submission.hasPhaseEDependencies !== true) {
+      if (!submissionStamped) {
         await ctx.db.patch(submission._id, { hasPhaseEDependencies: true })
+        submissionStamped = true
       }
       await stampSourceAndExcerptDependenciesInTx(ctx, userId, {
         conceptId: mapping.conceptId,
@@ -795,12 +932,12 @@ export async function syncRecordedContributionConceptLineageInTx(
   }
 
   const now = input.now ?? Date.now()
-  const mappings = await ctx.db
-    .query('learnConceptMappings')
-    .withIndex('by_userId_and_subjectKey', q =>
-      q.eq('userId', userId).eq('subjectKey', `contribution:${input.contributionId}`),
-    )
-    .take(LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject + 1)
+  const mappings = await loadMappingsBySubjectKeyAndStatesInTx(
+    ctx,
+    userId,
+    `contribution:${input.contributionId}`,
+    LIVE_MAPPING_STATE_LIST,
+  )
 
   const liveContributionMappings = mappings.filter(
     mapping =>
@@ -859,16 +996,27 @@ export async function syncConvertedContributionConceptLineageInTx(
 
   const now = input.now ?? Date.now()
   const [subjectMappings, threadMappings] = await Promise.all([
-    ctx.db
-      .query('learnConceptMappings')
-      .withIndex('by_userId_and_subjectKey', q =>
-        q.eq('userId', userId).eq('subjectKey', `contribution:${input.contribution._id}`),
-      )
-      .take(LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject + 1),
+    loadMappingsBySubjectKeyAndStatesInTx(
+      ctx,
+      userId,
+      `contribution:${input.contribution._id}`,
+      LIVE_MAPPING_STATE_LIST,
+    ),
     ctx.db
       .query('learnConceptMappings')
       .withIndex('by_userId_and_threadId', q =>
         q.eq('userId', userId).eq('threadId', input.thread._id),
+      )
+      .filter(q =>
+        q.and(
+          q.eq(q.field('contributionId'), input.contribution._id),
+          q.eq(q.field('subjectKind'), 'cross_feature_contribution'),
+          q.or(
+            q.eq(q.field('state'), 'suggested'),
+            q.eq(q.field('state'), 'approved'),
+            q.eq(q.field('state'), 'disputed'),
+          ),
+        ),
       )
       .take(LEARN_CONCEPT_IDENTITY_LIMITS.maxCapabilityLinksPerSubject * 4 + 1),
   ])
@@ -946,11 +1094,15 @@ export type LinkCanonicalAssessedResultForContributionInput = {
  * Links an assessed canonical result referenced across Adaptive contributions
  * and threads while enforcing:
  * 1. `cross_feature_contribution` tags NEVER produce assessed Knowledge observations.
- * 2. Repeated imports of one canonical `(submissionId, componentKey, targetKey, useKind)`
+ * 2. Mapping, concept/capability demand, and qualification eligibility are verified
+ *    BEFORE canonical deduplication so disqualified/revoked/disputed calls always
+ *    return `excluded`.
+ * 3. Repeated eligible imports of one canonical `(submissionId, componentKey, targetKey, useKind)`
  *    across multiple contributions or threads deduplicate to **exactly one**
  *    `learnConceptObservationLinks` row.
- * 3. Admitted links stamp `hasPhaseEDependencies: true` on `learnResponses` and
- *    any linked `learnSourceSnapshots` / `learnSourceExcerpts`.
+ * 4. Admitted links stamp `hasPhaseEDependencies: true` on `learnResponses` and
+ *    any linked `learnSourceSnapshots` / `learnSourceExcerpts` (including the live
+ *    excerpt of `contribution.evidenceSnapshotId`).
  */
 export async function linkCanonicalAssessedResultForContributionInTx(
   ctx: MutationCtx,
@@ -984,14 +1136,6 @@ export async function linkCanonicalAssessedResultForContributionInTx(
   if (!mapping || mapping.userId !== userId) {
     throw new LearnAccessError('Concept mapping not found for authenticated owner')
   }
-  if (mapping.subjectKind === 'cross_feature_contribution' && input.useKind === 'knowledge') {
-    return {
-      status: 'excluded',
-      reasonCode: 'contribution_context_only',
-      observationLinkId: null,
-      created: false,
-    }
-  }
 
   const submission = await ctx.db.get(input.submissionId)
   if (!submission || submission.userId !== userId) {
@@ -1010,25 +1154,98 @@ export async function linkCanonicalAssessedResultForContributionInTx(
     }
   }
 
+  const concept = await ctx.db.get(mapping.conceptId)
+  if (!concept || concept.userId !== userId) {
+    throw new LearnAccessError('Concept not found for authenticated owner')
+  }
+  const capability = await ctx.db.get(mapping.capabilityId)
+  if (!capability || capability.userId !== userId || capability.conceptId !== concept._id) {
+    throw new LearnAccessError('Capability contract not found for authenticated owner and concept')
+  }
+
+  if (concept.status !== 'active') {
+    return {
+      status: 'excluded',
+      reasonCode: 'concept_not_active',
+      observationLinkId: null,
+      created: false,
+    }
+  }
+  if (capability.demandDigest !== mapping.capabilityDemandDigest) {
+    return {
+      status: 'excluded',
+      reasonCode: 'capability_demand_mismatch',
+      observationLinkId: null,
+      created: false,
+    }
+  }
+
+  // Validate mapping state, relation, and qualification pins BEFORE deduplicating so
+  // disqualified, revoked, disputed, suggested, or non-exact calls always exclude.
+  if (input.useKind === 'knowledge') {
+    const qualification = qualifiesConceptObservation({
+      mappingState: mapping.state,
+      mappingRelation: mapping.relation,
+      subjectKind: mapping.subjectKind,
+      assessedCapability: input.assessedCapability,
+      t0Backed: input.t0Backed,
+      unassisted: input.unassisted,
+      serverScoredValid: input.serverScoredValid,
+      completePins: input.completePins,
+      caseClean: input.caseClean,
+      disputed: mapping.state === 'disputed',
+      revoked: mapping.state === 'revoked',
+      factualContributionOnly: false,
+      compoundTotalOnly: false,
+    })
+    if (!qualification.eligible) {
+      return {
+        status: 'excluded',
+        reasonCode: qualification.reasonCode,
+        observationLinkId: null,
+        created: false,
+      }
+    }
+    if (typeof input.passed !== 'boolean') {
+      return {
+        status: 'excluded',
+        reasonCode: 'missing_pass_fail_outcome',
+        observationLinkId: null,
+        created: false,
+      }
+    }
+  } else if (mapping.state !== 'approved') {
+    return {
+      status: 'excluded',
+      reasonCode: mapping.state === 'revoked'
+        ? 'mapping_revoked'
+        : mapping.state === 'disputed'
+          ? 'mapping_disputed'
+          : 'mapping_not_approved',
+      observationLinkId: null,
+      created: false,
+    }
+  }
+
   const normalizedComponentKey = input.componentKey.trim().replace(/\s+/gu, ' ')
   const targetKey = buildConceptTargetKey(mapping.conceptId, mapping.capabilityId)
 
   // Canonical deduplication across multiple contributions and threads by
   // `(userId, submissionId, componentKey, targetKey, useKind)`.
-  const existingLinks = await ctx.db
+  const existingCanonical = await ctx.db
     .query('learnConceptObservationLinks')
     .withIndex('by_userId_and_submissionId_and_componentKey', q =>
       q.eq('userId', userId).eq('submissionId', submission._id).eq('componentKey', normalizedComponentKey),
     )
-    .order('desc')
-    .take(16)
+    .filter(q =>
+      q.and(
+        q.eq(q.field('status'), 'admitted'),
+        q.eq(q.field('targetKey'), targetKey),
+        q.eq(q.field('useKind'), input.useKind),
+      ),
+    )
+    .first()
 
-  const existingCanonical = existingLinks.find(
-    link =>
-      link.status === 'admitted'
-      && link.targetKey === targetKey
-      && link.useKind === input.useKind,
-  )
   if (existingCanonical) {
     return {
       status: 'deduplicated',
@@ -1079,10 +1296,21 @@ export async function linkCanonicalAssessedResultForContributionInTx(
       await ctx.db.patch(submission._id, { hasPhaseEDependencies: true })
     }
     const snapshotIds: Id<'learnSourceSnapshots'>[] = [...(input.sourceSnapshotIds ?? [])]
+    const excerptIds: Id<'learnSourceExcerpts'>[] = [...(input.sourceExcerptIds ?? [])]
     if (contribution.evidenceSnapshotId) {
       snapshotIds.push(contribution.evidenceSnapshotId)
+      const contributionExcerpt = await ctx.db
+        .query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
+          q.eq('userId', userId)
+            .eq('sourceSnapshotId', contribution.evidenceSnapshotId!)
+            .eq('evidencePurgedAt', undefined),
+        )
+        .first()
+      if (contributionExcerpt) {
+        excerptIds.push(contributionExcerpt._id)
+      }
     }
-    const excerptIds: Id<'learnSourceExcerpts'>[] = [...(input.sourceExcerptIds ?? [])]
     if (snapshotIds.length > 0 || excerptIds.length > 0) {
       await stampSourceAndExcerptDependenciesInTx(ctx, userId, {
         conceptId: mapping.conceptId,
