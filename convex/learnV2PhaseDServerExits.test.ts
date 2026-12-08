@@ -71,6 +71,7 @@ import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/l
 import {
   buildPhaseDLiveComparisonHandoff,
   LEARN_V2_PHASE_D_COMPARISON_HANDOFF_VERSION,
+  OWNER_APPROVED_TODAY_BASELINE_PROTOCOL,
   PHASE_D_LIVE_EVIDENCE_UNVERIFIED_STATUS,
   type PhaseDSealedPublishedReport,
 } from './lib/learnV2PhaseDComparisonHandoff'
@@ -3596,16 +3597,48 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
       delayedLearningBenefit: PHASE_D_LIVE_EVIDENCE_UNVERIFIED_STATUS,
       realCaseEquivalence: PHASE_D_LIVE_EVIDENCE_UNVERIFIED_STATUS,
     })
-    expect(handoffToday.protocolGovernance).toMatchObject({
-      ownerProtocolReference: '#362',
-      ownerProtocolFloorsStatus: 'unapproved_pending_owner_signoff',
-      minimumSampleFloors: null,
-      liveEnrollmentAuthorized: false,
-      paidProvidersInvoked: false,
+    expect(handoffToday.protocolGovernance).toEqual({
+      baselineOperationalProtocol: {
+        ownerProtocolReference: '#362',
+        ownerDecisionReference: '#362#issuecomment-7386018386',
+        protocolDetailReference: '#362#issuecomment-6652407646',
+        approvedOn: '2026-12-03',
+        flow: 'v2_today',
+        status: 'approved_operational_protocol',
+        runtimeProtocolFrozenInCode: false,
+        approvedOperationalFloors: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL,
+      },
+      treatmentComparisonProtocol: {
+        ownerDecisionReference: '#644',
+        status: 'unapproved_pending_owner_signoff',
+        treatmentMeasurementEnrollmentDefault: 'refuse',
+        minimumSampleFloors: null,
+        comparativeEfficacyCriteriaApproved: false,
+      },
+      productionActivation: {
+        activationGateReference: '#642',
+        activationGateMet: false,
+        measurementCapabilitiesAllOffInCode: true,
+        phaseDDefaultOffInCode: true,
+        liveEnrollmentAuthorized: false,
+        paidProvidersInvoked: false,
+      },
     })
     expect(handoffToday.serverExitVerificationScope).toBe('synthetic_fixtures_only')
-    expect(handoffToday.readyToRunComparison).toBe(true)
-    expect(handoffToday.blockingReasons).toEqual(['owner_protocol_floors_unapproved'])
+    expect(handoffToday.reportInputsReady).toBe(true)
+    expect(handoffToday.readyToRunComparison).toBe(false)
+    expect(handoffToday.reportBlockingReasons).toEqual([])
+    expect(handoffToday.governanceBlockingReasons).toEqual([
+      'baseline_runtime_protocol_not_frozen',
+      'production_activation_gate_unmet',
+      'treatment_comparison_floors_unapproved',
+    ])
+    expect(handoffToday.blockingReasons).toEqual([
+      'baseline_runtime_protocol_not_frozen',
+      'production_activation_gate_unmet',
+      'treatment_comparison_floors_unapproved',
+    ])
+    expect(handoffToday.blockingReasons).not.toContain('owner_protocol_floors_unapproved')
 
     // Synthetic Phase C reports NEVER qualify as live comparison readiness!
     const syntheticHandoff = buildPhaseDLiveComparisonHandoff({
@@ -3617,7 +3650,12 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
       },
       treatment: null,
     })
+    expect(syntheticHandoff.reportInputsReady).toBe(false)
     expect(syntheticHandoff.readyToRunComparison).toBe(false)
+    expect(syntheticHandoff.reportBlockingReasons).toEqual([
+      'missing_sealed_treatment_report',
+      'synthetic_report_not_live_evidence',
+    ])
     expect(syntheticHandoff.blockingReasons).toContain('synthetic_report_not_live_evidence')
     expect(syntheticHandoff.blockingReasons).toContain('missing_sealed_treatment_report')
 
@@ -3636,7 +3674,7 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
       treatment: null,
     })).toThrow('forbids flow pooling')
 
-    // Separate v2_canvas handoff works cleanly with v2_canvas cells
+    // Separate v2_canvas handoff works cleanly with v2_canvas cells and records owner deferral
     const handoffCanvas = buildPhaseDLiveComparisonHandoff({
       flow: 'v2_canvas',
       baseline: {
@@ -3648,6 +3686,22 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
     })
     expect(handoffCanvas.flow).toBe('v2_canvas')
     expect(handoffCanvas.baseline?.metrics[0]?.checkSurface).toBe('canvas')
+    expect(handoffCanvas.protocolGovernance.baselineOperationalProtocol).toEqual({
+      ownerProtocolReference: '#362',
+      ownerDecisionReference: '#362#issuecomment-7386018386',
+      protocolDetailReference: null,
+      approvedOn: null,
+      flow: 'v2_canvas',
+      status: 'deferred_by_owner',
+      runtimeProtocolFrozenInCode: false,
+      approvedOperationalFloors: null,
+    })
+    expect(handoffCanvas.governanceBlockingReasons).toEqual([
+      'canvas_flow_deferred_by_owner',
+      'production_activation_gate_unmet',
+      'treatment_comparison_floors_unapproved',
+    ])
+    expect(handoffCanvas.readyToRunComparison).toBe(false)
 
     // Rejects any extra payload / learner prose keys via strict Zod schema!
     expect(() => buildPhaseDLiveComparisonHandoff({
@@ -3676,7 +3730,12 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
         cells: [],
       },
     })
+    expect(emptyCellsHandoff.reportInputsReady).toBe(false)
     expect(emptyCellsHandoff.readyToRunComparison).toBe(false)
+    expect(emptyCellsHandoff.reportBlockingReasons).toEqual([
+      'empty_baseline_report_cells',
+      'empty_treatment_report_cells',
+    ])
     expect(emptyCellsHandoff.blockingReasons).toContain('empty_baseline_report_cells')
     expect(emptyCellsHandoff.blockingReasons).toContain('empty_treatment_report_cells')
 
@@ -3700,7 +3759,9 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
         cells: [publishedTodayCell],
       },
     })
+    expect(partialCovHandoff.reportInputsReady).toBe(false)
     expect(partialCovHandoff.readyToRunComparison).toBe(false)
+    expect(partialCovHandoff.reportBlockingReasons).toEqual(['incomplete_baseline_source_coverage'])
     expect(partialCovHandoff.blockingReasons).toContain('incomplete_baseline_source_coverage')
 
     const staleCodeManifest = makeManifest('run-stale-code')
@@ -3723,7 +3784,12 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
         cells: [publishedTodayCell],
       },
     })
+    expect(mismatchedCodeHandoff.reportInputsReady).toBe(false)
     expect(mismatchedCodeHandoff.readyToRunComparison).toBe(false)
+    expect(mismatchedCodeHandoff.reportBlockingReasons).toEqual([
+      'baseline_code_version_unpinned',
+      'code_version_mismatch',
+    ])
     expect(mismatchedCodeHandoff.blockingReasons).toContain('baseline_code_version_unpinned')
     expect(mismatchedCodeHandoff.blockingReasons).toContain('code_version_mismatch')
   })

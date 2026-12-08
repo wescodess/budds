@@ -11,6 +11,7 @@ import type { GenerateParams, ScoringGenerateResponse } from '../../../server/ut
 import {
   buildPhaseDLiveComparisonHandoff,
   LEARN_V2_PHASE_D_COMPARISON_HANDOFF_VERSION,
+  OWNER_APPROVED_TODAY_BASELINE_PROTOCOL,
   PHASE_D_LIVE_EVIDENCE_UNVERIFIED_STATUS,
 } from '../../../convex/lib/learnV2PhaseDComparisonHandoff'
 import type { LearnTeachingEpoch } from '../../../convex/lib/learnV2TeachingEpochContract'
@@ -897,10 +898,44 @@ describe('D15 AC2/AC4/AC6: TodaySession against actual serialized D12 Convex pro
       realCaseEquivalence: PHASE_D_LIVE_EVIDENCE_UNVERIFIED_STATUS,
     })
     expect(Object.values(handoff.liveEvidenceGates)).not.toContain('passed')
-    expect(handoff.protocolGovernance.ownerProtocolReference).toBe('#362')
-    expect(handoff.protocolGovernance.ownerProtocolFloorsStatus).toBe('unapproved_pending_owner_signoff')
-    expect(handoff.protocolGovernance.liveEnrollmentAuthorized).toBe(false)
-    expect(handoff.protocolGovernance.paidProvidersInvoked).toBe(false)
-    expect(handoff.protocolGovernance.phaseDDefaultOffInCode).toBe(true)
+    expect(handoff.protocolGovernance).toEqual({
+      baselineOperationalProtocol: {
+        ownerProtocolReference: '#362',
+        ownerDecisionReference: '#362#issuecomment-7386018386',
+        protocolDetailReference: '#362#issuecomment-6652407646',
+        approvedOn: '2026-12-03',
+        flow: 'v2_today',
+        status: 'approved_operational_protocol',
+        runtimeProtocolFrozenInCode: false,
+        approvedOperationalFloors: OWNER_APPROVED_TODAY_BASELINE_PROTOCOL,
+      },
+      treatmentComparisonProtocol: {
+        ownerDecisionReference: '#644',
+        status: 'unapproved_pending_owner_signoff',
+        treatmentMeasurementEnrollmentDefault: 'refuse',
+        minimumSampleFloors: null,
+        comparativeEfficacyCriteriaApproved: false,
+      },
+      productionActivation: {
+        activationGateReference: '#642',
+        activationGateMet: false,
+        measurementCapabilitiesAllOffInCode: true,
+        phaseDDefaultOffInCode: true,
+        liveEnrollmentAuthorized: false,
+        paidProvidersInvoked: false,
+      },
+    })
+    expect(handoff.reportInputsReady).toBe(false)
+    expect(handoff.readyToRunComparison).toBe(false)
+    expect(handoff.reportBlockingReasons).toEqual([
+      'missing_sealed_baseline_report',
+      'missing_sealed_treatment_report',
+    ])
+    expect(handoff.governanceBlockingReasons).toEqual([
+      'baseline_runtime_protocol_not_frozen',
+      'production_activation_gate_unmet',
+      'treatment_comparison_floors_unapproved',
+    ])
+    expect(handoff.blockingReasons).not.toContain('owner_protocol_floors_unapproved')
   })
 })
