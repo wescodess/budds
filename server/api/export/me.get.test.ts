@@ -14,9 +14,10 @@ import { ADAPTIVE_LEARN_EXPORT_COLLECTIONS } from '../../../shared/adaptive-lear
 import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, LEARN_V2_RESPONSE_TERMINALIZATION_VERSION } from '../../../shared/learn-v2-responses'
 import { deriveLearnAssessmentResponseContext } from '../../../shared/learn-v2-measurement'
-import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { recordLearnerBriefSnapshot } from '../../../convex/lib/learnV2LearnerBrief'
 import { LEARN_TEACHING_BRIEF_STORAGE_VERSION } from '../../../shared/learn-v2-teaching-storage-manifest'
+import { LEARN_CONCEPT_MAPPING_POLICY_VERSION, LEARN_PHASE_E_STORAGE_VERSION, LEARN_V2_EXPLICIT_PREFERENCES_VERSION } from '../../../shared/learn-phase-e-capabilities'
 import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportContent } from '../../../tests/fixtures/learn-v2-export-content'
 import { standaloneResponseFixture } from '../../../tests/fixtures/learn-v2-standalone-response'
 import { BACKING_SOURCE_CASES, BACKING_SOURCE_KINDS, backingResponseFixture, replaceBackingDocument, purgeBackingResponse } from '../../../tests/fixtures/learn-v2-backing-response'
@@ -478,7 +479,8 @@ describe('GET /api/export/me', () => {
         .filter(collection => collection !== 'learnResponseCommandReceipts'
           && !Object.hasOwn(PILOT_EXPORT_FLAGS, collection)
           && !Object.hasOwn(PROGRESSION_EXPORT_FLAGS, collection)
-          && !Object.hasOwn(TEACHING_BRIEF_EXPORT_FLAGS, collection))))
+          && !Object.hasOwn(TEACHING_BRIEF_EXPORT_FLAGS, collection)
+          && !Object.hasOwn(PHASE_E_EXPORT_FLAGS, collection))))
       expect(getResponseReceiptPageMock).toHaveBeenCalled()
     }
     finally { vi.restoreAllMocks() }
@@ -631,7 +633,7 @@ describe('GET /api/export/me', () => {
 
   test('ZIP and Convex share the classified collection inventory and preserve permitted work and withhold copies without source authority', async () => {
     expect(EXPORT_COLLECTIONS).toBe(PERSONAL_EXPORT_COLLECTIONS)
-    expect(EXPORT_COLLECTIONS).toHaveLength(144)
+    expect(EXPORT_COLLECTIONS).toHaveLength(162)
     expect(EXPORT_COLLECTIONS).toEqual(expect.arrayContaining(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents']))
     expect(EXPORT_COLLECTIONS).not.toContain('learnMeasurementTodayAvailability')
     expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
@@ -1390,6 +1392,80 @@ describe('GET /api/export/me', () => {
       expect(content, name).not.toContain(hiddenGuideCanary)
       expect(content, name).not.toContain('verif-resp-canary')
       expect(content, name).not.toContain(digestCanary)
+    }
+  })
+
+  test('decoded ZIP exports presence-flagged Phase E collections when present with flags off and withholds digests and held-out fields', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'false')
+    const f = await folderBackedExportFixture(convexTest(schema, import.meta.glob('../../../convex/**/*.ts')), 'https://owner.example|zip-phase-e-redaction')
+    const secretDigest = `sha256:${'e'.repeat(64)}`
+    await f.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', f.userId)).unique()
+      if (user) {
+        await ctx.db.patch(user._id, { hasConceptRecords: true, hasLearnerModelRecords: true })
+      }
+      else {
+        await ctx.db.insert('users', { tokenIdentifier: f.userId, name: 'Phase E Owner', hasConceptRecords: true, hasLearnerModelRecords: true })
+      }
+      await ctx.db.insert('learnConcepts', {
+        userId: f.userId,
+        conceptKey: 'concept:zip-test',
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        status: 'active',
+        currentRevision: 1,
+        label: 'Zip Concept',
+        aliases: ['Alias'],
+        canonicalDefinition: 'Definition for ZIP export.',
+        disambiguators: [],
+        inclusions: [],
+        exclusions: [],
+        definitionDigest: secretDigest,
+        createdAt: f.base.createdAt,
+        updatedAt: f.base.createdAt,
+      })
+      await ctx.db.insert('learnLearnerModelPreferences', {
+        userId: f.userId,
+        policyVersion: LEARN_V2_EXPLICIT_PREFERENCES_VERSION,
+        key: 'pace',
+        state: 'active',
+        revision: 1,
+        paceValue: 'more_detail',
+        valueDigest: secretDigest,
+        createdAt: f.base.createdAt,
+        updatedAt: f.base.createdAt,
+      })
+    })
+    authorizeExportMock.mockImplementation(args => f.owner.mutation(api.dataExport.authorizePersonalExport, args))
+    getExportMetadataMock.mockImplementation(() => f.owner.query(api.dataExport.getExportMetadata, {}))
+    getUserDataPageMock.mockImplementation(args => f.owner.query(api.dataExport.getUserDataPage, args))
+    getResponseReceiptPageMock.mockImplementation(args => f.owner.mutation(api.dataExport.getResponseReceiptPage, args))
+    getAttemptAnswersPageMock.mockImplementation(args => f.owner.query(api.dataExport.getAttemptAnswersPage, args))
+    getCourseSourceDocsPageMock.mockImplementation(args => f.owner.query(api.dataExport.getCourseSourceDocsPage, args))
+    getDocumentDownloadUrlMock.mockResolvedValue(null)
+
+    const entries = unzipSync(await handler(makeEvent('fixture-jwt')))
+    const manifest = JSON.parse(strFromU8(entries['manifest.json']!)) as Record<string, unknown>
+    expect(manifest.phaseEStorage).toMatchObject({
+      version: LEARN_PHASE_E_STORAGE_VERSION,
+      policies: expect.arrayContaining([
+        { collection: 'learnConcepts', projection: 'metadata_only' },
+        { collection: 'learnLearnerModelPreferences', projection: 'owner_preference' },
+      ]),
+    })
+    const concepts = JSON.parse(strFromU8(entries['learnConcepts.json']!)) as Array<Record<string, unknown>>
+    expect(concepts).toHaveLength(1)
+    expect(concepts[0]).toMatchObject({ label: 'Zip Concept' })
+    expect(concepts[0]).not.toHaveProperty('definitionDigest')
+    const prefs = JSON.parse(strFromU8(entries['learnLearnerModelPreferences.json']!)) as Array<Record<string, unknown>>
+    expect(prefs).toHaveLength(1)
+    expect(prefs[0]).toMatchObject({ key: 'pace', paceValue: 'more_detail' })
+    expect(prefs[0]).not.toHaveProperty('valueDigest')
+    // Unflagged Phase E collections are omitted from the ZIP.
+    expect(entries['learnReviewClocks.json']).toBeUndefined()
+    expect(entries['learnMasteryLadderRecords.json']).toBeUndefined()
+    for (const [name, bytes] of Object.entries(entries)) {
+      if (!name.endsWith('.json')) continue
+      expect(strFromU8(bytes), name).not.toContain(secretDigest)
     }
   })
 })

@@ -47,6 +47,31 @@ const extraMeasurementPlaneTables = new Set([
   'learnMeasurementReportAccessAudits',
 ])
 
+export const PHASE_E_PLANE_TABLES: ReadonlySet<string> = new Set([
+  // Concept Identity (#473) — 7 tables
+  'learnConcepts',
+  'learnConceptRevisions',
+  'learnConceptCapabilities',
+  'learnConceptMappings',
+  'learnConceptMappingEvents',
+  'learnConceptObservationLinks',
+  'learnConceptDependencies',
+  // FSRS-7 Review Clock (#475) — 3 tables
+  'learnReviewClockPolicies',
+  'learnReviewClocks',
+  'learnReviewClockEvents',
+  // Mastery Ladder (#476) — 4 tables
+  'learnMasteryLadderRecords',
+  'learnMasteryLadderDecisions',
+  'learnMasteryLadderAuditSlots',
+  'learnMasteryLadderDependencies',
+  // Learner Model (#474) — 4 tables
+  'learnLearnerModelState',
+  'learnLearnerModelProjections',
+  'learnLearnerModelPreferences',
+  'learnLearnerModelEvents',
+])
+
 // Ordinary state permits granted learn-v2.personal-export.v1 rows in
 // learnAssessmentExposures, so Proofs (b) and (c) must never treat it as empty.
 export const ordinaryAllowedMeasurementTables = new Set([
@@ -55,7 +80,7 @@ export const ordinaryAllowedMeasurementTables = new Set([
 
 export function isMeasurementPlaneTable(table: string): boolean {
   if (ordinaryAllowedMeasurementTables.has(table)) return false
-  return isLearnMeasurementCollection(table) || extraMeasurementPlaneTables.has(table)
+  return isLearnMeasurementCollection(table) || extraMeasurementPlaneTables.has(table) || PHASE_E_PLANE_TABLES.has(table)
 }
 
 const boundedReadSourcePattern = /^([^.]+)\.([^.]+)$/u
@@ -162,7 +187,7 @@ export function matchDisabledError(
       if (table && isEmptyInOrdinaryStateMeasurementTable(table, tables)) {
         if (read.documents !== 0 || read.bytes !== 0) return
         sawEmptyMeasurement = true
-      } else if (table && (ordinaryAllowedMeasurementTables.has(table) || isLearnMeasurementCollection(table) || extraMeasurementPlaneTables.has(table))) {
+      } else if (table && (ordinaryAllowedMeasurementTables.has(table) || isLearnMeasurementCollection(table) || extraMeasurementPlaneTables.has(table) || PHASE_E_PLANE_TABLES.has(table))) {
         return
       } else if (read.source === allowedAuthTombstoneReadSource) {
         if (read.documents !== 0 || read.bytes !== 0) return

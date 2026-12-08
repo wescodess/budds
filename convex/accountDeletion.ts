@@ -21,6 +21,9 @@ import { retireLearnPlanPinWork } from './lib/learnV2PlanPins'
 import { deleteLearnSession } from './lib/learnV2SessionStates'
 import { deleteMeasurementReportRunsBatch, invalidateMeasurementReportRowsBatch } from './lib/learnV2MeasurementRetention'
 import { ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER, LEARN_PROGRESSION_COLLECTIONS, LEARN_TEACHING_BRIEF_COLLECTIONS } from '../shared/adaptive-learn-storage-manifest'
+import { LEARN_PHASE_E_COLLECTIONS } from '../shared/learn-phase-e-capabilities'
+import { LEARN_MASTERY_LADDER_COLLECTIONS } from '../shared/learn-v2-mastery-ladder'
+import { PHASE_E_EXPORT_FLAGS } from './lib/learnV2PersonalExportCollections'
 import { privateAdaptiveArtifactR2Key, queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'
 import { assertPilotCleanupAuthority } from './lib/learnV2PilotBoundary'
 
@@ -102,6 +105,13 @@ const RESPONSE_DELETE_TABLES = new Set<string>([
   'learnMeasurementTodayLedgers',
   'learnMeasurementTodayWindowEvents',
 ])
+const PHASE_E_CONCEPT_VOID_COLLECTIONS = [
+  'learnConceptDependencies',
+  'learnConceptObservationLinks',
+  'learnConceptMappingEvents',
+  'learnConceptMappings',
+] as const
+
 const LEARN_V2_DELETE_ORDER = ['learnMeasurementReportAccessAudits', ...RESPONSE_DELETE_ORDER, ...LEARN_MEASUREMENT_COLLECTIONS.filter(table => !RESPONSE_DELETE_TABLES.has(table)), ...ADAPTIVE_LEARN_ACCOUNT_DELETE_ORDER, 'calendarWebhookReceipts', 'calendarWatchChannels', 'calendarReconciliationProposals', 'learnFolderSourceManifestEntries', 'learnFolderSourceManifestFolders', 'learnFolderSourceManifests', 'learnSourceFetchLeases', 'learnSourceFetchRateEvents', 'learnMasteryScoringRateEvents', 'learnSourceCommandReceipts', 'learnLifecycleReceipts', 'learnPlanAuditEvents', 'learnPlanCommandReceipts', 'learnClaimSupports', 'sessionContentClaims', 'sessionContentBlocks', 'sessionContent', 'studySessionRetrievalObjectives', 'calendarProjections', 'studySessions', 'studyPlanRevisions', 'studyPlans', 'masteryAttempts', 'masteryRecords', 'learnObjectiveSources', 'learnSourceExcerpts', 'learnSourceSnapshots', 'learnObjectivePrerequisites', 'learnObjectives', 'learnMilestones', 'learnBlueprintRevisions', 'learnBlueprints', 'searchReservations', 'searchQuotaBuckets', 'learnJobs', 'reminderPolicies', 'learnSourceIdentities', 'learningVoids'] as const
 type LearnV2Table = typeof LEARN_V2_DELETE_ORDER[number]
 
@@ -351,7 +361,32 @@ async function deleteDirectUserBatch(ctx: MutationCtx, table: DirectUserTable, u
     case 'flashcardRoomVersions': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
     case 'flashcardRooms': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
     case 'learnProfile': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
-    case 'reviewItems': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
+    case 'reviewItems': {
+      const items = await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
+      let deleted = 0
+      for (const item of items) {
+        if (deleted >= DELETE_BATCH_SIZE) break
+        if (item.reviewClockId) {
+          const remaining = DELETE_BATCH_SIZE - deleted
+          const events = await ctx.db.query('learnReviewClockEvents')
+            .withIndex('by_userId_and_clockId_and_sequence', q => q.eq('userId', userId).eq('clockId', item.reviewClockId!))
+            .take(remaining)
+          if (events.length > 0) {
+            deleted += await deleteRows(ctx, events)
+            return deleted
+          }
+          const clock = await ctx.db.get(item.reviewClockId)
+          if (clock && clock.userId === userId) {
+            await ctx.db.delete(clock._id)
+            deleted++
+            if (deleted >= DELETE_BATCH_SIZE) return deleted
+          }
+        }
+        await ctx.db.delete(item._id)
+        deleted++
+      }
+      return deleted
+    }
     case 'reviewSessions': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
     case 'courseSourceDocs': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
     case 'courseSections': return await deleteRows(ctx, await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE))
@@ -419,10 +454,71 @@ async function deleteTeachingBriefOwnerBatch(ctx: MutationCtx, userId: string): 
   return 0
 }
 
+async function deletePhaseEMasteryLadderVoidBatch(
+  ctx: MutationCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+): Promise<number> {
+  for (const table of LEARN_MASTERY_LADDER_COLLECTIONS) {
+    const rows = await ctx.db.query(table)
+      .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId))
+      .take(DELETE_BATCH_SIZE)
+    if (rows.length > 0) return await deleteRows(ctx, rows)
+  }
+  return 0
+}
+
+async function deletePhaseEConceptVoidBatch(
+  ctx: MutationCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+): Promise<number> {
+  const userRow = await ctx.db
+    .query('users')
+    .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
+    .unique()
+  if (userRow?.hasLearnerModelRecords === true) {
+    const modelEvents = await ctx.db.query('learnLearnerModelEvents')
+      .withIndex('by_userId', q => q.eq('userId', userId))
+      .take(DELETE_BATCH_SIZE)
+    if (modelEvents.length > 0) return await deleteRows(ctx, modelEvents)
+  }
+  for (const table of PHASE_E_CONCEPT_VOID_COLLECTIONS) {
+    const rows = await ctx.db.query(table)
+      .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId))
+      .take(DELETE_BATCH_SIZE)
+    if (rows.length > 0) return await deleteRows(ctx, rows)
+  }
+  return 0
+}
+
+async function deletePhaseEOwnerBatch(
+  ctx: MutationCtx,
+  userRow: Doc<'users'>,
+  userId: string,
+): Promise<number> {
+  for (const table of LEARN_PHASE_E_COLLECTIONS) {
+    if (userRow[PHASE_E_EXPORT_FLAGS[table]] !== true) continue
+    const rows = await ctx.db.query(table)
+      .withIndex('by_userId', q => q.eq('userId', userId))
+      .take(DELETE_BATCH_SIZE)
+    if (rows.length > 0) return await deleteRows(ctx, rows)
+  }
+  return 0
+}
+
 async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationCtx, table: TableName, userId: string) {
   if (table === 'learningVoids') {
     const voids = await ctx.db.query('learningVoids').withIndex('by_userId', q => q.eq('userId', userId)).take(DELETE_BATCH_SIZE)
     for (const learningVoid of voids) {
+      if (learningVoid.hasMasteryLadderRecords === true) {
+        const drained = await deletePhaseEMasteryLadderVoidBatch(ctx, userId, learningVoid._id)
+        if (drained > 0) return drained
+      }
+      if (learningVoid.hasConceptRecords === true) {
+        const drained = await deletePhaseEConceptVoidBatch(ctx, userId, learningVoid._id)
+        if (drained > 0) return drained
+      }
       if (learningVoid.hasTeachingBriefRecords) {
         const drained = await deleteTeachingBriefVoidBatch(ctx, userId, learningVoid._id)
         if (drained > 0) return drained
@@ -771,6 +867,18 @@ async function deleteUserRow(ctx: MutationCtx, job: AccountDeletionJob) {
     const rows = await ctx.db.query('learnPilotContentIds').withIndex('by_userId', q => q.eq('userId', job.userId)).take(DELETE_BATCH_SIZE)
     await deleteRows(ctx, rows)
     if (rows.length === DELETE_BATCH_SIZE) {
+      await continuePhase(ctx, job)
+      return
+    }
+  }
+  if (
+    userRow?.hasLearnerModelRecords === true
+    || userRow?.hasMasteryLadderRecords === true
+    || userRow?.hasReviewClockRecords === true
+    || userRow?.hasConceptRecords === true
+  ) {
+    const drained = await deletePhaseEOwnerBatch(ctx, userRow, job.userId)
+    if (drained > 0) {
       await continuePhase(ctx, job)
       return
     }

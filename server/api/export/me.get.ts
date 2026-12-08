@@ -2,7 +2,12 @@ import { definePilotRoute } from '../../utils/pilot-space-route'
 import { ConvexHttpClient } from 'convex/browser'
 import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
-import { PERSONAL_EXPORT_COLLECTIONS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { LEARN_PHASE_E_STORAGE_VERSION } from '../../../shared/learn-phase-e-capabilities'
+import { LEARN_CONCEPT_STORAGE_MANIFEST } from '../../../shared/learn-concept-identity'
+import { LEARN_REVIEW_CLOCK_STORAGE_MANIFEST } from '../../../shared/learn-review-clock'
+import { LEARN_MASTERY_LADDER_STORAGE_MANIFEST } from '../../../shared/learn-v2-mastery-ladder'
+import { LEARN_LEARNER_MODEL_STORAGE_MANIFEST } from '../../../shared/learn-v2-learner-model'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_PROGRESSION_STORAGE_MANIFEST, LEARN_PROGRESSION_STORAGE_VERSION } from '../../../shared/learn-v2-progression-storage-manifest'
 import { LEARN_TEACHING_BRIEF_STORAGE_MANIFEST, LEARN_TEACHING_BRIEF_STORAGE_VERSION } from '../../../shared/learn-v2-teaching-storage-manifest'
@@ -13,6 +18,12 @@ import { requireRateLimit } from '../../utils/rate-limit'
 const EXPORT_PAGE_SIZE = 8
 
 export const EXPORT_COLLECTIONS = PERSONAL_EXPORT_COLLECTIONS
+const LEARN_PHASE_E_STORAGE_MANIFEST = [
+  ...LEARN_LEARNER_MODEL_STORAGE_MANIFEST,
+  ...LEARN_MASTERY_LADDER_STORAGE_MANIFEST,
+  ...LEARN_REVIEW_CLOCK_STORAGE_MANIFEST,
+  ...LEARN_CONCEPT_STORAGE_MANIFEST,
+] as const
 const TODAY_OPERATIONAL_COLLECTIONS = new Set(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents'])
 const includeCollection = (collection: string) => LEARN_MEASUREMENT_CAPABILITIES.responses || !TODAY_OPERATIONAL_COLLECTIONS.has(collection)
 
@@ -312,11 +323,13 @@ export default definePilotRoute(async (event) => {
         const pilotCollection = Object.hasOwn(PILOT_EXPORT_FLAGS, collection)
         const progressionCollection = Object.hasOwn(PROGRESSION_EXPORT_FLAGS, collection)
         const teachingBriefCollection = Object.hasOwn(TEACHING_BRIEF_EXPORT_FLAGS, collection)
+        const phaseECollection = Object.hasOwn(PHASE_E_EXPORT_FLAGS, collection)
         if (collection === 'learnSeparationProofs' && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
         if (pilotCollection && !metadata.pilotCollections?.some(table => table === collection)) continue
         if (progressionCollection && !metadata.progressionCollections?.some(table => table === collection)) continue
         if (teachingBriefCollection && !metadata.teachingBriefCollections?.some(table => table === collection)) continue
-        const conditionalCollection = pilotCollection || progressionCollection || teachingBriefCollection
+        if (phaseECollection && !metadata.phaseECollections?.some(table => table === collection)) continue
+        const conditionalCollection = pilotCollection || progressionCollection || teachingBriefCollection || phaseECollection
         const count = await addJsonStream(`${collection}.json`, readCollection(collection), conditionalCollection)
         if (!conditionalCollection || count > 0) counts[collection] = count
       }
@@ -358,6 +371,16 @@ export default definePilotRoute(async (event) => {
                 policies: LEARN_TEACHING_BRIEF_STORAGE_MANIFEST.filter(entry => Object.hasOwn(counts, entry.table))
                   .map(entry => ({ collection: entry.table, projection: entry.export })),
                 omitted: ['teaching_epoch_pins', 'selected_pins', 'brief_digests', 'request_digests', 'hidden_guides', 'verification_receipts', 'private_evidence'],
+              },
+            }
+          : {}),
+        ...(LEARN_PHASE_E_STORAGE_MANIFEST.some(entry => Object.hasOwn(counts, entry.table))
+          ? {
+              phaseEStorage: {
+                version: LEARN_PHASE_E_STORAGE_VERSION,
+                policies: LEARN_PHASE_E_STORAGE_MANIFEST.filter(entry => Object.hasOwn(counts, entry.table))
+                  .map(entry => ({ collection: entry.table, projection: entry.export })),
+                omitted: ['private_rubrics', 'answer_keys', 'held_out_features', 'case_aliases', 'request_digests', 'idempotency_key_hashes', 'model_suggestions', 'teaching_epoch_pins', 'source_references', 'weights_digests'],
               },
             }
           : {}),
