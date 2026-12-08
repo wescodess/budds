@@ -1602,6 +1602,11 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2MeasurementProvisioning:attestCatalogHistoryCompleteness": null,
+  "learnV2MeasurementProvisioning:attestWatermarkHistoryCoverage": null,
+  "learnV2MeasurementProvisioning:provisionAssessmentCatalog": null,
+  "learnV2MeasurementProvisioning:readMeasurementAttestationState": null,
+  "learnV2MeasurementProvisioning:setLearnerMeasurementCapability": null,
   "learnV2MeasurementReports:beginReportSnapshot": {
     "status": "error",
     "sha256": "c37a2a951a24b0e2ab5fbce716eae03b7ab81f41c8d1f00e83973540b38c9983",
