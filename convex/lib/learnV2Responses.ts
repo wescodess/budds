@@ -51,6 +51,18 @@ import {
 } from '../../shared/learn-v2-delayed-check'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, learnAttemptHistorySchema } from '../../shared/learn-v2-assessment-disclosure'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
+import {
+  HAS_PHASE_E_CAPABILITIES,
+  LEARN_PHASE_E_CAPABILITIES,
+} from '../../shared/learn-phase-e-capabilities'
+import {
+  dispatchPhaseEAssessmentAcceptancePostCommit,
+  dispatchPhaseEPracticeActivityPostCommit,
+} from './learnPhaseEPostCommit'
+import {
+  evaluatePhaseEMasteryLadderDeliveryGate,
+  isPhaseEMasteryLadderEpochRef,
+} from './learnV2MasteryLadder'
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { hasTodayReadRoom, queueTodayDeliveryInterruption, readTodayAdmission, readTodayGateInterruptions, readTodayPreparationRows,
   recordTodayGateInterruptions, recordTodayResponseRefusal, todayDeliveryAccessDenied, usesTodayAdmission, wakeTodayAdmission } from './learnV2TodayAdmission'
@@ -412,10 +424,18 @@ async function assessmentValidity(ctx: ReadCtx, userId: string, row: Doc<'learnA
     assignmentAdmitted: assignment?.status === 'admitted', coldBeforeTeaching, assistance,
     previousState: record?.state ?? 'unseen', firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null,
     firstIndependentTimezone: record?.firstIndependentTimezone ?? null })
+  const phaseEUtcRetainedEligible = HAS_PHASE_E_CAPABILITIES
+    && LEARN_PHASE_E_CAPABILITIES.masteryLadder
+    && purpose.kind === 'retained_transfer'
+    && isPhaseEMasteryLadderEpochRef(row.teachingExecutionRef)
+    && eligibility.reasonCodes.length === 1
+    && eligibility.reasonCodes[0] === 'retained_promotion_ineligible'
+  const effectiveMasteryEligible = phaseEUtcRetainedEligible ? true : eligibility.masteryEligible
+  const effectiveExclusionReasons = phaseEUtcRetainedEligible ? [] : eligibility.reasonCodes
   const validity = parseLearnContract(learnValiditySnapshotSchema, { policyVersion: LEARN_V2_VALIDITY_POLICY_VERSION,
-    status: eligibility.measurementEligible || eligibility.masteryEligible ? 'valid' : 'excluded',
-    measurementEligible: eligibility.measurementEligible, masteryEligible: eligibility.masteryEligible,
-    exclusionReasons: eligibility.reasonCodes.length ? eligibility.reasonCodes : [] })
+    status: eligibility.measurementEligible || effectiveMasteryEligible ? 'valid' : 'excluded',
+    measurementEligible: eligibility.measurementEligible, masteryEligible: effectiveMasteryEligible,
+    exclusionReasons: effectiveExclusionReasons.length ? effectiveExclusionReasons : [] })
   return { validity, stateAtAcceptance: record?.state ?? 'unknown' as const }
 }
 
@@ -484,6 +504,27 @@ async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, r
   }
   if (entry.expectedRevision !== row.revision) reject('stale_revision')
   if ('stage' in row ? row.status !== 'open' : row.phase !== 'test_open' || row.pilotLearnerCancelledAt !== undefined) reject('unavailable')
+  if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.masteryLadder && 'assessmentPins' in row) {
+    const phaseEGate = await evaluatePhaseEMasteryLadderDeliveryGate(ctx, userId, row, now, 'acceptance')
+    if (phaseEGate.active && !phaseEGate.allowed) {
+      if (
+        phaseEGate.reasonCode === 'teaching_gap_not_met'
+        || phaseEGate.reasonCode === 'independent_delay_not_met'
+        || phaseEGate.reasonCode === 'retained_spacing_not_met'
+        || phaseEGate.reasonCode === 'retained_promotion_ineligible'
+      ) {
+        reject('outside_window')
+      }
+      if (
+        phaseEGate.reasonCode === 'evidence_unavailable'
+        || phaseEGate.reasonCode === 'inventory_unavailable'
+        || phaseEGate.reasonCode === 'unknown_history'
+      ) {
+        reject('evidence_unavailable')
+      }
+      reject('unavailable')
+    }
+  }
   if ('assessmentPins' in row && await usesTodayAdmission(ctx, row)) {
     const admission = await readTodayAdmission(ctx, userId, row)
     if (!admission.entry) reject(admission.reason === 'pins_mismatch' ? 'pins_mismatch' : 'unavailable')
@@ -783,6 +824,29 @@ export async function acceptLearnResponseForOwner(
     if (value.assignment) await writeLearnMeasurementEnrollmentFact(ctx, userId, value.assignment)
     const epoch = firstCheck?.epoch ?? value.assignment?.epoch
     if (epoch) await writeLearnResponseAcceptanceFact(ctx, userId, (await ctx.db.get(submissionId))!, epoch, value.stateAtAcceptance)
+    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.masteryLadder) {
+      if ('stage' in value.row && value.pins.scopeKind === 'v2') {
+        await dispatchPhaseEPracticeActivityPostCommit(ctx, {
+          userId,
+          learningVoidId: value.pins.learningVoidId,
+          blueprintRevisionId: value.pins.blueprintRevisionId,
+          objectiveId: value.pins.objectiveId,
+          submissionId,
+          acceptedAtUtcMs: now,
+        })
+      }
+      else if ('assessmentPins' in value.row) {
+        await dispatchPhaseEAssessmentAcceptancePostCommit(ctx, {
+          userId,
+          learningVoidId: value.row.learningVoidId,
+          blueprintRevisionId: value.row.blueprintRevisionId,
+          objectiveId: value.row.objectiveId,
+          submissionId,
+          assessmentOpportunityId: value.row._id,
+          acceptedAtUtcMs: now,
+        })
+      }
+    }
   }
   if (!submissionId) throw new Error('Learn submission unavailable')
   await ctx.db.patch(receiptId, { result: { kind: 'accepted', submissionId, acceptedAt: now }, expiresAt: undefined })

@@ -4,6 +4,8 @@ import { v } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAuth } from './lib/auth'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
+import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
+import { LEARN_MASTERY_LADDER_UNAVAILABLE_REASONS } from '../shared/learn-v2-mastery-ladder'
 import { budgetLearnMutation, withLearnReadBudget } from './lib/learnV2AuthorityReads'
 import { LEARN_V2_POST_SEAL_TEACHING_VERSION } from '../shared/learn-v2-assessment-disclosure'
 import {
@@ -45,8 +47,18 @@ async function grantTodayAssessment(ctx: MutationCtx, args: GrantRequest, onOpen
     expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey, flow: 'today' }, onOpenAdmission, onPilotTarget)
 }
 
+const PHASE_E_UNAVAILABLE_REASON_SET = new Set<string>(LEARN_MASTERY_LADDER_UNAVAILABLE_REASONS)
+
 async function observeGrantRefusal(ctx: MutationCtx, args: GrantRequest, result?: LearnV2DeliveryGrant, error?: unknown) {
   if (isTeachingScopeBlockedError(error)) return false
+  if (
+    HAS_PHASE_E_CAPABILITIES
+    && LEARN_PHASE_E_CAPABILITIES.masteryLadder
+    && result?.status === 'unavailable'
+    && result.reasonCodes.some(code => PHASE_E_UNAVAILABLE_REASON_SET.has(code))
+  ) {
+    return false
+  }
   if (!todayDeliveryAccessDenied(error) && result?.status !== 'disabled'
     && !(result?.status === 'unavailable' && result.reasonCodes.some(isTodayDeliveryRefusal))) return false
   if (todayDeliveryAccessDenied(error)) {

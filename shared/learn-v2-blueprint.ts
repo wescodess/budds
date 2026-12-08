@@ -1,7 +1,12 @@
 import { LEARN_MEASUREMENT_CAPABILITIES } from './learn-v2-measurement-storage-manifest'
+import {
+  LEARN_V2_ASSESSMENT_V2_VERSION,
+  LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+} from './learn-phase-e-capabilities'
 import { LearnInputValidationError } from './learn-v2-errors'
 export const LEARN_V2_BLUEPRINT_CANDIDATE_VERSION = 'learn-v2.blueprint-candidate.v1' as const
 export const LEARN_V2_ASSESSMENT_VERSION = 'learn-v2.assessment.v1' as const
+export { LEARN_V2_ASSESSMENT_V2_VERSION }
 export const LEARN_V2_BLUEPRINT_LIMITS = {
   minimumMilestones: 3,
   maximumMilestones: 6,
@@ -27,6 +32,42 @@ export type LearnV2AssessmentContract = {
     weightPercent: number
   }>
 }
+
+export type LearnV2AssessmentContractV2 = {
+  version: typeof LEARN_V2_ASSESSMENT_V2_VERSION
+  kind: 'machine_checkable' | 'bounded_rubric'
+  responseFormat: 'short_text' | 'structured'
+  instructions: string
+  passingScorePercent: 80
+  criteria: Array<{
+    key: string
+    description: string
+    weightPercent: number
+  }>
+  essentialCriterionKeys: string[]
+}
+
+export type LearnV2AssessmentV2PassInput =
+  | {
+    contract: unknown
+    scorePercent: number
+    awardedCriterionKeys: readonly string[]
+    criterionResults?: undefined
+  }
+  | {
+    contract: unknown
+    criterionResults: ReadonlyArray<{ key: string, awarded: boolean }>
+    scorePercent?: number
+    awardedCriterionKeys?: undefined
+  }
+
+export type LearnV2AssessmentV2PassEvaluation = Readonly<{
+  passed: boolean
+  scorePercent: number
+  meetsScoreThreshold: boolean
+  missingEssentialCriterionKeys: readonly string[]
+  thresholdPolicyVersion: typeof LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION
+}>
 
 export type LearnV2BlueprintCandidate = {
   version: typeof LEARN_V2_BLUEPRINT_CANDIDATE_VERSION
@@ -126,6 +167,131 @@ export function validateLearnV2AssessmentContract(value: unknown, objectiveKey: 
     passingScorePercent: 80,
     criteria,
   }
+}
+
+export function validateLearnV2AssessmentContractV2(value: unknown, objectiveKey: string): LearnV2AssessmentContractV2 {
+  const item = record(value, `Assessment ${objectiveKey}`)
+  exactKeys(
+    item,
+    ['version', 'kind', 'responseFormat', 'instructions', 'passingScorePercent', 'criteria', 'essentialCriterionKeys'],
+    [],
+    `Assessment ${objectiveKey}`,
+  )
+  if (item.version !== LEARN_V2_ASSESSMENT_V2_VERSION) {
+    throw new LearnInputValidationError(`Assessment ${objectiveKey} has an unsupported version`)
+  }
+  if (item.kind !== 'machine_checkable' && item.kind !== 'bounded_rubric') {
+    throw new LearnInputValidationError(`Assessment ${objectiveKey} has an invalid kind`)
+  }
+  if (item.responseFormat !== 'short_text' && item.responseFormat !== 'structured') {
+    throw new LearnInputValidationError(`Assessment ${objectiveKey} has an invalid response format`)
+  }
+  if (item.passingScorePercent !== 80) {
+    throw new LearnInputValidationError(`Assessment ${objectiveKey} must use the server mastery threshold`)
+  }
+  const criteria = array(item.criteria, 1, 8, `Assessment ${objectiveKey} criteria`).map((raw, index) => {
+    const criterion = record(raw, `Assessment ${objectiveKey} criterion ${index}`)
+    exactKeys(criterion, ['key', 'description', 'weightPercent'], [], `Assessment ${objectiveKey} criterion ${index}`)
+    return {
+      key: key(criterion.key, `Assessment ${objectiveKey} criterion ${index} key`),
+      description: text(criterion.description, `Assessment ${objectiveKey} criterion ${index} description`, 300),
+      weightPercent: integer(criterion.weightPercent, 1, 100, `Assessment ${objectiveKey} criterion ${index} weight`),
+    }
+  })
+  const criterionKeys = criteria.map(criterion => criterion.key)
+  unique(criterionKeys, `Assessment ${objectiveKey} criterion keys`)
+  if (criteria.reduce((sum, criterion) => sum + criterion.weightPercent, 0) !== 100) {
+    throw new LearnInputValidationError(`Assessment ${objectiveKey} criterion weights must total 100`)
+  }
+  const essentialCriterionKeys = array(
+    item.essentialCriterionKeys,
+    1,
+    8,
+    `Assessment ${objectiveKey} essential criterion keys`,
+  ).map((raw, index) => key(raw, `Assessment ${objectiveKey} essential criterion key ${index}`))
+  unique(essentialCriterionKeys, `Assessment ${objectiveKey} essential criterion keys`)
+  const criterionKeySet = new Set(criterionKeys)
+  for (const essentialKey of essentialCriterionKeys) {
+    if (!criterionKeySet.has(essentialKey)) {
+      throw new LearnInputValidationError(
+        `Assessment ${objectiveKey} essential criterion key ${essentialKey} is not declared in criteria`,
+      )
+    }
+  }
+  return {
+    version: LEARN_V2_ASSESSMENT_V2_VERSION,
+    kind: item.kind,
+    responseFormat: item.responseFormat,
+    instructions: text(item.instructions, `Assessment ${objectiveKey} instructions`, 1_000),
+    passingScorePercent: 80,
+    criteria,
+    essentialCriterionKeys,
+  }
+}
+
+export function evaluateLearnV2AssessmentV2Pass(
+  input: LearnV2AssessmentV2PassInput,
+): LearnV2AssessmentV2PassEvaluation {
+  const contract = validateLearnV2AssessmentContractV2(input.contract, 'v2')
+  const declaredKeys = new Set(contract.criteria.map(criterion => criterion.key))
+  let scorePercent: number
+  const awardedSet = new Set<string>()
+
+  if (input.criterionResults !== undefined) {
+    if (!Array.isArray(input.criterionResults) || input.criterionResults.length !== contract.criteria.length) {
+      throw new LearnInputValidationError('Criterion results do not match the pinned assessment.v2 rubric')
+    }
+    const seen = new Set<string>()
+    const awardedByKey = new Map<string, boolean>()
+    for (const row of input.criterionResults) {
+      if (!row || typeof row !== 'object' || typeof row.key !== 'string' || typeof row.awarded !== 'boolean') {
+        throw new LearnInputValidationError('Criterion result entry is invalid')
+      }
+      if (!declaredKeys.has(row.key) || seen.has(row.key)) {
+        throw new LearnInputValidationError('Criterion results do not match the pinned assessment.v2 rubric')
+      }
+      seen.add(row.key)
+      awardedByKey.set(row.key, row.awarded)
+      if (row.awarded) awardedSet.add(row.key)
+    }
+    const computedScore = contract.criteria.reduce(
+      (sum, criterion) => sum + (awardedByKey.get(criterion.key) ? criterion.weightPercent : 0),
+      0,
+    )
+    if (input.scorePercent !== undefined) {
+      if (!Number.isFinite(input.scorePercent) || input.scorePercent < 0 || input.scorePercent > 100 || input.scorePercent !== computedScore) {
+        throw new LearnInputValidationError('Score percent does not match the pinned assessment.v2 rubric criterion results')
+      }
+    }
+    scorePercent = computedScore
+  }
+  else {
+    if (typeof input.scorePercent !== 'number' || !Number.isFinite(input.scorePercent) || input.scorePercent < 0 || input.scorePercent > 100) {
+      throw new LearnInputValidationError('Assessment score percent must be between 0 and 100')
+    }
+    if (!Array.isArray(input.awardedCriterionKeys) || input.awardedCriterionKeys.length > contract.criteria.length) {
+      throw new LearnInputValidationError('Awarded criterion keys exceed the pinned assessment.v2 rubric')
+    }
+    for (const awardedKey of input.awardedCriterionKeys) {
+      if (typeof awardedKey !== 'string' || !declaredKeys.has(awardedKey) || awardedSet.has(awardedKey)) {
+        throw new LearnInputValidationError('Awarded criterion keys do not match the pinned assessment.v2 rubric')
+      }
+      awardedSet.add(awardedKey)
+    }
+    scorePercent = input.scorePercent
+  }
+
+  const missingEssentialCriterionKeys = contract.essentialCriterionKeys.filter(
+    essentialKey => !awardedSet.has(essentialKey),
+  )
+  const meetsScoreThreshold = scorePercent >= contract.passingScorePercent
+  return Object.freeze({
+    passed: meetsScoreThreshold && missingEssentialCriterionKeys.length === 0,
+    scorePercent,
+    meetsScoreThreshold,
+    missingEssentialCriterionKeys: Object.freeze(missingEssentialCriterionKeys),
+    thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+  })
 }
 
 function assertContiguousOrders(items: Array<{ order: number }>, label: string) {

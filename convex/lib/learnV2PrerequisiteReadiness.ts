@@ -1,5 +1,11 @@
 import { z } from 'zod'
 import { LEARN_V2_MASTERY_THRESHOLD } from '../../shared/learn-v2-mastery'
+import {
+  HAS_PHASE_E_CAPABILITIES,
+  LEARN_PHASE_E_CAPABILITIES,
+  LEARN_V2_ASSESSMENT_V2_VERSION,
+} from '../../shared/learn-phase-e-capabilities'
+import { validateLearnV2AssessmentContractV2 } from '../../shared/learn-v2-blueprint'
 import { sha256LearnDigest } from '../../shared/learn-v2-learner-brief'
 import {
   LEARN_V2_ADMISSION_AUTHORITY_BLOCK_REASONS,
@@ -39,6 +45,10 @@ import {
   readScopedCalibrationRevocationState,
   readScopedMasteryReadinessRecord,
 } from './learnV2MasteryScope'
+import {
+  getMasteryLadderStateForScope,
+  isPhaseEMasteryLadderEpochRef,
+} from './learnV2MasteryLadder'
 import { hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { recordReadinessAdmissionSnapshot } from './learnV2RevisionReplacement'
@@ -101,9 +111,21 @@ export function isMeasurementOnlySession(
   return isMeasurementOnlyPurpose(session.assessmentPurpose)
 }
 
-function parseRubricObject(value: unknown): { version: string, passingScorePercent: number } | null {
+function parseRubricObject(value: unknown, allowAssessmentV2 = false): { version: string, passingScorePercent: number } | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const record = value as Record<string, unknown>
+  if (allowAssessmentV2 && record.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
+    try {
+      const validated = validateLearnV2AssessmentContractV2(value, 'readiness')
+      return {
+        version: validated.version,
+        passingScorePercent: validated.passingScorePercent,
+      }
+    }
+    catch {
+      return null
+    }
+  }
   if (record.version !== 'learn-v2.assessment.v1') return null
   if (
     typeof record.passingScorePercent !== 'number'
@@ -119,7 +141,7 @@ function parseRubricObject(value: unknown): { version: string, passingScorePerce
   }
 }
 
-function parseRubricSnapshotJson(raw: string | undefined): {
+function parseRubricSnapshotJson(raw: string | undefined, allowAssessmentV2 = false): {
   parsed: unknown
   version: string
   passingScorePercent: number
@@ -127,7 +149,7 @@ function parseRubricSnapshotJson(raw: string | undefined): {
   if (!raw) return null
   try {
     const parsed: unknown = JSON.parse(raw)
-    const validated = parseRubricObject(parsed)
+    const validated = parseRubricObject(parsed, allowAssessmentV2)
     if (!validated) return null
     return { parsed, ...validated }
   }
@@ -1445,7 +1467,238 @@ export async function readSessionPrerequisiteReadiness(
   const memo = createReadMemo()
   const records: LearnPrerequisiteReadinessInput['records'] = []
 
-  for (const ancestorId of ancestorIds) {
+  const phaseELadderActive = HAS_PHASE_E_CAPABILITIES
+    && LEARN_PHASE_E_CAPABILITIES.masteryLadder
+    && isPhaseEMasteryLadderEpochRef(args.expectedTeachingExecutionRef)
+
+  if (phaseELadderActive) {
+    for (const ancestorId of ancestorIds) {
+      const scopeState = await getMasteryLadderStateForScope(
+        ctx,
+        userId,
+        args.blueprintRevisionId,
+        ancestorId,
+      )
+      const ladderRecord = scopeState.record
+      if (!ladderRecord || ladderRecord.blueprintRevisionId !== args.blueprintRevisionId) continue
+
+      const mappedState = ladderRecord.rung === 'practising'
+        ? 'learning' as const
+        : ladderRecord.rung
+
+      if (
+        !ladderRecord.liveReadiness
+        || (ladderRecord.rung !== 'independent' && ladderRecord.rung !== 'retained')
+        || !sameOptionalTeachingRef(ladderRecord.teachingEpochPin, args.expectedTeachingExecutionRef)
+        || ladderRecord.independentBasis.length < 3
+      ) {
+        records.push({
+          objectiveId: ancestorId,
+          blueprintRevisionId: args.blueprintRevisionId,
+          recordRevision: ladderRecord.recordRevision,
+          state: mappedState,
+          readinessAttemptId: null,
+          lastAttemptId: null,
+          reviewDue: false,
+          proof: null,
+        })
+        continue
+      }
+
+      const deps = await ctx.db.query('learnMasteryLadderDependencies')
+        .withIndex('by_userId_and_ladderRecordId', q =>
+          q.eq('userId', userId).eq('ladderRecordId', ladderRecord._id))
+        .take(256)
+      const invalidatedSubIds = new Set<string>()
+      const invalidatedAttIds = new Set<string>()
+      const invalidatedCaseIds = new Set<string>()
+      const invalidatedSourceIds = new Set<string>()
+      for (const dep of deps) {
+        if (dep.invalidatedAt === undefined) continue
+        if (dep.submissionId) invalidatedSubIds.add(String(dep.submissionId))
+        if (dep.attemptId) invalidatedAttIds.add(String(dep.attemptId))
+        if (dep.caseId) invalidatedCaseIds.add(String(dep.caseId))
+        if (dep.sourceSnapshotId) invalidatedSourceIds.add(String(dep.sourceSnapshotId))
+      }
+
+      const verifyBasis = async (basis: Doc<'learnMasteryLadderRecords'>['independentBasis']) => {
+        if (basis.length < 3) return null
+        const seenCases = new Set<string>()
+        const combinedSources = new Set<Id<'learnSourceSnapshots'>>()
+        let maxClaims = 0
+        let maxSupports = 0
+        let lastAttempt: Doc<'masteryAttempts'> | null = null
+        let lastResponse: Extract<Doc<'learnResponses'>, { scopeKind: 'v2' }> | null = null
+
+        for (const entry of basis) {
+          if (
+            seenCases.has(String(entry.caseId))
+            || invalidatedSubIds.has(String(entry.submissionId))
+            || invalidatedAttIds.has(String(entry.attemptId))
+            || invalidatedCaseIds.has(String(entry.caseId))
+          ) {
+            return null
+          }
+          seenCases.add(String(entry.caseId))
+
+          const [attempt, rawResponse] = await Promise.all([
+            ctx.db.get(entry.attemptId),
+            ctx.db.get(entry.submissionId),
+          ])
+          if (
+            !attempt
+            || attempt.userId !== userId
+            || attempt.blueprintRevisionId !== args.blueprintRevisionId
+            || attempt.objectiveId !== ancestorId
+            || attempt.submissionId !== entry.submissionId
+            || !sameOptionalTeachingRef(attempt.teachingExecutionRef, args.expectedTeachingExecutionRef)
+          ) {
+            return null
+          }
+          if (
+            !rawResponse
+            || rawResponse.userId !== userId
+            || rawResponse.scopeKind !== 'v2'
+            || rawResponse.learningVoidId !== args.learningVoidId
+            || rawResponse.blueprintRevisionId !== args.blueprintRevisionId
+            || rawResponse.objectiveId !== ancestorId
+            || rawResponse.evidenceStatus !== 'available'
+            || rawResponse.invalidatedAt !== undefined
+            || rawResponse.currentEligibility !== 'eligible'
+            || rawResponse.assistanceSnapshot.state !== 'unassisted'
+            || attempt.usedHint === true
+            || attempt.usedReveal === true
+          ) {
+            return null
+          }
+
+          const evidence = await inspectProofEvidence(
+            ctx,
+            memo,
+            userId,
+            args.learningVoidId,
+            args.blueprintRevisionId,
+            ancestorId,
+            attempt,
+            rawResponse,
+          )
+          if (
+            !evidence.acceptedT0
+            || !evidence.contentEvidenceReady
+            || evidence.evidenceAvailability !== 'available'
+            || evidence.sourceSnapshotIds.length === 0
+            || evidence.sourceSnapshotIds.some(sourceId => invalidatedSourceIds.has(String(sourceId)))
+          ) {
+            return null
+          }
+          maxClaims = Math.max(maxClaims, evidence.claimCount)
+          maxSupports = Math.max(maxSupports, evidence.maxSupportsPerClaim)
+          for (const sourceId of evidence.sourceSnapshotIds) combinedSources.add(sourceId)
+          lastAttempt = attempt
+          lastResponse = rawResponse
+        }
+
+        if (!lastAttempt || !lastResponse) return null
+        return {
+          attempt: lastAttempt,
+          response: lastResponse,
+          sourceSnapshotIds: [...combinedSources].sort((left, right) => binaryCompare(String(left), String(right))),
+          claimCount: maxClaims,
+          maxSupportsPerClaim: maxSupports,
+        }
+      }
+
+      const verifiedIndependent = await verifyBasis(ladderRecord.independentBasis)
+      if (!verifiedIndependent) {
+        records.push({
+          objectiveId: ancestorId,
+          blueprintRevisionId: args.blueprintRevisionId,
+          recordRevision: Math.max(1, ladderRecord.recordRevision),
+          state: ladderRecord.rung,
+          readinessAttemptId: ladderRecord.independentBasis[ladderRecord.independentBasis.length - 1]!.attemptId,
+          lastAttemptId: ladderRecord.independentBasis[ladderRecord.independentBasis.length - 1]!.attemptId,
+          reviewDue: false,
+          proof: null,
+        })
+        continue
+      }
+
+      const verifiedRetained = ladderRecord.rung === 'retained'
+        ? await verifyBasis(ladderRecord.retainedBasis)
+        : null
+      const effectiveState: 'independent' | 'retained' = verifiedRetained ? 'retained' : 'independent'
+      const chosen = verifiedRetained ?? verifiedIndependent
+      const proofAttempt = chosen.attempt
+      const scopedResponse = chosen.response
+
+      const serverScored = typeof proofAttempt.serverScorePercent === 'number'
+        && Number.isFinite(proofAttempt.serverScorePercent)
+      const scorePercent = serverScored
+        ? Math.max(0, Math.min(100, Math.floor(proofAttempt.serverScorePercent!)))
+        : 0
+      const scorerPinned = typeof proofAttempt.scorerVersion === 'string' && proofAttempt.scorerVersion.trim().length > 0
+
+      let rubricPinned = false
+      let passingScorePercent: number = LEARN_V2_MASTERY_THRESHOLD
+      if (proofAttempt.rubricSnapshot !== undefined) {
+        const parsedRubric = parseRubricSnapshotJson(proofAttempt.rubricSnapshot, true)
+        if (
+          parsedRubric
+          && (proofAttempt.rubricVersion === undefined || proofAttempt.rubricVersion === parsedRubric.version)
+        ) {
+          rubricPinned = true
+          passingScorePercent = parsedRubric.passingScorePercent
+        }
+      }
+      else if (
+        (scopedResponse.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+          || scopedResponse.assessmentContractVersion === 'learn-v2.assessment.v1')
+        && typeof scopedResponse.assessmentContractDigest === 'string'
+        && scopedResponse.assessmentContractDigest.trim().length > 0
+        && proofAttempt.assessmentPins !== undefined
+      ) {
+        rubricPinned = true
+        passingScorePercent = LEARN_V2_MASTERY_THRESHOLD
+      }
+
+      const attemptKind = proofAttempt.kind === 'retained_transfer'
+        ? 'retained_transfer' as const
+        : 'independent_application' as const
+
+      records.push({
+        objectiveId: ancestorId,
+        blueprintRevisionId: args.blueprintRevisionId,
+        recordRevision: Math.max(1, ladderRecord.recordRevision),
+        state: effectiveState,
+        readinessAttemptId: proofAttempt._id,
+        lastAttemptId: proofAttempt._id,
+        reviewDue: false,
+        proof: {
+          attemptId: proofAttempt._id,
+          blueprintRevisionId: proofAttempt.blueprintRevisionId ?? args.blueprintRevisionId,
+          objectiveId: proofAttempt.objectiveId,
+          kind: attemptKind,
+          scorePercent,
+          passingScorePercent,
+          assisted: false,
+          serverScored,
+          rubricPinned,
+          scorerPinned,
+          acceptedT0: true,
+          contentEvidenceReady: true,
+          evidenceAvailability: 'available',
+          claimCount: chosen.claimCount,
+          maxSupportsPerClaim: chosen.maxSupportsPerClaim,
+          sourceSnapshotIds: chosen.sourceSnapshotIds,
+          proofSource: 'readiness_pointer',
+          proofRevision: Math.max(1, ladderRecord.recordRevision),
+          masteryAwarding: true,
+        },
+      })
+    }
+  }
+  else {
+    for (const ancestorId of ancestorIds) {
     const { record, proofAttempt, proofSource } = await readScopedMasteryReadinessRecord(
       ctx,
       userId,
@@ -1641,6 +1894,7 @@ export async function readSessionPrerequisiteReadiness(
         masteryAwarding,
       },
     })
+    }
   }
 
   const readiness = evaluatePrerequisiteReadiness({
@@ -1879,7 +2133,10 @@ export async function evaluateSessionAdmissionForOwner(
     authorityReasons.push('content_unpinned')
   }
 
-  const objectiveRubric = parseRubricObject(primaryObjective.assessmentContract)
+  const allowAssessmentV2 = HAS_PHASE_E_CAPABILITIES
+    && LEARN_PHASE_E_CAPABILITIES.masteryLadder
+    && isPhaseEMasteryLadderEpochRef(expectedEpochRef)
+  const objectiveRubric = parseRubricObject(primaryObjective.assessmentContract, allowAssessmentV2)
   if (!objectiveRubric || objectiveRubric.passingScorePercent !== LEARN_V2_MASTERY_THRESHOLD) {
     authorityReasons.push('rubric_invalid')
   }
@@ -1888,7 +2145,7 @@ export async function evaluateSessionAdmissionForOwner(
       || sessionContent.assessmentRubricSnapshot !== undefined
       || sessionContent.contentVersion === 'learn-v2.session-content.v2'
     if (mustVerifyContentRubric) {
-      const contentRubric = parseRubricSnapshotJson(sessionContent.assessmentRubricSnapshot)
+      const contentRubric = parseRubricSnapshotJson(sessionContent.assessmentRubricSnapshot, allowAssessmentV2)
       if (
         !contentRubric
         || contentRubric.passingScorePercent !== LEARN_V2_MASTERY_THRESHOLD

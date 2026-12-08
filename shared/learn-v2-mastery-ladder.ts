@@ -8,6 +8,7 @@ import {
   LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
   LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
 } from './learn-phase-e-capabilities'
+import { evaluateLearnV2AssessmentV2Pass } from './learn-v2-blueprint'
 import { learnMeasurementIndexName } from './learn-v2-measurement-storage-manifest'
 import { learnScoreSchema } from './learn-v2-responses'
 
@@ -80,6 +81,19 @@ export const LEARN_MASTERY_LADDER_DEPENDENCY_KINDS = Object.freeze([
   'attempt',
   'assessment_opportunity',
 ] as const)
+
+export const LEARN_MASTERY_LADDER_UNAVAILABLE_REASONS = Object.freeze([
+  'teaching_gap_not_met',
+  'independent_delay_not_met',
+  'retained_spacing_not_met',
+  'retained_promotion_ineligible',
+  'novel_item_unavailable',
+  'inventory_unavailable',
+  'evidence_unavailable',
+  'unknown_history',
+] as const)
+
+export type LearnMasteryLadderUnavailableReason = typeof LEARN_MASTERY_LADDER_UNAVAILABLE_REASONS[number]
 
 // Convex validators
 export const learnMasteryLadderRungValidator = v.union(
@@ -479,4 +493,764 @@ export function isLearnMasteryLadderCollection(value: string): value is LearnMas
 
 export function learnMasteryLadderIndexName(table: LearnMasteryLadderCollection, fields: readonly string[]) {
   return learnMeasurementIndexName(table, fields)
+}
+
+export type MasteryLadderEventOrigin = 'phase_e' | 'phase_c' | 'legacy'
+
+export type MasteryLadderPracticeActivityKind =
+  | 'practice'
+  | 'application'
+  | 'formative'
+  | 'lesson_open'
+  | 'step_completion'
+  | 'calibration'
+  | 'measurement_cold'
+
+export type MasteryLadderAssessmentKind =
+  | 'independent_application'
+  | 'independent_delayed_check'
+  | 'retained_check'
+  | 'retained_transfer'
+  | 'calibration'
+  | 'measurement_cold'
+  | 'measurement_delayed'
+  | 'formative'
+  | 'practice'
+  | 'guided_application'
+
+export type MasteryLadderNonQualifyingSignalKind =
+  | 'lesson_open'
+  | 'step_completion'
+  | 'calibration'
+  | 'measurement_cold'
+  | 'missed_check'
+  | 'fsrs_due'
+  | 'paste_signal'
+  | 'focus_loss_signal'
+
+export type MasteryLadderTeachingOrHelpEvent = Readonly<{
+  kind: 'teaching_or_help'
+  eventId: string
+  sequence: number
+  occurredAtUtcMs: number
+  origin?: MasteryLadderEventOrigin
+  inScope?: boolean
+  substantive?: boolean
+  evidenceInvalidated?: boolean
+}>
+
+export type MasteryLadderPracticeResponseEvent = Readonly<{
+  kind: 'practice_response'
+  eventId: string
+  sequence: number
+  occurredAtUtcMs: number
+  origin?: MasteryLadderEventOrigin
+  inScope?: boolean
+  submissionId: string
+  activityKind: MasteryLadderPracticeActivityKind
+  accepted: boolean
+  substantive: boolean
+  rawBodyPurged?: boolean
+  evidenceInvalidated?: boolean
+  sourceSnapshotIds?: readonly string[]
+  sourceExcerptIds?: readonly string[]
+}>
+
+export type MasteryLadderNonQualifyingSignalEvent = Readonly<{
+  kind: 'non_qualifying_signal'
+  eventId: string
+  sequence: number
+  occurredAtUtcMs: number
+  origin?: MasteryLadderEventOrigin
+  inScope?: boolean
+  signalKind: MasteryLadderNonQualifyingSignalKind
+}>
+
+export type MasteryLadderAssessmentResultEvent = Readonly<{
+  kind: 'assessment_result'
+  eventId: string
+  sequence: number
+  occurredAtUtcMs: number
+  origin?: MasteryLadderEventOrigin
+  inScope?: boolean
+  submissionId: string
+  attemptId?: string
+  assessmentOpportunityId?: string
+  caseId: string
+  route?: 'today' | 'canvas'
+  assessmentKind: MasteryLadderAssessmentKind
+  separatelyDeliveredTestOnly: boolean
+  scoringStatus: 'scored' | 'pending' | 'failed'
+  assistance: 'unassisted' | 'assisted' | 'unknown'
+  caseNovelty: 'unseen' | 'seen' | 'unknown'
+  t0Backed: boolean
+  verdictValid: boolean
+  rawBodyPurged?: boolean
+  evidenceInvalidated?: boolean
+  sourceSnapshotIds?: readonly string[]
+  sourceExcerptIds?: readonly string[]
+  grantedAtUtcMs?: number
+  acceptedAtUtcMs: number
+  scoreCommittedAtUtcMs?: number
+  scorePercent?: number
+  awardedCriterionKeys?: readonly string[]
+  criterionResults?: ReadonlyArray<{ key: string, awarded: boolean }>
+  contract?: LearnV2AssessmentContractV2
+  passed?: boolean
+  pasteObserved?: boolean
+  focusLossObserved?: boolean
+}>
+
+export type MasteryLadderEventInput =
+  | MasteryLadderTeachingOrHelpEvent
+  | MasteryLadderPracticeResponseEvent
+  | MasteryLadderNonQualifyingSignalEvent
+  | MasteryLadderAssessmentResultEvent
+
+export type MasteryLadderProofRef = Readonly<{
+  submissionId: string
+  attemptId: string
+  caseId: string
+  acceptedAtUtcMs: number
+  scoreCommittedAtUtcMs: number
+  sequence: number
+}>
+
+export type MasteryLadderDecisionTrace = Readonly<{
+  eventId: string
+  sequence: number
+  proofSequenceEpoch: number
+  decisionKind: LearnMasteryLadderDecisionKind
+  rungBefore: LearnMasteryLadderRung
+  rungAfter: LearnMasteryLadderRung
+  liveReadinessAfter: boolean
+  reasonCode: string
+  submissionId?: string
+  attemptId?: string
+  caseId?: string
+  assessmentOpportunityId?: string
+  acceptedAtUtcMs?: number
+  scoreCommittedAtUtcMs?: number
+}>
+
+export type EvaluateMasteryLadderInput = Readonly<{
+  assessmentContract?: LearnV2AssessmentContractV2
+  events: readonly MasteryLadderEventInput[]
+  invalidatedSourceSnapshotIds?: readonly string[]
+  invalidatedSourceExcerptIds?: readonly string[]
+  invalidatedCaseIds?: readonly string[]
+  invalidatedSubmissionIds?: readonly string[]
+  invalidatedAttemptIds?: readonly string[]
+  invalidatedOpportunityIds?: readonly string[]
+}>
+
+export type EvaluateMasteryLadderResult = Readonly<{
+  assessmentVersion: typeof LEARN_V2_ASSESSMENT_V2_VERSION
+  thresholdPolicyVersion: typeof LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION
+  transitionPolicyVersion: typeof LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION
+  rung: LearnMasteryLadderRung
+  liveReadiness: boolean
+  evidenceAvailability: LearnMasteryLadderAvailability
+  availabilityReasonCode?: string
+  proofSequenceEpoch: number
+  practisingEvidenceSubmissionId?: string
+  practisingAtUtcMs?: number
+  independentBasis: readonly MasteryLadderProofRef[]
+  independentAttainedAtUtcMs?: number
+  retainedBasis: readonly MasteryLadderProofRef[]
+  retainedAttainedAtUtcMs?: number
+  lastVerifiedResultAtUtcMs?: number
+  lastTeachingOrHelpAtUtcMs?: number
+  revokedAtUtcMs?: number
+  excludedEventIds: readonly string[]
+  decisions: readonly MasteryLadderDecisionTrace[]
+}>
+
+const QUALIFYING_PRACTICE_ACTIVITY_KINDS = new Set<MasteryLadderPracticeActivityKind>([
+  'practice',
+  'application',
+  'formative',
+])
+
+const MASTERY_GRADE_ASSESSMENT_KINDS = new Set<MasteryLadderAssessmentKind>([
+  'independent_application',
+  'independent_delayed_check',
+  'retained_check',
+  'retained_transfer',
+])
+
+const FORMATIVE_ASSESSMENT_KINDS = new Set<MasteryLadderAssessmentKind>([
+  'formative',
+  'practice',
+  'guided_application',
+])
+
+function compareStringsBinary(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
+function canonicalEventTimeMs(event: MasteryLadderEventInput): number {
+  return event.kind === 'assessment_result' ? event.acceptedAtUtcMs : event.occurredAtUtcMs
+}
+
+function compareMasteryLadderEvents(left: MasteryLadderEventInput, right: MasteryLadderEventInput): number {
+  const timeDelta = canonicalEventTimeMs(left) - canonicalEventTimeMs(right)
+  if (timeDelta !== 0) return timeDelta
+  const sequenceDelta = left.sequence - right.sequence
+  if (sequenceDelta !== 0) return sequenceDelta
+  return compareStringsBinary(left.eventId, right.eventId)
+}
+
+function deduplicateMasteryLadderEvents(
+  events: readonly MasteryLadderEventInput[],
+): MasteryLadderEventInput[] {
+  const sorted = [...events].sort(compareMasteryLadderEvents)
+  const submissionWinner = new Map<string, MasteryLadderEventInput>()
+  const otherEvents: MasteryLadderEventInput[] = []
+
+  for (const event of sorted) {
+    if (event.kind === 'practice_response' || event.kind === 'assessment_result') {
+      const existing = submissionWinner.get(event.submissionId)
+      if (!existing) {
+        submissionWinner.set(event.submissionId, event)
+        continue
+      }
+      if (existing.kind === 'assessment_result' && event.kind === 'assessment_result') {
+        // Prefer scored over pending/failed when late score reconciliation supplies both.
+        if (existing.scoringStatus !== 'scored' && event.scoringStatus === 'scored') {
+          submissionWinner.set(event.submissionId, event)
+        }
+      }
+      continue
+    }
+    otherEvents.push(event)
+  }
+
+  const seenAttemptIds = new Set<string>()
+  const combined: MasteryLadderEventInput[] = [...otherEvents]
+  for (const event of submissionWinner.values()) {
+    if (event.kind === 'assessment_result' && event.attemptId !== undefined) {
+      if (seenAttemptIds.has(event.attemptId)) continue
+      seenAttemptIds.add(event.attemptId)
+    }
+    combined.push(event)
+  }
+
+  return combined.sort(compareMasteryLadderEvents)
+}
+
+function hasInvalidatedEvidenceRef(
+  refs: readonly string[] | undefined,
+  invalidatedSet: ReadonlySet<string>,
+): boolean {
+  if (!refs || invalidatedSet.size === 0) return false
+  return refs.some(ref => invalidatedSet.has(ref))
+}
+
+function hasElapsedTeachingGap(
+  lastTeachingOrHelpAtUtcMs: number | undefined,
+  grantedAtUtcMs: number,
+  acceptedAtUtcMs: number,
+): boolean {
+  if (lastTeachingOrHelpAtUtcMs === undefined) return true
+  return grantedAtUtcMs - lastTeachingOrHelpAtUtcMs >= LEARN_V2_MASTERY_LADDER_LIMITS.teachingGapMs
+    && acceptedAtUtcMs - lastTeachingOrHelpAtUtcMs >= LEARN_V2_MASTERY_LADDER_LIMITS.teachingGapMs
+}
+
+function evaluateAssessmentResultOutcome(
+  event: MasteryLadderAssessmentResultEvent,
+  fallbackContract: LearnV2AssessmentContractV2 | undefined,
+): { ok: true, passed: boolean, missingEssentialCount: number } | { ok: false, reasonCode: string } {
+  const contract = event.contract ?? fallbackContract
+  if (contract !== undefined) {
+    if (event.criterionResults !== undefined) {
+      try {
+        const result = evaluateLearnV2AssessmentV2Pass({
+          contract,
+          criterionResults: event.criterionResults,
+          ...(event.scorePercent !== undefined ? { scorePercent: event.scorePercent } : {}),
+        })
+        return {
+          ok: true,
+          passed: result.passed,
+          missingEssentialCount: result.missingEssentialCriterionKeys.length,
+        }
+      }
+      catch {
+        return { ok: false, reasonCode: 'criterion_results_invalid' }
+      }
+    }
+    if (event.awardedCriterionKeys !== undefined && event.scorePercent !== undefined) {
+      try {
+        const result = evaluateLearnV2AssessmentV2Pass({
+          contract,
+          scorePercent: event.scorePercent,
+          awardedCriterionKeys: event.awardedCriterionKeys,
+        })
+        return {
+          ok: true,
+          passed: result.passed,
+          missingEssentialCount: result.missingEssentialCriterionKeys.length,
+        }
+      }
+      catch {
+        return { ok: false, reasonCode: 'criterion_results_invalid' }
+      }
+    }
+    return { ok: false, reasonCode: 'criterion_results_missing' }
+  }
+
+  if (typeof event.scorePercent !== 'number' || !Number.isFinite(event.scorePercent)) {
+    return { ok: false, reasonCode: 'score_missing' }
+  }
+  const meetsScore = event.scorePercent >= LEARN_V2_MASTERY_LADDER_LIMITS.passingScorePercent
+  const passed = event.passed === undefined ? meetsScore : (event.passed && meetsScore)
+  return { ok: true, passed, missingEssentialCount: 0 }
+}
+
+/**
+ * Pure deterministic Mastery Ladder transition & replay engine for
+ * `learn-v2.mastery-ladder-transition.v1` and `learn-v2.mastery-ladder-threshold.v1` (#476).
+ *
+ * Replays canonical accepted events in server acceptance order with deterministic
+ * sequence tie-break so out-of-order score commits and evidence-loss recomputations
+ * converge to identical state.
+ */
+export function evaluateMasteryLadderV1(
+  input: EvaluateMasteryLadderInput,
+): EvaluateMasteryLadderResult {
+  const invalidatedSources = new Set(input.invalidatedSourceSnapshotIds ?? [])
+  const invalidatedExcerpts = new Set(input.invalidatedSourceExcerptIds ?? [])
+  const invalidatedCases = new Set(input.invalidatedCaseIds ?? [])
+  const invalidatedSubmissions = new Set(input.invalidatedSubmissionIds ?? [])
+  const invalidatedAttempts = new Set(input.invalidatedAttemptIds ?? [])
+  const invalidatedOpportunities = new Set(input.invalidatedOpportunityIds ?? [])
+
+  const orderedEvents = deduplicateMasteryLadderEvents(input.events)
+
+  let rung: LearnMasteryLadderRung = 'unseen'
+  let proofSequenceEpoch = 0
+  let practisingEvidenceSubmissionId: string | undefined
+  let practisingAtUtcMs: number | undefined
+  let independentBasis: MasteryLadderProofRef[] = []
+  let independentAttainedAtUtcMs: number | undefined
+  let retainedBasis: MasteryLadderProofRef[] = []
+  let retainedAttainedAtUtcMs: number | undefined
+  let lastVerifiedResultAtUtcMs: number | undefined
+  let lastTeachingOrHelpAtUtcMs: number | undefined
+  let revokedAtUtcMs: number | undefined
+
+  const seenCaseIds = new Set<string>()
+  const excludedEventIds: string[] = []
+  const decisions: MasteryLadderDecisionTrace[] = []
+  let hasPendingScoring = false
+  let hadEvidenceInvalidation = false
+
+  const isLive = (current: LearnMasteryLadderRung) => current === 'independent' || current === 'retained'
+
+  const pushDecision = (
+    event: MasteryLadderEventInput,
+    rungBefore: LearnMasteryLadderRung,
+    decisionKind: LearnMasteryLadderDecisionKind,
+    reasonCode: string,
+    extra?: Partial<Pick<MasteryLadderDecisionTrace, 'submissionId' | 'attemptId' | 'caseId' | 'assessmentOpportunityId' | 'acceptedAtUtcMs' | 'scoreCommittedAtUtcMs'>>,
+  ) => {
+    decisions.push(Object.freeze({
+      eventId: event.eventId,
+      sequence: event.sequence,
+      proofSequenceEpoch,
+      decisionKind,
+      rungBefore,
+      rungAfter: rung,
+      liveReadinessAfter: isLive(rung),
+      reasonCode,
+      ...extra,
+    }))
+  }
+
+  for (const event of orderedEvents) {
+    const rungBefore = rung
+    const origin = event.origin ?? 'phase_e'
+    if (origin !== 'phase_e') {
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', 'non_phase_e_origin')
+      continue
+    }
+    if (event.inScope === false) {
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', 'out_of_scope')
+      continue
+    }
+
+    if (event.kind === 'non_qualifying_signal') {
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', `non_qualifying_${event.signalKind}`)
+      continue
+    }
+
+    if (event.kind === 'teaching_or_help') {
+      if (event.evidenceInvalidated) {
+        hadEvidenceInvalidation = true
+        excludedEventIds.push(event.eventId)
+        pushDecision(event, rungBefore, 'evidence_recomputed', 'evidence_invalidated')
+        continue
+      }
+      if (event.substantive !== false) {
+        lastTeachingOrHelpAtUtcMs = lastTeachingOrHelpAtUtcMs === undefined
+          ? event.occurredAtUtcMs
+          : Math.max(lastTeachingOrHelpAtUtcMs, event.occurredAtUtcMs)
+      }
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', 'teaching_or_help_recorded', {
+        acceptedAtUtcMs: event.occurredAtUtcMs,
+      })
+      continue
+    }
+
+    if (event.kind === 'practice_response') {
+      const invalidated = event.evidenceInvalidated === true
+        || invalidatedSubmissions.has(event.submissionId)
+        || hasInvalidatedEvidenceRef(event.sourceSnapshotIds, invalidatedSources)
+        || hasInvalidatedEvidenceRef(event.sourceExcerptIds, invalidatedExcerpts)
+      if (invalidated) {
+        hadEvidenceInvalidation = true
+        excludedEventIds.push(event.eventId)
+        pushDecision(event, rungBefore, 'evidence_recomputed', 'evidence_invalidated', {
+          submissionId: event.submissionId,
+          acceptedAtUtcMs: event.occurredAtUtcMs,
+        })
+        continue
+      }
+      if (!event.accepted || !event.substantive || !QUALIFYING_PRACTICE_ACTIVITY_KINDS.has(event.activityKind)) {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'non_qualifying_practice_signal', {
+          submissionId: event.submissionId,
+          acceptedAtUtcMs: event.occurredAtUtcMs,
+        })
+        continue
+      }
+      lastTeachingOrHelpAtUtcMs = lastTeachingOrHelpAtUtcMs === undefined
+        ? event.occurredAtUtcMs
+        : Math.max(lastTeachingOrHelpAtUtcMs, event.occurredAtUtcMs)
+      if (practisingEvidenceSubmissionId === undefined) {
+        practisingEvidenceSubmissionId = event.submissionId
+        practisingAtUtcMs = event.occurredAtUtcMs
+      }
+      if (rung === 'unseen') {
+        rung = 'practising'
+        pushDecision(event, rungBefore, 'practising_recorded', 'substantive_practice_accepted', {
+          submissionId: event.submissionId,
+          acceptedAtUtcMs: event.occurredAtUtcMs,
+        })
+      }
+      else {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'practice_recorded_rung_preserved', {
+          submissionId: event.submissionId,
+          acceptedAtUtcMs: event.occurredAtUtcMs,
+        })
+      }
+      continue
+    }
+
+    // event.kind === 'assessment_result'
+    const commonMeta = {
+      submissionId: event.submissionId,
+      ...(event.attemptId !== undefined ? { attemptId: event.attemptId } : {}),
+      caseId: event.caseId,
+      ...(event.assessmentOpportunityId !== undefined ? { assessmentOpportunityId: event.assessmentOpportunityId } : {}),
+      acceptedAtUtcMs: event.acceptedAtUtcMs,
+      ...(event.scoreCommittedAtUtcMs !== undefined ? { scoreCommittedAtUtcMs: event.scoreCommittedAtUtcMs } : {}),
+    }
+
+    // Raw body purge alone leaves verifiable proof intact when permitted verdict and pins suffice.
+    const invalidated = event.evidenceInvalidated === true
+      || !event.verdictValid
+      || invalidatedSubmissions.has(event.submissionId)
+      || (event.attemptId !== undefined && invalidatedAttempts.has(event.attemptId))
+      || invalidatedCases.has(event.caseId)
+      || (event.assessmentOpportunityId !== undefined && invalidatedOpportunities.has(event.assessmentOpportunityId))
+      || hasInvalidatedEvidenceRef(event.sourceSnapshotIds, invalidatedSources)
+      || hasInvalidatedEvidenceRef(event.sourceExcerptIds, invalidatedExcerpts)
+    if (invalidated) {
+      hadEvidenceInvalidation = true
+      excludedEventIds.push(event.eventId)
+      pushDecision(event, rungBefore, 'evidence_recomputed', 'evidence_invalidated', commonMeta)
+      continue
+    }
+
+    if (event.scoringStatus === 'pending') {
+      hasPendingScoring = true
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', 'scoring_pending', commonMeta)
+      continue
+    }
+    if (event.scoringStatus === 'failed') {
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', 'scoring_failed', commonMeta)
+      continue
+    }
+
+    if (FORMATIVE_ASSESSMENT_KINDS.has(event.assessmentKind)) {
+      seenCaseIds.add(event.caseId)
+      lastTeachingOrHelpAtUtcMs = lastTeachingOrHelpAtUtcMs === undefined
+        ? event.acceptedAtUtcMs
+        : Math.max(lastTeachingOrHelpAtUtcMs, event.acceptedAtUtcMs)
+      if (practisingEvidenceSubmissionId === undefined) {
+        practisingEvidenceSubmissionId = event.submissionId
+        practisingAtUtcMs = event.acceptedAtUtcMs
+      }
+      if (rung === 'unseen') {
+        rung = 'practising'
+        pushDecision(event, rungBefore, 'practising_recorded', 'formative_response_practising', commonMeta)
+      }
+      else {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'formative_or_guided_non_qualifying', commonMeta)
+      }
+      continue
+    }
+
+    if (!MASTERY_GRADE_ASSESSMENT_KINDS.has(event.assessmentKind)) {
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', 'non_qualifying_assessment_kind', commonMeta)
+      continue
+    }
+
+    if (event.assistance === 'unknown') {
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', 'unknown_assistance', commonMeta)
+      continue
+    }
+    if (event.assistance === 'assisted') {
+      seenCaseIds.add(event.caseId)
+      lastTeachingOrHelpAtUtcMs = lastTeachingOrHelpAtUtcMs === undefined
+        ? event.acceptedAtUtcMs
+        : Math.max(lastTeachingOrHelpAtUtcMs, event.acceptedAtUtcMs)
+      if (practisingEvidenceSubmissionId === undefined) {
+        practisingEvidenceSubmissionId = event.submissionId
+        practisingAtUtcMs = event.acceptedAtUtcMs
+      }
+      if (rung === 'unseen') {
+        rung = 'practising'
+        pushDecision(event, rungBefore, 'practising_recorded', 'assisted_application_practising', commonMeta)
+      }
+      else {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'assisted_non_qualifying', commonMeta)
+      }
+      continue
+    }
+
+    if (!event.t0Backed) {
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', 'missing_t0_evidence', commonMeta)
+      continue
+    }
+
+    if (event.caseNovelty === 'unknown') {
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', 'unknown_novelty', commonMeta)
+      continue
+    }
+    if (event.caseNovelty === 'seen' || seenCaseIds.has(event.caseId)) {
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', 'case_not_distinct_or_unseen', commonMeta)
+      continue
+    }
+
+    if (event.attemptId === undefined) {
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', 'attempt_id_missing', commonMeta)
+      continue
+    }
+
+    const evaluation = evaluateAssessmentResultOutcome(event, input.assessmentContract)
+    if (!evaluation.ok) {
+      pushDecision(event, rungBefore, 'non_qualifying_preserved', evaluation.reasonCode, commonMeta)
+      continue
+    }
+
+    seenCaseIds.add(event.caseId)
+    lastVerifiedResultAtUtcMs = event.acceptedAtUtcMs
+
+    if (!evaluation.passed) {
+      // Atomic revocation: any valid unassisted mastery-grade failure in scope clears live readiness,
+      // projects needs_review, and requires 3 fresh Independent + 3 fresh Retained passes.
+      proofSequenceEpoch += 1
+      rung = 'needs_review'
+      independentBasis = []
+      independentAttainedAtUtcMs = undefined
+      retainedBasis = []
+      retainedAttainedAtUtcMs = undefined
+      revokedAtUtcMs = event.acceptedAtUtcMs
+      pushDecision(
+        event,
+        rungBefore,
+        'revoked_needs_review',
+        evaluation.missingEssentialCount > 0 ? 'essential_criterion_missed_revocation' : 'mastery_failure_revocation',
+        commonMeta,
+      )
+      continue
+    }
+
+    const proofRef: MasteryLadderProofRef = Object.freeze({
+      submissionId: event.submissionId,
+      attemptId: event.attemptId,
+      caseId: event.caseId,
+      acceptedAtUtcMs: event.acceptedAtUtcMs,
+      scoreCommittedAtUtcMs: event.scoreCommittedAtUtcMs ?? event.acceptedAtUtcMs,
+      sequence: event.sequence,
+    })
+
+    if (practisingEvidenceSubmissionId === undefined) {
+      practisingEvidenceSubmissionId = event.submissionId
+      practisingAtUtcMs = event.acceptedAtUtcMs
+    }
+
+    if (rung === 'unseen' || rung === 'practising' || rung === 'needs_review') {
+      if (independentBasis.length < 2) {
+        independentBasis.push(proofRef)
+        if (rung === 'unseen') {
+          rung = 'practising'
+        }
+        pushDecision(
+          event,
+          rungBefore,
+          'independent_pass_recorded',
+          independentBasis.length === 1 ? 'independent_pass_1' : 'independent_pass_2',
+          commonMeta,
+        )
+        continue
+      }
+
+      // 3rd Independent pass requires a separately delivered test-only check granted & accepted
+      // >= 24 elapsed UTC hours after the 2nd pass AND >= 24 elapsed UTC hours after the latest
+      // substantive teaching, practice, or solution-bearing help/feedback.
+      if (!event.separatelyDeliveredTestOnly) {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'independent_third_pass_requires_test_only', commonMeta)
+        continue
+      }
+      if (
+        event.grantedAtUtcMs === undefined
+        || !Number.isFinite(event.grantedAtUtcMs)
+        || event.grantedAtUtcMs > event.acceptedAtUtcMs
+      ) {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'grant_timestamp_missing', commonMeta)
+        continue
+      }
+      const secondPassAt = independentBasis[1]!.acceptedAtUtcMs
+      if (
+        event.grantedAtUtcMs - secondPassAt < LEARN_V2_MASTERY_LADDER_LIMITS.independentDelayMs
+        || event.acceptedAtUtcMs - secondPassAt < LEARN_V2_MASTERY_LADDER_LIMITS.independentDelayMs
+      ) {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'independent_delay_not_met', commonMeta)
+        continue
+      }
+      if (!hasElapsedTeachingGap(lastTeachingOrHelpAtUtcMs, event.grantedAtUtcMs, event.acceptedAtUtcMs)) {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'teaching_gap_not_met', commonMeta)
+        continue
+      }
+
+      independentBasis.push(proofRef)
+      rung = 'independent'
+      independentAttainedAtUtcMs = event.acceptedAtUtcMs
+      pushDecision(event, rungBefore, 'independent_attained', 'independent_attained', commonMeta)
+      continue
+    }
+
+    if (rung === 'independent') {
+      if (!event.separatelyDeliveredTestOnly) {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'retained_requires_test_only', commonMeta)
+        continue
+      }
+      if (
+        event.grantedAtUtcMs === undefined
+        || !Number.isFinite(event.grantedAtUtcMs)
+        || event.grantedAtUtcMs > event.acceptedAtUtcMs
+      ) {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'grant_timestamp_missing', commonMeta)
+        continue
+      }
+      if (!hasElapsedTeachingGap(lastTeachingOrHelpAtUtcMs, event.grantedAtUtcMs, event.acceptedAtUtcMs)) {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'teaching_gap_not_met', commonMeta)
+        continue
+      }
+
+      if (retainedBasis.length === 0) {
+        const anchorAt = independentAttainedAtUtcMs!
+        if (
+          event.grantedAtUtcMs - anchorAt < LEARN_V2_MASTERY_LADDER_LIMITS.retainedStepMinGapMs
+          || event.acceptedAtUtcMs - anchorAt < LEARN_V2_MASTERY_LADDER_LIMITS.retainedStepMinGapMs
+        ) {
+          pushDecision(event, rungBefore, 'non_qualifying_preserved', 'retained_first_pass_delay_not_met', commonMeta)
+          continue
+        }
+        retainedBasis.push(proofRef)
+        pushDecision(event, rungBefore, 'retained_pass_recorded', 'retained_pass_1', commonMeta)
+        continue
+      }
+
+      if (retainedBasis.length === 1) {
+        const priorRetainedAt = retainedBasis[0]!.acceptedAtUtcMs
+        if (
+          event.grantedAtUtcMs - priorRetainedAt < LEARN_V2_MASTERY_LADDER_LIMITS.retainedStepMinGapMs
+          || event.acceptedAtUtcMs - priorRetainedAt < LEARN_V2_MASTERY_LADDER_LIMITS.retainedStepMinGapMs
+        ) {
+          pushDecision(event, rungBefore, 'non_qualifying_preserved', 'retained_step_gap_not_met', commonMeta)
+          continue
+        }
+        retainedBasis.push(proofRef)
+        pushDecision(event, rungBefore, 'retained_pass_recorded', 'retained_pass_2', commonMeta)
+        continue
+      }
+
+      const firstRetainedAt = retainedBasis[0]!.acceptedAtUtcMs
+      const secondRetainedAt = retainedBasis[1]!.acceptedAtUtcMs
+      if (
+        event.grantedAtUtcMs - secondRetainedAt < LEARN_V2_MASTERY_LADDER_LIMITS.retainedStepMinGapMs
+        || event.acceptedAtUtcMs - secondRetainedAt < LEARN_V2_MASTERY_LADDER_LIMITS.retainedStepMinGapMs
+      ) {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'retained_step_gap_not_met', commonMeta)
+        continue
+      }
+      if (
+        event.grantedAtUtcMs - firstRetainedAt < LEARN_V2_MASTERY_LADDER_LIMITS.retainedTotalSpanMinMs
+        || event.acceptedAtUtcMs - firstRetainedAt < LEARN_V2_MASTERY_LADDER_LIMITS.retainedTotalSpanMinMs
+      ) {
+        pushDecision(event, rungBefore, 'non_qualifying_preserved', 'retained_total_span_not_met', commonMeta)
+        continue
+      }
+
+      retainedBasis.push(proofRef)
+      rung = 'retained'
+      retainedAttainedAtUtcMs = event.acceptedAtUtcMs
+      pushDecision(event, rungBefore, 'retained_attained', 'retained_attained', commonMeta)
+      continue
+    }
+
+    // Already retained: preserve retained rung on additional valid passes.
+    pushDecision(event, rungBefore, 'non_qualifying_preserved', 'retained_already_attained', commonMeta)
+  }
+
+  const liveReadiness = isLive(rung)
+  let evidenceAvailability: LearnMasteryLadderAvailability = 'available'
+  let availabilityReasonCode: string | undefined
+  if (hasPendingScoring) {
+    evidenceAvailability = 'reconciliation_pending'
+    availabilityReasonCode = 'scoring_pending'
+  }
+  else if (hadEvidenceInvalidation && !liveReadiness) {
+    evidenceAvailability = 'evidence_unavailable'
+    availabilityReasonCode = 'evidence_invalidated'
+  }
+  else if (hadEvidenceInvalidation) {
+    availabilityReasonCode = 'evidence_recomputed'
+  }
+
+  return Object.freeze({
+    assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+    thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+    transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+    rung,
+    liveReadiness,
+    evidenceAvailability,
+    ...(availabilityReasonCode !== undefined ? { availabilityReasonCode } : {}),
+    proofSequenceEpoch,
+    ...(practisingEvidenceSubmissionId !== undefined ? { practisingEvidenceSubmissionId } : {}),
+    ...(practisingAtUtcMs !== undefined ? { practisingAtUtcMs } : {}),
+    independentBasis: Object.freeze(independentBasis),
+    ...(independentAttainedAtUtcMs !== undefined ? { independentAttainedAtUtcMs } : {}),
+    retainedBasis: Object.freeze(retainedBasis),
+    ...(retainedAttainedAtUtcMs !== undefined ? { retainedAttainedAtUtcMs } : {}),
+    ...(lastVerifiedResultAtUtcMs !== undefined ? { lastVerifiedResultAtUtcMs } : {}),
+    ...(lastTeachingOrHelpAtUtcMs !== undefined ? { lastTeachingOrHelpAtUtcMs } : {}),
+    ...(revokedAtUtcMs !== undefined ? { revokedAtUtcMs } : {}),
+    excludedEventIds: Object.freeze(excludedEventIds),
+    decisions: Object.freeze(decisions),
+  })
 }

@@ -4,6 +4,7 @@ import {
 } from '../../shared/learn-phase-e-capabilities'
 import type { Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
+import { recordMasteryLadderEvent } from './learnV2MasteryLadder'
 
 export type PhaseEMasteryAttemptPostCommitEvent = Readonly<{
   kind: 'mastery_attempt_committed'
@@ -58,6 +59,7 @@ export type PhaseEPostCommitEvent =
 export type PhaseEPostCommitResult =
   | { readonly status: 'disabled', readonly dispatched: false }
   | { readonly status: 'noop', readonly dispatched: false }
+  | { readonly status: 'dispatched', readonly dispatched: true }
 
 const DISABLED_RESULT: PhaseEPostCommitResult = Object.freeze({
   status: 'disabled',
@@ -69,43 +71,87 @@ const NOOP_RESULT: PhaseEPostCommitResult = Object.freeze({
   dispatched: false,
 })
 
+const DISPATCHED_RESULT: PhaseEPostCommitResult = Object.freeze({
+  status: 'dispatched',
+  dispatched: true,
+})
+
 /**
- * Inert Phase E post-commit dispatcher seam.
+ * Guarded Phase E post-commit dispatcher seam.
  * Short-circuits before touching `ctx.db` or `ctx.scheduler` when
  * `HAS_PHASE_E_CAPABILITIES` is `false`, guaranteeing zero-read `#642` parity.
  * Downstream tickets (`E6`, `E7`, `E9`) attach guarded handlers behind their
  * respective `LEARN_PHASE_E_CAPABILITIES` flags.
  */
 export async function dispatchPhaseEPostCommit(
-  _ctx: Pick<MutationCtx, 'db' | 'scheduler'>,
+  ctx: Pick<MutationCtx, 'db' | 'scheduler'>,
   event: PhaseEPostCommitEvent,
 ): Promise<PhaseEPostCommitResult> {
   if (!HAS_PHASE_E_CAPABILITIES) return DISABLED_RESULT
 
   switch (event.kind) {
-    case 'mastery_attempt_committed':
+    case 'mastery_attempt_committed': {
       if (!LEARN_PHASE_E_CAPABILITIES.masteryLadder
         && !LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock
         && !LEARN_PHASE_E_CAPABILITIES.learnerModel) {
         return DISABLED_RESULT
       }
-      return NOOP_RESULT
-    case 'assessment_submission_accepted':
+      let dispatched = false
+      // E7 Mastery Ladder post-commit hook (#476)
+      if (LEARN_PHASE_E_CAPABILITIES.masteryLadder) {
+        const ladderResult = await recordMasteryLadderEvent(ctx, event)
+        if (ladderResult.updated) dispatched = true
+      }
+      // E6 FSRS-7 Review Clock hook slot (#475) — reserved for E6
+      // E9 Learner Model hook slot (#474) — reserved for E9
+      return dispatched ? DISPATCHED_RESULT : NOOP_RESULT
+    }
+    case 'assessment_submission_accepted': {
       if (!LEARN_PHASE_E_CAPABILITIES.masteryLadder
         && !LEARN_PHASE_E_CAPABILITIES.learnerModel) {
         return DISABLED_RESULT
       }
-      return NOOP_RESULT
-    case 'practice_activity_accepted':
+      let dispatched = false
+      // E7 Mastery Ladder post-commit hook (#476)
+      if (LEARN_PHASE_E_CAPABILITIES.masteryLadder) {
+        const ladderResult = await recordMasteryLadderEvent(ctx, event)
+        if (ladderResult.updated) dispatched = true
+      }
+      // E9 Learner Model hook slot (#474) — reserved for E9
+      return dispatched ? DISPATCHED_RESULT : NOOP_RESULT
+    }
+    case 'practice_activity_accepted': {
       if (!LEARN_PHASE_E_CAPABILITIES.masteryLadder
         && !LEARN_PHASE_E_CAPABILITIES.learnerModel) {
         return DISABLED_RESULT
       }
-      return NOOP_RESULT
+      let dispatched = false
+      // E7 Mastery Ladder post-commit hook (#476)
+      if (
+        LEARN_PHASE_E_CAPABILITIES.masteryLadder
+        && event.learningVoidId !== undefined
+        && event.blueprintRevisionId !== undefined
+        && event.objectiveId !== undefined
+      ) {
+        const ladderResult = await recordMasteryLadderEvent(ctx, {
+          kind: 'practice_activity_accepted',
+          userId: event.userId,
+          learningVoidId: event.learningVoidId,
+          blueprintRevisionId: event.blueprintRevisionId,
+          objectiveId: event.objectiveId,
+          submissionId: event.submissionId,
+          acceptedAtUtcMs: event.acceptedAtUtcMs,
+        })
+        if (ladderResult.updated) dispatched = true
+      }
+      // E9 Learner Model hook slot (#474) — reserved for E9
+      return dispatched ? DISPATCHED_RESULT : NOOP_RESULT
+    }
     case 'review_item_submitted':
       if (!LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock) {
         return DISABLED_RESULT
       }
+      // E6 FSRS-7 Review Clock hook slot (#475) — reserved for E6
       return NOOP_RESULT
   }
 }
