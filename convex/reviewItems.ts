@@ -56,13 +56,15 @@ async function ordinaryDueReviews(ctx: QueryCtx, userId: string, limit = 200) {
   const legacyToday = getTodayDate(serverNowUtcMs)
 
   // Query legacy SM-2 date candidates and FSRS-7 UTC-instant candidates separately
-  // so a projected local calendar date can never make an FSRS item due early.
+  // so a projected local calendar date can never make an FSRS item due early,
+  // filtering each lane BEFORE `.take(limit)` so FSRS items cannot crowd out legacy SM-2 items.
   const [legacyCandidates, fsrsCandidates] = await Promise.all([
     ctx.db
       .query('reviewItems')
       .withIndex('by_userId_and_pilotScoped_and_nextReviewDate', q =>
         q.eq('userId', userId).eq('pilotScoped', undefined).lte('nextReviewDate', legacyToday),
       )
+      .filter(q => q.neq(q.field('reviewEngine'), 'fsrs7'))
       .take(limit),
     ctx.db
       .query('reviewItems')
@@ -73,6 +75,7 @@ async function ordinaryDueReviews(ctx: QueryCtx, userId: string, limit = 200) {
           .gte('dueAtUtcMs', 0)
           .lte('dueAtUtcMs', serverNowUtcMs),
       )
+      .filter(q => q.eq(q.field('pilotScoped'), undefined))
       .take(limit),
   ])
 
@@ -402,7 +405,20 @@ export const submitReview = mutation({
         timezone,
       })
 
-      const dueAtUtcMs = applied.clock.dueAtUtcMs!
+      if (applied.status === 'deduplicated') {
+        return {
+          easeFactor: item.easeFactor,
+          interval: item.interval,
+          repetitions: item.repetitions,
+          nextReviewDate: item.nextReviewDate,
+        }
+      }
+
+      if (applied.clock.dueAtUtcMs === null) {
+        throw new Error('FSRS-7 review clock did not produce a due timestamp')
+      }
+
+      const dueAtUtcMs = applied.clock.dueAtUtcMs
       const nextReviewDate = applied.clock.projectedDueLocalDate ?? localDateAt(dueAtUtcMs, timezone)
       const interval = Math.max(1, Math.round(applied.clock.scheduledDays))
       const repetitions = applied.clock.reps

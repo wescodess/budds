@@ -35,6 +35,7 @@ import {
   replayClockFromLedgerInTx,
   retractReviewClockEventInTx,
 } from './lib/learnReviewClock'
+import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { readTodayAdvisoryConceptReviewLane } from './learnV2Today'
 
 const phaseEFlags = vi.hoisted(() => ({
@@ -265,8 +266,10 @@ async function seedConceptAssessmentFixture(
     })
   }
 
+  const scopeKey = await masteryScopeKey(userId, seeded.scope.blueprintRevisionId, objective._id)
   const masteryRecordId = await ctx.db.insert('masteryRecords', {
     userId,
+    scopeKey,
     blueprintRevisionId: seeded.scope.blueprintRevisionId,
     objectiveId: objective._id,
     state: options.masteryState ?? 'independent',
@@ -1009,6 +1012,15 @@ describe('Phase E6: FSRS-7 review clock ledger, dual-stream admission & coexiste
       expect(resB2.clock.reps).toBe(inOrderFinal.clock.reps)
       expect(resB2.clock.lapses).toBe(inOrderFinal.clock.lapses)
       expect(resB2.clock.scheduledDays).toBe(inOrderFinal.clock.scheduledDays)
+      // Out-of-order replay aligns lastCanonicalEvidenceKey with the chronologically latest event (ooo:3),
+      // matching replayClockFromLedgerInTx verbatim.
+      expect(resB2.clock.lastCanonicalEvidenceKey).toBe('ooo:3')
+
+      const replayedB = await replayClockFromLedgerInTx(ctx, USER_B.tokenIdentifier, {
+        clockId: resB2.clock._id,
+        now: t3 + 1_500,
+      })
+      expect(replayedB.clock.lastCanonicalEvidenceKey).toBe(resB2.clock.lastCanonicalEvidenceKey)
 
       // Retract middle event b2 (t2: fail) -> clock B deterministically matches (t1, t3) snapshot resB3!
       const afterRetractMiddle = await retractReviewClockEventInTx(ctx, USER_B.tokenIdentifier, {
@@ -1542,6 +1554,536 @@ describe('Phase E6: FSRS-7 review clock ledger, dual-stream admission & coexiste
         .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_A.tokenIdentifier))
         .unique()
       expect(user?.hasReviewClockRecords).toBeUndefined()
+    })
+  })
+
+  test('regression: many same-day/overdue FSRS-7 items cannot crowd out due legacy SM-2 items in mixed due lists', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    enableFsrsClockFlags(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_UTC_MS)
+
+    const { asUser, courseId, sectionId } = await seedCourseSectionWithCards(t, [
+      { term: 'Seed', definition: 'Seed' },
+    ])
+
+    await t.run(async (ctx) => {
+      // Insert 210 FSRS-7 items with nextReviewDate BEFORE today, whose dueAtUtcMs is in the future (not due yet)
+      // plus 210 pilot-scoped FSRS-7 items whose dueAtUtcMs IS in the past (must be excluded before .take(limit))
+      for (let i = 0; i < 210; i++) {
+        await ctx.db.insert('reviewItems', {
+          userId: USER_A.tokenIdentifier,
+          courseId,
+          sectionId,
+          prompt: `Not-Yet-Due FSRS ${i}`,
+          answer: 'F',
+          easeFactor: 2.5,
+          interval: 1,
+          repetitions: 1,
+          nextReviewDate: '2026-05-01',
+          reviewEngine: 'fsrs7',
+          dueAtUtcMs: BASE_UTC_MS + 3_600_000 + i,
+          flagged: false,
+          createdAt: BASE_UTC_MS - 100_000 + i,
+        })
+        await ctx.db.insert('reviewItems', {
+          userId: USER_A.tokenIdentifier,
+          pilotScoped: true,
+          courseId,
+          sectionId,
+          prompt: `Pilot FSRS ${i}`,
+          answer: 'P',
+          easeFactor: 2.5,
+          interval: 1,
+          repetitions: 1,
+          nextReviewDate: '2026-05-01',
+          reviewEngine: 'fsrs7',
+          dueAtUtcMs: BASE_UTC_MS - 10_000 - i,
+          flagged: false,
+          createdAt: BASE_UTC_MS - 100_000 + i,
+        })
+      }
+
+      // Insert 1 ordinary due legacy SM-2 item (nextReviewDate === today) and 1 ordinary due FSRS-7 item
+      await ctx.db.insert('reviewItems', {
+        userId: USER_A.tokenIdentifier,
+        courseId,
+        sectionId,
+        prompt: 'Surviving Legacy SM-2 Item',
+        answer: 'L',
+        easeFactor: 2.5,
+        interval: 1,
+        repetitions: 1,
+        nextReviewDate: '2026-06-01',
+        flagged: false,
+        createdAt: BASE_UTC_MS - 500,
+      })
+      await ctx.db.insert('reviewItems', {
+        userId: USER_A.tokenIdentifier,
+        courseId,
+        sectionId,
+        prompt: 'Surviving Ordinary FSRS Item',
+        answer: 'O',
+        easeFactor: 2.5,
+        interval: 1,
+        repetitions: 1,
+        nextReviewDate: '2026-06-02',
+        reviewEngine: 'fsrs7',
+        dueAtUtcMs: BASE_UTC_MS - 100,
+        flagged: false,
+        createdAt: BASE_UTC_MS - 400,
+      })
+    })
+
+    const due = await asUser.query(api.reviewItems.listDueForUser, {})
+    expect(due.map(item => item.prompt)).toEqual([
+      'Surviving Legacy SM-2 Item',
+      'Surviving Ordinary FSRS Item',
+    ])
+  })
+
+  test('regression: submitReview handles stale duplicate idempotencyKey after newer review and after retraction/reset without overwriting or crashing', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    enableFsrsClockFlags(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_UTC_MS)
+
+    const { asUser, courseId, sectionId } = await seedCourseSectionWithCards(t, [
+      { term: 'Dedup Card', definition: 'Stale retry card' },
+    ])
+    await t.mutation(internal.reviewItems.extractFromSection, {
+      userId: USER_A.tokenIdentifier,
+      courseId,
+      sectionId,
+    })
+
+    const [item] = await asUser.query(api.reviewItems.listBySection, { sectionId })
+    expect(item).toBeDefined()
+
+    // Submit review 1 with key-1
+    vi.setSystemTime(BASE_UTC_MS + FSRS7_MS_PER_DAY)
+    await asUser.mutation(api.reviewItems.submitReview, {
+      reviewItemId: item!._id,
+      quality: 4,
+      idempotencyKey: 'key-1',
+    })
+
+    // Submit review 2 with key-2 (overwrites item.lastReviewIdempotencyKey)
+    vi.setSystemTime(BASE_UTC_MS + 3 * FSRS7_MS_PER_DAY)
+    const rev2 = await asUser.mutation(api.reviewItems.submitReview, {
+      reviewItemId: item!._id,
+      quality: 5,
+      idempotencyKey: 'key-2',
+    })
+    const afterRev2 = await t.run(async ctx => (await ctx.db.get(item!._id))!)
+
+    // Replay stale key-1 after key-2: must return current item state without overwriting or re-running streak
+    vi.setSystemTime(BASE_UTC_MS + 5 * FSRS7_MS_PER_DAY)
+    const staleAfterRev2 = await asUser.mutation(api.reviewItems.submitReview, {
+      reviewItemId: item!._id,
+      quality: 0,
+      idempotencyKey: 'key-1',
+    })
+    expect(staleAfterRev2).toEqual(rev2)
+    const afterStale1 = await t.run(async ctx => (await ctx.db.get(item!._id))!)
+    expect(afterStale1.dueAtUtcMs).toBe(afterRev2.dueAtUtcMs)
+    expect(afterStale1.lastReviewIdempotencyKey).toBe('key-2')
+    expect(afterStale1.lastReviewQuality).toBe(5)
+
+    // Retract event 2 so the self_rated_recall clock resets to reset_boundary (dueAtUtcMs === null)
+    await t.run(async (ctx) => {
+      const events = await ctx.db
+        .query('learnReviewClockEvents')
+        .withIndex('by_userId_and_clockId_and_sequence', q =>
+          q.eq('userId', USER_A.tokenIdentifier).eq('clockId', afterRev2.reviewClockId!),
+        )
+        .collect()
+      const lastEvent = events[events.length - 1]!
+      await retractReviewClockEventInTx(ctx, USER_A.tokenIdentifier, {
+        eventId: lastEvent._id,
+        reason: 'reset_test',
+        now: BASE_UTC_MS + 6 * FSRS7_MS_PER_DAY,
+      })
+    })
+
+    // Replay stale key-1 when clock.dueAtUtcMs === null: must NOT crash and must return safely
+    const staleAfterReset = await asUser.mutation(api.reviewItems.submitReview, {
+      reviewItemId: item!._id,
+      quality: 4,
+      idempotencyKey: 'key-1',
+    })
+    expect(staleAfterReset).toEqual({
+      easeFactor: afterRev2.easeFactor,
+      interval: afterRev2.interval,
+      repetitions: afterRev2.repetitions,
+      nextReviewDate: afterRev2.nextReviewDate,
+    })
+  })
+
+  test('regression: post-commit concept_assessment hook isolates CLOCK_SUSPENDED and enforces strict T0 link/snapshot and response availability checks', async () => {
+    const t = convexTest(schema, modules)
+    enableFsrsClockFlags(true)
+
+    await t.run(async (ctx) => {
+      const fixture = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier)
+
+      // 1. Invalidated response / unavailable response evidence -> excluded
+      const invalidatedResp = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS,
+        passed: true,
+        suffix: 't0-inv-resp',
+      })
+      await ctx.db.patch(invalidatedResp.submissionId, { invalidatedAt: BASE_UTC_MS + 10 })
+      const invRespRes = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: invalidatedResp.submissionId,
+        attemptId: invalidatedResp.attemptId,
+        assessmentOpportunityId: invalidatedResp.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 100,
+        passed: true,
+      })
+      expect(invRespRes).toMatchObject({
+        status: 'dispatched',
+        reviewClock: { status: 'excluded', reasonCode: 'case_not_clean' },
+      })
+
+      // 2. Submission with one valid snapshot link AND one invalidated/prohibited link -> excluded (ALL links must be valid)
+      const mixedLinkSub = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + 1_000,
+        passed: true,
+        suffix: 't0-mixed-link',
+      })
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        ...fixture.seeded.base,
+        evidenceStatus: 'evidence_unavailable',
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        submissionId: mixedLinkSub.submissionId,
+        aggregate: { learningVoidId: fixture.seeded.scope.learningVoidId },
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: fixture.seeded.sourceSnapshotId,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: 'support-hash',
+        },
+      })
+      const mixedLinkRes = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: mixedLinkSub.submissionId,
+        attemptId: mixedLinkSub.attemptId,
+        assessmentOpportunityId: mixedLinkSub.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS + 1_000,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 1_500,
+        passed: true,
+      })
+      expect(mixedLinkRes).toMatchObject({
+        status: 'dispatched',
+        reviewClock: { status: 'excluded', reasonCode: 'missing_t0_support' },
+      })
+
+      // 3. Snapshot revision drift -> excluded
+      const revDriftSub = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + 2_000,
+        passed: true,
+        suffix: 't0-rev-drift',
+      })
+      await ctx.db.patch(fixture.seeded.sourceSnapshotId, { recordRevision: 2 })
+      const revDriftRes = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: revDriftSub.submissionId,
+        attemptId: revDriftSub.attemptId,
+        assessmentOpportunityId: revDriftSub.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS + 2_000,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 2_500,
+        passed: true,
+      })
+      expect(revDriftRes).toMatchObject({
+        status: 'dispatched',
+        reviewClock: { status: 'excluded', reasonCode: 'missing_t0_support' },
+      })
+      await ctx.db.patch(fixture.seeded.sourceSnapshotId, { recordRevision: 1 })
+
+      // 4. Create valid clock, suspend it, then dispatch another valid mastery attempt:
+      //    must return { status: 'excluded', reasonCode: 'clock_suspended' } instead of throwing!
+      const okSub = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + 3_000,
+        passed: true,
+        suffix: 'susp-ok',
+      })
+      const okRes = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: okSub.submissionId,
+        attemptId: okSub.attemptId,
+        assessmentOpportunityId: okSub.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS + 3_000,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 3_500,
+        passed: true,
+      })
+      expect(okRes.status).toBe('dispatched')
+      if (okRes.status !== 'dispatched' || !okRes.reviewClock || okRes.reviewClock.status === 'excluded') {
+        throw new Error('Expected initial clock event to apply')
+      }
+      await ctx.db.patch(okRes.reviewClock.clockId, { scheduleStatus: 'suspended' })
+
+      const subWhileSuspended = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + FSRS7_MS_PER_DAY,
+        passed: true,
+        suffix: 'susp-next',
+      })
+      const suspendedRes = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: subWhileSuspended.submissionId,
+        attemptId: subWhileSuspended.attemptId,
+        assessmentOpportunityId: subWhileSuspended.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS + FSRS7_MS_PER_DAY,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + FSRS7_MS_PER_DAY + 500,
+        passed: true,
+      })
+      expect(suspendedRes).toEqual({
+        status: 'dispatched',
+        dispatched: true,
+        reviewClock: { status: 'excluded', reasonCode: 'clock_suspended' },
+      })
+    })
+  })
+
+  test('regression: Today advisory lane fails closed on mapping/assignment truncation, reports retained_obligation subordination, and scans bounded candidate window', async () => {
+    const t = convexTest(schema, modules)
+    enableFsrsClockFlags(true)
+
+    await t.run(async (ctx) => {
+      // 1. All due clocks suppressed solely by retained obligations -> subordinatedTo: 'retained_obligation'
+      const retainedFixture = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier, {
+        conceptLabel: 'Retained Obligation Concept',
+        capabilityOperation: 'Retained op',
+        masteryState: 'needs_review',
+      })
+      const retSub = await retainedFixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        passed: false,
+        suffix: 'ret-only-1',
+      })
+      await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: retainedFixture.concept._id,
+          capabilityId: retainedFixture.capability._id,
+        },
+        grade: 1,
+        performedAtUtcMs: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        committedAtUtcMs: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        canonicalEvidenceKey: 'ret-only:1',
+        submissionId: retSub.submissionId,
+      })
+
+      const retainedOnlyLane = await readTodayAdvisoryConceptReviewLane(ctx, USER_A.tokenIdentifier, {
+        serverNowUtcMs: BASE_UTC_MS,
+      })
+      expect(retainedOnlyLane).toEqual({
+        status: 'subordinated',
+        subordinatedTo: 'retained_obligation',
+        suppressedPhaseCAssignmentCount: 0,
+        items: [],
+      })
+
+      // 2. Add a second due eligible concept with limit=1: bounded candidate window still surfaces the eligible concept
+      //    even though the earlier due clock was suppressed!
+      const eligibleFixture = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier, {
+        conceptLabel: 'Eligible Later Concept',
+        capabilityOperation: 'Eligible op',
+        masteryState: 'independent',
+      })
+      const eligSub = await eligibleFixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS - 5 * FSRS7_MS_PER_DAY,
+        passed: false,
+        suffix: 'elig-window-1',
+      })
+      await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: eligibleFixture.concept._id,
+          capabilityId: eligibleFixture.capability._id,
+        },
+        grade: 1,
+        performedAtUtcMs: BASE_UTC_MS - 5 * FSRS7_MS_PER_DAY,
+        committedAtUtcMs: BASE_UTC_MS - 5 * FSRS7_MS_PER_DAY,
+        canonicalEvidenceKey: 'elig-window:1',
+        submissionId: eligSub.submissionId,
+      })
+
+      const windowedLane = await readTodayAdvisoryConceptReviewLane(ctx, USER_A.tokenIdentifier, {
+        serverNowUtcMs: BASE_UTC_MS,
+        limit: 1,
+      })
+      expect(windowedLane.status).toBe('advisory')
+      expect(windowedLane.items).toHaveLength(1)
+      expect(windowedLane.items[0]!.conceptLabel).toBe('Eligible Later Concept')
+
+      // 3. Fail closed when mappings for a concept exceed ADVISORY_MAPPINGS_PER_CLOCK_LIMIT (16)
+      const existingMapping = (await ctx.db
+        .query('learnConceptMappings')
+        .withIndex('by_userId_and_conceptId_and_capabilityId_and_state', q =>
+          q
+            .eq('userId', USER_A.tokenIdentifier)
+            .eq('conceptId', eligibleFixture.concept._id)
+            .eq('capabilityId', eligibleFixture.capability._id)
+            .eq('state', 'approved'),
+        )
+        .first())!
+      for (let i = 0; i < 16; i++) {
+        await ctx.db.insert('learnConceptMappings', {
+          userId: USER_A.tokenIdentifier,
+          policyVersion: 'learn.concept-mapping.v1',
+          subjectKind: 'blueprint_objective',
+          subjectKey: `objective:extra-${i}`,
+          subjectRevision: 1,
+          subjectDigest: SUBJECT_DIGEST,
+          learningVoidId: eligibleFixture.seeded.scope.learningVoidId,
+          blueprintRevisionId: eligibleFixture.seeded.scope.blueprintRevisionId,
+          objectiveId: eligibleFixture.objective._id,
+          conceptId: eligibleFixture.concept._id,
+          conceptRevision: 1,
+          capabilityId: eligibleFixture.capability._id,
+          capabilityDemandDigest: eligibleFixture.capability.demandDigest,
+          relation: 'exact',
+          state: 'approved',
+          authority: existingMapping.authority,
+          mappingRevision: 1,
+          mappingEpoch: 1,
+          coveredCriterionKeys: ['boundary'],
+          lastEventSequence: 1,
+          createdAt: BASE_UTC_MS,
+          updatedAt: BASE_UTC_MS,
+        })
+      }
+
+      const truncatedLane = await readTodayAdvisoryConceptReviewLane(ctx, USER_A.tokenIdentifier, {
+        serverNowUtcMs: BASE_UTC_MS,
+      })
+      expect(truncatedLane.status).toBe('subordinated')
+      expect(truncatedLane.subordinatedTo).toBe('phase_c_check')
+      expect(truncatedLane.suppressedPhaseCAssignmentCount).toBe(1)
+      expect(truncatedLane.items).toHaveLength(0)
+    })
+  })
+
+  test('regression: existing clock policyId drift throws POLICY_MISMATCH and replay/retraction preserves suspended status', async () => {
+    const t = convexTest(schema, modules)
+
+    await t.run(async (ctx) => {
+      const fixture = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier)
+      const s1 = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS,
+        passed: true,
+        suffix: 'pol-1',
+      })
+      const s2 = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + 2 * FSRS7_MS_PER_DAY,
+        passed: true,
+        suffix: 'pol-2',
+      })
+
+      const applied1 = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixture.concept._id,
+          capabilityId: fixture.capability._id,
+        },
+        grade: 3,
+        performedAtUtcMs: BASE_UTC_MS,
+        committedAtUtcMs: BASE_UTC_MS,
+        canonicalEvidenceKey: 'pol:1',
+        submissionId: s1.submissionId,
+      })
+      const applied2 = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixture.concept._id,
+          capabilityId: fixture.capability._id,
+        },
+        grade: 3,
+        performedAtUtcMs: BASE_UTC_MS + 2 * FSRS7_MS_PER_DAY,
+        committedAtUtcMs: BASE_UTC_MS + 2 * FSRS7_MS_PER_DAY,
+        canonicalEvidenceKey: 'pol:2',
+        submissionId: s2.submissionId,
+      })
+
+      // Suspend clock, then retract event 2 -> replay must preserve scheduleStatus: 'suspended'!
+      await ctx.db.patch(applied2.clock._id, { scheduleStatus: 'suspended' })
+      const retractedWhileSuspended = await retractReviewClockEventInTx(ctx, USER_A.tokenIdentifier, {
+        eventId: applied2.event._id,
+        reason: 'integrity_check',
+        now: BASE_UTC_MS + 3 * FSRS7_MS_PER_DAY,
+      })
+      expect(retractedWhileSuspended.clock.scheduleStatus).toBe('suspended')
+      expect(retractedWhileSuspended.clock.reps).toBe(1)
+
+      // Unsuspend and point clock.policyId at a different policy doc -> apply must throw POLICY_MISMATCH!
+      const foreignPolicyId = await ctx.db.insert('learnReviewClockPolicies', {
+        userId: USER_A.tokenIdentifier,
+        policyKey: 'fsrs7:drifted',
+        policyVersion: LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+        libraryPin: LEARN_REVIEW_CLOCK_LIBRARY_PIN,
+        algorithm: 'FSRS-7',
+        weightsVersion: 'fsrs7.drifted.v1',
+        weights: [...FSRS7_DEFAULT_WEIGHTS],
+        weightsDigest: `sha256:${'f'.repeat(64)}`,
+        ratingAdapterVersion: 'fsrs7.rating.v1',
+        timePolicyVersion: 'fsrs7.time.v1',
+        desiredRetention: 0.9,
+        maximumInterval: 36500,
+        enableFuzz: false,
+        fractionalDays: true,
+        enableShortTerm: false,
+        learningSteps: [],
+        relearningSteps: [],
+        graduatingInterval: 1,
+        allowModelOverride: true,
+        createdAt: BASE_UTC_MS,
+      })
+      await ctx.db.patch(applied1.clock._id, {
+        scheduleStatus: 'scheduled',
+        policyId: foreignPolicyId,
+      })
+
+      const s3 = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + 4 * FSRS7_MS_PER_DAY,
+        passed: true,
+        suffix: 'pol-3',
+      })
+      await expect(applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixture.concept._id,
+          capabilityId: fixture.capability._id,
+        },
+        grade: 3,
+        performedAtUtcMs: BASE_UTC_MS + 4 * FSRS7_MS_PER_DAY,
+        committedAtUtcMs: BASE_UTC_MS + 4 * FSRS7_MS_PER_DAY,
+        canonicalEvidenceKey: 'pol:3',
+        submissionId: s3.submissionId,
+      })).rejects.toMatchObject({ code: 'POLICY_MISMATCH' })
     })
   })
 })

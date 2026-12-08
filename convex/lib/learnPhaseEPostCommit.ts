@@ -10,6 +10,7 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 import { resolveApprovedConceptMappingInTx } from './learnConceptIdentity'
 import {
+  LearnReviewClockError,
   applyReviewClockEvidenceInTx,
   normalizeReviewClockTimezone,
 } from './learnReviewClock'
@@ -143,22 +144,30 @@ async function verifySubmissionT0SourceBoundInTx(
     return false
   }
 
+  let hasValidSnapshot = false
   for (const link of links) {
+    if (link.evidenceStatus !== 'available' || link.invalidatedAt !== undefined) {
+      return false
+    }
     if (link.dependency.kind !== 'snapshot') continue
     const snapshot = await ctx.db.get(link.dependency.sourceSnapshotId)
     if (
-      snapshot
-      && snapshot.userId === userId
-      && snapshot.status === 'user_accepted'
-      && snapshot.effectiveStatus === 'user_accepted'
-      && snapshot.conflictStatus === 'clear'
-      && snapshot.evidencePurgedAt === undefined
+      !snapshot
+      || snapshot.userId !== userId
+      || snapshot.status !== 'user_accepted'
+      || snapshot.effectiveStatus !== 'user_accepted'
+      || snapshot.conflictStatus !== 'clear'
+      || snapshot.rightsStatus === 'prohibited'
+      || snapshot.evidencePurgedAt !== undefined
+      || snapshot.revision !== link.dependency.sourceSnapshotRevision
+      || (snapshot.recordRevision ?? 1) !== link.dependency.sourceRecordRevision
     ) {
-      return true
+      return false
     }
+    hasValidSnapshot = true
   }
 
-  return false
+  return hasValidSnapshot
 }
 
 function combineKnownClean(
@@ -209,6 +218,8 @@ async function applyConceptAssessmentReviewClockHookInTx(
 
   const responseClean = response.validitySnapshot.status === 'valid'
     && response.currentEligibility === 'eligible'
+    && response.evidenceStatus === 'available'
+    && response.invalidatedAt === undefined
   const outcome: LearnConceptClockEvidenceInput['outcome'] = !responseClean
     ? 'invalid'
     : (event.outcome ?? (event.passed ? 'pass' : 'fail'))
@@ -263,31 +274,43 @@ async function applyConceptAssessmentReviewClockHookInTx(
     }
   }
 
-  const applied = await applyReviewClockEvidenceInTx(ctx, event.userId, {
-    evidenceKind: 'concept_assessment',
-    target: {
-      targetKind: 'concept_capability',
-      conceptId: resolved.concept._id,
-      capabilityId: resolved.capability._id,
-    },
-    grade: qualified.grade,
-    timeBasis: qualified.timeBasis,
-    performedAtUtcMs: qualified.performedAtUtcMs,
-    committedAtUtcMs: event.scoreCommittedAtUtcMs,
-    canonicalEvidenceKey: `concept_assessment:submission:${response._id}:target:${resolved.targetKey}`,
-    submissionId: response._id,
-    attemptId: event.attemptId,
-    validityDigest: event.validityDigest,
-    timezone,
-  })
+  try {
+    const applied = await applyReviewClockEvidenceInTx(ctx, event.userId, {
+      evidenceKind: 'concept_assessment',
+      target: {
+        targetKind: 'concept_capability',
+        conceptId: resolved.concept._id,
+        capabilityId: resolved.capability._id,
+      },
+      grade: qualified.grade,
+      timeBasis: qualified.timeBasis,
+      performedAtUtcMs: qualified.performedAtUtcMs,
+      committedAtUtcMs: event.scoreCommittedAtUtcMs,
+      canonicalEvidenceKey: `concept_assessment:submission:${response._id}:target:${resolved.targetKey}`,
+      submissionId: response._id,
+      attemptId: event.attemptId,
+      validityDigest: event.validityDigest,
+      timezone,
+    })
 
-  return {
-    status: applied.status,
-    clockId: applied.clock._id,
-    eventId: applied.event._id,
-    targetKey: resolved.targetKey,
-    mappedGrade: qualified.grade,
-    replayed: applied.replayed,
+    return {
+      status: applied.status,
+      clockId: applied.clock._id,
+      eventId: applied.event._id,
+      targetKey: resolved.targetKey,
+      mappedGrade: qualified.grade,
+      replayed: applied.replayed,
+    }
+  } catch (error) {
+    if (error instanceof LearnReviewClockError) {
+      if (error.code === 'CLOCK_SUSPENDED') {
+        return { status: 'excluded', reasonCode: 'clock_suspended' }
+      }
+      if (error.code === 'REPLAY_LIMIT_EXCEEDED') {
+        return { status: 'excluded', reasonCode: 'replay_limit_exceeded' }
+      }
+    }
+    throw error
   }
 }
 

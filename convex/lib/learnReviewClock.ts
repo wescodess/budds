@@ -711,6 +711,16 @@ export async function applyReviewClockEvidenceInTx(
     if (clock.evidenceKind !== evidenceKind || clock.targetKind !== expectedTargetKind) {
       throw new LearnReviewClockError('STREAM_CONTAMINATION', 'Existing review clock stream mismatch')
     }
+    if (clock.policyVersion !== LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION || clock.policyId !== policy._id) {
+      const existingPolicy = await ctx.db.get(clock.policyId)
+      if (existingPolicy && existingPolicy.userId === userId) {
+        assertPinnedPolicyDoc(existingPolicy)
+      }
+      throw new LearnReviewClockError(
+        'POLICY_MISMATCH',
+        `Review clock ${clock._id} policy binding drifted from active pinned policy ${policy._id}`,
+      )
+    }
     if (clock.scheduleStatus === 'suspended') {
       throw new LearnReviewClockError('CLOCK_SUSPENDED', `Review clock ${clock._id} is suspended`)
     }
@@ -860,7 +870,7 @@ export async function applyReviewClockEvidenceInTx(
       step: finalSnapshot.step,
       clockRevision: clock.clockRevision + 1,
       lastEventSequence: nextSequence,
-      lastCanonicalEvidenceKey: canonicalEvidenceKey,
+      lastCanonicalEvidenceKey: activeSealed[activeSealed.length - 1]!.canonicalEvidenceKey,
       updatedAt: committedAtUtcMs,
     })
 
@@ -1011,6 +1021,7 @@ export async function replayClockFromLedgerInTx(
     .filter(row => row.timeBasis === 'sealed_server_accepted_at')
     .sort((a, b) => a.performedAtUtcMs - b.performedAtUtcMs || a.sequence - b.sequence)
   const unsealedEvents = activeEvents.filter(row => row.timeBasis === 'server_received_self_rating')
+  const preserveSuspended = clock.scheduleStatus === 'suspended'
 
   if (sealedEvents.length > 0) {
     const initialClock = initializeReviewClock({
@@ -1024,7 +1035,10 @@ export async function replayClockFromLedgerInTx(
         reviewedAtUtcMs: event.performedAtUtcMs,
       })),
     )
-    const snapshot = fsrsStateToMemorySnapshot(replay.finalClock, 'scheduled')
+    const snapshot = fsrsStateToMemorySnapshot(
+      replay.finalClock,
+      preserveSuspended ? 'suspended' : 'scheduled',
+    )
     const projectedDueLocalDate = projectClockLocalDate(snapshot.dueAtUtcMs, clock.pinnedTimezone)
     const latestEvent = sealedEvents[sealedEvents.length - 1]!
 
@@ -1069,7 +1083,7 @@ export async function replayClockFromLedgerInTx(
         stabilityFast: resetSnapshot.stabilityFast,
         difficulty: resetSnapshot.difficulty,
         state: resetSnapshot.state,
-        scheduleStatus: resetSnapshot.scheduleStatus,
+        scheduleStatus: preserveSuspended ? 'suspended' : resetSnapshot.scheduleStatus,
         lastReviewAtUtcMs: resetSnapshot.lastReviewAtUtcMs,
         dueAtUtcMs: resetSnapshot.dueAtUtcMs,
         projectedDueLocalDate: undefined,
@@ -1107,7 +1121,7 @@ export async function replayClockFromLedgerInTx(
     stabilityFast: snapshot.stabilityFast,
     difficulty: snapshot.difficulty,
     state: snapshot.state,
-    scheduleStatus: snapshot.scheduleStatus,
+    scheduleStatus: preserveSuspended ? 'suspended' : snapshot.scheduleStatus,
     lastReviewAtUtcMs: snapshot.lastReviewAtUtcMs,
     dueAtUtcMs: snapshot.dueAtUtcMs,
     projectedDueLocalDate: undefined,
