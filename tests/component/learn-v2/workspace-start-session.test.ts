@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { getFunctionName } from 'convex/server'
+import { buildAllTeachingApiFixtures } from '../../fixtures/learn-v2-teaching-contracts'
 import type { LearnMissionSnapshot } from '~/types/learn-v2-journey'
 import { selectWorkspaceStartSession } from '~/utils/learn-v2-workspace-session'
 
@@ -220,5 +221,47 @@ describe('Learn V2 workspace Start session selection', () => {
     await workspace.get('[data-testid="learn-v2-workspace-continue"]').trigger('click')
     expect(push).toHaveBeenCalledWith('/app/learn/void_1/sessions/session_earliest_active')
     workspace.unmount()
+  })
+
+  it('Bug 5: forwards teachingProjection and session status from getSessionCandidate to LearnV2TodaySession', async () => {
+    const fixtures = buildAllTeachingApiFixtures()
+    candidateData.value = {
+      status: 'ready',
+      studySessionId: 'session_phase_d_1',
+      sessionRevision: 1,
+      scheduledStartAt: Date.now() - 1_000,
+      scheduledEndAt: Date.now() + 3_600_000,
+      timezone: 'UTC',
+      objective: { title: 'Conservation of momentum', capability: 'Apply conservation of momentum', estimatedMinutes: 20 },
+      plan: { recordRevision: 2 },
+      blueprint: { recordRevision: 3 },
+      content: { revision: 1 },
+      teachingProjection: fixtures.today.beforeResponses,
+    }
+    const receivedProps: { candidate?: unknown, teachingProjection?: unknown } = {}
+    const SessionPage = await import(page('[learningVoidId]', 'sessions', '[sessionId].vue'))
+    const sessionView = await mountSuspended(SessionPage.default, {
+      global: {
+        stubs: {
+          LearnV2TodaySession: {
+            props: ['candidate', 'teachingProjection'],
+            setup(props: { candidate: unknown, teachingProjection: unknown }) {
+              receivedProps.candidate = props.candidate
+              receivedProps.teachingProjection = props.teachingProjection
+              return () => null
+            },
+            template: '<div data-testid="stub-today-session" />',
+          },
+        },
+      },
+    })
+    expect(receivedProps.candidate).toMatchObject({
+      studySessionId: 'session_phase_d_1',
+      status: 'ready',
+      sessionRevision: 1,
+      contentRevision: 1,
+    })
+    expect(receivedProps.teachingProjection).toEqual(fixtures.today.beforeResponses)
+    sessionView.unmount()
   })
 })

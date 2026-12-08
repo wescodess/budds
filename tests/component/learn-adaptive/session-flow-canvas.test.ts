@@ -402,4 +402,88 @@ describe('ReadySessionCanvas Phase D approved session flow (D14)', () => {
     }))
     asyncGrantWrapper.unmount()
   })
+
+  it('Bug 1b, 3a & 4 (Canvas): auto-starts ready Phase D Canvas session via startStudySession, advances sessionRevision, fetches withheld application prompt with flow canvas, and surfaces withheld worked example option', async () => {
+    const baseProj = fixtures.canvas.directIndependentApplication
+    if (baseProj.status !== 'available') throw new Error('Expected available canvas projection')
+
+    const remainingSurfaces = baseProj.surfaces.filter(s => s.role !== 'independent_application_prompt' && s.role !== 'worked_example_body')
+    const releasedClaimOrders = new Set(remainingSurfaces.flatMap(s => s.claimOrders))
+    const d12CanvasProj = {
+      ...baseProj,
+      surfaces: remainingSurfaces,
+      claims: baseProj.claims.filter(c => releasedClaimOrders.has(c.order)),
+      withheldSurfaces: [
+        ...baseProj.withheldSurfaces.filter(s => s.role !== 'independent_application_prompt' && s.role !== 'worked_example_body'),
+        { role: 'independent_application_prompt' as const, releaseBoundary: 'after_practice_response' as const, reasonCode: 'not_delivered' as const },
+        { role: 'worked_example_body' as const, releaseBoundary: 'after_prediction_response' as const, reasonCode: 'test_open' as const },
+      ],
+    }
+
+    const secretCanvasPrompt = 'A 6 kg magnetic sled moving at 3 m/s couples with a 3 kg stationary sled.'
+    let canvasCaseOpened = false
+    const openIndependentApplication = vi.fn().mockImplementation(async () => {
+      canvasCaseOpened = true
+      return { ...canvasGrant, revision: 1 }
+    })
+    const readIndependentApplicationPrompt = vi.fn().mockImplementation(async () => {
+      if (!canvasCaseOpened) {
+        return { status: 'withheld', reasonCode: 'delivery_grant_required' }
+      }
+      return {
+        status: 'available',
+        studySessionId: FIXTURE_IDS.studySessionId,
+        assessmentOpportunityId: canvasGrant.assessmentOpportunityId,
+        deliveryGrantId: canvasGrant.deliveryGrantId,
+        policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+        phase: 'test_open',
+        revision: 1,
+        caseId: 'case_canvas_b',
+        prompt: secretCanvasPrompt,
+        promptDigest: 'sha256:canvas_prompt_digest_01',
+      }
+    })
+
+    const wrapper = await mountSuspended(ReadySessionCanvas, {
+      props: {
+        canvas: { ...baseCanvas, status: 'ready', session: { ...baseCanvas.session, revision: 2 } },
+        teachingProjection: d12CanvasProj,
+        flowCommands: { openIndependentApplication, readIndependentApplicationPrompt },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    // Bug 4: startStudySession automatically called for ready Phase D Canvas session!
+    expect(startMutation).toHaveBeenCalledTimes(1)
+    expect(startMutation).toHaveBeenCalledWith(expect.objectContaining({
+      studySessionId: baseCanvas.session.studySessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+    }))
+    // Zero pre-open prompt leakage
+    expect(wrapper.text()).not.toContain(secretCanvasPrompt)
+
+    // Opening case uses post-start sessionRevision (3) and canonical case ref, then loads prompt with flow: 'canvas'
+    await wrapper.get('[data-testid="learn-session-start-case"]').trigger('click')
+    await flushPromises()
+
+    expect(openIndependentApplication).toHaveBeenCalledWith(expect.objectContaining({
+      expectedSessionRevision: 3,
+      candidateCaseRef: `case:${baseProj.sessionContentId}:${baseProj.contentRevision}`,
+      flow: 'canvas',
+    }))
+    expect(readIndependentApplicationPrompt).toHaveBeenLastCalledWith({
+      studySessionId: FIXTURE_IDS.studySessionId,
+      assessmentOpportunityId: canvasGrant.assessmentOpportunityId,
+      flow: 'canvas',
+    })
+    expect(wrapper.get('[data-testid="learn-session-case-prompt"]').text()).toContain(secretCanvasPrompt)
+
+    // Bug 3a: Help drawer exposes worked example option while withheld with reasonCode: 'test_open'
+    await wrapper.get('[data-testid="learn-session-help-button"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="learn-session-help-pick-example"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })

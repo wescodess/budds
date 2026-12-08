@@ -826,6 +826,44 @@ async function checkPrerequisitesReady(
   }
 }
 
+export async function advanceOpenSessionResponseSlotPins(
+  ctx: MutationCtx,
+  userId: string,
+  params: {
+    studySessionId: Id<'studySessions'>
+    sessionContentId: Id<'sessionContent'>
+    contentRevision: number
+    fromSessionRevision: number
+    toSessionRevision: number
+  },
+): Promise<void> {
+  if (params.fromSessionRevision === params.toSessionRevision) return
+  const slots = await ctx.db.query('learnResponseSlots')
+    .withIndex('by_userId_and_contextPins_studySessionId', q =>
+      q.eq('userId', userId).eq('contextPins.studySessionId', params.studySessionId))
+    .take(MAX_FORMATIVE_SLOTS_READ)
+  for (const slot of slots) {
+    if (
+      slot.scopeKind !== 'v2'
+      || slot.status !== 'open'
+      || slot.submissionId !== undefined
+      || slot.contextPins.kind !== 'session'
+      || slot.contextPins.studySessionId !== params.studySessionId
+      || slot.contextPins.sessionContentId !== params.sessionContentId
+      || slot.contextPins.contentRevision !== params.contentRevision
+      || slot.contextPins.sessionRevision !== params.fromSessionRevision
+    ) {
+      continue
+    }
+    await ctx.db.patch(slot._id, {
+      contextPins: {
+        ...slot.contextPins,
+        sessionRevision: params.toSessionRevision,
+      },
+    })
+  }
+}
+
 async function verifyPreApplicationFormativeTasks(
   ctx: ReadCtx,
   userId: string,
@@ -1389,8 +1427,11 @@ export async function openIndependentApplicationForOwner(
     return unavailable('novel_case_unavailable', ['candidate_application_block_missing'])
   }
   const applicationBlock = applicationBlocks[0]!
+  const canonicalSessionCaseRef = `case:${content._id}:${content.revision}`
+  const isCanonicalSessionCaseRef = request.candidateCaseRef === canonicalSessionCaseRef
   if (
-    applicationBlock.caseAlias
+    !isCanonicalSessionCaseRef
+    && applicationBlock.caseAlias
     && applicationBlock.caseAlias !== request.candidateCaseRef
     && applicationBlock.surfaceId !== request.candidateCaseRef
   ) {
@@ -1416,7 +1457,9 @@ export async function openIndependentApplicationForOwner(
     .unique()
 
   const novelty = await checkCandidateCaseNovelty(ctx, userId, {
-    candidateCaseRef: request.candidateCaseRef,
+    candidateCaseRef: isCanonicalSessionCaseRef
+      ? (applicationBlock.caseAlias ?? request.candidateCaseRef)
+      : request.candidateCaseRef,
     applicationBlock,
     teachingBlocks,
     content,
@@ -1695,6 +1738,14 @@ export async function openIndependentApplicationForOwner(
     assessmentOpportunityId: opportunityId,
     assistanceRevision: session.assistanceRevision ?? 0,
     ...(nextFormativeStageState ? { formativeStageState: nextFormativeStageState } : {}),
+  })
+
+  await advanceOpenSessionResponseSlotPins(ctx, userId, {
+    studySessionId: session._id,
+    sessionContentId: content._id,
+    contentRevision: content.revision,
+    fromSessionRevision: session.revision,
+    toSessionRevision: nextSessionRevision,
   })
 
   await registerProtectedWorkLink(ctx, {
@@ -2367,9 +2418,17 @@ export async function deliverOpportunityAssistanceWithMeta(
     ...(teachingRef ? { teachingExecutionRef: teachingRef } : {}),
   })
 
-  await advanceLearnSessionBinding(ctx, session, {
+  const nextSessionRevision = await advanceLearnSessionBinding(ctx, session, {
     assistanceRevision: nextAssistanceRevision,
   }, [targetOpportunity], true)
+
+  await advanceOpenSessionResponseSlotPins(ctx, userId, {
+    studySessionId: session._id,
+    sessionContentId: content._id,
+    contentRevision: content.revision,
+    fromSessionRevision: session.revision,
+    toSessionRevision: nextSessionRevision,
+  })
 
   if (canvasPins) {
     const [thread, activity] = await Promise.all([

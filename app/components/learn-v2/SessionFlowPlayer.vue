@@ -18,6 +18,7 @@ import LearnRichContent from '~/components/learn/RichContent.vue'
 import SessionFlowHelpDrawer, { type HelpDrawerMode } from '~/components/learn-v2/SessionFlowHelpDrawer.vue'
 import {
   LEARN_SESSION_PUBLIC_API_VERSION,
+  LearnFormativeFeedbackDeliveryError,
   buildFinalApplicationSubmission,
   buildFormativeAcceptRequest,
   buildOpenIndependentApplicationRequest,
@@ -33,9 +34,11 @@ import {
   hasApplicableTeachBack,
   isDirectApplicationOnly,
   isFormativeStageSatisfied,
+  isSurfaceWithheld,
   resolveApplicableStudySteps,
   surfaceProvenanceCaption,
   type LearnAvailableTeachingProjection,
+  type LearnIndependentApplicationPromptResult,
   type LearnSessionApplicationGrant,
   type LearnSessionFlowCommands,
   type LearnSessionHostKind,
@@ -43,7 +46,8 @@ import {
   type LearnSessionViewStep,
   type LearnUnavailableTeachingProjection,
 } from '~/components/learn-v2/session-flow-seams'
-import type { LearnRichContentBody } from '#shared/learn-rich-content'
+import { LEARN_V2_OPEN_APPLICATION_VERSION } from '#shared/learn-v2-assistance'
+import { LEARN_RICH_CONTENT_VERSION, validateLearnRichContent, type LearnRichContentBody } from '#shared/learn-rich-content'
 import type { LearnV2FormativeStage } from '#shared/learn-v2-formative'
 import type { LearnResponseReceipt } from '#shared/learn-v2-responses'
 import { useOnlineStatus } from '~/composables/useOnlineStatus'
@@ -118,11 +122,19 @@ const emit = defineEmits<{
 
 const { isOnline } = useOnlineStatus()
 const id = useId()
-const defaultCommands = createDefaultConvexFlowCommands()
+const defaultCommands = createDefaultConvexFlowCommands(props.host)
 const effectiveCommands = computed<LearnSessionFlowCommands>(() => ({
   ...defaultCommands,
   ...(props.commands ?? {}),
 }))
+
+type GrantedApplicationPromptState = {
+  assessmentOpportunityId: string
+  deliveryGrantId: string
+  surfaceId: string
+  body: LearnRichContentBody | null
+  plainText: string
+}
 
 let flowGeneration = 0
 let helpGeneration = 0
@@ -135,10 +147,6 @@ onScopeDispose(() => {
   flowGeneration++
   helpGeneration++
 })
-watch(() => props.studySessionId, () => {
-  flowGeneration++
-  helpGeneration++
-})
 
 const availableProjection = computed<LearnAvailableTeachingProjection | null>(() =>
   props.projection.status === 'available' ? props.projection : null,
@@ -148,8 +156,23 @@ const unavailableProjection = computed<LearnUnavailableTeachingProjection | null
 )
 
 const localSessionRevision = ref(props.sessionRevision)
+const slotRevisions = reactive<Record<string, number>>({})
+const hydratedSlotIds = new Set<string>()
+const grantedApplicationPrompt = shallowRef<GrantedApplicationPromptState | null>(null)
+const cachedWorkedExampleTitle = ref<string | null>(null)
 watch(() => props.sessionRevision, (rev) => {
   localSessionRevision.value = Math.max(localSessionRevision.value, rev)
+})
+watch(() => props.studySessionId, () => {
+  flowGeneration++
+  helpGeneration++
+  localSessionRevision.value = props.sessionRevision
+  grantedApplicationPrompt.value = null
+  cachedWorkedExampleTitle.value = null
+  hydratedSlotIds.clear()
+  for (const key of Object.keys(slotRevisions)) {
+    Reflect.deleteProperty(slotRevisions, key)
+  }
 })
 
 const applicationGrant = shallowRef<LearnSessionApplicationGrant | null>(props.initialApplicationGrant ?? null)
@@ -329,8 +352,27 @@ const applicationPromptSurface = computed(() => availableProjection.value ? getS
 const teachBackPromptSurface = computed(() => availableProjection.value ? getSurfaceByRole(availableProjection.value, 'teach_back_prompt') : null)
 const teachBackGuideSurface = computed(() => availableProjection.value ? getSurfaceByRole(availableProjection.value, 'teach_back_guide') : null)
 
+watch(workedExampleSurface, (surface) => {
+  if (surface) {
+    cachedWorkedExampleTitle.value = extractSafeSurfaceTitle(surface, 'Worked example from your sources')
+  }
+}, { immediate: true })
+
 const workedExampleTitle = computed(() =>
-  extractSafeSurfaceTitle(workedExampleSurface.value, 'Worked example from your sources'),
+  workedExampleSurface.value
+    ? extractSafeSurfaceTitle(workedExampleSurface.value, 'Worked example from your sources')
+    : (cachedWorkedExampleTitle.value ?? 'Worked example from your sources'),
+)
+const workedExampleAvailable = computed(() =>
+  Boolean(
+    availableProjection.value
+    && (workedExampleSurface.value || isSurfaceWithheld(availableProjection.value, 'worked_example_body').withheld),
+  ),
+)
+const releasedHintSurface = computed(() =>
+  hadHelp.value
+    ? (practiceGuideSurface.value ?? explanationSurface.value ?? workedExampleSurface.value)
+    : null,
 )
 
 function normalizeComparisonText(value: string): string {
@@ -417,10 +459,40 @@ const activeFormativeGuideUnavailable = computed(() => {
   return activeFormativeGuide.value === null
 })
 
-// Gate independent application prompt strictly behind verified server grant AND authorized projection!
+// Gate independent application prompt strictly behind verified server grant AND authorized projection or granted D4 prompt!
+const matchingGrantedApplicationPrompt = computed(() => {
+  const grant = applicationGrant.value
+  const fetched = grantedApplicationPrompt.value
+  if (!grant || !fetched) return null
+  if (fetched.assessmentOpportunityId !== grant.assessmentOpportunityId || fetched.deliveryGrantId !== grant.deliveryGrantId) {
+    return null
+  }
+  return fetched
+})
+const hasAuthorizedApplicationPrompt = computed(() =>
+  Boolean(applicationGrant.value && !isApplicationSealed.value && (applicationPromptSurface.value || matchingGrantedApplicationPrompt.value)),
+)
 const authorizedApplicationSurface = computed(() => {
   if (!applicationGrant.value || isApplicationSealed.value || viewStep.value !== 'case') return null
-  return applicationPromptSurface.value
+  if (applicationPromptSurface.value) {
+    return {
+      surface: applicationPromptSurface.value,
+      body: applicationPromptSurface.value.body,
+      plainText: applicationPromptSurface.value.plainText,
+      surfaceId: applicationPromptSurface.value.surfaceId,
+      claimOrders: applicationPromptSurface.value.claimOrders,
+    }
+  }
+  if (matchingGrantedApplicationPrompt.value) {
+    return {
+      surface: null,
+      body: matchingGrantedApplicationPrompt.value.body,
+      plainText: matchingGrantedApplicationPrompt.value.plainText,
+      surfaceId: matchingGrantedApplicationPrompt.value.surfaceId,
+      claimOrders: [] as number[],
+    }
+  }
+  return null
 })
 
 // Gate teach-back comparison guide strictly AFTER application is sealed!
@@ -555,61 +627,222 @@ function resolveScoreUiFromResult(input: {
   return { kind: 'reconciliation_required' }
 }
 
-// Recover canonical saved state from server via getResponseState
-async function hydrateCanonicalResponses() {
-  const gen = flowGeneration
-  const proj = availableProjection.value
-  const reader = effectiveCommands.value.readResponseState
-  if (!proj || !reader) return
-
-  const stages: FormativeStageKey[] = ['retrieval', 'prediction', 'practice']
-  for (const stage of stages) {
-    if (!isFlowActive(gen)) return
-    const entry = proj.stageState.stages[stage]
-    if (entry.status === 'response_accepted_guide_released' && entry.responseSlotId && !formativeSaved[stage]) {
-      try {
-        const res = await reader({
-          version: LEARN_SESSION_PUBLIC_API_VERSION,
-          target: { responseSlotId: entry.responseSlotId },
-        })
-        if (!isFlowActive(gen)) return
-        if (res?.status === 'available' && res.work) {
-          formativeSaved[stage] = {
-            bodyAvailability: res.work.body.bodyAvailability,
-            text: res.work.body.bodyAvailability === 'available' && res.work.body.payload.kind === 'text'
-              ? res.work.body.payload.text
-              : null,
-            submissionId: res.work.submissionId,
-          }
-        }
-      }
-      catch { /* Non-fatal recovery miss; keep server state authoritative */ }
-    }
+function recordSlotRevision(slotId: string, revision: number) {
+  if (Number.isInteger(revision) && revision >= 1) {
+    slotRevisions[slotId] = Math.max(slotRevisions[slotId] ?? 0, revision)
+    hydratedSlotIds.add(slotId)
   }
+}
 
-  if (!isFlowActive(gen)) return
-  const teachBackEntry = proj.stageState.stages.teach_back
-  if (proj.stageState.applicationSealed && teachBackEntry.responseSlotId && !sealedTeachBackBody.value) {
+async function resolveSlotRevision(gen: number, slotId: string): Promise<number> {
+  const cached = slotRevisions[slotId]
+  if (typeof cached === 'number' && cached >= 1) return cached
+  if (hydratedSlotIds.has(slotId)) return 1
+  const reader = effectiveCommands.value.readResponseState
+  if (reader) {
     try {
       const res = await reader({
         version: LEARN_SESSION_PUBLIC_API_VERSION,
-        target: { responseSlotId: teachBackEntry.responseSlotId },
+        target: { responseSlotId: slotId },
       })
-      if (!isFlowActive(gen)) return
-      if (res?.status === 'available' && res.work) {
-        sealedTeachBackBody.value = {
-          bodyAvailability: res.work.body.bodyAvailability,
-          text: res.work.body.bodyAvailability === 'available' && res.work.body.payload.kind === 'text'
-            ? res.work.body.payload.text
-            : null,
-          submissionId: res.work.submissionId,
+      if (isFlowActive(gen)) {
+        hydratedSlotIds.add(slotId)
+        if (
+          res?.status === 'available'
+          && 'responseSlotId' in res.target
+          && res.target.responseSlotId === slotId
+          && typeof res.revision === 'number'
+          && res.revision >= 1
+        ) {
+          recordSlotRevision(slotId, res.revision)
+          return res.revision
         }
       }
     }
-    catch { /* ignore */ }
+    catch { /* fallback to initial open slot revision */ }
+  }
+  return 1
+}
+
+async function ensureStartedForCommand(gen: number): Promise<boolean> {
+  const starter = effectiveCommands.value.ensureSessionStarted
+  if (!starter) return true
+  try {
+    const res = await starter()
+    if (!isFlowActive(gen)) return false
+    if (!res.started) return false
+    if (typeof res.sessionRevision === 'number') {
+      localSessionRevision.value = Math.max(localSessionRevision.value, res.sessionRevision)
+    }
+    return true
+  }
+  catch {
+    return false
+  }
+}
+
+function buildGrantedApplicationPromptState(
+  res: Extract<LearnIndependentApplicationPromptResult, { status: 'available' }>,
+): GrantedApplicationPromptState {
+  const candidateBody: LearnRichContentBody = {
+    version: LEARN_RICH_CONTENT_VERSION,
+    segments: [{ kind: 'markdown', source: res.prompt, claimOrders: [] }],
+  }
+  const validated = validateLearnRichContent(candidateBody)
+  return {
+    assessmentOpportunityId: res.assessmentOpportunityId,
+    deliveryGrantId: res.deliveryGrantId,
+    surfaceId: `application_prompt:${res.assessmentOpportunityId}`,
+    body: validated.ok ? validated.value : null,
+    plainText: res.prompt,
+  }
+}
+
+async function loadGrantedApplicationPrompt(gen: number, expectedOpportunityId?: string): Promise<boolean> {
+  const promptReader = effectiveCommands.value.readIndependentApplicationPrompt
+  if (!promptReader) return false
+  try {
+    const res = await promptReader({
+      studySessionId: props.studySessionId,
+      ...(expectedOpportunityId ? { assessmentOpportunityId: expectedOpportunityId } : {}),
+      flow: props.host,
+    })
+    if (!isFlowActive(gen) || isApplicationSealed.value || availableProjection.value?.stageState.activeTestOpen) {
+      return false
+    }
+    if (res?.status === 'available' && res.phase === 'test_open') {
+      const existingGrant = applicationGrant.value
+      if (
+        !existingGrant
+        || existingGrant.assessmentOpportunityId !== res.assessmentOpportunityId
+        || existingGrant.deliveryGrantId !== res.deliveryGrantId
+      ) {
+        applicationGrant.value = {
+          status: 'opened',
+          version: LEARN_V2_OPEN_APPLICATION_VERSION,
+          policyVersion: res.policyVersion as never,
+          studySessionId: res.studySessionId as never,
+          assessmentOpportunityId: res.assessmentOpportunityId as never,
+          deliveryGrantId: res.deliveryGrantId as never,
+          phase: 'test_open',
+          openedAt: existingGrant?.openedAt ?? Date.now(),
+          revision: res.revision,
+          priorTeachingExposureIds: existingGrant?.priorTeachingExposureIds ?? [],
+          replayed: true,
+        }
+      }
+      applicationRevision.value = Math.max(applicationRevision.value ?? 0, res.revision)
+      grantedApplicationPrompt.value = buildGrantedApplicationPromptState(res)
+      return true
+    }
+    if (res && res.status !== 'available' && expectedOpportunityId && grantedApplicationPrompt.value?.assessmentOpportunityId === expectedOpportunityId) {
+      grantedApplicationPrompt.value = null
+    }
+  }
+  catch { /* non-fatal prompt recovery */ }
+  return false
+}
+
+// Recover canonical saved state, slot revisions, and any open granted application prompt from server
+async function hydrateCanonicalResponses() {
+  const gen = flowGeneration
+  const proj = availableProjection.value
+  if (!proj) return
+  const reader = effectiveCommands.value.readResponseState
+
+  if (reader) {
+    const stages: FormativeStageKey[] = ['retrieval', 'prediction', 'practice']
+    for (const stage of stages) {
+      if (!isFlowActive(gen)) return
+      const entry = proj.stageState.stages[stage]
+      const slotId = entry.responseSlotId
+      const needsBody = entry.status === 'response_accepted_guide_released' && !formativeSaved[stage]
+      const needsRevision = Boolean(slotId) && slotRevisions[slotId!] === undefined && !hydratedSlotIds.has(slotId!)
+      if (slotId && (needsBody || needsRevision)) {
+        try {
+          const res = await reader({
+            version: LEARN_SESSION_PUBLIC_API_VERSION,
+            target: { responseSlotId: slotId },
+          })
+          if (!isFlowActive(gen)) return
+          hydratedSlotIds.add(slotId)
+          if (res?.status === 'available' && 'responseSlotId' in res.target && res.target.responseSlotId === slotId) {
+            if (typeof res.revision === 'number') {
+              recordSlotRevision(slotId, res.revision)
+            }
+            if (needsBody && res.work) {
+              formativeSaved[stage] = {
+                bodyAvailability: res.work.body.bodyAvailability,
+                text: res.work.body.bodyAvailability === 'available' && res.work.body.payload.kind === 'text'
+                  ? res.work.body.payload.text
+                  : null,
+                submissionId: res.work.submissionId,
+              }
+            }
+          }
+        }
+        catch { /* Non-fatal recovery miss; keep server state authoritative */ }
+      }
+    }
+
+    if (!isFlowActive(gen)) return
+    const teachBackEntry = proj.stageState.stages.teach_back
+    const teachBackSlotId = teachBackEntry.responseSlotId
+    const needsTeachBackBody = proj.stageState.applicationSealed && !sealedTeachBackBody.value
+    const needsTeachBackRevision = Boolean(teachBackSlotId) && slotRevisions[teachBackSlotId!] === undefined && !hydratedSlotIds.has(teachBackSlotId!)
+    if (teachBackSlotId && (needsTeachBackBody || needsTeachBackRevision)) {
+      try {
+        const res = await reader({
+          version: LEARN_SESSION_PUBLIC_API_VERSION,
+          target: { responseSlotId: teachBackSlotId },
+        })
+        if (!isFlowActive(gen)) return
+        hydratedSlotIds.add(teachBackSlotId)
+        if (res?.status === 'available' && 'responseSlotId' in res.target && res.target.responseSlotId === teachBackSlotId) {
+          if (typeof res.revision === 'number') {
+            recordSlotRevision(teachBackSlotId, res.revision)
+          }
+          if (needsTeachBackBody && res.work) {
+            sealedTeachBackBody.value = {
+              bodyAvailability: res.work.body.bodyAvailability,
+              text: res.work.body.bodyAvailability === 'available' && res.work.body.payload.kind === 'text'
+                ? res.work.body.payload.text
+                : null,
+              submissionId: res.work.submissionId,
+            }
+          }
+        }
+      }
+      catch { /* ignore */ }
+    }
   }
 
   if (!isFlowActive(gen)) return
+  if (
+    !isApplicationSealed.value
+    && !proj.stageState.activeTestOpen
+    && !hasAuthorizedApplicationPrompt.value
+    && effectiveCommands.value.readIndependentApplicationPrompt
+    && (
+      applicationGrant.value !== null
+      || props.assessmentOpportunityId !== null
+      || viewStep.value === 'opening'
+      || isSurfaceWithheld(proj, 'independent_application_prompt').withheld
+    )
+  ) {
+    const recovered = await loadGrantedApplicationPrompt(
+      gen,
+      applicationGrant.value?.assessmentOpportunityId ?? props.assessmentOpportunityId ?? undefined,
+    )
+    if (!isFlowActive(gen)) return
+    if (recovered && !isApplicationSealed.value && !proj.stageState.activeTestOpen && viewStep.value !== 'case') {
+      loadCaseDraft()
+      viewStep.value = 'case'
+      notice.value = 'New case ready.'
+    }
+  }
+
+  if (!isFlowActive(gen) || !reader) return
   const oppId = applicationGrant.value?.assessmentOpportunityId ?? props.assessmentOpportunityId ?? null
   if (oppId) {
     try {
@@ -656,20 +889,22 @@ async function hydrateCanonicalResponses() {
   }
 }
 
-async function syncApplicationRevisionFromServer(gen: number, oppId: string) {
+async function syncApplicationRevisionFromServer(gen: number, oppId: string): Promise<boolean> {
   const reader = effectiveCommands.value.readResponseState
-  if (!reader) return
+  if (!reader) return false
   try {
     const res = await reader({
       version: LEARN_SESSION_PUBLIC_API_VERSION,
       target: { assessmentOpportunityId: oppId },
     })
-    if (!isFlowActive(gen)) return
+    if (!isFlowActive(gen)) return false
     if (res?.status === 'available' && typeof res.revision === 'number') {
       applicationRevision.value = Math.max(applicationRevision.value ?? 0, res.revision)
+      return true
     }
   }
   catch { /* non-fatal revision sync */ }
+  return false
 }
 
 onMounted(() => {
@@ -679,16 +914,19 @@ onMounted(() => {
 
 // React to authoritative server projection & grant updates (refresh / cross-tab / post-commit / async prompt arrival)
 watch(
-  [() => props.projection, applicationGrant],
+  [() => props.projection, applicationGrant, grantedApplicationPrompt],
   ([proj, grant], prev) => {
     if (proj.status !== 'available') {
+      grantedApplicationPrompt.value = null
       purgeHelpDrawer()
       return
     }
     if (proj.stageState.activeTestOpen) {
+      grantedApplicationPrompt.value = null
       purgeHelpDrawer()
     }
     if (proj.stageState.applicationSealed) {
+      grantedApplicationPrompt.value = null
       if (!localApplicationSealed.value) {
         purgeHelpDrawer()
       }
@@ -703,7 +941,7 @@ watch(
     }
     else if (grant && !proj.stageState.activeTestOpen) {
       if (
-        applicationPromptSurface.value
+        hasAuthorizedApplicationPrompt.value
         && (viewStep.value === 'opening' || viewStep.value === 'threshold' || viewStep.value === 'look_back')
       ) {
         loadCaseDraft()
@@ -711,7 +949,7 @@ watch(
         notice.value = 'New case ready.'
       }
       else if (
-        !applicationPromptSurface.value
+        !hasAuthorizedApplicationPrompt.value
         && (viewStep.value === 'threshold' || viewStep.value === 'look_back')
       ) {
         viewStep.value = 'opening'
@@ -859,10 +1097,27 @@ async function commitFormative(stage: FormativeStageKey) {
   busy.value = true
   formativeErrors[stage] = null
   try {
+    if (effectiveCommands.value.ensureSessionStarted) {
+      const startedOk = await ensureStartedForCommand(gen)
+      if (!isFlowActive(gen)) return
+      if (!startedOk) {
+        formativeErrors[stage] = {
+          kind: 'request',
+          title: 'Your response wasn’t saved',
+          body: 'This session isn’t ready to save right now. Refresh and try again.',
+          canRefresh: true,
+        }
+        return
+      }
+    }
+    const expectedSlotRevision = slotRevisions[slotId] !== undefined || hydratedSlotIds.has(slotId) || !effectiveCommands.value.readResponseState
+      ? (slotRevisions[slotId] ?? 1)
+      : await resolveSlotRevision(gen, slotId)
+    if (!isFlowActive(gen)) return
     const request = buildFormativeAcceptRequest({
       idempotencyKey: formativeKeys[stage]!,
       responseSlotId: slotId,
-      expectedRevision: localSessionRevision.value,
+      expectedRevision: expectedSlotRevision,
       text: trimmed,
     })
     const receipt = await formativeRetry.run(() => effectiveCommands.value.commitFormativeResponse!(request)) as LearnResponseReceipt
@@ -881,6 +1136,8 @@ async function commitFormative(stage: FormativeStageKey) {
     if (receipt.kind === 'rejected') {
       if (receipt.reasonCode === 'stale_revision' || receipt.reasonCode === 'already_accepted' || receipt.reasonCode === 'idempotency_conflict') {
         formativeKeys[stage] = null
+        Reflect.deleteProperty(slotRevisions, slotId)
+        hydratedSlotIds.delete(slotId)
         formativeErrors[stage] = {
           kind: 'conflict',
           title: 'This session changed in another tab',
@@ -908,6 +1165,7 @@ async function commitFormative(stage: FormativeStageKey) {
       return
     }
 
+    recordSlotRevision(slotId, typeof receipt.revision === 'number' ? receipt.revision : expectedSlotRevision + 1)
     localAcceptedFormative[stage] = true
     formativeSaved[stage] = {
       bodyAvailability: 'available',
@@ -925,8 +1183,32 @@ async function commitFormative(stage: FormativeStageKey) {
     if (!isFlowActive(gen)) return
     void focusElement(compareHeadingRef.value)
   }
-  catch {
+  catch (cause) {
     if (formativeRetry.disposed() || !isFlowActive(gen)) return
+    if (cause instanceof LearnFormativeFeedbackDeliveryError) {
+      if (cause.receipt.kind === 'accepted') {
+        if (typeof cause.receipt.revision === 'number') {
+          recordSlotRevision(slotId, cause.receipt.revision)
+        }
+        formativeSaved[stage] = {
+          bodyAvailability: 'available',
+          text: trimmed,
+          submissionId: cause.receipt.submissionId,
+        }
+      }
+      if (cause.reasonCode === 'stale_stage_state' || cause.reasonCode === 'guide_pins_mismatch') {
+        formativeKeys[stage] = null
+        Reflect.deleteProperty(slotRevisions, slotId)
+        hydratedSlotIds.delete(slotId)
+      }
+      formativeErrors[stage] = {
+        kind: cause.reasonCode === 'stale_stage_state' ? 'conflict' : 'request',
+        title: 'Your answer was saved, but the guide couldn’t load',
+        body: 'Refresh or save again to load the comparison guide.',
+        canRefresh: true,
+      }
+      return
+    }
     formativeErrors[stage] = {
       kind: 'request',
       title: 'Your response wasn’t saved',
@@ -963,10 +1245,25 @@ async function startNewCase() {
   const teachingEpisodeId = `episode:${props.studySessionId}:${proj.contentRevision}`
 
   try {
+    if (effectiveCommands.value.ensureSessionStarted) {
+      const startedOk = await ensureStartedForCommand(gen)
+      if (!isFlowActive(gen)) return
+      if (!startedOk) {
+        thresholdError.value = {
+          kind: 'request',
+          title: 'Couldn’t open a new case',
+          body: 'This session isn’t ready to start yet. Refresh and try again.',
+          canRefresh: true,
+        }
+        viewStep.value = 'threshold'
+        return
+      }
+    }
+    const dispatchedSessionRevision = localSessionRevision.value
     const request = buildOpenIndependentApplicationRequest({
       idempotencyKey: openCaseKey.value,
       studySessionId: props.studySessionId,
-      expectedSessionRevision: localSessionRevision.value,
+      expectedSessionRevision: dispatchedSessionRevision,
       expectedContentRevision: proj.contentRevision,
       teachingEpisodeId,
       candidateCaseRef,
@@ -977,9 +1274,13 @@ async function startNewCase() {
     if (result.status === 'opened') {
       applicationGrant.value = result
       applicationRevision.value = Math.max(applicationRevision.value ?? 0, result.revision)
-      localSessionRevision.value = Math.max(localSessionRevision.value, result.revision)
+      localSessionRevision.value = result.replayed
+        ? Math.max(localSessionRevision.value, result.revision)
+        : Math.max(localSessionRevision.value, dispatchedSessionRevision + 1, result.revision)
       openCaseKey.value = null
       if (!applicationPromptSurface.value) {
+        await loadGrantedApplicationPrompt(gen, result.assessmentOpportunityId)
+        if (!isFlowActive(gen)) return
         try {
           await effectiveCommands.value.refreshProjection?.()
         }
@@ -988,11 +1289,11 @@ async function startNewCase() {
         await nextTick()
         if (!isFlowActive(gen)) return
       }
-      if (applicationPromptSurface.value) {
+      if (hasAuthorizedApplicationPrompt.value) {
         loadCaseDraft()
         viewStep.value = 'case'
       }
-      // Once opened by the server, stay on 'opening' until the async projection delivers the prompt surface.
+      // Once opened by the server, stay on 'opening' until the async projection or granted prompt arrives.
       return
     }
 
@@ -1114,10 +1415,19 @@ async function requestHelpFromServer(supportKind: 'worked_example' | 'progressiv
   helpLoading.value = true
   helpError.value = null
   try {
+    if (effectiveCommands.value.ensureSessionStarted) {
+      const startedOk = await ensureStartedForCommand(gen)
+      if (helpRequestStale()) return
+      if (!startedOk) {
+        helpError.value = 'Could not load support. Try again.'
+        return
+      }
+    }
+    const dispatchedSessionRevision = localSessionRevision.value
     const response = await requester({
       assessmentOpportunityId: grant.assessmentOpportunityId,
       studySessionId: props.studySessionId,
-      expectedSessionRevision: localSessionRevision.value,
+      expectedSessionRevision: dispatchedSessionRevision,
       supportKind,
       idempotencyKey: createSessionCommandKey(`learn-help-${supportKind}`),
     })
@@ -1131,7 +1441,9 @@ async function requestHelpFromServer(supportKind: 'worked_example' | 'progressiv
 
     // Server recorded substantive support: monotonically mark assisted
     markAssistedFromServer()
-    localSessionRevision.value = Math.max(localSessionRevision.value, response.result.assistanceRevision)
+    localSessionRevision.value = response.result.replayed
+      ? Math.max(localSessionRevision.value, response.result.assistanceRevision)
+      : Math.max(localSessionRevision.value, dispatchedSessionRevision + 1, response.result.assistanceRevision)
     notice.value = 'You had help with this case.'
 
     if (supportKind === 'worked_example') {
@@ -1153,7 +1465,20 @@ async function requestHelpFromServer(supportKind: 'worked_example' | 'progressiv
       }
       helpDrawerMode.value = 'hint'
     }
-    void syncApplicationRevisionFromServer(gen, grant.assessmentOpportunityId)
+    const needsProjectionRefresh = supportKind === 'worked_example'
+      ? (!response.content?.body && !workedExampleSurface.value)
+      : (!response.content?.body && !response.content?.plainText)
+    if (needsProjectionRefresh) {
+      try {
+        await effectiveCommands.value.refreshProjection?.()
+      }
+      catch { /* non-fatal post-assistance refresh */ }
+      if (helpRequestStale()) return
+    }
+    const syncedRevision = await syncApplicationRevisionFromServer(gen, grant.assessmentOpportunityId)
+    if (!syncedRevision && !response.result.replayed && isFlowActive(gen)) {
+      applicationRevision.value = (applicationRevision.value ?? grant.revision) + 1
+    }
   }
   catch {
     if (helpRequestStale()) return
@@ -1292,16 +1617,35 @@ async function submitCase() {
   busy.value = true
   applicationSubmitError.value = null
   try {
+    if (effectiveCommands.value.ensureSessionStarted) {
+      const startedOk = await ensureStartedForCommand(gen)
+      if (!isFlowActive(gen)) return
+      if (!startedOk) {
+        applicationSubmitError.value = {
+          kind: 'request',
+          title: 'Your answer wasn’t submitted',
+          body: 'This session isn’t ready to submit right now. Refresh and try again.',
+          canRefresh: true,
+        }
+        return
+      }
+    }
+    const teachBackExpectedRevision = teachBackApplicable.value && teachBackSlotId
+      ? (slotRevisions[teachBackSlotId] !== undefined || hydratedSlotIds.has(teachBackSlotId) || !effectiveCommands.value.readResponseState
+          ? (slotRevisions[teachBackSlotId] ?? 1)
+          : await resolveSlotRevision(gen, teachBackSlotId))
+      : null
+    if (!isFlowActive(gen)) return
     const submission = buildFinalApplicationSubmission({
       idempotencyKey: applicationSubmitKey.value,
       assessmentOpportunityId: grant.assessmentOpportunityId,
       expectedApplicationRevision: applicationRevision.value ?? grant.revision,
       applicationText: trimmedAnswer,
       confidence: confidence.value!,
-      teachBack: teachBackApplicable.value && teachBackSlotId
+      teachBack: teachBackApplicable.value && teachBackSlotId && teachBackExpectedRevision !== null
         ? {
             responseSlotId: teachBackSlotId,
-            expectedRevision: localSessionRevision.value,
+            expectedRevision: teachBackExpectedRevision,
             text: trimmedTeachBack,
           }
         : null,
@@ -1323,6 +1667,10 @@ async function submitCase() {
     if (receipt.kind === 'rejected') {
       if (receipt.reasonCode === 'stale_revision' || receipt.reasonCode === 'already_accepted' || receipt.reasonCode === 'idempotency_conflict') {
         applicationSubmitKey.value = null
+        if (teachBackSlotId) {
+          Reflect.deleteProperty(slotRevisions, teachBackSlotId)
+          hydratedSlotIds.delete(teachBackSlotId)
+        }
         applicationSubmitError.value = {
           kind: 'conflict',
           title: 'This session changed in another tab',
@@ -2255,8 +2603,9 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
 
           <div class="mt-3" data-testid="learn-session-case-prompt">
             <LearnRichContent
+              v-if="authorizedApplicationSurface.body"
               :body="authorizedApplicationSurface.body"
-              :claims="claimsForSurface(availableProjection, authorizedApplicationSurface)"
+              :claims="authorizedApplicationSurface.surface ? claimsForSurface(availableProjection, authorizedApplicationSurface.surface) : []"
               :allowed-claim-orders="authorizedApplicationSurface.claimOrders"
               :surface-id="authorizedApplicationSurface.surfaceId"
               :content-revision="availableProjection.contentRevision"
@@ -2266,6 +2615,9 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
               @citation-select="emit('citationSelect', $event)"
               @delivery-change="emit('deliveryChange', $event)"
             />
+            <p v-else class="whitespace-pre-wrap text-[15px] leading-7 text-foreground">
+              {{ authorizedApplicationSurface.plainText }}
+            </p>
           </div>
 
           <!-- Your answer -->
@@ -2631,7 +2983,7 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
       :post-seal-free-reopen="helpDrawerPostSeal"
       :loading="helpLoading"
       :error="helpError"
-      :worked-example-available="Boolean(workedExampleSurface)"
+      :worked-example-available="workedExampleAvailable"
       :worked-example-title="workedExampleTitle"
       :worked-example-body="(helpDrawerPostSeal || hadHelp) ? (serverWorkedExampleOverride?.body ?? workedExampleSurface?.body ?? null) : null"
       :worked-example-claims="(helpDrawerPostSeal || hadHelp) ? (serverWorkedExampleOverride?.claims ?? claimsForSurface(availableProjection, workedExampleSurface)) : []"
@@ -2639,10 +2991,10 @@ const secondaryButtonClass = 'inline-flex min-h-11 items-center justify-center g
       :worked-example-surface-id="workedExampleSurface?.surfaceId ?? null"
       :content-revision="availableProjection.contentRevision"
       :hint-available="!helpDrawerPostSeal"
-      :hint-body="serverHintContent?.body ?? null"
+      :hint-body="serverHintContent?.body ?? (serverHintContent?.plainText ? null : (releasedHintSurface?.body ?? null))"
       :hint-plain-text="serverHintContent?.plainText ?? null"
-      :hint-claims="serverHintContent?.claims ?? []"
-      :hint-allowed-claim-orders="serverHintContent?.allowedClaimOrders"
+      :hint-claims="serverHintContent?.body ? serverHintContent.claims : (serverHintContent?.plainText ? [] : (releasedHintSurface ? claimsForSurface(availableProjection, releasedHintSurface) : []))"
+      :hint-allowed-claim-orders="serverHintContent?.body ? serverHintContent.allowedClaimOrders : (serverHintContent?.plainText ? undefined : releasedHintSurface?.claimOrders)"
       :teaching-epoch-id="teachingEpochId"
       :forbidden-link-origins="forbiddenLinkOrigins"
       :plain-text-fallback-only="plainTextFallbackOnly"

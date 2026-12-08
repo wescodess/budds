@@ -150,6 +150,13 @@ import {
   type PinnedConsumedExcerptReadRequest,
 } from "./lib/learnV2PublicationVerification";
 import { readFormativeStageStateForOwner } from "./lib/learnV2FormativeFeedback";
+import { advanceOpenSessionResponseSlotPins } from "./lib/learnV2ApplicationAuthority";
+import {
+  buildTodayTeachingProjection,
+  isPhaseDTeachingRuntimeActive,
+  loadPhaseDSessionProjectionForOwner,
+} from "./lib/learnV2PhaseDCanvasProjection";
+import type { LearnTodayTeachingProjection } from "../shared/learn-v2-teaching-api";
 import { LEARN_MEASUREMENT_CAPABILITIES } from "../shared/learn-v2-measurement-storage-manifest";
 import { isFrozenTodayCanvasAssignment, todayCanvasChecksEnabled } from "../shared/learn-v2-today-check";
 import { closeUnplayableTodayChecks, canEnrollTodayMeasurementColdCheck, prepareTodayLesson, resolveTodayAssessment, resolveTodayLesson, todayAssessmentSummary, type TodayAssessment, type TodayLesson } from './learnV2Today';
@@ -6868,6 +6875,7 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       });
       admittedSnapshotId = persisted.snapshotId;
     }
+    const isPhaseDV2Session = phaseDEnabled && content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION;
     await patchLearnSession(ctx, session, {
       status: "in_progress",
       revision: session.revision + 1,
@@ -6875,8 +6883,17 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       startedSessionContentRevision: content.revision,
       ...(admittedSnapshotId ? { readinessSnapshotId: admittedSnapshotId } : {}),
     });
+    if (isPhaseDV2Session) {
+      await advanceOpenSessionResponseSlotPins(ctx, userId, {
+        studySessionId: session._id,
+        sessionContentId: content._id,
+        contentRevision: content.revision,
+        fromSessionRevision: session.revision,
+        toSessionRevision: session.revision + 1,
+      });
+    }
     if (!inPilot) await observePilotTodayRouteLoss(ctx, userId);
-    if (!inPilot || resolved?.kind === 'teach') await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content);
+    if (!isPhaseDV2Session && (!inPilot || resolved?.kind === 'teach')) await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content);
     const meaningfulAdaptive = adaptive?.activity.status === "eligible"
       && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content) ? adaptive : null;
     if (adaptive?.activity.boundaryOrdinal === 1) {
@@ -7117,6 +7134,31 @@ const getSessionContentRead = defineTeachingRead({
         content,
       });
       if (!projected) return null;
+      let teachingProjection: Extract<LearnTodayTeachingProjection, { status: 'available' }> | null = null;
+      if (isPhaseDTeachingRuntimeActive()) {
+        const [owner, objective] = await Promise.all([
+          ctx.db.query("users").withIndex("by_tokenIdentifier", q => q.eq("tokenIdentifier", userId)).unique(),
+          ctx.db.get(session.primaryObjectiveId),
+        ]);
+        if (owner && objective && objective.userId === userId && objective.blueprintRevisionId === blueprint._id) {
+          const shared = await loadPhaseDSessionProjectionForOwner(ctx, userId, {
+            flow: 'today',
+            owner,
+            session,
+            plan,
+            learningVoid,
+            blueprint,
+            objective,
+            content,
+          });
+          if (shared) {
+            teachingProjection = buildTodayTeachingProjection(shared, {
+              studySessionId: session._id,
+              sessionStatus: session.status,
+            });
+          }
+        }
+      }
       const { providerRequestId: _providerRequestId, providerModel, ...publicContent } = content;
       return {
         ...publicContent,
@@ -7134,6 +7176,7 @@ const getSessionContentRead = defineTeachingRead({
         objectiveMetadata: projected.objectiveMetadata,
         scheduleMetadata: projected.scheduleMetadata,
         formativeStage: projected.formativeStage,
+        ...(teachingProjection ? { teachingProjection } : {}),
       };
     }
     const blocks = await ctx.db
@@ -7210,6 +7253,7 @@ function todayTeachingProjection(value: Awaited<ReturnType<typeof getSessionCont
         objectiveMetadata: value.objectiveMetadata,
         scheduleMetadata: value.scheduleMetadata,
         formativeStage: value.formativeStage,
+        ...('teachingProjection' in value && value.teachingProjection ? { teachingProjection: value.teachingProjection } : {}),
       }
     : {};
   return { _id: value._id, studySessionId: value.studySessionId, studyPlanRevisionId: value.studyPlanRevisionId,
@@ -7860,6 +7904,7 @@ export async function startStudySessionInTx(
     });
     admittedSnapshotId = persisted.snapshotId;
   }
+  const isPhaseDV2Session = isPhaseDProgressionEnabled('today') && content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION;
   await patchLearnSession(ctx, session, {
     status: "in_progress",
     revision: session.revision + 1,
@@ -7867,7 +7912,16 @@ export async function startStudySessionInTx(
     startedSessionContentRevision: content.revision,
     ...(admittedSnapshotId ? { readinessSnapshotId: admittedSnapshotId } : {}),
   });
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery && LEARN_MEASUREMENT_CAPABILITIES.enrollment) {
+  if (isPhaseDV2Session) {
+    await advanceOpenSessionResponseSlotPins(ctx, userId, {
+      studySessionId: session._id,
+      sessionContentId: content._id,
+      contentRevision: content.revision,
+      fromSessionRevision: session.revision,
+      toSessionRevision: session.revision + 1,
+    });
+  }
+  if (!isPhaseDV2Session && LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery && LEARN_MEASUREMENT_CAPABILITIES.enrollment) {
     await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content, "today", guard);
   }
   const meaningfulAdaptive = adaptive?.activity.status === "eligible"

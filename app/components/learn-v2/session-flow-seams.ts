@@ -1,8 +1,8 @@
 import type { Component } from 'vue'
-import { makeFunctionReference } from 'convex/server'
 import { api } from '#convex/api'
 import type { LEARN_V2_PUBLIC_API_VERSION, LearnV2ResponseState } from '~~/convex/lib/learnV2PublicContract'
 import {
+  LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
   LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
   LEARN_V2_OPEN_APPLICATION_VERSION,
   type LearnOpenIndependentApplicationRequest,
@@ -10,10 +10,11 @@ import {
   type LearnOpportunityAssistanceResult,
   type LearnSubstantiveSupportKind,
 } from '#shared/learn-v2-assistance'
-import type {
-  LearnSessionStageDeliveryState,
-  LearnTeachingSurfaceRole,
-  LearnV2FormativeStage,
+import {
+  LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+  type LearnSessionStageDeliveryState,
+  type LearnTeachingSurfaceRole,
+  type LearnV2FormativeStage,
 } from '#shared/learn-v2-formative'
 import type { LearnRichContentBody } from '#shared/learn-rich-content'
 import type { z } from 'zod'
@@ -123,9 +124,51 @@ export type LearnSessionScoreOutcome =
     reasonCodes: readonly string[]
   }
 
+export type LearnIndependentApplicationPromptResult =
+  | {
+    status: 'available'
+    studySessionId: string
+    assessmentOpportunityId: string
+    deliveryGrantId: string
+    policyVersion: string
+    phase: string
+    revision: number
+    caseId: string
+    prompt: string
+    promptDigest: string
+  }
+  | {
+    status: 'withheld' | 'unavailable'
+    reasonCode: string
+  }
+
+export type LearnEnsureSessionStartedResult =
+  | { started: true, sessionRevision?: number, contentRevision?: number }
+  | { started: false, reason?: string }
+
+export class LearnFormativeFeedbackDeliveryError extends Error {
+  readonly receipt: LearnResponseReceipt
+  readonly status: string
+  readonly reasonCode: string
+
+  constructor(receipt: LearnResponseReceipt, status: string, reasonCode: string) {
+    super(`Formative feedback delivery failed (${status}: ${reasonCode})`)
+    this.name = 'LearnFormativeFeedbackDeliveryError'
+    this.receipt = receipt
+    this.status = status
+    this.reasonCode = reasonCode
+  }
+}
+
 export interface LearnSessionFlowCommands {
+  ensureSessionStarted?: () => Promise<LearnEnsureSessionStartedResult>
   commitFormativeResponse?: (request: LearnAcceptResponseRequest) => Promise<LearnResponseReceipt>
   openIndependentApplication?: (request: LearnOpenIndependentApplicationRequest) => Promise<LearnOpenIndependentApplicationResult>
+  readIndependentApplicationPrompt?: (input: {
+    studySessionId: string
+    assessmentOpportunityId?: string
+    flow: LearnSessionHostKind
+  }) => Promise<LearnIndependentApplicationPromptResult>
   requestApplicationHelp?: (input: {
     assessmentOpportunityId: string
     studySessionId: string
@@ -480,65 +523,88 @@ export function createSessionCommandKey(prefix: string): string {
   return sanitized.length >= 16 ? sanitized.slice(0, 128) : sanitized.padEnd(16, '0')
 }
 
-export function createDefaultConvexFlowCommands(): LearnSessionFlowCommands {
+function deriveFeedbackIdempotencyKey(baseKey: string): string {
+  const sanitized = `fb_${baseKey}`.replace(/[^A-Za-z0-9._~-]/g, '_')
+  return sanitized.length >= 16 ? sanitized.slice(0, 128) : sanitized.padEnd(16, '0')
+}
+
+export function createDefaultConvexFlowCommands(flow: LearnSessionHostKind = 'today'): LearnSessionFlowCommands {
   if (import.meta.server) return {}
   let acceptResponseMutation: ReturnType<typeof useConvexMutation<typeof api.learnV2Responses.acceptResponse>> | null = null
+  let deliverFormativeFeedbackMutation: ReturnType<typeof useConvexMutation<typeof api.learnV2Responses.deliverFormativeFeedback>> | null = null
   let acceptMasteryMutation: ReturnType<typeof useConvexMutation<typeof api.learnV2Mastery.acceptMasterySubmission>> | null = null
   let scoreMasteryAction: ReturnType<typeof useConvexAction<typeof api.learnV2Mastery.scoreMasterySubmission>> | null = null
-  let recordAssistanceMutation: ReturnType<typeof useConvexMutation<typeof api.learnV2Mastery.recordAssistanceUse>> | null = null
-  const openIndependentApplicationRef = makeFunctionReference<
-    'mutation',
-    LearnOpenIndependentApplicationRequest,
-    LearnOpenIndependentApplicationResult
-  >('learnV2Mastery:openIndependentApplication')
-  let openApplicationMutation: ReturnType<typeof useConvexMutation<typeof openIndependentApplicationRef>> | null = null
+  let deliverAssistanceMutation: ReturnType<typeof useConvexMutation<typeof api.learnV2Mastery.deliverOpportunityAssistance>> | null = null
+  let openApplicationMutation: ReturnType<typeof useConvexMutation<typeof api.learnV2Mastery.openIndependentApplication>> | null = null
   let convex: ReturnType<typeof useConvex> | null = null
 
   try { acceptResponseMutation = useConvexMutation(api.learnV2Responses.acceptResponse) } catch { /* unavailable in isolated harness */ }
+  try { deliverFormativeFeedbackMutation = useConvexMutation(api.learnV2Responses.deliverFormativeFeedback) } catch { /* unavailable in isolated harness */ }
   try { acceptMasteryMutation = useConvexMutation(api.learnV2Mastery.acceptMasterySubmission) } catch { /* unavailable in isolated harness */ }
   try { scoreMasteryAction = useConvexAction(api.learnV2Mastery.scoreMasterySubmission) } catch { /* unavailable in isolated harness */ }
-  try { recordAssistanceMutation = useConvexMutation(api.learnV2Mastery.recordAssistanceUse) } catch { /* unavailable in isolated harness */ }
-  try { openApplicationMutation = useConvexMutation(openIndependentApplicationRef) } catch { /* unavailable in isolated harness */ }
+  try { deliverAssistanceMutation = useConvexMutation(api.learnV2Mastery.deliverOpportunityAssistance) } catch { /* unavailable in isolated harness */ }
+  try { openApplicationMutation = useConvexMutation(api.learnV2Mastery.openIndependentApplication) } catch { /* unavailable in isolated harness */ }
   try { convex = useConvex() } catch { /* unavailable in isolated harness */ }
 
   return {
     ...(acceptResponseMutation
       ? {
           commitFormativeResponse: async (request) => {
-            return await acceptResponseMutation!.mutate(request as never) as LearnResponseReceipt
+            const receipt = await acceptResponseMutation!.mutate(request as never) as LearnResponseReceipt
+            if (
+              receipt.kind === 'accepted'
+              && 'responseSlotId' in receipt.target
+              && deliverFormativeFeedbackMutation
+            ) {
+              const expectedSlotRevision = typeof receipt.revision === 'number' && receipt.revision >= 1
+                ? receipt.revision
+                : request.response.expectedRevision + 1
+              const feedbackResult = await deliverFormativeFeedbackMutation.mutate({
+                version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+                idempotencyKey: deriveFeedbackIdempotencyKey(request.idempotencyKey),
+                responseSlotId: receipt.target.responseSlotId as never,
+                expectedSlotRevision,
+                flow,
+              } as never) as { status?: string, reasonCode?: string } | null
+              if (!feedbackResult || feedbackResult.status !== 'granted') {
+                throw new LearnFormativeFeedbackDeliveryError(
+                  receipt,
+                  feedbackResult?.status ?? 'unavailable',
+                  feedbackResult?.reasonCode ?? 'unavailable',
+                )
+              }
+            }
+            return receipt
           },
         }
       : {}),
     ...(openApplicationMutation
       ? {
           openIndependentApplication: async (request) => {
-            return await openApplicationMutation!.mutate(request) as LearnOpenIndependentApplicationResult
+            return await openApplicationMutation!.mutate(request as never) as LearnOpenIndependentApplicationResult
           },
         }
       : {}),
-    ...(recordAssistanceMutation
+    ...(deliverAssistanceMutation
       ? {
-          requestApplicationHelp: async ({ assessmentOpportunityId, studySessionId, expectedSessionRevision, supportKind }) => {
-            const legacyKind = supportKind === 'worked_example' ? 'answer_reveal' : 'substantive_hint'
-            const raw = await recordAssistanceMutation!.mutate({
+          requestApplicationHelp: async ({ assessmentOpportunityId, studySessionId, expectedSessionRevision, supportKind, idempotencyKey }) => {
+            const raw: unknown = await deliverAssistanceMutation!.mutate({
+              version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
               studySessionId: studySessionId as never,
               expectedSessionRevision,
-              kind: legacyKind,
               assessmentOpportunityId: assessmentOpportunityId as never,
-            }) as {
-              revision?: number
-              assistance?: { content?: string }
-              status?: unknown
-              reasonCode?: string
-            } | null
-            if (isTeachingMutationDenied(raw) || !raw || raw.status !== 'recorded') {
+              supportKind,
+              idempotencyKey,
+              flow,
+            } as never)
+            if (isTeachingMutationDenied(raw) || !raw || typeof raw !== 'object' || !('status' in raw)) {
               const reasonCode = isTeachingMutationDenied(raw) && raw.admission.reasonCode === 'unavailable'
                 ? 'evidence_unavailable'
                 : 'phase_not_open'
               return {
                 result: {
                   status: 'denied',
-                  version: 'learn-v2.assistance-delivery.v1',
+                  version: LEARN_V2_ASSISTANCE_DELIVERY_VERSION,
                   policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
                   assessmentOpportunityId: assessmentOpportunityId as never,
                   kind: 'requested_denied',
@@ -549,24 +615,9 @@ export function createDefaultConvexFlowCommands(): LearnSessionFlowCommands {
                 content: null,
               }
             }
-            const deliveryExposureId = `exp_${assessmentOpportunityId}_${Date.now()}` as never
             return {
-              result: {
-                status: 'delivered',
-                version: 'learn-v2.assistance-delivery.v1',
-                policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
-                assessmentOpportunityId: assessmentOpportunityId as never,
-                deliveryExposureId,
-                supportKind,
-                assistanceState: 'assisted',
-                assistanceRevision: raw.revision ?? expectedSessionRevision + 1,
-                deliveredAt: Date.now(),
-                contaminated: false,
-                replayed: false,
-              },
-              content: raw.assistance?.content
-                ? { kind: supportKind, plainText: raw.assistance.content }
-                : null,
+              result: raw as LearnOpportunityAssistanceResult,
+              content: null,
             }
           },
         }
@@ -574,7 +625,27 @@ export function createDefaultConvexFlowCommands(): LearnSessionFlowCommands {
     ...(acceptMasteryMutation
       ? {
           submitFinalBundle: async (submission) => {
-            return await acceptMasteryMutation!.mutate({ submission } as never) as LearnResponseReceipt
+            const receipt = await acceptMasteryMutation!.mutate({ submission } as never) as LearnResponseReceipt
+            if (
+              receipt.kind === 'accepted'
+              && 'teachBack' in submission
+              && 'responseSlotId' in submission.teachBack.target
+              && deliverFormativeFeedbackMutation
+            ) {
+              try {
+                await deliverFormativeFeedbackMutation.mutate({
+                  version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+                  idempotencyKey: deriveFeedbackIdempotencyKey(submission.idempotencyKey),
+                  responseSlotId: submission.teachBack.target.responseSlotId as never,
+                  expectedSlotRevision: submission.teachBack.expectedRevision + 1,
+                  flow,
+                } as never)
+              }
+              catch {
+                // Application seal is already committed; teach-back guide release is non-blocking.
+              }
+            }
+            return receipt
           },
         }
       : {}),
@@ -589,6 +660,9 @@ export function createDefaultConvexFlowCommands(): LearnSessionFlowCommands {
       ? {
           readResponseState: async (input) => {
             return await convex!.query(api.learnV2Responses.getResponseState, input as never) as LearnV2ResponseState
+          },
+          readIndependentApplicationPrompt: async (input) => {
+            return await convex!.query(api.learnV2Mastery.getIndependentApplicationPrompt, input as never) as LearnIndependentApplicationPromptResult
           },
         }
       : {}),
