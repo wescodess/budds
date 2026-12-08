@@ -2161,6 +2161,9 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       HAS_PHASE_E_CAPABILITIES
       && LEARN_PHASE_E_CAPABILITIES.masteryLadder
       && isPhaseEMasteryLadderEpochRef(opportunity.teachingExecutionRef)
+      && response.assessmentPins.kind !== 'measurement'
+      && response.scoringBinding.kind !== 'deterministic'
+      && (response.assessmentPins.kind !== 'session_application' || response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
     ) {
       const ladderObjective = phaseDObjective ?? await ctx.db.get(response.objectiveId)
       if (
@@ -3620,6 +3623,9 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       HAS_PHASE_E_CAPABILITIES
       && LEARN_PHASE_E_CAPABILITIES.masteryLadder
       && isPhaseEMasteryLadderEpochRef(opportunity.teachingExecutionRef)
+      && response.assessmentPins.kind !== 'measurement'
+      && response.scoringBinding.kind !== 'deterministic'
+      && (response.assessmentPins.kind !== 'session_application' || response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
     ) {
       const txLadderObjective = txPhaseDObjective ?? await ctx.db.get(response.objectiveId)
       if (

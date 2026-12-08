@@ -270,6 +270,16 @@ export function evaluateAssessmentV2CriterionPass(
     }
   }
   const awardedSet = new Set(awardedCriterionKeys)
+  if (!Number.isSafeInteger(scorePercent)) {
+    throw new Error('Assessment score percent must be an integer between 0 and 100')
+  }
+  const computedScore = contract.criteria.reduce(
+    (sum, criterion) => sum + (awardedSet.has(criterion.key) ? criterion.weightPercent : 0),
+    0,
+  )
+  if (scorePercent !== computedScore) {
+    throw new Error('Score percent does not match awarded assessment.v2 criteria')
+  }
   const missingEssentialCriterionKeys = contract.essentialCriterionKeys.filter(key => !awardedSet.has(key))
   const meetsScoreThreshold = scorePercent >= contract.passingScorePercent
   return Object.freeze({
@@ -596,6 +606,7 @@ export type MasteryLadderAssessmentResultEvent = Readonly<{
   awardedCriterionKeys?: readonly string[]
   criterionResults?: ReadonlyArray<{ key: string, awarded: boolean }>
   contract?: LearnV2AssessmentContractV2
+  scoringMode?: 'rubric_v2' | 'deterministic'
   passed?: boolean
   pasteObserved?: boolean
   focusLossObserved?: boolean
@@ -701,6 +712,12 @@ function compareMasteryLadderEvents(left: MasteryLadderEventInput, right: Master
   return compareStringsBinary(left.eventId, right.eventId)
 }
 
+const SCORING_STATUS_RANK: Readonly<Record<MasteryLadderAssessmentResultEvent['scoringStatus'], number>> = Object.freeze({
+  pending: 0,
+  failed: 1,
+  scored: 2,
+})
+
 function deduplicateMasteryLadderEvents(
   events: readonly MasteryLadderEventInput[],
 ): MasteryLadderEventInput[] {
@@ -716,8 +733,8 @@ function deduplicateMasteryLadderEvents(
         continue
       }
       if (existing.kind === 'assessment_result' && event.kind === 'assessment_result') {
-        // Prefer scored over pending/failed when late score reconciliation supplies both.
-        if (existing.scoringStatus !== 'scored' && event.scoringStatus === 'scored') {
+        // Rank scored > failed > pending so a stale pending event never overrides a terminal result.
+        if (SCORING_STATUS_RANK[event.scoringStatus] > SCORING_STATUS_RANK[existing.scoringStatus]) {
           submissionWinner.set(event.submissionId, event)
         }
       }
@@ -761,7 +778,9 @@ function evaluateAssessmentResultOutcome(
   event: MasteryLadderAssessmentResultEvent,
   fallbackContract: LearnV2AssessmentContractV2 | undefined,
 ): { ok: true, passed: boolean, missingEssentialCount: number } | { ok: false, reasonCode: string } {
-  const contract = event.contract ?? fallbackContract
+  const contract = event.scoringMode === 'deterministic'
+    ? undefined
+    : (event.contract ?? fallbackContract)
   if (contract !== undefined) {
     if (event.criterionResults !== undefined) {
       try {
@@ -802,6 +821,9 @@ function evaluateAssessmentResultOutcome(
 
   if (typeof event.scorePercent !== 'number' || !Number.isFinite(event.scorePercent)) {
     return { ok: false, reasonCode: 'score_missing' }
+  }
+  if (event.scorePercent < 0 || event.scorePercent > 100) {
+    return { ok: false, reasonCode: 'score_invalid' }
   }
   const meetsScore = event.scorePercent >= LEARN_V2_MASTERY_LADDER_LIMITS.passingScorePercent
   const passed = event.passed === undefined ? meetsScore : (event.passed && meetsScore)
@@ -974,11 +996,25 @@ export function evaluateMasteryLadderV1(
     }
 
     if (event.scoringStatus === 'pending') {
-      hasPendingScoring = true
+      seenCaseIds.add(event.caseId)
+      if (FORMATIVE_ASSESSMENT_KINDS.has(event.assessmentKind) || event.assistance === 'assisted') {
+        lastTeachingOrHelpAtUtcMs = lastTeachingOrHelpAtUtcMs === undefined
+          ? event.acceptedAtUtcMs
+          : Math.max(lastTeachingOrHelpAtUtcMs, event.acceptedAtUtcMs)
+      }
+      else if (MASTERY_GRADE_ASSESSMENT_KINDS.has(event.assessmentKind) && event.assistance === 'unassisted') {
+        hasPendingScoring = true
+      }
       pushDecision(event, rungBefore, 'non_qualifying_preserved', 'scoring_pending', commonMeta)
       continue
     }
     if (event.scoringStatus === 'failed') {
+      seenCaseIds.add(event.caseId)
+      if (FORMATIVE_ASSESSMENT_KINDS.has(event.assessmentKind) || event.assistance === 'assisted') {
+        lastTeachingOrHelpAtUtcMs = lastTeachingOrHelpAtUtcMs === undefined
+          ? event.acceptedAtUtcMs
+          : Math.max(lastTeachingOrHelpAtUtcMs, event.acceptedAtUtcMs)
+      }
       pushDecision(event, rungBefore, 'non_qualifying_preserved', 'scoring_failed', commonMeta)
       continue
     }
@@ -1003,11 +1039,13 @@ export function evaluateMasteryLadderV1(
     }
 
     if (!MASTERY_GRADE_ASSESSMENT_KINDS.has(event.assessmentKind)) {
+      seenCaseIds.add(event.caseId)
       pushDecision(event, rungBefore, 'non_qualifying_preserved', 'non_qualifying_assessment_kind', commonMeta)
       continue
     }
 
     if (event.assistance === 'unknown') {
+      seenCaseIds.add(event.caseId)
       pushDecision(event, rungBefore, 'non_qualifying_preserved', 'unknown_assistance', commonMeta)
       continue
     }
@@ -1031,6 +1069,7 @@ export function evaluateMasteryLadderV1(
     }
 
     if (!event.t0Backed) {
+      seenCaseIds.add(event.caseId)
       pushDecision(event, rungBefore, 'non_qualifying_preserved', 'missing_t0_evidence', commonMeta)
       continue
     }

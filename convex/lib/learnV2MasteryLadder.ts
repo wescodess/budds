@@ -209,23 +209,41 @@ export type InvalidateMasteryLadderEvidenceInput = Readonly<{
 }>
 
 export type InvalidateMasteryLadderEvidenceResult =
-  | { readonly status: 'disabled', readonly invalidatedDependencyCount: 0, readonly recomputedRecordIds: readonly Id<'learnMasteryLadderRecords'>[] }
+  | {
+    readonly status: 'disabled'
+    readonly invalidatedDependencyCount: 0
+    readonly recomputedRecordIds: readonly Id<'learnMasteryLadderRecords'>[]
+    readonly hasMore: false
+  }
   | {
     readonly status: 'ok'
     readonly invalidatedDependencyCount: number
     readonly recomputedRecordIds: readonly Id<'learnMasteryLadderRecords'>[]
+    readonly hasMore: boolean
   }
+
+type ObjectiveContractV2Check =
+  | { readonly ok: true, readonly contract: LearnV2AssessmentContractV2 }
+  | { readonly ok: false, readonly reasonCode: 'assessment_contract_v2_missing' | 'assessment_contract_v2_invalid' }
 
 function parseObjectiveAssessmentContractV2(
   objective: Doc<'learnObjectives'>,
-): LearnV2AssessmentContractV2 | undefined {
+): ObjectiveContractV2Check {
   if (!objective.assessmentContract || typeof objective.assessmentContract === 'string') {
-    return undefined
+    return { ok: false, reasonCode: 'assessment_contract_v2_missing' }
   }
   if (objective.assessmentContract.version !== LEARN_V2_ASSESSMENT_V2_VERSION) {
-    return undefined
+    return { ok: false, reasonCode: 'assessment_contract_v2_missing' }
   }
-  return validateLearnV2AssessmentContractV2(objective.assessmentContract, String(objective._id))
+  try {
+    return {
+      ok: true,
+      contract: validateLearnV2AssessmentContractV2(objective.assessmentContract, String(objective._id)),
+    }
+  }
+  catch {
+    return { ok: false, reasonCode: 'assessment_contract_v2_invalid' }
+  }
 }
 
 function parseCriterionResultsJson(
@@ -553,7 +571,8 @@ async function buildReplayEventsForScope(
   },
 ): Promise<{
   events: MasteryLadderEventInput[]
-  contractV2: LearnV2AssessmentContractV2 | undefined
+  contractCheck: ObjectiveContractV2Check
+  exposureHistoryUnknown: boolean
   invalidatedSourceSnapshotIds: string[]
   invalidatedSourceExcerptIds: string[]
   invalidatedCaseIds: string[]
@@ -563,7 +582,8 @@ async function buildReplayEventsForScope(
   discoveredSpecs: DependencySpec[]
 }> {
   const { userId, learningVoidId, blueprintRevisionId, objectiveId } = params
-  const contractV2 = parseObjectiveAssessmentContractV2(params.objective)
+  const contractCheck = parseObjectiveAssessmentContractV2(params.objective)
+  const contractV2 = contractCheck.ok ? contractCheck.contract : undefined
 
   const invalidatedSourceSnapshotIds = new Set<string>()
   const invalidatedSourceExcerptIds = new Set<string>()
@@ -659,15 +679,24 @@ async function buildReplayEventsForScope(
     return live
   }
 
-  // Reconstruct teaching/help exposures for the capability (24h gap enforcement).
-  const exposures = await ctx.db.query('learnAssessmentExposures')
-    .withIndex('by_userId_and_learningVoidId_and_status', q =>
-      q.eq('userId', userId).eq('learningVoidId', learningVoidId).lt('status', 'requested_denied'))
-    .take(MAX_LADDER_EXPOSURES_READ)
+  // Reconstruct teaching/help exposures newest-first for the capability (24h gap enforcement).
+  // Fail closed on overflow or any `status === 'unknown'` exposure row for this objective.
+  const rawExposures = await ctx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId_and_learningVoidId', q =>
+      q.eq('userId', userId).eq('learningVoidId', learningVoidId))
+    .order('desc')
+    .take(MAX_LADDER_EXPOSURES_READ + 1)
+
+  let exposureHistoryUnknown = rawExposures.length > MAX_LADDER_EXPOSURES_READ
+  const exposures = exposureHistoryUnknown ? rawExposures.slice(0, MAX_LADDER_EXPOSURES_READ) : rawExposures
 
   let exposureSeq = 0
   for (const exposure of exposures) {
     if (exposure.objectiveId !== objectiveId) continue
+    if (exposure.status === 'unknown') {
+      exposureHistoryUnknown = true
+      continue
+    }
     if (!['granted', 'acknowledged', 'known'].includes(exposure.status)) continue
     const isTeachingOrHelp = exposure.purpose === 'teaching'
       || exposure.purpose === 'feedback'
@@ -728,13 +757,15 @@ async function buildReplayEventsForScope(
 
     // Practice / formative response slot (non-assessment response)
     if ('responseSlotId' in response && response.responseSlotId !== undefined) {
-      const slot = await ctx.db.get(response.responseSlotId)
+      const rawSlot = await ctx.db.get(response.responseSlotId)
+      const slot = rawSlot && rawSlot.userId === userId ? rawSlot : null
       const activityKind = slot?.stage === 'practice' || slot?.stage === 'teach_back'
         ? 'practice' as const
         : slot?.stage === 'diagnostic'
           ? 'formative' as const
           : 'application' as const
-      const evidenceInvalidated = response.evidenceStatus !== 'available'
+      const evidenceInvalidated = !slot
+        || response.evidenceStatus !== 'available'
         || response.invalidatedAt !== undefined
         || !allSourcesLive
       events.push({
@@ -859,7 +890,9 @@ async function buildReplayEventsForScope(
         : 'unknown'
 
     const caseRow = caseId ? await ctx.db.get(caseId) : null
-    const caseValidated = caseRow !== null && (caseRow.identityValidationId !== undefined || caseRow.artifactIdentityValidationId !== undefined)
+    const caseValidated = caseRow !== null
+      && caseRow.userId === userId
+      && (caseRow.identityValidationId !== undefined || caseRow.artifactIdentityValidationId !== undefined)
     const exclusionReasons = response.validitySnapshot.exclusionReasons
     const caseNovelty: 'unseen' | 'seen' | 'unknown' = !caseId || !caseValidated
       ? 'unknown'
@@ -871,14 +904,25 @@ async function buildReplayEventsForScope(
 
     // Raw body purge alone (`response.bodyAvailability === 'purged'`) does NOT invalidate proof
     // when permitted verdict, T0 sources, and pins remain intact.
+    // Acceptance-time assisted exclusion (`validitySnapshot.status === 'excluded'`) is distinct
+    // from post-acceptance invalidation/contamination (`validitySnapshot.status === 'valid'` + `currentEligibility === 'excluded'`).
+    const postAcceptanceExcluded = response.validitySnapshot.status === 'valid'
+      && response.currentEligibility === 'excluded'
     const responseValid = response.evidenceStatus === 'available'
       && response.invalidatedAt === undefined
-      && response.currentEligibility !== 'excluded'
+      && !postAcceptanceExcluded
     const opportunityValid = !opportunity
       || (opportunity.evidenceStatus === 'available' && opportunity.invalidatedAt === undefined && opportunity.phase !== 'invalid')
     const verdictValid = responseValid && opportunityValid
     const t0Backed = allSourcesLive && sourceSnapshotIds.size > 0
 
+    const responseAssessmentPins = 'assessmentPins' in response ? response.assessmentPins : undefined
+    const responseScoringBinding = 'scoringBinding' in response ? response.scoringBinding : undefined
+    const boundToObjectiveAssessmentV2 = responseAssessmentPins !== undefined
+      && responseScoringBinding !== undefined
+      && responseAssessmentPins.kind !== 'measurement'
+      && responseScoringBinding.kind !== 'deterministic'
+      && (responseAssessmentPins.kind !== 'session_application' || responseAssessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
     const criterionResults = attempt ? parseCriterionResultsJson(attempt.criterionResultsJson) : undefined
 
     events.push({
@@ -909,7 +953,8 @@ async function buildReplayEventsForScope(
       ...(attempt?.scoreCommittedAt !== undefined ? { scoreCommittedAtUtcMs: attempt.scoreCommittedAt } : {}),
       ...(attempt?.serverScorePercent !== undefined ? { scorePercent: attempt.serverScorePercent } : {}),
       ...(criterionResults !== undefined ? { criterionResults } : {}),
-      ...(contractV2 !== undefined ? { contract: contractV2 } : {}),
+      scoringMode: boundToObjectiveAssessmentV2 ? 'rubric_v2' : 'deterministic',
+      ...(boundToObjectiveAssessmentV2 && contractV2 !== undefined ? { contract: contractV2 } : {}),
       pasteObserved: response.assistanceSnapshot.pasteObserved === true,
       focusLossObserved: response.assistanceSnapshot.focusLossObserved === true,
     })
@@ -942,7 +987,8 @@ async function buildReplayEventsForScope(
 
   return {
     events,
-    contractV2,
+    contractCheck,
+    exposureHistoryUnknown,
     invalidatedSourceSnapshotIds: [...invalidatedSourceSnapshotIds],
     invalidatedSourceExcerptIds: [...invalidatedSourceExcerptIds],
     invalidatedCaseIds: [...invalidatedCaseIds],
@@ -951,6 +997,48 @@ async function buildReplayEventsForScope(
     invalidatedOpportunityIds: [...invalidatedOpportunityIds],
     discoveredSpecs,
   }
+}
+
+function buildFailClosedEvaluation(
+  ladderRecord: Doc<'learnMasteryLadderRecords'>,
+  evidenceAvailability: 'reconciliation_pending' | 'evidence_unavailable',
+  availabilityReasonCode: string,
+): EvaluateMasteryLadderResult {
+  return Object.freeze({
+    assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+    thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+    transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+    rung: ladderRecord.rung,
+    liveReadiness: false,
+    evidenceAvailability,
+    availabilityReasonCode,
+    proofSequenceEpoch: ladderRecord.proofSequenceEpoch,
+    practisingEvidenceSubmissionId: ladderRecord.practisingEvidenceSubmissionId ? String(ladderRecord.practisingEvidenceSubmissionId) : undefined,
+    practisingAtUtcMs: ladderRecord.practisingAtUtcMs,
+    independentBasis: Object.freeze(ladderRecord.independentBasis.map(entry => Object.freeze({
+      submissionId: String(entry.submissionId),
+      attemptId: String(entry.attemptId),
+      caseId: String(entry.caseId),
+      acceptedAtUtcMs: entry.acceptedAtUtcMs,
+      scoreCommittedAtUtcMs: entry.scoreCommittedAtUtcMs,
+      sequence: entry.sequence,
+    }))),
+    independentAttainedAtUtcMs: ladderRecord.independentAttainedAtUtcMs,
+    retainedBasis: Object.freeze(ladderRecord.retainedBasis.map(entry => Object.freeze({
+      submissionId: String(entry.submissionId),
+      attemptId: String(entry.attemptId),
+      caseId: String(entry.caseId),
+      acceptedAtUtcMs: entry.acceptedAtUtcMs,
+      scoreCommittedAtUtcMs: entry.scoreCommittedAtUtcMs,
+      sequence: entry.sequence,
+    }))),
+    retainedAttainedAtUtcMs: ladderRecord.retainedAttainedAtUtcMs,
+    lastVerifiedResultAtUtcMs: ladderRecord.lastVerifiedResultAtUtcMs,
+    lastTeachingOrHelpAtUtcMs: ladderRecord.lastTeachingOrHelpAtUtcMs,
+    revokedAtUtcMs: ladderRecord.revokedAtUtcMs,
+    excludedEventIds: Object.freeze([]),
+    decisions: Object.freeze([]),
+  })
 }
 
 export async function recomputeMasteryLadderRecord(
@@ -1006,16 +1094,85 @@ export async function recomputeMasteryLadderRecord(
     ladderRecord = (await ctx.db.get(insertedId))!
   }
 
-  const [existingDependencies, existingDecisions] = await Promise.all([
+  const [rawExistingDependencies, rawExistingDecisions] = await Promise.all([
     ctx.db.query('learnMasteryLadderDependencies')
       .withIndex('by_userId_and_ladderRecordId', q =>
         q.eq('userId', input.userId).eq('ladderRecordId', ladderRecord!._id))
-      .take(MAX_LADDER_DEPENDENCIES_READ),
+      .take(MAX_LADDER_DEPENDENCIES_READ + 1),
     ctx.db.query('learnMasteryLadderDecisions')
       .withIndex('by_userId_and_ladderRecordId_and_sequence', q =>
         q.eq('userId', input.userId).eq('ladderRecordId', ladderRecord!._id))
-      .take(MAX_LADDER_DECISIONS_READ),
+      .take(MAX_LADDER_DECISIONS_READ + 1),
   ])
+
+  const dependenciesOverflow = rawExistingDependencies.length > MAX_LADDER_DEPENDENCIES_READ
+  const decisionsOverflow = rawExistingDecisions.length > MAX_LADDER_DECISIONS_READ
+  const existingDependencies = dependenciesOverflow
+    ? rawExistingDependencies.slice(0, MAX_LADDER_DEPENDENCIES_READ)
+    : rawExistingDependencies
+  const existingDecisions = decisionsOverflow
+    ? rawExistingDecisions.slice(0, MAX_LADDER_DECISIONS_READ)
+    : rawExistingDecisions
+
+  const rungBefore = ladderRecord.rung
+  const nextSequence = ladderRecord.lastDecisionSequence + 1
+  const nextRevision = ladderRecord.recordRevision + 1
+
+  if (dependenciesOverflow || decisionsOverflow) {
+    const overflowReason = dependenciesOverflow ? 'dependency_history_overflow' : 'decision_history_overflow'
+    await ctx.db.patch(ladderRecord._id, {
+      liveReadiness: false,
+      evidenceAvailability: 'reconciliation_pending',
+      availabilityReasonCode: overflowReason,
+      recordRevision: nextRevision,
+      lastDecisionSequence: nextSequence,
+      teachingEpochPin: authorities.epoch.ref,
+      updatedAt: now,
+    })
+
+    const decisionId = await ctx.db.insert('learnMasteryLadderDecisions', {
+      userId: input.userId,
+      ladderRecordId: ladderRecord._id,
+      scopeKey,
+      learningVoidId: input.learningVoidId,
+      blueprintRevisionId: input.blueprintRevisionId,
+      objectiveId: input.objectiveId,
+      sequence: nextSequence,
+      proofSequenceEpoch: ladderRecord.proofSequenceEpoch,
+      decisionKind: 'evidence_recomputed',
+      thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+      transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+      rungBefore,
+      rungAfter: rungBefore,
+      liveReadinessAfter: false,
+      reasonCode: overflowReason,
+      ...(input.triggerMeta?.submissionId ? { submissionId: input.triggerMeta.submissionId } : {}),
+      ...(input.triggerMeta?.attemptId ? { attemptId: input.triggerMeta.attemptId } : {}),
+      ...(input.triggerMeta?.caseId ? { caseId: input.triggerMeta.caseId } : {}),
+      ...(input.triggerMeta?.assessmentOpportunityId ? { assessmentOpportunityId: input.triggerMeta.assessmentOpportunityId } : {}),
+      ...(input.triggerMeta?.acceptedAtUtcMs !== undefined ? { acceptedAtUtcMs: input.triggerMeta.acceptedAtUtcMs } : {}),
+      ...(input.triggerMeta?.scoreCommittedAtUtcMs !== undefined ? { scoreCommittedAtUtcMs: input.triggerMeta.scoreCommittedAtUtcMs } : {}),
+      teachingEpochPin: authorities.epoch.ref,
+      createdAt: now,
+    })
+
+    if (input.triggerMeta?.submissionId) {
+      await stampPhaseEDependencyFlag(ctx, input.userId, {
+        kind: 'response',
+        id: input.triggerMeta.submissionId,
+      })
+    }
+
+    await markOwnerAndVoidHasMasteryLadderRecords(ctx, input.userId, authorities.learningVoid)
+
+    return {
+      status: 'recomputed',
+      updated: true,
+      ladderRecordId: ladderRecord._id,
+      decisionId,
+      evaluation: buildFailClosedEvaluation(ladderRecord, 'reconciliation_pending', overflowReason),
+    }
+  }
 
   const replay = await buildReplayEventsForScope(ctx, {
     userId: input.userId,
@@ -1040,8 +1197,64 @@ export async function recomputeMasteryLadderRecord(
     now,
   })
 
+  if (!replay.contractCheck.ok || replay.exposureHistoryUnknown) {
+    const failClosedReason = !replay.contractCheck.ok ? replay.contractCheck.reasonCode : 'unknown_history'
+    await ctx.db.patch(ladderRecord._id, {
+      liveReadiness: false,
+      evidenceAvailability: 'evidence_unavailable',
+      availabilityReasonCode: failClosedReason,
+      recordRevision: nextRevision,
+      lastDecisionSequence: nextSequence,
+      teachingEpochPin: authorities.epoch.ref,
+      updatedAt: now,
+    })
+
+    const decisionId = await ctx.db.insert('learnMasteryLadderDecisions', {
+      userId: input.userId,
+      ladderRecordId: ladderRecord._id,
+      scopeKey,
+      learningVoidId: input.learningVoidId,
+      blueprintRevisionId: input.blueprintRevisionId,
+      objectiveId: input.objectiveId,
+      sequence: nextSequence,
+      proofSequenceEpoch: ladderRecord.proofSequenceEpoch,
+      decisionKind: 'evidence_recomputed',
+      thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+      transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+      rungBefore,
+      rungAfter: rungBefore,
+      liveReadinessAfter: false,
+      reasonCode: failClosedReason,
+      ...(input.triggerMeta?.submissionId ? { submissionId: input.triggerMeta.submissionId } : {}),
+      ...(input.triggerMeta?.attemptId ? { attemptId: input.triggerMeta.attemptId } : {}),
+      ...(input.triggerMeta?.caseId ? { caseId: input.triggerMeta.caseId } : {}),
+      ...(input.triggerMeta?.assessmentOpportunityId ? { assessmentOpportunityId: input.triggerMeta.assessmentOpportunityId } : {}),
+      ...(input.triggerMeta?.acceptedAtUtcMs !== undefined ? { acceptedAtUtcMs: input.triggerMeta.acceptedAtUtcMs } : {}),
+      ...(input.triggerMeta?.scoreCommittedAtUtcMs !== undefined ? { scoreCommittedAtUtcMs: input.triggerMeta.scoreCommittedAtUtcMs } : {}),
+      teachingEpochPin: authorities.epoch.ref,
+      createdAt: now,
+    })
+
+    if (input.triggerMeta?.submissionId) {
+      await stampPhaseEDependencyFlag(ctx, input.userId, {
+        kind: 'response',
+        id: input.triggerMeta.submissionId,
+      })
+    }
+
+    await markOwnerAndVoidHasMasteryLadderRecords(ctx, input.userId, authorities.learningVoid)
+
+    return {
+      status: 'recomputed',
+      updated: true,
+      ladderRecordId: ladderRecord._id,
+      decisionId,
+      evaluation: buildFailClosedEvaluation(ladderRecord, 'evidence_unavailable', failClosedReason),
+    }
+  }
+
   const evaluation = evaluateMasteryLadderV1({
-    ...(replay.contractV2 ? { assessmentContract: replay.contractV2 } : {}),
+    assessmentContract: replay.contractCheck.contract,
     events: replay.events,
     invalidatedSourceSnapshotIds: replay.invalidatedSourceSnapshotIds,
     invalidatedSourceExcerptIds: replay.invalidatedSourceExcerptIds,
@@ -1050,10 +1263,6 @@ export async function recomputeMasteryLadderRecord(
     invalidatedAttemptIds: replay.invalidatedAttemptIds,
     invalidatedOpportunityIds: replay.invalidatedOpportunityIds,
   })
-
-  const rungBefore = ladderRecord.rung
-  const nextSequence = ladderRecord.lastDecisionSequence + 1
-  const nextRevision = ladderRecord.recordRevision + 1
 
   const matchingDecision = input.triggerMeta?.submissionId
     ? [...evaluation.decisions].reverse().find(row => row.submissionId === String(input.triggerMeta!.submissionId))
@@ -1211,46 +1420,49 @@ export async function invalidateMasteryLadderEvidence(
   input: InvalidateMasteryLadderEvidenceInput,
 ): Promise<InvalidateMasteryLadderEvidenceResult> {
   if (!HAS_PHASE_E_CAPABILITIES || !LEARN_PHASE_E_CAPABILITIES.masteryLadder) {
-    return { status: 'disabled', invalidatedDependencyCount: 0, recomputedRecordIds: [] }
+    return { status: 'disabled', invalidatedDependencyCount: 0, recomputedRecordIds: [], hasMore: false }
   }
 
   const now = input.now ?? Date.now()
-  let matchingDeps: Doc<'learnMasteryLadderDependencies'>[]
+  let rawMatchingDeps: Doc<'learnMasteryLadderDependencies'>[]
 
   switch (input.target.kind) {
     case 'source_snapshot': {
       const targetId = input.target.sourceSnapshotId
-      matchingDeps = await ctx.db.query('learnMasteryLadderDependencies')
+      rawMatchingDeps = await ctx.db.query('learnMasteryLadderDependencies')
         .withIndex('by_userId_and_sourceSnapshotId_and_invalidatedAt', q =>
           q.eq('userId', input.userId).eq('sourceSnapshotId', targetId).eq('invalidatedAt', undefined))
-        .take(MAX_INVALIDATION_AFFECTED_RECORDS)
+        .take(MAX_INVALIDATION_AFFECTED_RECORDS + 1)
       break
     }
     case 'source_excerpt': {
       const targetId = input.target.sourceExcerptId
-      matchingDeps = await ctx.db.query('learnMasteryLadderDependencies')
+      rawMatchingDeps = await ctx.db.query('learnMasteryLadderDependencies')
         .withIndex('by_userId_and_sourceExcerptId_and_invalidatedAt', q =>
           q.eq('userId', input.userId).eq('sourceExcerptId', targetId).eq('invalidatedAt', undefined))
-        .take(MAX_INVALIDATION_AFFECTED_RECORDS)
+        .take(MAX_INVALIDATION_AFFECTED_RECORDS + 1)
       break
     }
     case 'case': {
       const targetId = input.target.caseId
-      matchingDeps = await ctx.db.query('learnMasteryLadderDependencies')
+      rawMatchingDeps = await ctx.db.query('learnMasteryLadderDependencies')
         .withIndex('by_userId_and_caseId_and_invalidatedAt', q =>
           q.eq('userId', input.userId).eq('caseId', targetId).eq('invalidatedAt', undefined))
-        .take(MAX_INVALIDATION_AFFECTED_RECORDS)
+        .take(MAX_INVALIDATION_AFFECTED_RECORDS + 1)
       break
     }
     case 'submission': {
       const targetId = input.target.submissionId
-      matchingDeps = await ctx.db.query('learnMasteryLadderDependencies')
+      rawMatchingDeps = await ctx.db.query('learnMasteryLadderDependencies')
         .withIndex('by_userId_and_submissionId_and_invalidatedAt', q =>
           q.eq('userId', input.userId).eq('submissionId', targetId).eq('invalidatedAt', undefined))
-        .take(MAX_INVALIDATION_AFFECTED_RECORDS)
+        .take(MAX_INVALIDATION_AFFECTED_RECORDS + 1)
       break
     }
   }
+
+  const hasMore = rawMatchingDeps.length > MAX_INVALIDATION_AFFECTED_RECORDS
+  const matchingDeps = hasMore ? rawMatchingDeps.slice(0, MAX_INVALIDATION_AFFECTED_RECORDS) : rawMatchingDeps
 
   const affectedLadderIds = new Set<Id<'learnMasteryLadderRecords'>>()
   for (const dep of matchingDeps) {
@@ -1283,6 +1495,7 @@ export async function invalidateMasteryLadderEvidence(
     status: 'ok',
     invalidatedDependencyCount: matchingDeps.length,
     recomputedRecordIds,
+    hasMore,
   }
 }
 
@@ -1320,7 +1533,11 @@ export async function evaluatePhaseEMasteryLadderDeliveryGate(
   if (!epoch.active) {
     return { active: false }
   }
-  if (opportunity.purpose.kind === 'calibration' || opportunity.purpose.kind === 'measurement_cold') {
+  if (
+    opportunity.purpose.kind === 'calibration'
+    || opportunity.purpose.kind === 'measurement_cold'
+    || opportunity.purpose.kind === 'measurement_delayed'
+  ) {
     return { active: true, allowed: true, ref: epoch.ref }
   }
 
@@ -1346,19 +1563,23 @@ export async function evaluatePhaseEMasteryLadderDeliveryGate(
   // 2. Cross-route unseen-case novelty check against prior ladder decisions & exposures.
   const priorCaseDecisions = await ctx.db.query('learnMasteryLadderDecisions')
     .withIndex('by_userId_and_caseId', q => q.eq('userId', userId).eq('caseId', caseId))
-    .take(8)
-  if (priorCaseDecisions.some(row => row.assessmentOpportunityId !== opportunity._id)) {
+    .take(9)
+  if (
+    priorCaseDecisions.length > 8
+    || priorCaseDecisions.some(row => row.assessmentOpportunityId !== opportunity._id)
+  ) {
     return deny('novel_item_unavailable')
   }
 
   const priorCaseExposures = await ctx.db.query('learnAssessmentExposures')
-    .withIndex('by_userId_and_caseId_and_status_and_assessmentOpportunityId', q =>
-      q.eq('userId', userId).eq('caseId', caseId).lt('status', 'requested_denied'))
-    .take(16)
+    .withIndex('by_userId_and_caseId_and_serverTime', q =>
+      q.eq('userId', userId).eq('caseId', caseId))
+    .take(65)
   if (
-    priorCaseExposures.some(row =>
-      row.assessmentOpportunityId !== opportunity._id
-      && row.status !== 'requested_denied',
+    priorCaseExposures.length > 64
+    || priorCaseExposures.some(row =>
+      row.status !== 'requested_denied'
+      && row.assessmentOpportunityId !== opportunity._id,
     )
   ) {
     return deny('novel_item_unavailable')
@@ -1418,16 +1639,23 @@ export async function evaluatePhaseEMasteryLadderDeliveryGate(
     return deny('unknown_history')
   }
 
-  // 6. Compute latest substantive teaching/practice/help timestamp for this capability.
+  // 6. Compute latest substantive teaching/practice/help timestamp for this capability (newest-first, fail-closed).
   let latestTeachingOrHelpAt: number | undefined = ladderRecord?.lastTeachingOrHelpAtUtcMs
   const exposures = await ctx.db.query('learnAssessmentExposures')
-    .withIndex('by_userId_and_learningVoidId_and_status', q =>
-      q.eq('userId', userId).eq('learningVoidId', opportunity.learningVoidId).lt('status', 'requested_denied'))
-    .take(MAX_LADDER_EXPOSURES_READ)
+    .withIndex('by_userId_and_learningVoidId', q =>
+      q.eq('userId', userId).eq('learningVoidId', opportunity.learningVoidId))
+    .order('desc')
+    .take(MAX_LADDER_EXPOSURES_READ + 1)
+  if (exposures.length > MAX_LADDER_EXPOSURES_READ) {
+    return deny('unknown_history')
+  }
 
   for (const exposure of exposures) {
     if (exposure.objectiveId !== opportunity.objectiveId) continue
     if (exposure.serverTime > now) continue
+    if (exposure.status === 'unknown') {
+      return deny('unknown_history')
+    }
     if (!['granted', 'acknowledged', 'known'].includes(exposure.status)) continue
     const isTeachingOrHelp = exposure.purpose === 'teaching'
       || exposure.purpose === 'feedback'
@@ -1445,10 +1673,13 @@ export async function evaluatePhaseEMasteryLadderDeliveryGate(
     return deny('teaching_gap_not_met')
   }
 
-  // At sealed acceptance, also confirm the original delivery grant satisfied the 24h teaching gap
+  // At sealed acceptance, also confirm the original delivery grant exists and satisfied the 24h teaching gap
   // and spacing windows.
   let grantTimeMs = now
-  if (stage === 'acceptance' && opportunity.deliveryGrantId) {
+  if (stage === 'acceptance') {
+    if (!opportunity.deliveryGrantId) {
+      return deny('unknown_history')
+    }
     const grant = await ctx.db.get(opportunity.deliveryGrantId)
     if (!grant || grant.userId !== userId) {
       return deny('unknown_history')

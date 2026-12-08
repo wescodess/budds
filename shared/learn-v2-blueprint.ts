@@ -259,15 +259,15 @@ export function evaluateLearnV2AssessmentV2Pass(
       0,
     )
     if (input.scorePercent !== undefined) {
-      if (!Number.isFinite(input.scorePercent) || input.scorePercent < 0 || input.scorePercent > 100 || input.scorePercent !== computedScore) {
+      if (!Number.isSafeInteger(input.scorePercent) || input.scorePercent < 0 || input.scorePercent > 100 || input.scorePercent !== computedScore) {
         throw new LearnInputValidationError('Score percent does not match the pinned assessment.v2 rubric criterion results')
       }
     }
     scorePercent = computedScore
   }
   else {
-    if (typeof input.scorePercent !== 'number' || !Number.isFinite(input.scorePercent) || input.scorePercent < 0 || input.scorePercent > 100) {
-      throw new LearnInputValidationError('Assessment score percent must be between 0 and 100')
+    if (typeof input.scorePercent !== 'number' || !Number.isSafeInteger(input.scorePercent) || input.scorePercent < 0 || input.scorePercent > 100) {
+      throw new LearnInputValidationError('Assessment score percent must be an integer between 0 and 100')
     }
     if (!Array.isArray(input.awardedCriterionKeys) || input.awardedCriterionKeys.length > contract.criteria.length) {
       throw new LearnInputValidationError('Awarded criterion keys exceed the pinned assessment.v2 rubric')
@@ -278,7 +278,14 @@ export function evaluateLearnV2AssessmentV2Pass(
       }
       awardedSet.add(awardedKey)
     }
-    scorePercent = input.scorePercent
+    const computedScore = contract.criteria.reduce(
+      (sum, criterion) => sum + (awardedSet.has(criterion.key) ? criterion.weightPercent : 0),
+      0,
+    )
+    if (input.scorePercent !== computedScore) {
+      throw new LearnInputValidationError('Score percent does not match the pinned assessment.v2 rubric awarded criteria')
+    }
+    scorePercent = computedScore
   }
 
   const missingEssentialCriterionKeys = contract.essentialCriterionKeys.filter(

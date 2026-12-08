@@ -37,6 +37,7 @@ import {
   isAdmittedSessionContinuationValid,
   readSessionPrerequisiteReadiness,
 } from './lib/learnV2PrerequisiteReadiness'
+import { grantLearnAssessmentDeliveryForOwner } from './lib/learnV2AssessmentDelivery'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import {
   LEARN_TEACHING_EXECUTION_REF_VERSION,
@@ -46,6 +47,8 @@ import {
   type LearnTeachingEpochSnapshotInput,
 } from './lib/learnV2TeachingEpochContract'
 import { LEARN_TEACHING_CONVEX_ADAPTER_VERSION, type StoredLearnTeachingExecutionRef } from './lib/learnV2TeachingExecution'
+import { createInternalTeachingContinuationGuard } from './lib/learnV2TeachingSlice4Guards'
+import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 
 const modules = import.meta.glob('./**/*.ts')
 
@@ -57,11 +60,25 @@ const USER_ID = 'https://auth.example.com|e7-ladder-owner'
 const flags = vi.hoisted(() => ({
   hasPhaseE: false,
   masteryLadder: false,
+  responses: false,
   epochs: new Map<string, LearnTeachingEpoch>(),
   actualHasPhaseE: false,
   actualMasteryLadder: false,
   actualPhaseEAdmission: false as boolean | undefined,
 }))
+
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    LEARN_MEASUREMENT_CAPABILITIES: {
+      ...actual.LEARN_MEASUREMENT_CAPABILITIES,
+      get responses() {
+        return flags.responses
+      },
+    },
+  }
+})
 
 vi.mock('../shared/learn-phase-e-capabilities', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../shared/learn-phase-e-capabilities')>()
@@ -188,10 +205,15 @@ function enablePhaseEMasteryLadder() {
   flags.epochs.set(`${PHASE_D_EPOCH.ref.epochId}:${PHASE_D_EPOCH.ref.digest}`, PHASE_D_EPOCH.epoch)
 }
 
+const previousLearnV2Enabled = process.env.LEARN_V2_ENABLED
+
 function disablePhaseEMasteryLadder() {
   flags.hasPhaseE = false
   flags.masteryLadder = false
+  flags.responses = false
   flags.epochs.clear()
+  if (previousLearnV2Enabled === undefined) delete process.env.LEARN_V2_ENABLED
+  else process.env.LEARN_V2_ENABLED = previousLearnV2Enabled
 }
 
 afterEach(() => {
@@ -584,8 +606,18 @@ async function seedScoredAssessment(
     supportManifestDigest: DIGEST_64,
   }
   const scoringBinding = {
-    kind: 'deterministic' as const,
-    engineVersion: 'learn-v2.det-scorer.v1',
+    kind: 'model' as const,
+    configurationId: 'learn-v2.scorer-config.v1',
+    configurationVersion: '1',
+    configurationDigest: DIGEST_64,
+    requestedModel: 'scorer-model.v1',
+    routingMode: 'strict' as const,
+    endpoint: null,
+    scorerVersion: 'learn-v2.rubric-scorer.v1',
+    promptVersion: 'learn-v2.prompt.v1',
+    responseSchemaVersion: 'learn-v2.schema.v1',
+    parserVersion: 'learn-v2.parser.v1',
+    guardVersion: 'learn-v2.guard.v1',
     thresholdVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
     thresholdPercent: 80 as const,
     transitionVersion: 'learn-v2.mastery-transition.v1' as const,
@@ -843,7 +875,7 @@ describe('Convex Mastery Ladder transactional engine & gates (#476, #782)', () =
       userId: USER_ID,
       target: { kind: 'source_snapshot', sourceSnapshotId: 'snap_1' as Id<'learnSourceSnapshots'> },
       reason: 'source_purged',
-    })).toEqual({ status: 'disabled', invalidatedDependencyCount: 0, recomputedRecordIds: [] })
+    })).toEqual({ status: 'disabled', invalidatedDependencyCount: 0, recomputedRecordIds: [], hasMore: false })
 
     expect(await dispatchPhaseEPostCommit(ctx, {
       kind: 'mastery_attempt_committed',
@@ -1665,6 +1697,556 @@ describe('Convex Mastery Ladder transactional engine & gates (#476, #782)', () =
         acceptedAtUtcMs: t3 + DAY_MS,
       })
       expect(pendingDispatch).toEqual({ status: 'dispatched', dispatched: true })
+    })
+  })
+
+  test('handles deterministic items, assisted acceptance exclusion, missing-grant & unknown exposures, measurement_delayed bypass, invalid contract fail-closed, and basisAttemptId validation', async () => {
+    enablePhaseEMasteryLadder()
+    const t = convexTest(schema, modules)
+
+    await t.run(async (ctx) => {
+      const scope = await seedScope(ctx, { ref: PHASE_E_EPOCH.ref, sourceCount: 3 })
+      const now = BASE_NOW
+
+      // 1. Finding #1: Deterministic scoringBinding on a Phase E assessment.v2 objective
+      //    evaluates against its pinned score without returning criterion_results_invalid.
+      const detAttempt = await seedScoredAssessment(ctx, scope, {
+        label: 'det-pass',
+        sourceIndex: 0,
+        grantedAtUtcMs: now,
+        acceptedAtUtcMs: now,
+        scorePercent: 88,
+      })
+      const detBinding = {
+        kind: 'deterministic' as const,
+        engineVersion: 'learn-v2.det.v1',
+        thresholdVersion: 'learn-v2.threshold.v1',
+        thresholdPercent: 80 as const,
+        transitionVersion: 'learn-v2.mastery-transition.v1' as const,
+      }
+      await ctx.db.patch(detAttempt.opportunityId, { scoringBinding: detBinding })
+      await ctx.db.patch(detAttempt.submissionId, { scoringBinding: detBinding })
+      await ctx.db.patch(detAttempt.attemptId, {
+        scoringBinding: detBinding,
+        criterionResultsJson: undefined,
+      })
+      const detRes = await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: USER_ID,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        submissionId: detAttempt.submissionId,
+        attemptId: detAttempt.attemptId,
+        assessmentOpportunityId: detAttempt.opportunityId,
+        caseId: detAttempt.caseId,
+        acceptedAtUtcMs: now,
+        scoreCommittedAtUtcMs: now + 1_000,
+        passed: true,
+        now,
+      })
+      expect(detRes.status).toBe('recorded')
+      if (detRes.status === 'recorded') {
+        expect(detRes.evaluation.independentBasis).toHaveLength(1)
+        expect(detRes.evaluation.independentBasis[0]?.submissionId).toBe(String(detAttempt.submissionId))
+      }
+
+      // 2. Finding #6: Acceptance-time assisted exclusion (validitySnapshot.status === 'excluded' +
+      //    currentEligibility === 'excluded') must NOT be treated as evidence_invalidated; it advances
+      //    lastTeachingOrHelpAtUtcMs, marks caseId seen, and preserves evidenceAvailability === 'available'.
+      const assistedAttempt = await seedScoredAssessment(ctx, scope, {
+        label: 'assisted-excluded',
+        sourceIndex: 1,
+        grantedAtUtcMs: now + HOUR_MS,
+        acceptedAtUtcMs: now + HOUR_MS,
+        assistanceState: 'assisted',
+      })
+      await ctx.db.patch(assistedAttempt.submissionId, {
+        validitySnapshot: {
+          policyVersion: LEARN_V2_VALIDITY_POLICY_VERSION,
+          status: 'excluded',
+          measurementEligible: false,
+          masteryEligible: false,
+          exclusionReasons: ['assisted'],
+        },
+        currentEligibility: 'excluded',
+      })
+      const assistedRes = await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: USER_ID,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        submissionId: assistedAttempt.submissionId,
+        attemptId: assistedAttempt.attemptId,
+        assessmentOpportunityId: assistedAttempt.opportunityId,
+        caseId: assistedAttempt.caseId,
+        acceptedAtUtcMs: now + HOUR_MS,
+        scoreCommittedAtUtcMs: now + HOUR_MS + 1_000,
+        passed: true,
+        now: now + HOUR_MS,
+      })
+      expect(assistedRes.status).toBe('recorded')
+      if (assistedRes.status === 'recorded') {
+        expect(assistedRes.evaluation.evidenceAvailability).toBe('available')
+        expect(assistedRes.evaluation.lastTeachingOrHelpAtUtcMs).toBe(now + HOUR_MS)
+        expect(assistedRes.evaluation.decisions.some(d => d.reasonCode === 'assisted_non_qualifying')).toBe(true)
+      }
+
+      // 3. Finding #8: measurement_delayed bypasses Phase E ladder gate
+      const delayedCaseId = await insertValidatedCase(ctx, scope, 'delayed-bypass', now)
+      const delayedClock = {
+        protocolVersion: 'learn-v2.protocol.v1',
+        schedulingPolicyVersion: 'learn-v2.schedule.v1',
+        anchorKind: 'independent',
+        anchorEventId: 'anchor:delayed-bypass',
+        anchorAt: now - 7 * DAY_MS,
+        horizonDays: 7 as const,
+        timezone: 'UTC',
+        dueLocalDate: new Date(now).toISOString().slice(0, 10),
+        dueAt: now,
+        openAt: now - HOUR_MS,
+        closeAt: now + DAY_MS,
+      }
+      const delayedOppBase = (await ctx.db.get(detAttempt.opportunityId))!
+      const delayedGate = await evaluatePhaseEMasteryLadderDeliveryGate(
+        ctx,
+        USER_ID,
+        {
+          ...delayedOppBase,
+          purpose: {
+            kind: 'measurement_delayed',
+            assignmentId: 'assignment_1' as Id<'learnMeasurementAssignments'>,
+            horizonDays: 7,
+            clock: delayedClock,
+          },
+          assessmentPins: {
+            kind: 'session_application',
+            caseId: delayedCaseId,
+            promptDigest: DIGEST_64,
+            rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+            rubricDigest: DIGEST_64,
+            supportManifestDigest: DIGEST_64,
+          },
+        },
+        now + 2 * HOUR_MS,
+        'grant',
+      )
+      expect(delayedGate).toEqual({ active: true, allowed: true, ref: PHASE_E_EPOCH.ref })
+
+      // 4. Finding #9: Missing deliveryGrantId at stage === 'acceptance' denies with unknown_history
+      const noGrantCaseId = await insertValidatedCase(ctx, scope, 'no-grant-case', now)
+      const noGrantOppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: USER_ID,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        evidenceStatus: 'available',
+        scopeKind: 'v2',
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        assessmentContractDigest: DIGEST_64,
+        depth: 'working',
+        delayedCheckId: 'no-grant-1',
+        purpose: { kind: 'retained_transfer', basisAttemptId: detAttempt.attemptId, clock: delayedClock },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: noGrantCaseId,
+          promptDigest: DIGEST_64,
+          rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          rubricDigest: DIGEST_64,
+          supportManifestDigest: DIGEST_64,
+        },
+        scoringBinding: detBinding,
+        contextPins: {
+          kind: 'session',
+          studyPlanId: scope.studyPlanId,
+          studyPlanRevisionId: scope.studyPlanRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+          studySessionId: scope.dependentSessionId,
+          sessionRevision: 1,
+          sessionContentId: scope.dependentContentId,
+          contentRevision: 1,
+          contentInputDigest: DIGEST_64,
+          generatorVersion: 'learn-v2.gen.v1',
+        },
+        openAt: now + 30 * HOUR_MS,
+        closeAt: now + 60 * HOUR_MS,
+        operationalEligibility: 'eligible',
+        eligibilityPolicyVersion: 'learn-v2.eligibility.v1',
+        originalSlot: true,
+        checkSequence: 1,
+        phase: 'test_open',
+        revision: 1,
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+        createdAt: now + 30 * HOUR_MS,
+      })
+      const noGrantOpp = (await ctx.db.get(noGrantOppId))!
+      const noGrantAcceptance = await evaluatePhaseEMasteryLadderDeliveryGate(ctx, USER_ID, noGrantOpp, now + 40 * HOUR_MS, 'acceptance')
+      expect(noGrantAcceptance).toEqual({
+        active: true,
+        allowed: false,
+        reasonCode: 'unknown_history',
+        ref: PHASE_E_EPOCH.ref,
+      })
+
+      // 5. Finding #2: `status === 'unknown'` exposure row fails closed on both case novelty
+      //    and teaching/help exposure scans (never excluded by `.lt('status', 'requested_denied')`).
+      const unknownCaseId = await insertValidatedCase(ctx, scope, 'unknown-status-case', now)
+      await ctx.db.insert('learnAssessmentExposures', {
+        userId: USER_ID,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        caseId: unknownCaseId,
+        projectionDigest: DIGEST_64,
+        purpose: 'teaching',
+        status: 'unknown',
+        serverTime: now + 2 * HOUR_MS,
+        deliveryReceiptHash: DIGEST_64,
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        provenanceVersion: 'learn-v2.assessment-delivery.today.v1',
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+        createdAt: now + 2 * HOUR_MS,
+      })
+      await ctx.db.patch(noGrantOppId, {
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: unknownCaseId,
+          promptDigest: DIGEST_64,
+          rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          rubricDigest: DIGEST_64,
+          supportManifestDigest: DIGEST_64,
+        },
+      })
+      const unknownNoveltyGate = await evaluatePhaseEMasteryLadderDeliveryGate(
+        ctx,
+        USER_ID,
+        (await ctx.db.get(noGrantOppId))!,
+        now + 40 * HOUR_MS,
+        'grant',
+      )
+      expect(unknownNoveltyGate).toEqual({
+        active: true,
+        allowed: false,
+        reasonCode: 'novel_item_unavailable',
+        ref: PHASE_E_EPOCH.ref,
+      })
+
+      // Switch back to a fresh case: the `status === 'unknown'` exposure on this objective
+      // must fail closed with `unknown_history` on grant AND on recompute!
+      await ctx.db.patch(noGrantOppId, {
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: noGrantCaseId,
+          promptDigest: DIGEST_64,
+          rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          rubricDigest: DIGEST_64,
+          supportManifestDigest: DIGEST_64,
+        },
+      })
+      const unknownHistoryGate = await evaluatePhaseEMasteryLadderDeliveryGate(
+        ctx,
+        USER_ID,
+        (await ctx.db.get(noGrantOppId))!,
+        now + 40 * HOUR_MS,
+        'grant',
+      )
+      expect(unknownHistoryGate).toEqual({
+        active: true,
+        allowed: false,
+        reasonCode: 'unknown_history',
+        ref: PHASE_E_EPOCH.ref,
+      })
+
+      const unknownHistoryRecompute = await recomputeMasteryLadderRecord(ctx, {
+        userId: USER_ID,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        now: now + 40 * HOUR_MS,
+      })
+      expect(unknownHistoryRecompute.status).toBe('recomputed')
+      if (unknownHistoryRecompute.status === 'recomputed') {
+        expect(unknownHistoryRecompute.evaluation.liveReadiness).toBe(false)
+        expect(unknownHistoryRecompute.evaluation.evidenceAvailability).toBe('evidence_unavailable')
+        expect(unknownHistoryRecompute.evaluation.availabilityReasonCode).toBe('unknown_history')
+      }
+
+      // 6. Finding #8: Objective lacking valid learn-v2.assessment.v2 contract fails closed cleanly
+      //    in recomputeMasteryLadderRecord without throwing uncaught.
+      await ctx.db.patch(scope.dependentObjectiveId, {
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'bounded_rubric',
+          responseFormat: 'short_text',
+          instructions: 'Legacy v1 contract.',
+          passingScorePercent: 80,
+          criteria: [{ key: 'only', description: 'Only criterion.', weightPercent: 100 }],
+        },
+      })
+      const missingV2Recompute = await recomputeMasteryLadderRecord(ctx, {
+        userId: USER_ID,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.dependentObjectiveId,
+        now: now + 41 * HOUR_MS,
+      })
+      expect(missingV2Recompute.status).toBe('recomputed')
+      if (missingV2Recompute.status === 'recomputed') {
+        expect(missingV2Recompute.evaluation.liveReadiness).toBe(false)
+        expect(missingV2Recompute.evaluation.evidenceAvailability).toBe('evidence_unavailable')
+        expect(missingV2Recompute.evaluation.availabilityReasonCode).toBe('assessment_contract_v2_missing')
+      }
+    })
+  })
+
+  test('enforces basisAttemptId ownership/scope on Phase E retained_transfer delivery grant, fail-closed overflow on >256 dependencies, and hasMore on >64 invalidations', async () => {
+    enablePhaseEMasteryLadder()
+    const t = convexTest(schema, modules)
+
+    await t.withIdentity({
+      tokenIdentifier: USER_ID,
+      subject: 'e7-ladder-owner',
+      issuer: 'https://auth.example.com',
+    }).run(async (ctx) => {
+      const scope = await seedScope(ctx, { ref: PHASE_E_EPOCH.ref, sourceCount: 4 })
+      const tP1 = BASE_NOW
+      const tP2 = BASE_NOW + HOUR_MS
+      const tP3 = tP2 + 24 * HOUR_MS
+
+      // Reach Independent (3 passes) so Phase E delivery gate allows a Retained check
+      const p1 = await seedScoredAssessment(ctx, scope, { label: 'ov-p1', sourceIndex: 0, grantedAtUtcMs: tP1, acceptedAtUtcMs: tP1 })
+      await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed', userId: USER_ID, learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId, objectiveId: scope.prereqObjectiveId,
+        submissionId: p1.submissionId, attemptId: p1.attemptId, assessmentOpportunityId: p1.opportunityId,
+        caseId: p1.caseId, acceptedAtUtcMs: tP1, scoreCommittedAtUtcMs: tP1 + 1_000, passed: true, now: tP1,
+      })
+      const p2 = await seedScoredAssessment(ctx, scope, { label: 'ov-p2', sourceIndex: 1, grantedAtUtcMs: tP2, acceptedAtUtcMs: tP2 })
+      await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed', userId: USER_ID, learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId, objectiveId: scope.prereqObjectiveId,
+        submissionId: p2.submissionId, attemptId: p2.attemptId, assessmentOpportunityId: p2.opportunityId,
+        caseId: p2.caseId, acceptedAtUtcMs: tP2, scoreCommittedAtUtcMs: tP2 + 1_000, passed: true, now: tP2,
+      })
+      const p3 = await seedScoredAssessment(ctx, scope, { label: 'ov-p3', sourceIndex: 2, grantedAtUtcMs: tP3, acceptedAtUtcMs: tP3, testOnly: true, basisAttemptId: p2.attemptId })
+      const indRes = await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed', userId: USER_ID, learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId, objectiveId: scope.prereqObjectiveId,
+        submissionId: p3.submissionId, attemptId: p3.attemptId, assessmentOpportunityId: p3.opportunityId,
+        caseId: p3.caseId, acceptedAtUtcMs: tP3, scoreCommittedAtUtcMs: tP3 + 1_000, passed: true, now: tP3,
+      })
+      expect(indRes.status).toBe('recorded')
+      if (indRes.status !== 'recorded') return
+
+      // Finding #4: Phase E retained_transfer delivery grant MUST still reject a wrong-objective basisAttemptId
+      const wrongObjectiveAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId: USER_ID,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.dependentObjectiveId,
+        studySessionId: scope.dependentSessionId,
+        sessionContentId: scope.dependentContentId,
+        studyPlanRevisionId: scope.studyPlanRevisionId,
+        kind: 'independent_application',
+        attemptedAt: tP3,
+        acceptedAt: tP3,
+        scoreCommittedAt: tP3 + 1_000,
+        idempotencyKey: 'wrong-obj-basis-attempt-1',
+        requestFingerprint: DIGEST_64,
+        serverScorePercent: 100,
+        usedHint: false,
+        usedReveal: false,
+        rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        rubricSnapshot: JSON.stringify(CONTRACT_V2),
+        scorerVersion: 'learn-v2.det-scorer.v1',
+        criterionResultsJson: PASSING_VERDICT_JSON,
+        misconceptionTagsJson: '[]',
+        sourceSnapshotIdsJson: JSON.stringify([String(scope.sourceSnapshotIds[0]!)]),
+        masteryStateBefore: 'unseen',
+        masteryStateAfter: 'independent',
+        masteryRecordRevision: 1,
+        result: 'independent',
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+      })
+      const freshRetainedCaseId = await insertValidatedCase(ctx, scope, 'ret-wrong-basis', tP3 + 8 * DAY_MS)
+      const nowGrant = Date.now()
+      const contractDigest = await privacyDigest(CONTRACT_V2)
+      await ctx.db.patch(scope.blueprintRevisionId, {
+        status: 'accepted',
+        acceptedAt: tP1,
+        recordRevision: 1,
+      })
+      await ctx.db.patch(scope.studyPlanId, {
+        activeRevisionId: scope.studyPlanRevisionId,
+      })
+      await ctx.db.patch(scope.studyPlanRevisionId, {
+        status: 'accepted',
+        acceptedAt: tP1,
+        recordRevision: 1,
+        blueprintRecordRevision: 1,
+      })
+      const contentInputDigest = `sha256:${DIGEST_64}`
+      const promptText = 'Solve the retained transfer case using conservation of momentum.'
+      const promptDigest = await privacyDigest(promptText)
+      await ctx.db.patch(p3.contentId, {
+        studyPlanRevisionId: scope.studyPlanRevisionId,
+        inputDigest: contentInputDigest,
+        generatorVersion: 'learn-v2.gen.v1',
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: USER_ID,
+        sessionContentId: p3.contentId,
+        order: 0,
+        kind: 'independent_application',
+        content: promptText,
+      })
+      const badBasisOppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: USER_ID,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        evidenceStatus: 'available',
+        scopeKind: 'v2',
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        delayedCheckId: 'ret-wrong-basis-1',
+        purpose: {
+          kind: 'retained_transfer',
+          basisAttemptId: wrongObjectiveAttemptId,
+          clock: {
+            protocolVersion: 'learn-v2.protocol.v1',
+            schedulingPolicyVersion: 'learn-v2.schedule.v1',
+            anchorKind: 'independent',
+            anchorEventId: 'anchor-ret-wrong-basis',
+            anchorAt: nowGrant - 8 * DAY_MS,
+            horizonDays: 7,
+            timezone: 'UTC',
+            dueLocalDate: new Date(nowGrant).toISOString().slice(0, 10),
+            dueAt: nowGrant,
+            openAt: nowGrant - HOUR_MS,
+            closeAt: nowGrant + DAY_MS,
+          },
+        },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: freshRetainedCaseId,
+          promptDigest,
+          rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          rubricDigest: contractDigest,
+          supportManifestDigest: `sha256:${DIGEST_64}`,
+        },
+        scoringBinding: {
+          kind: 'deterministic',
+          engineVersion: 'learn-v2.det.v1',
+          thresholdVersion: 'learn-v2.threshold.v1',
+          thresholdPercent: 80,
+          transitionVersion: 'learn-v2.mastery-transition.v1',
+        },
+        contextPins: {
+          kind: 'session',
+          studyPlanId: scope.studyPlanId,
+          studyPlanRevisionId: scope.studyPlanRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+          studySessionId: p3.sessionId,
+          sessionRevision: 1,
+          sessionContentId: p3.contentId,
+          contentRevision: 1,
+          contentInputDigest,
+          generatorVersion: 'learn-v2.gen.v1',
+        },
+        openAt: nowGrant - HOUR_MS,
+        closeAt: nowGrant + DAY_MS,
+        operationalEligibility: 'eligible',
+        eligibilityPolicyVersion: 'learn-v2.eligibility.v1',
+        originalSlot: true,
+        checkSequence: 1,
+        phase: 'ready',
+        revision: 1,
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+        createdAt: nowGrant - HOUR_MS,
+      })
+      // Ensure independentAttainedAtUtcMs is > 7d before nowGrant so Phase E gate itself passes
+      // and the basisAttemptId ownership/scope validation in learnV2AssessmentDelivery.ts is exercised.
+      await ctx.db.patch(indRes.ladderRecordId, {
+        independentAttainedAtUtcMs: nowGrant - 8 * DAY_MS,
+      })
+      const catalog = await ctx.db.query('learnAssessmentCatalogs')
+        .withIndex('by_userId', q => q.eq('userId', USER_ID))
+        .unique()
+      if (catalog) {
+        await ctx.db.patch(catalog._id, {
+          measurementCapability: { enabled: true },
+        })
+      }
+      await ctx.db.patch(scope.ownerDocId, {
+        learnV2Entitlement: { enabled: true, updatedAt: nowGrant },
+      })
+      process.env.LEARN_V2_ENABLED = 'true'
+      flags.responses = true
+      const teachingGuard = createInternalTeachingContinuationGuard()
+      const grantResult = await grantLearnAssessmentDeliveryForOwner(ctx, USER_ID, {
+        assessmentOpportunityId: badBasisOppId,
+        expectedRevision: 1,
+        idempotencyKey: 'bad-basis-grant-1',
+        flow: 'today',
+      }, undefined, undefined, teachingGuard)
+      expect(grantResult.status).toBe('unavailable')
+      if (grantResult.status === 'unavailable') {
+        expect(grantResult.reasonCodes).toContain('retained_promotion_ineligible')
+      }
+
+      // Finding #3: Seed > 256 dependencies on the ladder record (all pointing to sourceSnapshotIds[3])
+      // -> recomputeMasteryLadderRecord fails closed with reconciliation_pending + liveReadiness: false
+      //    and invalidateMasteryLadderEvidence returns hasMore: true when > 64 match.
+      const extraSnapId = scope.sourceSnapshotIds[3]!
+      for (let idx = 0; idx < 260; idx += 1) {
+        await ctx.db.insert('learnMasteryLadderDependencies', {
+          userId: USER_ID,
+          ladderRecordId: indRes.ladderRecordId,
+          learningVoidId: scope.learningVoidId,
+          dependencyKind: 'source_snapshot',
+          sourceSnapshotId: extraSnapId,
+          pinnedRevision: 1,
+          createdAt: tP3 + idx,
+        })
+      }
+      const depCountBeforeOverflow = (await ctx.db.query('learnMasteryLadderDependencies').collect()).length
+      const overflowRecompute = await recomputeMasteryLadderRecord(ctx, {
+        userId: USER_ID,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.prereqObjectiveId,
+        now: tP3 + DAY_MS,
+      })
+      expect(overflowRecompute.status).toBe('recomputed')
+      if (overflowRecompute.status === 'recomputed') {
+        expect(overflowRecompute.evaluation.liveReadiness).toBe(false)
+        expect(overflowRecompute.evaluation.evidenceAvailability).toBe('reconciliation_pending')
+        expect(overflowRecompute.evaluation.availabilityReasonCode).toBe('dependency_history_overflow')
+      }
+      // Must NOT have inserted duplicate dependencies during overflow fail-closed
+      expect((await ctx.db.query('learnMasteryLadderDependencies').collect()).length).toBe(depCountBeforeOverflow)
+
+      // Invalidate extraSnapId (> 64 matching rows) -> must report hasMore: true!
+      const batchInvalidation = await invalidateMasteryLadderEvidence(ctx, {
+        userId: USER_ID,
+        target: { kind: 'source_snapshot', sourceSnapshotId: extraSnapId },
+        reason: 'source_purged_batch',
+        now: tP3 + DAY_MS + 1_000,
+      })
+      expect(batchInvalidation.status).toBe('ok')
+      if (batchInvalidation.status === 'ok') {
+        expect(batchInvalidation.invalidatedDependencyCount).toBe(64)
+        expect(batchInvalidation.hasMore).toBe(true)
+      }
     })
   })
 })

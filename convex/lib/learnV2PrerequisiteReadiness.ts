@@ -1505,24 +1505,96 @@ export async function readSessionPrerequisiteReadiness(
         continue
       }
 
-      const deps = await ctx.db.query('learnMasteryLadderDependencies')
-        .withIndex('by_userId_and_ladderRecordId', q =>
-          q.eq('userId', userId).eq('ladderRecordId', ladderRecord._id))
-        .take(256)
-      const invalidatedSubIds = new Set<string>()
-      const invalidatedAttIds = new Set<string>()
-      const invalidatedCaseIds = new Set<string>()
-      const invalidatedSourceIds = new Set<string>()
-      for (const dep of deps) {
-        if (dep.invalidatedAt === undefined) continue
-        if (dep.submissionId) invalidatedSubIds.add(String(dep.submissionId))
-        if (dep.attemptId) invalidatedAttIds.add(String(dep.attemptId))
-        if (dep.caseId) invalidatedCaseIds.add(String(dep.caseId))
-        if (dep.sourceSnapshotId) invalidatedSourceIds.add(String(dep.sourceSnapshotId))
+      const verifiedSourceSnapshotIds = new Set<string>()
+      const verifiedSourceExcerptIds = new Set<string>()
+
+      const isSubmissionInvalidated = async (submissionId: Id<'learnResponses'>): Promise<boolean> => {
+        const rows = await ctx.db.query('learnMasteryLadderDependencies')
+          .withIndex('by_userId_and_submissionId_and_invalidatedAt', q =>
+            q.eq('userId', userId).eq('submissionId', submissionId).gt('invalidatedAt', 0))
+          .take(1)
+        return rows.length > 0
+      }
+
+      const isCaseInvalidated = async (caseId: Id<'learnAssessmentCases'>): Promise<boolean> => {
+        const rows = await ctx.db.query('learnMasteryLadderDependencies')
+          .withIndex('by_userId_and_caseId_and_invalidatedAt', q =>
+            q.eq('userId', userId).eq('caseId', caseId).gt('invalidatedAt', 0))
+          .take(1)
+        return rows.length > 0
+      }
+
+      const isSourceSnapshotInvalidated = async (sourceSnapshotId: Id<'learnSourceSnapshots'>): Promise<boolean> => {
+        const key = String(sourceSnapshotId)
+        if (verifiedSourceSnapshotIds.has(key)) return false
+        const rows = await ctx.db.query('learnMasteryLadderDependencies')
+          .withIndex('by_userId_and_sourceSnapshotId_and_invalidatedAt', q =>
+            q.eq('userId', userId).eq('sourceSnapshotId', sourceSnapshotId).gt('invalidatedAt', 0))
+          .take(1)
+        if (rows.length > 0) return true
+        verifiedSourceSnapshotIds.add(key)
+        return false
+      }
+
+      const isSourceExcerptInvalidated = async (sourceExcerptId: Id<'learnSourceExcerpts'>): Promise<boolean> => {
+        const key = String(sourceExcerptId)
+        if (verifiedSourceExcerptIds.has(key)) return false
+        const rows = await ctx.db.query('learnMasteryLadderDependencies')
+          .withIndex('by_userId_and_sourceExcerptId_and_invalidatedAt', q =>
+            q.eq('userId', userId).eq('sourceExcerptId', sourceExcerptId).gt('invalidatedAt', 0))
+          .take(1)
+        if (rows.length > 0) return true
+        verifiedSourceExcerptIds.add(key)
+        return false
+      }
+
+      const hasInvalidatedSessionExcerpts = async (
+        attempt: Doc<'masteryAttempts'>,
+        rawResponse: Extract<Doc<'learnResponses'>, { scopeKind: 'v2' }>,
+      ): Promise<boolean> => {
+        const excerptIds = new Set<Id<'learnSourceExcerpts'>>()
+        if (attempt.contentRevisionPinsJson !== undefined) {
+          try {
+            const parsed: unknown = JSON.parse(attempt.contentRevisionPinsJson)
+            if (Array.isArray(parsed)) {
+              for (const rawPin of parsed) {
+                if (rawPin && typeof rawPin === 'object' && 'sourceExcerptId' in rawPin && typeof rawPin.sourceExcerptId === 'string') {
+                  const normalized = ctx.db.normalizeId('learnSourceExcerpts', rawPin.sourceExcerptId)
+                  if (normalized) excerptIds.add(normalized)
+                }
+              }
+            }
+          }
+          catch {
+            return true
+          }
+        }
+        else if (rawResponse.contextPins.kind === 'session') {
+          const { sessionContentId } = rawResponse.contextPins
+          const claims = await ctx.db.query('sessionContentClaims')
+            .withIndex('by_userId_and_sessionContentId_and_order', q =>
+              q.eq('userId', userId).eq('sessionContentId', sessionContentId))
+            .take(LEARN_V2_PREREQUISITE_LIMITS.maximumClaimsPerProof + 1)
+          if (claims.length > LEARN_V2_PREREQUISITE_LIMITS.maximumClaimsPerProof) return true
+          for (const claim of claims) {
+            const supports = await ctx.db.query('learnClaimSupports')
+              .withIndex('by_userId_and_sessionContentClaimId', q =>
+                q.eq('userId', userId).eq('sessionContentClaimId', claim._id))
+              .take(LEARN_V2_PREREQUISITE_LIMITS.maximumSupportsPerClaim + 1)
+            if (supports.length > LEARN_V2_PREREQUISITE_LIMITS.maximumSupportsPerClaim) return true
+            for (const support of supports) {
+              excerptIds.add(support.sourceExcerptId)
+            }
+          }
+        }
+        for (const excerptId of excerptIds) {
+          if (await isSourceExcerptInvalidated(excerptId)) return true
+        }
+        return false
       }
 
       const verifyBasis = async (basis: Doc<'learnMasteryLadderRecords'>['independentBasis']) => {
-        if (basis.length < 3) return null
+        if (basis.length < 3 || basis.length > 6) return null
         const seenCases = new Set<string>()
         const combinedSources = new Set<Id<'learnSourceSnapshots'>>()
         let maxClaims = 0
@@ -1531,20 +1603,20 @@ export async function readSessionPrerequisiteReadiness(
         let lastResponse: Extract<Doc<'learnResponses'>, { scopeKind: 'v2' }> | null = null
 
         for (const entry of basis) {
-          if (
-            seenCases.has(String(entry.caseId))
-            || invalidatedSubIds.has(String(entry.submissionId))
-            || invalidatedAttIds.has(String(entry.attemptId))
-            || invalidatedCaseIds.has(String(entry.caseId))
-          ) {
+          if (seenCases.has(String(entry.caseId))) {
             return null
           }
           seenCases.add(String(entry.caseId))
 
-          const [attempt, rawResponse] = await Promise.all([
+          const [submissionInvalidated, caseInvalidated, attempt, rawResponse] = await Promise.all([
+            isSubmissionInvalidated(entry.submissionId),
+            isCaseInvalidated(entry.caseId),
             ctx.db.get(entry.attemptId),
             ctx.db.get(entry.submissionId),
           ])
+          if (submissionInvalidated || caseInvalidated) {
+            return null
+          }
           if (
             !attempt
             || attempt.userId !== userId
@@ -1587,8 +1659,13 @@ export async function readSessionPrerequisiteReadiness(
             || !evidence.contentEvidenceReady
             || evidence.evidenceAvailability !== 'available'
             || evidence.sourceSnapshotIds.length === 0
-            || evidence.sourceSnapshotIds.some(sourceId => invalidatedSourceIds.has(String(sourceId)))
           ) {
+            return null
+          }
+          for (const sourceId of evidence.sourceSnapshotIds) {
+            if (await isSourceSnapshotInvalidated(sourceId)) return null
+          }
+          if (await hasInvalidatedSessionExcerpts(attempt, rawResponse)) {
             return null
           }
           maxClaims = Math.max(maxClaims, evidence.claimCount)

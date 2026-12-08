@@ -21,6 +21,7 @@ import { isTodayDeliveryRefusal, queueTodayDeliveryInterruption, requireTodayDel
 import { LEARN_HELP_ADMISSION_VERSION, helpAdmissionValidator } from './lib/learnV2HelpContract'
 import { recordPilotDeliveryInterruption } from './lib/learnV2PilotCheckDisposition'
 import { isLegacyOpportunityChainAllowed, isTeachingScopeBlockedError } from './lib/learnV2PublicAccess'
+import { isPhaseEMasteryLadderEpochRef } from './lib/learnV2MasteryLadder'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 
 export const getFeatureReadiness = query({
@@ -47,6 +48,12 @@ async function grantTodayAssessment(ctx: MutationCtx, args: GrantRequest, onOpen
     expectedRevision: request.expectedRevision, idempotencyKey: request.idempotencyKey, flow: 'today' }, onOpenAdmission, onPilotTarget)
 }
 
+const PHASE_E_EXCLUSIVE_UNAVAILABLE_REASON_SET = new Set<string>([
+  'teaching_gap_not_met',
+  'independent_delay_not_met',
+  'retained_spacing_not_met',
+  'inventory_unavailable',
+])
 const PHASE_E_UNAVAILABLE_REASON_SET = new Set<string>(LEARN_MASTERY_LADDER_UNAVAILABLE_REASONS)
 
 async function observeGrantRefusal(ctx: MutationCtx, args: GrantRequest, result?: LearnV2DeliveryGrant, error?: unknown) {
@@ -57,7 +64,14 @@ async function observeGrantRefusal(ctx: MutationCtx, args: GrantRequest, result?
     && result?.status === 'unavailable'
     && result.reasonCodes.some(code => PHASE_E_UNAVAILABLE_REASON_SET.has(code))
   ) {
-    return false
+    if (result.reasonCodes.some(code => PHASE_E_EXCLUSIVE_UNAVAILABLE_REASON_SET.has(code))) {
+      return false
+    }
+    const userId = (await ctx.auth.getUserIdentity())?.tokenIdentifier
+    const row = userId ? await ctx.db.get(args.assessmentOpportunityId) : null
+    if (row && row.userId === userId && isPhaseEMasteryLadderEpochRef(row.teachingExecutionRef)) {
+      return false
+    }
   }
   if (!todayDeliveryAccessDenied(error) && result?.status !== 'disabled'
     && !(result?.status === 'unavailable' && result.reasonCodes.some(isTodayDeliveryRefusal))) return false

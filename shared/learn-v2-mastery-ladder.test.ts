@@ -191,17 +191,27 @@ describe('learn-v2.assessment.v2 validator and binary keyed pass rule', () => {
       thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
     })
 
-    // Also works with awardedCriterionKeys directly
+    // Also works with awardedCriterionKeys directly when scorePercent matches exact integer weight sum
     expect(evaluateLearnV2AssessmentV2Pass({
       contract: VALID_CONTRACT_V2,
       scorePercent: 90,
       awardedCriterionKeys: ['conservation-setup', 'numeric-result'],
     }).passed).toBe(false)
     expect(evaluateLearnV2AssessmentV2Pass({
+      contract: contract7980,
+      scorePercent: 80,
+      awardedCriterionKeys: ['essential-a', 'core-b', 'edge-c'],
+    }).passed).toBe(true)
+    expect(() => evaluateLearnV2AssessmentV2Pass({
       contract: VALID_CONTRACT_V2,
       scorePercent: 80,
       awardedCriterionKeys: ['system-boundary', 'conservation-setup'],
-    }).passed).toBe(true)
+    })).toThrow(/does not match/)
+    expect(() => evaluateLearnV2AssessmentV2Pass({
+      contract: contract7980,
+      scorePercent: 80.5,
+      awardedCriterionKeys: ['essential-a', 'core-b', 'edge-c'],
+    })).toThrow(/integer/)
   })
 })
 
@@ -886,5 +896,125 @@ describe('evaluateMasteryLadderV1 transition engine (#476)', () => {
     expect(legacyOnly.liveReadiness).toBe(false)
     expect(legacyOnly.independentBasis).toHaveLength(0)
     expect(LEARN_V2_MASTERY_LADDER_LIMITS.retainedTotalSpanMinMs).toBe(30 * DAY_MS)
+  })
+
+  test('enforces dedup rank scored > failed > pending, records seenCaseIds and teaching gap on non-mastery/pending/failed, scopes reconciliation_pending, rejects out-of-range scores, and supports deterministic scoringMode', () => {
+    const t0 = BASE_UTC
+    // 1. Stale pending event arriving after failed event must NOT override failed to pending
+    const dedupResult = evaluateMasteryLadderV1({
+      assessmentContract: VALID_CONTRACT_V2,
+      events: [
+        makeAssessmentEvent({
+          eventId: 'sub_df_failed',
+          sequence: 1,
+          submissionId: 'sub_df',
+          caseId: 'case_df',
+          scoringStatus: 'failed',
+          acceptedAtUtcMs: t0,
+        }),
+        makeAssessmentEvent({
+          eventId: 'sub_df_stale_pending',
+          sequence: 2,
+          submissionId: 'sub_df',
+          caseId: 'case_df',
+          scoringStatus: 'pending',
+          acceptedAtUtcMs: t0,
+        }),
+      ],
+    })
+    expect(dedupResult.evidenceAvailability).toBe('available')
+    expect(dedupResult.decisions.some(d => d.reasonCode === 'scoring_failed')).toBe(true)
+    expect(dedupResult.decisions.some(d => d.reasonCode === 'scoring_pending')).toBe(false)
+
+    // 2. Non-mastery (calibration/cold/delayed) & assisted pending checks record seenCaseIds (and teaching gap for assisted)
+    //    without setting reconciliation_pending, preventing case reuse for mastery credit.
+    const nonMasteryPending = evaluateMasteryLadderV1({
+      assessmentContract: VALID_CONTRACT_V2,
+      events: [
+        makeAssessmentEvent({
+          eventId: 'cal_pending',
+          sequence: 1,
+          submissionId: 'sub_cal_p',
+          caseId: 'case_cal_seen',
+          assessmentKind: 'calibration',
+          scoringStatus: 'pending',
+          acceptedAtUtcMs: t0,
+        }),
+        makeAssessmentEvent({
+          eventId: 'assisted_pending',
+          sequence: 2,
+          submissionId: 'sub_ast_p',
+          caseId: 'case_ast_seen',
+          assistance: 'assisted',
+          scoringStatus: 'pending',
+          acceptedAtUtcMs: t0 + HOUR_MS,
+        }),
+        // Attempting to reuse case_cal_seen or case_ast_seen later as mastery passes must be denied as seen
+        makeAssessmentEvent({
+          eventId: 'reuse_cal',
+          sequence: 3,
+          submissionId: 'sub_reuse_cal',
+          attemptId: 'att_reuse_cal',
+          caseId: 'case_cal_seen',
+          acceptedAtUtcMs: t0 + 2 * HOUR_MS,
+        }),
+        makeAssessmentEvent({
+          eventId: 'reuse_ast',
+          sequence: 4,
+          submissionId: 'sub_reuse_ast',
+          attemptId: 'att_reuse_ast',
+          caseId: 'case_ast_seen',
+          acceptedAtUtcMs: t0 + 3 * HOUR_MS,
+        }),
+      ],
+    })
+    expect(nonMasteryPending.evidenceAvailability).toBe('available')
+    expect(nonMasteryPending.lastTeachingOrHelpAtUtcMs).toBe(t0 + HOUR_MS)
+    expect(nonMasteryPending.independentBasis).toHaveLength(0)
+    expect(nonMasteryPending.decisions.filter(d => d.reasonCode === 'case_not_distinct_or_unseen')).toHaveLength(2)
+
+    // 3. Deterministic scoringMode evaluates pinned score without requiring rubric_v2 criteria,
+    //    and rejects out-of-range scores (< 0 or > 100) as score_invalid.
+    const deterministicResult = evaluateMasteryLadderV1({
+      assessmentContract: VALID_CONTRACT_V2,
+      events: [
+        makeAssessmentEvent({
+          eventId: 'det_invalid_high',
+          sequence: 1,
+          submissionId: 'sub_det_hi',
+          attemptId: 'att_det_hi',
+          caseId: 'case_det_1',
+          scoringMode: 'deterministic',
+          criterionResults: undefined,
+          scorePercent: 105,
+          acceptedAtUtcMs: t0,
+        }),
+        makeAssessmentEvent({
+          eventId: 'det_invalid_low',
+          sequence: 2,
+          submissionId: 'sub_det_lo',
+          attemptId: 'att_det_lo',
+          caseId: 'case_det_2',
+          scoringMode: 'deterministic',
+          criterionResults: undefined,
+          scorePercent: -5,
+          acceptedAtUtcMs: t0 + HOUR_MS,
+        }),
+        makeAssessmentEvent({
+          eventId: 'det_valid_pass',
+          sequence: 3,
+          submissionId: 'sub_det_ok',
+          attemptId: 'att_det_ok',
+          caseId: 'case_det_3',
+          scoringMode: 'deterministic',
+          criterionResults: undefined,
+          scorePercent: 85,
+          acceptedAtUtcMs: t0 + 2 * HOUR_MS,
+        }),
+      ],
+    })
+    expect(deterministicResult.decisions.filter(d => d.reasonCode === 'score_invalid')).toHaveLength(2)
+    expect(deterministicResult.independentBasis).toHaveLength(1)
+    expect(deterministicResult.independentBasis[0]?.submissionId).toBe('sub_det_ok')
   })
 })

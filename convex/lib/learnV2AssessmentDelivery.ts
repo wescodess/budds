@@ -290,7 +290,7 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       if (!phaseEGate.allowed) return deny(phaseEGate.reasonCode)
     }
   }
-  if (!phaseEMasteryLadderActive && purpose.data.kind === 'retained_transfer' && !row.submissionId) {
+  if (purpose.data.kind === 'retained_transfer' && !row.submissionId) {
     const basis = await ctx.db.get(purpose.data.basisAttemptId)
     if (basis) {
       if (!teachingGuard) {
@@ -303,10 +303,14 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
         })
       }
     }
-    const { record } = await getScopedMasteryRecord(ctx, userId, row.blueprintRevisionId, row.objectiveId)
-    if (!basis || basis.userId !== userId || basis.objectiveId !== row.objectiveId || basis.blueprintRevisionId !== row.blueprintRevisionId
-      || !isLearnRetainedPromotionTimeEligible({ previousState: record?.state ?? 'unseen', acceptedAt: Date.now(),
+    if (!basis || basis.userId !== userId || basis.objectiveId !== row.objectiveId || basis.blueprintRevisionId !== row.blueprintRevisionId) {
+      return deny('retained_promotion_ineligible')
+    }
+    if (!phaseEMasteryLadderActive) {
+      const { record } = await getScopedMasteryRecord(ctx, userId, row.blueprintRevisionId, row.objectiveId)
+      if (!isLearnRetainedPromotionTimeEligible({ previousState: record?.state ?? 'unseen', acceptedAt: Date.now(),
         firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null, firstIndependentTimezone: record?.firstIndependentTimezone ?? null })) return deny('retained_promotion_ineligible')
+    }
   }
   return { row, context, assignment, studyCase, reasonCode: null, teachingRef }
 }
