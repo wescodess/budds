@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test'
 import { recordConvexCalls } from './helpers/convex-calls'
 import { waitForView } from './helpers/wait-for-view'
@@ -450,4 +451,50 @@ test('server-owned rollback hides the routed Canvas and restores saved work', as
   await expect(page.getByTestId('learn-diagnostic-saved')).toContainText(response)
   await openLegacyVoid(page, threadUrl)
   await expect(page.getByTestId('learn-diagnostic-saved')).toContainText(response)
+})
+
+test('D15: live Canvas route preserves default-off Phase D baseline parity, zero rubric wire leakage, WCAG 2.1 AA, and 390x844 reflow', async ({ page, request }) => {
+  test.setTimeout(4 * 60_000)
+  await page.emulateMedia({ colorScheme: 'dark' })
+  const receivedFrames: string[] = []
+  page.on('websocket', (socket) => {
+    socket.on('framereceived', ({ payload }) => {
+      if (typeof payload === 'string') receivedFrames.push(payload)
+    })
+  })
+
+  const { response } = await saveRoutedDiagnostic(page, request)
+
+  expect(receivedFrames.length, 'expected live Convex WebSocket frames on Canvas').toBeGreaterThan(0)
+  for (const frame of receivedFrames) {
+    expect(frame).not.toContain('assessmentRubricSnapshot')
+    expect(frame).not.toContain('referenceSolution')
+    expect(frame).not.toContain('"version":"learn.teaching-api.v1"')
+  }
+
+  // WCAG 2.1 AA audit on live Canvas surface (including Evidence drawer)
+  const axeBase = await new AxeBuilder({ page })
+    .include('main')
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+    .analyze()
+  expect(axeBase.violations).toEqual([])
+
+  await page.getByTestId('learn-evidence-open').click()
+  await expect(page.getByTestId('learn-evidence-drawer')).toBeVisible()
+  const axeDrawer = await new AxeBuilder({ page })
+    .include('[data-testid="learn-evidence-drawer"]')
+    .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+    .analyze()
+  expect(axeDrawer.violations).toEqual([])
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('learn-evidence-drawer')).toBeHidden()
+
+  // Mobile 390x844 reflow check preserving saved diagnostic state
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.getByTestId('learn-diagnostic-saved')).toContainText(response)
+  const overflow = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }))
+  expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth + 1)
 })
