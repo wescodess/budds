@@ -56,6 +56,7 @@ import type * as learnProfile from "../learnProfile.js";
 import type * as learnV2Assessments from "../learnV2Assessments.js";
 import type * as learnV2ArtifactLineage from "../learnV2ArtifactLineage.js";
 import type * as learnV2Assistance from "../learnV2Assistance.js";
+import type * as learnV2MeasurementInventory from "../learnV2MeasurementInventory.js";
 import type * as learnV2MeasurementReports from "../learnV2MeasurementReports.js";
 import type * as learnV2Responses from "../learnV2Responses.js";
 import type * as learnV2Access from "../learnV2Access.js";
@@ -169,6 +170,7 @@ declare const fullApi: ApiFromModules<{
   learnV2Assessments: typeof learnV2Assessments;
   learnV2ArtifactLineage: typeof learnV2ArtifactLineage;
   learnV2Assistance: typeof learnV2Assistance;
+  learnV2MeasurementInventory: typeof learnV2MeasurementInventory;
   learnV2MeasurementReports: typeof learnV2MeasurementReports;
   learnV2Responses: typeof learnV2Responses;
   learnV2Access: typeof learnV2Access;
