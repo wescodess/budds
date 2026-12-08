@@ -696,6 +696,7 @@ export const drainMappingInvalidationBatch = internalMutation({
     userId: v.string(),
     mappingId: v.id('learnConceptMappings'),
     reason: mappingInvalidationReasonValidator,
+    cutoffMappingRevision: v.number(),
     stage: mappingInvalidationStageValidator,
     cursor: v.union(v.string(), v.null()),
     drainObservations: v.boolean(),

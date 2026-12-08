@@ -1197,6 +1197,7 @@ export async function invalidateMappingDependentsInTx(
   now = Date.now(),
 ): Promise<InvalidateMappingDependentsSummary> {
   assertValidOwnerUserId(userId)
+  const cutoffMappingRevision = mapping.mappingRevision
 
   let invalidatedDependencies = 0
   const depRows = await ctx.db
@@ -1205,7 +1206,7 @@ export async function invalidateMappingDependentsInTx(
     .take(INVALIDATION_BATCH_SIZE + 1)
   const hasMoreDependencies = depRows.length > INVALIDATION_BATCH_SIZE
   for (const dep of depRows.slice(0, INVALIDATION_BATCH_SIZE)) {
-    if (dep.invalidatedAt !== undefined) continue
+    if (dep.invalidatedAt !== undefined || dep.pinnedRevision > cutoffMappingRevision) continue
     await ctx.db.patch(dep._id, {
       invalidatedAt: now,
       invalidationReason: reason,
@@ -1221,6 +1222,7 @@ export async function invalidateMappingDependentsInTx(
     .take(INVALIDATION_BATCH_SIZE + 1)
   const hasMoreObservations = obsRows.length > INVALIDATION_BATCH_SIZE
   for (const link of obsRows.slice(0, INVALIDATION_BATCH_SIZE)) {
+    if (link.mappingRevision > cutoffMappingRevision) continue
     if (link.status !== 'admitted' && !(nextObsStatus === 'invalidated' && link.status === 'disputed')) {
       continue
     }
@@ -1289,7 +1291,7 @@ export async function invalidateMappingDependentsInTx(
   const pendingBriefDepSnapshotIds: Id<'learnLearnerBriefSnapshots'>[] = []
 
   for (const snapshot of frozenSnapshots.slice(0, INVALIDATION_BATCH_SIZE)) {
-    if (!doesBriefSnapshotMatchMapping(snapshot, mapping)) continue
+    if (snapshot.createdAt > now || !doesBriefSnapshotMatchMapping(snapshot, mapping)) continue
     const result = await invalidateFrozenBriefSnapshotBoundedInTx(ctx, userId, snapshot, now)
     if (result.invalidated) invalidatedBriefSnapshots++
     if (result.hasMoreBriefDeps) pendingBriefDepSnapshotIds.push(snapshot._id)
@@ -1311,6 +1313,7 @@ export async function invalidateMappingDependentsInTx(
       userId,
       mappingId: mapping._id,
       reason,
+      cutoffMappingRevision,
       stage: firstContinuationStage,
       cursor: null,
       drainObservations: hasMoreObservations,
@@ -1335,6 +1338,7 @@ export type DrainMappingInvalidationBatchInput = {
   userId: string
   mappingId: Id<'learnConceptMappings'>
   reason: MappingInvalidationReason
+  cutoffMappingRevision: number
   stage: MappingInvalidationStage
   cursor: string | null
   drainObservations: boolean
@@ -1355,13 +1359,15 @@ export type DrainMappingInvalidationBatchResult = {
  * Performs at most one `.paginate()` call per invocation over an immutable
  * index key (`by_userId_and_mappingId`, `by_userId`, or
  * `by_userId_and_briefSnapshotId`) so indexed fields are never mutated while
- * paginating.
+ * paginating. Fenced to `cutoffMappingRevision` and `snapshot.createdAt <= now`
+ * so re-approved mappings and post-invalidation Briefs are never clobbered.
  */
 export async function drainMappingInvalidationBatchInTx(
   ctx: MutationCtx,
   input: DrainMappingInvalidationBatchInput,
 ): Promise<DrainMappingInvalidationBatchResult> {
   assertValidOwnerUserId(input.userId)
+  assertPositiveInt(input.cutoffMappingRevision, 'cutoffMappingRevision')
   const mapping = await ctx.db.get(input.mappingId)
   if (!mapping || mapping.userId !== input.userId) {
     return { done: true, patched: 0, scheduledNext: false }
@@ -1377,6 +1383,7 @@ export async function drainMappingInvalidationBatchInTx(
       userId: input.userId,
       mappingId: input.mappingId,
       reason: input.reason,
+      cutoffMappingRevision: input.cutoffMappingRevision,
       stage: next.stage,
       cursor: next.cursor,
       drainObservations: input.drainObservations,
@@ -1397,7 +1404,7 @@ export async function drainMappingInvalidationBatchInTx(
       .withIndex('by_userId_and_mappingId', q => q.eq('userId', input.userId).eq('mappingId', mapping._id))
       .paginate({ numItems: INVALIDATION_BATCH_SIZE, cursor: input.cursor })
     for (const dep of page.page) {
-      if (dep.invalidatedAt !== undefined) continue
+      if (dep.invalidatedAt !== undefined || dep.pinnedRevision > input.cutoffMappingRevision) continue
       await ctx.db.patch(dep._id, {
         invalidatedAt: input.now,
         invalidationReason: input.reason,
@@ -1430,6 +1437,7 @@ export async function drainMappingInvalidationBatchInTx(
       .withIndex('by_userId_and_mappingId', q => q.eq('userId', input.userId).eq('mappingId', mapping._id))
       .paginate({ numItems: INVALIDATION_BATCH_SIZE, cursor: input.cursor })
     for (const link of page.page) {
+      if (link.mappingRevision > input.cutoffMappingRevision) continue
       if (link.status !== 'admitted' && !(nextObsStatus === 'invalidated' && link.status === 'disputed')) {
         continue
       }
@@ -1464,7 +1472,13 @@ export async function drainMappingInvalidationBatchInTx(
       .paginate({ numItems: INVALIDATION_BATCH_SIZE, cursor: input.cursor })
     const nextPendingBriefDeps = new Set<Id<'learnLearnerBriefSnapshots'>>(input.pendingBriefDepSnapshotIds)
     for (const snapshot of page.page) {
-      if (snapshot.status !== 'frozen' || !doesBriefSnapshotMatchMapping(snapshot, mapping)) continue
+      if (
+        snapshot.status !== 'frozen'
+        || snapshot.createdAt > input.now
+        || !doesBriefSnapshotMatchMapping(snapshot, mapping)
+      ) {
+        continue
+      }
       const result = await invalidateFrozenBriefSnapshotBoundedInTx(ctx, input.userId, snapshot, input.now)
       if (result.invalidated) patched++
       if (result.hasMoreBriefDeps) nextPendingBriefDeps.add(snapshot._id)

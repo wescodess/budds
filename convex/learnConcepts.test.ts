@@ -39,7 +39,7 @@ const modules = import.meta.glob('./**/*.ts')
 
 const OWNER_A = 'https://concepts.example|owner-a'
 const OWNER_B = 'https://concepts.example|owner-b'
-const NOW = 1_800_000_000_000
+const NOW = 1_750_000_000_000
 const DIGEST_SUBJECT = `sha256:${'1'.repeat(64)}`
 const DIGEST_SUBJECT_2 = `sha256:${'2'.repeat(64)}`
 const DIGEST_INPUT = `sha256:${'3'.repeat(64)}`
@@ -3203,5 +3203,187 @@ describe('Phase E3 Concept Identity — Stage A Round 2 hardening regressions', 
     expect(replayed.receipt.replayed).toBe(true)
     expect(replayed.revokedMappingId).toBe(orig.receipt.mappingId)
     expect(replayed.replacementMappingIds).toEqual([firstReplacementId, secondReplacementId])
+  })
+
+  test('R3-F1: fences async drainMappingInvalidationBatch to cutoffMappingRevision and snapshot.createdAt <= disputeNow across re-approval before drain', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(NOW + 60_000)
+    capabilityFlags.conceptIdentity = true
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const owner = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const fixture = await t.run(ctx => seedOwnerFixture(ctx, OWNER_A))
+
+    const concept = await owner.mutation(api.learnConcepts.createConcept, {
+      label: 'Async Fence Concept',
+      canonicalDefinition: 'Verifies async invalidation continuation respects revision and timestamp fences.',
+      initialCapability: { operation: 'Apply fence', depth: 'working' },
+    })
+    if (concept.status !== 'ok') throw new Error('Expected ok')
+
+    const approved = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${fixture.objectiveId}`,
+      subjectRevision: 1,
+      subjectDigest: DIGEST_SUBJECT,
+      objectiveId: fixture.objectiveId,
+      conceptId: concept.conceptId,
+      capabilityId: concept.capabilityId,
+      relation: 'exact',
+      equivalenceBasis: 'Verified mapping at revision 1.',
+      idempotencyKey: 'r3-f1-approve-1',
+    })
+    if (approved.status !== 'ok') throw new Error('Expected ok')
+    const mappingId = approved.receipt.mappingId
+
+    // Seed > 8 pre-dispute dependencies (pinnedRevision=1), > 8 pre-dispute
+    // observations (mappingRevision=1), and > 8 pre-dispute frozen Briefs.
+    const preDispute = await t.run(async (ctx) => {
+      const targetKey = buildConceptTargetKey(concept.conceptId, concept.capabilityId!)
+      const depIds: Id<'learnConceptDependencies'>[] = []
+      const obsIds: Id<'learnConceptObservationLinks'>[] = []
+      for (let i = 0; i < 12; i++) {
+        depIds.push(await ctx.db.insert('learnConceptDependencies', {
+          userId: OWNER_A,
+          conceptId: concept.conceptId,
+          mappingId,
+          learningVoidId: fixture.learningVoidId,
+          dependencyKind: 'submission',
+          submissionId: fixture.submissionId,
+          pinnedRevision: 1,
+          createdAt: NOW + i,
+        }))
+        obsIds.push(await ctx.db.insert('learnConceptObservationLinks', {
+          userId: OWNER_A,
+          policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+          targetKey,
+          conceptId: concept.conceptId,
+          conceptRevision: 1,
+          capabilityId: concept.capabilityId!,
+          capabilityDemandDigest: concept.capabilityDemandDigest!,
+          mappingId,
+          mappingRevision: 1,
+          mappingEpoch: 1,
+          useKind: 'knowledge',
+          status: 'admitted',
+          learningVoidId: fixture.learningVoidId,
+          submissionId: fixture.submissionId,
+          componentKey: `pre-dispute-comp-${i}`,
+          componentRosterSize: 1,
+          passed: true,
+          heldOutMeasurement: false,
+          knowledgeResetEpoch: 0,
+          supportResetEpoch: 0,
+          acceptedAt: NOW + i,
+          availableAt: NOW + i,
+          createdAt: NOW + i,
+        }))
+      }
+      const briefIds: Id<'learnLearnerBriefSnapshots'>[] = []
+      for (let i = 0; i < 10; i++) {
+        const snap = await seedBriefSnapshot(ctx, fixture, OWNER_A, 'frozen', { withModelContext: true })
+        briefIds.push(snap.snapshotId)
+      }
+      return { depIds, obsIds, briefIds }
+    })
+
+    // Dispute at disputeNow = NOW + 60_000 -> schedules async drainMappingInvalidationBatch
+    // fenced to cutoffMappingRevision=1 and now=disputeNow.
+    const disputeNow = NOW + 60_000
+    const disputed = await owner.mutation(api.learnConcepts.disputeConceptMapping, {
+      mappingId,
+      expectedMappingRevision: 1,
+      idempotencyKey: 'r3-f1-dispute',
+    })
+    if (disputed.status !== 'ok') throw new Error('Expected ok')
+    expect(disputed.invalidation?.continuationScheduled).toBe(true)
+
+    // BEFORE draining scheduled continuation:
+    // Advance time, re-approve the disputed mapping (revision 2 -> 3, attaches pinnedRevision=3 deps),
+    // admit a fresh rev-3 observation, and freeze a new post-dispute Brief (createdAt > disputeNow).
+    vi.setSystemTime(disputeNow + 5_000)
+    const reapproved = await owner.mutation(api.learnConcepts.approveConceptMapping, {
+      mappingId,
+      expectedMappingRevision: 2,
+      equivalenceBasis: 'Re-approved after audit at revision 3.',
+      idempotencyKey: 'r3-f1-reapprove',
+    })
+    if (reapproved.status !== 'ok') throw new Error('Expected ok')
+    expect(reapproved.receipt.mappingRevision).toBe(3)
+
+    const postReapproval = await t.run(async (ctx) => {
+      const obs = await linkConceptObservationForOwnerInTx(ctx, OWNER_A, {
+        mappingId,
+        expectedMappingRevision: 3,
+        useKind: 'knowledge',
+        submissionId: fixture.submissionId,
+        scoringExecutionId: fixture.scoringExecutionId,
+        attemptId: fixture.attemptId,
+        caseId: fixture.caseId,
+        componentKey: 'post-reapproval-comp',
+        componentRosterSize: 1,
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: disputeNow + 5_000,
+        availableAt: disputeNow + 5_000,
+        assessedCapability: true,
+        t0Backed: true,
+        unassisted: true,
+        serverScoredValid: true,
+        completePins: true,
+        caseClean: true,
+        now: disputeNow + 5_000,
+      })
+      expect(obs.status).toBe('admitted')
+
+      const postBrief = await seedBriefSnapshot(ctx, fixture, OWNER_A, 'frozen', { withModelContext: true })
+      await ctx.db.patch(postBrief.snapshotId, {
+        createdAt: disputeNow + 5_000,
+        updatedAt: disputeNow + 5_000,
+      })
+
+      const rev3DepIds = (await ctx.db
+        .query('learnConceptDependencies')
+        .withIndex('by_userId_and_mappingId', q => q.eq('userId', OWNER_A).eq('mappingId', mappingId))
+        .collect())
+        .filter(dep => dep.pinnedRevision === 3)
+        .map(dep => dep._id)
+      expect(rev3DepIds.length).toBeGreaterThan(0)
+
+      return {
+        obsId: obs.observationLinkId!,
+        postBriefId: postBrief.snapshotId,
+        rev3DepIds,
+      }
+    })
+
+    // Now run the scheduled continuation batches to completion!
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    await t.run(async (ctx) => {
+      // Pre-dispute (rev <= 1) dependencies & observations are drained
+      for (const depId of preDispute.depIds) {
+        expect((await ctx.db.get(depId))?.invalidatedAt).toBeDefined()
+      }
+      for (const obsId of preDispute.obsIds) {
+        expect((await ctx.db.get(obsId))?.status).toBe('disputed')
+      }
+      // Pre-dispute Briefs (createdAt <= disputeNow) are invalidated
+      for (const briefId of preDispute.briefIds) {
+        expect((await ctx.db.get(briefId))?.status).toBe('invalidated')
+      }
+
+      // Post-reapproval (rev 3) dependencies & observation remain ACTIVE / ADMITTED!
+      for (const depId of postReapproval.rev3DepIds) {
+        expect((await ctx.db.get(depId))?.invalidatedAt).toBeUndefined()
+      }
+      const postObs = (await ctx.db.get(postReapproval.obsId))!
+      expect(postObs.status).toBe('admitted')
+      expect(postObs.invalidatedAt).toBeUndefined()
+
+      // Post-dispute Brief (createdAt > disputeNow) remains FROZEN!
+      const postBrief = (await ctx.db.get(postReapproval.postBriefId))!
+      expect(postBrief.status).toBe('frozen')
+      expect(postBrief.invalidatedAt).toBeUndefined()
+    })
   })
 })
