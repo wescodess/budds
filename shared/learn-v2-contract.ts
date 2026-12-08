@@ -1,4 +1,8 @@
+import { LEARN_CONCEPT_STORAGE_MANIFEST, learnConceptIndexName } from './learn-concept-identity'
+import { LEARN_REVIEW_CLOCK_STORAGE_MANIFEST, learnReviewClockIndexName } from './learn-review-clock'
+import { LEARN_LEARNER_MODEL_STORAGE_MANIFEST, learnLearnerModelIndexName } from './learn-v2-learner-model'
 import { deriveMastery } from './learn-v2-mastery'
+import { LEARN_MASTERY_LADDER_STORAGE_MANIFEST, learnMasteryLadderIndexName } from './learn-v2-mastery-ladder'
 import { LEARN_MEASUREMENT_STORAGE_MANIFEST, learnMeasurementIndexName } from './learn-v2-measurement-storage-manifest'
 import { LEARN_PROGRESSION_STORAGE_MANIFEST, learnProgressionIndexName } from './learn-v2-progression-storage-manifest'
 import { LEARN_TEACHING_BRIEF_STORAGE_MANIFEST, learnTeachingBriefIndexName } from './learn-v2-teaching-storage-manifest'
@@ -439,6 +443,26 @@ export const LEARN_V2_CONTRACT: LearnV2Contract = {
         entry.table, 'Phase D non-prose Learner Brief snapshot and reverse-invalidation dependency storage; bounded owner/Void/reverse indexes and explicit metadata-only export policy.',
         entry.retention, entry.indexes.map(fields => ({ name: learnTeachingBriefIndexName(entry.table, fields), fields: [...fields] })),
         entry.parentField,
+      )),
+      ...LEARN_CONCEPT_STORAGE_MANIFEST.map(entry => table(
+        entry.table, 'Phase E Concept Identity, Capability Contracts, versioned mappings, and reverse-invalidation storage; bounded owner indexes and explicit metadata-only export policy.',
+        entry.retention, entry.indexes.map(fields => ({ name: learnConceptIndexName(entry.table, fields), fields: [...fields] })),
+        'parentField' in entry ? entry.parentField : undefined,
+      )),
+      ...LEARN_REVIEW_CLOCK_STORAGE_MANIFEST.map(entry => table(
+        entry.table, 'Phase E FSRS-7 Review Clock policy, projection, and append-only event ledger storage; bounded owner indexes.',
+        entry.retention, entry.indexes.map(fields => ({ name: learnReviewClockIndexName(entry.table, fields), fields: [...fields] })),
+        'parentField' in entry ? entry.parentField : undefined,
+      )),
+      ...LEARN_MASTERY_LADDER_STORAGE_MANIFEST.map(entry => table(
+        entry.table, 'Phase E Mastery Ladder progression, audit slot, and reverse-invalidation storage; bounded owner/Void/scope indexes.',
+        entry.retention, entry.indexes.map(fields => ({ name: learnMasteryLadderIndexName(entry.table, fields), fields: [...fields] })),
+        entry.parentField,
+      )),
+      ...LEARN_LEARNER_MODEL_STORAGE_MANIFEST.map(entry => table(
+        entry.table, 'Phase E 3-Layer Learner Model state, projection, explicit preference, and event ledger storage; bounded owner indexes.',
+        entry.retention, entry.indexes.map(fields => ({ name: learnLearnerModelIndexName(entry.table, fields), fields: [...fields] })),
+        'parentField' in entry ? entry.parentField : undefined,
       )),
     ],
   },

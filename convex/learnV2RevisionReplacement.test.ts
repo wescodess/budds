@@ -2387,6 +2387,7 @@ describe('Phase D6 (#455): Revision replacement deferral & transactional handoff
     expect(actualRegistry.LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
       phaseDAdmission: false,
       phaseDCanvasAdmission: false,
+      phaseEAdmission: false,
     })
 
     // Master phaseDAdmission gates both Today and Canvas even when phaseDCanvasAdmission is true.

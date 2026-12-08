@@ -456,6 +456,7 @@ describe('teaching epoch contracts', () => {
     expect(registry.LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
       phaseDAdmission: false,
       phaseDCanvasAdmission: false,
+      phaseEAdmission: false,
     })
     expect(Object.isFrozen(registry.LEARN_TEACHING_ADMISSION_CONTROLS)).toBe(true)
     expect(registry.APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])

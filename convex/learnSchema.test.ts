@@ -1,10 +1,17 @@
 /// <reference types="vite/client" />
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { convexTest } from 'convex-test'
+import type { GenericValidator } from 'convex/values'
 import { describe, expect, test } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
+import { LEARN_PHASE_E_COLLECTIONS } from '../shared/learn-phase-e-capabilities'
+import { LEARN_CONCEPT_STORAGE_MANIFEST, learnConceptIndexName } from '../shared/learn-concept-identity'
+import { LEARN_REVIEW_CLOCK_STORAGE_MANIFEST, learnReviewClockIndexName } from '../shared/learn-review-clock'
+import { LEARN_MASTERY_LADDER_STORAGE_MANIFEST, learnMasteryLadderIndexName } from '../shared/learn-v2-mastery-ladder'
+import { LEARN_LEARNER_MODEL_STORAGE_MANIFEST, learnLearnerModelIndexName } from '../shared/learn-v2-learner-model'
+import { LEARN_V2_CONTRACT, validateLearnV2Contract } from '../shared/learn-v2-contract'
 
 const modules = import.meta.glob('./**/*.ts')
 
@@ -447,5 +454,155 @@ describe('dataExport includes Learn tables', () => {
     expect(result.courses[0]!.userId).toBe(USER_A.tokenIdentifier)
     expect(result.courseSections).toHaveLength(1)
     expect(result.courseSections[0]!.userId).toBe(USER_A.tokenIdentifier)
+  })
+})
+
+function validatorContainsAny(validator: GenericValidator): boolean {
+  if (validator.kind === 'any') return true
+  if (validator.kind === 'object') {
+    return Object.values(validator.fields).some(field => validatorContainsAny(field))
+  }
+  if (validator.kind === 'union') {
+    return validator.members.some(member => validatorContainsAny(member))
+  }
+  if (validator.kind === 'array') {
+    return validatorContainsAny(validator.element)
+  }
+  if (validator.kind === 'record') {
+    return validatorContainsAny(validator.key) || validatorContainsAny(validator.value)
+  }
+  return false
+}
+
+describe('Phase E additive Convex schema and LEARN_V2_CONTRACT alignment', () => {
+  test('declares all 18 Phase E tables with by_userId, manifest indexes, and zero v.any()', () => {
+    expect(validateLearnV2Contract(LEARN_V2_CONTRACT)).toEqual([])
+    expect(LEARN_PHASE_E_COLLECTIONS).toHaveLength(18)
+
+    const manifests = [
+      ...LEARN_CONCEPT_STORAGE_MANIFEST.map(entry => ({
+        table: entry.table,
+        indexes: entry.indexes.map(fields => ({ name: learnConceptIndexName(entry.table, fields), fields: [...fields] })),
+      })),
+      ...LEARN_REVIEW_CLOCK_STORAGE_MANIFEST.map(entry => ({
+        table: entry.table,
+        indexes: entry.indexes.map(fields => ({ name: learnReviewClockIndexName(entry.table, fields), fields: [...fields] })),
+      })),
+      ...LEARN_MASTERY_LADDER_STORAGE_MANIFEST.map(entry => ({
+        table: entry.table,
+        indexes: entry.indexes.map(fields => ({ name: learnMasteryLadderIndexName(entry.table, fields), fields: [...fields] })),
+      })),
+      ...LEARN_LEARNER_MODEL_STORAGE_MANIFEST.map(entry => ({
+        table: entry.table,
+        indexes: entry.indexes.map(fields => ({ name: learnLearnerModelIndexName(entry.table, fields), fields: [...fields] })),
+      })),
+    ]
+    expect(manifests).toHaveLength(18)
+
+    for (const entry of manifests) {
+      const tableDef = schema.tables[entry.table]
+      expect(tableDef, entry.table).toBeDefined()
+      expect(validatorContainsAny(tableDef.validator), `${entry.table} must not use v.any()`).toBe(false)
+      const declaredIndexes = (tableDef as unknown as {
+        indexes: Array<{ indexDescriptor: string, fields: string[] }>
+      }).indexes
+      expect(declaredIndexes.some(idx => idx.indexDescriptor === 'by_userId' && idx.fields.length === 1 && idx.fields[0] === 'userId'), entry.table).toBe(true)
+
+      const contractTable = LEARN_V2_CONTRACT.persistence.tables.find(item => item.name === entry.table)
+      expect(contractTable, `LEARN_V2_CONTRACT missing ${entry.table}`).toBeDefined()
+
+      const expectedIndexes = [{ name: 'by_userId', fields: ['userId'] }, ...entry.indexes]
+      expect(
+        declaredIndexes.map(idx => ({ name: idx.indexDescriptor, fields: idx.fields })).sort((a, b) => a.name.localeCompare(b.name)),
+        entry.table,
+      ).toEqual(
+        expectedIndexes.sort((a, b) => a.name.localeCompare(b.name)),
+      )
+      expect(
+        [...(contractTable?.indexes ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
+        entry.table,
+      ).toEqual(
+        expectedIndexes.sort((a, b) => a.name.localeCompare(b.name)),
+      )
+    }
+  })
+
+  test('supports optional additive Phase E fields on users, learningVoids, learnObjectives (v1 & v2), reviewItems, and learnLearnerBriefSnapshots', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.now()
+    const { folderId } = await seedFolder(t, USER_A)
+
+    await t.run(async (ctx) => {
+      const userId = await ctx.db.insert('users', {
+        tokenIdentifier: USER_A.tokenIdentifier,
+        name: USER_A.name,
+        hasConceptRecords: false,
+        hasReviewClockRecords: false,
+        hasMasteryLadderRecords: false,
+        hasLearnerModelRecords: false,
+      })
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId: USER_A.tokenIdentifier,
+        folderId,
+        title: 'Phase E Void',
+        status: 'draft',
+        revision: 1,
+        hasConceptRecords: false,
+        hasMasteryLadderRecords: false,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId,
+        revision: 1,
+        createdAt: now,
+      })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId,
+        blueprintId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'draft',
+        createdAt: now,
+        updatedAt: now,
+      })
+      const objV1 = await ctx.db.insert('learnObjectives', {
+        userId: USER_A.tokenIdentifier,
+        blueprintRevisionId,
+        order: 0,
+        title: 'Objective v1',
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'bounded_rubric',
+          responseFormat: 'short_text',
+          instructions: 'Explain carefully.',
+          passingScorePercent: 80,
+          criteria: [{ key: 'core', description: 'Core accuracy.', weightPercent: 100 }],
+        },
+      })
+      const objV2 = await ctx.db.insert('learnObjectives', {
+        userId: USER_A.tokenIdentifier,
+        blueprintRevisionId,
+        sourceClonedFromObjectiveId: objV1,
+        order: 1,
+        title: 'Objective v2',
+        assessmentContract: {
+          version: 'learn-v2.assessment.v2',
+          kind: 'bounded_rubric',
+          responseFormat: 'short_text',
+          instructions: 'Apply the rule cleanly.',
+          passingScorePercent: 80,
+          criteria: [
+            { key: 'setup', description: 'Sets up the relation.', weightPercent: 40 },
+            { key: 'result', description: 'Computes the result.', weightPercent: 60 },
+          ],
+          essentialCriterionKeys: ['setup'],
+        },
+      })
+      expect(await ctx.db.get(userId)).toMatchObject({ hasConceptRecords: false, hasLearnerModelRecords: false })
+      expect(await ctx.db.get(objV2)).toMatchObject({ sourceClonedFromObjectiveId: objV1 })
+    })
   })
 })

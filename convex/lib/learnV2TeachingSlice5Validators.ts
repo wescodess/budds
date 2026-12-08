@@ -1,4 +1,5 @@
 import { v } from 'convex/values'
+import { learnV2AssessmentContractV2Validator } from '../../shared/learn-v2-mastery-ladder'
 
 const LEARN_TEACHING_CONTRACT = 'learn-v2.teaching.v1' as const
 const learnTeachingContractValidator = v.literal(LEARN_TEACHING_CONTRACT)
@@ -505,18 +506,21 @@ export const treatmentCalibrationScoringInputValidator = v.union(
     objective: v.object({
       title: v.string(),
       capability: v.optional(v.string()),
-      assessmentContract: v.object({
-        version: v.literal('learn-v2.assessment.v1'),
-        kind: v.union(v.literal('machine_checkable'), v.literal('bounded_rubric')),
-        responseFormat: v.union(v.literal('short_text'), v.literal('structured')),
-        instructions: v.string(),
-        passingScorePercent: v.literal(80),
-        criteria: v.array(v.object({
-          key: v.string(),
-          description: v.string(),
-          weightPercent: v.number(),
-        })),
-      }),
+      assessmentContract: v.union(
+        v.object({
+          version: v.literal('learn-v2.assessment.v1'),
+          kind: v.union(v.literal('machine_checkable'), v.literal('bounded_rubric')),
+          responseFormat: v.union(v.literal('short_text'), v.literal('structured')),
+          instructions: v.string(),
+          passingScorePercent: v.literal(80),
+          criteria: v.array(v.object({
+            key: v.string(),
+            description: v.string(),
+            weightPercent: v.number(),
+          })),
+        }),
+        learnV2AssessmentContractV2Validator,
+      ),
     }),
     evidence: v.array(v.object({
       alias: v.string(),

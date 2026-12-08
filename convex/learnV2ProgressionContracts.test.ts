@@ -223,6 +223,7 @@ describe('D2 Convex mastery scope, revision replacement guards, retention, delet
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
       phaseDAdmission: false,
       phaseDCanvasAdmission: false,
+      phaseEAdmission: false,
     })
     expect(isPhaseDProgressionEnabled('today')).toBe(false)
     expect(isPhaseDProgressionEnabled('canvas')).toBe(false)

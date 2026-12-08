@@ -3683,7 +3683,11 @@ export type AssembleLearnerBriefResult =
 function buildPublicAssessmentContract(
   objective: Doc<'learnObjectives'>,
 ): LearnGenerationProviderPayload['assessmentContract'] | null {
-  if (!objective.assessmentContract || typeof objective.assessmentContract === 'string') return null
+  if (
+    !objective.assessmentContract
+    || typeof objective.assessmentContract === 'string'
+    || objective.assessmentContract.version !== 'learn-v2.assessment.v1'
+  ) return null
   const criteriaKeys = objective.assessmentContract.criteria.map(c => c.key).slice(0, 8)
   if (criteriaKeys.length === 0) return null
   return {

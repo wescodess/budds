@@ -1,4 +1,6 @@
 import { v } from 'convex/values'
+import { LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION } from './learn-phase-e-capabilities'
+import { learnBriefModelContextReasonCodeValidator } from './learn-v2-learner-model'
 import { learnMeasurementIndexName } from './learn-v2-measurement-storage-manifest'
 import { learnWorkloadTreatmentValidator } from './learn-v2-scheduling'
 
@@ -205,6 +207,11 @@ export const learnLearnerBriefSnapshotFields = {
   invalidationReason: v.optional(learnBriefInvalReasonValidator),
   invalidatedAt: v.optional(v.number()),
   teachingEpochPin: v.optional(learnTeachingBriefEpochPinValidator),
+  // Additive Phase E Learner Brief model context pins (omitted while Phase E is off).
+  modelContextVersion: v.optional(v.literal(LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION)),
+  modelContextDigest: v.optional(v.string()),
+  modelContextExpiryAt: v.optional(v.number()),
+  modelContextReasonCode: v.optional(learnBriefModelContextReasonCodeValidator),
   createdAt: v.number(),
   updatedAt: v.number(),
 }
@@ -398,6 +405,7 @@ export const LEARN_TEACHING_BRIEF_STORAGE_MANIFEST = [
       'executionInputDigest',
       'providerRequestDigest',
       'historyCoverageWatermark',
+      'modelContextDigest',
     ],
     voidDeletion: 'delete',
     accountDeletion: 'delete',

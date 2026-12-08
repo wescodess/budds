@@ -877,6 +877,7 @@ async function loadPhaseDGenerationContextForOwner(
     || primaryObjective.blueprintRevisionId !== input.blueprint._id
     || !primaryObjective.assessmentContract
     || typeof primaryObjective.assessmentContract === "string"
+    || primaryObjective.assessmentContract.version !== "learn-v2.assessment.v1"
   ) {
     return { ok: false, reason: "stale_brief_input", message: "Primary objective or structured assessment contract is unavailable" };
   }

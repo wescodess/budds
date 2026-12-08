@@ -9,11 +9,13 @@ import {
 type LearnTeachingAdmissionControls = Readonly<{
   phaseDAdmission?: boolean
   phaseDCanvasAdmission?: boolean
+  phaseEAdmission?: boolean
 }>
 
 export const LEARN_TEACHING_ADMISSION_CONTROLS: LearnTeachingAdmissionControls = Object.freeze({
   phaseDAdmission: false,
   phaseDCanvasAdmission: false,
+  phaseEAdmission: false,
 })
 
 function freezePriorApprovedEpochRefs(
