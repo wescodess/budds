@@ -114,6 +114,8 @@ import { appendLearnMeasurementFact, writeLearnResponseAcceptanceFact } from './
 import { stampPostSealTeachingAttempt } from './lib/learnV2PostSealStamp'
 import { requireSavedLearnScoringInput, reserveSavedLearnScoring, readSavedLearnScoringState, prepareSavedLearnModelScoring,
   deterministicLearnScoringReceipt, saveLearnScoringExecution, saveLearnModelScoringResult, receiptFields, getLearnMeasurementScorer } from './lib/learnV2MeasurementScoring'
+import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
+import { dispatchPhaseEMasteryAttemptPostCommit } from './lib/learnPhaseEPostCommit'
 import type { LearnScoringExecutionResult } from '../server/utils/learn-v2-mastery-scorer'
 
 const MAX_RESPONSE = 12_000
@@ -2287,6 +2289,24 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
         metadata: { masteryState: outcome?.state ?? previousState, ...(response.assistanceSnapshot.state === 'unknown' ? {} : { assistanceLevel: response.assistanceSnapshot.answerRevealedAt !== null ? 'reveal' as const
           : response.assistanceSnapshot.state === 'assisted' ? 'hint' as const : 'none' as const }) } })
     }
+    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock) {
+      await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: args.tokenIdentifier,
+        learningVoidId: response.learningVoidId,
+        blueprintRevisionId: response.blueprintRevisionId,
+        objectiveId: response.objectiveId,
+        submissionId: response._id,
+        attemptId,
+        assessmentOpportunityId: opportunity._id,
+        caseId: response.assessmentPins.kind === 'measurement'
+          ? response.assessmentPins.itemPins.caseId
+          : response.assessmentPins.caseId,
+        acceptedAtUtcMs: response.acceptedAt,
+        scoreCommittedAtUtcMs: now,
+        passed: scorePercent >= LEARN_V2_MASTERY_THRESHOLD,
+        timezone: attemptTimezone,
+      })
+    }
     return attemptId
   },
 })
@@ -3691,6 +3711,24 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         sessionContentId: pins.kind === 'session' ? pins.sessionContentId : undefined,
         terminalDisposition: scorePercent >= 80 ? 'scored_pass' : 'scored_fail',
         now,
+      })
+    }
+    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock) {
+      await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: args.tokenIdentifier,
+        learningVoidId: response.learningVoidId,
+        blueprintRevisionId: response.blueprintRevisionId,
+        objectiveId: response.objectiveId,
+        submissionId: response._id,
+        attemptId,
+        assessmentOpportunityId: opportunity._id,
+        caseId: response.assessmentPins.kind === 'measurement'
+          ? response.assessmentPins.itemPins.caseId
+          : response.assessmentPins.caseId,
+        acceptedAtUtcMs: response.acceptedAt,
+        scoreCommittedAtUtcMs: now,
+        passed: scorePercent >= LEARN_V2_MASTERY_THRESHOLD,
+        timezone: attemptTimezone,
       })
     }
     return { kind: 'committed' as const, attemptId }

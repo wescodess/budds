@@ -1,0 +1,1547 @@
+/// <reference types="vite/client" />
+import { convexTest } from 'convex-test'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import { api, internal } from './_generated/api'
+import type { Id } from './_generated/dataModel'
+import type { MutationCtx } from './_generated/server'
+import schema from './schema'
+import {
+  LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
+  LEARN_REVIEW_CLOCK_LIBRARY_PIN,
+} from '../shared/learn-review-clock'
+import { withOrdinaryTeachingSources } from '../tests/fixtures/ordinary-teaching-source'
+import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import {
+  FSRS7_DEFAULT_WEIGHTS,
+  FSRS7_DEFAULT_WEIGHTS_DIGEST,
+  FSRS7_MS_PER_DAY,
+} from './lib/fsrs'
+import {
+  approveConceptMappingInTx,
+  createOrUpdateConceptInTx,
+} from './lib/learnConceptIdentity'
+import {
+  dispatchPhaseEMasteryAttemptPostCommit,
+  dispatchPhaseEReviewItemPostCommit,
+} from './lib/learnPhaseEPostCommit'
+import { projectPhaseERow } from './lib/learnPhaseEExport'
+import { invalidatePhaseEResponseBatch } from './lib/learnPhaseERetention'
+import {
+  LearnReviewClockError,
+  applyReviewClockEvidenceInTx,
+  computeClockRetrievabilityAt,
+  ensureReviewClockPolicyInTx,
+  listDueReviewClocksForUserInTx,
+  replayClockFromLedgerInTx,
+  retractReviewClockEventInTx,
+} from './lib/learnReviewClock'
+import { readTodayAdvisoryConceptReviewLane } from './learnV2Today'
+
+const phaseEFlags = vi.hoisted(() => ({
+  enabled: false,
+  fsrsReviewClock: false,
+  conceptIdentity: false,
+}))
+
+vi.mock('../shared/learn-phase-e-capabilities', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../shared/learn-phase-e-capabilities')>()
+  return {
+    ...original,
+    get HAS_PHASE_E_CAPABILITIES() {
+      return phaseEFlags.enabled
+    },
+    LEARN_PHASE_E_CAPABILITIES: Object.freeze({
+      ...original.LEARN_PHASE_E_CAPABILITIES,
+      get conceptIdentity() {
+        return phaseEFlags.conceptIdentity
+      },
+      get fsrsReviewClock() {
+        return phaseEFlags.fsrsReviewClock
+      },
+    }),
+  }
+})
+
+const modules = import.meta.glob('./**/*.ts')
+
+const USER_A = {
+  tokenIdentifier: 'https://auth.example.com|user_e6_a',
+  name: 'Alice E6',
+  email: 'alice.e6@example.com',
+}
+
+const USER_B = {
+  tokenIdentifier: 'https://auth.example.com|user_e6_b',
+  name: 'Bob E6',
+  email: 'bob.e6@example.com',
+}
+
+const BASE_UTC_MS = Date.UTC(2026, 5, 1, 10, 0, 0) // 2026-06-01T10:00:00.000Z
+const SUBJECT_DIGEST = `sha256:${'a'.repeat(64)}`
+const VALIDITY_DIGEST = `sha256:${'b'.repeat(64)}`
+
+function enableFsrsClockFlags(enabled: boolean): void {
+  phaseEFlags.enabled = enabled
+  phaseEFlags.fsrsReviewClock = enabled
+  phaseEFlags.conceptIdentity = enabled
+}
+
+afterEach(() => {
+  enableFsrsClockFlags(false)
+  vi.unstubAllEnvs()
+  vi.useRealTimers()
+})
+
+async function seedUser(ctx: MutationCtx, user = USER_A) {
+  const existing = await ctx.db
+    .query('users')
+    .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', user.tokenIdentifier))
+    .unique()
+  if (existing) return existing._id
+  return await ctx.db.insert('users', {
+    tokenIdentifier: user.tokenIdentifier,
+    name: user.name,
+    email: user.email,
+    learnV2Entitlement: { enabled: true, updatedAt: BASE_UTC_MS },
+  })
+}
+
+async function seedCourseSectionWithCards(
+  t: ReturnType<typeof convexTest>,
+  cardSpecs: Array<{ term: string, definition: string }> = [
+    { term: 'Momentum', definition: 'Mass times velocity' },
+    { term: 'Impulse', definition: 'Change in momentum' },
+  ],
+) {
+  const asUser = t.withIdentity(USER_A)
+  await t.run(async (ctx) => {
+    await seedUser(ctx, USER_A)
+  })
+  const folderId = await asUser.mutation(api.folders.createFolder, { name: 'Physics E6' })
+  await t.run(async (ctx) => {
+    await ctx.db.insert('documents', {
+      userId: USER_A.tokenIdentifier,
+      folderId,
+      filename: 'physics.pdf',
+      status: 'success',
+      fileSize: 2048,
+    })
+  })
+  const { courseId } = await asUser.mutation(api.courses.create, {
+    title: 'Mechanics',
+    sourceType: 'folder',
+    folderId,
+  })
+  await asUser.mutation(api.courses.finalizeOutline, {
+    courseId,
+    outlineSections: [
+      { title: 'Conservation', description: 'Momentum', knowledgeType: 'conceptual', order: 0 },
+    ],
+    sourceConfidence: { docCount: 1, webPercent: 0 },
+    totalSectionCount: 1,
+  })
+  const sections = await asUser.query(api.courseSections.listByCourse, { courseId })
+  const sectionId = sections[0]!._id
+  const roomId = await t.run(async (ctx) => {
+    return await ctx.db.insert('flashcardRooms', {
+      userId: USER_A.tokenIdentifier,
+      folderId,
+      title: 'Mechanics Cards',
+      updatedAt: BASE_UTC_MS,
+      courseScoped: true,
+    })
+  })
+  const cardIds = await t.run(async (ctx) => {
+    const ids: Id<'flashcardRoomCards'>[] = []
+    for (let i = 0; i < cardSpecs.length; i++) {
+      ids.push(await ctx.db.insert('flashcardRoomCards', {
+        roomId,
+        userId: USER_A.tokenIdentifier,
+        displayOrder: i,
+        term: cardSpecs[i]!.term,
+        definition: cardSpecs[i]!.definition,
+      }))
+    }
+    await ctx.db.patch(sectionId, {
+      status: 'ready',
+      contentBlocks: [
+        { type: 'text' as const, content: 'Intro', order: 0 },
+        { type: 'flashcard' as const, entityId: roomId, entityType: 'flashcard' as const, order: 1 },
+      ],
+    })
+    return ids
+  })
+  return { asUser, folderId, courseId, sectionId, roomId, cardIds }
+}
+
+async function seedConceptAssessmentFixture(
+  ctx: MutationCtx,
+  userId = USER_A.tokenIdentifier,
+  options: {
+    approveExactMapping?: boolean
+    conceptLabel?: string
+    capabilityOperation?: string
+    t0Purged?: boolean
+    skipEvidenceLinks?: boolean
+    assistanceState?: 'unassisted' | 'assisted' | 'unknown'
+    opportunityPurpose?: 'independent_application' | 'retained_transfer' | 'calibration'
+    acceptedAtUtcMs?: number
+    validityStatus?: 'valid' | 'excluded'
+    masteryNextReviewAt?: number
+    masteryState?: 'unseen' | 'learning' | 'guided' | 'independent' | 'retained' | 'needs_review'
+    keepPhaseCAssignment?: boolean
+  } = {},
+) {
+  await seedUser(ctx, { tokenIdentifier: userId, name: 'Learner', email: 'learner@example.com' })
+  const seeded = await seedMeasurementStorage(ctx, userId)
+  const acceptedAt = options.acceptedAtUtcMs ?? BASE_UTC_MS
+  const objective = (await ctx.db.get(seeded.scope.objectiveId))!
+
+  if (!options.keepPhaseCAssignment) {
+    await ctx.db.delete(seeded.rows.learnMeasurementAssignments)
+  }
+
+  await ctx.db.patch(objective._id, {
+    stableKey: 'momentum-conservation',
+    depth: 'foundational',
+    assessmentContract: {
+      version: 'learn-v2.assessment.v2',
+      kind: 'bounded_rubric',
+      responseFormat: 'short_text',
+      instructions: 'Apply conservation of momentum to a novel collision.',
+      passingScorePercent: 80,
+      criteria: [
+        { key: 'boundary', description: 'Identifies isolated system boundary', weightPercent: 40 },
+        { key: 'equation', description: 'Sets up momentum conservation equation', weightPercent: 60 },
+      ],
+      essentialCriterionKeys: ['boundary', 'equation'],
+    },
+  })
+
+  if (options.t0Purged) {
+    await ctx.db.patch(seeded.sourceSnapshotId, { evidencePurgedAt: acceptedAt - 1_000 })
+  }
+
+  const conceptResult = await createOrUpdateConceptInTx(ctx, userId, {
+    mode: 'create',
+    label: options.conceptLabel ?? 'Conservation of Momentum',
+    canonicalDefinition: 'Total linear momentum remains constant in an isolated system with zero net external force.',
+    disambiguators: ['Closed system linear momentum conservation'],
+    inclusions: ['Elastic and inelastic collisions in isolated systems'],
+    exclusions: ['Open systems with external impulse'],
+    initialCapability: {
+      operation: options.capabilityOperation ?? 'Apply momentum conservation in isolated collisions',
+      coverageSummary: 'Identifies isolated boundary and solves momentum conservation.',
+      depth: 'foundational',
+      assumptionsContext: 'Isolated 1D collision without external impulse',
+      transferDemand: 'near',
+      permittedSupport: 'unassisted',
+      responseRequirement: 'short_text',
+      assessmentContractVersion: 'learn-v2.assessment.v2',
+      criterionKeys: ['boundary', 'equation'],
+    },
+    now: acceptedAt - 10_000,
+  })
+  const concept = (await ctx.db.get(conceptResult.conceptId))!
+  const capability = (await ctx.db.get(conceptResult.capabilityId!))!
+
+  if (options.approveExactMapping !== false) {
+    await approveConceptMappingInTx(ctx, userId, {
+      mode: 'direct',
+      subjectKind: 'blueprint_objective',
+      subjectKey: `objective:${objective._id}`,
+      subjectRevision: 1,
+      subjectDigest: SUBJECT_DIGEST,
+      learningVoidId: seeded.scope.learningVoidId,
+      blueprintRevisionId: seeded.scope.blueprintRevisionId,
+      objectiveId: objective._id,
+      conceptId: concept._id,
+      capabilityId: capability._id,
+      relation: 'exact',
+      coveredCriterionKeys: ['boundary', 'equation'],
+      equivalenceBasis: 'exact_rubric_match',
+      idempotencyKey: `approve-${objective._id}-${concept._id}`,
+      now: acceptedAt - 8_000,
+    })
+  }
+
+  const masteryRecordId = await ctx.db.insert('masteryRecords', {
+    userId,
+    blueprintRevisionId: seeded.scope.blueprintRevisionId,
+    objectiveId: objective._id,
+    state: options.masteryState ?? 'independent',
+    recordRevision: 1,
+    schedulingPriority: 'standard',
+    ...(options.masteryNextReviewAt !== undefined ? { nextReviewAt: options.masteryNextReviewAt } : {}),
+    updatedAt: acceptedAt - 5_000,
+  })
+
+  const createSealedSubmission = async (subOpts: {
+    acceptedAt: number
+    passed: boolean
+    assistanceState?: 'unassisted' | 'assisted' | 'unknown'
+    purposeKind?: 'independent_application' | 'retained_transfer' | 'calibration'
+    validityStatus?: 'valid' | 'excluded'
+    skipEvidenceLinks?: boolean
+    suffix: string
+  }) => {
+    const purposeKind = subOpts.purposeKind ?? options.opportunityPurpose ?? 'independent_application'
+    const assistanceState = subOpts.assistanceState ?? options.assistanceState ?? 'unassisted'
+    const validityStatus = subOpts.validityStatus ?? options.validityStatus ?? 'valid'
+
+    const attemptId = await ctx.db.insert('masteryAttempts', {
+      userId,
+      blueprintRevisionId: seeded.scope.blueprintRevisionId,
+      objectiveId: objective._id,
+      kind: purposeKind,
+      attemptedAt: subOpts.acceptedAt,
+      acceptedAt: subOpts.acceptedAt,
+      scoreCommittedAt: subOpts.acceptedAt + 2_000,
+      attemptLocalDate: '2026-06-01',
+      attemptTimezone: 'UTC',
+      idempotencyKey: `e6-attempt-${subOpts.suffix}`,
+      requestFingerprint: `sha256:${'1'.repeat(64)}`,
+      serverScorePercent: subOpts.passed ? 100 : 40,
+      usedHint: assistanceState === 'assisted',
+      usedReveal: false,
+      confidence: 4,
+      result: subOpts.passed ? 'independent' : 'needs_review',
+    })
+
+    const purpose = purposeKind === 'calibration'
+      ? { kind: 'calibration' as const }
+      : purposeKind === 'retained_transfer'
+        ? {
+            kind: 'retained_transfer' as const,
+            basisAttemptId: attemptId,
+            clock: {
+              horizonDays: 7 as const,
+              protocolVersion: 'protocol.fixture',
+              schedulingPolicyVersion: 'schedule.fixture',
+              anchorKind: 'first_independent_pass',
+              anchorEventId: String(attemptId),
+              anchorAt: subOpts.acceptedAt - 7 * FSRS7_MS_PER_DAY,
+              timezone: 'UTC',
+              dueLocalDate: '2026-05-27',
+              dueAt: subOpts.acceptedAt - 86_400_000,
+              openAt: subOpts.acceptedAt - 86_400_000,
+              closeAt: subOpts.acceptedAt + 86_400_000,
+            },
+          }
+        : { kind: 'independent_application' as const }
+
+    const opportunityId = await ctx.db.insert('learnAssessmentOpportunities', {
+      ...seeded.base,
+      ...seeded.scope,
+      evidenceStatus: 'available',
+      delayedCheckId: `chk-${subOpts.suffix}`,
+      purpose,
+      assessmentPins: {
+        kind: 'measurement',
+        itemPins: seeded.itemPins,
+      },
+      scoringBinding: seeded.scoringBinding,
+      phase: subOpts.passed ? 'scored_pass' : 'scored_fail',
+      revision: 1,
+      eligibilityPolicyVersion: 'learn-v2.eligibility.v1',
+      operationalEligibility: 'eligible',
+      openAt: subOpts.acceptedAt - 10_000,
+      closeAt: subOpts.acceptedAt + 86_400_000,
+      checkSequence: 0,
+      originalSlot: true,
+    })
+
+    const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+      ...seeded.base,
+      learningVoidId: seeded.scope.learningVoidId,
+      idempotencyKeyHash: `sha256:${subOpts.suffix.padEnd(64, '0').slice(0, 64)}`,
+      requestDigest: `sha256:${'6'.repeat(64)}`,
+      commandVersion: 'accept.v1',
+      result: { kind: 'rejected', reasonCode: 'fixture_prep' },
+      expiresAt: subOpts.acceptedAt + 90 * FSRS7_MS_PER_DAY,
+    })
+
+    const submissionId = await ctx.db.insert('learnResponses', {
+      ...seeded.base,
+      ...seeded.scope,
+      evidenceStatus: 'available',
+      assessmentOpportunityId: opportunityId,
+      flow: 'v2_today',
+      responseContractVersion: 'learn-v2.response.v1',
+      disclosurePolicyVersion: 'disclosure.v1',
+      receiptId,
+      deliveryGrantId: seeded.rows.learnAssessmentExposures,
+      baselineEpoch: 'fixture-epoch',
+      payloadDigest: `sha256:${'7'.repeat(64)}`,
+      confidence: 4,
+      acceptedAt: subOpts.acceptedAt,
+      assessmentPins: {
+        kind: 'measurement',
+        itemPins: seeded.itemPins,
+      },
+      scoringBinding: seeded.scoringBinding,
+      masteryAtAcceptance: {
+        state: 'learning',
+        recordRevision: 1,
+        firstIndependentLocalDate: null,
+        firstIndependentTimezone: null,
+        performanceTimezone: 'UTC',
+        opportunityRevision: 1,
+      },
+      assistanceSnapshot: {
+        ...seeded.assistanceSnapshot,
+        state: assistanceState,
+        substantiveHintUsedAt: assistanceState === 'assisted' ? subOpts.acceptedAt - 500 : null,
+      },
+      validitySnapshot: {
+        ...seeded.validitySnapshot,
+        status: validityStatus,
+        measurementEligible: validityStatus === 'valid',
+        masteryEligible: validityStatus === 'valid',
+        exclusionReasons: validityStatus === 'valid' ? [] : ['integrity_excluded'],
+      },
+      bodyAvailability: 'available',
+      currentEligibility: validityStatus === 'valid' ? 'eligible' : 'excluded',
+    })
+
+    if (!(subOpts.skipEvidenceLinks ?? options.skipEvidenceLinks)) {
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        ...seeded.base,
+        evidenceStatus: 'available',
+        learningVoidId: seeded.scope.learningVoidId,
+        submissionId,
+        aggregate: { learningVoidId: seeded.scope.learningVoidId },
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: seeded.sourceSnapshotId,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: 'support-hash',
+        },
+      })
+    }
+
+    return { submissionId, opportunityId, attemptId }
+  }
+
+  return {
+    seeded,
+    objective,
+    concept,
+    capability,
+    masteryRecordId,
+    createSealedSubmission,
+  }
+}
+
+describe('Phase E6: FSRS-7 review clock ledger, dual-stream admission & coexistence (#475)', () => {
+  test('pins frozen FSRS-7 policy idempotently with zero personal fitting and flags users.hasReviewClockRecords', async () => {
+    const t = convexTest(schema, modules)
+
+    await t.run(async (ctx) => {
+      const userId = await seedUser(ctx, USER_A)
+      const first = await ensureReviewClockPolicyInTx(ctx, USER_A.tokenIdentifier, BASE_UTC_MS)
+      const second = await ensureReviewClockPolicyInTx(ctx, USER_A.tokenIdentifier, BASE_UTC_MS + 1000)
+
+      expect(first._id).toBe(second._id)
+      expect(first.policyVersion).toBe(LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION)
+      expect(first.libraryPin).toBe(LEARN_REVIEW_CLOCK_LIBRARY_PIN)
+      expect(first.weights).toEqual([...FSRS7_DEFAULT_WEIGHTS])
+      expect(first.weightsDigest).toBe(FSRS7_DEFAULT_WEIGHTS_DIGEST)
+      expect(first.desiredRetention).toBe(0.9)
+      expect(first.enableFuzz).toBe(false)
+      expect(first.fractionalDays).toBe(true)
+      expect(first.enableShortTerm).toBe(false)
+      expect(first.learningSteps).toEqual([])
+      expect(first.relearningSteps).toEqual([])
+
+      const userRow = await ctx.db.get(userId)
+      expect(userRow?.hasReviewClockRecords).toBe(true)
+    })
+  })
+
+  test('enforces permanent stream separation between self_rated_recall and concept_assessment', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    enableFsrsClockFlags(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_UTC_MS)
+
+    const { courseId, sectionId } = await seedCourseSectionWithCards(t, [
+      { term: 'Velocity', definition: 'Rate of change of displacement' },
+    ])
+    await t.mutation(internal.reviewItems.extractFromSection, {
+      userId: USER_A.tokenIdentifier,
+      courseId,
+      sectionId,
+    })
+
+    await t.run(async (ctx) => {
+      const items = await ctx.db
+        .query('reviewItems')
+        .withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier))
+        .collect()
+      const fsrsItem = items[0]!
+      expect(fsrsItem.reviewEngine).toBe('fsrs7')
+      expect(fsrsItem.reviewClockId).toBeDefined()
+
+      const fixture = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier)
+      const sealed = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS,
+        passed: true,
+        suffix: 'sep-1',
+      })
+
+      // Apply valid self_rated_recall evidence to review_item clock
+      const selfRated = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'self_rated_recall',
+        target: { targetKind: 'review_item', reviewItemId: fsrsItem._id },
+        existingClockId: fsrsItem.reviewClockId,
+        originalQuality: 4,
+        timeBasis: 'server_received_self_rating',
+        performedAtUtcMs: BASE_UTC_MS,
+        canonicalEvidenceKey: `self_rated:${fsrsItem._id}:1`,
+      })
+      expect(selfRated.clock.evidenceKind).toBe('self_rated_recall')
+      expect(selfRated.event.mappedGrade).toBe(3)
+      expect(selfRated.clock.stability).not.toBeNull()
+      expect(selfRated.clock.stabilityFast).not.toBeNull()
+      expect(selfRated.clock.difficulty).not.toBeNull()
+      expect(selfRated.clock).not.toHaveProperty('retrievability')
+
+      // On-demand retrievability computed cleanly without persisting it
+      const retrievabilityAtReview = computeClockRetrievabilityAt(selfRated.clock, BASE_UTC_MS)
+      expect(retrievabilityAtReview).not.toBeNull()
+      expect(retrievabilityAtReview!).toBeGreaterThan(0.999)
+      expect(retrievabilityAtReview!).toBeLessThanOrEqual(1)
+      const retrievabilityLater = computeClockRetrievabilityAt(selfRated.clock, BASE_UTC_MS + FSRS7_MS_PER_DAY)
+      expect(retrievabilityLater).not.toBeNull()
+      expect(retrievabilityLater!).toBeGreaterThan(0)
+      expect(retrievabilityLater!).toBeLessThan(retrievabilityAtReview!)
+
+      // Apply valid concept_assessment evidence to concept_capability clock
+      const conceptApplied = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixture.concept._id,
+          capabilityId: fixture.capability._id,
+        },
+        grade: 3,
+        timeBasis: 'sealed_server_accepted_at',
+        performedAtUtcMs: BASE_UTC_MS,
+        committedAtUtcMs: BASE_UTC_MS + 1_000,
+        canonicalEvidenceKey: `concept:${sealed.submissionId}:1`,
+        submissionId: sealed.submissionId,
+        attemptId: sealed.attemptId,
+      })
+      expect(conceptApplied.clock.evidenceKind).toBe('concept_assessment')
+      expect(conceptApplied.clock._id).not.toBe(selfRated.clock._id)
+
+      // Reject cross-stream contamination: self_rated_recall targeting concept clock
+      await expect(applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'self_rated_recall',
+        target: { targetKind: 'review_item', reviewItemId: fsrsItem._id },
+        existingClockId: conceptApplied.clock._id,
+        originalQuality: 5,
+        timeBasis: 'server_received_self_rating',
+        performedAtUtcMs: BASE_UTC_MS + 5_000,
+        canonicalEvidenceKey: 'cross:1',
+      })).rejects.toMatchObject({ code: 'STREAM_CONTAMINATION' })
+
+      // Reject cross-stream contamination: concept_assessment targeting review_item clock
+      await expect(applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixture.concept._id,
+          capabilityId: fixture.capability._id,
+        },
+        existingClockId: selfRated.clock._id,
+        grade: 3,
+        timeBasis: 'sealed_server_accepted_at',
+        performedAtUtcMs: BASE_UTC_MS + 5_000,
+        committedAtUtcMs: BASE_UTC_MS + 5_000,
+        canonicalEvidenceKey: 'cross:2',
+        submissionId: sealed.submissionId,
+      })).rejects.toMatchObject({ code: 'STREAM_CONTAMINATION' })
+
+      // Reject mismatched target kind on self_rated_recall
+      await expect(applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'self_rated_recall',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixture.concept._id,
+          capabilityId: fixture.capability._id,
+        } as unknown as { targetKind: 'review_item', reviewItemId: Id<'reviewItems'> },
+        originalQuality: 4,
+        performedAtUtcMs: BASE_UTC_MS + 5_000,
+        canonicalEvidenceKey: 'cross:3',
+      })).rejects.toBeInstanceOf(LearnReviewClockError)
+
+      // Reject mismatched timeBasis on concept_assessment
+      await expect(applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixture.concept._id,
+          capabilityId: fixture.capability._id,
+        },
+        grade: 3,
+        timeBasis: 'server_received_self_rating',
+        performedAtUtcMs: BASE_UTC_MS + 5_000,
+        committedAtUtcMs: BASE_UTC_MS + 5_000,
+        canonicalEvidenceKey: 'cross:4',
+        submissionId: sealed.submissionId,
+      })).rejects.toMatchObject({ code: 'TIME_BASIS_MISMATCH' })
+    })
+  })
+
+  test('preserves legacy SM-2 review items untouched while advancing prospective FSRS-7 items independently', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_UTC_MS)
+
+    // Extract legacy SM-2 items while fsrsReviewClock is OFF
+    enableFsrsClockFlags(false)
+    const { asUser, courseId, sectionId, roomId } = await seedCourseSectionWithCards(t, [
+      { term: 'Legacy Card', definition: 'SM-2 preserved card' },
+    ])
+    await t.mutation(internal.reviewItems.extractFromSection, {
+      userId: USER_A.tokenIdentifier,
+      courseId,
+      sectionId,
+    })
+
+    // Add a second card and enable fsrsReviewClock prospectively
+    await t.run(async (ctx) => {
+      await ctx.db.insert('flashcardRoomCards', {
+        roomId,
+        userId: USER_A.tokenIdentifier,
+        displayOrder: 1,
+        term: 'Prospective FSRS Card',
+        definition: 'FSRS-7 card',
+      })
+    })
+
+    enableFsrsClockFlags(true)
+    const extractedProspective = await t.mutation(internal.reviewItems.extractFromSection, {
+      userId: USER_A.tokenIdentifier,
+      courseId,
+      sectionId,
+    })
+    expect(extractedProspective).toBe(1)
+
+    const allItems = await asUser.query(api.reviewItems.listBySection, { sectionId })
+    const legacyItem = allItems.find(item => item.prompt === 'Legacy Card')!
+    const fsrsItem = allItems.find(item => item.prompt === 'Prospective FSRS Card')!
+
+    expect(legacyItem.reviewEngine).toBeUndefined()
+    expect(legacyItem.reviewClockId).toBeUndefined()
+    expect(fsrsItem.reviewEngine).toBe('fsrs7')
+    expect(fsrsItem.reviewClockId).toBeDefined()
+    expect(fsrsItem.dueAtUtcMs).toBe(BASE_UTC_MS + FSRS7_MS_PER_DAY)
+
+    // Advance clock to tomorrow and review BOTH items
+    vi.setSystemTime(BASE_UTC_MS + FSRS7_MS_PER_DAY)
+
+    // Legacy SM-2 review: exact computeSM2 behavior, zero FSRS clocks created for it
+    const legacyRes = await asUser.mutation(api.reviewItems.submitReview, {
+      reviewItemId: legacyItem._id,
+      quality: 4,
+      idempotencyKey: 'legacy-rev-1',
+    })
+    expect(legacyRes).toEqual({
+      easeFactor: 2.5,
+      interval: 3, // Math.round(1 * 2.5) = 3
+      repetitions: 1,
+      nextReviewDate: '2026-06-05',
+    })
+
+    // Prospective FSRS-7 review: maps 5 -> Easy(4), advances FSRS-7 ledger, preserves easeFactor untouched
+    const fsrsRes = await asUser.mutation(api.reviewItems.submitReview, {
+      reviewItemId: fsrsItem._id,
+      quality: 5,
+      idempotencyKey: 'fsrs-rev-1',
+    })
+    expect(fsrsRes.easeFactor).toBe(2.5)
+    expect(fsrsRes.repetitions).toBe(1)
+
+    await t.run(async (ctx) => {
+      const updatedLegacy = (await ctx.db.get(legacyItem._id))!
+      expect(updatedLegacy.reviewEngine).toBeUndefined()
+      expect(updatedLegacy.reviewClockId).toBeUndefined()
+      expect(updatedLegacy.nextReviewDate).toBe('2026-06-05')
+
+      const updatedFsrs = (await ctx.db.get(fsrsItem._id))!
+      expect(updatedFsrs.reviewEngine).toBe('fsrs7')
+      expect(updatedFsrs.dueAtUtcMs).toBeGreaterThan(BASE_UTC_MS + FSRS7_MS_PER_DAY)
+
+      const clocks = await ctx.db
+        .query('learnReviewClocks')
+        .withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier))
+        .collect()
+      expect(clocks).toHaveLength(1)
+      expect(clocks[0]!.reviewItemId).toBe(fsrsItem._id)
+      expect(clocks[0]!.reps).toBe(1)
+
+      const events = await ctx.db
+        .query('learnReviewClockEvents')
+        .withIndex('by_userId_and_clockId_and_sequence', q =>
+          q.eq('userId', USER_A.tokenIdentifier).eq('clockId', clocks[0]!._id),
+        )
+        .collect()
+      expect(events).toHaveLength(1)
+      expect(events[0]!.originalQuality).toBe(5)
+      expect(events[0]!.mappedGrade).toBe(4)
+      expect(events[0]!.timeBasis).toBe('server_received_self_rating')
+    })
+  })
+
+  test('mixed due lists enforce sub-day UTC instants across timezone and DST boundaries and apply daily cap once', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    enableFsrsClockFlags(true)
+    vi.useFakeTimers()
+
+    // Spring-forward DST day in America/New_York: 2026-03-08 (clocks jump 02:00 EST -> 03:00 EDT at 07:00Z).
+    const beforeDueInstant = Date.UTC(2026, 2, 8, 11, 29, 59, 999) // 07:29:59.999 EDT, local date 2026-03-08
+    const exactDueInstant = Date.UTC(2026, 2, 8, 11, 30, 0, 0) // 07:30:00.000 EDT, local date 2026-03-08
+    vi.setSystemTime(beforeDueInstant)
+
+    const { asUser, courseId, sectionId } = await seedCourseSectionWithCards(t, [
+      { term: 'Seed', definition: 'Seed' },
+    ])
+
+    await t.run(async (ctx) => {
+      const existingProfile = await ctx.db
+        .query('learnProfile')
+        .withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier))
+        .unique()
+      if (existingProfile) {
+        await ctx.db.patch(existingProfile._id, {
+          dailyReviewCap: 2,
+          timezone: 'America/New_York',
+        })
+      } else {
+        await ctx.db.insert('learnProfile', {
+          userId: USER_A.tokenIdentifier,
+          streakCurrent: 0,
+          streakFreezeAvailable: false,
+          dailyReviewCap: 2,
+          timezone: 'America/New_York',
+        })
+      }
+
+      // 2 legacy SM-2 items due on 2026-03-08
+      await ctx.db.insert('reviewItems', {
+        userId: USER_A.tokenIdentifier,
+        courseId,
+        sectionId,
+        prompt: 'Legacy Due 1',
+        answer: 'A1',
+        easeFactor: 2.5,
+        interval: 1,
+        repetitions: 1,
+        nextReviewDate: '2026-03-07',
+        flagged: false,
+        createdAt: beforeDueInstant - 20_000,
+      })
+      await ctx.db.insert('reviewItems', {
+        userId: USER_A.tokenIdentifier,
+        courseId,
+        sectionId,
+        prompt: 'Legacy Due 2',
+        answer: 'A2',
+        easeFactor: 2.5,
+        interval: 1,
+        repetitions: 1,
+        nextReviewDate: '2026-03-08',
+        flagged: false,
+        createdAt: beforeDueInstant - 10_000,
+      })
+
+      // FSRS item whose projected local calendar date is ALREADY '2026-03-08' (and UTC date '2026-03-08'),
+      // yet dueAtUtcMs is 1ms in the future! Must NOT be due early.
+      await ctx.db.insert('reviewItems', {
+        userId: USER_A.tokenIdentifier,
+        courseId,
+        sectionId,
+        prompt: 'FSRS Sub-Day DST Card',
+        answer: 'F1',
+        easeFactor: 2.5,
+        interval: 1,
+        repetitions: 1,
+        nextReviewDate: '2026-03-08',
+        reviewEngine: 'fsrs7',
+        dueAtUtcMs: exactDueInstant,
+        flagged: false,
+        createdAt: beforeDueInstant - 5_000,
+      })
+
+      // FSRS item in extreme UTC+14 timezone projected to an EARLIER calendar date,
+      // still due in the future by UTC instant -> must NOT be due early!
+      await ctx.db.insert('reviewItems', {
+        userId: USER_A.tokenIdentifier,
+        courseId,
+        sectionId,
+        prompt: 'FSRS Early Calendar Trap',
+        answer: 'F2',
+        easeFactor: 2.5,
+        interval: 1,
+        repetitions: 1,
+        nextReviewDate: '2026-03-07',
+        reviewEngine: 'fsrs7',
+        dueAtUtcMs: exactDueInstant + 3_600_000,
+        flagged: false,
+        createdAt: beforeDueInstant - 4_000,
+      })
+    })
+
+    // At 11:29:59.999Z: ONLY the 2 legacy SM-2 items are due. Neither FSRS item is due early!
+    const dueBefore = await asUser.query(api.reviewItems.listDueForUser, {})
+    expect(dueBefore.map(item => item.prompt)).toEqual(['Legacy Due 1', 'Legacy Due 2'])
+
+    const backlogBefore = await asUser.query(api.reviewItems.getReviewBacklogCount, {})
+    expect(backlogBefore).toEqual({ dueCount: 2, dailyCap: 2 })
+
+    // Advance 1ms to exactDueInstant (11:30:00.000Z): FSRS Sub-Day DST Card becomes due!
+    vi.setSystemTime(exactDueInstant)
+    const dueAtExact = await asUser.query(api.reviewItems.listDueForUser, {})
+    expect(dueAtExact.map(item => item.prompt)).toEqual([
+      'Legacy Due 1',
+      'Legacy Due 2',
+      'FSRS Sub-Day DST Card',
+    ])
+
+    // Backlog shows all 3 due across both lanes; listDueWithContext applies dailyCap=2 ONCE across the merged list!
+    const backlogAtExact = await asUser.query(api.reviewItems.getReviewBacklogCount, {})
+    expect(backlogAtExact).toEqual({ dueCount: 3, dailyCap: 2 })
+
+    const cappedWithContext = await asUser.query(api.reviewItems.listDueWithContext, { mode: 'full' })
+    expect(cappedWithContext).toHaveLength(2)
+    expect(cappedWithContext.map(item => item.prompt)).toEqual(['Legacy Due 1', 'Legacy Due 2'])
+  })
+
+  test('handles offline server_received_self_rating safely and excludes it from historical elapsed-time reconstruction', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    enableFsrsClockFlags(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_UTC_MS)
+
+    const { courseId, sectionId } = await seedCourseSectionWithCards(t, [
+      { term: 'Offline Card', definition: 'Synced later' },
+    ])
+    await t.mutation(internal.reviewItems.extractFromSection, {
+      userId: USER_A.tokenIdentifier,
+      courseId,
+      sectionId,
+    })
+
+    await t.run(async (ctx) => {
+      const item = (await ctx.db
+        .query('reviewItems')
+        .withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier))
+        .first())!
+
+      // First offline self-rating received at BASE_UTC_MS + 1 day
+      const r1 = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'self_rated_recall',
+        target: { targetKind: 'review_item', reviewItemId: item._id },
+        existingClockId: item.reviewClockId,
+        originalQuality: 4,
+        timeBasis: 'server_received_self_rating',
+        performedAtUtcMs: BASE_UTC_MS + FSRS7_MS_PER_DAY,
+        canonicalEvidenceKey: 'offline:1',
+      })
+      expect(r1.event.timeBasis).toBe('server_received_self_rating')
+
+      // Second offline self-rating arriving with an earlier timestamp is clamped safely (zero negative elapsed time)
+      const r2 = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'self_rated_recall',
+        target: { targetKind: 'review_item', reviewItemId: item._id },
+        existingClockId: r1.clock._id,
+        originalQuality: 3,
+        timeBasis: 'server_received_self_rating',
+        performedAtUtcMs: BASE_UTC_MS + FSRS7_MS_PER_DAY - 60_000,
+        committedAtUtcMs: BASE_UTC_MS + FSRS7_MS_PER_DAY + 1_000,
+        canonicalEvidenceKey: 'offline:2',
+      })
+      expect(r2.replayed).toBe(false)
+      expect(r2.event.elapsedDays).toBe(0)
+      expect(r2.clock.reps).toBe(2)
+
+      // Historical elapsed-time replay strictly excludes server_received_self_rating events
+      const replayCheck = await replayClockFromLedgerInTx(ctx, USER_A.tokenIdentifier, {
+        clockId: r2.clock._id,
+        now: BASE_UTC_MS + FSRS7_MS_PER_DAY + 2_000,
+      })
+      expect(replayCheck.status).toBe('excluded_unsealed_only')
+      expect(replayCheck.appliedCount).toBe(0)
+      expect(replayCheck.excludedUnsealedCount).toBe(2)
+
+      // Retracting one self-rating transitions cleanly to a reset_boundary (no fabricated historical replay)
+      const retracted = await retractReviewClockEventInTx(ctx, USER_A.tokenIdentifier, {
+        eventId: r2.event._id,
+        reason: 'offline_integrity_retraction',
+        now: BASE_UTC_MS + FSRS7_MS_PER_DAY + 3_000,
+      })
+      expect(retracted.replay.status).toBe('reset_boundary')
+      expect(retracted.clock.resetEpoch).toBe(1)
+      expect(retracted.clock.initializationProvenance).toBe('reset_boundary')
+      expect(retracted.clock.scheduleStatus).toBe('new')
+      expect(retracted.clock.reps).toBe(0)
+      expect(retracted.clock.stability).toBeNull()
+
+      const updatedItem = (await ctx.db.get(item._id))!
+      expect(updatedItem.dueAtUtcMs).toBeUndefined()
+    })
+  })
+
+  test('supports canonical deduplication, out-of-order sealed arrival replay, and integrity retraction replay', async () => {
+    const t = convexTest(schema, modules)
+
+    await t.run(async (ctx) => {
+      const fixtureA = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier, {
+        conceptLabel: 'In-Order Concept',
+        capabilityOperation: 'Apply in-order concept',
+      })
+      const fixtureB = await seedConceptAssessmentFixture(ctx, USER_B.tokenIdentifier, {
+        conceptLabel: 'Out-Of-Order Concept',
+        capabilityOperation: 'Apply out-of-order concept',
+      })
+
+      const t1 = BASE_UTC_MS
+      const t2 = BASE_UTC_MS + 3 * FSRS7_MS_PER_DAY
+      const t3 = BASE_UTC_MS + 10 * FSRS7_MS_PER_DAY
+
+      const a1 = await fixtureA.createSealedSubmission({ acceptedAt: t1, passed: true, suffix: 'ord-a1' })
+      const a2 = await fixtureA.createSealedSubmission({ acceptedAt: t2, passed: false, suffix: 'ord-a2' })
+      const a3 = await fixtureA.createSealedSubmission({ acceptedAt: t3, passed: true, suffix: 'ord-a3' })
+
+      const b1 = await fixtureB.createSealedSubmission({ acceptedAt: t1, passed: true, suffix: 'ooo-b1' })
+      const b2 = await fixtureB.createSealedSubmission({ acceptedAt: t2, passed: false, suffix: 'ooo-b2' })
+      const b3 = await fixtureB.createSealedSubmission({ acceptedAt: t3, passed: true, suffix: 'ooo-b3' })
+
+      // Apply (t1: pass, t2: fail, t3: pass) in chronological order on clock A
+      await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: { targetKind: 'concept_capability', conceptId: fixtureA.concept._id, capabilityId: fixtureA.capability._id },
+        grade: 3,
+        performedAtUtcMs: t1,
+        committedAtUtcMs: t1 + 500,
+        canonicalEvidenceKey: 'ord:1',
+        submissionId: a1.submissionId,
+        attemptId: a1.attemptId,
+      })
+      await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: { targetKind: 'concept_capability', conceptId: fixtureA.concept._id, capabilityId: fixtureA.capability._id },
+        grade: 1,
+        performedAtUtcMs: t2,
+        committedAtUtcMs: t2 + 500,
+        canonicalEvidenceKey: 'ord:2',
+        submissionId: a2.submissionId,
+        attemptId: a2.attemptId,
+      })
+      const inOrderFinal = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: { targetKind: 'concept_capability', conceptId: fixtureA.concept._id, capabilityId: fixtureA.capability._id },
+        grade: 3,
+        performedAtUtcMs: t3,
+        committedAtUtcMs: t3 + 500,
+        canonicalEvidenceKey: 'ord:3',
+        submissionId: a3.submissionId,
+        attemptId: a3.attemptId,
+      })
+
+      // Duplicate canonical evidence key is idempotent (no double-apply)
+      const deduped = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: { targetKind: 'concept_capability', conceptId: fixtureA.concept._id, capabilityId: fixtureA.capability._id },
+        grade: 3,
+        performedAtUtcMs: t3,
+        committedAtUtcMs: t3 + 900,
+        canonicalEvidenceKey: 'ord:3',
+        submissionId: a3.submissionId,
+        attemptId: a3.attemptId,
+      })
+      expect(deduped.status).toBe('deduplicated')
+      expect(deduped.created).toBe(false)
+      expect(deduped.clock.reps).toBe(inOrderFinal.clock.reps)
+      expect(deduped.clock.clockRevision).toBe(inOrderFinal.clock.clockRevision)
+
+      // Apply (t1: pass, t3: pass, THEN t2: fail out-of-order!) on clock B
+      const resB1 = await applyReviewClockEvidenceInTx(ctx, USER_B.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: { targetKind: 'concept_capability', conceptId: fixtureB.concept._id, capabilityId: fixtureB.capability._id },
+        grade: 3,
+        performedAtUtcMs: t1,
+        committedAtUtcMs: t1 + 500,
+        canonicalEvidenceKey: 'ooo:1',
+        submissionId: b1.submissionId,
+        attemptId: b1.attemptId,
+      })
+      const resB3 = await applyReviewClockEvidenceInTx(ctx, USER_B.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: { targetKind: 'concept_capability', conceptId: fixtureB.concept._id, capabilityId: fixtureB.capability._id },
+        grade: 3,
+        performedAtUtcMs: t3,
+        committedAtUtcMs: t3 + 500,
+        canonicalEvidenceKey: 'ooo:3',
+        submissionId: b3.submissionId,
+        attemptId: b3.attemptId,
+      })
+      const resB2 = await applyReviewClockEvidenceInTx(ctx, USER_B.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: { targetKind: 'concept_capability', conceptId: fixtureB.concept._id, capabilityId: fixtureB.capability._id },
+        grade: 1,
+        performedAtUtcMs: t2,
+        committedAtUtcMs: t3 + 1_000,
+        canonicalEvidenceKey: 'ooo:2',
+        submissionId: b2.submissionId,
+        attemptId: b2.attemptId,
+      })
+
+      expect(resB2.replayed).toBe(true)
+      expect(resB2.clock.stability).toBe(inOrderFinal.clock.stability)
+      expect(resB2.clock.stabilityFast).toBe(inOrderFinal.clock.stabilityFast)
+      expect(resB2.clock.difficulty).toBe(inOrderFinal.clock.difficulty)
+      expect(resB2.clock.dueAtUtcMs).toBe(inOrderFinal.clock.dueAtUtcMs)
+      expect(resB2.clock.reps).toBe(inOrderFinal.clock.reps)
+      expect(resB2.clock.lapses).toBe(inOrderFinal.clock.lapses)
+      expect(resB2.clock.scheduledDays).toBe(inOrderFinal.clock.scheduledDays)
+
+      // Retract middle event b2 (t2: fail) -> clock B deterministically matches (t1, t3) snapshot resB3!
+      const afterRetractMiddle = await retractReviewClockEventInTx(ctx, USER_B.tokenIdentifier, {
+        eventId: resB2.event._id,
+        reason: 'integrity_violation',
+        now: t3 + 2_000,
+      })
+      expect(afterRetractMiddle.replay.status).toBe('replayed')
+      expect(afterRetractMiddle.replay.appliedCount).toBe(2)
+      expect(afterRetractMiddle.clock.stability).toBe(resB3.clock.stability)
+      expect(afterRetractMiddle.clock.stabilityFast).toBe(resB3.clock.stabilityFast)
+      expect(afterRetractMiddle.clock.difficulty).toBe(resB3.clock.difficulty)
+      expect(afterRetractMiddle.clock.dueAtUtcMs).toBe(resB3.clock.dueAtUtcMs)
+      expect(afterRetractMiddle.clock.lapses).toBe(0)
+
+      // Retract remaining events -> clock transitions to scheduleStatus 'retracted' and disappears from due list
+      await retractReviewClockEventInTx(ctx, USER_B.tokenIdentifier, {
+        eventId: resB1.event._id,
+        reason: 'integrity_violation',
+        now: t3 + 3_000,
+      })
+      const afterRetractAll = await retractReviewClockEventInTx(ctx, USER_B.tokenIdentifier, {
+        eventId: resB3.event._id,
+        reason: 'integrity_violation',
+        now: t3 + 4_000,
+      })
+      expect(afterRetractAll.replay.status).toBe('retracted')
+      expect(afterRetractAll.clock.scheduleStatus).toBe('retracted')
+      expect(afterRetractAll.clock.stability).toBeNull()
+      expect(afterRetractAll.clock.dueAtUtcMs).toBeNull()
+
+      const dueAfterRetract = await listDueReviewClocksForUserInTx(ctx, USER_B.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        serverNowUtcMs: t3 + 365 * FSRS7_MS_PER_DAY,
+      })
+      expect(dueAfterRetract).toHaveLength(0)
+    })
+  })
+
+  test('post-commit concept_assessment hook admits valid T0 unassisted exact-mapped attempts and excludes invalid/unmapped/assisted/non-T0 attempts without altering masteryRecords.nextReviewAt', async () => {
+    const t = convexTest(schema, modules)
+    enableFsrsClockFlags(true)
+
+    await t.run(async (ctx) => {
+      const preservedNextReviewAt = BASE_UTC_MS + 7 * FSRS7_MS_PER_DAY
+      const fixture = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier, {
+        approveExactMapping: true,
+        masteryNextReviewAt: preservedNextReviewAt,
+      })
+
+      // 1. Valid T0-backed unassisted pass -> Good(3)
+      const validPass = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS,
+        passed: true,
+        suffix: 'hook-pass',
+      })
+      const passResult = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: validPass.submissionId,
+        attemptId: validPass.attemptId,
+        assessmentOpportunityId: validPass.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 1_000,
+        passed: true,
+        validityDigest: VALIDITY_DIGEST,
+        timezone: 'UTC',
+      })
+      expect(passResult.status).toBe('dispatched')
+      if (passResult.status === 'dispatched') {
+        expect(passResult.reviewClock).toMatchObject({
+          status: 'applied',
+          mappedGrade: 3,
+        })
+      }
+
+      // Verify masteryRecords.nextReviewAt is completely untouched!
+      const masteryAfterPass = (await ctx.db.get(fixture.masteryRecordId))!
+      expect(masteryAfterPass.nextReviewAt).toBe(preservedNextReviewAt)
+      expect(masteryAfterPass.state).toBe('independent')
+
+      // Verify learnResponses.hasPhaseEDependencies = true and users.hasReviewClockRecords = true
+      const responseRow = (await ctx.db.get(validPass.submissionId))!
+      expect(responseRow.hasPhaseEDependencies).toBe(true)
+
+      // 2. Valid T0-backed unassisted fail -> Again(1)
+      const validFail = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + 2 * FSRS7_MS_PER_DAY,
+        passed: false,
+        suffix: 'hook-fail',
+      })
+      const failResult = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: validFail.submissionId,
+        attemptId: validFail.attemptId,
+        assessmentOpportunityId: validFail.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS + 2 * FSRS7_MS_PER_DAY,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 2 * FSRS7_MS_PER_DAY + 1_000,
+        passed: false,
+      })
+      expect(failResult.status).toBe('dispatched')
+      if (failResult.status === 'dispatched') {
+        expect(failResult.reviewClock).toMatchObject({
+          status: 'applied',
+          mappedGrade: 1,
+        })
+      }
+
+      // 3. Assisted attempt -> excluded
+      const assistedSub = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + 3 * FSRS7_MS_PER_DAY,
+        passed: true,
+        assistanceState: 'assisted',
+        suffix: 'hook-assisted',
+      })
+      const assistedResult = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: assistedSub.submissionId,
+        attemptId: assistedSub.attemptId,
+        assessmentOpportunityId: assistedSub.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS + 3 * FSRS7_MS_PER_DAY,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 3 * FSRS7_MS_PER_DAY + 1_000,
+        passed: true,
+      })
+      expect(assistedResult).toMatchObject({
+        status: 'dispatched',
+        reviewClock: { status: 'excluded', reasonCode: 'assisted_excluded' },
+      })
+
+      // 4. Calibration attempt -> excluded
+      const calSub = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + 4 * FSRS7_MS_PER_DAY,
+        passed: true,
+        purposeKind: 'calibration',
+        suffix: 'hook-cal',
+      })
+      const calResult = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: calSub.submissionId,
+        attemptId: calSub.attemptId,
+        assessmentOpportunityId: calSub.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS + 4 * FSRS7_MS_PER_DAY,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 4 * FSRS7_MS_PER_DAY + 1_000,
+        passed: true,
+      })
+      expect(calResult).toMatchObject({
+        status: 'dispatched',
+        reviewClock: { status: 'excluded', reasonCode: 'excluded_assessment_kind_calibration' },
+      })
+
+      // 5. Missing T0 evidence link -> excluded
+      const noT0Sub = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + 5 * FSRS7_MS_PER_DAY,
+        passed: true,
+        skipEvidenceLinks: true,
+        suffix: 'hook-not0',
+      })
+      const noT0Result = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: noT0Sub.submissionId,
+        attemptId: noT0Sub.attemptId,
+        assessmentOpportunityId: noT0Sub.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS + 5 * FSRS7_MS_PER_DAY,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 5 * FSRS7_MS_PER_DAY + 1_000,
+        passed: true,
+      })
+      expect(noT0Result).toMatchObject({
+        status: 'dispatched',
+        reviewClock: { status: 'excluded', reasonCode: 'missing_t0_support' },
+      })
+
+      // 6. Unmapped objective -> excluded
+      const unmappedFixture = await seedConceptAssessmentFixture(ctx, USER_B.tokenIdentifier, {
+        approveExactMapping: false,
+      })
+      const unmappedSub = await unmappedFixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS,
+        passed: true,
+        suffix: 'hook-unmapped',
+      })
+      const unmappedResult = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_B.tokenIdentifier,
+        learningVoidId: unmappedFixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: unmappedFixture.seeded.scope.blueprintRevisionId,
+        objectiveId: unmappedFixture.objective._id,
+        submissionId: unmappedSub.submissionId,
+        attemptId: unmappedSub.attemptId,
+        assessmentOpportunityId: unmappedSub.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 1_000,
+        passed: true,
+      })
+      expect(unmappedResult).toMatchObject({
+        status: 'dispatched',
+        reviewClock: { status: 'excluded', reasonCode: 'unapproved_concept_mapping' },
+      })
+
+      const clocksB = await ctx.db
+        .query('learnReviewClocks')
+        .withIndex('by_userId', q => q.eq('userId', USER_B.tokenIdentifier))
+        .collect()
+      expect(clocksB).toHaveLength(0)
+    })
+  })
+
+  test('Today advisory FSRS lane subordinates strictly to Phase C checks, enrolled Phase C assignments, and retained obligations', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    enableFsrsClockFlags(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_UTC_MS)
+
+    // Also seed a due self_rated_recall flashcard clock to prove it never leaks into Today concept_assessment advisory lane
+    const { asUser, courseId, sectionId } = await seedCourseSectionWithCards(t, [
+      { term: 'Flashcard Self-Rated', definition: 'Must stay out of concept lane' },
+    ])
+    await t.mutation(internal.reviewItems.extractFromSection, {
+      userId: USER_A.tokenIdentifier,
+      courseId,
+      sectionId,
+    })
+
+    await t.run(async (ctx) => {
+      const cardItem = (await ctx.db
+        .query('reviewItems')
+        .withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier))
+        .first())!
+      await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'self_rated_recall',
+        target: { targetKind: 'review_item', reviewItemId: cardItem._id },
+        existingClockId: cardItem.reviewClockId,
+        originalQuality: 0,
+        performedAtUtcMs: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        canonicalEvidenceKey: 'today:flashcard:1',
+      })
+      const fixtureEnrolled = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier, {
+        conceptLabel: 'Enrolled Phase C Concept',
+        capabilityOperation: 'Enrolled capability',
+        keepPhaseCAssignment: true,
+      })
+      const fixtureFree = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier, {
+        conceptLabel: 'Advisory Free Concept',
+        capabilityOperation: 'Advisory free capability',
+        keepPhaseCAssignment: false,
+      })
+
+      const subEnrolled = await fixtureEnrolled.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        passed: false,
+        suffix: 'today-enrolled',
+      })
+      const subFree = await fixtureFree.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        passed: false,
+        suffix: 'today-free',
+      })
+
+      await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixtureEnrolled.concept._id,
+          capabilityId: fixtureEnrolled.capability._id,
+        },
+        grade: 1,
+        performedAtUtcMs: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        committedAtUtcMs: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        canonicalEvidenceKey: 'today:enrolled:1',
+        submissionId: subEnrolled.submissionId,
+      })
+      await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixtureFree.concept._id,
+          capabilityId: fixtureFree.capability._id,
+        },
+        grade: 1,
+        performedAtUtcMs: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        committedAtUtcMs: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        canonicalEvidenceKey: 'today:free:1',
+        submissionId: subFree.submissionId,
+      })
+
+      // 1. When Today has an admitted Phase C check -> entire advisory lane is subordinated
+      const subByAdmitted = await readTodayAdvisoryConceptReviewLane(ctx, USER_A.tokenIdentifier, {
+        serverNowUtcMs: BASE_UTC_MS,
+        hasAdmittedChecks: true,
+      })
+      expect(subByAdmitted).toEqual({
+        status: 'subordinated',
+        subordinatedTo: 'phase_c_admitted_check',
+        suppressedPhaseCAssignmentCount: 0,
+        items: [],
+      })
+
+      // 2. When Today has a retained obligation -> entire advisory lane is subordinated
+      const subByRetained = await readTodayAdvisoryConceptReviewLane(ctx, USER_A.tokenIdentifier, {
+        serverNowUtcMs: BASE_UTC_MS,
+        primaryToday: {
+          status: 'ready',
+          sessionId: fixtureFree.seeded.studySessionId,
+          sessionRevision: 1,
+          scheduledStartAt: BASE_UTC_MS,
+          scheduledEndAt: null,
+          timezone: 'UTC',
+          placementKind: 'retained_review',
+          objective: { id: fixtureFree.objective._id, title: 'Obj', capability: null, estimatedMinutes: 15 },
+          mastery: { state: 'independent', nextReviewAt: BASE_UTC_MS - 1_000 },
+          content: { id: fixtureFree.seeded.scope.contextPins.sessionContentId, revision: 1, assessmentRubricVersion: null },
+          plan: {
+            revisionId: fixtureFree.seeded.studyPlanRevisionId,
+            recordRevision: 1,
+            blueprintRevisionId: fixtureFree.seeded.scope.blueprintRevisionId,
+            blueprintRecordRevision: 1,
+          },
+          nextScheduledAt: BASE_UTC_MS + FSRS7_MS_PER_DAY,
+        },
+      })
+      expect(subByRetained).toEqual({
+        status: 'subordinated',
+        subordinatedTo: 'retained_obligation',
+        suppressedPhaseCAssignmentCount: 0,
+        items: [],
+      })
+
+      // 3. When no primary Phase C check or retained obligation blocks Today:
+      //    enrolled Phase C concept is STILL suppressed, while non-enrolled due concept surfaces as advisoryOnly!
+      const advisory = await readTodayAdvisoryConceptReviewLane(ctx, USER_A.tokenIdentifier, {
+        serverNowUtcMs: BASE_UTC_MS,
+      })
+      expect(advisory.status).toBe('advisory')
+      expect(advisory.subordinatedTo).toBeNull()
+      expect(advisory.suppressedPhaseCAssignmentCount).toBe(1)
+      expect(advisory.items).toHaveLength(1)
+      expect(advisory.items[0]).toMatchObject({
+        conceptId: fixtureFree.concept._id,
+        capabilityId: fixtureFree.capability._id,
+        conceptLabel: 'Advisory Free Concept',
+        advisoryOnly: true,
+        grantsMasteryCredit: false,
+      })
+      expect(advisory.items[0]!.retrievabilityAtNow).toBeGreaterThan(0)
+      expect(advisory.items[0]!.retrievabilityAtNow).toBeLessThan(1)
+    })
+
+    // End-to-end getToday surfaces advisoryConceptReviews with only the non-enrolled concept clock
+    const todayWhenEnabled = await asUser.query(api.learnV2Today.getToday, {})
+    expect(todayWhenEnabled).toHaveProperty('advisoryConceptReviews')
+    expect(todayWhenEnabled.advisoryConceptReviews).toMatchObject({
+      status: 'advisory',
+      subordinatedTo: null,
+      suppressedPhaseCAssignmentCount: 1,
+    })
+    expect(todayWhenEnabled.advisoryConceptReviews?.items).toHaveLength(1)
+    expect(todayWhenEnabled.advisoryConceptReviews?.items[0]?.conceptLabel).toBe('Advisory Free Concept')
+  })
+
+  test('compatible with post-rollback retention retraction and metadata-only personal export withholding digests', async () => {
+    const t = convexTest(schema, modules)
+    enableFsrsClockFlags(true)
+
+    await t.run(async (ctx) => {
+      const fixture = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier)
+      const sealed = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS,
+        passed: true,
+        suffix: 'ret-export-1',
+      })
+
+      const applied = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixture.concept._id,
+          capabilityId: fixture.capability._id,
+        },
+        grade: 3,
+        performedAtUtcMs: BASE_UTC_MS,
+        committedAtUtcMs: BASE_UTC_MS + 1_000,
+        canonicalEvidenceKey: 'ret-export:secret-key',
+        submissionId: sealed.submissionId,
+        attemptId: sealed.attemptId,
+        validityDigest: VALIDITY_DIGEST,
+      })
+
+      // Export projection withholds internal digests/canonical keys
+      const policy = (await ctx.db.get(applied.clock.policyId))!
+      const exportedPolicy = projectPhaseERow('learnReviewClockPolicies', policy)
+      expect(exportedPolicy).not.toHaveProperty('weightsDigest')
+      expect(exportedPolicy.policyVersion).toBe(LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION)
+
+      const exportedClock = projectPhaseERow('learnReviewClocks', applied.clock)
+      expect(exportedClock).not.toHaveProperty('lastCanonicalEvidenceKey')
+      expect(exportedClock.stability).toBe(applied.clock.stability)
+      expect(exportedClock.stabilityFast).toBe(applied.clock.stabilityFast)
+      expect(exportedClock.difficulty).toBe(applied.clock.difficulty)
+
+      const exportedEvent = projectPhaseERow('learnReviewClockEvents', applied.event)
+      expect(exportedEvent).not.toHaveProperty('canonicalEvidenceKey')
+      expect(exportedEvent).not.toHaveProperty('validityDigest')
+      expect(exportedEvent.mappedGrade).toBe(3)
+
+      // Simulate Phase E rollback (all flags OFF): response retention still retracts clock event
+      // via users.hasReviewClockRecords + learnResponses.hasPhaseEDependencies!
+      enableFsrsClockFlags(false)
+      const responseDoc = (await ctx.db.get(sealed.submissionId))!
+      expect(responseDoc.hasPhaseEDependencies).toBe(true)
+
+      const didWork = await invalidatePhaseEResponseBatch(
+        ctx,
+        USER_A.tokenIdentifier,
+        sealed.submissionId,
+        fixture.seeded.scope.learningVoidId,
+        'response_retention_purged',
+        BASE_UTC_MS + 5_000,
+      )
+      expect(didWork).toBe(true)
+
+      const retractedEvent = (await ctx.db.get(applied.event._id))!
+      expect(retractedEvent.status).toBe('retracted')
+      expect(retractedEvent.retractionReason).toBe('response_retention_purged')
+
+      // Deterministic ledger replay reconciles the clock cleanly after external retention retraction
+      const reconciled = await replayClockFromLedgerInTx(ctx, USER_A.tokenIdentifier, {
+        clockId: applied.clock._id,
+        now: BASE_UTC_MS + 6_000,
+      })
+      expect(reconciled.status).toBe('retracted')
+      expect(reconciled.clock.scheduleStatus).toBe('retracted')
+      expect(reconciled.clock.stability).toBeNull()
+    })
+  })
+
+  test('enforces strict #642 capability-off parity with 0 extra reads and 0 extra writes when fsrsReviewClock is false', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    enableFsrsClockFlags(false)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_UTC_MS)
+
+    const { asUser, courseId, sectionId } = await seedCourseSectionWithCards(t, [
+      { term: 'Parity Card', definition: 'Zero Phase E overhead' },
+    ])
+
+    // 1. extractFromSection with capability OFF creates zero review-clock docs and omits reviewEngine/dueAtUtcMs
+    const extracted = await t.mutation(internal.reviewItems.extractFromSection, {
+      userId: USER_A.tokenIdentifier,
+      courseId,
+      sectionId,
+    })
+    expect(extracted).toBe(1)
+
+    // 2. Post-commit dispatchers and Today advisory lane perform ZERO DB reads/writes when capability OFF
+    const throwingDb = new Proxy({}, {
+      get() {
+        throw new Error('Capability-off parity violated: unexpected ctx.db access!')
+      },
+    })
+    const throwingCtx = { db: throwingDb, scheduler: throwingDb } as unknown as MutationCtx
+
+    const postCommitMastery = await dispatchPhaseEMasteryAttemptPostCommit(throwingCtx, {
+      userId: USER_A.tokenIdentifier,
+      learningVoidId: 'void-id' as Id<'learningVoids'>,
+      blueprintRevisionId: 'bp-id' as Id<'learnBlueprintRevisions'>,
+      objectiveId: 'obj-id' as Id<'learnObjectives'>,
+      attemptId: 'att-id' as Id<'masteryAttempts'>,
+      acceptedAtUtcMs: BASE_UTC_MS,
+      scoreCommittedAtUtcMs: BASE_UTC_MS,
+      passed: true,
+    })
+    expect(postCommitMastery).toEqual({ status: 'disabled', dispatched: false })
+
+    const postCommitReview = await dispatchPhaseEReviewItemPostCommit(throwingCtx, {
+      userId: USER_A.tokenIdentifier,
+      reviewItemId: 'ri-id' as Id<'reviewItems'>,
+      quality: 4,
+      reviewedAtUtcMs: BASE_UTC_MS,
+    })
+    expect(postCommitReview).toEqual({ status: 'disabled', dispatched: false })
+
+    const advisoryOff = await readTodayAdvisoryConceptReviewLane(throwingCtx, USER_A.tokenIdentifier, {
+      serverNowUtcMs: BASE_UTC_MS,
+    })
+    expect(advisoryOff).toEqual({
+      status: 'empty',
+      subordinatedTo: null,
+      suppressedPhaseCAssignmentCount: 0,
+      items: [],
+    })
+
+    // 3. getToday omits advisoryConceptReviews when capability OFF
+    const today = await asUser.query(api.learnV2Today.getToday, {})
+    expect(today).not.toHaveProperty('advisoryConceptReviews')
+
+    // 4. reviewItems due queries & submitReview leave all review-clock tables completely empty
+    vi.setSystemTime(BASE_UTC_MS + FSRS7_MS_PER_DAY)
+    const due = await asUser.query(api.reviewItems.listDueForUser, {})
+    expect(due).toHaveLength(1)
+    await asUser.mutation(api.reviewItems.submitReview, {
+      reviewItemId: due[0]!._id,
+      quality: 4,
+    })
+
+    await t.run(async (ctx) => {
+      const [policies, clocks, events] = await Promise.all([
+        ctx.db.query('learnReviewClockPolicies').collect(),
+        ctx.db.query('learnReviewClocks').collect(),
+        ctx.db.query('learnReviewClockEvents').collect(),
+      ])
+      expect(policies).toHaveLength(0)
+      expect(clocks).toHaveLength(0)
+      expect(events).toHaveLength(0)
+
+      const user = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_A.tokenIdentifier))
+        .unique()
+      expect(user?.hasReviewClockRecords).toBeUndefined()
+    })
+  })
+})
