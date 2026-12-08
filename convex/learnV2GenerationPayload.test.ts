@@ -131,6 +131,7 @@ describe('Phase D9 learnV2GenerationPayload: policy, freezing, wire bounds, lowe
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
       phaseDAdmission: false,
       phaseDCanvasAdmission: false,
+      phaseEAdmission: false,
     })
   })
 

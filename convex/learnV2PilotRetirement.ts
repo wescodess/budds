@@ -20,6 +20,7 @@ import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasPilotExportTag } from './lib/learnV2PersonalExportCollections'
 import { isAnyPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 import { isAnyPhaseDTeachingEnabled } from './lib/learnV2LearnerBrief'
+import { HAS_PHASE_E_CAPABILITIES, isLearnPhaseECollection } from '../shared/learn-phase-e-capabilities'
 import { isLearnProgressionCollection } from '../shared/learn-v2-progression-storage-manifest'
 import { isLearnTeachingBriefCollection } from '../shared/learn-v2-teaching-storage-manifest'
 
@@ -59,7 +60,8 @@ const tables = Object.entries(retirementTablePolicy).flatMap(([table, policy]) =
 const inventoryTables = Object.entries(retirementTablePolicy)
   .filter(([table, policy]) => policy.kind !== 'authority'
     && (isAnyPhaseDProgressionEnabled() || !isLearnProgressionCollection(table))
-    && (isAnyPhaseDTeachingEnabled() || !isLearnTeachingBriefCollection(table)))
+    && (isAnyPhaseDTeachingEnabled() || !isLearnTeachingBriefCollection(table))
+    && (HAS_PHASE_E_CAPABILITIES || !isLearnPhaseECollection(table)))
   .map(([table]) => table as TableNames)
 inventoryTables.push('learnPilotRetirementRows')
 export const activationInventoryTables: readonly TableNames[] = inventoryTables
@@ -455,6 +457,7 @@ export const readActivationInventoryPage = internalMutation({
     const allowedPilotTable = table === 'learnPilotAccessLosses' || table === 'learnPilotCanvasManifestEvents'
       || (isAnyPhaseDProgressionEnabled() && isLearnProgressionCollection(table))
       || (isAnyPhaseDTeachingEnabled() && isLearnTeachingBriefCollection(table))
+      || (HAS_PHASE_E_CAPABILITIES && isLearnPhaseECollection(table))
       || /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Session|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = 0, rowsChecked = 0
     for (const entry of membershipPage?.page ?? []) {

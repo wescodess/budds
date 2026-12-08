@@ -1296,6 +1296,40 @@ learnClaimSupports [owner]
   sessionContentClaimId -> sessionContentClaims
   sourceExcerptId -> learnSourceExcerpts
   sourceSnapshotId -> learnSourceSnapshots
+learnConceptDependencies [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  contributionId -> learningThreadContributions
+  learningVoidId -> learningVoids
+  mappingId -> learnConceptMappings
+  objectiveId -> learnObjectives
+  observationLinkId -> learnConceptObservationLinks
+  sourceExcerptId -> learnSourceExcerpts
+  sourceSnapshotId -> learnSourceSnapshots
+  submissionId -> learnResponses
+  threadId -> learningThreads
+learnConceptMappingEvents [owner]
+  learningVoidId -> learningVoids
+  mappingId -> learnConceptMappings
+  supersededEventId -> learnConceptMappingEvents
+learnConceptMappings [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  cloneSourceMappingId -> learnConceptMappings
+  cloneSourceObjectiveId -> learnObjectives
+  contributionId -> learningThreadContributions
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  submissionId -> learnResponses
+  threadId -> learningThreads
+learnConceptObservationLinks [owner]
+  attemptId -> masteryAttempts
+  blueprintRevisionId -> learnBlueprintRevisions
+  caseId -> learnAssessmentCases
+  learningVoidId -> learningVoids
+  mappingId -> learnConceptMappings
+  objectiveId -> learnObjectives
+  scoringExecutionId -> learnScoringExecutions
+  submissionId -> learnResponses
+  threadId -> learningThreads
 learnEarnedObligations [owner]
   assessmentOpportunityId -> learnAssessmentOpportunities
   assignmentId -> learnMeasurementAssignments
@@ -1366,9 +1400,51 @@ learnLearnerBriefSnapshots [owner]
   sessionContentId -> sessionContent
   studyPlanRevisionId -> studyPlanRevisions
   studySessionId -> studySessions
+learnLearnerModelEvents [owner]
+  disputedObservationLinkId -> learnConceptObservationLinks
+  disputedSubmissionId -> learnResponses
+  withdrawnDisputeEventId -> learnLearnerModelEvents
 learnLifecycleReceipts [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   learningVoidId -> learningVoids
+learnMasteryLadderAuditSlots [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  firstCheckOpportunityId -> learnAssessmentOpportunities
+  independentBasisAttemptIds -> masteryAttempts
+  ladderRecordId -> learnMasteryLadderRecords
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  outcomeAttemptId -> masteryAttempts
+  outcomeSubmissionId -> learnResponses
+learnMasteryLadderDecisions [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  attemptId -> masteryAttempts
+  blueprintRevisionId -> learnBlueprintRevisions
+  caseId -> learnAssessmentCases
+  ladderRecordId -> learnMasteryLadderRecords
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  submissionId -> learnResponses
+learnMasteryLadderDependencies [owner]
+  assessmentOpportunityId -> learnAssessmentOpportunities
+  attemptId -> masteryAttempts
+  caseId -> learnAssessmentCases
+  ladderRecordId -> learnMasteryLadderRecords
+  learningVoidId -> learningVoids
+  sourceExcerptId -> learnSourceExcerpts
+  sourceSnapshotId -> learnSourceSnapshots
+  submissionId -> learnResponses
+learnMasteryLadderRecords [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  independentBasis.attemptId -> masteryAttempts
+  independentBasis.caseId -> learnAssessmentCases
+  independentBasis.submissionId -> learnResponses
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  practisingEvidenceSubmissionId -> learnResponses
+  retainedBasis.attemptId -> masteryAttempts
+  retainedBasis.caseId -> learnAssessmentCases
+  retainedBasis.submissionId -> learnResponses
 learnMasteryScoringRateEvents [owner]
   jobId -> learnJobs
 learnMeasurementAssignments [owner]
@@ -1565,6 +1641,7 @@ learnObjectiveSources [owner]
 learnObjectives [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   milestoneId -> learnMilestones
+  sourceClonedFromObjectiveId -> learnObjectives
 learnPilotAccessLosses [owner]
   learningVoidId -> learningVoids
 learnPilotCanvasManifestEvents [owner]
@@ -1712,6 +1789,13 @@ learnResponses [owner]
   receiptId -> learnResponseCommandReceipts
   responseSlotId -> learnResponseSlots
   threadId -> learningThreads
+learnReviewClockEvents [owner]
+  attemptId -> masteryAttempts
+  clockId -> learnReviewClocks
+  reviewItemId -> reviewItems
+  submissionId -> learnResponses
+learnReviewClocks [owner]
+  reviewItemId -> reviewItems
 learnRevisionHandoffReceipts [owner]
   learningVoidId -> learningVoids
   nextBlueprintRevisionId -> learnBlueprintRevisions
@@ -1915,6 +1999,7 @@ reminderPolicies [owner]
 reviewItems [owner]
   courseId -> courses
   flashcardRoomCardId -> flashcardRoomCards
+  reviewClockId -> learnReviewClocks
   sectionId -> courseSections
   sourceVersionId -> flashcardRoomVersions
 searchQuotaBuckets [owner]

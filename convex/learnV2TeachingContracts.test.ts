@@ -452,6 +452,7 @@ describe('Phase D3 default-off gates, epoch registry, and schema/manifest index 
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
       phaseDAdmission: false,
       phaseDCanvasAdmission: false,
+      phaseEAdmission: false,
     })
     expect(isPhaseDTeachingEnabled('today')).toBe(false)
     expect(isPhaseDTeachingEnabled('canvas')).toBe(false)
