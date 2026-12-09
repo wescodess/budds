@@ -809,9 +809,14 @@ async function collectVerifiedSealedMetadataInTx(
   ctx: ReadCtx,
   userId: string,
   targetKey: string,
+  approvedOpportunityTargetKeys: ReadonlySet<string>,
   ladderRecord: Doc<'learnMasteryLadderRecords'> | null,
   scannedOpportunities: readonly Doc<'learnAssessmentOpportunities'>[],
 ): Promise<VerifiedSealedSubmissionMeta[]> {
+  if (approvedOpportunityTargetKeys.size === 0) {
+    return []
+  }
+
   const candidateSubmissionIds = new Set<Id<'learnResponses'>>()
   const heldOutSubmissionIds = new Set<string>()
   const passingSubmissionIds = new Set<string>()
@@ -860,7 +865,7 @@ async function collectVerifiedSealedMetadataInTx(
       heldOutSubmissionIds.add(String(link.submissionId))
       continue
     }
-    if (link.status === 'invalidated' || link.status === 'withdrawn') continue
+    if (link.status !== 'admitted' || link.invalidatedAt !== undefined) continue
     candidateSubmissionIds.add(link.submissionId)
     if (link.passed === true) passingSubmissionIds.add(String(link.submissionId))
   }
@@ -897,6 +902,20 @@ async function collectVerifiedSealedMetadataInTx(
       || opportunity.evidenceStatus !== 'available'
       || !SEALED_OPPORTUNITY_PHASES.has(opportunity.phase)
     ) {
+      continue
+    }
+
+    // Strict approved-target & scope alignment: neither observation links, fallback ladder
+    // records, nor scanned opportunities may surface non-approved or out-of-scope Void work.
+    if (
+      opportunity.learningVoidId !== response.learningVoidId
+      || opportunity.blueprintRevisionId !== response.blueprintRevisionId
+      || opportunity.objectiveId !== response.objectiveId
+    ) {
+      continue
+    }
+    const opportunityTargetKey = `${String(opportunity.learningVoidId)}:${String(opportunity.blueprintRevisionId)}:${String(opportunity.objectiveId)}`
+    if (!approvedOpportunityTargetKeys.has(opportunityTargetKey)) {
       continue
     }
 
@@ -1298,6 +1317,7 @@ async function computeConceptProofDetailCoreInTx(
       ctx,
       userId,
       targetKey,
+      approvedOpportunityTargetKeys,
       ladderRecord,
       approvedScannedOpportunities,
     )

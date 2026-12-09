@@ -34,6 +34,7 @@ import {
   approveConceptMappingInTx,
   buildConceptTargetKey,
   createOrUpdateConceptInTx,
+  disputeConceptMappingInTx,
   proposeConceptMappingInTx,
 } from './lib/learnConceptIdentity'
 import {
@@ -2823,9 +2824,9 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
   })
 
   // ==========================================================================
-  // 16. [Round 2 P1] Sealed work on suggested or cross-void disputed mappings MUST NOT leak into Proof
+  // 16. [Round 2 & 3 P1] Sealed work on suggested or cross-void disputed mappings (including observation links & fallback ladder) MUST NOT leak into Proof
   // ==========================================================================
-  test('[Round 2 P1] excludes sealed work from suggested and cross-void disputed mappings when no check is open', async () => {
+  test('[Round 2 & 3 P1] excludes sealed work from suggested and cross-void disputed mappings across scannedOpportunities, learnConceptObservationLinks, and fallback ladderRecord', async () => {
     enableAllPhaseEFlags()
     const t = convexTest(schema, modules)
 
@@ -2880,7 +2881,7 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
         },
       })
 
-      // Seed Void C with a `disputed` mapping to the SAME (conceptId, capabilityId) and a sealed later check
+      // Seed Void C with an APPROVED mapping that records an observation link, then gets DISPUTED via disputeConceptMappingInTx
       const folderCId = await ctx.db.insert('folders', { userId: OWNER_A, name: 'Void C Disputed', documentCount: 0 })
       const voidC = await ctx.db.insert('learningVoids', {
         userId: OWNER_A,
@@ -2945,9 +2946,9 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
         createdAt: NOW - 10 * DAY,
         updatedAt: NOW - 10 * DAY,
       })
-      await ctx.db.insert('learnConceptMappings', {
-        userId: OWNER_A,
-        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+
+      const mappingC = await approveConceptMappingInTx(ctx, OWNER_A, {
+        mode: 'direct',
         subjectKind: 'blueprint_objective',
         subjectKey: `objective:${objCId}`,
         subjectRevision: 1,
@@ -2956,27 +2957,22 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
         blueprintRevisionId: bpRevCId,
         objectiveId: objCId,
         conceptId: a.conceptId,
-        conceptRevision: 1,
         capabilityId: a.capabilityId,
-        capabilityDemandDigest: capDoc.demandDigest,
         relation: 'exact',
-        state: 'disputed',
-        authority: 'learner_dispute',
-        mappingRevision: 1,
-        mappingEpoch: 1,
-        lastEventSequence: 1,
         coveredCriterionKeys: ['boundary', 'conservation'],
-        createdAt: NOW - 10 * DAY,
-        updatedAt: NOW - 10 * DAY,
+        equivalenceBasis: 'Cross-void mapping prior to dispute.',
+        idempotencyKey: 'r3-approve-void-c',
+        now: NOW - 10 * DAY,
       })
 
-      // Helper to seed a sealed check directly on Void B or Void C
+      // Helper to seed a sealed check directly on Void B or Void C (returning ids for observation links)
       const seedCrossVoidSealed = async (
         key: string,
         targetVoidId: Id<'learningVoids'>,
         targetBpRevId: Id<'learnBlueprintRevisions'>,
         targetObjId: Id<'learnObjectives'>,
         text: string,
+        acceptedAt: number,
       ) => {
         const docId = await ctx.db.insert('documents', {
           userId: OWNER_A,
@@ -3028,7 +3024,6 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
           rubricDigest: 'rubric-digest',
           supportManifestDigest: 'support-hash',
         }
-        const acceptedAt = NOW - 2 * DAY
         const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
           ...a.measurement.base,
           ...a.measurement.scope,
@@ -3131,17 +3126,133 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
           },
           createdAt: acceptedAt,
         })
+        const scoreJobId = await ctx.db.insert('learnJobs', {
+          userId: OWNER_A,
+          learningVoidId: targetVoidId,
+          type: 'score_check',
+          status: 'succeeded',
+          revision: 1,
+          idempotencyKey: `job-${key}`,
+        })
+        const scoringExecutionId = await ctx.db.insert('learnScoringExecutions', {
+          ...a.measurement.base,
+          learningVoidId: targetVoidId,
+          blueprintRevisionId: targetBpRevId,
+          objectiveId: targetObjId,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: 'assessment.v1',
+          assessmentContractDigest: 'assessment-digest',
+          depth: 'working',
+          evidenceStatus: 'available',
+          assessmentOpportunityId: oppId,
+          submissionId: subId,
+          jobId: scoreJobId,
+          dispatchOrdinal: 1,
+          leaseIdentityHash: `lease-${key}`,
+          dispatchedAt: acceptedAt,
+          responseDigest: DIGEST_B,
+          assessmentPins: pins,
+          scoringBinding: a.measurement.scoringBinding,
+          frozenConfiguration: { digest: 'config-digest', snapshot: STORAGE_CANARIES.configuration },
+          requestDigest: 'request-hash',
+          requestBytes: 128,
+          transportSettingsDigest: 'transport-hash',
+          observedIdentity: {
+            status: 'verified',
+            requestedScorerModel: 'fixture-model',
+            returnedScorerModel: 'fixture-model',
+            generationId: null,
+            servingProvider: null,
+            upstreamRequestId: null,
+            endpoint: null,
+            revision: null,
+            fingerprint: null,
+            observationSource: 'fixture',
+            observationVersion: 'observation.v1',
+            observedAt: acceptedAt + 100,
+          },
+          outcome: 'validated',
+          verdict: {
+            criterionResults: [{ key: 'boundary', awarded: true }],
+            misconceptionTags: [],
+            scorePercent: 92,
+            verdictDigest: DIGEST_A,
+            responseDigest: DIGEST_B,
+          },
+          usage: null,
+          integrityResult: 'verified',
+        })
+        return { caseId, oppId, subId, scoringExecutionId }
       }
 
-      await seedCrossVoidSealed('r2-suggested-b', voidB, bpRevBId, objBId, 'SUGGESTED_VOID_B_SHOULD_NOT_LEAK')
-      await seedCrossVoidSealed('r2-disputed-c', voidC, bpRevCId, objCId, 'DISPUTED_VOID_C_SHOULD_NOT_LEAK')
+      await seedCrossVoidSealed('r2-suggested-b', voidB, bpRevBId, objBId, 'SUGGESTED_VOID_B_SHOULD_NOT_LEAK', NOW - 3 * DAY)
+
+      // Seed TWO sealed checks on Void C:
+      // 1) Recorded as a knowledge observation link, then disputed via disputeConceptMappingInTx (link status -> 'disputed')
+      const disputedC1 = await seedCrossVoidSealed('r3-disputed-c1', voidC, bpRevCId, objCId, 'DISPUTED_LINK_VOID_C_SHOULD_NOT_LEAK', NOW - 4 * DAY)
+      await recordKnowledgeObservationInTx(ctx, OWNER_A, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: mappingC.mappingId,
+        submissionId: disputedC1.subId,
+        scoringExecutionId: disputedC1.scoringExecutionId,
+        caseId: disputedC1.caseId,
+        learningVoidId: voidC,
+        componentKey: 'comp-1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW - 4 * DAY,
+      })
+
+      await disputeConceptMappingInTx(ctx, OWNER_A, {
+        mappingId: mappingC.mappingId,
+        expectedMappingRevision: mappingC.mappingRevision,
+        reasonCode: 'mapping_disputed',
+        idempotencyKey: 'r3-dispute-void-c',
+        now: NOW - 3 * DAY,
+      })
+
+      // 2) Simulate an in-flight 'admitted' observation link still pointing at Void C's disputed mapping!
+      const disputedC2 = await seedCrossVoidSealed('r3-inflight-c2', voidC, bpRevCId, objCId, 'INFLIGHT_ADMITTED_LINK_VOID_C_SHOULD_NOT_LEAK', NOW - 2 * DAY)
+      await ctx.db.insert('learnConceptObservationLinks', {
+        userId: OWNER_A,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        conceptId: a.conceptId,
+        conceptRevision: 1,
+        capabilityId: a.capabilityId,
+        capabilityDemandDigest: capDoc.demandDigest,
+        targetKey: a.targetKey,
+        mappingId: mappingC.mappingId,
+        mappingRevision: 2,
+        mappingEpoch: 1,
+        useKind: 'knowledge',
+        status: 'admitted',
+        learningVoidId: voidC,
+        blueprintRevisionId: bpRevCId,
+        objectiveId: objCId,
+        submissionId: disputedC2.subId,
+        scoringExecutionId: disputedC2.scoringExecutionId,
+        caseId: disputedC2.caseId,
+        componentKey: 'comp-1',
+        componentRosterSize: 1,
+        passed: true,
+        heldOutMeasurement: false,
+        acceptedAt: NOW - 2 * DAY,
+        availableAt: NOW - 2 * DAY,
+        knowledgeResetEpoch: 0,
+        supportResetEpoch: 0,
+        createdAt: NOW - 2 * DAY,
+      })
 
       return { ownerA: a }
     })
 
     const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
-    // Query scoped to Void A: NO check is open anywhere, yet Void B (suggested) & Void C (disputed)
-    // sealed checks MUST NOT appear in coldWork, laterWork, or verdictIntactSummary!
+    // Query scoped to Void A: NO check is open anywhere, yet Void B (suggested), Void C (disputed link),
+    // and Void C (in-flight admitted link on disputed mapping) MUST NOT appear in coldWork, laterWork, or verdictIntactSummary!
     const detailVoidA = conceptProofDetailPayloadSchema.parse(
       await asA.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
         conceptId: ownerA.conceptId,
@@ -3156,6 +3267,40 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
     expect(detailVoidA.proofComparison.laterWork).toBeNull()
     expect(detailVoidA.proofComparison.verdictIntactSummary?.laterVerdict).toBeNull()
     expect(JSON.stringify(detailVoidA)).not.toContain('SUGGESTED_VOID_B_SHOULD_NOT_LEAK')
-    expect(JSON.stringify(detailVoidA)).not.toContain('DISPUTED_VOID_C_SHOULD_NOT_LEAK')
+    expect(JSON.stringify(detailVoidA)).not.toContain('DISPUTED_LINK_VOID_C_SHOULD_NOT_LEAK')
+    expect(JSON.stringify(detailVoidA)).not.toContain('INFLIGHT_ADMITTED_LINK_VOID_C_SHOULD_NOT_LEAK')
+
+    // Also verify a concept with ONLY a `suggested` mapping (zero approved mappings) and a fallback ladderRecord
+    // returns zero coldWork, laterWork, and verdictIntactSummary!
+    const tSuggestedOnly = convexTest(schema, modules)
+    const suggestedOwner = await tSuggestedOnly.run(async (ctx) => {
+      const s = await seedOwnerBase(ctx, OWNER_A, epoch, { approveMapping: false })
+      const cold = await seedSealedInstructionalCheck(ctx, s, OWNER_A, {
+        key: 'r3-suggested-only-cold',
+        kind: 'calibration',
+        acceptedAt: NOW - 6 * DAY,
+        phase: 'scored_fail',
+        responseText: 'SUGGESTED_ONLY_LADDER_SHOULD_NOT_LEAK',
+      })
+      await seedLadderRecord(ctx, s, OWNER_A, {
+        rung: 'practising',
+        practisingEvidenceSubmissionId: cold.submissionId,
+        practisingAtUtcMs: NOW - 6 * DAY,
+      })
+      return s
+    })
+    const suggestedDetail = conceptProofDetailPayloadSchema.parse(
+      await tSuggestedOnly.withIdentity({ tokenIdentifier: OWNER_A }).query(
+        api.learnV2HowYoureLearning.getConceptProofDetail,
+        {
+          conceptId: suggestedOwner.conceptId,
+          capabilityId: suggestedOwner.capabilityId,
+        },
+      ),
+    )
+    expect(suggestedDetail.proofComparison.coldWork).toBeNull()
+    expect(suggestedDetail.proofComparison.laterWork).toBeNull()
+    expect(suggestedDetail.proofComparison.verdictIntactSummary).toBeNull()
+    expect(JSON.stringify(suggestedDetail)).not.toContain('SUGGESTED_ONLY_LADDER_SHOULD_NOT_LEAK')
   })
 })
