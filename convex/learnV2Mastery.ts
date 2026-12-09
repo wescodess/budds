@@ -2317,7 +2317,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
         metadata: { masteryState: outcome?.state ?? previousState, ...(response.assistanceSnapshot.state === 'unknown' ? {} : { assistanceLevel: response.assistanceSnapshot.answerRevealedAt !== null ? 'reveal' as const
           : response.assistanceSnapshot.state === 'assisted' ? 'hint' as const : 'none' as const }) } })
     }
-    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.masteryLadder) {
+    if (HAS_PHASE_E_CAPABILITIES && (LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock || LEARN_PHASE_E_CAPABILITIES.masteryLadder)) {
       await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
         userId: args.tokenIdentifier,
         learningVoidId: response.learningVoidId,
@@ -2334,6 +2334,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
         acceptedAtUtcMs: response.acceptedAt,
         scoreCommittedAtUtcMs: now,
         passed: opportunityPassed,
+        timezone: attemptTimezone,
       })
     }
     return attemptId
@@ -3764,7 +3765,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         now,
       })
     }
-    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.masteryLadder) {
+    if (HAS_PHASE_E_CAPABILITIES && (LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock || LEARN_PHASE_E_CAPABILITIES.masteryLadder)) {
       await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
         userId: args.tokenIdentifier,
         learningVoidId: response.learningVoidId,
@@ -3781,6 +3782,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         acceptedAtUtcMs: response.acceptedAt,
         scoreCommittedAtUtcMs: now,
         passed: txOpportunityPassed,
+        timezone: attemptTimezone,
       })
     }
     return { kind: 'committed' as const, attemptId }
