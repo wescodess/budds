@@ -4,6 +4,7 @@ import {
   internalMutation,
   internalQuery,
   pilotInternalMutation,
+  pilotInternalQuery,
   query,
   type MutationCtx,
   type QueryCtx,
@@ -628,7 +629,7 @@ export async function drainPhaseGReservationsForAccountDeletion(
  * live Void/Blueprint/`folder_only` authority, and open-assessment gating
  * before any external discovery stage runs.
  */
-export const prepareDiscoveryContext = internalQuery({
+export const prepareDiscoveryContext = pilotInternalQuery({
   args: {
     tokenIdentifier: v.string(),
     learningVoidId: v.id('learningVoids'),
@@ -647,6 +648,15 @@ export const prepareDiscoveryContext = internalQuery({
         existingAcceptedExcludeUrls: [] as string[],
       }
     }
+
+    await assertInternalPilotGenerationAllowed(
+      ctx,
+      [
+        { table: 'learningVoids', id: args.learningVoidId },
+        { table: 'learnBlueprintRevisions', id: args.blueprintRevisionId },
+      ],
+      args.tokenIdentifier,
+    )
 
     assertPositiveRevision(args.expectedVoidRevision, 'Learning Void revision')
     assertPositiveRevision(args.expectedBlueprintRecordRevision, 'Blueprint record revision')
@@ -822,7 +832,7 @@ export const prepareDiscoveryContext = internalQuery({
  * Blueprint revisions and `sourcePolicy !== 'folder_only'`, and open-assessment
  * gating immediately before returning candidates or T2 fallback.
  */
-export const verifyDiscoveryDeliveryAuthority = internalQuery({
+export const verifyDiscoveryDeliveryAuthority = pilotInternalQuery({
   args: {
     tokenIdentifier: v.string(),
     learningVoidId: v.id('learningVoids'),
@@ -836,6 +846,14 @@ export const verifyDiscoveryDeliveryAuthority = internalQuery({
     if (!isLedgerEnabled() || !LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall) {
       return { admitted: false as const, reason: 'phase_g_disabled' as const }
     }
+    await assertInternalPilotGenerationAllowed(
+      ctx,
+      [
+        { table: 'learningVoids', id: args.learningVoidId },
+        { table: 'learnBlueprintRevisions', id: args.blueprintRevisionId },
+      ],
+      args.tokenIdentifier,
+    )
     if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
       return { admitted: false as const, reason: 'account_deletion_active' as const }
     }
@@ -876,7 +894,7 @@ export const verifyDiscoveryDeliveryAuthority = internalQuery({
  * Commits both the provider accounting window allowance AND the shared USD 25/mo
  * UTC spend month ceiling before emitting a single-use permit for egress.
  */
-export const reserveAndSealDispatchPermit = internalMutation({
+export const reserveAndSealDispatchPermit = pilotInternalMutation({
   args: {
     tokenIdentifier: v.string(),
     learningVoidId: v.optional(v.id('learningVoids')),
@@ -916,6 +934,15 @@ export const reserveAndSealDispatchPermit = internalMutation({
     const blueprintRevisionId = args.blueprintRevisionId
     const expectedVoidRevision = args.expectedVoidRevision
     const expectedBlueprintRecordRevision = args.expectedBlueprintRecordRevision
+
+    await assertInternalPilotGenerationAllowed(
+      ctx,
+      [
+        { table: 'learningVoids', id: learningVoidId },
+        { table: 'learnBlueprintRevisions', id: blueprintRevisionId },
+      ],
+      args.tokenIdentifier,
+    )
 
     assertPositiveRevision(expectedVoidRevision, 'Learning Void revision')
     assertPositiveRevision(expectedBlueprintRecordRevision, 'Blueprint record revision')
@@ -1460,7 +1487,7 @@ export const markPermitDispatched = pilotInternalMutation({
  * - `definitive_no_charge`: releases heldMicroUsd back to both periods without charging.
  * - `ambiguous_timeout` / `malformed_reply`: RETAINS FULL maxChargeMicroUsd hold until reconciled!
  */
-export const settleReservation = internalMutation({
+export const settleReservation = pilotInternalMutation({
   args: {
     tokenIdentifier: v.string(),
     reservationId: v.id('phaseGSearchReservations'),
@@ -1480,7 +1507,15 @@ export const settleReservation = internalMutation({
   },
   handler: async (ctx, args) => {
     // #482 Item 7 & Learn Standard #2: already-started reservations remain
-    // settleable under their original rules even if Phase G is rolled back.
+    // settleable under their original rules even if Phase G is rolled back;
+    // when off, preserve the exact dev lookup path with zero extra pilot reads.
+    if (isLedgerEnabled()) {
+      await assertInternalPilotGenerationAllowed(
+        ctx,
+        [{ table: 'phaseGSearchReservations', id: args.reservationId }],
+        args.tokenIdentifier,
+      )
+    }
     if (!args.settlementIdempotencyKey.trim() || args.settlementIdempotencyKey.length > 128) {
       throw new Error('Invalid settlement idempotency key')
     }
@@ -1767,7 +1802,7 @@ export const settleReservation = internalMutation({
  * provider accounting window, and product UTC spend month (ADR-0014).
  * Works across month rollovers and after owner account deletion.
  */
-export const reconcileAmbiguousHold = internalMutation({
+export const reconcileAmbiguousHold = pilotInternalMutation({
   args: {
     reservationId: v.id('phaseGSearchReservations'),
     reconciliationIdempotencyKey: v.string(),
@@ -1781,7 +1816,13 @@ export const reconcileAmbiguousHold = internalMutation({
   },
   handler: async (ctx, args) => {
     // #482 Item 7 & Learn Standard #2: stored ambiguous holds remain reconcilable
-    // across rollbacks and after owner deletion.
+    // across rollbacks and after owner deletion; enforce pilot guard only when enabled.
+    if (isLedgerEnabled()) {
+      await assertInternalPilotGenerationAllowed(
+        ctx,
+        [{ table: 'phaseGSearchReservations', id: args.reservationId }],
+      )
+    }
     if (!args.reconciliationIdempotencyKey.trim() || args.reconciliationIdempotencyKey.length > 128) {
       throw new Error('Invalid reconciliation idempotency key')
     }
@@ -1867,14 +1908,19 @@ export const reconcileAmbiguousHold = internalMutation({
       }
     }
 
-    const wasAmbiguous = reservation.status === 'ambiguous_hold'
+    const wasDispatched = reservation.dispatchState === 'dispatched' || reservation.dispatchedAt !== undefined
+    const wasExpiryQuarantined = reservation.status === 'ambiguous_hold'
+      && !wasDispatched
+      && (reservation.outcomeCode === 'expiry_ledger_integrity_error' || reservation.outcomeCode === 'expiry_permit_already_used')
+    const decrementsUnresolved = reservation.status === 'ambiguous_hold' && !wasExpiryQuarantined
     const charged = args.confirmedChargeMicroUsd > 0
+    const releaseUndispatched = wasExpiryQuarantined && !charged
 
     if (billedMonthKey === reservation.productMonthKey) {
       await ctx.db.patch(budgetPeriod._id, {
         reservedMicroUsd: budgetPeriod.reservedMicroUsd - reservation.heldMicroUsd,
         consumedMicroUsd: budgetPeriod.consumedMicroUsd + args.confirmedChargeMicroUsd,
-        unresolvedHoldCount: wasAmbiguous ? Math.max(0, budgetPeriod.unresolvedHoldCount - 1) : budgetPeriod.unresolvedHoldCount,
+        unresolvedHoldCount: decrementsUnresolved ? Math.max(0, budgetPeriod.unresolvedHoldCount - 1) : budgetPeriod.unresolvedHoldCount,
         revision: budgetPeriod.revision + 1,
         updatedAt: now,
       })
@@ -1882,7 +1928,7 @@ export const reconcileAmbiguousHold = internalMutation({
     else {
       await ctx.db.patch(budgetPeriod._id, {
         reservedMicroUsd: budgetPeriod.reservedMicroUsd - reservation.heldMicroUsd,
-        unresolvedHoldCount: wasAmbiguous ? Math.max(0, budgetPeriod.unresolvedHoldCount - 1) : budgetPeriod.unresolvedHoldCount,
+        unresolvedHoldCount: decrementsUnresolved ? Math.max(0, budgetPeriod.unresolvedHoldCount - 1) : budgetPeriod.unresolvedHoldCount,
         revision: budgetPeriod.revision + 1,
         updatedAt: now,
       })
@@ -1895,18 +1941,24 @@ export const reconcileAmbiguousHold = internalMutation({
         })
       }
     }
-    // #482 Item 5: always increment consumedRequests on a reconciled dispatched call.
+    // #482 Item 5 / ADR-0014: increment consumedRequests on reconciled dispatched calls,
+    // while releasing quarantined undispatched holds without inflating consumedRequests
+    // or decrementing unrelated unresolved holds.
     await ctx.db.patch(providerWindow._id, {
       reservedRequests: providerWindow.reservedRequests - 1,
-      consumedRequests: providerWindow.consumedRequests + 1,
+      consumedRequests: releaseUndispatched ? providerWindow.consumedRequests : providerWindow.consumedRequests + 1,
       reservedMicroUsd: providerWindow.reservedMicroUsd - reservation.heldMicroUsd,
       consumedMicroUsd: providerWindow.consumedMicroUsd + args.confirmedChargeMicroUsd,
-      unresolvedHoldCount: wasAmbiguous ? Math.max(0, providerWindow.unresolvedHoldCount - 1) : providerWindow.unresolvedHoldCount,
+      unresolvedHoldCount: decrementsUnresolved ? Math.max(0, providerWindow.unresolvedHoldCount - 1) : providerWindow.unresolvedHoldCount,
       revision: providerWindow.revision + 1,
       updatedAt: now,
     })
 
-    const finalStatus = charged ? 'settled_charged' as const : 'settled_no_charge' as const
+    const finalStatus = releaseUndispatched
+      ? 'released_undispatched' as const
+      : charged
+        ? 'settled_charged' as const
+        : 'settled_no_charge' as const
     await ctx.db.patch(reservation._id, {
       status: finalStatus,
       heldMicroUsd: 0,
@@ -1914,7 +1966,12 @@ export const reconcileAmbiguousHold = internalMutation({
       reconciliationRequired: false,
       reconciliationKeyHash,
       reconciliationEvidenceDigest: evidenceDigest,
-      outcomeCode: charged ? 'reconciled_charged' : 'reconciled_no_charge',
+      ...(releaseUndispatched ? { productDayKey: undefined, voidScopeKey: undefined } : {}),
+      outcomeCode: releaseUndispatched
+        ? 'reconciled_released_undispatched'
+        : charged
+          ? 'reconciled_charged'
+          : 'reconciled_no_charge',
       settledAt: now,
       updatedAt: now,
       revision: reservation.revision + 1,
@@ -1944,7 +2001,7 @@ export const reconcileAmbiguousHold = internalMutation({
  * Cancels an UNDISPATCHED reservation and releases its hold.
  * Strictly refuses to release any dispatched or ambiguous reservation (ADR-0014).
  */
-export const cancelUndispatchedReservation = internalMutation({
+export const cancelUndispatchedReservation = pilotInternalMutation({
   args: {
     tokenIdentifier: v.string(),
     reservationId: v.id('phaseGSearchReservations'),
@@ -1953,6 +2010,13 @@ export const cancelUndispatchedReservation = internalMutation({
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
+    if (isLedgerEnabled()) {
+      await assertInternalPilotGenerationAllowed(
+        ctx,
+        [{ table: 'phaseGSearchReservations', id: args.reservationId }],
+        args.tokenIdentifier,
+      )
+    }
     const reservation = await ctx.db.get(args.reservationId)
     if (!reservation || reservation.userId !== args.tokenIdentifier) {
       throw new Error('Phase G reservation not found')
@@ -2022,7 +2086,16 @@ export const expireUndispatchedReservations = internalMutation({
 
     let released = 0
     for (const row of expired) {
-      if (row.permitUsedAt !== undefined) continue
+      if (row.permitUsedAt !== undefined) {
+        await ctx.db.patch(row._id, {
+          status: 'ambiguous_hold',
+          reconciliationRequired: true,
+          outcomeCode: 'expiry_permit_already_used',
+          updatedAt: now,
+          revision: row.revision + 1,
+        })
+        continue
+      }
       const [budgetPeriod, providerWindow] = await Promise.all([
         ctx.db.get(row.budgetPeriodId),
         ctx.db.get(row.providerWindowId),

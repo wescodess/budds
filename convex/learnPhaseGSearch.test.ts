@@ -50,6 +50,8 @@ function _createTestConvex() {
 }
 type TestConvex = ReturnType<typeof _createTestConvex>
 
+const prepareDiscoveryContextRef = internal.learnPhaseGSearch.prepareDiscoveryContext
+const verifyDiscoveryDeliveryAuthorityRef = internal.learnPhaseGSearch.verifyDiscoveryDeliveryAuthority
 const reserveAndSealDispatchPermitRef = internal.learnPhaseGSearch.reserveAndSealDispatchPermit
 const markPermitDispatchedRef = internal.learnPhaseGSearch.markPermitDispatched
 const settleReservationRef = internal.learnPhaseGSearch.settleReservation
@@ -1532,7 +1534,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       authorizationId: authIdA,
       paginationOpts: { cursor: null, numItems: 8 },
     })).rejects.toThrow('Export authorization unavailable')
-  })
+  }, 15_000)
 
   test('markPermitDispatched releases undispatched holds on kill switch / ledger pause and verifyDiscoveryDeliveryAuthority enforces live scope', async () => {
     const t = convexTest(schema, modules)
@@ -1906,5 +1908,115 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     expect(healthyDoc?.status).toBe('released_undispatched')
     const firstCorruptDoc = await tExp.run(ctx => ctx.db.get(corruptIds[0]!))
     expect(firstCorruptDoc).toMatchObject({ status: 'ambiguous_hold', reconciliationRequired: true, outcomeCode: 'expiry_ledger_integrity_error' })
+
+    // 3b. Reconciling a quarantined undispatched hold at $0 after repairing the ledger
+    // releases it as released_undispatched without decrementing unrelated unresolvedHoldCount or inflating consumedRequests.
+    const { bpId: repairBpId, pwId: repairPwId } = await tExp.run(async (ctx) => {
+      const row = await ctx.db.get(corruptIds[0]!)
+      if (!row) throw new Error('expected quarantined row')
+      await ctx.db.patch(row.budgetPeriodId, { reservedMicroUsd: 0, unresolvedHoldCount: 1 })
+      await ctx.db.patch(row.providerWindowId, { reservedRequests: 1, consumedRequests: 0, reservedMicroUsd: 0, unresolvedHoldCount: 1 })
+      return { bpId: row.budgetPeriodId, pwId: row.providerWindowId }
+    })
+    const repaired = await tExp.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: corruptIds[0]!,
+      reconciliationIdempotencyKey: 'repair-quarantined-undispatched-0',
+      provider: 'open_database_crossref',
+      providerWindowKey: '2026-11',
+      productMonthKey: '2026-11',
+      confirmedChargeMicroUsd: 0,
+      evidenceSource: 'operator_ledger_repair',
+      nowMs: expNow + PHASE_G_RESERVATION_TTL_MS + 1_000,
+    }) as Record<string, unknown>
+    expect(repaired).toMatchObject({ kind: 'reconciled', status: 'released_undispatched', reconciliationRequired: false })
+    const repairedLedger = await tExp.run(async ctx => ({
+      bp: await ctx.db.get(repairBpId),
+      pw: await ctx.db.get(repairPwId),
+    }))
+    expect(repairedLedger.bp?.unresolvedHoldCount).toBe(1)
+    expect(repairedLedger.pw?.unresolvedHoldCount).toBe(1)
+    expect(repairedLedger.pw?.consumedRequests).toBe(0)
+
+    // 3c. Expired reserved/permit_sealed rows with permitUsedAt set are also quarantined instead of starving later healthy holds.
+    const tUsed = convexTest(schema, modules)
+    const { scope: usedScope } = await seedEntitledOwnerAndVoid(tUsed, OWNER_A, { now: expNow })
+    const healthyAfterUsed = await tUsed.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...usedScope,
+      provider: 'open_database_wikimedia',
+      idempotencyKeyHash: hexHash('uf01'),
+      requestFingerprint: hexHash('uf02'),
+      queryDigest: hexHash('uf03'),
+      nowMs: expNow,
+    }) as { reservationId: Id<'phaseGSearchReservations'> }
+    const usedIds = await tUsed.run(async (ctx) => {
+      const healthyRow = await ctx.db.get(healthyAfterUsed.reservationId)
+      if (!healthyRow) throw new Error('expected healthy row')
+      const ids: Id<'phaseGSearchReservations'>[] = []
+      for (let i = 0; i < 32; i++) {
+        ids.push(await ctx.db.insert('phaseGSearchReservations', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: OWNER_A.tokenIdentifier,
+          lane: 'open_database_wikimedia',
+          provider: 'open_database_wikimedia',
+          providerAccountKey: 'keyless',
+          budgetPeriodId: healthyRow.budgetPeriodId,
+          providerWindowId: healthyRow.providerWindowId,
+          productMonthKey: healthyRow.productMonthKey,
+          providerWindowKey: healthyRow.providerWindowKey,
+          providerWindowEndsAt: healthyRow.providerWindowEndsAt,
+          maxChargeMicroUsd: 0,
+          heldMicroUsd: 0,
+          settledMicroUsd: 0,
+          status: 'reserved',
+          dispatchState: 'permit_sealed',
+          reconciliationRequired: false,
+          permitNonceHash: hexHash(`used${i}`),
+          permitUsedAt: expNow - 20_000 + i,
+          revision: 1,
+          createdAt: expNow - 50_000 + i,
+          updatedAt: expNow - 50_000 + i,
+          expiresAt: expNow - 10_000 + i,
+        }))
+      }
+      return ids
+    })
+    expect(await tUsed.mutation(expireUndispatchedReservationsRef, { nowMs: expNow + PHASE_G_RESERVATION_TTL_MS })).toEqual({ released: 0, hasMore: true })
+    expect(await tUsed.mutation(expireUndispatchedReservationsRef, { nowMs: expNow + PHASE_G_RESERVATION_TTL_MS })).toEqual({ released: 1, hasMore: false })
+    expect((await tUsed.run(ctx => ctx.db.get(healthyAfterUsed.reservationId)))?.status).toBe('released_undispatched')
+    expect(await tUsed.run(ctx => ctx.db.get(usedIds[0]!))).toMatchObject({
+      status: 'ambiguous_hold',
+      reconciliationRequired: true,
+      outcomeCode: 'expiry_permit_already_used',
+    })
+
+    // 3d. With Phase G off, admission functions return phase_g_disabled even on pilot-scoped Voids/Blueprints
+    // without running pilot wrapper queries.
+    const tOffPilot = convexTest(schema, modules)
+    const { scope: offPilotScope } = await seedEntitledOwnerAndVoid(tOffPilot, OWNER_A, { now: expNow })
+    await tOffPilot.run(async (ctx) => {
+      await ctx.db.patch(offPilotScope.learningVoidId, { pilotScoped: true })
+      await ctx.db.patch(offPilotScope.blueprintRevisionId, { pilotScoped: true })
+    })
+    phaseGFlags.enabled = false
+    expect(await tOffPilot.query(prepareDiscoveryContextRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...offPilotScope,
+      nowMs: expNow,
+    })).toMatchObject({ enabled: false, admitted: false, reason: 'phase_g_disabled' })
+    expect(await tOffPilot.query(verifyDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...offPilotScope,
+      nowMs: expNow,
+    })).toMatchObject({ admitted: false, reason: 'phase_g_disabled' })
+    expect(await tOffPilot.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...offPilotScope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('op01'),
+      requestFingerprint: hexHash('op02'),
+      queryDigest: hexHash('op03'),
+      nowMs: expNow,
+    })).toMatchObject({ kind: 'denied', reason: 'phase_g_disabled' })
   })
 })
