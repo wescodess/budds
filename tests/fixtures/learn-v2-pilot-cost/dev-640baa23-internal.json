@@ -1478,6 +1478,7 @@
     "writes": 0
   },
   "learnV2Mastery:terminalizeOpportunityAuthority": null,
+  "learnV2MasteryLadderReports:getMasteryLadderReport": null,
   "learnV2MeasurementDueWork:applyTodayAuthorityChange": {
     "status": "ok",
     "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",

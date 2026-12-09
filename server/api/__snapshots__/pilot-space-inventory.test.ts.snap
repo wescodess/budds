@@ -639,6 +639,9 @@ learnV2Mastery
   submitMasteryAttempt [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
   terminalizeOpportunityAuthority [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
 
+learnV2MasteryLadderReports
+  getMasteryLadderReport [shared guard]
+
 learnV2Measurement
   enrollProspect [specific authority]: canvasActivityId -> learningThreadActivities, familyId -> learnMeasurementFamilies, studySessionId -> studySessions
 

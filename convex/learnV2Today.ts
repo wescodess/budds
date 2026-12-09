@@ -55,6 +55,9 @@ import {
 import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 import { isPhaseDTeachingRuntimeActive } from './lib/learnV2PhaseDCanvasProjection'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
+import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
+import { LEARN_REVIEW_CLOCK_STORAGE_LIMITS } from '../shared/learn-review-clock'
+import { computeClockRetrievabilityAt, listDueReviewClocksForUserInTx } from './lib/learnReviewClock'
 
 const MAX_SESSIONS = 128
 const todayReadLimit = { status: 'blocked', reason: 'today_candidate_limit' } as const
@@ -1590,13 +1593,260 @@ type ReadyTodayWithPlanCapacity = Omit<Extract<ProjectedToday, { status: 'ready'
   reason: 'today_plan_capacity'
   planRoute: string
 }
+
+export type TodayAdvisoryConceptReviewItem = Readonly<{
+  clockId: Id<'learnReviewClocks'>
+  targetKey: string
+  conceptId: Id<'learnConcepts'>
+  capabilityId: Id<'learnConceptCapabilities'>
+  conceptLabel: string
+  dueAtUtcMs: number
+  lastReviewAtUtcMs: number | null
+  retrievabilityAtNow: number | null
+  advisoryOnly: true
+  grantsMasteryCredit: false
+}>
+
+export type TodayAdvisoryConceptReviewLane = Readonly<{
+  status: 'advisory' | 'subordinated' | 'empty'
+  subordinatedTo: 'phase_c_admitted_check' | 'phase_c_check' | 'retained_obligation' | null
+  suppressedPhaseCAssignmentCount: number
+  items: readonly TodayAdvisoryConceptReviewItem[]
+}>
+
 type TodayProjection = (ProjectedToday | ReadyTodayWithPlanCapacity) & {
   admittedChecks?: ReturnType<typeof projectAdmission>[]
   admittedChecksContinuation?: number
   planRoute?: string
   planIncomplete?: true
+  advisoryConceptReviews?: TodayAdvisoryConceptReviewLane
 }
 type TodayResult = TodayProjection | (TodayProjection & { checkPointers: Awaited<ReturnType<typeof readTodayCheckPointers>> })
+
+const ADVISORY_CONCEPT_REVIEW_LIMIT = 10
+const ADVISORY_MAPPINGS_PER_CLOCK_LIMIT = 16
+const ADVISORY_ASSIGNMENTS_PER_OBJECTIVE_LIMIT = 16
+
+function isFsrsTodayAdvisoryEnabled(): boolean {
+  return HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock
+}
+
+function primaryTodaySubordinationReason(
+  primaryToday: ProjectedToday | undefined,
+  serverNowUtcMs: number,
+  hasAdmittedChecks: boolean,
+): 'phase_c_admitted_check' | 'phase_c_check' | 'retained_obligation' | null {
+  if (hasAdmittedChecks) return 'phase_c_admitted_check'
+  if (!primaryToday || primaryToday.status !== 'ready') return null
+  if ('assessment' in primaryToday && primaryToday.assessment?.kind === 'check') {
+    return 'phase_c_check'
+  }
+  if (primaryToday.placementKind === 'retained_review') {
+    return 'retained_obligation'
+  }
+  if (
+    primaryToday.mastery.state === 'needs_review'
+    || (primaryToday.mastery.nextReviewAt !== null && primaryToday.mastery.nextReviewAt <= serverNowUtcMs)
+  ) {
+    return 'retained_obligation'
+  }
+  return null
+}
+
+/**
+ * Advisory FSRS-7 `concept_assessment` due lane for Today (#475).
+ * Strictly subordinated to Phase C delayed checks, enrolled Phase C cold /
+ * day-7 / day-30 assignments, and retained obligations. Never touches
+ * `masteryRecords.nextReviewAt` and performs zero reads when disabled.
+ */
+export async function readTodayAdvisoryConceptReviewLane(
+  ctx: QueryCtx,
+  userId: string,
+  options: {
+    serverNowUtcMs?: number
+    primaryToday?: ProjectedToday
+    hasAdmittedChecks?: boolean
+    limit?: number
+  } = {},
+): Promise<TodayAdvisoryConceptReviewLane> {
+  if (!isFsrsTodayAdvisoryEnabled()) {
+    return {
+      status: 'empty',
+      subordinatedTo: null,
+      suppressedPhaseCAssignmentCount: 0,
+      items: [],
+    }
+  }
+
+  const serverNowUtcMs = options.serverNowUtcMs ?? Date.now()
+  const subordinatedTo = primaryTodaySubordinationReason(
+    options.primaryToday,
+    serverNowUtcMs,
+    options.hasAdmittedChecks === true,
+  )
+  if (subordinatedTo !== null) {
+    return {
+      status: 'subordinated',
+      subordinatedTo,
+      suppressedPhaseCAssignmentCount: 0,
+      items: [],
+    }
+  }
+
+  const limit = Math.max(1, Math.min(options.limit ?? ADVISORY_CONCEPT_REVIEW_LIMIT, ADVISORY_CONCEPT_REVIEW_LIMIT))
+  const candidateLimit = Math.min(
+    limit * 3,
+    LEARN_REVIEW_CLOCK_STORAGE_LIMITS.maxDueCandidatesPerLane,
+  )
+  const dueClocks = await listDueReviewClocksForUserInTx(ctx, userId, {
+    evidenceKind: 'concept_assessment',
+    serverNowUtcMs,
+    limit: candidateLimit,
+  })
+
+  if (dueClocks.length === 0) {
+    return {
+      status: 'empty',
+      subordinatedTo: null,
+      suppressedPhaseCAssignmentCount: 0,
+      items: [],
+    }
+  }
+
+  const objectiveAssignmentsCache = new Map<string, { rows: Doc<'learnMeasurementAssignments'>[], truncated: boolean }>()
+  const items: TodayAdvisoryConceptReviewItem[] = []
+  let suppressedPhaseCAssignmentCount = 0
+  let suppressedRetainedCount = 0
+
+  for (const clock of dueClocks) {
+    if (items.length >= limit) break
+    if (!clock.conceptId || !clock.capabilityId || clock.dueAtUtcMs === null) continue
+    const concept = await ctx.db.get(clock.conceptId)
+    if (!concept || concept.userId !== userId || concept.status !== 'active') continue
+
+    const mappings = await ctx.db
+      .query('learnConceptMappings')
+      .withIndex('by_userId_and_conceptId_and_capabilityId_and_state', q =>
+        q
+          .eq('userId', userId)
+          .eq('conceptId', clock.conceptId!)
+          .eq('capabilityId', clock.capabilityId!)
+          .eq('state', 'approved'),
+      )
+      .take(ADVISORY_MAPPINGS_PER_CLOCK_LIMIT + 1)
+
+    // Fail closed if the mapping set is truncated so an enrolled Phase C
+    // assignment or retained obligation on an unseen mapping cannot be bypassed.
+    if (mappings.length > ADVISORY_MAPPINGS_PER_CLOCK_LIMIT) {
+      suppressedPhaseCAssignmentCount++
+      continue
+    }
+
+    let blockedByPhaseCAssignment = false
+    let blockedByRetained = false
+
+    for (const mapping of mappings) {
+      if (mapping.relation !== 'exact' || !mapping.blueprintRevisionId || !mapping.objectiveId) {
+        continue
+      }
+
+      const objectiveKey = `${mapping.blueprintRevisionId}:${mapping.objectiveId}`
+      let cached = objectiveAssignmentsCache.get(objectiveKey)
+      if (!cached) {
+        const fetched = await ctx.db
+          .query('learnMeasurementAssignments')
+          .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+            q
+              .eq('userId', userId)
+              .eq('blueprintRevisionId', mapping.blueprintRevisionId!)
+              .eq('objectiveId', mapping.objectiveId!),
+          )
+          .take(ADVISORY_ASSIGNMENTS_PER_OBJECTIVE_LIMIT + 1)
+        cached = {
+          rows: fetched,
+          truncated: fetched.length > ADVISORY_ASSIGNMENTS_PER_OBJECTIVE_LIMIT,
+        }
+        objectiveAssignmentsCache.set(objectiveKey, cached)
+      }
+
+      if (cached.truncated || cached.rows.some(assignment => assignment.status === 'admitted')) {
+        blockedByPhaseCAssignment = true
+        break
+      }
+
+      const scoped = await getScopedMasteryRecord(
+        ctx,
+        userId,
+        mapping.blueprintRevisionId,
+        mapping.objectiveId,
+      )
+      if (
+        scoped.record
+        && (
+          scoped.record.state === 'needs_review'
+          || (scoped.record.nextReviewAt !== undefined && scoped.record.nextReviewAt <= serverNowUtcMs)
+        )
+      ) {
+        blockedByRetained = true
+        break
+      }
+    }
+
+    if (blockedByPhaseCAssignment) {
+      suppressedPhaseCAssignmentCount++
+      continue
+    }
+    if (blockedByRetained) {
+      suppressedRetainedCount++
+      continue
+    }
+
+    const retrievabilityAtNow = computeClockRetrievabilityAt(clock, serverNowUtcMs)
+    items.push({
+      clockId: clock._id,
+      targetKey: clock.targetKey,
+      conceptId: clock.conceptId,
+      capabilityId: clock.capabilityId,
+      conceptLabel: concept.label,
+      dueAtUtcMs: clock.dueAtUtcMs,
+      lastReviewAtUtcMs: clock.lastReviewAtUtcMs,
+      retrievabilityAtNow,
+      advisoryOnly: true,
+      grantsMasteryCredit: false,
+    })
+  }
+
+  if (items.length > 0) {
+    return {
+      status: 'advisory',
+      subordinatedTo: null,
+      suppressedPhaseCAssignmentCount,
+      items,
+    }
+  }
+  if (suppressedPhaseCAssignmentCount > 0) {
+    return {
+      status: 'subordinated',
+      subordinatedTo: 'phase_c_check',
+      suppressedPhaseCAssignmentCount,
+      items: [],
+    }
+  }
+  if (suppressedRetainedCount > 0) {
+    return {
+      status: 'subordinated',
+      subordinatedTo: 'retained_obligation',
+      suppressedPhaseCAssignmentCount: 0,
+      items: [],
+    }
+  }
+  return {
+    status: 'empty',
+    subordinatedTo: null,
+    suppressedPhaseCAssignmentCount: 0,
+    items: [],
+  }
+}
 
 export const getToday = query({
   args: { pointerVersion: v.optional(v.literal(LEARN_TODAY_CHECK_POINTER_VERSION)), admissionCursor: v.optional(v.number()) },
@@ -1604,10 +1854,24 @@ export const getToday = query({
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const userId = await requireLearnV2QueryAccess(ctx)
       const today = await projectToday(ctx, userId)
-      if (!observedLearnOwner(ctx, userId)?.learnTodayCheckSurfaceVersion) return today
+      if (!observedLearnOwner(ctx, userId)?.learnTodayCheckSurfaceVersion) {
+        if (!isFsrsTodayAdvisoryEnabled()) return today
+        return {
+          ...today,
+          advisoryConceptReviews: await readTodayAdvisoryConceptReviewLane(ctx, userId, { primaryToday: today }),
+        }
+      }
       const checkPointers = await withLearnReadBudget(measurementReadContext(ctx, userId), async ctx =>
         await readTodayCheckPointers(ctx, userId, null, args.pointerVersion, { savedOnly: true }), { ...pointerReadLimit, checks: [] })
-      return checkPointers.isDone && !checkPointers.checks.length ? today : { ...today, checkPointers }
+      const advisory = isFsrsTodayAdvisoryEnabled()
+        ? {
+            advisoryConceptReviews: await readTodayAdvisoryConceptReviewLane(ctx, userId, {
+              primaryToday: today,
+              hasAdmittedChecks: checkPointers.checks.length > 0 || !checkPointers.isDone,
+            }),
+          }
+        : {}
+      return checkPointers.isDone && !checkPointers.checks.length ? { ...today, ...advisory } : { ...today, ...advisory, checkPointers }
     }
     return await withLearnReadBudget(ctx, async ctx => {
       const userId = await requireLearnV2QueryAccess(ctx)
@@ -1631,25 +1895,48 @@ export const getToday = query({
       }) : null
       const projection: TodayProjection = plan?.status === 'capacity'
         ? { ...(today.status === 'ready' ? today : { status: 'blocked' as const }), reason: 'today_plan_capacity', planRoute: CURRENT_V2_FALLBACK_ROUTE.href }
-        : plan?.status === 'incomplete' ? { ...today, planIncomplete: true } : today
+        : plan?.status === 'incomplete'
+          ? { ...today, planIncomplete: true }
+          : today
       const rows = { ...(admittedChecks.length ? { admittedChecks } : {}), ...(limited ? { admittedChecksContinuation: lastRevision } : {}) }
       const scope = await todayCanvasScope(ctx, userId).catch(error => {
         if (!isLearnReadIncomplete(error)) throw error
         return limited ? 'all' as const : null
       })
-      if (!canvas.length && !scope) return { ...projection, ...rows }
+      const withAdvisory = async (
+        baseResult: TodayResult,
+        checkPointers?: Awaited<ReturnType<typeof readTodayCheckPointers>>,
+      ): Promise<TodayResult> => {
+        if (!isFsrsTodayAdvisoryEnabled()) return baseResult
+        const advisoryConceptReviews = await readTodayAdvisoryConceptReviewLane(ctx, userId, {
+          primaryToday: today,
+          hasAdmittedChecks: admittedChecks.length > 0
+            || canvas.length > 0
+            || live.length > 0
+            || limited
+            || (checkPointers !== undefined && (checkPointers.checks.length > 0 || !checkPointers.isDone)),
+        }).catch(error => {
+          if (!isLearnReadIncomplete(error)) throw error
+          return undefined
+        })
+        return advisoryConceptReviews ? { ...baseResult, advisoryConceptReviews } : baseResult
+      }
+      if (!canvas.length && !scope) return await withAdvisory({ ...projection, ...rows })
       if (scope === 'pilot' && !canvas.length) {
         const checkPointers = await readTodayCheckPointers(ctx, userId, null, args.pointerVersion, { pilotOnly: true })
-        return { ...projection, ...rows, checkPointers }
+        return await withAdvisory({ ...projection, ...rows, checkPointers }, checkPointers)
       }
-      if (limited) return { ...projection, ...rows, checkPointers: await pendingAdmissionPointers(userId, canvas, inventory) }
+      if (limited) {
+        const checkPointers = await pendingAdmissionPointers(userId, canvas, inventory)
+        return await withAdvisory({ ...projection, ...rows, checkPointers }, checkPointers)
+      }
       const checkPointers = remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE + POINTER_VERSION_PAGE * POINTER_PHASES.length * POINTER_PURPOSES.length + POINTER_DISCOVERY_RESERVE + 6
         ? await readTodayCheckPointers(ctx, userId, null, args.pointerVersion, { active: canvas })
         : canvas.length ? await pointerPage(userId, canvas, rememberAdmissions({
           position: null, mainDone: false, savedCursor: null, savedDone: false, pending: [], startedAt: Date.now(), versions: null, versionAfter: null, versionsDone: false,
         }, canvas))
           : { ...pointerReadLimit, checks: [] }
-      return { ...projection, ...rows, checkPointers }
+      return await withAdvisory({ ...projection, ...rows, checkPointers }, checkPointers)
     }, todayReadLimit)
   },
 })
