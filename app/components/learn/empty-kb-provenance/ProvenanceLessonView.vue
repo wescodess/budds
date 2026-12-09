@@ -176,10 +176,10 @@ function isFocusInsideIntentEditor(): boolean {
 }
 
 watch(
-  () => [props.sources, props.promotedSourceIds] as const,
-  () => {
+  () => [props.sources, props.promotedSourceIds, props.busy] as const,
+  ([, , busy]) => {
     const pending = pendingFocusRestore.value
-    if (!pending) return
+    if (!pending || busy) return
     const sourceStillPresent = sourcesById.value.has(pending.sourceId)
     const promotedNow = isBlockPromoted(pending.sourceId)
     if (sourceStillPresent) {

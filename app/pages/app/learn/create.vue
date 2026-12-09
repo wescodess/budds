@@ -1,13 +1,8 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
-import { HAS_PHASE_G_CAPABILITIES, LEARN_PHASE_G_CAPABILITIES } from '~~/shared/learn-phase-g-capabilities'
+import { computed, ref, watch } from 'vue'
+import { EmptyKbCreateEntry, phaseGEmptyKbEnabled } from '#learn-empty-kb-create-entry'
 import { useLearnV2Journey } from '~/composables/useLearnV2Journey'
 import type { LearnOutcomeDraft } from '~/types/learn-v2-journey'
-
-const phaseGEmptyKbEnabled = HAS_PHASE_G_CAPABILITIES && LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall
-const EmptyKbCreateEntry = phaseGEmptyKbEnabled
-  ? defineAsyncComponent(() => import('~/components/learn/empty-kb-provenance/EmptyKbCreateEntry.vue'))
-  : null
 
 const route = useRoute(); const router = useRouter(); const { allFolders } = useFolders()
 const draftId = computed(() => typeof route.query.draftId === 'string' ? route.query.draftId : null)

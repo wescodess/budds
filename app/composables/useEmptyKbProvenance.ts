@@ -77,6 +77,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
   const recoveryScenario = ref<RecoveryScenario>(options.initialRecoveryScenario ?? 'budget')
   const exploratoryReflection = ref<string>('')
   const savedReflectionSnapshot = ref<string | null>(null)
+  let lastServerReflection = ''
   const reflectionSaved = computed<boolean>(() =>
     savedReflectionSnapshot.value !== null && exploratoryReflection.value === savedReflectionSnapshot.value,
   )
@@ -188,6 +189,9 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     intentEditorOpen.value = false
     intentSavedNotice.value = false
     actionError.value = null
+    if (nextStage === 'empty') {
+      sourceTrayOpen.value = false
+    }
     if (nextStage === 'discovery' && opts?.enterFreshDiscovery) {
       autoOpenPaused.value = false
       discoveryPhase.value = 'searching'
@@ -233,6 +237,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     intent?: VoidIntentState
     reflection?: string
     reflectionSaved?: boolean
+    forceReflection?: boolean
     recoveryScenario?: RecoveryScenario
     clearActionError?: boolean
   }) {
@@ -240,7 +245,11 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       voidIntent.value = { ...patch.intent }
     }
     if (patch.reflection !== undefined) {
-      exploratoryReflection.value = patch.reflection
+      const isDraftClean = exploratoryReflection.value === lastServerReflection
+      if (patch.forceReflection === true || isDraftClean) {
+        exploratoryReflection.value = patch.reflection
+      }
+      lastServerReflection = patch.reflection
       savedReflectionSnapshot.value = patch.reflectionSaved ? patch.reflection : null
     }
     if (patch.recoveryScenario) {
@@ -388,7 +397,10 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       await options.onSaveReflection?.(text)
       await nextTick()
       if (token !== actionEpoch) return
-      savedReflectionSnapshot.value = text
+      if (exploratoryReflection.value === text) {
+        lastServerReflection = text
+        savedReflectionSnapshot.value = text
+      }
     }
     catch {
       if (token !== actionEpoch) return

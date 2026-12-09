@@ -22,7 +22,7 @@ const emit = defineEmits<{
 
 type WorkspaceHandle = {
   stage: { value: EmptyKbWorkspaceStage } | EmptyKbWorkspaceStage
-  setStage: (stage: EmptyKbWorkspaceStage) => void
+  setStage: (stage: EmptyKbWorkspaceStage, opts?: { enterFreshDiscovery?: boolean }) => void
   setRecoveryScenario: (scenario: RecoveryScenario) => void
   syncFromWorkspace: (patch: EmptyKbWorkspaceHydrationPatch) => void
 }
@@ -56,7 +56,7 @@ function applyStageTransition(stage: EmptyKbWorkspaceStage, recoveryScenario?: R
   if (recoveryScenario) {
     handle.setRecoveryScenario(recoveryScenario)
   }
-  handle.setStage(stage)
+  handle.setStage(stage, stage === 'discovery' ? { enterFreshDiscovery: true } : undefined)
 }
 
 watch(workspaceRef, (handle) => {
@@ -71,7 +71,7 @@ watch(workspaceRef, (handle) => {
     if (recoveryScenario) {
       handle.setRecoveryScenario(recoveryScenario)
     }
-    handle.setStage(stage)
+    handle.setStage(stage, stage === 'discovery' ? { enterFreshDiscovery: true } : undefined)
   }
 })
 

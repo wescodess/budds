@@ -160,8 +160,8 @@ function focusStageHeadingIfOrphaned() {
   })
 }
 
-function goToStage(nextStage: EmptyKbWorkspaceStage) {
-  controller.setStage(nextStage)
+function goToStage(nextStage: EmptyKbWorkspaceStage, opts?: { enterFreshDiscovery?: boolean }) {
+  controller.setStage(nextStage, opts)
   emit('stage-change', nextStage)
   focusStageHeadingIfOrphaned()
 }

@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
 import type { NuxtConfig, NuxtPage } from 'nuxt/schema'
 import { LEARN_MEASUREMENT_CAPABILITIES } from './shared/learn-v2-measurement-storage-manifest'
+import { HAS_PHASE_G_CAPABILITIES, LEARN_PHASE_G_CAPABILITIES } from './shared/learn-phase-g-capabilities'
 import { isQuizSemanticShadowEnabled, quizSemanticActivationDecision } from './server/utils/learning-decisions/activation'
 
 function readConfiguredValue(...names: string[]) {
@@ -38,6 +39,7 @@ const quizSemanticShadowEnabled = isQuizSemanticShadowEnabled(
 )
 const serverAuthEnabled = process.env.NODE_ENV !== 'development'
 const reportsEnabled: boolean = LEARN_MEASUREMENT_CAPABILITIES.reports
+const phaseGEmptyKbEnabled: boolean = HAS_PHASE_G_CAPABILITIES && LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall
 const REPORT_PAGE = '/pages/app/learn/internal/baseline-report.vue'
 const withoutReportPage = (pages: NuxtPage[]) => {
   for (let index = pages.length - 1; index >= 0; index--) {
@@ -56,6 +58,16 @@ const routeRules = {
 } as unknown as NonNullable<NuxtConfig['routeRules']>
 
 export default defineNuxtConfig({
+  alias: {
+    '#learn-empty-kb-create-entry': fileURLToPath(
+      new URL(
+        phaseGEmptyKbEnabled
+          ? './app/lib/learn-empty-kb-create-entry.on.ts'
+          : './app/lib/learn-empty-kb-create-entry.off.ts',
+        import.meta.url,
+      ),
+    ),
+  },
   css: ['~/assets/css/tailwind.css'],
   compatibilityDate: '2025-01-01',
   ...(reportsEnabled ? { app: { head: { title: 'Budds' } } } : {}),

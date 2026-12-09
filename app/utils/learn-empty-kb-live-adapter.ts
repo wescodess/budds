@@ -601,9 +601,26 @@ const ALLOWED_UPLOAD_MIME_TYPES = new Set([
   'image/gif',
 ])
 
-const ALLOWED_UPLOAD_EXTENSIONS = new Set([
-  'pdf', 'docx', 'xlsx', 'txt', 'md', 'csv', 'html', 'png', 'jpg', 'jpeg', 'webp', 'gif',
-])
+const EXTENSION_TO_CANONICAL_MIME: Readonly<Record<string, string>> = Object.freeze({
+  pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  csv: 'text/csv',
+  html: 'text/html',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+})
+
+const NON_CANONICAL_MIME_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  'text/x-markdown': 'text/markdown',
+  'application/x-markdown': 'text/markdown',
+  'image/jpg': 'image/jpeg',
+})
 
 export const EMPTY_KB_UPLOAD_ACCEPT = [
   'application/pdf', '.pdf',
@@ -621,15 +638,32 @@ export const EMPTY_KB_UPLOAD_ACCEPT = [
 
 export const EMPTY_KB_MAX_UPLOAD_BYTES = 52_428_800
 
-export function validateEmptyKbUploadFile(file: File): { ok: true } | { ok: false, message: string } {
-  const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
-  const mimeOk = file.type ? ALLOWED_UPLOAD_MIME_TYPES.has(file.type) : false
-  const extOk = ext ? ALLOWED_UPLOAD_EXTENSIONS.has(ext) : false
-  if (!mimeOk && !extOk) {
+export function resolveCanonicalEmptyKbUploadMimeType(file: Pick<File, 'name' | 'type'>): string | null {
+  const dotIndex = file.name.lastIndexOf('.')
+  const ext = dotIndex > 0 ? file.name.slice(dotIndex + 1).trim().toLowerCase() : ''
+  const mimeFromExt = ext ? EXTENSION_TO_CANONICAL_MIME[ext] : undefined
+  if (mimeFromExt) {
+    return mimeFromExt
+  }
+  const rawMime = (file.type ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
+  if (rawMime && ALLOWED_UPLOAD_MIME_TYPES.has(rawMime)) {
+    return rawMime
+  }
+  if (rawMime && NON_CANONICAL_MIME_ALIASES[rawMime]) {
+    return NON_CANONICAL_MIME_ALIASES[rawMime]
+  }
+  return null
+}
+
+export function validateEmptyKbUploadFile(
+  file: File,
+): { ok: true, contentType: string } | { ok: false, message: string } {
+  const contentType = resolveCanonicalEmptyKbUploadMimeType(file)
+  if (!contentType) {
     return { ok: false, message: 'Unsupported file type. Upload a PDF, document, text note, or image.' }
   }
   if (file.size > EMPTY_KB_MAX_UPLOAD_BYTES) {
     return { ok: false, message: 'File exceeds the 50 MB upload limit.' }
   }
-  return { ok: true }
+  return { ok: true, contentType }
 }

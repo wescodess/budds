@@ -124,10 +124,10 @@ function shouldRestoreFocusAfterReplacement(triggerEl: HTMLElement | null): bool
 }
 
 watch(
-  () => [props.candidatePromoted, props.acceptedSourceCount, props.candidateSource?.id ?? null] as const,
-  ([promoted, acceptedCount, currentCandidateId]) => {
+  () => [props.candidatePromoted, props.acceptedSourceCount, props.candidateSource?.id ?? null, props.busy] as const,
+  ([promoted, acceptedCount, currentCandidateId, busy]) => {
     const pending = pendingFocusRestore.value
-    if (!pending) return
+    if (!pending || busy) return
     const targetDisappeared = currentCandidateId !== pending.sourceId
     const isPromotedOrPersisted = promoted || acceptedCount > pending.baselineAcceptedCount || targetDisappeared
     if ((pending.kind === 'strip-promote' || pending.kind === 'tray-promote') && !isPromotedOrPersisted) return
