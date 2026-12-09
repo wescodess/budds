@@ -25,8 +25,10 @@ import {
   isOpenWeightR5ScorerEnabled,
   resolveCertifiedOpenWeightR5Pair,
   sealOpenWeightR5ScorerConfiguration,
+  sealOpenWeightR5ScorerConfigurationForPair,
   type OpenWeightR5SealedExecutionResult,
   type PreparedOpenWeightR5ScoringExecution,
+  type SealedOpenWeightR5ScorerConfiguration,
 } from '../../server/utils/learn-open-weight-scorer'
 import { LEARN_MODEL_ROUTING_VERSION } from '../../shared/learn-model-routing'
 import { LEARN_V2_PUBLIC_API_VERSION, type LearnV2SubmissionScore } from './learnV2PublicContract'
@@ -48,6 +50,65 @@ const limits = ADAPTIVE_V2_PILOT_MANIFEST.limits
 
 export interface RequireSavedLearnScoringInputOptions {
   canvasR5AuthMode?: 'admission' | 'settle' | 'read'
+}
+
+type SealedV2LearnResponse = Extract<Doc<'learnResponses'>, { scopeKind: 'v2', assessmentOpportunityId: Id<'learnAssessmentOpportunities'> }>
+
+async function assertCanvasScoringAdmission(
+  ctx: ReadCtx,
+  userId: string,
+  response: SealedV2LearnResponse,
+  opportunity: Doc<'learnAssessmentOpportunities'>,
+  job: Doc<'learnJobs'>,
+  canvasR5AuthMode: 'admission' | 'settle' | 'read',
+) {
+  if (response.contextPins.kind !== 'session' || !response.contextPins.canvas) return
+  const canvas = response.contextPins.canvas
+  const thread = await ctx.db.get(canvas.threadId)
+  const activity = await ctx.db.get(canvas.activityId)
+  const pinnedR5Models = job.providerModel?.trim() && job.providerGuardModel?.trim()
+    ? [
+        job.providerModel.trim(),
+        job.providerGuardModel.trim(),
+        ...(job.providerTieBreakerModel?.trim() ? [job.providerTieBreakerModel.trim()] : []),
+      ]
+    : null
+  const learnerHash = await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId])
+  const now = Date.now()
+  let modelsToAuthorize: string[] | null
+  if (response.scoringBinding.kind === 'model' && response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
+    if (canvasR5AuthMode === 'admission') {
+      if (opportunity.authoritativeAttemptId && pinnedR5Models) {
+        modelsToAuthorize = pinnedR5Models
+      } else {
+        const r5Pair = resolveCertifiedOpenWeightR5Pair()
+        modelsToAuthorize = r5Pair
+          ? [r5Pair.primaryModel, r5Pair.guardModel, ...(r5Pair.tieBreakerModel ? [r5Pair.tieBreakerModel] : [])]
+          : null
+      }
+    } else if (pinnedR5Models) {
+      modelsToAuthorize = pinnedR5Models
+    } else {
+      const r5Pair = resolveCertifiedOpenWeightR5Pair()
+      modelsToAuthorize = r5Pair
+        ? [r5Pair.primaryModel, r5Pair.guardModel, ...(r5Pair.tieBreakerModel ? [r5Pair.tieBreakerModel] : [])]
+        : [response.scoringBinding.requestedModel]
+    }
+  } else {
+    modelsToAuthorize = [response.scoringBinding.kind === 'model' ? response.scoringBinding.requestedModel : '']
+  }
+  if (!thread || !activity || thread.currentActivityId !== activity._id
+    || !matchesLearnCanvasThreadRevision(thread, canvas) && !matchesEndedSealedCanvasThread(opportunity, thread, response)
+    || activity.planRevision !== canvas.activityRevision || ['ended', 'replaced', 'blocked'].includes(activity.status)
+    || process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST !== canvas.pilotConfigurationVersion
+    || !modelsToAuthorize
+    || modelsToAuthorize.some(model => !adaptiveV2PilotDecision(canvas.pilotConfigurationVersion, {
+      model,
+      now,
+      activityContractVersion: activity.contractVersion,
+      evaluationContractVersion: activity.evaluationContract.version,
+      learnerHash,
+    }).allowed)) throw new LearnScoringInputError('Adaptive scoring admission unavailable')
 }
 
 export async function requireSavedLearnScoringInput(
@@ -107,55 +168,7 @@ export async function requireSavedLearnScoringInput(
     || response.currentEligibility === 'unknown' || response.invalidatedAt !== undefined || opportunity.invalidatedAt !== undefined) throw new LearnScoringInputError('Learn scoring evidence unavailable')
   const pinned = opportunity.assessmentPins.kind === 'measurement' ? opportunity : { ...opportunity, contextPins: response.contextPins }
   const { scoringInput, scoringSpec, rubricSnapshot, calibrationSnapshot } = await readLearnAssessmentScoringInput(ctx, userId, pinned, 'recovery', measurementLearnerResponse(state.work.body.payload), teachingGuard)
-  if (response.contextPins.kind === 'session' && response.contextPins.canvas) {
-    const canvas = response.contextPins.canvas
-    const thread = await ctx.db.get(canvas.threadId)
-    const activity = await ctx.db.get(canvas.activityId)
-    const pinnedR5Models = job.providerModel?.trim() && job.providerGuardModel?.trim()
-      ? [
-          job.providerModel.trim(),
-          job.providerGuardModel.trim(),
-          ...(job.providerTieBreakerModel?.trim() ? [job.providerTieBreakerModel.trim()] : []),
-        ]
-      : null
-    const canvasR5AuthMode = options?.canvasR5AuthMode ?? 'admission'
-    const learnerHash = await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId])
-    const now = Date.now()
-    let modelsToAuthorize: string[] | null
-    if (response.scoringBinding.kind === 'model' && response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
-      if (canvasR5AuthMode === 'admission') {
-        if (opportunity.authoritativeAttemptId && pinnedR5Models) {
-          modelsToAuthorize = pinnedR5Models
-        } else {
-          const r5Pair = resolveCertifiedOpenWeightR5Pair()
-          modelsToAuthorize = r5Pair
-            ? [r5Pair.primaryModel, r5Pair.guardModel, ...(r5Pair.tieBreakerModel ? [r5Pair.tieBreakerModel] : [])]
-            : null
-        }
-      } else if (pinnedR5Models) {
-        modelsToAuthorize = pinnedR5Models
-      } else {
-        const r5Pair = resolveCertifiedOpenWeightR5Pair()
-        modelsToAuthorize = r5Pair
-          ? [r5Pair.primaryModel, r5Pair.guardModel, ...(r5Pair.tieBreakerModel ? [r5Pair.tieBreakerModel] : [])]
-          : [response.scoringBinding.requestedModel]
-      }
-    } else {
-      modelsToAuthorize = [response.scoringBinding.kind === 'model' ? response.scoringBinding.requestedModel : '']
-    }
-    if (!thread || !activity || thread.currentActivityId !== activity._id
-      || !matchesLearnCanvasThreadRevision(thread, canvas) && !matchesEndedSealedCanvasThread(opportunity, thread, response)
-      || activity.planRevision !== canvas.activityRevision || ['ended', 'replaced', 'blocked'].includes(activity.status)
-      || process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST !== canvas.pilotConfigurationVersion
-      || !modelsToAuthorize
-      || modelsToAuthorize.some(model => !adaptiveV2PilotDecision(canvas.pilotConfigurationVersion, {
-        model,
-        now,
-        activityContractVersion: activity.contractVersion,
-        evaluationContractVersion: activity.evaluationContract.version,
-        learnerHash,
-      }).allowed)) throw new LearnScoringInputError('Adaptive scoring admission unavailable')
-  }
+  await assertCanvasScoringAdmission(ctx, userId, response, opportunity, job, options?.canvasR5AuthMode ?? 'admission')
   return { response, opportunity, job, payload: state.work.body.payload, scoringSpec, scoringInput, rubricSnapshot, calibrationSnapshot, teachingRef }
 }
 export type SavedLearnScoringInput = Awaited<ReturnType<typeof requireSavedLearnScoringInput>>
@@ -201,14 +214,20 @@ export interface SavedLearnModelScorerService {
 export async function prepareSavedLearnModelScoring(
   input: SavedLearnScoringInput,
   receipt: Pick<LearnScoringExecutionReceipt, 'dispatchedAt' | 'dispatchOrdinal' | 'leaseIdentityHash'>,
+  options?: { sealedR5?: SealedOpenWeightR5ScorerConfiguration },
 ): Promise<{ service: SavedLearnModelScorerService, prepared: PreparedSavedLearnModelScoring }> {
   const binding = input.response.scoringBinding
   if (binding.kind !== 'model') throw new LearnScoringInputError('Learn model binding required')
   const calibration = input.calibrationSnapshot ? JSON.parse(input.calibrationSnapshot) as { objective: { title: string, capability?: string, assessmentContract?: unknown }, evidence: Array<{ alias: string, excerpt?: string, locator: string }> } : null
   if (binding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
-    if (!isOpenWeightR5ScorerEnabled()) throw new LearnScoringInputError('Learn bound scorer configuration unavailable')
     if (calibration) throw new LearnScoringInputError('Calibration scorer configuration required')
-    const sealed = await sealOpenWeightR5ScorerConfiguration()
+    let sealed: SealedOpenWeightR5ScorerConfiguration | null
+    if (options?.sealedR5) {
+      sealed = options.sealedR5
+    } else {
+      if (!isOpenWeightR5ScorerEnabled()) throw new LearnScoringInputError('Learn bound scorer configuration unavailable')
+      sealed = await sealOpenWeightR5ScorerConfiguration()
+    }
     if (!sealed || scorerCanonicalJson(sealed.binding) !== scorerCanonicalJson(binding)) {
       throw new LearnScoringInputError('Learn bound scorer configuration unavailable')
     }
@@ -289,7 +308,7 @@ export async function reserveSavedLearnScoring(
   teachingGuard?: AnyTeachingTxGuard,
 ) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) return { kind: 'disabled' as const }
-  const input = await requireSavedLearnScoringInput(ctx, userId, submissionId, undefined, teachingGuard)
+  const input = await requireSavedLearnScoringInput(ctx, userId, submissionId, undefined, teachingGuard, { canvasR5AuthMode: 'settle' })
   const { job, opportunity, response, teachingRef } = input
   if (opportunity.authoritativeAttemptId) return { kind: 'completed' as const }
   if (opportunity.workPlanPinId && response.validitySnapshot.masteryEligible && opportunity.purpose.kind !== 'measurement_cold'
@@ -331,6 +350,16 @@ export async function reserveSavedLearnScoring(
       await settlePilotCheck(ctx, assignment?.status === 'admitted' ? assignment : null, opportunity, { kind: 'scoring_exhausted' })
     } else await patchOrdinaryLearnCheckClosure(ctx, opportunity, { phase: 'invalid', reasonCode: 'scoring_attempt_limit', revision: opportunity.revision + 1 })
     return { kind: 'blocked' as const }
+  }
+  if (response.scoringBinding.kind === 'model' && response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
+    const isCanvasResponse = response.contextPins.kind === 'session' && Boolean(response.contextPins.canvas)
+    if (isCanvasResponse) {
+      await assertCanvasScoringAdmission(ctx, userId, response, opportunity, job, 'admission')
+    }
+    const sealed = await sealOpenWeightR5ScorerConfiguration()
+    if (!sealed || scorerCanonicalJson(sealed.binding) !== scorerCanonicalJson(response.scoringBinding)) {
+      throw new LearnScoringInputError(isCanvasResponse ? 'Adaptive scoring admission unavailable' : 'Learn bound scorer configuration unavailable')
+    }
   }
   const leaseToken = crypto.randomUUID()
   const clearStaleResponseIds = job.providerResponseId !== undefined
@@ -469,6 +498,40 @@ export async function saveLearnModelScoringResult(
     ) {
       throw new LearnScoringInputError('Learn scoring receipt is not verified')
     }
+  } else if (isR5ModelBinding) {
+    const binding = input.response.scoringBinding
+    const primaryModel = job.providerModel?.trim() ?? ''
+    const guardModel = job.providerGuardModel?.trim() ?? ''
+    const tieBreakerModel = job.providerTieBreakerModel?.trim() || null
+    if (
+      !primaryModel
+      || !guardModel
+      || job.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
+      || job.scorerVersion !== OPEN_WEIGHT_R5_SCORER_VERSION
+      || execution.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
+      || execution.scorerPrimaryModel !== primaryModel
+      || execution.scorerGuardModel !== guardModel
+    ) {
+      throw new LearnScoringInputError('Learn bound scorer configuration unavailable')
+    }
+    const sealed = await sealOpenWeightR5ScorerConfigurationForPair({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel,
+      guardModel,
+      tieBreakerModel,
+    })
+    if (
+      !sealed
+      || scorerCanonicalJson(sealed.binding) !== scorerCanonicalJson(binding)
+      || sealed.frozenConfiguration.digest !== execution.frozenConfiguration.digest
+    ) {
+      throw new LearnScoringInputError('Learn bound scorer configuration unavailable')
+    }
+    const { service, prepared } = await prepareSavedLearnModelScoring(input, execution, { sealedR5: sealed })
+    if (scorerCanonicalJson(prepared.receipt) !== scorerCanonicalJson(receiptFields(execution))) throw new LearnScoringInputError('Learn scoring request conflicts')
+    if (result.receipt.outcome === 'validated' && !await service.isConsumable(prepared, result)) throw new LearnScoringInputError('Learn scoring receipt is not verified')
+    savedRequestReceipt = prepared.receipt
   } else {
     const { service, prepared } = await prepareSavedLearnModelScoring(input, execution)
     if (scorerCanonicalJson(prepared.receipt) !== scorerCanonicalJson(receiptFields(execution))) throw new LearnScoringInputError('Learn scoring request conflicts')

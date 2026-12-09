@@ -1200,37 +1200,128 @@ function extractRequestSettings(request: GenerateParams): Record<string, unknown
   return Object.fromEntries(Object.entries(request).filter(([key]) => !['model', 'messages', 'signal'].includes(key)))
 }
 
+function buildOpenWeightMasteryCascadeRequestsForPair(
+  pair: Pick<CertifiedOpenWeightR5Pair, 'primaryModel' | 'guardModel'>,
+  providerPayloadJson: string,
+  primarySignal: AbortSignal,
+  guardSignal: AbortSignal,
+): { primary: GenerateParams, guard: GenerateParams } {
+  const policy = getLearnModelSlotPolicy('R5_mastery_scorer')
+  const usesDefaultPrimaryPin = pair.primaryModel === policy.defaultModel
+  const primaryOptions: OpenWeightScorerRequestOptions = {
+    providerOrder: usesDefaultPrimaryPin && policy.providerOrder.length > 0
+      ? [...policy.providerOrder]
+      : undefined,
+    disableReasoning: policy.disableReasoning && isReasoningCapableLearnModel(pair.primaryModel),
+    maxPrice: usesDefaultPrimaryPin
+      ? {
+          prompt: policy.maxPricePer1M.prompt,
+          completion: policy.maxPricePer1M.completion,
+        }
+      : undefined,
+  }
+  const usesPolicyGuard = pair.guardModel === policy.guardModel
+  const usesPolicyDefaultAsGuard = pair.guardModel === policy.defaultModel
+  const guardDisableReasoning = usesPolicyGuard
+    ? (policy.guardDisableReasoning ?? policy.disableReasoning)
+    : policy.disableReasoning
+  const guardOptions: OpenWeightScorerRequestOptions = {
+    providerOrder: usesPolicyGuard
+      ? policy.guardProviderOrder
+      : usesPolicyDefaultAsGuard
+        ? policy.providerOrder
+        : undefined,
+    disableReasoning: guardDisableReasoning && isReasoningCapableLearnModel(pair.guardModel),
+    maxPrice: usesPolicyGuard
+      ? policy.guardMaxPricePer1M
+      : usesPolicyDefaultAsGuard
+        ? policy.maxPricePer1M
+        : undefined,
+  }
+  return {
+    primary: buildOpenWeightMasteryScoringRequest(pair.primaryModel, providerPayloadJson, primarySignal, primaryOptions),
+    guard: buildOpenWeightMasteryScoringRequest(pair.guardModel, providerPayloadJson, guardSignal, guardOptions),
+  }
+}
+
 /**
- * Seals the reviewed R5 dual-family scorer configuration for Phase C/D sealed
- * scoring without mutating any frozen Phase C SHA-256 baseline pin.
- * Returns `null` when R5 dual-family certification is disabled.
+ * Seals an already-pinned R5 dual-family scorer pair for Phase C/D sealed
+ * scoring without reading live feature-flag environment variables.
+ * Validates strict R5 policy identity, cross-family independence, and the
+ * approved tie-breaker allowlist, returning `null` on any invalid pair.
  */
-export async function sealOpenWeightR5ScorerConfiguration(
-  env?: Readonly<Record<string, string | undefined>>,
+export async function sealOpenWeightR5ScorerConfigurationForPair(
+  pair: CertifiedOpenWeightR5Pair,
 ): Promise<SealedOpenWeightR5ScorerConfiguration | null> {
-  const pair = resolveCertifiedOpenWeightR5Pair(env)
-  if (!pair) return null
+  if (
+    pair.epoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
+    || pair.scorerVersion !== OPEN_WEIGHT_R5_SCORER_VERSION
+  ) {
+    return null
+  }
+  const policy = getLearnModelSlotPolicy('R5_mastery_scorer')
+  const primaryModel = pair.primaryModel.trim()
+  const guardModel = pair.guardModel.trim()
+  const primaryFamily = getLearnModelFamily(primaryModel)
+  const guardFamily = getLearnModelFamily(guardModel)
+  if (
+    !primaryModel
+    || !guardModel
+    || primaryModel !== policy.defaultModel.trim()
+    || guardModel !== (policy.guardModel?.trim() ?? '')
+    || !primaryFamily
+    || !guardFamily
+    || primaryFamily === guardFamily
+  ) {
+    return null
+  }
+  const rawTieBreaker = pair.tieBreakerModel?.trim() ?? ''
+  let tieBreakerModel: string | null = null
+  if (rawTieBreaker) {
+    const tieBreakerFamily = getLearnModelFamily(rawTieBreaker)
+    if (
+      !isApprovedBaselineMasteryScorerModel(rawTieBreaker)
+      || !tieBreakerFamily
+      || tieBreakerFamily === primaryFamily
+      || tieBreakerFamily === guardFamily
+    ) {
+      return null
+    }
+    tieBreakerModel = rawTieBreaker
+  }
+  const normalizedPair: CertifiedOpenWeightR5Pair = {
+    epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+    scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+    primaryModel,
+    guardModel,
+    tieBreakerModel,
+  }
   const controller = new AbortController()
-  const { primary, guard } = buildOpenWeightMasteryCascadeRequests('', controller.signal, controller.signal, env)
+  const { primary, guard } = buildOpenWeightMasteryCascadeRequestsForPair(
+    normalizedPair,
+    '',
+    controller.signal,
+    controller.signal,
+  )
   const primarySettings = extractRequestSettings(primary)
   const guardSettings = extractRequestSettings(guard)
-  const tieBreakerSettings = pair.tieBreakerModel
+  const tieBreakerSettings = normalizedPair.tieBreakerModel
     ? extractRequestSettings(buildOpenWeightMasteryScoringRequest(
-        pair.tieBreakerModel,
+        normalizedPair.tieBreakerModel,
         '',
         controller.signal,
-        { disableReasoning: isReasoningCapableLearnModel(pair.tieBreakerModel) },
+        { disableReasoning: isReasoningCapableLearnModel(normalizedPair.tieBreakerModel) },
       ))
     : null
   const promptDigest = await scorerDigest(primary.messages[0]!.content)
   const responseSchemaDigest = await scorerDigest(scorerCanonicalJson(OPEN_WEIGHT_SCORER_RESPONSE_SCHEMA_V2))
   const snapshot = scorerCanonicalJson({
     schemaVersion: 'learn-v2.open-weight-r5-scorer-configuration.v1',
-    epoch: pair.epoch,
-    scorerVersion: pair.scorerVersion,
-    primaryModel: pair.primaryModel,
-    guardModel: pair.guardModel,
-    tieBreakerModel: pair.tieBreakerModel,
+    epoch: normalizedPair.epoch,
+    scorerVersion: normalizedPair.scorerVersion,
+    primaryModel: normalizedPair.primaryModel,
+    guardModel: normalizedPair.guardModel,
+    tieBreakerModel: normalizedPair.tieBreakerModel,
     transportVersion: 'openrouter-via-cloudflare-ai-gateway.v2',
     apiVersion: 'openrouter.chat-completions.v1',
     components: {
@@ -1257,13 +1348,13 @@ export async function sealOpenWeightR5ScorerConfiguration(
   const digest = await scorerDigest(snapshot)
   const binding = learnScorerBindingSchema.parse({
     kind: 'model',
-    configurationId: pair.epoch,
-    configurationVersion: pair.epoch,
+    configurationId: normalizedPair.epoch,
+    configurationVersion: normalizedPair.epoch,
     configurationDigest: digest,
-    requestedModel: pair.primaryModel,
+    requestedModel: normalizedPair.primaryModel,
     routingMode: 'legacy_auto',
     endpoint: null,
-    scorerVersion: pair.scorerVersion,
+    scorerVersion: normalizedPair.scorerVersion,
     promptVersion: OPEN_WEIGHT_R5_PROMPT_VERSION,
     responseSchemaVersion: OPEN_WEIGHT_SCORER_RESPONSE_SCHEMA_VERSION,
     parserVersion: OPEN_WEIGHT_R5_PARSER_VERSION,
@@ -1273,7 +1364,7 @@ export async function sealOpenWeightR5ScorerConfiguration(
     transitionVersion: 'learn-v2.mastery-transition.v1',
   }) as ModelLearnScorerBinding
   return freezeDeep({
-    pair,
+    pair: normalizedPair,
     binding,
     frozenConfiguration: { digest, snapshot },
     identityPolicy: {
@@ -1281,6 +1372,19 @@ export async function sealOpenWeightR5ScorerConfiguration(
       verifiedModelAliases: [],
     },
   })
+}
+
+/**
+ * Seals the reviewed R5 dual-family scorer configuration for Phase C/D sealed
+ * scoring without mutating any frozen Phase C SHA-256 baseline pin.
+ * Returns `null` when R5 dual-family certification is disabled.
+ */
+export async function sealOpenWeightR5ScorerConfiguration(
+  env?: Readonly<Record<string, string | undefined>>,
+): Promise<SealedOpenWeightR5ScorerConfiguration | null> {
+  const pair = resolveCertifiedOpenWeightR5Pair(env)
+  if (!pair) return null
+  return await sealOpenWeightR5ScorerConfigurationForPair(pair)
 }
 
 type SealedExecutionContext = Pick<
@@ -1387,7 +1491,9 @@ export function createOpenWeightR5SealedScorerService(
       }
       const privacy = validateAdaptiveProviderPayload({
         learnerResponse: input.scoringInput.learnerResponse,
-        challenge: input.scoringInput.challenge,
+        challenge: input.scoringInput.declaredStimulus
+          ? `${input.scoringInput.challenge}\n${input.scoringInput.declaredStimulus}`
+          : input.scoringInput.challenge,
         evidence: input.scoringInput.evidence.map(row => `${row.alias}: ${row.claim}\n${row.excerpt ?? ''}`),
         rubric: input.scoringInput.rubric.criteria.map(row => `${row.key}: ${(row as { description?: string }).description ?? ''}`),
       })
@@ -1398,7 +1504,7 @@ export function createOpenWeightR5SealedScorerService(
         ? options.payloadBuilder(input.scoringInput)
         : buildBaselineMasteryScoringPayload(input.scoringInput)
       const signal = new AbortController().signal
-      const { primary, guard } = buildOpenWeightMasteryCascadeRequests(providerPayloadJson, signal, signal, options?.env)
+      const { primary, guard } = buildOpenWeightMasteryCascadeRequestsForPair(sealed.pair, providerPayloadJson, signal, signal)
       const primaryBody = serializeCompletionRequest(primary)
       const guardBody = serializeCompletionRequest(guard)
       const encoder = new TextEncoder()

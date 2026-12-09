@@ -1192,6 +1192,7 @@ export const beginMasteryScoring = internalMutation({
       const shouldPatchRetryModel = certifiedR5 !== null
         || existing.scorerEpoch !== undefined
         || requiresApprovedBaselineMasteryScorer(scope.content.providerModel, undefined, scope.content.modelRoutingVersion)
+        || existing.providerModel !== retryScoringProviderModel
       const retryR5Patch = certifiedR5
         ? {
             providerModel: certifiedR5.primaryModel,
@@ -1732,6 +1733,10 @@ export async function submitMasteryAttemptForOwner(
       throw error
     }
     if (input.kind === 'replay') return { status: 'completed', attemptId: input.attemptId, scorePercent: input.scorePercent, state: input.state, nextReviewAt: input.nextReviewAt, feedback: input.feedback, replayed: true }
+    if (!pinScoringJobId && (input.openWeightR5Mode === true || input.requireApprovedBaseline === true)) {
+      await ctx.runMutation(internal.learnV2Mastery.finishMasteryScoringFailure, { tokenIdentifier, jobId, leaseToken, outcome: 'not_dispatched' })
+      throw new Error('Mastery scorer is unavailable')
+    }
     let scoringEvidence = input.evidence
     const folderSources = scoringEvidence.flatMap(item => item.folderEvidence ? [{ alias: item.alias, ...item.folderEvidence }] : [])
     if (folderSources.length > 0) {
@@ -2236,7 +2241,7 @@ export const failSealedMasteryScoring = pilotInternalMutation({
     const { job, opportunity } = input
     if (TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(opportunity.phase) || isScoringCallbackFenced(opportunity, job)) return
     if (job.leaseToken !== args.leaseToken || !['leased', 'running'].includes(job.status)) return
-    if (await hasUncommittedValidatedScoringExecution(ctx, args.tokenIdentifier, job._id)) return
+    if (opportunity.scoringBinding.kind === 'model' && await hasUncommittedValidatedScoringExecution(ctx, args.tokenIdentifier, job._id)) return
     const dispatched = job.status === 'running'
     await settleAdaptiveProductReservation(ctx, job, dispatched, Date.now())
     await ctx.db.patch(job._id, { status: dispatched ? 'blocked' : 'queued', leaseToken: undefined, leaseExpiresAt: undefined,

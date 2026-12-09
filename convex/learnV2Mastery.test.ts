@@ -2887,6 +2887,78 @@ describe('LA2-12 server-scored mastery attempts', () => {
         idempotencyKey: 'canvas-r5-read-after-rollback',
       })
       expect(readAfterRollback).toMatchObject({ status: 'scored', result: { scorePercent: 100 } })
+
+      // (e) Stage B R2 Finding #1 & #2: an already-dispatched in-flight sealed R5 call settles via
+      //     recordMasteryScoringReceipt AFTER R5 toggles off, and a subsequent retry via
+      //     beginSealedMasteryScoring / scoreMasterySubmission returns { kind: 'receipt' } and commits cleanly!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+      const caseD = await createSealedCanvasR5('inflight-settle-and-retry-d')
+      const resD = await setup.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId: caseD.submissionId,
+      })
+      if (resD.kind !== 'acquired') throw new Error('expected acquired')
+      const inputD = await setup.owner.query(internal.learnV2Mastery.getSealedMasteryScoringInput, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId: caseD.submissionId,
+      })
+      const { service: svcD, prepared: prepD } = await prepareSavedLearnModelScoring(inputD, {
+        dispatchedAt: Date.now(),
+        dispatchOrdinal: 1,
+        leaseIdentityHash: await privacyDigest(resD.leaseToken),
+      })
+      const execIdD = await setup.owner.mutation(internal.learnV2Mastery.registerSealedMasteryScoring, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId: caseD.submissionId,
+        receiptJson: JSON.stringify(prepD.receipt),
+      })
+      const dispatchResultD = await svcD.dispatch(prepD)
+      expect(dispatchResultD.receipt.outcome).toBe('validated')
+
+      // Flip BOTH R5 flags OFF after provider dispatch completed, BEFORE recordMasteryScoringReceipt!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+
+      // Tampering with pinned job R5 fields must still fail closed even during rollback settlement.
+      await setup.t.run(ctx => ctx.db.patch(caseD.jobId, { providerGuardModel: undefined }))
+      await expect(setup.owner.mutation(internal.learnV2Mastery.recordMasteryScoringReceipt, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        executionId: execIdD,
+        resultJson: JSON.stringify(dispatchResultD),
+      })).rejects.toThrow(/Learn bound scorer configuration unavailable/)
+      await setup.t.run(ctx => ctx.db.patch(caseD.jobId, { providerGuardModel: 'deepseek/deepseek-v3.2' }))
+
+      // Valid in-flight result verifies against pinned job fields and saves cleanly while R5 is OFF!
+      const verifiedD = await setup.owner.mutation(internal.learnV2Mastery.recordMasteryScoringReceipt, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        executionId: execIdD,
+        resultJson: JSON.stringify(dispatchResultD),
+      })
+      expect(verifiedD).toBe(true)
+
+      // Retry via beginSealedMasteryScoring returns { kind: 'receipt', executionId } while R5 is OFF!
+      const retryReserveD = await setup.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId: caseD.submissionId,
+      })
+      expect(retryReserveD).toEqual({ kind: 'receipt', executionId: execIdD })
+
+      // Retry via scoreMasterySubmission commits the validated receipt and releases holds while R5 is OFF!
+      const retryScoredD = await setup.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: 'learn-v2.public-api.v1',
+        submissionId: caseD.submissionId,
+        idempotencyKey: 'canvas-r5-retry-commit-after-rollback-d',
+      })
+      expect(retryScoredD).toMatchObject({ status: 'scored', result: { scorePercent: 100 } })
+      const [jobD, oppD, budgetsD] = await setup.t.run(async ctx => ([
+        await ctx.db.get(caseD.jobId),
+        await ctx.db.get(caseD.opportunityId),
+        await ctx.db.query('learnAdaptiveProviderBudgets').collect(),
+      ]))
+      expect(jobD?.status).toBe('succeeded')
+      expect(oppD?.phase).toBe('scored_pass')
+      expect(budgetsD.find(b => b.scope === 'guardrail')?.outstanding).toBe(0)
     }
     finally {
       fetchMock.mockRestore()
@@ -4173,6 +4245,48 @@ describe('LA2-12 server-scored mastery attempts', () => {
       expect(fetchMock).toHaveBeenCalledTimes(2)
       const enableJobs = await enableSetup.t.run(ctx => ctx.db.query('learnJobs').collect())
       expect(enableJobs.some(job => job.terminalReason === 'provider_not_dispatched')).toBe(true)
+
+      // Stage B R2 Finding #3: false -> true flag flip RIGHT across the getMasteryScoringInput query boundary
+      // (after beginMasteryScoring ran with flags OFF so pinScoringJobId === false) fails closed with not_dispatched
+      // and zero provider calls, AND retrying beginMasteryScoring refreshes drifted existing.providerModel!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      const flipQuerySetup = await fixture()
+      await flipQuerySetup.t.run(async (ctx) => {
+        const contents = await ctx.db.query('sessionContent').collect()
+        for (const content of contents) {
+          await ctx.db.patch(content._id, { providerModel: 'openai/gpt-4o-mini' })
+        }
+      })
+      const { scorerVerdict: _fqv, ...flipQueryReq } = flipQuerySetup.args('r5-false-to-true-query-boundary', 80)
+      const { tokenIdentifier: _fqt, ...flipQueryPublic } = flipQueryReq
+      const flipQueryCtx = {
+        runQuery: async (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => {
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.getMasteryScoringInput)) {
+            expect(qArgs.scoringJobId).toBeUndefined()
+            vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+            vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+          }
+          return await flipQuerySetup.t.query(ref, qArgs)
+        },
+        runMutation: (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) =>
+          flipQuerySetup.t.mutation(ref, mArgs),
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0]
+      await expect(submitMasteryAttemptForOwner(flipQueryCtx, OWNER.tokenIdentifier, flipQueryPublic))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const flipQueryJobs = await flipQuerySetup.t.run(ctx => ctx.db.query('learnJobs').collect())
+      expect(flipQueryJobs).toHaveLength(1)
+      expect(flipQueryJobs[0]).toMatchObject({ status: 'queued', terminalReason: 'provider_not_dispatched' })
+
+      // Verify beginMasteryScoring retry branch patches existing.providerModel when it drifts from retryScoringProviderModel
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      await flipQuerySetup.t.run(ctx => ctx.db.patch(flipQueryJobs[0]!._id, { providerModel: 'anthropic/claude-3.5-haiku' }))
+      const retryPatchLease = await flipQuerySetup.t.mutation(internal.learnV2Mastery.beginMasteryScoring, flipQueryReq)
+      expect(retryPatchLease).toMatchObject({ kind: 'acquired', jobId: flipQueryJobs[0]!._id })
+      const patchedJob = await flipQuerySetup.t.run(ctx => ctx.db.get(flipQueryJobs[0]!._id))
+      expect(patchedJob?.providerModel).toBe('openai/gpt-4o-mini')
     }
     finally {
       fetchMock.mockRestore()

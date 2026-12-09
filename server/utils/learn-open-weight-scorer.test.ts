@@ -14,6 +14,7 @@ import {
   parseOpenWeightMasteryScoringResponse,
   resolveCertifiedOpenWeightR5Pair,
   sealOpenWeightR5ScorerConfiguration,
+  sealOpenWeightR5ScorerConfigurationForPair,
   toEssentialCriteriaSpecs,
 } from './learn-open-weight-scorer'
 import type { GenerateParams } from './ai-gateway'
@@ -1195,5 +1196,93 @@ describe('server/utils/learn-open-weight-scorer', () => {
       },
     }
     expect(await validService.isConsumable(preparedValid, driftedReceiptResult as never)).toBe(false)
+  })
+
+  test('seals pinned R5 pairs independent of live feature flags and rejects private content in declaredStimulus (Stage B R2 Findings 1 & 4)', async () => {
+    const enabledEnv = {
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL: 'openai/gpt-4o-mini',
+    }
+    const sealedLive = await sealOpenWeightR5ScorerConfiguration(enabledEnv)
+    expect(sealedLive).not.toBeNull()
+
+    // (a) sealOpenWeightR5ScorerConfigurationForPair seals the pinned pair even with live flags OFF
+    //     and produces the exact same binding + frozenConfiguration digest.
+    const sealedPinned = await sealOpenWeightR5ScorerConfigurationForPair({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'deepseek/deepseek-v3.2',
+      tieBreakerModel: 'openai/gpt-4o-mini',
+    })
+    expect(sealedPinned).not.toBeNull()
+    expect(sealedPinned!.binding).toEqual(sealedLive!.binding)
+    expect(sealedPinned!.frozenConfiguration.digest).toBe(sealedLive!.frozenConfiguration.digest)
+
+    // (b) Fails closed on same-family pair, uncertified models, unapproved tie-breaker, or colliding tie-breaker family.
+    expect(await sealOpenWeightR5ScorerConfigurationForPair({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'qwen/qwen3-235b-a22b-2507',
+      tieBreakerModel: null,
+    })).toBeNull()
+    expect(await sealOpenWeightR5ScorerConfigurationForPair({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'mistralai/mistral-small-2603',
+      guardModel: 'deepseek/deepseek-v3.2',
+      tieBreakerModel: null,
+    })).toBeNull()
+    expect(await sealOpenWeightR5ScorerConfigurationForPair({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'deepseek/deepseek-v3.2',
+      tieBreakerModel: 'meta-llama/llama-3.1-70b-instruct',
+    })).toBeNull()
+
+    // (c) Standalone r5Service.prepare rejects private content placed inside declaredStimulus (Finding #4).
+    const now = 1_700_000_000_000
+    const digestHex = `sha256:${'c'.repeat(64)}`
+    const r5Service = createOpenWeightR5SealedScorerService(sealedPinned!, {
+      clock: () => now + 100,
+    })
+    await expect(r5Service.prepare({
+      saved: sealedPinned!,
+      inputAdmission: 'sealed_response',
+      leaseExpiresAt: now + 60_000,
+      context: {
+        assessmentOpportunityId: 'opp-r2-f4' as never,
+        submissionId: 'sub-r2-f4' as never,
+        jobId: 'job-r2-f4' as never,
+        dispatchOrdinal: 1,
+        leaseIdentityHash: digestHex,
+        dispatchedAt: now,
+        responseDigest: digestHex,
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: 'case-r2-f4' as never,
+          promptDigest: digestHex,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: digestHex,
+          supportManifestDigest: digestHex,
+        },
+      },
+      scoringInput: {
+        rubric: {
+          version: 'learn-v2.assessment.v1',
+          criteria: [
+            { key: 'core', description: 'Core concept', weightPercent: 80, essential: true },
+            { key: 'extra', description: 'Optional depth', weightPercent: 20, essential: false },
+          ],
+        },
+        challenge: 'Explain the concept cleanly.',
+        declaredStimulus: 'Contact learner@example.com for unpublished notes.',
+        evidence: [{ alias: 'source-001', claim: 'Claim A', excerpt: 'Excerpt A' }],
+        learnerResponse: 'Clean learner explanation.',
+      },
+    })).rejects.toThrow(/privacy policy/i)
   })
 })
