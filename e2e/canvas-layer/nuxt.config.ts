@@ -46,6 +46,11 @@ export default defineNuxtConfig({
         path: '/__e2e/map-editor-harness',
         file: fileURLToPath(new URL('../map-editor-harness.vue', import.meta.url)),
       })
+      pages.push({
+        name: 'empty-kb-provenance-harness',
+        path: '/__e2e/learn/empty-kb-provenance-harness',
+        file: fileURLToPath(new URL('../empty-kb-provenance-harness.vue', import.meta.url)),
+      })
     },
     'vite:extendConfig'(config) {
       config.plugins ||= []

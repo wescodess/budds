@@ -1,0 +1,950 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
+import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick, reactive, ref } from 'vue'
+import EmptyKbProvenanceWorkspace from '~/components/learn/empty-kb-provenance/EmptyKbProvenanceWorkspace.vue'
+import {
+  canAwardMasteryForWorkspace,
+  canPromoteSourceToT0,
+  isEmptyKbProvenanceEnabled,
+  sanitizeExternalSourceUrl,
+  validateRenderableT2Block,
+  type T2TeachingBlock,
+} from '~/utils/learn-empty-kb-provenance'
+import { HAS_PHASE_G_CAPABILITIES } from '~~/shared/learn-phase-g-capabilities'
+import { buildEmptyKbProvenanceDataset } from '../../fixtures/learn-empty-kb-provenance'
+
+const FORBIDDEN_TEXT_PATTERNS = [
+  /\b\d+\s*%/,
+  /\brubric\b/i,
+  /\banswer key\b/i,
+  /\bgrading weight\b/i,
+  /\bmastery score\b/i,
+  /\breferenceSolution\b/,
+  /\bscoringSpecPayload\b/,
+]
+
+const allowedCreate = ref(true)
+const checkingCreate = ref(false)
+const createFolders = ref([{ _id: 'folder_1', name: 'Biology' }])
+const createRoute = reactive({ path: '/app/learn/create', query: {} as Record<string, string | undefined> })
+
+mockNuxtImport('useFolders', () => () => ({ allFolders: createFolders }))
+mockNuxtImport('useRoute', () => () => createRoute)
+mockNuxtImport('useLearnV2Journey', () => () => ({
+  allowed: allowedCreate,
+  checkingAccess: checkingCreate,
+  createMission: vi.fn(),
+  saveOutcomeDraft: vi.fn(),
+  mission: ref(null),
+  busy: ref(false),
+  error: ref(null),
+  readFailure: ref(null),
+  retryRead: vi.fn(),
+}))
+
+function mountWorkspace(
+  state: Parameters<typeof buildEmptyKbProvenanceDataset>[0] = 'lesson',
+  overrides: Record<string, unknown> = {},
+) {
+  const dataset = buildEmptyKbProvenanceDataset(state)
+  return mount(EmptyKbProvenanceWorkspace, {
+    props: {
+      initialStage: dataset.initialStage,
+      initialEntryMode: dataset.initialEntryMode,
+      initialIntent: dataset.initialIntent,
+      initialDiscoveryPhase: dataset.initialDiscoveryPhase,
+      initialAutoOpenPaused: dataset.initialAutoOpenPaused,
+      discoveryLanes: dataset.discoveryLanes,
+      exploratoryBridge: dataset.exploratoryBridge,
+      sources: dataset.sources,
+      blocks: dataset.blocks,
+      initialPromotedSourceIds: dataset.initialPromotedSourceIds,
+      initialSourceTrayOpen: dataset.initialSourceTrayOpen,
+      initialIntentEditorOpen: dataset.initialIntentEditorOpen,
+      practice: dataset.practice,
+      recovery: dataset.recovery,
+      initialRecoveryScenario: dataset.initialRecoveryScenario,
+      showDiscoveryPhaseToggle: dataset.showDiscoveryPhaseToggle,
+      showRecoveryScenarioToggle: dataset.showRecoveryScenarioToggle,
+      reducedMotion: false,
+      ...overrides,
+    },
+  })
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
+  it('enforces #642 default-off capability parity on /app/learn/create when HAS_PHASE_G_CAPABILITIES is false', async () => {
+    expect(HAS_PHASE_G_CAPABILITIES).toBe(false)
+    expect(isEmptyKbProvenanceEnabled()).toBe(false)
+
+    const CreatePage = await import('~/pages/app/learn/create.vue')
+    const wrapper = await mountSuspended(CreatePage.default, {
+      global: {
+        stubs: {
+          LearnV2OutcomeCanvas: { template: '<div data-testid="legacy-outcome-canvas" />' },
+          LearnOpenCheckNotice: { template: '<div />' },
+        },
+      },
+    })
+
+    expect(wrapper.find('[data-testid="learn-v2-folderless-empty-kb"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="learn-v2-create-folder"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="legacy-outcome-canvas"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('supports State 1 folderless cold-start scoping and persists Void Intent into Discovery and Lesson', async () => {
+    const wrapper = mountWorkspace('empty', { reducedMotion: true })
+
+    expect(wrapper.get('[data-testid="empty-kb-stage-empty"]').text()).toContain('0 study sources')
+    expect(wrapper.get('[data-testid="empty-kb-stage-empty"]').text()).toContain('Folder optional')
+
+    // Toggle optional Add file drawer
+    await wrapper.get('[data-testid="empty-kb-add-file-toggle"]').trigger('click')
+    expect(wrapper.find('[data-testid="empty-kb-upload-drawer"]').exists()).toBe(true)
+
+    // Switch entry path to direct and back to scope
+    await wrapper.get('[data-testid="empty-kb-entry-direct"]').trigger('click')
+    expect(wrapper.find('[data-testid="empty-kb-scope-panel"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="empty-kb-entry-scope"]').trigger('click')
+    expect(wrapper.find('[data-testid="empty-kb-scope-panel"]').exists()).toBe(true)
+
+    // Update topic, familiarity, and focus
+    await wrapper.get('[data-testid="empty-kb-topic-input"]').setValue('Oxidative phosphorylation and ATP synthase')
+    await wrapper.get('[data-testid="empty-kb-fam-applying-in-class"]').trigger('click')
+    await wrapper.get('[data-testid="empty-kb-focus-input"]').setValue('How the proton gradient drives rotary catalysis')
+
+    // Start discovery
+    await wrapper.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="empty-kb-stage-discovery"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="empty-kb-void-title"]').text()).toBe('Oxidative phosphorylation and ATP synthase')
+    expect(wrapper.get('[data-testid="void-intent-familiarity"]').text()).toBe('Applying in class')
+    expect(wrapper.get('[data-testid="void-intent-focus"]').text()).toBe('Focus: How the proton gradient drives rotary catalysis')
+
+    // Edit Void Intent inline during Discovery and confirm it carries into Lesson
+    await wrapper.get('[data-testid="void-intent-edit-btn"]').trigger('click')
+    await wrapper.get('[data-testid="void-intent-fam-first-time-seeing-this"]').trigger('click')
+    await wrapper.get('[data-testid="void-intent-focus-input"]').setValue('Chemiosmotic coupling basics')
+    await wrapper.get('[data-testid="void-intent-editor"]').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="void-intent-saved"]').text()).toBe('Saved')
+    expect(wrapper.get('[data-testid="void-intent-familiarity"]').text()).toBe('First time seeing this')
+    expect(wrapper.get('[data-testid="void-intent-focus"]').text()).toBe('Focus: Chemiosmotic coupling basics')
+
+    await wrapper.get('[data-testid="discovery-continue-lesson-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="empty-kb-stage-lesson"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="void-intent-familiarity"]').text()).toBe('First time seeing this')
+    expect(wrapper.get('[data-testid="void-intent-focus"]').text()).toBe('Focus: Chemiosmotic coupling basics')
+    wrapper.unmount()
+  })
+
+  it('auto-opens exploratory T2 overview during State 2 discovery, supports pause/resume, and respects prefers-reduced-motion', async () => {
+    vi.useFakeTimers()
+
+    const wrapper = mountWorkspace('empty', { autoOpenDelayMs: 3_000, reducedMotion: false })
+    await wrapper.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+    await flushPromises()
+
+    // Searching phase initially with 4 ordered lanes visible
+    expect(wrapper.find('[data-testid="discovery-lane-shared_packs"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="discovery-lane-open_oer"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="discovery-lane-citations"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="discovery-lane-web_search"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="discovery-t2-overview"]').exists()).toBe(false)
+
+    // Pause before timer fires -> T2 must NOT auto-open
+    await wrapper.get('[data-testid="discovery-pause-toggle-btn"]').trigger('click')
+    vi.advanceTimersByTime(5_000)
+    await nextTick()
+    expect(wrapper.find('[data-testid="discovery-t2-overview"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="discovery-substatus"]').text()).toContain('Auto-open paused')
+
+    // Resume auto-open -> fires after 3,000ms and shows clearly labelled T2 overview
+    await wrapper.get('[data-testid="discovery-pause-toggle-btn"]').trigger('click')
+    vi.advanceTimersByTime(3_000)
+    await nextTick()
+    expect(wrapper.find('[data-testid="discovery-t2-overview"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="discovery-t2-overview"]').text()).toContain('Not source-checked · model bridge')
+    expect(wrapper.get('[data-testid="discovery-t2-overview"]').text()).toContain('never awards mastery')
+    wrapper.unmount()
+
+    // With prefers-reduced-motion, auto-open timer never fires automatically and copy/controls stay honest
+    const reducedWrapper = mountWorkspace('empty', { autoOpenDelayMs: 3_000, reducedMotion: true })
+    await reducedWrapper.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+    await flushPromises()
+    expect(reducedWrapper.get('[data-testid="discovery-substatus"]').text()).toContain('Auto-open off (reduced motion)')
+    expect(reducedWrapper.find('[data-testid="discovery-pause-toggle-btn"]').exists()).toBe(false)
+    vi.advanceTimersByTime(6_000)
+    await nextTick()
+    expect(reducedWrapper.find('[data-testid="discovery-t2-overview"]').exists()).toBe(false)
+    // Manual "Open overview now" still works
+    await reducedWrapper.get('[data-testid="discovery-open-overview-now-btn"]').trigger('click')
+    expect(reducedWrapper.find('[data-testid="discovery-t2-overview"]').exists()).toBe(true)
+    reducedWrapper.unmount()
+  })
+
+  it('synchronizes T1 -> T0 promotion live across inline block, Inspect sources tray, and top Provenance Strip', async () => {
+    const promoteSourceHandler = vi.fn()
+    const wrapper = mountWorkspace('lesson-tray-open', { promoteSourceHandler })
+
+    // Before promotion: 1 accepted source, 1 web candidate, 1 model bridge
+    expect(wrapper.get('[data-testid="provenance-strip-accepted-count"]').text()).toContain('1 accepted source')
+    expect(wrapper.get('[data-testid="provenance-strip-candidate-count"]').text()).toContain('1 web candidate')
+    expect(wrapper.get('[data-testid="provenance-strip-bridge-count"]').text()).toContain('1 model bridge (not source-checked)')
+    expect(wrapper.find('[data-testid="lesson-block-t1-block-t1-repair"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="tray-accept-source-src-nih-crispr"]').exists()).toBe(true)
+
+    // Promote from inline button -> updates inline, tray, and top strip simultaneously
+    await wrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
+    await flushPromises()
+
+    expect(promoteSourceHandler).toHaveBeenCalledWith('src-nih-crispr')
+    expect(wrapper.get('[data-testid="provenance-strip-accepted-count"]').text()).toContain('2 accepted sources')
+    expect(wrapper.find('[data-testid="provenance-strip-candidate-count"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="lesson-block-t1-block-t1-repair"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="tray-accept-source-src-nih-crispr"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="tray-source-row-src-nih-crispr"]').text()).toContain('Accepted')
+
+    // Undo from inside the tray -> reverts both inline and tray cleanly
+    await wrapper.get('[data-testid="tray-undo-source-src-nih-crispr"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="provenance-strip-accepted-count"]').text()).toContain('1 accepted source')
+    expect(wrapper.find('[data-testid="lesson-block-t1-block-t1-repair"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="tray-accept-source-src-nih-crispr"]').exists()).toBe(true)
+
+    // Promote from inside the tray -> updates inline block & top strip
+    await wrapper.get('[data-testid="tray-accept-source-src-nih-crispr"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="provenance-strip-accepted-count"]').text()).toContain('2 accepted sources')
+    wrapper.unmount()
+  })
+
+  it('drops stale async promotion responses using monotonic generation tokens and blocks busy VoidIntentRow submit', async () => {
+    let resolveFirst!: () => void
+    const promoteSourceHandler = vi.fn((sourceId: string) => {
+      if (sourceId === 'src-nih-crispr') {
+        return new Promise<void>((resolve) => {
+          resolveFirst = resolve
+        })
+      }
+      return Promise.resolve()
+    })
+    const saveIntentHandler = vi.fn()
+    const dataset = buildEmptyKbProvenanceDataset('lesson-tray-open')
+    const secondCandidate = {
+      ...dataset.sources[1]!,
+      id: 'src-web-2',
+      citationLabel: '[Web 2]',
+      promotedCitationLabel: '[3]',
+      title: 'Addgene CRISPR Guide',
+    }
+
+    const wrapper = mountWorkspace('lesson-tray-open', {
+      sources: [...dataset.sources, secondCandidate],
+      promoteSourceHandler,
+      saveIntentHandler,
+    })
+
+    // Trigger first promotion (in-flight -> sets actionBusy = true)
+    await wrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
+    expect(wrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(false)
+
+    // VoidIntentRow submit is ignored while busy (prevents Enter-key double-submit)
+    await wrapper.get('[data-testid="void-intent-edit-btn"]').trigger('click')
+    await wrapper.get('[data-testid="void-intent-focus-input"]').setValue('Blocked while busy')
+    await wrapper.get('[data-testid="void-intent-editor"]').trigger('submit')
+    await flushPromises()
+    expect(saveIntentHandler).not.toHaveBeenCalled()
+
+    // Trigger a superseding promotion on the second candidate -> bumps actionEpoch
+    await (wrapper.vm as unknown as { promoteSourceToT0: (id: string) => Promise<boolean> }).promoteSourceToT0('src-web-2')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="provenance-strip-accepted-count"]').text()).toContain('2 accepted sources')
+
+    // Now resolve the stale first promotion -> must be ignored!
+    resolveFirst()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="provenance-strip-accepted-count"]').text()).toContain('2 accepted sources')
+    wrapper.unmount()
+  })
+
+  it('renders State 4 Not yet measurable with zero mastery awarded until a T1 candidate is accepted', async () => {
+    const wrapper = mountWorkspace('not-measurable')
+
+    expect(wrapper.get('[data-testid="not-measurable-status-text"]').text()).toContain('Not yet measurable · 0 accepted sources')
+    expect((wrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+
+    // Save ungraded reflection -> labelled not source-checked without mastery pass/fail
+    await wrapper.get('[data-testid="not-measurable-reflection-input"]').setValue('NHEJ introduces indels whereas HDR uses a donor template.')
+    await wrapper.get('[data-testid="not-measurable-save-reflection-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="not-measurable-reflection-saved"]').text()).toContain('Not source-checked · saved as exploratory note')
+
+    // Promote candidate -> updates accepted source count, while ADR-0009 keeps mastery
+    // honestly unmeasurable until an entailment-verified T0 teaching block backs it.
+    await wrapper.get('[data-testid="not-measurable-accept-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('1 accepted source · not yet measurable until verified evidence loads')
+    expect((wrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+    // Editing reflection after saving immediately clears the obsolete saved confirmation.
+    await wrapper.get('[data-testid="not-measurable-reflection-input"]').setValue('Edited draft reflection')
+    await nextTick()
+    expect(wrapper.find('[data-testid="not-measurable-reflection-saved"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('renders State 5 recovery scenarios for budget cap, search timeout, and source rights revocation', async () => {
+    const budgetWrapper = mountWorkspace('recovery-budget')
+    expect(budgetWrapper.get('[data-testid="recovery-panel-budget"]').text()).toContain('Discovery paused · web search budget reached')
+    expect(budgetWrapper.find('[data-testid="recovery-scenario-budget-btn"]').exists()).toBe(false)
+    budgetWrapper.unmount()
+
+    const timeoutWrapper = mountWorkspace('recovery-timeout')
+    expect(timeoutWrapper.get('[data-testid="recovery-panel-timeout"]').text()).toContain('Search timed out · connection interrupted')
+    timeoutWrapper.unmount()
+
+    const rightsWrapper = mountWorkspace('recovery-rights')
+    expect(rightsWrapper.get('[data-testid="recovery-panel-rights"]').text()).toContain('1 accepted source removed · checks excluded')
+
+    // Continuing exploratory study routes to Not yet measurable (never fake mastery)
+    await rightsWrapper.get('[data-testid="recovery-rights-exploratory-btn"]').trigger('click')
+    expect(rightsWrapper.find('[data-testid="empty-kb-stage-not-measurable"]').exists()).toBe(true)
+    // recovery-rights still has 1 remaining accepted T0 source, so NotMeasurableView reflects the true count
+    expect(rightsWrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('1 accepted source · ready for grounded checks')
+    rightsWrapper.unmount()
+  })
+
+  it('tracks reactive sources/blocks updates, enforces real T0 evidence blocks for mastery, and updates NotMeasurableView from acceptedSourceCount', async () => {
+    const dataset = buildEmptyKbProvenanceDataset('lesson')
+    const t0Source = dataset.sources[0]!
+    const t1Source = dataset.sources[1]!
+    const t2OnlyBlock = dataset.blocks.find(block => block.tier === 'T2')!
+    const t0Block = dataset.blocks.find(block => block.tier === 'T0')!
+
+    // Start with empty sources (like create.vue before discovery returns) on not-measurable
+    const wrapper = mountWorkspace('not-measurable', {
+      sources: [],
+      blocks: [t2OnlyBlock],
+    })
+    expect(wrapper.get('[data-testid="not-measurable-status-text"]').text()).toContain('Not yet measurable · 0 accepted sources')
+    expect((wrapper.vm as unknown as { acceptedSourceCount: number }).acceptedSourceCount).toBe(0)
+    expect((wrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+
+    // Reactively update sources with an uploaded T0 file while blocks remain T2-only:
+    // NotMeasurableView reflects 1 accepted source AND stays honestly unmeasurable until verified T0 evidence loads (ADR-0009).
+    await wrapper.setProps({ sources: [t0Source] })
+    await nextTick()
+    expect((wrapper.vm as unknown as { acceptedSourceCount: number }).acceptedSourceCount).toBe(1)
+    expect(wrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('1 accepted source · not yet measurable until verified evidence loads')
+    expect(wrapper.get('[data-testid="not-measurable-ready-text"]').text()).not.toContain('ready for grounded checks')
+    expect((wrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+
+    // Once a T0 evidence block referencing the accepted source exists, mastery measurement is allowed and copy updates
+    await wrapper.setProps({ blocks: [t0Block, t2OnlyBlock] })
+    await nextTick()
+    expect((wrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(true)
+    expect(wrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('1 accepted source · ready for grounded checks')
+
+    // Adding a T1 candidate and promoting it updates count to 2 accepted sources, and removing it prunes promoted state
+    await wrapper.setProps({ sources: [t0Source, t1Source] })
+    await nextTick()
+    await (wrapper.vm as unknown as { promoteSourceToT0: (id: string) => Promise<boolean> }).promoteSourceToT0(t1Source.id)
+    await flushPromises()
+    expect((wrapper.vm as unknown as { acceptedSourceCount: number }).acceptedSourceCount).toBe(2)
+    expect(wrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('2 accepted sources · ready for grounded checks')
+
+    await wrapper.setProps({ sources: [t0Source] })
+    await nextTick()
+    expect((wrapper.vm as unknown as { acceptedSourceCount: number }).acceptedSourceCount).toBe(1)
+    wrapper.unmount()
+
+    // Reactive backend T1 -> T0 persistence keeps inline block promoted and hides dead Undo,
+    // while masteryMeasurementAllowed remains false until a server-verified T0 block backs the accepted source.
+    const t1Block = dataset.blocks.find(block => block.tier === 'T1')!
+    const persistedWrapper = mountWorkspace('lesson-tray-open', {
+      sources: [t1Source],
+      blocks: [t1Block, t2OnlyBlock],
+    })
+    expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+    expect(persistedWrapper.find('[data-testid="provenance-strip-not-measurable"]').exists()).toBe(true)
+    await persistedWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
+    await flushPromises()
+    expect(persistedWrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(true)
+    expect(persistedWrapper.find('[data-testid="inline-undo-source-src-nih-crispr"]').exists()).toBe(true)
+    expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+
+    // Backend persists source as T0 (without canUndo) -> promotedSourceIds is pruned, and mastery stays false until block is verified T0
+    await persistedWrapper.setProps({
+      sources: [{ ...t1Source, tier: 'T0', citationLabel: '[1]', canUndo: false }],
+    })
+    await nextTick()
+    expect(persistedWrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(true)
+    expect(persistedWrapper.find('[data-testid="lesson-block-t1-block-t1-repair"]').exists()).toBe(false)
+    expect(persistedWrapper.find('[data-testid="inline-undo-source-src-nih-crispr"]').exists()).toBe(false)
+    expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+
+    // Once backend delivers a verified T0 block referencing the accepted source, masteryMeasurementAllowed becomes true
+    await persistedWrapper.setProps({
+      blocks: [{ ...t0Block, sourceId: t1Source.id }, t2OnlyBlock],
+    })
+    await nextTick()
+    expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(true)
+    expect(persistedWrapper.find('[data-testid="provenance-strip-not-measurable"]').exists()).toBe(false)
+    persistedWrapper.unmount()
+  })
+
+  it('hands focus deterministically on drawer/tray close and T1 promote/undo, guards cold-start submit, and matches reduced-motion copy', async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+
+    // 1. EmptyColdStartView upload drawer close restores focus + empty title submit is blocked
+    const startDiscoveryHandler = vi.fn()
+    const coldWrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...buildEmptyKbProvenanceDataset('empty'),
+        initialIntent: { title: '   ', familiarity: 'Heard the terms', focus: '' },
+        reducedMotion: false,
+        startDiscoveryHandler,
+      },
+    })
+    await coldWrapper.get('[data-testid="empty-kb-stage-empty"] form').trigger('submit')
+    await flushPromises()
+    expect(startDiscoveryHandler).not.toHaveBeenCalled()
+
+    await coldWrapper.get('[data-testid="empty-kb-add-file-toggle"]').trigger('click')
+    await nextTick()
+    const closeUploadBtn = coldWrapper.get('[data-testid="empty-kb-upload-drawer-close"]')
+    ;(closeUploadBtn.element as HTMLElement).focus()
+    await closeUploadBtn.trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(coldWrapper.get('[data-testid="empty-kb-add-file-toggle"]').element)
+    coldWrapper.unmount()
+
+    // 2. ProvenanceLessonView tray close + inline promote/undo focus handoff
+    const lessonWrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...buildEmptyKbProvenanceDataset('lesson-tray-open'),
+        reducedMotion: false,
+      },
+    })
+    const closeTrayBtn = lessonWrapper.get('[data-testid="provenance-source-tray-close"]')
+    ;(closeTrayBtn.element as HTMLElement).focus()
+    await closeTrayBtn.trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(lessonWrapper.get('[data-testid="provenance-inspect-sources-btn"]').element)
+
+    const inlineAcceptBtn = lessonWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]')
+    ;(inlineAcceptBtn.element as HTMLElement).focus()
+    await inlineAcceptBtn.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(lessonWrapper.get('[data-testid="inline-undo-source-src-nih-crispr"]').element)
+
+    await lessonWrapper.get('[data-testid="inline-undo-source-src-nih-crispr"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(lessonWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').element)
+    lessonWrapper.unmount()
+
+    // 3. NotMeasurableView tray close + strip promote focus handoff
+    const notMeasurableWrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...buildEmptyKbProvenanceDataset('not-measurable'),
+        initialSourceTrayOpen: true,
+        reducedMotion: false,
+      },
+    })
+    const nmCloseBtn = notMeasurableWrapper.get('[data-testid="not-measurable-tray-close"]')
+    ;(nmCloseBtn.element as HTMLElement).focus()
+    await nmCloseBtn.trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(notMeasurableWrapper.get('[data-testid="not-measurable-inspect-sources-btn"]').element)
+
+    const nmAcceptBtn = notMeasurableWrapper.get('[data-testid="not-measurable-accept-btn"]')
+    ;(nmAcceptBtn.element as HTMLElement).focus()
+    await nmAcceptBtn.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(notMeasurableWrapper.get('[data-testid="not-measurable-undo-btn"]').element)
+    notMeasurableWrapper.unmount()
+
+    // 4. Reduced-motion auto-opened footer uses honest hide-overview wording
+    const reducedAutoWrapper = mountWorkspace('discovery-auto-opened', { reducedMotion: true })
+    expect(reducedAutoWrapper.get('[data-testid="discovery-auto-opened-footer"]').text()).toContain('hide this overview anytime')
+    reducedAutoWrapper.unmount()
+
+    // 5. DiscoveryWaterfallView hands focus across searching <-> auto-opened footer transitions
+    const discoveryFocusWrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...buildEmptyKbProvenanceDataset('discovery-searching'),
+        reducedMotion: false,
+      },
+    })
+    const openNowBtn = discoveryFocusWrapper.get('[data-testid="discovery-open-overview-now-btn"]')
+    ;(openNowBtn.element as HTMLElement).focus()
+    await openNowBtn.trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(discoveryFocusWrapper.get('[data-testid="discovery-pause-and-hide-btn"]').element)
+
+    await discoveryFocusWrapper.get('[data-testid="discovery-pause-and-hide-btn"]').trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(discoveryFocusWrapper.get('[data-testid="discovery-pause-toggle-btn"]').element)
+    discoveryFocusWrapper.unmount()
+
+    // 6. NotMeasurableView backend T1 -> T0 persistence (candidateSource becomes null) hands focus to status strip
+    const nmBase = buildEmptyKbProvenanceDataset('not-measurable')
+    const nmT1 = nmBase.sources[0]!
+    const nmPersistedWrapper: ReturnType<typeof mount> = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...nmBase,
+        reducedMotion: false,
+        promoteSourceHandler: async () => {
+          await nmPersistedWrapper.setProps({
+            sources: [{ ...nmT1, tier: 'T0', citationLabel: '[1]', canUndo: false }],
+          })
+        },
+      },
+    })
+    const nmPersistAcceptBtn = nmPersistedWrapper.get('[data-testid="not-measurable-accept-btn"]')
+    ;(nmPersistAcceptBtn.element as HTMLElement).focus()
+    await nmPersistAcceptBtn.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(nmPersistedWrapper.get('[data-testid="provenance-primary-surface"]').element)
+    expect(nmPersistedWrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('1 accepted source')
+    nmPersistedWrapper.unmount()
+
+    // 7. Mid-flight source removal during promoteSourceToT0 never writes stale promoted ID; T0 canUndo:true never renders dead Undo
+    const lessonBase = buildEmptyKbProvenanceDataset('lesson-tray-open')
+    const staleT1 = lessonBase.sources[1]!
+    const t0WithCanUndo = { ...lessonBase.sources[0]!, canUndo: true }
+    const removedMidFlightWrapper: ReturnType<typeof mount> = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...lessonBase,
+        sources: [t0WithCanUndo, staleT1],
+        reducedMotion: false,
+        promoteSourceHandler: async () => {
+          await removedMidFlightWrapper.setProps({ sources: [t0WithCanUndo] })
+        },
+      },
+    })
+    // T0 source with canUndo:true is normalized to canUndo:false so no dead Undo button renders
+    expect(removedMidFlightWrapper.find('[data-testid="tray-undo-source-src-openstax-bio"]').exists()).toBe(false)
+    await removedMidFlightWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
+    await flushPromises()
+    // While src-nih-crispr is missing from sources, ADR-0007/ADR-0009 suppresses its protected passage
+    // behind an evidence_unavailable tombstone and hides its inline accept footer.
+    expect(removedMidFlightWrapper.find('[data-testid="inline-accept-source-src-nih-crispr"]').exists()).toBe(false)
+    expect(removedMidFlightWrapper.find('[data-testid="lesson-block-t1-block-t1-repair"]').exists()).toBe(false)
+    expect(removedMidFlightWrapper.get('[data-testid="lesson-block-unavailable-block-t1-repair"]').text()).toContain('Evidence unavailable')
+    // Re-adding staleT1 as T1 later must NOT auto-promote it without user consent
+    await removedMidFlightWrapper.setProps({ sources: [t0WithCanUndo, staleT1] })
+    await nextTick()
+    expect(removedMidFlightWrapper.find('[data-testid="lesson-block-t1-block-t1-repair"]').exists()).toBe(true)
+    expect(removedMidFlightWrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(false)
+    expect(removedMidFlightWrapper.find('[data-testid="inline-accept-source-src-nih-crispr"]').exists()).toBe(true)
+    removedMidFlightWrapper.unmount()
+
+    // 8. Multi-T1 inline promote with allowUndoPreview:false hands focus to the specific block's citation pill
+    const secondT1Source = {
+      ...lessonBase.sources[1]!,
+      id: 'src-web-second',
+      citationLabel: '[Web 2]',
+      promotedCitationLabel: '[3]',
+      title: 'Addgene Guide',
+    }
+    const secondT1Block = {
+      ...(lessonBase.blocks[1]! as Extract<typeof lessonBase.blocks[number], { tier: 'T1' }>),
+      id: 'block-t1-second',
+      sourceId: 'src-web-second',
+      heading: 'Second candidate heading',
+    }
+    const multiT1Wrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...lessonBase,
+        sources: [lessonBase.sources[0]!, { ...lessonBase.sources[1]!, tier: 'T0' }, secondT1Source],
+        blocks: [lessonBase.blocks[0]!, lessonBase.blocks[1]!, secondT1Block, lessonBase.blocks[2]!],
+        allowUndoPreview: false,
+        reducedMotion: false,
+      },
+    })
+    const secondAcceptBtn = multiT1Wrapper.get('[data-testid="inline-accept-source-src-web-second"]')
+    ;(secondAcceptBtn.element as HTMLElement).focus()
+    await secondAcceptBtn.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(multiT1Wrapper.get('[data-testid="cite-pill-promoted-block-t1-second"]').element)
+    multiT1Wrapper.unmount()
+
+    host.remove()
+  })
+
+  it('invalidates in-flight retryDiscovery on stage switch, emits stage-change on retry, and restores VoidIntentRow focus after async save', async () => {
+    let resolveRetry!: () => void
+    const retryDiscoveryHandler = vi.fn(() => new Promise<void>((resolve) => {
+      resolveRetry = resolve
+    }))
+
+    const recoveryWrapper = mountWorkspace('recovery-timeout', { retryDiscoveryHandler })
+    await recoveryWrapper.get('[data-testid="recovery-timeout-retry-btn"]').trigger('click')
+    // While retryDiscovery is pending, switch stage via "Continue exploratory study"
+    await recoveryWrapper.get('[data-testid="recovery-timeout-exploratory-btn"]').trigger('click')
+    expect(recoveryWrapper.find('[data-testid="empty-kb-stage-not-measurable"]').exists()).toBe(true)
+    // Controls in the new stage are not stuck disabled by the superseded action
+    expect(recoveryWrapper.get('[data-testid="not-measurable-save-reflection-btn"]').attributes('disabled')).toBeUndefined()
+
+    // Late resolution of abandoned retryDiscovery must NOT hijack navigation back to discovery
+    resolveRetry()
+    await flushPromises()
+    expect(recoveryWrapper.find('[data-testid="empty-kb-stage-not-measurable"]').exists()).toBe(true)
+    recoveryWrapper.unmount()
+
+    // Non-superseded retryDiscovery emits stage-change('discovery')
+    const cleanRetryWrapper = mountWorkspace('recovery-timeout', { retryDiscoveryHandler: vi.fn() })
+    await cleanRetryWrapper.get('[data-testid="recovery-timeout-retry-btn"]').trigger('click')
+    await flushPromises()
+    expect(cleanRetryWrapper.find('[data-testid="empty-kb-stage-discovery"]').exists()).toBe(true)
+    expect(cleanRetryWrapper.emitted('stage-change')).toContainEqual(['discovery'])
+    cleanRetryWrapper.unmount()
+
+    // Async saveIntent returns focus to void-intent-edit-btn only after editor closes
+    let resolveSave!: () => void
+    const saveIntentHandler = vi.fn(() => new Promise<void>((resolve) => {
+      resolveSave = resolve
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const intentWrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...buildEmptyKbProvenanceDataset('lesson'),
+        reducedMotion: false,
+        saveIntentHandler,
+      },
+    })
+    await intentWrapper.get('[data-testid="void-intent-edit-btn"]').trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(intentWrapper.get('[data-testid="void-intent-focus-input"]').element)
+
+    await intentWrapper.get('[data-testid="void-intent-focus-input"]').setValue('Async saved focus')
+    await intentWrapper.get('[data-testid="void-intent-editor"]').trigger('submit')
+    await nextTick()
+    // Still saving -> editor still mounted
+    expect(intentWrapper.find('[data-testid="void-intent-editor"]').exists()).toBe(true)
+
+    resolveSave()
+    await flushPromises()
+    await nextTick()
+    expect(intentWrapper.find('[data-testid="void-intent-editor"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(intentWrapper.get('[data-testid="void-intent-edit-btn"]').element)
+    intentWrapper.unmount()
+    host.remove()
+  })
+
+  it('preserves external links, fallback attribution, unique T2 IDs, single primary CTA with 2+ T1 blocks, and error/exhausted lane icons', async () => {
+    const dataset = buildEmptyKbProvenanceDataset('lesson-tray-open')
+    const localT0 = {
+      ...dataset.sources[0]!,
+      id: 'src-local-pdf',
+      url: '',
+      title: 'Lecture_04_Uploaded_Notes.pdf',
+      shortTitle: 'Lecture 04 Notes',
+    }
+    const secondT1 = {
+      ...dataset.sources[1]!,
+      id: 'src-web-2',
+      citationLabel: '[Web 2]',
+      promotedCitationLabel: '[3]',
+      title: 'Addgene CRISPR Guide',
+      shortTitle: 'Addgene CRISPR Guide',
+      displayHost: 'addgene.org/guides/crispr',
+      url: 'https://www.addgene.org/guides/crispr/',
+    }
+    const secondT1Block = {
+      ...(dataset.blocks[1]! as Extract<typeof dataset.blocks[number], { tier: 'T1' }>),
+      id: 'block-t1-addgene',
+      sourceId: 'src-web-2',
+      heading: 'Guide RNA design constraints',
+    }
+    const secondT2Block: T2TeachingBlock = {
+      id: 'block-t2-bridge-2',
+      tier: 'T2',
+      useKind: 'prerequisite_bridge',
+      label: 'Not source-checked · model bridge',
+      boundaryNote: 'Prerequisite bridge · never awards mastery',
+      paragraphs: ['Secondary unverified bridge paragraph.'],
+    }
+
+    const wrapper = mountWorkspace('lesson-tray-open', {
+      sources: [localT0, dataset.sources[1]!, secondT1],
+      blocks: [
+        { ...(dataset.blocks[0]! as Extract<typeof dataset.blocks[number], { tier: 'T0' }>), sourceId: 'src-local-pdf' },
+        dataset.blocks[1]!,
+        secondT1Block,
+        dataset.blocks[2]!,
+        secondT2Block,
+      ],
+    })
+
+    // Local T0 source without URL preserves attribution text instead of dropping it
+    expect(wrapper.get('[data-testid="source-attribution-block-t0-pam"]').text()).toContain('Lecture_04_Uploaded_Notes.pdf')
+
+    // Valid external T1 source link does NOT preventDefault() and tray also renders external link
+    const t1Link = wrapper.get('[data-testid="source-link-block-t1-repair"]')
+    const clickEvent = new MouseEvent('click', { bubbles: true, cancelable: true })
+    t1Link.element.dispatchEvent(clickEvent)
+    expect(clickEvent.defaultPrevented).toBe(false)
+    expect(wrapper.get('[data-testid="tray-source-link-src-nih-crispr"]').attributes('href')).toBe('https://www.genome.gov/genetics-glossary/CRISPR')
+
+    // Two unaccepted T1 blocks keep only ONE filled amber primary CTA (first uses bg-primary, second uses outline)
+    const firstAcceptClasses = wrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').classes()
+    const secondAcceptClasses = wrapper.get('[data-testid="inline-accept-source-src-web-2"]').classes()
+    expect(firstAcceptClasses).toContain('bg-primary')
+    expect(secondAcceptClasses).not.toContain('bg-primary')
+
+    // Two T2 blocks have unique DOM IDs
+    const t2Id1 = wrapper.get('[data-testid="lesson-block-t2-block-t2-analogy"]').attributes('id')
+    const t2Id2 = wrapper.get('[data-testid="lesson-block-t2-block-t2-bridge-2"]').attributes('id')
+    expect(t2Id1).toBe('c3-lesson-t2-block-t2-analogy')
+    expect(t2Id2).toBe('c3-lesson-t2-block-t2-bridge-2')
+    expect(t2Id1).not.toBe(t2Id2)
+    wrapper.unmount()
+
+    // Discovery lanes with error and exhausted statuses render explicit functional icons
+    const discoveryWrapper = mountWorkspace('discovery-searching', {
+      discoveryLanes: [
+        { id: 'shared_packs', label: '1. Shared packs', status: 'completed', detail: '0 matches' },
+        { id: 'open_oer', label: '2. Open OER', status: 'error', detail: 'Request failed' },
+        { id: 'citations', label: '3. Citations', status: 'exhausted', detail: 'Monthly cap reached' },
+        { id: 'web_search', label: '4. Web search', status: 'held_back', detail: 'Held back' },
+      ],
+    })
+    expect(discoveryWrapper.find('[data-testid="discovery-lane-icon-error"]').exists()).toBe(true)
+    expect(discoveryWrapper.find('[data-testid="discovery-lane-icon-exhausted"]').exists()).toBe(true)
+    discoveryWrapper.unmount()
+  })
+
+  it('enforces ADR-0009 and Learn Standard #20 guards (no T2 promotion, no unlabelled T2, no unsafe URLs, no rubric/percentage leaks)', () => {
+    // Only T1 can be promoted to T0; T2 and T0 are rejected
+    expect(canPromoteSourceToT0('T1')).toBe(true)
+    expect(canPromoteSourceToT0('T2')).toBe(false)
+    expect(canPromoteSourceToT0('T0')).toBe(false)
+
+    // Mastery measurement strictly requires >= 1 accepted T0 source and T0 evidence
+    expect(canAwardMasteryForWorkspace({ acceptedT0Count: 0, hasT0EvidenceBlock: false })).toBe(false)
+    expect(canAwardMasteryForWorkspace({ acceptedT0Count: 0, hasT0EvidenceBlock: true })).toBe(false)
+    expect(canAwardMasteryForWorkspace({ acceptedT0Count: 1, hasT0EvidenceBlock: false })).toBe(false)
+    expect(canAwardMasteryForWorkspace({ acceptedT0Count: 1, hasT0EvidenceBlock: true })).toBe(true)
+
+    // T2 block validation rejects missing "not source-checked" label or disallowed mastery/rubric use
+    const invalidLabelBlock: T2TeachingBlock = {
+      id: 'bad-t2-label',
+      tier: 'T2',
+      useKind: 'analogy',
+      label: 'Helpful AI note',
+      boundaryNote: 'Analogy only',
+      paragraphs: ['Unlabelled model claim'],
+    }
+    expect(validateRenderableT2Block(invalidLabelBlock).ok).toBe(false)
+
+    const invalidUseBlock: T2TeachingBlock = {
+      id: 'bad-t2-use',
+      tier: 'T2',
+      useKind: 'mastery_decision' as unknown as T2TeachingBlock['useKind'],
+      label: 'Not source-checked · model bridge',
+      boundaryNote: 'Never awards mastery',
+      paragraphs: ['Disallowed mastery decision'],
+    }
+    expect(validateRenderableT2Block(invalidUseBlock).ok).toBe(false)
+
+    // ProvenanceLessonView refuses to render an invalid T2 block
+    const dataset = buildEmptyKbProvenanceDataset('lesson')
+    const wrapper = mountWorkspace('lesson', {
+      blocks: [...dataset.blocks, invalidLabelBlock],
+    })
+    expect(wrapper.find('[data-testid="lesson-block-t2-bad-t2-label"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="lesson-block-t2-block-t2-analogy"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    // External URL sanitization blocks javascript: and loopback/private hosts
+    expect(sanitizeExternalSourceUrl('javascript:alert(1)')).toBeNull()
+    expect(sanitizeExternalSourceUrl('http://127.0.0.1:8080/internal')).toBeNull()
+    expect(sanitizeExternalSourceUrl('https://www.genome.gov/genetics-glossary/CRISPR')).toBe(
+      'https://www.genome.gov/genetics-glossary/CRISPR',
+    )
+
+    // Zero mastery percentages, rubrics, weights, or answer keys across all 5 states
+    for (const state of ['empty', 'discovery-auto-opened', 'lesson-tray-open', 'not-measurable', 'recovery-budget', 'recovery-rights'] as const) {
+      const stageWrapper = mountWorkspace(state)
+      const text = stageWrapper.text()
+      for (const pattern of FORBIDDEN_TEXT_PATTERNS) {
+        expect(text, `Forbidden pattern ${pattern} found in state ${state}`).not.toMatch(pattern)
+      }
+      stageWrapper.unmount()
+    }
+  })
+
+  it('suppresses withdrawn T0 passages, strips raw error metadata, respects omitted reducedMotion, and handles DOI IDs and contradictory T2 labels', async () => {
+    const dataset = buildEmptyKbProvenanceDataset('lesson')
+    // 1. Withdrawing or downgrading a T0 source suppresses its protected passage behind an evidence_unavailable tombstone (ADR-0007/ADR-0009),
+    // and local-only T1->T0 acceptance feedback must NOT restore the withdrawn T0 passage or mastery until authoritative T0 returns.
+    const withdrawalWrapper = mountWorkspace('lesson', { allowUndoPreview: false })
+    expect(withdrawalWrapper.find('[data-testid="lesson-block-t0-block-t0-pam"]').exists()).toBe(true)
+    const downgradedSources = dataset.sources.map(source =>
+      source.id === 'src-openstax-bio' ? { ...source, tier: 'T1' as const } : source,
+    )
+    await withdrawalWrapper.setProps({ sources: downgradedSources, initialSourceTrayOpen: true })
+    await nextTick()
+    expect(withdrawalWrapper.find('[data-testid="lesson-block-t0-block-t0-pam"]').exists()).toBe(false)
+    expect(withdrawalWrapper.get('[data-testid="lesson-block-unavailable-block-t0-pam"]').text()).toContain('Evidence unavailable')
+    expect(withdrawalWrapper.get('[data-testid="provenance-strip-not-measurable"]').text()).toContain('Not yet measurable')
+    await withdrawalWrapper.get('[data-testid="provenance-inspect-sources-btn"]').trigger('click')
+    await withdrawalWrapper.get('[data-testid="tray-accept-source-src-openstax-bio"]').trigger('click')
+    await flushPromises()
+    expect(withdrawalWrapper.find('[data-testid="lesson-block-t0-block-t0-pam"]').exists()).toBe(false)
+    expect(withdrawalWrapper.get('[data-testid="lesson-block-unavailable-block-t0-pam"]').text()).toContain('Evidence unavailable')
+    expect((withdrawalWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+    await withdrawalWrapper.setProps({ sources: [] })
+    await nextTick()
+    expect(withdrawalWrapper.find('[data-testid="lesson-block-t0-block-t0-pam"]').exists()).toBe(false)
+    withdrawalWrapper.unmount()
+
+    // 1b. NotMeasurableView open tray copy stays consistent with masteryMeasurementAllowed=false
+    const nmTrayWrapper = mountWorkspace('not-measurable', { initialSourceTrayOpen: true })
+    await nmTrayWrapper.get('[data-testid="not-measurable-tray-accept-btn"]').trigger('click')
+    await flushPromises()
+    expect(nmTrayWrapper.get('[data-testid="not-measurable-tray-accepted-row"]').text()).toContain('not yet measurable until verified evidence loads')
+    expect(nmTrayWrapper.get('[data-testid="not-measurable-tray-accepted-row"]').text()).not.toContain('grounded checks enabled')
+    nmTrayWrapper.unmount()
+
+    // 1c. In-flight promotion settling while learner edits Void Intent preserves focus inside void-intent-editor
+    let releaseIntentPromo!: () => void
+    const intentFocusWrapper = mountWorkspace('lesson', {
+      promoteSourceHandler: () => new Promise<void>((resolve) => {
+        releaseIntentPromo = resolve
+      }),
+    })
+    document.body.appendChild(intentFocusWrapper.element)
+    await intentFocusWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
+    await intentFocusWrapper.get('[data-testid="void-intent-edit-btn"]').trigger('click')
+    await nextTick()
+    const focusInput = intentFocusWrapper.get('[data-testid="void-intent-focus-input"]').element as HTMLInputElement
+    focusInput.focus()
+    expect(document.activeElement).toBe(focusInput)
+    releaseIntentPromo()
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(focusInput)
+    intentFocusWrapper.unmount()
+
+    // 1d. T0 source link with empty citationLabel/title retains non-empty accessible fallback name
+    const fallbackT0Sources = dataset.sources.map(source =>
+      source.id === 'src-openstax-bio'
+        ? { ...source, citationLabel: '', title: '', url: 'https://openstax.org/books/biology-2e/pages/1-1', displayHost: 'openstax.org' }
+        : source,
+    )
+    const fallbackLinkWrapper = mountWorkspace('lesson', { sources: fallbackT0Sources })
+    expect(fallbackLinkWrapper.get('[data-testid="source-link-block-t0-pam"]').text().trim()).toContain('openstax.org')
+    fallbackLinkWrapper.unmount()
+
+    // 2. Rejected action handlers never leak provider names, request IDs, or dollar costs into learner alerts
+    const errorWrapper = mountWorkspace('empty', {
+      startDiscoveryHandler: async () => {
+        throw new Error('Provider web_exa_lite failed request_id=req_secret_99 cost=$0.004')
+      },
+    })
+    await errorWrapper.get('form').trigger('submit')
+    await flushPromises()
+    const alertText = errorWrapper.get('[data-testid="empty-kb-action-error"]').text()
+    expect(alertText).toBe('Could not start source discovery.')
+    expect(alertText).not.toContain('web_exa_lite')
+    expect(alertText).not.toContain('req_secret_99')
+    expect(alertText).not.toContain('0.004')
+    errorWrapper.unmount()
+
+    // 3. Contradictory T2 label prefix, missing label, and missing useKind fail closed without throwing
+    expect(validateRenderableT2Block({
+      id: 'contradictory-t2',
+      tier: 'T2',
+      useKind: 'analogy',
+      label: 'Verified by Budds (previously not source-checked)',
+      boundaryNote: 'Analogy only',
+      paragraphs: ['Contradictory label'],
+    }).ok).toBe(false)
+    expect(validateRenderableT2Block({
+      id: 'missing-t2',
+      tier: 'T2',
+      useKind: 'analogy',
+      label: undefined as unknown as string,
+      boundaryNote: 'Analogy only',
+      paragraphs: ['Missing label'],
+    }).ok).toBe(false)
+    expect(validateRenderableT2Block({
+      id: 'missing-use-t2',
+      tier: 'T2',
+      useKind: undefined as unknown as 'analogy',
+      label: 'Not source-checked · model bridge',
+      boundaryNote: 'Analogy only',
+      paragraphs: ['Missing useKind'],
+    }).ok).toBe(false)
+
+    // 4. Omitting reducedMotion prop honors window.matchMedia('(prefers-reduced-motion: reduce)') on live startDiscovery()
+    vi.useFakeTimers()
+    const originalMatchMedia = window.matchMedia
+    window.matchMedia = vi.fn().mockReturnValue({ matches: true }) as unknown as typeof window.matchMedia
+    try {
+      const rmWrapper = mount(EmptyKbProvenanceWorkspace, {
+        props: {
+          ...buildEmptyKbProvenanceDataset('empty'),
+        },
+      })
+      await rmWrapper.get('form').trigger('submit')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect((rmWrapper.vm as unknown as { discoveryPhase: string }).discoveryPhase).toBe('searching')
+      expect(rmWrapper.get('[data-testid="discovery-substatus"]').text()).toContain('Auto-open off (reduced motion)')
+      rmWrapper.unmount()
+    }
+    finally {
+      window.matchMedia = originalMatchMedia
+      vi.useRealTimers()
+    }
+
+    // 5. ISO 26324 DOI containing quotes/backslashes in sourceId does not throw CSS selector SyntaxError on promotion
+    const doiId = 'crossref:10.1000/"quote"\\slash'
+    const doiSource = { ...dataset.sources[1]!, id: doiId, promotedCitationLabel: undefined }
+    const doiBlock = { ...(dataset.blocks[1]! as Extract<typeof dataset.blocks[number], { tier: 'T1' }>), sourceId: doiId }
+    const doiWrapper = mountWorkspace('lesson', {
+      sources: [dataset.sources[0]!, doiSource],
+      blocks: [dataset.blocks[0]!, doiBlock, dataset.blocks[2]!],
+    })
+    const doiAcceptBtn = doiWrapper.findAll('button').find(
+      button => button.attributes('data-testid') === `inline-accept-source-${doiId}`,
+    )
+    expect(doiAcceptBtn).toBeDefined()
+    await doiAcceptBtn!.trigger('click')
+    await flushPromises()
+    expect((doiWrapper.vm as unknown as { acceptedSourceCount: number }).acceptedSourceCount).toBe(2)
+    doiWrapper.unmount()
+  })
+})
