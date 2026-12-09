@@ -18,6 +18,7 @@ import type {
   FreshConceptCheckResultV1,
 } from '~~/shared/learn-v2-proof-of-learning'
 import type {
+  HowYoureLearningActionKind,
   HowYoureLearningActionState,
   OpenConceptDisputeInput,
 } from '~/composables/useHowYoureLearning'
@@ -31,6 +32,7 @@ import {
   HOW_YOURE_LEARNING_BUTTON_OUTLINE,
   HOW_YOURE_LEARNING_BUTTON_PRIMARY,
   resolveProofOpenCheckHref,
+  type HowYoureLearningStatusIcon,
   type HowYoureLearningTone,
 } from '~/utils/learn-how-youre-learning'
 import { safeOpenCheckHref } from '#shared/learn-open-check-destination'
@@ -52,10 +54,10 @@ const emit = defineEmits<{
   'open-dispute': [input: OpenConceptDisputeInput]
   'withdraw-dispute': [disputeEventId: Id<'learnLearnerModelEvents'>]
   'flag-mapping': []
+  'clear-action-state': [kind: HowYoureLearningActionKind]
 }>()
 
-type ActiveStrip = 'fresh-check' | 'dispute' | 'flag-mapping' | 'withdraw-dispute' | null
-const activeStrip = ref<ActiveStrip>(null)
+const activeStrip = ref<HowYoureLearningActionKind | null>(null)
 const pendingWithdrawDisputeId = ref<Id<'learnLearnerModelEvents'> | null>(null)
 
 watch(
@@ -104,7 +106,8 @@ const showProofComparison = computed(() => {
 
 const canFlagMapping = computed(() =>
   props.detail.mapping.primaryMappingId !== null
-  && props.detail.mapping.primaryMappingRevision !== null,
+  && props.detail.mapping.primaryMappingRevision !== null
+  && (props.detail.mapping.approvedMappingCount > 0 || props.detail.mapping.status === 'suggested'),
 )
 
 const freshCheckButtonLabel = computed(() =>
@@ -177,42 +180,58 @@ function toneClass(tone: HowYoureLearningTone): string {
   }
 }
 
-function pillIcon() {
-  if (isOpenCheckShieldActive.value || props.detail.knowledgeEstimate.withheldByModelPaused) {
-    return CirclePause
-  }
-  if (props.detail.proofComparison.unavailableReason === 'open_dispute' || props.detail.openDisputes.length > 0) {
-    return Flag
-  }
-  if (props.detail.sourceLineage.sourceRemoved) {
-    return Ban
-  }
-  if (props.detail.knowledgeEstimate.uncertainty === 'stale') {
-    return Clock
-  }
-  switch (props.detail.masteryLadder.rung) {
-    case 'retained':
+function pillIconComponent(iconKind: HowYoureLearningStatusIcon) {
+  switch (iconKind) {
+    case 'check-circle':
       return CheckCircle2
-    case 'independent':
+    case 'shield-check':
       return ShieldCheck
-    case 'needs_review':
+    case 'circle-alert':
       return CircleAlert
-    default:
+    case 'circle-dot':
       return CircleDot
+    case 'circle-pause':
+      return CirclePause
+    case 'flag':
+      return Flag
+    case 'ban':
+      return Ban
+    case 'clock':
+      return Clock
   }
 }
 
-function toggleStrip(strip: Exclude<ActiveStrip, null>) {
-  activeStrip.value = activeStrip.value === strip ? null : strip
+function toggleStrip(strip: HowYoureLearningActionKind) {
+  const previous = activeStrip.value
+  if (previous === strip) {
+    emit('clear-action-state', strip)
+    activeStrip.value = null
+    return
+  }
+  if (previous) {
+    emit('clear-action-state', previous)
+  }
+  emit('clear-action-state', strip)
+  activeStrip.value = strip
 }
 
 function openWithdrawStrip(disputeEventId: Id<'learnLearnerModelEvents'>) {
+  const previous = activeStrip.value
+  if (previous && previous !== 'withdraw-dispute') {
+    emit('clear-action-state', previous)
+  }
+  emit('clear-action-state', 'withdraw-dispute')
   pendingWithdrawDisputeId.value = disputeEventId
   activeStrip.value = 'withdraw-dispute'
 }
 
 function dismissStrip() {
+  const current = activeStrip.value
+  if (current) {
+    emit('clear-action-state', current)
+  }
   activeStrip.value = null
+  pendingWithdrawDisputeId.value = null
 }
 
 function confirmDispute() {
@@ -262,10 +281,11 @@ function confirmWithdrawDispute() {
 
       <span
         data-testid="concept-status-pill"
+        :data-status-icon="statusPill.iconKind"
         class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 font-inter text-xs font-medium text-foreground whitespace-nowrap"
       >
         <component
-          :is="pillIcon()"
+          :is="pillIconComponent(statusPill.iconKind)"
           :class="['size-4 shrink-0', toneClass(statusPill.tone)]"
           aria-hidden="true"
         />
@@ -466,7 +486,7 @@ function confirmWithdrawDispute() {
       />
 
       <InlineConsequenceStrip
-        :open="activeStrip === 'withdraw-dispute' && selectedDisputeForWithdraw !== null"
+        :open="activeStrip === 'withdraw-dispute' && (selectedDisputeForWithdraw !== null || Boolean(withdrawDisputeState.result) || Boolean(withdrawDisputeState.error))"
         strip-id="consequence-withdraw-dispute"
         tone="attention"
         headline="Withdraw this open dispute?"
@@ -482,7 +502,7 @@ function confirmWithdrawDispute() {
       />
 
       <InlineConsequenceStrip
-        :open="activeStrip === 'flag-mapping' && canFlagMapping"
+        :open="activeStrip === 'flag-mapping' && (canFlagMapping || Boolean(flagMappingState.result) || Boolean(flagMappingState.error))"
         strip-id="consequence-flag-mapping"
         tone="attention"
         headline="Review exact concept association?"

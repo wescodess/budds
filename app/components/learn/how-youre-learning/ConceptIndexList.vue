@@ -15,13 +15,14 @@ import {
 import type { HowYoureLearningIndexItemV1 } from '~~/shared/learn-v2-proof-of-learning'
 import type { HowYoureLearningSelectedTarget } from '~/composables/useHowYoureLearning'
 import {
+  formatIndexItemIconState,
   formatIndexItemSubtitle,
   formatKnowledgeUncertaintyLabel,
   formatMasteryRungLabel,
   HOW_YOURE_LEARNING_FOCUS_RING,
-  indexItemTone,
   partitionConceptIndexItems,
   type HowYoureLearningSection,
+  type HowYoureLearningStatusIcon,
   type HowYoureLearningTone,
 } from '~/utils/learn-how-youre-learning'
 
@@ -56,28 +57,24 @@ function toneClass(tone: HowYoureLearningTone): string {
   }
 }
 
-function itemIcon(item: HowYoureLearningIndexItemV1) {
-  if (item.badges.hasOpenCheck || item.badges.proofUnavailableReason === 'open_check' || item.badges.proofUnavailableReason === 'model_paused') {
-    return CirclePause
-  }
-  if (item.badges.hasOpenDispute || item.badges.proofUnavailableReason === 'open_dispute') {
-    return Flag
-  }
-  if (item.badges.sourceRemoved || item.badges.proofUnavailableReason === 'source_removed') {
-    return Ban
-  }
-  if (item.badges.isStale || item.badges.proofUnavailableReason === 'stale') {
-    return Clock
-  }
-  switch (item.ladderRung) {
-    case 'retained':
+function iconComponent(iconKind: HowYoureLearningStatusIcon) {
+  switch (iconKind) {
+    case 'check-circle':
       return CheckCircle2
-    case 'independent':
+    case 'shield-check':
       return ShieldCheck
-    case 'needs_review':
+    case 'circle-alert':
       return CircleAlert
-    default:
+    case 'circle-dot':
       return CircleDot
+    case 'circle-pause':
+      return CirclePause
+    case 'flag':
+      return Flag
+    case 'ban':
+      return Ban
+    case 'clock':
+      return Clock
   }
 }
 
@@ -98,17 +95,8 @@ function onSelectItem(item: HowYoureLearningIndexItemV1) {
   <nav
     aria-label="Concepts and learner layers"
     data-testid="concept-index-list"
-    class="flex min-w-0 flex-col gap-4 bg-background p-4 min-[860px]:px-3.5 min-[860px]:pt-5 min-[860px]:pb-8"
+    class="flex min-w-0 flex-col gap-4 bg-background px-4 pt-3 pb-4 min-[860px]:px-3.5 min-[860px]:pt-2 min-[860px]:pb-8"
   >
-    <div class="flex min-w-0 flex-col gap-1 px-1.5">
-      <h1 class="font-dm-sans text-xl font-bold leading-[1.33] tracking-[-0.015em] text-foreground">
-        How you're learning
-      </h1>
-      <p class="font-inter text-xs font-medium leading-normal text-muted-foreground">
-        Select a concept to inspect proof, or open Support &amp; Preferences.
-      </p>
-    </div>
-
     <div
       v-if="loading"
       data-testid="concept-index-loading"
@@ -166,19 +154,20 @@ function onSelectItem(item: HowYoureLearningIndexItemV1) {
               {{ formatIndexItemSubtitle(item) }}
             </span>
             <span class="mt-0.5 flex flex-wrap items-center gap-1.5">
-              <span class="inline-flex items-center rounded-md border border-border bg-background px-1.5 py-0.5 font-inter text-[11px] font-medium text-foreground">
+              <span class="inline-flex items-center rounded-md border border-border bg-background px-1.5 py-0.5 font-inter text-xs font-medium text-foreground">
                 {{ formatMasteryRungLabel(item.ladderRung) }}
               </span>
-              <span class="inline-flex items-center rounded-md border border-border bg-background px-1.5 py-0.5 font-inter text-[11px] font-medium text-muted-foreground">
+              <span class="inline-flex items-center rounded-md border border-border bg-background px-1.5 py-0.5 font-inter text-xs font-medium text-muted-foreground">
                 {{ formatKnowledgeUncertaintyLabel(item.knowledgeUncertainty) }}
               </span>
             </span>
           </span>
           <span
-            :class="['mt-0.5 shrink-0', toneClass(indexItemTone(item))]"
-            :title="formatMasteryRungLabel(item.ladderRung)"
+            :class="['mt-0.5 shrink-0', toneClass(formatIndexItemIconState(item).tone)]"
+            :title="formatIndexItemIconState(item).title"
+            :data-testid="`concept-index-icon-${item.targetKey}`"
           >
-            <component :is="itemIcon(item)" class="size-4" aria-hidden="true" />
+            <component :is="iconComponent(formatIndexItemIconState(item).iconKind)" class="size-4" aria-hidden="true" />
           </span>
         </button>
       </div>
@@ -214,33 +203,34 @@ function onSelectItem(item: HowYoureLearningIndexItemV1) {
               {{ formatIndexItemSubtitle(item) }}
             </span>
             <span class="mt-0.5 flex flex-wrap items-center gap-1.5">
-              <span class="inline-flex items-center rounded-md border border-border bg-background px-1.5 py-0.5 font-inter text-[11px] font-medium text-foreground">
+              <span class="inline-flex items-center rounded-md border border-border bg-background px-1.5 py-0.5 font-inter text-xs font-medium text-foreground">
                 {{ formatMasteryRungLabel(item.ladderRung) }}
               </span>
-              <span class="inline-flex items-center rounded-md border border-border bg-background px-1.5 py-0.5 font-inter text-[11px] font-medium text-muted-foreground">
+              <span class="inline-flex items-center rounded-md border border-border bg-background px-1.5 py-0.5 font-inter text-xs font-medium text-muted-foreground">
                 {{ formatKnowledgeUncertaintyLabel(item.knowledgeUncertainty) }}
               </span>
               <span
                 v-if="item.badges.hasOpenCheck"
                 data-testid="index-badge-open-check"
-                class="inline-flex items-center rounded-md border border-[var(--learn-attention)] bg-background px-1.5 py-0.5 font-inter text-[11px] font-medium text-foreground"
+                class="inline-flex items-center rounded-md border border-[var(--learn-attention)] bg-background px-1.5 py-0.5 font-inter text-xs font-medium text-foreground"
               >
                 Check open
               </span>
               <span
                 v-if="item.badges.hasOpenDispute"
                 data-testid="index-badge-open-dispute"
-                class="inline-flex items-center rounded-md border border-[var(--learn-error)] bg-background px-1.5 py-0.5 font-inter text-[11px] font-medium text-foreground"
+                class="inline-flex items-center rounded-md border border-[var(--learn-error)] bg-background px-1.5 py-0.5 font-inter text-xs font-medium text-foreground"
               >
                 Disputed
               </span>
             </span>
           </span>
           <span
-            :class="['mt-0.5 shrink-0', toneClass(indexItemTone(item))]"
-            :title="formatMasteryRungLabel(item.ladderRung)"
+            :class="['mt-0.5 shrink-0', toneClass(formatIndexItemIconState(item).tone)]"
+            :title="formatIndexItemIconState(item).title"
+            :data-testid="`concept-index-icon-${item.targetKey}`"
           >
-            <component :is="itemIcon(item)" class="size-4" aria-hidden="true" />
+            <component :is="iconComponent(formatIndexItemIconState(item).iconKind)" class="size-4" aria-hidden="true" />
           </span>
         </button>
       </div>

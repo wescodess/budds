@@ -87,6 +87,7 @@ const mappingId1 = 'map_bio_1' as Id<'learnConceptMappings'>
 const coldSubmissionId = 'resp_cold_1' as Id<'learnResponses'>
 const laterSubmissionId = 'resp_later_1' as Id<'learnResponses'>
 const disputeEventId1 = 'evt_dispute_1' as Id<'learnLearnerModelEvents'>
+const disputeEventId2 = 'evt_dispute_2' as Id<'learnLearnerModelEvents'>
 const openOpportunityId = 'opp_open_1' as Id<'learnAssessmentOpportunities'>
 const openThreadId = 'thread_open_check_1' as Id<'learningThreads'>
 
@@ -511,6 +512,7 @@ describe('Phase E14 — Split Notebook shell, Concept Knowledge pane & Proof of 
       if (reason === 'open_dispute') {
         const withdrawBtn = wrapper.get('[data-testid="unavailable-withdraw-dispute-trigger"]')
         expect(withdrawBtn.classes()).toContain('min-h-11')
+        expect(withdrawBtn.attributes('aria-controls')).toBe('consequence-withdraw-dispute')
         await withdrawBtn.trigger('click')
         expect(wrapper.emitted('request-withdraw-dispute')).toEqual([[disputeEventId1]])
       }
@@ -721,7 +723,7 @@ describe('Phase E14 — Split Notebook shell, Concept Knowledge pane & Proof of 
       expect(wrapper.get('[data-testid="consequence-flag-mapping"]').text()).toContain('Concept association flagged for review')
     })
 
-    it('renders teaching_gap_not_met earliest UTC date and no_unseen_inventory outcomes honestly', async () => {
+    it('clears fresh-check state on dismiss so re-running transitions from teaching_gap_not_met to no_unseen_inventory end-to-end', async () => {
       phaseEFlag.hasPhaseE = true
       phaseEFlag.proofOfLearningUi = true
       indexData.value = {
@@ -768,11 +770,218 @@ describe('Phase E14 — Split Notebook shell, Concept Knowledge pane & Proof of 
       await flushPromises()
       expect(wrapper.get('[data-testid="consequence-fresh-check"]').text()).toContain('Nov 25, 2026 (UTC)')
 
-      // Close, re-open, and confirm again for no_unseen_inventory
+      // Dismiss clears previous outcome so re-opening shows confirmation again and can re-run.
       await wrapper.get('[data-testid="consequence-fresh-check-close"]').trigger('click')
+      expect(wrapper.find('[data-testid="consequence-fresh-check"]').exists()).toBe(false)
+
       await wrapper.get('[data-testid="action-request-fresh-check"]').trigger('click')
-      // Simulate fresh confirm after re-opening
-      freshCheckMock.mockResolvedValueOnce({
+      expect(wrapper.find('[data-testid="consequence-fresh-check-confirm"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="consequence-fresh-check-confirm"]').trigger('click')
+      await flushPromises()
+      expect(freshCheckMock).toHaveBeenCalledTimes(2)
+      expect(wrapper.get('[data-testid="consequence-fresh-check"]').text()).toContain('No unseen check case is available yet')
+    })
+
+    it('withdraws two sequential open disputes on the same concept and keeps confirmation visible after openDisputes becomes empty', async () => {
+      phaseEFlag.hasPhaseE = true
+      phaseEFlag.proofOfLearningUi = true
+      const dispute1 = {
+        disputeEventId: disputeEventId1,
+        targetKey: `${conceptId1}:${capabilityId1}`,
+        conceptTitle: 'Enzyme kinetics: competitive vs. non-competitive inhibition',
+        disputeLayer: 'knowledge' as const,
+        reasonCode: 'owner_dispute_result',
+        disputedSubmissionId: laterSubmissionId,
+        createdAtUtcMs: Date.UTC(2026, 10, 28),
+        utcDate: '2026-11-28',
+      }
+      const dispute2 = {
+        disputeEventId: disputeEventId2,
+        targetKey: `${conceptId1}:${capabilityId1}`,
+        conceptTitle: 'Enzyme kinetics: competitive vs. non-competitive inhibition',
+        disputeLayer: 'support' as const,
+        reasonCode: 'owner_dispute_assistance',
+        disputedSubmissionId: coldSubmissionId,
+        createdAtUtcMs: Date.UTC(2026, 10, 29),
+        utcDate: '2026-11-29',
+      }
+      indexData.value = {
+        version: LEARN_V2_PROOF_OF_LEARNING_VERSION,
+        status: 'ok',
+        modelEnabled: true,
+        hasOpenDisputes: true,
+        items: [makeIndexItem()],
+        hasMore: false,
+        asOfUtcMs: Date.UTC(2026, 10, 29),
+      }
+      detailData.value = makeDetail({
+        openDisputes: [dispute1, dispute2],
+      })
+
+      withdrawDisputeMock
+        .mockResolvedValueOnce({ status: 'ok', receipt: { withdrawnDisputeEventId: disputeEventId1 } })
+        .mockResolvedValueOnce({ status: 'ok', receipt: { withdrawnDisputeEventId: disputeEventId2 } })
+
+      const Page = (await import('~/pages/app/learn/how-youre-learning.vue')).default
+      const wrapper = await mountSuspended(Page)
+      await flushPromises()
+
+      // Withdraw first dispute
+      await wrapper.get(`[data-testid="withdraw-dispute-btn-${disputeEventId1}"]`).trigger('click')
+      await wrapper.get('[data-testid="consequence-withdraw-dispute-confirm"]').trigger('click')
+      await flushPromises()
+      expect(withdrawDisputeMock).toHaveBeenNthCalledWith(1, expect.objectContaining({
+        disputeEventId: disputeEventId1,
+        expectedStateRevision: 7,
+      }))
+      expect(wrapper.get('[data-testid="consequence-withdraw-dispute"]').text()).toContain('Dispute withdrawn')
+
+      // Simulate reactive server update removing dispute1
+      detailData.value = makeDetail({
+        openDisputes: [dispute2],
+        modelStateRevision: 8,
+      })
+      await flushPromises()
+
+      // Clicking withdraw on dispute2 clears previous outcome and shows fresh confirmation
+      await wrapper.get(`[data-testid="withdraw-dispute-btn-${disputeEventId2}"]`).trigger('click')
+      expect(wrapper.find('[data-testid="consequence-withdraw-dispute-confirm"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="consequence-withdraw-dispute-confirm"]').trigger('click')
+      await flushPromises()
+      expect(withdrawDisputeMock).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        disputeEventId: disputeEventId2,
+        expectedStateRevision: 8,
+      }))
+
+      // Simulate reactive update emptying openDisputes: confirmation strip must remain mounted!
+      detailData.value = makeDetail({
+        openDisputes: [],
+        modelStateRevision: 9,
+      })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="consequence-withdraw-dispute"]').text()).toContain('Dispute withdrawn')
+    })
+
+    it('keeps flag-mapping confirmation mounted after reactive mapping update and hides button for disputed/revoked mappings', async () => {
+      phaseEFlag.hasPhaseE = true
+      phaseEFlag.proofOfLearningUi = true
+      indexData.value = {
+        version: LEARN_V2_PROOF_OF_LEARNING_VERSION,
+        status: 'ok',
+        modelEnabled: true,
+        hasOpenDisputes: false,
+        items: [makeIndexItem()],
+        hasMore: false,
+        asOfUtcMs: Date.UTC(2026, 10, 20),
+      }
+      detailData.value = makeDetail()
+      disputeMappingMock.mockResolvedValueOnce({ status: 'ok', receipt: { mappingId: mappingId1 } })
+
+      const Page = (await import('~/pages/app/learn/how-youre-learning.vue')).default
+      const wrapper = await mountSuspended(Page)
+      await flushPromises()
+
+      await wrapper.get('[data-testid="action-check-mapping"]').trigger('click')
+      await wrapper.get('[data-testid="consequence-flag-mapping-confirm"]').trigger('click')
+      await flushPromises()
+
+      // Reactive server update marks mapping disputed with approvedMappingCount = 0
+      detailData.value = makeDetail({
+        mapping: {
+          ...makeDetail().mapping,
+          status: 'disputed',
+          approvedMappingCount: 0,
+          disputedMappingCount: 1,
+          primaryMappingRevision: 5,
+        },
+      })
+      await flushPromises()
+
+      // Button is now hidden so invalid backend transition cannot be re-triggered,
+      // while the confirmation strip stays mounted until dismissed.
+      expect(wrapper.find('[data-testid="action-check-mapping"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="consequence-flag-mapping"]').text()).toContain('Concept association flagged for review')
+
+      // Also verify revoked mappings hide Check concept mapping from the start
+      const revokedPane = await mountSuspended(ConceptDetailPane, {
+        props: {
+          detail: makeDetail({
+            mapping: {
+              ...makeDetail().mapping,
+              status: 'revoked',
+              approvedMappingCount: 0,
+              disputedMappingCount: 0,
+            },
+          }),
+          freshCheckState: emptyActionState<FreshConceptCheckResultV1>(),
+          disputeState: emptyActionState<{ disputeEventId: Id<'learnLearnerModelEvents'> }>(),
+          withdrawDisputeState: emptyActionState<{ withdrawnDisputeEventId: Id<'learnLearnerModelEvents'> }>(),
+          flagMappingState: emptyActionState<{ mappingId: Id<'learnConceptMappings'> }>(),
+        },
+      })
+      expect(revokedPane.find('[data-testid="action-check-mapping"]').exists()).toBe(false)
+    })
+
+    it('ignores stale in-flight mutation settlements after switching concepts and guards mismatched conceptDetail', async () => {
+      phaseEFlag.hasPhaseE = true
+      phaseEFlag.proofOfLearningUi = true
+      const item1 = makeIndexItem()
+      const item2 = makeIndexItem({
+        targetKey: `${conceptId2}:${capabilityId2}`,
+        conceptId: conceptId2,
+        capabilityId: capabilityId2,
+        title: 'Open-market operations',
+      })
+      indexData.value = {
+        version: LEARN_V2_PROOF_OF_LEARNING_VERSION,
+        status: 'ok',
+        modelEnabled: true,
+        hasOpenDisputes: false,
+        items: [item1, item2],
+        hasMore: false,
+        asOfUtcMs: Date.UTC(2026, 10, 20),
+      }
+      detailData.value = makeDetail()
+
+      let resolveFreshCheck!: (value: unknown) => void
+      freshCheckMock.mockImplementationOnce(() => new Promise((resolve) => {
+        resolveFreshCheck = resolve
+      }))
+
+      const Page = (await import('~/pages/app/learn/how-youre-learning.vue')).default
+      const wrapper = await mountSuspended(Page)
+      await flushPromises()
+
+      // Start fresh check on Concept 1
+      await wrapper.get('[data-testid="action-request-fresh-check"]').trigger('click')
+      await wrapper.get('[data-testid="consequence-fresh-check-confirm"]').trigger('click')
+
+      // Switch to Concept 2 BEFORE Concept 1's detail or mutation updates
+      await wrapper.get(`[data-testid="concept-index-item-${item2.targetKey}"]`).trigger('click')
+      await flushPromises()
+
+      // While detailData still holds Concept 1, Concept 2 must show loading rather than Concept 1's pane
+      expect(wrapper.find('[data-testid="concept-detail-loading"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="concept-detail-pane"]').exists()).toBe(false)
+
+      // Deliver Concept 2's detail
+      detailData.value = makeDetail({
+        targetKey: item2.targetKey,
+        concept: {
+          ...makeDetail().concept,
+          conceptId: conceptId2,
+          title: 'Open-market operations',
+        },
+        capability: {
+          ...makeDetail().capability,
+          capabilityId: capabilityId2,
+        },
+      })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="concept-title"]').text()).toBe('Open-market operations')
+
+      // Now settle the stale Concept 1 mutation — it must NOT leak into Concept 2's strip!
+      resolveFreshCheck({
         version: LEARN_V2_PROOF_OF_LEARNING_VERSION,
         status: 'unavailable',
         conceptId: conceptId1,
@@ -783,36 +992,14 @@ describe('Phase E14 — Split Notebook shell, Concept Knowledge pane & Proof of 
         openCheck: null,
         asOfUtcMs: Date.UTC(2026, 10, 20),
       })
+      await flushPromises()
 
-      // Mount ConceptDetailPane directly with no_unseen_inventory outcome to assert exact copy
-      const paneWrapper = await mountSuspended(ConceptDetailPane, {
-        props: {
-          detail: makeDetail(),
-          freshCheckState: {
-            pending: false,
-            error: null,
-            result: {
-              version: LEARN_V2_PROOF_OF_LEARNING_VERSION,
-              status: 'unavailable',
-              conceptId: conceptId1,
-              capabilityId: capabilityId1,
-              reasonCode: 'no_unseen_inventory',
-              earliestEligibleAtUtcMs: null,
-              earliestEligibleUtcDate: null,
-              openCheck: null,
-              asOfUtcMs: Date.UTC(2026, 10, 20),
-            },
-          },
-          disputeState: emptyActionState<{ disputeEventId: Id<'learnLearnerModelEvents'> }>(),
-          withdrawDisputeState: emptyActionState<{ withdrawnDisputeEventId: Id<'learnLearnerModelEvents'> }>(),
-          flagMappingState: emptyActionState<{ mappingId: Id<'learnConceptMappings'> }>(),
-        },
-      })
-      await paneWrapper.get('[data-testid="action-request-fresh-check"]').trigger('click')
-      expect(paneWrapper.get('[data-testid="consequence-fresh-check"]').text()).toContain('No unseen check case is available yet')
+      await wrapper.get('[data-testid="action-request-fresh-check"]').trigger('click')
+      expect(wrapper.find('[data-testid="consequence-fresh-check-confirm"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="consequence-fresh-check"]').text()).not.toContain('No unseen check case')
     })
 
-    it('surfaces optimistic revision conflict errors calmly inside role="alert"', async () => {
+    it('surfaces optimistic revision conflict errors calmly inside WCAG-AA role="alert" with foreground text and error icon', async () => {
       phaseEFlag.hasPhaseE = true
       phaseEFlag.proofOfLearningUi = true
       indexData.value = {
@@ -838,6 +1025,86 @@ describe('Phase E14 — Split Notebook shell, Concept Knowledge pane & Proof of 
       const alert = wrapper.get('[data-testid="consequence-flag-mapping-error"]')
       expect(alert.attributes('role')).toBe('alert')
       expect(alert.text()).toContain('updated in another tab or session')
+      // WCAG AA light-mode contrast: icon carries --learn-error, text uses text-foreground (never text-destructive)
+      expect(alert.get('svg').classes()).toContain('text-[var(--learn-error)]')
+      expect(alert.get('p').classes()).toContain('text-foreground')
+      expect(alert.get('p').classes()).not.toContain('text-destructive')
+    })
+
+    it('uses distinct idempotency keys when retrying openDispute with different parameters', async () => {
+      phaseEFlag.hasPhaseE = true
+      phaseEFlag.proofOfLearningUi = true
+      indexData.value = {
+        version: LEARN_V2_PROOF_OF_LEARNING_VERSION,
+        status: 'ok',
+        modelEnabled: true,
+        hasOpenDisputes: false,
+        items: [makeIndexItem()],
+        hasMore: false,
+        asOfUtcMs: Date.UTC(2026, 10, 20),
+      }
+      detailData.value = makeDetail()
+      openDisputeMock
+        .mockRejectedValueOnce(new Error('Temporary error'))
+        .mockResolvedValueOnce({ status: 'ok', receipt: { disputeEventId: disputeEventId1 } })
+
+      const { useHowYoureLearning } = await import('~/composables/useHowYoureLearning')
+      const { defineComponent } = await import('vue')
+      let apiHandle!: ReturnType<typeof useHowYoureLearning>
+      await mountSuspended(defineComponent({
+        setup() {
+          apiHandle = useHowYoureLearning()
+          return () => null
+        },
+      }))
+      await flushPromises()
+
+      await apiHandle.openDispute({ disputeLayer: 'knowledge', reasonCode: 'reason_a' })
+      await apiHandle.openDispute({ disputeLayer: 'both', reasonCode: 'reason_b' })
+      expect(openDisputeMock).toHaveBeenCalledTimes(2)
+      const firstKey = (openDisputeMock.mock.calls[0]![0] as { idempotencyKey: string }).idempotencyKey
+      const secondKey = (openDisputeMock.mock.calls[1]![0] as { idempotencyKey: string }).idempotencyKey
+      expect(firstKey).not.toBe(secondKey)
+    })
+
+    it('keeps status pill label and icon precedence aligned even when sourceRemoved and modelPaused coincide', async () => {
+      const base = makeDetail()
+      const wrapper = await mountSuspended(ConceptDetailPane, {
+        props: {
+          detail: {
+            ...base,
+            sourceLineage: {
+              hasT0Source: false,
+              sourceRemoved: true,
+              t2Only: false,
+              sourceRemovedAtUtcMs: Date.UTC(2026, 11, 2),
+              sourceRemovedUtcDate: '2026-12-02',
+            },
+            knowledgeEstimate: {
+              ...base.knowledgeEstimate,
+              uncertainty: 'unavailable',
+              direction: 'none',
+              withheldByModelPaused: true,
+            },
+            proofComparison: {
+              availability: 'unavailable',
+              unavailableReason: 'source_removed',
+              secondaryReasons: ['model_paused'],
+              coldWork: null,
+              laterWork: null,
+              verdictIntactSummary: null,
+            },
+          },
+          freshCheckState: emptyActionState<FreshConceptCheckResultV1>(),
+          disputeState: emptyActionState<{ disputeEventId: Id<'learnLearnerModelEvents'> }>(),
+          withdrawDisputeState: emptyActionState<{ withdrawnDisputeEventId: Id<'learnLearnerModelEvents'> }>(),
+          flagMappingState: emptyActionState<{ mappingId: Id<'learnConceptMappings'> }>(),
+        },
+      })
+
+      const pill = wrapper.get('[data-testid="concept-status-pill"]')
+      expect(pill.text()).toBe('Source removed')
+      expect(pill.attributes('data-status-icon')).toBe('ban')
     })
   })
 
@@ -936,17 +1203,29 @@ describe('Phase E14 — Split Notebook shell, Concept Knowledge pane & Proof of 
         },
       })
 
-      // Shell enforces overflow-x-clip and min-w-0
-      expect(wrapper.get('[data-testid="split-notebook-shell"]').classes()).toContain('overflow-x-clip')
+      // Shell enforces overflow-x-clip, zero nested <main>, and a single always-visible <h1> outside the collapsible index
+      const shell = wrapper.get('[data-testid="split-notebook-shell"]')
+      expect(shell.element.tagName).toBe('DIV')
+      expect(wrapper.findAll('main')).toHaveLength(0)
+      expect(wrapper.findAll('h1')).toHaveLength(1)
+      const h1 = wrapper.get('[data-testid="split-notebook-heading"]')
+      expect(h1.text()).toBe("How you're learning")
+      expect(h1.element.closest('#split-notebook-index-region')).toBeNull()
+      // Header bar does not use sticky top-0 so it never collides behind default.vue's z-20 sticky header
+      expect(wrapper.get('[data-testid="split-notebook-header"]').classes()).not.toContain('sticky')
+
+      expect(shell.classes()).toContain('overflow-x-clip')
       expect(wrapper.get('[data-testid="concept-title"]').classes()).toContain('break-words')
       expect(wrapper.get('[data-testid="concept-title"]').text()).toBe(longTitle)
       expect(wrapper.get('[data-testid="unavailable-secondary-stale"]').exists()).toBe(true)
 
-      // Both demonstrated and unavailable groups rendered with aria-current="true" on selected item
+      // Both demonstrated and unavailable groups rendered with aria-current="true", text-xs pills, and accurate icon titles
       expect(wrapper.find('[data-testid="concept-index-group-demonstrated"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="concept-index-group-unavailable"]').exists()).toBe(true)
       expect(wrapper.get(`[data-testid="concept-index-item-${item1.targetKey}"]`).attributes('aria-current')).toBe('true')
       expect(wrapper.get(`[data-testid="concept-index-item-${item1.targetKey}"]`).classes()).toContain('min-h-11')
+      expect(wrapper.get(`[data-testid="concept-index-icon-${item2.targetKey}"]`).attributes('title')).toBe('Open dispute')
+      expect(wrapper.html()).not.toContain('text-[11px]')
 
       // Mobile index switcher toggles aria-expanded cleanly
       const mobileToggle = wrapper.get('[data-testid="split-notebook-mobile-index-toggle"]')

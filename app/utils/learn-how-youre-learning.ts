@@ -22,6 +22,15 @@ import type { LearnMasteryLadderRung } from '~~/shared/learn-v2-mastery-ladder'
 
 export type HowYoureLearningSection = 'knowledge' | 'support' | 'preferences'
 export type HowYoureLearningTone = 'success' | 'primary' | 'attention' | 'error' | 'muted'
+export type HowYoureLearningStatusIcon =
+  | 'check-circle'
+  | 'shield-check'
+  | 'circle-alert'
+  | 'circle-dot'
+  | 'circle-pause'
+  | 'flag'
+  | 'ban'
+  | 'clock'
 
 export const HOW_YOURE_LEARNING_FOCUS_RING
   = 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-background forced-colors:focus-visible:outline-2 forced-colors:focus-visible:outline-offset-2 forced-colors:focus-visible:outline-[Highlight] forced-colors:focus-visible:ring-0'
@@ -107,14 +116,52 @@ export function masteryRungTone(rung: LearnMasteryLadderRung): HowYoureLearningT
   }
 }
 
+export function masteryRungIcon(rung: LearnMasteryLadderRung): HowYoureLearningStatusIcon {
+  switch (rung) {
+    case 'retained':
+      return 'check-circle'
+    case 'independent':
+      return 'shield-check'
+    case 'needs_review':
+      return 'circle-alert'
+    case 'practising':
+    case 'unseen':
+      return 'circle-dot'
+  }
+}
+
+export function formatIndexItemIconState(item: HowYoureLearningIndexItemV1): {
+  iconKind: HowYoureLearningStatusIcon
+  tone: HowYoureLearningTone
+  title: string
+} {
+  if (item.badges.hasOpenCheck || item.badges.proofUnavailableReason === 'open_check') {
+    return { iconKind: 'circle-pause', tone: 'attention', title: 'Check open' }
+  }
+  if (item.badges.hasOpenDispute || item.badges.proofUnavailableReason === 'open_dispute') {
+    return { iconKind: 'flag', tone: 'error', title: 'Open dispute' }
+  }
+  if (item.badges.sourceRemoved || item.badges.proofUnavailableReason === 'source_removed') {
+    return { iconKind: 'ban', tone: 'error', title: 'Source removed' }
+  }
+  if (item.badges.t2Only || item.badges.proofUnavailableReason === 'no_t0_source') {
+    return { iconKind: 'circle-dot', tone: 'muted', title: 'No T0 source' }
+  }
+  if (item.badges.proofUnavailableReason === 'model_paused') {
+    return { iconKind: 'circle-pause', tone: 'attention', title: 'Personalization paused' }
+  }
+  if (item.badges.isStale || item.badges.proofUnavailableReason === 'stale') {
+    return { iconKind: 'clock', tone: 'attention', title: 'Stale' }
+  }
+  return {
+    iconKind: masteryRungIcon(item.ladderRung),
+    tone: masteryRungTone(item.ladderRung),
+    title: formatMasteryRungLabel(item.ladderRung),
+  }
+}
+
 export function indexItemTone(item: HowYoureLearningIndexItemV1): HowYoureLearningTone {
-  if (item.badges.hasOpenDispute || item.badges.sourceRemoved || item.badges.proofUnavailableReason === 'open_dispute' || item.badges.proofUnavailableReason === 'source_removed') {
-    return 'error'
-  }
-  if (item.badges.hasOpenCheck || item.badges.proofUnavailableReason === 'open_check' || item.badges.isStale || item.badges.proofUnavailableReason === 'stale' || item.badges.proofUnavailableReason === 'model_paused') {
-    return 'attention'
-  }
-  return masteryRungTone(item.ladderRung)
+  return formatIndexItemIconState(item).tone
 }
 
 export function formatKnowledgeUncertaintyLabel(
@@ -220,28 +267,30 @@ export function formatEvidenceBasisSummary(detail: ConceptProofDetailV1): string
 export function formatDetailStatusPill(detail: ConceptProofDetailV1): {
   label: string
   tone: HowYoureLearningTone
+  iconKind: HowYoureLearningStatusIcon
 } {
   if (detail.openCheck.isOpen || detail.proofComparison.unavailableReason === 'open_check') {
-    return { label: 'Check open', tone: 'attention' }
+    return { label: 'Check open', tone: 'attention', iconKind: 'circle-pause' }
   }
   if (detail.proofComparison.unavailableReason === 'open_dispute' || detail.openDisputes.length > 0) {
-    return { label: 'Unavailable · Disputed', tone: 'error' }
+    return { label: 'Unavailable · Disputed', tone: 'error', iconKind: 'flag' }
   }
   if (detail.sourceLineage.sourceRemoved || detail.proofComparison.unavailableReason === 'source_removed') {
-    return { label: 'Source removed', tone: 'error' }
+    return { label: 'Source removed', tone: 'error', iconKind: 'ban' }
   }
   if (detail.sourceLineage.t2Only || !detail.sourceLineage.hasT0Source || detail.proofComparison.unavailableReason === 'no_t0_source') {
-    return { label: 'Unknown · No T0 source', tone: 'muted' }
+    return { label: 'Unknown · No T0 source', tone: 'muted', iconKind: 'circle-dot' }
   }
   if (detail.knowledgeEstimate.withheldByModelPaused || detail.proofComparison.unavailableReason === 'model_paused') {
-    return { label: `${formatMasteryRungLabel(detail.masteryLadder.rung)} · Paused`, tone: 'attention' }
+    return { label: `${formatMasteryRungLabel(detail.masteryLadder.rung)} · Paused`, tone: 'attention', iconKind: 'circle-pause' }
   }
   if (detail.knowledgeEstimate.uncertainty === 'stale' || detail.proofComparison.unavailableReason === 'stale') {
-    return { label: `${formatMasteryRungLabel(detail.masteryLadder.rung)} · Stale`, tone: 'attention' }
+    return { label: `${formatMasteryRungLabel(detail.masteryLadder.rung)} · Stale`, tone: 'attention', iconKind: 'clock' }
   }
   return {
     label: formatMasteryRungLabel(detail.masteryLadder.rung),
     tone: masteryRungTone(detail.masteryLadder.rung),
+    iconKind: masteryRungIcon(detail.masteryLadder.rung),
   }
 }
 

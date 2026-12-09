@@ -37,6 +37,7 @@ const {
   disputeState,
   withdrawDisputeState,
   flagMappingState,
+  clearActionState,
   requestFreshCheck,
   openDispute,
   withdrawDispute,
@@ -117,6 +118,7 @@ const unavailableByFlag = computed(
       @open-dispute="openDispute"
       @withdraw-dispute="withdrawDispute"
       @flag-mapping="flagConceptMapping"
+      @clear-action-state="clearActionState"
     />
   </div>
 </template>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { CircleAlert } from '@lucide/vue'
 import {
   HOW_YOURE_LEARNING_BUTTON_DANGER_OUTLINE,
   HOW_YOURE_LEARNING_BUTTON_GHOST,
@@ -91,14 +92,20 @@ function onKeydown(event: KeyboardEvent) {
           {{ consequence }}
         </p>
 
-        <p
+        <div
           v-if="error"
           role="alert"
           :data-testid="`${stripId}-error`"
-          class="font-inter text-xs font-medium leading-normal text-destructive break-words [overflow-wrap:anywhere]"
+          class="flex min-w-0 items-start gap-2"
         >
-          {{ error }}
-        </p>
+          <CircleAlert
+            class="mt-0.5 size-4 shrink-0 text-[var(--learn-error)]"
+            aria-hidden="true"
+          />
+          <p class="font-inter text-xs font-medium leading-normal text-foreground break-words [overflow-wrap:anywhere]">
+            {{ error }}
+          </p>
+        </div>
 
         <div class="flex flex-wrap items-center gap-2 pt-1">
           <button

@@ -21,6 +21,12 @@ export type HowYoureLearningSelectedTarget = {
   capabilityId: Id<'learnConceptCapabilities'>
 }
 
+export type HowYoureLearningActionKind =
+  | 'fresh-check'
+  | 'dispute'
+  | 'withdraw-dispute'
+  | 'flag-mapping'
+
 export type OpenConceptDisputeInput = {
   disputeKind?: 'result' | 'assistance' | 'concept_target'
   disputeLayer?: 'knowledge' | 'support' | 'both'
@@ -64,6 +70,7 @@ export type UseHowYoureLearningReturn = {
   disputeState: Ref<HowYoureLearningActionState<{ disputeEventId: Id<'learnLearnerModelEvents'> }>>
   withdrawDisputeState: Ref<HowYoureLearningActionState<{ withdrawnDisputeEventId: Id<'learnLearnerModelEvents'> }>>
   flagMappingState: Ref<HowYoureLearningActionState<{ mappingId: Id<'learnConceptMappings'> }>>
+  clearActionState: (kind: HowYoureLearningActionKind) => void
   resetActionStates: () => void
   requestFreshCheck: () => Promise<FreshConceptCheckResultV1 | null>
   openDispute: (input?: OpenConceptDisputeInput) => Promise<boolean>
@@ -108,7 +115,36 @@ export function useHowYoureLearning(
     result: null,
   })
 
+  let actionEpoch = 0
+
+  function clearActionState(kind: HowYoureLearningActionKind) {
+    if (kind === 'fresh-check') {
+      if (!freshCheckState.value.pending) {
+        freshCheckState.value = { pending: false, error: null, result: null }
+      }
+      return
+    }
+    if (kind === 'dispute') {
+      if (!disputeState.value.pending) {
+        disputeState.value = { pending: false, error: null, result: null }
+      }
+      return
+    }
+    if (kind === 'withdraw-dispute') {
+      if (!withdrawDisputeState.value.pending) {
+        withdrawDisputeState.value = { pending: false, error: null, result: null }
+      }
+      return
+    }
+    if (kind === 'flag-mapping') {
+      if (!flagMappingState.value.pending) {
+        flagMappingState.value = { pending: false, error: null, result: null }
+      }
+    }
+  }
+
   function resetActionStates() {
+    actionEpoch += 1
     freshCheckState.value = { pending: false, error: null, result: null }
     disputeState.value = { pending: false, error: null, result: null }
     withdrawDisputeState.value = { pending: false, error: null, result: null }
@@ -150,6 +186,7 @@ export function useHowYoureLearning(
       disputeState,
       withdrawDisputeState,
       flagMappingState,
+      clearActionState,
       resetActionStates,
       requestFreshCheck: async () => null,
       openDispute: async () => false,
@@ -235,7 +272,8 @@ export function useHowYoureLearning(
   const detailDisabledByServer = computed(() => rawDetail.value?.status === 'disabled')
   const conceptDetail = computed<ConceptProofDetailV1 | null>(() => {
     const value = rawDetail.value
-    return value && value.status === 'ok' ? value : null
+    if (!value || value.status !== 'ok') return null
+    return value.targetKey === selectedTargetKey.value ? value : null
   })
   const detailLoading = computed(() =>
     Boolean(
@@ -243,19 +281,20 @@ export function useHowYoureLearning(
       && allowed.value
       && activeSection.value === 'knowledge'
       && selectedTarget.value !== null
-      && rawDetail.value === null,
+      && (rawDetail.value === null
+        || (rawDetail.value.status === 'ok' && rawDetail.value.targetKey !== selectedTargetKey.value)),
     ),
   )
 
   // Clear per-concept inline feedback & pending idempotency keys when switching concepts.
-  const openDisputeKey = ref<string | null>(null)
+  const openDisputeKeys = new Map<string, string>()
   const withdrawDisputeKeys = new Map<string, string>()
   const flagMappingKey = ref<string | null>(null)
 
   watch(selectedTargetKey, (next, previous) => {
     if (next !== previous) {
       resetActionStates()
-      openDisputeKey.value = null
+      openDisputeKeys.clear()
       withdrawDisputeKeys.clear()
       flagMappingKey.value = null
     }
@@ -265,7 +304,7 @@ export function useHowYoureLearning(
     () => conceptDetail.value?.modelStateRevision ?? null,
     (next, previous) => {
       if (next !== previous) {
-        openDisputeKey.value = null
+        openDisputeKeys.clear()
         withdrawDisputeKeys.clear()
       }
     },
@@ -296,6 +335,10 @@ export function useHowYoureLearning(
   async function requestFreshCheck(): Promise<FreshConceptCheckResultV1 | null> {
     const detail = conceptDetail.value
     if (!detail || freshCheckState.value.pending) return null
+    const requestTargetKey = detail.targetKey
+    const epoch = actionEpoch
+    const isCurrent = () => selectedTargetKey.value === requestTargetKey && actionEpoch === epoch
+
     freshCheckState.value = { pending: true, error: null, result: null }
     try {
       const response = await requestFreshCheckMutation.mutate({
@@ -303,6 +346,7 @@ export function useHowYoureLearning(
         capabilityId: detail.capability.capabilityId,
         ...(learningVoidId.value ? { learningVoidId: learningVoidId.value } : {}),
       })
+      if (!isCurrent()) return null
       if (!response || response.status === 'disabled') {
         freshCheckState.value = {
           pending: false,
@@ -315,6 +359,7 @@ export function useHowYoureLearning(
       return response
     }
     catch (cause) {
+      if (!isCurrent()) return null
       freshCheckState.value = {
         pending: false,
         error: formatHowYoureLearningActionError(
@@ -331,6 +376,10 @@ export function useHowYoureLearning(
     const detail = conceptDetail.value
     if (!detail || disputeState.value.pending) return false
 
+    const requestTargetKey = detail.targetKey
+    const epoch = actionEpoch
+    const isCurrent = () => selectedTargetKey.value === requestTargetKey && actionEpoch === epoch
+
     const fallbackSubmissionId = input.disputedSubmissionId
       ?? detail.proofComparison.laterWork?.submissionId
       ?? detail.proofComparison.coldWork?.submissionId
@@ -339,8 +388,18 @@ export function useHowYoureLearning(
       ? 'concept_target'
       : requestedKind
     const disputeLayer = input.disputeLayer ?? 'both'
-    const idempotencyKey = openDisputeKey.value ?? makeIdempotencyKey(`hyl-open-dispute-${detail.concept.conceptId}`)
-    openDisputeKey.value = idempotencyKey
+    const reasonCode = input.reasonCode ?? `owner_dispute_${disputeKind}`
+    const payloadFingerprint = JSON.stringify([
+      requestTargetKey,
+      disputeKind,
+      disputeLayer,
+      disputeKind !== 'concept_target' ? (fallbackSubmissionId ?? null) : null,
+      reasonCode,
+      detail.modelStateRevision,
+    ])
+    const idempotencyKey = openDisputeKeys.get(payloadFingerprint)
+      ?? makeIdempotencyKey(`hyl-open-dispute-${detail.concept.conceptId}`)
+    openDisputeKeys.set(payloadFingerprint, idempotencyKey)
 
     disputeState.value = { pending: true, error: null, result: null }
     try {
@@ -353,9 +412,13 @@ export function useHowYoureLearning(
           ? { disputedSubmissionId: fallbackSubmissionId }
           : {}),
         expectedStateRevision: detail.modelStateRevision,
-        reasonCode: input.reasonCode ?? `owner_dispute_${disputeKind}`,
+        reasonCode,
         idempotencyKey,
       })
+      if (response && response.status === 'ok' && openDisputeKeys.get(payloadFingerprint) === idempotencyKey) {
+        openDisputeKeys.delete(payloadFingerprint)
+      }
+      if (!isCurrent()) return false
       if (!response || response.status !== 'ok') {
         disputeState.value = {
           pending: false,
@@ -364,7 +427,6 @@ export function useHowYoureLearning(
         }
         return false
       }
-      openDisputeKey.value = null
       disputeState.value = {
         pending: false,
         error: null,
@@ -373,6 +435,7 @@ export function useHowYoureLearning(
       return true
     }
     catch (cause) {
+      if (!isCurrent()) return false
       disputeState.value = {
         pending: false,
         error: formatHowYoureLearningActionError(
@@ -391,6 +454,10 @@ export function useHowYoureLearning(
     const detail = conceptDetail.value
     if (!detail || withdrawDisputeState.value.pending) return false
 
+    const requestTargetKey = detail.targetKey
+    const epoch = actionEpoch
+    const isCurrent = () => selectedTargetKey.value === requestTargetKey && actionEpoch === epoch
+
     const keySlot = String(disputeEventId)
     const idempotencyKey = withdrawDisputeKeys.get(keySlot)
       ?? makeIdempotencyKey(`hyl-withdraw-dispute-${keySlot}`)
@@ -404,6 +471,10 @@ export function useHowYoureLearning(
         reasonCode: 'owner_dispute_withdrawn',
         idempotencyKey,
       })
+      if (response && response.status === 'ok' && withdrawDisputeKeys.get(keySlot) === idempotencyKey) {
+        withdrawDisputeKeys.delete(keySlot)
+      }
+      if (!isCurrent()) return false
       if (!response || response.status !== 'ok') {
         withdrawDisputeState.value = {
           pending: false,
@@ -412,7 +483,6 @@ export function useHowYoureLearning(
         }
         return false
       }
-      withdrawDisputeKeys.delete(keySlot)
       withdrawDisputeState.value = {
         pending: false,
         error: null,
@@ -421,6 +491,7 @@ export function useHowYoureLearning(
       return true
     }
     catch (cause) {
+      if (!isCurrent()) return false
       withdrawDisputeState.value = {
         pending: false,
         error: formatHowYoureLearningActionError(
@@ -447,6 +518,10 @@ export function useHowYoureLearning(
       return false
     }
 
+    const requestTargetKey = detail.targetKey
+    const epoch = actionEpoch
+    const isCurrent = () => selectedTargetKey.value === requestTargetKey && actionEpoch === epoch
+
     const idempotencyKey = flagMappingKey.value ?? makeIdempotencyKey(`hyl-flag-mapping-${mappingId}`)
     flagMappingKey.value = idempotencyKey
 
@@ -458,6 +533,10 @@ export function useHowYoureLearning(
         reasonCode,
         idempotencyKey,
       })
+      if (response && response.status === 'ok' && flagMappingKey.value === idempotencyKey) {
+        flagMappingKey.value = null
+      }
+      if (!isCurrent()) return false
       if (!response || response.status !== 'ok') {
         flagMappingState.value = {
           pending: false,
@@ -466,7 +545,6 @@ export function useHowYoureLearning(
         }
         return false
       }
-      flagMappingKey.value = null
       flagMappingState.value = {
         pending: false,
         error: null,
@@ -475,6 +553,7 @@ export function useHowYoureLearning(
       return true
     }
     catch (cause) {
+      if (!isCurrent()) return false
       flagMappingState.value = {
         pending: false,
         error: formatHowYoureLearningActionError(
@@ -511,6 +590,7 @@ export function useHowYoureLearning(
     disputeState,
     withdrawDisputeState,
     flagMappingState,
+    clearActionState,
     resetActionStates,
     requestFreshCheck,
     openDispute,

@@ -8,6 +8,7 @@ import type {
   HowYoureLearningIndexItemV1,
 } from '~~/shared/learn-v2-proof-of-learning'
 import type {
+  HowYoureLearningActionKind,
   HowYoureLearningActionState,
   HowYoureLearningSelectedTarget,
   OpenConceptDisputeInput,
@@ -41,6 +42,7 @@ const emit = defineEmits<{
   'open-dispute': [input: OpenConceptDisputeInput]
   'withdraw-dispute': [disputeEventId: Id<'learnLearnerModelEvents'>]
   'flag-mapping': []
+  'clear-action-state': [kind: HowYoureLearningActionKind]
 }>()
 
 const mobileIndexExpanded = ref(false)
@@ -64,55 +66,67 @@ function handleSelectSection(section: HowYoureLearningSection) {
 </script>
 
 <template>
-  <main
+  <div
     data-testid="split-notebook-shell"
     class="grid min-h-full w-full min-w-0 flex-1 grid-cols-1 overflow-x-clip bg-background text-foreground min-[860px]:grid-cols-[310px_minmax(0,1fr)]"
   >
     <div
-      data-testid="split-notebook-mobile-bar"
-      class="sticky top-0 z-10 flex min-w-0 items-center justify-between gap-2 border-b border-border bg-background px-4 py-2 min-[860px]:hidden"
+      data-testid="split-notebook-index-column"
+      class="flex min-w-0 flex-col border-b border-border bg-background min-[860px]:border-r min-[860px]:border-b-0"
     >
-      <div class="flex min-w-0 flex-1 flex-col">
-        <span class="font-inter text-xs font-medium text-muted-foreground">
-          How you're learning
-        </span>
-        <span class="truncate text-sm font-medium text-foreground">
-          {{ activeMobileHeading }}
-        </span>
-      </div>
-      <button
-        type="button"
-        data-testid="split-notebook-mobile-index-toggle"
-        :aria-expanded="mobileIndexExpanded ? 'true' : 'false'"
-        aria-controls="split-notebook-index-region"
-        :class="['shrink-0', HOW_YOURE_LEARNING_BUTTON_OUTLINE]"
-        @click="mobileIndexExpanded = !mobileIndexExpanded"
+      <div
+        data-testid="split-notebook-header"
+        class="flex min-w-0 items-center justify-between gap-2 bg-background px-4 py-3 min-[860px]:block min-[860px]:px-5 min-[860px]:pt-5 min-[860px]:pb-2"
       >
-        <span>{{ mobileIndexExpanded ? 'Hide index' : 'Browse index' }}</span>
-        <ChevronUp v-if="mobileIndexExpanded" class="size-4 shrink-0" aria-hidden="true" />
-        <ChevronDown v-else class="size-4 shrink-0" aria-hidden="true" />
-      </button>
-    </div>
+        <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+          <h1
+            data-testid="split-notebook-heading"
+            class="font-dm-sans text-xl font-bold leading-[1.33] tracking-[-0.015em] text-foreground"
+          >
+            How you're learning
+          </h1>
+          <p class="truncate font-inter text-xs font-medium text-muted-foreground min-[860px]:hidden">
+            {{ activeMobileHeading }}
+          </p>
+          <p class="hidden font-inter text-xs font-medium leading-normal text-muted-foreground min-[860px]:block">
+            Select a concept to inspect proof, or open Support &amp; Preferences.
+          </p>
+        </div>
 
-    <aside
-      id="split-notebook-index-region"
-      aria-label="Notebook index"
-      :class="[
-        'min-w-0 border-b border-border bg-background min-[860px]:block min-[860px]:border-r min-[860px]:border-b-0',
-        mobileIndexExpanded ? 'block' : 'hidden min-[860px]:block',
-      ]"
-    >
-      <ConceptIndexList
-        :items="items"
-        :selected-target-key="selectedTargetKey"
-        :active-section="activeSection"
-        :loading="indexLoading"
-        :model-enabled="modelEnabled"
-        :has-more="hasMore"
-        @select-concept="handleSelectConcept"
-        @select-section="handleSelectSection"
-      />
-    </aside>
+        <button
+          type="button"
+          data-testid="split-notebook-mobile-index-toggle"
+          :aria-expanded="mobileIndexExpanded ? 'true' : 'false'"
+          aria-controls="split-notebook-index-region"
+          :class="['shrink-0 min-[860px]:hidden', HOW_YOURE_LEARNING_BUTTON_OUTLINE]"
+          @click="mobileIndexExpanded = !mobileIndexExpanded"
+        >
+          <span>{{ mobileIndexExpanded ? 'Hide index' : 'Browse index' }}</span>
+          <ChevronUp v-if="mobileIndexExpanded" class="size-4 shrink-0" aria-hidden="true" />
+          <ChevronDown v-else class="size-4 shrink-0" aria-hidden="true" />
+        </button>
+      </div>
+
+      <aside
+        id="split-notebook-index-region"
+        aria-label="Notebook index"
+        :class="[
+          'min-w-0 border-t border-border bg-background min-[860px]:block min-[860px]:border-t-0',
+          mobileIndexExpanded ? 'block' : 'hidden min-[860px]:block',
+        ]"
+      >
+        <ConceptIndexList
+          :items="items"
+          :selected-target-key="selectedTargetKey"
+          :active-section="activeSection"
+          :loading="indexLoading"
+          :model-enabled="modelEnabled"
+          :has-more="hasMore"
+          @select-concept="handleSelectConcept"
+          @select-section="handleSelectSection"
+        />
+      </aside>
+    </div>
 
     <section
       aria-label="Concept reading desk"
@@ -143,6 +157,7 @@ function handleSelectSection(section: HowYoureLearningSection) {
             @open-dispute="emit('open-dispute', $event)"
             @withdraw-dispute="emit('withdraw-dispute', $event)"
             @flag-mapping="emit('flag-mapping')"
+            @clear-action-state="emit('clear-action-state', $event)"
           />
 
           <div
@@ -220,5 +235,5 @@ function handleSelectSection(section: HowYoureLearningSection) {
         </slot>
       </template>
     </section>
-  </main>
+  </div>
 </template>

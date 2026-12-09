@@ -113,6 +113,7 @@ function iconFor(reason: ProofUnavailableReasonV1) {
         <button
           type="button"
           data-testid="unavailable-withdraw-dispute-trigger"
+          aria-controls="consequence-withdraw-dispute"
           :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
           @click="emit('request-withdraw-dispute', primaryDispute.disputeEventId)"
         >
