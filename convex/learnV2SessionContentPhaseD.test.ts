@@ -4309,4 +4309,46 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
     expect(genParams.reasoning).toBeUndefined()
     expect(genParams.providerOrder).toBeUndefined()
   })
+
+  test('off-mode legacy Phase D verifier fallback to job.providerModel preserves #642 parity even when legacy model matches an open-weight ID', async () => {
+    phaseDControl.generateCompletionMock.mockReset()
+    const seeded = await seedPhaseDGraph()
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'mistralai/mistral-small-2603')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', '')
+    await seeded.t.run(ctx => ctx.db.patch(seeded.graph.jobId, { providerModel: 'mistralai/mistral-small-2603' }))
+
+    phaseDControl.generateCompletionMock
+      .mockImplementationOnce(async (params) => {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse(
+          'gen-legacy-fallback',
+          'mistralai/mistral-small-2603',
+          JSON.stringify(makeStandardV2Candidate({
+            purpose: 'first_lesson',
+            workload: 'standard',
+            primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+            primarySourceAlias: payload.primarySources[0]!.alias,
+            retrievalStatus: 'not_applicable_no_prior_teaching',
+            variantTag: 'legacyfb',
+          })),
+        )
+      })
+      .mockImplementationOnce(async (verifierParams) => makeCompletionResponse(
+        'ver-legacy-fallback',
+        'mistralai/mistral-small-2603',
+        buildPassingVerifierContentFromRequest(verifierParams),
+      ))
+
+    const res = await seeded.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: seeded.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(res).toMatchObject({ status: 'ready' })
+    expect(phaseDControl.generateCompletionMock).toHaveBeenCalledTimes(2)
+  })
 })

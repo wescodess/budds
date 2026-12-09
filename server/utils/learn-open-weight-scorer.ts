@@ -553,7 +553,16 @@ export async function executeOpenWeightMasteryScoringCascade(
   // Validate rubric criteria and both legs' serialized request sizes BEFORE any
   // network dispatch so deterministic local rejections fail closed as
   // `not_dispatched` with zero outbound provider calls.
-  validateRubricCriteria(input.criteria, passingScorePercent)
+  try {
+    validateRubricCriteria(input.criteria, passingScorePercent)
+  }
+  catch (error) {
+    const message = error instanceof Error ? error.message : 'Invalid rubric criteria'
+    throw Object.assign(new Error(message, error instanceof Error ? { cause: error } : undefined), {
+      statusCode: 400,
+      aiGatewayFailureKind: 'not_dispatched' as const,
+    })
+  }
 
   const timeoutMs = input.timeoutMs ?? ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs
   const sharedController = new AbortController()
@@ -624,16 +633,15 @@ export async function executeOpenWeightMasteryScoringCascade(
     : null
 
   if (primarySettled.status === 'rejected' || guardSettled.status === 'rejected') {
-    const primaryError = primarySettled.status === 'rejected' ? primarySettled.reason : null
-    const guardError = guardSettled.status === 'rejected' ? guardSettled.reason : null
     const isUntaggedNonGatewayBug = (err: unknown): boolean =>
-      err !== null
-      && !isKnownAiGatewayFailure(err)
+      !isKnownAiGatewayFailure(err)
       && !(err instanceof DOMException && (err.name === 'AbortError' || err.name === 'TimeoutError'))
     if (strictErrors) {
-      if (isUntaggedNonGatewayBug(primaryError)) throw primaryError
-      if (isUntaggedNonGatewayBug(guardError)) throw guardError
+      if (primarySettled.status === 'rejected' && isUntaggedNonGatewayBug(primarySettled.reason)) throw primarySettled.reason
+      if (guardSettled.status === 'rejected' && isUntaggedNonGatewayBug(guardSettled.reason)) throw guardSettled.reason
     }
+    const primaryError = primarySettled.status === 'rejected' ? primarySettled.reason : null
+    const guardError = guardSettled.status === 'rejected' ? guardSettled.reason : null
     const primaryKind: AiGatewayFailureKind | 'fulfilled' = primarySettled.status === 'fulfilled'
       ? 'fulfilled'
       : classifyAiGatewayFailure(primaryError)
@@ -701,7 +709,16 @@ export async function executeOpenWeightMasteryScoringCascade(
       ) {
         return false
       }
-      if (requireGatewayProvenance && !matchesExpectedModel(provenance.selectedModel, expectedModel)) {
+      if (
+        requireGatewayProvenance
+        && (
+          !matchesExpectedModel(provenance.selectedModel, expectedModel)
+          || !matchesExpectedModel(provenance.requestedModel, expectedModel)
+          || provenance.attemptCount !== 1
+          || provenance.strategy === null
+          || !['direct', 'alias'].includes(provenance.strategy)
+        )
+      ) {
         return false
       }
     }

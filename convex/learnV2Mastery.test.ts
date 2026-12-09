@@ -1583,13 +1583,17 @@ describe('LA2-12 server-scored mastery attempts', () => {
       expect(fetchMock).not.toHaveBeenCalled()
 
       // With LEARN_V2_MASTERY_MODEL configured, dispatches baseline scorer (never mistralai/mistral-small-2603)
+      // and binds recorded scorerModel to the lease-stamped model even if env changes mid-flight
       vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
-      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
-        id: 'baseline-gen-1',
-        model: 'openai/gpt-4o-mini',
-        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }], misconceptionTags: [] }) } }],
-        usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
-      }), { status: 200 }))
+      fetchMock.mockImplementationOnce(async () => {
+        vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'anthropic/claude-3.5-haiku')
+        return new Response(JSON.stringify({
+          id: 'baseline-gen-1',
+          model: 'openai/gpt-4o-mini',
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }], misconceptionTags: [] }) } }],
+          usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
+        }), { status: 200 })
+      })
       const result = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, {
         ...publicRequest,
         idempotencyKey: 'r2-content-baseline-scorer-configured',
@@ -1598,6 +1602,25 @@ describe('LA2-12 server-scored mastery attempts', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1)
       const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { model: string }
       expect(body.model).toBe('openai/gpt-4o-mini')
+      if (result.status !== 'completed') throw new Error('expected completed attempt')
+      const recordedAttempt = await setup.t.run(ctx => ctx.db.get(result.attemptId))
+      expect(recordedAttempt?.scorerModel).toBe('openai/gpt-4o-mini')
+
+      // Emergency rollback (LEARN_OPEN_WEIGHT_ROUTING_ENABLED=false) on suffixed R2 content still fails closed without baseline scorer
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_V2_MASTERY_MODEL', '')
+      const rollbackSetup = await fixture()
+      await rollbackSetup.t.run(async (ctx) => {
+        const contents = await ctx.db.query('sessionContent').collect()
+        for (const content of contents) {
+          await ctx.db.patch(content._id, { providerModel: 'mistralai/mistral-small-2603:nitro' })
+        }
+      })
+      const { scorerVerdict: _rv, ...rollbackReq } = rollbackSetup.args('r2-content-rollback-fail-closed', 80)
+      const { tokenIdentifier: _rt, ...rollbackPublic } = rollbackReq
+      await expect(rollbackSetup.owner.action(api.learnV2Mastery.submitMasteryAttempt, rollbackPublic))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
     }
     finally {
       fetchMock.mockRestore()

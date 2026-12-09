@@ -13,6 +13,7 @@ import { learnMeasurementItemPinsSchema, learnAssessmentBoundSurface } from '../
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { getFrozenLearnMeasurementProtocol, matchesLearnMeasurementWindowPolicy } from './learnV2MeasurementAssignment'
+import { resolveLearnBaselineMasteryScorerModel } from '../../server/utils/learn-model-router'
 import { measurementCanvasReason, measurementCaseExposed, measurementFlowAccessReason, measurementFlowReason, measurementItemReason, measurementPromptMatches, measurementScopeReason,
   todayMeasurementCaseExposed, writeMeasurementOpportunityFact, type AdmittedAssignment } from './learnV2Measurement'
 import { finalizeExpiredTodayAdmission, materializeLearnMeasurementAssignment, recordPilotCheckDenial, settlePilotCheck } from './learnV2MeasurementDueWork'
@@ -298,7 +299,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const purpose = cold ? 'measurement_cold' as const : 'measurement_delayed' as const
   const pilotConfigurationVersion = canvasConfigurationVersion(assignment, row, canvasPreparation)
   const providerModel = pilotCanvas && assignment.scoringBinding.kind === 'model' ? assignment.scoringBinding.requestedModel
-    : canvasPreparation?.providerModel ?? priorContent?.providerModel
+    : canvasPreparation?.providerModel ?? resolveLearnBaselineMasteryScorerModel(priorContent?.providerModel)
   if (target && (target.userId !== userId || target.primaryObjectiveId !== row.objectiveId
     || target.placementKind !== 'retained_review' || !['planned', 'blocked'].includes(target.status))) return blocked('pins_mismatch')
   if (target && target.studyPlanRevisionId !== row.contextPins.studyPlanRevisionId) {

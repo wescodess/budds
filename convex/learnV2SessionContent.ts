@@ -3671,6 +3671,7 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     && !isLearnOpenWeightRoutingEnabled()
     && isOpenWeightBenchmarkedLearnModel(args.verifierModel)
     && args.verifierModel.trim() !== process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim()
+    && args.verifierModel.trim() !== job.providerModel?.trim()
   ) {
     throw new LearnSessionContentInputError("Session-content lease unavailable");
   }
@@ -3713,6 +3714,7 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
       && !isLearnOpenWeightRoutingEnabled()
       && isOpenWeightBenchmarkedLearnModel(args.verifierModel)
       && args.verifierModel.trim() !== process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim()
+      && args.verifierModel.trim() !== job.providerModel?.trim()
     ) {
       throw new LearnSessionContentInputError("Session-content lease unavailable");
     }

@@ -515,6 +515,31 @@ describe('server/utils/learn-open-weight-scorer', () => {
         onTelemetry: () => {},
       })
       expect(noMetaRes.status).toBe('invalid_verdict')
+
+      // Rejects partial openrouter_metadata missing requested/strategy/attempt on real gateway transport (#821)
+      fetchSpy.mockReset()
+      fetchSpy.mockImplementation(async (_url, init) => {
+        const reqBody = JSON.parse(String(init?.body)) as { model: string }
+        return new Response(JSON.stringify({
+          id: `wire-partial-meta-${reqBody.model}`,
+          model: reqBody.model,
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: wirePayload } }],
+          usage: { prompt_tokens: 180, completion_tokens: 40, total_tokens: 220 },
+          openrouter_metadata: {
+            endpoints: { available: [{ provider: 'DeepInfra', model: reqBody.model, selected: true }] },
+          },
+        }), { status: 200 })
+      })
+      const partialMetaRes = await executeOpenWeightMasteryScoringCascade({
+        providerPayloadJson: secretPayload,
+        criteria,
+        env: {
+          LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+          LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+        },
+        onTelemetry: () => {},
+      })
+      expect(partialMetaRes.status).toBe('invalid_verdict')
     }
     finally {
       fetchSpy.mockRestore()
@@ -571,10 +596,10 @@ describe('server/utils/learn-open-weight-scorer', () => {
       env: { LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true', LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true' },
       infer: zeroCallInfer,
       onTelemetry: () => {},
-    })).rejects.toThrow(/100/)
+    })).rejects.toMatchObject({ statusCode: 400, aiGatewayFailureKind: 'not_dispatched' })
     expect(zeroCallInfer).not.toHaveBeenCalled()
 
-    // Under strictErrors:true, an untagged non-gateway bug on guard propagates directly even when primary returns definitive_failure
+    // Under strictErrors:true, an untagged non-gateway bug (including null rejection) propagates directly
     const guardBug = new TypeError('Internal non-gateway guard bug')
     const bugInfer = vi.fn()
       .mockRejectedValueOnce(Object.assign(new Error('HTTP 400'), { statusCode: 400, aiGatewayFailureKind: 'definitive_failure' }))
@@ -587,6 +612,23 @@ describe('server/utils/learn-open-weight-scorer', () => {
       infer: bugInfer,
       onTelemetry: () => {},
     })).rejects.toBe(guardBug)
+
+    const nullRejectInfer = vi.fn()
+      .mockRejectedValueOnce(null)
+      .mockResolvedValueOnce({
+        id: 'gen-guard-ok',
+        model: 'deepseek/deepseek-v3.2',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: agreedContent } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      })
+    await expect(executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria,
+      strictErrors: true,
+      env: { LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true', LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true' },
+      infer: nullRejectInfer,
+      onTelemetry: () => {},
+    })).rejects.toBeNull()
 
     // Uncertified R5 slot override disables certified cascade cleanly
     const overrideDisabled = await executeOpenWeightMasteryScoringCascade({

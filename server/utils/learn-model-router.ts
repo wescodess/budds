@@ -5,6 +5,7 @@ import {
   LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS,
   LEARN_SLOT_ENV_OVERRIDE_KEYS,
   getLearnModelSlotPolicy,
+  isApprovedBaselineMasteryScorerModel,
   isLearnInferenceLane,
   isLearnOpenWeightRoutingEnabled,
   isOpenWeightBenchmarkedLearnModel,
@@ -292,7 +293,7 @@ export function resolveLearnRollbackSafeLegacyModel(
 ): string {
   const trimmedStored = storedModel?.trim() || ''
   const trimmedLegacyEnv = legacyEnvModel?.trim() || ''
-  if (!trimmedStored) return trimmedLegacyEnv
+  if (!trimmedStored) return ''
   if (!isLearnOpenWeightRoutingEnabled(env) && isOpenWeightBenchmarkedLearnModel(trimmedStored) && trimmedStored !== trimmedLegacyEnv) {
     return trimmedLegacyEnv
   }
@@ -334,17 +335,23 @@ export function resolveLearnBaselineMasteryScorerModel(
   env?: Readonly<Record<string, string | undefined>>,
 ): string | undefined {
   const trimmedContent = contentProviderModel?.trim() || ''
-  if (!isLearnOpenWeightRoutingEnabled(env)) {
-    return trimmedContent || undefined
+  const routingEnabled = isLearnOpenWeightRoutingEnabled(env)
+  if (!routingEnabled) {
+    if (!trimmedContent) {
+      return undefined
+    }
+    if (!isOpenWeightBenchmarkedLearnModel(trimmedContent)) {
+      return contentProviderModel ?? undefined
+    }
   }
-  if (trimmedContent && !isOpenWeightBenchmarkedLearnModel(trimmedContent)) {
+  else if (trimmedContent && isApprovedBaselineMasteryScorerModel(trimmedContent)) {
     return trimmedContent
   }
   const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)
   const configuredBaseline = source?.LEARN_V2_MASTERY_MODEL?.trim()
     || source?.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
     || ''
-  if (!configuredBaseline || isOpenWeightBenchmarkedLearnModel(configuredBaseline)) {
+  if (!configuredBaseline || !isApprovedBaselineMasteryScorerModel(configuredBaseline)) {
     return undefined
   }
   return configuredBaseline

@@ -100,7 +100,33 @@ export function isReasoningCapableLearnModel(model: string): boolean {
 }
 
 export function isOpenWeightBenchmarkedLearnModel(model: string): boolean {
-  return (LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS as readonly string[]).includes(model.trim())
+  const normalized = model.trim().toLowerCase()
+  if (!normalized) return false
+  return LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS.some(candidate => (
+    normalized === candidate
+    || normalized.startsWith(`${candidate}:`)
+    || normalized.startsWith(`${candidate}-`)
+  ))
+}
+
+/**
+ * Approved proprietary baseline mastery scorer models permitted when
+ * `LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true` (or after emergency rollback of
+ * open-weight-generated content) while `LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED`
+ * remains `false`. Prevents uncertified open-weight models (including non-benchmarked
+ * open-weight allowlist entries such as `meta-llama/llama-3.1-70b-instruct`) from
+ * silently serving as authoritative mastery scorers before R5 dual-family certification.
+ */
+export const LEARN_BASELINE_PROPRIETARY_SCORER_MODELS: ReadonlySet<string> = new Set([
+  'openai/gpt-4o-mini',
+  'openai/gpt-4o',
+  'anthropic/claude-3.5-haiku',
+  'anthropic/claude-sonnet-4-5',
+  'google/gemini-2.5-flash-preview',
+])
+
+export function isApprovedBaselineMasteryScorerModel(model: string): boolean {
+  return LEARN_BASELINE_PROPRIETARY_SCORER_MODELS.has(model.trim())
 }
 
 function deepFreeze<T>(value: T): T {

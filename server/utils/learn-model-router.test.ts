@@ -301,17 +301,37 @@ describe('server/utils/learn-model-router', () => {
       LEARN_MODEL_SLOT_R2_SESSION_CONTENT: 'deepseek/deepseek-v3.2',
     })).toBe('deepseek/deepseek-v3.2')
 
-    // Rollback safety: disabling routing never dispatches a previously stamped open-weight model in legacy_passthrough
+    // Rollback safety & #642 off-parity: unset stored model stays empty (never backfilled from live env),
+    // while disabling routing never dispatches a previously stamped open-weight model in legacy_passthrough
+    expect(resolveLearnRollbackSafeLegacyModel(undefined, 'openai/gpt-4o-mini', {})).toBe('')
+    expect(resolveLearnRollbackSafeLegacyModel('', 'openai/gpt-4o-mini', {})).toBe('')
     expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603', undefined, {})).toBe('')
     expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603', 'openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603:nitro', 'openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
     expect(resolveLearnRollbackSafeLegacyModel('openai/gpt-4o-mini', undefined, {})).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnJobProviderModel('R2_session_content', undefined, {}, 'openai/gpt-4o-mini')).toBeUndefined()
     expect(resolveLearnJobProviderModel('R2_session_content', 'mistralai/mistral-small-2603', {}, 'openai/gpt-4o-mini')).toBe('openai/gpt-4o-mini')
     expect(resolveLearnJobProviderModel('R2_session_content', 'mistralai/mistral-small-2603', {}, undefined)).toBeUndefined()
 
-    // Baseline R5 mastery scorer isolation: never silently promote R2 open-weight content model when routing is on and R5 certification is off
+    // Baseline R5 mastery scorer isolation: verbatim passthrough when off for legacy models,
+    // fail-closed across routing-on AND post-rollback benchmarked open-weight content (including provider suffixes),
+    // and strict proprietary scorer allowlist when routing is on
     expect(resolveLearnBaselineMasteryScorerModel('openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnBaselineMasteryScorerModel(' openai/gpt-4o-mini ', {})).toBe(' openai/gpt-4o-mini ')
+    expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603', {})).toBeUndefined()
+    expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603:nitro', {})).toBeUndefined()
+    expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603-20260317', {
+      LEARN_V2_MASTERY_MODEL: 'openai/gpt-4o-mini',
+    })).toBe('openai/gpt-4o-mini')
     expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603', {
       LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+    })).toBeUndefined()
+    expect(resolveLearnBaselineMasteryScorerModel('meta-llama/llama-3.1-70b-instruct', {
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+    })).toBeUndefined()
+    expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603', {
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_V2_MASTERY_MODEL: 'meta-llama/llama-3.1-70b-instruct',
     })).toBeUndefined()
     expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603', {
       LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
