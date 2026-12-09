@@ -627,14 +627,71 @@ describe('generateCompletionStream', () => {
     await expect(generateCompletionStream({ ...baseParams, stream: true }))
       .rejects.toMatchObject({ statusCode: 502, aiGatewayFailureKind: 'outcome_unknown' })
 
-    // Oversized 4xx error body preserves known definitive_failure status instead of overwriting with 502 invalid_response (#819)
+    // Ordinary streaming callers without hardened controls preserve exact base 502 invalid_response parity (#642)
     vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response('x'.repeat(256), { status: 429 }))
     await expect(generateCompletionStream({ ...baseParams, stream: true, maxResponseBytes: 32 }))
       .rejects.toMatchObject({
-        statusCode: 429,
-        aiGatewayFailureKind: 'definitive_failure',
-        message: 'AI Gateway error: Upstream provider request failed',
+        statusCode: 502,
+        aiGatewayFailureKind: 'invalid_response',
       })
+
+    // Hardened/routed streaming callers preserve 429 definitive_failure on oversized error bodies,
+    // validate invalid maxResponseBytes before fetch, and bound successful stream bytes (#819)
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response('x'.repeat(256), { status: 429 }))
+    await expect(generateCompletionStream({
+      ...baseParams,
+      stream: true,
+      maxResponseBytes: 32,
+      collectLogPayload: false,
+      denyProviderDataCollection: true,
+    })).rejects.toMatchObject({
+      statusCode: 429,
+      aiGatewayFailureKind: 'definitive_failure',
+      message: 'AI Gateway error: Upstream provider request failed',
+    })
+
+    const fetchCallsBeforeInvalidLimit = vi.mocked(globalThis.fetch).mock.calls.length
+    await expect(generateCompletionStream({
+      ...baseParams,
+      stream: true,
+      maxResponseBytes: 0,
+      collectLogPayload: false,
+    })).rejects.toMatchObject({
+      statusCode: 500,
+      aiGatewayFailureKind: 'not_dispatched',
+    })
+    expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(fetchCallsBeforeInvalidLimit)
+
+    const upstreamCancel = vi.fn()
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(40))
+      },
+      cancel: upstreamCancel,
+    }), { status: 200 }))
+    const bounded = await generateCompletionStream({
+      ...baseParams,
+      stream: true,
+      maxResponseBytes: 16,
+      collectLogPayload: false,
+    })
+    const reader = bounded.getReader()
+    await expect(reader.read()).rejects.toMatchObject({
+      statusCode: 502,
+      aiGatewayFailureKind: 'invalid_response',
+    })
+    expect(upstreamCancel).toHaveBeenCalledOnce()
+
+    // Non-JSON completion helper refuses jsonSchema / jsonMode / captureScoringProvenance pre-dispatch (#819)
+    const fetchCallsBeforeNonJsonGuard = vi.mocked(globalThis.fetch).mock.calls.length
+    await expect(generateNonJsonCompletion({
+      ...baseParams,
+      jsonMode: true,
+    } as never)).rejects.toMatchObject({
+      statusCode: 400,
+      aiGatewayFailureKind: 'not_dispatched',
+    })
+    expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(fetchCallsBeforeNonJsonGuard)
   })
 
   test('throws on API error response', async () => {

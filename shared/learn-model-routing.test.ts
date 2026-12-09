@@ -39,6 +39,17 @@ describe('shared/learn-model-routing', () => {
       [LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY]: 'true',
       [LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY]: 'true',
     })).toBe(true)
+    // Uncertified R5 slot override revokes certification (#821)
+    expect(isOpenWeightR5ScorerCertified({
+      [LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY]: 'true',
+      [LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY]: 'true',
+      LEARN_MODEL_SLOT_R5_MASTERY_SCORER: 'openai/gpt-4o-mini',
+    })).toBe(false)
+    expect(isOpenWeightR5ScorerCertified({
+      [LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY]: 'true',
+      [LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY]: 'true',
+      LEARN_MODEL_SLOT_R5_MASTERY_SCORER: 'qwen/qwen3-32b',
+    })).toBe(true)
   })
 
   test('passes static routing table invariants without expanding ordinary non-Learn MODEL_ALLOWLIST (#642 parity)', () => {
@@ -85,21 +96,21 @@ describe('shared/learn-model-routing', () => {
     const r5 = getLearnModelSlotPolicy('R5_mastery_scorer')
     expect(r4.authority).toBe('server_locked')
     expect(r4.requireZeroDataRetention).toBe(true)
-    expect(r4.maxOutputTokens).toBe(4096)
+    expect(r4.maxOutputTokens).toBe(16384)
     expect(r5.authority).toBe('server_locked')
     expect(r5.requireZeroDataRetention).toBe(true)
     expect(r5.guardModel).toBe('deepseek/deepseek-v3.2')
     expect(r5.guardProviderOrder).toEqual([])
 
-    // Reasoning-capable set includes only reasoning models, excluding rollback non-reasoning models (#821)
+    // Reasoning-capable set includes only reasoning models, excluding non-thinking Instruct and rollback models (#821)
     expect([...LEARN_REASONING_CAPABLE_MODELS].sort()).toEqual([
       'deepseek/deepseek-v3.2',
       'mistralai/mistral-small-2603',
-      'qwen/qwen3-235b-a22b-2507',
       'qwen/qwen3-32b',
     ])
     expect(isReasoningCapableLearnModel('qwen/qwen3-32b')).toBe(true)
     expect(isReasoningCapableLearnModel('mistralai/mistral-small-2603')).toBe(true)
+    expect(isReasoningCapableLearnModel('qwen/qwen3-235b-a22b-2507')).toBe(false)
     expect(isReasoningCapableLearnModel('openai/gpt-4o-mini')).toBe(false)
     expect(isReasoningCapableLearnModel('anthropic/claude-3.5-haiku')).toBe(false)
     expect(isReasoningCapableLearnModel('meta-llama/llama-4-maverick')).toBe(false)

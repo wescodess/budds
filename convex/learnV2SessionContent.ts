@@ -10,7 +10,9 @@ import {
   emitLearnModelCostTelemetry,
   resolveLearnJobProviderModel,
   resolveLearnModelRoute,
+  resolveLearnRollbackSafeLegacyModel,
 } from '../server/utils/learn-model-router'
+import { isLearnOpenWeightRoutingEnabled, isOpenWeightBenchmarkedLearnModel } from '../shared/learn-model-routing'
 import {
   LearnFolderEvidenceError,
   retrieveLearnV2FolderEvidence,
@@ -575,6 +577,8 @@ async function preparePhaseDBeginForJob(
   const providerModel = resolveLearnJobProviderModel(
     "R2_session_content",
     job.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+    undefined,
+    process.env.LEARN_V2_SESSION_CONTENT_MODEL,
   ) || "learn-v2.unconfigured-model";
 
   const frozen = await freezeAssembledLearnerBriefForOwner(ctx, userId, {
@@ -925,9 +929,13 @@ async function loadPhaseDGenerationContextForOwner(
   const providerModel = resolveLearnJobProviderModel(
     "R2_session_content",
     job.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+    undefined,
+    process.env.LEARN_V2_SESSION_CONTENT_MODEL,
   ) || "learn-v2.unconfigured-model";
   const verifierModel = resolveLearnJobProviderModel(
     "R4_entailment_verifier",
+    process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim() || providerModel,
+    undefined,
     process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim() || providerModel,
   ) || providerModel;
 
@@ -3479,6 +3487,9 @@ export async function markSessionContentDispatchStartedInTx(
       return { status: "stale" as const, reason: "stale_brief_input" as const };
     }
   }
+  if (args.providerModel !== undefined && !isLearnOpenWeightRoutingEnabled()) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
   await ctx.db.patch(job._id, {
     checkpoint: "provider_dispatch_started",
     ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
@@ -3521,6 +3532,9 @@ export const markSessionContentDispatchStarted = internalMutation({
       (job.leaseExpiresAt ?? 0) <= now
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
+    if (args.providerModel !== undefined && !isLearnOpenWeightRoutingEnabled()) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
     if (job.briefSnapshotId) {
       if (!args.providerRequestDigest || !args.briefPayloadDigest || args.providerRequestBytes === undefined) {
         throw new LearnSessionContentInputError("Frozen providerRequestDigest is required before dispatch");
@@ -3652,6 +3666,14 @@ export async function markSessionContentVerifierDispatchStartedInTx(
       return { status: "stale" as const, reason: "stale_brief_input" as const };
     }
   }
+  if (
+    args.verifierModel !== undefined
+    && !isLearnOpenWeightRoutingEnabled()
+    && isOpenWeightBenchmarkedLearnModel(args.verifierModel)
+    && args.verifierModel.trim() !== process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim()
+  ) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
   await ctx.db.patch(job._id, {
     checkpoint: "verifier_dispatch_started",
     ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
@@ -3686,6 +3708,14 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
       (job.leaseExpiresAt ?? 0) <= now
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
+    if (
+      args.verifierModel !== undefined
+      && !isLearnOpenWeightRoutingEnabled()
+      && isOpenWeightBenchmarkedLearnModel(args.verifierModel)
+      && args.verifierModel.trim() !== process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim()
+    ) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
     if (job.briefSnapshotId) {
       if (!job.providerRequestDigest || !args.candidateDigest || !args.verifierRequestDigest) {
         throw new LearnSessionContentInputError("Frozen candidate and verifier request digests are required");
@@ -5414,8 +5444,12 @@ export const executeSessionContentGeneration = internalAction({
       );
       return { status: "blocked" };
     }
+    const rollbackSafeLegacyModel = resolveLearnRollbackSafeLegacyModel(
+      input.model,
+      process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+    );
     const sessionContentRoute = resolveLearnModelRoute("R2_session_content", {
-      legacyModel: input.model?.trim() ?? "",
+      legacyModel: rollbackSafeLegacyModel,
     });
     const providerModel = sessionContentRoute.model.trim();
     if (!input.providerEnabled || !providerModel) {
@@ -6313,6 +6347,8 @@ export const retrySessionContentGeneration = mutation({
           const providerModel = resolveLearnJobProviderModel(
             "R2_session_content",
             priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+            undefined,
+            process.env.LEARN_V2_SESSION_CONTENT_MODEL,
           ) || "learn-v2.unconfigured-model";
           const precheckWatermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
             learningVoidId: priorBrief.learningVoidId,
@@ -6434,6 +6470,8 @@ export const retrySessionContentGeneration = mutation({
         providerModel: resolveLearnJobProviderModel(
           "R2_session_content",
           priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+          undefined,
+          process.env.LEARN_V2_SESSION_CONTENT_MODEL,
         ),
         providerPolicyVersion: priorJob.providerPolicyVersion ?? "learn-v2.session-content-provider.v1",
         providerPayloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
@@ -6449,6 +6487,8 @@ export const retrySessionContentGeneration = mutation({
         const providerModel = resolveLearnJobProviderModel(
           "R2_session_content",
           priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+          undefined,
+          process.env.LEARN_V2_SESSION_CONTENT_MODEL,
         ) || "learn-v2.unconfigured-model";
         const postRetryAssembled = await assembleLearnerBriefForOwner(ctx, userId, {
           learningVoidId: reuseBriefSnapshot.learningVoidId,
@@ -7661,6 +7701,8 @@ export async function retrySessionContentGenerationInTx(
         const providerModel = resolveLearnJobProviderModel(
           "R2_session_content",
           priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+          undefined,
+          process.env.LEARN_V2_SESSION_CONTENT_MODEL,
         ) || "learn-v2.unconfigured-model";
         const precheckWatermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
           learningVoidId: priorBrief.learningVoidId,
@@ -7776,6 +7818,8 @@ export async function retrySessionContentGenerationInTx(
       providerModel: resolveLearnJobProviderModel(
         "R2_session_content",
         priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+        undefined,
+        process.env.LEARN_V2_SESSION_CONTENT_MODEL,
       ),
       providerPolicyVersion: priorJob.providerPolicyVersion ?? "learn-v2.session-content-provider.v1",
       providerPayloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
@@ -7791,6 +7835,8 @@ export async function retrySessionContentGenerationInTx(
       const providerModel = resolveLearnJobProviderModel(
         "R2_session_content",
         priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+        undefined,
+        process.env.LEARN_V2_SESSION_CONTENT_MODEL,
       ) || "learn-v2.unconfigured-model";
       const postRetryAssembled = await assembleLearnerBriefForOwner(ctx, userId, {
         learningVoidId: reuseBriefSnapshot.learningVoidId,

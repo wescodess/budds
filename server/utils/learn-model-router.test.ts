@@ -3,8 +3,10 @@ import {
   applyLearnModelRouteToGenerateParams,
   buildLearnModelCostTelemetry,
   emitLearnModelCostTelemetry,
+  resolveLearnBaselineMasteryScorerModel,
   resolveLearnJobProviderModel,
   resolveLearnModelRoute,
+  resolveLearnRollbackSafeLegacyModel,
 } from './learn-model-router'
 import type { GenerateParams } from './ai-gateway'
 
@@ -141,8 +143,8 @@ describe('server/utils/learn-model-router', () => {
     // Non-reasoning override models must NOT send reasoning:{enabled:false} under require_parameters:true (#821)
     expect(validOverride.gatewayOverrides.reasoning).toBeUndefined()
 
-    // Emergency rollback to non-reasoning allowlisted models must omit reasoning and open-weight maxPrice (#821)
-    for (const rollbackModel of ['openai/gpt-4o-mini', 'anthropic/claude-3.5-haiku', 'meta-llama/llama-4-maverick']) {
+    // Emergency rollback & non-thinking Instruct models must omit reasoning and open-weight maxPrice (#821)
+    for (const rollbackModel of ['openai/gpt-4o-mini', 'anthropic/claude-3.5-haiku', 'meta-llama/llama-4-maverick', 'qwen/qwen3-235b-a22b-2507']) {
       const rollback = resolveLearnModelRoute('R4_entailment_verifier', {
         legacyModel: 'openai/gpt-4o-mini',
         enabled: true,
@@ -219,6 +221,7 @@ describe('server/utils/learn-model-router', () => {
     expect(merged.requireZeroDataRetention).toBe(true)
     expect(merged.allowProviderFallbacks).toBe(false)
     expect(merged.collectLogPayload).toBe(false)
+    expect(merged.redactUpstreamErrorBody).toBe(true)
 
     const invalidOverride = resolveLearnModelRoute('R3_socratic_tutor', {
       legacyModel: 'openai/gpt-4o-mini',
@@ -259,7 +262,7 @@ describe('server/utils/learn-model-router', () => {
     expect(Object.keys(telemetry)).not.toContain('learnerResponse')
 
     const malformedTelemetry = buildLearnModelCostTelemetry(route, {
-      model: `${'x'.repeat(250)}\n\u0000`,
+      model: `PRIVATE_LEARNER_CANARY_${'x'.repeat(250)}\n\u0000`,
       usage: {
         prompt_tokens: -5,
         completion_tokens: 12.5,
@@ -267,7 +270,8 @@ describe('server/utils/learn-model-router', () => {
         cost: -1,
       },
     })
-    expect(malformedTelemetry.returnedModel).toHaveLength(200)
+    expect(malformedTelemetry.returnedModel).toBe('unknown')
+    expect(JSON.stringify(malformedTelemetry)).not.toContain('PRIVATE_LEARNER_CANARY')
     expect(malformedTelemetry.promptTokens).toBe(0)
     expect(malformedTelemetry.completionTokens).toBe(0)
     expect(malformedTelemetry.totalTokens).toBe(0)
@@ -296,6 +300,27 @@ describe('server/utils/learn-model-router', () => {
       LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
       LEARN_MODEL_SLOT_R2_SESSION_CONTENT: 'deepseek/deepseek-v3.2',
     })).toBe('deepseek/deepseek-v3.2')
+
+    // Rollback safety: disabling routing never dispatches a previously stamped open-weight model in legacy_passthrough
+    expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603', undefined, {})).toBe('')
+    expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603', 'openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnRollbackSafeLegacyModel('openai/gpt-4o-mini', undefined, {})).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnJobProviderModel('R2_session_content', 'mistralai/mistral-small-2603', {}, 'openai/gpt-4o-mini')).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnJobProviderModel('R2_session_content', 'mistralai/mistral-small-2603', {}, undefined)).toBeUndefined()
+
+    // Baseline R5 mastery scorer isolation: never silently promote R2 open-weight content model when routing is on and R5 certification is off
+    expect(resolveLearnBaselineMasteryScorerModel('openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603', {
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+    })).toBeUndefined()
+    expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603', {
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_V2_MASTERY_MODEL: 'openai/gpt-4o-mini',
+    })).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603', {
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_V2_SESSION_CONTENT_MODEL: 'mistralai/mistral-small-2603',
+    })).toBeUndefined()
 
     const sink = vi.fn()
     const offRoute = resolveLearnModelRoute('R2_session_content', { legacyModel: 'openai/gpt-4o-mini', env: {} })

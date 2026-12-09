@@ -1555,6 +1555,54 @@ describe('LA2-12 server-scored mastery attempts', () => {
       fetchMock.mockRestore()
     }
   })
+
+  test('never silently promotes an R2 open-weight content model to baseline R5 mastery scorer when routing is enabled and R5 certification is off (#820/#821)', async () => {
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+    vi.stubEnv('LEARN_V2_MASTERY_MODEL', '')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+
+    const setup = await fixture()
+    // Simulate a lesson published by R2 open-weight content generation
+    await setup.t.run(async (ctx) => {
+      const contents = await ctx.db.query('sessionContent').collect()
+      for (const content of contents) {
+        await ctx.db.patch(content._id, { providerModel: 'mistralai/mistral-small-2603' })
+      }
+    })
+    const { scorerVerdict: _verdict, ...request } = setup.args('r2-content-uncertified-r5-fail-closed', 80)
+    const { tokenIdentifier: _tokenIdentifier, ...publicRequest } = request
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    try {
+      // Without an explicit baseline scorer model configured, fails closed before any provider call
+      await expect(setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicRequest))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      // With LEARN_V2_MASTERY_MODEL configured, dispatches baseline scorer (never mistralai/mistral-small-2603)
+      vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'baseline-gen-1',
+        model: 'openai/gpt-4o-mini',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }], misconceptionTags: [] }) } }],
+        usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
+      }), { status: 200 }))
+      const result = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, {
+        ...publicRequest,
+        idempotencyKey: 'r2-content-baseline-scorer-configured',
+      })
+      expect(result).toMatchObject({ status: 'completed', scorePercent: 100 })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { model: string }
+      expect(body.model).toBe('openai/gpt-4o-mini')
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
 })
 
 

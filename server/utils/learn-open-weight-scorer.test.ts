@@ -493,10 +493,114 @@ describe('server/utils/learn-open-weight-scorer', () => {
         },
         onTelemetry: () => {},
       })).rejects.toMatchObject({ aiGatewayFailureKind: 'outcome_unknown' })
+
+      // Rejects missing openrouter_metadata / scoringProvenance on real gateway transport (#821)
+      fetchSpy.mockReset()
+      fetchSpy.mockImplementation(async (_url, init) => {
+        const reqBody = JSON.parse(String(init?.body)) as { model: string }
+        return new Response(JSON.stringify({
+          id: `wire-no-meta-${reqBody.model}`,
+          model: reqBody.model,
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: wirePayload } }],
+          usage: { prompt_tokens: 180, completion_tokens: 40, total_tokens: 220 },
+        }), { status: 200 })
+      })
+      const noMetaRes = await executeOpenWeightMasteryScoringCascade({
+        providerPayloadJson: secretPayload,
+        criteria,
+        env: {
+          LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+          LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+        },
+        onTelemetry: () => {},
+      })
+      expect(noMetaRes.status).toBe('invalid_verdict')
     }
     finally {
       fetchSpy.mockRestore()
       vi.unstubAllEnvs()
     }
+
+    // Rejects duplicate generation IDs, mismatched observed model / same family, and non-empty pipelineTypes (#821)
+    const agreedContent = JSON.stringify({
+      criterionResults: [{ key: 'k1', awarded: true }, { key: 'k2', awarded: true }, { key: 'k3', awarded: false }],
+      misconceptionTags: [],
+    })
+    const duplicateIdInfer = vi.fn(async (params: GenerateParams) => ({
+      id: 'gen-duplicate-id',
+      model: params.model,
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: agreedContent } }],
+      usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+    }))
+    const duplicateIdRes = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria,
+      env: { LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true', LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true' },
+      infer: duplicateIdInfer,
+      onTelemetry: () => {},
+    })
+    expect(duplicateIdRes.status).toBe('invalid_verdict')
+
+    const sameObservedFamilyInfer = vi.fn(async () => ({
+      id: `gen-same-${Math.random()}`,
+      model: 'qwen/qwen3-32b',
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: agreedContent } }],
+      usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+    }))
+    const sameFamilyRes = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria,
+      env: { LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true', LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true' },
+      infer: sameObservedFamilyInfer,
+      onTelemetry: () => {},
+    })
+    expect(sameFamilyRes.status).toBe('invalid_verdict')
+
+    // Pre-dispatch byte-limit and criteria validation fail closed with ZERO infer calls (#821)
+    const zeroCallInfer = vi.fn()
+    await expect(executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: JSON.stringify({ learnerResponse: 'a'.repeat(50_000) }),
+      criteria,
+      env: { LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true', LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true' },
+      infer: zeroCallInfer,
+      onTelemetry: () => {},
+    })).rejects.toMatchObject({ statusCode: 413, aiGatewayFailureKind: 'not_dispatched' })
+    await expect(executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria: [{ key: 'k1', weightPercent: 50, essential: true }],
+      env: { LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true', LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true' },
+      infer: zeroCallInfer,
+      onTelemetry: () => {},
+    })).rejects.toThrow(/100/)
+    expect(zeroCallInfer).not.toHaveBeenCalled()
+
+    // Under strictErrors:true, an untagged non-gateway bug on guard propagates directly even when primary returns definitive_failure
+    const guardBug = new TypeError('Internal non-gateway guard bug')
+    const bugInfer = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('HTTP 400'), { statusCode: 400, aiGatewayFailureKind: 'definitive_failure' }))
+      .mockRejectedValueOnce(guardBug)
+    await expect(executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria,
+      strictErrors: true,
+      env: { LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true', LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true' },
+      infer: bugInfer,
+      onTelemetry: () => {},
+    })).rejects.toBe(guardBug)
+
+    // Uncertified R5 slot override disables certified cascade cleanly
+    const overrideDisabled = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria,
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+        LEARN_MODEL_SLOT_R5_MASTERY_SCORER: 'openai/gpt-4o-mini',
+      },
+      infer: zeroCallInfer,
+      onTelemetry: () => {},
+    })
+    expect(overrideDisabled).toEqual({ status: 'disabled' })
+    expect(zeroCallInfer).not.toHaveBeenCalled()
   })
 })

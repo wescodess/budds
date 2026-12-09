@@ -4,6 +4,7 @@ import type { MutationCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { baselineMasteryScoringArtifacts } from '../../server/utils/learn-v2-mastery-scorer'
+import { resolveLearnBaselineMasteryScorerModel } from '../../server/utils/learn-model-router'
 import { sessionMeasurementScope } from './learnV2MeasurementItems'
 import { assessmentCasesForPair, normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
 import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
@@ -94,7 +95,8 @@ export async function bindSessionApplication(
   const { registry } = await getLearnMeasurementScorer()
   const protocol = pilotSpaceId ? getFrozenLearnMeasurementProtocol() : null
   const providerModel = pilotSpaceId && protocol?.scoringBinding.kind === 'model'
-    ? protocol.scoringBinding.requestedModel : (content.providerModel ?? '')
+    ? protocol.scoringBinding.requestedModel
+    : (resolveLearnBaselineMasteryScorerModel(content.providerModel) ?? '')
   const { binding } = registry.resolveNew({ kind: 'legacy_published', publishedContent: { providerModel,
     requestSettingsDigest: (await baselineMasteryScoringArtifacts()).requestSettingsDigest } })
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(33)

@@ -1989,6 +1989,24 @@ export function buildFrozenPublicationVerificationRequest(
     ? applyLearnModelRouteToGenerateParams(baseGenerateParams, input.modelRoute)
     : baseGenerateParams
 
+  if (
+    input.modelRoute
+    && input.modelRoute.mode !== 'legacy_passthrough'
+    && generateParams.max_tokens !== undefined
+  ) {
+    // Conservative upper-bound output token check against admitted claim-source pairs
+    // and surface verdicts so oversized sessions fail closed before dispatch instead
+    // of truncating mid-JSON (#821).
+    const estimatedOutputTokens = entailmentPairs.length * 130 + candidate.surfaces.length * 90 + 512
+    if (estimatedOutputTokens > generateParams.max_tokens) {
+      return {
+        ok: false,
+        failureReason: 'verification_input_too_large',
+        message: `Estimated verifier output (${estimatedOutputTokens} tokens for ${entailmentPairs.length} pairs and ${candidate.surfaces.length} surfaces) exceeds route max_tokens (${generateParams.max_tokens})`,
+      }
+    }
+  }
+
   const serializedWireRequest = serializeCompletionRequest(generateParams)
   const wireRequestBytes = utf8ByteLength(serializedWireRequest)
   if (wireRequestBytes > effectiveMaxBytes) {

@@ -41,7 +41,9 @@ import {
   emitLearnModelCostTelemetry,
   resolveLearnJobProviderModel,
   resolveLearnModelRoute,
+  resolveLearnRollbackSafeLegacyModel,
 } from '../server/utils/learn-model-router'
+import { isLearnOpenWeightRoutingEnabled } from '../shared/learn-model-routing'
 import { retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 
 const BLUEPRINT_JOB_TYPE = 'blueprint_generation'
@@ -1062,6 +1064,9 @@ export const markBlueprintProviderDispatchStarted = internalMutation({
     }
     const uniqueSupportingIds = [...new Map(args.supportingSourceSnapshotIds.map(sourceId => [String(sourceId), sourceId])).values()]
     if (uniqueSupportingIds.length > LEARN_V2_BLUEPRINT_LIMITS.maximumAcceptedSources) throw new Error('Blueprint supporting source set exceeds its limit')
+    if (args.providerModel !== undefined && !isLearnOpenWeightRoutingEnabled()) {
+      throw new Error('Blueprint generation lease unavailable')
+    }
     await ctx.db.patch(job._id, {
       checkpoint: 'provider_dispatch_started',
       dispatchSupportingSourceSnapshotIds: uniqueSupportingIds,
@@ -1375,7 +1380,11 @@ export const executeBlueprintGeneration = internalAction({
       }
     }
     if (!input.provider.enabled || input.provider.policyVersion !== BLUEPRINT_PROVIDER_POLICY_VERSION) return await block('provider_unavailable')
-    const blueprintRoute = resolveLearnModelRoute('R1_blueprint', { legacyModel: input.provider.model?.trim() ?? '' })
+    const rollbackSafeLegacyModel = resolveLearnRollbackSafeLegacyModel(
+      input.provider.model,
+      process.env.LEARN_V2_BLUEPRINT_MODEL,
+    )
+    const blueprintRoute = resolveLearnModelRoute('R1_blueprint', { legacyModel: rollbackSafeLegacyModel })
     const model = blueprintRoute.model.trim()
     if (!model) return await block('provider_unavailable')
     const useOpenWeightBlueprint = blueprintRoute.mode !== 'legacy_passthrough'

@@ -4226,7 +4226,7 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
 
     const verParams = phaseDControl.generateCompletionMock.mock.calls[1]![0]!
     expect(verParams.model).toBe('mistralai/mistral-small-2603')
-    expect(verParams.max_tokens).toBe(4096)
+    expect(verParams.max_tokens).toBe(16384)
     expect(verParams.providerOrder).toEqual(['Mistral'])
     expect(verParams.reasoning).toEqual({ enabled: false })
     expect(verParams.requireZeroDataRetention).toBe(true)

@@ -1196,4 +1196,70 @@ describe('Learn V2 evidence-bound Blueprint generation', () => {
       delete process.env.NUXT_OPENROUTER_API_KEY
     }
   })
+
+  test('blocks queued open-weight Blueprint job after emergency routing rollback without unguarded legacy dispatch and rejects capability-off providerModel patch (#820)', async () => {
+    const setupResult = await setup()
+    process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED = 'true'
+    delete process.env.LEARN_V2_BLUEPRINT_MODEL
+    process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED = 'true'
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    try {
+      const started = await setupResult.owner.mutation(api.learnV2Blueprints.startBlueprintGeneration, {
+        learningVoidId: setupResult.learningVoidId,
+        blueprintRevisionId: setupResult.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        idempotencyKey: 'open-weight-rollback-before-worker',
+      })
+      const queuedJob = await setupResult.t.run(ctx => ctx.db.get(started._id))
+      expect(queuedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+
+      // Emergency rollback: disable open-weight routing before worker executes
+      delete process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED
+      await setupResult.t.finishAllScheduledFunctions(() => {})
+
+      const blockedJob = await setupResult.t.run(ctx => ctx.db.get(started._id))
+      expect(blockedJob?.status).toBe('blocked')
+      expect(blockedJob?.terminalReason).toBe('provider_unavailable')
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      // Capability-off dispatch checkpoint rejects routed providerModel patches from stale workers (#642)
+      const runningLeaseToken = 'stale-routed-worker-lease'
+      const staleJobId = await setupResult.t.run(ctx => ctx.db.insert('learnJobs', {
+        userId: identity.tokenIdentifier,
+        learningVoidId: setupResult.learningVoidId,
+        blueprintRevisionId: setupResult.blueprintRevisionId,
+        type: 'blueprint_generation',
+        status: 'running',
+        revision: 2,
+        idempotencyKey: 'stale-routed-worker-checkpoint',
+        requestFingerprint: 'fp-stale-checkpoint',
+        inputDigest: 'digest-stale-checkpoint',
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        attempts: 1,
+        leaseToken: runningLeaseToken,
+        leaseExpiresAt: Date.now() + 60_000,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }))
+      await expect(setupResult.t.mutation(internal.learnV2Blueprints.markBlueprintProviderDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: staleJobId,
+        leaseToken: runningLeaseToken,
+        expectedRevision: 2,
+        supportingSourceSnapshotIds: [],
+        providerModel: 'mistralai/mistral-small-2603',
+      })).rejects.toThrow(/Blueprint generation lease unavailable/)
+      const unchangedJob = await setupResult.t.run(ctx => ctx.db.get(staleJobId))
+      expect(unchangedJob?.providerModel).toBeUndefined()
+    }
+    finally {
+      fetchMock.mockRestore()
+      delete process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED
+      delete process.env.LEARN_V2_BLUEPRINT_MODEL
+      delete process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED
+    }
+  })
 })

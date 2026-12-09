@@ -747,7 +747,7 @@ describe('Learn V2 session-content publication contract', () => {
     }
     expect(verHeaders['cf-aig-collect-log-payload']).toBe('false')
     expect(verBody.model).toBe('mistralai/mistral-small-2603')
-    expect(verBody.max_tokens).toBe(4096)
+    expect(verBody.max_tokens).toBe(16384)
     expect(verBody.reasoning).toEqual({ enabled: false })
     expect(verBody.provider).toMatchObject({
       data_collection: 'deny',

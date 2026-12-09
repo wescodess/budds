@@ -10,6 +10,7 @@ import {
   applyLearnModelRouteToGenerateParams,
   emitLearnModelCostTelemetry,
   resolveLearnModelRoute,
+  resolveLearnRollbackSafeLegacyModel,
 } from '../../server/utils/learn-model-router'
 import {
   LearnFolderEvidenceError,
@@ -215,8 +216,12 @@ export async function runTreatmentSessionContentGeneration(
     return { status: 'blocked' }
   }
 
+  const rollbackSafeLegacyModel = resolveLearnRollbackSafeLegacyModel(
+    input.model,
+    process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+  )
   const sessionContentRoute = resolveLearnModelRoute('R2_session_content', {
-    legacyModel: input.model?.trim() ?? '',
+    legacyModel: rollbackSafeLegacyModel,
   })
   const providerModel = sessionContentRoute.model.trim()
   if (!input.providerEnabled || !providerModel) {

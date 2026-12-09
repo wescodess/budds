@@ -449,10 +449,14 @@ export async function generateCompletionStream(params: GenerateParams): Promise<
   const { baseUrl, headers: baseHeaders } = getGatewayConfig()
   const headers = buildOptionalGatewayHeaders(baseHeaders, params)
   const url = `${baseUrl}/openrouter/v1/chat/completions`
+  const hardened = hasHardenedStreamControls(params)
 
   const requestBody = serializeNonJsonCompletionRequest(params, true)
   if (params.maxRequestBytes !== undefined && new TextEncoder().encode(requestBody).byteLength > params.maxRequestBytes) {
     throw providerError({ statusCode: 413, message: 'AI Gateway request exceeded the byte limit' }, 'not_dispatched')
+  }
+  if (hardened && params.maxResponseBytes !== undefined && (!Number.isSafeInteger(params.maxResponseBytes) || params.maxResponseBytes < 1)) {
+    throw providerError({ statusCode: 500, message: 'Invalid AI Gateway response byte limit' }, 'not_dispatched')
   }
   if (params.signal?.aborted) {
     throw providerError({ statusCode: 499, message: 'AI Gateway request aborted before send' }, 'not_dispatched')
@@ -466,6 +470,10 @@ export async function generateCompletionStream(params: GenerateParams): Promise<
   })
 
   if (!response.ok) {
+    if (!hardened) {
+      const error = await readBoundedResponseText(response, params.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES)
+      throw providerError({ statusCode: response.status, message: `AI Gateway error: ${error}` })
+    }
     const failure = response.status >= 500 ? 'outcome_unknown' : 'definitive_failure'
     const fallback = 'Upstream provider request failed'
     const strictErrors = params.strictErrors === true
@@ -480,7 +488,67 @@ export async function generateCompletionStream(params: GenerateParams): Promise<
     throw providerError({ statusCode: response.status, message: `AI Gateway error: ${error}` }, failure)
   }
 
+  if (hardened && params.maxResponseBytes !== undefined && response.body) {
+    return createBoundedStream(response.body as ReadableStream<Uint8Array>, params.maxResponseBytes)
+  }
+
   return response.body!
+}
+
+export type NonJsonGenerateParams = Omit<
+  GenerateParams,
+  'jsonMode' | 'jsonSchema' | 'captureScoringProvenance'
+>
+
+function hasHardenedStreamControls(params: GenerateParams): boolean {
+  return params.strictErrors === true
+    || params.redactUpstreamErrorBody === true
+    || params.maxRequestBytes !== undefined
+    || params.allowProviderFallbacks !== undefined
+    || params.requireZeroDataRetention === true
+    || params.denyProviderDataCollection === true
+    || Boolean(params.providerOrder?.length)
+    || Boolean(params.maxPrice)
+    || Boolean(params.reasoning)
+    || params.maxAttempts !== undefined
+    || params.collectLogPayload !== undefined
+    || params.skipGatewayCache !== undefined
+}
+
+function createBoundedStream(source: ReadableStream<Uint8Array>, maxBytes: number): ReadableStream<Uint8Array> {
+  const reader = source.getReader()
+  let totalBytes = 0
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read()
+      if (done) {
+        controller.close()
+        return
+      }
+      if (value) {
+        totalBytes += value.byteLength
+        if (totalBytes > maxBytes) {
+          void reader.cancel().catch(() => {})
+          controller.error(providerError({ statusCode: 502, message: 'AI Gateway response exceeded the byte limit' }, 'invalid_response'))
+          return
+        }
+        controller.enqueue(value)
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => {})
+    },
+  })
+}
+
+function assertNonJsonParams(params: NonJsonGenerateParams): void {
+  const raw = params as GenerateParams
+  if (raw.jsonMode || raw.jsonSchema || raw.captureScoringProvenance) {
+    throw providerError(
+      { statusCode: 400, message: 'Non-JSON AI Gateway transport does not support jsonMode, jsonSchema, or captureScoringProvenance' },
+      'not_dispatched',
+    )
+  }
 }
 
 function buildOptionalGatewayHeaders(baseHeaders: Record<string, string>, params: GenerateParams): Record<string, string> {
@@ -497,7 +565,8 @@ function buildOptionalGatewayHeaders(baseHeaders: Record<string, string>, params
  * price, and reasoning controls without mutating the frozen Phase C
  * `serializeCompletionRequest` SHA-256 implementation pin.
  */
-export function serializeNonJsonCompletionRequest(params: GenerateParams, stream = false): string {
+export function serializeNonJsonCompletionRequest(params: NonJsonGenerateParams, stream = false): string {
+  assertNonJsonParams(params)
   const provider = {
     ...(params.allowProviderFallbacks === false ? { allow_fallbacks: false } : {}),
     ...(params.requireZeroDataRetention ? { zdr: true } : {}),
@@ -523,7 +592,8 @@ export function serializeNonJsonCompletionRequest(params: GenerateParams, stream
  * and `cf-aig-collect-log-payload: false` without modifying frozen Phase C
  * `serializeCompletionRequest` / `generateCompletion` SHA-256 pins.
  */
-export async function generateNonJsonCompletion(params: GenerateParams): Promise<GenerateResponse> {
+export async function generateNonJsonCompletion(params: NonJsonGenerateParams): Promise<GenerateResponse> {
+  assertNonJsonParams(params)
   const { baseUrl, headers: baseHeaders } = getGatewayConfig()
   const headers = buildOptionalGatewayHeaders(baseHeaders, params)
   const url = `${baseUrl}/openrouter/v1/chat/completions`

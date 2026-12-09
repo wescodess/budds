@@ -28,6 +28,8 @@ import {
   type LearnTerminalDisposition,
 } from '../../shared/learn-v2-assistance'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
+import { resolveLearnBaselineMasteryScorerModel } from '../../server/utils/learn-model-router'
+import { isLearnOpenWeightRoutingEnabled } from '../../shared/learn-model-routing'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
 import {
@@ -1497,7 +1499,11 @@ export async function openIndependentApplicationForOwner(
     return blocked('evidence_unavailable', ['content_pins_unavailable'], false)
   }
 
-  const providerModel = content.providerModel?.trim() || 'openai/gpt-4o-mini'
+  const resolvedBaselineScorerModel = resolveLearnBaselineMasteryScorerModel(content.providerModel)
+  if (isLearnOpenWeightRoutingEnabled() && !resolvedBaselineScorerModel) {
+    return blocked('evidence_unavailable', ['baseline_scorer_unavailable'], false)
+  }
+  const providerModel = resolvedBaselineScorerModel || 'openai/gpt-4o-mini'
   const now = Date.now()
 
   // Resolve and validate mandatory Canvas pins + active Adaptive pilot manifest when opened from Canvas.

@@ -84,19 +84,23 @@ export const LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS = Object.freeze([
 /**
  * Subset of Learn router models that accept OpenRouter's `reasoning` parameter
  * (so sending `reasoning: { enabled: false }` alongside `require_parameters: true`
- * succeeds). Non-reasoning rollback models (e.g. `openai/gpt-4o-mini`,
- * `anthropic/claude-3.5-haiku`, `meta-llama/llama-4-maverick`) are intentionally
- * excluded so OpenRouter never rejects emergency rollbacks.
+ * succeeds). Non-reasoning models — including `qwen/qwen3-235b-a22b-2507`
+ * (Instruct-2507 non-thinking variant) and rollback models (`openai/gpt-4o-mini`,
+ * `anthropic/claude-3.5-haiku`, `meta-llama/llama-4-maverick`) — are intentionally
+ * excluded so OpenRouter never rejects requests under `require_parameters: true`.
  */
 export const LEARN_REASONING_CAPABLE_MODELS: ReadonlySet<string> = new Set([
   'qwen/qwen3-32b',
   'mistralai/mistral-small-2603',
   'deepseek/deepseek-v3.2',
-  'qwen/qwen3-235b-a22b-2507',
 ])
 
 export function isReasoningCapableLearnModel(model: string): boolean {
   return LEARN_REASONING_CAPABLE_MODELS.has(model.trim())
+}
+
+export function isOpenWeightBenchmarkedLearnModel(model: string): boolean {
+  return (LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS as readonly string[]).includes(model.trim())
 }
 
 function deepFreeze<T>(value: T): T {
@@ -149,7 +153,10 @@ export function isLearnOpenWeightRoutingEnabled(
 
 /**
  * R5 open-weight dual-family mastery scoring stays default-off behind BOTH
- * LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true AND explicit dual-family certification.
+ * LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true AND explicit dual-family certification,
+ * bound strictly to the reviewed default primary/guard pair (`qwen/qwen3-32b` +
+ * `deepseek/deepseek-v3.2`) so uncertified slot overrides cannot execute under
+ * the certified epoch.
  */
 export function isOpenWeightR5ScorerCertified(
   env?: Readonly<Record<string, string | undefined>>,
@@ -157,7 +164,12 @@ export function isOpenWeightR5ScorerCertified(
   if (!isLearnOpenWeightRoutingEnabled(env)) return false
   const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)
   if (!source) return false
-  return source[LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY]?.trim() === 'true'
+  if (source[LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY]?.trim() !== 'true') return false
+  const slotOverride = source[LEARN_SLOT_ENV_OVERRIDE_KEYS.R5_mastery_scorer]?.trim()
+  if (slotOverride && slotOverride !== LEARN_MODEL_ROUTING_TABLE.slots.R5_mastery_scorer.defaultModel) {
+    return false
+  }
+  return true
 }
 
 export function getLearnModelSlotPolicy(slot: LearnModelSlot): LearnModelSlotPolicy {
