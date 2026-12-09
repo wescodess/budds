@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { CheckCircle2, CircleAlert, CircleDot, Lightbulb, LoaderCircle, Pause } from '@lucide/vue'
 import {
   EVIDENCE_STRIP_BTN_GHOST,
@@ -51,6 +51,35 @@ const emit = defineEmits<{
 const voidTitle = computed(() => formatVoidTitle(props.intent.title))
 const isAutoOpened = computed(() => props.discoveryPhase === 'auto-opened')
 const bridgeValidation = computed(() => validateRenderableT2Block(props.exploratoryBridge))
+const rootSectionRef = ref<HTMLElement | null>(null)
+const footerRef = ref<HTMLElement | null>(null)
+
+watch(
+  isAutoOpened,
+  (autoOpened, prevAutoOpened) => {
+    if (prevAutoOpened === undefined || autoOpened === prevAutoOpened) return
+    const active = typeof document !== 'undefined' ? document.activeElement : null
+    if (!active || !footerRef.value?.contains(active)) return
+
+    const activeTestId = active.getAttribute('data-testid')
+    void nextTick(() => {
+      const root = rootSectionRef.value
+      const selectors = activeTestId === 'discovery-continue-lesson-btn'
+        ? ['[data-testid="discovery-continue-lesson-btn"]']
+        : autoOpened
+          ? ['[data-testid="discovery-pause-and-hide-btn"]', '[data-testid="discovery-continue-lesson-btn"]']
+          : ['[data-testid="discovery-pause-toggle-btn"]', '[data-testid="discovery-open-overview-now-btn"]', '[data-testid="discovery-continue-lesson-btn"]']
+
+      for (const selector of selectors) {
+        const el = root?.querySelector<HTMLElement>(selector)
+        if (el) {
+          el.focus()
+          return
+        }
+      }
+    })
+  },
+)
 
 const discoveryHeadline = computed(() => {
   if (isAutoOpened.value) {
@@ -105,6 +134,7 @@ function laneDetail(lane: DiscoveryLaneState): string {
 
 <template>
   <section
+    ref="rootSectionRef"
     class="flex min-w-0 flex-col gap-4"
     aria-label="Active source discovery"
     data-testid="empty-kb-stage-discovery"
@@ -250,6 +280,7 @@ function laneDetail(lane: DiscoveryLaneState): string {
 
         <div
           v-if="!isAutoOpened"
+          ref="footerRef"
           class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2.5 border-t border-border pt-2.5"
           data-testid="discovery-searching-footer"
         >
@@ -295,6 +326,7 @@ function laneDetail(lane: DiscoveryLaneState): string {
 
         <div
           v-else
+          ref="footerRef"
           class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2.5 border-t border-border pt-2.5"
           data-testid="discovery-auto-opened-footer"
         >

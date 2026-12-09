@@ -64,7 +64,7 @@ const collapsedQuoteIds = ref<Set<string>>(new Set())
 const rootSectionRef = ref<HTMLElement | null>(null)
 const inspectSourcesBtnRef = ref<HTMLButtonElement | null>(null)
 const sourceTrayRef = ref<HTMLElement | null>(null)
-const pendingFocusRestore = ref<{ sourceId: string, origin: 'inline' | 'tray', action: 'promote' | 'undo' } | null>(null)
+const pendingFocusRestore = ref<{ sourceId: string, origin: 'inline' | 'tray', action: 'promote' | 'undo', blockId?: string } | null>(null)
 
 const voidTitle = computed(() => formatVoidTitle(props.intent.title))
 
@@ -143,7 +143,10 @@ watch(
       const root = rootSectionRef.value
       const selectors = pending.origin === 'inline'
         ? (pending.action === 'promote'
-            ? [`[data-testid="inline-undo-source-${pending.sourceId}"]`, `[data-testid^="cite-pill-promoted-"]`]
+            ? [
+                `[data-testid="inline-undo-source-${pending.sourceId}"]`,
+                ...(pending.blockId ? [`[data-testid="cite-pill-promoted-${pending.blockId}"]`] : []),
+              ]
             : [`[data-testid="inline-accept-source-${pending.sourceId}"]`])
         : (pending.action === 'promote'
             ? [`[data-testid="tray-undo-source-${pending.sourceId}"]`, `[data-testid="tray-source-link-${pending.sourceId}"]`]
@@ -170,8 +173,8 @@ watch(
   },
 )
 
-function requestPromoteSource(sourceId: string, origin: 'inline' | 'tray') {
-  pendingFocusRestore.value = { sourceId, origin, action: 'promote' }
+function requestPromoteSource(sourceId: string, origin: 'inline' | 'tray', blockId?: string) {
+  pendingFocusRestore.value = { sourceId, origin, action: 'promote', blockId }
   emit('promote-source', sourceId)
 }
 
@@ -519,7 +522,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
             :disabled="busy"
             :class="block.id === firstUnacceptedT1BlockId ? EVIDENCE_STRIP_BTN_PRIMARY : EVIDENCE_STRIP_BTN_OUTLINE"
             :data-testid="`inline-accept-source-${block.sourceId}`"
-            @click="requestPromoteSource(block.sourceId, 'inline')"
+            @click="requestPromoteSource(block.sourceId, 'inline', block.id)"
           >
             <Plus class="size-4 shrink-0" aria-hidden="true" />
             <span>Accept into study sources</span>

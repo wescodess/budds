@@ -54,16 +54,20 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
   const blocks = computed<readonly LessonTeachingBlock[]>(() => toValue(options.blocks) ?? [])
   const promotedSourceIds = ref<Set<string>>(new Set(options.initialPromotedSourceIds ?? []))
 
-  watch(sources, (nextSources) => {
-    if (promotedSourceIds.value.size === 0) return
-    const promotableT1Ids = new Set(
-      nextSources.filter(source => source.tier === 'T1').map(source => source.id),
-    )
-    const pruned = new Set([...promotedSourceIds.value].filter(id => promotableT1Ids.has(id)))
-    if (pruned.size !== promotedSourceIds.value.size) {
-      promotedSourceIds.value = pruned
-    }
-  })
+  watch(
+    sources,
+    (nextSources) => {
+      if (promotedSourceIds.value.size === 0) return
+      const promotableT1Ids = new Set(
+        nextSources.filter(source => source.tier === 'T1').map(source => source.id),
+      )
+      const pruned = new Set([...promotedSourceIds.value].filter(id => promotableT1Ids.has(id)))
+      if (pruned.size !== promotedSourceIds.value.size) {
+        promotedSourceIds.value = pruned
+      }
+    },
+    { immediate: true },
+  )
   const sourceTrayOpen = ref<boolean>(options.initialSourceTrayOpen ?? false)
   const uploadDrawerOpen = ref<boolean>(false)
   const intentEditorOpen = ref<boolean>(options.initialIntentEditorOpen ?? false)
@@ -106,7 +110,10 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
           canUndo: true,
         }
       }
-      return source
+      return {
+        ...source,
+        canUndo: false,
+      }
     })
   })
 
@@ -265,6 +272,10 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       await options.onPromoteSource?.(sourceId)
       await nextTick()
       if (token !== actionEpoch) return false
+      const currentSource = sources.value.find(item => item.id === sourceId)
+      if (!currentSource) return false
+      if (currentSource.tier === 'T0') return true
+      if (!canPromoteSourceToT0(currentSource.tier)) return false
       const nextSet = new Set(promotedSourceIds.value)
       nextSet.add(sourceId)
       promotedSourceIds.value = nextSet

@@ -14,6 +14,7 @@ import {
   EVIDENCE_STRIP_BTN_ICON,
   EVIDENCE_STRIP_BTN_OUTLINE,
   EVIDENCE_STRIP_BTN_PRIMARY,
+  EVIDENCE_STRIP_FOCUS_RING,
   EVIDENCE_STRIP_TEXTAREA,
   canPromoteSourceToT0,
   formatCountLabel,
@@ -65,18 +66,19 @@ const canAcceptCandidate = computed(() =>
 )
 
 const rootSectionRef = ref<HTMLElement | null>(null)
+const statusStripRef = ref<HTMLElement | null>(null)
 const inspectSourcesBtnRef = ref<HTMLButtonElement | null>(null)
 const sourceTrayRef = ref<HTMLElement | null>(null)
 const pendingFocusRestore = ref<'strip-promote' | 'strip-undo' | 'tray-promote' | 'tray-undo' | null>(null)
 
 watch(
-  () => props.sourceTrayOpen,
-  (open, prevOpen) => {
-    if (prevOpen === true && !open) {
+  () => props.sourceTrayOpen && Boolean(props.candidateSource),
+  (trayVisible, prevTrayVisible) => {
+    if (prevTrayVisible === true && !trayVisible) {
       const active = typeof document !== 'undefined' ? document.activeElement : null
       if (active && sourceTrayRef.value?.contains(active)) {
         void nextTick(() => {
-          inspectSourcesBtnRef.value?.focus()
+          ;(inspectSourcesBtnRef.value ?? statusStripRef.value)?.focus()
         })
       }
     }
@@ -85,10 +87,11 @@ watch(
 
 watch(
   () => [props.candidatePromoted, props.acceptedSourceCount] as const,
-  ([promoted]) => {
+  ([promoted, acceptedCount]) => {
     const pending = pendingFocusRestore.value
     if (!pending) return
-    if ((pending === 'strip-promote' || pending === 'tray-promote') && !promoted) return
+    const isPromotedOrPersisted = promoted || acceptedCount > 0
+    if ((pending === 'strip-promote' || pending === 'tray-promote') && !isPromotedOrPersisted) return
     if ((pending === 'strip-undo' || pending === 'tray-undo') && promoted) return
 
     pendingFocusRestore.value = null
@@ -109,7 +112,7 @@ watch(
           return
         }
       }
-      inspectSourcesBtnRef.value?.focus()
+      ;(inspectSourcesBtnRef.value ?? statusStripRef.value)?.focus()
     })
   },
 )
@@ -162,8 +165,10 @@ function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
     <!-- Top Status Strip: Attention (0 accepted sources) vs Success (>=1 accepted sources) -->
     <div
       v-if="acceptedSourceCount === 0"
+      ref="statusStripRef"
+      tabindex="-1"
       role="status"
-      class="flex min-w-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-attention)] bg-card px-3.5 py-2.5"
+      :class="['flex min-w-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-attention)] bg-card px-3.5 py-2.5', EVIDENCE_STRIP_FOCUS_RING]"
       data-testid="provenance-primary-surface"
     >
       <div class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
@@ -217,8 +222,10 @@ function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
 
     <div
       v-else
+      ref="statusStripRef"
+      tabindex="-1"
       role="status"
-      class="flex min-w-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-success)] bg-card px-3.5 py-2.5"
+      :class="['flex min-w-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-success)] bg-card px-3.5 py-2.5', EVIDENCE_STRIP_FOCUS_RING]"
       data-testid="provenance-primary-surface"
     >
       <div class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">

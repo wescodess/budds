@@ -472,6 +472,107 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     expect(reducedAutoWrapper.get('[data-testid="discovery-auto-opened-footer"]').text()).toContain('hide this overview anytime')
     reducedAutoWrapper.unmount()
 
+    // 5. DiscoveryWaterfallView hands focus across searching <-> auto-opened footer transitions
+    const discoveryFocusWrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...buildEmptyKbProvenanceDataset('discovery-searching'),
+        reducedMotion: false,
+      },
+    })
+    const openNowBtn = discoveryFocusWrapper.get('[data-testid="discovery-open-overview-now-btn"]')
+    ;(openNowBtn.element as HTMLElement).focus()
+    await openNowBtn.trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(discoveryFocusWrapper.get('[data-testid="discovery-pause-and-hide-btn"]').element)
+
+    await discoveryFocusWrapper.get('[data-testid="discovery-pause-and-hide-btn"]').trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(discoveryFocusWrapper.get('[data-testid="discovery-pause-toggle-btn"]').element)
+    discoveryFocusWrapper.unmount()
+
+    // 6. NotMeasurableView backend T1 -> T0 persistence (candidateSource becomes null) hands focus to status strip
+    const nmBase = buildEmptyKbProvenanceDataset('not-measurable')
+    const nmT1 = nmBase.sources[0]!
+    const nmPersistedWrapper: ReturnType<typeof mount> = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...nmBase,
+        reducedMotion: false,
+        promoteSourceHandler: async () => {
+          await nmPersistedWrapper.setProps({
+            sources: [{ ...nmT1, tier: 'T0', citationLabel: '[1]', canUndo: false }],
+          })
+        },
+      },
+    })
+    const nmPersistAcceptBtn = nmPersistedWrapper.get('[data-testid="not-measurable-accept-btn"]')
+    ;(nmPersistAcceptBtn.element as HTMLElement).focus()
+    await nmPersistAcceptBtn.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(nmPersistedWrapper.get('[data-testid="provenance-primary-surface"]').element)
+    expect(nmPersistedWrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('1 accepted source')
+    nmPersistedWrapper.unmount()
+
+    // 7. Mid-flight source removal during promoteSourceToT0 never writes stale promoted ID; T0 canUndo:true never renders dead Undo
+    const lessonBase = buildEmptyKbProvenanceDataset('lesson-tray-open')
+    const staleT1 = lessonBase.sources[1]!
+    const t0WithCanUndo = { ...lessonBase.sources[0]!, canUndo: true }
+    const removedMidFlightWrapper: ReturnType<typeof mount> = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...lessonBase,
+        sources: [t0WithCanUndo, staleT1],
+        reducedMotion: false,
+        promoteSourceHandler: async () => {
+          await removedMidFlightWrapper.setProps({ sources: [t0WithCanUndo] })
+        },
+      },
+    })
+    // T0 source with canUndo:true is normalized to canUndo:false so no dead Undo button renders
+    expect(removedMidFlightWrapper.find('[data-testid="tray-undo-source-src-openstax-bio"]').exists()).toBe(false)
+    await removedMidFlightWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
+    await flushPromises()
+    // Re-adding staleT1 as T1 later must NOT auto-promote it without user consent
+    await removedMidFlightWrapper.setProps({ sources: [t0WithCanUndo, staleT1] })
+    await nextTick()
+    expect(removedMidFlightWrapper.find('[data-testid="lesson-block-t1-block-t1-repair"]').exists()).toBe(true)
+    expect(removedMidFlightWrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(false)
+    removedMidFlightWrapper.unmount()
+
+    // 8. Multi-T1 inline promote with allowUndoPreview:false hands focus to the specific block's citation pill
+    const secondT1Source = {
+      ...lessonBase.sources[1]!,
+      id: 'src-web-second',
+      citationLabel: '[Web 2]',
+      promotedCitationLabel: '[3]',
+      title: 'Addgene Guide',
+    }
+    const secondT1Block = {
+      ...(lessonBase.blocks[1]! as Extract<typeof lessonBase.blocks[number], { tier: 'T1' }>),
+      id: 'block-t1-second',
+      sourceId: 'src-web-second',
+      heading: 'Second candidate heading',
+    }
+    const multiT1Wrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...lessonBase,
+        sources: [lessonBase.sources[0]!, { ...lessonBase.sources[1]!, tier: 'T0' }, secondT1Source],
+        blocks: [lessonBase.blocks[0]!, lessonBase.blocks[1]!, secondT1Block, lessonBase.blocks[2]!],
+        allowUndoPreview: false,
+        reducedMotion: false,
+      },
+    })
+    const secondAcceptBtn = multiT1Wrapper.get('[data-testid="inline-accept-source-src-web-second"]')
+    ;(secondAcceptBtn.element as HTMLElement).focus()
+    await secondAcceptBtn.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(multiT1Wrapper.get('[data-testid="cite-pill-promoted-block-t1-second"]').element)
+    multiT1Wrapper.unmount()
+
     host.remove()
   })
 
