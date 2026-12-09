@@ -318,6 +318,7 @@ export const learnReviewClockFields = {
   step: v.union(v.number(), v.null()),
   lastEventSequence: v.number(),
   lastCanonicalEvidenceKey: v.optional(v.string()),
+  lastReplayedAtUtcMs: v.optional(v.number()),
   createdAt: v.number(),
   updatedAt: v.number(),
 }
@@ -375,6 +376,7 @@ export const LEARN_REVIEW_CLOCK_STORAGE_MANIFEST = [
     indexes: [
       ['userId', 'clockId', 'sequence'],
       ['userId', 'clockId', 'canonicalEvidenceKey'],
+      ['userId', 'clockId', 'status', 'retractedAtUtcMs'],
       ['userId', 'evidenceKind', 'performedAtUtcMs'],
       ['userId', 'submissionId'],
       ['userId', 'reviewItemId'],
