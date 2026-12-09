@@ -48,7 +48,6 @@ const MAX_AUDIT_SLOTS_PER_SCOPE_READ = 8
 const MAX_PLANNED_OPPORTUNITIES_READ = 64
 const MAX_MEASUREMENT_FAMILIES_READ = 8
 const MAX_MEASUREMENT_ITEMS_READ = 16
-const MAX_EXPOSURES_FOR_INVENTORY_READ = 128
 
 const DELAYED_AUDIT_ASSESSMENT_KINDS = new Set<MasteryLadderAssessmentKind>([
   'retained_transfer',
@@ -212,6 +211,34 @@ async function resolveOpportunityFamilyValidity(
   return 'valid'
 }
 
+const MAX_CASE_EXPOSURES_READ = 64
+const MAX_DECISIONS_FOR_PIN_READ = 256
+
+async function hasCrossVoidCaseExposure(
+  ctx: ReadDbCtx,
+  params: {
+    userId: string
+    caseId: Id<'learnAssessmentCases'>
+    excludeOpportunityId?: Id<'learnAssessmentOpportunities'>
+  },
+): Promise<{ exposed: boolean, overflow: boolean }> {
+  const exposures = await ctx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId_and_caseId_and_serverTime', q =>
+      q.eq('userId', params.userId).eq('caseId', params.caseId))
+    .take(MAX_CASE_EXPOSURES_READ + 1)
+  if (exposures.length > MAX_CASE_EXPOSURES_READ) {
+    return { exposed: true, overflow: true }
+  }
+  const exposed = exposures.some(row =>
+    row.status !== 'requested_denied'
+    && (
+      params.excludeOpportunityId === undefined
+      || row.assessmentOpportunityId !== params.excludeOpportunityId
+    ),
+  )
+  return { exposed, overflow: false }
+}
+
 async function inspectPostIndependentInventory(
   ctx: ReadDbCtx,
   params: {
@@ -247,48 +274,17 @@ async function inspectPostIndependentInventory(
     }
   }
 
-  // Build seen-case exposure map up front so branches 1, 2, and 3 all reject previously exposed cases.
-  const rawExposures = await ctx.db.query('learnAssessmentExposures')
-    .withIndex('by_userId_and_learningVoidId', q =>
-      q.eq('userId', params.userId).eq('learningVoidId', params.learningVoidId))
-    .order('desc')
-    .take(MAX_EXPOSURES_FOR_INVENTORY_READ + 1)
-
-  if (rawExposures.length > MAX_EXPOSURES_FOR_INVENTORY_READ) {
-    return {
-      plannedWindowOpenAtUtcMs: defaultOpenAt,
-      plannedWindowCloseAtUtcMs: defaultCloseAt,
-      status: 'missing_inventory',
-      familyValidityStatus: 'missing_inventory',
-      outcomeReasonCode: 'exposure_history_overflow',
-      linkedOpportunity: null,
-    }
-  }
-
-  const exposureOppIdsByCaseId = new Map<string, Set<string>>()
-  const allExposedCaseIds = new Set<string>(params.basisCaseIds)
-  for (const exposure of rawExposures) {
-    if (!exposure.caseId || exposure.status === 'requested_denied') continue
-    const caseKey = String(exposure.caseId)
-    allExposedCaseIds.add(caseKey)
-    const oppSet = exposureOppIdsByCaseId.get(caseKey) ?? new Set<string>()
-    oppSet.add(exposure.assessmentOpportunityId ? String(exposure.assessmentOpportunityId) : 'non_opportunity')
-    exposureOppIdsByCaseId.set(caseKey, oppSet)
-  }
-
-  const isCaseSeenOutsideOpportunity = (
+  const isCaseSeenOutsideOpportunity = async (
     caseId: Id<'learnAssessmentCases'>,
-    opportunityId: Id<'learnAssessmentOpportunities'>,
-  ): boolean => {
-    const caseKey = String(caseId)
-    if (params.basisCaseIds.has(caseKey)) return true
-    const oppSet = exposureOppIdsByCaseId.get(caseKey)
-    if (!oppSet) return false
-    const ownKey = String(opportunityId)
-    for (const seenOppKey of oppSet) {
-      if (seenOppKey !== ownKey) return true
-    }
-    return false
+    opportunityId?: Id<'learnAssessmentOpportunities'>,
+  ): Promise<boolean> => {
+    if (params.basisCaseIds.has(String(caseId))) return true
+    const crossVoid = await hasCrossVoidCaseExposure(ctx, {
+      userId: params.userId,
+      caseId,
+      excludeOpportunityId: opportunityId,
+    })
+    return crossVoid.exposed
   }
 
   // 1. Check explicitly provided planned opportunity if present.
@@ -308,12 +304,12 @@ async function inspectPostIndependentInventory(
       && explicitOpp.phase !== 'cancelled'
       && explicitOpp.phase !== 'abandoned'
       && explicitOpp.openAt >= defaultOpenAt
-      && explicitOpp.closeAt >= explicitOpp.openAt
+      && explicitOpp.closeAt > explicitOpp.openAt
     ) {
       const oppCaseId = extractOpportunityCaseId(explicitOpp)
       if (
         oppCaseId
-        && !isCaseSeenOutsideOpportunity(oppCaseId, explicitOpp._id)
+        && !(await isCaseSeenOutsideOpportunity(oppCaseId, explicitOpp._id))
         && await isValidatedCaseRow(ctx, params.userId, oppCaseId)
       ) {
         const familyValidityStatus = await resolveOpportunityFamilyValidity(ctx, params.userId, explicitOpp)
@@ -330,14 +326,27 @@ async function inspectPostIndependentInventory(
   }
 
   // 2. Look for an already-planned future post-Independent test-only opportunity in this scope.
-  const opportunities = await ctx.db.query('learnAssessmentOpportunities')
-    .withIndex('by_userId_and_learningVoidId', q =>
-      q.eq('userId', params.userId).eq('learningVoidId', params.learningVoidId))
-    .take(MAX_PLANNED_OPPORTUNITIES_READ)
+  // Use the narrower objective-scoped index and fail closed on overflow.
+  const rawOpportunities = await ctx.db.query('learnAssessmentOpportunities')
+    .withIndex('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', q =>
+      q.eq('userId', params.userId).eq('objectiveId', params.objectiveId))
+    .take(MAX_PLANNED_OPPORTUNITIES_READ + 1)
 
-  const candidateOpps = opportunities
+  if (rawOpportunities.length > MAX_PLANNED_OPPORTUNITIES_READ) {
+    return {
+      plannedWindowOpenAtUtcMs: defaultOpenAt,
+      plannedWindowCloseAtUtcMs: defaultCloseAt,
+      status: 'missing_inventory',
+      familyValidityStatus: 'missing_inventory',
+      outcomeReasonCode: 'opportunity_inventory_overflow',
+      linkedOpportunity: null,
+    }
+  }
+
+  const candidateOpps = rawOpportunities
     .filter(opp =>
-      opp.blueprintRevisionId === params.blueprintRevisionId
+      opp.learningVoidId === params.learningVoidId
+      && opp.blueprintRevisionId === params.blueprintRevisionId
       && opp.objectiveId === params.objectiveId
       && opp.originalSlot !== false
       && isDelayedTestOnlyOpportunityPurpose(opp.purpose)
@@ -347,13 +356,13 @@ async function inspectPostIndependentInventory(
       && opp.phase !== 'cancelled'
       && opp.phase !== 'abandoned'
       && opp.openAt >= defaultOpenAt
-      && opp.closeAt >= opp.openAt,
+      && opp.closeAt > opp.openAt,
     )
     .sort((left, right) => left.openAt - right.openAt)
 
   for (const opp of candidateOpps) {
     const oppCaseId = extractOpportunityCaseId(opp)
-    if (!oppCaseId || isCaseSeenOutsideOpportunity(oppCaseId, opp._id)) continue
+    if (!oppCaseId || await isCaseSeenOutsideOpportunity(oppCaseId, opp._id)) continue
     if (!await isValidatedCaseRow(ctx, params.userId, oppCaseId)) continue
     const familyValidityStatus = await resolveOpportunityFamilyValidity(ctx, params.userId, opp)
     return {
@@ -399,15 +408,20 @@ async function inspectPostIndependentInventory(
             .eq('familyId', family._id)
             .eq('familyRevision', family.revision))
         .take(MAX_MEASUREMENT_ITEMS_READ)
-      if (items.some(item =>
-        item.status === 'published'
-        && item.evidenceStatus === 'available'
-        && item.invalidatedAt === undefined
-        && !allExposedCaseIds.has(String(item.caseId)),
-      )) {
+      for (const item of items) {
+        if (
+          item.status !== 'published'
+          || item.evidenceStatus !== 'available'
+          || item.invalidatedAt !== undefined
+        ) {
+          continue
+        }
+        if (await isCaseSeenOutsideOpportunity(item.caseId)) continue
+        if (!await isValidatedCaseRow(ctx, params.userId, item.caseId)) continue
         hasUnseenPublishedItem = true
         break
       }
+      if (hasUnseenPublishedItem) break
     }
 
     if (!hasUnseenPublishedItem) {
@@ -536,12 +550,62 @@ function isStoredOutcomeSubmissionEligible(
     && (responseDoc.scopeKind !== 'v2' || responseDoc.validitySnapshot.status === 'valid')
 }
 
+function findLastTeachingOrHelpBeforeEvent(
+  replayEvents: readonly MasteryLadderEventInput[],
+  targetEvent: MasteryLadderAssessmentResultEvent,
+  excludedEventSet: ReadonlySet<string>,
+): number | undefined {
+  let latest: number | undefined
+  for (const event of replayEvents) {
+    if ((event.origin ?? 'phase_e') !== 'phase_e') continue
+    if (event.inScope === false) continue
+    if (event.eventId === targetEvent.eventId) continue
+    if (excludedEventSet.has(event.eventId)) continue
+    if ('evidenceInvalidated' in event && event.evidenceInvalidated === true) continue
+
+    const eventTime = event.kind === 'assessment_result' ? event.acceptedAtUtcMs : event.occurredAtUtcMs
+    const isPrior = eventTime < targetEvent.acceptedAtUtcMs
+      || (eventTime === targetEvent.acceptedAtUtcMs && event.sequence < targetEvent.sequence)
+    if (!isPrior) continue
+
+    let isTeachingOrHelp = false
+    if (event.kind === 'teaching_or_help' && event.substantive !== false) {
+      isTeachingOrHelp = true
+    }
+    else if (
+      event.kind === 'practice_response'
+      && event.accepted
+      && event.substantive
+      && (event.activityKind === 'practice' || event.activityKind === 'application' || event.activityKind === 'formative')
+    ) {
+      isTeachingOrHelp = true
+    }
+    else if (
+      event.kind === 'assessment_result'
+      && (
+        event.assessmentKind === 'formative'
+        || event.assessmentKind === 'practice'
+        || event.assessmentKind === 'guided_application'
+        || event.assistance === 'assisted'
+      )
+    ) {
+      isTeachingOrHelp = true
+    }
+
+    if (isTeachingOrHelp) {
+      latest = latest === undefined ? eventTime : Math.max(latest, eventTime)
+    }
+  }
+  return latest
+}
+
 async function reconcileExistingAuditSlot(
   ctx: WriteDbCtx,
   existing: Doc<'learnMasteryLadderAuditSlots'>,
   params: {
     userId: string
     contractV2?: LearnV2AssessmentContractV2
+    replayEvents: readonly MasteryLadderEventInput[]
     assessmentEvents: readonly MasteryLadderAssessmentResultEvent[]
     eventByAttemptId: ReadonlyMap<string, MasteryLadderAssessmentResultEvent>
     eventBySubmissionId: ReadonlyMap<string, MasteryLadderAssessmentResultEvent>
@@ -683,7 +747,7 @@ async function reconcileExistingAuditSlot(
         && DELAYED_AUDIT_ASSESSMENT_KINDS.has(event.assessmentKind)
         && event.acceptedAtUtcMs > existing.firstIndependentAttainedAtUtcMs
         && event.acceptedAtUtcMs >= existing.plannedWindowOpenAtUtcMs
-        && event.acceptedAtUtcMs <= existing.plannedWindowCloseAtUtcMs
+        && event.acceptedAtUtcMs < existing.plannedWindowCloseAtUtcMs
     })
     .sort((left, right) => left.acceptedAtUtcMs - right.acceptedAtUtcMs || left.sequence - right.sequence)
 
@@ -742,12 +806,34 @@ async function reconcileExistingAuditSlot(
       }
     }
 
+    const crossVoidExposure = await hasCrossVoidCaseExposure(ctx, {
+      userId: params.userId,
+      caseId: matchingEvent.caseId as Id<'learnAssessmentCases'>,
+      excludeOpportunityId: matchingEvent.assessmentOpportunityId as Id<'learnAssessmentOpportunities'> | undefined,
+    })
+
     const inPlannedWindow = matchingEvent.acceptedAtUtcMs > existing.firstIndependentAttainedAtUtcMs
       && matchingEvent.acceptedAtUtcMs >= existing.plannedWindowOpenAtUtcMs
-      && matchingEvent.acceptedAtUtcMs <= existing.plannedWindowCloseAtUtcMs
+      && matchingEvent.acceptedAtUtcMs < existing.plannedWindowCloseAtUtcMs
     const isDelayedTestOnly = matchingEvent.separatelyDeliveredTestOnly === true
       && DELAYED_AUDIT_ASSESSMENT_KINDS.has(matchingEvent.assessmentKind)
-    const caseIsUnseen = !seenCaseIds.has(matchingEvent.caseId) && matchingEvent.caseNovelty === 'unseen'
+    const caseIsUnseen = !seenCaseIds.has(matchingEvent.caseId)
+      && matchingEvent.caseNovelty === 'unseen'
+      && !crossVoidExposure.exposed
+
+    const lastTeachingOrHelpAtUtcMs = findLastTeachingOrHelpBeforeEvent(
+      params.replayEvents,
+      matchingEvent,
+      excludedEventSet,
+    )
+    const teachingGapMet = lastTeachingOrHelpAtUtcMs === undefined
+      || (
+        matchingEvent.grantedAtUtcMs !== undefined
+        && Number.isFinite(matchingEvent.grantedAtUtcMs)
+        && matchingEvent.grantedAtUtcMs <= matchingEvent.acceptedAtUtcMs
+        && matchingEvent.grantedAtUtcMs - lastTeachingOrHelpAtUtcMs >= LEARN_V2_MASTERY_LADDER_LIMITS.teachingGapMs
+        && matchingEvent.acceptedAtUtcMs - lastTeachingOrHelpAtUtcMs >= LEARN_V2_MASTERY_LADDER_LIMITS.teachingGapMs
+      )
 
     const eventValid = matchingEvent.evidenceInvalidated !== true
       && matchingEvent.verdictValid === true
@@ -756,6 +842,7 @@ async function reconcileExistingAuditSlot(
       && caseIsUnseen
       && inPlannedWindow
       && isDelayedTestOnly
+      && teachingGapMet
       && !excludedEventSet.has(matchingEvent.eventId)
       && !invalidatedSubmissionSet.has(matchingEvent.submissionId)
       && (matchingEvent.attemptId === undefined || !invalidatedAttemptSet.has(matchingEvent.attemptId))
@@ -767,7 +854,9 @@ async function reconcileExistingAuditSlot(
             ? 'delayed_check_outside_window'
             : !isDelayedTestOnly
                 ? 'delayed_check_not_test_only'
-                : 'delayed_check_invalidated'
+                : !teachingGapMet
+                    ? 'teaching_gap_not_met'
+                    : 'delayed_check_invalidated'
       await ctx.db.patch(existing._id, {
         status: 'invalidated',
         outcomeSubmissionId,
@@ -847,8 +936,8 @@ async function reconcileExistingAuditSlot(
     }
   }
 
-  // No matching delayed check event: expire if past planned window close.
-  if (params.now > existing.plannedWindowCloseAtUtcMs) {
+  // No matching delayed check event: expire once now >= plannedWindowCloseAtUtcMs (half-open [openAt, closeAt)).
+  if (params.now >= existing.plannedWindowCloseAtUtcMs) {
     await ctx.db.patch(existing._id, {
       status: 'expired_unchecked',
       outcomeReasonCode: 'window_expired_unchecked',
@@ -970,6 +1059,7 @@ export async function syncMasteryLadderAuditSlotAfterRecompute(
     return await reconcileExistingAuditSlot(ctx, existing, {
       userId: params.userId,
       contractV2: params.contractV2,
+      replayEvents: params.replayEvents,
       assessmentEvents,
       eventByAttemptId,
       eventBySubmissionId,
@@ -980,54 +1070,55 @@ export async function syncMasteryLadderAuditSlotAfterRecompute(
     })
   }
 
-  // Case B: No audit slot exists yet — detect epoch-0 first-Independent attainment even if the
-  // same replay later transitioned past `independent` (to `retained` at epoch 0 or `needs_review` at epoch >= 1).
+  // Case B: No audit slot exists yet — detect the earliest first-Independent attainment regardless of
+  // proofSequenceEpoch (pre-Independent failures increment proofSequenceEpoch before the first claim),
+  // even if the same replay later transitioned past `independent` (to `retained` or `needs_review`).
   let basisAttemptIds: Id<'masteryAttempts'>[] = []
   let basisSubmissionIds: Id<'learnResponses'>[] = []
   let basisCaseIds = new Set<string>()
   let firstIndependentAttainedAtUtcMs: number | undefined
 
   const firstAttainedDecision = params.evaluation.decisions.find(
-    decision => decision.decisionKind === 'independent_attained' && decision.proofSequenceEpoch === 0,
+    decision => decision.decisionKind === 'independent_attained',
   )
 
-  if (
-    params.evaluation.proofSequenceEpoch === 0
-    && params.evaluation.independentBasis.length === LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses
-    && params.evaluation.independentAttainedAtUtcMs !== undefined
-  ) {
-    basisAttemptIds = params.evaluation.independentBasis.map(entry => entry.attemptId as Id<'masteryAttempts'>)
-    basisSubmissionIds = params.evaluation.independentBasis.map(entry => entry.submissionId as Id<'learnResponses'>)
-    basisCaseIds = new Set(params.evaluation.independentBasis.map(entry => entry.caseId))
-    firstIndependentAttainedAtUtcMs = params.evaluation.independentAttainedAtUtcMs
-  }
-  else if (firstAttainedDecision) {
-    const epoch0PassDecisions = params.evaluation.decisions.filter(
-      decision => decision.proofSequenceEpoch === 0
-        && (decision.decisionKind === 'independent_pass_recorded' || decision.decisionKind === 'independent_attained'),
-    )
-    const basisDecisions = epoch0PassDecisions.slice(0, LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses)
+  if (firstAttainedDecision) {
+    const firstAttainedEpoch = firstAttainedDecision.proofSequenceEpoch
     if (
-      basisDecisions.length === LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses
-      && basisDecisions[2]?.decisionKind === 'independent_attained'
-      && basisDecisions.every(
-        decision => decision.attemptId !== undefined
-          && decision.submissionId !== undefined
-          && decision.caseId !== undefined
-          && decision.acceptedAtUtcMs !== undefined,
-      )
+      params.evaluation.proofSequenceEpoch === firstAttainedEpoch
+      && params.evaluation.independentBasis.length === LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses
+      && params.evaluation.independentAttainedAtUtcMs !== undefined
     ) {
-      basisAttemptIds = basisDecisions.map(decision => decision.attemptId! as Id<'masteryAttempts'>)
-      basisSubmissionIds = basisDecisions.map(decision => decision.submissionId! as Id<'learnResponses'>)
-      basisCaseIds = new Set(basisDecisions.map(decision => decision.caseId!))
-      firstIndependentAttainedAtUtcMs = firstAttainedDecision.acceptedAtUtcMs
+      basisAttemptIds = params.evaluation.independentBasis.map(entry => entry.attemptId as Id<'masteryAttempts'>)
+      basisSubmissionIds = params.evaluation.independentBasis.map(entry => entry.submissionId as Id<'learnResponses'>)
+      basisCaseIds = new Set(params.evaluation.independentBasis.map(entry => entry.caseId))
+      firstIndependentAttainedAtUtcMs = params.evaluation.independentAttainedAtUtcMs
+    }
+    else {
+      const firstEpochPassDecisions = params.evaluation.decisions.filter(
+        decision => decision.proofSequenceEpoch === firstAttainedEpoch
+          && (decision.decisionKind === 'independent_pass_recorded' || decision.decisionKind === 'independent_attained'),
+      )
+      const basisDecisions = firstEpochPassDecisions.slice(0, LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses)
+      if (
+        basisDecisions.length === LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses
+        && basisDecisions[2]?.decisionKind === 'independent_attained'
+        && basisDecisions.every(
+          decision => decision.attemptId !== undefined
+            && decision.submissionId !== undefined
+            && decision.caseId !== undefined
+            && decision.acceptedAtUtcMs !== undefined,
+        )
+      ) {
+        basisAttemptIds = basisDecisions.map(decision => decision.attemptId! as Id<'masteryAttempts'>)
+        basisSubmissionIds = basisDecisions.map(decision => decision.submissionId! as Id<'learnResponses'>)
+        basisCaseIds = new Set(basisDecisions.map(decision => decision.caseId!))
+        firstIndependentAttainedAtUtcMs = firstAttainedDecision.acceptedAtUtcMs
+      }
     }
   }
 
   if (firstIndependentAttainedAtUtcMs === undefined) {
-    if (params.evaluation.proofSequenceEpoch > 0) {
-      return { status: 'reattainment_excluded', claimKind: 'reattainment' }
-    }
     return { status: 'noop' }
   }
 
@@ -1090,6 +1181,7 @@ export async function syncMasteryLadderAuditSlotAfterRecompute(
   return await reconcileExistingAuditSlot(ctx, newlyPinnedSlot, {
     userId: params.userId,
     contractV2: params.contractV2,
+    replayEvents: params.replayEvents,
     assessmentEvents,
     eventByAttemptId,
     eventBySubmissionId,
@@ -1163,11 +1255,22 @@ export async function pinFirstIndependentAuditSlot(
   if (!ladderRecord || ladderRecord.userId !== input.userId) {
     return { status: 'noop' }
   }
-  if (ladderRecord.proofSequenceEpoch > 0) {
+  const decisions = await ctx.db.query('learnMasteryLadderDecisions')
+    .withIndex('by_userId_and_ladderRecordId_and_sequence', q =>
+      q.eq('userId', input.userId).eq('ladderRecordId', ladderRecord._id))
+    .take(MAX_DECISIONS_FOR_PIN_READ + 1)
+  if (decisions.length > MAX_DECISIONS_FOR_PIN_READ) {
+    return { status: 'noop' }
+  }
+  const hasPriorIndependentAttainment = decisions.some(
+    decision => decision.decisionKind === 'independent_attained'
+      && decision.proofSequenceEpoch < ladderRecord.proofSequenceEpoch,
+  )
+  if (hasPriorIndependentAttainment) {
     return { status: 'reattainment_excluded', claimKind: 'reattainment' }
   }
   if (
-    ladderRecord.rung !== 'independent'
+    (ladderRecord.rung !== 'independent' && ladderRecord.rung !== 'retained')
     || ladderRecord.independentBasis.length !== LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses
     || ladderRecord.independentAttainedAtUtcMs === undefined
   ) {
@@ -1317,6 +1420,22 @@ export async function recordMasteryLadderAuditSlotOutcome(
     throw new Error('Audit slot outcome attempt cannot reuse an Independent basis attempt')
   }
 
+  if (input.outcomeStatus === 'passed' || input.outcomeStatus === 'failed') {
+    if (input.outcomeSubmissionId === undefined) {
+      throw new Error('Audit slot passed/failed outcome requires a valid outcomeSubmissionId')
+    }
+    const submissionDoc = await ctx.db.get(input.outcomeSubmissionId)
+    if (!isStoredOutcomeSubmissionEligible(submissionDoc, input.userId)) {
+      throw new Error('Audit slot outcomeSubmissionId must reference an eligible owned submission')
+    }
+    if (input.outcomeAttemptId !== undefined) {
+      const attemptDoc = await ctx.db.get(input.outcomeAttemptId)
+      if (!attemptDoc || attemptDoc.userId !== input.userId) {
+        throw new Error('Audit slot outcomeAttemptId must reference an owned attempt')
+      }
+    }
+  }
+
   const now = input.now ?? Date.now()
   const storedStatus = toStoredMasteryLadderAuditStatus(input.outcomeStatus)
 
@@ -1366,7 +1485,7 @@ export async function expireMasteryLadderAuditSlotIfPastWindow(
       outcomeStatus: toMasteryLadderAuditOutcomeStatus(slot.status),
     }
   }
-  if (now <= slot.plannedWindowCloseAtUtcMs) {
+  if (now < slot.plannedWindowCloseAtUtcMs) {
     return { status: 'terminal_preserved', updated: false, outcomeStatus: 'pending' }
   }
   return await recordMasteryLadderAuditSlotOutcome(ctx, {

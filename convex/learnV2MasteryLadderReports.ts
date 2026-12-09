@@ -389,6 +389,7 @@ export const getMasteryLadderReport = query({
       }
 
       const slotByScopeKey = new Map<string, Doc<'learnMasteryLadderAuditSlots'>>()
+      const slotCutoffOutcomeByScopeKey = new Map<string, ReturnType<typeof toMasteryLadderAuditOutcomeStatus>>()
       for (const slot of rawSlots) {
         if (slot.firstIndependentAttainedAtUtcMs > args.cutoffUtcMs) continue
         slotByScopeKey.set(slot.scopeKey, slot)
@@ -411,9 +412,17 @@ export const getMasteryLadderReport = query({
           resolveSlotAtCutoff(ctx, slot, args.cutoffUtcMs, objectiveCache),
         ])
 
+        const transitionedAfterCutoffWithoutSubmission = !slot.outcomeSubmissionId
+          && !slot.outcomeAttemptId
+          && slot.status !== 'planned'
+          && slot.status !== 'invalidated'
+          && slot.updatedAt > args.cutoffUtcMs
+          && slot.updatedAt > slot.createdAt
         const expiredAfterCutoff = slot.status === 'expired_unchecked'
           && slot.plannedWindowCloseAtUtcMs > args.cutoffUtcMs
-        const maskOutcome = resolved.outcomeOccurredAfterCutoff || expiredAfterCutoff
+        const maskOutcome = resolved.outcomeOccurredAfterCutoff
+          || expiredAfterCutoff
+          || transitionedAfterCutoffWithoutSubmission
         const rawOutcomeStatus = maskOutcome
           ? 'pending'
           : toMasteryLadderAuditOutcomeStatus(slot.status)
@@ -426,6 +435,12 @@ export const getMasteryLadderReport = query({
             ? null
             : (slot.outcomeReasonCode ?? null)
         const scorerVersion = resolved.scorerVersion
+        const familyValidity = transitionedAfterCutoffWithoutSubmission
+          && slot.status === 'missing_inventory'
+          && slot.familyValidityStatus === 'missing_inventory'
+          ? 'valid'
+          : slot.familyValidityStatus
+        slotCutoffOutcomeByScopeKey.set(slot.scopeKey, outcomeStatus)
 
         auditSlots.push({
           slotId,
@@ -449,7 +464,7 @@ export const getMasteryLadderReport = query({
           responseKind: resolved.responseKind,
           scorerKind: resolved.scorerKind,
           scorerVersion,
-          familyValidity: slot.familyValidityStatus,
+          familyValidity,
           firstIndependentAttainedAtUtcMs: slot.firstIndependentAttainedAtUtcMs,
           independentBasisAttemptCount: slot.independentBasisAttemptIds.length,
           plannedWindowOpenAtUtcMs: slot.plannedWindowOpenAtUtcMs,
@@ -480,7 +495,7 @@ export const getMasteryLadderReport = query({
 
       for (const record of rawRecords) {
         if (record.teachingEpochPin?.epochId !== approval.epoch) continue
-        if (record.createdAt > args.cutoffUtcMs) continue
+        if (record.createdAt > args.cutoffUtcMs && !slotByScopeKey.has(record.scopeKey)) continue
 
         const rawDecisions = await ctx.db.query('learnMasteryLadderDecisions')
           .withIndex('by_userId_and_ladderRecordId_and_sequence', q =>
@@ -515,11 +530,16 @@ export const getMasteryLadderReport = query({
         ])
 
         const slot = slotByScopeKey.get(record.scopeKey)
-        const firstAttainedDecision = decisionsAtCutoff.find(
-          decision => decision.decisionKind === 'independent_attained' && decision.proofSequenceEpoch === 0,
+        const attainedDecisions = decisionsAtCutoff.filter(
+          decision => decision.decisionKind === 'independent_attained',
         )
-        const recordFirstAttainedAt = record.proofSequenceEpoch === 0
-          && record.independentAttainedAtUtcMs !== undefined
+        const attainedEpochs = [...new Set(attainedDecisions.map(decision => decision.proofSequenceEpoch))]
+          .sort((left, right) => left - right)
+        const firstAttainedEpoch = attainedEpochs[0]
+        const firstAttainedDecision = firstAttainedEpoch === undefined
+          ? undefined
+          : attainedDecisions.find(decision => decision.proofSequenceEpoch === firstAttainedEpoch)
+        const recordFirstAttainedAt = record.independentAttainedAtUtcMs !== undefined
           && record.independentAttainedAtUtcMs <= args.cutoffUtcMs
           ? record.independentAttainedAtUtcMs
           : null
@@ -534,24 +554,39 @@ export const getMasteryLadderReport = query({
         if (record.practisingAtUtcMs !== undefined && record.practisingAtUtcMs <= args.cutoffUtcMs) {
           activityTimes.push(record.practisingAtUtcMs)
         }
-        activityTimes.push(record.createdAt)
-        const earliestActivity = Math.min(...activityTimes)
-        const startedAtUtcMs = firstAttainedAt !== null ? Math.min(earliestActivity, firstAttainedAt) : earliestActivity
+        if (record.createdAt <= args.cutoffUtcMs) {
+          activityTimes.push(record.createdAt)
+        }
+        if (firstAttainedAt !== null) {
+          activityTimes.push(firstAttainedAt)
+        }
+        const startedAtUtcMs = Math.min(...activityTimes)
 
+        const distinctAttemptIdsToAward = firstAttainedAt === null
+          ? null
+          : new Set(
+              decisionsAtCutoff
+                .filter(decision =>
+                  decision.attemptId !== undefined
+                  && (decision.acceptedAtUtcMs ?? decision.createdAt) <= firstAttainedAt,
+                )
+                .map(decision => String(decision.attemptId)),
+            )
         const attemptsToAward = firstAttainedAt === null
           ? null
-          : decisionsAtCutoff.filter(decision =>
-            decision.proofSequenceEpoch === 0
-            && decision.attemptId !== undefined
-            && (decision.acceptedAtUtcMs ?? decision.createdAt) <= firstAttainedAt,
-          ).length || (slot ? slot.independentBasisAttemptIds.length : record.independentBasis.length)
+          : (distinctAttemptIdsToAward && distinctAttemptIdsToAward.size > 0
+              ? distinctAttemptIdsToAward.size
+              : (slot ? slot.independentBasisAttemptIds.length : record.independentBasis.length))
 
-        const revocationCount = decisionsAtCutoff.filter(
-          decision => decision.decisionKind === 'revoked_needs_review',
-        ).length
-        const reattainmentCount = decisionsAtCutoff.filter(
-          decision => decision.decisionKind === 'independent_attained' && decision.proofSequenceEpoch > 0,
-        ).length
+        const revocationCount = new Set(
+          decisionsAtCutoff
+            .filter(decision =>
+              decision.decisionKind === 'revoked_needs_review'
+              && (decision.rungBefore === 'independent' || decision.rungBefore === 'retained'),
+            )
+            .map(decision => decision.proofSequenceEpoch),
+        ).size
+        const reattainmentCount = Math.max(0, attainedEpochs.length - 1)
 
         progressionRecords.push({
           learnerKey,
@@ -561,7 +596,7 @@ export const getMasteryLadderReport = query({
           firstIndependentAttainedAtUtcMs: firstAttainedAt,
           attemptsToAward,
           attainedIndependent: firstAttainedAt !== null,
-          inventoryExhausted: slot?.status === 'missing_inventory'
+          inventoryExhausted: slotCutoffOutcomeByScopeKey.get(record.scopeKey) === 'missing_inventory'
             || decisionsAtCutoff.some(
               decision => decision.reasonCode === 'inventory_unavailable' || decision.reasonCode === 'missing_inventory',
             ),

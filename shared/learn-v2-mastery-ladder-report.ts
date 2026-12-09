@@ -146,19 +146,26 @@ export const masteryLadderAuditSlotInputSchema = z.strictObject({
   outcomeReasonCode: z.string().min(1).max(128).nullable().optional(),
   firstCheckOpportunityId: z.string().min(1).max(256).nullable().optional(),
 }).superRefine((value, ctx) => {
-  if (value.plannedWindowCloseAtUtcMs < value.plannedWindowOpenAtUtcMs) {
+  if (value.plannedWindowCloseAtUtcMs <= value.plannedWindowOpenAtUtcMs) {
     ctx.addIssue({
       code: 'custom',
       path: ['plannedWindowCloseAtUtcMs'],
-      message: 'Planned audit window close must not precede open',
+      message: 'Planned audit window close must be strictly after open',
     })
   }
-  const expectedFirst = value.claimKind === 'first_independent' && value.proofSequenceEpoch === 0
+  const expectedFirst = value.claimKind === 'first_independent'
   if (value.isFirstIndependentClaim !== expectedFirst) {
     ctx.addIssue({
       code: 'custom',
       path: ['isFirstIndependentClaim'],
-      message: 'isFirstIndependentClaim must match claimKind === first_independent and proofSequenceEpoch === 0',
+      message: 'isFirstIndependentClaim must match claimKind === first_independent',
+    })
+  }
+  if (value.claimKind === 'reattainment' && value.proofSequenceEpoch < 1) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['proofSequenceEpoch'],
+      message: 'Reattainment audit slots must have proofSequenceEpoch >= 1',
     })
   }
 })
@@ -672,9 +679,13 @@ function computeProgressionSummary(
 
   const timeToAwardSafe = isLearnerSetPublishable(
     distinctLearnerCount(attainedRows.filter(row => row.firstIndependentAttainedAtUtcMs !== null)),
+  ) && isLearnerSetPublishable(
+    distinctLearnerCount(attainedRows.filter(row => row.firstIndependentAttainedAtUtcMs === null)),
   )
   const attemptsToAwardSafe = isLearnerSetPublishable(
     distinctLearnerCount(attainedRows.filter(row => row.attemptsToAward !== null)),
+  ) && isLearnerSetPublishable(
+    distinctLearnerCount(attainedRows.filter(row => row.attemptsToAward === null)),
   )
 
   const reasonCodes: string[] = []
@@ -747,7 +758,18 @@ function computeReattainmentSummary(
     row => row.effectiveOutcome !== 'passed' && row.effectiveOutcome !== 'failed',
   )
   const revokedRows = progressionRecords.filter(row => row.revocationCount > 0)
+  const nonRevokedRows = progressionRecords.filter(row => row.revocationCount === 0)
   const reattainedRows = progressionRecords.filter(row => row.reattainmentCount > 0)
+  const nonReattainedRows = progressionRecords.filter(row => row.reattainmentCount === 0)
+  const revokedNotReattainedRows = progressionRecords.filter(
+    row => row.revocationCount > 0 && row.reattainmentCount === 0,
+  )
+  const reattainedWithoutRevocationRows = progressionRecords.filter(
+    row => row.reattainmentCount > 0 && row.revocationCount === 0,
+  )
+  const unaffectedRows = progressionRecords.filter(
+    row => row.revocationCount === 0 && row.reattainmentCount === 0,
+  )
 
   const publishable = combinedLearnerKeys.size >= LEARN_REPORT_MINIMUM_CONTRIBUTING_LEARNERS
     && isLearnerSetPublishable(distinctLearnerCount(reattainmentSlots))
@@ -756,7 +778,12 @@ function computeReattainmentSummary(
     && isLearnerSetPublishable(distinctLearnerCount(checkedRows.map(row => row.slot)))
     && isLearnerSetPublishable(distinctLearnerCount(uncheckedRows.map(row => row.slot)))
     && isLearnerSetPublishable(distinctLearnerCount(revokedRows))
+    && isLearnerSetPublishable(distinctLearnerCount(nonRevokedRows))
     && isLearnerSetPublishable(distinctLearnerCount(reattainedRows))
+    && isLearnerSetPublishable(distinctLearnerCount(nonReattainedRows))
+    && isLearnerSetPublishable(distinctLearnerCount(revokedNotReattainedRows))
+    && isLearnerSetPublishable(distinctLearnerCount(reattainedWithoutRevocationRows))
+    && isLearnerSetPublishable(distinctLearnerCount(unaffectedRows))
 
   if (!publishable) {
     return Object.freeze({
@@ -864,10 +891,10 @@ export async function buildMasteryLadderReportV1(
 
   // Strictly separate original first-Independent claims from reattainments.
   const firstClaimSlots = sortedSlots.filter(
-    slot => slot.isFirstIndependentClaim && slot.claimKind === 'first_independent' && slot.proofSequenceEpoch === 0,
+    slot => slot.isFirstIndependentClaim && slot.claimKind === 'first_independent',
   )
   const reattainmentSlots = sortedSlots.filter(
-    slot => !slot.isFirstIndependentClaim || slot.claimKind === 'reattainment' || slot.proofSequenceEpoch > 0,
+    slot => !slot.isFirstIndependentClaim || slot.claimKind === 'reattainment',
   )
 
   const maturedFirstClaims = firstClaimSlots.filter(
