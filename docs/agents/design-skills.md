@@ -40,7 +40,7 @@ All seven skills in Anthropic's Design plugin are installed, alongside the seven
 | `web-artifacts-builder` | Standalone React HTML artifacts. |
 | `webapp-testing` | Playwright guidance for rendered UI validation. |
 
-Choose the skills that fit the task. Installation does not make every skill a required step. For new Budds UI, follow the project UI design gate: five visual concepts, human selection, iteration, and explicit satisfaction before implementation. UI design and implementation use Opus 5.5 under that gate. One exception: Gemini 4 Neon may judge UI screenshots, read-only, under the [Design Climb](../design/climb.md); judge output is never approval.
+Choose the skills that fit the task. Installation does not make every skill a required step. For new Budds UI, follow [ui-design-gate](../../.agents/skills/ui-design-gate/SKILL.md#model-routing): five visual concepts, human selection, iteration, and explicit satisfaction before implementation. UI design, implementation, and fixes follow that gate's routing (Opus 5.5 by default, subject only to its narrow current-directive owner override for UI implementation or UI fixes, and read-only Gemini 4 Neon screenshot judging under the [Design Climb](../design/climb.md); judge output is never approval).
 
 The Design plugin's optional connector reference is preserved at [`.agents/CONNECTORS.md`](../../.agents/CONNECTORS.md), with a Claude symlink so upstream relative links resolve. These skills also work from supplied screenshots, files, and descriptions. Installing them configures no MCP servers or external integrations.
 
