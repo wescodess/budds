@@ -1,0 +1,93 @@
+{
+  "version": "learn-model-routing.v1",
+  "benchmarkRef": "docs/research/learn-open-weight-benchmark-results.md",
+  "pinnedAt": "2026-12-08",
+  "sessionCostTargetUsd": 0.03,
+  "slots": {
+    "R1_blueprint": {
+      "slot": "R1_blueprint",
+      "description": "Generate 3-6 milestones, 6-15 objectives, DAG prerequisites, and coverage gaps.",
+      "authority": "byo_overridable",
+      "defaultModel": "mistralai/mistral-small-2603",
+      "fallbackModel": "qwen/qwen3-32b",
+      "providerOrder": ["Mistral"],
+      "allowProviderFallbacks": false,
+      "denyProviderDataCollection": true,
+      "requireZeroDataRetention": false,
+      "disableReasoning": true,
+      "maxOutputTokens": 6144,
+      "maxPricePer1M": { "prompt": 0.30, "completion": 1.20 }
+    },
+    "R2_session_content": {
+      "slot": "R2_session_content",
+      "description": "Generate 10-block mastery loop and zero-based atomic claims grounded in supplied excerpts.",
+      "authority": "byo_overridable",
+      "defaultModel": "mistralai/mistral-small-2603",
+      "fallbackModel": "deepseek/deepseek-v3.2",
+      "providerOrder": ["Mistral"],
+      "allowProviderFallbacks": false,
+      "denyProviderDataCollection": true,
+      "requireZeroDataRetention": false,
+      "disableReasoning": true,
+      "maxOutputTokens": 4096,
+      "maxPricePer1M": { "prompt": 0.40, "completion": 1.20 }
+    },
+    "R3_socratic_tutor": {
+      "slot": "R3_socratic_tutor",
+      "description": "Interactive Socratic tutoring, graduated H1-H4 hints, SIMPLIFY/DEEPER, and Mermaid diagrams.",
+      "authority": "byo_overridable",
+      "defaultModel": "qwen/qwen3-32b",
+      "fallbackModel": "meta-llama/llama-4-maverick",
+      "providerOrder": ["DeepInfra"],
+      "allowProviderFallbacks": false,
+      "denyProviderDataCollection": true,
+      "requireZeroDataRetention": false,
+      "disableReasoning": true,
+      "maxOutputTokens": 1200,
+      "maxPricePer1M": { "prompt": 0.25, "completion": 0.80 }
+    },
+    "R4_entailment_verifier": {
+      "slot": "R4_entailment_verifier",
+      "description": "Authoritative atomic claim-to-excerpt entailment verifier (entailed vs. not_entailed).",
+      "authority": "server_locked",
+      "defaultModel": "mistralai/mistral-small-2603",
+      "fallbackModel": "qwen/qwen3-32b",
+      "providerOrder": ["Mistral"],
+      "allowProviderFallbacks": false,
+      "denyProviderDataCollection": true,
+      "requireZeroDataRetention": true,
+      "disableReasoning": true,
+      "maxOutputTokens": 1600,
+      "maxPricePer1M": { "prompt": 0.30, "completion": 1.00 }
+    },
+    "R5_mastery_scorer": {
+      "slot": "R5_mastery_scorer",
+      "description": "Authoritative rubric criterion scorer with enum-constrained misconception tags and fail-closed two-family guard.",
+      "authority": "server_locked",
+      "defaultModel": "qwen/qwen3-32b",
+      "guardModel": "deepseek/deepseek-v3.2",
+      "fallbackModel": "deepseek/deepseek-v3.2",
+      "providerOrder": ["DeepInfra"],
+      "allowProviderFallbacks": false,
+      "denyProviderDataCollection": true,
+      "requireZeroDataRetention": true,
+      "disableReasoning": true,
+      "maxOutputTokens": 1200,
+      "maxPricePer1M": { "prompt": 0.35, "completion": 0.80 }
+    },
+    "R6_interactive_lab": {
+      "slot": "R6_interactive_lab",
+      "description": "Generate Tier 2 parameterized micro-lab JSON configs and Tier 3 sandboxed Void Lab HTML/SVG/JS applets.",
+      "authority": "byo_overridable",
+      "defaultModel": "qwen/qwen3-32b",
+      "fallbackModel": "deepseek/deepseek-v3.2",
+      "providerOrder": ["DeepInfra"],
+      "allowProviderFallbacks": false,
+      "denyProviderDataCollection": true,
+      "requireZeroDataRetention": false,
+      "disableReasoning": true,
+      "maxOutputTokens": 4096,
+      "maxPricePer1M": { "prompt": 0.35, "completion": 1.00 }
+    }
+  }
+}

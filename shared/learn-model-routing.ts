@@ -1,0 +1,146 @@
+import routingConfigJson from './learn-model-routing.json'
+
+export const LEARN_MODEL_ROUTING_VERSION = 'learn-model-routing.v1' as const
+
+/**
+ * Compile-time default capability state matching #642 dark-merge parity:
+ * open-weight routing stays OFF until explicitly opted in via
+ * LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true.
+ */
+export const LEARN_OPEN_WEIGHT_ROUTING_DEFAULT_ENABLED = false as const
+
+export const LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY = 'LEARN_OPEN_WEIGHT_ROUTING_ENABLED' as const
+
+export const LEARN_MODEL_SLOTS = [
+  'R1_blueprint',
+  'R2_session_content',
+  'R3_socratic_tutor',
+  'R4_entailment_verifier',
+  'R5_mastery_scorer',
+  'R6_interactive_lab',
+] as const
+
+export type LearnModelSlot = typeof LEARN_MODEL_SLOTS[number]
+
+export const LEARN_INFERENCE_LANES = [
+  'lane1_open_default',
+  'lane2_local_bridge',
+  'lane3_remote_mcp',
+  'lane4_byok',
+] as const
+
+export type LearnInferenceLane = typeof LEARN_INFERENCE_LANES[number]
+
+export type LearnSlotAuthority = 'server_locked' | 'byo_overridable'
+
+export interface LearnModelSlotPolicy {
+  readonly slot: LearnModelSlot
+  readonly description: string
+  readonly authority: LearnSlotAuthority
+  readonly defaultModel: string
+  readonly guardModel?: string
+  readonly fallbackModel: string
+  readonly providerOrder: readonly string[]
+  readonly allowProviderFallbacks: boolean
+  readonly denyProviderDataCollection: boolean
+  readonly requireZeroDataRetention: boolean
+  readonly disableReasoning: boolean
+  readonly maxOutputTokens: number
+  readonly maxPricePer1M: {
+    readonly prompt: number
+    readonly completion: number
+  }
+}
+
+export interface LearnModelRoutingTable {
+  readonly version: typeof LEARN_MODEL_ROUTING_VERSION
+  readonly benchmarkRef: string
+  readonly pinnedAt: string
+  readonly sessionCostTargetUsd: number
+  readonly slots: Readonly<Record<LearnModelSlot, LearnModelSlotPolicy>>
+}
+
+export const LEARN_SERVER_LOCKED_SLOTS: ReadonlySet<LearnModelSlot> = new Set([
+  'R4_entailment_verifier',
+  'R5_mastery_scorer',
+])
+
+export const LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS = Object.freeze([
+  'qwen/qwen3-32b',
+  'mistralai/mistral-small-2603',
+  'deepseek/deepseek-v3.2',
+  'qwen/qwen3-235b-a22b-2507',
+  'meta-llama/llama-4-maverick',
+] as const)
+
+export const LEARN_MODEL_ROUTING_TABLE = Object.freeze(routingConfigJson) as LearnModelRoutingTable
+
+export const LEARN_SLOT_ENV_OVERRIDE_KEYS: Readonly<Record<LearnModelSlot, string>> = Object.freeze({
+  R1_blueprint: 'LEARN_MODEL_SLOT_R1_BLUEPRINT',
+  R2_session_content: 'LEARN_MODEL_SLOT_R2_SESSION_CONTENT',
+  R3_socratic_tutor: 'LEARN_MODEL_SLOT_R3_SOCRATIC_TUTOR',
+  R4_entailment_verifier: 'LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER',
+  R5_mastery_scorer: 'LEARN_MODEL_SLOT_R5_MASTERY_SCORER',
+  R6_interactive_lab: 'LEARN_MODEL_SLOT_R6_INTERACTIVE_LAB',
+})
+
+export function isLearnModelSlot(value: string): value is LearnModelSlot {
+  return (LEARN_MODEL_SLOTS as readonly string[]).includes(value)
+}
+
+export function isServerLockedLearnSlot(slot: LearnModelSlot): boolean {
+  return LEARN_SERVER_LOCKED_SLOTS.has(slot)
+}
+
+export function isLearnOpenWeightRoutingEnabled(
+  env?: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)
+  if (!source) return LEARN_OPEN_WEIGHT_ROUTING_DEFAULT_ENABLED
+  return source[LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY]?.trim() === 'true'
+}
+
+export function getLearnModelSlotPolicy(slot: LearnModelSlot): LearnModelSlotPolicy {
+  const policy = LEARN_MODEL_ROUTING_TABLE.slots[slot]
+  if (!policy) {
+    throw new Error(`Unknown Learn model routing slot: ${String(slot)}`)
+  }
+  return policy
+}
+
+/**
+ * Verifies static integrity of the versioned routing table at module/test time.
+ * Ensures R4 and R5 stay server-locked with zero-data-retention and data-collection
+ * denied, and every slot has positive bounded output tokens and pricing caps.
+ */
+export function validateLearnModelRoutingTable(table: LearnModelRoutingTable = LEARN_MODEL_ROUTING_TABLE): void {
+  if (table.version !== LEARN_MODEL_ROUTING_VERSION) {
+    throw new Error(`Unexpected Learn model routing version: ${table.version}`)
+  }
+  for (const slot of LEARN_MODEL_SLOTS) {
+    const policy = table.slots[slot]
+    if (!policy || policy.slot !== slot) {
+      throw new Error(`Missing or mismatched routing policy for slot ${slot}`)
+    }
+    if (!policy.defaultModel.trim() || !policy.fallbackModel.trim()) {
+      throw new Error(`Slot ${slot} must pin non-empty defaultModel and fallbackModel`)
+    }
+    if (!policy.denyProviderDataCollection) {
+      throw new Error(`Slot ${slot} must deny provider data collection`)
+    }
+    if (LEARN_SERVER_LOCKED_SLOTS.has(slot)) {
+      if (policy.authority !== 'server_locked') {
+        throw new Error(`Authoritative slot ${slot} must remain server_locked`)
+      }
+      if (!policy.requireZeroDataRetention) {
+        throw new Error(`Authoritative slot ${slot} must require zero data retention`)
+      }
+    }
+    if (!Number.isSafeInteger(policy.maxOutputTokens) || policy.maxOutputTokens < 128 || policy.maxOutputTokens > 16_384) {
+      throw new Error(`Slot ${slot} maxOutputTokens is out of bounds`)
+    }
+    if (policy.maxPricePer1M.prompt <= 0 || policy.maxPricePer1M.completion <= 0) {
+      throw new Error(`Slot ${slot} maxPricePer1M must be positive`)
+    }
+  }
+}

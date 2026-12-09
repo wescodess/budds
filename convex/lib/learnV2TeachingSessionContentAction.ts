@@ -7,6 +7,10 @@ import {
   isKnownAiGatewayFailure,
 } from '../../server/utils/ai-gateway'
 import {
+  applyLearnModelRouteToGenerateParams,
+  resolveLearnModelRoute,
+} from '../../server/utils/learn-model-router'
+import {
   LearnFolderEvidenceError,
   retrieveLearnV2FolderEvidence,
 } from '../../server/utils/learn-v2-folder-evidence'
@@ -253,8 +257,9 @@ export async function runTreatmentSessionContentGeneration(
   })
 
   let response: Awaited<ReturnType<typeof generateCompletion>>
+  const sessionContentRoute = resolveLearnModelRoute('R2_session_content', { legacyModel: providerModel })
   try {
-    response = await generateCompletion({
+    response = await generateCompletion(applyLearnModelRouteToGenerateParams({
       strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
       model: providerModel,
       temperature: 0,
@@ -280,7 +285,7 @@ export async function runTreatmentSessionContentGeneration(
           }),
         },
       ],
-    })
+    }, sessionContentRoute))
   }
   catch (error) {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !isKnownAiGatewayFailure(error)) throw error
@@ -348,8 +353,9 @@ export async function runTreatmentSessionContentGeneration(
   })
 
   let verifier: Awaited<ReturnType<typeof generateCompletion>>
+  const entailmentRoute = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: providerModel })
   try {
-    verifier = await generateCompletion({
+    verifier = await generateCompletion(applyLearnModelRouteToGenerateParams({
       strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
       model: providerModel,
       temperature: 0,
@@ -364,7 +370,7 @@ export async function runTreatmentSessionContentGeneration(
         },
         { role: 'user', content: JSON.stringify({ pairs }) },
       ],
-    })
+    }, entailmentRoute))
   }
   catch (error) {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !isKnownAiGatewayFailure(error)) throw error
