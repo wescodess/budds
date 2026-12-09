@@ -136,7 +136,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
   let workspaceSyncEpoch = 0
   let discoveryEpoch = 0
   let discoveryInFlight = false
-  let discoveryExpectedRevision: number | null = null
   let mutationEpoch = 0
   let intentSaveEpoch = 0
   let intentSaveInFlight = false
@@ -156,7 +155,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     workspaceSyncEpoch += 1
     discoveryEpoch += 1
     discoveryInFlight = false
-    discoveryExpectedRevision = null
     mutationEpoch += 1
     intentSaveEpoch += 1
     intentSaveInFlight = false
@@ -210,6 +208,13 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     workspaceQueryArgs,
     { enabled: workspaceQueryEnabled },
   )
+
+  const workspaceReadError = computed<string | null>(() => {
+    if (!folderlessVoidId.value || hasHydratedWorkspace.value) return null
+    const err = workspaceQuery.error.value
+    if (!err || isDeadOrInvalidVoidIdError(err)) return null
+    return 'Could not load your saved study workspace. Try again or start a new topic.'
+  })
 
   const projectedUi = computed(() => projectLiveWorkspaceToUi(
     liveSources.value,
@@ -435,6 +440,23 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     await router.replace({ query: nextQuery })
   }
 
+  async function retryWorkspaceRead(): Promise<void> {
+    if (!folderlessVoidId.value) return
+    await workspaceQuery.refresh()
+  }
+
+  async function resetToFreshWorkspace(): Promise<void> {
+    workspaceSyncEpoch += 1
+    discoveryEpoch += 1
+    discoveryInFlight = false
+    mutationEpoch += 1
+    intentSaveEpoch += 1
+    intentSaveInFlight = false
+    clearLaneTimers()
+    resetEmptyWorkspaceState({ emitHydration: true })
+    await clearVoidIdFromRoute()
+  }
+
   watch(
     () => readQueryVoidId(route.query.folderlessVoidId),
     (nextId) => {
@@ -442,7 +464,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       workspaceSyncEpoch += 1
       discoveryEpoch += 1
       discoveryInFlight = false
-      discoveryExpectedRevision = null
       mutationEpoch += 1
       intentSaveEpoch += 1
       intentSaveInFlight = false
@@ -467,7 +488,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       const shouldEmitHydration = hasHydratedWorkspace.value || activeStage !== 'empty'
       discoveryEpoch += 1
       discoveryInFlight = false
-      discoveryExpectedRevision = null
       mutationEpoch += 1
       intentSaveEpoch += 1
       intentSaveInFlight = false
@@ -498,7 +518,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
         const shouldEmitHydration = hasHydratedWorkspace.value || activeStage !== 'empty'
         discoveryEpoch += 1
         discoveryInFlight = false
-        discoveryExpectedRevision = null
         mutationEpoch += 1
         intentSaveEpoch += 1
         intentSaveInFlight = false
@@ -512,25 +531,15 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       }
       if (workspace.voidId !== folderlessVoidId.value) return
       const activeStage = options.getCurrentStage?.() ?? 'empty'
-      const supersededDiscoveryByNewerTerminal = activeStage === 'discovery'
-        && discoveryInFlight
-        && discoveryExpectedRevision !== null
-        && workspace.revision > discoveryExpectedRevision
-        && isTerminalWorkspaceStage(workspace.stage)
-      if (supersededDiscoveryByNewerTerminal && !intentSaveInFlight) {
-        discoveryEpoch += 1
-        discoveryInFlight = false
-        discoveryExpectedRevision = null
-        clearLaneTimers()
-      }
-      const shouldHydrateStage = !hasHydratedWorkspace.value
+      const shouldHydrateStage = !discoveryInFlight && (
+        !hasHydratedWorkspace.value
         || activeStage === 'empty'
         || (
           activeStage === 'discovery'
-          && !discoveryInFlight
           && !intentSaveInFlight
           && isTerminalWorkspaceStage(workspace.stage)
         )
+      )
       applyAuthoritativeWorkspace(workspace, { hydrateStage: shouldHydrateStage })
     },
     { immediate: true },
@@ -564,13 +573,34 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     }
   }
 
+  function tryHydrateExternalSupersedingTerminal(
+    targetVoidId: string,
+    expectedRevision: number,
+  ): boolean {
+    if (folderlessVoidId.value !== targetVoidId) return false
+    const latestPayload = workspaceQuery.data.value as { enabled?: boolean, workspace?: unknown } | null
+    const latestWorkspace = latestPayload?.enabled
+      ? normalizeProjectedWorkspace(latestPayload.workspace)
+      : null
+    if (
+      latestWorkspace
+      && latestWorkspace.voidId === targetVoidId
+      && latestWorkspace.revision > expectedRevision
+      && isTerminalWorkspaceStage(latestWorkspace.stage)
+    ) {
+      clearLaneTimers()
+      applyAuthoritativeWorkspace(latestWorkspace, { hydrateStage: true })
+      return true
+    }
+    return false
+  }
+
   async function runLiveDiscoveryAction(
     targetVoidId: string,
     expectedRevision: number,
     runToken: number,
   ): Promise<void> {
     discoveryInFlight = true
-    discoveryExpectedRevision = expectedRevision
     scheduleLaneProgression(runToken)
     liveNotice.value = null
     assessmentPaused.value = false
@@ -594,6 +624,16 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       if (disposed || runToken !== discoveryEpoch) return
 
       const result = rawResult as LiveClientDiscoveryResult | null
+      const isDenialOrUnavailableFailure = !result || (
+        result.ok === false
+        && result.enabled !== false
+        && result.reason !== 'assessment_help_denied'
+        && result.reason !== 'phase_g_disabled'
+      )
+      if (isDenialOrUnavailableFailure && tryHydrateExternalSupersedingTerminal(targetVoidId, expectedRevision)) {
+        return
+      }
+
       const outcome = classifyDiscoveryOutcome(result)
       clearLaneTimers()
       discoveryLanes.value = buildLiveDiscoveryLanes(
@@ -640,6 +680,11 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     catch (error) {
       await nextTick()
       if (disposed || runToken !== discoveryEpoch) return
+      const rawMessage = error instanceof Error ? error.message.toLowerCase() : ''
+      const isAssessmentError = rawMessage.includes('assessment') || rawMessage.includes('test_open')
+      if (!isAssessmentError && tryHydrateExternalSupersedingTerminal(targetVoidId, expectedRevision)) {
+        return
+      }
       clearLaneTimers()
       const outcome = classifyDiscoveryOutcome(null, error)
       discoveryLanes.value = buildLiveDiscoveryLanes(outcome.laneStep)
@@ -656,7 +701,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     finally {
       if (runToken === discoveryEpoch) {
         discoveryInFlight = false
-        discoveryExpectedRevision = null
         clearLaneTimers()
       }
     }
@@ -666,6 +710,9 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     intent: VoidIntentState,
     token: number,
   ): Promise<{ voidId: string, revision: number }> {
+    if (workspaceReadError.value) {
+      throw new Error('Could not load your saved study workspace')
+    }
     const title = intent.title.trim()
     const focus = intent.focus.trim()
     const familiarity = normalizeFamiliarity(intent.familiarity)
@@ -791,7 +838,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     const token = ++mutationEpoch
     const runToken = ++discoveryEpoch
     discoveryInFlight = false
-    discoveryExpectedRevision = null
     clearLaneTimers()
 
     try {
@@ -810,7 +856,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     const token = ++mutationEpoch
     const runToken = ++discoveryEpoch
     discoveryInFlight = false
-    discoveryExpectedRevision = null
     clearLaneTimers()
 
     try {
@@ -842,7 +887,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
         // run cannot hijack stage or wipe out the open intent editor / "Saved" notice.
         discoveryEpoch += 1
         discoveryInFlight = false
-        discoveryExpectedRevision = null
         clearLaneTimers()
       }
 
@@ -917,7 +961,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
         // Cancel any in-flight prior-topic discovery run (backend A13 alignment).
         discoveryEpoch += 1
         discoveryInFlight = false
-        discoveryExpectedRevision = null
         clearLaneTimers()
       }
 
@@ -1192,6 +1235,9 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     reflectionRedacted,
     serverMasteryMeasurementAllowed,
     liveNotice,
+    workspaceReadError,
+    retryWorkspaceRead,
+    resetToFreshWorkspace,
     uploadBusy,
     uploadNotice,
     uploadError,

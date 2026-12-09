@@ -7,7 +7,12 @@ import {
   type EmptyKbWorkspaceHydrationPatch,
 } from '~/composables/useEmptyKbLiveWorkspace'
 import { EMPTY_KB_UPLOAD_ACCEPT } from '~/utils/learn-empty-kb-live-adapter'
-import type { EmptyKbWorkspaceStage, RecoveryScenario } from '~/utils/learn-empty-kb-provenance'
+import {
+  EVIDENCE_STRIP_BTN_OUTLINE,
+  EVIDENCE_STRIP_BTN_PRIMARY,
+  type EmptyKbWorkspaceStage,
+  type RecoveryScenario,
+} from '~/utils/learn-empty-kb-provenance'
 import EmptyKbProvenanceWorkspace from './EmptyKbProvenanceWorkspace.vue'
 
 const props = defineProps<{
@@ -16,7 +21,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  'link-folder': []
+  'link-folder': [folderId?: string]
   'file-uploaded': [payload: EmptyKbFileUploadedEvent]
 }>()
 
@@ -25,12 +30,14 @@ type WorkspaceHandle = {
   setStage: (stage: EmptyKbWorkspaceStage, opts?: { enterFreshDiscovery?: boolean }) => void
   setRecoveryScenario: (scenario: RecoveryScenario) => void
   syncFromWorkspace: (patch: EmptyKbWorkspaceHydrationPatch) => void
+  focusStageHeadingIfOrphaned?: () => void
 }
 
 const workspaceRef = ref<WorkspaceHandle | null>(null)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const pendingHydration = ref<EmptyKbWorkspaceHydrationPatch | null>(null)
 const pendingStageTransition = ref<{ stage: EmptyKbWorkspaceStage, recoveryScenario?: RecoveryScenario } | null>(null)
+const recoveringFromReadError = ref(false)
 
 function readCurrentStage(): EmptyKbWorkspaceStage {
   const handle = workspaceRef.value
@@ -76,6 +83,10 @@ watch(workspaceRef, (handle) => {
     }
     handle.setStage(stage, stage === 'discovery' ? { enterFreshDiscovery: true } : undefined)
   }
+  if (recoveringFromReadError.value) {
+    recoveringFromReadError.value = false
+    handle.focusStageHeadingIfOrphaned?.()
+  }
 })
 
 const live = useEmptyKbLiveWorkspace({
@@ -85,6 +96,12 @@ const live = useEmptyKbLiveWorkspace({
   onWorkspaceHydrated: applyHydration,
   onStageTransition: applyStageTransition,
   onFileUploaded: payload => emit('file-uploaded', payload),
+})
+
+watch(live.workspaceReadError, (nextError) => {
+  if (nextError) {
+    recoveringFromReadError.value = true
+  }
 })
 
 function handleTriggerUploadFile() {
@@ -145,10 +162,21 @@ async function handleFileSelected(event: Event) {
       v-else-if="live.uploadNotice.value"
       role="status"
       data-testid="empty-kb-upload-status"
-      class="mx-auto flex w-full max-w-[820px] min-w-0 items-start gap-2 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-success)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground"
+      class="mx-auto flex w-full max-w-[820px] min-w-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-success)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground"
     >
-      <CheckCircle2 class="mt-0.5 size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
-      <span class="min-w-0 [overflow-wrap:anywhere]">{{ live.uploadNotice.value }}</span>
+      <div class="flex min-w-0 items-start gap-2">
+        <CheckCircle2 class="mt-0.5 size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
+        <span class="min-w-0 [overflow-wrap:anywhere]">{{ live.uploadNotice.value }}</span>
+      </div>
+      <button
+        v-if="live.uploadedFolderId.value"
+        type="button"
+        :class="EVIDENCE_STRIP_BTN_OUTLINE"
+        data-testid="empty-kb-continue-uploaded-folder"
+        @click="emit('link-folder', live.uploadedFolderId.value)"
+      >
+        Ground checks in this folder
+      </button>
     </div>
 
     <div
@@ -161,7 +189,38 @@ async function handleFileSelected(event: Event) {
       <span class="min-w-0 [overflow-wrap:anywhere]">{{ live.uploadError.value }}</span>
     </div>
 
+    <section
+      v-if="live.workspaceReadError.value"
+      role="alert"
+      data-testid="empty-kb-read-error"
+      class="mx-auto mt-4 flex w-full max-w-[820px] min-w-0 flex-col gap-3 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-error)] bg-card p-[18px] text-sm text-foreground"
+    >
+      <div class="flex min-w-0 items-start gap-2 font-medium">
+        <CircleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-error)]" aria-hidden="true" />
+        <p class="min-w-0 [overflow-wrap:anywhere]">{{ live.workspaceReadError.value }}</p>
+      </div>
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
+        <button
+          type="button"
+          :class="EVIDENCE_STRIP_BTN_PRIMARY"
+          data-testid="empty-kb-read-retry"
+          @click="live.retryWorkspaceRead()"
+        >
+          Try again
+        </button>
+        <button
+          type="button"
+          :class="EVIDENCE_STRIP_BTN_OUTLINE"
+          data-testid="empty-kb-read-start-fresh"
+          @click="live.resetToFreshWorkspace()"
+        >
+          Start a new topic
+        </button>
+      </div>
+    </section>
+
     <EmptyKbProvenanceWorkspace
+      v-else
       ref="workspaceRef"
       initial-stage="empty"
       :initial-intent="live.currentIntent.value"

@@ -123,6 +123,10 @@ const controller = useEmptyKbProvenance({
   },
   onUploadFile: () => emit('upload-file'),
   onLinkFolder: () => emit('link-folder'),
+  onStageSynced: (nextStage) => {
+    emit('stage-change', nextStage)
+    focusStageHeadingIfOrphaned()
+  },
 })
 
 const workspaceRootRef = ref<HTMLElement | null>(null)
@@ -199,6 +203,7 @@ defineExpose({
     controller.recoveryScenario.value = scenario
   },
   syncFromWorkspace: controller.syncFromWorkspace,
+  focusStageHeadingIfOrphaned,
   promoteSourceToT0: controller.promoteSourceToT0,
   undoPromoteSource: controller.undoPromoteSource,
 })

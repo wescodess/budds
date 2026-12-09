@@ -25,6 +25,11 @@ const folderlessVoidId = computed(() => (
     : null
 ))
 const preferFolderMode = ref(false)
+if (isPhaseGEmptyKbEnabled) {
+  watch(folderlessVoidId, (nextId) => {
+    if (nextId) preferFolderMode.value = false
+  })
+}
 const showFolderlessEmptyKb = computed(() => {
   if (!isPhaseGEmptyKbEnabled || !EmptyKbCreateEntry) return false
   if (preferFolderMode.value) return false
@@ -32,11 +37,14 @@ const showFolderlessEmptyKb = computed(() => {
   if (draftId.value || selectedFolderId.value) return false
   return true
 })
-async function handleLinkFolder() {
+async function handleLinkFolder(folderId?: string) {
+  const nextFolderId = typeof folderId === 'string' && folderId.trim().length > 0 ? folderId.trim() : null
+  if (nextFolderId) selectedFolderId.value = nextFolderId
   preferFolderMode.value = true
-  if (route.query.folderlessVoidId) {
+  if (route.query.folderlessVoidId !== undefined || nextFolderId) {
     const nextQuery = { ...route.query }
     delete nextQuery.folderlessVoidId
+    if (nextFolderId) nextQuery.folderId = nextFolderId
     await router.replace({ query: nextQuery })
   }
 }

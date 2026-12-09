@@ -36,6 +36,7 @@ export type EmptyKbProvenanceControllerOptions = {
   onUploadFile?: () => void
   onLinkFolder?: () => void
   onRetryDiscovery?: () => void | Promise<void>
+  onStageSynced?: (stage: EmptyKbWorkspaceStage) => void
 }
 
 function detectReducedMotion(explicit?: boolean): boolean {
@@ -274,6 +275,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     }
     if (patch.stage && patch.stage !== stage.value) {
       applyStage(patch.stage)
+      options.onStageSynced?.(patch.stage)
     }
   }
 
