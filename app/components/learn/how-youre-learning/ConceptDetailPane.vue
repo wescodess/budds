@@ -1,0 +1,501 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import {
+  ArrowRight,
+  Ban,
+  CheckCircle2,
+  CircleAlert,
+  CircleDot,
+  CirclePause,
+  Clock,
+  Flag,
+  RotateCcw,
+  ShieldCheck,
+} from '@lucide/vue'
+import type { Id } from '~~/convex/_generated/dataModel'
+import type {
+  ConceptProofDetailV1,
+  FreshConceptCheckResultV1,
+} from '~~/shared/learn-v2-proof-of-learning'
+import type {
+  HowYoureLearningActionState,
+  OpenConceptDisputeInput,
+} from '~/composables/useHowYoureLearning'
+import {
+  formatDetailStatusPill,
+  formatEvidenceBasisHeading,
+  formatEvidenceBasisSummary,
+  formatFreshCheckUnavailableMessage,
+  formatKnowledgeEstimateSummary,
+  formatUtcDateLabel,
+  HOW_YOURE_LEARNING_BUTTON_OUTLINE,
+  HOW_YOURE_LEARNING_BUTTON_PRIMARY,
+  resolveProofOpenCheckHref,
+  type HowYoureLearningTone,
+} from '~/utils/learn-how-youre-learning'
+import { safeOpenCheckHref } from '#shared/learn-open-check-destination'
+import InlineConsequenceStrip from './InlineConsequenceStrip.vue'
+import MasteryLadderTrack from './MasteryLadderTrack.vue'
+import ProofOfLearningComparison from './ProofOfLearningComparison.vue'
+import UnavailableEvidenceNotice from './UnavailableEvidenceNotice.vue'
+
+const props = defineProps<{
+  detail: ConceptProofDetailV1
+  freshCheckState: HowYoureLearningActionState<FreshConceptCheckResultV1>
+  disputeState: HowYoureLearningActionState<{ disputeEventId: Id<'learnLearnerModelEvents'> }>
+  withdrawDisputeState: HowYoureLearningActionState<{ withdrawnDisputeEventId: Id<'learnLearnerModelEvents'> }>
+  flagMappingState: HowYoureLearningActionState<{ mappingId: Id<'learnConceptMappings'> }>
+}>()
+
+const emit = defineEmits<{
+  'request-fresh-check': []
+  'open-dispute': [input: OpenConceptDisputeInput]
+  'withdraw-dispute': [disputeEventId: Id<'learnLearnerModelEvents'>]
+  'flag-mapping': []
+}>()
+
+type ActiveStrip = 'fresh-check' | 'dispute' | 'flag-mapping' | 'withdraw-dispute' | null
+const activeStrip = ref<ActiveStrip>(null)
+const pendingWithdrawDisputeId = ref<Id<'learnLearnerModelEvents'> | null>(null)
+
+watch(
+  () => props.detail.targetKey,
+  () => {
+    activeStrip.value = null
+    pendingWithdrawDisputeId.value = null
+  },
+)
+
+const statusPill = computed(() => formatDetailStatusPill(props.detail))
+
+const provenanceLine = computed(() => {
+  const parts: string[] = []
+  if (props.detail.mapping.voidTitle) parts.push(props.detail.mapping.voidTitle)
+  if (props.detail.mapping.objectiveTitle) parts.push(props.detail.mapping.objectiveTitle)
+  return parts.length > 0 ? parts.join(' · ') : props.detail.capability.title
+})
+
+const lastVerifiedLabel = computed(() => {
+  const formatted = formatUtcDateLabel(props.detail.masteryLadder.lastVerifiedResultUtcDate)
+  if (!formatted) return 'Not yet checked'
+  if (props.detail.masteryLadder.rung === 'needs_review') {
+    return `${formatted} UTC (did not pass)`
+  }
+  return `${formatted} UTC`
+})
+
+const evidenceBasisHeading = computed(() => formatEvidenceBasisHeading(props.detail))
+const evidenceBasisValue = computed(() => formatEvidenceBasisSummary(props.detail))
+const knowledgeEstimateValue = computed(() => formatKnowledgeEstimateSummary(props.detail.knowledgeEstimate))
+
+const isOpenCheckShieldActive = computed(() =>
+  props.detail.openCheck.isOpen || props.detail.proofComparison.unavailableReason === 'open_check',
+)
+
+const showProofComparison = computed(() => {
+  if (isOpenCheckShieldActive.value) return false
+  if (props.detail.proofComparison.availability === 'available') return true
+  const reason = props.detail.proofComparison.unavailableReason
+  if (reason === 'open_dispute' || reason === 'source_removed' || reason === 'no_t0_source') {
+    return false
+  }
+  return Boolean(props.detail.proofComparison.coldWork || props.detail.proofComparison.laterWork)
+})
+
+const canFlagMapping = computed(() =>
+  props.detail.mapping.primaryMappingId !== null
+  && props.detail.mapping.primaryMappingRevision !== null,
+)
+
+const freshCheckButtonLabel = computed(() =>
+  props.detail.masteryLadder.rung === 'needs_review'
+    ? 'Request unassisted re-check'
+    : 'Request fresh check',
+)
+
+const disputeButtonLabel = computed(() => {
+  const latestDate = formatUtcDateLabel(
+    props.detail.proofComparison.laterWork?.utcDate
+    ?? props.detail.masteryLadder.lastVerifiedResultUtcDate,
+  )
+  return latestDate ? `Dispute ${latestDate} record` : 'Dispute record'
+})
+
+const freshCheckConsequence = computed(() => {
+  if (props.detail.masteryLadder.rung === 'needs_review') {
+    return 'Opens after the 24-hour gap from prior teaching or practice on this concept. Requesting a check never changes your ladder rung until passed unassisted.'
+  }
+  return 'A valid failure on an unassisted check moves this concept to Needs review until re-established. Requesting a check never changes your ladder rung until passed unassisted.'
+})
+
+const freshCheckOutcome = computed(() => {
+  const res = props.freshCheckState.result
+  if (!res) return null
+  if (res.status === 'eligible') {
+    const checkKindLabel = res.handoff.nextCheckKind === 'retained_transfer'
+      ? 'spaced retention check'
+      : 'unassisted application check'
+    const href = safeOpenCheckHref(`/app/learn/${encodeURIComponent(res.handoff.learningVoidId)}`) ?? '/app/learn'
+    return {
+      headline: 'Eligible for a fresh unseen check',
+      body: `A fresh ${checkKindLabel} is eligible in your Learning Void. Requesting a check never changes your ladder rung until you pass unassisted.`,
+      href,
+      linkLabel: 'Open Learning Void',
+    }
+  }
+  const msg = formatFreshCheckUnavailableMessage(res)
+  const href = res.reasonCode === 'open_check_exists' && res.openCheck
+    ? resolveProofOpenCheckHref(res.openCheck)
+    : null
+  return {
+    headline: msg.headline,
+    body: msg.body,
+    href,
+    linkLabel: href ? 'Go to open check' : null,
+  }
+})
+
+const selectedDisputeForWithdraw = computed(() => {
+  if (!pendingWithdrawDisputeId.value) return props.detail.openDisputes[0] ?? null
+  return props.detail.openDisputes.find(d => d.disputeEventId === pendingWithdrawDisputeId.value)
+    ?? props.detail.openDisputes[0]
+    ?? null
+})
+
+function toneClass(tone: HowYoureLearningTone): string {
+  switch (tone) {
+    case 'success':
+      return 'text-[var(--learn-success)]'
+    case 'primary':
+      return 'text-primary'
+    case 'attention':
+      return 'text-[var(--learn-attention)]'
+    case 'error':
+      return 'text-[var(--learn-error)]'
+    case 'muted':
+      return 'text-muted-foreground'
+  }
+}
+
+function pillIcon() {
+  if (isOpenCheckShieldActive.value || props.detail.knowledgeEstimate.withheldByModelPaused) {
+    return CirclePause
+  }
+  if (props.detail.proofComparison.unavailableReason === 'open_dispute' || props.detail.openDisputes.length > 0) {
+    return Flag
+  }
+  if (props.detail.sourceLineage.sourceRemoved) {
+    return Ban
+  }
+  if (props.detail.knowledgeEstimate.uncertainty === 'stale') {
+    return Clock
+  }
+  switch (props.detail.masteryLadder.rung) {
+    case 'retained':
+      return CheckCircle2
+    case 'independent':
+      return ShieldCheck
+    case 'needs_review':
+      return CircleAlert
+    default:
+      return CircleDot
+  }
+}
+
+function toggleStrip(strip: Exclude<ActiveStrip, null>) {
+  activeStrip.value = activeStrip.value === strip ? null : strip
+}
+
+function openWithdrawStrip(disputeEventId: Id<'learnLearnerModelEvents'>) {
+  pendingWithdrawDisputeId.value = disputeEventId
+  activeStrip.value = 'withdraw-dispute'
+}
+
+function dismissStrip() {
+  activeStrip.value = null
+}
+
+function confirmDispute() {
+  const submissionId = props.detail.proofComparison.laterWork?.submissionId
+    ?? props.detail.proofComparison.coldWork?.submissionId
+  emit('open-dispute', {
+    disputeKind: submissionId ? 'result' : 'concept_target',
+    disputeLayer: 'both',
+    ...(submissionId ? { disputedSubmissionId: submissionId } : {}),
+  })
+}
+
+function confirmWithdrawDispute() {
+  const dispute = selectedDisputeForWithdraw.value
+  if (!dispute) return
+  emit('withdraw-dispute', dispute.disputeEventId)
+}
+</script>
+
+<template>
+  <article
+    data-testid="concept-detail-pane"
+    :data-concept-target-key="detail.targetKey"
+    class="flex min-w-0 flex-col gap-5"
+  >
+    <header class="flex min-w-0 flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
+      <div class="flex min-w-0 flex-1 flex-col gap-1">
+        <p
+          data-testid="concept-provenance"
+          class="font-inter text-xs font-medium leading-normal text-muted-foreground break-words [overflow-wrap:anywhere]"
+        >
+          {{ provenanceLine }}
+        </p>
+        <h2
+          data-testid="concept-title"
+          class="font-dm-sans text-[22px] font-bold leading-[1.33] tracking-[-0.015em] text-foreground break-words [overflow-wrap:anywhere]"
+        >
+          {{ detail.concept.title }}
+        </h2>
+        <p
+          data-testid="capability-title"
+          class="font-inter text-xs font-medium leading-normal text-muted-foreground break-words [overflow-wrap:anywhere]"
+        >
+          Capability: {{ detail.capability.title }}
+        </p>
+      </div>
+
+      <span
+        data-testid="concept-status-pill"
+        class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 font-inter text-xs font-medium text-foreground whitespace-nowrap"
+      >
+        <component
+          :is="pillIcon()"
+          :class="['size-4 shrink-0', toneClass(statusPill.tone)]"
+          aria-hidden="true"
+        />
+        <span>{{ statusPill.label }}</span>
+      </span>
+    </header>
+
+    <MasteryLadderTrack :ladder="detail.masteryLadder" />
+
+    <div
+      data-testid="concept-evidence-summary"
+      class="grid min-w-0 grid-cols-1 gap-3 rounded-xl border border-border bg-card px-4 py-3.5 sm:grid-cols-3"
+    >
+      <div class="flex min-w-0 flex-col gap-0.5">
+        <span class="font-inter text-xs font-medium leading-normal text-muted-foreground">
+          Last verified check
+        </span>
+        <span
+          data-testid="evidence-last-verified"
+          class="text-sm font-medium leading-[1.6] text-foreground break-words [overflow-wrap:anywhere]"
+        >
+          {{ lastVerifiedLabel }}
+        </span>
+      </div>
+
+      <div class="flex min-w-0 flex-col gap-0.5">
+        <span class="font-inter text-xs font-medium leading-normal text-muted-foreground">
+          {{ evidenceBasisHeading }}
+        </span>
+        <span
+          data-testid="evidence-basis"
+          class="text-sm font-medium leading-[1.6] text-foreground break-words [overflow-wrap:anywhere]"
+        >
+          {{ evidenceBasisValue }}
+        </span>
+      </div>
+
+      <div class="flex min-w-0 flex-col gap-0.5">
+        <span class="font-inter text-xs font-medium leading-normal text-muted-foreground">
+          Knowledge estimate
+        </span>
+        <span
+          data-testid="evidence-knowledge-estimate"
+          class="text-sm font-medium leading-[1.6] text-foreground break-words [overflow-wrap:anywhere]"
+        >
+          {{ knowledgeEstimateValue }}
+        </span>
+      </div>
+    </div>
+
+    <UnavailableEvidenceNotice
+      v-if="isOpenCheckShieldActive"
+      reason="open_check"
+      :detail="detail"
+    />
+
+    <template v-else>
+      <UnavailableEvidenceNotice
+        v-if="detail.proofComparison.unavailableReason"
+        :reason="detail.proofComparison.unavailableReason"
+        :secondary-reasons="detail.proofComparison.secondaryReasons"
+        :detail="detail"
+        @request-withdraw-dispute="openWithdrawStrip"
+      />
+
+      <ProofOfLearningComparison
+        v-if="showProofComparison"
+        :cold-work="detail.proofComparison.coldWork"
+        :later-work="detail.proofComparison.laterWork"
+        :verdict-intact-summary="detail.proofComparison.verdictIntactSummary"
+      />
+    </template>
+
+    <section
+      v-if="detail.openDisputes.length > 0"
+      aria-label="Open disputes for this concept"
+      data-testid="concept-open-disputes"
+      class="flex min-w-0 flex-col gap-2 border-t border-border pt-4"
+    >
+      <h3 class="font-dm-sans text-[15px] font-semibold leading-[1.45] text-foreground">
+        Open disputes
+      </h3>
+      <div
+        v-for="dispute in detail.openDisputes"
+        :key="dispute.disputeEventId"
+        :data-testid="`open-dispute-row-${dispute.disputeEventId}`"
+        class="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-4 py-3"
+      >
+        <div class="flex min-w-0 flex-col gap-0.5">
+          <p class="text-sm font-medium text-foreground break-words [overflow-wrap:anywhere]">
+            Opened {{ formatUtcDateLabel(dispute.utcDate) ?? dispute.utcDate }} (UTC)
+          </p>
+          <p class="font-inter text-xs font-medium text-muted-foreground break-words [overflow-wrap:anywhere]">
+            Layer withheld: {{ dispute.disputeLayer }} · {{ dispute.reasonCode }}
+          </p>
+        </div>
+        <button
+          type="button"
+          :data-testid="`withdraw-dispute-btn-${dispute.disputeEventId}`"
+          :aria-expanded="activeStrip === 'withdraw-dispute' && selectedDisputeForWithdraw?.disputeEventId === dispute.disputeEventId ? 'true' : 'false'"
+          aria-controls="consequence-withdraw-dispute"
+          :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
+          @click="openWithdrawStrip(dispute.disputeEventId)"
+        >
+          Withdraw dispute
+        </button>
+      </div>
+    </section>
+
+    <section
+      aria-label="Concept actions"
+      data-testid="concept-actions"
+      class="flex min-w-0 flex-col border-t border-border pt-4"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          v-if="!isOpenCheckShieldActive"
+          type="button"
+          data-testid="action-request-fresh-check"
+          :aria-expanded="activeStrip === 'fresh-check' ? 'true' : 'false'"
+          aria-controls="consequence-fresh-check"
+          :class="HOW_YOURE_LEARNING_BUTTON_PRIMARY"
+          @click="toggleStrip('fresh-check')"
+        >
+          <RotateCcw class="size-4 shrink-0" aria-hidden="true" />
+          <span>{{ freshCheckButtonLabel }}</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="action-dispute-record"
+          :aria-expanded="activeStrip === 'dispute' ? 'true' : 'false'"
+          aria-controls="consequence-dispute"
+          :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
+          @click="toggleStrip('dispute')"
+        >
+          <Flag class="size-4 shrink-0" aria-hidden="true" />
+          <span>{{ disputeButtonLabel }}</span>
+        </button>
+
+        <button
+          v-if="canFlagMapping"
+          type="button"
+          data-testid="action-check-mapping"
+          :aria-expanded="activeStrip === 'flag-mapping' ? 'true' : 'false'"
+          aria-controls="consequence-flag-mapping"
+          :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
+          @click="toggleStrip('flag-mapping')"
+        >
+          Check concept mapping
+        </button>
+      </div>
+
+      <InlineConsequenceStrip
+        :open="activeStrip === 'fresh-check'"
+        strip-id="consequence-fresh-check"
+        tone="attention"
+        headline="Queue an optional unassisted check on a new case?"
+        :consequence="freshCheckConsequence"
+        confirm-label="Queue check"
+        pending-label="Checking eligibility…"
+        :pending="freshCheckState.pending"
+        :error="freshCheckState.error"
+        :success-headline="freshCheckOutcome?.headline ?? null"
+        :success-body="freshCheckOutcome?.body ?? null"
+        @confirm="emit('request-fresh-check')"
+        @dismiss="dismissStrip"
+      >
+        <template v-if="freshCheckOutcome?.href && freshCheckOutcome?.linkLabel" #outcome>
+          <div class="pt-1">
+            <NuxtLink
+              :to="freshCheckOutcome.href"
+              data-testid="fresh-check-outcome-link"
+              :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
+            >
+              <span>{{ freshCheckOutcome.linkLabel }}</span>
+              <ArrowRight class="size-4 shrink-0" aria-hidden="true" />
+            </NuxtLink>
+          </div>
+        </template>
+      </InlineConsequenceStrip>
+
+      <InlineConsequenceStrip
+        :open="activeStrip === 'dispute'"
+        strip-id="consequence-dispute"
+        tone="error"
+        headline="Dispute this result or assistance record?"
+        consequence="Withholds Knowledge and Support context for this concept while open. Disputing a failure never grants manual mastery or makes remaining evidence stronger. You can withdraw this dispute anytime."
+        confirm-label="Record dispute"
+        confirm-variant="danger"
+        pending-label="Recording dispute…"
+        :pending="disputeState.pending"
+        :error="disputeState.error"
+        :success-headline="disputeState.result ? 'Dispute recorded — Model context withheld for this concept' : null"
+        :success-body="disputeState.result ? 'While this dispute is open, Budds withholds Knowledge and Support estimates for this concept. You can withdraw this dispute anytime.' : null"
+        @confirm="confirmDispute"
+        @dismiss="dismissStrip"
+      />
+
+      <InlineConsequenceStrip
+        :open="activeStrip === 'withdraw-dispute' && selectedDisputeForWithdraw !== null"
+        strip-id="consequence-withdraw-dispute"
+        tone="attention"
+        headline="Withdraw this open dispute?"
+        consequence="Withdrawing returns the record to normal replay on the next projection. Authoritative mastery remains governed by unassisted checks."
+        confirm-label="Withdraw dispute"
+        pending-label="Withdrawing dispute…"
+        :pending="withdrawDisputeState.pending"
+        :error="withdrawDisputeState.error"
+        :success-headline="withdrawDisputeState.result ? 'Dispute withdrawn' : null"
+        :success-body="withdrawDisputeState.result ? 'This record returns to normal replay on the next projection. Authoritative mastery remains governed by unassisted checks.' : null"
+        @confirm="confirmWithdrawDispute"
+        @dismiss="dismissStrip"
+      />
+
+      <InlineConsequenceStrip
+        :open="activeStrip === 'flag-mapping' && canFlagMapping"
+        strip-id="consequence-flag-mapping"
+        tone="attention"
+        headline="Review exact concept association?"
+        consequence="Remapping invalidates the old link immediately and replays eligible evidence without creating new results."
+        confirm-label="Flag mapping"
+        pending-label="Flagging mapping…"
+        :pending="flagMappingState.pending"
+        :error="flagMappingState.error"
+        :success-headline="flagMappingState.result ? 'Concept association flagged for review' : null"
+        :success-body="flagMappingState.result ? 'The previous association was invalidated immediately and eligible evidence will replay without creating new results.' : null"
+        @confirm="emit('flag-mapping')"
+        @dismiss="dismissStrip"
+      />
+    </section>
+  </article>
+</template>
