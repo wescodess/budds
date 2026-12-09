@@ -2134,4 +2134,691 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
     expect(sanitizeProofOfLearningText('  Line 1\u0000\n  Line 2  ', 50)).toBe('Line 1 Line 2')
     expect(sanitizeProofOfLearningText('   ', 50)).toBeNull()
   })
+
+  // ==========================================================================
+  // 10. [P0-1] Open-Check Shield cross-void, secondary suggested/disputed mappings, & mapping overflow
+  // ==========================================================================
+  test('[P0-1] Open-Check Shield cannot be bypassed via learningVoidId filter, secondary suggested/disputed mappings, or mapping scan overflow', async () => {
+    enableAllPhaseEFlags()
+    const t = convexTest(schema, modules)
+
+    const { ownerA, voidBId, openOppBId } = await t.run(async (ctx) => {
+      const a = await seedOwnerBase(ctx, OWNER_A, epoch)
+      const cold = await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'p01-cold',
+        kind: 'calibration',
+        acceptedAt: NOW - 8 * DAY,
+        phase: 'scored_fail',
+        responseText: 'Void A cold response MUST stay shielded.',
+      })
+      const later = await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'p01-later',
+        kind: 'session_application',
+        acceptedAt: NOW - 2 * DAY,
+        phase: 'scored_pass',
+        responseText: 'Void A later response MUST stay shielded.',
+      })
+      await seedInstructionalCase(ctx, a, OWNER_A, { caseKey: 'p01-unseen-case' })
+      await recordSupportObservationInTx(ctx, OWNER_A, {
+        mappingId: a.mappingId,
+        submissionId: later.submissionId,
+        scoringExecutionId: later.scoringExecutionId,
+        caseId: later.caseId,
+        learningVoidId: a.learningVoidId,
+        componentKey: 'comp-1',
+        passed: true,
+        usedSubstantiveHelp: false,
+        heldOutMeasurement: false,
+        now: NOW - 2 * DAY,
+      })
+      await rebuildLearnerModelProjectionInTx(ctx, OWNER_A, {
+        conceptId: a.conceptId,
+        capabilityId: a.capabilityId,
+        now: NOW,
+      })
+
+      // Seed a SECOND Void (Void B) with a secondary `suggested` mapping to the SAME (conceptId, capabilityId)
+      const folderBId = await ctx.db.insert('folders', { userId: OWNER_A, name: 'Void B Folder', documentCount: 0 })
+      const voidB = await ctx.db.insert('learningVoids', {
+        userId: OWNER_A,
+        folderId: folderBId,
+        title: 'Secondary Mechanics Void',
+        status: 'active',
+        revision: 1,
+        createdAt: NOW - 20 * DAY,
+        updatedAt: NOW - 20 * DAY,
+      })
+      const bpBId = await ctx.db.insert('learnBlueprints', { userId: OWNER_A, learningVoidId: voidB, revision: 1, createdAt: NOW - 20 * DAY })
+      const bpRevBId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: OWNER_A,
+        learningVoidId: voidB,
+        blueprintId: bpBId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'active',
+        createdAt: NOW - 20 * DAY,
+        updatedAt: NOW - 20 * DAY,
+      })
+      const objBId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: bpRevBId,
+        order: 0,
+        title: 'Void B collision objective',
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'bounded_rubric',
+          responseFormat: 'short_text',
+          instructions: 'Solve independently.',
+          passingScorePercent: 80,
+          criteria: [
+            { key: 'boundary', description: 'Boundary check', weightPercent: 50 },
+            { key: 'conservation', description: 'Conservation check', weightPercent: 50 },
+          ],
+        },
+      })
+      const conceptDoc = (await ctx.db.get(a.conceptId))!
+      const capDoc = (await ctx.db.get(a.capabilityId))!
+      await proposeConceptMappingInTx(ctx, OWNER_A, {
+        subjectKind: 'blueprint_objective',
+        subjectKey: `objective:${objBId}`,
+        subjectRevision: 1,
+        subjectDigest: DIGEST_B,
+        learningVoidId: voidB,
+        blueprintRevisionId: bpRevBId,
+        objectiveId: objBId,
+        conceptId: a.conceptId,
+        capabilityId: a.capabilityId,
+        relation: 'exact',
+        coveredCriterionKeys: ['boundary', 'conservation'],
+        modelSuggestion: {
+          modelVersion: 'model.v1',
+          policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+          inputDigest: DIGEST_B,
+          definitionDigest: conceptDoc.definitionDigest,
+          demandDigest: capDoc.demandDigest,
+          confidence: 0.85,
+        },
+        idempotencyKey: 'p01-suggested-void-b',
+        now: NOW - 5 * DAY,
+      })
+
+      // Open check in Void B on the suggested mapping's objective
+      const openCaseB = await seedInstructionalCase(ctx, a, OWNER_A, { caseKey: 'p01-open-case-b' })
+      const openOppB = await ctx.db.insert('learnAssessmentOpportunities', {
+        ...a.measurement.base,
+        ...a.measurement.scope,
+        learningVoidId: voidB,
+        blueprintRevisionId: bpRevBId,
+        objectiveId: objBId,
+        evidenceStatus: 'available',
+        delayedCheckId: 'p01-open-void-b',
+        purpose: { kind: 'independent_application' },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: openCaseB,
+          promptDigest: 'open-b-digest',
+          rubricVersion: 'rubric.v1',
+          rubricDigest: 'rubric-digest',
+          supportManifestDigest: 'support-hash',
+        },
+        scoringBinding: a.measurement.scoringBinding,
+        phase: 'test_open',
+        revision: 1,
+        eligibilityPolicyVersion: 'eligibility.v1',
+        operationalEligibility: 'eligible',
+        dueAt: NOW - 10 * 60_000,
+        openAt: NOW - 10 * 60_000,
+        closeAt: NOW + 60 * 60_000,
+        checkSequence: 0,
+        originalSlot: true,
+        createdAt: NOW - 10 * 60_000,
+      })
+
+      void cold
+      return { ownerA: a, voidBId: voidB, openOppBId: openOppB }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    // Filtering by Void A MUST STILL trigger the Open-Check Shield because Void B has an open check
+    // on a `suggested` mapping for the same (conceptId, capabilityId)!
+    const detailScopedToA = conceptProofDetailPayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+        learningVoidId: ownerA.learningVoidId,
+      }),
+    )
+    expect(detailScopedToA.openCheck.isOpen).toBe(true)
+    expect(detailScopedToA.openCheck.assessmentOpportunityId).toBe(openOppBId)
+    expect(detailScopedToA.openCheck.learningVoidId).toBe(voidBId)
+    expect(detailScopedToA.proofComparison.unavailableReason).toBe('open_check')
+    expect(detailScopedToA.proofComparison.coldWork).toBeNull()
+    expect(detailScopedToA.proofComparison.laterWork).toBeNull()
+    expect(detailScopedToA.proofComparison.verdictIntactSummary).toBeNull()
+    expect(JSON.stringify(detailScopedToA)).not.toContain('MUST stay shielded')
+
+    const indexScopedToA = howYoureLearningIndexResponsePayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getHowYoureLearningIndex, {
+        learningVoidId: ownerA.learningVoidId,
+      }),
+    )
+    expect(indexScopedToA.items[0]!.badges.hasOpenCheck).toBe(true)
+    expect(indexScopedToA.items[0]!.badges.proofUnavailableReason).toBe('open_check')
+
+    const supportDuringCrossVoidOpen = supportObservationsViewPayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getSupportObservationsView, {}),
+    )
+    expect(supportDuringCrossVoidOpen.items[0]!.unavailableReason).toBe('open_check')
+    expect(supportDuringCrossVoidOpen.items[0]!.helpDependence).toBe('withheld')
+
+    const freshScopedToA = freshConceptCheckResultPayloadSchema.parse(
+      await asA.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+        learningVoidId: ownerA.learningVoidId,
+      }),
+    )
+    expect(freshScopedToA.status).toBe('unavailable')
+    if (freshScopedToA.status === 'unavailable') {
+      expect(freshScopedToA.reasonCode).toBe('open_check_exists')
+    }
+
+    // Mapping scan overflow (> MAX_MAPPINGS_PER_TARGET = 16): close Void B's open check and insert 17 suggested mappings
+    await t.run(async (ctx) => {
+      await ctx.db.patch(openOppBId, { phase: 'cancelled' })
+      const capDoc = (await ctx.db.get(ownerA.capabilityId))!
+      for (let i = 0; i < 17; i++) {
+        await ctx.db.insert('learnConceptMappings', {
+          userId: OWNER_A,
+          policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+          subjectKind: 'blueprint_objective',
+          subjectKey: `overflow-obj-${i}`,
+          subjectRevision: 1,
+          subjectDigest: DIGEST_B,
+          learningVoidId: ownerA.learningVoidId,
+          blueprintRevisionId: ownerA.blueprintRevisionId,
+          objectiveId: ownerA.objectiveId,
+          conceptId: ownerA.conceptId,
+          conceptRevision: 1,
+          capabilityId: ownerA.capabilityId,
+          capabilityDemandDigest: capDoc.demandDigest,
+          relation: 'related',
+          state: 'suggested',
+          authority: 'model_suggestion',
+          mappingRevision: 1,
+          mappingEpoch: 1,
+          lastEventSequence: 1,
+          coveredCriterionKeys: ['boundary'],
+          createdAt: NOW - DAY,
+          updatedAt: NOW - DAY,
+        })
+      }
+    })
+
+    const detailOverflow = conceptProofDetailPayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(detailOverflow.openCheck.isOpen).toBe(true)
+    expect(detailOverflow.proofComparison.unavailableReason).toBe('open_check')
+    expect(detailOverflow.proofComparison.coldWork).toBeNull()
+    expect(detailOverflow.proofComparison.laterWork).toBeNull()
+
+    const supportOverflow = supportObservationsViewPayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getSupportObservationsView, {}),
+    )
+    expect(supportOverflow.items[0]!.unavailableReason).toBe('open_check')
+
+    const freshOverflow = freshConceptCheckResultPayloadSchema.parse(
+      await asA.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(freshOverflow.status).toBe('unavailable')
+    if (freshOverflow.status === 'unavailable') {
+      expect(freshOverflow.reasonCode).toBe('open_check_exists')
+    }
+  })
+
+  // ==========================================================================
+  // 11. [P0-2] Learner objective containing numeric percentage ("Calculate 50% enzyme inhibition (IC50)")
+  // ==========================================================================
+  test('[P0-2] allows learner-authored objective titles with percentages in promptSummary without crashing disclosure guard', async () => {
+    enableAllPhaseEFlags()
+    const t = convexTest(schema, modules)
+
+    const objectiveWithPercent = 'Calculate 50% enzyme inhibition (IC50)'
+    const ownerA = await t.run(async (ctx) => {
+      const a = await seedOwnerBase(ctx, OWNER_A, epoch, {
+        conceptTitle: 'Enzyme kinetics',
+        capabilityTitle: objectiveWithPercent,
+      })
+      await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'ic50-cold',
+        kind: 'calibration',
+        acceptedAt: NOW - 8 * DAY,
+        phase: 'scored_fail',
+        responseText: 'Cold estimate of IC50 concentration.',
+      })
+      await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'ic50-later',
+        kind: 'session_application',
+        acceptedAt: NOW - 2 * DAY,
+        phase: 'scored_pass',
+        responseText: 'Solved Michaelis-Menten half-maximal inhibition cleanly.',
+      })
+      return a
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const detail = conceptProofDetailPayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(detail.proofComparison.availability).toBe('available')
+    expect(detail.proofComparison.coldWork?.promptSummary).toBe(objectiveWithPercent)
+    expect(detail.proofComparison.laterWork?.promptSummary).toBe(objectiveWithPercent)
+
+    const index = howYoureLearningIndexResponsePayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getHowYoureLearningIndex, {}),
+    )
+    expect(index.items).toHaveLength(1)
+    expect(index.items[0]!.capabilityTitle).toBe(objectiveWithPercent)
+
+    // Digests and owner IDs remain strictly blocked even inside promptSummary
+    const looseObject = z.record(z.string(), z.unknown())
+    expect(() =>
+      assertProofOfLearningDisclosureSafe(
+        { promptSummary: `sha256:${'c'.repeat(64)}` },
+        looseObject,
+      ),
+    ).toThrow(/digest/i)
+    expect(() =>
+      assertProofOfLearningDisclosureSafe(
+        { promptSummary: `For ${OWNER_A}` },
+        looseObject,
+        { forbiddenOwnerIds: [OWNER_A] },
+      ),
+    ).toThrow(/owner identifier/i)
+  })
+
+  // ==========================================================================
+  // 12. [P1-1] Authority fence never leaks pre-reset projection timestamps & brand-new learner is 'unknown'
+  // ==========================================================================
+  test('[P1-1] brand-new unmaterialized learner returns unknown (not authority_fence), and active authority fence withholds pre-reset projection timestamps', async () => {
+    enableAllPhaseEFlags()
+    const tFresh = convexTest(schema, modules)
+
+    const freshOwner = await tFresh.run(async (ctx) => {
+      return await seedOwnerBase(ctx, OWNER_A, epoch)
+    })
+    const asFresh = tFresh.withIdentity({ tokenIdentifier: OWNER_A })
+
+    // Brand-new learner with NO learnLearnerModelState row:
+    const freshDetail = conceptProofDetailPayloadSchema.parse(
+      await asFresh.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: freshOwner.conceptId,
+        capabilityId: freshOwner.capabilityId,
+      }),
+    )
+    expect(freshDetail.knowledgeEstimate.uncertainty).toBe('unknown')
+    expect(freshDetail.knowledgeEstimate.latestEvidenceAtUtcMs).toBeNull()
+
+    const freshSupport = supportObservationsViewPayloadSchema.parse(
+      await asFresh.query(api.learnV2HowYoureLearning.getSupportObservationsView, {
+        conceptId: freshOwner.conceptId,
+        capabilityId: freshOwner.capabilityId,
+      }),
+    )
+    expect(freshSupport.availability).toBe('unknown')
+    expect(freshSupport.unavailableReason).toBeNull()
+    expect(freshSupport.items[0]!.availability).toBe('unknown')
+    expect(freshSupport.items[0]!.unavailableReason).toBeNull()
+    expect(freshSupport.items[0]!.helpDependence).toBe('insufficient_evidence')
+
+    // Now test an active authority fence (invalidationEpoch > appliedInvalidationEpoch)
+    const tFenced = convexTest(schema, modules)
+    const fencedOwner = await tFenced.run(async (ctx) => {
+      const a = await seedOwnerBase(ctx, OWNER_A, epoch)
+      const sub = await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'fenced-obs',
+        kind: 'session_application',
+        acceptedAt: NOW - 4 * DAY,
+        phase: 'scored_pass',
+        responseText: 'Pre-reset passing response.',
+      })
+      await recordKnowledgeObservationInTx(ctx, OWNER_A, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: a.mappingId,
+        submissionId: sub.submissionId,
+        scoringExecutionId: sub.scoringExecutionId,
+        caseId: sub.caseId,
+        learningVoidId: a.learningVoidId,
+        componentKey: 'comp-1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW - 4 * DAY,
+      })
+      await rebuildLearnerModelProjectionInTx(ctx, OWNER_A, {
+        conceptId: a.conceptId,
+        capabilityId: a.capabilityId,
+        now: NOW - 3 * DAY,
+      })
+      // Activate authority fence without draining (simulating in-flight reset / control batch)
+      const st = (await ctx.db.query('learnLearnerModelState').withIndex('by_userId', q => q.eq('userId', OWNER_A)).first())!
+      await ctx.db.patch(st._id, {
+        invalidationEpoch: st.invalidationEpoch + 1,
+        knowledgeResetEpoch: st.knowledgeResetEpoch + 1,
+      })
+      return a
+    })
+
+    const asFenced = tFenced.withIdentity({ tokenIdentifier: OWNER_A })
+    const fencedDetail = conceptProofDetailPayloadSchema.parse(
+      await asFenced.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: fencedOwner.conceptId,
+        capabilityId: fencedOwner.capabilityId,
+      }),
+    )
+    expect(fencedDetail.knowledgeEstimate.uncertainty).toBe('unavailable')
+    // Must NOT leak pre-reset knowledgeLatestAcceptedAtUtcMs (NOW - 4 * DAY) from fenced projection!
+    expect(fencedDetail.knowledgeEstimate.latestEvidenceAtUtcMs).toBeNull()
+
+    const fencedSupport = supportObservationsViewPayloadSchema.parse(
+      await asFenced.query(api.learnV2HowYoureLearning.getSupportObservationsView, {}),
+    )
+    expect(fencedSupport.availability).toBe('unavailable')
+    expect(fencedSupport.unavailableReason).toBe('authority_fence')
+    expect(fencedSupport.items[0]!.unavailableReason).toBe('authority_fence')
+  })
+
+  // ==========================================================================
+  // 13. [P1-2] & [P1-3] Defense-in-depth held-out/evidence-unavailable exclusion & index metadata fast path
+  // ==========================================================================
+  test('[P1-2] & [P1-3] excludes evidence_unavailable opportunities and reserved cases, and keeps index body-purged badges accurate across many checks', async () => {
+    enableAllPhaseEFlags()
+    const t = convexTest(schema, modules)
+
+    const ownerA = await t.run(async (ctx) => {
+      const a = await seedOwnerBase(ctx, OWNER_A, epoch)
+
+      // Seed valid cold + several middle checks + valid later check
+      await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'multi-cold',
+        kind: 'calibration',
+        acceptedAt: NOW - 15 * DAY,
+        phase: 'scored_fail',
+        responseText: 'Earliest cold check.',
+      })
+      for (let i = 1; i <= 5; i++) {
+        await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+          key: `multi-mid-${i}`,
+          kind: 'session_application',
+          acceptedAt: NOW - (14 - i) * DAY,
+          phase: 'scored_pass',
+          responseText: `Middle check ${i}.`,
+        })
+      }
+      await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'multi-later-valid',
+        kind: 'session_application',
+        acceptedAt: NOW - 3 * DAY,
+        phase: 'scored_pass',
+        responseText: 'Latest valid unassisted check.',
+      })
+
+      // Seed an even newer check whose opportunity has evidenceStatus='evidence_unavailable' -> MUST be excluded!
+      const unavailOpp = await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'unavail-opp-evidence',
+        kind: 'session_application',
+        acceptedAt: NOW - 2 * DAY,
+        phase: 'scored_pass',
+        responseText: 'SHOULD_BE_EXCLUDED_OPPORTUNITY_EVIDENCE_UNAVAILABLE',
+      })
+      await ctx.db.patch(unavailOpp.opportunityId, { evidenceStatus: 'evidence_unavailable' })
+
+      // Seed an even newer check whose instructional case has `reservedAt` set -> MUST be excluded!
+      const reservedCaseCheck = await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'reserved-case-check',
+        kind: 'session_application',
+        acceptedAt: NOW - 1 * DAY,
+        phase: 'scored_pass',
+        responseText: 'SHOULD_BE_EXCLUDED_RESERVED_CASE',
+      })
+      await ctx.db.patch(reservedCaseCheck.caseId, { reservedAt: NOW - 1 * DAY })
+
+      return a
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const detail = conceptProofDetailPayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(detail.proofComparison.availability).toBe('available')
+    expect(detail.proofComparison.coldWork?.responseExcerpt).toContain('Earliest cold check')
+    expect(detail.proofComparison.laterWork?.responseExcerpt).toContain('Latest valid unassisted check')
+    expect(JSON.stringify(detail)).not.toContain('SHOULD_BE_EXCLUDED_')
+
+    const index = howYoureLearningIndexResponsePayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getHowYoureLearningIndex, {}),
+    )
+    expect(index.items[0]!.badges.proofUnavailableReason).toBeNull()
+    expect(index.items[0]!.badges.bodyPurgedVerdictIntact).toBe(false)
+  })
+
+  // ==========================================================================
+  // 14. [P2-1] requestFreshConceptCheck aligns with E7 retained spacing & 2nd-pass independent delay
+  // ==========================================================================
+  test('[P2-1] requestFreshConceptCheck aligns with E7 retained spacing window (7d/7d/30d) and independent 3rd-pass 24h delay', async () => {
+    enableAllPhaseEFlags()
+    const t = convexTest(schema, modules)
+
+    const { ownerA, ladderId } = await t.run(async (ctx) => {
+      const a = await seedOwnerBase(ctx, OWNER_A, epoch)
+      await seedInstructionalCase(ctx, a, OWNER_A, { caseKey: 'p21-unseen-case' })
+      const pass1 = await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'p21-pass-1',
+        kind: 'session_application',
+        acceptedAt: NOW - 3 * DAY,
+        phase: 'scored_pass',
+        responseText: 'Pass 1.',
+      })
+      const pass2 = await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'p21-pass-2',
+        kind: 'session_application',
+        acceptedAt: NOW - 10 * HOUR,
+        phase: 'scored_pass',
+        responseText: 'Pass 2 (only 10h ago).',
+      })
+      // 2 Independent passes, 2nd pass only 10h ago (< 24h independentDelayMs)
+      const lid = await seedLadderRecord(ctx, a, OWNER_A, {
+        rung: 'practising',
+        independentBasis: [
+          { submissionId: pass1.submissionId, attemptId: pass1.attemptId, caseId: pass1.caseId, acceptedAtUtcMs: NOW - 3 * DAY, scoreCommittedAtUtcMs: NOW - 3 * DAY, sequence: 1 },
+          { submissionId: pass2.submissionId, attemptId: pass2.attemptId, caseId: pass2.caseId, acceptedAtUtcMs: NOW - 10 * HOUR, scoreCommittedAtUtcMs: NOW - 10 * HOUR, sequence: 2 },
+        ],
+        lastTeachingOrHelpAtUtcMs: NOW - 3 * DAY,
+      })
+      return { ownerA: a, ladderId: lid }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    // 2nd Independent pass < 24h ago -> blocked with exact earliestEligibleAtUtcMs
+    const blockedByIndDelay = freshConceptCheckResultPayloadSchema.parse(
+      await asA.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(blockedByIndDelay.status).toBe('unavailable')
+    if (blockedByIndDelay.status === 'unavailable') {
+      expect(blockedByIndDelay.reasonCode).toBe('teaching_gap_not_met')
+      expect(blockedByIndDelay.earliestEligibleAtUtcMs).toBe(
+        NOW - 10 * HOUR + LEARN_V2_MASTERY_LADDER_LIMITS.independentDelayMs,
+      )
+    }
+
+    // Now simulate `rung: 'independent'` attained 2 days ago (< 7d retainedStepMinGapMs) -> MUST emit `independent_application` (NOT `retained_transfer`)
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ladderId, {
+        rung: 'independent',
+        independentAttainedAtUtcMs: NOW - 2 * DAY,
+      })
+    })
+    const beforeRetainedWindow = freshConceptCheckResultPayloadSchema.parse(
+      await asA.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(beforeRetainedWindow.status).toBe('eligible')
+    if (beforeRetainedWindow.status === 'eligible') {
+      expect(beforeRetainedWindow.handoff.nextCheckKind).toBe('independent_application')
+    }
+
+    // Advance >= 7 days past independentAttainedAtUtcMs -> NOW emits `retained_transfer`!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ladderId, {
+        independentAttainedAtUtcMs: NOW - 8 * DAY,
+      })
+    })
+    const inRetainedWindow = freshConceptCheckResultPayloadSchema.parse(
+      await asA.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(inRetainedWindow.status).toBe('eligible')
+    if (inRetainedWindow.status === 'eligible') {
+      expect(inRetainedWindow.handoff.nextCheckKind).toBe('retained_transfer')
+    }
+  })
+
+  // ==========================================================================
+  // 15. [P2-2] Dependency overflow fails closed & dispute flags computed before slice
+  // ==========================================================================
+  test('[P2-2] dependency overflow fails closed as source_removed, and dispute flags are computed over all matched events before slicing', async () => {
+    enableAllPhaseEFlags()
+    const tDeps = convexTest(schema, modules)
+
+    const depOwner = await tDeps.run(async (ctx) => {
+      const a = await seedOwnerBase(ctx, OWNER_A, epoch)
+      // Insert 65 concept dependencies (> MAX_CONCEPT_DEPS_SCAN = 64)
+      for (let i = 0; i < 65; i++) {
+        await ctx.db.insert('learnConceptDependencies', {
+          userId: OWNER_A,
+          conceptId: a.conceptId,
+          learningVoidId: a.learningVoidId,
+          dependencyKind: 'source_snapshot',
+          sourceSnapshotId: a.measurement.sourceSnapshotId,
+          pinnedRevision: 1,
+          createdAt: NOW - DAY,
+        })
+      }
+      return a
+    })
+
+    const depDetail = conceptProofDetailPayloadSchema.parse(
+      await tDeps.withIdentity({ tokenIdentifier: OWNER_A }).query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: depOwner.conceptId,
+        capabilityId: depOwner.capabilityId,
+      }),
+    )
+    expect(depDetail.sourceLineage.hasT0Source).toBe(false)
+    expect(depDetail.sourceLineage.sourceRemoved).toBe(true)
+    expect(depDetail.proofComparison.unavailableReason).toBe('source_removed')
+
+    // Premature slice test: 20 target `support` disputes + 10 global-submission `knowledge` disputes = 30 > MAX_DISPUTES_SCAN (25)
+    // Knowledge disputes sit at indices 25..29 (past the slice cap of 25), yet `hasKnowledgeDispute` MUST still be true!
+    const tDisp = convexTest(schema, modules)
+    const dispOwner = await tDisp.run(async (ctx) => {
+      const a = await seedOwnerBase(ctx, OWNER_A, epoch)
+      const cold = await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'p22-cold',
+        kind: 'calibration',
+        acceptedAt: NOW - 8 * DAY,
+        phase: 'scored_fail',
+        responseText: 'Cold response.',
+      })
+      const later = await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'p22-later',
+        kind: 'session_application',
+        acceptedAt: NOW - 2 * DAY,
+        phase: 'scored_pass',
+        responseText: 'Later response.',
+      })
+      await recordKnowledgeObservationInTx(ctx, OWNER_A, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: a.mappingId,
+        submissionId: later.submissionId,
+        scoringExecutionId: later.scoringExecutionId,
+        caseId: later.caseId,
+        learningVoidId: a.learningVoidId,
+        componentKey: 'comp-1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW - 2 * DAY,
+      })
+
+      // 32 target-scoped `support`-only open disputes (exactly fills MAX_DISPUTES_SCAN = 32 without triggering targetEventsRaw overflow!)
+      for (let i = 0; i < 32; i++) {
+        await ctx.db.insert('learnLearnerModelEvents', {
+          userId: OWNER_A,
+          policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+          sequence: 100 + i,
+          eventKind: 'evidence_disputed',
+          actor: 'owner',
+          reasonCode: `support_dispute_${i}`,
+          targetKey: a.targetKey,
+          disputeLayer: 'support',
+          disputeStatus: 'open',
+          createdAt: NOW - DAY + i,
+        })
+      }
+      // Plus 1 global (targetKey=undefined) submission-scoped `knowledge` open dispute (sits at index 32 of matchedEvents, after the 32 support disputes!)
+      await ctx.db.insert('learnLearnerModelEvents', {
+        userId: OWNER_A,
+        policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+        sequence: 200,
+        eventKind: 'evidence_disputed',
+        actor: 'owner',
+        reasonCode: 'knowledge_dispute_beyond_slice',
+        disputeLayer: 'knowledge',
+        disputeStatus: 'open',
+        disputedSubmissionId: later.submissionId,
+        createdAt: NOW - 1000,
+      })
+
+      void cold
+      return a
+    })
+
+    const dispDetail = conceptProofDetailPayloadSchema.parse(
+      await tDisp.withIdentity({ tokenIdentifier: OWNER_A }).query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: dispOwner.conceptId,
+        capabilityId: dispOwner.capabilityId,
+      }),
+    )
+    expect(dispDetail.openDisputes).toHaveLength(32)
+    expect(dispDetail.knowledgeEstimate.withheldByOpenDispute).toBe(true)
+    expect(dispDetail.proofComparison.unavailableReason).toBe('open_dispute')
+  })
 })

@@ -890,6 +890,7 @@ const GAIN_SCORE_RE = /\bgain[\s_-]*score\b/iu
 const RUNG_FIELD_NAMES = new Set(['rung', 'ladderRung', 'rungBefore', 'rungAfter'])
 const LEARNER_AUTHORED_TEXT_FIELDS = new Set([
   'responseExcerpt',
+  'promptSummary',
   'exampleInterests',
   'title',
   'canonicalDefinition',

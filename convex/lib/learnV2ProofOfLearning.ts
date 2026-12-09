@@ -256,6 +256,8 @@ async function loadTargetMappingsInTx(
   filterLearningVoidId?: Id<'learningVoids'>,
 ): Promise<{
   readonly approvedTargets: MappedObjectiveTarget[]
+  readonly shieldTargets: MappedObjectiveTarget[]
+  readonly mappingsOverflow: boolean
   readonly primaryTarget: MappedObjectiveTarget | null
   readonly mappingStatus: MappingSummaryStatusV1
   readonly approvedMappingCount: number
@@ -280,7 +282,7 @@ async function loadTargetMappingsInTx(
       .withIndex('by_userId_and_conceptId_and_capabilityId_and_state', q =>
         q.eq('userId', userId).eq('conceptId', conceptId).eq('capabilityId', capabilityId).eq('state', 'suggested'),
       )
-      .take(4),
+      .take(MAX_MAPPINGS_PER_TARGET + 1),
     ctx.db
       .query('learnConceptMappings')
       .withIndex('by_userId_and_conceptId_and_capabilityId_and_state', q =>
@@ -289,23 +291,41 @@ async function loadTargetMappingsInTx(
       .take(4),
   ])
 
+  const mappingsOverflow = approvedRaw.length > MAX_MAPPINGS_PER_TARGET
+    || disputedRaw.length > MAX_MAPPINGS_PER_TARGET
+    || suggestedRaw.length > MAX_MAPPINGS_PER_TARGET
+
   const matchesVoid = (mapping: Doc<'learnConceptMappings'>) =>
     filterLearningVoidId === undefined || mapping.learningVoidId === filterLearningVoidId
 
-  const approved = approvedRaw.slice(0, MAX_MAPPINGS_PER_TARGET).filter(matchesVoid)
-  const disputed = disputedRaw.slice(0, MAX_MAPPINGS_PER_TARGET).filter(matchesVoid)
-  const suggested = suggestedRaw.filter(matchesVoid)
+  const approvedAll = approvedRaw.slice(0, MAX_MAPPINGS_PER_TARGET)
+  const disputedAll = disputedRaw.slice(0, MAX_MAPPINGS_PER_TARGET)
+  const suggestedAll = suggestedRaw.slice(0, MAX_MAPPINGS_PER_TARGET)
+
+  const approved = approvedAll.filter(matchesVoid)
+  const disputed = disputedAll.filter(matchesVoid)
+  const suggested = suggestedAll.filter(matchesVoid)
   const revoked = revokedRaw.filter(matchesVoid)
 
-  const approvedTargets: MappedObjectiveTarget[] = []
-  const seenObjectives = new Set<string>()
+  const resolvedTargetCache = new Map<string, MappedObjectiveTarget | null>()
 
   const resolveObjectiveTargets = async (mappings: readonly Doc<'learnConceptMappings'>[]) => {
     const out: MappedObjectiveTarget[] = []
+    const seenObjectives = new Set<string>()
     for (const mapping of mappings) {
       if (!mapping.learningVoidId || !mapping.blueprintRevisionId || !mapping.objectiveId) continue
       const key = `${mapping.blueprintRevisionId}:${mapping.objectiveId}`
       if (seenObjectives.has(key)) continue
+      seenObjectives.add(key)
+
+      if (resolvedTargetCache.has(key)) {
+        const cached = resolvedTargetCache.get(key)!
+        if (cached) {
+          out.push({ ...cached, mapping })
+        }
+        continue
+      }
+
       const [learningVoid, blueprint, objective] = await Promise.all([
         ctx.db.get(mapping.learningVoidId),
         ctx.db.get(mapping.blueprintRevisionId),
@@ -316,24 +336,37 @@ async function loadTargetMappingsInTx(
         || !blueprint || blueprint.userId !== userId || blueprint.learningVoidId !== learningVoid._id
         || !objective || objective.userId !== userId || objective.blueprintRevisionId !== blueprint._id
       ) {
+        resolvedTargetCache.set(key, null)
         continue
       }
       const liveFolder = await getLiveFolder(ctx, userId, learningVoid.folderId)
-      if (!liveFolder) continue
-      seenObjectives.add(key)
-      out.push({
+      if (!liveFolder) {
+        resolvedTargetCache.set(key, null)
+        continue
+      }
+      const resolved: MappedObjectiveTarget = {
         mapping,
         learningVoidId: learningVoid._id,
         blueprintRevisionId: blueprint._id,
         objectiveId: objective._id,
         learningVoid,
         objective,
-      })
+      }
+      resolvedTargetCache.set(key, resolved)
+      out.push(resolved)
     }
     return out
   }
 
-  approvedTargets.push(...await resolveObjectiveTargets(approved))
+  // Open-check shield (#373) MUST inspect ALL non-rejected, non-revoked mappings
+  // (`approved`, `disputed`, `suggested`) across ALL Voids for `(userId, conceptId, capabilityId)`.
+  const shieldTargets = await resolveObjectiveTargets([
+    ...approvedAll,
+    ...disputedAll,
+    ...suggestedAll,
+  ])
+
+  const approvedTargets = await resolveObjectiveTargets(approved)
   let primaryTarget: MappedObjectiveTarget | null = approvedTargets[0] ?? null
   if (!primaryTarget) {
     const fallbackTargets = await resolveObjectiveTargets([...disputed, ...suggested, ...revoked])
@@ -352,12 +385,50 @@ async function loadTargetMappingsInTx(
 
   return {
     approvedTargets,
+    shieldTargets,
+    mappingsOverflow,
     primaryTarget,
     mappingStatus,
     approvedMappingCount: approved.length,
     disputedMappingCount: disputed.length,
     allMappings: [...approved, ...disputed, ...suggested, ...revoked],
   }
+}
+
+async function evaluateOpenCheckShieldInTx(
+  ctx: ReadCtx,
+  userId: string,
+  mappingInfo: {
+    readonly shieldTargets: readonly MappedObjectiveTarget[]
+    readonly primaryTarget: MappedObjectiveTarget | null
+    readonly mappingsOverflow: boolean
+  },
+  now: number,
+): Promise<{
+  readonly openCheck: ProofOpenCheckNavigationV1
+  readonly scannedOpportunities: Doc<'learnAssessmentOpportunities'>[]
+  readonly overflow: boolean
+}> {
+  if (mappingInfo.mappingsOverflow) {
+    // Fail-closed (#373): cannot prove no open check exists when concept mapping scan overflows.
+    const fallback = mappingInfo.primaryTarget ?? mappingInfo.shieldTargets[0] ?? null
+    return {
+      openCheck: {
+        isOpen: true,
+        assessmentOpportunityId: null,
+        learningVoidId: fallback?.learningVoidId ?? null,
+        objectiveId: fallback?.objectiveId ?? null,
+        studySessionId: null,
+        threadId: null,
+        checkKind: null,
+        dueAtUtcMs: null,
+        closeAtUtcMs: null,
+      },
+      scannedOpportunities: [],
+      overflow: true,
+    }
+  }
+  return await detectOpenCheckForObjectivesInTx(ctx, userId, mappingInfo.shieldTargets, now)
 }
 
 async function detectOpenCheckForObjectivesInTx(
@@ -507,7 +578,17 @@ async function inspectSourceLineageInTx(
       : Promise.resolve([] as Doc<'learnMasteryLadderDependencies'>[]),
   ])
 
-  for (const dep of conceptDeps.slice(0, MAX_CONCEPT_DEPS_SCAN)) {
+  if (conceptDeps.length > MAX_CONCEPT_DEPS_SCAN || ladderDeps.length > MAX_LADDER_DEPS_SCAN) {
+    // Fail-closed: cannot prove source lineage intact beyond dependency scan cap.
+    return {
+      hasT0Source: false,
+      sourceRemoved: true,
+      t2Only: false,
+      sourceRemovedAtUtcMs: null,
+    }
+  }
+
+  for (const dep of conceptDeps) {
     if (dep.dependencyKind !== 'source_snapshot' && dep.dependencyKind !== 'source_excerpt') continue
     if (dep.invalidatedAt !== undefined) {
       sawRemovedT0 = true
@@ -524,7 +605,7 @@ async function inspectSourceLineageInTx(
     }
   }
 
-  for (const dep of ladderDeps.slice(0, MAX_LADDER_DEPS_SCAN)) {
+  for (const dep of ladderDeps) {
     if (dep.dependencyKind !== 'source_snapshot' && dep.dependencyKind !== 'source_excerpt') continue
     if (dep.invalidatedAt !== undefined) {
       sawRemovedT0 = true
@@ -600,15 +681,21 @@ async function loadOpenDisputesForTargetInTx(
     }
   }
 
-  let hasKnowledgeDispute = targetEventsRaw.length > MAX_DISPUTES_SCAN || globalEventsRaw.length > MAX_DISPUTES_SCAN
+  let hasKnowledgeDispute = targetEventsRaw.length > MAX_DISPUTES_SCAN
+    || globalEventsRaw.length > MAX_DISPUTES_SCAN
+    || matchedEvents.length > MAX_DISPUTES_SCAN
   let hasSupportDispute = hasKnowledgeDispute
+
+  for (const event of matchedEvents) {
+    const layer = event.disputeLayer ?? 'both'
+    if (layer === 'knowledge' || layer === 'both') hasKnowledgeDispute = true
+    if (layer === 'support' || layer === 'both') hasSupportDispute = true
+  }
 
   const items: ProofOpenDisputeItemV1[] = matchedEvents
     .slice(0, MAX_DISPUTES_SCAN)
     .map((event) => {
       const layer = event.disputeLayer ?? 'both'
-      if (layer === 'knowledge' || layer === 'both') hasKnowledgeDispute = true
-      if (layer === 'support' || layer === 'both') hasSupportDispute = true
       return {
         disputeEventId: event._id,
         targetKey: event.targetKey ?? targetKey,
@@ -691,6 +778,17 @@ function deriveQualitativeVerdict(
   return 'sealed_pending'
 }
 
+type VerifiedSealedSubmissionMeta = Readonly<{
+  response: Doc<'learnResponses'> & { scopeKind: 'v2', objectiveId: Id<'learnObjectives'> }
+  submissionId: Id<'learnResponses'>
+  acceptedAtUtcMs: number
+  utcDate: string
+  checkKind: ProofCheckKindV1
+  assistanceLabel: ProofAssistanceLabelV1
+  verdict: ProofCheckVerdictLabelV1
+  preliminaryBodyStatus: 'available' | 'purged' | 'unavailable'
+}>
+
 type VerifiedSealedSubmissionEntry = Readonly<{
   submissionId: Id<'learnResponses'>
   acceptedAtUtcMs: number
@@ -703,14 +801,17 @@ type VerifiedSealedSubmissionEntry = Readonly<{
   responseExcerpt: string | null
 }>
 
-async function collectVerifiedSealedWorkInTx(
+/**
+ * Stage 1 (metadata-only): verifies owner, sealed phase, held-out isolation (#373),
+ * and delivery-grant provenance WITHOUT hydrating response bodies (`retainedResponsePayload`).
+ */
+async function collectVerifiedSealedMetadataInTx(
   ctx: ReadCtx,
   userId: string,
   targetKey: string,
-  targets: readonly MappedObjectiveTarget[],
   ladderRecord: Doc<'learnMasteryLadderRecords'> | null,
   scannedOpportunities: readonly Doc<'learnAssessmentOpportunities'>[],
-): Promise<VerifiedSealedSubmissionEntry[]> {
+): Promise<VerifiedSealedSubmissionMeta[]> {
   const candidateSubmissionIds = new Set<Id<'learnResponses'>>()
   const heldOutSubmissionIds = new Set<string>()
   const passingSubmissionIds = new Set<string>()
@@ -777,17 +878,15 @@ async function collectVerifiedSealedWorkInTx(
     candidateSubmissionIds.add(opp.submissionId)
   }
 
-  const objectiveTitleById = new Map<string, string>(
-    targets.map(target => [String(target.objectiveId), target.objective.title]),
-  )
-
-  const verified: VerifiedSealedSubmissionEntry[] = []
+  const verified: VerifiedSealedSubmissionMeta[] = []
   for (const submissionId of candidateSubmissionIds) {
     if (heldOutSubmissionIds.has(String(submissionId))) continue
     const response = await ctx.db.get(submissionId)
     if (!response || response.userId !== userId || response.scopeKind !== 'v2') continue
     if (!('assessmentOpportunityId' in response) || !response.assessmentOpportunityId) continue
     if (response.invalidatedAt !== undefined || response.evidenceStatus !== 'available') continue
+    // Defense-in-depth (#373): reject measurement-pinned responses directly on the response row.
+    if (response.assessmentPins.kind === 'measurement') continue
 
     const opportunity = await ctx.db.get(response.assessmentOpportunityId)
     if (
@@ -795,6 +894,7 @@ async function collectVerifiedSealedWorkInTx(
       || opportunity.userId !== userId
       || opportunity.submissionId !== response._id
       || opportunity.invalidatedAt !== undefined
+      || opportunity.evidenceStatus !== 'available'
       || !SEALED_OPPORTUNITY_PHASES.has(opportunity.phase)
     ) {
       continue
@@ -814,7 +914,12 @@ async function collectVerifiedSealedWorkInTx(
       : null
     if (caseId) {
       const caseRow = await ctx.db.get(caseId)
-      if (!caseRow || caseRow.userId !== userId || caseRow.usageClass === 'measurement_reserved') {
+      if (
+        !caseRow
+        || caseRow.userId !== userId
+        || caseRow.usageClass !== 'instructional'
+        || caseRow.reservedAt !== undefined
+      ) {
         continue
       }
     }
@@ -850,42 +955,21 @@ async function collectVerifiedSealedWorkInTx(
         ? 'assisted'
         : 'unknown'
 
-    let bodyStatus: 'available' | 'purged' | 'unavailable'
-    let responseExcerpt: string | null = null
-    if (response.bodyAvailability === 'purged') {
-      bodyStatus = 'purged'
-    } else {
-      const payload = await retainedResponsePayload(ctx, userId, response)
-      if (payload) {
-        const excerpt = formatResponsePayloadExcerpt(payload)
-        if (excerpt) {
-          bodyStatus = 'available'
-          responseExcerpt = excerpt
-        } else {
-          bodyStatus = 'unavailable'
-        }
-      } else {
-        bodyStatus = 'unavailable'
-      }
-    }
-
-    const objTitle = objectiveTitleById.get(String(response.objectiveId))
-      ?? (await ctx.db.get(response.objectiveId))?.title
-      ?? null
-    const promptSummary = objTitle
-      ? sanitizeProofOfLearningText(objTitle, LEARN_PROOF_OF_LEARNING_LIMITS.maxPromptSummaryCodeUnits)
-      : null
+    const preliminaryBodyStatus: 'available' | 'purged' | 'unavailable' = response.bodyAvailability === 'purged'
+      ? 'purged'
+      : response.bodyAvailability === 'available'
+        ? 'available'
+        : 'unavailable'
 
     verified.push({
+      response,
       submissionId: response._id,
       acceptedAtUtcMs: response.acceptedAt,
       utcDate: formatUtcDate(response.acceptedAt),
       checkKind: opportunity.purpose.kind,
       assistanceLabel,
       verdict,
-      bodyStatus,
-      promptSummary,
-      responseExcerpt,
+      preliminaryBodyStatus,
     })
   }
 
@@ -895,6 +979,57 @@ async function collectVerifiedSealedWorkInTx(
   )
 
   return verified
+}
+
+/**
+ * Stage 2: hydrates `retainedResponsePayload` and owner-verified `promptSummary`
+ * strictly for the selected cold/later pair (`<= 2` calls).
+ */
+async function hydrateProofWorkEntryInTx(
+  ctx: ReadCtx,
+  userId: string,
+  meta: VerifiedSealedSubmissionMeta,
+  objectiveTitleById: ReadonlyMap<string, string>,
+): Promise<VerifiedSealedSubmissionEntry> {
+  let bodyStatus: 'available' | 'purged' | 'unavailable'
+  let responseExcerpt: string | null = null
+  if (meta.response.bodyAvailability === 'purged') {
+    bodyStatus = 'purged'
+  } else {
+    const payload = await retainedResponsePayload(ctx, userId, meta.response)
+    if (payload) {
+      const excerpt = formatResponsePayloadExcerpt(payload)
+      if (excerpt) {
+        bodyStatus = 'available'
+        responseExcerpt = excerpt
+      } else {
+        bodyStatus = 'unavailable'
+      }
+    } else {
+      bodyStatus = 'unavailable'
+    }
+  }
+
+  let objTitle = objectiveTitleById.get(String(meta.response.objectiveId)) ?? null
+  if (objTitle === null) {
+    const objDoc = await ctx.db.get(meta.response.objectiveId)
+    objTitle = objDoc && objDoc.userId === userId ? objDoc.title : null
+  }
+  const promptSummary = objTitle
+    ? sanitizeProofOfLearningText(objTitle, LEARN_PROOF_OF_LEARNING_LIMITS.maxPromptSummaryCodeUnits)
+    : null
+
+  return {
+    submissionId: meta.submissionId,
+    acceptedAtUtcMs: meta.acceptedAtUtcMs,
+    utcDate: meta.utcDate,
+    checkKind: meta.checkKind,
+    assistanceLabel: meta.assistanceLabel,
+    verdict: meta.verdict,
+    bodyStatus,
+    promptSummary,
+    responseExcerpt,
+  }
 }
 
 function toProofWorkExcerpt(
@@ -917,16 +1052,20 @@ function toProofWorkExcerpt(
   }
 }
 
-function selectColdAndLaterEntries(
-  entries: readonly VerifiedSealedSubmissionEntry[],
+function selectColdAndLaterEntries<T extends {
+  readonly submissionId: Id<'learnResponses'>
+  readonly acceptedAtUtcMs: number
+  readonly assistanceLabel: ProofAssistanceLabelV1
+}>(
+  entries: readonly T[],
 ): {
-  readonly cold: VerifiedSealedSubmissionEntry | null
-  readonly later: VerifiedSealedSubmissionEntry | null
+  readonly cold: T | null
+  readonly later: T | null
 } {
   if (entries.length === 0) return { cold: null, later: null }
   const cold = entries[0]!
   // Later comparison prefers the latest distinct unassisted check after the cold work.
-  let later: VerifiedSealedSubmissionEntry | null = null
+  let later: T | null = null
   for (let idx = entries.length - 1; idx >= 1; idx--) {
     const candidate = entries[idx]!
     if (candidate.submissionId === cold.submissionId) continue
@@ -1007,12 +1146,21 @@ export type GetConceptProofDetailInput = Readonly<{
   now?: number
 }>
 
-export async function getConceptProofDetailInTx(
+type ConceptProofComputationOptions = Readonly<{
+  includeExcerpts: boolean
+  skipOwnerAndScopeChecks?: boolean
+  preloadedModelState?: Doc<'learnLearnerModelState'> | null
+}>
+
+async function computeConceptProofDetailCoreInTx(
   ctx: QueryCtx,
   userId: string,
   input: GetConceptProofDetailInput,
+  options: ConceptProofComputationOptions,
 ): Promise<ConceptProofDetailV1> {
-  await assertLiveProofOwnerInTx(ctx, userId)
+  if (!options.skipOwnerAndScopeChecks) {
+    await assertLiveProofOwnerInTx(ctx, userId)
+  }
   const now = input.now ?? Date.now()
 
   const concept = await ctx.db.get(input.conceptId)
@@ -1023,7 +1171,7 @@ export async function getConceptProofDetailInTx(
   if (!capability || capability.userId !== userId || capability.conceptId !== concept._id) {
     throw new LearnAccessError('Capability contract not found for authenticated owner')
   }
-  if (input.learningVoidId) {
+  if (!options.skipOwnerAndScopeChecks && input.learningVoidId) {
     const learningVoid = await ctx.db.get(input.learningVoidId)
     if (!learningVoid || learningVoid.userId !== userId) {
       throw new LearnAccessError('Learning Void not found for authenticated owner')
@@ -1035,10 +1183,12 @@ export async function getConceptProofDetailInTx(
   const capabilityTitle = sanitizeRequiredText(capability.operation, 'Capability', 300)
 
   const [modelState, mappingInfo, disputeInfo, fencedRead] = await Promise.all([
-    ctx.db
-      .query('learnLearnerModelState')
-      .withIndex('by_userId', q => q.eq('userId', userId))
-      .first(),
+    options.preloadedModelState !== undefined
+      ? Promise.resolve(options.preloadedModelState)
+      : ctx.db
+          .query('learnLearnerModelState')
+          .withIndex('by_userId', q => q.eq('userId', userId))
+          .first(),
     loadTargetMappingsInTx(ctx, userId, concept._id, capability._id, input.learningVoidId),
     loadOpenDisputesForTargetInTx(ctx, userId, targetKey, conceptTitle),
     readFencedLearnerModelProjectionInTx(ctx, userId, { targetKey, now }),
@@ -1050,9 +1200,11 @@ export async function getConceptProofDetailInTx(
       ? [mappingInfo.primaryTarget]
       : []
 
+  // Open-check shield (#373) runs across ALL non-rejected, non-revoked mappings
+  // (`approved`, `disputed`, `suggested`) across ALL Voids, failing closed on overflow.
   const [ladderRecord, openCheckScan] = await Promise.all([
     resolveLadderRecordForTargetsInTx(ctx, userId, activeTargets),
-    detectOpenCheckForObjectivesInTx(ctx, userId, activeTargets, now),
+    evaluateOpenCheckShieldInTx(ctx, userId, mappingInfo, now),
   ])
 
   const sourceLineage = await inspectSourceLineageInTx(
@@ -1068,6 +1220,7 @@ export async function getConceptProofDetailInTx(
   const hasOpenCheck = openCheckScan.openCheck.isOpen
 
   // Compute qualitative Knowledge estimate strictly without numeric means/dispersions/percentages.
+  // Never read raw `fencedRead.projection` timestamps while an authority fence is active.
   let knowledgeUncertainty: LearnKnowledgeUncertainty = 'unknown'
   let knowledgeDirection: LearnKnowledgeDirection = 'none'
   let latestKnowledgeEvidenceAtUtcMs: number | null = null
@@ -1076,10 +1229,14 @@ export async function getConceptProofDetailInTx(
     knowledgeUncertainty = fencedRead.knowledge.uncertainty
     knowledgeDirection = fencedRead.knowledge.direction
     latestKnowledgeEvidenceAtUtcMs = fencedRead.knowledge.latestAcceptedAtUtcMs
+  } else if (fencedRead.status === 'unavailable' && fencedRead.reasonCode === 'state_missing') {
+    knowledgeUncertainty = 'unknown'
+    knowledgeDirection = 'none'
+    latestKnowledgeEvidenceAtUtcMs = null
   } else if (fencedRead.status === 'unavailable' || fencedRead.status === 'disabled') {
     knowledgeUncertainty = 'unavailable'
     knowledgeDirection = 'none'
-    latestKnowledgeEvidenceAtUtcMs = fencedRead.projection?.knowledgeLatestAcceptedAtUtcMs ?? null
+    latestKnowledgeEvidenceAtUtcMs = null
   }
 
   // Latest verified check timestamp across Knowledge estimate and Mastery Ladder.
@@ -1124,30 +1281,55 @@ export async function getConceptProofDetailInTx(
     laterWork = null
     verdictIntactSummary = null
   } else {
-    const sealedEntries = await collectVerifiedSealedWorkInTx(
+    // Stage 1: metadata-only verification across candidate submissions (zero body reads).
+    const sealedMeta = await collectVerifiedSealedMetadataInTx(
       ctx,
       userId,
       targetKey,
-      activeTargets,
       ladderRecord,
       openCheckScan.scannedOpportunities,
     )
-    const { cold, later } = selectColdAndLaterEntries(sealedEntries)
-    const latestEntryAt = later?.acceptedAtUtcMs ?? cold?.acceptedAtUtcMs ?? latestEvidenceAtUtcMs
+    const selectedMeta = selectColdAndLaterEntries(sealedMeta)
+
+    // Stage 2: hydrate `retainedResponsePayload` ONLY for the selected cold & later pair (<= 2 calls),
+    // and skip body hydration completely when computing index summaries (`includeExcerpts === false`).
+    let cold: VerifiedSealedSubmissionEntry | null = null
+    let later: VerifiedSealedSubmissionEntry | null = null
+    if (options.includeExcerpts) {
+      const objectiveTitleById = new Map<string, string>(
+        activeTargets.map(target => [String(target.objectiveId), target.objective.title]),
+      )
+      const [hydratedCold, hydratedLater] = await Promise.all([
+        selectedMeta.cold
+          ? hydrateProofWorkEntryInTx(ctx, userId, selectedMeta.cold, objectiveTitleById)
+          : Promise.resolve(null),
+        selectedMeta.later
+          ? hydrateProofWorkEntryInTx(ctx, userId, selectedMeta.later, objectiveTitleById)
+          : Promise.resolve(null),
+      ])
+      cold = hydratedCold
+      later = hydratedLater
+    }
+
+    const coldAcceptedAt = selectedMeta.cold?.acceptedAtUtcMs ?? null
+    const laterAcceptedAt = selectedMeta.later?.acceptedAtUtcMs ?? null
+    const latestEntryAt = laterAcceptedAt ?? coldAcceptedAt ?? latestEvidenceAtUtcMs
     const entryStale = (latestEntryAt !== null && now - latestEntryAt >= LEARN_PROOF_OF_LEARNING_LIMITS.staleThresholdMs)
       || isStaleByAge
       || knowledgeUncertainty === 'stale'
 
-    const anyBodyPurged = (cold?.bodyStatus === 'purged') || (later?.bodyStatus === 'purged')
+    const coldBodyStatus = cold?.bodyStatus ?? selectedMeta.cold?.preliminaryBodyStatus ?? null
+    const laterBodyStatus = later?.bodyStatus ?? selectedMeta.later?.preliminaryBodyStatus ?? null
+    const anyBodyPurged = coldBodyStatus === 'purged' || laterBodyStatus === 'purged'
 
-    if (cold || later) {
+    if (selectedMeta.cold || selectedMeta.later) {
       verdictIntactSummary = {
-        coldVerdict: cold?.verdict ?? null,
-        coldAcceptedAtUtcMs: cold?.acceptedAtUtcMs ?? null,
-        coldUtcDate: cold?.utcDate ?? null,
-        laterVerdict: later?.verdict ?? null,
-        laterAcceptedAtUtcMs: later?.acceptedAtUtcMs ?? null,
-        laterUtcDate: later?.utcDate ?? null,
+        coldVerdict: selectedMeta.cold?.verdict ?? null,
+        coldAcceptedAtUtcMs: selectedMeta.cold?.acceptedAtUtcMs ?? null,
+        coldUtcDate: selectedMeta.cold?.utcDate ?? null,
+        laterVerdict: selectedMeta.later?.verdict ?? null,
+        laterAcceptedAtUtcMs: selectedMeta.later?.acceptedAtUtcMs ?? null,
+        laterUtcDate: selectedMeta.later?.utcDate ?? null,
       }
     }
 
@@ -1168,33 +1350,33 @@ export async function getConceptProofDetailInTx(
       unavailableReason = 'model_paused'
       if (anyBodyPurged) pushSecondary('body_purged_verdict_intact')
       if (entryStale) pushSecondary('stale')
-      if (!cold || !later) pushSecondary('sparse_unpaired')
+      if (!selectedMeta.cold || !selectedMeta.later) pushSecondary('sparse_unpaired')
     } else if (anyBodyPurged) {
       unavailableReason = 'body_purged_verdict_intact'
       if (cold) coldWork = toProofWorkExcerpt('cold', cold)
       if (later) laterWork = toProofWorkExcerpt('later', later)
-      if (!cold || !later) pushSecondary('sparse_unpaired')
+      if (!selectedMeta.cold || !selectedMeta.later) pushSecondary('sparse_unpaired')
       if (entryStale) pushSecondary('stale')
-    } else if (!cold || !later) {
+    } else if (!selectedMeta.cold || !selectedMeta.later) {
       unavailableReason = 'sparse_unpaired'
       if (cold && cold.bodyStatus === 'available') {
         coldWork = toProofWorkExcerpt('cold', cold)
       }
       if (entryStale) pushSecondary('stale')
-    } else if (cold.bodyStatus !== 'available' || later.bodyStatus !== 'available') {
+    } else if (coldBodyStatus !== 'available' || laterBodyStatus !== 'available') {
       unavailableReason = 'sparse_unpaired'
-      coldWork = toProofWorkExcerpt('cold', cold)
-      laterWork = toProofWorkExcerpt('later', later)
+      if (cold) coldWork = toProofWorkExcerpt('cold', cold)
+      if (later) laterWork = toProofWorkExcerpt('later', later)
       if (entryStale) pushSecondary('stale')
     } else if (entryStale) {
       unavailableReason = 'stale'
-      coldWork = toProofWorkExcerpt('cold', cold)
-      laterWork = toProofWorkExcerpt('later', later)
+      if (cold) coldWork = toProofWorkExcerpt('cold', cold)
+      if (later) laterWork = toProofWorkExcerpt('later', later)
     } else {
       proofAvailability = 'available'
       unavailableReason = null
-      coldWork = toProofWorkExcerpt('cold', cold)
-      laterWork = toProofWorkExcerpt('later', later)
+      if (cold) coldWork = toProofWorkExcerpt('cold', cold)
+      if (later) laterWork = toProofWorkExcerpt('later', later)
     }
   }
 
@@ -1300,8 +1482,22 @@ export async function getConceptProofDetailInTx(
     asOfUtcMs: now,
   }
 
+  if (!options.includeExcerpts) {
+    return detail
+  }
+
   return assertProofOfLearningDisclosureSafe(detail, conceptProofDetailPayloadSchema, {
     forbiddenOwnerIds: [userId],
+  })
+}
+
+export async function getConceptProofDetailInTx(
+  ctx: QueryCtx,
+  userId: string,
+  input: GetConceptProofDetailInput,
+): Promise<ConceptProofDetailV1> {
+  return await computeConceptProofDetailCoreInTx(ctx, userId, input, {
+    includeExcerpts: true,
   })
 }
 
@@ -1430,12 +1626,21 @@ export async function getHowYoureLearningIndexInTx(
 
   const items: HowYoureLearningIndexItemV1[] = []
   for (const pair of targetPairs) {
-    const detail = await getConceptProofDetailInTx(ctx, userId, {
-      conceptId: pair.conceptId,
-      capabilityId: pair.capabilityId,
-      learningVoidId: input.learningVoidId,
-      now,
-    })
+    const detail = await computeConceptProofDetailCoreInTx(
+      ctx,
+      userId,
+      {
+        conceptId: pair.conceptId,
+        capabilityId: pair.capabilityId,
+        learningVoidId: input.learningVoidId,
+        now,
+      },
+      {
+        includeExcerpts: false,
+        skipOwnerAndScopeChecks: true,
+        preloadedModelState: modelState,
+      },
+    )
     const isStale = detail.proofComparison.unavailableReason === 'stale'
       || detail.proofComparison.secondaryReasons.includes('stale')
       || detail.knowledgeEstimate.uncertainty === 'stale'
@@ -1624,12 +1829,7 @@ export async function getSupportObservationsViewInTx(
       readFencedLearnerModelProjectionInTx(ctx, userId, { targetKey: target.targetKey, now }),
     ])
 
-    const activeTargets = mappingInfo.approvedTargets.length > 0
-      ? mappingInfo.approvedTargets
-      : mappingInfo.primaryTarget
-        ? [mappingInfo.primaryTarget]
-        : []
-    const openCheckScan = await detectOpenCheckForObjectivesInTx(ctx, userId, activeTargets, now)
+    const openCheckScan = await evaluateOpenCheckShieldInTx(ctx, userId, mappingInfo, now)
 
     const hasSupportDispute = disputeInfo.hasSupportDispute || mappingInfo.disputedMappingCount > 0
     const voidTitle = mappingInfo.primaryTarget
@@ -1663,6 +1863,12 @@ export async function getSupportObservationsViewInTx(
       helpDependence = 'withheld'
       errorPatternSignal = 'withheld'
       confidenceCalibration = 'withheld'
+    } else if (fencedRead.status === 'unavailable' && fencedRead.reasonCode === 'state_missing' && !authorityFenceActive) {
+      availability = 'unknown'
+      unavailableReason = null
+      helpDependence = 'insufficient_evidence'
+      errorPatternSignal = 'insufficient_evidence'
+      confidenceCalibration = 'insufficient_evidence'
     } else if (authorityFenceActive || fencedRead.status === 'unavailable') {
       availability = 'unavailable'
       unavailableReason = 'authority_fence'
@@ -2194,6 +2400,14 @@ export async function requestFreshConceptCheckInTx(
     input.learningVoidId,
   )
 
+  // 1. Open-check guard (#373): reject if ANY open/unsealed check exists across ALL
+  // non-rejected, non-revoked mappings (`approved`, `disputed`, `suggested`) in ANY Void,
+  // or if mapping scan overflows (fail closed).
+  const openCheckScan = await evaluateOpenCheckShieldInTx(ctx, userId, mappingInfo, now)
+  if (openCheckScan.openCheck.isOpen) {
+    return unavailable('open_check_exists', { openCheck: openCheckScan.openCheck })
+  }
+
   const approvedExactTargets = mappingInfo.approvedTargets.filter(
     target => target.mapping.relation === 'exact' && target.mapping.subjectKind === 'blueprint_objective',
   )
@@ -2202,12 +2416,6 @@ export async function requestFreshConceptCheckInTx(
   }
 
   const primaryTarget = approvedExactTargets[0]!
-
-  // 1. Open-check guard: reject if any open/unsealed check (including Phase C measurement) exists.
-  const openCheckScan = await detectOpenCheckForObjectivesInTx(ctx, userId, approvedExactTargets, now)
-  if (openCheckScan.openCheck.isOpen) {
-    return unavailable('open_check_exists', { openCheck: openCheckScan.openCheck })
-  }
 
   const ladderRecord = await resolveLadderRecordForTargetsInTx(ctx, userId, [primaryTarget])
 
@@ -2256,12 +2464,31 @@ export async function requestFreshConceptCheckInTx(
       : Math.max(latestTeachingOrHelpAt, exposure.serverTime)
   }
 
+  let earliestRequiredAtUtcMs: number | null = null
   if (
     latestTeachingOrHelpAt !== undefined
     && now - latestTeachingOrHelpAt < LEARN_V2_MASTERY_LADDER_LIMITS.teachingGapMs
   ) {
-    const earliestEligibleAtUtcMs = latestTeachingOrHelpAt + LEARN_V2_MASTERY_LADDER_LIMITS.teachingGapMs
-    return unavailable('teaching_gap_not_met', { earliestEligibleAtUtcMs })
+    earliestRequiredAtUtcMs = latestTeachingOrHelpAt + LEARN_V2_MASTERY_LADDER_LIMITS.teachingGapMs
+  }
+
+  // Also align with E7's Independent 3rd-pass 24h spacing rule so E12 never hands off
+  // a check that E7's delivery gate would immediately deny with `independent_delay_not_met`.
+  const isRetainedStage = ladderRecord !== null
+    && (ladderRecord.rung === 'independent' || ladderRecord.rung === 'retained')
+    && ladderRecord.liveReadiness === true
+  if (ladderRecord !== null && !isRetainedStage && ladderRecord.independentBasis.length === 2) {
+    const secondPassAt = ladderRecord.independentBasis[1]!.acceptedAtUtcMs
+    if (now - secondPassAt < LEARN_V2_MASTERY_LADDER_LIMITS.independentDelayMs) {
+      const independentEligibleAt = secondPassAt + LEARN_V2_MASTERY_LADDER_LIMITS.independentDelayMs
+      earliestRequiredAtUtcMs = earliestRequiredAtUtcMs === null
+        ? independentEligibleAt
+        : Math.max(earliestRequiredAtUtcMs, independentEligibleAt)
+    }
+  }
+
+  if (earliestRequiredAtUtcMs !== null) {
+    return unavailable('teaching_gap_not_met', { earliestEligibleAtUtcMs: earliestRequiredAtUtcMs })
   }
 
   // 4. Unseen validated instructional case inventory check (isolated from Phase C reserves).
@@ -2275,9 +2502,13 @@ export async function requestFreshConceptCheckInTx(
   }
 
   const ladderRung: LearnMasteryLadderRung = ladderRecord?.rung ?? 'unseen'
-  const nextCheckKind = ladderRecord !== null
-    && (ladderRecord.rung === 'independent' || ladderRecord.rung === 'retained')
-    && ladderRecord.liveReadiness
+  // Only emit `retained_transfer` when E7's retained spacing window (7d/7d/30d) is satisfied;
+  // otherwise hand off an `independent_application` check so E7's gate never rejects the handoff.
+  const nextRetainedWindowAtUtcMs = computeNextRetainedWindowUtcMs(ladderRecord)
+  const retainedWindowSatisfied = isRetainedStage
+    && ladderRecord.independentAttainedAtUtcMs !== undefined
+    && (nextRetainedWindowAtUtcMs === null || now >= nextRetainedWindowAtUtcMs)
+  const nextCheckKind = retainedWindowSatisfied
     ? 'retained_transfer' as const
     : 'independent_application' as const
 
