@@ -34,6 +34,7 @@ import type { Doc, Id } from './_generated/dataModel'
 import { mutation, pilotInternalMutation, pilotMutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { resolveLearnJobProviderModel } from '../server/utils/learn-model-router'
+import { isLearnOpenWeightRoutingEnabled } from '../shared/learn-model-routing'
 import {
   LEARN_V2_CALIBRATION_COMPACT_MINUTES,
   LEARN_V2_CALIBRATION_WORKLOAD_VERSION,
@@ -509,7 +510,9 @@ async function scheduleOrderedSessionContentJobs(
       attempts: 0,
       dispatchSupportingSourceSnapshotIds: supportIds,
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
-      providerModel: resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL),
+      providerModel: isLearnOpenWeightRoutingEnabled()
+        ? resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL)
+        : process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim(),
       providerPolicyVersion: 'learn-v2.session-content-provider.v1',
       ...(params.teachingExecutionRef ? { teachingExecutionRef: params.teachingExecutionRef } : {}),
       createdAt: params.now,

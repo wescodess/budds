@@ -82,6 +82,18 @@ export const LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS = Object.freeze([
 ] as const)
 
 /**
+ * Additional open-weight models in the server model allowlist (`server/utils/models.ts`)
+ * that can be selected via per-slot `LEARN_MODEL_SLOT_*` env overrides and must also
+ * fail closed / fall back safely under emergency rollback or baseline mastery isolation.
+ */
+export const LEARN_OPEN_WEIGHT_ALLOWLISTED_MODELS = Object.freeze([
+  ...LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS,
+  'meta-llama/llama-3.1-70b-instruct',
+  'deepseek/deepseek-chat-v3-0324',
+  'mistralai/mistral-large-latest',
+] as const)
+
+/**
  * Subset of Learn router models that accept OpenRouter's `reasoning` parameter
  * (so sending `reasoning: { enabled: false }` alongside `require_parameters: true`
  * succeeds). Non-reasoning models — including `qwen/qwen3-235b-a22b-2507`
@@ -103,6 +115,16 @@ export function isOpenWeightBenchmarkedLearnModel(model: string): boolean {
   const normalized = model.trim().toLowerCase()
   if (!normalized) return false
   return LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS.some(candidate => (
+    normalized === candidate
+    || normalized.startsWith(`${candidate}:`)
+    || normalized.startsWith(`${candidate}-`)
+  ))
+}
+
+export function isOpenWeightLearnModel(model: string): boolean {
+  const normalized = model.trim().toLowerCase()
+  if (!normalized) return false
+  return LEARN_OPEN_WEIGHT_ALLOWLISTED_MODELS.some(candidate => (
     normalized === candidate
     || normalized.startsWith(`${candidate}:`)
     || normalized.startsWith(`${candidate}-`)

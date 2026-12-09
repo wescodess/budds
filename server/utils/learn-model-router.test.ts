@@ -308,6 +308,8 @@ describe('server/utils/learn-model-router', () => {
     expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603', undefined, {})).toBe('')
     expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603', 'openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
     expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603:nitro', 'openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnRollbackSafeLegacyModel('meta-llama/llama-3.1-70b-instruct', undefined, {})).toBe('')
+    expect(resolveLearnRollbackSafeLegacyModel('meta-llama/llama-3.1-70b-instruct', 'openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
     expect(resolveLearnRollbackSafeLegacyModel('openai/gpt-4o-mini', undefined, {})).toBe('openai/gpt-4o-mini')
     expect(resolveLearnJobProviderModel('R2_session_content', undefined, {}, 'openai/gpt-4o-mini')).toBeUndefined()
     expect(resolveLearnJobProviderModel('R2_session_content', 'mistralai/mistral-small-2603', {}, 'openai/gpt-4o-mini')).toBe('openai/gpt-4o-mini')

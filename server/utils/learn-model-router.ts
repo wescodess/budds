@@ -8,7 +8,7 @@ import {
   isApprovedBaselineMasteryScorerModel,
   isLearnInferenceLane,
   isLearnOpenWeightRoutingEnabled,
-  isOpenWeightBenchmarkedLearnModel,
+  isOpenWeightLearnModel,
   isReasoningCapableLearnModel,
   isServerLockedLearnSlot,
   type LearnInferenceLane,
@@ -294,7 +294,7 @@ export function resolveLearnRollbackSafeLegacyModel(
   const trimmedStored = storedModel?.trim() || ''
   const trimmedLegacyEnv = legacyEnvModel?.trim() || ''
   if (!trimmedStored) return ''
-  if (!isLearnOpenWeightRoutingEnabled(env) && isOpenWeightBenchmarkedLearnModel(trimmedStored) && trimmedStored !== trimmedLegacyEnv) {
+  if (!isLearnOpenWeightRoutingEnabled(env) && isOpenWeightLearnModel(trimmedStored) && trimmedStored !== trimmedLegacyEnv) {
     return trimmedLegacyEnv
   }
   return trimmedStored
@@ -340,7 +340,7 @@ export function resolveLearnBaselineMasteryScorerModel(
     if (!trimmedContent) {
       return undefined
     }
-    if (!isOpenWeightBenchmarkedLearnModel(trimmedContent)) {
+    if (!isOpenWeightLearnModel(trimmedContent)) {
       return contentProviderModel ?? undefined
     }
   }

@@ -29,7 +29,7 @@ import {
 } from '../../shared/learn-v2-assistance'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
 import { resolveLearnBaselineMasteryScorerModel } from '../../server/utils/learn-model-router'
-import { isLearnOpenWeightRoutingEnabled, isOpenWeightBenchmarkedLearnModel } from '../../shared/learn-model-routing'
+import { isLearnOpenWeightRoutingEnabled, isOpenWeightLearnModel } from '../../shared/learn-model-routing'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
 import {
@@ -1500,7 +1500,7 @@ export async function openIndependentApplicationForOwner(
   }
 
   const resolvedBaselineScorerModel = resolveLearnBaselineMasteryScorerModel(content.providerModel)
-  if ((isLearnOpenWeightRoutingEnabled() || isOpenWeightBenchmarkedLearnModel(content.providerModel ?? '')) && !resolvedBaselineScorerModel?.trim()) {
+  if ((isLearnOpenWeightRoutingEnabled() || isOpenWeightLearnModel(content.providerModel ?? '')) && !resolvedBaselineScorerModel?.trim()) {
     return blocked('evidence_unavailable', ['baseline_scorer_unavailable'], false)
   }
   const providerModel = resolvedBaselineScorerModel?.trim() || 'openai/gpt-4o-mini'

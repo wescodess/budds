@@ -757,7 +757,9 @@ export async function startBlueprintGenerationInTx(
   const inputDigest = await generationInputDigest(ctx, userId, blueprint, intent, sources, reviewed)
   const providerEnabled = process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED === 'true'
   const providerModel = providerEnabled
-    ? resolveLearnJobProviderModel('R1_blueprint', process.env.LEARN_V2_BLUEPRINT_MODEL)
+    ? (isLearnOpenWeightRoutingEnabled()
+        ? resolveLearnJobProviderModel('R1_blueprint', process.env.LEARN_V2_BLUEPRINT_MODEL)
+        : process.env.LEARN_V2_BLUEPRINT_MODEL?.trim())
     : undefined
   const now = Date.now()
   const jobId = await ctx.db.insert('learnJobs', {
@@ -861,7 +863,9 @@ export const startBlueprintGeneration = mutation({
     const inputDigest = await generationInputDigest(ctx, userId, blueprint, intent, sources, reviewed)
     const providerEnabled = process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED === 'true'
     const providerModel = providerEnabled
-      ? resolveLearnJobProviderModel('R1_blueprint', process.env.LEARN_V2_BLUEPRINT_MODEL)
+      ? (isLearnOpenWeightRoutingEnabled()
+          ? resolveLearnJobProviderModel('R1_blueprint', process.env.LEARN_V2_BLUEPRINT_MODEL)
+          : process.env.LEARN_V2_BLUEPRINT_MODEL?.trim())
       : undefined
     const now = Date.now()
     const jobId = await ctx.db.insert('learnJobs', {

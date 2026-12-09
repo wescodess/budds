@@ -355,7 +355,15 @@ export async function runTreatmentSessionContentGeneration(
     }),
   )
 
-  const entailmentRoute = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: providerModel })
+  const rollbackSafeLegacyVerifierModel = resolveLearnRollbackSafeLegacyModel(
+    providerModel,
+    process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+  )
+  const entailmentRoute = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: rollbackSafeLegacyVerifierModel })
+  if (!entailmentRoute.model.trim()) {
+    await terminalize('provider_unavailable', 'blocked')
+    return { status: 'blocked' }
+  }
   await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
     action: 'mark_verifier_dispatch',
     ...workArgs,
@@ -368,7 +376,7 @@ export async function runTreatmentSessionContentGeneration(
   try {
     verifier = await generateCompletion(applyLearnModelRouteToGenerateParams({
       strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
-      model: providerModel,
+      model: rollbackSafeLegacyVerifierModel,
       temperature: 0,
       maxAttempts: 1,
       allowProviderFallbacks: false,
