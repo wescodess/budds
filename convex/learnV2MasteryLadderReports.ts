@@ -21,6 +21,7 @@ import {
   type MasteryLadderReportScorerKind,
 } from '../shared/learn-v2-mastery-ladder-report'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
+import { extractScorerVersionFromResponse } from './lib/learnV2MasteryLadderAudit'
 import { REPORT_MAX_OWNERS, requireReportGrant } from './lib/learnV2MeasurementReportAccess'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 
@@ -28,7 +29,9 @@ const MAX_REPORT_OWNERS = 64
 const MAX_AUDIT_SLOTS_PER_OWNER = 64
 const MAX_TOTAL_AUDIT_SLOTS = 512
 const MAX_LADDER_RECORDS_PER_OWNER = 64
+const MAX_TOTAL_LADDER_RECORDS = 512
 const MAX_DECISIONS_PER_RECORD = 64
+const MAX_TOTAL_DECISIONS = 1024
 
 const manskiBoundsValidator = v.object({
   lower: v.number(),
@@ -182,35 +185,68 @@ function inferScorerKindFromVersion(scorerVersion: string | undefined): MasteryL
   return 'unknown'
 }
 
-async function resolveSlotResponseAndScorerKinds(
+async function resolveSlotAtCutoff(
   ctx: QueryCtx,
   slot: Doc<'learnMasteryLadderAuditSlots'>,
+  cutoffUtcMs: number,
   objectiveCache: Map<string, Doc<'learnObjectives'> | null>,
 ): Promise<{
   responseKind: MasteryLadderReportResponseKind
   scorerKind: MasteryLadderReportScorerKind
+  scorerVersion: string | null
+  outcomeOccurredAfterCutoff: boolean
 }> {
+  let outcomeOccurredAfterCutoff = false
   let responseKind: MasteryLadderReportResponseKind = 'unknown'
-  let scorerKind: MasteryLadderReportScorerKind = inferScorerKindFromVersion(slot.scorerVersion)
+  const outcomeResponse = slot.outcomeSubmissionId ? await ctx.db.get(slot.outcomeSubmissionId) : null
 
-  if (slot.outcomeSubmissionId) {
-    const response = await ctx.db.get(slot.outcomeSubmissionId)
-    if (response && response.userId === slot.userId && response.scopeKind === 'v2') {
-      if ('scoringBinding' in response && response.scoringBinding) {
-        scorerKind = response.scoringBinding.kind
-      }
-      if ('assessmentPins' in response && response.assessmentPins?.kind === 'measurement') {
-        const item = await ctx.db.get(response.assessmentPins.itemPins.itemId)
+  if (outcomeResponse && outcomeResponse.userId === slot.userId) {
+    if (outcomeResponse.acceptedAt > cutoffUtcMs) {
+      outcomeOccurredAfterCutoff = true
+    } else if (outcomeResponse.scopeKind === 'v2') {
+      if ('assessmentPins' in outcomeResponse && outcomeResponse.assessmentPins?.kind === 'measurement') {
+        const item = await ctx.db.get(outcomeResponse.assessmentPins.itemPins.itemId)
         if (item && item.userId === slot.userId) {
           responseKind = item.responseSpec.kind
         }
       }
     }
+  } else if (!slot.outcomeSubmissionId && slot.outcomeAttemptId) {
+    const attempt = await ctx.db.get(slot.outcomeAttemptId)
+    if (attempt && attempt.userId === slot.userId && (attempt.acceptedAt ?? attempt.attemptedAt) > cutoffUtcMs) {
+      outcomeOccurredAfterCutoff = true
+    }
+  }
+
+  let scorerVersion: string | null = slot.scorerVersion ?? null
+  if (outcomeOccurredAfterCutoff) {
+    const thirdBasisAttemptId = slot.independentBasisAttemptIds[2]
+    const thirdAttempt = thirdBasisAttemptId ? await ctx.db.get(thirdBasisAttemptId) : null
+    const thirdResponse = thirdAttempt
+      && thirdAttempt.userId === slot.userId
+      && 'submissionId' in thirdAttempt
+      && thirdAttempt.submissionId
+      ? await ctx.db.get(thirdAttempt.submissionId)
+      : null
+    scorerVersion = extractScorerVersionFromResponse(thirdResponse, thirdAttempt) ?? null
+  }
+
+  let scorerKind: MasteryLadderReportScorerKind = inferScorerKindFromVersion(scorerVersion ?? undefined)
+
+  if (
+    !outcomeOccurredAfterCutoff
+    && outcomeResponse
+    && outcomeResponse.userId === slot.userId
+    && outcomeResponse.scopeKind === 'v2'
+    && 'scoringBinding' in outcomeResponse
+    && outcomeResponse.scoringBinding
+  ) {
+    scorerKind = outcomeResponse.scoringBinding.kind
   }
 
   if ((responseKind === 'unknown' || scorerKind === 'unknown') && slot.firstCheckOpportunityId) {
     const opportunity = await ctx.db.get(slot.firstCheckOpportunityId)
-    if (opportunity && opportunity.userId === slot.userId) {
+    if (opportunity && opportunity.userId === slot.userId && opportunity.createdAt <= cutoffUtcMs) {
       if (responseKind === 'unknown' && opportunity.assessmentPins.kind === 'measurement') {
         const item = await ctx.db.get(opportunity.assessmentPins.itemPins.itemId)
         if (item && item.userId === slot.userId) {
@@ -249,7 +285,7 @@ async function resolveSlotResponseAndScorerKinds(
     }
   }
 
-  return { responseKind, scorerKind }
+  return { responseKind, scorerKind, scorerVersion, outcomeOccurredAfterCutoff }
 }
 
 /**
@@ -309,6 +345,9 @@ export const getMasteryLadderReport = query({
     const auditSlots: MasteryLadderAuditSlotInput[] = []
     const progressionRecords: MasteryLadderProgressionInput[] = []
     const objectiveCache = new Map<string, Doc<'learnObjectives'> | null>()
+    let totalAuditSlotsRead = 0
+    let totalLadderRecordsRead = 0
+    let totalDecisionsRead = 0
 
     for (const owner of owners) {
       if (await hasAccountDeletionTombstone(ctx, owner)) {
@@ -339,19 +378,21 @@ export const getMasteryLadderReport = query({
           reasonCodes: ['audit_slot_inventory_overflow'],
         }
       }
+      totalAuditSlotsRead += rawSlots.length
+      if (totalAuditSlotsRead > MAX_TOTAL_AUDIT_SLOTS) {
+        return {
+          version: LEARN_V2_MASTERY_LADDER_REPORT_VERSION,
+          status: 'unavailable',
+          reasonCodes: ['audit_slot_inventory_overflow'],
+        }
+      }
 
       const slotByScopeKey = new Map<string, Doc<'learnMasteryLadderAuditSlots'>>()
       for (const slot of rawSlots) {
-        if (auditSlots.length >= MAX_TOTAL_AUDIT_SLOTS) {
-          return {
-            version: LEARN_V2_MASTERY_LADDER_REPORT_VERSION,
-            status: 'unavailable',
-            reasonCodes: ['audit_slot_inventory_overflow'],
-          }
-        }
+        if (slot.firstIndependentAttainedAtUtcMs > args.cutoffUtcMs) continue
         slotByScopeKey.set(slot.scopeKey, slot)
 
-        const [capabilityKey, slotId, kinds] = await Promise.all([
+        const [capabilityKey, slotId, resolved] = await Promise.all([
           privacyDigest([
             'learn-v2.mastery-ladder-report-keys.v1',
             'capability',
@@ -366,8 +407,17 @@ export const getMasteryLadderReport = query({
             args.cutoffUtcMs,
             String(slot._id),
           ]),
-          resolveSlotResponseAndScorerKinds(ctx, slot, objectiveCache),
+          resolveSlotAtCutoff(ctx, slot, args.cutoffUtcMs, objectiveCache),
         ])
+
+        const expiredAfterCutoff = slot.status === 'expired_unchecked'
+          && slot.plannedWindowCloseAtUtcMs > args.cutoffUtcMs
+        const maskOutcome = resolved.outcomeOccurredAfterCutoff || expiredAfterCutoff
+        const outcomeStatus = maskOutcome
+          ? 'pending'
+          : toMasteryLadderAuditOutcomeStatus(slot.status)
+        const outcomeReasonCode = maskOutcome ? null : (slot.outcomeReasonCode ?? null)
+        const scorerVersion = resolved.scorerVersion
 
         auditSlots.push({
           slotId,
@@ -388,16 +438,16 @@ export const getMasteryLadderReport = query({
           transitionPolicyVersion: slot.transitionPolicyVersion,
           flow: slot.flow,
           assessmentDemand: slot.assessmentDemandDigest,
-          responseKind: kinds.responseKind,
-          scorerKind: kinds.scorerKind,
-          scorerVersion: slot.scorerVersion ?? null,
+          responseKind: resolved.responseKind,
+          scorerKind: resolved.scorerKind,
+          scorerVersion,
           familyValidity: slot.familyValidityStatus,
           firstIndependentAttainedAtUtcMs: slot.firstIndependentAttainedAtUtcMs,
           independentBasisAttemptCount: slot.independentBasisAttemptIds.length,
           plannedWindowOpenAtUtcMs: slot.plannedWindowOpenAtUtcMs,
           plannedWindowCloseAtUtcMs: slot.plannedWindowCloseAtUtcMs,
-          outcomeStatus: toMasteryLadderAuditOutcomeStatus(slot.status),
-          outcomeReasonCode: slot.outcomeReasonCode ?? null,
+          outcomeStatus,
+          outcomeReasonCode,
         })
       }
 
@@ -411,9 +461,18 @@ export const getMasteryLadderReport = query({
           reasonCodes: ['ladder_record_inventory_overflow'],
         }
       }
+      totalLadderRecordsRead += rawRecords.length
+      if (totalLadderRecordsRead > MAX_TOTAL_LADDER_RECORDS) {
+        return {
+          version: LEARN_V2_MASTERY_LADDER_REPORT_VERSION,
+          status: 'unavailable',
+          reasonCodes: ['ladder_record_inventory_overflow'],
+        }
+      }
 
       for (const record of rawRecords) {
         if (record.teachingEpochPin?.epochId !== approval.epoch) continue
+        if (record.createdAt > args.cutoffUtcMs) continue
 
         const rawDecisions = await ctx.db.query('learnMasteryLadderDecisions')
           .withIndex('by_userId_and_ladderRecordId_and_sequence', q =>
@@ -426,6 +485,18 @@ export const getMasteryLadderReport = query({
             reasonCodes: ['decision_inventory_overflow'],
           }
         }
+        totalDecisionsRead += rawDecisions.length
+        if (totalDecisionsRead > MAX_TOTAL_DECISIONS) {
+          return {
+            version: LEARN_V2_MASTERY_LADDER_REPORT_VERSION,
+            status: 'unavailable',
+            reasonCodes: ['decision_inventory_overflow'],
+          }
+        }
+
+        const decisionsAtCutoff = rawDecisions.filter(
+          decision => (decision.acceptedAtUtcMs ?? decision.createdAt) <= args.cutoffUtcMs,
+        )
 
         const capabilityKey = await privacyDigest([
           'learn-v2.mastery-ladder-report-keys.v1',
@@ -436,34 +507,41 @@ export const getMasteryLadderReport = query({
         ])
 
         const slot = slotByScopeKey.get(record.scopeKey)
-        const firstAttainedDecision = rawDecisions.find(
+        const firstAttainedDecision = decisionsAtCutoff.find(
           decision => decision.decisionKind === 'independent_attained' && decision.proofSequenceEpoch === 0,
         )
+        const recordFirstAttainedAt = record.proofSequenceEpoch === 0
+          && record.independentAttainedAtUtcMs !== undefined
+          && record.independentAttainedAtUtcMs <= args.cutoffUtcMs
+          ? record.independentAttainedAtUtcMs
+          : null
         const firstAttainedAt = slot?.firstIndependentAttainedAtUtcMs
           ?? firstAttainedDecision?.acceptedAtUtcMs
           ?? firstAttainedDecision?.createdAt
-          ?? (record.proofSequenceEpoch === 0 ? record.independentAttainedAtUtcMs ?? null : null)
+          ?? recordFirstAttainedAt
 
-        const activityTimes = rawDecisions
+        const activityTimes = decisionsAtCutoff
           .map(decision => decision.acceptedAtUtcMs ?? decision.createdAt)
           .filter(value => Number.isFinite(value))
-        if (record.practisingAtUtcMs !== undefined) activityTimes.push(record.practisingAtUtcMs)
+        if (record.practisingAtUtcMs !== undefined && record.practisingAtUtcMs <= args.cutoffUtcMs) {
+          activityTimes.push(record.practisingAtUtcMs)
+        }
         activityTimes.push(record.createdAt)
         const earliestActivity = Math.min(...activityTimes)
         const startedAtUtcMs = firstAttainedAt !== null ? Math.min(earliestActivity, firstAttainedAt) : earliestActivity
 
         const attemptsToAward = firstAttainedAt === null
           ? null
-          : rawDecisions.filter(decision =>
+          : decisionsAtCutoff.filter(decision =>
             decision.proofSequenceEpoch === 0
             && decision.attemptId !== undefined
             && (decision.acceptedAtUtcMs ?? decision.createdAt) <= firstAttainedAt,
           ).length || (slot ? slot.independentBasisAttemptIds.length : record.independentBasis.length)
 
-        const revocationCount = rawDecisions.filter(
+        const revocationCount = decisionsAtCutoff.filter(
           decision => decision.decisionKind === 'revoked_needs_review',
         ).length
-        const reattainmentCount = rawDecisions.filter(
+        const reattainmentCount = decisionsAtCutoff.filter(
           decision => decision.decisionKind === 'independent_attained' && decision.proofSequenceEpoch > 0,
         ).length
 
@@ -475,8 +553,8 @@ export const getMasteryLadderReport = query({
           firstIndependentAttainedAtUtcMs: firstAttainedAt,
           attemptsToAward,
           attainedIndependent: firstAttainedAt !== null,
-          inventoryExhausted: record.evidenceAvailability === 'inventory_unavailable'
-            || slot?.status === 'missing_inventory',
+          inventoryExhausted: slot?.status === 'missing_inventory'
+            || (record.evidenceAvailability === 'inventory_unavailable' && record.updatedAt <= args.cutoffUtcMs),
           revocationCount,
           reattainmentCount,
         })

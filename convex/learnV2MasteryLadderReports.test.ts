@@ -51,7 +51,9 @@ import {
   MASTERY_LADDER_AUDIT_WINDOW_OPEN_DELAY_MS,
   pinFirstIndependentAuditSlot,
   recordMasteryLadderAuditSlotOutcome,
+  syncMasteryLadderAuditSlotAfterRecompute,
 } from './lib/learnV2MasteryLadderAudit'
+import { evaluateMasteryLadderV1 } from '../shared/learn-v2-mastery-ladder'
 import { LEARN_REPORT_APPROVALS } from './lib/learnV2MeasurementReportAccess'
 import {
   LEARN_TEACHING_EXECUTION_REF_VERSION,
@@ -981,9 +983,11 @@ describe('Phase E8 pure report builder: false_readiness_next_delayed.v1 (#476, #
     expect(report.overall.observedFailures).toBe(2)
     expect(report.overall.uncheckedCount).toBe(5)
     expect(report.overall.missingOrInvalidCount).toBe(5)
-    expect(report.overall.missingInventoryCount).toBe(2)
-    expect(report.overall.expiredUncheckedCount).toBe(2)
-    expect(report.overall.invalidatedCount).toBe(1)
+    // Sub-buckets each have < 5 distinct learners (2, 2, 1), so sub-breakdown counts are nulled
+    // and per-subtype reason codes are replaced by the aggregate missing/invalid + insufficient_learners markers.
+    expect(report.overall.missingInventoryCount).toBeNull()
+    expect(report.overall.expiredUncheckedCount).toBeNull()
+    expect(report.overall.invalidatedCount).toBeNull()
     expect(report.overall.observedRate).toBeCloseTo(2 / 5, 10)
     expect(report.overall.coverage).toBeCloseTo(5 / 10, 10)
     expect(report.overall.manskiBounds).toEqual({
@@ -991,6 +995,33 @@ describe('Phase E8 pure report builder: false_readiness_next_delayed.v1 (#476, #
       upper: (2 + 5) / 10,
     })
     expect(report.overall.reasonCodes).toEqual([
+      'insufficient_coverage',
+      LEARN_REPORT_INSUFFICIENT_LEARNERS,
+      'missing_or_invalid_outcomes_present',
+    ])
+
+    // When every non-empty sub-bucket has >= 5 distinct learners, exact sub-bucket counts and reason codes publish.
+    const largeSlots: MasteryLadderAuditSlotInput[] = [
+      ...[1, 2].map(i => makePureAuditSlot(i, { outcomeStatus: 'failed' })),
+      ...[3, 4, 5].map(i => makePureAuditSlot(i, { outcomeStatus: 'passed' })),
+      ...[6, 7, 8, 9, 10].map(i => makePureAuditSlot(i, { outcomeStatus: 'missing_inventory', familyValidity: 'missing_inventory' })),
+      ...[11, 12, 13, 14, 15].map(i => makePureAuditSlot(i, { outcomeStatus: i === 15 ? 'pending' : 'unchecked_expired' })),
+      ...[16, 17, 18, 19, 20].map(i => makePureAuditSlot(i, { outcomeStatus: 'invalidated' })),
+    ]
+    const largeReport = await buildMasteryLadderReportV1({
+      epochId: PHASE_E_EPOCH.ref.epochId,
+      cutoffUtcMs,
+      auditSlots: largeSlots,
+    })
+    expect(largeReport.overall.suppressed).toBe(false)
+    expect(largeReport.overall.eligibleCount).toBe(20)
+    expect(largeReport.overall.checkedCount).toBe(5)
+    expect(largeReport.overall.uncheckedCount).toBe(15)
+    expect(largeReport.overall.missingOrInvalidCount).toBe(15)
+    expect(largeReport.overall.missingInventoryCount).toBe(5)
+    expect(largeReport.overall.expiredUncheckedCount).toBe(5)
+    expect(largeReport.overall.invalidatedCount).toBe(5)
+    expect(largeReport.overall.reasonCodes).toEqual([
       'expired_unchecked_present',
       'insufficient_coverage',
       'invalidated_outcomes_present',
@@ -1001,7 +1032,7 @@ describe('Phase E8 pure report builder: false_readiness_next_delayed.v1 (#476, #
   test('enforces small-cell suppression (< 5 distinct learners) and complementary partition suppression across strata', async () => {
     const cutoffUtcMs = BASE_NOW + 30 * DAY_MS
 
-    // 4 learners -> overall and every stratum suppressed
+    // 4 learners -> overall suppressed AND all stratification partitions emit [] (no key-presence leak)
     const smallCohortReport = await buildMasteryLadderReportV1({
       epochId: PHASE_E_EPOCH.ref.epochId,
       cutoffUtcMs,
@@ -1013,11 +1044,16 @@ describe('Phase E8 pure report builder: false_readiness_next_delayed.v1 (#476, #
     expect(smallCohortReport.overall.observedRate).toBeNull()
     expect(smallCohortReport.overall.manskiBounds).toBeNull()
     expect(smallCohortReport.overall.reasonCodes).toEqual([LEARN_REPORT_INSUFFICIENT_LEARNERS])
-    expect(smallCohortReport.stratifications.byFlow.every(entry => entry.cell.suppressed)).toBe(true)
+    expect(smallCohortReport.stratifications.byPolicyVersion).toEqual([])
+    expect(smallCohortReport.stratifications.byFlow).toEqual([])
+    expect(smallCohortReport.stratifications.byAssessmentDemand).toEqual([])
+    expect(smallCohortReport.stratifications.byResponseKind).toEqual([])
+    expect(smallCohortReport.stratifications.byScorerKind).toEqual([])
+    expect(smallCohortReport.stratifications.byFamilyValidity).toEqual([])
 
     // 7 learners total: 5 on 'today', 2 on 'canvas' -> overall publishes (7 >= 5),
-    // but 'byFlow' partition has an unsafe stratum ('canvas' has 2 < 5), so ALL strata
-    // in 'byFlow' are suppressed to prevent differencing 'canvas' out of overall!
+    // but 'byFlow' partition has an unsafe stratum ('canvas' has 2 < 5), so 'byFlow'
+    // emits [] to prevent both differencing and key-presence leaks!
     const complementaryReport = await buildMasteryLadderReportV1({
       epochId: PHASE_E_EPOCH.ref.epochId,
       cutoffUtcMs,
@@ -1028,11 +1064,7 @@ describe('Phase E8 pure report builder: false_readiness_next_delayed.v1 (#476, #
     })
     expect(complementaryReport.overall.suppressed).toBe(false)
     expect(complementaryReport.overall.eligibleCount).toBe(7)
-    expect(complementaryReport.stratifications.byFlow).toHaveLength(2)
-    expect(complementaryReport.stratifications.byFlow.every(entry => entry.cell.suppressed)).toBe(true)
-    expect(complementaryReport.stratifications.byFlow.every(entry =>
-      entry.cell.reasonCodes.includes(LEARN_REPORT_INSUFFICIENT_LEARNERS),
-    )).toBe(true)
+    expect(complementaryReport.stratifications.byFlow).toEqual([])
 
     // 10 learners: 5 on 'today' (1 fail / 5 checked), 5 on 'canvas' (2 fail / 5 checked)
     // Both strata meet >= 5 distinct learners -> both publish as strictly observational!
@@ -1746,5 +1778,1072 @@ describe('Phase E8 owner-only report query, #564 hold, #642 parity, and Phase C 
     const phaseCReportB = await buildPublishedLearningMeasurementReport(phaseCInput)
     expect(phaseCReportA.report.status).toBe('sealed')
     expect(phaseCReportA).toEqual(phaseCReportB)
+  })
+})
+
+describe('Phase E8 Round 1 hardening regressions (Findings 1-7)', () => {
+  test('Finding 4 & 5: suppresses cross-section progression when overall is suppressed and suppresses reattainments on small sub-buckets', async () => {
+    const cutoffUtcMs = BASE_NOW + 45 * DAY_MS
+
+    // Cross-section progression leak test:
+    // 2 matured first-claim learners (overall suppressed) + 5 unmatured first-claim learners + 5 attrition learners.
+    // Without cross-section suppression, attainedIndependentCount (7) - notYetMaturedFirstClaimCount (5) would reveal 2!
+    const crossSectionReport = await buildMasteryLadderReportV1({
+      epochId: PHASE_E_EPOCH.ref.epochId,
+      cutoffUtcMs,
+      auditSlots: [
+        ...[1, 2].map(i => makePureAuditSlot(i, { outcomeStatus: 'passed' })),
+        ...[3, 4, 5, 6, 7].map(i => makePureAuditSlot(i, {
+          outcomeStatus: 'pending',
+          plannedWindowOpenAtUtcMs: cutoffUtcMs + DAY_MS,
+          plannedWindowCloseAtUtcMs: cutoffUtcMs + 8 * DAY_MS,
+        })),
+      ],
+      progressionRecords: [
+        ...[1, 2, 3, 4, 5, 6, 7].map(i => ({
+          learnerKey: `learner-${i}`,
+          capabilityKey: `cap-${i}`,
+          epochId: PHASE_E_EPOCH.ref.epochId,
+          startedAtUtcMs: BASE_NOW,
+          firstIndependentAttainedAtUtcMs: BASE_NOW + i * DAY_MS,
+          attemptsToAward: 3,
+          attainedIndependent: true,
+          inventoryExhausted: false,
+          revocationCount: 0,
+          reattainmentCount: 0,
+        })),
+        ...[8, 9, 10, 11, 12].map(i => ({
+          learnerKey: `learner-${i}`,
+          capabilityKey: `cap-${i}`,
+          epochId: PHASE_E_EPOCH.ref.epochId,
+          startedAtUtcMs: BASE_NOW,
+          firstIndependentAttainedAtUtcMs: null,
+          attemptsToAward: null,
+          attainedIndependent: false,
+          inventoryExhausted: false,
+          revocationCount: 0,
+          reattainmentCount: 0,
+        })),
+      ],
+    })
+    expect(crossSectionReport.overall.suppressed).toBe(true)
+    expect(crossSectionReport.progression.suppressed).toBe(true)
+    expect(crossSectionReport.progression.attainedIndependentCount).toBeNull()
+    expect(crossSectionReport.progression.notYetMaturedFirstClaimCount).toBeNull()
+    expect(crossSectionReport.progression.reasonCodes).toEqual([LEARN_REPORT_INSUFFICIENT_LEARNERS])
+
+    // Reattainment sub-bucket suppression:
+    // 5 learners revoked, but only 2 reattained (< 5) -> reattainments section must suppress!
+    const smallReattainReport = await buildMasteryLadderReportV1({
+      epochId: PHASE_E_EPOCH.ref.epochId,
+      cutoffUtcMs,
+      auditSlots: [1, 2, 3, 4, 5].map(i => makePureAuditSlot(i, { outcomeStatus: 'failed' })),
+      progressionRecords: [1, 2, 3, 4, 5].map(i => ({
+        learnerKey: `learner-${i}`,
+        capabilityKey: `cap-${i}`,
+        epochId: PHASE_E_EPOCH.ref.epochId,
+        startedAtUtcMs: BASE_NOW,
+        firstIndependentAttainedAtUtcMs: BASE_NOW + DAY_MS,
+        attemptsToAward: 3,
+        attainedIndependent: true,
+        inventoryExhausted: false,
+        revocationCount: 1,
+        reattainmentCount: i <= 2 ? 1 : 0,
+      })),
+    })
+    expect(smallReattainReport.reattainments.suppressed).toBe(true)
+    expect(smallReattainReport.reattainments.revocationCount).toBeNull()
+    expect(smallReattainReport.reattainments.reattainmentCount).toBeNull()
+    expect(smallReattainReport.reattainments.reasonCodes).toEqual([LEARN_REPORT_INSUFFICIENT_LEARNERS])
+
+    // Reattainment sub-bucket suppression:
+    // 5 learners revoked & reattained, 5 matured reattainment slots, plus 2 unmatured reattainment slots (< 5) -> suppress!
+    const smallUnmaturedReattainReport = await buildMasteryLadderReportV1({
+      epochId: PHASE_E_EPOCH.ref.epochId,
+      cutoffUtcMs,
+      auditSlots: [
+        ...[1, 2, 3, 4, 5].map(i => makePureAuditSlot(i, { outcomeStatus: 'failed' })),
+        ...[1, 2, 3, 4, 5].map(i => makePureAuditSlot(i + 100, {
+          learnerKey: `learner-${i}`,
+          capabilityKey: `cap-${i}`,
+          claimKind: 'reattainment',
+          isFirstIndependentClaim: false,
+          proofSequenceEpoch: 1,
+          outcomeStatus: 'passed',
+        })),
+        ...[6, 7].map(i => makePureAuditSlot(i + 200, {
+          learnerKey: `learner-${i}`,
+          capabilityKey: `cap-${i}`,
+          claimKind: 'reattainment',
+          isFirstIndependentClaim: false,
+          proofSequenceEpoch: 1,
+          outcomeStatus: 'pending',
+          plannedWindowOpenAtUtcMs: cutoffUtcMs + DAY_MS,
+          plannedWindowCloseAtUtcMs: cutoffUtcMs + 8 * DAY_MS,
+        })),
+      ],
+      progressionRecords: [1, 2, 3, 4, 5].map(i => ({
+        learnerKey: `learner-${i}`,
+        capabilityKey: `cap-${i}`,
+        epochId: PHASE_E_EPOCH.ref.epochId,
+        startedAtUtcMs: BASE_NOW,
+        firstIndependentAttainedAtUtcMs: BASE_NOW + DAY_MS,
+        attemptsToAward: 3,
+        attainedIndependent: true,
+        inventoryExhausted: false,
+        revocationCount: 1,
+        reattainmentCount: 1,
+      })),
+    })
+    expect(smallUnmaturedReattainReport.reattainments.suppressed).toBe(true)
+    expect(smallUnmaturedReattainReport.reattainments.reasonCodes).toEqual([LEARN_REPORT_INSUFFICIENT_LEARNERS])
+  })
+
+  test('Finding 1: blocks already-seen cases from scoring pinned audit slots and rejects exposed/unvalidated cases during inventory pinning', async () => {
+    enablePhaseEMasteryLadder()
+    const t = convexTest(schema, modules)
+
+    // 1a. Delayed check reusing a basis case must invalidate the pinned audit slot (delayed_check_seen_case)
+    const userSeen = 'https://learner.example|e8-finding1-seen'
+    await t.run(async (ctx) => {
+      const scope = await seedLearnerScope(ctx, userSeen)
+      const firstInd = await driveLearnerToFirstIndependent(ctx, scope)
+      const slot = (await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userSeen))
+        .unique())!
+
+      const checkGrant = firstInd.attainedAt + 8 * DAY_MS
+      const checkAccept = checkGrant + 10_000
+      const reused = await seedScoredAssessment(ctx, scope, {
+        label: 'delayed-reused-case',
+        sourceIndex: 3,
+        grantedAtUtcMs: checkGrant,
+        acceptedAtUtcMs: checkAccept,
+        testOnly: true,
+        basisAttemptId: firstInd.p3.attemptId,
+      })
+      // Link slot directly to this opportunity and point the opportunity/response/attempt at p1's already-seen caseId!
+      const reusedPins = {
+        kind: 'session_application' as const,
+        caseId: firstInd.p1.caseId,
+        promptDigest: DIGEST_64,
+        rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        rubricDigest: DIGEST_64,
+        supportManifestDigest: DIGEST_64,
+      }
+      await ctx.db.patch(reused.opportunityId, { assessmentPins: reusedPins })
+      await ctx.db.patch(reused.responseId, { assessmentPins: reusedPins })
+      await ctx.db.patch(reused.attemptId, { assessmentPins: reusedPins })
+      await ctx.db.patch(slot._id, { firstCheckOpportunityId: reused.opportunityId })
+
+      await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: userSeen,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        submissionId: reused.responseId,
+        attemptId: reused.attemptId,
+        assessmentOpportunityId: reused.opportunityId,
+        caseId: firstInd.p1.caseId,
+        acceptedAtUtcMs: checkAccept,
+        scoreCommittedAtUtcMs: reused.scoreCommittedAt,
+        passed: true,
+        now: reused.scoreCommittedAt,
+      })
+
+      const updatedSlot = await ctx.db.get(slot._id)
+      expect(updatedSlot?.status).toBe('invalidated')
+      expect(updatedSlot?.outcomeReasonCode).toBe('delayed_check_seen_case')
+    })
+
+    // 1b. inspectPostIndependentInventory rejects explicit/candidate opportunity whose case was already exposed
+    //     or whose caseRow lacks identity validation.
+    const userInv = 'https://learner.example|e8-finding1-inv'
+    await t.run(async (ctx) => {
+      const scope = await seedLearnerScope(ctx, userInv)
+      const firstInd = await driveLearnerToFirstIndependent(ctx, scope)
+      // Remove the auto-pinned slot so we can invoke pinFirstIndependentAuditSlot directly with crafted opportunities
+      const autoSlot = (await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userInv))
+        .unique())!
+      await ctx.db.delete(autoSlot._id)
+
+      const unvalidatedCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: userInv,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        caseKey: `case:${userInv}:unvalidated`,
+        scenarioFingerprint: 'fp:unval:s',
+        solutionFingerprint: 'fp:unval:sol',
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+        createdAt: firstInd.attainedAt,
+      })
+      const exposedCaseId = await insertValidatedCase(ctx, scope, 'prior-exposed-case', firstInd.attainedAt)
+      // Record a prior granted exposure on a different opportunity for exposedCaseId
+      await ctx.db.insert('learnAssessmentExposures', {
+        userId: userInv,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        assessmentOpportunityId: firstInd.p1.opportunityId,
+        caseId: exposedCaseId,
+        projectionDigest: DIGEST_64,
+        purpose: 'practice',
+        status: 'granted',
+        serverTime: firstInd.attainedAt - HOUR_MS,
+        deliveryReceiptHash: DIGEST_64,
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        provenanceVersion: 'learn-v2.assessment-delivery.today.v1',
+        teachingExecutionRef: scope.ref,
+        createdAt: firstInd.attainedAt - HOUR_MS,
+      })
+
+      const plannedOpen = firstInd.attainedAt + 8 * DAY_MS
+      const plannedClose = plannedOpen + 7 * DAY_MS
+      const { _id: _omitP3Id, _creationTime: _omitP3Created, ...p3OppFields } = (await ctx.db.get(firstInd.p3.opportunityId))!
+
+      const unvalidatedOppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        ...p3OppFields,
+        delayedCheckId: `dc:${userInv}:unvalidated`,
+        phase: 'ready',
+        openAt: plannedOpen,
+        closeAt: plannedClose,
+        submissionId: undefined,
+        deliveryGrantId: undefined,
+        authoritativeAttemptId: undefined,
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: unvalidatedCaseId,
+          promptDigest: DIGEST_64,
+          rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          rubricDigest: DIGEST_64,
+          supportManifestDigest: DIGEST_64,
+        },
+      })
+      await ctx.db.insert('learnAssessmentOpportunities', {
+        ...p3OppFields,
+        delayedCheckId: `dc:${userInv}:exposed-candidate`,
+        phase: 'ready',
+        openAt: plannedOpen,
+        closeAt: plannedClose,
+        submissionId: undefined,
+        deliveryGrantId: undefined,
+        authoritativeAttemptId: undefined,
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: exposedCaseId,
+          promptDigest: DIGEST_64,
+          rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          rubricDigest: DIGEST_64,
+          supportManifestDigest: DIGEST_64,
+        },
+      })
+
+      const pinned = await pinFirstIndependentAuditSlot(ctx, {
+        userId: userInv,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        firstCheckOpportunityId: unvalidatedOppId,
+        now: firstInd.attainedAt + 1_000,
+      })
+      expect(pinned.status).toBe('pinned')
+      if (pinned.status !== 'pinned') throw new Error('Expected pinned')
+      const pinnedSlot = (await ctx.db.get(pinned.auditSlotId))!
+      // Neither the unvalidated explicit opp nor the previously exposed candidate opp was linked!
+      expect(pinnedSlot.firstCheckOpportunityId).toBeUndefined()
+      expect(pinnedSlot.plannedWindowOpenAtUtcMs).toBe(firstInd.attainedAt + MASTERY_LADDER_AUDIT_WINDOW_OPEN_DELAY_MS)
+    })
+  })
+
+  test('Finding 2: enforces window bounds & delayed-only purpose even when matched via firstCheckOpportunityId and checks family validity', async () => {
+    enablePhaseEMasteryLadder()
+    const t = convexTest(schema, modules)
+
+    // 2a. Out-of-window attempt matched via firstCheckOpportunityId -> invalidated (delayed_check_outside_window)
+    const userWindow = 'https://learner.example|e8-finding2-window'
+    await t.run(async (ctx) => {
+      const scope = await seedLearnerScope(ctx, userWindow)
+      const firstInd = await driveLearnerToFirstIndependent(ctx, scope)
+      const slot = (await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userWindow))
+        .unique())!
+
+      // Attempt accepted BEFORE plannedWindowOpenAtUtcMs (+2d instead of >= +7d)
+      const earlyGrant = firstInd.attainedAt + 2 * DAY_MS
+      const earlyAccept = earlyGrant + 10_000
+      const earlyCheck = await seedScoredAssessment(ctx, scope, {
+        label: 'early-out-of-window',
+        sourceIndex: 3,
+        grantedAtUtcMs: earlyGrant,
+        acceptedAtUtcMs: earlyAccept,
+        testOnly: true,
+        basisAttemptId: firstInd.p3.attemptId,
+      })
+      await ctx.db.patch(slot._id, { firstCheckOpportunityId: earlyCheck.opportunityId })
+
+      await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: userWindow,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        submissionId: earlyCheck.responseId,
+        attemptId: earlyCheck.attemptId,
+        assessmentOpportunityId: earlyCheck.opportunityId,
+        caseId: earlyCheck.caseId,
+        acceptedAtUtcMs: earlyAccept,
+        scoreCommittedAtUtcMs: earlyCheck.scoreCommittedAt,
+        passed: true,
+        now: earlyCheck.scoreCommittedAt,
+      })
+
+      const updated = await ctx.db.get(slot._id)
+      expect(updated?.status).toBe('invalidated')
+      expect(updated?.outcomeReasonCode).toBe('delayed_check_outside_window')
+    })
+
+    // 2b. Non-delayed / non-test-only attempt matched via firstCheckOpportunityId -> invalidated (delayed_check_not_test_only)
+    const userNonDelayed = 'https://learner.example|e8-finding2-nondelayed'
+    await t.run(async (ctx) => {
+      const scope = await seedLearnerScope(ctx, userNonDelayed)
+      const firstInd = await driveLearnerToFirstIndependent(ctx, scope)
+      const slot = (await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userNonDelayed))
+        .unique())!
+
+      const inWindowGrant = firstInd.attainedAt + 8 * DAY_MS
+      const inWindowAccept = inWindowGrant + 10_000
+      const nonDelayed = await seedScoredAssessment(ctx, scope, {
+        label: 'non-delayed-check',
+        sourceIndex: 3,
+        grantedAtUtcMs: inWindowGrant,
+        acceptedAtUtcMs: inWindowAccept,
+        testOnly: false,
+      })
+      await ctx.db.patch(slot._id, { firstCheckOpportunityId: nonDelayed.opportunityId })
+
+      await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: userNonDelayed,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        submissionId: nonDelayed.responseId,
+        attemptId: nonDelayed.attemptId,
+        assessmentOpportunityId: nonDelayed.opportunityId,
+        caseId: nonDelayed.caseId,
+        acceptedAtUtcMs: inWindowAccept,
+        scoreCommittedAtUtcMs: nonDelayed.scoreCommittedAt,
+        passed: true,
+        now: nonDelayed.scoreCommittedAt,
+      })
+
+      const updated = await ctx.db.get(slot._id)
+      expect(updated?.status).toBe('invalidated')
+      expect(updated?.outcomeReasonCode).toBe('delayed_check_not_test_only')
+    })
+
+    // 2c. inspectPostIndependentInventory rejects non-delayed / early / cancelled explicit opportunities
+    //     and resolves quarantined measurement family validity as 'invalid' in branch 2.
+    const userInv2 = 'https://learner.example|e8-finding2-inv'
+    await t.run(async (ctx) => {
+      const scope = await seedLearnerScope(ctx, userInv2)
+      const firstInd = await driveLearnerToFirstIndependent(ctx, scope)
+      const autoSlot = (await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userInv2))
+        .unique())!
+      await ctx.db.delete(autoSlot._id)
+
+      // Seed a quarantined measurement family + candidate planned measurement opportunity
+      const familyId = await seedEmptyMeasurementFamily(ctx, scope, 'fam-quarantined')
+      await ctx.db.patch(familyId, { status: 'quarantined' })
+      const validCaseId = await insertValidatedCase(ctx, scope, 'branch2-quarantined-case', firstInd.attainedAt)
+      const { _id: _omitP3Id2, _creationTime: _omitP3Created2, ...p3OppFields2 } = (await ctx.db.get(firstInd.p3.opportunityId))!
+      const badExplicitCaseId = await insertValidatedCase(ctx, scope, 'bad-explicit-case', firstInd.attainedAt)
+
+      const genJobId = await ctx.db.insert('learnJobs', {
+        userId: userInv2,
+        learningVoidId: scope.learningVoidId,
+        type: 'generate_blueprint',
+        status: 'succeeded',
+        revision: 1,
+        idempotencyKey: `job:${userInv2}:item`,
+        attempts: 1,
+        createdAt: firstInd.attainedAt,
+        updatedAt: firstInd.attainedAt,
+      })
+      const itemId = await ctx.db.insert('learnMeasurementItems', {
+        userId: userInv2,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: firstInd.attainedAt,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        assessmentContractDigest: DIGEST_64,
+        depth: 'working',
+        evidenceStatus: 'available',
+        familyId,
+        familyRevision: 1,
+        itemKey: `item:${userInv2}:q1`,
+        revision: 1,
+        caseId: validCaseId,
+        formLabel: 'A',
+        reserve: false,
+        promptDigest: DIGEST_64,
+        responseSpec: { kind: 'bounded_rubric', version: 'v1', maxCodeUnits: 12000 },
+        scoringSpecRevision: 1,
+        scoringSpecDigest: DIGEST_64,
+        generatorVersion: 'gen.v1',
+        generationJobId: genJobId,
+        inputDigest: DIGEST_64,
+        catalogRevision: 1,
+        supportManifestDigest: DIGEST_64,
+        status: 'candidate',
+      })
+      const scoringSpecId = await ctx.db.insert('learnMeasurementScoringSpecs', {
+        userId: userInv2,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: firstInd.attainedAt,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        assessmentContractDigest: DIGEST_64,
+        depth: 'working',
+        evidenceStatus: 'evidence_unavailable',
+        itemId,
+        revision: 1,
+        digest: DIGEST_64,
+        scoringBinding: p3OppFields2.scoringBinding,
+      })
+
+      // Explicit opp with non-delayed purpose ('independent_application') + too-early openAt
+      const badExplicitOppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        ...p3OppFields2,
+        delayedCheckId: `dc:${userInv2}:bad-explicit`,
+        purpose: { kind: 'independent_application' },
+        phase: 'ready',
+        openAt: firstInd.attainedAt + DAY_MS,
+        closeAt: firstInd.attainedAt + 2 * DAY_MS,
+        submissionId: undefined,
+        deliveryGrantId: undefined,
+        authoritativeAttemptId: undefined,
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: badExplicitCaseId,
+          promptDigest: DIGEST_64,
+          rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          rubricDigest: DIGEST_64,
+          supportManifestDigest: DIGEST_64,
+        },
+      })
+
+      const familyDoc = (await ctx.db.get(familyId))!
+      // Branch 2 candidate opp pointing to quarantined family
+      const quarantinedOppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        ...p3OppFields2,
+        delayedCheckId: `dc:${userInv2}:quarantined-candidate`,
+        phase: 'ready',
+        openAt: firstInd.attainedAt + 8 * DAY_MS,
+        closeAt: firstInd.attainedAt + 15 * DAY_MS,
+        submissionId: undefined,
+        deliveryGrantId: undefined,
+        authoritativeAttemptId: undefined,
+        assessmentPins: {
+          kind: 'measurement',
+          itemPins: {
+            familyId,
+            familyRevision: 1,
+            itemId,
+            itemRevision: 1,
+            caseId: validCaseId,
+            formLabel: 'A',
+            equivalenceVersion: 'equiv.v1',
+            noveltyPolicyVersion: 'novelty.v1',
+            scoringSpecId,
+            scoringSpecRevision: 1,
+            scoringSpecDigest: DIGEST_64,
+            promptDigest: DIGEST_64,
+            supportManifestDigest: DIGEST_64,
+            publicationValidationId: familyDoc.validationId!,
+          },
+        },
+      })
+
+      const pinned = await pinFirstIndependentAuditSlot(ctx, {
+        userId: userInv2,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        firstCheckOpportunityId: badExplicitOppId,
+        now: firstInd.attainedAt + 1_000,
+      })
+      expect(pinned.status).toBe('pinned')
+      if (pinned.status !== 'pinned') throw new Error('Expected pinned')
+      const slot = (await ctx.db.get(pinned.auditSlotId))!
+      // Rejected bad explicit opp, linked branch 2 candidate opp, and marked familyValidityStatus = 'invalid'!
+      expect(slot.firstCheckOpportunityId).toBe(quarantinedOppId)
+      expect(slot.familyValidityStatus).toBe('invalid')
+    })
+  })
+
+  test('Finding 3: fails closed on missing basis/outcome replay events and invalidates existing slots on fail-closed recomputes', async () => {
+    enablePhaseEMasteryLadder()
+    const t = convexTest(schema, modules)
+
+    // 3a. Missing basis attempt from replay fails closed to invalidated
+    const userMissingBasis = 'https://learner.example|e8-finding3-basis'
+    await t.run(async (ctx) => {
+      const scope = await seedLearnerScope(ctx, userMissingBasis)
+      const firstInd = await driveLearnerToFirstIndependent(ctx, scope)
+      const slot = (await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userMissingBasis))
+        .unique())!
+      const record = (await ctx.db.query('learnMasteryLadderRecords')
+        .withIndex('by_userId', q => q.eq('userId', userMissingBasis))
+        .unique())!
+      const objective = (await ctx.db.get(scope.objectiveId))!
+
+      const res = await syncMasteryLadderAuditSlotAfterRecompute(ctx, {
+        userId: userMissingBasis,
+        scopeKey: slot.scopeKey,
+        ladderRecordId: record._id,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        objective,
+        contractV2: CONTRACT_V2,
+        epochRef: scope.ref,
+        evaluation: evaluateMasteryLadderV1({ assessmentContract: CONTRACT_V2, events: [] }),
+        replayEvents: [],
+        invalidatedSubmissionIds: [],
+        invalidatedAttemptIds: [],
+        now: firstInd.attainedAt + HOUR_MS,
+      })
+      expect(res).toMatchObject({ status: 'updated', outcomeStatus: 'invalidated' })
+      expect((await ctx.db.get(slot._id))?.outcomeReasonCode).toBe('independent_basis_invalidated')
+    })
+
+    // 3b. Scored slot whose outcome submission was purged/invalidated outside replay fails closed via ctx.db.get
+    const userOutcomePurged = 'https://learner.example|e8-finding3-outcome'
+    await t.run(async (ctx) => {
+      const scope = await seedLearnerScope(ctx, userOutcomePurged)
+      const firstInd = await driveLearnerToFirstIndependent(ctx, scope)
+      const checkGrant = firstInd.attainedAt + 8 * DAY_MS
+      const checkAccept = checkGrant + 10_000
+      const check = await seedScoredAssessment(ctx, scope, {
+        label: 'delayed-pass-then-purged',
+        sourceIndex: 3,
+        grantedAtUtcMs: checkGrant,
+        acceptedAtUtcMs: checkAccept,
+        testOnly: true,
+        basisAttemptId: firstInd.p3.attemptId,
+      })
+      await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: userOutcomePurged,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        submissionId: check.responseId,
+        attemptId: check.attemptId,
+        assessmentOpportunityId: check.opportunityId,
+        caseId: check.caseId,
+        acceptedAtUtcMs: checkAccept,
+        scoreCommittedAtUtcMs: check.scoreCommittedAt,
+        passed: true,
+        now: check.scoreCommittedAt,
+      })
+      const slot = (await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userOutcomePurged))
+        .unique())!
+      expect(slot.status).toBe('checked_pass')
+
+      // Purge the outcome submission in DB and run sync where basis events are present but outcome event is absent!
+      await ctx.db.patch(check.responseId, { evidenceStatus: 'evidence_unavailable', invalidatedAt: checkAccept + HOUR_MS })
+      const record = (await ctx.db.query('learnMasteryLadderRecords')
+        .withIndex('by_userId', q => q.eq('userId', userOutcomePurged))
+        .unique())!
+      const objective = (await ctx.db.get(scope.objectiveId))!
+      const basisEvents = [firstInd.p1, firstInd.p2, firstInd.p3].map((p, idx) => ({
+        kind: 'assessment_result' as const,
+        eventId: `ev:${idx}`,
+        sequence: idx + 1,
+        occurredAtUtcMs: p.scoreCommittedAt,
+        submissionId: String(p.responseId),
+        attemptId: String(p.attemptId),
+        assessmentOpportunityId: String(p.opportunityId),
+        caseId: String(p.caseId),
+        assessmentKind: idx === 2 ? 'retained_transfer' as const : 'independent_application' as const,
+        separatelyDeliveredTestOnly: idx === 2,
+        scoringStatus: 'scored' as const,
+        assistance: 'unassisted' as const,
+        caseNovelty: 'unseen' as const,
+        t0Backed: true,
+        verdictValid: true,
+        acceptedAtUtcMs: p.scoreCommittedAt - 1_000,
+        scoreCommittedAtUtcMs: p.scoreCommittedAt,
+        scorePercent: 100,
+        criterionResults: JSON.parse(PASSING_VERDICT_JSON),
+      }))
+      const res = await syncMasteryLadderAuditSlotAfterRecompute(ctx, {
+        userId: userOutcomePurged,
+        scopeKey: slot.scopeKey,
+        ladderRecordId: record._id,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        objective,
+        contractV2: CONTRACT_V2,
+        epochRef: scope.ref,
+        evaluation: evaluateMasteryLadderV1({ assessmentContract: CONTRACT_V2, events: basisEvents }),
+        replayEvents: basisEvents,
+        invalidatedSubmissionIds: [],
+        invalidatedAttemptIds: [],
+        now: checkAccept + 2 * HOUR_MS,
+      })
+      expect(res).toMatchObject({ status: 'updated', outcomeStatus: 'invalidated' })
+      expect((await ctx.db.get(slot._id))?.outcomeReasonCode).toBe('outcome_evidence_invalidated')
+    })
+
+    // 3c. Fail-closed recompute (!replay.contractCheck.ok) invalidates an existing pinned audit slot
+    const userFailClosed = 'https://learner.example|e8-finding3-failclosed'
+    await t.run(async (ctx) => {
+      const scope = await seedLearnerScope(ctx, userFailClosed)
+      const firstInd = await driveLearnerToFirstIndependent(ctx, scope)
+      const slot = (await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userFailClosed))
+        .unique())!
+      expect(slot.status).toBe('planned')
+
+      // Corrupt objective's assessmentContract so recompute hits !replay.contractCheck.ok
+      await ctx.db.patch(scope.objectiveId, { assessmentContract: undefined })
+      const nextEv = await seedScoredAssessment(ctx, scope, {
+        label: 'post-corrupt-event',
+        sourceIndex: 3,
+        grantedAtUtcMs: firstInd.attainedAt + HOUR_MS,
+        acceptedAtUtcMs: firstInd.attainedAt + HOUR_MS + 10_000,
+      })
+      await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: userFailClosed,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        submissionId: nextEv.responseId,
+        attemptId: nextEv.attemptId,
+        assessmentOpportunityId: nextEv.opportunityId,
+        caseId: nextEv.caseId,
+        acceptedAtUtcMs: firstInd.attainedAt + HOUR_MS + 10_000,
+        scoreCommittedAtUtcMs: nextEv.scoreCommittedAt,
+        passed: true,
+        now: nextEv.scoreCommittedAt,
+      })
+
+      const updatedSlot = await ctx.db.get(slot._id)
+      expect(updatedSlot?.status).toBe('invalidated')
+      expect(updatedSlot?.outcomeReasonCode).toBeTruthy()
+    })
+  })
+
+  test('Finding 6: pins epoch-0 first-Independent slot even when a single replay advances straight to needs_review or retained', async () => {
+    enablePhaseEMasteryLadder()
+    const t = convexTest(schema, modules)
+
+    // 6a. Single replay with 3 Independent passes + 1 delayed failure (advancing directly to needs_review at epoch 1)
+    const userRevoke = 'https://learner.example|e8-finding6-revoke'
+    await t.run(async (ctx) => {
+      const scope = await seedLearnerScope(ctx, userRevoke)
+      const firstInd = await driveLearnerToFirstIndependent(ctx, scope)
+      // Simulate no pre-existing audit slot before a single replay that includes all 3 passes + delayed failure!
+      const initialSlot = (await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userRevoke))
+        .unique())!
+      await ctx.db.delete(initialSlot._id)
+
+      const failGrant = firstInd.attainedAt + 8 * DAY_MS
+      const failAccept = failGrant + 10_000
+      const delayedFail = await seedScoredAssessment(ctx, scope, {
+        label: 's-delayed-fail',
+        sourceIndex: 3,
+        grantedAtUtcMs: failGrant,
+        acceptedAtUtcMs: failAccept,
+        testOnly: true,
+        basisAttemptId: firstInd.p3.attemptId,
+        scorePercent: 90,
+        criterionResultsJson: FAIL_MISSED_ESSENTIAL_90_JSON,
+      })
+
+      // Single recordMasteryLadderEvent replays p1, p2, p3, and delayedFail together -> rung becomes needs_review (epoch 1),
+      // yet Case B still pins the epoch-0 first-Independent slot AND records the delayed failure outcome!
+      const res = await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: userRevoke,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        submissionId: delayedFail.responseId,
+        attemptId: delayedFail.attemptId,
+        assessmentOpportunityId: delayedFail.opportunityId,
+        caseId: delayedFail.caseId,
+        acceptedAtUtcMs: failAccept,
+        scoreCommittedAtUtcMs: delayedFail.scoreCommittedAt,
+        passed: false,
+        now: delayedFail.scoreCommittedAt,
+      })
+      expect(res.status === 'recorded' && res.evaluation.rung).toBe('needs_review')
+      expect(res.status === 'recorded' && res.evaluation.proofSequenceEpoch).toBe(1)
+
+      const slots = await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userRevoke))
+        .collect()
+      expect(slots).toHaveLength(1)
+      expect(slots[0]!.independentBasisAttemptIds).toEqual([
+        firstInd.p1.attemptId,
+        firstInd.p2.attemptId,
+        firstInd.p3.attemptId,
+      ])
+      expect(slots[0]!.firstIndependentAttainedAtUtcMs).toBe(firstInd.attainedAt)
+      expect(slots[0]!.status).toBe('checked_fail')
+      expect(slots[0]!.outcomeAttemptId).toBe(delayedFail.attemptId)
+      expect(slots[0]!.outcomeReasonCode).toBe('failed_essential_criterion')
+    })
+
+    // 6b. Single replay advancing from epoch-0 independent through delayed pass (retained progress at epoch 0)
+    const userPass = 'https://learner.example|e8-finding6-pass'
+    await t.run(async (ctx) => {
+      const scope = await seedLearnerScope(ctx, userPass)
+      const firstInd = await driveLearnerToFirstIndependent(ctx, scope)
+      const initialSlot = (await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userPass))
+        .unique())!
+      await ctx.db.delete(initialSlot._id)
+
+      const passGrant = firstInd.attainedAt + 8 * DAY_MS
+      const passAccept = passGrant + 10_000
+      const delayedPass = await seedScoredAssessment(ctx, scope, {
+        label: 's-delayed-pass',
+        sourceIndex: 3,
+        grantedAtUtcMs: passGrant,
+        acceptedAtUtcMs: passAccept,
+        testOnly: true,
+        basisAttemptId: firstInd.p3.attemptId,
+      })
+      await recordMasteryLadderEvent(ctx, {
+        kind: 'mastery_attempt_committed',
+        userId: userPass,
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        objectiveId: scope.objectiveId,
+        submissionId: delayedPass.responseId,
+        attemptId: delayedPass.attemptId,
+        assessmentOpportunityId: delayedPass.opportunityId,
+        caseId: delayedPass.caseId,
+        acceptedAtUtcMs: passAccept,
+        scoreCommittedAtUtcMs: delayedPass.scoreCommittedAt,
+        passed: true,
+        now: delayedPass.scoreCommittedAt,
+      })
+      const slots = await ctx.db.query('learnMasteryLadderAuditSlots')
+        .withIndex('by_userId', q => q.eq('userId', userPass))
+        .collect()
+      expect(slots).toHaveLength(1)
+      expect(slots[0]!.status).toBe('checked_pass')
+      expect(slots[0]!.outcomeAttemptId).toBe(delayedPass.attemptId)
+    })
+  })
+
+  test('Finding 7: historical cutoffUtcMs replays identically after later activity and global cross-owner read caps fail closed', async () => {
+    vi.useFakeTimers()
+    const t1Cutoff = BASE_NOW + 20 * DAY_MS
+    const t2Later = BASE_NOW + 30 * DAY_MS
+    vi.setSystemTime(t1Cutoff + HOUR_MS)
+    enablePhaseEMasteryLadder()
+
+    const t = convexTest(schema, modules)
+    const ownerIds = Array.from({ length: 10 }, (_, i) => `https://learner.example|e8-finding7-${i + 1}`)
+    const scopes: SeededScope[] = []
+
+    // Before T1:
+    // - Learners 1..5 attain Independent at BASE_NOW and finish delayed check at BASE_NOW + 9d (matured by T1!)
+    // - Learners 6..10 attain Independent at BASE_NOW + 12d (window closes at BASE_NOW + 26d > T1, so unmatured at T1!)
+    const unmaturedFirstInds: Array<{ scope: SeededScope, attainedAt: number, p3AttemptId: Id<'masteryAttempts'> }> = []
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 5; i++) {
+        const scope = await seedLearnerScope(ctx, ownerIds[i]!)
+        scopes.push(scope)
+        const firstInd = await driveLearnerToFirstIndependent(ctx, scope, { startAt: BASE_NOW })
+        const checkGrant = firstInd.attainedAt + 8 * DAY_MS
+        const checkAccept = checkGrant + 10_000
+        const check = await seedScoredAssessment(ctx, scope, {
+          label: `t1-delayed-${i}`,
+          sourceIndex: 3,
+          grantedAtUtcMs: checkGrant,
+          acceptedAtUtcMs: checkAccept,
+          testOnly: true,
+          basisAttemptId: firstInd.p3.attemptId,
+          scorePercent: i === 0 ? 90 : 100,
+          criterionResultsJson: i === 0 ? FAIL_MISSED_ESSENTIAL_90_JSON : PASSING_VERDICT_JSON,
+        })
+        await recordMasteryLadderEvent(ctx, {
+          kind: 'mastery_attempt_committed',
+          userId: ownerIds[i]!,
+          learningVoidId: scope.learningVoidId,
+          blueprintRevisionId: scope.blueprintRevisionId,
+          objectiveId: scope.objectiveId,
+          submissionId: check.responseId,
+          attemptId: check.attemptId,
+          assessmentOpportunityId: check.opportunityId,
+          caseId: check.caseId,
+          acceptedAtUtcMs: checkAccept,
+          scoreCommittedAtUtcMs: check.scoreCommittedAt,
+          passed: i !== 0,
+          now: check.scoreCommittedAt,
+        })
+      }
+      for (let i = 5; i < 10; i++) {
+        const scope = await seedLearnerScope(ctx, ownerIds[i]!)
+        scopes.push(scope)
+        const firstInd = await driveLearnerToFirstIndependent(ctx, scope, { startAt: BASE_NOW + 12 * DAY_MS })
+        unmaturedFirstInds.push({ scope, attainedAt: firstInd.attainedAt, p3AttemptId: firstInd.p3.attemptId })
+      }
+    })
+
+    LEARN_REPORT_APPROVALS.push({
+      tokenIdentifier: VIEWER.tokenIdentifier,
+      principalBindingVersion: 'binding.e8.f7.v1',
+      grantVersion: 'grant.e8.f7.v1',
+      cohortVersion: 'cohort.e8.f7.v1',
+      epoch: PHASE_E_EPOCH.ref.epochId,
+      protocolVersion: 'protocol.e8.f7.v1',
+      baselineSha: 'c'.repeat(40),
+      frozenAt: BASE_NOW - DAY_MS,
+      owners: ownerIds,
+      replacementPolicy: { kind: 'secondary_only' },
+    })
+    const grantId = await t.run(ctx =>
+      ctx.db.insert('learnMeasurementReportViewerGrants', {
+        userId: VIEWER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        cohortVersion: 'cohort.e8.f7.v1',
+        epoch: PHASE_E_EPOCH.ref.epochId,
+        principalBindingVersion: 'binding.e8.f7.v1',
+        grantVersion: 'grant.e8.f7.v1',
+        status: 'active',
+        grantedAt: BASE_NOW - 1_000,
+        expiresAt: t2Later + 30 * DAY_MS,
+      }),
+    )
+
+    const reportAtT1Before = await t.withIdentity(VIEWER).query(api.learnV2MasteryLadderReports.getMasteryLadderReport, {
+      viewerGrantId: grantId,
+      cutoffUtcMs: t1Cutoff,
+    })
+    expect(reportAtT1Before.status).toBe('available')
+
+    // Now advance clock to T2 > T1 and add post-T1 delayed check outcomes on Learners 6..10
+    // plus a post-T1 revocation on Learner 2!
+    vi.setSystemTime(t2Later + HOUR_MS)
+    await t.run(async (ctx) => {
+      for (let idx = 0; idx < unmaturedFirstInds.length; idx++) {
+        const { scope, attainedAt, p3AttemptId } = unmaturedFirstInds[idx]!
+        const checkGrant = attainedAt + 8 * DAY_MS // ~ BASE_NOW + 21d > T1
+        const checkAccept = checkGrant + 10_000
+        const check = await seedScoredAssessment(ctx, scope, {
+          label: `t2-delayed-${idx}`,
+          sourceIndex: 3,
+          grantedAtUtcMs: checkGrant,
+          acceptedAtUtcMs: checkAccept,
+          testOnly: true,
+          basisAttemptId: p3AttemptId,
+        })
+        await recordMasteryLadderEvent(ctx, {
+          kind: 'mastery_attempt_committed',
+          userId: scope.userId,
+          learningVoidId: scope.learningVoidId,
+          blueprintRevisionId: scope.blueprintRevisionId,
+          objectiveId: scope.objectiveId,
+          submissionId: check.responseId,
+          attemptId: check.attemptId,
+          assessmentOpportunityId: check.opportunityId,
+          caseId: check.caseId,
+          acceptedAtUtcMs: checkAccept,
+          scoreCommittedAtUtcMs: check.scoreCommittedAt,
+          passed: true,
+          now: check.scoreCommittedAt,
+        })
+      }
+    })
+
+    // Re-querying historical cutoff T1 must produce the EXACT same report & digests!
+    const reportAtT1After = await t.withIdentity(VIEWER).query(api.learnV2MasteryLadderReports.getMasteryLadderReport, {
+      viewerGrantId: grantId,
+      cutoffUtcMs: t1Cutoff,
+    })
+    expect(reportAtT1After).toEqual(reportAtT1Before)
+
+    // 7b. Global cross-owner cap overflow (MAX_TOTAL_LADDER_RECORDS = 512, per-owner <= 64) fails closed cleanly.
+    const capOwners = Array.from({ length: 9 }, (_, i) => `https://learner.example|e8-cap-owner-${i + 1}`)
+    await t.run(async (ctx) => {
+      for (const owner of capOwners) {
+        const scope = await seedLearnerScope(ctx, owner)
+        // 58 records per owner * 9 owners = 522 > 512 (while 58 <= MAX_LADDER_RECORDS_PER_OWNER = 64)
+        for (let r = 0; r < 58; r++) {
+          await ctx.db.insert('learnMasteryLadderRecords', {
+            userId: owner,
+            scopeKey: `cap-scope:${owner}:${r}`,
+            learningVoidId: scope.learningVoidId,
+            blueprintRevisionId: scope.blueprintRevisionId,
+            objectiveId: scope.objectiveId,
+            assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+            thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+            transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+            rung: 'practising',
+            liveReadiness: false,
+            proofSequenceEpoch: 0,
+            recordRevision: 1,
+            lastDecisionSequence: 0,
+            independentBasis: [],
+            retainedBasis: [],
+            evidenceAvailability: 'available',
+            teachingEpochPin: scope.ref,
+            createdAt: BASE_NOW,
+            updatedAt: BASE_NOW,
+          })
+        }
+      }
+    })
+
+    LEARN_REPORT_APPROVALS.push({
+      tokenIdentifier: VIEWER.tokenIdentifier,
+      principalBindingVersion: 'binding.e8.cap.v1',
+      grantVersion: 'grant.e8.cap.v1',
+      cohortVersion: 'cohort.e8.cap.v1',
+      epoch: PHASE_E_EPOCH.ref.epochId,
+      protocolVersion: 'protocol.e8.cap.v1',
+      baselineSha: 'd'.repeat(40),
+      frozenAt: BASE_NOW - DAY_MS,
+      owners: capOwners,
+      replacementPolicy: { kind: 'secondary_only' },
+    })
+    const capGrantId = await t.run(ctx =>
+      ctx.db.insert('learnMeasurementReportViewerGrants', {
+        userId: VIEWER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        cohortVersion: 'cohort.e8.cap.v1',
+        epoch: PHASE_E_EPOCH.ref.epochId,
+        principalBindingVersion: 'binding.e8.cap.v1',
+        grantVersion: 'grant.e8.cap.v1',
+        status: 'active',
+        grantedAt: BASE_NOW - 1_000,
+        expiresAt: t2Later + 30 * DAY_MS,
+      }),
+    )
+
+    const overflowRes = await t.withIdentity(VIEWER).query(api.learnV2MasteryLadderReports.getMasteryLadderReport, {
+      viewerGrantId: capGrantId,
+      cutoffUtcMs: t1Cutoff,
+    })
+    expect(overflowRes).toEqual({
+      version: LEARN_V2_MASTERY_LADDER_REPORT_VERSION,
+      status: 'unavailable',
+      reasonCodes: ['ladder_record_inventory_overflow'],
+    })
+
+    // Global cross-owner cap overflow for decisions (MAX_TOTAL_DECISIONS = 1024, per-record <= 64) fails closed cleanly.
+    const decOwners = Array.from({ length: 18 }, (_, i) => `https://learner.example|e8-dec-owner-${i + 1}`)
+    await t.run(async (ctx) => {
+      for (const owner of decOwners) {
+        const scope = await seedLearnerScope(ctx, owner)
+        const recordId = await ctx.db.insert('learnMasteryLadderRecords', {
+          userId: owner,
+          scopeKey: `dec-scope:${owner}`,
+          learningVoidId: scope.learningVoidId,
+          blueprintRevisionId: scope.blueprintRevisionId,
+          objectiveId: scope.objectiveId,
+          assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+          transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+          rung: 'practising',
+          liveReadiness: false,
+          proofSequenceEpoch: 0,
+          recordRevision: 1,
+          lastDecisionSequence: 60,
+          independentBasis: [],
+          retainedBasis: [],
+          evidenceAvailability: 'available',
+          teachingEpochPin: scope.ref,
+          createdAt: BASE_NOW,
+          updatedAt: BASE_NOW,
+        })
+        // 60 decisions per owner * 18 owners = 1080 > 1024 (each record 60 <= MAX_DECISIONS_PER_RECORD = 64)
+        for (let d = 0; d < 60; d++) {
+          await ctx.db.insert('learnMasteryLadderDecisions', {
+            userId: owner,
+            ladderRecordId: recordId,
+            scopeKey: `dec-scope:${owner}`,
+            learningVoidId: scope.learningVoidId,
+            blueprintRevisionId: scope.blueprintRevisionId,
+            objectiveId: scope.objectiveId,
+            sequence: d + 1,
+            proofSequenceEpoch: 0,
+            decisionKind: 'non_qualifying_preserved',
+            rungBefore: 'practising',
+            rungAfter: 'practising',
+            liveReadinessAfter: false,
+            reasonCode: 'test_signal',
+            thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+            transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+            teachingEpochPin: scope.ref,
+            createdAt: BASE_NOW + d * 1_000,
+          })
+        }
+      }
+    })
+
+    LEARN_REPORT_APPROVALS.push({
+      tokenIdentifier: VIEWER.tokenIdentifier,
+      principalBindingVersion: 'binding.e8.dec.v1',
+      grantVersion: 'grant.e8.dec.v1',
+      cohortVersion: 'cohort.e8.dec.v1',
+      epoch: PHASE_E_EPOCH.ref.epochId,
+      protocolVersion: 'protocol.e8.dec.v1',
+      baselineSha: 'e'.repeat(40),
+      frozenAt: BASE_NOW - DAY_MS,
+      owners: decOwners,
+      replacementPolicy: { kind: 'secondary_only' },
+    })
+    const decGrantId = await t.run(ctx =>
+      ctx.db.insert('learnMeasurementReportViewerGrants', {
+        userId: VIEWER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: BASE_NOW,
+        cohortVersion: 'cohort.e8.dec.v1',
+        epoch: PHASE_E_EPOCH.ref.epochId,
+        principalBindingVersion: 'binding.e8.dec.v1',
+        grantVersion: 'grant.e8.dec.v1',
+        status: 'active',
+        grantedAt: BASE_NOW - 1_000,
+        expiresAt: t2Later + 30 * DAY_MS,
+      }),
+    )
+
+    const decOverflowRes = await t.withIdentity(VIEWER).query(api.learnV2MasteryLadderReports.getMasteryLadderReport, {
+      viewerGrantId: decGrantId,
+      cutoffUtcMs: t1Cutoff,
+    })
+    expect(decOverflowRes).toEqual({
+      version: LEARN_V2_MASTERY_LADDER_REPORT_VERSION,
+      status: 'unavailable',
+      reasonCodes: ['decision_inventory_overflow'],
+    })
   })
 })

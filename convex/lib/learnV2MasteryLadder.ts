@@ -22,7 +22,10 @@ import {
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { masteryScopeKey } from './learnV2MasteryScope'
-import { syncMasteryLadderAuditSlotAfterRecompute } from './learnV2MasteryLadderAudit'
+import {
+  invalidateExistingAuditSlotOnFailClosedRecompute,
+  syncMasteryLadderAuditSlotAfterRecompute,
+} from './learnV2MasteryLadderAudit'
 import type { LearnTeachingEpoch } from './learnV2TeachingEpochContract'
 import { getFrozenLearnTeachingEpoch } from './learnV2TeachingEpochRegistry'
 import {
@@ -1176,6 +1179,13 @@ export async function recomputeMasteryLadderRecord(
     }
 
     await markOwnerAndVoidHasMasteryLadderRecords(ctx, input.userId, authorities.learningVoid)
+    await invalidateExistingAuditSlotOnFailClosedRecompute(ctx, {
+      userId: input.userId,
+      scopeKey,
+      epochRef: authorities.epoch.ref,
+      reasonCode: overflowReason,
+      now,
+    })
 
     return {
       status: 'recomputed',
@@ -1255,6 +1265,13 @@ export async function recomputeMasteryLadderRecord(
     }
 
     await markOwnerAndVoidHasMasteryLadderRecords(ctx, input.userId, authorities.learningVoid)
+    await invalidateExistingAuditSlotOnFailClosedRecompute(ctx, {
+      userId: input.userId,
+      scopeKey,
+      epochRef: authorities.epoch.ref,
+      reasonCode: failClosedReason,
+      now,
+    })
 
     return {
       status: 'recomputed',

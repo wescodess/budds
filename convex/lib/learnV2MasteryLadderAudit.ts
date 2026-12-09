@@ -96,7 +96,7 @@ function extractOpportunityCaseId(
   return undefined
 }
 
-function extractScorerVersionFromResponse(
+export function extractScorerVersionFromResponse(
   response: Doc<'learnResponses'> | null | undefined,
   attempt: Doc<'masteryAttempts'> | null | undefined,
 ): string | undefined {
@@ -173,6 +173,45 @@ async function findExistingAuditSlotForScopeAndEpoch(
   return slots.find(slot => slot.epochId === epochId) ?? null
 }
 
+function isDelayedTestOnlyOpportunityPurpose(
+  purpose: Doc<'learnAssessmentOpportunities'>['purpose'],
+): boolean {
+  return (purpose.kind === 'retained_transfer' || purpose.kind === 'measurement_delayed')
+    && isLearnAssessmentTestOnly(purpose)
+}
+
+async function isValidatedCaseRow(
+  ctx: ReadDbCtx,
+  userId: string,
+  caseId: Id<'learnAssessmentCases'>,
+): Promise<boolean> {
+  const caseRow = await ctx.db.get(caseId)
+  return caseRow !== null
+    && caseRow.userId === userId
+    && (caseRow.identityValidationId !== undefined || caseRow.artifactIdentityValidationId !== undefined)
+}
+
+async function resolveOpportunityFamilyValidity(
+  ctx: ReadDbCtx,
+  userId: string,
+  opportunity: Doc<'learnAssessmentOpportunities'>,
+): Promise<'valid' | 'invalid'> {
+  if (opportunity.assessmentPins.kind !== 'measurement') {
+    return 'valid'
+  }
+  const family = await ctx.db.get(opportunity.assessmentPins.itemPins.familyId)
+  if (
+    !family
+    || family.userId !== userId
+    || family.evidenceStatus !== 'available'
+    || family.invalidatedAt !== undefined
+    || (family.status !== 'provisional_equivalent' && family.status !== 'empirically_supported')
+  ) {
+    return 'invalid'
+  }
+  return 'valid'
+}
+
 async function inspectPostIndependentInventory(
   ctx: ReadDbCtx,
   params: {
@@ -208,6 +247,50 @@ async function inspectPostIndependentInventory(
     }
   }
 
+  // Build seen-case exposure map up front so branches 1, 2, and 3 all reject previously exposed cases.
+  const rawExposures = await ctx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId_and_learningVoidId', q =>
+      q.eq('userId', params.userId).eq('learningVoidId', params.learningVoidId))
+    .order('desc')
+    .take(MAX_EXPOSURES_FOR_INVENTORY_READ + 1)
+
+  if (rawExposures.length > MAX_EXPOSURES_FOR_INVENTORY_READ) {
+    return {
+      plannedWindowOpenAtUtcMs: defaultOpenAt,
+      plannedWindowCloseAtUtcMs: defaultCloseAt,
+      status: 'missing_inventory',
+      familyValidityStatus: 'missing_inventory',
+      outcomeReasonCode: 'exposure_history_overflow',
+      linkedOpportunity: null,
+    }
+  }
+
+  const exposureOppIdsByCaseId = new Map<string, Set<string>>()
+  const allExposedCaseIds = new Set<string>(params.basisCaseIds)
+  for (const exposure of rawExposures) {
+    if (!exposure.caseId || exposure.status === 'requested_denied') continue
+    const caseKey = String(exposure.caseId)
+    allExposedCaseIds.add(caseKey)
+    const oppSet = exposureOppIdsByCaseId.get(caseKey) ?? new Set<string>()
+    oppSet.add(exposure.assessmentOpportunityId ? String(exposure.assessmentOpportunityId) : 'non_opportunity')
+    exposureOppIdsByCaseId.set(caseKey, oppSet)
+  }
+
+  const isCaseSeenOutsideOpportunity = (
+    caseId: Id<'learnAssessmentCases'>,
+    opportunityId: Id<'learnAssessmentOpportunities'>,
+  ): boolean => {
+    const caseKey = String(caseId)
+    if (params.basisCaseIds.has(caseKey)) return true
+    const oppSet = exposureOppIdsByCaseId.get(caseKey)
+    if (!oppSet) return false
+    const ownKey = String(opportunityId)
+    for (const seenOppKey of oppSet) {
+      if (seenOppKey !== ownKey) return true
+    }
+    return false
+  }
+
   // 1. Check explicitly provided planned opportunity if present.
   if (params.explicitOpportunityId) {
     const explicitOpp = await ctx.db.get(params.explicitOpportunityId)
@@ -218,27 +301,22 @@ async function inspectPostIndependentInventory(
       && explicitOpp.blueprintRevisionId === params.blueprintRevisionId
       && explicitOpp.objectiveId === params.objectiveId
       && explicitOpp.originalSlot !== false
-      && isLearnAssessmentTestOnly(explicitOpp.purpose)
+      && isDelayedTestOnlyOpportunityPurpose(explicitOpp.purpose)
       && explicitOpp.evidenceStatus === 'available'
       && explicitOpp.invalidatedAt === undefined
-      && explicitOpp.openAt > params.firstIndependentAttainedAtUtcMs
+      && explicitOpp.phase !== 'invalid'
+      && explicitOpp.phase !== 'cancelled'
+      && explicitOpp.phase !== 'abandoned'
+      && explicitOpp.openAt >= defaultOpenAt
       && explicitOpp.closeAt >= explicitOpp.openAt
     ) {
       const oppCaseId = extractOpportunityCaseId(explicitOpp)
-      if (oppCaseId && !params.basisCaseIds.has(String(oppCaseId))) {
-        let familyValidityStatus: 'valid' | 'invalid' | 'missing_inventory' = 'valid'
-        if (explicitOpp.assessmentPins.kind === 'measurement') {
-          const family = await ctx.db.get(explicitOpp.assessmentPins.itemPins.familyId)
-          if (
-            !family
-            || family.userId !== params.userId
-            || family.evidenceStatus !== 'available'
-            || family.invalidatedAt !== undefined
-            || (family.status !== 'provisional_equivalent' && family.status !== 'empirically_supported')
-          ) {
-            familyValidityStatus = 'invalid'
-          }
-        }
+      if (
+        oppCaseId
+        && !isCaseSeenOutsideOpportunity(oppCaseId, explicitOpp._id)
+        && await isValidatedCaseRow(ctx, params.userId, oppCaseId)
+      ) {
+        const familyValidityStatus = await resolveOpportunityFamilyValidity(ctx, params.userId, explicitOpp)
         return {
           firstCheckOpportunityId: explicitOpp._id,
           plannedWindowOpenAtUtcMs: explicitOpp.openAt,
@@ -262,7 +340,7 @@ async function inspectPostIndependentInventory(
       opp.blueprintRevisionId === params.blueprintRevisionId
       && opp.objectiveId === params.objectiveId
       && opp.originalSlot !== false
-      && opp.purpose.kind === 'retained_transfer'
+      && isDelayedTestOnlyOpportunityPurpose(opp.purpose)
       && opp.evidenceStatus === 'available'
       && opp.invalidatedAt === undefined
       && opp.phase !== 'invalid'
@@ -275,21 +353,15 @@ async function inspectPostIndependentInventory(
 
   for (const opp of candidateOpps) {
     const oppCaseId = extractOpportunityCaseId(opp)
-    if (!oppCaseId || params.basisCaseIds.has(String(oppCaseId))) continue
-    const caseRow = await ctx.db.get(oppCaseId)
-    if (
-      !caseRow
-      || caseRow.userId !== params.userId
-      || (caseRow.identityValidationId === undefined && caseRow.artifactIdentityValidationId === undefined)
-    ) {
-      continue
-    }
+    if (!oppCaseId || isCaseSeenOutsideOpportunity(oppCaseId, opp._id)) continue
+    if (!await isValidatedCaseRow(ctx, params.userId, oppCaseId)) continue
+    const familyValidityStatus = await resolveOpportunityFamilyValidity(ctx, params.userId, opp)
     return {
       firstCheckOpportunityId: opp._id,
       plannedWindowOpenAtUtcMs: opp.openAt,
       plannedWindowCloseAtUtcMs: opp.closeAt,
       status: 'planned',
-      familyValidityStatus: 'valid',
+      familyValidityStatus,
       linkedOpportunity: opp,
     }
   }
@@ -319,18 +391,6 @@ async function inspectPostIndependentInventory(
       }
     }
 
-    const usedCaseIds = new Set<string>(params.basisCaseIds)
-    const exposures = await ctx.db.query('learnAssessmentExposures')
-      .withIndex('by_userId_and_learningVoidId', q =>
-        q.eq('userId', params.userId).eq('learningVoidId', params.learningVoidId))
-      .order('desc')
-      .take(MAX_EXPOSURES_FOR_INVENTORY_READ)
-    for (const exposure of exposures) {
-      if (exposure.caseId && exposure.status !== 'requested_denied') {
-        usedCaseIds.add(String(exposure.caseId))
-      }
-    }
-
     let hasUnseenPublishedItem = false
     for (const family of validFamilies) {
       const items = await ctx.db.query('learnMeasurementItems')
@@ -343,7 +403,7 @@ async function inspectPostIndependentInventory(
         item.status === 'published'
         && item.evidenceStatus === 'available'
         && item.invalidatedAt === undefined
-        && !usedCaseIds.has(String(item.caseId)),
+        && !allExposedCaseIds.has(String(item.caseId)),
       )) {
         hasUnseenPublishedItem = true
         break
@@ -451,6 +511,384 @@ export type SyncMasteryLadderAuditSlotResult =
     readonly claimKind: 'first_independent'
   }
 
+function extractAttemptCaseId(
+  attempt: Doc<'masteryAttempts'> | null | undefined,
+): string | undefined {
+  if (!attempt || !('assessmentPins' in attempt) || !attempt.assessmentPins) return undefined
+  if (attempt.assessmentPins.kind === 'measurement') {
+    return String(attempt.assessmentPins.itemPins.caseId)
+  }
+  if (attempt.assessmentPins.kind === 'session_application') {
+    return String(attempt.assessmentPins.caseId)
+  }
+  return undefined
+}
+
+async function reconcileExistingAuditSlot(
+  ctx: WriteDbCtx,
+  existing: Doc<'learnMasteryLadderAuditSlots'>,
+  params: {
+    userId: string
+    contractV2?: LearnV2AssessmentContractV2
+    assessmentEvents: readonly MasteryLadderAssessmentResultEvent[]
+    eventByAttemptId: ReadonlyMap<string, MasteryLadderAssessmentResultEvent>
+    eventBySubmissionId: ReadonlyMap<string, MasteryLadderAssessmentResultEvent>
+    invalidatedAttemptSet: ReadonlySet<string>
+    invalidatedSubmissionSet: ReadonlySet<string>
+    excludedEventSet: ReadonlySet<string>
+    now: number
+    newlyPinned?: boolean
+  },
+): Promise<SyncMasteryLadderAuditSlotResult> {
+  const {
+    assessmentEvents,
+    eventByAttemptId,
+    eventBySubmissionId,
+    invalidatedAttemptSet,
+    invalidatedSubmissionSet,
+    excludedEventSet,
+  } = params
+
+  // 1. Check if any of the 3 pinned basis attempts was invalidated or is missing from replay (fail closed).
+  const basisInvalidated = existing.independentBasisAttemptIds.length !== LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses
+    || existing.independentBasisAttemptIds.some(attemptId => {
+      const key = String(attemptId)
+      if (invalidatedAttemptSet.has(key)) return true
+      const event = eventByAttemptId.get(key)
+      if (!event) return true
+      return event.evidenceInvalidated === true
+        || !event.verdictValid
+        || excludedEventSet.has(event.eventId)
+        || invalidatedSubmissionSet.has(event.submissionId)
+    })
+  if (basisInvalidated) {
+    if (existing.status !== 'invalidated') {
+      await ctx.db.patch(existing._id, {
+        status: 'invalidated',
+        outcomeReasonCode: 'independent_basis_invalidated',
+        updatedAt: params.now,
+      })
+      return {
+        status: 'updated',
+        auditSlotId: existing._id,
+        outcomeStatus: 'invalidated',
+        claimKind: 'first_independent',
+      }
+    }
+    return {
+      status: params.newlyPinned ? 'pinned' : 'already_pinned',
+      auditSlotId: existing._id,
+      outcomeStatus: 'invalidated',
+      claimKind: 'first_independent',
+    }
+  }
+
+  // 2. If already scored (checked_pass / checked_fail), ONLY allow transition to invalidated if its own outcome evidence was lost.
+  // Fail closed via ctx.db.get if the outcome replay event is absent.
+  // Subsequent revocations or reattainments NEVER overwrite the first-claim outcome.
+  if (existing.status === 'checked_pass' || existing.status === 'checked_fail') {
+    let outcomeInvalidated = (existing.outcomeSubmissionId !== undefined && invalidatedSubmissionSet.has(String(existing.outcomeSubmissionId)))
+      || (existing.outcomeAttemptId !== undefined && invalidatedAttemptSet.has(String(existing.outcomeAttemptId)))
+
+    if (!outcomeInvalidated) {
+      const event = existing.outcomeSubmissionId
+        ? eventBySubmissionId.get(String(existing.outcomeSubmissionId))
+        : existing.outcomeAttemptId
+          ? eventByAttemptId.get(String(existing.outcomeAttemptId))
+          : undefined
+      if (event) {
+        outcomeInvalidated = event.evidenceInvalidated === true
+          || !event.verdictValid
+          || excludedEventSet.has(event.eventId)
+      }
+      else if (existing.outcomeSubmissionId !== undefined || existing.outcomeAttemptId !== undefined) {
+        if (existing.outcomeSubmissionId !== undefined) {
+          const storedSubmission = await ctx.db.get(existing.outcomeSubmissionId)
+          if (
+            !storedSubmission
+            || storedSubmission.userId !== params.userId
+            || storedSubmission.evidenceStatus !== 'available'
+            || storedSubmission.invalidatedAt !== undefined
+            || storedSubmission.currentEligibility !== 'eligible'
+          ) {
+            outcomeInvalidated = true
+          }
+        }
+        if (!outcomeInvalidated && existing.outcomeAttemptId !== undefined) {
+          const storedAttempt = await ctx.db.get(existing.outcomeAttemptId)
+          if (!storedAttempt || storedAttempt.userId !== params.userId) {
+            outcomeInvalidated = true
+          }
+        }
+      }
+      else {
+        outcomeInvalidated = true
+      }
+    }
+
+    if (outcomeInvalidated) {
+      await ctx.db.patch(existing._id, {
+        status: 'invalidated',
+        outcomeReasonCode: 'outcome_evidence_invalidated',
+        updatedAt: params.now,
+      })
+      return {
+        status: 'updated',
+        auditSlotId: existing._id,
+        outcomeStatus: 'invalidated',
+        claimKind: 'first_independent',
+      }
+    }
+    return {
+      status: params.newlyPinned ? 'pinned' : 'already_pinned',
+      auditSlotId: existing._id,
+      outcomeStatus: toMasteryLadderAuditOutcomeStatus(existing.status),
+      claimKind: 'first_independent',
+    }
+  }
+
+  // 3. Terminal non-scored dispositions are immutable.
+  if (
+    existing.status === 'missing_inventory'
+    || existing.status === 'expired_unchecked'
+    || existing.status === 'invalidated'
+  ) {
+    return {
+      status: params.newlyPinned ? 'pinned' : 'already_pinned',
+      auditSlotId: existing._id,
+      outcomeStatus: toMasteryLadderAuditOutcomeStatus(existing.status),
+      claimKind: 'first_independent',
+    }
+  }
+
+  // 4. Slot is still 'planned': look for the matching post-Independent delayed check outcome.
+  const basisAttemptSet = new Set(existing.independentBasisAttemptIds.map(String))
+  const candidateEvents = assessmentEvents
+    .filter(event => {
+      if ((event.origin ?? 'phase_e') !== 'phase_e') return false
+      if (event.inScope === false) return false
+      if (event.attemptId !== undefined && basisAttemptSet.has(event.attemptId)) return false
+      if (existing.firstCheckOpportunityId !== undefined) {
+        return event.assessmentOpportunityId === String(existing.firstCheckOpportunityId)
+      }
+      return event.separatelyDeliveredTestOnly === true
+        && DELAYED_AUDIT_ASSESSMENT_KINDS.has(event.assessmentKind)
+        && event.acceptedAtUtcMs > existing.firstIndependentAttainedAtUtcMs
+        && event.acceptedAtUtcMs >= existing.plannedWindowOpenAtUtcMs
+        && event.acceptedAtUtcMs <= existing.plannedWindowCloseAtUtcMs
+    })
+    .sort((left, right) => left.acceptedAtUtcMs - right.acceptedAtUtcMs || left.sequence - right.sequence)
+
+  const matchingEvent = candidateEvents[0]
+  if (matchingEvent) {
+    if (matchingEvent.scoringStatus === 'pending') {
+      return {
+        status: params.newlyPinned ? 'pinned' : 'already_pinned',
+        auditSlotId: existing._id,
+        outcomeStatus: 'pending',
+        claimKind: 'first_independent',
+      }
+    }
+
+    const outcomeSubmissionId = matchingEvent.submissionId as Id<'learnResponses'>
+    const outcomeAttemptId = matchingEvent.attemptId as Id<'masteryAttempts'> | undefined
+    const linkedOpportunityId = existing.firstCheckOpportunityId
+      ?? (matchingEvent.assessmentOpportunityId as Id<'learnAssessmentOpportunities'> | undefined)
+
+    if (matchingEvent.scoringStatus === 'failed') {
+      await ctx.db.patch(existing._id, {
+        status: 'invalidated',
+        outcomeSubmissionId,
+        ...(outcomeAttemptId ? { outcomeAttemptId } : {}),
+        ...(linkedOpportunityId ? { firstCheckOpportunityId: linkedOpportunityId } : {}),
+        outcomeReasonCode: 'scoring_failed',
+        updatedAt: params.now,
+      })
+      return {
+        status: 'updated',
+        auditSlotId: existing._id,
+        outcomeStatus: 'invalidated',
+        claimKind: 'first_independent',
+      }
+    }
+
+    // Collect every case already seen on the 3 pinned basis attempts or any preceding assessment event.
+    const seenCaseIds = new Set<string>()
+    for (const basisAttemptId of existing.independentBasisAttemptIds) {
+      const basisEvent = eventByAttemptId.get(String(basisAttemptId))
+      if (basisEvent) {
+        seenCaseIds.add(basisEvent.caseId)
+      }
+      else {
+        const storedAttempt = await ctx.db.get(basisAttemptId)
+        const storedCaseId = extractAttemptCaseId(storedAttempt)
+        if (storedCaseId) seenCaseIds.add(storedCaseId)
+      }
+    }
+    for (const priorEvent of assessmentEvents) {
+      if (priorEvent.eventId === matchingEvent.eventId) continue
+      const isPrior = priorEvent.acceptedAtUtcMs < matchingEvent.acceptedAtUtcMs
+        || (priorEvent.acceptedAtUtcMs === matchingEvent.acceptedAtUtcMs && priorEvent.sequence < matchingEvent.sequence)
+      if (isPrior) {
+        seenCaseIds.add(priorEvent.caseId)
+      }
+    }
+
+    const inPlannedWindow = matchingEvent.acceptedAtUtcMs > existing.firstIndependentAttainedAtUtcMs
+      && matchingEvent.acceptedAtUtcMs >= existing.plannedWindowOpenAtUtcMs
+      && matchingEvent.acceptedAtUtcMs <= existing.plannedWindowCloseAtUtcMs
+    const isDelayedTestOnly = matchingEvent.separatelyDeliveredTestOnly === true
+      && DELAYED_AUDIT_ASSESSMENT_KINDS.has(matchingEvent.assessmentKind)
+    const caseIsUnseen = !seenCaseIds.has(matchingEvent.caseId) && matchingEvent.caseNovelty === 'unseen'
+
+    const eventValid = matchingEvent.evidenceInvalidated !== true
+      && matchingEvent.verdictValid === true
+      && matchingEvent.t0Backed === true
+      && matchingEvent.assistance === 'unassisted'
+      && caseIsUnseen
+      && inPlannedWindow
+      && isDelayedTestOnly
+      && !excludedEventSet.has(matchingEvent.eventId)
+      && !invalidatedSubmissionSet.has(matchingEvent.submissionId)
+      && (matchingEvent.attemptId === undefined || !invalidatedAttemptSet.has(matchingEvent.attemptId))
+
+    if (!eventValid) {
+      const invalidReason = !caseIsUnseen
+        ? 'delayed_check_seen_case'
+        : !inPlannedWindow
+            ? 'delayed_check_outside_window'
+            : !isDelayedTestOnly
+                ? 'delayed_check_not_test_only'
+                : 'delayed_check_invalidated'
+      await ctx.db.patch(existing._id, {
+        status: 'invalidated',
+        outcomeSubmissionId,
+        ...(outcomeAttemptId ? { outcomeAttemptId } : {}),
+        ...(linkedOpportunityId ? { firstCheckOpportunityId: linkedOpportunityId } : {}),
+        outcomeReasonCode: invalidReason,
+        updatedAt: params.now,
+      })
+      return {
+        status: 'updated',
+        auditSlotId: existing._id,
+        outcomeStatus: 'invalidated',
+        claimKind: 'first_independent',
+      }
+    }
+
+    const verdict = evaluateDelayedAuditEventOutcome(matchingEvent, params.contractV2)
+    const [responseDoc, attemptDoc] = await Promise.all([
+      ctx.db.get(outcomeSubmissionId),
+      outcomeAttemptId ? ctx.db.get(outcomeAttemptId) : Promise.resolve(null),
+    ])
+    const scorerVersion = extractScorerVersionFromResponse(responseDoc, attemptDoc) ?? existing.scorerVersion
+
+    if (!verdict.ok) {
+      await ctx.db.patch(existing._id, {
+        status: 'invalidated',
+        outcomeSubmissionId,
+        ...(outcomeAttemptId ? { outcomeAttemptId } : {}),
+        ...(linkedOpportunityId ? { firstCheckOpportunityId: linkedOpportunityId } : {}),
+        ...(scorerVersion ? { scorerVersion } : {}),
+        outcomeReasonCode: verdict.reasonCode,
+        updatedAt: params.now,
+      })
+      return {
+        status: 'updated',
+        auditSlotId: existing._id,
+        outcomeStatus: 'invalidated',
+        claimKind: 'first_independent',
+      }
+    }
+
+    const nextStatus: LearnMasteryLadderAuditStatus = verdict.passed ? 'checked_pass' : 'checked_fail'
+    await ctx.db.patch(existing._id, {
+      status: nextStatus,
+      outcomeSubmissionId,
+      ...(outcomeAttemptId ? { outcomeAttemptId } : {}),
+      ...(linkedOpportunityId ? { firstCheckOpportunityId: linkedOpportunityId } : {}),
+      ...(scorerVersion ? { scorerVersion } : {}),
+      outcomeReasonCode: verdict.reasonCode,
+      updatedAt: params.now,
+    })
+    return {
+      status: 'updated',
+      auditSlotId: existing._id,
+      outcomeStatus: toMasteryLadderAuditOutcomeStatus(nextStatus),
+      claimKind: 'first_independent',
+    }
+  }
+
+  // No matching delayed check event: expire if past planned window close.
+  if (params.now > existing.plannedWindowCloseAtUtcMs) {
+    await ctx.db.patch(existing._id, {
+      status: 'expired_unchecked',
+      outcomeReasonCode: 'window_expired_unchecked',
+      updatedAt: params.now,
+    })
+    return {
+      status: 'updated',
+      auditSlotId: existing._id,
+      outcomeStatus: 'unchecked_expired',
+      claimKind: 'first_independent',
+    }
+  }
+
+  return {
+    status: params.newlyPinned ? 'pinned' : 'already_pinned',
+    auditSlotId: existing._id,
+    outcomeStatus: 'pending',
+    claimKind: 'first_independent',
+  }
+}
+
+export async function invalidateExistingAuditSlotOnFailClosedRecompute(
+  ctx: WriteDbCtx,
+  params: {
+    userId: string
+    scopeKey: string
+    epochRef: StoredLearnTeachingExecutionRef
+    reasonCode: string
+    now: number
+  },
+): Promise<SyncMasteryLadderAuditSlotResult> {
+  if (!HAS_PHASE_E_CAPABILITIES || !LEARN_PHASE_E_CAPABILITIES.masteryLadder) {
+    return { status: 'disabled' }
+  }
+  const epochCheck = isApprovedPhaseEMasteryLadderEpoch([params.epochRef])
+  if (!epochCheck.active) {
+    return { status: 'inactive_epoch' }
+  }
+  const existing = await findExistingAuditSlotForScopeAndEpoch(
+    ctx,
+    params.userId,
+    params.scopeKey,
+    epochCheck.ref.epochId,
+  )
+  if (!existing) {
+    return { status: 'noop' }
+  }
+  if (existing.status !== 'invalidated') {
+    await ctx.db.patch(existing._id, {
+      status: 'invalidated',
+      outcomeReasonCode: params.reasonCode,
+      updatedAt: params.now,
+    })
+    return {
+      status: 'updated',
+      auditSlotId: existing._id,
+      outcomeStatus: 'invalidated',
+      claimKind: 'first_independent',
+    }
+  }
+  return {
+    status: 'already_pinned',
+    auditSlotId: existing._id,
+    outcomeStatus: 'invalidated',
+    claimKind: 'first_independent',
+  }
+}
+
 export async function syncMasteryLadderAuditSlotAfterRecompute(
   ctx: WriteDbCtx,
   params: {
@@ -501,247 +939,69 @@ export async function syncMasteryLadderAuditSlotAfterRecompute(
 
   // Case A: First-Independent audit slot already pinned — preserve immutability and update outcome only when appropriate.
   if (existing) {
-    // 1. Check if any of the 3 pinned basis attempts was invalidated.
-    const basisInvalidated = existing.independentBasisAttemptIds.length !== LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses
-      || existing.independentBasisAttemptIds.some(attemptId => {
-        const key = String(attemptId)
-        if (invalidatedAttemptSet.has(key)) return true
-        const event = eventByAttemptId.get(key)
-        if (!event) return false
-        return event.evidenceInvalidated === true
-          || !event.verdictValid
-          || excludedEventSet.has(event.eventId)
-          || invalidatedSubmissionSet.has(event.submissionId)
-      })
-    if (basisInvalidated) {
-      if (existing.status !== 'invalidated') {
-        await ctx.db.patch(existing._id, {
-          status: 'invalidated',
-          outcomeReasonCode: 'independent_basis_invalidated',
-          updatedAt: params.now,
-        })
-        return {
-          status: 'updated',
-          auditSlotId: existing._id,
-          outcomeStatus: 'invalidated',
-          claimKind: 'first_independent',
-        }
-      }
-      return {
-        status: 'already_pinned',
-        auditSlotId: existing._id,
-        outcomeStatus: 'invalidated',
-        claimKind: 'first_independent',
-      }
-    }
-
-    // 2. If already scored (checked_pass / checked_fail), ONLY allow transition to invalidated if its own outcome evidence was lost.
-    // Subsequent revocations or reattainments NEVER overwrite the first-claim outcome.
-    if (existing.status === 'checked_pass' || existing.status === 'checked_fail') {
-      const outcomeInvalidated = (existing.outcomeSubmissionId !== undefined && invalidatedSubmissionSet.has(String(existing.outcomeSubmissionId)))
-        || (existing.outcomeAttemptId !== undefined && invalidatedAttemptSet.has(String(existing.outcomeAttemptId)))
-        || (() => {
-          const event = existing.outcomeSubmissionId
-            ? eventBySubmissionId.get(String(existing.outcomeSubmissionId))
-            : existing.outcomeAttemptId
-              ? eventByAttemptId.get(String(existing.outcomeAttemptId))
-              : undefined
-          if (!event) return false
-          return event.evidenceInvalidated === true || !event.verdictValid || excludedEventSet.has(event.eventId)
-        })()
-      if (outcomeInvalidated) {
-        await ctx.db.patch(existing._id, {
-          status: 'invalidated',
-          outcomeReasonCode: 'outcome_evidence_invalidated',
-          updatedAt: params.now,
-        })
-        return {
-          status: 'updated',
-          auditSlotId: existing._id,
-          outcomeStatus: 'invalidated',
-          claimKind: 'first_independent',
-        }
-      }
-      return {
-        status: 'already_pinned',
-        auditSlotId: existing._id,
-        outcomeStatus: toMasteryLadderAuditOutcomeStatus(existing.status),
-        claimKind: 'first_independent',
-      }
-    }
-
-    // 3. Terminal non-scored dispositions are immutable.
-    if (
-      existing.status === 'missing_inventory'
-      || existing.status === 'expired_unchecked'
-      || existing.status === 'invalidated'
-    ) {
-      return {
-        status: 'already_pinned',
-        auditSlotId: existing._id,
-        outcomeStatus: toMasteryLadderAuditOutcomeStatus(existing.status),
-        claimKind: 'first_independent',
-      }
-    }
-
-    // 4. Slot is still 'planned': look for the matching post-Independent delayed check outcome.
-    const basisAttemptSet = new Set(existing.independentBasisAttemptIds.map(String))
-    const candidateEvents = assessmentEvents
-      .filter(event => {
-        if ((event.origin ?? 'phase_e') !== 'phase_e') return false
-        if (event.inScope === false) return false
-        if (event.attemptId !== undefined && basisAttemptSet.has(event.attemptId)) return false
-        if (existing.firstCheckOpportunityId !== undefined) {
-          return event.assessmentOpportunityId === String(existing.firstCheckOpportunityId)
-        }
-        return event.separatelyDeliveredTestOnly === true
-          && DELAYED_AUDIT_ASSESSMENT_KINDS.has(event.assessmentKind)
-          && event.acceptedAtUtcMs > existing.firstIndependentAttainedAtUtcMs
-          && event.acceptedAtUtcMs >= existing.plannedWindowOpenAtUtcMs
-          && event.acceptedAtUtcMs <= existing.plannedWindowCloseAtUtcMs
-      })
-      .sort((left, right) => left.acceptedAtUtcMs - right.acceptedAtUtcMs || left.sequence - right.sequence)
-
-    const matchingEvent = candidateEvents[0]
-    if (matchingEvent) {
-      if (matchingEvent.scoringStatus === 'pending') {
-        return {
-          status: 'already_pinned',
-          auditSlotId: existing._id,
-          outcomeStatus: 'pending',
-          claimKind: 'first_independent',
-        }
-      }
-
-      const outcomeSubmissionId = matchingEvent.submissionId as Id<'learnResponses'>
-      const outcomeAttemptId = matchingEvent.attemptId as Id<'masteryAttempts'> | undefined
-      const linkedOpportunityId = existing.firstCheckOpportunityId
-        ?? (matchingEvent.assessmentOpportunityId as Id<'learnAssessmentOpportunities'> | undefined)
-
-      if (matchingEvent.scoringStatus === 'failed') {
-        await ctx.db.patch(existing._id, {
-          status: 'invalidated',
-          outcomeSubmissionId,
-          ...(outcomeAttemptId ? { outcomeAttemptId } : {}),
-          ...(linkedOpportunityId ? { firstCheckOpportunityId: linkedOpportunityId } : {}),
-          outcomeReasonCode: 'scoring_failed',
-          updatedAt: params.now,
-        })
-        return {
-          status: 'updated',
-          auditSlotId: existing._id,
-          outcomeStatus: 'invalidated',
-          claimKind: 'first_independent',
-        }
-      }
-
-      const eventValid = matchingEvent.evidenceInvalidated !== true
-        && matchingEvent.verdictValid === true
-        && matchingEvent.t0Backed === true
-        && matchingEvent.assistance === 'unassisted'
-        && matchingEvent.caseNovelty === 'unseen'
-        && !excludedEventSet.has(matchingEvent.eventId)
-        && !invalidatedSubmissionSet.has(matchingEvent.submissionId)
-        && (matchingEvent.attemptId === undefined || !invalidatedAttemptSet.has(matchingEvent.attemptId))
-
-      if (!eventValid) {
-        await ctx.db.patch(existing._id, {
-          status: 'invalidated',
-          outcomeSubmissionId,
-          ...(outcomeAttemptId ? { outcomeAttemptId } : {}),
-          ...(linkedOpportunityId ? { firstCheckOpportunityId: linkedOpportunityId } : {}),
-          outcomeReasonCode: 'delayed_check_invalidated',
-          updatedAt: params.now,
-        })
-        return {
-          status: 'updated',
-          auditSlotId: existing._id,
-          outcomeStatus: 'invalidated',
-          claimKind: 'first_independent',
-        }
-      }
-
-      const verdict = evaluateDelayedAuditEventOutcome(matchingEvent, params.contractV2)
-      const [responseDoc, attemptDoc] = await Promise.all([
-        ctx.db.get(outcomeSubmissionId),
-        outcomeAttemptId ? ctx.db.get(outcomeAttemptId) : Promise.resolve(null),
-      ])
-      const scorerVersion = extractScorerVersionFromResponse(responseDoc, attemptDoc) ?? existing.scorerVersion
-
-      if (!verdict.ok) {
-        await ctx.db.patch(existing._id, {
-          status: 'invalidated',
-          outcomeSubmissionId,
-          ...(outcomeAttemptId ? { outcomeAttemptId } : {}),
-          ...(linkedOpportunityId ? { firstCheckOpportunityId: linkedOpportunityId } : {}),
-          ...(scorerVersion ? { scorerVersion } : {}),
-          outcomeReasonCode: verdict.reasonCode,
-          updatedAt: params.now,
-        })
-        return {
-          status: 'updated',
-          auditSlotId: existing._id,
-          outcomeStatus: 'invalidated',
-          claimKind: 'first_independent',
-        }
-      }
-
-      const nextStatus: LearnMasteryLadderAuditStatus = verdict.passed ? 'checked_pass' : 'checked_fail'
-      await ctx.db.patch(existing._id, {
-        status: nextStatus,
-        outcomeSubmissionId,
-        ...(outcomeAttemptId ? { outcomeAttemptId } : {}),
-        ...(linkedOpportunityId ? { firstCheckOpportunityId: linkedOpportunityId } : {}),
-        ...(scorerVersion ? { scorerVersion } : {}),
-        outcomeReasonCode: verdict.reasonCode,
-        updatedAt: params.now,
-      })
-      return {
-        status: 'updated',
-        auditSlotId: existing._id,
-        outcomeStatus: toMasteryLadderAuditOutcomeStatus(nextStatus),
-        claimKind: 'first_independent',
-      }
-    }
-
-    // No matching delayed check event: expire if past planned window close.
-    if (params.now > existing.plannedWindowCloseAtUtcMs) {
-      await ctx.db.patch(existing._id, {
-        status: 'expired_unchecked',
-        outcomeReasonCode: 'window_expired_unchecked',
-        updatedAt: params.now,
-      })
-      return {
-        status: 'updated',
-        auditSlotId: existing._id,
-        outcomeStatus: 'unchecked_expired',
-        claimKind: 'first_independent',
-      }
-    }
-
-    return {
-      status: 'already_pinned',
-      auditSlotId: existing._id,
-      outcomeStatus: 'pending',
-      claimKind: 'first_independent',
-    }
+    return await reconcileExistingAuditSlot(ctx, existing, {
+      userId: params.userId,
+      contractV2: params.contractV2,
+      assessmentEvents,
+      eventByAttemptId,
+      eventBySubmissionId,
+      invalidatedAttemptSet,
+      invalidatedSubmissionSet,
+      excludedEventSet,
+      now: params.now,
+    })
   }
 
-  // Case B: No audit slot exists yet — pin ONLY for the first Phase E Independent attainment (proofSequenceEpoch === 0).
-  if (params.evaluation.proofSequenceEpoch > 0) {
-    return { status: 'reattainment_excluded', claimKind: 'reattainment' }
-  }
+  // Case B: No audit slot exists yet — detect epoch-0 first-Independent attainment even if the
+  // same replay later transitioned past `independent` (to `retained` at epoch 0 or `needs_review` at epoch >= 1).
+  let basisAttemptIds: Id<'masteryAttempts'>[] = []
+  let basisSubmissionIds: Id<'learnResponses'>[] = []
+  let basisCaseIds = new Set<string>()
+  let firstIndependentAttainedAtUtcMs: number | undefined
+
+  const firstAttainedDecision = params.evaluation.decisions.find(
+    decision => decision.decisionKind === 'independent_attained' && decision.proofSequenceEpoch === 0,
+  )
+
   if (
-    params.evaluation.rung !== 'independent'
-    || params.evaluation.independentBasis.length !== LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses
-    || params.evaluation.independentAttainedAtUtcMs === undefined
+    params.evaluation.proofSequenceEpoch === 0
+    && params.evaluation.independentBasis.length === LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses
+    && params.evaluation.independentAttainedAtUtcMs !== undefined
   ) {
+    basisAttemptIds = params.evaluation.independentBasis.map(entry => entry.attemptId as Id<'masteryAttempts'>)
+    basisSubmissionIds = params.evaluation.independentBasis.map(entry => entry.submissionId as Id<'learnResponses'>)
+    basisCaseIds = new Set(params.evaluation.independentBasis.map(entry => entry.caseId))
+    firstIndependentAttainedAtUtcMs = params.evaluation.independentAttainedAtUtcMs
+  }
+  else if (firstAttainedDecision) {
+    const epoch0PassDecisions = params.evaluation.decisions.filter(
+      decision => decision.proofSequenceEpoch === 0
+        && (decision.decisionKind === 'independent_pass_recorded' || decision.decisionKind === 'independent_attained'),
+    )
+    const basisDecisions = epoch0PassDecisions.slice(0, LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses)
+    if (
+      basisDecisions.length === LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses
+      && basisDecisions[2]?.decisionKind === 'independent_attained'
+      && basisDecisions.every(
+        decision => decision.attemptId !== undefined
+          && decision.submissionId !== undefined
+          && decision.caseId !== undefined
+          && decision.acceptedAtUtcMs !== undefined,
+      )
+    ) {
+      basisAttemptIds = basisDecisions.map(decision => decision.attemptId! as Id<'masteryAttempts'>)
+      basisSubmissionIds = basisDecisions.map(decision => decision.submissionId! as Id<'learnResponses'>)
+      basisCaseIds = new Set(basisDecisions.map(decision => decision.caseId!))
+      firstIndependentAttainedAtUtcMs = firstAttainedDecision.acceptedAtUtcMs
+    }
+  }
+
+  if (firstIndependentAttainedAtUtcMs === undefined) {
+    if (params.evaluation.proofSequenceEpoch > 0) {
+      return { status: 'reattainment_excluded', claimKind: 'reattainment' }
+    }
     return { status: 'noop' }
   }
-
-  const basisAttemptIds = params.evaluation.independentBasis.map(entry => entry.attemptId as Id<'masteryAttempts'>)
-  const basisSubmissionIds = params.evaluation.independentBasis.map(entry => entry.submissionId as Id<'learnResponses'>)
-  const basisCaseIds = new Set(params.evaluation.independentBasis.map(entry => entry.caseId))
 
   if (
     new Set(basisAttemptIds.map(String)).size !== LEARN_V2_MASTERY_LADDER_LIMITS.independentRequiredPasses
@@ -761,7 +1021,7 @@ export async function syncMasteryLadderAuditSlotAfterRecompute(
       learningVoidId: params.learningVoidId,
       blueprintRevisionId: params.blueprintRevisionId,
       objectiveId: params.objectiveId,
-      firstIndependentAttainedAtUtcMs: params.evaluation.independentAttainedAtUtcMs,
+      firstIndependentAttainedAtUtcMs,
       basisCaseIds,
     }),
     computeAssessmentDemandDigest(params.objective, params.contractV2),
@@ -783,7 +1043,7 @@ export async function syncMasteryLadderAuditSlotAfterRecompute(
     metricVersion: LEARN_V2_FALSE_READINESS_METRIC_VERSION,
     thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
     transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
-    firstIndependentAttainedAtUtcMs: params.evaluation.independentAttainedAtUtcMs,
+    firstIndependentAttainedAtUtcMs,
     independentBasisAttemptIds: basisAttemptIds,
     ...(inventory.firstCheckOpportunityId ? { firstCheckOpportunityId: inventory.firstCheckOpportunityId } : {}),
     plannedWindowOpenAtUtcMs: inventory.plannedWindowOpenAtUtcMs,
@@ -798,12 +1058,19 @@ export async function syncMasteryLadderAuditSlotAfterRecompute(
     updatedAt: params.now,
   })
 
-  return {
-    status: 'pinned',
-    auditSlotId,
-    outcomeStatus: toMasteryLadderAuditOutcomeStatus(inventory.status),
-    claimKind: 'first_independent',
-  }
+  const newlyPinnedSlot = (await ctx.db.get(auditSlotId))!
+  return await reconcileExistingAuditSlot(ctx, newlyPinnedSlot, {
+    userId: params.userId,
+    contractV2: params.contractV2,
+    assessmentEvents,
+    eventByAttemptId,
+    eventBySubmissionId,
+    invalidatedAttemptSet,
+    invalidatedSubmissionSet,
+    excludedEventSet,
+    now: params.now,
+    newlyPinned: true,
+  })
 }
 
 export type PinFirstIndependentAuditSlotInput = Readonly<{

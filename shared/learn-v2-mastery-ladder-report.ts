@@ -429,6 +429,9 @@ function computeFalseReadinessCell(
   const uncheckedRows = resolvedSlots.filter(
     row => row.effectiveOutcome !== 'passed' && row.effectiveOutcome !== 'failed',
   )
+  const missingInventoryRows = resolvedSlots.filter(row => row.effectiveOutcome === 'missing_inventory')
+  const expiredUncheckedRows = resolvedSlots.filter(row => row.effectiveOutcome === 'unchecked_expired')
+  const invalidatedRows = resolvedSlots.filter(row => row.effectiveOutcome === 'invalidated')
 
   const eligibleLearners = distinctLearnerCount(resolvedSlots.map(row => row.slot))
   const checkedLearners = distinctLearnerCount(checkedRows.map(row => row.slot))
@@ -442,32 +445,16 @@ function computeFalseReadinessCell(
     return buildSuppressedCell()
   }
 
-  const eligibleCount = resolvedSlots.length
-  let passedCount = 0
-  let observedFailures = 0
-  let missingInventoryCount = 0
-  let expiredUncheckedCount = 0
-  let invalidatedCount = 0
+  const subBucketsSafe = isLearnerSetPublishable(distinctLearnerCount(missingInventoryRows.map(row => row.slot)))
+    && isLearnerSetPublishable(distinctLearnerCount(expiredUncheckedRows.map(row => row.slot)))
+    && isLearnerSetPublishable(distinctLearnerCount(invalidatedRows.map(row => row.slot)))
 
-  for (const row of resolvedSlots) {
-    switch (row.effectiveOutcome) {
-      case 'passed':
-        passedCount += 1
-        break
-      case 'failed':
-        observedFailures += 1
-        break
-      case 'missing_inventory':
-        missingInventoryCount += 1
-        break
-      case 'unchecked_expired':
-        expiredUncheckedCount += 1
-        break
-      case 'invalidated':
-        invalidatedCount += 1
-        break
-    }
-  }
+  const eligibleCount = resolvedSlots.length
+  const passedCount = checkedRows.filter(row => row.effectiveOutcome === 'passed').length
+  const observedFailures = checkedRows.filter(row => row.effectiveOutcome === 'failed').length
+  const missingInventoryCount = missingInventoryRows.length
+  const expiredUncheckedCount = expiredUncheckedRows.length
+  const invalidatedCount = invalidatedRows.length
 
   const checkedCount = passedCount + observedFailures
   const uncheckedCount = eligibleCount - checkedCount
@@ -488,9 +475,15 @@ function computeFalseReadinessCell(
   const reasonCodes: string[] = []
   if (checkedCount === 0) reasonCodes.push('no_checked_outcomes')
   if (insufficientCoverage) reasonCodes.push('insufficient_coverage')
-  if (missingInventoryCount > 0) reasonCodes.push('missing_inventory_present')
-  if (expiredUncheckedCount > 0) reasonCodes.push('expired_unchecked_present')
-  if (invalidatedCount > 0) reasonCodes.push('invalidated_outcomes_present')
+  if (subBucketsSafe) {
+    if (missingInventoryCount > 0) reasonCodes.push('missing_inventory_present')
+    if (expiredUncheckedCount > 0) reasonCodes.push('expired_unchecked_present')
+    if (invalidatedCount > 0) reasonCodes.push('invalidated_outcomes_present')
+  }
+  else {
+    if (missingOrInvalidCount > 0) reasonCodes.push('missing_or_invalid_outcomes_present')
+    reasonCodes.push(LEARN_REPORT_INSUFFICIENT_LEARNERS)
+  }
   reasonCodes.sort(compareStringsBinary)
 
   const status: MasteryLadderReportCellStatus = checkedCount === 0
@@ -516,9 +509,9 @@ function computeFalseReadinessCell(
     observedFailures,
     uncheckedCount,
     missingOrInvalidCount,
-    missingInventoryCount,
-    expiredUncheckedCount,
-    invalidatedCount,
+    missingInventoryCount: subBucketsSafe ? missingInventoryCount : null,
+    expiredUncheckedCount: subBucketsSafe ? expiredUncheckedCount : null,
+    invalidatedCount: subBucketsSafe ? invalidatedCount : null,
     observedRate,
     coverage,
     manskiBounds,
@@ -532,6 +525,12 @@ function buildStratificationPartition(
   extractKey: (slot: MasteryLadderAuditSlotInput) => string,
   overallSuppressed: boolean,
 ): readonly MasteryLadderStratifiedEntry[] {
+  // Never emit stratum keys when overall is suppressed so small cohorts (1-4 learners)
+  // cannot leak their flow, scorer, policy, or demand via key presence.
+  if (overallSuppressed) {
+    return Object.freeze([])
+  }
+
   const grouped = new Map<string, ResolvedSlot[]>()
   for (const row of resolvedSlots) {
     const key = extractKey(row.slot)
@@ -547,17 +546,18 @@ function buildStratificationPartition(
   }))
 
   // Complementary small-cell disclosure protection:
-  // If any non-empty stratum in this partition is suppressed (or overall is suppressed),
-  // suppress every stratum in this partition so a suppressed small cell cannot be
-  // recovered by subtracting published strata from the overall total.
-  const partitionHasUnsafeStratum = overallSuppressed || rawEntries.some(entry => entry.cell.suppressed)
+  // If any non-empty stratum in this partition is suppressed, omit the entire partition
+  // so neither counts nor small-cell key presence can be recovered or differenced from overall.
+  if (rawEntries.some(entry => entry.cell.suppressed)) {
+    return Object.freeze([])
+  }
 
   return Object.freeze(rawEntries.map(entry => Object.freeze({
     dimension,
     key: entry.key,
     causalComparisonSupported: false as const,
     observationalOnly: true as const,
-    cell: partitionHasUnsafeStratum ? buildSuppressedCell() : entry.cell,
+    cell: entry.cell,
   })))
 }
 
@@ -580,27 +580,32 @@ function summarizeNumericSeries(values: readonly number[]): MasteryLadderNumeric
 
 function computeProgressionSummary(
   progressionRecords: readonly MasteryLadderProgressionInput[],
+  maturedFirstClaims: readonly MasteryLadderAuditSlotInput[],
   notYetMaturedSlots: readonly MasteryLadderAuditSlotInput[],
+  overallSuppressed: boolean,
 ): MasteryLadderProgressionSummary {
   const notYetMaturedLearners = distinctLearnerCount(notYetMaturedSlots)
   const notYetMaturedSafe = isLearnerSetPublishable(notYetMaturedLearners)
+  const maturedFirstClaimSafe = isLearnerSetPublishable(distinctLearnerCount(maturedFirstClaims))
+    && !(overallSuppressed && maturedFirstClaims.length > 0)
 
   if (progressionRecords.length === 0) {
+    const emptySafe = notYetMaturedSafe && maturedFirstClaimSafe
     return Object.freeze({
       publicationPolicyVersion: LEARN_REPORT_PUBLICATION_POLICY_VERSION,
       causalComparisonSupported: false,
       observationalOnly: true,
-      suppressed: !notYetMaturedSafe,
-      distinctLearners: notYetMaturedSafe ? 0 : null,
-      trackedCapabilityCount: notYetMaturedSafe ? 0 : null,
-      attainedIndependentCount: notYetMaturedSafe ? 0 : null,
-      attritionToAwardCount: notYetMaturedSafe ? 0 : null,
+      suppressed: !emptySafe,
+      distinctLearners: emptySafe ? 0 : null,
+      trackedCapabilityCount: emptySafe ? 0 : null,
+      attainedIndependentCount: emptySafe ? 0 : null,
+      attritionToAwardCount: emptySafe ? 0 : null,
       attritionToAwardRate: null,
-      inventoryExhaustionCount: notYetMaturedSafe ? 0 : null,
-      notYetMaturedFirstClaimCount: notYetMaturedSafe ? notYetMaturedSlots.length : null,
+      inventoryExhaustionCount: emptySafe ? 0 : null,
+      notYetMaturedFirstClaimCount: emptySafe ? notYetMaturedSlots.length : null,
       timeToAwardMs: null,
       attemptsToAward: null,
-      reasonCodes: Object.freeze(notYetMaturedSafe ? ['no_progression_records'] : [LEARN_REPORT_INSUFFICIENT_LEARNERS]),
+      reasonCodes: Object.freeze(emptySafe ? ['no_progression_records'] : [LEARN_REPORT_INSUFFICIENT_LEARNERS]),
     })
   }
 
@@ -616,6 +621,7 @@ function computeProgressionSummary(
     && isLearnerSetPublishable(distinctLearnerCount(exhaustedRows))
     && isLearnerSetPublishable(distinctLearnerCount(nonExhaustedRows))
     && notYetMaturedSafe
+    && maturedFirstClaimSafe
 
   if (!publishable) {
     return Object.freeze({
@@ -714,6 +720,7 @@ function computeReattainmentSummary(
   }
 
   const maturedSlots = reattainmentSlots.filter(slot => slot.plannedWindowCloseAtUtcMs <= cutoffUtcMs)
+  const notYetMaturedReattainmentSlots = reattainmentSlots.filter(slot => slot.plannedWindowCloseAtUtcMs > cutoffUtcMs)
   const resolvedMatured: ResolvedSlot[] = maturedSlots.map(slot => ({
     slot,
     effectiveOutcome: resolveEffectiveOutcome(slot),
@@ -724,12 +731,17 @@ function computeReattainmentSummary(
   const uncheckedRows = resolvedMatured.filter(
     row => row.effectiveOutcome !== 'passed' && row.effectiveOutcome !== 'failed',
   )
+  const revokedRows = progressionRecords.filter(row => row.revocationCount > 0)
+  const reattainedRows = progressionRecords.filter(row => row.reattainmentCount > 0)
 
   const publishable = combinedLearnerKeys.size >= LEARN_REPORT_MINIMUM_CONTRIBUTING_LEARNERS
     && isLearnerSetPublishable(distinctLearnerCount(reattainmentSlots))
     && isLearnerSetPublishable(distinctLearnerCount(maturedSlots))
+    && isLearnerSetPublishable(distinctLearnerCount(notYetMaturedReattainmentSlots))
     && isLearnerSetPublishable(distinctLearnerCount(checkedRows.map(row => row.slot)))
     && isLearnerSetPublishable(distinctLearnerCount(uncheckedRows.map(row => row.slot)))
+    && isLearnerSetPublishable(distinctLearnerCount(revokedRows))
+    && isLearnerSetPublishable(distinctLearnerCount(reattainedRows))
 
   if (!publishable) {
     return Object.freeze({
@@ -898,7 +910,12 @@ export async function buildMasteryLadderReportV1(
     ),
   })
 
-  const progression = computeProgressionSummary(sortedProgression, notYetMaturedFirstClaims)
+  const progression = computeProgressionSummary(
+    sortedProgression,
+    maturedFirstClaims,
+    notYetMaturedFirstClaims,
+    overall.suppressed,
+  )
   const reattainments = computeReattainmentSummary(reattainmentSlots, sortedProgression, input.cutoffUtcMs)
 
   const inputDigest = await computeMasteryLadderReportDigest({
