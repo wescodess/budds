@@ -660,15 +660,21 @@ export async function setPersonalizationEnabledInTx(
       `Optimistic state revision conflict: expected ${input.expectedStateRevision}, found ${currentStateRevision}`,
     )
   }
-  if (existingState && existingState.enabled === input.enabled) {
+  const currentEnabled = existingState?.enabled ?? true
+  if (currentEnabled === input.enabled) {
     throw new LearnInputValidationError(
       input.enabled ? 'Personalization is already enabled' : 'Personalization is already paused',
     )
   }
 
-  const now = input.now ?? Date.now()
+  const rawNow = input.now ?? Date.now()
+  const effectiveNow = input.enabled && existingState?.disabledAtUtcMs !== undefined
+    ? Math.max(rawNow, existingState.disabledAtUtcMs + 1)
+    : !input.enabled && existingState?.reenabledAtUtcMs !== undefined
+      ? Math.max(rawNow, existingState.reenabledAtUtcMs + 1)
+      : rawNow
   const hadExistingState = existingState !== null
-  const { state } = await ensureControlModelStateInTx(ctx, userId, owner, now, input.enabled)
+  const { state } = await ensureControlModelStateInTx(ctx, userId, owner, effectiveNow, input.enabled)
   const hasProjections = await ownerHasAnyProjectionsInTx(ctx, userId)
   const wasFenced = isAuthorityFenceActive(state)
 
@@ -688,8 +694,8 @@ export async function setPersonalizationEnabledInTx(
   const nextStateRevision = state.stateRevision + 1
   const nextSequence = state.lastEventSequence + 1
 
-  const nextDisabledAtUtcMs = input.enabled ? state.disabledAtUtcMs : now
-  const nextReenabledAtUtcMs = input.enabled ? now : state.reenabledAtUtcMs
+  const nextDisabledAtUtcMs = input.enabled ? state.disabledAtUtcMs : effectiveNow
+  const nextReenabledAtUtcMs = input.enabled ? effectiveNow : state.reenabledAtUtcMs
 
   await ctx.db.patch(state._id, {
     enabled: input.enabled,
@@ -702,7 +708,7 @@ export async function setPersonalizationEnabledInTx(
     lastEventSequence: nextSequence,
     ...(nextDisabledAtUtcMs !== undefined ? { disabledAtUtcMs: nextDisabledAtUtcMs } : {}),
     ...(nextReenabledAtUtcMs !== undefined ? { reenabledAtUtcMs: nextReenabledAtUtcMs } : {}),
-    updatedAt: now,
+    updatedAt: effectiveNow,
   })
 
   const eventId = await ctx.db.insert('learnLearnerModelEvents', {
@@ -715,7 +721,7 @@ export async function setPersonalizationEnabledInTx(
     targetRevision: nextUseEpoch,
     idempotencyKeyHash: idempotency.idempotencyKeyHash,
     requestDigest,
-    createdAt: now,
+    createdAt: effectiveNow,
   })
 
   const laggingProjections = await ctx.db
@@ -755,7 +761,7 @@ export async function setPersonalizationEnabledInTx(
       supportConfidenceMeanSquaredError: undefined,
       supportRecurringMisconceptionTags: [],
       supportActionableReasonCodes: [],
-      updatedAt: now,
+      updatedAt: effectiveNow,
     })
   }
 
@@ -763,7 +769,7 @@ export async function setPersonalizationEnabledInTx(
     ctx,
     userId,
     'authority_changed',
-    now,
+    effectiveNow,
   )
   const continuationScheduled = await scheduleLearnerModelControlDrainInTx(ctx, {
     userId,
@@ -773,7 +779,7 @@ export async function setPersonalizationEnabledInTx(
     hasMoreBriefSnapshots: briefInvalidation.hasMoreBriefSnapshots,
     pendingBriefDepSnapshotIds: briefInvalidation.pendingBriefDepSnapshotIds,
     drainProjections: hasProjections || wasFenced,
-    now,
+    now: effectiveNow,
   })
 
   return {
@@ -791,7 +797,7 @@ export async function setPersonalizationEnabledInTx(
     reasonCode,
     invalidatedBriefSnapshots: briefInvalidation.invalidatedBriefSnapshots,
     continuationScheduled,
-    createdAt: now,
+    createdAt: effectiveNow,
     replayed: false,
   }
 }
@@ -857,16 +863,16 @@ function resolveDefaultDisputeLayer(
   linkUseKind: Doc<'learnConceptObservationLinks'>['useKind'] | null,
 ): LearnDisputeLayer {
   if (disputeKind === 'support') {
-    if (requestedLayer === 'knowledge') {
-      throw new LearnInputValidationError("Support dispute cannot target 'knowledge' layer alone")
+    if (requestedLayer !== undefined && requestedLayer !== 'support') {
+      throw new LearnInputValidationError("Support dispute can only target the 'support' layer")
     }
-    return requestedLayer ?? 'support'
+    return 'support'
   }
   if (linkUseKind === 'support_only') {
-    if (requestedLayer === 'knowledge') {
-      throw new LearnInputValidationError("Support-only observation link cannot be disputed on 'knowledge' layer alone")
+    if (requestedLayer !== undefined && requestedLayer !== 'support') {
+      throw new LearnInputValidationError("Support-only observation link can only be disputed on the 'support' layer")
     }
-    return requestedLayer ?? 'support'
+    return 'support'
   }
   return requestedLayer ?? 'both'
 }
@@ -1118,8 +1124,12 @@ export async function openEvidenceDisputeInTx(
   const updatedState = (await ctx.db.get(state._id))!
 
   const eventTargetKey = scopedTarget?.targetKey
-  const eventSubmissionId = disputedSubmission?._id
   const eventLinkId = disputedLink?._id
+  // Link-scoped disputes already store `targetKey` + `disputedObservationLinkId`
+  // (read by E9 via `by_userId_and_disputeStatus_and_targetKey`); omit
+  // `disputedSubmissionId` on those rows so link churn never pollutes
+  // `by_userId_and_disputedSubmissionId`.
+  const eventSubmissionId = eventLinkId !== undefined ? undefined : disputedSubmission?._id
 
   const disputeEventId = await ctx.db.insert('learnLearnerModelEvents', {
     userId,
@@ -1229,7 +1239,7 @@ async function hasOtherCoveringLinkDisputeInTx(
     return true
   }
 
-  const [targetEventsRaw, submissionEventsRaw] = await Promise.all([
+  const [targetEventsRaw, globalEventsRaw] = await Promise.all([
     ctx.db
       .query('learnLearnerModelEvents')
       .withIndex('by_userId_and_disputeStatus_and_targetKey', q =>
@@ -1238,19 +1248,19 @@ async function hasOtherCoveringLinkDisputeInTx(
       .take(MAX_DISPUTE_OVERLAP_SCAN + 1),
     ctx.db
       .query('learnLearnerModelEvents')
-      .withIndex('by_userId_and_disputedSubmissionId', q =>
-        q.eq('userId', userId).eq('disputedSubmissionId', link.submissionId),
+      .withIndex('by_userId_and_disputeStatus_and_targetKey', q =>
+        q.eq('userId', userId).eq('disputeStatus', 'open').eq('targetKey', undefined),
       )
       .take(MAX_DISPUTE_OVERLAP_SCAN + 1),
   ])
 
   // Fail closed on scan cap overflow so an overlapping open dispute is never silently cleared.
-  if (targetEventsRaw.length > MAX_DISPUTE_OVERLAP_SCAN || submissionEventsRaw.length > MAX_DISPUTE_OVERLAP_SCAN) {
+  if (targetEventsRaw.length > MAX_DISPUTE_OVERLAP_SCAN || globalEventsRaw.length > MAX_DISPUTE_OVERLAP_SCAN) {
     return true
   }
 
   const combined = new Map<string, Doc<'learnLearnerModelEvents'>>()
-  for (const event of [...targetEventsRaw, ...submissionEventsRaw]) {
+  for (const event of [...targetEventsRaw, ...globalEventsRaw]) {
     combined.set(String(event._id), event)
   }
 
@@ -1348,14 +1358,7 @@ export async function withdrawEvidenceDisputeInTx(
     )
   }
 
-  const now = input.now ?? Date.now()
-
-  // Close the open dispute event first.
-  await ctx.db.patch(disputeEvent._id, {
-    disputeStatus: 'withdrawn',
-  })
-
-  // Collect candidate links & affected targets.
+  // Collect & bound-check candidate links BEFORE patching `disputeEvent` so overflow fails closed atomically.
   const candidateLinks: Doc<'learnConceptObservationLinks'>[] = []
   const affectedTargets = new Map<string, {
     conceptId: Id<'learnConcepts'>
@@ -1380,7 +1383,10 @@ export async function withdrawEvidenceDisputeInTx(
         q.eq('userId', userId).eq('submissionId', disputeEvent.disputedSubmissionId!),
       )
       .take(MAX_SUBMISSION_DISPUTE_LINKS + 1)
-    for (const link of subLinksRaw.slice(0, MAX_SUBMISSION_DISPUTE_LINKS)) {
+    if (subLinksRaw.length > MAX_SUBMISSION_DISPUTE_LINKS) {
+      throw new LearnInputValidationError('Submission has too many observation links to withdraw dispute in a single transaction')
+    }
+    for (const link of subLinksRaw) {
       if (disputeEvent.targetKey !== undefined && link.targetKey !== disputeEvent.targetKey) continue
       candidateLinks.push(link)
       affectedTargets.set(link.targetKey, {
@@ -1404,6 +1410,13 @@ export async function withdrawEvidenceDisputeInTx(
       })
     }
   }
+
+  const now = input.now ?? Date.now()
+
+  // Close the open dispute event now that all fail-closed checks passed.
+  await ctx.db.patch(disputeEvent._id, {
+    disputeStatus: 'withdrawn',
+  })
 
   let restoredObservationLinks = 0
   for (const link of candidateLinks) {
@@ -1440,6 +1453,9 @@ export async function withdrawEvidenceDisputeInTx(
 
   const updatedState = (await ctx.db.get(state._id))!
 
+  // Omit `disputedSubmissionId` on `dispute_withdrawn` rows so withdrawals
+  // never pollute `by_userId_and_disputedSubmissionId` (`withdrawnDisputeEventId`
+  // preserves full audit lineage).
   const eventId = await ctx.db.insert('learnLearnerModelEvents', {
     userId,
     policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
@@ -1449,9 +1465,6 @@ export async function withdrawEvidenceDisputeInTx(
     reasonCode,
     ...(disputeEvent.targetKey !== undefined ? { targetKey: disputeEvent.targetKey } : {}),
     ...(disputeEvent.disputeLayer !== undefined ? { disputeLayer: disputeEvent.disputeLayer } : {}),
-    ...(disputeEvent.disputedSubmissionId !== undefined
-      ? { disputedSubmissionId: disputeEvent.disputedSubmissionId }
-      : {}),
     ...(disputeEvent.disputedObservationLinkId !== undefined
       ? { disputedObservationLinkId: disputeEvent.disputedObservationLinkId }
       : {}),
@@ -1610,11 +1623,14 @@ export async function getLearnerModelStateInTx(
     }),
   ])
 
+  if (prefRows.length > LEARN_EXPLICIT_PREFERENCE_KEYS.length) {
+    throw new LearnInputValidationError('Owner explicit preference inventory exceeded canonical key bound')
+  }
+
   const keyOrder = new Map<LearnExplicitPreferenceKey, number>(
     LEARN_EXPLICIT_PREFERENCE_KEYS.map((key, idx) => [key, idx]),
   )
   const preferences: OwnerPreferenceSummary[] = prefRows
-    .slice(0, LEARN_EXPLICIT_PREFERENCE_KEYS.length)
     .sort((left, right) => (keyOrder.get(left.key) ?? 99) - (keyOrder.get(right.key) ?? 99))
     .map(row => ({
       preferenceId: row._id,
@@ -1918,6 +1934,29 @@ export async function getLearnerModelProjectionsInTx(
     })
   }
 
+  const submissionMatchesScope = async (
+    submissionId: Id<'learnResponses'>,
+    match: { targetKey?: string, conceptId?: Id<'learnConcepts'> },
+  ): Promise<boolean> => {
+    const linksRaw = await ctx.db
+      .query('learnConceptObservationLinks')
+      .withIndex('by_userId_and_submissionId_and_componentKey', q =>
+        q.eq('userId', userId).eq('submissionId', submissionId),
+      )
+      .take(MAX_SUBMISSION_DISPUTE_LINKS + 1)
+    // Fail closed if submission exceeds link cap so a real dispute is never hidden.
+    if (linksRaw.length > MAX_SUBMISSION_DISPUTE_LINKS) return true
+    return linksRaw.some(link =>
+      link.status !== 'invalidated'
+      && link.status !== 'withdrawn'
+      && (match.targetKey !== undefined
+        ? link.targetKey === match.targetKey
+        : match.conceptId !== undefined
+          ? link.conceptId === match.conceptId
+          : true),
+    )
+  }
+
   let openDisputesRaw: Doc<'learnLearnerModelEvents'>[]
   let hasMoreOpenDisputes: boolean
   if (scopedTargetKey) {
@@ -1938,9 +1977,41 @@ export async function getLearnerModelProjectionsInTx(
     const merged = [...targetDisputes.slice(0, MAX_OPEN_DISPUTES_READ)]
     for (const event of globalSubmissionDisputes.slice(0, MAX_OPEN_DISPUTES_READ)) {
       if (event.disputedSubmissionId === undefined) continue
-      merged.push(event)
+      if (await submissionMatchesScope(event.disputedSubmissionId, { targetKey: scopedTargetKey })) {
+        merged.push(event)
+      }
     }
     hasMoreOpenDisputes = targetDisputes.length > MAX_OPEN_DISPUTES_READ
+      || globalSubmissionDisputes.length > MAX_OPEN_DISPUTES_READ
+      || merged.length > MAX_OPEN_DISPUTES_READ
+    openDisputesRaw = merged.slice(0, MAX_OPEN_DISPUTES_READ)
+  } else if (scopedConceptId) {
+    const conceptPrefix = `concept:${scopedConceptId}:capability:`
+    const [conceptTargetDisputes, globalSubmissionDisputes] = await Promise.all([
+      ctx.db
+        .query('learnLearnerModelEvents')
+        .withIndex('by_userId_and_disputeStatus_and_targetKey', q =>
+          q.eq('userId', userId)
+            .eq('disputeStatus', 'open')
+            .gte('targetKey', conceptPrefix)
+            .lt('targetKey', `${conceptPrefix}\uffff`),
+        )
+        .take(MAX_OPEN_DISPUTES_READ + 1),
+      ctx.db
+        .query('learnLearnerModelEvents')
+        .withIndex('by_userId_and_disputeStatus_and_targetKey', q =>
+          q.eq('userId', userId).eq('disputeStatus', 'open').eq('targetKey', undefined),
+        )
+        .take(MAX_OPEN_DISPUTES_READ + 1),
+    ])
+    const merged = [...conceptTargetDisputes.slice(0, MAX_OPEN_DISPUTES_READ)]
+    for (const event of globalSubmissionDisputes.slice(0, MAX_OPEN_DISPUTES_READ)) {
+      if (event.disputedSubmissionId === undefined) continue
+      if (await submissionMatchesScope(event.disputedSubmissionId, { conceptId: scopedConceptId })) {
+        merged.push(event)
+      }
+    }
+    hasMoreOpenDisputes = conceptTargetDisputes.length > MAX_OPEN_DISPUTES_READ
       || globalSubmissionDisputes.length > MAX_OPEN_DISPUTES_READ
       || merged.length > MAX_OPEN_DISPUTES_READ
     openDisputesRaw = merged.slice(0, MAX_OPEN_DISPUTES_READ)

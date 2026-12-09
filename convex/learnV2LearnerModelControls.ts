@@ -7,7 +7,10 @@ import {
   learnExplicitPreferenceKeyValidator,
   learnLearnerModelDisputeLayerValidator,
 } from '../shared/learn-v2-learner-model'
-import { requireAuth } from './lib/auth'
+import {
+  requireLearnV2MutationAccess,
+  requireLearnV2QueryAccess,
+} from './lib/learnV2Access'
 import {
   clearKnowledgeEstimatesInTx,
   clearSupportObservationsInTx,
@@ -117,7 +120,7 @@ export const setPreference = mutation({
     if (!isLearnerModelFeatureEnabled()) {
       return LEARNER_MODEL_CONTROLS_DISABLED_RESPONSE
     }
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const receipt = await setExplicitPreferenceInTx(ctx, userId, {
       key: args.key,
       cataloguePreferenceId: args.cataloguePreferenceId,
@@ -147,7 +150,7 @@ export const disablePreference = mutation({
     if (!isLearnerModelFeatureEnabled()) {
       return LEARNER_MODEL_CONTROLS_DISABLED_RESPONSE
     }
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const receipt = await disableExplicitPreferenceInTx(ctx, userId, {
       key: args.key,
       expectedRevision: args.expectedRevision,
@@ -174,7 +177,7 @@ export const clearPreference = mutation({
     if (!isLearnerModelFeatureEnabled()) {
       return LEARNER_MODEL_CONTROLS_DISABLED_RESPONSE
     }
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const receipt = await clearExplicitPreferenceInTx(ctx, userId, {
       key: args.key,
       expectedRevision: args.expectedRevision,
@@ -200,7 +203,7 @@ export const clearKnowledgeEstimates = mutation({
     if (!isLearnerModelFeatureEnabled()) {
       return LEARNER_MODEL_CONTROLS_DISABLED_RESPONSE
     }
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const receipt = await clearKnowledgeEstimatesInTx(ctx, userId, {
       expectedStateRevision: args.expectedStateRevision,
       reasonCode: args.reasonCode,
@@ -225,7 +228,7 @@ export const clearSupportObservations = mutation({
     if (!isLearnerModelFeatureEnabled()) {
       return LEARNER_MODEL_CONTROLS_DISABLED_RESPONSE
     }
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const receipt = await clearSupportObservationsInTx(ctx, userId, {
       expectedStateRevision: args.expectedStateRevision,
       reasonCode: args.reasonCode,
@@ -251,7 +254,7 @@ export const setPersonalizationEnabled = mutation({
     if (!isLearnerModelFeatureEnabled()) {
       return LEARNER_MODEL_CONTROLS_DISABLED_RESPONSE
     }
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const receipt = await setPersonalizationEnabledInTx(ctx, userId, {
       enabled: args.enabled,
       expectedStateRevision: args.expectedStateRevision,
@@ -283,7 +286,7 @@ export const openEvidenceDispute = mutation({
     if (!isLearnerModelFeatureEnabled()) {
       return LEARNER_MODEL_CONTROLS_DISABLED_RESPONSE
     }
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const receipt = await openEvidenceDisputeInTx(ctx, userId, {
       disputeKind: args.disputeKind,
       disputeLayer: args.disputeLayer,
@@ -315,7 +318,7 @@ export const withdrawEvidenceDispute = mutation({
     if (!isLearnerModelFeatureEnabled()) {
       return LEARNER_MODEL_CONTROLS_DISABLED_RESPONSE
     }
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2MutationAccess(ctx)
     const receipt = await withdrawEvidenceDisputeInTx(ctx, userId, {
       disputeEventId: args.disputeEventId,
       expectedStateRevision: args.expectedStateRevision,
@@ -340,7 +343,7 @@ export const getLearnerModelState = query({
     if (!isLearnerModelFeatureEnabled()) {
       return LEARNER_MODEL_CONTROLS_DISABLED_RESPONSE
     }
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2QueryAccess(ctx)
     return await getLearnerModelStateInTx(ctx, userId, {
       learningVoidId: args.learningVoidId,
       threadId: args.threadId,
@@ -359,7 +362,7 @@ export const getLearnerModelProjections = query({
     if (!isLearnerModelFeatureEnabled()) {
       return LEARNER_MODEL_CONTROLS_DISABLED_RESPONSE
     }
-    const userId = await requireAuth(ctx)
+    const userId = await requireLearnV2QueryAccess(ctx)
     return await getLearnerModelProjectionsInTx(ctx, userId, {
       conceptId: args.conceptId,
       capabilityId: args.capabilityId,

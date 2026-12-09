@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import { api } from './_generated/api'
+import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import type { MutationCtx } from './_generated/server'
 import schema from './schema'
@@ -28,7 +28,10 @@ import {
   recordKnowledgeObservationInTx,
   recordSupportObservationInTx,
 } from './lib/learnV2LearnerModelIngestion'
-import { resolveEffectivePreferencesInTx } from './lib/learnV2LearnerModelPreferences'
+import {
+  drainLearnerModelControlBatchInTx,
+  resolveEffectivePreferencesInTx,
+} from './lib/learnV2LearnerModelPreferences'
 import { rebuildLearnerModelProjectionInTx } from './lib/learnV2LearnerModelReplay'
 import {
   computeLearnTeachingEpochDigest,
@@ -142,10 +145,18 @@ function registerEpoch(epoch: LearnTeachingEpoch) {
   testFlags.approvedEpochs.set(`${epoch.epochId}::${epoch.digest}`, epoch)
 }
 
-async function seedOwnerFixture(ctx: MutationCtx, userId: string, epoch: LearnTeachingEpoch) {
+async function seedOwnerFixture(
+  ctx: MutationCtx,
+  userId: string,
+  epoch: LearnTeachingEpoch,
+  options: { entitled?: boolean } = {},
+) {
   const userDocId = await ctx.db.insert('users', {
     tokenIdentifier: userId,
     name: `Learner ${userId}`,
+    ...(options.entitled === false
+      ? {}
+      : { learnV2Entitlement: { enabled: true, updatedAt: NOW - 30 * DAY } }),
     learnTeachingMembership: {
       version: LEARN_TEACHING_MEMBERSHIP_VERSION,
       arm: epoch.arm,
@@ -485,9 +496,13 @@ async function seedBriefSnapshot(
   return { snapshotId, depId, generationJobId }
 }
 
+let priorLearnV2Enabled: string | undefined
+
 beforeEach(() => {
   vi.useFakeTimers()
   vi.setSystemTime(NOW)
+  priorLearnV2Enabled = process.env.LEARN_V2_ENABLED
+  process.env.LEARN_V2_ENABLED = 'true'
   testFlags.learnerModel = true
   testFlags.conceptIdentity = true
   testFlags.phaseEAdmission = true
@@ -495,6 +510,11 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  if (priorLearnV2Enabled === undefined) {
+    delete process.env.LEARN_V2_ENABLED
+  } else {
+    process.env.LEARN_V2_ENABLED = priorLearnV2Enabled
+  }
   testFlags.learnerModel = false
   testFlags.conceptIdentity = false
   testFlags.phaseEAdmission = false
@@ -1615,7 +1635,7 @@ describe('Phase E10 Command Invariants — Optimistic Revision, Idempotency, For
     // Owner B's hasLearnerModelRecords was NEVER stamped on denied paths.
     expect((await t.run(ctx => ctx.db.get(fixtureB.userDocId)))?.hasLearnerModelRecords).toBeUndefined()
 
-    // 5. Account deletion in progress denies all reads & writes.
+    // 5. Account deletion in progress denies all reads & writes (both public endpoints and direct *InTx).
     await t.run(async (ctx) => {
       await ctx.db.insert('accountDeletionJobs', {
         userId: OWNER_B,
@@ -1626,13 +1646,488 @@ describe('Phase E10 Command Invariants — Optimistic Revision, Idempotency, For
       })
     })
     await expect(ownerB.query(api.learnV2LearnerModelControls.getLearnerModelState, {}))
-      .rejects.toThrow(/Account deletion is in progress/)
+      .rejects.toThrow(/Learn V2 access denied/)
     await expect(ownerB.mutation(api.learnV2LearnerModelControls.setPreference, {
       key: 'pace',
       paceValue: 'standard',
       expectedRevision: 0,
       idempotencyKey: 'deleting-owner-pref',
-    })).rejects.toThrow(/Account deletion is in progress/)
+    })).rejects.toThrow(/Learn V2 access denied/)
+    await expect(t.run(ctx => resolveEffectivePreferencesInTx(ctx, OWNER_B)))
+      .rejects.toThrow(/Account deletion is in progress/)
+  })
+
+  test('enforces live Learn V2 entitlement and LEARN_V2_ENABLED rollback across public endpoints and direct *InTx callers [P1-1]', async () => {
+    const epoch = buildPhaseEEpoch()
+    registerEpoch(epoch)
+    const t = convexTest(schema, modules)
+    const entitledFixture = await t.run(ctx => seedOwnerFixture(ctx, OWNER_A, epoch, { entitled: true }))
+    const unentitledFixture = await t.run(ctx => seedOwnerFixture(ctx, OWNER_B, epoch, { entitled: false }))
+
+    const ownerA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const ownerB = t.withIdentity({ tokenIdentifier: OWNER_B })
+
+    // Unentitled user is denied on queries, mutations, and direct *InTx calls without stamping hasLearnerModelRecords.
+    await expect(ownerB.query(api.learnV2LearnerModelControls.getLearnerModelState, {}))
+      .rejects.toThrow(/Learn V2 access denied/)
+    await expect(ownerB.query(api.learnV2LearnerModelControls.getLearnerModelProjections, {}))
+      .rejects.toThrow(/Learn V2 access denied/)
+    await expect(ownerB.mutation(api.learnV2LearnerModelControls.setPreference, {
+      key: 'pace',
+      paceValue: 'standard',
+      expectedRevision: 0,
+      idempotencyKey: 'unentitled-pref',
+    })).rejects.toThrow(/Learn V2 access denied/)
+    await expect(t.run(ctx => resolveEffectivePreferencesInTx(ctx, OWNER_B)))
+      .rejects.toThrow(/Learn V2 access denied/)
+    expect((await t.run(ctx => ctx.db.get(unentitledFixture.userDocId)))?.hasLearnerModelRecords).toBeUndefined()
+
+    // Entitled user succeeds while LEARN_V2_ENABLED === 'true'.
+    const okState = await ownerA.query(api.learnV2LearnerModelControls.getLearnerModelState, {})
+    expect(okState.status).toBe('ok')
+
+    // Rollback (LEARN_V2_ENABLED !== 'true') denies entitled user on public endpoints and direct *InTx calls.
+    process.env.LEARN_V2_ENABLED = 'false'
+    await expect(ownerA.query(api.learnV2LearnerModelControls.getLearnerModelState, {}))
+      .rejects.toThrow(/Learn V2 access denied/)
+    await expect(ownerA.mutation(api.learnV2LearnerModelControls.clearKnowledgeEstimates, {
+      expectedStateRevision: 0,
+      idempotencyKey: 'rollback-reset',
+    })).rejects.toThrow(/Learn V2 access denied/)
+    await expect(t.run(ctx => resolveEffectivePreferencesInTx(ctx, OWNER_A)))
+      .rejects.toThrow(/Learn V2 access denied/)
+    expect((await t.run(ctx => ctx.db.get(entitledFixture.userDocId)))?.hasLearnerModelRecords).toBeUndefined()
+  })
+
+  test('same-ms pause/re-enable advances reenabledAtUtcMs strictly past disabledAtUtcMs, blocks unmaterialized enable, and excludes same-ms pre-pause acceptances [P1-2, P2-2]', async () => {
+    const epoch = buildPhaseEEpoch()
+    registerEpoch(epoch)
+    const t = convexTest(schema, modules)
+    const fixture = await t.run(ctx => seedOwnerFixture(ctx, OWNER_A, epoch))
+    const owner = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    // [P2-2] Calling setPersonalizationEnabled(true) on unmaterialized owner throws & does not stamp user flag.
+    await expect(owner.mutation(api.learnV2LearnerModelControls.setPersonalizationEnabled, {
+      enabled: true,
+      expectedStateRevision: 0,
+      idempotencyKey: 'unmaterialized-enable',
+    })).rejects.toThrow(/Personalization is already enabled/)
+    expect((await t.run(ctx => ctx.db.get(fixture.userDocId)))?.hasLearnerModelRecords).toBeUndefined()
+
+    // Pause and immediately re-enable at the EXACT same wall-clock millisecond NOW.
+    const paused = await owner.mutation(api.learnV2LearnerModelControls.setPersonalizationEnabled, {
+      enabled: false,
+      expectedStateRevision: 0,
+      idempotencyKey: 'same-ms-pause',
+    })
+    if (paused.status !== 'ok') throw new Error('Expected ok')
+    expect(paused.receipt.disabledAtUtcMs).toBe(NOW)
+
+    const reenabled = await owner.mutation(api.learnV2LearnerModelControls.setPersonalizationEnabled, {
+      enabled: true,
+      expectedStateRevision: paused.receipt.stateRevision,
+      idempotencyKey: 'same-ms-reenable',
+    })
+    if (reenabled.status !== 'ok') throw new Error('Expected ok')
+    expect(reenabled.receipt.reenabledAtUtcMs).toBe(NOW + 1)
+    expect(reenabled.receipt.reenabledAtUtcMs!).toBeGreaterThan(paused.receipt.disabledAtUtcMs!)
+
+    // Submission accepted at NOW (<= disabledAtUtcMs) MUST be excluded (crossed pause boundary).
+    const sameMsSub = await t.run(ctx => seedScoredSubmission(ctx, fixture, OWNER_A, {
+      suffix: 'same-ms-pre-pause',
+      acceptedAt: NOW,
+      passed: true,
+    }))
+    const sameMsIngest = await t.run(ctx => recordKnowledgeObservationInTx(ctx, OWNER_A, {
+      signalKind: 'canonical_scored_assessment',
+      mappingId: fixture.mappingId,
+      submissionId: sameMsSub.submissionId,
+      scoringExecutionId: sameMsSub.scoringExecutionId,
+      caseId: sameMsSub.caseId,
+      learningVoidId: fixture.learningVoidId,
+      componentKey: 'comp-1',
+      componentRosterSize: 1,
+      passed: true,
+      t0Backed: true,
+      assessedCapability: true,
+      completePins: true,
+      heldOutMeasurement: false,
+      now: NOW + 100,
+    }))
+    expect(sameMsIngest.status).toBe('excluded')
+
+    // Submission accepted at NOW + 1 (>= reenabledAtUtcMs) IS admitted.
+    const postReenableSub = await t.run(ctx => seedScoredSubmission(ctx, fixture, OWNER_A, {
+      suffix: 'same-ms-post-reenable',
+      acceptedAt: NOW + 1,
+      passed: true,
+    }))
+    const postReenableIngest = await t.run(ctx => recordKnowledgeObservationInTx(ctx, OWNER_A, {
+      signalKind: 'canonical_scored_assessment',
+      mappingId: fixture.mappingId,
+      submissionId: postReenableSub.submissionId,
+      scoringExecutionId: postReenableSub.scoringExecutionId,
+      caseId: postReenableSub.caseId,
+      learningVoidId: fixture.learningVoidId,
+      componentKey: 'comp-1',
+      componentRosterSize: 1,
+      passed: true,
+      t0Backed: true,
+      assessedCapability: true,
+      completePins: true,
+      heldOutMeasurement: false,
+      now: NOW + 100,
+    }))
+    expect(postReenableIngest.status).toBe('admitted')
+  })
+
+  test('10 open+withdraw dispute cycles on link and submission keep restoration and E9 replay healthy without index pollution [P1-3]', async () => {
+    const epoch = buildPhaseEEpoch()
+    registerEpoch(epoch)
+    const t = convexTest(schema, modules)
+    const fixture = await t.run(ctx => seedOwnerFixture(ctx, OWNER_A, epoch))
+    const owner = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    const seeded = await t.run(async (ctx) => {
+      const s1 = await seedScoredSubmission(ctx, fixture, OWNER_A, {
+        suffix: 'cycle-1',
+        acceptedAt: NOW - 3 * DAY,
+        passed: true,
+      })
+      const s2 = await seedScoredSubmission(ctx, fixture, OWNER_A, {
+        suffix: 'cycle-2',
+        acceptedAt: NOW - 2 * DAY,
+        passed: true,
+      })
+      let link1: Id<'learnConceptObservationLinks'> | null = null
+      for (const s of [s1, s2]) {
+        const res = await recordKnowledgeObservationInTx(ctx, OWNER_A, {
+          signalKind: 'canonical_scored_assessment',
+          mappingId: fixture.mappingId,
+          submissionId: s.submissionId,
+          scoringExecutionId: s.scoringExecutionId,
+          caseId: s.caseId,
+          learningVoidId: fixture.learningVoidId,
+          componentKey: 'comp-1',
+          componentRosterSize: 1,
+          passed: true,
+          t0Backed: true,
+          assessedCapability: true,
+          completePins: true,
+          heldOutMeasurement: false,
+          now: NOW - 1000,
+        })
+        if (res.status !== 'admitted') throw new Error('Expected admitted')
+        if (!link1) link1 = res.observationLinkId
+      }
+      await rebuildLearnerModelProjectionInTx(ctx, OWNER_A, {
+        conceptId: fixture.conceptId,
+        capabilityId: fixture.capabilityId,
+        asOfUtcMs: NOW,
+        now: NOW,
+      })
+      return { s1, link1: link1! }
+    })
+
+    // Run 10 observation_link open+withdraw cycles (must create 0 rows in by_userId_and_disputedSubmissionId)
+    for (let i = 0; i < 10; i++) {
+      const st = await owner.query(api.learnV2LearnerModelControls.getLearnerModelState, {})
+      if (st.status !== 'ok') throw new Error('Expected ok')
+      const opened = await owner.mutation(api.learnV2LearnerModelControls.openEvidenceDispute, {
+        disputeKind: 'observation_link',
+        disputedObservationLinkId: seeded.link1,
+        expectedStateRevision: st.stateRevision,
+        idempotencyKey: `cycle-link-open-${i}`,
+      })
+      if (opened.status !== 'ok') throw new Error('Expected ok')
+      expect(opened.receipt.markedObservationLinks).toBe(1)
+
+      const withdrawn = await owner.mutation(api.learnV2LearnerModelControls.withdrawEvidenceDispute, {
+        disputeEventId: opened.receipt.disputeEventId,
+        expectedStateRevision: opened.receipt.stateRevision,
+        idempotencyKey: `cycle-link-withdraw-${i}`,
+      })
+      if (withdrawn.status !== 'ok') throw new Error('Expected ok')
+      expect(withdrawn.receipt.restoredObservationLinks).toBe(1)
+    }
+
+    // Run 10 submission-level result open+withdraw cycles (dispute_withdrawn omits disputedSubmissionId -> 10 <= 16 scan cap!)
+    for (let i = 0; i < 10; i++) {
+      const st = await owner.query(api.learnV2LearnerModelControls.getLearnerModelState, {})
+      if (st.status !== 'ok') throw new Error('Expected ok')
+      const opened = await owner.mutation(api.learnV2LearnerModelControls.openEvidenceDispute, {
+        disputeKind: 'result',
+        disputedSubmissionId: seeded.s1.submissionId,
+        expectedStateRevision: st.stateRevision,
+        idempotencyKey: `cycle-sub-open-${i}`,
+      })
+      if (opened.status !== 'ok') throw new Error('Expected ok')
+      expect(opened.receipt.markedObservationLinks).toBe(1)
+
+      const withdrawn = await owner.mutation(api.learnV2LearnerModelControls.withdrawEvidenceDispute, {
+        disputeEventId: opened.receipt.disputeEventId,
+        expectedStateRevision: opened.receipt.stateRevision,
+        idempotencyKey: `cycle-sub-withdraw-${i}`,
+      })
+      if (withdrawn.status !== 'ok') throw new Error('Expected ok')
+      expect(withdrawn.receipt.restoredObservationLinks).toBe(1)
+    }
+
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // Verify link is cleanly restored AND E9 replay returns 'ready' (NOT 'replay_scan_cap_exceeded'!).
+    const { linkDoc, subDisputeIndexRows } = await t.run(async ctx => ({
+      linkDoc: await ctx.db.get(seeded.link1),
+      subDisputeIndexRows: await ctx.db
+        .query('learnLearnerModelEvents')
+        .withIndex('by_userId_and_disputedSubmissionId', q =>
+          q.eq('userId', OWNER_A).eq('disputedSubmissionId', seeded.s1.submissionId),
+        )
+        .take(32),
+    }))
+    expect(linkDoc?.status).toBe('admitted')
+    // Only the 10 submission-level evidence_disputed events occupy this index (0 link disputes, 0 dispute_withdrawn).
+    expect(subDisputeIndexRows).toHaveLength(10)
+
+    const proj = await owner.query(api.learnV2LearnerModelControls.getLearnerModelProjections, {
+      conceptId: fixture.conceptId,
+      capabilityId: fixture.capabilityId,
+    })
+    if (proj.status !== 'ok') throw new Error('Expected ok')
+    expect(proj.projections[0]?.knowledge.uncertainty).toBe('ready')
+    expect(proj.projections[0]?.knowledge.reasonCode).not.toBe('replay_scan_cap_exceeded')
+  })
+
+  test('drainLearnerModelControlBatchInTx fences stale epochs and short-circuits on account deletion tombstone [P1-4]', async () => {
+    const epoch = buildPhaseEEpoch()
+    registerEpoch(epoch)
+    const t = convexTest(schema, modules)
+    await t.run(ctx => seedOwnerFixture(ctx, OWNER_A, epoch))
+    const owner = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    const prefRes = await owner.mutation(api.learnV2LearnerModelControls.setPreference, {
+      key: 'pace',
+      paceValue: 'shorter_steps',
+      expectedRevision: 0,
+      idempotencyKey: 'drain-fence-init',
+    })
+    if (prefRes.status !== 'ok') throw new Error('Expected ok')
+
+    const stateDoc = await t.run(ctx => ctx.db
+      .query('learnLearnerModelState')
+      .withIndex('by_userId', q => q.eq('userId', OWNER_A))
+      .first())
+    if (!stateDoc) throw new Error('Expected state')
+
+    // Stale targetInvalidationEpoch in projections stage must short-circuit without touching DB.
+    const staleResult = await t.run(ctx => drainLearnerModelControlBatchInTx(ctx, {
+      userId: OWNER_A,
+      stateId: stateDoc._id,
+      targetInvalidationEpoch: stateDoc.invalidationEpoch - 1,
+      stage: 'projections',
+      briefInvalidationReason: 'authority_changed',
+      cursor: null,
+      pendingBriefDepSnapshotIds: [],
+      drainProjections: true,
+      now: NOW,
+    }))
+    expect(staleResult).toEqual({ done: true, patched: 0, scheduledNext: false })
+
+    // Account deletion tombstone must short-circuit immediately in any stage.
+    await t.run(async (ctx) => {
+      await ctx.db.insert('accountDeletionJobs', {
+        userId: OWNER_A,
+        status: 'active',
+        phase: 'learnV2',
+        startedAt: NOW,
+        updatedAt: NOW,
+      })
+    })
+    const tombstonedResult = await t.mutation(internal.learnV2LearnerModelControls.drainLearnerModelControlBatch, {
+      userId: OWNER_A,
+      stateId: stateDoc._id,
+      targetInvalidationEpoch: stateDoc.invalidationEpoch,
+      stage: 'brief_snapshots',
+      briefInvalidationReason: 'authority_changed',
+      cursor: null,
+      pendingBriefDepSnapshotIds: [],
+      drainProjections: true,
+      now: NOW,
+    })
+    expect(tombstonedResult).toEqual({ done: true, patched: 0, scheduledNext: false })
+  })
+
+  test('enforces fail-closed withdrawal overflow [P2-1], strict scoped dispute filtering [P2-3], support-only layer validation, and preference overflow fail-closed [P3-1]', async () => {
+    const epoch = buildPhaseEEpoch()
+    registerEpoch(epoch)
+    const t = convexTest(schema, modules)
+    const fixture = await t.run(ctx => seedOwnerFixture(ctx, OWNER_A, epoch))
+    const owner = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    // Create a second Concept B + Capability B for scoping isolation tests [P2-3].
+    const second = await t.run(async (ctx) => {
+      const conceptB = await createOrUpdateConceptInTx(ctx, OWNER_A, {
+        mode: 'create',
+        label: 'Conservation of Angular Momentum',
+        canonicalDefinition: 'Total angular momentum remains constant when net external torque is zero.',
+        learningVoidId: fixture.learningVoidId,
+        initialCapability: {
+          operation: 'solve_rotational_collision',
+          depth: 'working',
+          transferDemand: 'near',
+          permittedSupport: 'unassisted',
+          criterionKeys: ['torque', 'inertia'],
+        },
+        now: NOW - 15 * DAY,
+      })
+      const mappingB = await approveConceptMappingInTx(ctx, OWNER_A, {
+        mode: 'direct',
+        subjectKind: 'blueprint_objective',
+        subjectKey: `objective:${fixture.objectiveId}:rotational`,
+        subjectRevision: 1,
+        subjectDigest: DIGEST_B,
+        learningVoidId: fixture.learningVoidId,
+        blueprintRevisionId: fixture.blueprintRevisionId,
+        objectiveId: fixture.objectiveId,
+        conceptId: conceptB.conceptId,
+        capabilityId: conceptB.capabilityId!,
+        relation: 'exact',
+        coveredCriterionKeys: ['torque', 'inertia'],
+        equivalenceBasis: 'Matches torque and rotational inertia criteria.',
+        idempotencyKey: 'approve-map-b',
+        now: NOW - 15 * DAY,
+      })
+      const subB = await seedScoredSubmission(ctx, fixture, OWNER_A, {
+        suffix: 'concept-b-sub',
+        acceptedAt: NOW - 2 * DAY,
+        passed: false,
+        assisted: true,
+      })
+      const supLinkB = await recordSupportObservationInTx(ctx, OWNER_A, {
+        mappingId: mappingB.mappingId,
+        submissionId: subB.submissionId,
+        scoringExecutionId: subB.scoringExecutionId,
+        caseId: subB.caseId,
+        learningVoidId: fixture.learningVoidId,
+        componentKey: 'comp-b',
+        passed: false,
+        usedSubstantiveHelp: true,
+        heldOutMeasurement: false,
+        now: NOW - 1000,
+      })
+      if (supLinkB.status !== 'admitted') throw new Error('Expected admitted support link')
+      return {
+        conceptBId: conceptB.conceptId,
+        capabilityBId: conceptB.capabilityId!,
+        mappingBId: mappingB.mappingId,
+        subBId: subB.submissionId,
+        supLinkBId: supLinkB.observationLinkId,
+      }
+    })
+
+    // [P3-1] Support dispute and support_only link reject disputeLayer: 'both'.
+    const st0 = await owner.query(api.learnV2LearnerModelControls.getLearnerModelState, {})
+    if (st0.status !== 'ok') throw new Error('Expected ok')
+
+    await expect(owner.mutation(api.learnV2LearnerModelControls.openEvidenceDispute, {
+      disputeKind: 'support',
+      disputeLayer: 'both',
+      conceptId: fixture.conceptId,
+      capabilityId: fixture.capabilityId,
+      expectedStateRevision: st0.stateRevision,
+      idempotencyKey: 'p3-support-both',
+    })).rejects.toThrow(/only target the 'support' layer/)
+
+    await expect(owner.mutation(api.learnV2LearnerModelControls.openEvidenceDispute, {
+      disputeKind: 'observation_link',
+      disputeLayer: 'both',
+      disputedObservationLinkId: second.supLinkBId,
+      expectedStateRevision: st0.stateRevision,
+      idempotencyKey: 'p3-suplink-both',
+    })).rejects.toThrow(/only be disputed on the 'support' layer/)
+
+    // [P2-3] Open a target dispute on Concept B AND a global submission dispute on subB (linked only to Concept B).
+    const dispTargetB = await owner.mutation(api.learnV2LearnerModelControls.openEvidenceDispute, {
+      disputeKind: 'concept_target',
+      conceptId: second.conceptBId,
+      capabilityId: second.capabilityBId,
+      expectedStateRevision: st0.stateRevision,
+      idempotencyKey: 'p2-3-target-b',
+    })
+    if (dispTargetB.status !== 'ok') throw new Error('Expected ok')
+
+    const dispSubB = await owner.mutation(api.learnV2LearnerModelControls.openEvidenceDispute, {
+      disputeKind: 'result',
+      disputedSubmissionId: second.subBId,
+      expectedStateRevision: dispTargetB.receipt.stateRevision,
+      idempotencyKey: 'p2-3-sub-b',
+    })
+    if (dispSubB.status !== 'ok') throw new Error('Expected ok')
+
+    // Scoped reads for Concept A (both target-scoped and concept-scoped) MUST NOT leak Concept B's disputes!
+    const scopedTargetA = await owner.query(api.learnV2LearnerModelControls.getLearnerModelProjections, {
+      conceptId: fixture.conceptId,
+      capabilityId: fixture.capabilityId,
+    })
+    if (scopedTargetA.status !== 'ok') throw new Error('Expected ok')
+    expect(scopedTargetA.openDisputes).toHaveLength(0)
+
+    const scopedConceptA = await owner.query(api.learnV2LearnerModelControls.getLearnerModelProjections, {
+      conceptId: fixture.conceptId,
+    })
+    if (scopedConceptA.status !== 'ok') throw new Error('Expected ok')
+    expect(scopedConceptA.openDisputes).toHaveLength(0)
+
+    // Scoped reads for Concept B DO include both Concept B disputes.
+    const scopedConceptB = await owner.query(api.learnV2LearnerModelControls.getLearnerModelProjections, {
+      conceptId: second.conceptBId,
+    })
+    if (scopedConceptB.status !== 'ok') throw new Error('Expected ok')
+    expect(scopedConceptB.openDisputes).toHaveLength(2)
+
+    // [P2-1] Insert 17 observation links on subB (> MAX_SUBMISSION_DISPUTE_LINKS = 16) and verify
+    // withdrawEvidenceDispute fails closed BEFORE patching dispSubB.disputeStatus!
+    await t.run(async (ctx) => {
+      const baseLink = (await ctx.db.get(second.supLinkBId))!
+      const { _id: _omitId, _creationTime: _omitCreated, ...baseFields } = baseLink
+      for (let i = 0; i < 16; i++) {
+        await ctx.db.insert('learnConceptObservationLinks', {
+          ...baseFields,
+          status: 'disputed',
+          componentKey: `overflow-comp-${i}`,
+        })
+      }
+    })
+
+    await expect(owner.mutation(api.learnV2LearnerModelControls.withdrawEvidenceDispute, {
+      disputeEventId: dispSubB.receipt.disputeEventId,
+      expectedStateRevision: dispSubB.receipt.stateRevision,
+      idempotencyKey: 'p2-1-withdraw-overflow',
+    })).rejects.toThrow(/too many observation links/)
+
+    // Dispute event remained 'open' atomically!
+    expect((await t.run(ctx => ctx.db.get(dispSubB.receipt.disputeEventId)))?.disputeStatus).toBe('open')
+
+    // [P3-1] Fail closed if owner preference table has > 4 rows (corrupted inventory).
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 5; i++) {
+        await ctx.db.insert('learnLearnerModelPreferences', {
+          userId: OWNER_A,
+          policyVersion: LEARN_V2_EXPLICIT_PREFERENCES_VERSION,
+          key: 'pace',
+          state: 'active',
+          revision: 1,
+          paceValue: 'standard',
+          valueDigest: DIGEST_A,
+          createdAt: NOW,
+          updatedAt: NOW,
+        })
+      }
+    })
+    await expect(owner.query(api.learnV2LearnerModelControls.getLearnerModelState, {}))
+      .rejects.toThrow(/exceeded canonical key bound/)
+    await expect(t.run(ctx => resolveEffectivePreferencesInTx(ctx, OWNER_A)))
+      .rejects.toThrow(/exceeded canonical key bound/)
   })
 
   test('drains > 8 frozen model-context Brief snapshots cleanly via bounded scheduled continuation', async () => {

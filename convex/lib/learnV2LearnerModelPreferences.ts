@@ -27,6 +27,7 @@ import { internal } from '../_generated/api'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
+import { hasLearnV2Access } from './learnV2Access'
 import {
   assertOwnerIdentityMatchInTx,
   isLearnerModelFeatureEnabled,
@@ -113,6 +114,9 @@ export async function assertLiveOwnerInTx(
   await assertOwnerIdentityMatchInTx(ctx, userId)
   if (await hasAccountDeletionTombstone(ctx, userId)) {
     throw new LearnAccessError('Account deletion is in progress')
+  }
+  if (!(await hasLearnV2Access(ctx, userId))) {
+    throw new LearnAccessError('Learn V2 access denied')
   }
   const owner = await ctx.db
     .query('users')
@@ -371,6 +375,9 @@ export async function drainLearnerModelControlBatchInTx(
   if (!isLearnerModelFeatureEnabled()) {
     return { done: true, patched: 0, scheduledNext: false }
   }
+  if (await hasAccountDeletionTombstone(ctx, input.userId)) {
+    return { done: true, patched: 0, scheduledNext: false }
+  }
   const state = await ctx.db.get(input.stateId)
   if (!state || state.userId !== input.userId) {
     return { done: true, patched: 0, scheduledNext: false }
@@ -542,10 +549,15 @@ export async function drainLearnerModelControlBatchInTx(
   }
 
   // Stage: 'projections'
+  if (state.invalidationEpoch !== input.targetInvalidationEpoch) {
+    return { done: true, patched: 0, scheduledNext: false }
+  }
+  const drainNow = Math.max(input.now, Date.now())
   const drained = await drainLearnerModelRebuildBatchInTx(ctx, input.userId, {
     batchSize: BATCH_SIZE,
     completeFenceWhenDone: true,
-    now: Date.now(),
+    asOfUtcMs: drainNow,
+    now: drainNow,
   })
   if (drained.status !== 'drained') {
     return { done: true, patched: 0, scheduledNext: false }
@@ -1356,13 +1368,20 @@ export async function resolveEffectivePreferencesInTx(
       : Promise.resolve([] as Doc<'learningThreadPreferences'>[]),
   ])
 
+  if (ownerRows.length > LEARN_EXPLICIT_PREFERENCE_KEYS.length) {
+    throw new LearnInputValidationError('Owner explicit preference inventory exceeded canonical key bound')
+  }
+  if (threadRows.length > 3) {
+    throw new LearnInputValidationError('Thread preference inventory exceeded canonical key bound')
+  }
+
   const ownerByKey = new Map<LearnExplicitPreferenceKey, Doc<'learnLearnerModelPreferences'>>()
-  for (const row of ownerRows.slice(0, LEARN_EXPLICIT_PREFERENCE_KEYS.length)) {
+  for (const row of ownerRows) {
     ownerByKey.set(row.key, row)
   }
 
   const threadByKey = new Map<'representation' | 'pace' | 'practice_style', Doc<'learningThreadPreferences'>>()
-  for (const row of threadRows.slice(0, 3)) {
+  for (const row of threadRows) {
     threadByKey.set(row.key, row)
   }
 
