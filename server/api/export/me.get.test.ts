@@ -30,13 +30,20 @@ import { recordReadinessAdmissionSnapshot } from '../../../convex/lib/learnV2Rev
 import { getUserDataPage as publicExportPage } from '../../../convex/dataExport'
 import * as privacyReads from '../../../convex/lib/learnV2PrivacyReadContext'
 
-const capabilities = vi.hoisted(() => ({ reports: false, responses: true }))
+const capabilities = vi.hoisted(() => ({ reports: false, responses: true, phaseG: false }))
 vi.mock('../../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../../../shared/learn-v2-measurement-storage-manifest')>()
   return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
     get responses() { return capabilities.responses }, get reports() { return capabilities.reports } } }
 })
-afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
+vi.mock('../../../shared/learn-phase-g-capabilities', async importOriginal => {
+  const original = await importOriginal<typeof import('../../../shared/learn-phase-g-capabilities')>()
+  return {
+    ...original,
+    get HAS_PHASE_G_CAPABILITIES() { return capabilities.phaseG },
+  }
+})
+afterEach(() => { capabilities.phaseG = false; vi.useRealTimers(); vi.unstubAllEnvs() })
 
 const recordedHeaders: Record<string, string> = {}
 
@@ -1547,18 +1554,23 @@ describe('GET /api/export/me', () => {
     getCourseSourceDocsPageMock.mockImplementation(args => f.owner.query(api.dataExport.getCourseSourceDocsPage, args))
     getDocumentDownloadUrlMock.mockResolvedValue(null)
 
-    // 1. Capability off (default): phaseGSearchReservations.json and manifest.phaseGStorage are omitted.
+    // 1. Capability off (default): phaseGSearchReservations.json and manifest.phaseGStorage are omitted,
+    // and direct getUserDataPage for phaseGSearchReservations returns empty with zero rows.
     const entriesOff = unzipSync(await handler(makeEvent('fixture-jwt')))
     const manifestOff = JSON.parse(strFromU8(entriesOff['manifest.json']!)) as Record<string, unknown>
     expect(entriesOff['phaseGSearchReservations.json']).toBeUndefined()
     expect(manifestOff).not.toHaveProperty('phaseGStorage')
+    const directAuthOff = await authorizeExport(f.owner)
+    const directPageOff = await f.owner.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGSearchReservations',
+      authorizationId: directAuthOff,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(directPageOff).toMatchObject({ page: [], isDone: true })
 
-    // 2. When enabled metadata advertises phaseGCollections: ['phaseGSearchReservations'],
+    // 2. When Phase G capability is enabled and owner hasPhaseGSearchRecords === true,
     // ZIP includes redacted owner records and manifest.phaseGStorage with zero provider/billing/hash leaks.
-    getExportMetadataMock.mockImplementation(async () => ({
-      ...(await f.owner.query(api.dataExport.getExportMetadata, {})),
-      phaseGCollections: ['phaseGSearchReservations'],
-    }))
+    capabilities.phaseG = true
     const entriesOn = unzipSync(await handler(makeEvent('fixture-jwt')))
     const manifestOn = JSON.parse(strFromU8(entriesOn['manifest.json']!)) as Record<string, unknown>
     expect(manifestOn.phaseGStorage).toMatchObject({

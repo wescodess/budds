@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { internal } from './_generated/api'
 import type { ActionCtx } from './_generated/server'
 import schema from './schema'
-import { orchestratePhaseGDiscovery } from './learnPhaseGDiscoveryAction'
+import { orchestratePhaseGDiscovery, projectPhaseGDiscoveryResultForClient } from './learnPhaseGDiscoveryAction'
 import { PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD } from './learnPhaseGSearch'
 import type { FetchLike } from '../server/utils/learn-phase-g-adapters'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
@@ -359,10 +359,8 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
         return new Response(JSON.stringify({
           pages: [
             { id: 1, key: 'Blocked_By_Robots_1', title: 'Blocked By Robots 1' },
-            { id: 2, key: 'Blocked_By_Robots_2', title: 'Blocked By Robots 2' },
-            { id: 3, key: 'Blocked_By_Robots_3', title: 'Blocked By Robots 3' },
-            { id: 4, key: 'Verified_Wiki_Page', title: 'Verified Wiki Page' },
-            { id: 5, key: 'Skipped_Over_Stage_Cap', title: 'Skipped Over Stage Cap' },
+            { id: 2, key: 'Verified_Wiki_Page', title: 'Verified Wiki Page' },
+            { id: 3, key: 'Skipped_Over_Stage_Cap', title: 'Skipped Over Stage Cap' },
           ],
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
@@ -428,7 +426,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
     ])
     // Paid Exa Lite was NEVER called because verified free coverage reached threshold!
     expect(calledUrls.some(url => url.includes('api.exa.ai'))).toBe(false)
-    expect(safeFetch).toHaveBeenCalledTimes(6)
+    expect(safeFetch).toHaveBeenCalledTimes(4)
     expect(safeFetch.mock.calls.some(([url]) => url.includes('Skipped_Over_Stage_Cap'))).toBe(false)
   })
 
@@ -484,6 +482,18 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
       totalCostMicroUsd: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
       allowLabelledT2Teaching: false,
     })
+    // Public learner projection strictly omits provider lanes, request IDs, billing amounts, traces, and redirect paths (#642/#482)
+    const projectedSuccess = await projectPhaseGDiscoveryResultForClient(paidSuccess)
+    const serializedProjected = JSON.stringify(projectedSuccess)
+    expect(projectedSuccess).not.toHaveProperty('totalCostMicroUsd')
+    expect(projectedSuccess).not.toHaveProperty('traces')
+    expect(projectedSuccess).not.toHaveProperty('stoppedAtStage')
+    expect(serializedProjected).not.toContain('web_exa_lite')
+    expect(serializedProjected).not.toContain('exa-req-verified-1')
+    expect(serializedProjected).not.toContain('4000')
+    expect(serializedProjected).not.toContain('costMicroUsd')
+    expect(projectedSuccess.candidates[0]?.id).toMatch(/^cand:[0-9a-f]{16}$/)
+    expect(projectedSuccess.candidates[0]?.url).toBe('https://verified.example.org/')
 
     // 2. Exa Lite 504 timeout -> retains FULL 4,000 micro-USD ambiguous hold and falls back to labelled T2!
     const timeoutFetcher: FetchLike = async (input) => {

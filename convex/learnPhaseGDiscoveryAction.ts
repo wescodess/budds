@@ -85,6 +85,115 @@ export type PhaseGDiscoveryActionResult = {
   reason?: string
 }
 
+export type PhaseGClientDiscoveryReason =
+  | 'phase_g_disabled'
+  | 'assessment_help_denied'
+  | 'discovery_unavailable'
+  | 'discovery_exhausted'
+
+export type PhaseGClientDiscoveryCandidate = {
+  id: string
+  title: string
+  url: string
+  snippet: string
+  provenanceTier: 'T0' | 'T1'
+  rightsStatus: DiscoveryCandidate['rightsStatus']
+  license?: string
+  licenseUrl?: string
+  attribution: string
+  publisher?: string
+  doi?: string
+  publisherFetchVerified?: boolean
+  verifiedContentType?: DiscoveryCandidate['verifiedContentType']
+  verifiedExcerpt?: string
+  verifiedRightsProvenance?: DiscoveryCandidate['verifiedRightsProvenance']
+}
+
+export type PhaseGClientDiscoveryResult = {
+  ok: boolean
+  enabled: boolean
+  policyVersion: typeof LEARN_PHASE_G_WATERFALL_POLICY_VERSION
+  coverageMet: boolean
+  coverageThreshold: number
+  verifiedCoverageCount: number
+  candidates: PhaseGClientDiscoveryCandidate[]
+  allowLabelledT2Teaching: boolean
+  t2FallbackNotice: (Omit<LabelledT2FallbackNotice, 'reason'> & { reason: PhaseGClientDiscoveryReason }) | null
+  reason?: PhaseGClientDiscoveryReason
+}
+
+function toLearnerSafeReason(reason: string | undefined): PhaseGClientDiscoveryReason {
+  if (reason === 'phase_g_disabled') return 'phase_g_disabled'
+  if (reason === 'assessment_help_denied' || reason === 'test_open') return 'assessment_help_denied'
+  if (reason === 'discovery_waterfall_exhausted' || reason === 'run_deadline_exceeded') return 'discovery_exhausted'
+  return 'discovery_unavailable'
+}
+
+function toSafePublicLocator(candidate: DiscoveryCandidate): string {
+  if (candidate.lane === 'existing_accepted' || candidate.lane === 'curated_oer_catalog') {
+    return candidate.url
+  }
+  const source = candidate.publicLocator ?? candidate.url
+  try {
+    return `${new URL(source).origin}/`
+  }
+  catch {
+    return source
+  }
+}
+
+/**
+ * Learner-facing allowlisted projection (#642 Condition 3, #482 Item 7, Learn Standard #12):
+ * Strictly strips provider lanes, provider request references, billing amounts,
+ * diagnostic traces, scores, and global/cross-learner ledger reason codes.
+ */
+export async function projectPhaseGDiscoveryResultForClient(
+  result: PhaseGDiscoveryActionResult,
+): Promise<PhaseGClientDiscoveryResult> {
+  const candidates: PhaseGClientDiscoveryCandidate[] = await Promise.all(
+    result.candidates.map(async (candidate, index) => {
+      const idHash = (await sha256Json({ id: candidate.id, url: candidate.url, index })).slice(7, 23)
+      return {
+        id: `cand:${idHash}`,
+        title: candidate.title,
+        url: toSafePublicLocator(candidate),
+        snippet: candidate.snippet,
+        provenanceTier: candidate.provenanceTier,
+        rightsStatus: candidate.rightsStatus,
+        ...(candidate.license ? { license: candidate.license } : {}),
+        ...(candidate.licenseUrl ? { licenseUrl: candidate.licenseUrl } : {}),
+        attribution: candidate.attribution,
+        ...(candidate.publisher ? { publisher: candidate.publisher } : {}),
+        ...(candidate.doi ? { doi: candidate.doi } : {}),
+        ...(candidate.publisherFetchVerified !== undefined ? { publisherFetchVerified: candidate.publisherFetchVerified } : {}),
+        ...(candidate.verifiedContentType ? { verifiedContentType: candidate.verifiedContentType } : {}),
+        ...(candidate.verifiedExcerpt ? { verifiedExcerpt: candidate.verifiedExcerpt } : {}),
+        ...(candidate.verifiedRightsProvenance ? { verifiedRightsProvenance: candidate.verifiedRightsProvenance } : {}),
+      }
+    }),
+  )
+
+  const safeFallbackNotice = result.t2FallbackNotice
+    ? {
+        ...result.t2FallbackNotice,
+        reason: toLearnerSafeReason(result.t2FallbackNotice.reason),
+      }
+    : null
+
+  return {
+    ok: result.ok,
+    enabled: result.enabled,
+    policyVersion: result.policyVersion,
+    coverageMet: result.coverageMet,
+    coverageThreshold: result.coverageThreshold,
+    verifiedCoverageCount: result.verifiedCoverageCount,
+    candidates,
+    allowLabelledT2Teaching: result.allowLabelledT2Teaching,
+    t2FallbackNotice: safeFallbackNotice,
+    ...(result.reason !== undefined ? { reason: toLearnerSafeReason(result.reason) } : {}),
+  }
+}
+
 const NO_T2_FALLBACK_REASONS = new Set([
   'assessment_help_denied',
   'account_deletion_active',
@@ -105,7 +214,9 @@ function classifyReservationAuthorityError(error: unknown): string {
   if (message.includes('revision conflict') || message.includes('not active') || message.includes('not found')) {
     return 'scope_changed_before_dispatch'
   }
-  return 'dispatch_authorization_denied'
+  // ADR-0011: transient Convex/ledger RPC outage fails closed for external discovery
+  // without revoking eligible labelled T2 teaching authority.
+  return 'dispatch_ledger_unavailable'
 }
 
 const subjectAreaValidator = v.optional(v.union(
@@ -219,6 +330,11 @@ export async function orchestratePhaseGDiscovery(
   assertNoModelContextOrInterestsInRestrictedPayload('public_search', { query })
   validateIdempotencyKey(args.idempotencyKey)
 
+  const resolveNow = () => adapters.nowMs?.()
+  const getNowMs = () => adapters.nowMs?.() ?? Date.now()
+  const runDeadlineAt = getNowMs() + PHASE_G_DISCOVERY_RUN_DEADLINE_MS
+  const remainingRunMs = () => Math.max(0, runDeadlineAt - getNowMs())
+
   const authorizeHelp = (delivery = false) => admitActionHelp(
     ctx,
     { kind: 'search', scope: { references: [{ kind: 'learning_void', id: args.learningVoidId }] } },
@@ -244,11 +360,6 @@ export async function orchestratePhaseGDiscovery(
       reason: initialHelp.reasonCode,
     }
   }
-
-  const resolveNow = () => adapters.nowMs?.()
-  const getNowMs = () => adapters.nowMs?.() ?? Date.now()
-  const runDeadlineAt = getNowMs() + PHASE_G_DISCOVERY_RUN_DEADLINE_MS
-  const remainingRunMs = () => Math.max(0, runDeadlineAt - getNowMs())
 
   const context = await ctx.runQuery(internal.learnPhaseGSearch.prepareDiscoveryContext, {
     tokenIdentifier: identity.tokenIdentifier,
@@ -325,6 +436,7 @@ export async function orchestratePhaseGDiscovery(
       return {
         verified: true,
         finalUrl: fetched.finalUrl,
+        publicLocator: fetched.publicLocator,
         rightsStatus: fetched.rights.status,
         contentHash: fetched.contentHash,
         contentType: fetched.contentType,
@@ -336,6 +448,7 @@ export async function orchestratePhaseGDiscovery(
       return {
         verified: false,
         reasonCode: error instanceof SafeFetchError ? error.code : 'safe_fetch_failed',
+        retryable: error instanceof SafeFetchError ? error.retryable : true,
       }
     }
   }
@@ -408,6 +521,14 @@ export async function orchestratePhaseGDiscovery(
         : admission.kind === 'replayed'
           ? 'idempotency_replayed'
           : 'reservation_denied'
+      if (!paidProvider && (reasonCode === 'provider_window_exhausted' || reasonCode === 'provider_window_paused')) {
+        return {
+          status: 'skipped',
+          candidates: [],
+          costMicroUsd: 0,
+          reasonCode,
+        }
+      }
       return {
         status: 'denied',
         candidates: [],
@@ -469,14 +590,14 @@ export async function orchestratePhaseGDiscovery(
         tokenIdentifier: identity.tokenIdentifier,
         reservationId,
         permitToken,
-        reasonCode: 'dispatch_authorization_denied',
+        reasonCode: 'dispatch_ledger_unavailable',
         ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
       })
       return {
         status: 'denied',
         candidates: [],
         costMicroUsd: 0,
-        reasonCode: 'dispatch_authorization_denied',
+        reasonCode: 'dispatch_ledger_unavailable',
       }
     }
 
@@ -710,7 +831,8 @@ export async function orchestratePhaseGDiscovery(
     }
   }
 
-  const deliveryHelp = await authorizeHelp(waterfall.candidates.length > 0)
+  const deadlineExceededBeforeDelivery = remainingRunMs() <= 0
+  const deliveryHelp = await authorizeHelp(!deadlineExceededBeforeDelivery && waterfall.candidates.length > 0)
   if (deliveryHelp.status === 'denied') {
     return {
       ok: false,
@@ -726,6 +848,25 @@ export async function orchestratePhaseGDiscovery(
       allowLabelledT2Teaching: false,
       t2FallbackNotice: null,
       reason: deliveryHelp.reasonCode,
+    }
+  }
+
+  if (deadlineExceededBeforeDelivery) {
+    const notice = createLabelledT2FallbackNotice('run_deadline_exceeded')
+    return {
+      ok: true,
+      enabled: true,
+      policyVersion: waterfall.policyVersion,
+      coverageMet: false,
+      coverageThreshold: waterfall.coverageThreshold,
+      verifiedCoverageCount: 0,
+      stoppedAtStage: 'exhausted_t2_fallback',
+      candidates: [],
+      totalCostMicroUsd: waterfall.totalCostMicroUsd,
+      traces: waterfall.traces,
+      allowLabelledT2Teaching: true,
+      t2FallbackNotice: notice,
+      reason: 'run_deadline_exceeded',
     }
   }
 
@@ -747,5 +888,5 @@ export const discoverSources = action({
     coverageThreshold: v.optional(v.number()),
     subjectArea: subjectAreaValidator,
   },
-  handler: (ctx, args) => orchestratePhaseGDiscovery(ctx, args),
+  handler: async (ctx, args) => await projectPhaseGDiscoveryResultForClient(await orchestratePhaseGDiscovery(ctx, args)),
 })

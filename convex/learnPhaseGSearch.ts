@@ -338,6 +338,19 @@ async function hasActiveKillSwitch(ctx: QueryCtx | MutationCtx): Promise<boolean
   return killed !== null
 }
 
+async function hasProviderReviewRequiredWindow(
+  ctx: QueryCtx | MutationCtx,
+  provider: PhaseGProvider,
+): Promise<boolean> {
+  const flagged = await ctx.db
+    .query('phaseGSearchProviderWindows')
+    .withIndex('by_provider_and_status', q => q
+      .eq('provider', provider)
+      .eq('status', 'review_required'))
+    .first()
+  return flagged !== null
+}
+
 async function hasOpenAssessmentTest(
   ctx: QueryCtx | MutationCtx,
   tokenIdentifier: string,
@@ -440,7 +453,7 @@ async function checkPaidFairUseLimits(
 async function computePriorMonthCarryoverExposure(
   ctx: QueryCtx | MutationCtx,
   productMonthKey: string,
-): Promise<{ carryoverMicroUsd: number, carryoverCount: number, saturated: boolean }> {
+): Promise<{ carryoverMicroUsd: number, carryoverCount: number, saturated: boolean, priorPeriodPaused: boolean }> {
   const monthStart = utcMonthStartMs(productMonthKey)
   const openHolds = await ctx.db
     .query('phaseGSearchReservations')
@@ -450,18 +463,28 @@ async function computePriorMonthCarryoverExposure(
     .take(MAX_CARRYOVER_SCAN)
 
   if (openHolds.length >= MAX_CARRYOVER_SCAN) {
-    return { carryoverMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD, carryoverCount: openHolds.length, saturated: true }
+    return { carryoverMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD, carryoverCount: openHolds.length, saturated: true, priorPeriodPaused: false }
   }
 
   let carryoverMicroUsd = 0
   let carryoverCount = 0
+  const priorPeriodIds = new Set<Id<'phaseGSearchBudgetPeriods'>>()
   for (const row of openHolds) {
     if (row.productMonthKey < productMonthKey && row.maxChargeMicroUsd > 0 && row.heldMicroUsd > 0) {
       carryoverMicroUsd += row.heldMicroUsd
       carryoverCount++
+      priorPeriodIds.add(row.budgetPeriodId)
     }
   }
-  return { carryoverMicroUsd, carryoverCount, saturated: false }
+  let priorPeriodPaused = false
+  for (const periodId of priorPeriodIds) {
+    const priorPeriod = await ctx.db.get(periodId)
+    if (!priorPeriod || isBudgetPeriodCorrupt(priorPeriod) || priorPeriod.ledgerStatus !== 'active') {
+      priorPeriodPaused = true
+      break
+    }
+  }
+  return { carryoverMicroUsd, carryoverCount, saturated: false, priorPeriodPaused }
 }
 
 function reservationSummary(row: Doc<'phaseGSearchReservations'>) {
@@ -671,6 +694,28 @@ export const prepareDiscoveryContext = internalQuery({
         .take(EXISTING_ACCEPTED_SCAN_LIMIT),
     ])
 
+    // Mirror convex/learnV2Sources.ts: include legacy accepted rows whose
+    // effectiveStatus is undefined so existing web sources are not missed.
+    const combinedAcceptedSnapshots = [...acceptedSnapshots]
+    if (combinedAcceptedSnapshots.length < EXISTING_ACCEPTED_SCAN_LIMIT) {
+      const legacyAccepted = await ctx.db
+        .query('learnSourceSnapshots')
+        .withIndex('by_userId_and_voidId_and_effective_and_status_and_purgedAt', q => q
+          .eq('userId', args.tokenIdentifier)
+          .eq('learningVoidId', args.learningVoidId)
+          .eq('effectiveStatus', undefined)
+          .eq('status', 'user_accepted')
+          .eq('evidencePurgedAt', undefined))
+        .take(EXISTING_ACCEPTED_SCAN_LIMIT - combinedAcceptedSnapshots.length)
+      const seenIds = new Set(combinedAcceptedSnapshots.map(row => String(row._id)))
+      for (const row of legacyAccepted) {
+        if (!seenIds.has(String(row._id))) {
+          seenIds.add(String(row._id))
+          combinedAcceptedSnapshots.push(row)
+        }
+      }
+    }
+
     let ledgerUnavailableReason: string | undefined
     if (killSwitched) {
       ledgerUnavailableReason = 'kill_switch_active'
@@ -687,7 +732,7 @@ export const prepareDiscoveryContext = internalQuery({
     // Deduplicate accepted snapshots by sourceIdentityId (keeping highest revision)
     // so multiple accepted revisions of one source never double-count toward coverage.
     const latestSnapshotByIdentity = new Map<string, Doc<'learnSourceSnapshots'>>()
-    for (const snapshot of acceptedSnapshots) {
+    for (const snapshot of combinedAcceptedSnapshots) {
       if (
         snapshot.evidencePurgedAt !== undefined
         || snapshot.conflictStatus === 'unresolved'
@@ -820,10 +865,11 @@ export const verifyDiscoveryDeliveryAuthority = internalQuery({
 export const reserveAndSealDispatchPermit = internalMutation({
   args: {
     tokenIdentifier: v.string(),
-    learningVoidId: v.id('learningVoids'),
-    blueprintRevisionId: v.id('learnBlueprintRevisions'),
-    expectedVoidRevision: v.number(),
-    expectedBlueprintRecordRevision: v.number(),
+    learningVoidId: v.optional(v.id('learningVoids')),
+    blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')),
+    expectedVoidRevision: v.optional(v.number()),
+    expectedBlueprintRecordRevision: v.optional(v.number()),
+    voidScopeKey: v.optional(v.string()),
     provider: phaseGProviderValidator,
     providerAccountKey: v.optional(v.string()),
     providerWindowKey: v.optional(v.string()),
@@ -844,8 +890,21 @@ export const reserveAndSealDispatchPermit = internalMutation({
       }
     }
 
-    assertPositiveRevision(args.expectedVoidRevision, 'Learning Void revision')
-    assertPositiveRevision(args.expectedBlueprintRecordRevision, 'Blueprint record revision')
+    if (
+      !args.learningVoidId
+      || !args.blueprintRevisionId
+      || args.expectedVoidRevision === undefined
+      || args.expectedBlueprintRecordRevision === undefined
+    ) {
+      throw new Error('Learning Void and Blueprint scope pins are required')
+    }
+    const learningVoidId = args.learningVoidId
+    const blueprintRevisionId = args.blueprintRevisionId
+    const expectedVoidRevision = args.expectedVoidRevision
+    const expectedBlueprintRecordRevision = args.expectedBlueprintRecordRevision
+
+    assertPositiveRevision(expectedVoidRevision, 'Learning Void revision')
+    assertPositiveRevision(expectedBlueprintRecordRevision, 'Blueprint record revision')
     assertHash(args.idempotencyKeyHash, 'idempotency key hash')
     assertHash(args.requestFingerprint, 'request fingerprint')
     assertHash(args.queryDigest, 'query digest')
@@ -880,10 +939,10 @@ export const reserveAndSealDispatchPermit = internalMutation({
     await requireCurrentPhaseGBlueprint(
       ctx,
       args.tokenIdentifier,
-      args.learningVoidId,
-      args.blueprintRevisionId,
-      args.expectedVoidRevision,
-      args.expectedBlueprintRecordRevision,
+      learningVoidId,
+      blueprintRevisionId,
+      expectedVoidRevision,
+      expectedBlueprintRecordRevision,
     )
 
     const now = resolveNowMs(args.nowMs)
@@ -899,7 +958,7 @@ export const reserveAndSealDispatchPermit = internalMutation({
       }
     }
 
-    const voidScopeKey = await sha256(`void:${String(args.learningVoidId)}`)
+    const voidScopeKey = await sha256(`void:${String(learningVoidId)}`)
     const defaultWindowStart = utcMonthStartMs(productMonthKey)
     const defaultWindowEnd = utcMonthEndMs(productMonthKey)
     const providerAccountKey = (args.providerAccountKey ?? (args.provider === 'web_exa_lite' ? 'default' : 'keyless')).trim()
@@ -928,12 +987,18 @@ export const reserveAndSealDispatchPermit = internalMutation({
     assertSafeNonNegativeInt(providerMaxSpendMicroUsd, 'provider max spend')
     if (providerMaxRequests < 1) throw new Error('Invalid provider max requests')
 
-    // #482 Item 4 & 5: global kill switch persists across UTC month rollovers
-    // until explicitly cleared by an operator.
+    // #482 Item 4 & 5: global kill switch and provider anomaly review circuits
+    // persist across UTC month rollovers until explicitly cleared by an operator.
     if (await hasActiveKillSwitch(ctx)) {
       return {
         kind: 'denied' as const,
         ...t2FallbackEnvelope('kill_switch_active'),
+      }
+    }
+    if (await hasProviderReviewRequiredWindow(ctx, args.provider)) {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('provider_review_required'),
       }
     }
 
@@ -1021,6 +1086,12 @@ export const reserveAndSealDispatchPermit = internalMutation({
           ...t2FallbackEnvelope('ledger_carryover_limit_reached'),
         }
       }
+      if (carryover.priorPeriodPaused) {
+        return {
+          kind: 'denied' as const,
+          ...t2FallbackEnvelope('ledger_paused'),
+        }
+      }
       const projectedMonthExposure = budgetPeriod.reservedMicroUsd
         + budgetPeriod.consumedMicroUsd
         + carryover.carryoverMicroUsd
@@ -1053,10 +1124,10 @@ export const reserveAndSealDispatchPermit = internalMutation({
     const reservationId = await ctx.db.insert('phaseGSearchReservations', {
       storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
       userId: args.tokenIdentifier,
-      learningVoidId: args.learningVoidId,
-      blueprintRevisionId: args.blueprintRevisionId,
-      expectedVoidRevision: args.expectedVoidRevision,
-      expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
+      learningVoidId,
+      blueprintRevisionId,
+      expectedVoidRevision,
+      expectedBlueprintRecordRevision,
       voidScopeKey,
       productDayKey,
       lane: args.provider,
@@ -1165,6 +1236,8 @@ export const markPermitDispatched = internalMutation({
         status: 'released_undispatched',
         heldMicroUsd: 0,
         reconciliationRequired: false,
+        productDayKey: undefined,
+        voidScopeKey: undefined,
         outcomeCode: reason,
         settledAt: now,
         updatedAt: now,
@@ -1188,24 +1261,25 @@ export const markPermitDispatched = internalMutation({
       return await releaseBeforeDispatch('assessment_help_denied')
     }
     if (
-      reservation.learningVoidId
-      && reservation.blueprintRevisionId
-      && reservation.expectedVoidRevision !== undefined
-      && reservation.expectedBlueprintRecordRevision !== undefined
+      !reservation.learningVoidId
+      || !reservation.blueprintRevisionId
+      || reservation.expectedVoidRevision === undefined
+      || reservation.expectedBlueprintRecordRevision === undefined
     ) {
-      try {
-        await requireCurrentPhaseGBlueprint(
-          ctx,
-          args.tokenIdentifier,
-          reservation.learningVoidId,
-          reservation.blueprintRevisionId,
-          reservation.expectedVoidRevision,
-          reservation.expectedBlueprintRecordRevision,
-        )
-      }
-      catch {
-        return await releaseBeforeDispatch('scope_changed_before_dispatch')
-      }
+      return await releaseBeforeDispatch('scope_changed_before_dispatch')
+    }
+    try {
+      await requireCurrentPhaseGBlueprint(
+        ctx,
+        args.tokenIdentifier,
+        reservation.learningVoidId,
+        reservation.blueprintRevisionId,
+        reservation.expectedVoidRevision,
+        reservation.expectedBlueprintRecordRevision,
+      )
+    }
+    catch {
+      return await releaseBeforeDispatch('scope_changed_before_dispatch')
     }
 
     if (now >= reservation.expiresAt) {
@@ -1214,6 +1288,8 @@ export const markPermitDispatched = internalMutation({
         status: 'released_undispatched',
         heldMicroUsd: 0,
         reconciliationRequired: false,
+        productDayKey: undefined,
+        voidScopeKey: undefined,
         outcomeCode: 'permit_expired_before_dispatch',
         settledAt: now,
         updatedAt: now,
@@ -1227,10 +1303,11 @@ export const markPermitDispatched = internalMutation({
       }
     }
 
-    const [budgetPeriod, providerWindow, killSwitched] = await Promise.all([
+    const [budgetPeriod, providerWindow, killSwitched, providerReviewRequired] = await Promise.all([
       ctx.db.get(reservation.budgetPeriodId),
       ctx.db.get(reservation.providerWindowId),
       hasActiveKillSwitch(ctx),
+      hasProviderReviewRequiredWindow(ctx, reservation.provider),
     ])
     if (
       !budgetPeriod
@@ -1243,26 +1320,30 @@ export const markPermitDispatched = internalMutation({
         ...t2FallbackEnvelope('ledger_integrity_error'),
       }
     }
-    if (killSwitched) {
+    if (killSwitched || providerReviewRequired) {
+      const reason = killSwitched ? 'kill_switch_active' : 'provider_review_required'
       await releaseUndispatchedHold(ctx, reservation, now)
       await ctx.db.patch(reservation._id, {
         status: 'released_undispatched',
         heldMicroUsd: 0,
         reconciliationRequired: false,
-        outcomeCode: 'kill_switch_active',
+        productDayKey: undefined,
+        voidScopeKey: undefined,
+        outcomeCode: reason,
         settledAt: now,
         updatedAt: now,
         revision: reservation.revision + 1,
       })
       return {
         kind: 'denied' as const,
-        ...t2FallbackEnvelope('kill_switch_active'),
+        ...t2FallbackEnvelope(reason),
       }
     }
     // #482 Item 4 & ADR-0014: release and reject any undispatched permit once
-    // the pinned UTC month or provider accounting window boundary has rolled over.
+    // the pinned UTC month, paid UTC day, or provider accounting window rolls over.
     if (
       utcMonthKeyFromTimestamp(now) !== reservation.productMonthKey
+      || (reservation.maxChargeMicroUsd > 0 && reservation.productDayKey && utcDayKeyFromTimestamp(now) !== reservation.productDayKey)
       || now < providerWindow.windowStartsAt
       || now >= reservation.providerWindowEndsAt
     ) {
@@ -1271,6 +1352,8 @@ export const markPermitDispatched = internalMutation({
         status: 'released_undispatched',
         heldMicroUsd: 0,
         reconciliationRequired: false,
+        productDayKey: undefined,
+        voidScopeKey: undefined,
         outcomeCode: 'period_rolled_over',
         settledAt: now,
         updatedAt: now,
@@ -1296,6 +1379,8 @@ export const markPermitDispatched = internalMutation({
         status: 'released_undispatched',
         heldMicroUsd: 0,
         reconciliationRequired: false,
+        productDayKey: undefined,
+        voidScopeKey: undefined,
         outcomeCode: reason,
         settledAt: now,
         updatedAt: now,
@@ -1853,6 +1938,8 @@ export const cancelUndispatchedReservation = internalMutation({
       status: 'released_undispatched',
       heldMicroUsd: 0,
       reconciliationRequired: false,
+      productDayKey: undefined,
+      voidScopeKey: undefined,
       outcomeCode: reasonCode,
       settledAt: now,
       updatedAt: now,
@@ -1888,17 +1975,44 @@ export const expireUndispatchedReservations = internalMutation({
       .withIndex('by_status_and_dispatchState_and_expiresAt', q => q
         .eq('status', 'reserved')
         .eq('dispatchState', 'permit_sealed')
-        .lt('expiresAt', now))
+        .lte('expiresAt', now))
       .take(EXPIRY_CLEANUP_BATCH)
 
     let released = 0
     for (const row of expired) {
       if (row.permitUsedAt !== undefined) continue
-      await releaseUndispatchedHold(ctx, row, now)
+      const [budgetPeriod, providerWindow] = await Promise.all([
+        ctx.db.get(row.budgetPeriodId),
+        ctx.db.get(row.providerWindowId),
+      ])
+      if (
+        !budgetPeriod
+        || !providerWindow
+        || isBudgetPeriodCorrupt(budgetPeriod)
+        || isProviderWindowCorrupt(providerWindow)
+        || budgetPeriod.reservedMicroUsd < row.heldMicroUsd
+        || providerWindow.reservedMicroUsd < row.heldMicroUsd
+        || providerWindow.reservedRequests < 1
+      ) {
+        continue
+      }
+      await ctx.db.patch(budgetPeriod._id, {
+        reservedMicroUsd: budgetPeriod.reservedMicroUsd - row.heldMicroUsd,
+        revision: budgetPeriod.revision + 1,
+        updatedAt: now,
+      })
+      await ctx.db.patch(providerWindow._id, {
+        reservedRequests: providerWindow.reservedRequests - 1,
+        reservedMicroUsd: providerWindow.reservedMicroUsd - row.heldMicroUsd,
+        revision: providerWindow.revision + 1,
+        updatedAt: now,
+      })
       await ctx.db.patch(row._id, {
         status: 'released_undispatched',
         heldMicroUsd: 0,
         reconciliationRequired: false,
+        productDayKey: undefined,
+        voidScopeKey: undefined,
         outcomeCode: 'expired_before_dispatch',
         settledAt: now,
         updatedAt: now,

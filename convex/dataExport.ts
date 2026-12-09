@@ -145,6 +145,16 @@ export const getUserDataPage = pilotQuery({
       return await exportPhaseEPage(ctx, userId, args.collection, paginationOpts, authority)
     }
     if (args.collection === 'phaseGSearchReservations') {
+      if (!HAS_PHASE_G_CAPABILITIES) {
+        return { page: [], isDone: true, continueCursor: '' }
+      }
+      const userRow = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
+        .unique()
+      if (userRow?.hasPhaseGSearchRecords !== true) {
+        return { page: [], isDone: true, continueCursor: '' }
+      }
       const page = await ordinaryPage('phaseGSearchReservations')
       return { ...page, page: page.page.map(projectPhaseGReservationForOwnerExport) }
     }

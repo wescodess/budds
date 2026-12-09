@@ -56,8 +56,12 @@ export const retirementTablePolicy: Record<string, TablePolicy> = Object.fromEnt
     if (table === 'attemptAnswers') return [table, { kind: 'attempt' }]
     return [table, { kind: 'owner', index: ownerIndexes[table as TableNames] ?? 'by_userId' }]
   }))
-const tables = Object.entries(retirementTablePolicy).flatMap(([table, policy]) =>
-  policy.kind === 'owner' ? [{ table: table as TableNames, index: policy.index }] : [])
+const tables = [
+  ...Object.entries(retirementTablePolicy).flatMap(([table, policy]) =>
+    policy.kind === 'owner' && !isLearnPhaseGCollection(table) ? [{ table: table as TableNames, index: policy.index }] : []),
+  ...Object.entries(retirementTablePolicy).flatMap(([table, policy]) =>
+    policy.kind === 'owner' && isLearnPhaseGCollection(table) ? [{ table: table as TableNames, index: policy.index }] : []),
+]
 
 const inventoryTables = Object.entries(retirementTablePolicy)
   .filter(([table, policy]) => policy.kind !== 'authority'
@@ -588,6 +592,20 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
   const db = ctx.db as GenericDatabaseWriter<GenericDataModel>
   for (let checked = 0; checked < 24 && table < tables.length; checked++) {
     const entry = tables[table]!
+    if (isLearnPhaseGCollection(entry.table)) {
+      if (!HAS_PHASE_G_CAPABILITIES) {
+        table++
+        continue
+      }
+      const owner = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', marker.userId))
+        .unique()
+      if (owner?.hasPhaseGSearchRecords !== true) {
+        table++
+        continue
+      }
+    }
     const owned = () => db.query(entry.table).withIndex(entry.index, q => q.eq('userId', marker.userId))
     if (!cursor && !await owned().first()) { table++; continue }
     if (paginated) break

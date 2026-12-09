@@ -2635,7 +2635,8 @@ export default defineSchema({
     createdAt: v.number(),
     updatedAt: v.number(),
   })
-    .index('by_provider_and_providerAccountKey_and_providerWindowKey', ['provider', 'providerAccountKey', 'providerWindowKey']),
+    .index('by_provider_and_providerAccountKey_and_providerWindowKey', ['provider', 'providerAccountKey', 'providerWindowKey'])
+    .index('by_provider_and_status', ['provider', 'status']),
   phaseGSearchReservations: defineTable({
     storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
     userId: v.string(),
@@ -2697,9 +2698,12 @@ export default defineSchema({
   })
     .index('by_userId', ['userId'])
     .index('by_userId_and_idempotencyKeyHash', ['userId', 'idempotencyKeyHash'])
+    .index('by_userId_and_status', ['userId', 'status'])
     .index('by_userId_and_provider_and_productDayKey', ['userId', 'provider', 'productDayKey'])
     .index('by_userId_and_voidScopeKey_and_provider', ['userId', 'voidScopeKey', 'provider'])
     .index('by_status_and_dispatchState_and_expiresAt', ['status', 'dispatchState', 'expiresAt'])
+    .index('by_productMonthKey_and_status', ['productMonthKey', 'status'])
+    .index('by_provider_and_reconciliationRequired_and_updatedAt', ['provider', 'reconciliationRequired', 'updatedAt'])
     .index('by_reconciliationRequired_and_providerWindowEndsAt', ['reconciliationRequired', 'providerWindowEndsAt']),
   phaseGSearchLaneCounters: defineTable({
     storageVersion: v.literal('learn-v2.phase-g-storage.v1'),

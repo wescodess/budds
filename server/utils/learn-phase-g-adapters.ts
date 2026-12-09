@@ -771,8 +771,13 @@ export async function searchExaLite(
     // #482 Result contract: discard provider summaries/text; emit locator + title metadata only.
     const snippet = clampText(`${title} (${originHost})`, MAX_SNIPPET_CHARS)
 
+    const candidateHashBytes = new Uint8Array(
+      await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${candidateUrl}#${index}`)),
+    )
+    const candidateHash = [...candidateHashBytes.slice(0, 8)].map(b => b.toString(16).padStart(2, '0')).join('')
+
     candidates.push({
-      id: `exa:${payload.requestId.slice(0, 48)}:${index}`,
+      id: `web:${candidateHash}:${index}`,
       title,
       url: candidateUrl,
       snippet,

@@ -138,13 +138,28 @@ describe('ADR-0009 tiered provenance guards', () => {
       separateTierLabels: false,
     })).toMatchObject({ ok: false, code: 'unlabelled_tier_blend' })
 
-    // Explicit separate labels permit presentation of distinct tier blocks for non-T0-only scaffolds
+    // Explicit separate labels + T2 required label permit blended T0+T2 scaffolding blocks,
+    // while blended T2 without T2 label or with disallowed useKind is rejected (ADR-0009).
+    expect(validateT2TeachingBlock({
+      tier: 'T0',
+      useKind: 'example',
+      label: T2_REQUIRED_LABEL,
+      blendedTiers: ['T2'],
+      separateTierLabels: true,
+    })).toMatchObject({ ok: true })
     expect(validateT2TeachingBlock({
       tier: 'T0',
       useKind: 'example',
       blendedTiers: ['T2'],
       separateTierLabels: true,
-    })).toMatchObject({ ok: true })
+    })).toMatchObject({ ok: false, code: 't2_missing_required_label' })
+    expect(validateT2TeachingBlock({
+      tier: 'T0',
+      useKind: 'definition',
+      label: T2_REQUIRED_LABEL,
+      blendedTiers: ['T2'],
+      separateTierLabels: true,
+    })).toMatchObject({ ok: false, code: 't2_disallowed_use' })
 
     // ADR-0009 (#822 Stage B): T0-only authoritative uses MUST be rejected whenever
     // blendedTiers contains ANY non-T0 tier (T1 or T2), even if tier === 'T0' and separateTierLabels === true!
@@ -497,8 +512,6 @@ describe('ADR-0011 ordered discovery waterfall', () => {
           status: 'ok',
           candidates: [
             makeCandidate('w-robots-1', 'https://en.wikipedia.org/wiki/robots-blocked-1', 'open_database_wikimedia'),
-            makeCandidate('w-robots-2', 'https://en.wikipedia.org/wiki/robots-blocked-2', 'open_database_wikimedia'),
-            makeCandidate('w-robots-3', 'https://en.wikipedia.org/wiki/robots-blocked-3', 'open_database_wikimedia'),
             makeCandidate('w-ok', 'https://en.wikipedia.org/wiki/Photonic_crystal', 'open_database_wikimedia'),
             makeCandidate('w-over-cap', 'https://en.wikipedia.org/wiki/Should_Not_Fetch', 'open_database_wikimedia'),
           ],
@@ -522,15 +535,63 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     expect(mixedResult.candidates.every(c => c.publisherFetchVerified === true && Boolean(c.verifiedContentHash))).toBe(true)
     expect(mixedResult.traces.find(t => t.stage === 'open_database_wikimedia')).toMatchObject({
       verifiedCandidates: 1,
-      rejectedUnverifiedCandidates: 3,
+      rejectedUnverifiedCandidates: 1,
     })
     expect(mixedResult.traces.find(t => t.stage === 'open_database_crossref')).toMatchObject({
       verifiedCandidates: 1,
       rejectedUnverifiedCandidates: 1,
     })
-    // Strict bound: at most 4 publisher fetches per stage (w-over-cap is never fetched!).
-    expect(verifiedUrls).toHaveLength(6)
+    // Strict #482 bound: at most 2 publisher fetches per provider result set (w-over-cap is never fetched!).
+    expect(verifiedUrls).toHaveLength(4)
     expect(verifiedUrls.some(url => url.includes('Should_Not_Fetch'))).toBe(false)
+
+    // 2b. Content-hash & DOI deduplication prevents mirror URLs from double-counting coverage,
+    // and transient free-route verification failure blocks paid Exa escalation (#482).
+    const exaCalledAfterVerifyTimeout = vi.fn(() => ({ status: 'ok' as const, candidates: [], costMicroUsd: 4000 }))
+    const dedupResult = await runDiscoveryWaterfall(
+      {
+        query: 'mirror dedup and transient fetch test',
+        coverageThreshold: 2,
+        verifyPublisherCandidate: (candidate) => {
+          if (candidate.id === 'c-timeout') {
+            return { verified: false, reasonCode: 'deadline_exceeded', retryable: true }
+          }
+          return {
+            verified: true,
+            finalUrl: candidate.url,
+            publicLocator: `${new URL(candidate.url).origin}/`,
+            rightsStatus: 'permitted',
+            contentHash: 'sha256-identical-mirror',
+            contentType: 'text/html',
+            rightsProvenance: 'html_license',
+          }
+        },
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('w-mirror-1', 'https://en.wikipedia.org/wiki/Mirror_A', 'open_database_wikimedia'),
+            makeCandidate('w-mirror-2', 'https://en.wikipedia.org/wiki/Mirror_B', 'open_database_wikimedia'),
+          ],
+          costMicroUsd: 0,
+        }),
+        open_database_crossref: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('c-timeout', 'https://doi.org/10.1000/timeout-paper', 'open_database_crossref'),
+          ],
+          costMicroUsd: 0,
+        }),
+        web_exa_lite: exaCalledAfterVerifyTimeout,
+      },
+    )
+    expect(dedupResult.coverageMet).toBe(false)
+    expect(dedupResult.verifiedCoverageCount).toBe(1)
+    expect(dedupResult.candidates[0]?.publicLocator).toBe('https://en.wikipedia.org/')
+    expect(exaCalledAfterVerifyTimeout).not.toHaveBeenCalled()
 
     // 3. Existing accepted T0 sources sharing an origin-only publicLocator are NOT collapsed into 1,
     // and server-only initialExcludeUrls deduplicates external stages without echoing canonical URLs!
@@ -557,12 +618,13 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     expect(t0Result.stoppedAtStage).toBe('existing_accepted')
     expect(verifierSpy).not.toHaveBeenCalled()
 
-    // 4. Default coverageThreshold (3) can be satisfied by a single $0 stage (4 fetches/stage cap, 12/run ceiling, 45s deadline).
+    // 4. Default coverageThreshold (3) respects #482 bound of 2 publisher fetches/provider result set,
+    // advancing from Wikimedia (2 verified) to Crossref (1 verified) at $0 without invoking Exa Lite.
     expect(PHASE_G_DISCOVERY_RUN_DEADLINE_MS).toBe(45_000)
-    expect(PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE).toBe(4)
+    expect(PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE).toBe(2)
     expect(PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN).toBe(12)
     const exaNotNeededSpy = vi.fn(async () => ({ status: 'ok' as const, candidates: [], costMicroUsd: 4_000 }))
-    const singleStageDefaultCoverage = await runDiscoveryWaterfall(
+    const freeStagesDefaultCoverage = await runDiscoveryWaterfall(
       {
         query: 'non-oer engineering systems topic',
         verifyPublisherCandidate: verifyAnyPermittedPublisher,
@@ -581,13 +643,20 @@ describe('ADR-0011 ordered discovery waterfall', () => {
           ],
           costMicroUsd: 0,
         }),
+        open_database_crossref: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('c-1', 'https://doi.org/10.1000/topic-three', 'open_database_crossref'),
+          ],
+          costMicroUsd: 0,
+        }),
         web_exa_lite: exaNotNeededSpy,
       },
     )
-    expect(singleStageDefaultCoverage.coverageMet).toBe(true)
-    expect(singleStageDefaultCoverage.verifiedCoverageCount).toBe(3)
-    expect(singleStageDefaultCoverage.stoppedAtStage).toBe('open_database_wikimedia')
-    expect(singleStageDefaultCoverage.candidates.map(c => c.id)).toEqual(['w-1', 'w-2', 'w-3'])
+    expect(freeStagesDefaultCoverage.coverageMet).toBe(true)
+    expect(freeStagesDefaultCoverage.verifiedCoverageCount).toBe(3)
+    expect(freeStagesDefaultCoverage.stoppedAtStage).toBe('open_database_crossref')
+    expect(freeStagesDefaultCoverage.candidates.map(c => c.id)).toEqual(['w-1', 'w-2', 'c-1'])
     expect(exaNotNeededSpy).not.toHaveBeenCalled()
     let clock = 1_000
     const deadlineVerifier = vi.fn((candidate: DiscoveryCandidate) => {
@@ -643,6 +712,7 @@ describe('ADR-0011 ordered discovery waterfall', () => {
       {
         query: 'all publisher fetches blocked topic',
         coverageThreshold: 3,
+        maxPublisherFetchesPerStage: 4,
         verifyPublisherCandidate: failAllPublisherFetches,
       },
       {

@@ -939,13 +939,17 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     ])
     expect(schema.tables.phaseGSearchProviderWindows[' indexes']().map(i => i.indexDescriptor).sort()).toEqual([
       'by_provider_and_providerAccountKey_and_providerWindowKey',
+      'by_provider_and_status',
     ])
     expect(schema.tables.phaseGSearchReservations[' indexes']().map(i => i.indexDescriptor).sort()).toEqual([
+      'by_productMonthKey_and_status',
+      'by_provider_and_reconciliationRequired_and_updatedAt',
       'by_reconciliationRequired_and_providerWindowEndsAt',
       'by_status_and_dispatchState_and_expiresAt',
       'by_userId',
       'by_userId_and_idempotencyKeyHash',
       'by_userId_and_provider_and_productDayKey',
+      'by_userId_and_status',
       'by_userId_and_voidScopeKey_and_provider',
     ])
     expect(schema.tables.phaseGSearchLaneCounters[' indexes']().map(i => i.indexDescriptor).sort()).toEqual([
@@ -1457,14 +1461,39 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       nowMs: now + 10,
     })
 
-    // 2. When HAS_PHASE_G_CAPABILITIES === false, getExportMetadata STILL omits phaseGCollections (strict off-parity)!
+    // 2. When HAS_PHASE_G_CAPABILITIES === false, getExportMetadata omits phaseGCollections
+    // AND direct getUserDataPage returns empty with zero reservation exposure (strict off-parity)!
     phaseGFlags.enabled = false
     const metaOff = await ownerA.query(api.dataExport.getExportMetadata, {})
     expect(metaOff).not.toHaveProperty('phaseGCollections')
+    const authIdOff = await authorizeExport(ownerA)
+    const pageOff = await ownerA.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGSearchReservations',
+      authorizationId: authIdOff,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(pageOff).toMatchObject({ page: [], isDone: true })
+
+    // 2b. When HAS_PHASE_G_CAPABILITIES === true but user.hasPhaseGSearchRecords is absent,
+    // direct getUserDataPage skips phaseGSearchReservations cleanly.
+    phaseGFlags.enabled = true
+    await t.run(async (ctx) => {
+      const userA = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER_A.tokenIdentifier)).unique()
+      if (userA) await ctx.db.patch(userA._id, { hasPhaseGSearchRecords: undefined })
+    })
+    const pageNoFlag = await ownerA.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGSearchReservations',
+      authorizationId: authIdOff,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(pageNoFlag).toMatchObject({ page: [], isDone: true })
+    await t.run(async (ctx) => {
+      const userA = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER_A.tokenIdentifier)).unique()
+      if (userA) await ctx.db.patch(userA._id, { hasPhaseGSearchRecords: true })
+    })
 
     // 3. When HAS_PHASE_G_CAPABILITIES === true && user.hasPhaseGSearchRecords === true,
     // getExportMetadata exposes phaseGCollections and getUserDataPage exports ONLY redacted owner rows!
-    phaseGFlags.enabled = true
     const metaEnabled = await ownerA.query(api.dataExport.getExportMetadata, {})
     expect(metaEnabled.phaseGCollections).toEqual(['phaseGSearchReservations'])
 
@@ -1563,5 +1592,83 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       ...scopeA,
     })
     expect(folderOnlyDenied).toEqual({ admitted: false, reason: 'source_policy_folder_only' })
+  })
+
+  test('persists provider_review_required across UTC month rollover, clears fair-use keys on released_undispatched, rejects unbound legacy permits, and expires at exact boundary (#822)', async () => {
+    const t = convexTest(schema, modules)
+    const decEnd = Date.UTC(2026, 11, 31, 23, 59, 50)
+    const janStart = Date.UTC(2027, 0, 1, 0, 0, 10)
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now: decEnd })
+
+    // 1. Trigger provider_charge_exceeded in 2026-12 -> 2027-01 still fails closed with provider_review_required
+    const p1 = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('cc01'),
+      requestFingerprint: hexHash('cc02'),
+      queryDigest: hexHash('cc03'),
+      nowMs: decEnd,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: p1.reservationId,
+      permitToken: p1.permitToken,
+      expectedRevision: p1.revision,
+      nowMs: decEnd + 1_000,
+    })
+    await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: p1.reservationId,
+      permitToken: p1.permitToken,
+      settlementIdempotencyKey: 'settle-overcharge-dec',
+      outcome: 'malformed_reply',
+      outcomeCode: 'provider_charge_exceeded',
+      nowMs: decEnd + 2_000,
+    })
+    const janDenied = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('cc04'),
+      requestFingerprint: hexHash('cc05'),
+      queryDigest: hexHash('cc06'),
+      nowMs: janStart,
+    })
+    expect(janDenied).toMatchObject({ kind: 'denied', reason: 'provider_review_required', allowLabelledT2Teaching: true })
+
+    // 2. Exact-boundary expiry (now === expiresAt) releases undispatched hold and clears fair-use keys
+    const t2 = convexTest(schema, modules)
+    const now2 = Date.UTC(2026, 11, 10, 12, 0, 0)
+    const { scope: scope2 } = await seedEntitledOwnerAndVoid(t2, OWNER_A, { now: now2 })
+    const p2 = await t2.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scope2,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('dd01'),
+      requestFingerprint: hexHash('dd02'),
+      queryDigest: hexHash('dd03'),
+      nowMs: now2,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    const exp = await t2.mutation(expireUndispatchedReservationsRef, { nowMs: now2 + PHASE_G_RESERVATION_TTL_MS })
+    expect(exp).toEqual({ released: 1, hasMore: false })
+    const expiredRow = await t2.run(ctx => ctx.db.get(p2.reservationId))
+    expect(expiredRow?.status).toBe('released_undispatched')
+    expect(expiredRow?.productDayKey).toBeUndefined()
+    expect(expiredRow?.voidScopeKey).toBeUndefined()
+
+    // 3. Base off-mode argument shape (voidScopeKey without Void/Blueprint pins) still validates and returns phase_g_disabled
+    phaseGFlags.enabled = false
+    const legacyOff = await t2.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      voidScopeKey: hexHash('ee00'),
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('ee01'),
+      requestFingerprint: hexHash('ee02'),
+      queryDigest: hexHash('ee03'),
+      nowMs: now2,
+    })
+    expect(legacyOff).toMatchObject({ kind: 'denied', reason: 'phase_g_disabled', allowLabelledT2Teaching: true })
+    phaseGFlags.enabled = true
   })
 })

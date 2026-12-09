@@ -130,10 +130,7 @@ const phaseGDiscoveryActionDisabledOutcome: Sample['outcome'] = {
     coverageMet: false,
     coverageThreshold: 3,
     verifiedCoverageCount: 0,
-    stoppedAtStage: 'exhausted_t2_fallback',
     candidates: [],
-    totalCostMicroUsd: 0,
-    traces: [],
     allowLabelledT2Teaching: true,
     t2FallbackNotice: {
       tier: 'T2',
