@@ -619,6 +619,7 @@ export const prepareDiscoveryContext = internalQuery({
         admitted: false as const,
         reason: 'phase_g_disabled' as const,
         existingAcceptedCandidates: [] as DiscoveryCandidate[],
+        existingAcceptedExcludeUrls: [] as string[],
       }
     }
 
@@ -647,6 +648,7 @@ export const prepareDiscoveryContext = internalQuery({
         admitted: false as const,
         reason: 'assessment_help_denied' as const,
         existingAcceptedCandidates: [] as DiscoveryCandidate[],
+        existingAcceptedExcludeUrls: [] as string[],
       }
     }
 
@@ -682,7 +684,9 @@ export const prepareDiscoveryContext = internalQuery({
         : 'ledger_paused'
     }
 
-    const existingAcceptedCandidates: DiscoveryCandidate[] = []
+    // Deduplicate accepted snapshots by sourceIdentityId (keeping highest revision)
+    // so multiple accepted revisions of one source never double-count toward coverage.
+    const latestSnapshotByIdentity = new Map<string, Doc<'learnSourceSnapshots'>>()
     for (const snapshot of acceptedSnapshots) {
       if (
         snapshot.evidencePurgedAt !== undefined
@@ -691,6 +695,23 @@ export const prepareDiscoveryContext = internalQuery({
       ) {
         continue
       }
+      const identityKey = String(snapshot.sourceIdentityId)
+      const existing = latestSnapshotByIdentity.get(identityKey)
+      if (
+        !existing
+        || snapshot.revision > existing.revision
+        || (snapshot.revision === existing.revision && (snapshot.recordRevision ?? 0) > (existing.recordRevision ?? 0))
+        || (snapshot.revision === existing.revision
+          && (snapshot.recordRevision ?? 0) === (existing.recordRevision ?? 0)
+          && snapshot._creationTime > existing._creationTime)
+      ) {
+        latestSnapshotByIdentity.set(identityKey, snapshot)
+      }
+    }
+
+    const existingAcceptedCandidates: DiscoveryCandidate[] = []
+    const existingAcceptedExcludeUrls: string[] = []
+    for (const snapshot of latestSnapshotByIdentity.values()) {
       const sourceIdentity = await ctx.db.get(snapshot.sourceIdentityId)
       if (
         !sourceIdentity
@@ -700,15 +721,23 @@ export const prepareDiscoveryContext = internalQuery({
       ) {
         continue
       }
-      const rawUrl = sourceIdentity.canonicalUrl ?? snapshot.publicLocator ?? sourceIdentity.publicLocator
-      const canonical = rawUrl ? canonicalizeDiscoveryUrl(rawUrl) : null
-      if (!canonical) continue
-      const hostname = new URL(canonical).hostname
+      // Keep client-facing accepted candidate URLs origin-only (matching publicLocator)
+      // so raw path/query capability URLs in sourceIdentity.canonicalUrl are never echoed to clients.
+      const rawPublicLocator = snapshot.publicLocator ?? sourceIdentity.publicLocator ?? sourceIdentity.canonicalUrl
+      const canonicalPublic = rawPublicLocator ? canonicalizeDiscoveryUrl(rawPublicLocator) : null
+      if (!canonicalPublic) continue
+      const parsedPublic = new URL(canonicalPublic)
+      const originOnlyUrl = `${parsedPublic.origin}/`
+      if (sourceIdentity.canonicalUrl) {
+        const canonicalFull = canonicalizeDiscoveryUrl(sourceIdentity.canonicalUrl)
+        if (canonicalFull) existingAcceptedExcludeUrls.push(canonicalFull)
+      }
+      const hostname = parsedPublic.hostname
       const title = snapshot.filename?.trim() || sourceIdentity.title?.trim() || hostname
       existingAcceptedCandidates.push({
-        id: `accepted:${String(snapshot._id)}`,
+        id: `accepted:${String(snapshot.sourceIdentityId)}`,
         title,
-        url: canonical,
+        url: originOnlyUrl,
         snippet: title,
         lane: 'existing_accepted',
         provenanceTier: 'T0',
@@ -728,6 +757,7 @@ export const prepareDiscoveryContext = internalQuery({
       admitted: true as const,
       ...(ledgerUnavailableReason ? { ledgerUnavailableReason } : {}),
       existingAcceptedCandidates,
+      existingAcceptedExcludeUrls,
     }
   },
 })

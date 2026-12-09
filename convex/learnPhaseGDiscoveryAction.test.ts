@@ -358,9 +358,11 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
       if (url.startsWith('https://en.wikipedia.org/w/rest.php/v1/search/page')) {
         return new Response(JSON.stringify({
           pages: [
-            { id: 1, key: 'Blocked_By_Robots', title: 'Blocked By Robots' },
-            { id: 2, key: 'Verified_Wiki_Page', title: 'Verified Wiki Page' },
-            { id: 3, key: 'Skipped_Over_Stage_Cap', title: 'Skipped Over Stage Cap' },
+            { id: 1, key: 'Blocked_By_Robots_1', title: 'Blocked By Robots 1' },
+            { id: 2, key: 'Blocked_By_Robots_2', title: 'Blocked By Robots 2' },
+            { id: 3, key: 'Blocked_By_Robots_3', title: 'Blocked By Robots 3' },
+            { id: 4, key: 'Verified_Wiki_Page', title: 'Verified Wiki Page' },
+            { id: 5, key: 'Skipped_Over_Stage_Cap', title: 'Skipped Over Stage Cap' },
           ],
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
@@ -426,7 +428,8 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
     ])
     // Paid Exa Lite was NEVER called because verified free coverage reached threshold!
     expect(calledUrls.some(url => url.includes('api.exa.ai'))).toBe(false)
-    expect(safeFetch).toHaveBeenCalledTimes(4)
+    expect(safeFetch).toHaveBeenCalledTimes(6)
+    expect(safeFetch.mock.calls.some(([url]) => url.includes('Skipped_Over_Stage_Cap'))).toBe(false)
   })
 
   test('executes paid Exa Lite overflow under single-use permit, settles conservatively, and retains full hold on timeout/malformed reply', async () => {
@@ -692,9 +695,18 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
     expect(conflictResult.traces.some(tr => tr.stage === 'open_database_crossref')).toBe(false)
 
     // 4. Mid-flight revocation (switching Blueprint to folder_only during publisher safeFetch)
-    // fails the pre-delivery authority check and discards all candidates!
+    // fails verifyDiscoveryDeliveryAuthority BEFORE deliverHelp runs and discards all candidates!
+    const baseCtx = makeActionCtx(t)
+    const mutationCallsBeforeDeliver: unknown[] = []
+    const trackedCtx: Pick<ActionCtx, 'auth' | 'runQuery' | 'runMutation'> = {
+      ...baseCtx,
+      runMutation: (async (ref: Parameters<ActionCtx['runMutation']>[0], ...callArgs: unknown[]) => {
+        mutationCallsBeforeDeliver.push(ref)
+        return await (baseCtx.runMutation as (...params: unknown[]) => Promise<unknown>)(ref, ...callArgs)
+      }) as ActionCtx['runMutation'],
+    }
     const midFlightResult = await orchestratePhaseGDiscovery(
-      makeActionCtx(t),
+      trackedCtx,
       {
         learningVoidId: scope.learningVoidId,
         blueprintRevisionId: scope.blueprintRevisionId,
@@ -723,11 +735,17 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
       t2FallbackNotice: null,
       reason: 'source_policy_folder_only',
     })
+    // Only reserve, markPermitDispatched, and settle ran — deliverHelp was NEVER invoked after revocation!
+    expect(mutationCallsBeforeDeliver).toHaveLength(3)
 
-    // 5. Production origin-only publicLocator ('https://openstax.org/') across two distinct accepted
-    // snapshots satisfies coverageThreshold: 2, while purged/unresolved-conflict/tombstoned rows are excluded!
+    // 5. Production origin-only publicLocator ('https://openstax.org/') across two distinct
+    // sourceIdentities satisfies coverageThreshold: 2, while:
+    // - raw capability canonicalUrl query tokens are NEVER echoed in returned candidates[].url,
+    // - multiple accepted revisions of the SAME sourceIdentityId count as 1 (never double-counted),
+    // - purged/unresolved-conflict/tombstoned rows are excluded!
     const tAccepted = convexTest(schema, modules)
     const acceptedScope = await seedEntitledScope(tAccepted)
+    const secretCapUrl = 'https://openstax.org/private/doc?token=secret-cap-token-999'
     await tAccepted.run(async (ctx) => {
       const insertAccepted = async (key: string, overrides: {
         tombstonedAt?: number
@@ -735,6 +753,8 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
         evidencePurgedAt?: number
         rightsStatus?: 'permitted' | 'unknown' | 'prohibited'
         status?: 'user_accepted' | 'rejected'
+        canonicalUrl?: string
+        extraRevisions?: number
       } = {}) => {
         const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
           userId: OWNER.tokenIdentifier,
@@ -742,38 +762,64 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
           origin: 'user_url',
           externalKey: key,
           publicLocator: 'https://openstax.org/',
+          ...(overrides.canonicalUrl ? { canonicalUrl: overrides.canonicalUrl } : {}),
           ...(overrides.tombstonedAt !== undefined ? { tombstonedAt: overrides.tombstonedAt } : {}),
         })
-        await ctx.db.insert('learnSourceSnapshots', {
-          userId: OWNER.tokenIdentifier,
-          sourceIdentityId,
-          learningVoidId: acceptedScope.learningVoidId,
-          blueprintRevisionId: acceptedScope.blueprintRevisionId,
-          revision: 1,
-          recordRevision: 1,
-          status: overrides.status ?? 'user_accepted',
-          effectiveStatus: 'user_accepted',
-          publicLocator: 'https://openstax.org/',
-          filename: `OpenStax ${key}`,
-          contentHash: `hash-${key}`,
-          contentType: 'text/html',
-          rightsStatus: overrides.rightsStatus ?? 'permitted',
-          conflictStatus: overrides.conflictStatus ?? 'clear',
-          ...(overrides.evidencePurgedAt !== undefined ? { evidencePurgedAt: overrides.evidencePurgedAt } : {}),
-          createdAt: acceptedScope.now,
-        })
+        const revisions = 1 + (overrides.extraRevisions ?? 0)
+        for (let rev = 1; rev <= revisions; rev++) {
+          await ctx.db.insert('learnSourceSnapshots', {
+            userId: OWNER.tokenIdentifier,
+            sourceIdentityId,
+            learningVoidId: acceptedScope.learningVoidId,
+            blueprintRevisionId: acceptedScope.blueprintRevisionId,
+            revision: rev,
+            recordRevision: 1,
+            status: overrides.status ?? 'user_accepted',
+            effectiveStatus: 'user_accepted',
+            publicLocator: 'https://openstax.org/',
+            filename: `OpenStax ${key} rev ${rev}`,
+            contentHash: `hash-${key}-${rev}`,
+            contentType: 'text/html',
+            rightsStatus: overrides.rightsStatus ?? 'permitted',
+            conflictStatus: overrides.conflictStatus ?? 'clear',
+            ...(overrides.evidencePurgedAt !== undefined ? { evidencePurgedAt: overrides.evidencePurgedAt } : {}),
+            createdAt: acceptedScope.now + rev,
+          })
+        }
       }
       // 4 invalid snapshots that MUST be ignored
       await insertAccepted('tombstoned', { tombstonedAt: acceptedScope.now })
       await insertAccepted('conflicted', { conflictStatus: 'unresolved' })
       await insertAccepted('purged', { evidencePurgedAt: acceptedScope.now })
       await insertAccepted('prohibited', { rightsStatus: 'prohibited' })
-      // 2 valid distinct snapshots sharing the same origin-only publicLocator!
-      await insertAccepted('valid-1')
+      // 1 identity with 3 accepted revisions + raw capability canonicalUrl -> MUST count as ONLY 1 source and hide canonicalUrl!
+      await insertAccepted('multi-rev-1', { canonicalUrl: secretCapUrl, extraRevisions: 2 })
+      // 2nd distinct identity sharing the same origin-only publicLocator -> brings total to 2!
       await insertAccepted('valid-2')
     })
     const acceptedFetcher = vi.fn<FetchLike>()
     const acceptedSafeFetch = vi.fn<(url: string) => Promise<SafeFetchResult>>()
+    // First confirm 2 distinct identities (despite 4 total accepted snapshots) do NOT satisfy coverageThreshold: 3!
+    const preparedCtx = await tAccepted.query(internal.learnPhaseGSearch.prepareDiscoveryContext, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      learningVoidId: acceptedScope.learningVoidId,
+      blueprintRevisionId: acceptedScope.blueprintRevisionId,
+      expectedVoidRevision: 1,
+      expectedBlueprintRecordRevision: 1,
+      nowMs: acceptedScope.now,
+    }) as {
+      existingAcceptedCandidates: Array<{ id: string, url: string, title: string }>
+      existingAcceptedExcludeUrls: string[]
+    }
+    expect(preparedCtx.existingAcceptedCandidates).toHaveLength(2)
+    expect(preparedCtx.existingAcceptedCandidates.map(c => c.url)).toEqual([
+      'https://openstax.org/',
+      'https://openstax.org/',
+    ])
+    expect(preparedCtx.existingAcceptedCandidates.find(c => c.title.includes('multi-rev-1'))?.title).toBe('OpenStax multi-rev-1 rev 3')
+    expect(JSON.stringify(preparedCtx.existingAcceptedCandidates)).not.toContain('secret-cap-token-999')
+    expect(preparedCtx.existingAcceptedExcludeUrls).toContain(secretCapUrl)
+
     const originOnlyResult = await orchestratePhaseGDiscovery(
       makeActionCtx(tAccepted),
       {
@@ -795,6 +841,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
       totalCostMicroUsd: 0,
     })
     expect(originOnlyResult.candidates).toHaveLength(2)
+    expect(JSON.stringify(originOnlyResult.candidates)).not.toContain('secret-cap-token-999')
     expect(acceptedFetcher).not.toHaveBeenCalled()
     expect(acceptedSafeFetch).not.toHaveBeenCalled()
   })

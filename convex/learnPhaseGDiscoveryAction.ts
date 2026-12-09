@@ -263,6 +263,7 @@ export async function orchestratePhaseGDiscovery(
     reason?: string
     ledgerUnavailableReason?: string
     existingAcceptedCandidates: DiscoveryCandidate[]
+    existingAcceptedExcludeUrls?: string[]
   }
 
   if (!context.enabled) {
@@ -655,6 +656,7 @@ export async function orchestratePhaseGDiscovery(
       coverageThreshold,
       subjectArea: args.subjectArea,
       verifyPublisherCandidate,
+      initialExcludeUrls: context.existingAcceptedExcludeUrls,
       maxPublisherFetchesPerStage: PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE,
       maxPublisherFetchAttempts: PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
       runDeadlineAt,
@@ -682,17 +684,15 @@ export async function orchestratePhaseGDiscovery(
     }
   }
 
-  const [deliveryHelp, deliveryAuthority] = await Promise.all([
-    authorizeHelp(waterfall.candidates.length > 0),
-    ctx.runQuery(internal.learnPhaseGSearch.verifyDiscoveryDeliveryAuthority, {
-      tokenIdentifier: identity.tokenIdentifier,
-      learningVoidId: args.learningVoidId,
-      blueprintRevisionId: args.blueprintRevisionId,
-      expectedVoidRevision: args.expectedVoidRevision,
-      expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
-    }) as Promise<{ admitted: boolean, reason?: string }>,
-  ])
-  if (deliveryHelp.status === 'denied' || !deliveryAuthority.admitted) {
+  // Verify live delivery authority BEFORE committing deliverHelp exposure/intervening-learning state.
+  const deliveryAuthority = await ctx.runQuery(internal.learnPhaseGSearch.verifyDiscoveryDeliveryAuthority, {
+    tokenIdentifier: identity.tokenIdentifier,
+    learningVoidId: args.learningVoidId,
+    blueprintRevisionId: args.blueprintRevisionId,
+    expectedVoidRevision: args.expectedVoidRevision,
+    expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
+  }) as { admitted: boolean, reason?: string }
+  if (!deliveryAuthority.admitted) {
     return {
       ok: false,
       enabled: true,
@@ -706,9 +706,26 @@ export async function orchestratePhaseGDiscovery(
       traces: waterfall.traces,
       allowLabelledT2Teaching: false,
       t2FallbackNotice: null,
-      reason: deliveryHelp.status === 'denied'
-        ? deliveryHelp.reasonCode
-        : (deliveryAuthority.reason ?? 'scope_changed_before_delivery'),
+      reason: deliveryAuthority.reason ?? 'scope_changed_before_delivery',
+    }
+  }
+
+  const deliveryHelp = await authorizeHelp(waterfall.candidates.length > 0)
+  if (deliveryHelp.status === 'denied') {
+    return {
+      ok: false,
+      enabled: true,
+      policyVersion: waterfall.policyVersion,
+      coverageMet: false,
+      coverageThreshold: waterfall.coverageThreshold,
+      verifiedCoverageCount: 0,
+      stoppedAtStage: 'exhausted_t2_fallback',
+      candidates: [],
+      totalCostMicroUsd: waterfall.totalCostMicroUsd,
+      traces: waterfall.traces,
+      allowLabelledT2Teaching: false,
+      t2FallbackNotice: null,
+      reason: deliveryHelp.reasonCode,
     }
   }
 

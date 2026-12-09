@@ -496,7 +496,9 @@ describe('ADR-0011 ordered discovery waterfall', () => {
         open_database_wikimedia: () => ({
           status: 'ok',
           candidates: [
-            makeCandidate('w-robots', 'https://en.wikipedia.org/wiki/robots-blocked', 'open_database_wikimedia'),
+            makeCandidate('w-robots-1', 'https://en.wikipedia.org/wiki/robots-blocked-1', 'open_database_wikimedia'),
+            makeCandidate('w-robots-2', 'https://en.wikipedia.org/wiki/robots-blocked-2', 'open_database_wikimedia'),
+            makeCandidate('w-robots-3', 'https://en.wikipedia.org/wiki/robots-blocked-3', 'open_database_wikimedia'),
             makeCandidate('w-ok', 'https://en.wikipedia.org/wiki/Photonic_crystal', 'open_database_wikimedia'),
             makeCandidate('w-over-cap', 'https://en.wikipedia.org/wiki/Should_Not_Fetch', 'open_database_wikimedia'),
           ],
@@ -520,17 +522,18 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     expect(mixedResult.candidates.every(c => c.publisherFetchVerified === true && Boolean(c.verifiedContentHash))).toBe(true)
     expect(mixedResult.traces.find(t => t.stage === 'open_database_wikimedia')).toMatchObject({
       verifiedCandidates: 1,
-      rejectedUnverifiedCandidates: 1,
+      rejectedUnverifiedCandidates: 3,
     })
     expect(mixedResult.traces.find(t => t.stage === 'open_database_crossref')).toMatchObject({
       verifiedCandidates: 1,
       rejectedUnverifiedCandidates: 1,
     })
-    // Strict #482 bound: at most 2 publisher fetches per stage (w-over-cap is never fetched!).
-    expect(verifiedUrls).toHaveLength(4)
+    // Strict bound: at most 4 publisher fetches per stage (w-over-cap is never fetched!).
+    expect(verifiedUrls).toHaveLength(6)
     expect(verifiedUrls.some(url => url.includes('Should_Not_Fetch'))).toBe(false)
 
-    // 3. Existing accepted T0 sources sharing an origin-only publicLocator are NOT collapsed into 1!
+    // 3. Existing accepted T0 sources sharing an origin-only publicLocator are NOT collapsed into 1,
+    // and server-only initialExcludeUrls deduplicates external stages without echoing canonical URLs!
     const verifierSpy = vi.fn(verifyAnyPermittedPublisher)
     const t0Result = await runDiscoveryWaterfall(
       {
@@ -542,8 +545,8 @@ describe('ADR-0011 ordered discovery waterfall', () => {
         existing_accepted: () => ({
           status: 'ok',
           candidates: [
-            makeCandidate('accepted:snap-1', 'https://openstax.org/', 'existing_accepted'),
-            makeCandidate('accepted:snap-2', 'https://openstax.org/', 'existing_accepted'),
+            makeCandidate('accepted:id-1', 'https://openstax.org/', 'existing_accepted'),
+            makeCandidate('accepted:id-2', 'https://openstax.org/', 'existing_accepted'),
           ],
           costMicroUsd: 0,
         }),
@@ -554,10 +557,38 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     expect(t0Result.stoppedAtStage).toBe('existing_accepted')
     expect(verifierSpy).not.toHaveBeenCalled()
 
-    // 4. Overall 45s run deadline & total publisher fetch ceiling stop further fetches cleanly.
+    // 4. Default coverageThreshold (3) can be satisfied by a single $0 stage (4 fetches/stage cap, 12/run ceiling, 45s deadline).
     expect(PHASE_G_DISCOVERY_RUN_DEADLINE_MS).toBe(45_000)
-    expect(PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE).toBe(2)
+    expect(PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE).toBe(4)
     expect(PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN).toBe(12)
+    const exaNotNeededSpy = vi.fn(async () => ({ status: 'ok' as const, candidates: [], costMicroUsd: 4_000 }))
+    const singleStageDefaultCoverage = await runDiscoveryWaterfall(
+      {
+        query: 'non-oer engineering systems topic',
+        verifyPublisherCandidate: verifyAnyPermittedPublisher,
+        initialExcludeUrls: ['https://en.wikipedia.org/wiki/Already_Accepted_Full_Path'],
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('w-dup-excluded', 'https://en.wikipedia.org/wiki/Already_Accepted_Full_Path', 'open_database_wikimedia'),
+            makeCandidate('w-1', 'https://en.wikipedia.org/wiki/Topic_One', 'open_database_wikimedia'),
+            makeCandidate('w-2', 'https://en.wikipedia.org/wiki/Topic_Two', 'open_database_wikimedia'),
+            makeCandidate('w-3', 'https://en.wikipedia.org/wiki/Topic_Three', 'open_database_wikimedia'),
+          ],
+          costMicroUsd: 0,
+        }),
+        web_exa_lite: exaNotNeededSpy,
+      },
+    )
+    expect(singleStageDefaultCoverage.coverageMet).toBe(true)
+    expect(singleStageDefaultCoverage.verifiedCoverageCount).toBe(3)
+    expect(singleStageDefaultCoverage.stoppedAtStage).toBe('open_database_wikimedia')
+    expect(singleStageDefaultCoverage.candidates.map(c => c.id)).toEqual(['w-1', 'w-2', 'w-3'])
+    expect(exaNotNeededSpy).not.toHaveBeenCalled()
     let clock = 1_000
     const deadlineVerifier = vi.fn((candidate: DiscoveryCandidate) => {
       clock += 50_000

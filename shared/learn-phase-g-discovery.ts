@@ -775,7 +775,7 @@ export type DiscoveryWaterfallResult = {
 }
 
 export const PHASE_G_DISCOVERY_RUN_DEADLINE_MS = 45_000 as const
-export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE = 2 as const
+export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE = 4 as const
 export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN = 12 as const
 
 function isCandidateVerifiedForCoverage(candidate: DiscoveryCandidate): boolean {
@@ -800,6 +800,7 @@ export async function runDiscoveryWaterfall(
     coverageThreshold?: number
     subjectArea?: CuratedOerSubjectArea
     verifyPublisherCandidate?: PublisherCoverageVerifier
+    initialExcludeUrls?: readonly string[]
     maxPublisherFetchesPerStage?: number
     maxPublisherFetchAttempts?: number
     runDeadlineAt?: number
@@ -817,6 +818,10 @@ export async function runDiscoveryWaterfall(
   const getNowMs = input.nowMs ?? Date.now
   const isRunDeadlineExceeded = () => input.runDeadlineAt !== undefined && getNowMs() >= input.runDeadlineAt
   const seenUrls = new Set<string>()
+  for (const rawUrl of input.initialExcludeUrls ?? []) {
+    const canonical = canonicalizeDiscoveryUrl(rawUrl)
+    if (canonical) seenUrls.add(canonical)
+  }
   const seenAcceptedIds = new Set<string>()
   const collected: DiscoveryCandidate[] = []
   const traces: WaterfallStageTrace[] = []
