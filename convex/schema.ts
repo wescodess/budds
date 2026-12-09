@@ -2912,7 +2912,8 @@ export default defineSchema({
     .index('by_userId_and_folderlessVoidId_and_sourceKey', ['userId', 'folderlessVoidId', 'sourceKey'])
     .index('by_userId_and_folderlessVoidId_and_publicSourceId', ['userId', 'folderlessVoidId', 'publicSourceId'])
     .index('by_userId_and_folderlessVoidId_and_canonicalUrl', ['userId', 'folderlessVoidId', 'canonicalUrl'])
-    .index('by_userId_and_canonicalUrl', ['userId', 'canonicalUrl']),
+    .index('by_userId_and_canonicalUrl', ['userId', 'canonicalUrl'])
+    .index('by_userId_and_canonicalUrl_and_rightsStatus', ['userId', 'canonicalUrl', 'rightsStatus']),
   phaseGSearchReservations: defineTable({
     storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
     userId: v.string(),

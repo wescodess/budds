@@ -80,6 +80,8 @@ export const PHASE_G_CROSSREF_MAX_RPS = 3
 
 const EXPIRY_CLEANUP_BATCH = 32
 const MAX_EXPIRY_CRON_CONTINUATION_DEPTH = 10
+const RIGHTS_INVALIDATION_OWNER_BATCH = 64
+const MAX_RIGHTS_INVALIDATION_CONTINUATION_DEPTH = 10
 const PHASE_G_MAX_PROVIDER_WINDOW_MONTHS = 13
 const MAX_CARRYOVER_SCAN = 256
 const FAIR_USE_SCAN_CAP = 32
@@ -2027,25 +2029,46 @@ export const storeVerifiedSharedPublicSource = internalMutation({
   },
 })
 
+type InvalidateSharedPublicSourceRightsResult =
+  | {
+    kind: 'disabled'
+    invalidatedShared: 0
+    invalidatedOwnerSources: 0
+  }
+  | {
+    kind: 'invalidated'
+    invalidatedShared: number
+    invalidatedOwnerSources: number
+    continuationScheduled?: boolean
+  }
+
 /**
  * A5: Immediately invalidates cached shared public source rows AND owner
  * folderless source excerpts when a live fetch observes `rightsStatus: 'prohibited'`.
- * Short-circuits with ZERO DB reads when Phase G is disabled.
+ * Short-circuits with ZERO DB reads/writes/scheduler calls when Phase G is disabled.
  */
 export const invalidateSharedPublicSourceRights = internalMutation({
   args: {
     urls: v.array(v.string()),
     tokenIdentifier: v.optional(v.string()),
+    folderlessVoidId: v.optional(v.id('phaseGFolderlessVoids')),
+    continuationDepth: v.optional(v.number()),
     nowMs: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<InvalidateSharedPublicSourceRightsResult> => {
     if (!HAS_PHASE_G_CAPABILITIES) {
       return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
     }
     const now = resolveNowMs(args.nowMs)
+    const depth = typeof args.continuationDepth === 'number'
+      && Number.isSafeInteger(args.continuationDepth)
+      && args.continuationDepth >= 0
+      ? args.continuationDepth
+      : 0
+    const maxInputUrls = depth > 0 ? 16 : 8
     const canonicalSharedUrls = new Set<string>()
     const canonicalOwnerUrls = new Set<string>()
-    for (const rawUrl of args.urls.slice(0, 8)) {
+    for (const rawUrl of args.urls.slice(0, maxInputUrls)) {
       const sharedUrl = canonicalizeSharedPublicSourceUrl(rawUrl)
       if (sharedUrl) canonicalSharedUrls.add(sharedUrl)
       const fullUrl = canonicalizeDiscoveryUrl(rawUrl)
@@ -2066,51 +2089,99 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     }
 
     let invalidatedShared = 0
-    for (const url of canonicalSharedUrls) {
-      const existing = await ctx.db
-        .query('phaseGSharedPublicSources')
-        .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', url))
-        .unique()
-      if (existing) {
-        await ctx.db.delete(existing._id)
-        invalidatedShared++
+    if (depth === 0) {
+      for (const url of canonicalSharedUrls) {
+        const existing = await ctx.db
+          .query('phaseGSharedPublicSources')
+          .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', url))
+          .unique()
+        if (existing) {
+          await ctx.db.delete(existing._id)
+          invalidatedShared++
+        }
       }
     }
 
     let invalidatedOwnerSources = 0
+    let continuationScheduled = false
     const affectedFolderlessVoidIds = new Set<Id<'phaseGFolderlessVoids'>>()
     if (args.tokenIdentifier) {
-      for (const url of new Set([...canonicalOwnerUrls, ...canonicalSharedUrls])) {
-        const ownerSources = await ctx.db
-          .query('phaseGFolderlessSources')
-          .withIndex('by_userId_and_canonicalUrl', q => q
-            .eq('userId', args.tokenIdentifier!)
-            .eq('canonicalUrl', url))
-          .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
-        for (const source of ownerSources) {
-          const alreadyInvalidated = source.rightsStatus === 'prohibited'
-            && source.verifiedExcerpt === ''
-            && source.tier === 'T1'
-            && source.promotedAt === undefined
-            && source.hasEntailmentVerifiedT0Block === false
-            && source.verifiedTeachingBlockId === undefined
-            && source.verifiedBlockAt === undefined
-          if (alreadyInvalidated) continue
-          await ctx.db.patch(source._id, {
-            rightsStatus: 'prohibited',
-            verifiedExcerpt: '',
-            tier: 'T1',
-            promotedAt: undefined,
-            hasEntailmentVerifiedT0Block: false,
-            verifiedTeachingBlockId: undefined,
-            verifiedBlockAt: undefined,
-            revision: source.revision + 1,
-            updatedAt: now,
-          })
-          affectedFolderlessVoidIds.add(source.folderlessVoidId)
-          invalidatedOwnerSources++
+      const ownerUrls = [...new Set([...canonicalOwnerUrls, ...canonicalSharedUrls])]
+      const invalidateOwnerSourceRow = async (source: Doc<'phaseGFolderlessSources'>): Promise<void> => {
+        const alreadyInvalidated = source.rightsStatus === 'prohibited'
+          && source.verifiedExcerpt === ''
+          && source.tier === 'T1'
+          && source.promotedAt === undefined
+          && source.hasEntailmentVerifiedT0Block === false
+          && source.verifiedTeachingBlockId === undefined
+          && source.verifiedBlockAt === undefined
+        if (alreadyInvalidated) return
+        await ctx.db.patch(source._id, {
+          rightsStatus: 'prohibited',
+          verifiedExcerpt: '',
+          tier: 'T1',
+          promotedAt: undefined,
+          hasEntailmentVerifiedT0Block: false,
+          verifiedTeachingBlockId: undefined,
+          verifiedBlockAt: undefined,
+          revision: source.revision + 1,
+          updatedAt: now,
+        })
+        affectedFolderlessVoidIds.add(source.folderlessVoidId)
+        invalidatedOwnerSources++
+      }
+
+      // 1. Synchronously invalidate matching owner rows in the active Void FIRST
+      // so F6 revision bump & revocation never starve behind historical Voids.
+      if (args.folderlessVoidId) {
+        for (const url of ownerUrls) {
+          const activeVoidSources = await ctx.db
+            .query('phaseGFolderlessSources')
+            .withIndex('by_userId_and_folderlessVoidId_and_canonicalUrl', q => q
+              .eq('userId', args.tokenIdentifier!)
+              .eq('folderlessVoidId', args.folderlessVoidId!)
+              .eq('canonicalUrl', url))
+            .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
+          for (const source of activeVoidSources) {
+            await invalidateOwnerSourceRow(source)
+          }
         }
       }
+
+      // 2. Cross-Void owner invalidation: scan ONLY live ('permitted' | 'unknown')
+      // rows in bounded batches so already-prohibited rows can never starve live rows.
+      const remainingUrls = new Set<string>()
+      let remainingBudget = RIGHTS_INVALIDATION_OWNER_BATCH
+      const liveRightsStatuses = ['permitted', 'unknown'] as const
+      for (const url of ownerUrls) {
+        if (remainingBudget <= 0) {
+          remainingUrls.add(url)
+          continue
+        }
+        for (const rightsStatus of liveRightsStatuses) {
+          if (remainingBudget <= 0) {
+            remainingUrls.add(url)
+            break
+          }
+          const batchLimit = remainingBudget
+          const ownerSources = await ctx.db
+            .query('phaseGFolderlessSources')
+            .withIndex('by_userId_and_canonicalUrl_and_rightsStatus', q => q
+              .eq('userId', args.tokenIdentifier!)
+              .eq('canonicalUrl', url)
+              .eq('rightsStatus', rightsStatus))
+            .take(batchLimit)
+          for (const source of ownerSources) {
+            await invalidateOwnerSourceRow(source)
+          }
+          remainingBudget -= ownerSources.length
+          if (ownerSources.length >= batchLimit) {
+            remainingUrls.add(url)
+            break
+          }
+        }
+      }
+
       for (const voidId of affectedFolderlessVoidIds) {
         const voidRow = await ctx.db.get(voidId)
         if (voidRow && voidRow.userId === args.tokenIdentifier && voidRow.status === 'active') {
@@ -2120,12 +2191,23 @@ export const invalidateSharedPublicSourceRights = internalMutation({
           })
         }
       }
+
+      if (remainingUrls.size > 0 && depth < MAX_RIGHTS_INVALIDATION_CONTINUATION_DEPTH) {
+        await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+          urls: [...remainingUrls],
+          tokenIdentifier: args.tokenIdentifier,
+          continuationDepth: depth + 1,
+          ...(args.nowMs !== undefined ? { nowMs: args.nowMs } : {}),
+        })
+        continuationScheduled = true
+      }
     }
 
     return {
       kind: 'invalidated' as const,
       invalidatedShared,
       invalidatedOwnerSources,
+      ...(continuationScheduled ? { continuationScheduled: true } : {}),
     }
   },
 })
@@ -2256,7 +2338,6 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       derivedSearchQuery = derived.query
       gapTerms = derived.gapTerms
       coverageThreshold = 3
-      const currentIntentRevision = folderlessVoid.intentRevision ?? 1
 
       const folderlessSources = await ctx.db
         .query('phaseGFolderlessSources')
@@ -2267,7 +2348,6 @@ export const prepareDiscoveryContext = pilotInternalQuery({
 
       for (const source of folderlessSources) {
         if (source.tier !== 'T0' || source.rightsStatus === 'prohibited' || !source.verifiedExcerpt.trim()) continue
-        if (source.intentRevision !== undefined && source.intentRevision !== currentIntentRevision) continue
         const canonical = canonicalizeDiscoveryUrl(source.canonicalUrl ?? source.publicLocator)
         if (!canonical) continue
         const candidate: DiscoveryCandidate = {
@@ -2830,6 +2910,8 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       return { admitted: false as const, reason: 'run_deadline_exceeded' as const }
     }
 
+    const openAssessment = await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)
+
     if (args.deliverHelp && LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const helpAdmission = await admitScopedLearnHelp(
         ctx,
@@ -2841,14 +2923,14 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             : null,
           idempotencyKey: await helpAdmissionKey('action:search', args.idempotencyKey),
         },
-        true,
+        !openAssessment,
       )
       if (helpAdmission.status === 'denied') {
         return { admitted: false as const, reason: helpAdmission.reasonCode }
       }
     }
 
-    if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)) {
+    if (openAssessment) {
       return { admitted: false as const, reason: 'assessment_help_denied' as const }
     }
 
@@ -2875,15 +2957,16 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       const existingByDedupKey = new Map<string, Doc<'phaseGFolderlessSources'>>()
       const seenHashes = new Set<string>()
       for (const row of existingSources) {
-        if (row.intentRevision !== undefined && row.intentRevision !== currentIntentRevision && row.tier !== 'T0') {
-          continue
-        }
         const rowUrl = canonicalizeDiscoveryUrl(row.canonicalUrl ?? row.publicLocator)
         const rowHash = row.verifiedContentHash.trim().toLowerCase()
         if (rowUrl && rowHash) {
           existingByDedupKey.set(`${rowUrl}|${rowHash}`, row)
         }
-        if (rowHash) seenHashes.add(rowHash)
+        const isActiveNonProhibited = row.rightsStatus !== 'prohibited'
+          && (row.intentRevision === undefined || row.intentRevision === currentIntentRevision || row.tier === 'T0')
+        if (rowHash && isActiveNonProhibited) {
+          seenHashes.add(rowHash)
+        }
       }
 
       let recorded = 0
@@ -2899,10 +2982,16 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         const existingMatch = existingByDedupKey.get(dedupKey)
         if (existingMatch) {
           const publicSourceId = existingMatch.publicSourceId ?? await computeOpaquePublicSourceId(canonical, contentHash)
-          if (existingMatch.rightsStatus === 'prohibited') {
+          const needsRefresh = existingMatch.rightsStatus === 'prohibited'
+            || (existingMatch.tier !== 'T0'
+              && existingMatch.intentRevision !== undefined
+              && existingMatch.intentRevision !== currentIntentRevision)
+          if (needsRefresh) {
             const displayHost = new URL(canonical).hostname
             const nextRevision = existingMatch.revision + 1
             const refreshedTitle = candidate.title.trim().slice(0, 300) || displayHost
+            const refreshedAttribution = candidate.attribution.trim().slice(0, 240) || displayHost
+            const refreshedPublisher = candidate.publisher?.trim() ? candidate.publisher.trim().slice(0, 160) : undefined
             const refreshedLicense = candidate.license?.trim() ? candidate.license.trim().slice(0, 80) : undefined
             const refreshedLicenseUrl = candidate.licenseUrl
               ? (canonicalizeDiscoveryUrl(candidate.licenseUrl) ?? undefined)
@@ -2910,11 +2999,18 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             const refreshedExcerpt = excerpt.slice(0, 2_000)
             await ctx.db.patch(existingMatch._id, {
               publicSourceId,
+              canonicalUrl: canonical,
+              intentRevision: currentIntentRevision,
+              displayHost,
               title: refreshedTitle,
+              publicLocator: publicLoc,
+              attribution: refreshedAttribution,
+              publisher: refreshedPublisher,
               license: refreshedLicense,
               licenseUrl: refreshedLicenseUrl,
               rightsStatus: candidate.rightsStatus,
               rightsProvenance: candidate.rightsProvenance,
+              verifiedContentType: candidate.verifiedContentType,
               verifiedExcerpt: refreshedExcerpt,
               tier: 'T1',
               promotedAt: undefined,
@@ -2927,11 +3023,18 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             existingByDedupKey.set(dedupKey, {
               ...existingMatch,
               publicSourceId,
+              canonicalUrl: canonical,
+              intentRevision: currentIntentRevision,
+              displayHost,
               title: refreshedTitle,
+              publicLocator: publicLoc,
+              attribution: refreshedAttribution,
+              publisher: refreshedPublisher,
               license: refreshedLicense,
               licenseUrl: refreshedLicenseUrl,
               rightsStatus: candidate.rightsStatus,
               rightsProvenance: candidate.rightsProvenance,
+              verifiedContentType: candidate.verifiedContentType,
               verifiedExcerpt: refreshedExcerpt,
               tier: 'T1',
               promotedAt: undefined,
@@ -2941,6 +3044,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
               revision: nextRevision,
               updatedAt: now,
             })
+            seenHashes.add(contentHash.toLowerCase())
             refreshed++
             persistedFolderlessSources.push({
               canonicalUrl: canonical,
@@ -2961,7 +3065,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           })
           continue
         }
-        if (existingSources.length + recorded >= MAX_FOLDERLESS_SOURCES_PER_VOID) break
+        if (existingSources.length + recorded >= MAX_FOLDERLESS_SOURCES_PER_VOID) continue
         if (seenHashes.has(contentHash.toLowerCase())) continue
 
         const publicSourceId = await computeOpaquePublicSourceId(canonical, contentHash)

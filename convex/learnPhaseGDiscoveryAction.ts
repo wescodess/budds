@@ -807,6 +807,9 @@ export async function orchestratePhaseGDiscovery(
           await ctx.runMutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
             urls: [candidate.url, fetched.finalUrl],
             tokenIdentifier: identity.tokenIdentifier,
+            ...(scope.kind === 'folderless_first_lesson'
+              ? { folderlessVoidId: scope.folderlessVoidId }
+              : {}),
             ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
           })
         }
