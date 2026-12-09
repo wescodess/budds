@@ -1,3 +1,9 @@
+import {
+  HAS_PHASE_E_CAPABILITIES,
+  LEARN_PHASE_E_CAPABILITIES,
+} from '../shared/learn-phase-e-capabilities'
+import { mapLegacyReviewQuality } from '../shared/learn-review-clock'
+import { localDateAt } from '../shared/learn-v2-mastery'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { publicReviewItem } from './lib/publicReviewItem'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
@@ -5,11 +11,23 @@ import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v } from 'convex/values'
 import { query, mutation, internalMutation } from './lib/pilotSpaceFunctions'
 import { getOptionalAuthUserId, requireAuth } from './lib/auth'
+import { FSRS7_MS_PER_DAY } from './lib/fsrs'
+import {
+  applyReviewClockEvidenceInTx,
+  buildSelfRatedRecallEvidenceKey,
+  initializeReviewItemClockInTx,
+  normalizeReviewClockTimezone,
+} from './lib/learnReviewClock'
 import { computeSM2 } from './lib/sm2'
 import { updateStreakForActivity } from './learnProfile'
 import { getTodayInTimezone } from './lib/dates'
+import type { Doc } from './_generated/dataModel'
 import type { QueryCtx } from './_generated/server'
 import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
+
+function isFsrsReviewClockEnabled(): boolean {
+  return HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock
+}
 
 function getTomorrowDate(): string {
   const d = new Date()
@@ -17,13 +35,76 @@ function getTomorrowDate(): string {
   return d.toISOString().slice(0, 10)
 }
 
-function getTodayDate(): string {
-  return new Date().toISOString().slice(0, 10)
+function getTodayDate(nowUtcMs = Date.now()): string {
+  return new Date(nowUtcMs).toISOString().slice(0, 10)
+}
+
+function effectiveDueSortUtcMs(item: Doc<'reviewItems'>): number {
+  if (item.reviewEngine === 'fsrs7' && typeof item.dueAtUtcMs === 'number' && Number.isFinite(item.dueAtUtcMs)) {
+    return item.dueAtUtcMs
+  }
+  const parsed = Date.parse(`${item.nextReviewDate}T00:00:00.000Z`)
+  return Number.isFinite(parsed) ? parsed : 0
 }
 
 async function ordinaryDueReviews(ctx: QueryCtx, userId: string, limit = 200) {
-  return await ctx.db.query('reviewItems').withIndex('by_userId_and_pilotScoped_and_nextReviewDate', q =>
-    q.eq('userId', userId).eq('pilotScoped', undefined).lte('nextReviewDate', getTodayDate())).take(limit)
+  if (!isFsrsReviewClockEnabled()) {
+    return await ctx.db.query('reviewItems').withIndex('by_userId_and_pilotScoped_and_nextReviewDate', q =>
+      q.eq('userId', userId).eq('pilotScoped', undefined).lte('nextReviewDate', getTodayDate())).take(limit)
+  }
+
+  const serverNowUtcMs = Date.now()
+  const legacyToday = getTodayDate(serverNowUtcMs)
+
+  // Query legacy SM-2 date candidates and FSRS-7 UTC-instant candidates separately
+  // so a projected local calendar date can never make an FSRS item due early,
+  // filtering each lane BEFORE `.take(limit)` so FSRS items cannot crowd out legacy SM-2 items.
+  const [legacyCandidates, fsrsCandidates] = await Promise.all([
+    ctx.db
+      .query('reviewItems')
+      .withIndex('by_userId_and_pilotScoped_and_nextReviewDate', q =>
+        q.eq('userId', userId).eq('pilotScoped', undefined).lte('nextReviewDate', legacyToday),
+      )
+      .filter(q => q.neq(q.field('reviewEngine'), 'fsrs7'))
+      .take(limit),
+    ctx.db
+      .query('reviewItems')
+      .withIndex('by_userId_and_reviewEngine_and_dueAtUtcMs', q =>
+        q
+          .eq('userId', userId)
+          .eq('reviewEngine', 'fsrs7')
+          .gte('dueAtUtcMs', 0)
+          .lte('dueAtUtcMs', serverNowUtcMs),
+      )
+      .filter(q => q.eq(q.field('pilotScoped'), undefined))
+      .take(limit),
+  ])
+
+  const mergedById = new Map<string, Doc<'reviewItems'>>()
+  for (const item of legacyCandidates) {
+    if (item.reviewEngine === 'fsrs7') continue
+    mergedById.set(String(item._id), item)
+  }
+  for (const item of fsrsCandidates) {
+    if (
+      item.pilotScoped !== undefined
+      || item.reviewEngine !== 'fsrs7'
+      || typeof item.dueAtUtcMs !== 'number'
+      || !Number.isFinite(item.dueAtUtcMs)
+      || item.dueAtUtcMs > serverNowUtcMs
+    ) {
+      continue
+    }
+    mergedById.set(String(item._id), item)
+  }
+
+  return [...mergedById.values()]
+    .sort((a, b) =>
+      effectiveDueSortUtcMs(a) - effectiveDueSortUtcMs(b)
+      || a.createdAt - b.createdAt
+      || String(a._id).localeCompare(String(b._id)),
+    )
+    .slice(0, limit)
 }
 
 export const extractFromSection = internalMutation({
@@ -50,8 +131,18 @@ export const extractFromSection = internalMutation({
       .withIndex('by_roomId', (q) => q.eq('roomId', roomId))
       .take(200)
 
+    const fsrsEnabled = isFsrsReviewClockEnabled()
+    const profile = fsrsEnabled
+      ? await ctx.db
+        .query('learnProfile')
+        .withIndex('by_userId', (q) => q.eq('userId', args.userId))
+        .unique()
+      : null
+    const timezone = fsrsEnabled ? normalizeReviewClockTimezone(profile?.timezone) : 'UTC'
     const tomorrow = getTomorrowDate()
     const now = Date.now()
+    const initialDueAtUtcMs = now + FSRS7_MS_PER_DAY
+    const projectedDueLocalDate = fsrsEnabled ? localDateAt(initialDueAtUtcMs, timezone) : tomorrow
     let count = 0
 
     for (const card of cards) {
@@ -62,7 +153,7 @@ export const extractFromSection = internalMutation({
 
       if (existing.length > 0) continue
 
-      await ctx.db.insert('reviewItems', {
+      const reviewItemId = await ctx.db.insert('reviewItems', {
         userId: args.userId,
         courseId: args.courseId,
         sectionId: args.sectionId,
@@ -73,10 +164,19 @@ export const extractFromSection = internalMutation({
         easeFactor: 2.5,
         interval: 1,
         repetitions: 0,
-        nextReviewDate: tomorrow,
+        nextReviewDate: fsrsEnabled ? projectedDueLocalDate : tomorrow,
+        ...(fsrsEnabled ? { reviewEngine: 'fsrs7' as const, dueAtUtcMs: initialDueAtUtcMs } : {}),
         flagged: card.flagged === true,
         createdAt: now,
       })
+      if (fsrsEnabled) {
+        await initializeReviewItemClockInTx(ctx, args.userId, {
+          reviewItemId,
+          initialDueAtUtcMs,
+          timezone,
+          now,
+        })
+      }
       count++
     }
 
@@ -282,6 +382,72 @@ export const submitReview = mutation({
       .query('learnProfile')
       .withIndex('by_userId', (q) => q.eq('userId', userId))
       .unique()
+
+    if (isFsrsReviewClockEnabled() && item.reviewEngine === 'fsrs7') {
+      const mapped = mapLegacyReviewQuality(quality)
+      const serverNowUtcMs = Date.now()
+      const timezone = normalizeReviewClockTimezone(profile?.timezone)
+      const canonicalEvidenceKey = buildSelfRatedRecallEvidenceKey({
+        reviewItemId,
+        idempotencyKey: args.idempotencyKey,
+        performedAtUtcMs: serverNowUtcMs,
+        repetitions: item.repetitions,
+        lastReviewedAt: item.lastReviewedAt,
+      })
+
+      const applied = await applyReviewClockEvidenceInTx(ctx, userId, {
+        evidenceKind: 'self_rated_recall',
+        target: {
+          targetKind: 'review_item',
+          reviewItemId,
+        },
+        existingClockId: item.reviewClockId,
+        originalQuality: mapped.originalQuality,
+        timeBasis: 'server_received_self_rating',
+        performedAtUtcMs: serverNowUtcMs,
+        committedAtUtcMs: serverNowUtcMs,
+        canonicalEvidenceKey,
+        timezone,
+      })
+
+      if (applied.status === 'deduplicated') {
+        return {
+          easeFactor: item.easeFactor,
+          interval: item.interval,
+          repetitions: item.repetitions,
+          nextReviewDate: item.nextReviewDate,
+        }
+      }
+
+      if (applied.clock.dueAtUtcMs === null) {
+        throw new Error('FSRS-7 review clock did not produce a due timestamp')
+      }
+
+      const dueAtUtcMs = applied.clock.dueAtUtcMs
+      const nextReviewDate = applied.clock.projectedDueLocalDate ?? localDateAt(dueAtUtcMs, timezone)
+      const interval = Math.max(1, Math.round(applied.clock.scheduledDays))
+      const repetitions = applied.clock.reps
+
+      await ctx.db.patch(reviewItemId, {
+        interval,
+        repetitions,
+        nextReviewDate,
+        reviewClockId: applied.clock._id,
+        dueAtUtcMs,
+        lastReviewQuality: quality,
+        lastReviewedAt: serverNowUtcMs,
+        lastReviewIdempotencyKey: args.idempotencyKey,
+      })
+
+      await updateStreakForActivity(ctx, userId)
+
+      return {
+        easeFactor: item.easeFactor,
+        interval,
+        repetitions,
+        nextReviewDate,
+      }
+    }
 
     const todayStr = getTodayInTimezone(profile?.timezone)
 

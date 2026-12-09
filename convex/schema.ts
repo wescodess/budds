@@ -2535,6 +2535,7 @@ export default defineSchema({
     .index('by_userId', ['userId'])
     .index('by_userId_and_clockId_and_sequence', ['userId', 'clockId', 'sequence'])
     .index('by_userId_and_clockId_and_canonicalEvidenceKey', ['userId', 'clockId', 'canonicalEvidenceKey'])
+    .index('by_userId_and_clockId_and_status_and_retractedAtUtcMs', ['userId', 'clockId', 'status', 'retractedAtUtcMs'])
     .index('by_userId_and_evidenceKind_and_performedAtUtcMs', ['userId', 'evidenceKind', 'performedAtUtcMs'])
     .index('by_userId_and_submissionId', ['userId', 'submissionId'])
     .index('by_userId_and_reviewItemId', ['userId', 'reviewItemId']),
