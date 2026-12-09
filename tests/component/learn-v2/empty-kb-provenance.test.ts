@@ -19,7 +19,11 @@ import {
   resolveCanonicalEmptyKbUploadMimeType,
   validateEmptyKbUploadFile,
 } from '~/utils/learn-empty-kb-live-adapter'
-import { HAS_PHASE_G_CAPABILITIES } from '~~/shared/learn-phase-g-capabilities'
+import { HAS_PHASE_G_CAPABILITIES, LEARN_PHASE_G_CAPABILITIES } from '~~/shared/learn-phase-g-capabilities'
+import {
+  EmptyKbCreateEntry as GatedEmptyKbCreateEntry,
+  PHASE_G_EMPTY_KB_CREATE_ENTRY_ENABLED,
+} from '~/lib/learn-empty-kb-create-entry'
 import { buildEmptyKbProvenanceDataset } from '../../fixtures/learn-empty-kb-provenance'
 
 const FORBIDDEN_TEXT_PATTERNS = [
@@ -161,6 +165,17 @@ afterEach(() => {
 })
 
 describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
+  it('locks PHASE_G_EMPTY_KB_CREATE_ENTRY_ENABLED to HAS_PHASE_G_CAPABILITIES && LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall', () => {
+    const expected = HAS_PHASE_G_CAPABILITIES && LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall
+    expect(PHASE_G_EMPTY_KB_CREATE_ENTRY_ENABLED).toBe(expected)
+    if (!expected) {
+      expect(GatedEmptyKbCreateEntry).toBeNull()
+    }
+    else {
+      expect(GatedEmptyKbCreateEntry).not.toBeNull()
+    }
+  })
+
   it('enforces #642 default-off capability parity on /app/learn/create when HAS_PHASE_G_CAPABILITIES is false', async () => {
     expect(HAS_PHASE_G_CAPABILITIES).toBe(false)
     expect(isEmptyKbProvenanceEnabled()).toBe(false)
@@ -3760,6 +3775,10 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
         discoveryWaterfall: true,
       },
     }))
+    vi.doMock('~/lib/learn-empty-kb-create-entry', () => ({
+      PHASE_G_EMPTY_KB_CREATE_ENTRY_ENABLED: true,
+      EmptyKbCreateEntry,
+    }))
 
     try {
       createFolders.value = [
@@ -3814,6 +3833,7 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
       pageWrapper.unmount()
     }
     finally {
+      vi.doUnmock('~/lib/learn-empty-kb-create-entry')
       vi.doUnmock('~~/shared/learn-phase-g-capabilities')
       vi.resetModules()
     }
