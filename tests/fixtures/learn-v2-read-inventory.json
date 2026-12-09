@@ -478,6 +478,10 @@
     "handling": "assessment_or_own_response"
   },
   {
+    "path": "learnV2MasteryLadderReports.getMasteryLadderReport",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnV2MeasurementReports.exportAggregateReport",
     "handling": "summary_or_own_work"
   },
