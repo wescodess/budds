@@ -92,7 +92,7 @@ const validT2Count = computed(() =>
 
 const firstUnacceptedT1BlockId = computed(() => {
   const first = props.blocks.find(
-    block => block.tier === 'T1' && !isBlockPromoted(block.sourceId),
+    block => block.tier === 'T1' && canPromoteInlineSource(block.sourceId),
   )
   return first?.id ?? null
 })
@@ -113,6 +113,11 @@ function toggleQuote(blockId: string) {
 
 function isBlockPromoted(sourceId: string): boolean {
   return props.promotedSourceIds.has(sourceId) || sourcesById.value.get(sourceId)?.tier === 'T0'
+}
+
+function canPromoteInlineSource(sourceId: string): boolean {
+  const source = sourcesById.value.get(sourceId)
+  return Boolean(source && !isBlockPromoted(sourceId) && canPromoteSourceToT0(source.tier))
 }
 
 watch(
@@ -452,7 +457,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
         <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
           <span class="inline-flex min-w-0 items-start gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground">
             <Globe class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
-            <span class="min-w-0 [overflow-wrap:anywhere]">From the web · {{ sourcesById.get(block.sourceId)?.title }} · not yet accepted</span>
+            <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.title ? `From the web · ${sourcesById.get(block.sourceId)?.title} · not yet accepted` : 'From the web · not yet accepted' }}</span>
           </span>
         </div>
 
@@ -511,6 +516,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
 
         <!-- Inline T1 Promotion Footer (Location 1 of "Both": sole filled amber primary CTA on view) -->
         <div
+          v-if="canPromoteInlineSource(block.sourceId)"
           class="flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2.5 rounded-[var(--radius-md)] border border-border bg-card px-3.5 py-2.5"
           :data-testid="`inline-accept-footer-${block.sourceId}`"
         >

@@ -534,11 +534,16 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     expect(removedMidFlightWrapper.find('[data-testid="tray-undo-source-src-openstax-bio"]').exists()).toBe(false)
     await removedMidFlightWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
     await flushPromises()
+    // While src-nih-crispr is missing from sources, the dangling T1 block hides its inline accept footer and avoids blank middots
+    expect(removedMidFlightWrapper.find('[data-testid="inline-accept-source-src-nih-crispr"]').exists()).toBe(false)
+    expect(removedMidFlightWrapper.get('[data-testid="lesson-block-t1-block-t1-repair"]').text()).toContain('From the web · not yet accepted')
+    expect(removedMidFlightWrapper.get('[data-testid="lesson-block-t1-block-t1-repair"]').text()).not.toContain('·  ·')
     // Re-adding staleT1 as T1 later must NOT auto-promote it without user consent
     await removedMidFlightWrapper.setProps({ sources: [t0WithCanUndo, staleT1] })
     await nextTick()
     expect(removedMidFlightWrapper.find('[data-testid="lesson-block-t1-block-t1-repair"]').exists()).toBe(true)
     expect(removedMidFlightWrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(false)
+    expect(removedMidFlightWrapper.find('[data-testid="inline-accept-source-src-nih-crispr"]').exists()).toBe(true)
     removedMidFlightWrapper.unmount()
 
     // 8. Multi-T1 inline promote with allowUndoPreview:false hands focus to the specific block's citation pill

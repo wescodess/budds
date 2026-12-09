@@ -309,6 +309,7 @@ function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
         </div>
 
         <button
+          v-if="canAcceptCandidate"
           type="button"
           :disabled="busy"
           :class="EVIDENCE_STRIP_BTN_OUTLINE"
