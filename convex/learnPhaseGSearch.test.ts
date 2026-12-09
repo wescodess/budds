@@ -1991,12 +1991,21 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     })
 
     // 3d. With Phase G off, admission functions return phase_g_disabled even on pilot-scoped Voids/Blueprints
-    // without running pilot wrapper queries.
+    // without running pilot wrapper queries; when enabled, pilot-scoped & provisionedOnly pilots are rejected.
     const tOffPilot = convexTest(schema, modules)
     const { scope: offPilotScope } = await seedEntitledOwnerAndVoid(tOffPilot, OWNER_A, { now: expNow })
     await tOffPilot.run(async (ctx) => {
+      const voidRow = await ctx.db.get(offPilotScope.learningVoidId)
       await ctx.db.patch(offPilotScope.learningVoidId, { pilotScoped: true })
       await ctx.db.patch(offPilotScope.blueprintRevisionId, { pilotScoped: true })
+      if (voidRow?.folderId) {
+        await ctx.db.insert('learnPilotFolderTombstones', {
+          userId: OWNER_A.tokenIdentifier,
+          folderId: voidRow.folderId,
+          learningVoidId: offPilotScope.learningVoidId,
+          provisionedOnly: true,
+        })
+      }
     })
     phaseGFlags.enabled = false
     expect(await tOffPilot.query(prepareDiscoveryContextRef, {
@@ -2018,5 +2027,82 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       queryDigest: hexHash('op03'),
       nowMs: expNow,
     })).toMatchObject({ kind: 'denied', reason: 'phase_g_disabled' })
+
+    // When Phase G is enabled, provisionedOnly / pilotScoped scopes MUST fail with pilot_space_generation_off.
+    phaseGFlags.enabled = true
+    await expect(tOffPilot.query(prepareDiscoveryContextRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...offPilotScope,
+      nowMs: expNow,
+    })).rejects.toThrow(/pilot_space_generation_off/)
+    await expect(tOffPilot.query(verifyDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...offPilotScope,
+      nowMs: expNow,
+    })).rejects.toThrow(/pilot_space_generation_off/)
+    await expect(tOffPilot.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...offPilotScope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('op04'),
+      requestFingerprint: hexHash('op05'),
+      queryDigest: hexHash('op06'),
+      nowMs: expNow,
+    })).rejects.toThrow(/pilot_space_generation_off/)
+
+    // 3e. Off-mode rollback cancellation preserves legacy voidScopeKey (when productDayKey is unset).
+    const tLegacyCancel = convexTest(schema, modules)
+    const { scope: legacyCancelScope } = await seedEntitledOwnerAndVoid(tLegacyCancel, OWNER_A, { now: expNow })
+    const legacyCancelRes = await tLegacyCancel.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...legacyCancelScope,
+      provider: 'open_database_wikimedia',
+      idempotencyKeyHash: hexHash('lc01'),
+      requestFingerprint: hexHash('lc02'),
+      queryDigest: hexHash('lc03'),
+      nowMs: expNow,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string }
+    await tLegacyCancel.run(async (ctx) => {
+      await ctx.db.patch(legacyCancelRes.reservationId, {
+        productDayKey: undefined,
+        voidScopeKey: 'legacy-void-scope-key',
+      })
+    })
+    phaseGFlags.enabled = false
+    const cancelledLegacy = await tLegacyCancel.mutation(cancelUndispatchedReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: legacyCancelRes.reservationId,
+      permitToken: legacyCancelRes.permitToken,
+      nowMs: expNow + 100,
+    }) as Record<string, unknown>
+    expect(cancelledLegacy).toMatchObject({ kind: 'released', status: 'released_undispatched' })
+    expect((await tLegacyCancel.run(ctx => ctx.db.get(legacyCancelRes.reservationId)))?.voidScopeKey).toBe('legacy-void-scope-key')
+    phaseGFlags.enabled = true
+
+    // 3f. Reconciling an expiry-quarantined row that also has dispatchedAt set NEVER decrements unrelated unresolvedHoldCount.
+    const { bpId: usedBpId, pwId: usedPwId } = await tUsed.run(async (ctx) => {
+      const row = await ctx.db.get(usedIds[0]!)
+      if (!row) throw new Error('expected quarantined used row')
+      await ctx.db.patch(usedIds[0]!, { dispatchedAt: expNow - 15_000 })
+      await ctx.db.patch(row.budgetPeriodId, { unresolvedHoldCount: 1 })
+      await ctx.db.patch(row.providerWindowId, { reservedRequests: 1, unresolvedHoldCount: 1 })
+      return { bpId: row.budgetPeriodId, pwId: row.providerWindowId }
+    })
+    await tUsed.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: usedIds[0]!,
+      reconciliationIdempotencyKey: 'repair-quarantined-used-dispatched-0',
+      provider: 'open_database_wikimedia',
+      providerWindowKey: '2026-12',
+      productMonthKey: '2026-12',
+      confirmedChargeMicroUsd: 0,
+      evidenceSource: 'operator_ledger_repair',
+      nowMs: expNow + PHASE_G_RESERVATION_TTL_MS + 2_000,
+    })
+    const afterUsedReconcile = await tUsed.run(async ctx => ({
+      bp: await ctx.db.get(usedBpId),
+      pw: await ctx.db.get(usedPwId),
+    }))
+    expect(afterUsedReconcile.bp?.unresolvedHoldCount).toBe(1)
+    expect(afterUsedReconcile.pw?.unresolvedHoldCount).toBe(1)
   })
 })

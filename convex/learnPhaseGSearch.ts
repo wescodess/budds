@@ -1,4 +1,4 @@
-import { v } from 'convex/values'
+import { ConvexError, v } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import {
   internalMutation,
@@ -9,7 +9,11 @@ import {
   type MutationCtx,
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
-import { assertInternalPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
+import {
+  assertInternalPilotGenerationAllowed,
+  assertStoredOrdinaryScope,
+  assertUnloadedPilotRoots,
+} from './lib/learnV2PilotBoundary'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
@@ -377,8 +381,10 @@ async function requireCurrentPhaseGBlueprint(
   if (!learningVoid || learningVoid.userId !== userId || learningVoid.status === 'archived') {
     throw new Error('Learning Void not found')
   }
+  assertStoredOrdinaryScope(learningVoid)
   const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
   if (!folder) throw new Error('Learning Void not found')
+  assertStoredOrdinaryScope(folder)
   if (learningVoid.revision !== expectedVoidRevision) throw new Error('Learning Void revision conflict')
 
   const revision = await ctx.db.get(blueprintRevisionId)
@@ -649,6 +655,14 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       }
     }
 
+    await assertUnloadedPilotRoots(
+      ctx,
+      args.tokenIdentifier,
+      [
+        { table: 'learningVoids', id: args.learningVoidId },
+        { table: 'learnBlueprintRevisions', id: args.blueprintRevisionId },
+      ],
+    )
     await assertInternalPilotGenerationAllowed(
       ctx,
       [
@@ -846,6 +860,14 @@ export const verifyDiscoveryDeliveryAuthority = pilotInternalQuery({
     if (!isLedgerEnabled() || !LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall) {
       return { admitted: false as const, reason: 'phase_g_disabled' as const }
     }
+    await assertUnloadedPilotRoots(
+      ctx,
+      args.tokenIdentifier,
+      [
+        { table: 'learningVoids', id: args.learningVoidId },
+        { table: 'learnBlueprintRevisions', id: args.blueprintRevisionId },
+      ],
+    )
     await assertInternalPilotGenerationAllowed(
       ctx,
       [
@@ -871,6 +893,7 @@ export const verifyDiscoveryDeliveryAuthority = pilotInternalQuery({
       )
     }
     catch (error) {
+      if (error instanceof ConvexError) throw error
       const message = error instanceof Error ? error.message : ''
       return {
         admitted: false as const,
@@ -935,6 +958,14 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
     const expectedVoidRevision = args.expectedVoidRevision
     const expectedBlueprintRecordRevision = args.expectedBlueprintRecordRevision
 
+    await assertUnloadedPilotRoots(
+      ctx,
+      args.tokenIdentifier,
+      [
+        { table: 'learningVoids', id: learningVoidId },
+        { table: 'learnBlueprintRevisions', id: blueprintRevisionId },
+      ],
+    )
     await assertInternalPilotGenerationAllowed(
       ctx,
       [
@@ -1325,7 +1356,8 @@ export const markPermitDispatched = pilotInternalMutation({
         reservation.expectedBlueprintRecordRevision,
       )
     }
-    catch {
+    catch (error) {
+      if (error instanceof ConvexError) throw error
       return await releaseBeforeDispatch('scope_changed_before_dispatch')
     }
 
@@ -1910,11 +1942,10 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
 
     const wasDispatched = reservation.dispatchState === 'dispatched' || reservation.dispatchedAt !== undefined
     const wasExpiryQuarantined = reservation.status === 'ambiguous_hold'
-      && !wasDispatched
       && (reservation.outcomeCode === 'expiry_ledger_integrity_error' || reservation.outcomeCode === 'expiry_permit_already_used')
     const decrementsUnresolved = reservation.status === 'ambiguous_hold' && !wasExpiryQuarantined
     const charged = args.confirmedChargeMicroUsd > 0
-    const releaseUndispatched = wasExpiryQuarantined && !charged
+    const releaseUndispatched = wasExpiryQuarantined && !wasDispatched && !charged
 
     if (billedMonthKey === reservation.productMonthKey) {
       await ctx.db.patch(budgetPeriod._id, {
@@ -2044,8 +2075,7 @@ export const cancelUndispatchedReservation = pilotInternalMutation({
       status: 'released_undispatched',
       heldMicroUsd: 0,
       reconciliationRequired: false,
-      productDayKey: undefined,
-      voidScopeKey: undefined,
+      ...(reservation.productDayKey !== undefined ? { productDayKey: undefined, voidScopeKey: undefined } : {}),
       outcomeCode: reasonCode,
       settledAt: now,
       updatedAt: now,
