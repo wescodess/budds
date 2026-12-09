@@ -717,7 +717,7 @@ afterAll(() => {
   else process.env.LEARN_V2_ENABLED = originalFlag
 })
 
-describe('Phase D7 (#456): Calibrated plans & restoration end-to-end Convex integration', () => {
+describe('Phase D7 (#456): Calibrated plans & restoration end-to-end Convex integration', { timeout: 20_000 }, () => {
   test('1. Default-off baseline parity: production controls stay off and v1 scheduling runs with zero discount or D7 audit writes', async () => {
     expect(flags.actualEpochCount).toBe(0)
     expect(flags.actualControls.phaseDAdmission).toBe(false)

@@ -1,7 +1,19 @@
 import type { Infer } from 'convex/values'
 import { z } from 'zod'
 import { ADAPTIVE_MISCONCEPTION_TAGS, ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION, type AdaptiveMisconceptionTag } from './adaptive-controlled-feedback'
+import { LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION } from './learn-phase-e-capabilities'
 import { learnAssessmentPurposeSchema } from './learn-v2-delayed-check'
+import {
+  LEARN_EXPLICIT_PACE_VALUES,
+  LEARN_LEARNER_MODEL_LIMITS,
+  learnExampleInterestSchema,
+  learnExplicitPaceSchema,
+  learnKnowledgeUncertaintySchema,
+  learnSupportAvailabilitySchema,
+  type LearnExplicitPace,
+  type LearnKnowledgeUncertainty,
+  type LearnSupportAvailability,
+} from './learn-v2-learner-model'
 import {
   learnMasteryPriorInstructionPinSchema,
   parseLearnMasteryRemedialCause,
@@ -40,6 +52,8 @@ export const LEARN_V2_GENERATION_RECONCILIATION_VERSION = 'learn-v2.generation-r
 
 export const LEARN_V2_LEARNER_BRIEF_LIMITS = {
   maxBriefUtf8Bytes: 16 * 1024,
+  maxModelContextUtf8Bytes: LEARN_LEARNER_MODEL_LIMITS.maxBriefModelContextBytes,
+  maxModelContextTargets: LEARN_LEARNER_MODEL_LIMITS.maxBriefModelTargets,
   maxSerializedRequestBytes: 48_000,
   maxVerifierRequestBytes: 48_000,
   maxSources: 64,
@@ -102,6 +116,7 @@ export const LEARN_V2_PREFERENCE_ORDER = ['representation', 'pace', 'practice_st
 export type LearnV2PreferenceKey = typeof LEARN_V2_PREFERENCE_ORDER[number]
 
 export const LEARN_V2_BRIEF_OMISSION_FIELDS = [
+  'model_context',
   'prior_lesson_excerpts',
   'preference_text',
   'goal_excerpt',
@@ -109,6 +124,13 @@ export const LEARN_V2_BRIEF_OMISSION_FIELDS = [
   'causal_prompt_excerpt',
 ] as const
 export type LearnV2BriefOmissionField = typeof LEARN_V2_BRIEF_OMISSION_FIELDS[number]
+
+export const LEARN_V2_BRIEF_MODEL_SUPPORT_REASON_CODES = [
+  'high_help_dependence',
+  'high_error_rate',
+  'recurring_misconception',
+] as const
+export type LearnV2BriefModelSupportReasonCode = typeof LEARN_V2_BRIEF_MODEL_SUPPORT_REASON_CODES[number]
 
 export const LEARN_V2_BRIEF_OMISSION_REASONS = [
   'byte_budget_overflow',
@@ -175,6 +197,11 @@ export const LEARN_V2_BRIEF_STALE_REASONS = [
   'catalog_revision_changed',
   'remediation_obsolete',
   'dependency_limit_exceeded',
+  'age_transition_elapsed',
+  'model_context_invalidated',
+  'model_personalization_paused',
+  'concept_mapping_changed',
+  'model_projection_changed',
 ] as const
 export type LearnV2BriefStaleReason = typeof LEARN_V2_BRIEF_STALE_REASONS[number]
 
@@ -492,6 +519,99 @@ export const learnBriefCaseHistoryEntrySchema = z.strictObject({
   exposedAt: learnTimestampSchema,
 })
 
+// Closed Phase E Learner Brief model-context extension (`learn-v2.learner-brief-model-context.v1`, #474 §6).
+// Strictly capped at 2,048 UTF-8 bytes INSIDE Phase D's 16 KiB Brief budget; zero raw IDs,
+// zero numeric rates/percentages/posteriors, zero raw histories/scores/rationales/held-out metadata.
+export const learnBriefModelContextTargetV1Schema = z.strictObject({
+  targetRole: z.enum(['primary', 'retrieval']),
+  objectiveAlias: aliasSchema,
+  conceptAlias: aliasSchema,
+  capabilityAlias: aliasSchema,
+  availability: learnKnowledgeUncertaintySchema,
+  direction: z.enum(['more_passes', 'balanced', 'more_failures']).optional(),
+  supportAvailability: learnSupportAvailabilitySchema,
+  supportReasonCodes: z.array(z.enum(LEARN_V2_BRIEF_MODEL_SUPPORT_REASON_CODES))
+    .max(LEARN_V2_BRIEF_MODEL_SUPPORT_REASON_CODES.length)
+    .refine(values => new Set(values).size === values.length, 'Duplicate support reason codes'),
+  recurringMisconceptionTags: z.array(z.enum(ADAPTIVE_MISCONCEPTION_TAGS))
+    .max(LEARN_LEARNER_MODEL_LIMITS.maxRecurringMisconceptions)
+    .refine(values => new Set(values).size === values.length, 'Duplicate recurring misconception tags'),
+}).superRefine((value, ctx) => {
+  if (value.availability === 'ready' && value.direction === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['direction'],
+      message: 'Ready model context target must include categorical direction',
+    })
+  }
+  if (value.availability !== 'ready' && value.direction !== undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['direction'],
+      message: 'Non-ready model context target must omit categorical direction',
+    })
+  }
+})
+
+export const learnBriefModelContextPreferencesV1Schema = z.strictObject({
+  representation: learnTextSchema(LEARN_LEARNER_MODEL_LIMITS.maxExampleInterestCodeUnits).optional(),
+  practiceStyle: learnTextSchema(LEARN_LEARNER_MODEL_LIMITS.maxExampleInterestCodeUnits).optional(),
+  pace: learnExplicitPaceSchema.optional(),
+  exampleInterests: z.array(learnExampleInterestSchema)
+    .min(1)
+    .max(LEARN_LEARNER_MODEL_LIMITS.maxExampleInterests)
+    .refine(
+      values => new Set(values.map(item => item.trim().toLowerCase())).size === values.length,
+      'Duplicate example interests',
+    )
+    .optional(),
+})
+
+export const learnLearnerBriefModelContextV1Schema = z.strictObject({
+  schemaVersion: z.literal(LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION),
+  targets: z.array(learnBriefModelContextTargetV1Schema)
+    .max(LEARN_V2_LEARNER_BRIEF_LIMITS.maxModelContextTargets),
+  preferences: learnBriefModelContextPreferencesV1Schema,
+}).superRefine((value, ctx) => {
+  // Enforce fixed order: primary first, retrieval second, no duplicate target roles.
+  let lastRank = -1
+  for (const target of value.targets) {
+    const rank = target.targetRole === 'primary' ? 0 : 1
+    if (rank <= lastRank) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['targets'],
+        message: 'Model context targets must be unique and ordered primary then retrieval',
+      })
+      break
+    }
+    lastRank = rank
+  }
+  const utf8Bytes = new TextEncoder().encode(canonicalLearnJson(value)).byteLength
+  if (utf8Bytes > LEARN_V2_LEARNER_BRIEF_LIMITS.maxModelContextUtf8Bytes) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'Learner Brief modelContext exceeds 2,048 UTF-8 byte ceiling',
+    })
+  }
+})
+
+export type LearnBriefModelContextTargetV1 = z.infer<typeof learnBriefModelContextTargetV1Schema>
+export type LearnBriefModelContextPreferencesV1 = z.infer<typeof learnBriefModelContextPreferencesV1Schema>
+export type LearnLearnerBriefModelContextV1 = z.infer<typeof learnLearnerBriefModelContextV1Schema>
+
+export function parseLearnLearnerBriefModelContextV1(input: unknown): LearnLearnerBriefModelContextV1 {
+  return parseLearnContract(
+    learnLearnerBriefModelContextV1Schema,
+    input,
+    LEARN_V2_LEARNER_BRIEF_LIMITS.maxModelContextUtf8Bytes,
+  )
+}
+
+export function canonicalLearnBriefModelContextDigest(modelContext: LearnLearnerBriefModelContextV1): string {
+  return sha256LearnDigest(parseLearnLearnerBriefModelContextV1(modelContext))
+}
+
 export const learnLearnerBriefSchema = z.strictObject({
   version: z.literal(LEARN_V2_LEARNER_BRIEF_VERSION),
   asOfUtcMs: learnTimestampSchema,
@@ -517,6 +637,7 @@ export const learnLearnerBriefSchema = z.strictObject({
   }),
   caseHistory: z.array(learnBriefCaseHistoryEntrySchema).max(LEARN_V2_LEARNER_BRIEF_LIMITS.maxRecentInstructionalCases + 1),
   omissions: z.array(learnBriefOmissionSchema).max(16),
+  modelContext: learnLearnerBriefModelContextV1Schema.optional(),
 }).superRefine((brief, ctx) => {
   if (brief.recentWindowCutoffUtcMs !== Math.max(0, brief.asOfUtcMs - LEARN_V2_LEARNER_BRIEF_LIMITS.recentWindowMs)) {
     ctx.addIssue({ code: 'custom', message: 'Brief recentWindowCutoffUtcMs must match the 30-day window from asOfUtcMs' })
@@ -573,6 +694,29 @@ export const learnLearnerBriefSchema = z.strictObject({
   }
   if (brief.preferences.entries.length > 0 && brief.preferences.originatingThreadAlias === null) {
     ctx.addIssue({ code: 'custom', message: 'Active preferences require a pinned originating thread alias' })
+  }
+  if (brief.modelContext !== undefined) {
+    const selectedRetrievalAlias = brief.retrievalTarget.status === 'selected'
+      ? brief.retrievalTarget.objectiveAlias
+      : null
+    for (const target of brief.modelContext.targets) {
+      if (target.targetRole === 'primary' && target.objectiveAlias !== brief.goal.primaryObjective.alias) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['modelContext', 'targets'],
+          message: 'Model context primary target must match already-selected primary objective',
+        })
+      }
+      if (target.targetRole === 'retrieval') {
+        if (selectedRetrievalAlias === null || target.objectiveAlias !== selectedRetrievalAlias) {
+          ctx.addIssue({
+            code: 'custom',
+            path: ['modelContext', 'targets'],
+            message: 'Model context retrieval target must match already-selected retrieval objective',
+          })
+        }
+      }
+    }
   }
   const utf8Bytes = new TextEncoder().encode(canonicalLearnJson(brief)).byteLength
   if (utf8Bytes > LEARN_V2_LEARNER_BRIEF_LIMITS.maxBriefUtf8Bytes) {
@@ -1092,7 +1236,31 @@ export type BuildLearnerBriefInput = {
     usageClass?: 'instructional' | 'measurement_reserved' | 'unknown'
   }>
   allSourceSnapshotIds?: readonly string[]
+  modelContext?: BuildLearnerBriefModelContextInput | null
+  pinnedModelContextOverflow?: boolean
 }
+
+export type BuildLearnerBriefModelContextTargetInput = Readonly<{
+  targetRole: 'primary' | 'retrieval'
+  objectiveId: string
+  conceptId: string
+  capabilityId: string
+  availability: LearnKnowledgeUncertainty
+  direction?: 'more_passes' | 'balanced' | 'more_failures' | 'none' | null
+  supportAvailability: LearnSupportAvailability
+  supportReasonCodes: readonly string[]
+  recurringMisconceptionTags: readonly string[]
+}>
+
+export type BuildLearnerBriefModelContextInput = Readonly<{
+  targets: readonly BuildLearnerBriefModelContextTargetInput[]
+  preferences?: Readonly<{
+    representation?: string | null
+    practiceStyle?: string | null
+    pace?: LearnExplicitPace | string | null
+    exampleInterests?: readonly string[] | null
+  }> | null
+}>
 
 export type BuildLearnerBriefResult =
   | {
@@ -1125,11 +1293,15 @@ function buildStableAliases(ids: readonly string[], prefix: string): Map<string,
 
 export function buildLearnerBrief(
   input: BuildLearnerBriefInput,
-  options?: { maxBriefUtf8Bytes?: number },
+  options?: { maxBriefUtf8Bytes?: number, maxModelContextUtf8Bytes?: number },
 ): BuildLearnerBriefResult {
   const maxBriefUtf8Bytes = Math.min(
     options?.maxBriefUtf8Bytes ?? LEARN_V2_LEARNER_BRIEF_LIMITS.maxBriefUtf8Bytes,
     LEARN_V2_LEARNER_BRIEF_LIMITS.maxBriefUtf8Bytes,
+  )
+  const maxModelContextUtf8Bytes = Math.min(
+    options?.maxModelContextUtf8Bytes ?? LEARN_V2_LEARNER_BRIEF_LIMITS.maxModelContextUtf8Bytes,
+    LEARN_V2_LEARNER_BRIEF_LIMITS.maxModelContextUtf8Bytes,
   )
   if (!Number.isSafeInteger(input.asOfUtcMs) || input.asOfUtcMs < 0) {
     return { ok: false, errorCode: 'candidate_invalid', message: 'asOfUtcMs must be a valid server timestamp' }
@@ -1615,12 +1787,177 @@ export function buildLearnerBrief(
     omissions,
   }
 
-  // Deterministic byte-overflow shedding order (#371):
+  // Optional Phase E Learner Brief model context (`learn-v2.learner-brief-model-context.v1`).
+  // Strictly omitted when input.modelContext is absent/null for byte-for-byte Phase D parity.
+  if (input.modelContext !== undefined && input.modelContext !== null) {
+    const primaryObjectiveId = input.goal.primaryObjective.objectiveId
+    const selectedRetrievalObjectiveId = input.retrievalTarget.status === 'selected'
+      ? input.retrievalTarget.objectiveId
+      : null
+
+    const normalizeSupportReasonCode = (raw: string): LearnV2BriefModelSupportReasonCode | null => {
+      if (raw === 'high_help_rate' || raw === 'high_help_dependence') return 'high_help_dependence'
+      if (raw === 'high_error_rate') return 'high_error_rate'
+      if (raw === 'recurring_misconception') return 'recurring_misconception'
+      return null
+    }
+
+    const targetsByRole = new Map<'primary' | 'retrieval', LearnBriefModelContextTargetV1>()
+    for (const rawTarget of input.modelContext.targets) {
+      if (rawTarget.targetRole === 'primary' && rawTarget.objectiveId !== primaryObjectiveId) {
+        return { ok: false, errorCode: 'candidate_invalid', message: 'Model context primary target must match already-selected primary objective' }
+      }
+      if (rawTarget.targetRole === 'retrieval' && (selectedRetrievalObjectiveId === null || rawTarget.objectiveId !== selectedRetrievalObjectiveId)) {
+        return { ok: false, errorCode: 'candidate_invalid', message: 'Model context retrieval target must match already-selected retrieval objective' }
+      }
+      const objectiveAlias = objectiveAliases.get(rawTarget.objectiveId)
+      if (!objectiveAlias) {
+        return { ok: false, errorCode: 'candidate_invalid', message: 'Model context target is missing a deterministic objective alias' }
+      }
+      const supportCodeSet = new Set<LearnV2BriefModelSupportReasonCode>()
+      for (const rawCode of rawTarget.supportReasonCodes) {
+        const mapped = normalizeSupportReasonCode(rawCode)
+        if (mapped) supportCodeSet.add(mapped)
+      }
+      const supportReasonCodes = LEARN_V2_BRIEF_MODEL_SUPPORT_REASON_CODES.filter(code => supportCodeSet.has(code))
+
+      const tagSet = new Set<AdaptiveMisconceptionTag>()
+      for (const rawTag of rawTarget.recurringMisconceptionTags) {
+        if (ALLOWED_MISCONCEPTION_TAG_SET.has(rawTag)) {
+          tagSet.add(rawTag as AdaptiveMisconceptionTag)
+        }
+      }
+      const recurringMisconceptionTags = ADAPTIVE_MISCONCEPTION_TAGS
+        .filter(tag => tagSet.has(tag))
+        .slice(0, LEARN_LEARNER_MODEL_LIMITS.maxRecurringMisconceptions)
+
+      const readyDirection = rawTarget.availability === 'ready'
+        && (rawTarget.direction === 'more_passes' || rawTarget.direction === 'balanced' || rawTarget.direction === 'more_failures')
+        ? rawTarget.direction
+        : undefined
+      if (rawTarget.availability === 'ready' && readyDirection === undefined) {
+        return { ok: false, errorCode: 'candidate_invalid', message: 'Ready model context target requires a categorical direction' }
+      }
+
+      targetsByRole.set(rawTarget.targetRole, {
+        targetRole: rawTarget.targetRole,
+        objectiveAlias,
+        conceptAlias: `con_${sha256LearnHex(rawTarget.conceptId).slice(0, 12)}`,
+        capabilityAlias: `cap_${sha256LearnHex(rawTarget.capabilityId).slice(0, 12)}`,
+        availability: rawTarget.availability,
+        ...(readyDirection !== undefined ? { direction: readyDirection } : {}),
+        supportAvailability: rawTarget.supportAvailability,
+        supportReasonCodes,
+        recurringMisconceptionTags,
+      })
+    }
+
+    const orderedTargets: LearnBriefModelContextTargetV1[] = []
+    const primaryModelTarget = targetsByRole.get('primary')
+    const retrievalModelTarget = targetsByRole.get('retrieval')
+    if (primaryModelTarget) orderedTargets.push(primaryModelTarget)
+    if (retrievalModelTarget) orderedTargets.push(retrievalModelTarget)
+
+    const omissionsBeforeModelContext = candidateBrief.omissions.map(o => ({ ...o }))
+    let modelContextPrefProtectedOmitted = false
+    const rawPrefs = input.modelContext.preferences ?? null
+    const modelPreferences: LearnBriefModelContextPreferencesV1 = {}
+    if (rawPrefs) {
+      if (typeof rawPrefs.representation === 'string' && rawPrefs.representation.trim().length > 0) {
+        if (containsProtectedGenerationContent(rawPrefs.representation)) {
+          modelContextPrefProtectedOmitted = true
+        }
+        else {
+          modelPreferences.representation = truncateCodeUnitsSafe(
+            rawPrefs.representation,
+            LEARN_LEARNER_MODEL_LIMITS.maxExampleInterestCodeUnits,
+          ).text
+        }
+      }
+      if (typeof rawPrefs.practiceStyle === 'string' && rawPrefs.practiceStyle.trim().length > 0) {
+        if (containsProtectedGenerationContent(rawPrefs.practiceStyle)) {
+          modelContextPrefProtectedOmitted = true
+        }
+        else {
+          modelPreferences.practiceStyle = truncateCodeUnitsSafe(
+            rawPrefs.practiceStyle,
+            LEARN_LEARNER_MODEL_LIMITS.maxExampleInterestCodeUnits,
+          ).text
+        }
+      }
+      if (typeof rawPrefs.pace === 'string' && (LEARN_EXPLICIT_PACE_VALUES as readonly string[]).includes(rawPrefs.pace)) {
+        modelPreferences.pace = rawPrefs.pace as LearnExplicitPace
+      }
+      if (Array.isArray(rawPrefs.exampleInterests) && rawPrefs.exampleInterests.length > 0) {
+        const seenLower = new Set<string>()
+        const safeInterests: string[] = []
+        for (const interest of rawPrefs.exampleInterests) {
+          if (typeof interest !== 'string') continue
+          const trimmed = interest.trim().replace(/\s+/gu, ' ')
+          if (!trimmed) continue
+          if (containsProtectedGenerationContent(trimmed)) {
+            modelContextPrefProtectedOmitted = true
+            continue
+          }
+          const bounded = truncateCodeUnitsSafe(trimmed, LEARN_LEARNER_MODEL_LIMITS.maxExampleInterestCodeUnits).text
+          const dedup = bounded.toLowerCase()
+          if (!seenLower.has(dedup) && safeInterests.length < LEARN_LEARNER_MODEL_LIMITS.maxExampleInterests) {
+            seenLower.add(dedup)
+            safeInterests.push(bounded)
+          }
+        }
+        if (safeInterests.length > 0) {
+          modelPreferences.exampleInterests = safeInterests
+        }
+      }
+    }
+
+    const candidateModelContext: LearnLearnerBriefModelContextV1 = {
+      schemaVersion: LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION,
+      targets: orderedTargets,
+      preferences: modelPreferences,
+    }
+    const modelContextBytes = new TextEncoder().encode(canonicalLearnJson(candidateModelContext)).byteLength
+    if (modelContextBytes > maxModelContextUtf8Bytes) {
+      pushOmission('model_context', 'byte_budget_overflow')
+    }
+    else {
+      const parsedModelContext = learnLearnerBriefModelContextV1Schema.safeParse(candidateModelContext)
+      if (!parsedModelContext.success) {
+        return { ok: false, errorCode: 'candidate_invalid', message: 'Learner Brief modelContext failed strict contract validation' }
+      }
+      candidateBrief.modelContext = parsedModelContext.data
+      if (modelContextPrefProtectedOmitted) {
+        pushOmission('preference_text', 'protected_content_omitted')
+      }
+    }
+
+    // Drop-first overflow inside the 16 KiB Brief budget: if dropping modelContext, also roll back
+    // any modelContext-only preference omissions so overflow-shed Briefs reconstruct deterministically.
+    if (candidateBrief.modelContext !== undefined && new TextEncoder().encode(canonicalLearnJson(candidateBrief)).byteLength > maxBriefUtf8Bytes) {
+      delete candidateBrief.modelContext
+      omissions.splice(0, omissions.length, ...omissionsBeforeModelContext.map(o => ({ ...o })))
+      pushOmission('model_context', 'byte_budget_overflow')
+    }
+  }
+  else if (input.pinnedModelContextOverflow) {
+    pushOmission('model_context', 'byte_budget_overflow')
+  }
+
+  // Deterministic byte-overflow shedding order (#371 + #474 §6):
+  // 0. model_context (drop optional Phase E Model material FIRST before any Phase D canonical field!)
   // 1. prior_lesson_excerpts, 2. preference_text, 3. goal_excerpt.
   const measureBytes = (value: LearnLearnerBrief) => new TextEncoder().encode(canonicalLearnJson(value)).byteLength
   const recordOmission = (field: LearnV2BriefOmissionField, reason: LearnV2BriefOmissionReason) => {
     if (!candidateBrief.omissions.some(o => o.field === field && o.reason === reason)) {
       candidateBrief.omissions.push({ field, reason })
+    }
+  }
+
+  if (measureBytes(candidateBrief) > maxBriefUtf8Bytes) {
+    if (candidateBrief.modelContext !== undefined) {
+      delete candidateBrief.modelContext
+      recordOmission('model_context', 'byte_budget_overflow')
     }
   }
 
@@ -1843,6 +2180,19 @@ export type BuildLearnGenerationProviderPayloadResult =
   }
   | Extract<LearnGenerationPayloadDecision, { allowed: false }>
 
+export function omitBriefModelContextForOverflow(brief: LearnLearnerBrief): LearnLearnerBrief {
+  const { modelContext: _omitted, ...rest } = brief
+  const hasOverflowOmission = rest.omissions.some(
+    o => o.field === 'model_context' && o.reason === 'byte_budget_overflow',
+  )
+  return {
+    ...rest,
+    omissions: hasOverflowOmission
+      ? rest.omissions.map(o => ({ ...o }))
+      : [...rest.omissions.map(o => ({ ...o })), { field: 'model_context', reason: 'byte_budget_overflow' }],
+  }
+}
+
 export function buildLearnGenerationProviderPayload(
   input: {
     brief: LearnLearnerBrief
@@ -1864,7 +2214,27 @@ export function buildLearnGenerationProviderPayload(
     assessmentContract: input.assessmentContract,
   }
   const decision = validateLearnGenerationProviderPayload(payload, options)
-  if (!decision.allowed) return decision
+  if (!decision.allowed) {
+    // Drop-first overflow rule inside the 48,000-byte complete serialized request ceiling (#474 §6):
+    // shed optional Phase E modelContext before failing with generation_input_too_large.
+    if (decision.code === 'generation_input_too_large' && input.brief.modelContext !== undefined) {
+      const shedBrief = omitBriefModelContextForOverflow(input.brief)
+      const shedPayload: LearnGenerationProviderPayload = {
+        ...payload,
+        brief: shedBrief,
+      }
+      const shedDecision = validateLearnGenerationProviderPayload(shedPayload, options)
+      if (!shedDecision.allowed) return shedDecision
+      return {
+        allowed: true,
+        payload: shedPayload,
+        requestBytes: shedDecision.requestBytes,
+        providerRequestDigest: shedDecision.providerRequestDigest,
+        totalSourceExcerptChars: shedDecision.totalSourceExcerptChars,
+      }
+    }
+    return decision
+  }
   return {
     allowed: true,
     payload,
@@ -1997,12 +2367,30 @@ export const learnBriefFreshnessCheckInputSchema = z.strictObject({
   dependencyCount: z.number().int().min(0),
   maxDependencies: z.number().int().min(1).default(144),
   dependencies: z.array(z.strictObject({
-    dependencyKind: z.enum(['source_snapshot', 'source_excerpt', 'response', 'session_content', 'thread', 'preference']),
+    dependencyKind: z.enum([
+      'source_snapshot',
+      'source_excerpt',
+      'response',
+      'session_content',
+      'thread',
+      'preference',
+      'concept_mapping',
+      'model_projection',
+      'model_preference',
+    ]),
     invalidated: z.boolean(),
     purged: z.boolean(),
     revisionMatches: z.boolean(),
     digestMatches: z.boolean(),
   })),
+  modelContextFreshness: z.strictObject({
+    ageTransitionElapsed: z.boolean(),
+    personalizationPaused: z.boolean(),
+    invalidationEpochChanged: z.boolean(),
+    preferenceDigestChanged: z.boolean(),
+    mappingAmbiguousOrDisputed: z.boolean(),
+    capabilityDisabled: z.boolean(),
+  }).optional(),
 })
 
 export type LearnBriefFreshnessResult =
@@ -2022,6 +2410,16 @@ export function evaluateLearnerBriefFreshness(input: z.input<typeof learnBriefFr
   if (checked.purpose === 'remediation' && checked.remediationResolvedLater) reasons.add('remediation_obsolete')
   if (checked.dependencyCount > checked.maxDependencies) reasons.add('dependency_limit_exceeded')
 
+  if (checked.modelContextFreshness) {
+    if (checked.modelContextFreshness.ageTransitionElapsed) reasons.add('age_transition_elapsed')
+    if (checked.modelContextFreshness.personalizationPaused) reasons.add('model_personalization_paused')
+    if (checked.modelContextFreshness.invalidationEpochChanged || checked.modelContextFreshness.capabilityDisabled) {
+      reasons.add('model_context_invalidated')
+    }
+    if (checked.modelContextFreshness.preferenceDigestChanged) reasons.add('preference_dependency_changed')
+    if (checked.modelContextFreshness.mappingAmbiguousOrDisputed) reasons.add('concept_mapping_changed')
+  }
+
   for (const dep of checked.dependencies) {
     if (!dep.invalidated && !dep.purged && dep.revisionMatches && dep.digestMatches) continue
     switch (dep.dependencyKind) {
@@ -2039,7 +2437,14 @@ export function evaluateLearnerBriefFreshness(input: z.input<typeof learnBriefFr
         reasons.add('thread_dependency_deleted')
         break
       case 'preference':
+      case 'model_preference':
         reasons.add('preference_dependency_changed')
+        break
+      case 'concept_mapping':
+        reasons.add('concept_mapping_changed')
+        break
+      case 'model_projection':
+        reasons.add('model_projection_changed')
         break
     }
   }
@@ -2052,6 +2457,105 @@ export function evaluateLearnerBriefFreshness(input: z.input<typeof learnBriefFr
     status: 'stale',
     reasonCodes: [...reasons].sort(binaryCompare) as LearnV2BriefStaleReason[],
   }
+}
+
+export type LearnRestrictedModelContextSurface =
+  | 'assessment_generation'
+  | 'assessment_delivery'
+  | 'assessment_scoring'
+  | 'public_search'
+
+const FORBIDDEN_RESTRICTED_KEYS = new Set(['modelContext', 'exampleInterests', 'example_interests'])
+
+export type LearnRestrictedModelContextGuardOptions = Readonly<{
+  /**
+   * Authorized T0 source or objective texts; any untrusted `example_interests` term
+   * that already occurs as a bounded token in these texts is exempted from text-matching
+   * so legitimate subject vocabulary is never falsely rejected.
+   */
+  allowedReferenceTexts?: readonly string[]
+  /**
+   * Object property keys whose subtrees are exempt from untrusted `example_interests`
+   * text matching (e.g., authorized T0 `evidence` excerpts in assessment scoring),
+   * while STILL enforcing strict structural key and version-token prohibitions.
+   */
+  excludeKeysFromInterestTextCheck?: readonly string[]
+}>
+
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+function buildBoundedInterestRegex(interest: string): RegExp | null {
+  const normalized = interest.trim().replace(/\s+/gu, ' ')
+  if (!normalized) return null
+  const escaped = escapeRegexLiteral(normalized).replace(/\s+/gu, '\\s+')
+  const prefix = /^[\p{L}\p{N}_]/u.test(normalized)
+    ? '(?:^|[^\\p{L}\\p{N}_])'
+    : '(?:^|[\\s"\'`(\\[{/\\\\<,;:=])'
+  const suffix = /[\p{L}\p{N}_]$/u.test(normalized)
+    ? '(?:$|[^\\p{L}\\p{N}_])'
+    : '(?:$|[\\s"\'`)\\]}/\\\\>,.;:!?])'
+  return new RegExp(`${prefix}${escaped}${suffix}`, 'iu')
+}
+
+/**
+ * Hard-asserts exclusion of `modelContext` and untrusted `example_interests`
+ * from assessment item generation, delivery, scoring, and public search (#474 §3, §6).
+ */
+export function assertNoModelContextOrInterestsInRestrictedPayload(
+  surface: LearnRestrictedModelContextSurface,
+  payload: unknown,
+  untrustedExampleInterests: readonly string[] = [],
+  options: LearnRestrictedModelContextGuardOptions = {},
+): void {
+  const referenceCorpus = (options.allowedReferenceTexts ?? [])
+    .map(text => text.trim())
+    .filter(text => text.length > 0)
+  const excludedInterestKeys = new Set(options.excludeKeysFromInterestTextCheck ?? [])
+
+  const interestMatchers: RegExp[] = []
+  for (const rawInterest of untrustedExampleInterests) {
+    const matcher = buildBoundedInterestRegex(rawInterest)
+    if (!matcher) continue
+    if (referenceCorpus.some(ref => matcher.test(ref))) {
+      continue
+    }
+    interestMatchers.push(matcher)
+  }
+
+  const inspect = (value: unknown, path: string, checkInterestText: boolean): void => {
+    if (typeof value === 'string') {
+      if (value.includes(LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION)) {
+        throw new Error(`Model context version token is forbidden in ${surface} payload at ${path}`)
+      }
+      if (checkInterestText && interestMatchers.length > 0) {
+        for (const matcher of interestMatchers) {
+          if (matcher.test(value)) {
+            throw new Error(`Untrusted example_interests text is forbidden in ${surface} payload at ${path}`)
+          }
+        }
+      }
+      return
+    }
+    if (Array.isArray(value)) {
+      for (let idx = 0; idx < value.length; idx++) {
+        inspect(value[idx], `${path}[${idx}]`, checkInterestText)
+      }
+      return
+    }
+    if (value !== null && typeof value === 'object') {
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        if (FORBIDDEN_RESTRICTED_KEYS.has(key) && entry !== undefined) {
+          throw new Error(`Field '${key}' is forbidden in ${surface} payload at ${path}.${key}`)
+        }
+        const nextCheckInterestText = checkInterestText && !excludedInterestKeys.has(key)
+        inspect(entry, `${path}.${key}`, nextCheckInterestText)
+      }
+    }
+  }
+
+  inspect(payload, '$', true)
 }
 
 // Reconciliation policy (#371 + #392): blocks shortcutting unknown post-dispatch outcomes.
