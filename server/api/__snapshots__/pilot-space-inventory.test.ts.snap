@@ -587,6 +587,9 @@ learnV2LearnerModelControls
   setPreference [shared guard]: cataloguePreferenceId -> identifier or key, idempotencyKey -> identifier or key
   withdrawEvidenceDispute [shared guard]: disputeEventId -> learnLearnerModelEvents, idempotencyKey -> identifier or key
 
+learnV2LearnerModelEval
+  runOfflineShadowEvaluation [shared guard]: evaluationId -> identifier or key, userId -> identifier or key
+
 learnV2Lifecycle
   createBlueprintDraft [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
   createLearningVoid [shared guard]: folderId -> folders, idempotencyKey -> identifier or key
@@ -1407,6 +1410,7 @@ learnJobs [owner]
   submissionId -> learnResponses
 learnLearnerBriefDependencies [owner]
   briefSnapshotId -> learnLearnerBriefSnapshots
+  conceptMappingId -> learnConceptMappings
   generationJobId -> learnJobs
   learningVoidId -> learningVoids
   preferenceId -> learningThreadPreferences
@@ -1423,6 +1427,8 @@ learnLearnerBriefSnapshots [owner]
   calibrationProofAttemptId -> masteryAttempts
   generationJobId -> learnJobs
   learningVoidId -> learningVoids
+  modelContextPins.targetPins.mappingId -> learnConceptMappings
+  modelContextPins.targetPins.objectiveId -> learnObjectives
   originatingActivityId -> learningThreadActivities
   originatingThreadId -> learningThreads
   primaryObjectiveId -> learnObjectives
