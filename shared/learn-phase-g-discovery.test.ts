@@ -11,6 +11,9 @@ import {
   DISCOVERY_WATERFALL_STAGES,
   isProvenanceTier,
   matchCuratedOerCatalog,
+  PHASE_G_DISCOVERY_RUN_DEADLINE_MS,
+  PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
+  PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE,
   ProvenanceTierViolationError,
   runDiscoveryWaterfall,
   T0_ONLY_CONTENT_KINDS,
@@ -494,14 +497,15 @@ describe('ADR-0011 ordered discovery waterfall', () => {
           status: 'ok',
           candidates: [
             makeCandidate('w-robots', 'https://en.wikipedia.org/wiki/robots-blocked', 'open_database_wikimedia'),
-            makeCandidate('w-noarchive', 'https://en.wikipedia.org/wiki/noarchive-page', 'open_database_wikimedia'),
             makeCandidate('w-ok', 'https://en.wikipedia.org/wiki/Photonic_crystal', 'open_database_wikimedia'),
+            makeCandidate('w-over-cap', 'https://en.wikipedia.org/wiki/Should_Not_Fetch', 'open_database_wikimedia'),
           ],
           costMicroUsd: 0,
         }),
         open_database_crossref: () => ({
           status: 'ok',
           candidates: [
+            makeCandidate('c-noarchive', 'https://doi.org/10.1000/noarchive-page', 'open_database_crossref'),
             makeCandidate('c-ok', 'https://doi.org/10.1000/photonic-lattice', 'open_database_crossref'),
           ],
           costMicroUsd: 0,
@@ -516,28 +520,78 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     expect(mixedResult.candidates.every(c => c.publisherFetchVerified === true && Boolean(c.verifiedContentHash))).toBe(true)
     expect(mixedResult.traces.find(t => t.stage === 'open_database_wikimedia')).toMatchObject({
       verifiedCandidates: 1,
-      rejectedUnverifiedCandidates: 2,
+      rejectedUnverifiedCandidates: 1,
     })
+    expect(mixedResult.traces.find(t => t.stage === 'open_database_crossref')).toMatchObject({
+      verifiedCandidates: 1,
+      rejectedUnverifiedCandidates: 1,
+    })
+    // Strict #482 bound: at most 2 publisher fetches per stage (w-over-cap is never fetched!).
     expect(verifiedUrls).toHaveLength(4)
+    expect(verifiedUrls.some(url => url.includes('Should_Not_Fetch'))).toBe(false)
 
-    // 3. Existing accepted T0 sources satisfy coverage immediately with ZERO external fetches.
+    // 3. Existing accepted T0 sources sharing an origin-only publicLocator are NOT collapsed into 1!
     const verifierSpy = vi.fn(verifyAnyPermittedPublisher)
     const t0Result = await runDiscoveryWaterfall(
       {
         query: 'already accepted topic',
-        coverageThreshold: 1,
+        coverageThreshold: 2,
         verifyPublisherCandidate: verifierSpy,
       },
       {
         existing_accepted: () => ({
           status: 'ok',
-          candidates: [makeCandidate('t0-1', 'https://example.org/accepted-t0', 'existing_accepted')],
+          candidates: [
+            makeCandidate('accepted:snap-1', 'https://openstax.org/', 'existing_accepted'),
+            makeCandidate('accepted:snap-2', 'https://openstax.org/', 'existing_accepted'),
+          ],
           costMicroUsd: 0,
         }),
       },
     )
     expect(t0Result.coverageMet).toBe(true)
+    expect(t0Result.verifiedCoverageCount).toBe(2)
     expect(t0Result.stoppedAtStage).toBe('existing_accepted')
     expect(verifierSpy).not.toHaveBeenCalled()
+
+    // 4. Overall 45s run deadline & total publisher fetch ceiling stop further fetches cleanly.
+    expect(PHASE_G_DISCOVERY_RUN_DEADLINE_MS).toBe(45_000)
+    expect(PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE).toBe(2)
+    expect(PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN).toBe(12)
+    let clock = 1_000
+    const deadlineVerifier = vi.fn((candidate: DiscoveryCandidate) => {
+      clock += 50_000
+      return verifyAnyPermittedPublisher(candidate)
+    })
+    const deadlineResult = await runDiscoveryWaterfall(
+      {
+        query: 'deadline bounded topic',
+        coverageThreshold: 3,
+        verifyPublisherCandidate: deadlineVerifier,
+        runDeadlineAt: 1_000 + PHASE_G_DISCOVERY_RUN_DEADLINE_MS,
+        nowMs: () => clock,
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('w-1', 'https://en.wikipedia.org/wiki/One', 'open_database_wikimedia'),
+            makeCandidate('w-2', 'https://en.wikipedia.org/wiki/Two', 'open_database_wikimedia'),
+          ],
+          costMicroUsd: 0,
+        }),
+        open_database_crossref: () => ({
+          status: 'ok',
+          candidates: [makeCandidate('c-1', 'https://doi.org/10.1000/never-run', 'open_database_crossref')],
+          costMicroUsd: 0,
+        }),
+      },
+    )
+    expect(deadlineVerifier).toHaveBeenCalledTimes(1)
+    expect(deadlineResult.coverageMet).toBe(false)
+    expect(deadlineResult.stoppedAtStage).toBe('exhausted_t2_fallback')
+    expect(deadlineResult.t2FallbackNotice?.reason).toBe('run_deadline_exceeded')
   })
 })

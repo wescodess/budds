@@ -932,6 +932,7 @@
   "learnPhaseGSearch:reserveAndSealDispatchPermit": null,
   "learnPhaseGSearch:setBudgetPeriodStatus": null,
   "learnPhaseGSearch:settleReservation": null,
+  "learnPhaseGSearch:verifyDiscoveryDeliveryAuthority": null,
   "learnV2Access:recordTodayDeliveryCoverage": {
     "status": "ok",
     "sha256": "facb8b098f574ff3c88b6feea000dfe307cd818a6791d57e88d9da1323aa20fe",

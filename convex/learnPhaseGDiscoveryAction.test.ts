@@ -359,8 +359,8 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
         return new Response(JSON.stringify({
           pages: [
             { id: 1, key: 'Blocked_By_Robots', title: 'Blocked By Robots' },
-            { id: 2, key: 'Prohibited_NoArchive', title: 'Prohibited NoArchive' },
-            { id: 3, key: 'Verified_Wiki_Page', title: 'Verified Wiki Page' },
+            { id: 2, key: 'Verified_Wiki_Page', title: 'Verified Wiki Page' },
+            { id: 3, key: 'Skipped_Over_Stage_Cap', title: 'Skipped Over Stage Cap' },
           ],
         }), { status: 200, headers: { 'content-type': 'application/json' } })
       }
@@ -368,6 +368,12 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
         return new Response(JSON.stringify({
           message: {
             items: [
+              {
+                DOI: '10.1000/prohibited-noarchive',
+                title: ['Prohibited NoArchive'],
+                URL: 'https://doi.org/10.1000/prohibited-noarchive',
+                publisher: 'Restricted Press',
+              },
               {
                 DOI: '10.1000/verified-paper',
                 title: ['Verified Open Paper'],
@@ -383,7 +389,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
 
     const safeFetch = vi.fn(async (url: string): Promise<SafeFetchResult> => {
       if (url.includes('Blocked_By_Robots')) throw new SafeFetchError('robots_denied')
-      if (url.includes('Prohibited_NoArchive')) return makeSafeFetchSuccess(url, 'prohibited')
+      if (url.includes('prohibited-noarchive')) return makeSafeFetchSuccess(url, 'prohibited')
       return makeSafeFetchSuccess(url, 'permitted')
     })
 
@@ -575,5 +581,221 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
       status: 'skipped',
       reasonCode: 'free_route_transient_error',
     })
+  })
+
+  test('enforces global kill switch before curated OER safe-fetch, pre-delivery mid-flight revocation, 128-char settlement keys, idempotency conflict non-escalation, and origin-only/filtered accepted snapshots', async () => {
+    const t = convexTest(schema, modules)
+    const scope = await seedEntitledScope(t)
+
+    // 1. Kill switch blocks curated_oer_catalog AND all external safeFetch/provider calls (0 egress),
+    // returning labelled T2 fallback cleanly.
+    await t.mutation(internal.learnPhaseGSearch.setBudgetPeriodStatus, {
+      productMonthKey: '2026-12',
+      ledgerStatus: 'kill_switched',
+      nowMs: scope.now,
+    })
+    const ksFetcher = vi.fn<FetchLike>()
+    const ksSafeFetch = vi.fn<(url: string) => Promise<SafeFetchResult>>()
+    const ksResult = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'javascript closures and promises',
+        idempotencyKey: 'kill-switch-stops-oer-1',
+        coverageThreshold: 1,
+      },
+      { fetcher: ksFetcher, safeFetch: ksSafeFetch, nowMs: () => scope.now },
+    )
+    expect(ksFetcher).not.toHaveBeenCalled()
+    expect(ksSafeFetch).not.toHaveBeenCalled()
+    expect(ksResult).toMatchObject({
+      ok: true,
+      coverageMet: false,
+      stoppedAtStage: 'exhausted_t2_fallback',
+      candidates: [],
+      allowLabelledT2Teaching: true,
+      t2FallbackNotice: { reason: 'kill_switch_active' },
+    })
+
+    // Re-activate budget period for subsequent assertions.
+    await t.mutation(internal.learnPhaseGSearch.setBudgetPeriodStatus, {
+      productMonthKey: '2026-12',
+      ledgerStatus: 'active',
+      nowMs: scope.now + 100,
+    })
+
+    // 2. Maximum 128-character idempotencyKey settles cleanly via hashed settlement key (never strands in dispatched).
+    const maxLenKey = 'k'.repeat(128)
+    const maxLenFetcher: FetchLike = async (input) => {
+      const url = String(input)
+      if (url.startsWith('https://en.wikipedia.org/')) {
+        return new Response(JSON.stringify({
+          pages: [{ id: 1, key: 'Max_Key_Test', title: 'Max Key Test' }],
+        }), { status: 200 })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+    const maxLenResult = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'nonabelian anyon braiding',
+        idempotencyKey: maxLenKey,
+        coverageThreshold: 1,
+      },
+      {
+        fetcher: maxLenFetcher,
+        safeFetch: async url => makeSafeFetchSuccess(url, 'permitted'),
+        nowMs: () => scope.now + 200,
+      },
+    )
+    expect(maxLenResult).toMatchObject({ ok: true, coverageMet: true, stoppedAtStage: 'open_database_wikimedia' })
+    const reservationsAfterMaxLen = await t.run(ctx => ctx.db.query('phaseGSearchReservations').collect())
+    expect(reservationsAfterMaxLen).toHaveLength(1)
+    expect(reservationsAfterMaxLen[0]?.status).toBe('settled_no_charge')
+
+    // 3. Reusing the same idempotencyKey with a DIFFERENT query hits idempotency conflict in
+    // reserveAndSealDispatchPermit -> halts immediately WITHOUT escalating to Crossref or Exa Lite!
+    const conflictFetcher = vi.fn<FetchLike>()
+    const conflictResult = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'nonabelian majorana fermion vortices',
+        idempotencyKey: maxLenKey,
+        coverageThreshold: 1,
+      },
+      {
+        fetcher: conflictFetcher,
+        safeFetch: async url => makeSafeFetchSuccess(url, 'permitted'),
+        nowMs: () => scope.now + 300,
+      },
+    )
+    expect(conflictFetcher).not.toHaveBeenCalled()
+    expect(conflictResult).toMatchObject({
+      ok: false,
+      coverageMet: false,
+      candidates: [],
+      allowLabelledT2Teaching: false,
+      t2FallbackNotice: null,
+      reason: 'idempotency_conflict',
+    })
+    expect(conflictResult.traces.some(tr => tr.stage === 'open_database_crossref')).toBe(false)
+
+    // 4. Mid-flight revocation (switching Blueprint to folder_only during publisher safeFetch)
+    // fails the pre-delivery authority check and discards all candidates!
+    const midFlightResult = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'nonabelian anyon braiding',
+        idempotencyKey: 'mid-flight-revoke-1',
+        coverageThreshold: 1,
+      },
+      {
+        fetcher: maxLenFetcher,
+        safeFetch: async (url) => {
+          await t.run(async (ctx) => {
+            await ctx.db.patch(scope.blueprintRevisionId, { sourcePolicy: 'folder_only' })
+          })
+          return makeSafeFetchSuccess(url, 'permitted')
+        },
+        nowMs: () => scope.now + 400,
+      },
+    )
+    expect(midFlightResult).toMatchObject({
+      ok: false,
+      coverageMet: false,
+      candidates: [],
+      allowLabelledT2Teaching: false,
+      t2FallbackNotice: null,
+      reason: 'source_policy_folder_only',
+    })
+
+    // 5. Production origin-only publicLocator ('https://openstax.org/') across two distinct accepted
+    // snapshots satisfies coverageThreshold: 2, while purged/unresolved-conflict/tombstoned rows are excluded!
+    const tAccepted = convexTest(schema, modules)
+    const acceptedScope = await seedEntitledScope(tAccepted)
+    await tAccepted.run(async (ctx) => {
+      const insertAccepted = async (key: string, overrides: {
+        tombstonedAt?: number
+        conflictStatus?: 'clear' | 'unresolved'
+        evidencePurgedAt?: number
+        rightsStatus?: 'permitted' | 'unknown' | 'prohibited'
+        status?: 'user_accepted' | 'rejected'
+      } = {}) => {
+        const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+          userId: OWNER.tokenIdentifier,
+          learningVoidId: acceptedScope.learningVoidId,
+          origin: 'user_url',
+          externalKey: key,
+          publicLocator: 'https://openstax.org/',
+          ...(overrides.tombstonedAt !== undefined ? { tombstonedAt: overrides.tombstonedAt } : {}),
+        })
+        await ctx.db.insert('learnSourceSnapshots', {
+          userId: OWNER.tokenIdentifier,
+          sourceIdentityId,
+          learningVoidId: acceptedScope.learningVoidId,
+          blueprintRevisionId: acceptedScope.blueprintRevisionId,
+          revision: 1,
+          recordRevision: 1,
+          status: overrides.status ?? 'user_accepted',
+          effectiveStatus: 'user_accepted',
+          publicLocator: 'https://openstax.org/',
+          filename: `OpenStax ${key}`,
+          contentHash: `hash-${key}`,
+          contentType: 'text/html',
+          rightsStatus: overrides.rightsStatus ?? 'permitted',
+          conflictStatus: overrides.conflictStatus ?? 'clear',
+          ...(overrides.evidencePurgedAt !== undefined ? { evidencePurgedAt: overrides.evidencePurgedAt } : {}),
+          createdAt: acceptedScope.now,
+        })
+      }
+      // 4 invalid snapshots that MUST be ignored
+      await insertAccepted('tombstoned', { tombstonedAt: acceptedScope.now })
+      await insertAccepted('conflicted', { conflictStatus: 'unresolved' })
+      await insertAccepted('purged', { evidencePurgedAt: acceptedScope.now })
+      await insertAccepted('prohibited', { rightsStatus: 'prohibited' })
+      // 2 valid distinct snapshots sharing the same origin-only publicLocator!
+      await insertAccepted('valid-1')
+      await insertAccepted('valid-2')
+    })
+    const acceptedFetcher = vi.fn<FetchLike>()
+    const acceptedSafeFetch = vi.fn<(url: string) => Promise<SafeFetchResult>>()
+    const originOnlyResult = await orchestratePhaseGDiscovery(
+      makeActionCtx(tAccepted),
+      {
+        learningVoidId: acceptedScope.learningVoidId,
+        blueprintRevisionId: acceptedScope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'calculus fundamentals',
+        idempotencyKey: 'origin-only-accepted-1',
+        coverageThreshold: 2,
+      },
+      { fetcher: acceptedFetcher, safeFetch: acceptedSafeFetch, nowMs: () => acceptedScope.now },
+    )
+    expect(originOnlyResult).toMatchObject({
+      ok: true,
+      coverageMet: true,
+      verifiedCoverageCount: 2,
+      stoppedAtStage: 'existing_accepted',
+      totalCostMicroUsd: 0,
+    })
+    expect(originOnlyResult.candidates).toHaveLength(2)
+    expect(acceptedFetcher).not.toHaveBeenCalled()
+    expect(acceptedSafeFetch).not.toHaveBeenCalled()
   })
 })

@@ -774,6 +774,10 @@ export type DiscoveryWaterfallResult = {
   t2FallbackNotice: LabelledT2FallbackNotice | null
 }
 
+export const PHASE_G_DISCOVERY_RUN_DEADLINE_MS = 45_000 as const
+export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE = 2 as const
+export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN = 12 as const
+
 function isCandidateVerifiedForCoverage(candidate: DiscoveryCandidate): boolean {
   return (candidate.lane === 'existing_accepted' && candidate.provenanceTier === 'T0' && candidate.rightsStatus !== 'prohibited')
     || (candidate.publisherFetchVerified === true && candidate.rightsStatus !== 'prohibited')
@@ -786,6 +790,8 @@ function isCandidateVerifiedForCoverage(candidate: DiscoveryCandidate): boolean 
  * candidates must pass publisher safe-fetch verification (or carry prior
  * `publisherFetchVerified: true` attestation) while `existing_accepted` T0
  * sources already satisfy coverage.
+ * Enforces bounded publisher safe-fetch attempts (default 2 per stage, 12 total)
+ * and optional overall run deadline (`runDeadlineAt`).
  * Never logs or persists raw query strings in traces.
  */
 export async function runDiscoveryWaterfall(
@@ -794,15 +800,29 @@ export async function runDiscoveryWaterfall(
     coverageThreshold?: number
     subjectArea?: CuratedOerSubjectArea
     verifyPublisherCandidate?: PublisherCoverageVerifier
+    maxPublisherFetchesPerStage?: number
+    maxPublisherFetchAttempts?: number
+    runDeadlineAt?: number
+    nowMs?: () => number
   },
   executors: DiscoveryWaterfallExecutors = {},
 ): Promise<DiscoveryWaterfallResult> {
   const coverageThreshold = Math.max(1, Math.min(12, Math.floor(input.coverageThreshold ?? 3)))
+  const maxStageFetches = input.maxPublisherFetchesPerStage !== undefined
+    ? Math.max(1, Math.min(12, Math.floor(input.maxPublisherFetchesPerStage)))
+    : PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE
+  const maxRunFetches = input.maxPublisherFetchAttempts !== undefined
+    ? Math.max(1, Math.min(24, Math.floor(input.maxPublisherFetchAttempts)))
+    : PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN
+  const getNowMs = input.nowMs ?? Date.now
+  const isRunDeadlineExceeded = () => input.runDeadlineAt !== undefined && getNowMs() >= input.runDeadlineAt
   const seenUrls = new Set<string>()
+  const seenAcceptedIds = new Set<string>()
   const collected: DiscoveryCandidate[] = []
   const traces: WaterfallStageTrace[] = []
   let verifiedCoverageCount = 0
   let totalCostMicroUsd = 0
+  let totalPublisherFetchAttempts = 0
   let sawTransientFreeError = false
 
   const defaultOerExecutor: WaterfallStageExecutor = ({ query, remainingNeeded, existingUrls }) => ({
@@ -834,6 +854,32 @@ export async function runDiscoveryWaterfall(
         coverageThreshold,
         verifiedCoverageCount,
         stoppedAtStage: stage,
+        candidates: collected,
+        totalCostMicroUsd,
+        traces,
+        allowLabelledT2Teaching: true,
+        t2FallbackNotice: notice,
+      }
+    }
+
+    if (stage !== 'existing_accepted' && isRunDeadlineExceeded()) {
+      const notice = createLabelledT2FallbackNotice('run_deadline_exceeded')
+      traces.push({
+        stage: 'exhausted_t2_fallback',
+        attempted: true,
+        status: 'fallback_activated',
+        addedCandidates: 0,
+        verifiedCandidates: 0,
+        rejectedUnverifiedCandidates: 0,
+        costMicroUsd: 0,
+        reasonCode: notice.reason,
+      })
+      return {
+        policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+        coverageMet: false,
+        coverageThreshold,
+        verifiedCoverageCount,
+        stoppedAtStage: 'exhausted_t2_fallback',
         candidates: collected,
         totalCostMicroUsd,
         traces,
@@ -899,6 +945,8 @@ export async function runDiscoveryWaterfall(
     let added = 0
     let verifiedAdded = 0
     let rejectedUnverified = 0
+    let stagePublisherFetchAttempts = 0
+    let deadlineExceededDuringStage = false
     for (const candidate of stageResult.candidates) {
       if (verifiedCoverageCount >= coverageThreshold) break
       if (candidate.rightsStatus === 'prohibited') {
@@ -906,7 +954,29 @@ export async function runDiscoveryWaterfall(
         continue
       }
       const canonical = canonicalizeDiscoveryUrl(candidate.url)
-      if (!canonical || seenUrls.has(canonical)) continue
+      if (!canonical) continue
+
+      const isExistingAcceptedT0 = candidate.lane === 'existing_accepted'
+        && candidate.provenanceTier === 'T0'
+        && isCandidateVerifiedForCoverage(candidate)
+
+      if (isExistingAcceptedT0) {
+        if (seenAcceptedIds.has(candidate.id)) continue
+        seenAcceptedIds.add(candidate.id)
+        // Preserve full-path deduplication against later external stages without
+        // collapsing distinct accepted snapshots that share an origin-only locator.
+        const parsed = new URL(canonical)
+        if (parsed.pathname !== '/' || parsed.search !== '') {
+          seenUrls.add(canonical)
+        }
+        collected.push({ ...candidate, url: canonical })
+        added++
+        verifiedAdded++
+        verifiedCoverageCount++
+        continue
+      }
+
+      if (seenUrls.has(canonical)) continue
 
       let resolvedCandidate: DiscoveryCandidate = { ...candidate, url: canonical }
       if (!isCandidateVerifiedForCoverage(resolvedCandidate)) {
@@ -914,6 +984,15 @@ export async function runDiscoveryWaterfall(
           rejectedUnverified++
           continue
         }
+        if (isRunDeadlineExceeded()) {
+          deadlineExceededDuringStage = true
+          break
+        }
+        if (stagePublisherFetchAttempts >= maxStageFetches || totalPublisherFetchAttempts >= maxRunFetches) {
+          break
+        }
+        stagePublisherFetchAttempts++
+        totalPublisherFetchAttempts++
         let verification: VerifiedPublisherCoverage
         try {
           verification = await input.verifyPublisherCandidate(resolvedCandidate)
@@ -923,6 +1002,10 @@ export async function runDiscoveryWaterfall(
         }
         if (!verification.verified || verification.rightsStatus === 'prohibited') {
           rejectedUnverified++
+          if (!verification.verified && verification.reasonCode === 'run_deadline_exceeded') {
+            deadlineExceededDuringStage = true
+            break
+          }
           continue
         }
         const verifiedUrl = canonicalizeDiscoveryUrl(verification.finalUrl)
@@ -963,6 +1046,32 @@ export async function runDiscoveryWaterfall(
       costMicroUsd: stageCost,
       ...(stageResult.reasonCode ? { reasonCode: stageResult.reasonCode } : {}),
     })
+
+    if (deadlineExceededDuringStage && verifiedCoverageCount < coverageThreshold) {
+      const notice = createLabelledT2FallbackNotice('run_deadline_exceeded')
+      traces.push({
+        stage: 'exhausted_t2_fallback',
+        attempted: true,
+        status: 'fallback_activated',
+        addedCandidates: 0,
+        verifiedCandidates: 0,
+        rejectedUnverifiedCandidates: 0,
+        costMicroUsd: 0,
+        reasonCode: notice.reason,
+      })
+      return {
+        policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+        coverageMet: false,
+        coverageThreshold,
+        verifiedCoverageCount,
+        stoppedAtStage: 'exhausted_t2_fallback',
+        candidates: collected,
+        totalCostMicroUsd,
+        traces,
+        allowLabelledT2Teaching: true,
+        t2FallbackNotice: notice,
+      }
+    }
 
     // #482: Privacy, assessment, ledger, or unresolved accounting denials
     // halt escalation immediately and return labelled T2 fallback.

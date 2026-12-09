@@ -21,8 +21,10 @@ import { hasPilotExportTag } from './lib/learnV2PersonalExportCollections'
 import { isAnyPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 import { isAnyPhaseDTeachingEnabled } from './lib/learnV2LearnerBrief'
 import { HAS_PHASE_E_CAPABILITIES, isLearnPhaseECollection } from '../shared/learn-phase-e-capabilities'
+import { HAS_PHASE_G_CAPABILITIES, isLearnPhaseGCollection } from '../shared/learn-phase-g-capabilities'
 import { isLearnProgressionCollection } from '../shared/learn-v2-progression-storage-manifest'
 import { isLearnTeachingBriefCollection } from '../shared/learn-v2-teaching-storage-manifest'
+import { PHASE_G_DELETED_OWNER, preparePhaseGReservationForAccountDeletion } from './learnPhaseGSearch'
 
 export { drainPilotInventoryWalk, startNextAccountPilotRetirement, startPilotRetirement }
 
@@ -61,7 +63,8 @@ const inventoryTables = Object.entries(retirementTablePolicy)
   .filter(([table, policy]) => policy.kind !== 'authority'
     && (isAnyPhaseDProgressionEnabled() || !isLearnProgressionCollection(table))
     && (isAnyPhaseDTeachingEnabled() || !isLearnTeachingBriefCollection(table))
-    && (HAS_PHASE_E_CAPABILITIES || !isLearnPhaseECollection(table)))
+    && (HAS_PHASE_E_CAPABILITIES || !isLearnPhaseECollection(table))
+    && (HAS_PHASE_G_CAPABILITIES || !isLearnPhaseGCollection(table)))
   .map(([table]) => table as TableNames)
 inventoryTables.push('learnPilotRetirementRows')
 export const activationInventoryTables: readonly TableNames[] = inventoryTables
@@ -458,6 +461,7 @@ export const readActivationInventoryPage = internalMutation({
       || (isAnyPhaseDProgressionEnabled() && isLearnProgressionCollection(table))
       || (isAnyPhaseDTeachingEnabled() && isLearnTeachingBriefCollection(table))
       || (HAS_PHASE_E_CAPABILITIES && isLearnPhaseECollection(table))
+      || (HAS_PHASE_G_CAPABILITIES && isLearnPhaseGCollection(table))
       || /^(?:learn(?:Activity|Adaptive|Artifact|Assessment|Blueprint|Claim|Jobs|Lifecycle|Measurement|Objective|Plan|PostSeal|Response|Scoring|Separation|Session|Source)|learningThreads$|learningThreadActivit|mastery|sessionContent|study)/u.test(table)
     let unresolvedRows = 0, rowsChecked = 0
     for (const entry of membershipPage?.page ?? []) {
@@ -652,6 +656,14 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
   if (!id) return 'orphan'
   const row = await ctx.db.get(id)
   if (!row) return 'orphan'
+  if (table === 'phaseGSearchReservations') {
+    const reservation = row as Doc<'phaseGSearchReservations'>
+    if (reservation.userId === PHASE_G_DELETED_OWNER
+      && reservation.learningVoidId === undefined
+      && reservation.blueprintRevisionId === undefined) {
+      return 'removed'
+    }
+  }
   if (!('userId' in row) || row.userId !== marker.userId) throw new Error('Pilot cleanup ownership mismatch')
   if (table === 'folders' && id === marker.folderId) return 'removed'
   switch (table) {
@@ -711,6 +723,9 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
     case 'pendingCleanup':
       await ctx.db.patch(row._id as Id<'pendingCleanup'>, { pilotRetirementId: marker._id })
       return 'removed'
+    case 'phaseGSearchReservations':
+      await preparePhaseGReservationForAccountDeletion(ctx, row as Doc<'phaseGSearchReservations'>, Date.now())
+      return 'removed'
   }
   for (const target of referenceTargets(scopeFields(schema.tables[table].validator), row)) {
     if (target.table !== '_storage') continue
@@ -729,6 +744,13 @@ async function finishMembership(ctx: MutationCtx, marker: OwnedMarker) {
     const table = entry.table as TableNames
     const id = membershipTarget(ctx, entry)
     const row = id ? await ctx.db.get(table, id) : null
+    const anonymizedPhaseG = table === 'phaseGSearchReservations' && row as Doc<'phaseGSearchReservations'> | null
+    if (anonymizedPhaseG && anonymizedPhaseG.userId === PHASE_G_DELETED_OWNER
+      && anonymizedPhaseG.learningVoidId === undefined
+      && anonymizedPhaseG.blueprintRevisionId === undefined) {
+      await ctx.db.delete(entry._id)
+      continue
+    }
     if (row && (!('userId' in row) || row.userId !== marker.userId)) throw new Error('Pilot cleanup ownership mismatch')
     const retiredFact = table === 'learnMeasurementReportFacts' && row as Doc<'learnMeasurementReportFacts'> | null
     if (!row || table === 'folders' && id === marker.folderId

@@ -216,6 +216,7 @@ test('schema scope references have a pilot retirement policy', () => {
     policies.push(`${table} [${policy?.kind}]${fields.length ? `\n  ${fields.join('\n  ')}` : ''}`)
   }
   expect(policies.sort().join('\n')).toMatchSnapshot()
+  expect(activationInventoryTables).not.toContain('phaseGSearchReservations')
 })
 
 const modules = import.meta.glob('../../convex/**/*.{ts,js,mjs}')
@@ -1439,6 +1440,13 @@ test('registered retirement handles every scoped table and independent secondary
         if (table === 'learnMeasurementReportFacts') {
           expect(row).toMatchObject({ fact: { kind: 'scope_retired' } })
           expect(row).not.toHaveProperty('learningVoidId')
+        }
+        else if (table === 'phaseGSearchReservations') {
+          expect(row).toMatchObject({ userId: '__learn_phase_g_deleted_owner__' })
+          expect(row).not.toHaveProperty('learningVoidId')
+          expect(row).not.toHaveProperty('blueprintRevisionId')
+          expect(row).not.toHaveProperty('idempotencyKeyHash')
+          expect(row).not.toHaveProperty('queryDigest')
         }
         else expect(row, table).toBeNull()
       }

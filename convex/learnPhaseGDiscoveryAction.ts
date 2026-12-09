@@ -12,6 +12,9 @@ import {
 import {
   createLabelledT2FallbackNotice,
   matchCuratedOerCatalog,
+  PHASE_G_DISCOVERY_RUN_DEADLINE_MS,
+  PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
+  PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE,
   runDiscoveryWaterfall,
   type CuratedOerSubjectArea,
   type DiscoveryCandidate,
@@ -24,16 +27,20 @@ import {
 import { assertNoModelContextOrInterestsInRestrictedPayload } from '../shared/learn-v2-learner-brief'
 import { admitLearnV2PublicQuery } from '../server/utils/learn-v2-public-query'
 import {
+  CROSSREF_TIMEOUT_MS,
+  EXA_LITE_TIMEOUT_MS,
   PhaseGAdapterError,
   PHASE_G_ADAPTER_MAX_RESULTS,
   readExaLiteConfig,
   searchCrossrefOpenDatabase,
   searchExaLite,
   searchWikimediaOpenDatabase,
+  WIKIMEDIA_TIMEOUT_MS,
   type ExaLiteConfig,
   type FetchLike,
 } from '../server/utils/learn-phase-g-adapters'
 import {
+  DEFAULT_DEADLINE_MS,
   SafeFetchError,
   safeFetchSource,
   type SafeFetchResult,
@@ -58,7 +65,7 @@ export type PhaseGDiscoveryAdapters = {
   searchWikimedia?: typeof searchWikimediaOpenDatabase
   searchCrossref?: typeof searchCrossrefOpenDatabase
   searchExa?: typeof searchExaLite
-  safeFetch?: (url: string) => Promise<SafeFetchResult>
+  safeFetch?: (url: string, options?: { deadlineMs?: number, now?: () => number }) => Promise<SafeFetchResult>
   nowMs?: () => number
 }
 
@@ -83,7 +90,23 @@ const NO_T2_FALLBACK_REASONS = new Set([
   'account_deletion_active',
   'learn_v2_access_denied',
   'scope_changed_before_dispatch',
+  'scope_changed_before_delivery',
+  'dispatch_authorization_denied',
+  'idempotency_conflict',
+  'source_policy_folder_only',
 ])
+
+function classifyReservationAuthorityError(error: unknown): string {
+  const message = error instanceof Error ? error.message : ''
+  if (message.includes('Idempotency key')) return 'idempotency_conflict'
+  if (message.includes('Account deletion')) return 'account_deletion_active'
+  if (message.includes('Learn V2 access denied')) return 'learn_v2_access_denied'
+  if (message.includes('source policy')) return 'source_policy_folder_only'
+  if (message.includes('revision conflict') || message.includes('not active') || message.includes('not found')) {
+    return 'scope_changed_before_dispatch'
+  }
+  return 'dispatch_authorization_denied'
+}
 
 const subjectAreaValidator = v.optional(v.union(
   v.literal('cs_js_sql_git'),
@@ -222,16 +245,23 @@ export async function orchestratePhaseGDiscovery(
     }
   }
 
+  const resolveNow = () => adapters.nowMs?.()
+  const getNowMs = () => adapters.nowMs?.() ?? Date.now()
+  const runDeadlineAt = getNowMs() + PHASE_G_DISCOVERY_RUN_DEADLINE_MS
+  const remainingRunMs = () => Math.max(0, runDeadlineAt - getNowMs())
+
   const context = await ctx.runQuery(internal.learnPhaseGSearch.prepareDiscoveryContext, {
     tokenIdentifier: identity.tokenIdentifier,
     learningVoidId: args.learningVoidId,
     blueprintRevisionId: args.blueprintRevisionId,
     expectedVoidRevision: args.expectedVoidRevision,
     expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
+    ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
   }) as {
     enabled: boolean
     admitted: boolean
     reason?: string
+    ledgerUnavailableReason?: string
     existingAcceptedCandidates: DiscoveryCandidate[]
   }
 
@@ -272,16 +302,22 @@ export async function orchestratePhaseGDiscovery(
   }
 
   const queryDigest = await sha256Json({ query })
-  const resolveNow = () => adapters.nowMs?.()
   const runWikimedia = adapters.searchWikimedia ?? searchWikimediaOpenDatabase
   const runCrossref = adapters.searchCrossref ?? searchCrossrefOpenDatabase
   const runExa = adapters.searchExa ?? searchExaLite
   const getExaConfig = adapters.readExaConfig ?? (() => readExaLiteConfig(adapters.env))
-  const runSafeFetch = adapters.safeFetch ?? (url => safeFetchSource(url))
+  const runSafeFetch = adapters.safeFetch ?? ((url, options) => safeFetchSource(url, options))
 
   const verifyPublisherCandidate = async (candidate: DiscoveryCandidate): Promise<VerifiedPublisherCoverage> => {
+    const remaining = remainingRunMs()
+    if (remaining <= 0) {
+      return { verified: false, reasonCode: 'run_deadline_exceeded' }
+    }
     try {
-      const fetched = await runSafeFetch(candidate.url)
+      const fetched = await runSafeFetch(candidate.url, {
+        deadlineMs: Math.min(DEFAULT_DEADLINE_MS, remaining),
+        now: getNowMs,
+      })
       if (fetched.rights.status === 'prohibited') {
         return { verified: false, reasonCode: 'rights_prohibited' }
       }
@@ -307,6 +343,14 @@ export async function orchestratePhaseGDiscovery(
     provider: 'open_database_wikimedia' | 'open_database_crossref' | 'web_exa_lite',
     limit: number,
   ): Promise<WaterfallStageExecutionResult> => {
+    if (remainingRunMs() <= 0) {
+      return {
+        status: 'denied',
+        candidates: [],
+        costMicroUsd: 0,
+        reasonCode: 'run_deadline_exceeded',
+      }
+    }
     const paidProvider = provider === 'web_exa_lite'
     let exaConfig: ExaLiteConfig | undefined
     if (paidProvider) {
@@ -333,18 +377,29 @@ export async function orchestratePhaseGDiscovery(
       queryDigest,
     })
 
-    const admission = await ctx.runMutation(internal.learnPhaseGSearch.reserveAndSealDispatchPermit, {
-      tokenIdentifier: identity.tokenIdentifier,
-      learningVoidId: args.learningVoidId,
-      blueprintRevisionId: args.blueprintRevisionId,
-      expectedVoidRevision: args.expectedVoidRevision,
-      expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
-      provider,
-      idempotencyKeyHash: stageIdempotencyKeyHash,
-      requestFingerprint,
-      queryDigest,
-      ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
-    }) as Record<string, unknown>
+    let admission: Record<string, unknown>
+    try {
+      admission = await ctx.runMutation(internal.learnPhaseGSearch.reserveAndSealDispatchPermit, {
+        tokenIdentifier: identity.tokenIdentifier,
+        learningVoidId: args.learningVoidId,
+        blueprintRevisionId: args.blueprintRevisionId,
+        expectedVoidRevision: args.expectedVoidRevision,
+        expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
+        provider,
+        idempotencyKeyHash: stageIdempotencyKeyHash,
+        requestFingerprint,
+        queryDigest,
+        ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
+      }) as Record<string, unknown>
+    }
+    catch (error) {
+      return {
+        status: 'denied',
+        candidates: [],
+        costMicroUsd: 0,
+        reasonCode: classifyReservationAuthorityError(error),
+      }
+    }
 
     if (admission.kind !== 'admitted') {
       const reasonCode = typeof admission.reason === 'string'
@@ -379,6 +434,22 @@ export async function orchestratePhaseGDiscovery(
         candidates: [],
         costMicroUsd: 0,
         reasonCode: 'assessment_help_denied',
+      }
+    }
+
+    if (remainingRunMs() <= 0) {
+      await bestEffortCancelUndispatched(ctx, {
+        tokenIdentifier: identity.tokenIdentifier,
+        reservationId,
+        permitToken,
+        reasonCode: 'run_deadline_exceeded',
+        ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
+      })
+      return {
+        status: 'denied',
+        candidates: [],
+        costMicroUsd: 0,
+        reasonCode: 'run_deadline_exceeded',
       }
     }
 
@@ -417,7 +488,28 @@ export async function orchestratePhaseGDiscovery(
       }
     }
 
-    const settlementKey = `${args.idempotencyKey}:${provider}:settle`
+    // Fixed 71-char SHA-256 settlement keys never exceed settleReservation's 128-char cap.
+    const settlementKey = await sha256Json({ idempotencyKey: args.idempotencyKey, provider, phase: 'settle' })
+    const fallbackSettlementKey = await sha256Json({ idempotencyKey: args.idempotencyKey, provider, phase: 'settle_fallback' })
+
+    const remainingBeforeFetch = remainingRunMs()
+    if (remainingBeforeFetch <= 0) {
+      await bestEffortSettle(ctx, {
+        tokenIdentifier: identity.tokenIdentifier,
+        reservationId,
+        permitToken,
+        settlementIdempotencyKey: settlementKey,
+        outcome: 'definitive_no_charge',
+        outcomeCode: 'run_deadline_exceeded',
+        ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
+      })
+      return {
+        status: 'denied',
+        candidates: [],
+        costMicroUsd: 0,
+        reasonCode: 'run_deadline_exceeded',
+      }
+    }
 
     const fetchLimit = Math.min(PHASE_G_ADAPTER_MAX_RESULTS, Math.max(limit * 2, 5))
     try {
@@ -428,6 +520,7 @@ export async function orchestratePhaseGDiscovery(
       if (provider === 'open_database_wikimedia') {
         const result = await runWikimedia(query, {
           limit: fetchLimit,
+          timeoutMs: Math.min(WIKIMEDIA_TIMEOUT_MS, remainingBeforeFetch),
           ...(adapters.fetcher ? { fetcher: adapters.fetcher } : {}),
         })
         candidates = result.candidates
@@ -435,6 +528,7 @@ export async function orchestratePhaseGDiscovery(
       else if (provider === 'open_database_crossref') {
         const result = await runCrossref(query, {
           limit: fetchLimit,
+          timeoutMs: Math.min(CROSSREF_TIMEOUT_MS, remainingBeforeFetch),
           ...(adapters.env ? { env: adapters.env } : {}),
           ...(adapters.fetcher ? { fetcher: adapters.fetcher } : {}),
         })
@@ -444,6 +538,7 @@ export async function orchestratePhaseGDiscovery(
         const result = await runExa(query, {
           config: exaConfig,
           limit: fetchLimit,
+          timeoutMs: Math.min(EXA_LITE_TIMEOUT_MS, remainingBeforeFetch),
           ...(adapters.fetcher ? { fetcher: adapters.fetcher } : {}),
         })
         candidates = result.candidates
@@ -468,7 +563,7 @@ export async function orchestratePhaseGDiscovery(
           tokenIdentifier: identity.tokenIdentifier,
           reservationId,
           permitToken,
-          settlementIdempotencyKey: `${settlementKey}:fallback`,
+          settlementIdempotencyKey: fallbackSettlementKey,
           outcome: 'ambiguous_timeout',
           outcomeCode: 'settlement_unavailable',
           ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
@@ -525,17 +620,24 @@ export async function orchestratePhaseGDiscovery(
       candidates: context.existingAcceptedCandidates,
       costMicroUsd: 0,
     }),
-    curated_oer_catalog: LEARN_PHASE_G_CAPABILITIES.curatedOerCatalog
-      ? ({ query: stageQuery, remainingNeeded, existingUrls }) => ({
-          status: 'ok',
-          candidates: matchCuratedOerCatalog(stageQuery, {
-            maxResults: Math.min(12, Math.max(remainingNeeded * 2, 5)),
-            subjectArea: args.subjectArea,
-            excludeUrls: existingUrls,
-          }),
+    curated_oer_catalog: context.ledgerUnavailableReason
+      ? () => ({
+          status: 'denied',
+          candidates: [],
           costMicroUsd: 0,
+          reasonCode: context.ledgerUnavailableReason,
         })
-      : () => ({ status: 'skipped', candidates: [], costMicroUsd: 0, reasonCode: 'curated_oer_disabled' }),
+      : LEARN_PHASE_G_CAPABILITIES.curatedOerCatalog
+        ? ({ query: stageQuery, remainingNeeded, existingUrls }) => ({
+            status: 'ok',
+            candidates: matchCuratedOerCatalog(stageQuery, {
+              maxResults: Math.min(12, Math.max(remainingNeeded * 2, 5)),
+              subjectArea: args.subjectArea,
+              excludeUrls: existingUrls,
+            }),
+            costMicroUsd: 0,
+          })
+        : () => ({ status: 'skipped', candidates: [], costMicroUsd: 0, reasonCode: 'curated_oer_disabled' }),
     ...(LEARN_PHASE_G_CAPABILITIES.openDatabaseWikimedia
       ? { open_database_wikimedia: ({ remainingNeeded }) => executeMeteredProviderStage('open_database_wikimedia', remainingNeeded) }
       : {}),
@@ -553,6 +655,10 @@ export async function orchestratePhaseGDiscovery(
       coverageThreshold,
       subjectArea: args.subjectArea,
       verifyPublisherCandidate,
+      maxPublisherFetchesPerStage: PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE,
+      maxPublisherFetchAttempts: PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
+      runDeadlineAt,
+      nowMs: getNowMs,
     },
     executors,
   )
@@ -576,8 +682,17 @@ export async function orchestratePhaseGDiscovery(
     }
   }
 
-  const deliveryHelp = await authorizeHelp(waterfall.candidates.length > 0)
-  if (deliveryHelp.status === 'denied') {
+  const [deliveryHelp, deliveryAuthority] = await Promise.all([
+    authorizeHelp(waterfall.candidates.length > 0),
+    ctx.runQuery(internal.learnPhaseGSearch.verifyDiscoveryDeliveryAuthority, {
+      tokenIdentifier: identity.tokenIdentifier,
+      learningVoidId: args.learningVoidId,
+      blueprintRevisionId: args.blueprintRevisionId,
+      expectedVoidRevision: args.expectedVoidRevision,
+      expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
+    }) as Promise<{ admitted: boolean, reason?: string }>,
+  ])
+  if (deliveryHelp.status === 'denied' || !deliveryAuthority.admitted) {
     return {
       ok: false,
       enabled: true,
@@ -591,7 +706,9 @@ export async function orchestratePhaseGDiscovery(
       traces: waterfall.traces,
       allowLabelledT2Teaching: false,
       t2FallbackNotice: null,
-      reason: deliveryHelp.reasonCode,
+      reason: deliveryHelp.status === 'denied'
+        ? deliveryHelp.reasonCode
+        : (deliveryAuthority.reason ?? 'scope_changed_before_delivery'),
     }
   }
 

@@ -1504,4 +1504,64 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       paginationOpts: { cursor: null, numItems: 8 },
     })).rejects.toThrow('Export authorization unavailable')
   })
+
+  test('markPermitDispatched releases undispatched holds on kill switch / ledger pause and verifyDiscoveryDeliveryAuthority enforces live scope', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 9, 17, 0, 0)
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
+
+    // 1. Reserve a paid permit, then activate kill switch before dispatch -> markPermitDispatched
+    // releases the undispatched hold cleanly instead of stranding reservedMicroUsd until TTL expiry!
+    const permit = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('f101'),
+      requestFingerprint: hexHash('f102'),
+      queryDigest: hexHash('f103'),
+      nowMs: now,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+
+    await t.mutation(setBudgetPeriodStatusRef, {
+      productMonthKey: '2026-12',
+      ledgerStatus: 'kill_switched',
+      nowMs: now + 50,
+    })
+
+    const denied = await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: permit.reservationId,
+      permitToken: permit.permitToken,
+      expectedRevision: permit.revision,
+      nowMs: now + 100,
+    })
+    expect(denied).toMatchObject({ kind: 'denied', reason: 'kill_switch_active', allowLabelledT2Teaching: true })
+
+    const releasedRow = await t.run(ctx => ctx.db.get(permit.reservationId))
+    expect(releasedRow).toMatchObject({
+      status: 'released_undispatched',
+      heldMicroUsd: 0,
+      outcomeCode: 'kill_switch_active',
+    })
+    const status = await t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-12' }) as Record<string, unknown>
+    expect(status).toMatchObject({
+      ledgerStatus: 'kill_switched',
+      reservedMicroUsd: 0,
+      consumedMicroUsd: 0,
+    })
+
+    // 3. verifyDiscoveryDeliveryAuthority checks live Void/Blueprint/folder_only/tombstone authority.
+    const admitted = await t.query(internal.learnPhaseGSearch.verifyDiscoveryDeliveryAuthority, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
+    })
+    expect(admitted).toEqual({ admitted: true })
+
+    await t.run(ctx => ctx.db.patch(scopeA.blueprintRevisionId, { sourcePolicy: 'folder_only' }))
+    const folderOnlyDenied = await t.query(internal.learnPhaseGSearch.verifyDiscoveryDeliveryAuthority, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
+    })
+    expect(folderOnlyDenied).toEqual({ admitted: false, reason: 'source_policy_folder_only' })
+  })
 })

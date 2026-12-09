@@ -476,6 +476,7 @@ learnPhaseGSearch
   reserveAndSealDispatchPermit [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, providerAccountKey -> identifier or key, providerWindowKey -> identifier or key
   setBudgetPeriodStatus [shared guard]: productMonthKey -> identifier or key
   settleReservation [shared guard]: permitToken -> identifier or key, providerRequestId -> identifier or key, reservationId -> phaseGSearchReservations, settlementIdempotencyKey -> identifier or key
+  verifyDiscoveryDeliveryAuthority [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
 
 learnProfile
   getProfile [shared guard]

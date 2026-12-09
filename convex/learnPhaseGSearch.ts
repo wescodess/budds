@@ -610,6 +610,7 @@ export const prepareDiscoveryContext = internalQuery({
     blueprintRevisionId: v.id('learnBlueprintRevisions'),
     expectedVoidRevision: v.number(),
     expectedBlueprintRecordRevision: v.number(),
+    nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     if (!isLedgerEnabled() || !LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall) {
@@ -649,20 +650,61 @@ export const prepareDiscoveryContext = internalQuery({
       }
     }
 
-    const acceptedSnapshots = await ctx.db
-      .query('learnSourceSnapshots')
-      .withIndex('by_userId_and_learningVoidId_and_effectiveStatus', q => q
-        .eq('userId', args.tokenIdentifier)
-        .eq('learningVoidId', args.learningVoidId)
-        .eq('effectiveStatus', 'user_accepted'))
-      .take(EXISTING_ACCEPTED_SCAN_LIMIT)
+    const now = resolveNowMs(args.nowMs)
+    const productMonthKey = utcMonthKeyFromTimestamp(now)
+    const [killSwitched, budgetPeriod, acceptedSnapshots] = await Promise.all([
+      hasActiveKillSwitch(ctx),
+      ctx.db
+        .query('phaseGSearchBudgetPeriods')
+        .withIndex('by_productMonthKey', q => q.eq('productMonthKey', productMonthKey))
+        .unique(),
+      ctx.db
+        .query('learnSourceSnapshots')
+        .withIndex('by_userId_and_voidId_and_effective_and_status_and_purgedAt', q => q
+          .eq('userId', args.tokenIdentifier)
+          .eq('learningVoidId', args.learningVoidId)
+          .eq('effectiveStatus', 'user_accepted')
+          .eq('status', 'user_accepted')
+          .eq('evidencePurgedAt', undefined))
+        .take(EXISTING_ACCEPTED_SCAN_LIMIT),
+    ])
+
+    let ledgerUnavailableReason: string | undefined
+    if (killSwitched) {
+      ledgerUnavailableReason = 'kill_switch_active'
+    }
+    else if (budgetPeriod && isBudgetPeriodCorrupt(budgetPeriod)) {
+      ledgerUnavailableReason = 'ledger_integrity_error'
+    }
+    else if (budgetPeriod && budgetPeriod.ledgerStatus !== 'active') {
+      ledgerUnavailableReason = budgetPeriod.ledgerStatus === 'kill_switched'
+        ? 'kill_switch_active'
+        : 'ledger_paused'
+    }
 
     const existingAcceptedCandidates: DiscoveryCandidate[] = []
     for (const snapshot of acceptedSnapshots) {
-      if (snapshot.evidencePurgedAt !== undefined || snapshot.rightsStatus === 'prohibited') continue
-      const canonical = snapshot.publicLocator ? canonicalizeDiscoveryUrl(snapshot.publicLocator) : null
+      if (
+        snapshot.evidencePurgedAt !== undefined
+        || snapshot.conflictStatus === 'unresolved'
+        || snapshot.rightsStatus === 'prohibited'
+      ) {
+        continue
+      }
+      const sourceIdentity = await ctx.db.get(snapshot.sourceIdentityId)
+      if (
+        !sourceIdentity
+        || sourceIdentity.userId !== args.tokenIdentifier
+        || sourceIdentity.learningVoidId !== args.learningVoidId
+        || sourceIdentity.tombstonedAt !== undefined
+      ) {
+        continue
+      }
+      const rawUrl = sourceIdentity.canonicalUrl ?? snapshot.publicLocator ?? sourceIdentity.publicLocator
+      const canonical = rawUrl ? canonicalizeDiscoveryUrl(rawUrl) : null
       if (!canonical) continue
-      const title = snapshot.filename?.trim() || new URL(canonical).hostname
+      const hostname = new URL(canonical).hostname
+      const title = snapshot.filename?.trim() || sourceIdentity.title?.trim() || hostname
       existingAcceptedCandidates.push({
         id: `accepted:${String(snapshot._id)}`,
         title,
@@ -671,8 +713,8 @@ export const prepareDiscoveryContext = internalQuery({
         lane: 'existing_accepted',
         provenanceTier: 'T0',
         rightsStatus: snapshot.rightsStatus ?? 'unknown',
-        attribution: new URL(canonical).hostname,
-        publisher: new URL(canonical).hostname,
+        attribution: hostname,
+        publisher: hostname,
         costMicroUsd: 0,
         publisherFetchVerified: true,
         ...(snapshot.contentHash ? { verifiedContentHash: snapshot.contentHash } : {}),
@@ -684,8 +726,59 @@ export const prepareDiscoveryContext = internalQuery({
     return {
       enabled: true as const,
       admitted: true as const,
+      ...(ledgerUnavailableReason ? { ledgerUnavailableReason } : {}),
       existingAcceptedCandidates,
     }
+  },
+})
+
+/**
+ * Pre-delivery authority re-check for the Phase G discovery action (#482):
+ * Re-verifies Learn V2 entitlement, account-deletion tombstone, live Void /
+ * Blueprint revisions and `sourcePolicy !== 'folder_only'`, and open-assessment
+ * gating immediately before returning candidates or T2 fallback.
+ */
+export const verifyDiscoveryDeliveryAuthority = internalQuery({
+  args: {
+    tokenIdentifier: v.string(),
+    learningVoidId: v.id('learningVoids'),
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    expectedVoidRevision: v.number(),
+    expectedBlueprintRecordRevision: v.number(),
+  },
+  handler: async (ctx, args) => {
+    if (!isLedgerEnabled() || !LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall) {
+      return { admitted: false as const, reason: 'phase_g_disabled' as const }
+    }
+    if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
+      return { admitted: false as const, reason: 'account_deletion_active' as const }
+    }
+    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      return { admitted: false as const, reason: 'learn_v2_access_denied' as const }
+    }
+    try {
+      await requireCurrentPhaseGBlueprint(
+        ctx,
+        args.tokenIdentifier,
+        args.learningVoidId,
+        args.blueprintRevisionId,
+        args.expectedVoidRevision,
+        args.expectedBlueprintRecordRevision,
+      )
+    }
+    catch (error) {
+      const message = error instanceof Error ? error.message : ''
+      return {
+        admitted: false as const,
+        reason: message.includes('source policy')
+          ? 'source_policy_folder_only' as const
+          : 'scope_changed_before_delivery' as const,
+      }
+    }
+    if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier)) {
+      return { admitted: false as const, reason: 'assessment_help_denied' as const }
+    }
+    return { admitted: true as const }
   },
 })
 
@@ -1109,12 +1202,6 @@ export const markPermitDispatched = internalMutation({
       ctx.db.get(reservation.providerWindowId),
       hasActiveKillSwitch(ctx),
     ])
-    if (killSwitched) {
-      return {
-        kind: 'denied' as const,
-        ...t2FallbackEnvelope('kill_switch_active'),
-      }
-    }
     if (
       !budgetPeriod
       || !providerWindow
@@ -1124,6 +1211,22 @@ export const markPermitDispatched = internalMutation({
       return {
         kind: 'denied' as const,
         ...t2FallbackEnvelope('ledger_integrity_error'),
+      }
+    }
+    if (killSwitched) {
+      await releaseUndispatchedHold(ctx, reservation, now)
+      await ctx.db.patch(reservation._id, {
+        status: 'released_undispatched',
+        heldMicroUsd: 0,
+        reconciliationRequired: false,
+        outcomeCode: 'kill_switch_active',
+        settledAt: now,
+        updatedAt: now,
+        revision: reservation.revision + 1,
+      })
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('kill_switch_active'),
       }
     }
     // #482 Item 4 & ADR-0014: release and reject any undispatched permit once
@@ -1151,9 +1254,26 @@ export const markPermitDispatched = internalMutation({
       }
     }
     if (budgetPeriod.ledgerStatus !== 'active' || providerWindow.status !== 'active') {
+      const reason = budgetPeriod.ledgerStatus === 'kill_switched'
+        ? 'kill_switch_active'
+        : budgetPeriod.ledgerStatus !== 'active'
+          ? 'ledger_paused'
+          : providerWindow.status === 'review_required'
+            ? 'provider_review_required'
+            : 'provider_window_paused'
+      await releaseUndispatchedHold(ctx, reservation, now)
+      await ctx.db.patch(reservation._id, {
+        status: 'released_undispatched',
+        heldMicroUsd: 0,
+        reconciliationRequired: false,
+        outcomeCode: reason,
+        settledAt: now,
+        updatedAt: now,
+        revision: reservation.revision + 1,
+      })
       return {
         kind: 'denied' as const,
-        ...t2FallbackEnvelope('ledger_paused'),
+        ...t2FallbackEnvelope(reason),
       }
     }
 
