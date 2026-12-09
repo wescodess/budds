@@ -438,6 +438,14 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2LearnerModelControls.getLearnerModelProjections",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2LearnerModelControls.getLearnerModelState",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnV2Lifecycle.getBlueprintRevision",
     "handling": "summary_or_own_work"
   },

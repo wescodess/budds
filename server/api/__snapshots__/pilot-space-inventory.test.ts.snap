@@ -567,6 +567,19 @@ learnV2Journey
   getSessionCandidate [shared guard]: learningVoidId -> learningVoids, studySessionId -> studySessions
   listHub [shared guard]
 
+learnV2LearnerModelControls
+  clearKnowledgeEstimates [shared guard]: idempotencyKey -> identifier or key
+  clearPreference [shared guard]: idempotencyKey -> identifier or key
+  clearSupportObservations [shared guard]: idempotencyKey -> identifier or key
+  disablePreference [shared guard]: idempotencyKey -> identifier or key
+  drainLearnerModelControlBatch [shared guard]: pendingBriefDepSnapshotIds -> learnLearnerBriefSnapshots, userId -> identifier or key
+  getLearnerModelProjections [shared guard]
+  getLearnerModelState [shared guard]: learningVoidId -> learningVoids, threadId -> learningThreads
+  openEvidenceDispute [shared guard]: disputedObservationLinkId -> learnConceptObservationLinks, disputedSubmissionId -> learnResponses, idempotencyKey -> identifier or key
+  setPersonalizationEnabled [shared guard]: idempotencyKey -> identifier or key
+  setPreference [shared guard]: cataloguePreferenceId -> identifier or key, idempotencyKey -> identifier or key
+  withdrawEvidenceDispute [shared guard]: disputeEventId -> learnLearnerModelEvents, idempotencyKey -> identifier or key
+
 learnV2Lifecycle
   createBlueprintDraft [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
   createLearningVoid [shared guard]: folderId -> folders, idempotencyKey -> identifier or key
