@@ -418,7 +418,7 @@ export async function readLearnReportInventory(ctx: QueryCtx, run: Doc<'learnMea
   if (!basis || basis.userId !== userId || basis.kind !== 'independent_application'
     || basis.masteryStateAfter !== 'independent' || (!basis.masteryStateBefore || ['independent', 'retained'].includes(basis.masteryStateBefore))
     || basis.masteryRecordRevision !== fact.masteryRecordRevision || basis.masteryTransitionVersion !== fact.transitionVersion
-    || (basis.serverScorePercent ?? 0) < 80 || basis.usedHint !== false || basis.usedReveal !== false
+    || (basis.serverScorePercent ?? 0) < 80 || basis.allEssentialCriteriaMet === false || basis.usedHint !== false || basis.usedReveal !== false
     || basis.masteryTransitionReason !== 'unassisted_pass_independent'
     || basis.assistanceSnapshot?.state !== 'unassisted' || basis.validitySnapshot?.masteryEligible !== true || basis.validitySnapshot.status !== 'valid'
     || fact.claimFactSequence !== stored.sequence) incomplete('invalid_claim_basis')

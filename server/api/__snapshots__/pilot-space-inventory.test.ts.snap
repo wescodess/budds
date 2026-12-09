@@ -658,7 +658,7 @@ learnV2Mastery
   commitSealedMasteryAttempt [specific authority]: executionId -> learnScoringExecutions, submissionId -> learnResponses
   deliverOpportunityAssistance [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, studySessionId -> studySessions
   failSealedMasteryScoring [specific authority]: leaseToken -> identifier or key, submissionId -> learnResponses
-  finishMasteryScoringFailure [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
+  finishMasteryScoringFailure [shared guard]: guardResponseId -> identifier or key, jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key, tieBreakerResponseId -> identifier or key
   getIndependentApplicationPrompt [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, studySessionId -> studySessions
   getMasteryScoringInput [shared guard]: idempotencyKey -> identifier or key, scoringJobId -> learnJobs, studySessionId -> studySessions
   getMasterySubmissionScoringState [specific authority]: idempotencyKey -> identifier or key, submissionId -> learnResponses
@@ -668,7 +668,7 @@ learnV2Mastery
   openIndependentApplication [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions, teachingEpisodeId -> identifier or key
   recordAssistanceUse [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, studySessionId -> studySessions
   recordAssistanceUseTeachingSubtransaction [specific authority]: studySessionId -> studySessions
-  recordMasteryAttempt [shared guard]: idempotencyKey -> identifier or key, providerResponseId -> identifier or key, scoredContentRevisionPins.claimId -> identifier or key, scoredContentRevisionPins.excerptLocator -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredContentRevisionPins.supportId -> identifier or key, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key, studySessionId -> studySessions
+  recordMasteryAttempt [shared guard]: guardResponseId -> identifier or key, idempotencyKey -> identifier or key, providerResponseId -> identifier or key, scoredContentRevisionPins.claimId -> identifier or key, scoredContentRevisionPins.excerptLocator -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredContentRevisionPins.supportId -> identifier or key, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key, studySessionId -> studySessions, tieBreakerResponseId -> identifier or key
   recordMasteryScoringPayload [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   recordMasteryScoringReceipt [specific authority]: executionId -> learnScoringExecutions
   recoverExpiredMasteryScoringJobs [shared guard]
@@ -925,7 +925,7 @@ learnV2Teaching
   recordAssistanceUse [shared guard]: studySessionId -> studySessions
   recordAssistanceUseTeachingSubtransaction [specific authority]: studySessionId -> studySessions
   recordTreatmentExternalChange [shared guard]: externalEventId -> identifier or key
-  recordTreatmentMasteryAttempt [specific authority]: idempotencyKey -> identifier or key, providerResponseId -> identifier or key, scoredContentRevisionPins.claimId -> identifier or key, scoredContentRevisionPins.excerptLocator -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredContentRevisionPins.supportId -> identifier or key, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key, studySessionId -> studySessions
+  recordTreatmentMasteryAttempt [specific authority]: guardResponseId -> identifier or key, idempotencyKey -> identifier or key, providerResponseId -> identifier or key, scoredContentRevisionPins.claimId -> identifier or key, scoredContentRevisionPins.excerptLocator -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredContentRevisionPins.supportId -> identifier or key, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key, studySessionId -> studySessions, tieBreakerResponseId -> identifier or key
   recoverTreatmentDueWork [specific authority]: userId -> identifier or key, workId -> learnMeasurementDueWork
   recoverTreatmentMasteryScoringJob [specific authority]: jobId -> learnJobs, userId -> identifier or key
   recoverTreatmentSessionContentJob [specific authority]: jobId -> learnJobs, userId -> identifier or key
@@ -941,7 +941,7 @@ learnV2Teaching
   submitMasteryAttempt [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
   terminalizeResponse [shared guard]: idempotencyKey -> identifier or key, target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
   transitionTreatmentCalibrationScoring [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, jobId -> learnJobs, leaseToken -> identifier or key, objectiveId -> learnObjectives, providerResponseId -> identifier or key, scoredContentRevisionPins.sourceExcerptId -> identifier or key, scoredContentRevisionPins.sourceSnapshotId -> learnSourceSnapshots, scoredSourceSnapshotIds -> learnSourceSnapshots, scoringJobId -> learnJobs, scoringLeaseToken -> identifier or key
-  transitionTreatmentMasteryScoringJob [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key
+  transitionTreatmentMasteryScoringJob [specific authority]: guardResponseId -> identifier or key, jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key, tieBreakerResponseId -> identifier or key
   transitionTreatmentProjection [shared guard]: leaseToken -> identifier or key, projectionId -> calendarProjections, userId -> identifier or key
   transitionTreatmentSealedMasteryScoring [specific authority]: executionId -> learnScoringExecutions, leaseToken -> identifier or key, submissionId -> learnResponses
   transitionTreatmentSessionContentJob [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key

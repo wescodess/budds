@@ -445,6 +445,9 @@ export const scoringExecutionFields = {
   verdict: v.optional(v.object({ criterionResults: v.array(v.object({ key: v.string(), awarded: v.boolean() })), misconceptionTags: v.array(v.string()), scorePercent: v.number(), verdictDigest: v.string(), responseDigest: v.string() })),
   usage: v.union(v.object({ inputTokens: v.number(), outputTokens: v.number(), costMicroUsd: v.union(v.number(), v.null()) }), v.null()),
   authoritativeAttemptId: v.optional(v.id('masteryAttempts')), committedAt: v.optional(v.number()), integrityResult: v.string(),
+  scorerEpoch: v.optional(v.string()), scorerPrimaryModel: v.optional(v.string()), scorerGuardModel: v.optional(v.string()),
+  guardResponseId: v.optional(v.string()), scorerTieBreakerModel: v.optional(v.string()), tieBreakerResponseId: v.optional(v.string()),
+  allEssentialCriteriaMet: v.optional(v.boolean()),
   teachingExecutionRef: teachingExecutionRefField,
 }
 

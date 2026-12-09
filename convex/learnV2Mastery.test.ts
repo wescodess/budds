@@ -16,7 +16,7 @@ import schema from './schema'
 import { legacyBaselineRequest } from '../tests/fixtures/learn-v2-mastery-baseline'
 import { serializeCompletionRequest } from '../server/utils/ai-gateway'
 
-const capabilities = vi.hoisted(() => ({ responses: false }))
+const capabilities = vi.hoisted(() => ({ responses: false, scoring: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
   const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
   return {
@@ -24,6 +24,7 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
     LEARN_MEASUREMENT_CAPABILITIES: {
       ...original.LEARN_MEASUREMENT_CAPABILITIES,
       get responses() { return capabilities.responses },
+      get scoring() { return capabilities.scoring },
     },
   }
 })
@@ -40,6 +41,7 @@ async function waitForMastery<T>(signal: AbortSignal, query: T): Promise<Awaited
 const originalManifest = structuredClone(ADAPTIVE_V2_PILOT_MANIFEST)
 afterEach(() => {
   capabilities.responses = false
+  capabilities.scoring = false
   Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, structuredClone(originalManifest))
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
@@ -1577,10 +1579,2515 @@ describe('LA2-12 server-scored mastery attempts', () => {
       expect(fetchMock).toHaveBeenCalledTimes(2)
       const dispatchedModels = fetchMock.mock.calls.map(([, init]) => (JSON.parse(String(init?.body)) as { model: string }).model)
       expect(dispatchedModels).toEqual(['qwen/qwen3-32b', 'deepseek/deepseek-v3.2'])
+      if (result.status !== 'completed') throw new Error('expected completed R5 attempt')
+      const [attemptRow, jobs] = await setup.t.run(async ctx => ([
+        await ctx.db.get(result.attemptId),
+        await ctx.db.query('learnJobs').collect(),
+      ]))
+      expect(attemptRow).toMatchObject({
+        scorerVersion: 'learn-v2.open-weight-mastery-cascade.v1',
+        scorerEpoch: 'learn-v2.open-weight-r5-cascade.v1',
+        scorerModel: 'qwen/qwen3-32b',
+        scorerGuardModel: 'deepseek/deepseek-v3.2',
+        guardResponseId: 'r5-gen-deepseek/deepseek-v3.2',
+        allEssentialCriteriaMet: true,
+      })
+      expect(jobs[0]).toMatchObject({
+        scorerVersion: 'learn-v2.open-weight-mastery-cascade.v1',
+        scorerEpoch: 'learn-v2.open-weight-r5-cascade.v1',
+        providerModel: 'qwen/qwen3-32b',
+        providerGuardModel: 'deepseek/deepseek-v3.2',
+        providerResponseId: 'r5-gen-qwen/qwen3-32b',
+        guardResponseId: 'r5-gen-deepseek/deepseek-v3.2',
+      })
     }
     finally {
       fetchMock.mockRestore()
     }
+  })
+
+  test('omits all optional R5 provenance fields on off-mode legacy dispatches and persists R5 provenance without using content.providerModel (#826 req 1)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+
+    // 1. Off-mode legacy dispatch omits every new optional R5 provenance field
+    const offSetup = await fixture()
+    const { scorerVerdict: _ov, ...offReq } = offSetup.args('r5-off-mode-omission', 100)
+    const { tokenIdentifier: _ot, ...offPublic } = offReq
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(successfulProviderResponse())
+    try {
+      const offRes = await offSetup.owner.action(api.learnV2Mastery.submitMasteryAttempt, offPublic)
+      expect(offRes).toMatchObject({ status: 'completed', state: 'independent' })
+      if (offRes.status !== 'completed') throw new Error('expected completed off-mode attempt')
+      const [offAttempt, offJobs] = await offSetup.t.run(async ctx => ([
+        await ctx.db.get(offRes.attemptId),
+        await ctx.db.query('learnJobs').collect(),
+      ]))
+      for (const field of ['scorerEpoch', 'scorerGuardModel', 'guardResponseId', 'scorerTieBreakerModel', 'tieBreakerResponseId', 'allEssentialCriteriaMet'] as const) {
+        expect(offAttempt).not.toHaveProperty(field)
+      }
+      for (const field of ['scorerEpoch', 'scorerVersion', 'providerGuardModel', 'guardResponseId', 'providerTieBreakerModel', 'tieBreakerResponseId', 'providerReservedCallCount'] as const) {
+        expect(offJobs[0]).not.toHaveProperty(field)
+      }
+
+      // 2. Certified R5 on an R2-generated lesson records actual primary + guard models, NEVER content.providerModel
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+      const r5Setup = await fixture()
+      await r5Setup.t.run(async (ctx) => {
+        await ctx.db.patch(r5Setup.ids.contentId, { providerModel: 'mistralai/mistral-small-2603', modelRoutingVersion: 'learn-model-routing.v1' })
+      })
+      const r5VerdictJson = JSON.stringify({
+        criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }],
+        misconceptionTags: ['missing_required_step'],
+      })
+      fetchMock.mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { model: string }
+        return new Response(JSON.stringify({
+          id: `r5-prov-${body.model}`,
+          model: body.model,
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: r5VerdictJson } }],
+          usage: { prompt_tokens: 150, completion_tokens: 30, total_tokens: 180, cost: 0.00015 },
+          openrouter_metadata: {
+            requested: body.model,
+            strategy: 'direct',
+            attempt: 1,
+            endpoints: { available: [{ provider: 'DeepInfra', model: body.model, selected: true }] },
+            pipeline: [],
+          },
+        }), { status: 200 })
+      })
+      const { scorerVerdict: _rv, ...r5Req } = r5Setup.args('r5-prov-not-content-model', 100)
+      const { tokenIdentifier: _rt, ...r5Public } = r5Req
+      const r5Res = await r5Setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, r5Public)
+      expect(r5Res).toMatchObject({ status: 'completed', scorePercent: 100, state: 'independent' })
+      if (r5Res.status !== 'completed') throw new Error('expected completed R5 attempt')
+      // Learn Standard #20 criterion-free learner feedback preserved under R5
+      expect(r5Res.feedback?.criterionResults).toEqual([])
+      const r5Attempt = await r5Setup.t.run(ctx => ctx.db.get(r5Res.attemptId))
+      expect(r5Attempt?.scorerModel).toBe('qwen/qwen3-32b')
+      expect(r5Attempt?.scorerModel).not.toBe('mistralai/mistral-small-2603')
+      expect(r5Attempt?.scorerGuardModel).toBe('deepseek/deepseek-v3.2')
+      expect(r5Attempt?.guardResponseId).toBe('r5-prov-deepseek/deepseek-v3.2')
+      expect(r5Attempt?.scorerEpoch).toBe('learn-v2.open-weight-r5-cascade.v1')
+      expect(r5Attempt?.scorerVersion).toBe('learn-v2.open-weight-mastery-cascade.v1')
+      expect(r5Attempt?.allEssentialCriteriaMet).toBe(true)
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  test('blocks passing mastery when an essential criterion fails despite score >= 80 and rejects tampered commit verdicts (#826 req 2)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+
+    const setup = await fixture()
+    const essentialContract = {
+      ...assessment,
+      criteria: [
+        { key: 'core', description: 'Core correctness.', weightPercent: 79, essential: true },
+        { key: 'boundary', description: 'Essential boundary check.', weightPercent: 1, essential: true },
+        { key: 'edge', description: 'Optional depth.', weightPercent: 20, essential: false },
+      ],
+    }
+    await setup.t.run(async (ctx) => {
+      await ctx.db.patch(setup.ids.objectiveId, { assessmentContract: essentialContract })
+      await ctx.db.patch(setup.ids.contentId, { assessmentRubricSnapshot: JSON.stringify(essentialContract) })
+    })
+
+    // Both primary and guard agree on 99% score with essential 'boundary' NOT awarded
+    const missedEssentialJson = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: false }, { key: 'edge', awarded: true }],
+      misconceptionTags: ['missing_required_step'],
+    })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      return new Response(JSON.stringify({
+        id: `r5-ess-${body.model}`,
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: missedEssentialJson } }],
+        usage: { prompt_tokens: 160, completion_tokens: 40, total_tokens: 200, cost: 0.00018 },
+        openrouter_metadata: {
+          requested: body.model,
+          strategy: 'direct',
+          attempt: 1,
+          endpoints: { available: [{ provider: 'DeepInfra', model: body.model, selected: true }] },
+          pipeline: [],
+        },
+      }), { status: 200 })
+    })
+    try {
+      const { scorerVerdict: _v, ...req } = setup.args('r5-essential-criterion-blocks-pass', 99)
+      const { tokenIdentifier: _t, ...publicReq } = req
+      const result = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicReq)
+      expect(result).toMatchObject({ status: 'completed', scorePercent: 99, state: 'needs_review' })
+      if (result.status !== 'completed') throw new Error('expected completed attempt')
+      const [attempt, record] = await setup.t.run(async ctx => ([
+        await ctx.db.get(result.attemptId),
+        (await ctx.db.query('masteryRecords').collect())[0],
+      ]))
+      expect(attempt).toMatchObject({
+        serverScorePercent: 99,
+        allEssentialCriteriaMet: false,
+        masteryStateAfter: 'needs_review',
+        result: 'needs_review',
+      })
+      expect(record?.state).toBe('needs_review')
+      expect(record?.schedulingPriority).toBe('remediation')
+
+      // Direct commit attempt tampering allEssentialCriteriaMet:true / passed:true must be rejected fail-closed
+      const tamperSetup = await fixture()
+      await tamperSetup.t.run(async (ctx) => {
+        await ctx.db.patch(tamperSetup.ids.objectiveId, { assessmentContract: essentialContract })
+        await ctx.db.patch(tamperSetup.ids.contentId, { assessmentRubricSnapshot: JSON.stringify(essentialContract) })
+      })
+      const tamperReq = tamperSetup.args('r5-tamper-essential-pass', 99)
+      const { scorerVerdict: _tv, ...beginArgs } = tamperReq
+      const lease = await tamperSetup.t.mutation(internal.learnV2Mastery.beginMasteryScoring, beginArgs)
+      if (lease.kind !== 'acquired') throw new Error('expected acquired lease')
+      const input = await tamperSetup.t.query(internal.learnV2Mastery.getMasteryScoringInput, { ...beginArgs, scoringJobId: lease.jobId })
+      if (input.kind !== 'score') throw new Error('expected score input')
+      await tamperSetup.t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: lease.jobId,
+        leaseToken: lease.leaseToken,
+      })
+      await expect(tamperSetup.t.mutation(internal.learnV2Mastery.recordMasteryAttempt, {
+        ...beginArgs,
+        scoringJobId: lease.jobId,
+        scoringLeaseToken: lease.leaseToken,
+        providerResponseId: 'gen-primary-tamper',
+        guardResponseId: 'gen-guard-tamper',
+        scoredSourceSnapshotIds: input.sourceSnapshotIds,
+        scoredContentRevisionPins: input.contentRevisionPins,
+        scorerVerdict: {
+          scorerVersion: 'learn-v2.open-weight-mastery-cascade.v1',
+          scorerEpoch: 'learn-v2.open-weight-r5-cascade.v1',
+          allEssentialCriteriaMet: true,
+          passed: true,
+          criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: false }, { key: 'edge', awarded: true }],
+          misconceptionTags: [],
+          verifierVersions: input.verifierVersions,
+        },
+      })).rejects.toThrow(/Server scorer verdict is invalid/)
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  test('routes R5 escalate_tie_break and invalid_verdict to clean retryable state and supports bounded 3rd-family tie-breaker (#826 req 3)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+
+    // 1. Disagreement without tie-breaker -> clean retryable queued state (NOT permanent reconciliation block)
+    const retrySetup = await fixture()
+    const { scorerVerdict: _rv, ...retryReq } = retrySetup.args('r5-disagree-retryable', 100)
+    const { tokenIdentifier: _rt, ...retryPublic } = retryReq
+    let round = 0
+    const makeR5Res = (id: string, model: string, content: string, finishReason = 'stop') => new Response(JSON.stringify({
+      id,
+      model,
+      choices: [{ index: 0, finish_reason: finishReason, message: { role: 'assistant', content } }],
+      usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150, cost: 0.0001 },
+      openrouter_metadata: {
+        requested: model,
+        strategy: 'direct',
+        attempt: 1,
+        endpoints: { available: [{ provider: 'DeepInfra', model, selected: true }] },
+        pipeline: [],
+      },
+    }), { status: 200 })
+
+    const passContent = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }],
+      misconceptionTags: [],
+    })
+    const failContent = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: false }, { key: 'boundary', awarded: false }, { key: 'edge', awarded: false }],
+      misconceptionTags: ['missing_required_step'],
+    })
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      if (round === 0) {
+        return makeR5Res(`disagree-${body.model}`, body.model, body.model === 'qwen/qwen3-32b' ? passContent : failContent)
+      }
+      return makeR5Res(`agree-retry-${body.model}`, body.model, passContent)
+    })
+    try {
+      const first = await retrySetup.owner.action(api.learnV2Mastery.submitMasteryAttempt, retryPublic)
+      expect(first).toMatchObject({ status: 'blocked', code: 'r5_cascade_tie_break_required', retryable: true })
+      const jobAfterDisagree = (await retrySetup.t.run(ctx => ctx.db.query('learnJobs').collect()))[0]
+      expect(jobAfterDisagree?.status).toBe('queued')
+      expect(jobAfterDisagree?.terminalReason).toBe('r5_cascade_tie_break_required')
+      expect(jobAfterDisagree?.guardResponseId).toBe('disagree-deepseek/deepseek-v3.2')
+
+      // Same idempotencyKey retries cleanly and commits!
+      round = 1
+      const retried = await retrySetup.owner.action(api.learnV2Mastery.submitMasteryAttempt, retryPublic)
+      expect(retried).toMatchObject({ status: 'completed', scorePercent: 100, state: 'independent' })
+
+      // 2. invalid_verdict -> clean retryable queued state with r5_cascade_invalid_verdict
+      const invalidSetup = await fixture()
+      const { scorerVerdict: _iv, ...invalidReq } = invalidSetup.args('r5-invalid-retryable', 100)
+      const { tokenIdentifier: _it, ...invalidPublic } = invalidReq
+      fetchMock.mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { model: string }
+        return makeR5Res(`invalid-${body.model}`, body.model, '{not-json', 'length')
+      })
+      const invalidRes = await invalidSetup.owner.action(api.learnV2Mastery.submitMasteryAttempt, invalidPublic)
+      expect(invalidRes).toMatchObject({ status: 'blocked', code: 'r5_cascade_invalid_verdict', retryable: true })
+      const invalidJob = (await invalidSetup.t.run(ctx => ctx.db.query('learnJobs').collect()))[0]
+      expect(invalidJob?.status).toBe('queued')
+      expect(invalidJob?.terminalReason).toBe('r5_cascade_invalid_verdict')
+
+      // 3. Bounded 3rd-family tie-breaker configured -> resolves disagreement in one attempt with tieBreaker provenance
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL', 'openai/gpt-4o-mini')
+      const tbSetup = await fixture()
+      const { scorerVerdict: _tbv, ...tbReq } = tbSetup.args('r5-bounded-tie-breaker', 100)
+      const { tokenIdentifier: _tbt, ...tbPublic } = tbReq
+      fetchMock.mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { model: string }
+        if (body.model === 'qwen/qwen3-32b') return makeR5Res('tb-primary', body.model, passContent)
+        if (body.model === 'deepseek/deepseek-v3.2') return makeR5Res('tb-guard', body.model, failContent)
+        return makeR5Res('tb-judge', body.model, failContent)
+      })
+      const tbRes = await tbSetup.owner.action(api.learnV2Mastery.submitMasteryAttempt, tbPublic)
+      expect(tbRes).toMatchObject({ status: 'completed', scorePercent: 0, state: 'needs_review' })
+      if (tbRes.status !== 'completed') throw new Error('expected completed tie-broken attempt')
+      const [tbAttempt, tbJobs] = await tbSetup.t.run(async ctx => ([
+        await ctx.db.get(tbRes.attemptId),
+        await ctx.db.query('learnJobs').collect(),
+      ]))
+      expect(tbAttempt).toMatchObject({
+        scorerModel: 'qwen/qwen3-32b',
+        scorerGuardModel: 'deepseek/deepseek-v3.2',
+        guardResponseId: 'tb-guard',
+        scorerTieBreakerModel: 'openai/gpt-4o-mini',
+        tieBreakerResponseId: 'tb-judge',
+      })
+      expect(tbJobs[0]).toMatchObject({
+        providerTieBreakerModel: 'openai/gpt-4o-mini',
+        tieBreakerResponseId: 'tb-judge',
+      })
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  test('authorizes BOTH R5 cascade models in adaptive pilot admission and reserves/settles dual-call budgets (#826 reqs 4 & 6)', async () => {
+    const signal = masteryTestSignal
+    const original = structuredClone(ADAPTIVE_V2_PILOT_MANIFEST)
+    onTestFinished(() => {
+      Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, original)
+      vi.unstubAllEnvs()
+      vi.unstubAllGlobals()
+    })
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+    vi.stubEnv('LEARN_ADAPTIVE_ENABLED', 'true')
+
+    const setup = await fixture()
+    await setup.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+    await configureSyntheticPilot([OWNER], signal)
+    const activity = await addAdaptiveActivity(setup, 'r5-adaptive-dual-admission')
+    const { tokenIdentifier: _t, scorerVerdict: _v, ...baseReq } = setup.args('r5-pilot-dual-model-check', 100)
+    await setup.t.run(async (ctx) => {
+      // Content uses openai/gpt-4o-mini (approved in manifest), while R5 guard deepseek/deepseek-v3.2 is NOT approved!
+      await ctx.db.patch(setup.ids.contentId, { providerModel: 'openai/gpt-4o-mini' })
+      await ctx.db.patch(activity.activityDocumentId, { submittedResponse: baseReq.response, submittedConfidence: baseReq.confidence })
+    })
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, {
+      modelPolicies: [
+        { model: 'openai/gpt-4o-mini', inputUsdPerMillionTokens: 0.15, outputUsdPerMillionTokens: 0.6 },
+        { model: 'qwen/qwen3-32b', inputUsdPerMillionTokens: 0.35, outputUsdPerMillionTokens: 0.8 },
+      ],
+      productControls: { ...ADAPTIVE_V2_PILOT_MANIFEST.productControls, maxConcurrent: 2, maxDispatchesPerHour: 2, maxDispatchesPerDay: 4, maxReservedMicroUsdPerDay: 100_000 },
+    })
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    const adaptiveAdmission = { threadId: activity.threadId, activityId: 'r5-adaptive-dual-admission', manifestVersion: ADAPTIVE_V2_PILOT_MANIFEST.version }
+    const deniedMissingGuard = await submitMasteryAttemptForOwner(
+      {
+        runQuery: (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => setup.t.query(ref, qArgs),
+        runMutation: (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => setup.t.mutation(ref, mArgs),
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0],
+      OWNER.tokenIdentifier,
+      baseReq,
+      { adaptiveAdmission },
+    )
+    expect(deniedMissingGuard).toMatchObject({ status: 'blocked', code: 'pilot_model_denied' })
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    // Now approve BOTH primary and guard, but cap maxConcurrent = 1 -> dual-call (2) must be blocked by concurrency cap!
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, {
+      modelPolicies: [
+        { model: 'qwen/qwen3-32b', inputUsdPerMillionTokens: 0.35, outputUsdPerMillionTokens: 0.8 },
+        { model: 'deepseek/deepseek-v3.2', inputUsdPerMillionTokens: 0.4, outputUsdPerMillionTokens: 1.0 },
+      ],
+      productControls: { ...ADAPTIVE_V2_PILOT_MANIFEST.productControls, maxConcurrent: 1, maxDispatchesPerHour: 2, maxDispatchesPerDay: 4, maxReservedMicroUsdPerDay: 100_000 },
+    })
+    const deniedConcurrency = await submitMasteryAttemptForOwner(
+      {
+        runQuery: (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => setup.t.query(ref, qArgs),
+        runMutation: (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => setup.t.mutation(ref, mArgs),
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0],
+      OWNER.tokenIdentifier,
+      { ...baseReq, idempotencyKey: 'r5-pilot-dual-concurrency-cap' },
+      { adaptiveAdmission },
+    )
+    expect(deniedConcurrency).toMatchObject({ status: 'blocked', code: 'adaptive_product_concurrency_cap', retryable: true })
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    // Raise maxConcurrent = 2 -> admits, reserves 2 dispatches + 2 outstanding + combined dual-model microUsd, dispatches exact authorized pair, and settles both slots back to 0!
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST.productControls, { maxConcurrent: 2, maxDispatchesPerHour: 2, maxDispatchesPerDay: 4, maxReservedMicroUsdPerDay: 100_000 })
+    const passJson = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }],
+      misconceptionTags: [],
+    })
+    let outstandingDuringFlight: number | undefined
+    let dispatchesDuringFlight: number | undefined
+    fetchMock.mockImplementation(async (_url, init) => {
+      if (outstandingDuringFlight === undefined) {
+        const budgets = await setup.t.run(ctx => ctx.db.query('learnAdaptiveProviderBudgets').collect())
+        const guardrail = budgets.find(row => row.scope === 'guardrail')
+        outstandingDuringFlight = guardrail?.outstanding
+        dispatchesDuringFlight = guardrail?.dispatches
+      }
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      return new Response(JSON.stringify({
+        id: `pilot-r5-${body.model}`,
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: passJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.0001 },
+        openrouter_metadata: {
+          requested: body.model,
+          strategy: 'direct',
+          attempt: 1,
+          endpoints: { available: [{ provider: 'DeepInfra', model: body.model, selected: true }] },
+          pipeline: [],
+        },
+      }), { status: 200 })
+    })
+    const completed = await submitMasteryAttemptForOwner(
+      {
+        runQuery: (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => setup.t.query(ref, qArgs),
+        runMutation: (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => setup.t.mutation(ref, mArgs),
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0],
+      OWNER.tokenIdentifier,
+      { ...baseReq, idempotencyKey: 'r5-pilot-dual-concurrency-cap' },
+      { adaptiveAdmission },
+    )
+    expect(completed).toMatchObject({ status: 'completed', scorePercent: 100, state: 'independent' })
+    expect(outstandingDuringFlight).toBe(2)
+    expect(dispatchesDuringFlight).toBe(2)
+    const [budgetsAfter, rateEventsAfter, jobsAfter] = await setup.t.run(async ctx => ([
+      await ctx.db.query('learnAdaptiveProviderBudgets').collect(),
+      await ctx.db.query('learnMasteryScoringRateEvents').collect(),
+      await ctx.db.query('learnJobs').collect(),
+    ]))
+    const guardrailAfter = budgetsAfter.find(row => row.scope === 'guardrail')
+    const hourAfter = budgetsAfter.find(row => row.scope === 'hour')
+    const expectedCombinedMicroUsd = Math.ceil(ADAPTIVE_V2_PILOT_MANIFEST.limits.maxRequestBytes * 0.35 + ADAPTIVE_V2_PILOT_MANIFEST.limits.maxOutputTokens * 0.8)
+      + Math.ceil(ADAPTIVE_V2_PILOT_MANIFEST.limits.maxRequestBytes * 0.4 + ADAPTIVE_V2_PILOT_MANIFEST.limits.maxOutputTokens * 1.0)
+    expect(guardrailAfter?.outstanding).toBe(0)
+    expect(guardrailAfter?.dispatches).toBe(2)
+    expect(guardrailAfter?.reservedMicroUsd).toBe(expectedCombinedMicroUsd)
+    expect(hourAfter?.dispatches).toBe(2)
+    expect(rateEventsAfter).toHaveLength(2)
+    expect(jobsAfter[0]?.providerReservedCallCount).toBe(2)
+  })
+
+  test('enforces both mid-flight flag-flip edge cases on legacy mastery scoring (#826 reqs 7 & 8)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    try {
+      // Edge case #1 (Comment 2, item 1): routing flips false -> true AFTER markMasteryScoringDispatched on an
+      // unmarked legacy lesson with non-allowlisted model -> enforces baseline allowlist fail-closed with 0 fetch calls!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      const flip1Setup = await fixture()
+      await flip1Setup.t.run(async (ctx) => {
+        await ctx.db.patch(flip1Setup.ids.contentId, { providerModel: 'meta-llama/llama-3.1-70b-instruct' })
+      })
+      const { scorerVerdict: _f1v, ...f1Req } = flip1Setup.args('r5-midflight-routing-enable-after-dispatch', 100)
+      const { tokenIdentifier: _f1t, ...f1Public } = f1Req
+      const flip1Ctx = {
+        runQuery: (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) =>
+          flip1Setup.t.query(ref, qArgs),
+        runMutation: async (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => {
+          const out = await flip1Setup.t.mutation(ref, mArgs)
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.markMasteryScoringDispatched)) {
+            vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+          }
+          return out
+        },
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0]
+      await expect(submitMasteryAttemptForOwner(flip1Ctx, OWNER.tokenIdentifier, f1Public))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(fetchMock).not.toHaveBeenCalled()
+      const flip1Jobs = await flip1Setup.t.run(ctx => ctx.db.query('learnJobs').collect())
+      expect(flip1Jobs[0]?.terminalReason).toBe('provider_not_dispatched')
+
+      // Edge case #2 (Comment 2, item 2): R5 certification flips false -> true WHILE an already-dispatched
+      // baseline openai/gpt-4o-mini scoring response is in flight -> records scorerModel from job's pinned providerModel!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
+      const flip2Setup = await fixture()
+      await flip2Setup.t.run(async (ctx) => {
+        await ctx.db.patch(flip2Setup.ids.contentId, {
+          providerModel: 'mistralai/mistral-small-2603',
+          modelRoutingVersion: 'learn-model-routing.v1',
+        })
+      })
+      fetchMock.mockImplementationOnce(async () => {
+        vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+        return new Response(JSON.stringify({
+          id: 'baseline-inflight-flip-gen',
+          model: 'openai/gpt-4o-mini',
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }], misconceptionTags: [] }) } }],
+          usage: { prompt_tokens: 110, completion_tokens: 25, total_tokens: 135 },
+        }), { status: 200 })
+      })
+      const { scorerVerdict: _f2v, ...f2Req } = flip2Setup.args('r5-midflight-cert-enable-inflight', 100)
+      const { tokenIdentifier: _f2t, ...f2Public } = f2Req
+      const flip2Res = await flip2Setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, f2Public)
+      expect(flip2Res).toMatchObject({ status: 'completed', scorePercent: 100, state: 'independent' })
+      if (flip2Res.status !== 'completed') throw new Error('expected completed baseline attempt')
+      const flip2Attempt = await flip2Setup.t.run(ctx => ctx.db.get(flip2Res.attemptId))
+      expect(flip2Attempt?.scorerModel).toBe('openai/gpt-4o-mini')
+      expect(flip2Attempt?.scorerModel).not.toBe('mistralai/mistral-small-2603')
+      expect(flip2Attempt?.scorerVersion).toBe('learn-v2.mastery-scorer.v1')
+      expect(flip2Attempt).not.toHaveProperty('scorerEpoch')
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  test('executes certified R5 dual-family epoch end-to-end through sealed Phase C/D scoring with essential-criterion enforcement and retryable disagreement (#826 req 5)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+    capabilities.responses = true
+    capabilities.scoring = true
+
+    const { sealOpenWeightR5ScorerConfiguration } = await import('../server/utils/learn-open-weight-scorer')
+    const { privacyDigest } = await import('./lib/learnV2ResponsePrivacy')
+    const sealedR5 = await sealOpenWeightR5ScorerConfiguration()
+    expect(sealedR5).not.toBeNull()
+
+    const setup = await fixture()
+    const essentialContract = {
+      ...assessment,
+      criteria: [
+        { key: 'core', description: 'Core correctness.', weightPercent: 79, essential: true },
+        { key: 'boundary', description: 'Essential boundary check.', weightPercent: 1, essential: true },
+        { key: 'edge', description: 'Optional depth.', weightPercent: 20, essential: false },
+      ],
+    }
+    const { submissionId, opportunityId } = await setup.t.run(async (ctx) => {
+      const now = Date.now()
+      await ctx.db.patch(setup.ids.objectiveId, { assessmentContract: essentialContract })
+      await ctx.db.patch(setup.ids.contentId, {
+        assessmentRubricSnapshot: JSON.stringify(essentialContract),
+        inputDigest: `sha256:${'a'.repeat(64)}`,
+        generatorVersion: 'learn-v2.session-content.v1',
+      })
+      const supports = await ctx.db.query('learnClaimSupports').collect()
+      const contractDigest = await privacyDigest(essentialContract)
+      const promptDigest = await privacyDigest('Apply the evidence to a novel case.')
+      const supportDigest = await privacyDigest(supports)
+      const caseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        caseKey: 'sealed-r5-case',
+        scenarioFingerprint: `sha256:${'a'.repeat(64)}`,
+        solutionFingerprint: `sha256:${'b'.repeat(64)}`,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+      const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId: setup.ids.voidId,
+        blueprintRevisionId: setup.ids.blueprintIdRevision,
+        objectiveId: setup.ids.objectiveId,
+        blueprintRecordRevision: 3,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: setup.ids.planId,
+          studyPlanRevisionId: setup.ids.planRevisionId,
+          planRevision: 1,
+          planRecordRevision: 5,
+          studySessionId: setup.ids.sessionId,
+          sessionRevision: 7,
+          sessionContentId: setup.ids.contentId,
+          contentRevision: 11,
+          contentInputDigest: `sha256:${'a'.repeat(64)}`,
+          generatorVersion: 'learn-v2.session-content.v1',
+        },
+        evidenceStatus: 'available',
+        delayedCheckId: 'sealed-r5-check',
+        purpose: { kind: 'independent_application' },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId,
+          promptDigest,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: contractDigest,
+          supportManifestDigest: supportDigest,
+        },
+        scoringBinding: sealedR5!.binding,
+        phase: 'submitted_sealed',
+        revision: 2,
+        eligibilityPolicyVersion: 'learn-v2.session-application.v1',
+        operationalEligibility: 'eligible',
+        openAt: now - 1000,
+        closeAt: now + 600_000,
+        checkSequence: 0,
+        originalSlot: true,
+      })
+      const grantId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        caseId,
+        assessmentOpportunityId: oppId,
+        learningVoidId: setup.ids.voidId,
+        blueprintRevisionId: setup.ids.blueprintIdRevision,
+        objectiveId: setup.ids.objectiveId,
+        studySessionId: setup.ids.sessionId,
+        purpose: 'practice',
+        status: 'granted',
+        projectionDigest: promptDigest,
+        deliveryReceiptHash: promptDigest,
+        serverTime: now,
+        policyVersion: 'learn-v2.assessment-disclosure.v1',
+        provenanceVersion: 'learn-v2.assessment-disclosure.v1',
+      })
+      const payload = { kind: 'text' as const, text: 'Sealed learner response missing essential boundary.' }
+      const payloadDigest = await privacyDigest(payload)
+      const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        learningVoidId: setup.ids.voidId,
+        idempotencyKeyHash: `sha256:${'c'.repeat(64)}`,
+        requestDigest: payloadDigest,
+        commandVersion: 'learn-v2.responses.v1',
+        target: { assessmentOpportunityId: oppId },
+        result: { kind: 'rejected', reasonCode: 'placeholder' },
+        expiresAt: now + 60_000,
+      })
+      const subId = await ctx.db.insert('learnResponses', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId: setup.ids.voidId,
+        blueprintRevisionId: setup.ids.blueprintIdRevision,
+        objectiveId: setup.ids.objectiveId,
+        blueprintRecordRevision: 3,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: setup.ids.planId,
+          studyPlanRevisionId: setup.ids.planRevisionId,
+          planRevision: 1,
+          planRecordRevision: 5,
+          studySessionId: setup.ids.sessionId,
+          sessionRevision: 7,
+          sessionContentId: setup.ids.contentId,
+          contentRevision: 11,
+          contentInputDigest: `sha256:${'a'.repeat(64)}`,
+          generatorVersion: 'learn-v2.session-content.v1',
+        },
+        evidenceStatus: 'available',
+        assessmentOpportunityId: oppId,
+        assessmentPins: {
+          kind: 'session_application',
+          caseId,
+          promptDigest,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: contractDigest,
+          supportManifestDigest: supportDigest,
+        },
+        scoringBinding: sealedR5!.binding,
+        deliveryGrantId: grantId,
+        acceptedAt: now,
+        payloadDigest,
+        confidence: 4,
+        assistanceSnapshot: {
+          policyVersion: 'learn-v2.assistance.v1',
+          state: 'unassisted',
+          assistanceRevision: 0,
+          substantiveHintUsedAt: null,
+          answerRevealedAt: null,
+          priorExposure: 'prospectively_unexposed',
+          outsideHelp: 'not_reported',
+          pasteObserved: false,
+          focusLossObserved: false,
+          instrumentationVersion: 'learn-v2.instrumentation.v1',
+          instrumentationProvenance: 'server_default',
+        },
+        validitySnapshot: {
+          policyVersion: 'learn-v2.validity.v1',
+          status: 'valid',
+          measurementEligible: true,
+          masteryEligible: true,
+          exclusionReasons: [],
+        },
+        bodyAvailability: 'available',
+        currentEligibility: 'eligible',
+        responseContractVersion: 'learn-v2.responses.v1',
+        disclosurePolicyVersion: 'learn-v2.assessment-disclosure.v1',
+        receiptId,
+        responseContextVersion: 'learn-v2.response-context.v1',
+        flow: 'today',
+        measurementContext: { status: 'not_enrolled' },
+        masteryAtAcceptance: {
+          performanceTimezone: 'America/Toronto',
+          opportunityRevision: 2,
+          state: 'unseen',
+          recordRevision: 0,
+          firstIndependentLocalDate: null,
+          firstIndependentTimezone: null,
+        },
+      })
+      await ctx.db.insert('learnResponseBodies', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        learningVoidId: setup.ids.voidId,
+        submissionId: subId,
+        payload,
+        payloadBytes: new TextEncoder().encode(JSON.stringify(payload)).byteLength,
+        payloadDigest,
+      })
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        submissionId: subId,
+        aggregate: { learningVoidId: setup.ids.voidId },
+        learningVoidId: setup.ids.voidId,
+        evidenceStatus: 'available',
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: setup.ids.sourceId,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: supportDigest,
+        },
+      })
+      const jobId = await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: setup.ids.voidId,
+        blueprintRevisionId: setup.ids.blueprintIdRevision,
+        studyPlanRevisionId: setup.ids.planRevisionId,
+        studySessionId: setup.ids.sessionId,
+        assessmentOpportunityId: oppId,
+        submissionId: subId,
+        scoringBinding: sealedR5!.binding,
+        type: 'sealed_response_scoring',
+        status: 'queued',
+        revision: 1,
+        idempotencyKey: `sealed-r5-job:${subId}`,
+        requestFingerprint: payloadDigest,
+        attempts: 0,
+        createdAt: now,
+        updatedAt: now,
+      })
+      await ctx.db.patch(oppId, { submissionId: subId, scoringJobId: jobId, deliveryGrantId: grantId })
+      return { submissionId: subId, opportunityId: oppId }
+    })
+
+    const passContent = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }],
+      misconceptionTags: [],
+    })
+    const missedEssentialContent = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: false }, { key: 'edge', awarded: true }],
+      misconceptionTags: ['missing_required_step'],
+    })
+    let sealedRound = 0
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      const content = sealedRound === 0
+        ? (body.model === 'qwen/qwen3-32b' ? passContent : missedEssentialContent)
+        : missedEssentialContent
+      return new Response(JSON.stringify({
+        id: `sealed-r5-r${sealedRound}-${body.model}`,
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content } }],
+        usage: { prompt_tokens: 140, completion_tokens: 35, total_tokens: 175, cost: 0.00015 },
+        openrouter_metadata: {
+          requested: body.model,
+          strategy: 'direct',
+          attempt: 1,
+          endpoints: { available: [{ provider: 'DeepInfra', model: body.model, selected: true }] },
+          pipeline: [],
+        },
+      }), { status: 200 })
+    })
+    try {
+      // Round 0: disagreement -> clean retryable_failure with r5_cascade_tie_break_required (NOT reconciliation_required!)
+      const firstScore = await setup.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: 'learn-v2.public-api.v1',
+        submissionId,
+        idempotencyKey: 'sealed-r5-score-round-0',
+      })
+      expect(firstScore).toMatchObject({
+        status: 'retryable_failure',
+        reasonCodes: ['r5_cascade_tie_break_required'],
+      })
+
+      // Round 1: agreement on 99% score with missed essential criterion -> commits needs_review + scored_fail + full R5 provenance!
+      sealedRound = 1
+      const secondScore = await setup.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: 'learn-v2.public-api.v1',
+        submissionId,
+        idempotencyKey: 'sealed-r5-score-round-1',
+      })
+      expect(secondScore).toMatchObject({
+        status: 'scored',
+        result: {
+          scorePercent: 99,
+          feedbackCodes: ['needs_review'],
+        },
+      })
+      const [oppAfter, attempts, executions] = await setup.t.run(async ctx => ([
+        await ctx.db.get(opportunityId),
+        await ctx.db.query('masteryAttempts').collect(),
+        await ctx.db.query('learnScoringExecutions').collect(),
+      ]))
+      expect(oppAfter?.phase).toBe('scored_fail')
+      expect(attempts[0]).toMatchObject({
+        serverScorePercent: 99,
+        masteryStateAfter: 'needs_review',
+        result: 'needs_review',
+        scorerVersion: 'learn-v2.open-weight-mastery-cascade.v1',
+        scorerEpoch: 'learn-v2.open-weight-r5-cascade.v1',
+        scorerModel: 'qwen/qwen3-32b',
+        scorerGuardModel: 'deepseek/deepseek-v3.2',
+        guardResponseId: 'sealed-r5-r1-deepseek/deepseek-v3.2',
+        allEssentialCriteriaMet: false,
+      })
+      const validatedExec = executions.find(row => row.outcome === 'validated')
+      expect(validatedExec).toMatchObject({
+        scorerEpoch: 'learn-v2.open-weight-r5-cascade.v1',
+        scorerPrimaryModel: 'qwen/qwen3-32b',
+        scorerGuardModel: 'deepseek/deepseek-v3.2',
+        guardResponseId: 'sealed-r5-r1-deepseek/deepseek-v3.2',
+        allEssentialCriteriaMet: false,
+      })
+      // Finding 1: sealed high-numeric failed-essential commit emits representative_fail.v2 (NOT representative_pass.v2),
+      // fails isQualifyingReadinessAttempt, fails hasLaterResolvingOutcomeForOwner, and passes post-seal teaching validScore + lesson!
+      const measurementEvents = await setup.t.run(ctx => ctx.db.query('learnActivityEvents').collect())
+      expect(measurementEvents.some(e => e.eventType === 'representative_fail' && e.eventVersion === 'representative_fail.v2')).toBe(true)
+      expect(measurementEvents.some(e => e.eventType === 'representative_pass')).toBe(false)
+
+      const { isQualifyingReadinessAttempt } = await import('./lib/learnV2MasteryScope')
+      expect(isQualifyingReadinessAttempt(attempts[0]!)).toBe(false)
+
+      const { hasLaterResolvingOutcomeForOwner } = await import('./lib/learnV2LearnerBrief')
+      const basisAttemptId = await setup.t.run(ctx => ctx.db.insert('masteryAttempts', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: setup.ids.blueprintIdRevision,
+        objectiveId: setup.ids.objectiveId,
+        kind: 'independent_application',
+        attemptedAt: attempts[0]!.attemptedAt - 10_000,
+        idempotencyKey: 'prior-failed-basis-for-brief-check',
+        serverScorePercent: 40,
+        usedHint: false,
+        usedReveal: false,
+        result: 'needs_review',
+      }))
+      expect(await setup.t.run(ctx => hasLaterResolvingOutcomeForOwner(
+        ctx,
+        OWNER.tokenIdentifier,
+        setup.ids.blueprintIdRevision,
+        setup.ids.objectiveId,
+        basisAttemptId,
+      ))).toBe(false)
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  test('propagates high-numeric failed-essential R5 verdicts through adaptive completion and Phase D Canvas consistency gate (R1a Finding 1)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+
+    const setup = await fixture()
+    const essentialContract = {
+      ...assessment,
+      criteria: [
+        { key: 'core', description: 'Core correctness.', weightPercent: 79, essential: true },
+        { key: 'boundary', description: 'Essential boundary check.', weightPercent: 1, essential: true },
+        { key: 'edge', description: 'Optional depth.', weightPercent: 20, essential: false },
+      ],
+    }
+    await setup.t.run(async (ctx) => {
+      await ctx.db.patch(setup.ids.objectiveId, { assessmentContract: essentialContract })
+      await ctx.db.patch(setup.ids.contentId, { assessmentRubricSnapshot: JSON.stringify(essentialContract) })
+    })
+    const activity = await addAdaptiveActivity(setup, 'r5-high-numeric-fail-adaptive')
+    await setup.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+    await configureSyntheticPilot([OWNER], masteryTestSignal)
+    const manifestVersion = process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST!
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST.modelPolicies, [
+      { model: 'qwen/qwen3-32b', inputUsdPerMillionTokens: 0.35, outputUsdPerMillionTokens: 0.8 },
+      { model: 'deepseek/deepseek-v3.2', inputUsdPerMillionTokens: 0.4, outputUsdPerMillionTokens: 1.0 },
+    ])
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST.productControls, {
+      maxConcurrent: 2,
+      maxDispatchesPerHour: 4,
+      maxDispatchesPerDay: 8,
+      maxReservedMicroUsdPerDay: 100_000,
+    })
+
+    const missedEssentialJson = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: false }, { key: 'edge', awarded: true }],
+      misconceptionTags: ['missing_required_step'],
+    })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      return new Response(JSON.stringify({
+        id: `adaptive-fail-ess-${body.model}`,
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: missedEssentialJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.0001 },
+        openrouter_metadata: {
+          requested: body.model,
+          strategy: 'direct',
+          attempt: 1,
+          endpoints: { available: [{ provider: 'DeepInfra', model: body.model, selected: true }] },
+          pipeline: [],
+        },
+      }), { status: 200 })
+    })
+    try {
+      const { scorerVerdict: _v, tokenIdentifier: _t, ...baseReq } = setup.args('r5-adaptive-high-numeric-fail', 99)
+      await setup.t.run(ctx => ctx.db.patch(activity.activityDocumentId, {
+        status: 'submitted',
+        submittedResponse: baseReq.response,
+        submittedConfidence: baseReq.confidence,
+      }))
+      const completed = await submitMasteryAttemptForOwner(
+        {
+          runQuery: (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => setup.t.query(ref, qArgs),
+          runMutation: (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => setup.t.mutation(ref, mArgs),
+        } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0],
+        OWNER.tokenIdentifier,
+        baseReq,
+        { adaptiveAdmission: { threadId: activity.threadId, activityId: 'r5-high-numeric-fail-adaptive', manifestVersion } },
+      )
+      expect(completed).toMatchObject({ status: 'completed', scorePercent: 99, state: 'needs_review' })
+      // learnAdaptive.getThread -> representativeCompletion MUST recognize scorePercent=99 + allEssentialCriteriaMet=false as needs_practice!
+      const threadState = await setup.owner.query(api.learnAdaptive.getThread, { threadId: activity.threadId })
+      expect(threadState?.completion).toMatchObject({
+        status: 'needs_practice',
+        basis: 'server_scored_representative_task',
+        activityId: 'r5-high-numeric-fail-adaptive',
+      })
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  test('handles mid-flight R5 disable rollback on sealed Canvas without orphaning concurrency and preserves committed score reads (R1a Finding 2)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+    capabilities.responses = true
+    capabilities.scoring = true
+
+    const { sealOpenWeightR5ScorerConfiguration } = await import('../server/utils/learn-open-weight-scorer')
+    const { prepareSavedLearnModelScoring } = await import('./lib/learnV2MeasurementScoring')
+    const { privacyDigest } = await import('./lib/learnV2ResponsePrivacy')
+    const sealedR5 = await sealOpenWeightR5ScorerConfiguration()
+    expect(sealedR5).not.toBeNull()
+
+    const setup = await fixture()
+    const activity = await addAdaptiveActivity(setup, 'sealed-canvas-r5-rollback')
+    await setup.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+    await configureSyntheticPilot([OWNER], masteryTestSignal)
+    const manifestVersion = process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST!
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST.modelPolicies, [
+      { model: 'qwen/qwen3-32b', inputUsdPerMillionTokens: 0.35, outputUsdPerMillionTokens: 0.8 },
+      { model: 'deepseek/deepseek-v3.2', inputUsdPerMillionTokens: 0.4, outputUsdPerMillionTokens: 1.0 },
+    ])
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST.productControls, {
+      maxConcurrent: 2,
+      maxDispatchesPerHour: 10,
+      maxDispatchesPerDay: 20,
+      maxReservedMicroUsdPerDay: 500_000,
+    })
+
+    const createSealedCanvasR5 = async (suffix: string) => {
+      return await setup.t.run(async (ctx) => {
+        const now = Date.now()
+        const thread = (await ctx.db.get(activity.threadId))!
+        const act = (await ctx.db.get(activity.activityDocumentId))!
+        await ctx.db.patch(setup.ids.contentId, {
+          inputDigest: `sha256:${'a'.repeat(64)}`,
+          generatorVersion: 'learn-v2.session-content.v1',
+        })
+        const supports = await ctx.db.query('learnClaimSupports').collect()
+        const contractDigest = await privacyDigest(assessment)
+        const promptDigest = await privacyDigest('Apply the evidence to a novel case.')
+        const supportDigest = await privacyDigest(supports)
+        const caseId = await ctx.db.insert('learnAssessmentCases', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: now,
+          caseKey: `sealed-canvas-r5-case-${suffix}`,
+          scenarioFingerprint: `sha256:${'a'.repeat(64)}`,
+          solutionFingerprint: `sha256:${'b'.repeat(64)}`,
+          identityPolicyVersion: 'learn-v2.case-identity.v1',
+          usageClass: 'unknown',
+        })
+        const contextPins = {
+          kind: 'session' as const,
+          studyPlanId: setup.ids.planId,
+          studyPlanRevisionId: setup.ids.planRevisionId,
+          planRevision: 1,
+          planRecordRevision: 5,
+          studySessionId: setup.ids.sessionId,
+          sessionRevision: 7,
+          sessionContentId: setup.ids.contentId,
+          contentRevision: 11,
+          contentInputDigest: `sha256:${'a'.repeat(64)}`,
+          generatorVersion: 'learn-v2.session-content.v1',
+          canvas: {
+            threadId: thread._id,
+            threadRevision: thread.revision,
+            activityId: act._id,
+            activityRevision: act.planRevision,
+            planVersion: 'learn-adaptive.canvas-plan.v1',
+            replayVersion: 'learn-adaptive.canvas-replay.v1',
+            rendererVersion: 'learn-adaptive.canvas-renderer.v1',
+            evaluationVersion: act.evaluationContract.version,
+            pilotConfigurationVersion: manifestVersion,
+          },
+        }
+        const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: now,
+          scopeKind: 'v2',
+          learningVoidId: setup.ids.voidId,
+          blueprintRevisionId: setup.ids.blueprintIdRevision,
+          objectiveId: setup.ids.objectiveId,
+          blueprintRecordRevision: 3,
+          assessmentContractVersion: 'learn-v2.assessment.v1',
+          assessmentContractDigest: contractDigest,
+          depth: 'working',
+          contextPins,
+          evidenceStatus: 'available',
+          delayedCheckId: `sealed-canvas-r5-check-${suffix}`,
+          purpose: { kind: 'independent_application' },
+          assessmentPins: {
+            kind: 'session_application',
+            caseId,
+            promptDigest,
+            rubricVersion: 'learn-v2.assessment.v1',
+            rubricDigest: contractDigest,
+            supportManifestDigest: supportDigest,
+          },
+          scoringBinding: sealedR5!.binding,
+          phase: 'submitted_sealed',
+          revision: 2,
+          eligibilityPolicyVersion: 'learn-v2.session-application.v1',
+          operationalEligibility: 'eligible',
+          openAt: now - 1000,
+          closeAt: now + 600_000,
+          checkSequence: 0,
+          originalSlot: true,
+        })
+        const grantId = await ctx.db.insert('learnAssessmentExposures', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: now,
+          caseId,
+          assessmentOpportunityId: oppId,
+          learningVoidId: setup.ids.voidId,
+          blueprintRevisionId: setup.ids.blueprintIdRevision,
+          objectiveId: setup.ids.objectiveId,
+          studySessionId: setup.ids.sessionId,
+          purpose: 'practice',
+          status: 'granted',
+          projectionDigest: promptDigest,
+          deliveryReceiptHash: promptDigest,
+          serverTime: now,
+          policyVersion: 'learn-v2.assessment-disclosure.v1',
+          provenanceVersion: 'learn-v2.assessment-disclosure.v1',
+        })
+        const payload = { kind: 'text' as const, text: `Canvas sealed response ${suffix}` }
+        const payloadDigest = await privacyDigest(payload)
+        const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: now,
+          learningVoidId: setup.ids.voidId,
+          idempotencyKeyHash: `sha256:${suffix.padEnd(64, 'c').slice(0, 64)}`,
+          requestDigest: payloadDigest,
+          commandVersion: 'learn-v2.responses.v1',
+          target: { assessmentOpportunityId: oppId },
+          result: { kind: 'rejected', reasonCode: 'placeholder' },
+          expiresAt: now + 60_000,
+        })
+        const subId = await ctx.db.insert('learnResponses', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: now,
+          scopeKind: 'v2',
+          learningVoidId: setup.ids.voidId,
+          blueprintRevisionId: setup.ids.blueprintIdRevision,
+          objectiveId: setup.ids.objectiveId,
+          blueprintRecordRevision: 3,
+          assessmentContractVersion: 'learn-v2.assessment.v1',
+          assessmentContractDigest: contractDigest,
+          depth: 'working',
+          contextPins,
+          evidenceStatus: 'available',
+          assessmentOpportunityId: oppId,
+          assessmentPins: {
+            kind: 'session_application',
+            caseId,
+            promptDigest,
+            rubricVersion: 'learn-v2.assessment.v1',
+            rubricDigest: contractDigest,
+            supportManifestDigest: supportDigest,
+          },
+          scoringBinding: sealedR5!.binding,
+          deliveryGrantId: grantId,
+          acceptedAt: now,
+          payloadDigest,
+          confidence: 4,
+          assistanceSnapshot: {
+            policyVersion: 'learn-v2.assistance.v1',
+            state: 'unassisted',
+            assistanceRevision: 0,
+            substantiveHintUsedAt: null,
+            answerRevealedAt: null,
+            priorExposure: 'prospectively_unexposed',
+            outsideHelp: 'not_reported',
+            pasteObserved: false,
+            focusLossObserved: false,
+            instrumentationVersion: 'learn-v2.instrumentation.v1',
+            instrumentationProvenance: 'server_default',
+          },
+          validitySnapshot: {
+            policyVersion: 'learn-v2.validity.v1',
+            status: 'valid',
+            measurementEligible: true,
+            masteryEligible: true,
+            exclusionReasons: [],
+          },
+          bodyAvailability: 'available',
+          currentEligibility: 'eligible',
+          responseContractVersion: 'learn-v2.responses.v1',
+          disclosurePolicyVersion: 'learn-v2.assessment-disclosure.v1',
+          receiptId,
+          responseContextVersion: 'learn-v2.response-context.v1',
+          flow: 'canvas',
+          measurementContext: { status: 'not_enrolled' },
+          masteryAtAcceptance: {
+            performanceTimezone: 'America/Toronto',
+            opportunityRevision: 2,
+            state: 'unseen',
+            recordRevision: 0,
+            firstIndependentLocalDate: null,
+            firstIndependentTimezone: null,
+          },
+        })
+        await ctx.db.insert('learnResponseBodies', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: now,
+          learningVoidId: setup.ids.voidId,
+          submissionId: subId,
+          payload,
+          payloadBytes: new TextEncoder().encode(JSON.stringify(payload)).byteLength,
+          payloadDigest,
+        })
+        await ctx.db.insert('learnResponseEvidenceLinks', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: now,
+          submissionId: subId,
+          aggregate: { learningVoidId: setup.ids.voidId },
+          learningVoidId: setup.ids.voidId,
+          evidenceStatus: 'available',
+          dependency: {
+            kind: 'snapshot',
+            sourceSnapshotId: setup.ids.sourceId,
+            sourceSnapshotRevision: 1,
+            sourceRecordRevision: 1,
+            supportManifestDigest: supportDigest,
+          },
+        })
+        const jobId = await ctx.db.insert('learnJobs', {
+          userId: OWNER.tokenIdentifier,
+          learningVoidId: setup.ids.voidId,
+          blueprintRevisionId: setup.ids.blueprintIdRevision,
+          studyPlanRevisionId: setup.ids.planRevisionId,
+          studySessionId: setup.ids.sessionId,
+          assessmentOpportunityId: oppId,
+          submissionId: subId,
+          scoringBinding: sealedR5!.binding,
+          type: 'sealed_response_scoring',
+          status: 'queued',
+          revision: 1,
+          idempotencyKey: `sealed-canvas-r5-job:${subId}`,
+          requestFingerprint: payloadDigest,
+          attempts: 0,
+          createdAt: now,
+          updatedAt: now,
+        })
+        await ctx.db.patch(oppId, { submissionId: subId, scoringJobId: jobId, deliveryGrantId: grantId })
+        return { submissionId: subId, opportunityId: oppId, jobId }
+      })
+    }
+
+    // (a) Mid-flight R5 disable after registerSealedMasteryScoring: r5_scorer_disabled receipt settles cleanly to queued with ambiguous=false!
+    const caseA = await createSealedCanvasR5('rollback-a')
+    const resA = await setup.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: caseA.submissionId,
+    })
+    if (resA.kind !== 'acquired') throw new Error('expected acquired')
+    const inputA = await setup.owner.query(internal.learnV2Mastery.getSealedMasteryScoringInput, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: caseA.submissionId,
+    })
+    const { service: svcA, prepared: prepA } = await prepareSavedLearnModelScoring(inputA, {
+      dispatchedAt: Date.now(),
+      dispatchOrdinal: 1,
+      leaseIdentityHash: await privacyDigest(resA.leaseToken),
+    })
+    const execIdA = await setup.owner.mutation(internal.learnV2Mastery.registerSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: caseA.submissionId,
+      receiptJson: JSON.stringify(prepA.receipt),
+    })
+    // Flip R5 certification OFF mid-flight!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+    const disabledResult = await svcA.dispatch(prepA)
+    expect(disabledResult.receipt.integrityResult).toBe('r5_scorer_disabled')
+    const verifiedA = await setup.owner.mutation(internal.learnV2Mastery.recordMasteryScoringReceipt, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      executionId: execIdA,
+      resultJson: JSON.stringify(disabledResult),
+    })
+    expect(verifiedA).toBe(false)
+    const [jobA, oppA, budgetsA] = await setup.t.run(async ctx => ([
+      await ctx.db.get(caseA.jobId),
+      await ctx.db.get(caseA.opportunityId),
+      await ctx.db.query('learnAdaptiveProviderBudgets').collect(),
+    ]))
+    expect(jobA?.status).toBe('queued')
+    expect(jobA?.terminalReason).toBe('r5_scorer_disabled')
+    expect(oppA?.phase).toBe('retryable_failure')
+    const guardrailA = budgetsA.find(b => b.scope === 'guardrail')
+    expect(guardrailA?.outstanding).toBe(0)
+    expect(guardrailA?.ambiguousOutcomes).toBe(0)
+
+    // (b) Mid-flight R5 disable during failSealedMasteryScoring (before register, when job has no pinned R5 models yet) does NOT crash!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+    const caseB = await createSealedCanvasR5('rollback-b')
+    const resB = await setup.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: caseB.submissionId,
+    })
+    if (resB.kind !== 'acquired') throw new Error('expected acquired')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+    await expect(setup.owner.mutation(internal.learnV2Mastery.failSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: caseB.submissionId,
+      leaseToken: resB.leaseToken,
+    })).resolves.toBeNull()
+    expect((await setup.t.run(ctx => ctx.db.get(caseB.jobId)))?.status).toBe('queued')
+
+    // (c) Fresh admission while R5 is disabled still fails closed!
+    await expect(setup.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: caseB.submissionId,
+    })).rejects.toThrow(/Adaptive scoring admission unavailable/)
+
+    // (d) Committed sealed Canvas R5 score remains readable AFTER R5 flag is flipped back to false (Learn Standard #2)!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+    const caseC = await createSealedCanvasR5('committed-c')
+    const passJson = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }],
+      misconceptionTags: [],
+    })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      return new Response(JSON.stringify({
+        id: `canvas-commit-c-${body.model}`,
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: passJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.0001 },
+        openrouter_metadata: {
+          requested: body.model,
+          strategy: 'direct',
+          attempt: 1,
+          endpoints: { available: [{ provider: 'DeepInfra', model: body.model, selected: true }] },
+          pipeline: [],
+        },
+      }), { status: 200 })
+    })
+    try {
+      const scoredC = await setup.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: 'learn-v2.public-api.v1',
+        submissionId: caseC.submissionId,
+        idempotencyKey: 'canvas-r5-commit-c',
+      })
+      expect(scoredC).toMatchObject({ status: 'scored', result: { scorePercent: 100 } })
+
+      // Flip R5 OFF and read back the committed score cleanly!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      const readAfterRollback = await setup.owner.query(internal.learnV2Mastery.getMasterySubmissionScoringState, {
+        version: 'learn-v2.public-api.v1',
+        submissionId: caseC.submissionId,
+        idempotencyKey: 'canvas-r5-read-after-rollback',
+      })
+      expect(readAfterRollback).toMatchObject({ status: 'scored', result: { scorePercent: 100 } })
+
+      // (e) Stage B R2 Finding #1 & #2: an already-dispatched in-flight sealed R5 call settles via
+      //     recordMasteryScoringReceipt AFTER R5 toggles off, and a subsequent retry via
+      //     beginSealedMasteryScoring / scoreMasterySubmission returns { kind: 'receipt' } and commits cleanly!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+      const caseD = await createSealedCanvasR5('inflight-settle-and-retry-d')
+      const resD = await setup.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId: caseD.submissionId,
+      })
+      if (resD.kind !== 'acquired') throw new Error('expected acquired')
+      const inputD = await setup.owner.query(internal.learnV2Mastery.getSealedMasteryScoringInput, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId: caseD.submissionId,
+      })
+      const { service: svcD, prepared: prepD } = await prepareSavedLearnModelScoring(inputD, {
+        dispatchedAt: Date.now(),
+        dispatchOrdinal: 1,
+        leaseIdentityHash: await privacyDigest(resD.leaseToken),
+      })
+      const execIdD = await setup.owner.mutation(internal.learnV2Mastery.registerSealedMasteryScoring, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId: caseD.submissionId,
+        receiptJson: JSON.stringify(prepD.receipt),
+      })
+      const dispatchResultD = await svcD.dispatch(prepD)
+      expect(dispatchResultD.receipt.outcome).toBe('validated')
+
+      // Flip BOTH R5 flags OFF after provider dispatch completed, BEFORE recordMasteryScoringReceipt!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+
+      // Tampering with pinned job R5 fields must still fail closed even during rollback settlement.
+      await setup.t.run(ctx => ctx.db.patch(caseD.jobId, { providerGuardModel: undefined }))
+      await expect(setup.owner.mutation(internal.learnV2Mastery.recordMasteryScoringReceipt, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        executionId: execIdD,
+        resultJson: JSON.stringify(dispatchResultD),
+      })).rejects.toThrow(/Learn bound scorer configuration unavailable/)
+      await setup.t.run(ctx => ctx.db.patch(caseD.jobId, { providerGuardModel: 'deepseek/deepseek-v3.2' }))
+
+      // Valid in-flight result verifies against pinned job fields and saves cleanly while R5 is OFF!
+      const verifiedD = await setup.owner.mutation(internal.learnV2Mastery.recordMasteryScoringReceipt, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        executionId: execIdD,
+        resultJson: JSON.stringify(dispatchResultD),
+      })
+      expect(verifiedD).toBe(true)
+
+      // Retry via beginSealedMasteryScoring returns { kind: 'receipt', executionId } while R5 is OFF!
+      const retryReserveD = await setup.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId: caseD.submissionId,
+      })
+      expect(retryReserveD).toEqual({ kind: 'receipt', executionId: execIdD })
+
+      // Retry via scoreMasterySubmission commits the validated receipt and releases holds while R5 is OFF!
+      const retryScoredD = await setup.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: 'learn-v2.public-api.v1',
+        submissionId: caseD.submissionId,
+        idempotencyKey: 'canvas-r5-retry-commit-after-rollback-d',
+      })
+      expect(retryScoredD).toMatchObject({ status: 'scored', result: { scorePercent: 100 } })
+      const [jobD, oppD, budgetsD] = await setup.t.run(async ctx => ([
+        await ctx.db.get(caseD.jobId),
+        await ctx.db.get(caseD.opportunityId),
+        await ctx.db.query('learnAdaptiveProviderBudgets').collect(),
+      ]))
+      expect(jobD?.status).toBe('succeeded')
+      expect(oppD?.phase).toBe('scored_pass')
+      expect(budgetsD.find(b => b.scope === 'guardrail')?.outstanding).toBe(0)
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  test('preserves capability-off getMasteryScoringInput zero learnJobs read parity while pinning scoringJobId across mid-flight flag flips (#838 P2 #1)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+
+    const passJson = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }],
+      misconceptionTags: [],
+    })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      return new Response(JSON.stringify({
+        id: `parity-gen-${body.model}`,
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: passJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      }), { status: 200 })
+    })
+    try {
+      // 1. Capabilities OFF on ordinary non-open-weight content: beginMasteryScoring omits pinJobForInput and
+      // submitMasteryAttemptForOwner omits scoringJobId -> 0 learnJobs.by_id reads inside getMasteryScoringInput.
+      const offSetup = await fixture()
+      await offSetup.t.run(ctx => ctx.db.patch(offSetup.ids.contentId, { providerModel: 'openai/gpt-4o-mini' }))
+      const { scorerVerdict: _ov, tokenIdentifier: _ot, ...offPublic } = offSetup.args('p2-off-mode-read-parity', 100)
+      let acquiredResult: Record<string, unknown> | undefined
+      let capturedInputArgs: Record<string, unknown> | undefined
+      const offCtx = {
+        runQuery: async (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => {
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.getMasteryScoringInput)) {
+            capturedInputArgs = qArgs
+          }
+          return await offSetup.t.query(ref, qArgs)
+        },
+        runMutation: async (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => {
+          const out = await offSetup.t.mutation(ref, mArgs)
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.beginMasteryScoring)) {
+            acquiredResult = out as Record<string, unknown>
+          }
+          return out
+        },
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0]
+      const offResult = await submitMasteryAttemptForOwner(offCtx, OWNER.tokenIdentifier, offPublic)
+      expect(offResult).toMatchObject({ status: 'completed', scorePercent: 100, state: 'independent' })
+      expect(acquiredResult).toBeDefined()
+      expect('pinJobForInput' in (acquiredResult ?? {})).toBe(false)
+      expect(capturedInputArgs).toBeDefined()
+      expect('scoringJobId' in (capturedInputArgs ?? {})).toBe(false)
+
+      // 2. Mid-flight routing true -> false between beginMasteryScoring and getMasteryScoringInput:
+      // beginMasteryScoring returns pinJobForInput: true so submitMasteryAttemptForOwner passes scoringJobId
+      // and preserves the job's pinned approved baseline model (never reverting to unallowlisted content.providerModel).
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
+      const tfSetup = await fixture()
+      await tfSetup.t.run(ctx => ctx.db.patch(tfSetup.ids.contentId, { providerModel: 'meta-llama/llama-3.1-70b-instruct' }))
+      const { scorerVerdict: _tfv, tokenIdentifier: _tft, ...tfPublic } = tfSetup.args('p2-midflight-true-to-false', 100)
+      let tfInputArgs: Record<string, unknown> | undefined
+      const tfModels: string[] = []
+      fetchMock.mockImplementationOnce(async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { model: string }
+        tfModels.push(body.model)
+        return new Response(JSON.stringify({
+          id: `tf-gen-${body.model}`,
+          model: body.model,
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: passJson } }],
+          usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+        }), { status: 200 })
+      })
+      const tfCtx = {
+        runQuery: async (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => {
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.getMasteryScoringInput)) {
+            tfInputArgs = qArgs
+          }
+          return await tfSetup.t.query(ref, qArgs)
+        },
+        runMutation: async (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => {
+          const out = await tfSetup.t.mutation(ref, mArgs)
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.beginMasteryScoring)) {
+            expect((out as Record<string, unknown>).pinJobForInput).toBe(true)
+            vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+          }
+          return out
+        },
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0]
+      const tfRes = await submitMasteryAttemptForOwner(tfCtx, OWNER.tokenIdentifier, tfPublic)
+      expect(tfRes).toMatchObject({ status: 'completed', scorePercent: 100, state: 'independent' })
+      expect(tfInputArgs?.scoringJobId).toBeTruthy()
+      expect(tfModels).toEqual(['openai/gpt-4o-mini'])
+
+      // 3. Mid-flight routing false -> true between beginMasteryScoring and getMasteryScoringInput:
+      // submitMasteryAttemptForOwner sees live routing enabled, passes scoringJobId, and fails closed with 0 fetch calls.
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      const ftSetup = await fixture()
+      await ftSetup.t.run(ctx => ctx.db.patch(ftSetup.ids.contentId, { providerModel: 'meta-llama/llama-3.1-70b-instruct' }))
+      const { scorerVerdict: _ftv, tokenIdentifier: _ftt, ...ftPublic } = ftSetup.args('p2-midflight-false-to-true', 100)
+      let ftInputArgs: Record<string, unknown> | undefined
+      fetchMock.mockClear()
+      const ftCtx = {
+        runQuery: async (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => {
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.getMasteryScoringInput)) {
+            ftInputArgs = qArgs
+          }
+          return await ftSetup.t.query(ref, qArgs)
+        },
+        runMutation: async (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => {
+          const out = await ftSetup.t.mutation(ref, mArgs)
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.beginMasteryScoring)) {
+            expect('pinJobForInput' in (out as Record<string, unknown>)).toBe(false)
+            vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+          }
+          return out
+        },
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0]
+      await expect(submitMasteryAttemptForOwner(ftCtx, OWNER.tokenIdentifier, ftPublic))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(ftInputArgs?.scoringJobId).toBeTruthy()
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      // 4. Mid-flight R5 certified true -> false between beginMasteryScoring and getMasteryScoringInput:
+      // beginMasteryScoring pins pinJobForInput: true -> getMasteryScoringInput reads the R5 job and fails closed.
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+      const r5FlipSetup = await fixture()
+      const { scorerVerdict: _rfv, tokenIdentifier: _rft, ...rfPublic } = r5FlipSetup.args('p2-midflight-r5-true-to-false', 100)
+      let rfInputArgs: Record<string, unknown> | undefined
+      const rfCtx = {
+        runQuery: async (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => {
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.getMasteryScoringInput)) {
+            rfInputArgs = qArgs
+          }
+          return await r5FlipSetup.t.query(ref, qArgs)
+        },
+        runMutation: async (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => {
+          const out = await r5FlipSetup.t.mutation(ref, mArgs)
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.beginMasteryScoring)) {
+            expect((out as Record<string, unknown>).pinJobForInput).toBe(true)
+            vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+          }
+          return out
+        },
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0]
+      await expect(submitMasteryAttemptForOwner(rfCtx, OWNER.tokenIdentifier, rfPublic))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(rfInputArgs?.scoringJobId).toBeTruthy()
+      expect(fetchMock).not.toHaveBeenCalled()
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  test('commits validated sealed Canvas R5 execution when R5 disables mid-flight and preserves lease on failSealedMasteryScoring (#838 P2 #2)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+    capabilities.responses = true
+    capabilities.scoring = true
+
+    const { sealOpenWeightR5ScorerConfiguration } = await import('../server/utils/learn-open-weight-scorer')
+    const { prepareSavedLearnModelScoring } = await import('./lib/learnV2MeasurementScoring')
+    const { privacyDigest } = await import('./lib/learnV2ResponsePrivacy')
+    const sealedR5 = await sealOpenWeightR5ScorerConfiguration()
+    expect(sealedR5).not.toBeNull()
+
+    const setup = await fixture()
+    const activity = await addAdaptiveActivity(setup, 'sealed-canvas-r5-validated-commit')
+    await setup.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+    await configureSyntheticPilot([OWNER], masteryTestSignal)
+    const manifestVersion = process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST!
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST.modelPolicies, [
+      { model: 'qwen/qwen3-32b', inputUsdPerMillionTokens: 0.35, outputUsdPerMillionTokens: 0.8 },
+      { model: 'deepseek/deepseek-v3.2', inputUsdPerMillionTokens: 0.4, outputUsdPerMillionTokens: 1.0 },
+    ])
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST.productControls, {
+      maxConcurrent: 2,
+      maxDispatchesPerHour: 10,
+      maxDispatchesPerDay: 20,
+      maxReservedMicroUsdPerDay: 500_000,
+    })
+
+    const { submissionId, opportunityId, jobId } = await setup.t.run(async (ctx) => {
+      const now = Date.now()
+      const thread = (await ctx.db.get(activity.threadId))!
+      const act = (await ctx.db.get(activity.activityDocumentId))!
+      await ctx.db.patch(setup.ids.contentId, {
+        inputDigest: `sha256:${'a'.repeat(64)}`,
+        generatorVersion: 'learn-v2.session-content.v1',
+      })
+      const supports = await ctx.db.query('learnClaimSupports').collect()
+      const contractDigest = await privacyDigest(assessment)
+      const promptDigest = await privacyDigest('Apply the evidence to a novel case.')
+      const supportDigest = await privacyDigest(supports)
+      const caseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        caseKey: 'sealed-canvas-r5-validated-commit-case',
+        scenarioFingerprint: `sha256:${'a'.repeat(64)}`,
+        solutionFingerprint: `sha256:${'b'.repeat(64)}`,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+      const contextPins = {
+        kind: 'session' as const,
+        studyPlanId: setup.ids.planId,
+        studyPlanRevisionId: setup.ids.planRevisionId,
+        planRevision: 1,
+        planRecordRevision: 5,
+        studySessionId: setup.ids.sessionId,
+        sessionRevision: 7,
+        sessionContentId: setup.ids.contentId,
+        contentRevision: 11,
+        contentInputDigest: `sha256:${'a'.repeat(64)}`,
+        generatorVersion: 'learn-v2.session-content.v1',
+        canvas: {
+          threadId: thread._id,
+          threadRevision: thread.revision,
+          activityId: act._id,
+          activityRevision: act.planRevision,
+          planVersion: 'learn-adaptive.canvas-plan.v1',
+          replayVersion: 'learn-adaptive.canvas-replay.v1',
+          rendererVersion: 'learn-adaptive.canvas-renderer.v1',
+          evaluationVersion: act.evaluationContract.version,
+          pilotConfigurationVersion: manifestVersion,
+        },
+      }
+      const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId: setup.ids.voidId,
+        blueprintRevisionId: setup.ids.blueprintIdRevision,
+        objectiveId: setup.ids.objectiveId,
+        blueprintRecordRevision: 3,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins,
+        evidenceStatus: 'available',
+        delayedCheckId: 'sealed-canvas-r5-validated-commit-check',
+        purpose: { kind: 'independent_application' },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId,
+          promptDigest,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: contractDigest,
+          supportManifestDigest: supportDigest,
+        },
+        scoringBinding: sealedR5!.binding,
+        phase: 'submitted_sealed',
+        revision: 2,
+        eligibilityPolicyVersion: 'learn-v2.session-application.v1',
+        operationalEligibility: 'eligible',
+        openAt: now - 1000,
+        closeAt: now + 600_000,
+        checkSequence: 0,
+        originalSlot: true,
+      })
+      const grantId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        caseId,
+        assessmentOpportunityId: oppId,
+        learningVoidId: setup.ids.voidId,
+        blueprintRevisionId: setup.ids.blueprintIdRevision,
+        objectiveId: setup.ids.objectiveId,
+        studySessionId: setup.ids.sessionId,
+        purpose: 'practice',
+        status: 'granted',
+        projectionDigest: promptDigest,
+        deliveryReceiptHash: promptDigest,
+        serverTime: now,
+        policyVersion: 'learn-v2.assessment-disclosure.v1',
+        provenanceVersion: 'learn-v2.assessment-disclosure.v1',
+      })
+      const payload = { kind: 'text' as const, text: 'Validated Canvas R5 response before disable.' }
+      const payloadDigest = await privacyDigest(payload)
+      const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        learningVoidId: setup.ids.voidId,
+        idempotencyKeyHash: `sha256:${'e'.repeat(64)}`,
+        requestDigest: payloadDigest,
+        commandVersion: 'learn-v2.responses.v1',
+        target: { assessmentOpportunityId: oppId },
+        result: { kind: 'rejected', reasonCode: 'placeholder' },
+        expiresAt: now + 60_000,
+      })
+      const subId = await ctx.db.insert('learnResponses', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId: setup.ids.voidId,
+        blueprintRevisionId: setup.ids.blueprintIdRevision,
+        objectiveId: setup.ids.objectiveId,
+        blueprintRecordRevision: 3,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins,
+        evidenceStatus: 'available',
+        assessmentOpportunityId: oppId,
+        assessmentPins: {
+          kind: 'session_application',
+          caseId,
+          promptDigest,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: contractDigest,
+          supportManifestDigest: supportDigest,
+        },
+        scoringBinding: sealedR5!.binding,
+        deliveryGrantId: grantId,
+        acceptedAt: now,
+        payloadDigest,
+        confidence: 4,
+        assistanceSnapshot: {
+          policyVersion: 'learn-v2.assistance.v1',
+          state: 'unassisted',
+          assistanceRevision: 0,
+          substantiveHintUsedAt: null,
+          answerRevealedAt: null,
+          priorExposure: 'prospectively_unexposed',
+          outsideHelp: 'not_reported',
+          pasteObserved: false,
+          focusLossObserved: false,
+          instrumentationVersion: 'learn-v2.instrumentation.v1',
+          instrumentationProvenance: 'server_default',
+        },
+        validitySnapshot: {
+          policyVersion: 'learn-v2.validity.v1',
+          status: 'valid',
+          measurementEligible: true,
+          masteryEligible: true,
+          exclusionReasons: [],
+        },
+        bodyAvailability: 'available',
+        currentEligibility: 'eligible',
+        responseContractVersion: 'learn-v2.responses.v1',
+        disclosurePolicyVersion: 'learn-v2.assessment-disclosure.v1',
+        receiptId,
+        responseContextVersion: 'learn-v2.response-context.v1',
+        flow: 'canvas',
+        measurementContext: { status: 'not_enrolled' },
+        masteryAtAcceptance: {
+          performanceTimezone: 'America/Toronto',
+          opportunityRevision: 2,
+          state: 'unseen',
+          recordRevision: 0,
+          firstIndependentLocalDate: null,
+          firstIndependentTimezone: null,
+        },
+      })
+      await ctx.db.insert('learnResponseBodies', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        learningVoidId: setup.ids.voidId,
+        submissionId: subId,
+        payload,
+        payloadBytes: new TextEncoder().encode(JSON.stringify(payload)).byteLength,
+        payloadDigest,
+      })
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        submissionId: subId,
+        aggregate: { learningVoidId: setup.ids.voidId },
+        learningVoidId: setup.ids.voidId,
+        evidenceStatus: 'available',
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: setup.ids.sourceId,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: supportDigest,
+        },
+      })
+      const jId = await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: setup.ids.voidId,
+        blueprintRevisionId: setup.ids.blueprintIdRevision,
+        studyPlanRevisionId: setup.ids.planRevisionId,
+        studySessionId: setup.ids.sessionId,
+        assessmentOpportunityId: oppId,
+        submissionId: subId,
+        scoringBinding: sealedR5!.binding,
+        type: 'sealed_response_scoring',
+        status: 'queued',
+        revision: 1,
+        idempotencyKey: `sealed-canvas-r5-validated:${subId}`,
+        requestFingerprint: payloadDigest,
+        attempts: 0,
+        createdAt: now,
+        updatedAt: now,
+      })
+      await ctx.db.patch(oppId, { submissionId: subId, scoringJobId: jId, deliveryGrantId: grantId })
+      return { submissionId: subId, opportunityId: oppId, jobId: jId }
+    })
+
+    const passJson = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }],
+      misconceptionTags: [],
+    })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      return new Response(JSON.stringify({
+        id: `canvas-validated-disable-${body.model}`,
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: passJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.0001 },
+        openrouter_metadata: {
+          requested: body.model,
+          strategy: 'direct',
+          attempt: 1,
+          endpoints: { available: [{ provider: 'DeepInfra', model: body.model, selected: true }] },
+          pipeline: [],
+        },
+      }), { status: 200 })
+    })
+    try {
+      const lease = await setup.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId,
+      })
+      if (lease.kind !== 'acquired') throw new Error('expected acquired')
+      const input = await setup.owner.query(internal.learnV2Mastery.getSealedMasteryScoringInput, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId,
+      })
+      const { service, prepared } = await prepareSavedLearnModelScoring(input, {
+        dispatchedAt: Date.now(),
+        dispatchOrdinal: 1,
+        leaseIdentityHash: await privacyDigest(lease.leaseToken),
+      })
+      const executionId = await setup.owner.mutation(internal.learnV2Mastery.registerSealedMasteryScoring, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId,
+        receiptJson: JSON.stringify(prepared.receipt),
+      })
+      const dispatchResult = await service.dispatch(prepared)
+      const verified = await setup.owner.mutation(internal.learnV2Mastery.recordMasteryScoringReceipt, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        executionId,
+        resultJson: JSON.stringify(dispatchResult),
+      })
+      expect(verified).toBe(true)
+
+      // Flip R5 certification OFF right between recordMasteryScoringReceipt and commitSealedMasteryAttempt!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+
+      // 1. Calling failSealedMasteryScoring with an uncommitted validated execution is a safe no-op:
+      // lease stays intact, job remains running, opportunity is NOT reconciliation_required, budget is NOT ambiguous.
+      await setup.owner.mutation(internal.learnV2Mastery.failSealedMasteryScoring, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId,
+        leaseToken: lease.leaseToken,
+      })
+      const [jobAfterFail, oppAfterFail, budgetsAfterFail] = await setup.t.run(async ctx => ([
+        await ctx.db.get(jobId),
+        await ctx.db.get(opportunityId),
+        await ctx.db.query('learnAdaptiveProviderBudgets').collect(),
+      ]))
+      expect(jobAfterFail?.status).toBe('running')
+      expect(jobAfterFail?.leaseToken).toBe(lease.leaseToken)
+      expect(oppAfterFail?.phase).toBe('scoring_pending')
+      const guardrailAfterFail = budgetsAfterFail.find(b => b.scope === 'guardrail')
+      expect(guardrailAfterFail?.outstanding).toBe(2)
+      expect(guardrailAfterFail?.ambiguousOutcomes).toBe(0)
+
+      // 2. Fail-closed provenance check STILL rejects tampered/missing R5 fields even while R5 flag is OFF.
+      await setup.t.run(ctx => ctx.db.patch(executionId, { guardResponseId: undefined }))
+      await expect(setup.owner.mutation(internal.learnV2Mastery.commitSealedMasteryAttempt, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId,
+        executionId,
+      })).rejects.toThrow(/Learn verified receipt required/)
+      await setup.t.run(ctx => ctx.db.patch(executionId, { guardResponseId: 'canvas-validated-disable-deepseek/deepseek-v3.2' }))
+
+      // 3. Validated sealed Canvas R5 execution commits cleanly while R5 flag is OFF and releases concurrency holds!
+      const attemptId = await setup.owner.mutation(internal.learnV2Mastery.commitSealedMasteryAttempt, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId,
+        executionId,
+      })
+      const [attempt, jobAfterCommit, oppAfterCommit, budgetsAfterCommit] = await setup.t.run(async ctx => ([
+        await ctx.db.get(attemptId),
+        await ctx.db.get(jobId),
+        await ctx.db.get(opportunityId),
+        await ctx.db.query('learnAdaptiveProviderBudgets').collect(),
+      ]))
+      expect(attempt).toMatchObject({
+        serverScorePercent: 100,
+        masteryStateAfter: 'independent',
+        scorerVersion: 'learn-v2.open-weight-mastery-cascade.v1',
+        scorerEpoch: 'learn-v2.open-weight-r5-cascade.v1',
+        scorerModel: 'qwen/qwen3-32b',
+        scorerGuardModel: 'deepseek/deepseek-v3.2',
+        guardResponseId: 'canvas-validated-disable-deepseek/deepseek-v3.2',
+        allEssentialCriteriaMet: true,
+      })
+      expect(jobAfterCommit?.status).toBe('succeeded')
+      expect(oppAfterCommit?.phase).toBe('scored_pass')
+      expect(oppAfterCommit?.authoritativeAttemptId).toBe(attemptId)
+      const guardrailAfterCommit = budgetsAfterCommit.find(b => b.scope === 'guardrail')
+      expect(guardrailAfterCommit?.outstanding).toBe(0)
+      expect(guardrailAfterCommit?.ambiguousOutcomes).toBe(0)
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  test('covers mid-flight routing true->false pin preservation, bounded_rubric R5 recovery, provenance cleanup, compat gating, missing provenance fail-closed, and downward verdict tampering (R1a Findings 4, 5, 6, 7, 8, 9)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+
+    // --- Finding 4: mid-flight LEARN_OPEN_WEIGHT_ROUTING_ENABLED true -> false preserves pinned scoringJob.providerModel ---
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+    vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
+    const f4Setup = await fixture()
+    await f4Setup.t.run(ctx => ctx.db.patch(f4Setup.ids.contentId, {
+      providerModel: 'meta-llama/llama-3.1-70b-instruct',
+    }))
+    const { scorerVerdict: _f4v, ...f4Req } = f4Setup.args('r1a-finding4-routing-flip', 100)
+    const f4Lease = await f4Setup.t.mutation(internal.learnV2Mastery.beginMasteryScoring, f4Req)
+    if (f4Lease.kind !== 'acquired') throw new Error('expected acquired lease')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    const f4Input = await f4Setup.t.query(internal.learnV2Mastery.getMasteryScoringInput, {
+      ...f4Req,
+      scoringJobId: f4Lease.jobId,
+    })
+    expect(f4Input).toMatchObject({ kind: 'score', model: 'openai/gpt-4o-mini' })
+
+    // --- Finding 9: reject downward AND upward verdict flag tampering on R5 commits ---
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+    const f9Setup = await fixture()
+    const f9Command = f9Setup.args('r1a-finding9-downward-tamper', 100)
+    const { scorerVerdict: _f9v, ...f9Req } = f9Command
+    const f9Lease = await f9Setup.t.mutation(internal.learnV2Mastery.beginMasteryScoring, f9Req)
+    if (f9Lease.kind !== 'acquired') throw new Error('expected acquired lease')
+    const f9Input = await f9Setup.t.query(internal.learnV2Mastery.getMasteryScoringInput, {
+      ...f9Req,
+      scoringJobId: f9Lease.jobId,
+    })
+    if (f9Input.kind !== 'score') throw new Error('expected scoring input')
+    await f9Setup.t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: f9Lease.jobId,
+      leaseToken: f9Lease.leaseToken,
+    })
+    await expect(f9Setup.t.mutation(legacyMasteryAttempt, {
+      ...f9Command,
+      scorerVerdict: {
+        ...f9Command.scorerVerdict,
+        scorerVersion: 'learn-v2.open-weight-mastery-cascade.v1',
+        scorerEpoch: 'learn-v2.open-weight-r5-cascade.v1',
+        allEssentialCriteriaMet: false,
+        passed: true,
+      },
+      scoringJobId: f9Lease.jobId,
+      scoringLeaseToken: f9Lease.leaseToken,
+      providerResponseId: 'f9-primary',
+      guardResponseId: 'f9-guard',
+      scoredSourceSnapshotIds: f9Input.sourceSnapshotIds,
+      scoredContentRevisionPins: f9Input.contentRevisionPins,
+    })).rejects.toThrow(/Server scorer verdict is invalid/)
+
+    await expect(f9Setup.t.mutation(legacyMasteryAttempt, {
+      ...f9Command,
+      scorerVerdict: {
+        ...f9Command.scorerVerdict,
+        scorerVersion: 'learn-v2.open-weight-mastery-cascade.v1',
+        scorerEpoch: 'learn-v2.open-weight-r5-cascade.v1',
+        allEssentialCriteriaMet: true,
+        passed: false,
+      },
+      scoringJobId: f9Lease.jobId,
+      scoringLeaseToken: f9Lease.leaseToken,
+      providerResponseId: 'f9-primary',
+      guardResponseId: 'f9-guard',
+      scoredSourceSnapshotIds: f9Input.sourceSnapshotIds,
+      scoredContentRevisionPins: f9Input.contentRevisionPins,
+    })).rejects.toThrow(/Server scorer verdict is invalid/)
+
+    // --- Finding 6 (legacy retry cleanup): stale responseIds cleared on re-lease & absent tieBreakerResponseId cleared on success ---
+    await f9Setup.t.run(ctx => ctx.db.patch(f9Lease.jobId, {
+      status: 'queued',
+      leaseToken: undefined,
+      leaseExpiresAt: undefined,
+      providerResponseId: 'stale-primary-id',
+      guardResponseId: 'stale-guard-id',
+      tieBreakerResponseId: 'stale-tb-id',
+    }))
+    const f6RetryLease = await f9Setup.t.mutation(internal.learnV2Mastery.beginMasteryScoring, f9Req)
+    if (f6RetryLease.kind !== 'acquired') throw new Error('expected re-leased job')
+    const f6ReleasedJob = await f9Setup.t.run(ctx => ctx.db.get(f6RetryLease.jobId))
+    expect(f6ReleasedJob?.providerResponseId).toBeUndefined()
+    expect(f6ReleasedJob?.guardResponseId).toBeUndefined()
+    expect(f6ReleasedJob?.tieBreakerResponseId).toBeUndefined()
+
+    // --- Finding 6 (sealed tie-breaker NOT pre-written on execution) & Finding 8 (missing execution provenance fails closed) ---
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL', 'openai/gpt-4o-mini')
+    capabilities.responses = true
+    capabilities.scoring = true
+    const { sealOpenWeightR5ScorerConfiguration } = await import('../server/utils/learn-open-weight-scorer')
+    const { prepareSavedLearnModelScoring } = await import('./lib/learnV2MeasurementScoring')
+    const { privacyDigest } = await import('./lib/learnV2ResponsePrivacy')
+    const sealedWithTb = await sealOpenWeightR5ScorerConfiguration()
+    expect(sealedWithTb?.pair.tieBreakerModel).toBe('openai/gpt-4o-mini')
+
+    const f6Setup = await fixture()
+    const { submissionId: f6SubId, jobId: f6JobId } = await f6Setup.t.run(async (ctx) => {
+      const now = Date.now()
+      await ctx.db.patch(f6Setup.ids.contentId, {
+        inputDigest: `sha256:${'a'.repeat(64)}`,
+        generatorVersion: 'learn-v2.session-content.v1',
+      })
+      const supports = await ctx.db.query('learnClaimSupports').collect()
+      const contractDigest = await privacyDigest(assessment)
+      const promptDigest = await privacyDigest('Apply the evidence to a novel case.')
+      const supportDigest = await privacyDigest(supports)
+      const caseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        caseKey: 'sealed-r5-f6-case',
+        scenarioFingerprint: `sha256:${'a'.repeat(64)}`,
+        solutionFingerprint: `sha256:${'b'.repeat(64)}`,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+      const contextPins = {
+        kind: 'session' as const,
+        studyPlanId: f6Setup.ids.planId,
+        studyPlanRevisionId: f6Setup.ids.planRevisionId,
+        planRevision: 1,
+        planRecordRevision: 5,
+        studySessionId: f6Setup.ids.sessionId,
+        sessionRevision: 7,
+        sessionContentId: f6Setup.ids.contentId,
+        contentRevision: 11,
+        contentInputDigest: `sha256:${'a'.repeat(64)}`,
+        generatorVersion: 'learn-v2.session-content.v1',
+      }
+      const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId: f6Setup.ids.voidId,
+        blueprintRevisionId: f6Setup.ids.blueprintIdRevision,
+        objectiveId: f6Setup.ids.objectiveId,
+        blueprintRecordRevision: 3,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins,
+        evidenceStatus: 'available',
+        delayedCheckId: 'sealed-r5-f6-check',
+        purpose: { kind: 'independent_application' },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId,
+          promptDigest,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: contractDigest,
+          supportManifestDigest: supportDigest,
+        },
+        scoringBinding: sealedWithTb!.binding,
+        phase: 'submitted_sealed',
+        revision: 2,
+        eligibilityPolicyVersion: 'learn-v2.session-application.v1',
+        operationalEligibility: 'eligible',
+        openAt: now - 1000,
+        closeAt: now + 600_000,
+        checkSequence: 0,
+        originalSlot: true,
+      })
+      const grantId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        caseId,
+        assessmentOpportunityId: oppId,
+        learningVoidId: f6Setup.ids.voidId,
+        blueprintRevisionId: f6Setup.ids.blueprintIdRevision,
+        objectiveId: f6Setup.ids.objectiveId,
+        studySessionId: f6Setup.ids.sessionId,
+        purpose: 'practice',
+        status: 'granted',
+        projectionDigest: promptDigest,
+        deliveryReceiptHash: promptDigest,
+        serverTime: now,
+        policyVersion: 'learn-v2.assessment-disclosure.v1',
+        provenanceVersion: 'learn-v2.assessment-disclosure.v1',
+      })
+      const payload = { kind: 'text' as const, text: 'F6/F8 sealed response' }
+      const payloadDigest = await privacyDigest(payload)
+      const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        learningVoidId: f6Setup.ids.voidId,
+        idempotencyKeyHash: `sha256:${'d'.repeat(64)}`,
+        requestDigest: payloadDigest,
+        commandVersion: 'learn-v2.responses.v1',
+        target: { assessmentOpportunityId: oppId },
+        result: { kind: 'rejected', reasonCode: 'placeholder' },
+        expiresAt: now + 60_000,
+      })
+      const subId = await ctx.db.insert('learnResponses', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId: f6Setup.ids.voidId,
+        blueprintRevisionId: f6Setup.ids.blueprintIdRevision,
+        objectiveId: f6Setup.ids.objectiveId,
+        blueprintRecordRevision: 3,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins,
+        evidenceStatus: 'available',
+        assessmentOpportunityId: oppId,
+        assessmentPins: {
+          kind: 'session_application',
+          caseId,
+          promptDigest,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: contractDigest,
+          supportManifestDigest: supportDigest,
+        },
+        scoringBinding: sealedWithTb!.binding,
+        deliveryGrantId: grantId,
+        acceptedAt: now,
+        payloadDigest,
+        confidence: 4,
+        assistanceSnapshot: {
+          policyVersion: 'learn-v2.assistance.v1',
+          state: 'unassisted',
+          assistanceRevision: 0,
+          substantiveHintUsedAt: null,
+          answerRevealedAt: null,
+          priorExposure: 'prospectively_unexposed',
+          outsideHelp: 'not_reported',
+          pasteObserved: false,
+          focusLossObserved: false,
+          instrumentationVersion: 'learn-v2.instrumentation.v1',
+          instrumentationProvenance: 'server_default',
+        },
+        validitySnapshot: {
+          policyVersion: 'learn-v2.validity.v1',
+          status: 'valid',
+          measurementEligible: true,
+          masteryEligible: true,
+          exclusionReasons: [],
+        },
+        bodyAvailability: 'available',
+        currentEligibility: 'eligible',
+        responseContractVersion: 'learn-v2.responses.v1',
+        disclosurePolicyVersion: 'learn-v2.assessment-disclosure.v1',
+        receiptId,
+        responseContextVersion: 'learn-v2.response-context.v1',
+        flow: 'today',
+        measurementContext: { status: 'not_enrolled' },
+        masteryAtAcceptance: {
+          performanceTimezone: 'America/Toronto',
+          opportunityRevision: 2,
+          state: 'unseen',
+          recordRevision: 0,
+          firstIndependentLocalDate: null,
+          firstIndependentTimezone: null,
+        },
+      })
+      await ctx.db.insert('learnResponseBodies', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        learningVoidId: f6Setup.ids.voidId,
+        submissionId: subId,
+        payload,
+        payloadBytes: new TextEncoder().encode(JSON.stringify(payload)).byteLength,
+        payloadDigest,
+      })
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        submissionId: subId,
+        aggregate: { learningVoidId: f6Setup.ids.voidId },
+        learningVoidId: f6Setup.ids.voidId,
+        evidenceStatus: 'available',
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: f6Setup.ids.sourceId,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: supportDigest,
+        },
+      })
+      const jobId = await ctx.db.insert('learnJobs', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId: f6Setup.ids.voidId,
+        blueprintRevisionId: f6Setup.ids.blueprintIdRevision,
+        studyPlanRevisionId: f6Setup.ids.planRevisionId,
+        studySessionId: f6Setup.ids.sessionId,
+        assessmentOpportunityId: oppId,
+        submissionId: subId,
+        scoringBinding: sealedWithTb!.binding,
+        type: 'sealed_response_scoring',
+        status: 'queued',
+        revision: 1,
+        idempotencyKey: `sealed-r5-f6-job:${subId}`,
+        requestFingerprint: payloadDigest,
+        attempts: 0,
+        tieBreakerResponseId: 'stale-sealed-tb-id',
+        createdAt: now,
+        updatedAt: now,
+      })
+      await ctx.db.patch(oppId, { submissionId: subId, scoringJobId: jobId, deliveryGrantId: grantId })
+      return { submissionId: subId, jobId }
+    })
+
+    const f6Lease = await f6Setup.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: f6SubId,
+    })
+    if (f6Lease.kind !== 'acquired') throw new Error('expected acquired')
+    // Re-lease cleared stale tieBreakerResponseId on job
+    expect((await f6Setup.t.run(ctx => ctx.db.get(f6JobId)))?.tieBreakerResponseId).toBeUndefined()
+    const f6Input = await f6Setup.owner.query(internal.learnV2Mastery.getSealedMasteryScoringInput, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: f6SubId,
+    })
+    const { service: f6Svc, prepared: f6Prep } = await prepareSavedLearnModelScoring(f6Input, {
+      dispatchedAt: Date.now(),
+      dispatchOrdinal: 1,
+      leaseIdentityHash: await privacyDigest(f6Lease.leaseToken),
+    })
+    const f6ExecId = await f6Setup.owner.mutation(internal.learnV2Mastery.registerSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: f6SubId,
+      receiptJson: JSON.stringify(f6Prep.receipt),
+    })
+    // Finding 6: saveLearnScoringExecution MUST NOT pre-write scorerTieBreakerModel before tie-breaker runs!
+    expect((await f6Setup.t.run(ctx => ctx.db.get(f6ExecId)))?.scorerTieBreakerModel).toBeUndefined()
+
+    const passJson = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }],
+      misconceptionTags: [],
+    })
+    const f6Fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      return new Response(JSON.stringify({
+        id: `f6-agree-${body.model}`,
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: passJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.0001 },
+        openrouter_metadata: {
+          requested: body.model,
+          strategy: 'direct',
+          attempt: 1,
+          endpoints: { available: [{ provider: 'DeepInfra', model: body.model, selected: true }] },
+          pipeline: [],
+        },
+      }), { status: 200 })
+    })
+    try {
+      const f6Result = await f6Svc.dispatch(f6Prep)
+      const f6Verified = await f6Setup.owner.mutation(internal.learnV2Mastery.recordMasteryScoringReceipt, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        executionId: f6ExecId,
+        resultJson: JSON.stringify(f6Result),
+      })
+      expect(f6Verified).toBe(true)
+      const f6ExecAfter = await f6Setup.t.run(ctx => ctx.db.get(f6ExecId))
+      expect(f6ExecAfter?.scorerTieBreakerModel).toBeUndefined()
+      expect(f6ExecAfter?.tieBreakerResponseId).toBeUndefined()
+
+      // Finding 8: missing execution guardResponseId fails closed on commitSealedMasteryAttempt!
+      await f6Setup.t.run(ctx => ctx.db.patch(f6ExecId, { guardResponseId: undefined }))
+      await expect(f6Setup.owner.mutation(internal.learnV2Mastery.commitSealedMasteryAttempt, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId: f6SubId,
+        executionId: f6ExecId,
+      })).rejects.toThrow(/Learn verified receipt required/)
+
+      // Restore guardResponseId -> commits cleanly with ZERO false tie-breaker provenance!
+      await f6Setup.t.run(ctx => ctx.db.patch(f6ExecId, { guardResponseId: 'f6-agree-deepseek/deepseek-v3.2' }))
+      const f6AttemptId = await f6Setup.owner.mutation(internal.learnV2Mastery.commitSealedMasteryAttempt, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        submissionId: f6SubId,
+        executionId: f6ExecId,
+      })
+      const f6Attempt = await f6Setup.t.run(ctx => ctx.db.get(f6AttemptId))
+      expect(f6Attempt?.scorerTieBreakerModel).toBeUndefined()
+      expect(f6Attempt?.tieBreakerResponseId).toBeUndefined()
+      expect(f6Attempt?.guardResponseId).toBe('f6-agree-deepseek/deepseek-v3.2')
+    }
+    finally {
+      f6Fetch.mockRestore()
+    }
+
+    // --- Finding 7: acceptCompatibilityResponse rejects R5 binding when R5 is OFF and deterministic binding when R5 is ON ---
+    const f7Setup = await fixture()
+    const f7Act = await addAdaptiveActivity(f7Setup, 'compat-r5-gate-f7')
+    await f7Setup.owner.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
+    await configureSyntheticPilot([OWNER], masteryTestSignal)
+    const f7Manifest = process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST!
+    Object.assign(ADAPTIVE_V2_PILOT_MANIFEST.modelPolicies, [
+      { model: 'qwen/qwen3-32b', inputUsdPerMillionTokens: 0.35, outputUsdPerMillionTokens: 0.8 },
+      { model: 'deepseek/deepseek-v3.2', inputUsdPerMillionTokens: 0.4, outputUsdPerMillionTokens: 1.0 },
+      { model: 'openai/gpt-4o-mini', inputUsdPerMillionTokens: 0.15, outputUsdPerMillionTokens: 0.6 },
+    ])
+    const f7OppId = await f7Setup.t.run(async (ctx) => {
+      const now = Date.now()
+      const thread = (await ctx.db.get(f7Act.threadId))!
+      const act = (await ctx.db.get(f7Act.activityDocumentId))!
+      const contractDigest = await privacyDigest(assessment)
+      const promptDigest = await privacyDigest('Apply the evidence to a novel case.')
+      const caseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        caseKey: 'compat-f7-case',
+        scenarioFingerprint: `sha256:${'a'.repeat(64)}`,
+        solutionFingerprint: `sha256:${'b'.repeat(64)}`,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+      return await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId: f7Setup.ids.voidId,
+        blueprintRevisionId: f7Setup.ids.blueprintIdRevision,
+        objectiveId: f7Setup.ids.objectiveId,
+        blueprintRecordRevision: 3,
+        assessmentContractVersion: 'learn-v2.assessment.v1',
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: f7Setup.ids.planId,
+          studyPlanRevisionId: f7Setup.ids.planRevisionId,
+          planRevision: 1,
+          planRecordRevision: 5,
+          studySessionId: f7Setup.ids.sessionId,
+          sessionRevision: 7,
+          sessionContentId: f7Setup.ids.contentId,
+          contentRevision: 11,
+          contentInputDigest: `sha256:${'a'.repeat(64)}`,
+          generatorVersion: 'learn-v2.session-content.v1',
+          canvas: {
+            threadId: thread._id,
+            threadRevision: thread.revision,
+            activityId: act._id,
+            activityRevision: act.planRevision,
+            planVersion: 'learn-adaptive.canvas-plan.v1',
+            replayVersion: 'learn-adaptive.canvas-replay.v1',
+            rendererVersion: 'learn-adaptive.canvas-renderer.v1',
+            evaluationVersion: act.evaluationContract.version,
+            pilotConfigurationVersion: f7Manifest,
+          },
+        },
+        evidenceStatus: 'available',
+        delayedCheckId: 'compat-f7-opp',
+        purpose: { kind: 'independent_application' },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId,
+          promptDigest,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: contractDigest,
+          supportManifestDigest: `sha256:${'e'.repeat(64)}`,
+        },
+        scoringBinding: sealedWithTb!.binding,
+        phase: 'test_open',
+        revision: 1,
+        eligibilityPolicyVersion: 'learn-v2.session-application.v1',
+        operationalEligibility: 'eligible',
+        openAt: now - 1000,
+        closeAt: now + 600_000,
+        checkSequence: 0,
+        originalSlot: true,
+      })
+    })
+    const { scorerVerdict: _f7v, ...f7BaseReq } = f7Setup.args('compat-f7-req', 80)
+    const f7CompatArgs = {
+      ...f7BaseReq,
+      adaptiveAdmission: { threadId: f7Act.threadId, activityId: 'compat-r5-gate-f7', manifestVersion: f7Manifest },
+    }
+    // R5 binding with R5 OFF -> MUST deny!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+    await expect(f7Setup.owner.mutation(internal.learnV2Mastery.acceptCompatibilityMasterySubmission, f7CompatArgs))
+      .rejects.toThrow(/Adaptive scoring authority unavailable/)
+
+    // Deterministic binding with R5 ON -> MUST deny!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+    await f7Setup.t.run(ctx => ctx.db.patch(f7OppId, {
+      scoringBinding: {
+        kind: 'deterministic',
+        engineVersion: 'learn-v2.deterministic-scorer.v1',
+        thresholdVersion: 'learn-v2.mastery-threshold.v1',
+        thresholdPercent: 80,
+        transitionVersion: 'learn-v2.mastery-transition.v1',
+      },
+    }))
+    await expect(f7Setup.owner.mutation(internal.learnV2Mastery.acceptCompatibilityMasterySubmission, f7CompatArgs))
+      .rejects.toThrow(/Adaptive scoring authority unavailable/)
+
+    // --- Finding 5: readLearnAssessmentScoringInput accepts sealed R5 bounded_rubric measurement item ---
+    vi.stubEnv('OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('CF_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    const { readLearnAssessmentScoringInput } = await import('./lib/learnV2AssessmentScoringInput')
+    const { seedMeasurementStorage } = await import('../tests/fixtures/learn-v2-measurement-storage')
+    const f5T = convexTest(schema, modules)
+    const f5Opp = await f5T.run(async (ctx) => {
+      const seeded = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
+      const contract = {
+        version: 'learn-v2.assessment.v1' as const,
+        kind: 'bounded_rubric' as const,
+        responseFormat: 'short_text' as const,
+        instructions: 'Analyze the novel scenario carefully.',
+        passingScorePercent: 80 as const,
+        criteria: [{ key: 'core', description: 'Core concept', weightPercent: 100 }],
+      }
+      const contractDigest = await privacyDigest(contract)
+      const prompt = 'Analyze the novel scenario carefully.'
+      const declaredStimulus = 'Given: system state X transitions to Y.'
+      const responseSpec = { kind: 'bounded_rubric' as const, version: contract.version, maxCodeUnits: 12000 as const }
+      const promptDigest = await privacyDigest({ prompt, declaredStimulus, responseSpec })
+      const payload = {
+        kind: 'bounded_rubric' as const,
+        keyInsufficientReason: 'Open-ended reasoning requires rubric evaluation.',
+        criteria: [{ key: 'core', description: 'Core concept', weightPercent: 100 }],
+      }
+      const scoringSpecDigest = await privacyDigest(payload)
+      const supports = await ctx.db.query('learnMeasurementSupports').collect()
+      const supportManifestDigest = await privacyDigest(supports.map(row => row._id))
+      await ctx.db.patch(seeded.learningVoidId, { activeBlueprintRevisionId: seeded.scope.blueprintRevisionId })
+      await ctx.db.patch(seeded.scope.blueprintRevisionId, { status: 'accepted', acceptedAt: 1_800_000_000_000 })
+      await ctx.db.patch(seeded.scope.contextPins.studyPlanId, { activeRevisionId: seeded.scope.contextPins.studyPlanRevisionId })
+      await ctx.db.patch(seeded.scope.contextPins.studyPlanRevisionId, {
+        status: 'accepted',
+        acceptedAt: 1_800_000_000_000,
+        blueprintRevisionId: seeded.scope.blueprintRevisionId,
+        blueprintRecordRevision: 1,
+      })
+      await ctx.db.patch(seeded.scope.objectiveId, { depth: 'working', assessmentContract: contract })
+      await ctx.db.patch(seeded.rows.learnMeasurementFamilies, {
+        assessmentContractVersion: contract.version,
+        assessmentContractDigest: contractDigest,
+        status: 'provisional_equivalent',
+      })
+      await ctx.db.patch(seeded.rows.learnMeasurementScoringSpecs, {
+        assessmentContractVersion: contract.version,
+        assessmentContractDigest: contractDigest,
+        digest: scoringSpecDigest,
+        payload,
+        scoringBinding: sealedWithTb!.binding,
+      })
+      await ctx.db.patch(seeded.rows.learnMeasurementItems, {
+        assessmentContractVersion: contract.version,
+        assessmentContractDigest: contractDigest,
+        prompt,
+        declaredStimulus,
+        responseSpec,
+        promptDigest,
+        scoringSpecDigest,
+        supportManifestDigest,
+        status: 'published',
+        evidenceStatus: 'available',
+      })
+      const itemPins = {
+        ...seeded.itemPins,
+        promptDigest,
+        scoringSpecDigest,
+        supportManifestDigest,
+      }
+      const assignment = (await ctx.db.get(seeded.rows.learnMeasurementAssignments))!
+      if (assignment.status === 'admitted' && assignment.allocation.kind === 'three_case') {
+        await ctx.db.patch(assignment._id, {
+          assessmentContractVersion: contract.version,
+          assessmentContractDigest: contractDigest,
+          allocation: { ...assignment.allocation, cold: itemPins },
+        })
+      }
+      await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, {
+        assessmentContractVersion: contract.version,
+        assessmentContractDigest: contractDigest,
+        assessmentPins: { kind: 'measurement', itemPins },
+        scoringBinding: sealedWithTb!.binding,
+      })
+      return (await ctx.db.get(seeded.rows.learnAssessmentOpportunities))!
+    })
+    const f5Read = await f5T.run(ctx => readLearnAssessmentScoringInput(ctx, OWNER.tokenIdentifier, f5Opp, 'recovery', 'Learner response for bounded rubric'))
+    expect(f5Read.scoringSpec?.kind).toBe('bounded_rubric')
+    expect(f5Read.scoringInput.declaredStimulus).toBe('Given: system state X transitions to Y.')
+    await expect(f5T.run(async (ctx) => {
+      const badBinding = { ...sealedWithTb!.binding, scorerVersion: 'learn-v2.mastery-scorer.v1' }
+      if (f5Opp.assessmentPins.kind !== 'measurement') throw new Error('expected measurement pins')
+      await ctx.db.patch(f5Opp.assessmentPins.itemPins.scoringSpecId, { scoringBinding: badBinding })
+      return await readLearnAssessmentScoringInput(ctx, OWNER.tokenIdentifier, { ...f5Opp, scoringBinding: badBinding }, 'recovery', 'Learner response for bounded rubric')
+    })).rejects.toThrow(/Learn declared stimulus scorer configuration required/)
   })
 
   test('never silently promotes an R2 open-weight content model to baseline R5 mastery scorer when routing is enabled and R5 certification is off (#820/#821)', async () => {
@@ -1738,6 +4245,48 @@ describe('LA2-12 server-scored mastery attempts', () => {
       expect(fetchMock).toHaveBeenCalledTimes(2)
       const enableJobs = await enableSetup.t.run(ctx => ctx.db.query('learnJobs').collect())
       expect(enableJobs.some(job => job.terminalReason === 'provider_not_dispatched')).toBe(true)
+
+      // Stage B R2 Finding #3: false -> true flag flip RIGHT across the getMasteryScoringInput query boundary
+      // (after beginMasteryScoring ran with flags OFF so pinScoringJobId === false) fails closed with not_dispatched
+      // and zero provider calls, AND retrying beginMasteryScoring refreshes drifted existing.providerModel!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      const flipQuerySetup = await fixture()
+      await flipQuerySetup.t.run(async (ctx) => {
+        const contents = await ctx.db.query('sessionContent').collect()
+        for (const content of contents) {
+          await ctx.db.patch(content._id, { providerModel: 'openai/gpt-4o-mini' })
+        }
+      })
+      const { scorerVerdict: _fqv, ...flipQueryReq } = flipQuerySetup.args('r5-false-to-true-query-boundary', 80)
+      const { tokenIdentifier: _fqt, ...flipQueryPublic } = flipQueryReq
+      const flipQueryCtx = {
+        runQuery: async (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => {
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.getMasteryScoringInput)) {
+            expect(qArgs.scoringJobId).toBeUndefined()
+            vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+            vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+          }
+          return await flipQuerySetup.t.query(ref, qArgs)
+        },
+        runMutation: (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) =>
+          flipQuerySetup.t.mutation(ref, mArgs),
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0]
+      await expect(submitMasteryAttemptForOwner(flipQueryCtx, OWNER.tokenIdentifier, flipQueryPublic))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const flipQueryJobs = await flipQuerySetup.t.run(ctx => ctx.db.query('learnJobs').collect())
+      expect(flipQueryJobs).toHaveLength(1)
+      expect(flipQueryJobs[0]).toMatchObject({ status: 'queued', terminalReason: 'provider_not_dispatched' })
+
+      // Verify beginMasteryScoring retry branch patches existing.providerModel when it drifts from retryScoringProviderModel
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      await flipQuerySetup.t.run(ctx => ctx.db.patch(flipQueryJobs[0]!._id, { providerModel: 'anthropic/claude-3.5-haiku' }))
+      const retryPatchLease = await flipQuerySetup.t.mutation(internal.learnV2Mastery.beginMasteryScoring, flipQueryReq)
+      expect(retryPatchLease).toMatchObject({ kind: 'acquired', jobId: flipQueryJobs[0]!._id })
+      const patchedJob = await flipQuerySetup.t.run(ctx => ctx.db.get(flipQueryJobs[0]!._id))
+      expect(patchedJob?.providerModel).toBe('openai/gpt-4o-mini')
     }
     finally {
       fetchMock.mockRestore()

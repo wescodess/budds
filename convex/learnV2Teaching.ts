@@ -1432,7 +1432,16 @@ export const transitionTreatmentMasteryScoringJob = pilotInternalMutation({
     stage: v.optional(v.union(v.literal('evidence_retrieval'), v.literal('provider_dispatch'))),
     requestDigest: v.optional(v.string()),
     requestBytes: v.optional(v.number()),
-    outcome: v.optional(v.union(v.literal('not_dispatched'), v.literal('definitive_failure'), v.literal('ambiguous'))),
+    outcome: v.optional(v.union(
+      v.literal('not_dispatched'),
+      v.literal('definitive_failure'),
+      v.literal('ambiguous'),
+      v.literal('tie_break_required'),
+      v.literal('invalid_verdict'),
+    )),
+    providerResponseId: v.optional(v.string()),
+    guardResponseId: v.optional(v.string()),
+    tieBreakerResponseId: v.optional(v.string()),
   },
   returns: treatmentMasteryJobTransitionResultValidator,
   handler: async (ctx, args) => {
@@ -1459,6 +1468,9 @@ export const recordTreatmentMasteryAttempt = pilotInternalMutation({
     idempotencyKey: v.string(),
     scorerVerdict: v.object({
       scorerVersion: v.string(),
+      scorerEpoch: v.optional(v.string()),
+      allEssentialCriteriaMet: v.optional(v.boolean()),
+      passed: v.optional(v.boolean()),
       criterionResults: v.array(v.object({ key: v.string(), awarded: v.boolean() })),
       misconceptionTags: v.array(v.string()),
       verifierVersions: v.array(v.string()),
@@ -1466,6 +1478,9 @@ export const recordTreatmentMasteryAttempt = pilotInternalMutation({
     scoringJobId: v.id('learnJobs'),
     scoringLeaseToken: v.string(),
     providerResponseId: v.optional(v.string()),
+    guardResponseId: v.optional(v.string()),
+    tieBreakerModel: v.optional(v.string()),
+    tieBreakerResponseId: v.optional(v.string()),
     scoredSourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
     scoredContentRevisionPins: v.array(v.object({
       claimId: v.string(),

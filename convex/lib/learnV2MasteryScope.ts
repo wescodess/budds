@@ -108,7 +108,9 @@ export function isQualifyingReadinessAttempt(attempt: Doc<'masteryAttempts'>): b
     && (attempt.assistanceSnapshot === undefined || attempt.assistanceSnapshot.state === 'unassisted')
   const validForMastery = attempt.validitySnapshot === undefined
     || (attempt.validitySnapshot.status === 'valid' && attempt.validitySnapshot.masteryEligible === true)
-  const passed = typeof attempt.serverScorePercent === 'number' && attempt.serverScorePercent >= LEARN_V2_MASTERY_THRESHOLD
+  const passed = typeof attempt.serverScorePercent === 'number'
+    && attempt.serverScorePercent >= LEARN_V2_MASTERY_THRESHOLD
+    && attempt.allEssentialCriteriaMet !== false
   return qualifyingKind && unassisted && validForMastery && passed
 }
 

@@ -6,11 +6,16 @@ import {
   OPEN_WEIGHT_SCORER_RESPONSE_SCHEMA_VERSION,
   buildOpenWeightMasteryCascadeRequests,
   buildOpenWeightMasteryScoringRequest,
+  createOpenWeightR5SealedScorerService,
   evaluateEssentialMasteryPass,
   evaluateOpenWeightMasteryCascade,
   executeOpenWeightMasteryScoringCascade,
   isOpenWeightR5ScorerEnabled,
   parseOpenWeightMasteryScoringResponse,
+  resolveCertifiedOpenWeightR5Pair,
+  sealOpenWeightR5ScorerConfiguration,
+  sealOpenWeightR5ScorerConfigurationForPair,
+  toEssentialCriteriaSpecs,
 } from './learn-open-weight-scorer'
 import type { GenerateParams } from './ai-gateway'
 import type { LearnModelCostTelemetry } from './learn-model-router'
@@ -644,5 +649,640 @@ describe('server/utils/learn-open-weight-scorer', () => {
     })
     expect(overrideDisabled).toEqual({ status: 'disabled' })
     expect(zeroCallInfer).not.toHaveBeenCalled()
+  })
+
+  test('resolves certified R5 pair, enforces authorizedPair, and executes bounded 3rd-family tie-breaker consensus (#826)', async () => {
+    const criteria = toEssentialCriteriaSpecs({
+      criteria: [
+        { key: 'k1', weightPercent: 79 },
+        { key: 'k2', weightPercent: 1 },
+        { key: 'k3', weightPercent: 20 },
+      ],
+      essentialCriterionKeys: ['k1', 'k2'],
+    })
+    expect(criteria).toEqual([
+      { key: 'k1', weightPercent: 79, essential: true },
+      { key: 'k2', weightPercent: 1, essential: true },
+      { key: 'k3', weightPercent: 20 },
+    ])
+
+    // Default-off and invalid tie-breaker configs fail closed
+    expect(resolveCertifiedOpenWeightR5Pair({})).toBeNull()
+    expect(resolveCertifiedOpenWeightR5Pair({
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+    })).toEqual({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'deepseek/deepseek-v3.2',
+      tieBreakerModel: null,
+    })
+    expect(resolveCertifiedOpenWeightR5Pair({
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL: 'qwen/qwen3-235b-a22b-2507',
+    })).toBeNull()
+    expect(resolveCertifiedOpenWeightR5Pair({
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL: 'openai/gpt-4o-mini',
+    })).toEqual({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'deepseek/deepseek-v3.2',
+      tieBreakerModel: 'openai/gpt-4o-mini',
+    })
+
+    // Mismatched authorizedPair fails closed before any provider call
+    const mismatchInfer = vi.fn()
+    await expect(executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: '{}',
+      criteria,
+      authorizedPair: { primaryModel: 'openai/gpt-4o-mini', guardModel: 'deepseek/deepseek-v3.2' },
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      },
+      infer: mismatchInfer,
+    })).rejects.toMatchObject({ statusCode: 503, aiGatewayFailureKind: 'not_dispatched' })
+    expect(mismatchInfer).not.toHaveBeenCalled()
+
+    // Bounded 3rd-family tie-breaker resolves 2-of-3 consensus when primary and guard disagree
+    const primaryPassJson = JSON.stringify({
+      criterionResults: [{ key: 'k1', awarded: true }, { key: 'k2', awarded: true }, { key: 'k3', awarded: true }],
+      misconceptionTags: [],
+    })
+    const guardFailJson = JSON.stringify({
+      criterionResults: [{ key: 'k1', awarded: true }, { key: 'k2', awarded: false }, { key: 'k3', awarded: true }],
+      misconceptionTags: ['missing_required_step'],
+    })
+    const tieBreakAgreeInfer = vi.fn()
+      .mockResolvedValueOnce({
+        id: 'gen-p-1',
+        model: 'qwen/qwen3-32b',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: primaryPassJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.0001 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-g-1',
+        model: 'deepseek/deepseek-v3.2',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: guardFailJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.0001 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-tb-1',
+        model: 'openai/gpt-4o-mini',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: guardFailJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.0002 },
+      })
+    const tieBroken = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: '{}',
+      criteria,
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+        LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL: 'openai/gpt-4o-mini',
+      },
+      infer: tieBreakAgreeInfer,
+      onTelemetry: () => {},
+    })
+    expect(tieBreakAgreeInfer).toHaveBeenCalledTimes(3)
+    expect(tieBroken.status).toBe('agreed')
+    if (tieBroken.status !== 'agreed') throw new Error('expected tie-breaker consensus')
+    expect(tieBroken.resolvedByTieBreaker).toBe(true)
+    expect(tieBroken.tieBreakReason).toBe('pass_disagreement')
+    expect(tieBroken.tieBreakerModel).toBe('openai/gpt-4o-mini')
+    expect(tieBroken.tieBreakerResponseId).toBe('gen-tb-1')
+    expect(tieBroken.evaluation).toMatchObject({ scorePercent: 99, allEssentialCriteriaMet: false, passed: false })
+    expect(tieBroken.telemetry).toHaveLength(3)
+
+    // 3-way split returns escalate_tie_break with tieBreakerAttempted: true (never silently guesses)
+    const thirdSplitJson = JSON.stringify({
+      criterionResults: [{ key: 'k1', awarded: false }, { key: 'k2', awarded: false }, { key: 'k3', awarded: false }],
+      misconceptionTags: ['response_incomplete'],
+    })
+    const splitInfer = vi.fn()
+      .mockResolvedValueOnce({
+        id: 'gen-p-2',
+        model: 'qwen/qwen3-32b',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: primaryPassJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-g-2',
+        model: 'deepseek/deepseek-v3.2',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: guardFailJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-tb-2',
+        model: 'openai/gpt-4o-mini',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: thirdSplitJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      })
+    const splitResult = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: '{}',
+      criteria,
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+        LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL: 'openai/gpt-4o-mini',
+      },
+      infer: splitInfer,
+      onTelemetry: () => {},
+    })
+    expect(splitResult.status).toBe('escalate_tie_break')
+    if (splitResult.status !== 'escalate_tie_break') throw new Error('expected escalate_tie_break')
+    expect(splitResult.tieBreakerAttempted).toBe(true)
+    expect(splitResult.tieBreakerResponseId).toBe('gen-tb-2')
+  })
+
+  test('seals R5 dual-family scorer configuration and verifies consumable / retryable sealed receipts (#826)', async () => {
+    expect(await sealOpenWeightR5ScorerConfiguration({})).toBeNull()
+    const env = {
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+    }
+    const sealed = await sealOpenWeightR5ScorerConfiguration(env)
+    expect(sealed).not.toBeNull()
+    expect(sealed!.binding.scorerVersion).toBe(OPEN_WEIGHT_R5_SCORER_VERSION)
+    expect(sealed!.binding.requestedModel).toBe('qwen/qwen3-32b')
+
+    const now = Date.UTC(2026, 11, 9, 12, 0, 0)
+    const digestHex = `sha256:${'a'.repeat(64)}`
+    const baseContext = {
+      assessmentOpportunityId: 'opp-1' as never,
+      submissionId: 'sub-1' as never,
+      jobId: 'job-1' as never,
+      dispatchOrdinal: 1,
+      leaseIdentityHash: digestHex,
+      dispatchedAt: now,
+      responseDigest: digestHex,
+      assessmentPins: {
+        kind: 'session_application' as const,
+        caseId: 'case-1' as never,
+        promptDigest: digestHex,
+        rubricVersion: 'learn-v2.assessment.v1',
+        rubricDigest: digestHex,
+        supportManifestDigest: digestHex,
+      },
+    }
+    const scoringInput = {
+      rubric: {
+        version: 'learn-v2.assessment.v1',
+        criteria: [
+          { key: 'core', description: 'Core concept', weightPercent: 79, essential: true },
+          { key: 'essential_step', description: 'Essential boundary', weightPercent: 1, essential: true },
+          { key: 'extra', description: 'Optional depth', weightPercent: 20, essential: false },
+        ],
+      },
+      challenge: 'Explain the mechanism.',
+      evidence: [{ alias: 'source-001', claim: 'Claim A', excerpt: 'Excerpt A' }],
+      learnerResponse: 'Learner explanation',
+    }
+
+    const missedEssentialJson = JSON.stringify({
+      criterionResults: [
+        { key: 'core', awarded: true },
+        { key: 'essential_step', awarded: false },
+        { key: 'extra', awarded: true },
+      ],
+      misconceptionTags: ['missing_required_step'],
+    })
+    const agreedService = createOpenWeightR5SealedScorerService(sealed!, {
+      env,
+      clock: () => now + 100,
+      infer: async params => ({
+        id: `sealed-${params.model}`,
+        model: params.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: missedEssentialJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 25, total_tokens: 125, cost: 0.0001 },
+      }),
+      onTelemetry: () => {},
+    })
+    const prepared = await agreedService.prepare({
+      saved: sealed!,
+      context: baseContext,
+      leaseExpiresAt: now + 60_000,
+      scoringInput,
+      inputAdmission: 'sealed_response',
+    })
+    const result = await agreedService.dispatch(prepared)
+    expect(result.receipt.outcome).toBe('validated')
+    expect(result.receipt.verdict?.scorePercent).toBe(99)
+    expect(result.r5Provenance).toMatchObject({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'deepseek/deepseek-v3.2',
+      primaryResponseId: 'sealed-qwen/qwen3-32b',
+      guardResponseId: 'sealed-deepseek/deepseek-v3.2',
+      allEssentialCriteriaMet: false,
+      passed: false,
+    })
+    expect(await agreedService.isConsumable(prepared, result)).toBe(true)
+    // Tampering with r5Provenance fails isConsumable fail-closed
+    expect(await agreedService.isConsumable(prepared, {
+      ...result,
+      r5Provenance: { ...result.r5Provenance, allEssentialCriteriaMet: true, passed: true },
+    } as never)).toBe(false)
+
+    // Disagreement maps to clean retryable error receipt (NOT reconciliation_required)
+    const disagreeService = createOpenWeightR5SealedScorerService(sealed!, {
+      env,
+      clock: () => now + 100,
+      infer: async params => ({
+        id: `sealed-disagree-${params.model}`,
+        model: params.model,
+        choices: [{
+          index: 0,
+          finish_reason: 'stop',
+          message: {
+            role: 'assistant' as const,
+            content: JSON.stringify({
+              criterionResults: [
+                { key: 'core', awarded: true },
+                { key: 'essential_step', awarded: params.model === 'qwen/qwen3-32b' },
+                { key: 'extra', awarded: true },
+              ],
+              misconceptionTags: [],
+            }),
+          },
+        }],
+        usage: { prompt_tokens: 100, completion_tokens: 25, total_tokens: 125 },
+      }),
+      onTelemetry: () => {},
+    })
+    const preparedDisagree = await disagreeService.prepare({
+      saved: sealed!,
+      context: baseContext,
+      leaseExpiresAt: now + 60_000,
+      scoringInput,
+      inputAdmission: 'sealed_response',
+    })
+    const disagreeResult = await disagreeService.dispatch(preparedDisagree)
+    expect(disagreeResult.receipt.outcome).toBe('error')
+    expect(disagreeResult.receipt.integrityResult).toBe('r5_cascade_tie_break_required')
+    expect(disagreeResult.terminal.failure).toBe('definitive_failure')
+  })
+
+  test('handles tie-breaker budget exhaustion, tie-breaker outcome_unknown, untagged DOMException timeout, and sealed isConsumable tampering (R1a Findings 3 & 8)', async () => {
+    const criteria = toEssentialCriteriaSpecs({
+      criteria: [
+        { key: 'core', weightPercent: 79, essential: true },
+        { key: 'essential_step', weightPercent: 1, essential: true },
+        { key: 'extra', weightPercent: 20, essential: false },
+      ],
+    })
+    const envWithTieBreaker = {
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL: 'openai/gpt-4o-mini',
+    }
+    const primaryPassJson = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'essential_step', awarded: true }, { key: 'extra', awarded: true }],
+      misconceptionTags: [],
+    })
+    const guardFailJson = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'essential_step', awarded: false }, { key: 'extra', awarded: true }],
+      misconceptionTags: ['missing_required_step'],
+    })
+
+    // 1. Finding 3a: remainingTimeoutMs <= 0 skips tie-breaker dispatch (2 calls, tieBreakerAttempted: false)
+    const nowSpy = vi.spyOn(Date, 'now')
+    nowSpy
+      .mockReturnValueOnce(1_000) // startedAtMs
+      .mockReturnValueOnce(1_250) // remainingTimeoutMs check -> 200 - 250 = -50 <= 0
+    const zeroBudgetInfer = vi.fn()
+      .mockResolvedValueOnce({
+        id: 'gen-zb-p',
+        model: 'qwen/qwen3-32b',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: primaryPassJson } }],
+        usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-zb-g',
+        model: 'deepseek/deepseek-v3.2',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: guardFailJson } }],
+        usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
+      })
+    try {
+      const zeroBudgetRes = await executeOpenWeightMasteryScoringCascade({
+        providerPayloadJson: '{}',
+        criteria,
+        timeoutMs: 200,
+        env: envWithTieBreaker,
+        infer: zeroBudgetInfer,
+        onTelemetry: () => {},
+      })
+      expect(zeroBudgetInfer).toHaveBeenCalledTimes(2)
+      expect(zeroBudgetRes).toMatchObject({
+        status: 'escalate_tie_break',
+        tieBreakerAttempted: false,
+        tieBreakerModel: null,
+        tieBreakerResponseId: null,
+      })
+    }
+    finally {
+      nowSpy.mockRestore()
+    }
+
+    // 2. Finding 3b: tie-breaker outcome_unknown (and untagged DOMException TimeoutError) propagates as tagged outcome_unknown (NOT retryable escalate_tie_break)
+    const tbUnknownInfer = vi.fn()
+      .mockResolvedValueOnce({
+        id: 'gen-tbu-p',
+        model: 'qwen/qwen3-32b',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: primaryPassJson } }],
+        usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-tbu-g',
+        model: 'deepseek/deepseek-v3.2',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: guardFailJson } }],
+        usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
+      })
+      .mockRejectedValueOnce(new DOMException('Tie-breaker request timed out', 'TimeoutError'))
+    await expect(executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: '{}',
+      criteria,
+      strictErrors: true,
+      env: envWithTieBreaker,
+      infer: tbUnknownInfer,
+      onTelemetry: () => {},
+    })).rejects.toMatchObject({ aiGatewayFailureKind: 'outcome_unknown' })
+
+    // 3. Finding 3c: tie-breaker definitive_failure still returns clean retryable escalate_tie_break
+    const tbDefinitiveInfer = vi.fn()
+      .mockResolvedValueOnce({
+        id: 'gen-tbd-p',
+        model: 'qwen/qwen3-32b',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: primaryPassJson } }],
+        usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-tbd-g',
+        model: 'deepseek/deepseek-v3.2',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: guardFailJson } }],
+        usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
+      })
+      .mockRejectedValueOnce(Object.assign(new Error('HTTP 429'), { statusCode: 429, aiGatewayFailureKind: 'definitive_failure' }))
+    const tbDefinitiveRes = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: '{}',
+      criteria,
+      strictErrors: true,
+      env: envWithTieBreaker,
+      infer: tbDefinitiveInfer,
+      onTelemetry: () => {},
+    })
+    expect(tbDefinitiveRes).toMatchObject({
+      status: 'escalate_tie_break',
+      tieBreakerAttempted: true,
+      tieBreakerModel: 'openai/gpt-4o-mini',
+      tieBreakerResponseId: null,
+    })
+
+    // 4. Finding 3d: untagged DOMException TimeoutError on primary/guard leg gets tagged so sealed dispatch returns reconciliation_required
+    const sealed = await sealOpenWeightR5ScorerConfiguration(envWithTieBreaker)
+    expect(sealed).not.toBeNull()
+    const now = Date.UTC(2026, 11, 9, 12, 0, 0)
+    const digestHex = `sha256:${'a'.repeat(64)}`
+    const baseContext = {
+      assessmentOpportunityId: 'opp-r1a' as never,
+      submissionId: 'sub-r1a' as never,
+      jobId: 'job-r1a' as never,
+      dispatchOrdinal: 1,
+      leaseIdentityHash: digestHex,
+      dispatchedAt: now,
+      responseDigest: digestHex,
+      assessmentPins: {
+        kind: 'session_application' as const,
+        caseId: 'case-r1a' as never,
+        promptDigest: digestHex,
+        rubricVersion: 'learn-v2.assessment.v1',
+        rubricDigest: digestHex,
+        supportManifestDigest: digestHex,
+      },
+    }
+    const scoringInput = {
+      rubric: {
+        version: 'learn-v2.assessment.v1',
+        criteria: [
+          { key: 'core', description: 'Core concept', weightPercent: 79, essential: true },
+          { key: 'essential_step', description: 'Essential boundary', weightPercent: 1, essential: true },
+          { key: 'extra', description: 'Optional depth', weightPercent: 20, essential: false },
+        ],
+      },
+      challenge: 'Explain the mechanism.',
+      evidence: [{ alias: 'source-001', claim: 'Claim A', excerpt: 'Excerpt A' }],
+      learnerResponse: 'Learner explanation',
+    }
+    const timeoutService = createOpenWeightR5SealedScorerService(sealed!, {
+      env: envWithTieBreaker,
+      clock: () => now + 100,
+      infer: async () => {
+        throw new DOMException('Primary leg timed out', 'TimeoutError')
+      },
+      onTelemetry: () => {},
+    })
+    const preparedTimeout = await timeoutService.prepare({
+      saved: sealed!,
+      context: baseContext,
+      leaseExpiresAt: now + 60_000,
+      scoringInput,
+      inputAdmission: 'sealed_response',
+    })
+    const timeoutResult = await timeoutService.dispatch(preparedTimeout)
+    expect(timeoutResult.receipt.outcome).toBe('reconciliation_required')
+    expect(timeoutResult.terminal.failure).toBe('outcome_unknown')
+
+    // Also verify tie-breaker outcome_unknown through sealed dispatch maps to reconciliation_required
+    const sealedTbUnknownService = createOpenWeightR5SealedScorerService(sealed!, {
+      env: envWithTieBreaker,
+      clock: () => now + 100,
+      infer: vi.fn()
+        .mockResolvedValueOnce({
+          id: 'sealed-tbu-p',
+          model: 'qwen/qwen3-32b',
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: primaryPassJson } }],
+          usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
+        })
+        .mockResolvedValueOnce({
+          id: 'sealed-tbu-g',
+          model: 'deepseek/deepseek-v3.2',
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: guardFailJson } }],
+          usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
+        })
+        .mockRejectedValueOnce(Object.assign(new Error('Gateway timeout'), { aiGatewayFailureKind: 'outcome_unknown' })),
+      onTelemetry: () => {},
+    })
+    const preparedTbUnknown = await sealedTbUnknownService.prepare({
+      saved: sealed!,
+      context: baseContext,
+      leaseExpiresAt: now + 60_000,
+      scoringInput,
+      inputAdmission: 'sealed_response',
+    })
+    const sealedTbUnknownResult = await sealedTbUnknownService.dispatch(preparedTbUnknown)
+    expect(sealedTbUnknownResult.receipt.outcome).toBe('reconciliation_required')
+    expect(sealedTbUnknownResult.terminal.failure).toBe('outcome_unknown')
+
+    // 5. Finding 8: isConsumable rejects unallowlisted misconception tags, terminal mismatches, and receipt request-pin drift
+    const validService = createOpenWeightR5SealedScorerService(sealed!, {
+      env: envWithTieBreaker,
+      clock: () => now + 100,
+      infer: async params => ({
+        id: `sealed-ok-${params.model}`,
+        model: params.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: primaryPassJson } }],
+        usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
+      }),
+      onTelemetry: () => {},
+    })
+    const preparedValid = await validService.prepare({
+      saved: sealed!,
+      context: baseContext,
+      leaseExpiresAt: now + 60_000,
+      scoringInput,
+      inputAdmission: 'sealed_response',
+    })
+    const validResult = await validService.dispatch(preparedValid)
+    expect(await validService.isConsumable(preparedValid, validResult)).toBe(true)
+
+    const { scorerCanonicalJson, scorerDigest } = await import('./learn-v2-mastery-scorer')
+
+    // (a) Unallowlisted misconception tag (even with recomputed digests!)
+    const badTagVerdictBody = {
+      criterionResults: validResult.receipt.verdict!.criterionResults,
+      misconceptionTags: ['invented_unallowlisted_tag'],
+    }
+    const badTagVerdictDigest = await scorerDigest(scorerCanonicalJson(badTagVerdictBody))
+    const badTagTerminal = { ...validResult.terminal, verdict: badTagVerdictBody, outputDigest: badTagVerdictDigest }
+    const badTagResult = {
+      ...validResult,
+      terminal: badTagTerminal,
+      terminalDigest: await scorerDigest(scorerCanonicalJson({ execution: preparedValid.receipt, terminal: badTagTerminal, r5Provenance: validResult.r5Provenance })),
+      receipt: {
+        ...validResult.receipt,
+        verdict: { ...validResult.receipt.verdict!, misconceptionTags: ['invented_unallowlisted_tag'], verdictDigest: badTagVerdictDigest },
+      },
+    }
+    expect(await validService.isConsumable(preparedValid, badTagResult as never)).toBe(false)
+
+    // (b) Terminal mismatch (failure !== null, wrong generationId, wrong returnedModel, wrong outputDigest)
+    const badTerminal = { ...validResult.terminal, returnedModel: 'openai/gpt-4o-mini' }
+    const badTerminalResult = {
+      ...validResult,
+      terminal: badTerminal,
+      terminalDigest: await scorerDigest(scorerCanonicalJson({ execution: preparedValid.receipt, terminal: badTerminal, r5Provenance: validResult.r5Provenance })),
+    }
+    expect(await validService.isConsumable(preparedValid, badTerminalResult as never)).toBe(false)
+
+    const badFailureTerminal = { ...validResult.terminal, failure: 'definitive_failure' as const }
+    const badFailureResult = {
+      ...validResult,
+      terminal: badFailureTerminal,
+      terminalDigest: await scorerDigest(scorerCanonicalJson({ execution: preparedValid.receipt, terminal: badFailureTerminal, r5Provenance: validResult.r5Provenance })),
+    }
+    expect(await validService.isConsumable(preparedValid, badFailureResult as never)).toBe(false)
+
+    // (c) Request-pin drift between result.receipt and prepared.receipt
+    const driftedReceiptResult = {
+      ...validResult,
+      receipt: {
+        ...validResult.receipt,
+        requestDigest: `sha256:${'f'.repeat(64)}`,
+      },
+    }
+    expect(await validService.isConsumable(preparedValid, driftedReceiptResult as never)).toBe(false)
+  })
+
+  test('seals pinned R5 pairs independent of live feature flags and rejects private content in declaredStimulus (Stage B R2 Findings 1 & 4)', async () => {
+    const enabledEnv = {
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL: 'openai/gpt-4o-mini',
+    }
+    const sealedLive = await sealOpenWeightR5ScorerConfiguration(enabledEnv)
+    expect(sealedLive).not.toBeNull()
+
+    // (a) sealOpenWeightR5ScorerConfigurationForPair seals the pinned pair even with live flags OFF
+    //     and produces the exact same binding + frozenConfiguration digest.
+    const sealedPinned = await sealOpenWeightR5ScorerConfigurationForPair({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'deepseek/deepseek-v3.2',
+      tieBreakerModel: 'openai/gpt-4o-mini',
+    })
+    expect(sealedPinned).not.toBeNull()
+    expect(sealedPinned!.binding).toEqual(sealedLive!.binding)
+    expect(sealedPinned!.frozenConfiguration.digest).toBe(sealedLive!.frozenConfiguration.digest)
+
+    // (b) Fails closed on same-family pair, uncertified models, unapproved tie-breaker, or colliding tie-breaker family.
+    expect(await sealOpenWeightR5ScorerConfigurationForPair({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'qwen/qwen3-235b-a22b-2507',
+      tieBreakerModel: null,
+    })).toBeNull()
+    expect(await sealOpenWeightR5ScorerConfigurationForPair({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'mistralai/mistral-small-2603',
+      guardModel: 'deepseek/deepseek-v3.2',
+      tieBreakerModel: null,
+    })).toBeNull()
+    expect(await sealOpenWeightR5ScorerConfigurationForPair({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'deepseek/deepseek-v3.2',
+      tieBreakerModel: 'meta-llama/llama-3.1-70b-instruct',
+    })).toBeNull()
+
+    // (c) Standalone r5Service.prepare rejects private content placed inside declaredStimulus (Finding #4).
+    const now = 1_700_000_000_000
+    const digestHex = `sha256:${'c'.repeat(64)}`
+    const r5Service = createOpenWeightR5SealedScorerService(sealedPinned!, {
+      clock: () => now + 100,
+    })
+    await expect(r5Service.prepare({
+      saved: sealedPinned!,
+      inputAdmission: 'sealed_response',
+      leaseExpiresAt: now + 60_000,
+      context: {
+        assessmentOpportunityId: 'opp-r2-f4' as never,
+        submissionId: 'sub-r2-f4' as never,
+        jobId: 'job-r2-f4' as never,
+        dispatchOrdinal: 1,
+        leaseIdentityHash: digestHex,
+        dispatchedAt: now,
+        responseDigest: digestHex,
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: 'case-r2-f4' as never,
+          promptDigest: digestHex,
+          rubricVersion: 'learn-v2.assessment.v1',
+          rubricDigest: digestHex,
+          supportManifestDigest: digestHex,
+        },
+      },
+      scoringInput: {
+        rubric: {
+          version: 'learn-v2.assessment.v1',
+          criteria: [
+            { key: 'core', description: 'Core concept', weightPercent: 80, essential: true },
+            { key: 'extra', description: 'Optional depth', weightPercent: 20, essential: false },
+          ],
+        },
+        challenge: 'Explain the concept cleanly.',
+        declaredStimulus: 'Contact learner@example.com for unpublished notes.',
+        evidence: [{ alias: 'source-001', claim: 'Claim A', excerpt: 'Excerpt A' }],
+        learnerResponse: 'Clean learner explanation.',
+      },
+    })).rejects.toThrow(/privacy policy/i)
   })
 })

@@ -18,9 +18,10 @@ import {
 } from '../../server/utils/learn-v2-mastery-scorer'
 import {
   executeOpenWeightMasteryScoringCascade,
-  isOpenWeightR5ScorerEnabled,
+  resolveCertifiedOpenWeightR5Pair,
+  toEssentialCriteriaSpecs,
 } from '../../server/utils/learn-open-weight-scorer'
-import { isApprovedBaselineMasteryScorerModel } from '../../shared/learn-model-routing'
+import { isApprovedBaselineMasteryScorerModel, isLearnOpenWeightRoutingEnabled } from '../../shared/learn-model-routing'
 import {
   ADAPTIVE_V2_PILOT_MANIFEST,
   validateAdaptiveProviderPayload,
@@ -137,13 +138,19 @@ export async function runTreatmentMasteryAttempt(
   }
   if (reservation.kind !== 'acquired') return { status: 'unavailable' as const }
   const { jobId, leaseToken } = reservation
-  const failJob = async (outcome: 'not_dispatched' | 'definitive_failure' | 'ambiguous') => {
+  const failJob = async (
+    outcome: 'not_dispatched' | 'definitive_failure' | 'ambiguous' | 'tie_break_required' | 'invalid_verdict',
+    provenance?: { providerResponseId?: string, guardResponseId?: string, tieBreakerResponseId?: string },
+  ) => {
     await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentMasteryScoringJob, {
       action: 'fail',
       tokenIdentifier,
       jobId,
       leaseToken,
       outcome,
+      ...(provenance?.providerResponseId ? { providerResponseId: provenance.providerResponseId } : {}),
+      ...(provenance?.guardResponseId ? { guardResponseId: provenance.guardResponseId } : {}),
+      ...(provenance?.tieBreakerResponseId ? { tieBreakerResponseId: provenance.tieBreakerResponseId } : {}),
     })
   }
   let input: Infer<typeof treatmentMasteryScoringInputValidator>
@@ -252,10 +259,21 @@ export async function runTreatmentMasteryAttempt(
   )
   if (payloadRecorded.kind === 'unavailable') return { status: 'unavailable' as const }
   const admittedOpenWeightR5 = input.openWeightR5Mode === true
-  const useOpenWeightR5AtDispatch = isOpenWeightR5ScorerEnabled()
+  const certifiedR5AtDispatch = resolveCertifiedOpenWeightR5Pair()
+  const useOpenWeightR5AtDispatch = certifiedR5AtDispatch !== null
+  const r5PairMatches = (live: typeof certifiedR5AtDispatch) => Boolean(
+    live
+    && input.openWeightR5Pair
+    && live.epoch === input.openWeightR5Pair.epoch
+    && live.scorerVersion === input.openWeightR5Pair.scorerVersion
+    && live.primaryModel === input.openWeightR5Pair.primaryModel
+    && live.guardModel === input.openWeightR5Pair.guardModel
+    && (live.tieBreakerModel ?? undefined) === input.openWeightR5Pair.tieBreakerModel,
+  )
   if (
     admittedOpenWeightR5 !== useOpenWeightR5AtDispatch
-    || (!useOpenWeightR5AtDispatch && input.requireApprovedBaseline === true && !isApprovedBaselineMasteryScorerModel(input.model))
+    || (admittedOpenWeightR5 && !r5PairMatches(certifiedR5AtDispatch))
+    || (!useOpenWeightR5AtDispatch && (input.requireApprovedBaseline === true || isLearnOpenWeightRoutingEnabled()) && !isApprovedBaselineMasteryScorerModel(input.model))
   ) {
     await failJob('not_dispatched')
     throw new Error('Mastery scorer is unavailable')
@@ -273,27 +291,62 @@ export async function runTreatmentMasteryAttempt(
   }
   try {
     let providerResponseId: string
+    let guardResponseId: string | undefined
+    let tieBreakerModel: string | undefined
+    let tieBreakerResponseId: string | undefined
+    let scorerVersion: string = LEARN_V2_MASTERY_SCORER_VERSION
+    let scorerEpoch: string | undefined
+    let allEssentialCriteriaMet: boolean | undefined
+    let passed: boolean | undefined
     let result: { criterionResults: Array<{ key: string, awarded: boolean }>, misconceptionTags: string[] }
-    const useOpenWeightR5Now = isOpenWeightR5ScorerEnabled()
-    if (admittedOpenWeightR5 !== useOpenWeightR5Now) {
+    const certifiedR5Now = resolveCertifiedOpenWeightR5Pair()
+    const useOpenWeightR5Now = certifiedR5Now !== null
+    if (admittedOpenWeightR5 !== useOpenWeightR5Now || (admittedOpenWeightR5 && !r5PairMatches(certifiedR5Now))) {
       throw Object.assign(new Error('Mastery scorer is unavailable'), { statusCode: 503, aiGatewayFailureKind: 'not_dispatched' as const })
     }
     if (admittedOpenWeightR5) {
       const cascade = await executeOpenWeightMasteryScoringCascade({
         providerPayloadJson,
-        criteria: input.rubric.criteria,
+        criteria: toEssentialCriteriaSpecs(input.rubric),
         passingScorePercent: LEARN_V2_MASTERY_THRESHOLD,
         timeoutMs: ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs,
         strictErrors: true,
+        authorizedPair: input.openWeightR5Pair,
       })
-      if (cascade.status !== 'agreed') {
-        throw new LearnScoringProtocolError(`Open-weight R5 mastery cascade did not agree (${cascade.status})`)
+      if (cascade.status === 'disabled') {
+        throw Object.assign(new Error('Mastery scorer is unavailable'), { statusCode: 503, aiGatewayFailureKind: 'not_dispatched' as const })
+      }
+      if (cascade.status === 'escalate_tie_break' || cascade.status === 'invalid_verdict') {
+        const failureOutcome = cascade.status === 'escalate_tie_break' ? 'tie_break_required' : 'invalid_verdict'
+        const failureCode = cascade.status === 'escalate_tie_break' ? 'r5_cascade_tie_break_required' : 'r5_cascade_invalid_verdict'
+        await failJob(failureOutcome, {
+          providerResponseId: cascade.primaryResponseId ?? undefined,
+          guardResponseId: cascade.guardResponseId ?? undefined,
+          tieBreakerResponseId: cascade.status === 'escalate_tie_break' ? (cascade.tieBreakerResponseId ?? undefined) : undefined,
+        })
+        return {
+          status: 'ok' as const,
+          contract,
+          attempt: {
+            status: 'blocked' as const,
+            code: failureCode,
+            message: 'Mastery scoring requires a retry. No mastery change was made.',
+            retryable: true,
+          },
+        }
       }
       providerResponseId = cascade.primaryResponseId
+      guardResponseId = cascade.guardResponseId
+      tieBreakerModel = cascade.tieBreakerModel ?? undefined
+      tieBreakerResponseId = cascade.tieBreakerResponseId ?? undefined
+      scorerVersion = cascade.scorerVersion
+      scorerEpoch = cascade.epoch
+      allEssentialCriteriaMet = cascade.evaluation.allEssentialCriteriaMet
+      passed = cascade.evaluation.passed
       result = { criterionResults: cascade.criterionResults, misconceptionTags: cascade.misconceptionTags }
     }
     else {
-      if (input.requireApprovedBaseline === true && !isApprovedBaselineMasteryScorerModel(input.model)) {
+      if ((input.requireApprovedBaseline === true || isLearnOpenWeightRoutingEnabled()) && !isApprovedBaselineMasteryScorerModel(input.model)) {
         throw Object.assign(new Error('Mastery scorer is unavailable'), { statusCode: 503, aiGatewayFailureKind: 'not_dispatched' as const })
       }
       const completion = await generateCompletion({
@@ -311,10 +364,16 @@ export async function runTreatmentMasteryAttempt(
         scoringJobId: jobId,
         scoringLeaseToken: leaseToken,
         providerResponseId,
+        ...(guardResponseId ? { guardResponseId } : {}),
+        ...(tieBreakerModel ? { tieBreakerModel } : {}),
+        ...(tieBreakerResponseId ? { tieBreakerResponseId } : {}),
         scoredSourceSnapshotIds: input.sourceSnapshotIds,
         scoredContentRevisionPins: input.contentRevisionPins,
         scorerVerdict: {
-          scorerVersion: LEARN_V2_MASTERY_SCORER_VERSION,
+          scorerVersion,
+          ...(scorerEpoch ? { scorerEpoch } : {}),
+          ...(allEssentialCriteriaMet !== undefined ? { allEssentialCriteriaMet } : {}),
+          ...(passed !== undefined ? { passed } : {}),
           criterionResults: result.criterionResults,
           misconceptionTags: result.misconceptionTags,
           verifierVersions: input.verifierVersions,

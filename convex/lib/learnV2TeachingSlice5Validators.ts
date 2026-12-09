@@ -371,6 +371,13 @@ export const treatmentMasteryScoringInputValidator = v.union(
     kind: v.literal('score'),
     model: v.string(),
     openWeightR5Mode: v.optional(v.literal(true)),
+    openWeightR5Pair: v.optional(v.object({
+      epoch: v.string(),
+      scorerVersion: v.string(),
+      primaryModel: v.string(),
+      guardModel: v.string(),
+      tieBreakerModel: v.optional(v.string()),
+    })),
     requireApprovedBaseline: v.optional(v.literal(true)),
     rubric: v.object({
       version: v.string(),
@@ -378,10 +385,12 @@ export const treatmentMasteryScoringInputValidator = v.union(
       responseFormat: v.optional(v.union(v.literal('short_text'), v.literal('structured'))),
       instructions: v.optional(v.string()),
       passingScorePercent: v.optional(v.number()),
+      essentialCriterionKeys: v.optional(v.array(v.string())),
       criteria: v.array(v.object({
         key: v.string(),
         description: v.optional(v.string()),
         weightPercent: v.number(),
+        essential: v.optional(v.boolean()),
       })),
     }),
     challenge: v.string(),
