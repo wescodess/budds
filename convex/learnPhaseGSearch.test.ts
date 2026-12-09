@@ -2106,7 +2106,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     expect(afterUsedReconcile.bp?.unresolvedHoldCount).toBe(1)
     expect(afterUsedReconcile.pw?.unresolvedHoldCount).toBe(1)
 
-    // 3g. Rollback expiry preserves authority on expireUndispatchedReservations while cron stays 0-read.
+    // 3g. Rollback expiry preserves base strict `< now` cutoff on expireUndispatchedReservations while cron stays 0-read.
     const tRollbackExpire = convexTest(schema, modules)
     const { scope: rollbackExpScope } = await seedEntitledOwnerAndVoid(tRollbackExpire, OWNER_A, { now: expNow })
     const rollbackPaidRes = await tRollbackExpire.mutation(reserveAndSealDispatchPermitRef, {
@@ -2127,14 +2127,19 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     phaseGFlags.enabled = false
     const cronOff = await tRollbackExpire.mutation(async (ctx) => {
       const result = await ctx.runMutation(expireUndispatchedReservationsCronRef, {
-        nowMs: expNow + PHASE_G_RESERVATION_TTL_MS,
+        nowMs: expNow + PHASE_G_RESERVATION_TTL_MS + 1,
       })
       const metrics = await ctx.meta.getTransactionMetrics()
       return { result, queries: metrics.databaseQueries.used, rows: metrics.documentsRead.used }
     })
     expect(cronOff).toEqual({ result: { released: 0, hasMore: false }, queries: 0, rows: 0 })
+    // At exact expiresAt boundary while disabled, base strict `< now` retains the hold.
     expect(await tRollbackExpire.mutation(expireUndispatchedReservationsRef, {
       nowMs: expNow + PHASE_G_RESERVATION_TTL_MS,
+    })).toEqual({ released: 0, hasMore: false })
+    // 1ms past expiresAt while disabled releases the stored hold and preserves legacy voidScopeKey.
+    expect(await tRollbackExpire.mutation(expireUndispatchedReservationsRef, {
+      nowMs: expNow + PHASE_G_RESERVATION_TTL_MS + 1,
     })).toEqual({ released: 1, hasMore: false })
     const afterRollbackExp = await tRollbackExpire.run(async (ctx) => {
       const row = await ctx.db.get(rollbackPaidRes.reservationId)
@@ -2245,6 +2250,60 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     expect(afterCallerReconcile.row?.status).toBe('settled_no_charge')
     expect(afterCallerReconcile.bp?.unresolvedHoldCount).toBe(0)
     expect(afterCallerReconcile.pw?.unresolvedHoldCount).toBe(0)
+
+    // 3j. Quarantined row with permitUsedAt set (and dispatchedAt unset) never refunds consumedRequests
+    // or clears fair-use keys on rollback reconciliation at $0, while keeping unrelated unresolvedHoldCount intact.
+    const tUsedPermitReconcile = convexTest(schema, modules)
+    phaseGFlags.enabled = true
+    const { scope: usedPermitScope } = await seedEntitledOwnerAndVoid(tUsedPermitReconcile, OWNER_A, { now: expNow })
+    const usedPermitRes = await tUsedPermitReconcile.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...usedPermitScope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('up01'),
+      requestFingerprint: hexHash('up02'),
+      queryDigest: hexHash('up03'),
+      nowMs: expNow,
+    }) as { reservationId: Id<'phaseGSearchReservations'> }
+    const usedPermitMeta = await tUsedPermitReconcile.run(async (ctx) => {
+      const row = await ctx.db.get(usedPermitRes.reservationId)
+      if (!row) throw new Error('expected used-permit row')
+      await ctx.db.patch(usedPermitRes.reservationId, { permitUsedAt: expNow + 50 })
+      await ctx.db.patch(row.budgetPeriodId, { unresolvedHoldCount: 1 })
+      await ctx.db.patch(row.providerWindowId, { unresolvedHoldCount: 1 })
+      return { productDayKey: row.productDayKey, voidScopeKey: row.voidScopeKey }
+    })
+    expect(await tUsedPermitReconcile.mutation(expireUndispatchedReservationsRef, {
+      nowMs: expNow + PHASE_G_RESERVATION_TTL_MS,
+    })).toEqual({ released: 0, hasMore: false })
+    phaseGFlags.enabled = false
+    await tUsedPermitReconcile.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: usedPermitRes.reservationId,
+      reconciliationIdempotencyKey: 'used-permit-reconcile-0',
+      provider: 'web_exa_lite',
+      providerWindowKey: '2026-12',
+      productMonthKey: '2026-12',
+      confirmedChargeMicroUsd: 0,
+      evidenceSource: 'billing_statement_verified_no_charge',
+      nowMs: expNow + PHASE_G_RESERVATION_TTL_MS + 100,
+    })
+    const afterUsedPermitReconcile = await tUsedPermitReconcile.run(async (ctx) => {
+      const row = await ctx.db.get(usedPermitRes.reservationId)
+      return {
+        row,
+        bp: row ? await ctx.db.get(row.budgetPeriodId) : null,
+        pw: row ? await ctx.db.get(row.providerWindowId) : null,
+      }
+    })
+    expect(afterUsedPermitReconcile.row).toMatchObject({
+      status: 'settled_no_charge',
+      heldMicroUsd: 0,
+      productDayKey: usedPermitMeta.productDayKey,
+      voidScopeKey: usedPermitMeta.voidScopeKey,
+    })
+    expect(afterUsedPermitReconcile.pw?.consumedRequests).toBe(1)
+    expect(afterUsedPermitReconcile.bp?.unresolvedHoldCount).toBe(1)
+    expect(afterUsedPermitReconcile.pw?.unresolvedHoldCount).toBe(1)
     phaseGFlags.enabled = true
   })
 })

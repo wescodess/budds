@@ -1960,7 +1960,9 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       }
     }
 
-    const wasDispatched = reservation.dispatchState === 'dispatched' || reservation.dispatchedAt !== undefined
+    const wasDispatched = reservation.dispatchState === 'dispatched'
+      || reservation.dispatchedAt !== undefined
+      || reservation.permitUsedAt !== undefined
     const wasExpiryQuarantined = reservation.status === 'ambiguous_hold'
       && reservation.quarantinedByExpiry === true
     const decrementsUnresolved = reservation.status === 'ambiguous_hold' && !wasExpiryQuarantined
@@ -2120,10 +2122,12 @@ async function runExpireUndispatchedReservations(
   const now = resolveNowMs(nowMs)
   const expired = await ctx.db
     .query('phaseGSearchReservations')
-    .withIndex('by_status_and_dispatchState_and_expiresAt', q => q
-      .eq('status', 'reserved')
-      .eq('dispatchState', 'permit_sealed')
-      .lte('expiresAt', now))
+    .withIndex('by_status_and_dispatchState_and_expiresAt', (q) => {
+      const base = q
+        .eq('status', 'reserved')
+        .eq('dispatchState', 'permit_sealed')
+      return isLedgerEnabled() ? base.lte('expiresAt', now) : base.lt('expiresAt', now)
+    })
     .take(EXPIRY_CLEANUP_BATCH)
 
   let released = 0

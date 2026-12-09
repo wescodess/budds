@@ -924,6 +924,7 @@
   "learnPhaseGDiscoveryAction:discoverSources": null,
   "learnPhaseGSearch:cancelUndispatchedReservation": null,
   "learnPhaseGSearch:expireUndispatchedReservations": null,
+  "learnPhaseGSearch:expireUndispatchedReservationsCron": null,
   "learnPhaseGSearch:getBudgetLedgerStatus": null,
   "learnPhaseGSearch:getOwnerDiscoveryStatus": null,
   "learnPhaseGSearch:markPermitDispatched": null,
