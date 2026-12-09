@@ -27,6 +27,7 @@ import {
   calendarProposalSummaryValidator,
   GOOGLE_CALENDAR_EVENTS_URL,
   GOOGLE_CALENDAR_FREE_BUSY_URL,
+  learnDispatchSlotRouteSnapshotValidator,
   mapEditCandidateValidator,
   planChangeReasonValidator,
   projectSessionOutcomeValidator,
@@ -1092,6 +1093,7 @@ export const getTreatmentSessionContentInput = pilotInternalQuery({
       providerEnabled: input.providerEnabled,
       model: input.model,
       ...('modelRoutingVersion' in input && input.modelRoutingVersion ? { modelRoutingVersion: input.modelRoutingVersion } : {}),
+      ...('phaseD' in input && input.phaseD ? { phaseDJson: JSON.stringify(input.phaseD) } : {}),
       objective: {
         title: input.objective.title,
         capability: input.objective.capability,
@@ -1120,12 +1122,28 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
     fallback: v.optional(v.boolean()),
     leaseToken: v.optional(v.string()),
     providerModel: v.optional(v.string()),
+    providerRequestDigest: v.optional(v.string()),
+    briefPayloadDigest: v.optional(v.string()),
+    providerRequestBytes: v.optional(v.number()),
+    providerMaxRequestBytes: v.optional(v.number()),
+    providerMaxResponseBytes: v.optional(v.number()),
+    providerTimeoutMs: v.optional(v.number()),
+    providerPayloadPolicyVersion: v.optional(v.string()),
+    dispatchRouteSnapshotR2: v.optional(learnDispatchSlotRouteSnapshotValidator),
+    dispatchRouteSnapshotR4: v.optional(learnDispatchSlotRouteSnapshotValidator),
+    dispatchProtocolVersion: v.optional(v.literal(2)),
     verifierModel: v.optional(v.string()),
     verifierRouted: v.optional(v.boolean()),
+    verifierObservedModel: v.optional(v.string()),
     providerResponseId: v.optional(v.string()),
     providerResponseModel: v.optional(v.string()),
+    candidateDigest: v.optional(v.string()),
+    verifierRequestDigest: v.optional(v.string()),
+    verifierResponseEnvelopeJson: v.optional(v.string()),
+    transientFolderEvidenceJson: v.optional(v.string()),
     candidateJson: v.optional(v.string()),
     verifierDecisionsJson: v.optional(v.string()),
+    reconciliationState: v.optional(v.union(v.literal('not_required'), v.literal('required'))),
     reason: v.optional(v.string()),
     sessionStatus: v.optional(v.union(v.literal('blocked'), v.literal('generation_failed'))),
   },
@@ -1158,24 +1176,52 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         : { kind: 'blocked' as const, revision: res.revision }
     }
     if (args.action === 'mark_dispatch') {
-      await sc.markSessionContentDispatchStartedInTx(ctx, {
+      const res = await sc.markSessionContentDispatchStartedInTx(ctx, {
         tokenIdentifier: args.tokenIdentifier,
         jobId: args.jobId,
         leaseToken: args.leaseToken,
         expectedRevision: args.expectedRevision,
+        ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+        ...(args.briefPayloadDigest !== undefined ? { briefPayloadDigest: args.briefPayloadDigest } : {}),
+        ...(args.providerRequestBytes !== undefined ? { providerRequestBytes: args.providerRequestBytes } : {}),
+        ...(args.providerMaxRequestBytes !== undefined ? { providerMaxRequestBytes: args.providerMaxRequestBytes } : {}),
+        ...(args.providerMaxResponseBytes !== undefined ? { providerMaxResponseBytes: args.providerMaxResponseBytes } : {}),
+        ...(args.providerTimeoutMs !== undefined ? { providerTimeoutMs: args.providerTimeoutMs } : {}),
+        ...(args.providerPayloadPolicyVersion !== undefined ? { providerPayloadPolicyVersion: args.providerPayloadPolicyVersion } : {}),
         ...(args.providerModel !== undefined ? { providerModel: args.providerModel } : {}),
+        ...(args.dispatchRouteSnapshotR2 !== undefined ? { dispatchRouteSnapshotR2: args.dispatchRouteSnapshotR2 } : {}),
+        ...(args.dispatchProtocolVersion !== undefined ? { dispatchProtocolVersion: args.dispatchProtocolVersion } : {}),
       }, guard)
+      if (res.status === 'stale') return { kind: 'stale' as const, reason: res.reason }
+      if (res.status === 'blocked') return { kind: 'blocked' as const, reason: res.reason }
+      if (res.status === 'route_changed') {
+        return {
+          kind: 'route_changed' as const,
+          r2RouteSnapshot: res.r2RouteSnapshot,
+          ...(res.executionInputDigest !== undefined ? { executionInputDigest: res.executionInputDigest } : {}),
+        }
+      }
       return { kind: 'ok' as const }
     }
     if (args.action === 'mark_verifier_dispatch') {
-      await sc.markSessionContentVerifierDispatchStartedInTx(ctx, {
+      const res = await sc.markSessionContentVerifierDispatchStartedInTx(ctx, {
         tokenIdentifier: args.tokenIdentifier,
         jobId: args.jobId,
         leaseToken: args.leaseToken,
         expectedRevision: args.expectedRevision,
+        ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+        ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
+        ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
         ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
         ...(args.verifierRouted !== undefined ? { verifierRouted: args.verifierRouted } : {}),
+        ...(args.dispatchRouteSnapshotR4 !== undefined ? { dispatchRouteSnapshotR4: args.dispatchRouteSnapshotR4 } : {}),
+        ...(args.dispatchProtocolVersion !== undefined ? { dispatchProtocolVersion: args.dispatchProtocolVersion } : {}),
       }, guard)
+      if (res.status === 'stale') return { kind: 'stale' as const, reason: res.reason }
+      if (res.status === 'blocked') return { kind: 'blocked' as const, reason: res.reason }
+      if (res.status === 'route_changed') {
+        return { kind: 'route_changed' as const, r4RouteSnapshot: res.r4RouteSnapshot }
+      }
       return { kind: 'ok' as const }
     }
     if (args.action === 'record_response') {
@@ -1186,6 +1232,7 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         expectedRevision: args.expectedRevision,
         providerResponseId: args.providerResponseId ?? '',
         providerResponseModel: args.providerResponseModel ?? '',
+        ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
       }, guard)
       return { kind: 'ok' as const }
     }
@@ -1197,10 +1244,16 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         expectedRevision: args.expectedRevision,
         candidateJson: args.candidateJson ?? '',
         verifierDecisionsJson: args.verifierDecisionsJson ?? '',
+        ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+        ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
+        ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
+        ...(args.verifierResponseEnvelopeJson !== undefined ? { verifierResponseEnvelopeJson: args.verifierResponseEnvelopeJson } : {}),
+        ...(args.transientFolderEvidenceJson !== undefined ? { transientFolderEvidenceJson: args.transientFolderEvidenceJson } : {}),
+        ...(args.verifierObservedModel !== undefined ? { verifierObservedModel: args.verifierObservedModel } : {}),
       }, guard)
-      return res.status === 'ready'
-        ? { kind: 'ready' as const, sessionContentId: res.sessionContentId }
-        : { kind: res.status }
+      if (res.status === 'ready') return { kind: 'ready' as const, sessionContentId: res.sessionContentId }
+      if (res.status === 'blocked') return { kind: 'blocked' as const }
+      return { kind: 'generation_failed' as const }
     }
     await sc.terminalizeSessionContentGenerationInTx(ctx, {
       tokenIdentifier: args.tokenIdentifier,
@@ -1209,6 +1262,11 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
       expectedRevision: args.expectedRevision,
       reason: args.reason ?? 'provider_unavailable',
       sessionStatus: args.sessionStatus ?? 'generation_failed',
+      ...(args.reconciliationState !== undefined ? { reconciliationState: args.reconciliationState } : {}),
+      ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+      ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
+      ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
+      ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
     }, guard)
     return { kind: 'ok' as const }
   },
