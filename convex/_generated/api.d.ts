@@ -65,6 +65,7 @@ import type * as learnV2Blueprints from "../learnV2Blueprints.js";
 import type * as learnV2Calendar from "../learnV2Calendar.js";
 import type * as learnV2CalendarReconciliation from "../learnV2CalendarReconciliation.js";
 import type * as learnV2FolderManifests from "../learnV2FolderManifests.js";
+import type * as learnV2HowYoureLearning from "../learnV2HowYoureLearning.js";
 import type * as learnV2Journey from "../learnV2Journey.js";
 import type * as learnV2LearnerModelControls from "../learnV2LearnerModelControls.js";
 import type * as learnV2LearnerModelEval from "../learnV2LearnerModelEval.js";
@@ -183,6 +184,7 @@ declare const fullApi: ApiFromModules<{
   learnV2Calendar: typeof learnV2Calendar;
   learnV2CalendarReconciliation: typeof learnV2CalendarReconciliation;
   learnV2FolderManifests: typeof learnV2FolderManifests;
+  learnV2HowYoureLearning: typeof learnV2HowYoureLearning;
   learnV2Journey: typeof learnV2Journey;
   learnV2LearnerModelControls: typeof learnV2LearnerModelControls;
   learnV2LearnerModelEval: typeof learnV2LearnerModelEval;

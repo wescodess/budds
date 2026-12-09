@@ -8,6 +8,7 @@ import { LEARN_HELP_ADMISSION_VERSION } from '../../convex/lib/learnV2HelpContra
 import { LEARN_CONCEPT_MAPPING_POLICY_VERSION } from '../../shared/learn-concept-identity'
 import { LEARN_V2_LEARNER_MODEL_VERSION } from '../../shared/learn-phase-e-capabilities'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../../shared/learn-v2-measurement-report'
+import { LEARN_V2_PROOF_OF_LEARNING_VERSION } from '../../shared/learn-v2-proof-of-learning'
 import schema from '../../convex/schema'
 import {
   assertExactParity, invokeRegistration, measuredModules, observeParityCase, requireRegistrationEvidence,
@@ -94,6 +95,15 @@ const learnerModelControlsDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const proofOfLearningDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    version: LEARN_V2_PROOF_OF_LEARNING_VERSION,
+    status: 'disabled',
+    reasonCodes: ['disabled'],
+  },
+}
+
 const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnConcepts:approveConceptMapping': conceptIdentityDisabledOutcome,
   'learnConcepts:correctConceptMapping': conceptIdentityDisabledOutcome,
@@ -106,6 +116,11 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnConcepts:renameConcept': conceptIdentityDisabledOutcome,
   'learnConcepts:revokeConceptMapping': conceptIdentityDisabledOutcome,
   'learnV2Assistance:authorizeFileChat': { status: 'error', value: 'Teaching input is unavailable' },
+  'learnV2HowYoureLearning:getConceptProofDetail': proofOfLearningDisabledOutcome,
+  'learnV2HowYoureLearning:getHowYoureLearningIndex': proofOfLearningDisabledOutcome,
+  'learnV2HowYoureLearning:getPreferencesAndControlsView': proofOfLearningDisabledOutcome,
+  'learnV2HowYoureLearning:getSupportObservationsView': proofOfLearningDisabledOutcome,
+  'learnV2HowYoureLearning:requestFreshConceptCheck': proofOfLearningDisabledOutcome,
   'learnV2LearnerModelControls:clearKnowledgeEstimates': learnerModelControlsDisabledOutcome,
   'learnV2LearnerModelControls:clearPreference': learnerModelControlsDisabledOutcome,
   'learnV2LearnerModelControls:clearSupportObservations': learnerModelControlsDisabledOutcome,

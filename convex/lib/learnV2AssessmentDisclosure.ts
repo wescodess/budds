@@ -705,3 +705,273 @@ export const ASSESSMENT_DISCLOSURE_OTHER_OWNERS = {
   internal_only: ['learnV2SessionContent.inputs', 'learnV2SessionContent.getSessionContentGenerationInput', 'learnV2Mastery.getMasteryScoringInput', 'learnV2MapCalibration.getCalibrationScoringInput',
     'learnAdaptiveActivities.replayActivityPlan', 'audioOverviewV2.getForWorkflow', 'audioOverviewJobs.getStepContext', 'audioOverviewJobs.getAlignmentContext'],
 } as const
+
+// ============================================================================
+// Phase E12 Proof of Learning & "How you're learning" Disclosure Guards (#373)
+// ============================================================================
+
+export const PROOF_OF_LEARNING_DISCLOSURE_READS = Object.freeze([
+  ['learnV2HowYoureLearning.getHowYoureLearningIndex', 'qualitative concept index', 'howYoureLearningIndexResponsePayloadSchema'],
+  ['learnV2HowYoureLearning.getConceptProofDetail', 'post-seal proof of learning detail', 'conceptProofDetailPayloadSchema'],
+  ['learnV2HowYoureLearning.getSupportObservationsView', 'qualitative support observations', 'supportObservationsViewPayloadSchema'],
+  ['learnV2HowYoureLearning.getPreferencesAndControlsView', 'learner preferences and controls', 'preferencesAndControlsViewPayloadSchema'],
+  ['learnV2HowYoureLearning.requestFreshConceptCheck', 'fresh concept check eligibility handoff', 'freshConceptCheckResultPayloadSchema'],
+] as const)
+
+export const PROOF_OF_LEARNING_ALLOWED_FIELDS = Object.freeze({
+  indexItem: Object.freeze([
+    'targetKey',
+    'conceptId',
+    'title',
+    'capabilityId',
+    'capabilityTitle',
+    'ladderRung',
+    'knowledgeUncertainty',
+    'lastEvidenceAtUtcMs',
+    'lastEvidenceUtcDate',
+    'badges',
+    'voidContext',
+  ] as const),
+  conceptProofDetail: Object.freeze([
+    'version',
+    'status',
+    'targetKey',
+    'concept',
+    'capability',
+    'mapping',
+    'sourceLineage',
+    'masteryLadder',
+    'knowledgeEstimate',
+    'openCheck',
+    'proofComparison',
+    'openDisputes',
+    'modelStateRevision',
+    'asOfUtcMs',
+  ] as const),
+  proofWorkExcerpt: Object.freeze([
+    'role',
+    'submissionId',
+    'acceptedAtUtcMs',
+    'utcDate',
+    'checkKind',
+    'assistanceLabel',
+    'verdict',
+    'bodyStatus',
+    'promptSummary',
+    'responseExcerpt',
+    'sealed',
+    'deliveryGrantVerified',
+  ] as const),
+  supportObservationsView: Object.freeze([
+    'version',
+    'status',
+    'modelEnabled',
+    'availability',
+    'unavailableReason',
+    'supportResetEpoch',
+    'stateRevision',
+    'observationWindowDays',
+    'maxObservationsPerConcept',
+    'items',
+    'hasMoreItems',
+    'openDisputes',
+    'hasMoreOpenDisputes',
+    'asOfUtcMs',
+  ] as const),
+  preferencesAndControlsView: Object.freeze([
+    'version',
+    'status',
+    'modelControlState',
+    'scope',
+    'preferences',
+    'openDisputes',
+    'conceptMappings',
+    'asOfUtcMs',
+  ] as const),
+  freshConceptCheckResult: Object.freeze([
+    'version',
+    'status',
+    'conceptId',
+    'capabilityId',
+    'handoff',
+    'reasonCode',
+    'earliestEligibleAtUtcMs',
+    'earliestEligibleUtcDate',
+    'openCheck',
+    'asOfUtcMs',
+  ] as const),
+})
+
+export const PROOF_OF_LEARNING_FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
+  // Held-out keys, private rubrics, solutions, sibling forms, undelivered prompts
+  'referenceSolution',
+  'derivation',
+  'scoringSpec',
+  'scoringSpecId',
+  'scoringSpecDigest',
+  'criteria',
+  'criterionResults',
+  'criterionResultsJson',
+  'weightPercent',
+  'passingScorePercent',
+  'assessmentRubricSnapshot',
+  'acceptedSets',
+  'rubricDigest',
+  'criteriaDigest',
+  'formLabel',
+  'itemKey',
+  'itemId',
+  'familyId',
+  'caseId',
+  'caseKey',
+  'scenarioFingerprint',
+  'solutionFingerprint',
+  'declaredStimulus',
+  'randomizationSeed',
+  'modelSuggestion',
+  'confidence',
+  // Numeric mastery percentages, posterior stats, gain scores, numeric rates/errors
+  'scorePercent',
+  'serverScorePercent',
+  'posteriorMean',
+  'posteriorDispersion',
+  'knowledgePosteriorMean',
+  'knowledgePosteriorDispersion',
+  'positiveWeightUnits',
+  'negativeWeightUnits',
+  'freshWeightUnits',
+  'knowledgePositiveWeightUnits',
+  'knowledgeNegativeWeightUnits',
+  'knowledgeFreshWeightUnits',
+  'helpRate',
+  'supportHelpRate',
+  'errorRate',
+  'supportErrorRate',
+  'confidenceMeanError',
+  'supportConfidenceMeanError',
+  'confidenceMeanSquaredError',
+  'supportConfidenceMeanSquaredError',
+  'gainScore',
+  'masteryPercent',
+  'percent',
+  // Learning-style labels
+  'learningStyle',
+  'learningStyles',
+  'vark',
+  'modalityLabel',
+  // Owner identifiers and internal cryptographic/replay digests
+  'userId',
+  'ownerId',
+  'tokenIdentifier',
+  'inputDigest',
+  'valueDigest',
+  'definitionDigest',
+  'demandDigest',
+  'scoringDemandDigest',
+  'subjectDigest',
+  'payloadDigest',
+  'promptDigest',
+  'projectionDigest',
+  'deliveryReceiptHash',
+  'idempotencyKeyHash',
+  'requestDigest',
+  'teachingEpochPin',
+  'epochId',
+  'epochDigest',
+  'assessmentDemandDigest',
+  'preferenceRevisionsDigest',
+  'supportManifestDigest',
+])
+
+const FORBIDDEN_KEY_SUFFIX_RE = /(?:Digest|Hash|Fingerprint|Percent|Rate|MeanError|MeanSquaredError|PosteriorMean|PosteriorDispersion|WeightUnits)$/u
+const INTERNAL_SHA256_RE = /\bsha256:[0-9a-f]{64}\b/iu
+const PLATFORM_PERCENTAGE_RE = /\b\d+(?:\.\d+)?%/u
+const LEARNING_STYLE_LABEL_RE = /\b(?:visual|auditory|kinesthetic|reading\/writing|reading_writing)\s+learner\b|\blearning[\s_-]*style\b|\bvark\b/iu
+const GAIN_SCORE_RE = /\bgain[\s_-]*score\b/iu
+const RUNG_FIELD_NAMES = new Set(['rung', 'ladderRung', 'rungBefore', 'rungAfter'])
+const LEARNER_AUTHORED_TEXT_FIELDS = new Set([
+  'responseExcerpt',
+  'promptSummary',
+  'exampleInterests',
+  'title',
+  'canonicalDefinition',
+  'voidTitle',
+  'objectiveTitle',
+  'conceptTitle',
+  'capabilityTitle',
+  'coverageSummary',
+  'threadOverrideValue',
+])
+
+export function sanitizeProofOfLearningText(raw: string, maxCodeUnits: number): string | null {
+  const cleaned = raw.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/gu, ' ').trim()
+  if (cleaned.length === 0) return null
+  if (cleaned.length <= maxCodeUnits) return cleaned
+  return `${cleaned.slice(0, Math.max(1, maxCodeUnits - 1)).trimEnd()}…`
+}
+
+function assertProofPayloadNodeSafe(
+  node: unknown,
+  path: readonly string[],
+  forbiddenOwnerIds: readonly string[],
+): void {
+  if (node === null || node === undefined) return
+  if (typeof node === 'string') {
+    const fieldName = path.at(-1) ?? ''
+    if (INTERNAL_SHA256_RE.test(node)) {
+      throw new LearnInputValidationError(`Proof of Learning disclosure blocked internal digest at ${path.join('.')}`)
+    }
+    for (const ownerId of forbiddenOwnerIds) {
+      if (ownerId.length > 0 && node.includes(ownerId)) {
+        throw new LearnInputValidationError(`Proof of Learning disclosure blocked owner identifier at ${path.join('.')}`)
+      }
+    }
+    if (RUNG_FIELD_NAMES.has(fieldName) && node.toLowerCase() === 'mastered') {
+      throw new LearnInputValidationError(`Proof of Learning disclosure blocked objective-level mastered label at ${path.join('.')}`)
+    }
+    const isLearnerAuthored = LEARNER_AUTHORED_TEXT_FIELDS.has(fieldName)
+      || (path.length >= 2 && path.at(-2) === 'exampleInterests')
+    if (!isLearnerAuthored) {
+      if (PLATFORM_PERCENTAGE_RE.test(node)) {
+        throw new LearnInputValidationError(`Proof of Learning disclosure blocked numeric percentage at ${path.join('.')}`)
+      }
+      if (LEARNING_STYLE_LABEL_RE.test(node)) {
+        throw new LearnInputValidationError(`Proof of Learning disclosure blocked learning-style label at ${path.join('.')}`)
+      }
+      if (GAIN_SCORE_RE.test(node)) {
+        throw new LearnInputValidationError(`Proof of Learning disclosure blocked gain-score label at ${path.join('.')}`)
+      }
+    }
+    return
+  }
+  if (typeof node !== 'object') return
+  if (Array.isArray(node)) {
+    for (let idx = 0; idx < node.length; idx++) {
+      assertProofPayloadNodeSafe(node[idx], [...path, String(idx)], forbiddenOwnerIds)
+    }
+    return
+  }
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (PROOF_OF_LEARNING_FORBIDDEN_KEYS.has(key) || FORBIDDEN_KEY_SUFFIX_RE.test(key)) {
+      throw new LearnInputValidationError(`Proof of Learning disclosure blocked forbidden field "${key}" at ${[...path, key].join('.')}`)
+    }
+    assertProofPayloadNodeSafe(value, [...path, key], forbiddenOwnerIds)
+  }
+}
+
+/**
+ * Closed-allowlist runtime disclosure guard for Phase E12 Proof of Learning
+ * and "How you're learning" projections (#373). Validates strictly against the
+ * closed Zod schema and fails closed if any forbidden field, internal digest,
+ * owner ID, numeric mastery percentage/rate, learning-style label, or
+ * objective-level `'mastered'` string is present.
+ */
+export function assertProofOfLearningDisclosureSafe<T>(
+  payload: unknown,
+  schema: z.ZodType<T>,
+  options: { readonly forbiddenOwnerIds?: readonly string[] } = {},
+): T {
+  const parsed = schema.parse(payload)
+  assertProofPayloadNodeSafe(parsed, [], options.forbiddenOwnerIds ?? [])
+  return parsed
+}
