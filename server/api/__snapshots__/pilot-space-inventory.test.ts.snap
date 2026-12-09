@@ -557,6 +557,13 @@ learnV2FolderManifests
   listManifestEntries [shared guard]: manifestId -> learnFolderSourceManifests
   listManifestFolders [shared guard]: manifestId -> learnFolderSourceManifests
 
+learnV2HowYoureLearning
+  getConceptProofDetail [shared guard]: learningVoidId -> learningVoids
+  getHowYoureLearningIndex [shared guard]: learningVoidId -> learningVoids
+  getPreferencesAndControlsView [shared guard]: learningVoidId -> learningVoids, threadId -> learningThreads
+  getSupportObservationsView [shared guard]
+  requestFreshConceptCheck [shared guard]: learningVoidId -> learningVoids
+
 learnV2Journey
   deliverCurrentMissionWithinBudget [specific authority]: idempotencyKey -> identifier or key, orchestrationToken -> identifier or key
   deliverMissionWithinBudget [specific authority]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids, orchestrationToken -> identifier or key

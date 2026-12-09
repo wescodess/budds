@@ -1251,6 +1251,11 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2HowYoureLearning:getConceptProofDetail": null,
+  "learnV2HowYoureLearning:getHowYoureLearningIndex": null,
+  "learnV2HowYoureLearning:getPreferencesAndControlsView": null,
+  "learnV2HowYoureLearning:getSupportObservationsView": null,
+  "learnV2HowYoureLearning:requestFreshConceptCheck": null,
   "learnV2Journey:deliverCurrentMissionWithinBudget": {
     "status": "ok",
     "sha256": "39c3a72226057add18bdbccad366d27515cb544476935ff6062378b8cbb656df",

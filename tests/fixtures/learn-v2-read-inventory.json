@@ -422,6 +422,22 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2HowYoureLearning.getConceptProofDetail",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2HowYoureLearning.getHowYoureLearningIndex",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2HowYoureLearning.getPreferencesAndControlsView",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2HowYoureLearning.getSupportObservationsView",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnV2Journey.getCurrentMission",
     "handling": "delivery"
   },
