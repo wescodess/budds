@@ -23,7 +23,7 @@
 | **Confirmed by Severity (`P0 / P1 / P2 / P3`)** | `0 / 10 / 38 / 3` | `0 / 11 / 27 / 4`* | `0 / 8 / 11 / 4` | `0 / 7 / 12 / 1` |
 | **Unique Verified Catches** | **9** | 6 | **7** | **0** |
 | **Actionability & Root-Cause Depth (1–5)** | **4.90 / 5** | **4.93 / 5** | **4.77 / 5** | 4.13 / 5 |
-| **Avg Wall-Clock Latency (3 PRs)** | 701.7s (11.7m) | 699.0s (11.7m) | 646.2s (10.8m) | **645.5s (10.8m)** |
+| **Avg Wall-Clock Latency (3 PRs)** | 701.7s (11.7m) | 699.0s (11.6m) | 646.2s (10.8m) | **645.5s (10.8m)** |
 | **Reliability Across All Runs** | **100% (0 aborts)** | **Degraded** *(Daybreak safety-filter abort on PR #824 follow-up)* | **100% (0 aborts)** | **100% (0 aborts)** |
 
 *\*Sol 6.2 raised 42 numbered findings (100% precision) mapping to 43 ground-truth defects because one PR #825 bullet consolidated two distinct bugs.*
@@ -43,6 +43,6 @@
 
 Codified in `.agents/skills/review-gate/SKILL.md`, `AGENTS.md`, and `CLAUDE.md`. The benchmark above tested `gpt-6.2-astra` at `ultra` and `gemini-4-neon` at `xhigh` (`58 / 64`, 90.6% union recall); the standard `high` iterative settings, manual fallback rule, and future billing return to `claude-opus-5-5` are owner policy:
 
-1. **Stage A (Primary Deep Review & Remediation Loops):** `codex` / `gpt-6.2-astra` (`reasoningEffort: "high"` for iterative fix checks and narrow delta re-checks; `"ultra"` for initial PR full audits and high-risk `#642` / security / schema PRs).
+1. **Stage A (Primary Deep Review & Remediation Loops):** `codex` / `gpt-6.2-astra` (`reasoningEffort: "ultra"` takes precedence for Round 1 full audits and any high-risk `#642`, security, or schema round; `"high"` applies to lower-risk iterative fix checks and narrow lower-risk delta re-checks).
 2. **Stage B (Independent Cross-Family Final Sign-Off):** `antigravity` / `gemini-4-neon` (`thought_level: "high"` standard; `"xhigh"` on release-blocking, UI-a11y, or schema gates), returning to `claudeAgent` / `claude-opus-5-5` once Claude billing resumes.
 3. **Retired / Fallback:** `gpt-6.1-sol` is retired (`0/64` unique catches, strictly dominated); `gpt-6.2-sol` is kept strictly as manual fallback only due to Daybreak cybersecurity filter aborts on security/privacy review outputs.

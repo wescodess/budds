@@ -156,7 +156,7 @@ Concepts are never ranked against each other, so five concepts stay different.
 
 1. Commit the options. Run the automated checks on each surface.
 2. Blind each option into its own folder. Run one fresh Neon judge per option with the concept critique task.
-3. Triage each option's findings against `DESIGN.md`. Opus fixes confirmed defects, seeing only that option's findings. Findings marked "changes concept" are not fixed; they go to the human dev as objections. Rerun automated checks after fixes. There is no second critique.
+3. Triage each option's findings against `DESIGN.md`. Fix confirmed defects using a fresh delegate routed under [ui-design-gate](../../.agents/skills/ui-design-gate/SKILL.md#model-routing) (`claudeAgent`, `claude-opus-5-5` by default, or the owner-authorized temporary override in the current directive), seeing only that option's findings. Findings marked "changes concept" are not fixed; they go to the human dev as objections. Rerun automated checks after fixes. There is no second critique.
 4. Write the gate's recommendation from design reasoning, not from counting findings.
 5. Follow [Presentation](#presentation).
 
@@ -175,7 +175,7 @@ Measure noise once, before the first round that compares a candidate with a base
    - Otherwise confirm it for fixing.
 5. **Opus** judges the same commit only if, after triage, Neon's result meets the [stop rule](#stop-rule) on its own. Triage its findings the same way. Each round therefore costs one judge until Neon is satisfied.
 6. **Stop** if the stop rule is met for every judge.
-7. **Fix** confirmed findings with a fresh Opus delegate: `claudeAgent`, `claude-opus-5-5`. Give it the findings, `DESIGN.md`, the surface, and `approved.html` in fidelity. Revamp fixes stay in HTML. Return to step 2 for the next round.
+7. **Fix** confirmed findings with a fresh delegate routed under [ui-design-gate](../../.agents/skills/ui-design-gate/SKILL.md#model-routing) (`claudeAgent`, `claude-opus-5-5` by default, or the owner-authorized temporary override in the current directive). Give it the findings, `DESIGN.md`, the surface, and `approved.html` in fidelity. Revamp fixes stay in HTML. Judge selection and human visual approval remain unchanged. Return to step 2 for the next round.
 
 Update the ledger after every round.
 
