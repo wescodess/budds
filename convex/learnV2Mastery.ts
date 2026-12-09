@@ -52,7 +52,7 @@ import {
 import {
   evaluateEssentialMasteryPass,
   executeOpenWeightMasteryScoringCascade,
-  sealOpenWeightR5ScorerConfiguration,
+  isOpenWeightR5ScorerEnabled,
   toEssentialCriteriaSpecs,
 } from '../server/utils/learn-open-weight-scorer'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
@@ -1225,7 +1225,10 @@ export const beginMasteryScoring = internalMutation({
         await ctx.db.patch(adaptiveActivity._id, { status: 'scoring', scoringJobId: existing._id, submittedResponse: args.response, reconciliationReason: undefined, recoveryFeedback: undefined, updatedAt: now })
         await emitAdaptiveMeaningfulResponse(ctx, { userId: args.tokenIdentifier, threadId: args.adaptiveAdmission!.threadId, activity: adaptiveActivity, jobId: existing._id, occurredAt: now })
       }
-      return { kind: 'acquired' as const, jobId: existing._id, leaseToken }
+      const pinJobForInput = certifiedR5 !== null
+        || isLearnOpenWeightRoutingEnabled()
+        || requiresApprovedBaselineMasteryScorer(scope.content.providerModel, undefined, scope.content.modelRoutingVersion)
+      return { kind: 'acquired' as const, jobId: existing._id, leaseToken, ...(pinJobForInput ? { pinJobForInput: true as const } : {}) }
     }
     const resolved = await readReservationScope()
     if (resolved.kind === 'stored_today') return resolved
@@ -1261,7 +1264,10 @@ export const beginMasteryScoring = internalMutation({
       await ctx.db.patch(adaptiveActivity._id, { status: 'scoring', scoringJobId: jobId, submittedResponse: args.response, updatedAt: now })
       await emitAdaptiveMeaningfulResponse(ctx, { userId: args.tokenIdentifier, threadId: args.adaptiveAdmission!.threadId, activity: adaptiveActivity, jobId, occurredAt: now })
     }
-    return { kind: 'acquired' as const, jobId, leaseToken }
+    const pinJobForInput = certifiedR5 !== null
+      || isLearnOpenWeightRoutingEnabled()
+      || requiresApprovedBaselineMasteryScorer(scope.content.providerModel, undefined, scope.content.modelRoutingVersion)
+    return { kind: 'acquired' as const, jobId, leaseToken, ...(pinJobForInput ? { pinJobForInput: true as const } : {}) }
   },
 })
 
@@ -1707,10 +1713,18 @@ export async function submitMasteryAttemptForOwner(
     if (reservation.kind === 'pending') {
       return { status: 'in_progress', replayed: false }
     }
+    if (reservation.kind !== 'acquired') throw new Error('Mastery scoring reservation is unavailable')
     const jobId = reservation.jobId
     const leaseToken = reservation.leaseToken
     if (!jobId || !leaseToken) throw new Error('Mastery scoring reservation is unavailable')
-    const loadInput = () => ctx.runQuery(internal.learnV2Mastery.getMasteryScoringInput, { tokenIdentifier, ...args, scoringJobId: jobId })
+    const pinScoringJobId = ('pinJobForInput' in reservation && reservation.pinJobForInput === true)
+      || isLearnOpenWeightRoutingEnabled()
+      || isOpenWeightR5ScorerEnabled()
+    const loadInput = () => ctx.runQuery(internal.learnV2Mastery.getMasteryScoringInput, {
+      tokenIdentifier,
+      ...args,
+      ...(pinScoringJobId ? { scoringJobId: jobId } : {}),
+    })
     let input: Awaited<ReturnType<typeof loadInput>>
     try { input = await loadInput() }
     catch (error) {
@@ -2222,6 +2236,7 @@ export const failSealedMasteryScoring = pilotInternalMutation({
     const { job, opportunity } = input
     if (TERMINAL_RECOVERY_OPPORTUNITY_PHASES.has(opportunity.phase) || isScoringCallbackFenced(opportunity, job)) return
     if (job.leaseToken !== args.leaseToken || !['leased', 'running'].includes(job.status)) return
+    if (await hasUncommittedValidatedScoringExecution(ctx, args.tokenIdentifier, job._id)) return
     const dispatched = job.status === 'running'
     await settleAdaptiveProductReservation(ctx, job, dispatched, Date.now())
     await ctx.db.patch(job._id, { status: dispatched ? 'blocked' : 'queued', leaseToken: undefined, leaseExpiresAt: undefined,
@@ -2341,11 +2356,58 @@ async function reserveStoredTodayMastery(ctx: MutationCtx, args: MasteryAttemptR
   }
 }
 
+function assertSealedR5ExecutionProvenance(
+  requestedModel: string,
+  job: Doc<'learnJobs'>,
+  execution: Doc<'learnScoringExecutions'>,
+  receipt: ReturnType<typeof receiptFields>,
+) {
+  const primaryGenerationId = receipt.observedIdentity.status !== 'deterministic' ? receipt.observedIdentity.generationId : null
+  const pinnedPrimaryModel = job.providerModel?.trim() || null
+  const pinnedGuardModel = job.providerGuardModel?.trim() || null
+  const pinnedTieBreakerModel = job.providerTieBreakerModel?.trim() || null
+  const primaryFamily = pinnedPrimaryModel ? getLearnModelFamily(pinnedPrimaryModel) : null
+  const guardFamily = pinnedGuardModel ? getLearnModelFamily(pinnedGuardModel) : null
+  if (
+    job.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
+    || job.scorerVersion !== OPEN_WEIGHT_R5_SCORER_VERSION
+    || !pinnedPrimaryModel
+    || !pinnedGuardModel
+    || !primaryFamily
+    || !guardFamily
+    || primaryFamily === guardFamily
+    || pinnedPrimaryModel !== requestedModel
+    || execution.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
+    || execution.scorerPrimaryModel !== pinnedPrimaryModel
+    || execution.scorerGuardModel !== pinnedGuardModel
+    || !execution.guardResponseId?.trim()
+    || (primaryGenerationId !== null && execution.guardResponseId.trim() === primaryGenerationId)
+  ) {
+    throw new Error('Learn verified receipt required')
+  }
+  if (execution.scorerTieBreakerModel !== undefined || execution.tieBreakerResponseId !== undefined) {
+    const tieBreakerFamily = pinnedTieBreakerModel ? getLearnModelFamily(pinnedTieBreakerModel) : null
+    if (
+      !execution.scorerTieBreakerModel?.trim()
+      || !pinnedTieBreakerModel
+      || !tieBreakerFamily
+      || tieBreakerFamily === primaryFamily
+      || tieBreakerFamily === guardFamily
+      || execution.scorerTieBreakerModel !== pinnedTieBreakerModel
+      || !execution.tieBreakerResponseId?.trim()
+      || execution.tieBreakerResponseId.trim() === execution.guardResponseId.trim()
+      || (primaryGenerationId !== null && execution.tieBreakerResponseId.trim() === primaryGenerationId)
+    ) {
+      throw new Error('Learn verified receipt required')
+    }
+  }
+}
+
 export const commitSealedMasteryAttempt = pilotInternalMutation({
   args: { ...sealedScoringArgs, executionId: v.id('learnScoringExecutions') },
   handler: async (ctx, args) => {
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring) throw new Error('Learn scoring disabled')
-    const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId)
+    const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, undefined, { canvasR5AuthMode: 'settle' })
     const { response, opportunity, job } = input
     const commitPhaseDFlow = resolveOpportunityFlow(opportunity, 'today')
     const phaseDEnabled = isPhaseDProgressionEnabled(commitPhaseDFlow)
@@ -2378,38 +2440,16 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
     }
     const isR5SealedCommit = response.scoringBinding.kind === 'model'
       && response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION
-    const sealedR5Config = isR5SealedCommit ? await sealOpenWeightR5ScorerConfiguration() : null
-    if (isR5SealedCommit && !sealedR5Config) throw new Error('Learn bound scorer configuration unavailable')
     const policy = isR5SealedCommit
-      ? sealedR5Config!.identityPolicy
+      ? { version: LEARN_V2_SCORER_IDENTITY_POLICY_VERSION, verifiedModelAliases: [] }
       : response.scoringBinding.kind === 'model'
         ? (await getLearnMeasurementScorer(response.scoringBinding)).registry.identityPolicy
         : { version: LEARN_V2_SCORER_IDENTITY_POLICY_VERSION, verifiedModelAliases: [] }
     const receipt = receiptFields(execution)
     if (!isLearnScoringReceiptCommittable(receipt, policy) || !receipt.verdict || job.status !== 'running'
       || !job.leaseToken || receipt.leaseIdentityHash !== await privacyDigest(job.leaseToken)) throw new Error('Learn verified receipt required')
-    if (isR5SealedCommit) {
-      const primaryGenerationId = receipt.observedIdentity.status !== 'deterministic' ? receipt.observedIdentity.generationId : null
-      if (
-        execution.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
-        || execution.scorerPrimaryModel !== sealedR5Config!.pair.primaryModel
-        || execution.scorerGuardModel !== sealedR5Config!.pair.guardModel
-        || !execution.guardResponseId?.trim()
-        || (primaryGenerationId !== null && execution.guardResponseId.trim() === primaryGenerationId)
-      ) {
-        throw new Error('Learn verified receipt required')
-      }
-      if (execution.scorerTieBreakerModel !== undefined || execution.tieBreakerResponseId !== undefined) {
-        if (
-          !execution.scorerTieBreakerModel?.trim()
-          || execution.scorerTieBreakerModel !== sealedR5Config!.pair.tieBreakerModel
-          || !execution.tieBreakerResponseId?.trim()
-          || execution.tieBreakerResponseId.trim() === execution.guardResponseId.trim()
-          || (primaryGenerationId !== null && execution.tieBreakerResponseId.trim() === primaryGenerationId)
-        ) {
-          throw new Error('Learn verified receipt required')
-        }
-      }
+    if (isR5SealedCommit && response.scoringBinding.kind === 'model') {
+      assertSealedR5ExecutionProvenance(response.scoringBinding.requestedModel, job, execution, receipt)
     }
     const scorePercent = receipt.verdict.scorePercent
     let r5SealedEval: ReturnType<typeof evaluateEssentialMasteryPass> | null = null
@@ -4126,7 +4166,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     if (!LEARN_MEASUREMENT_CAPABILITIES.scoring || !args.submissionId || !args.executionId) {
       return { kind: 'unavailable' as const }
     }
-    const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard)
+    const input = await requireSavedLearnScoringInput(ctx, args.tokenIdentifier, args.submissionId, undefined, guard, { canvasR5AuthMode: 'settle' })
     const { response, opportunity, job, teachingRef } = input
     if (!teachingRef) return { kind: 'unavailable' as const }
     const txCommitPhaseDFlow = resolveOpportunityFlow(opportunity, 'today')
@@ -4177,38 +4217,16 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     }
     const isR5SealedCommit = response.scoringBinding.kind === 'model'
       && response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION
-    const sealedR5Config = isR5SealedCommit ? await sealOpenWeightR5ScorerConfiguration() : null
-    if (isR5SealedCommit && !sealedR5Config) throw new Error('Learn bound scorer configuration unavailable')
     const policy = isR5SealedCommit
-      ? sealedR5Config!.identityPolicy
+      ? { version: LEARN_V2_SCORER_IDENTITY_POLICY_VERSION, verifiedModelAliases: [] }
       : response.scoringBinding.kind === 'model'
         ? (await getLearnMeasurementScorer(response.scoringBinding)).registry.identityPolicy
         : { version: LEARN_V2_SCORER_IDENTITY_POLICY_VERSION, verifiedModelAliases: [] }
     const receipt = receiptFields(execution)
     if (!isLearnScoringReceiptCommittable(receipt, policy) || !receipt.verdict || job.status !== 'running'
       || !job.leaseToken || receipt.leaseIdentityHash !== await privacyDigest(job.leaseToken)) throw new Error('Learn verified receipt required')
-    if (isR5SealedCommit) {
-      const primaryGenerationId = receipt.observedIdentity.status !== 'deterministic' ? receipt.observedIdentity.generationId : null
-      if (
-        execution.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
-        || execution.scorerPrimaryModel !== sealedR5Config!.pair.primaryModel
-        || execution.scorerGuardModel !== sealedR5Config!.pair.guardModel
-        || !execution.guardResponseId?.trim()
-        || (primaryGenerationId !== null && execution.guardResponseId.trim() === primaryGenerationId)
-      ) {
-        throw new Error('Learn verified receipt required')
-      }
-      if (execution.scorerTieBreakerModel !== undefined || execution.tieBreakerResponseId !== undefined) {
-        if (
-          !execution.scorerTieBreakerModel?.trim()
-          || execution.scorerTieBreakerModel !== sealedR5Config!.pair.tieBreakerModel
-          || !execution.tieBreakerResponseId?.trim()
-          || execution.tieBreakerResponseId.trim() === execution.guardResponseId.trim()
-          || (primaryGenerationId !== null && execution.tieBreakerResponseId.trim() === primaryGenerationId)
-        ) {
-          throw new Error('Learn verified receipt required')
-        }
-      }
+    if (isR5SealedCommit && response.scoringBinding.kind === 'model') {
+      assertSealedR5ExecutionProvenance(response.scoringBinding.requestedModel, job, execution, receipt)
     }
     const scorePercent = receipt.verdict.scorePercent
     let r5SealedEval: ReturnType<typeof evaluateEssentialMasteryPass> | null = null

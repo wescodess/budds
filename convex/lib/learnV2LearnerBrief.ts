@@ -2409,11 +2409,13 @@ export async function readBriefPrerequisiteSummaryForOwner(
         ? proofAttempt.kind
         : 'guided_application'
 
+      const isQualifyingKind = attemptKind === 'independent_application' || attemptKind === 'retained_transfer'
       proof = {
         attemptId: proofAttempt._id,
         blueprintRevisionId: proofAttempt.blueprintRevisionId ?? args.blueprintRevisionId,
         objectiveId: proofAttempt.objectiveId,
         kind: attemptKind,
+        masteryAwarding: isQualifyingKind && proofAttempt.allEssentialCriteriaMet !== false,
         scorePercent: typeof proofAttempt.serverScorePercent === 'number' ? proofAttempt.serverScorePercent : 0,
         passingScorePercent: LEARN_V2_MASTERY_THRESHOLD,
         assisted,
@@ -2429,7 +2431,6 @@ export async function readBriefPrerequisiteSummaryForOwner(
         proofSource,
         proofRevision: Math.max(1, proofAttempt.masteryRecordRevision ?? record?.recordRevision ?? 1),
       }
-      const isQualifyingKind = attemptKind === 'independent_application' || attemptKind === 'retained_transfer'
       if (isQualifyingKind && assisted === 'unknown') {
         proofAvailability = 'unknown'
       }
