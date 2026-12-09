@@ -30,6 +30,7 @@ import { invalidatePhaseEResponseBatch } from './lib/learnPhaseERetention'
 import {
   LearnReviewClockError,
   applyReviewClockEvidenceInTx,
+  buildSelfRatedRecallEvidenceKey,
   computeClockRetrievabilityAt,
   ensureReviewClockPolicyInTx,
   listDueReviewClocksForUserInTx,
@@ -2508,6 +2509,249 @@ describe('Phase E6: FSRS-7 review clock ledger, dual-stream admission & coexiste
       subordinatedTo: 'phase_c_admitted_check',
       suppressedPhaseCAssignmentCount: 0,
       items: [],
+    })
+  })
+
+  test('regression: monotonic lastReplayedAtUtcMs watermark preserves same-ms post-retraction self_rated_recall reviews and avoids spurious concept_assessment replay', async () => {
+    const t = convexTest(schema, modules)
+    enableFsrsClockFlags(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_UTC_MS)
+
+    // Part A: self_rated_recall external retraction at T followed by a same-ms review at T
+    // and a later review at T_next must preserve the post-retraction review (reps === 2).
+    const env = await seedCourseSectionWithCards(t, [
+      { term: 'Watermark Card', definition: 'Same-ms retraction preservation' },
+    ])
+    await t.mutation(internal.reviewItems.extractFromSection, {
+      userId: USER_A.tokenIdentifier,
+      courseId: env.courseId,
+      sectionId: env.sectionId,
+    })
+
+    await t.run(async (ctx) => {
+      const reviewItems = await ctx.db
+        .query('reviewItems')
+        .withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier))
+        .collect()
+      const item = reviewItems[0]!
+      const t0 = BASE_UTC_MS
+      const t1 = BASE_UTC_MS + 1 * FSRS7_MS_PER_DAY
+      const tRetract = BASE_UTC_MS + 2 * FSRS7_MS_PER_DAY
+      const tNext = BASE_UTC_MS + 5 * FSRS7_MS_PER_DAY
+
+      const ev1 = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'self_rated_recall',
+        target: { targetKind: 'review_item', reviewItemId: item._id },
+        originalQuality: 4,
+        performedAtUtcMs: t0,
+        committedAtUtcMs: t0,
+        canonicalEvidenceKey: 'wm-recall:1',
+      })
+      await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'self_rated_recall',
+        target: { targetKind: 'review_item', reviewItemId: item._id },
+        originalQuality: 4,
+        performedAtUtcMs: t1,
+        committedAtUtcMs: t1,
+        canonicalEvidenceKey: 'wm-recall:2',
+      })
+
+      // Simulate external retraction at tRetract (without directly calling replayClockFromLedgerInTx).
+      await ctx.db.patch(ev1.event._id, {
+        status: 'retracted',
+        retractedAtUtcMs: tRetract,
+        retractionReason: 'external_retention_purge',
+      })
+
+      // Same-ms post-retraction review at tRetract reconciles the retraction once (reset_boundary,
+      // setting lastReplayedAtUtcMs = tRetract) and then records the new review (reps === 1).
+      const afterSameMs = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'self_rated_recall',
+        target: { targetKind: 'review_item', reviewItemId: item._id },
+        originalQuality: 4,
+        performedAtUtcMs: tRetract,
+        committedAtUtcMs: tRetract,
+        canonicalEvidenceKey: 'wm-recall:3',
+      })
+      expect(afterSameMs.status).toBe('applied')
+      expect(afterSameMs.clock.reps).toBe(1)
+      expect(afterSameMs.clock.resetEpoch).toBe(1)
+      expect(afterSameMs.clock.lastReplayedAtUtcMs).toBe(tRetract)
+
+      // Subsequent review at tNext must NOT re-trigger reset_boundary: valid review #3 is preserved!
+      const afterNext = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'self_rated_recall',
+        target: { targetKind: 'review_item', reviewItemId: item._id },
+        originalQuality: 4,
+        performedAtUtcMs: tNext,
+        committedAtUtcMs: tNext,
+        canonicalEvidenceKey: 'wm-recall:4',
+      })
+      expect(afterNext.status).toBe('applied')
+      expect(afterNext.replayed).toBe(false)
+      expect(afterNext.clock.reps).toBe(2)
+      expect(afterNext.clock.resetEpoch).toBe(1)
+      expect(afterNext.clock.lastReplayedAtUtcMs).toBe(tRetract)
+    })
+
+    // Part B: normal retractReviewClockEventInTx followed by a forward concept_assessment
+    // must advance forward without spurious replay (replayed === false).
+    await t.run(async (ctx) => {
+      const fixture = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier, {
+        conceptLabel: 'Watermark Concept',
+        capabilityOperation: 'Watermark non-spurious replay',
+      })
+      const t1 = BASE_UTC_MS + 10 * FSRS7_MS_PER_DAY
+      const t2 = BASE_UTC_MS + 12 * FSRS7_MS_PER_DAY
+      const tRetract = BASE_UTC_MS + 13 * FSRS7_MS_PER_DAY
+      const t3 = BASE_UTC_MS + 16 * FSRS7_MS_PER_DAY
+
+      const sub1 = await fixture.createSealedSubmission({ acceptedAt: t1, passed: true, suffix: 'wm-c1' })
+      const sub2 = await fixture.createSealedSubmission({ acceptedAt: t2, passed: true, suffix: 'wm-c2' })
+      const sub3 = await fixture.createSealedSubmission({ acceptedAt: t3, passed: true, suffix: 'wm-c3' })
+
+      const first = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixture.concept._id,
+          capabilityId: fixture.capability._id,
+        },
+        grade: 3,
+        performedAtUtcMs: t1,
+        committedAtUtcMs: t1,
+        canonicalEvidenceKey: 'wm-concept:1',
+        submissionId: sub1.submissionId,
+      })
+      await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixture.concept._id,
+          capabilityId: fixture.capability._id,
+        },
+        grade: 3,
+        performedAtUtcMs: t2,
+        committedAtUtcMs: t2,
+        canonicalEvidenceKey: 'wm-concept:2',
+        submissionId: sub2.submissionId,
+      })
+
+      const retracted = await retractReviewClockEventInTx(ctx, USER_A.tokenIdentifier, {
+        eventId: first.event._id,
+        reason: 'integrity_retraction',
+        now: tRetract,
+      })
+      expect(retracted.clock.reps).toBe(1)
+      expect(retracted.clock.lastReplayedAtUtcMs).toBe(tRetract)
+
+      const forward = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixture.concept._id,
+          capabilityId: fixture.capability._id,
+        },
+        grade: 3,
+        performedAtUtcMs: t3,
+        committedAtUtcMs: t3,
+        canonicalEvidenceKey: 'wm-concept:3',
+        submissionId: sub3.submissionId,
+      })
+      expect(forward.status).toBe('applied')
+      expect(forward.replayed).toBe(false)
+      expect(forward.clock.reps).toBe(2)
+      expect(forward.clock.lastReplayedAtUtcMs).toBe(tRetract)
+    })
+  })
+
+  test('regression: review_item_submitted deduplicates without idempotencyKey via priorRepetitions/priorLastReviewedAt or canonicalEvidenceKey', async () => {
+    const t = convexTest(schema, modules)
+    enableFsrsClockFlags(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_UTC_MS)
+
+    const env = await seedCourseSectionWithCards(t, [
+      { term: 'No Idem Key Card', definition: 'Pre-commit key deduplication' },
+    ])
+    await t.mutation(internal.reviewItems.extractFromSection, {
+      userId: USER_A.tokenIdentifier,
+      courseId: env.courseId,
+      sectionId: env.sectionId,
+    })
+
+    const itemBefore = await t.run(async (ctx) => {
+      const rows = await ctx.db
+        .query('reviewItems')
+        .withIndex('by_userId', q => q.eq('userId', USER_A.tokenIdentifier))
+        .collect()
+      return rows[0]!
+    })
+    expect(itemBefore.repetitions).toBe(0)
+    expect(itemBefore.lastReviewedAt).toBeUndefined()
+
+    // Submit review WITHOUT idempotencyKey: submitReview computes canonicalEvidenceKey
+    // from pre-commit repetitions=0 and lastReviewedAt=undefined, then patches item.repetitions=1.
+    await env.asUser.mutation(api.reviewItems.submitReview, {
+      reviewItemId: itemBefore._id,
+      quality: 4,
+    })
+
+    await t.run(async (ctx) => {
+      const itemAfter = (await ctx.db.get(itemBefore._id))!
+      expect(itemAfter.repetitions).toBe(1)
+      expect(itemAfter.lastReviewedAt).toBe(BASE_UTC_MS)
+
+      // 1. Post-commit dispatch WITHOUT idempotencyKey passing pre-commit priorRepetitions/priorLastReviewedAt
+      const resByPrior = await dispatchPhaseEReviewItemPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        reviewItemId: itemBefore._id,
+        quality: 4,
+        reviewedAtUtcMs: BASE_UTC_MS,
+        priorRepetitions: itemBefore.repetitions,
+        priorLastReviewedAt: itemBefore.lastReviewedAt,
+      })
+      expect(resByPrior.status).toBe('dispatched')
+
+      // 1b. Also supports explicit priorLastReviewedAt: null for first review
+      const resByPriorNull = await dispatchPhaseEReviewItemPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        reviewItemId: itemBefore._id,
+        quality: 4,
+        reviewedAtUtcMs: BASE_UTC_MS,
+        priorRepetitions: 0,
+        priorLastReviewedAt: null,
+      })
+      expect(resByPriorNull.status).toBe('dispatched')
+
+      // 2. Post-commit dispatch WITHOUT idempotencyKey passing explicit canonicalEvidenceKey
+      const preCommitKey = buildSelfRatedRecallEvidenceKey({
+        reviewItemId: itemBefore._id,
+        performedAtUtcMs: BASE_UTC_MS,
+        repetitions: itemBefore.repetitions,
+        lastReviewedAt: itemBefore.lastReviewedAt,
+      })
+      const resByKey = await dispatchPhaseEReviewItemPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        reviewItemId: itemBefore._id,
+        quality: 4,
+        reviewedAtUtcMs: BASE_UTC_MS,
+        canonicalEvidenceKey: preCommitKey,
+      })
+      expect(resByKey.status).toBe('dispatched')
+
+      const events = await ctx.db
+        .query('learnReviewClockEvents')
+        .withIndex('by_userId_and_reviewItemId', q =>
+          q.eq('userId', USER_A.tokenIdentifier).eq('reviewItemId', itemBefore._id),
+        )
+        .collect()
+      expect(events).toHaveLength(1)
+      expect(events[0]!.canonicalEvidenceKey).toBe(preCommitKey)
+
+      const clock = (await ctx.db.get(itemAfter.reviewClockId!))!
+      expect(clock.reps).toBe(1)
     })
   })
 })

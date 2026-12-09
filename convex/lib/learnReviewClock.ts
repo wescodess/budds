@@ -740,7 +740,7 @@ export async function applyReviewClockEvidenceInTx(
   }
 
   const clockId = clock._id
-  const clockUpdatedAt = clock.updatedAt
+  const reconciliationWatermark = clock.lastReplayedAtUtcMs ?? -1
 
   // Canonical evidence deduplication: return existing safe receipt without double-applying.
   const duplicateEvent = await ctx.db
@@ -770,20 +770,18 @@ export async function applyReviewClockEvidenceInTx(
   const nextSequence = clock.lastEventSequence + 1
   const effectiveTimezone = input.timezone ? timezone : clock.pinnedTimezone
 
-  // Detect any external event retractions (e.g., from retention purges) that
-  // occurred at or after this clock's last projection update so we never advance
-  // forward from a stale clock snapshot containing retracted evidence.
+  // O(1) indexed check for any unreconciled external event retractions (e.g., from
+  // retention purges) with retractedAtUtcMs strictly greater than the clock's
+  // lastReplayedAtUtcMs watermark so we never advance forward from stale state
+  // and never spuriously re-replay already reconciled retractions.
   const hasUnreconciledRetraction = clock.lastEventSequence > 0
     && (await ctx.db
       .query('learnReviewClockEvents')
-      .withIndex('by_userId_and_clockId_and_sequence', q =>
-        q.eq('userId', userId).eq('clockId', clockId),
-      )
-      .filter(q =>
-        q.and(
-          q.eq(q.field('status'), 'retracted'),
-          q.gte(q.field('retractedAtUtcMs'), clockUpdatedAt),
-        ),
+      .withIndex('by_userId_and_clockId_and_status_and_retractedAtUtcMs', q =>
+        q.eq('userId', userId)
+          .eq('clockId', clockId)
+          .eq('status', 'retracted')
+          .gt('retractedAtUtcMs', reconciliationWatermark),
       )
       .first()) !== null
 
@@ -888,6 +886,14 @@ export async function applyReviewClockEvidenceInTx(
       createdAt: committedAtUtcMs,
     })
 
+    let maxRetractedAtUtcMs = reconciliationWatermark
+    for (const row of existingEvents) {
+      if (row.status === 'retracted' && typeof row.retractedAtUtcMs === 'number' && row.retractedAtUtcMs > maxRetractedAtUtcMs) {
+        maxRetractedAtUtcMs = row.retractedAtUtcMs
+      }
+    }
+    const nextLastReplayedAtUtcMs = Math.max(committedAtUtcMs, maxRetractedAtUtcMs)
+
     const projectedDueLocalDate = projectClockLocalDate(finalSnapshot.dueAtUtcMs, effectiveTimezone)
     await ctx.db.patch(clock._id, {
       policyId: policy._id,
@@ -907,6 +913,7 @@ export async function applyReviewClockEvidenceInTx(
       clockRevision: clock.clockRevision + 1,
       lastEventSequence: nextSequence,
       lastCanonicalEvidenceKey: activeSealed[activeSealed.length - 1]!.canonicalEvidenceKey,
+      lastReplayedAtUtcMs: nextLastReplayedAtUtcMs,
       updatedAt: committedAtUtcMs,
     })
 
@@ -1064,6 +1071,14 @@ export async function replayClockFromLedgerInTx(
     )
   }
 
+  let maxRetractedAtUtcMs = clock.lastReplayedAtUtcMs ?? -1
+  for (const row of events) {
+    if (row.status === 'retracted' && typeof row.retractedAtUtcMs === 'number' && row.retractedAtUtcMs > maxRetractedAtUtcMs) {
+      maxRetractedAtUtcMs = row.retractedAtUtcMs
+    }
+  }
+  const nextLastReplayedAtUtcMs = Math.max(now, maxRetractedAtUtcMs)
+
   const activeEvents = events.filter(row => row.status === 'applied')
   const sealedEvents = activeEvents
     .filter(row => row.timeBasis === 'sealed_server_accepted_at')
@@ -1105,6 +1120,7 @@ export async function replayClockFromLedgerInTx(
       step: snapshot.step,
       clockRevision: clock.clockRevision + 1,
       lastCanonicalEvidenceKey: latestEvent.canonicalEvidenceKey,
+      lastReplayedAtUtcMs: nextLastReplayedAtUtcMs,
       updatedAt: now,
     })
 
@@ -1140,6 +1156,7 @@ export async function replayClockFromLedgerInTx(
         scheduledDays: resetSnapshot.scheduledDays,
         step: resetSnapshot.step,
         clockRevision: clock.clockRevision + 1,
+        lastReplayedAtUtcMs: nextLastReplayedAtUtcMs,
         updatedAt: now,
       })
       const updatedClock = (await ctx.db.get(clock._id))!
@@ -1178,6 +1195,7 @@ export async function replayClockFromLedgerInTx(
     scheduledDays: snapshot.scheduledDays,
     step: snapshot.step,
     clockRevision: clock.clockRevision + 1,
+    lastReplayedAtUtcMs: nextLastReplayedAtUtcMs,
     updatedAt: now,
   })
 

@@ -68,6 +68,9 @@ export type PhaseEReviewItemPostCommitEvent = Readonly<{
   quality: number
   reviewedAtUtcMs: number
   idempotencyKey?: string
+  canonicalEvidenceKey?: string
+  priorRepetitions?: number
+  priorLastReviewedAt?: number | null
   timezone?: string
 }>
 
@@ -381,12 +384,15 @@ export async function dispatchPhaseEPostCommit(
       if (!item || item.userId !== event.userId || item.reviewEngine !== 'fsrs7') {
         return NOOP_RESULT
       }
-      const canonicalEvidenceKey = buildSelfRatedRecallEvidenceKey({
+      const priorLastReviewedAt = 'priorLastReviewedAt' in event
+        ? (event.priorLastReviewedAt ?? undefined)
+        : item.lastReviewedAt
+      const canonicalEvidenceKey = event.canonicalEvidenceKey ?? buildSelfRatedRecallEvidenceKey({
         reviewItemId: event.reviewItemId,
         idempotencyKey: event.idempotencyKey,
         performedAtUtcMs: event.reviewedAtUtcMs,
-        repetitions: item.repetitions,
-        lastReviewedAt: item.lastReviewedAt,
+        repetitions: event.priorRepetitions ?? item.repetitions,
+        lastReviewedAt: priorLastReviewedAt,
       })
       try {
         await applyReviewClockEvidenceInTx(ctx, event.userId, {
