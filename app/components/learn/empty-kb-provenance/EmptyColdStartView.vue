@@ -91,11 +91,11 @@ function updateFocus(value: string) {
       class="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4"
       data-testid="empty-kb-upload-drawer"
     >
-      <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
-        <span class="text-sm font-medium leading-[1.6] text-foreground">Optional: add your own material</span>
+      <div class="flex min-w-0 flex-nowrap items-center justify-between gap-2">
+        <span class="min-w-0 flex-1 text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">Optional: add your own material</span>
         <button
           type="button"
-          :class="EVIDENCE_STRIP_BTN_ICON"
+          :class="['shrink-0', EVIDENCE_STRIP_BTN_ICON]"
           aria-label="Close file panel"
           data-testid="empty-kb-upload-drawer-close"
           @click="emit('update:uploadDrawerOpen', false)"

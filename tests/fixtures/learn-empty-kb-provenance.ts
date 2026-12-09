@@ -232,8 +232,8 @@ export function buildEmptyKbProvenanceDataset(state: EmptyKbHarnessState): Empty
     practice: { ...STANDARD_PRACTICE },
     recovery: isWorst ? { ...WORST_CASE_RECOVERY } : { ...STANDARD_RECOVERY },
     initialRecoveryScenario: 'budget',
-    showDiscoveryPhaseToggle: true,
-    showRecoveryScenarioToggle: true,
+    showDiscoveryPhaseToggle: false,
+    showRecoveryScenarioToggle: false,
   }
 
   switch (state) {

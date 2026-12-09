@@ -283,18 +283,22 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
   })
 
   it('renders State 5 recovery scenarios for budget cap, search timeout, and source rights revocation', async () => {
-    const wrapper = mountWorkspace('recovery-budget')
+    const budgetWrapper = mountWorkspace('recovery-budget')
+    expect(budgetWrapper.get('[data-testid="recovery-panel-budget"]').text()).toContain('Discovery paused · web search budget reached')
+    expect(budgetWrapper.find('[data-testid="recovery-scenario-budget-btn"]').exists()).toBe(false)
+    budgetWrapper.unmount()
 
-    expect(wrapper.get('[data-testid="recovery-panel-budget"]').text()).toContain('Discovery paused · web search budget reached')
-    await wrapper.get('[data-testid="recovery-scenario-timeout-btn"]').trigger('click')
-    expect(wrapper.get('[data-testid="recovery-panel-timeout"]').text()).toContain('Search timed out · connection interrupted')
-    await wrapper.get('[data-testid="recovery-scenario-rights-btn"]').trigger('click')
-    expect(wrapper.get('[data-testid="recovery-panel-rights"]').text()).toContain('1 accepted source removed · checks excluded')
+    const timeoutWrapper = mountWorkspace('recovery-timeout')
+    expect(timeoutWrapper.get('[data-testid="recovery-panel-timeout"]').text()).toContain('Search timed out · connection interrupted')
+    timeoutWrapper.unmount()
+
+    const rightsWrapper = mountWorkspace('recovery-rights')
+    expect(rightsWrapper.get('[data-testid="recovery-panel-rights"]').text()).toContain('1 accepted source removed · checks excluded')
 
     // Continuing exploratory study routes to Not yet measurable (never fake mastery)
-    await wrapper.get('[data-testid="recovery-rights-exploratory-btn"]').trigger('click')
-    expect(wrapper.find('[data-testid="empty-kb-stage-not-measurable"]').exists()).toBe(true)
-    wrapper.unmount()
+    await rightsWrapper.get('[data-testid="recovery-rights-exploratory-btn"]').trigger('click')
+    expect(rightsWrapper.find('[data-testid="empty-kb-stage-not-measurable"]').exists()).toBe(true)
+    rightsWrapper.unmount()
   })
 
   it('enforces ADR-0009 and Learn Standard #20 guards (no T2 promotion, no unlabelled T2, no unsafe URLs, no rubric/percentage leaks)', () => {

@@ -67,7 +67,7 @@ const discoverySubstatus = computed(() => {
   if (props.autoOpenPaused) {
     return 'Auto-open paused'
   }
-  return 'Auto-opening exploratory overview in ~3s'
+  return 'Opening exploratory overview shortly'
 })
 
 const searchingNote = computed(() =>
@@ -130,7 +130,7 @@ function laneDetail(lane: DiscoveryLaneState): string {
         data-testid="discovery-phase-searching-btn"
         @click="emit('select-phase', 'searching')"
       >
-        Searching (auto-opening in 3s)
+        Searching for study sources
       </button>
       <button
         type="button"
@@ -157,12 +157,12 @@ function laneDetail(lane: DiscoveryLaneState): string {
           aria-live="polite"
           data-testid="discovery-status-row"
         >
-          <div class="flex min-w-0 flex-wrap items-center gap-2">
+          <div class="inline-flex min-w-0 items-start gap-2">
             <LoaderCircle
-              class="size-4 shrink-0 text-[var(--learn-attention)] motion-safe:animate-spin motion-reduce:animate-none"
+              class="mt-1 size-4 shrink-0 text-[var(--learn-attention)] motion-safe:animate-spin motion-reduce:animate-none"
               aria-hidden="true"
             />
-            <span class="text-sm font-medium leading-[1.6] text-foreground" data-testid="discovery-headline">
+            <span class="text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]" data-testid="discovery-headline">
               {{ discoveryHeadline }}
             </span>
           </div>
@@ -171,37 +171,39 @@ function laneDetail(lane: DiscoveryLaneState): string {
           </span>
         </div>
 
-        <div
-          class="grid grid-cols-1 gap-2 min-[361px]:grid-cols-2 min-[641px]:grid-cols-4"
-          role="region"
+        <ol
+          class="grid grid-cols-1 overflow-hidden rounded-[var(--radius-md)] border border-border bg-background min-[361px]:grid-cols-2 min-[641px]:grid-cols-4"
           aria-label="Ordered source discovery lanes"
           data-testid="discovery-waterfall-track"
         >
-          <div
-            v-for="lane in lanes"
+          <li
+            v-for="(lane, index) in lanes"
             :key="lane.id"
             :class="[
-              'flex min-w-0 flex-col gap-1 rounded-[var(--radius-md)] border px-3 py-2.5',
+              'flex min-w-0 flex-col gap-1 px-3 py-2.5',
+              index > 0 ? 'border-t border-border min-[641px]:border-t-0 min-[641px]:border-l' : '',
+              index === 1 ? 'min-[361px]:border-t-0 min-[361px]:border-l' : '',
+              index === 3 ? 'min-[361px]:border-l' : '',
               lane.status === 'active'
-                ? 'border-primary bg-[var(--learn-evidence)]'
-                : 'border-border bg-background',
+                ? 'border-b-2 border-b-primary bg-[var(--learn-evidence)]'
+                : 'bg-background',
             ]"
             :data-testid="`discovery-lane-${lane.id}`"
           >
-            <div class="flex min-w-0 flex-wrap items-center gap-2">
+            <div class="inline-flex min-w-0 items-start gap-2">
               <CheckCircle2
                 v-if="lane.status === 'completed'"
-                class="size-4 shrink-0 text-green-700 dark:text-green-400"
+                class="mt-0.5 size-4 shrink-0 text-green-700 dark:text-green-400"
                 aria-hidden="true"
               />
               <LoaderCircle
                 v-else-if="lane.status === 'active'"
-                class="size-4 shrink-0 text-[var(--learn-attention)] motion-safe:animate-spin motion-reduce:animate-none"
+                class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)] motion-safe:animate-spin motion-reduce:animate-none"
                 aria-hidden="true"
               />
               <CircleDot
                 v-else
-                class="size-4 shrink-0 text-muted-foreground"
+                class="mt-0.5 size-4 shrink-0 text-muted-foreground"
                 aria-hidden="true"
               />
               <span
@@ -218,8 +220,8 @@ function laneDetail(lane: DiscoveryLaneState): string {
             <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]">
               {{ laneDetail(lane) }}
             </span>
-          </div>
-        </div>
+          </li>
+        </ol>
 
         <div
           v-if="!isAutoOpened"
@@ -299,7 +301,7 @@ function laneDetail(lane: DiscoveryLaneState): string {
     <aside
       v-if="isAutoOpened && bridgeValidation.ok"
       aria-label="Auto-opened exploratory model bridge"
-      class="flex min-w-0 flex-col gap-2.5 rounded-r-[var(--radius-md)] border border-border border-l-2 border-l-input border-dashed bg-secondary p-4"
+      class="flex min-w-0 flex-col gap-2.5 rounded-r-[var(--radius-md)] border border-border border-l-2 border-l-input [border-left-style:dashed] bg-secondary p-4"
       data-testid="discovery-t2-overview"
     >
       <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">

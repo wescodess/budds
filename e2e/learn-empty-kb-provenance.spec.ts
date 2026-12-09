@@ -159,12 +159,15 @@ test.describe('M1-C (#816 / #484) — Empty-KB Cold-Start & T0/T1/T2 Provenance 
     await page.getByTestId('not-measurable-accept-btn').click()
     await expect(page.getByTestId('not-measurable-ready-text')).toContainText('1 accepted source · ready for grounded checks')
 
-    // State 5: Budget, Timeout, and Rights recovery
+    // State 5: Budget, Timeout, and Rights recovery (each system state renders cleanly with no leaked switcher tabs)
     await gotoHarness(page, 'recovery-budget')
     await expect(page.getByTestId('recovery-panel-budget')).toContainText('Discovery paused · web search budget reached')
-    await page.getByTestId('recovery-scenario-timeout-btn').click()
+    await expect(page.getByTestId('recovery-scenario-budget-btn')).toHaveCount(0)
+
+    await gotoHarness(page, 'recovery-timeout')
     await expect(page.getByTestId('recovery-panel-timeout')).toContainText('Search timed out · connection interrupted')
-    await page.getByTestId('recovery-scenario-rights-btn').click()
+
+    await gotoHarness(page, 'recovery-rights')
     await expect(page.getByTestId('recovery-panel-rights')).toContainText('1 accepted source removed · checks excluded')
   })
 

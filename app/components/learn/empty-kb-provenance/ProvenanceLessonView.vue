@@ -210,11 +210,11 @@ function isValidT2(block: T2TeachingBlock): boolean {
         class="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4"
         data-testid="provenance-source-tray"
       >
-        <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
-          <span class="text-sm font-medium leading-[1.6] text-foreground">Sources attached to this lesson</span>
+        <div class="flex min-w-0 flex-nowrap items-center justify-between gap-2">
+          <span class="min-w-0 flex-1 text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">Sources attached to this lesson</span>
           <button
             type="button"
-            :class="EVIDENCE_STRIP_BTN_ICON"
+            :class="['shrink-0', EVIDENCE_STRIP_BTN_ICON]"
             aria-label="Close source tray"
             data-testid="provenance-source-tray-close"
             @click="emit('update:sourceTrayOpen', false)"
@@ -231,17 +231,17 @@ function isValidT2(block: T2TeachingBlock): boolean {
             :data-testid="`tray-source-row-${source.id}`"
           >
             <div class="flex min-w-0 flex-[1_1_200px] flex-col gap-0.5">
-              <span class="text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">
+              <div class="flex min-w-0 items-start gap-1.5 text-sm font-medium leading-[1.6] text-foreground">
                 <span
                   :class="source.tier === 'T0'
-                    ? 'mr-1.5 inline-flex min-h-[26px] min-w-[28px] items-center justify-center rounded-lg bg-primary px-[7px] align-baseline font-inter text-xs font-semibold leading-none text-primary-foreground'
-                    : 'mr-1.5 inline-flex min-h-[26px] min-w-[28px] items-center justify-center rounded-lg border border-input bg-background px-2 align-baseline font-inter text-xs font-medium leading-none text-foreground'"
+                    ? 'inline-flex min-h-[26px] min-w-[28px] shrink-0 items-center justify-center rounded-lg bg-primary px-[7px] font-inter text-xs font-semibold leading-none text-primary-foreground'
+                    : 'inline-flex min-h-[26px] min-w-[28px] shrink-0 items-center justify-center rounded-lg border border-input bg-background px-2 font-inter text-xs font-medium leading-none text-foreground'"
                   aria-hidden="true"
                 >
                   {{ source.citationLabel }}
                 </span>
-                <span>{{ source.title }}</span>
-              </span>
+                <span class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ source.title }}</span>
+              </div>
               <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]">
                 {{ source.statusNote }}
               </span>
@@ -514,7 +514,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
         v-else-if="block.tier === 'T2' && isValidT2(block)"
         id="c3-lesson-t2"
         aria-label="Not source-checked model bridge"
-        class="flex min-w-0 flex-col gap-2.5 rounded-r-[var(--radius-md)] border border-border border-l-2 border-l-input border-dashed bg-secondary p-4"
+        class="flex min-w-0 flex-col gap-2.5 rounded-r-[var(--radius-md)] border border-border border-l-2 border-l-input [border-left-style:dashed] bg-secondary p-4"
         :data-testid="`lesson-block-t2-${block.id}`"
       >
         <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">

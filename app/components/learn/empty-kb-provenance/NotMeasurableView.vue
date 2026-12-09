@@ -192,11 +192,11 @@ const canAcceptCandidate = computed(() =>
       class="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4"
       data-testid="not-measurable-source-tray"
     >
-      <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
-        <span class="text-sm font-medium leading-[1.6] text-foreground">Pending candidate source</span>
+      <div class="flex min-w-0 flex-nowrap items-center justify-between gap-2">
+        <span class="min-w-0 flex-1 text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">Pending candidate source</span>
         <button
           type="button"
-          :class="EVIDENCE_STRIP_BTN_ICON"
+          :class="['shrink-0', EVIDENCE_STRIP_BTN_ICON]"
           aria-label="Close pending source tray"
           data-testid="not-measurable-tray-close"
           @click="emit('update:sourceTrayOpen', false)"
@@ -211,15 +211,15 @@ const canAcceptCandidate = computed(() =>
         data-testid="not-measurable-tray-pending-row"
       >
         <div class="flex min-w-0 flex-[1_1_200px] flex-col gap-0.5">
-          <span class="text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">
+          <div class="flex min-w-0 items-start gap-1.5 text-sm font-medium leading-[1.6] text-foreground">
             <span
-              class="mr-1.5 inline-flex min-h-[26px] min-w-[28px] items-center justify-center rounded-lg border border-input bg-background px-2 align-baseline font-inter text-xs font-medium leading-none text-foreground"
+              class="inline-flex min-h-[26px] min-w-[28px] shrink-0 items-center justify-center rounded-lg border border-input bg-background px-2 font-inter text-xs font-medium leading-none text-foreground"
               aria-hidden="true"
             >
               {{ candidateSource.citationLabel }}
             </span>
-            <span>{{ candidateSource.title }}</span>
-          </span>
+            <span class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ candidateSource.title }}</span>
+          </div>
           <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]">
             {{ candidateSource.statusNote }}
           </span>
@@ -243,15 +243,15 @@ const canAcceptCandidate = computed(() =>
         data-testid="not-measurable-tray-accepted-row"
       >
         <div class="flex min-w-0 flex-[1_1_200px] flex-col gap-0.5">
-          <span class="text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">
+          <div class="flex min-w-0 items-start gap-1.5 text-sm font-medium leading-[1.6] text-foreground">
             <span
-              class="mr-1.5 inline-flex min-h-[26px] min-w-[28px] items-center justify-center rounded-lg bg-primary px-[7px] align-baseline font-inter text-xs font-semibold leading-none text-primary-foreground"
+              class="inline-flex min-h-[26px] min-w-[28px] shrink-0 items-center justify-center rounded-lg bg-primary px-[7px] font-inter text-xs font-semibold leading-none text-primary-foreground"
               aria-hidden="true"
             >
               [1]
             </span>
-            <span>{{ candidateSource.title }}</span>
-          </span>
+            <span class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ candidateSource.title }}</span>
+          </div>
           <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]">
             Accepted study source · grounded checks enabled
           </span>
@@ -320,7 +320,7 @@ const canAcceptCandidate = computed(() =>
           v-if="reflectionSaved"
           role="status"
           data-tone="neutral"
-          class="flex flex-col gap-2 rounded-r-lg border-l-2 border-l-input border-dashed bg-secondary px-3.5 py-3"
+          class="flex flex-col gap-2 rounded-r-lg border-l-2 border-l-input [border-left-style:dashed] bg-secondary px-3.5 py-3"
           data-testid="not-measurable-reflection-saved"
         >
           <span class="font-inter text-xs font-medium leading-[1.5] text-foreground">

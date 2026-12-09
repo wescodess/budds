@@ -144,11 +144,11 @@ function submitEditor() {
       @submit.prevent="submitEditor"
     >
       <div class="flex min-w-0 flex-col gap-3">
-        <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
-          <span class="text-sm font-medium leading-[1.6] text-foreground">Edit Void intent</span>
+        <div class="flex min-w-0 flex-nowrap items-center justify-between gap-2">
+          <span class="min-w-0 flex-1 text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">Edit Void intent</span>
           <button
             type="button"
-            :class="EVIDENCE_STRIP_BTN_ICON"
+            :class="['shrink-0', EVIDENCE_STRIP_BTN_ICON]"
             aria-label="Close intent editor"
             data-testid="void-intent-close-btn"
             @click="cancelEditor"

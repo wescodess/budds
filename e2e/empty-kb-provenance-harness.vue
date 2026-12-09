@@ -7,7 +7,7 @@ import {
   type EmptyKbHarnessState,
 } from '~~/tests/fixtures/learn-empty-kb-provenance'
 
-definePageMeta({ layout: 'default', navActive: 'learn' })
+definePageMeta({ layout: false })
 useHead({ title: 'Empty-KB Provenance Evidence Strip fixture', htmlAttrs: { lang: 'en' } })
 
 const route = useRoute()
@@ -40,14 +40,14 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div
+  <main
     data-testid="empty-kb-provenance-harness"
     :data-state="state"
     :data-ready="ready"
     :data-error="failed ?? undefined"
     :data-upload-clicks="uploadClicks"
     :data-link-folder-clicks="linkFolderClicks"
-    class="flex min-h-full flex-1 flex-col bg-background text-foreground"
+    class="flex min-h-screen w-full flex-col bg-background text-foreground"
   >
     <ClientOnly>
       <div data-testid="empty-kb-provenance-frame" class="flex min-h-full flex-1 flex-col">
@@ -75,5 +75,5 @@ onMounted(async () => {
         />
       </div>
     </ClientOnly>
-  </div>
+  </main>
 </template>

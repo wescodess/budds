@@ -230,13 +230,13 @@ export const EVIDENCE_STRIP_CHOICE_CHIP_UNSELECTED
   = 'border-input bg-card hover:bg-secondary'
 
 export const EVIDENCE_STRIP_SEG_CONTAINER
-  = 'inline-flex max-w-full flex-wrap overflow-hidden rounded-xl border border-input bg-background max-[440px]:w-full'
+  = 'inline-flex self-start max-w-full flex-wrap overflow-hidden rounded-xl border border-input bg-background max-[440px]:w-full'
 
 export const EVIDENCE_STRIP_SEG_BTN_BASE
   = `inline-flex min-h-11 max-w-full items-center justify-center whitespace-normal border-r border-border px-3.5 py-1.5 text-left text-[13px] leading-[1.35] transition-colors last:border-r-0 max-[440px]:flex-[1_1_100%] max-[440px]:justify-start max-[440px]:border-r-0 max-[440px]:border-b max-[440px]:last:border-b-0 motion-reduce:transition-none ${EVIDENCE_STRIP_FOCUS_RING}`
 
 export const EVIDENCE_STRIP_SEG_BTN_ACTIVE
-  = 'bg-[var(--learn-evidence)] font-semibold text-foreground'
+  = 'border-b-2 border-b-primary bg-[var(--learn-evidence)] font-semibold text-foreground'
 
 export const EVIDENCE_STRIP_SEG_BTN_INACTIVE
   = 'font-medium text-muted-foreground hover:bg-secondary/60 hover:text-foreground'
