@@ -15,7 +15,7 @@ All UI/UX work runs on Opus 5.5: design-system creation, ideas, iteration, imple
 
 Two narrow exceptions: (1) Gemini 4 Neon may judge UI screenshots, read-only, under the [Design Climb](../../../docs/design/climb.md) (judge output is never approval); (2) for **UI implementation or UI fixes** (not new visual concept design or design-system creation), the owner may explicitly authorize a temporary non-Opus override in the current directive (visual approval still stays with the human dev).
 
-If the current agent is not Opus 5.5 and reaches UI work outside an explicit owner override permitted above, stop that work and hand it back to the orchestrator for routing. If the required model is unavailable, report that blocker; do not substitute another model. Only the orchestrator talks to the human dev. Child agents return artifacts and options to it, then wait for the human's response through it.
+If the current agent is not Opus 5.5 and reaches UI work outside the two exceptions above, stop that work and hand it back to the orchestrator for routing. If the required model is unavailable, report that blocker; do not substitute another model. Only the orchestrator talks to the human dev. Child agents return artifacts and options to it, then wait for the human's response through it.
 
 ## Round 1
 

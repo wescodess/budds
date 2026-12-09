@@ -313,7 +313,7 @@
     "ui-design-gate": {
       "source": "./.agents/skills/ui-design-gate",
       "sourceType": "local",
-      "computedHash": "326e9913bec2e41b198113efea4aa8866a7812b0a26c4d7f8442bff76bde6855"
+      "computedHash": "4ff2c76db125c345afe36f4e261511ce7ee4439290dc524e441bf57eb9d391da"
     },
     "user-research": {
       "source": "anthropics/knowledge-work-plugins",
