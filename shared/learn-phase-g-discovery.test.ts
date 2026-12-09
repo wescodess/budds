@@ -624,5 +624,41 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     expect(deadlineResult.coverageMet).toBe(false)
     expect(deadlineResult.stoppedAtStage).toBe('exhausted_t2_fallback')
     expect(deadlineResult.t2FallbackNotice?.reason).toBe('run_deadline_exceeded')
+
+    // 5. Exhausting the per-run publisher verification ceiling (12 total across OER/Wikimedia/Crossref)
+    // halts BEFORE invoking or charging paid web_exa_lite!
+    const exaBlockedByFetchBudget = vi.fn(async () => ({
+      status: 'ok' as const,
+      candidates: [makeCandidate('exa-wasted', 'https://example.org/wasted-paid', 'web_exa_lite')],
+      costMicroUsd: 4_000,
+    }))
+    const failAllPublisherFetches = vi.fn<PublisherCoverageVerifier>(() => ({
+      verified: false,
+      reasonCode: 'robots_denied',
+    }))
+    const makeBatch = (prefix: string, lane: DiscoveryCandidate['lane']) =>
+      Array.from({ length: 4 }, (_, index) =>
+        makeCandidate(`${prefix}-${index}`, `https://example.org/${prefix}/${index}`, lane))
+    const fetchBudgetExhaustedResult = await runDiscoveryWaterfall(
+      {
+        query: 'all publisher fetches blocked topic',
+        coverageThreshold: 3,
+        verifyPublisherCandidate: failAllPublisherFetches,
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: makeBatch('oer', 'curated_oer_catalog'), costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({ status: 'ok', candidates: makeBatch('wiki', 'open_database_wikimedia'), costMicroUsd: 0 }),
+        open_database_crossref: () => ({ status: 'ok', candidates: makeBatch('xref', 'open_database_crossref'), costMicroUsd: 0 }),
+        web_exa_lite: exaBlockedByFetchBudget,
+      },
+    )
+    expect(failAllPublisherFetches).toHaveBeenCalledTimes(12)
+    expect(exaBlockedByFetchBudget).not.toHaveBeenCalled()
+    expect(fetchBudgetExhaustedResult.totalCostMicroUsd).toBe(0)
+    expect(fetchBudgetExhaustedResult.coverageMet).toBe(false)
+    expect(fetchBudgetExhaustedResult.stoppedAtStage).toBe('exhausted_t2_fallback')
+    expect(fetchBudgetExhaustedResult.allowLabelledT2Teaching).toBe(true)
+    expect(fetchBudgetExhaustedResult.t2FallbackNotice?.reason).toBe('publisher_fetch_budget_exhausted')
   })
 })

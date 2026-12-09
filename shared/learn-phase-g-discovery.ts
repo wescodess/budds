@@ -790,7 +790,7 @@ function isCandidateVerifiedForCoverage(candidate: DiscoveryCandidate): boolean 
  * candidates must pass publisher safe-fetch verification (or carry prior
  * `publisherFetchVerified: true` attestation) while `existing_accepted` T0
  * sources already satisfy coverage.
- * Enforces bounded publisher safe-fetch attempts (default 2 per stage, 12 total)
+ * Enforces bounded publisher safe-fetch attempts (default 4 per stage, 12 total)
  * and optional overall run deadline (`runDeadlineAt`).
  * Never logs or persists raw query strings in traces.
  */
@@ -869,6 +869,32 @@ export async function runDiscoveryWaterfall(
 
     if (stage !== 'existing_accepted' && isRunDeadlineExceeded()) {
       const notice = createLabelledT2FallbackNotice('run_deadline_exceeded')
+      traces.push({
+        stage: 'exhausted_t2_fallback',
+        attempted: true,
+        status: 'fallback_activated',
+        addedCandidates: 0,
+        verifiedCandidates: 0,
+        rejectedUnverifiedCandidates: 0,
+        costMicroUsd: 0,
+        reasonCode: notice.reason,
+      })
+      return {
+        policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+        coverageMet: false,
+        coverageThreshold,
+        verifiedCoverageCount,
+        stoppedAtStage: 'exhausted_t2_fallback',
+        candidates: collected,
+        totalCostMicroUsd,
+        traces,
+        allowLabelledT2Teaching: true,
+        t2FallbackNotice: notice,
+      }
+    }
+
+    if (stage !== 'existing_accepted' && totalPublisherFetchAttempts >= maxRunFetches) {
+      const notice = createLabelledT2FallbackNotice('publisher_fetch_budget_exhausted')
       traces.push({
         stage: 'exhausted_t2_fallback',
         attempted: true,
