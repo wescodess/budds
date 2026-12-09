@@ -463,21 +463,33 @@ learnConcepts
   revokeConceptMapping [shared guard]: idempotencyKey -> identifier or key, mappingId -> learnConceptMappings
 
 learnPhaseGDiscoveryAction
-  discoverSources [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  discoverSources [specific authority]: idempotencyKey -> identifier or key, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
+
+learnPhaseGEmptyKb
+  createOrResumeFolderlessVoid [shared guard]: clientDraftKey -> identifier or key
+  getFolderlessVoidWorkspace [shared guard]: clientDraftKey -> identifier or key
+  promoteDiscoveredSourceToT0 [shared guard]
+  recordFolderlessDiscoveredCandidates [shared guard]: candidates.publicLocator -> identifier or key, candidates.sourceKey -> identifier or key
+  saveFolderlessReflection [shared guard]
+  undoDiscoveredSourcePromotion [shared guard]
+  updateFolderlessVoidIntent [shared guard]
 
 learnPhaseGSearch
   cancelUndispatchedReservation [specific authority]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations
+  commitDiscoveryDeliveryAuthority [specific authority]: acceptedSnapshotPins.sourceSnapshotId -> learnSourceSnapshots, idempotencyKey -> identifier or key, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   expireUndispatchedReservations [shared guard]
   expireUndispatchedReservationsCron [shared guard]
   getBudgetLedgerStatus [shared guard]: productMonthKey -> identifier or key
   getOwnerDiscoveryStatus [shared guard]
   markPermitDispatched [specific authority]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations
-  prepareDiscoveryContext [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
-  reconcileAmbiguousHold [specific authority]: billedProductMonthKey -> identifier or key, productMonthKey -> identifier or key, providerWindowKey -> identifier or key, reconciliationIdempotencyKey -> identifier or key, reservationId -> phaseGSearchReservations
-  reserveAndSealDispatchPermit [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, providerAccountKey -> identifier or key, providerWindowKey -> identifier or key, voidScopeKey -> identifier or key
+  prepareDiscoveryContext [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, objectiveId -> learnObjectives, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
+  reconcileAmbiguousHold [specific authority]: billedProductMonthKey -> identifier or key, billingEvidenceId -> identifier or key, productMonthKey -> identifier or key, providerAccountKey -> identifier or key, providerWindowKey -> identifier or key, reconciliationIdempotencyKey -> identifier or key, reservationId -> phaseGSearchReservations
+  reserveAndSealDispatchPermit [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, discoveryRunKey -> identifier or key, learningVoidId -> learningVoids, providerAccountKey -> identifier or key, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives, voidScopeKey -> identifier or key
   setBudgetPeriodStatus [shared guard]: productMonthKey -> identifier or key
   settleReservation [specific authority]: permitToken -> identifier or key, providerRequestId -> identifier or key, reservationId -> phaseGSearchReservations, settlementIdempotencyKey -> identifier or key
-  verifyDiscoveryDeliveryAuthority [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
+  storeVerifiedSharedPublicSource [shared guard]: publicLocator -> identifier or key
+  upsertApprovedProviderProfile [shared guard]: providerAccountKey -> identifier or key, providerWindowKey -> identifier or key
+  verifyDiscoveryDeliveryAuthority [specific authority]: acceptedSnapshotPins.sourceSnapshotId -> learnSourceSnapshots, blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
 
 learnProfile
   getProfile [shared guard]

@@ -220,9 +220,13 @@ export function createLabelledT2FallbackNotice(reason: string): LabelledT2Fallba
  */
 export const DISCOVERY_WATERFALL_STAGES = Object.freeze([
   'existing_accepted',
+  'shared_public_source',
   'curated_oer_catalog',
+  'nominated_url',
+  'citation_hop',
   'open_database_wikimedia',
   'open_database_crossref',
+  'free_web_search',
   'web_exa_lite',
   'exhausted_t2_fallback',
 ] as const)
@@ -236,6 +240,10 @@ export type DiscoveryCandidate = {
   title: string
   url: string
   publicLocator?: string
+  sourceKind?: 'web' | 'folder_document'
+  sourceSnapshotId?: string
+  objectiveIds?: readonly string[]
+  citationUrls?: readonly string[]
   snippet: string
   lane: Exclude<DiscoveryWaterfallStage, 'exhausted_t2_fallback'>
   provenanceTier: 'T0' | 'T1'
@@ -264,11 +272,13 @@ export type VerifiedPublisherCoverage =
       contentType: 'text/html' | 'text/plain' | 'application/pdf'
       excerpt?: string
       rightsProvenance?: 'noarchive' | 'link_license' | 'html_license' | 'none'
+      citationUrls?: readonly string[]
     }
   | {
       verified: false
       reasonCode: string
       retryable?: boolean
+      fatalDenial?: boolean
     }
 
 export type PublisherCoverageVerifier = (
@@ -596,6 +606,49 @@ function tokenizeQuery(value: string): string[] {
   return [...new Set(tokens)]
 }
 
+export function extractObjectiveGapTerms(inputs: readonly (string | undefined)[]): string[] {
+  const tokens = new Set<string>()
+  for (const input of inputs) {
+    if (!input) continue
+    for (const token of tokenizeQuery(input)) {
+      tokens.add(token)
+    }
+  }
+  return [...tokens]
+}
+
+export function matchesObjectiveGapRelevance(
+  candidate: Pick<DiscoveryCandidate, 'lane' | 'title' | 'snippet' | 'verifiedExcerpt' | 'url' | 'objectiveIds' | 'doi'>,
+  gapTerms: readonly string[],
+): boolean {
+  if (candidate.lane === 'existing_accepted' && candidate.objectiveIds && candidate.objectiveIds.length > 0) {
+    return true
+  }
+  const normalizedGapTerms = extractObjectiveGapTerms(gapTerms)
+  if (normalizedGapTerms.length === 0) return false
+
+  let urlPathText: string
+  try {
+    urlPathText = decodeURIComponent(new URL(candidate.url).pathname)
+  }
+  catch {
+    urlPathText = ''
+  }
+  const candidateTokens = new Set(tokenizeQuery([
+    candidate.title,
+    candidate.verifiedExcerpt ?? '',
+    candidate.snippet,
+    urlPathText,
+    candidate.doi ?? '',
+  ].join(' ')))
+  if (candidateTokens.size === 0) return false
+
+  for (const term of normalizedGapTerms) {
+    if (candidateTokens.has(term)) return true
+  }
+  return false
+}
+
 const MAX_DISCOVERY_URL_CHARS = 2_048
 
 function isBlockedPrivateOrInternalHost(rawHostname: string): boolean {
@@ -746,8 +799,10 @@ export type WaterfallStageExecutionResult = {
 
 export type WaterfallStageExecutor = (context: {
   query: string
+  gapTerms: readonly string[]
   remainingNeeded: number
   existingUrls: ReadonlySet<string>
+  verifiedCandidates: readonly DiscoveryCandidate[]
 }) => Promise<WaterfallStageExecutionResult> | WaterfallStageExecutionResult
 
 export type DiscoveryWaterfallExecutors = Partial<
@@ -783,24 +838,29 @@ export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE = 2 as const
 export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN = 12 as const
 
 function isCandidateVerifiedForCoverage(candidate: DiscoveryCandidate): boolean {
-  return (candidate.lane === 'existing_accepted' && candidate.provenanceTier === 'T0' && candidate.rightsStatus !== 'prohibited')
-    || (candidate.publisherFetchVerified === true && candidate.rightsStatus !== 'prohibited')
+  if (candidate.rightsStatus === 'prohibited') return false
+  if (candidate.lane === 'existing_accepted' && candidate.provenanceTier === 'T0') {
+    return true
+  }
+  if (candidate.publisherFetchVerified !== true) return false
+  // #830 / ADR-0009: excerpt-less rights-unknown pages never satisfy verified coverage.
+  if (candidate.rightsStatus === 'unknown' && !candidate.verifiedExcerpt?.trim()) {
+    return false
+  }
+  return true
 }
 
-/**
- * Runs the ADR-0011 ordered discovery waterfall deterministically and stops as
- * soon as `coverageThreshold` distinct publisher-verified candidates are collected.
- * Raw discovery candidates alone never satisfy `coverageMet`: external T1
- * candidates must pass publisher safe-fetch verification (or carry prior
- * `publisherFetchVerified: true` attestation) while `existing_accepted` T0
- * sources already satisfy coverage.
- * Enforces bounded publisher safe-fetch attempts (default 4 per stage, 12 total)
- * and optional overall run deadline (`runDeadlineAt`).
- * Never logs or persists raw query strings in traces.
- */
+function isFolderDocumentCandidate(candidate: DiscoveryCandidate): boolean {
+  return candidate.lane === 'existing_accepted'
+    && candidate.provenanceTier === 'T0'
+    && candidate.sourceKind === 'folder_document'
+}
+
 export async function runDiscoveryWaterfall(
   input: {
     query: string
+    gapTerms?: readonly string[]
+    requireObjectiveGapRelevance?: boolean
     coverageThreshold?: number
     subjectArea?: CuratedOerSubjectArea
     verifyPublisherCandidate?: PublisherCoverageVerifier
@@ -813,6 +873,10 @@ export async function runDiscoveryWaterfall(
   executors: DiscoveryWaterfallExecutors = {},
 ): Promise<DiscoveryWaterfallResult> {
   const coverageThreshold = Math.max(1, Math.min(12, Math.floor(input.coverageThreshold ?? 3)))
+  const gapTerms = extractObjectiveGapTerms(
+    input.gapTerms && input.gapTerms.length > 0 ? input.gapTerms : [input.query],
+  )
+  const enforceRelevance = input.requireObjectiveGapRelevance === true
   const maxStageFetches = input.maxPublisherFetchesPerStage !== undefined
     ? Math.max(1, Math.min(12, Math.floor(input.maxPublisherFetchesPerStage)))
     : PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE
@@ -899,7 +963,7 @@ export async function runDiscoveryWaterfall(
       }
     }
 
-    if (stage !== 'existing_accepted' && totalPublisherFetchAttempts >= maxRunFetches) {
+    if (stage !== 'existing_accepted' && stage !== 'shared_public_source' && totalPublisherFetchAttempts >= maxRunFetches) {
       const notice = createLabelledT2FallbackNotice('publisher_fetch_budget_exhausted')
       traces.push({
         stage: 'exhausted_t2_fallback',
@@ -961,8 +1025,10 @@ export async function runDiscoveryWaterfall(
     try {
       stageResult = await executor({
         query: input.query,
+        gapTerms,
         remainingNeeded,
         existingUrls: seenUrls,
+        verifiedCandidates: collected,
       })
     }
     catch {
@@ -984,13 +1050,16 @@ export async function runDiscoveryWaterfall(
     let rejectedUnverified = 0
     let stagePublisherFetchAttempts = 0
     let deadlineExceededDuringStage = false
+    let fatalDenialReason: string | undefined
     for (const candidate of stageResult.candidates) {
       if (verifiedCoverageCount >= coverageThreshold) break
       if (candidate.rightsStatus === 'prohibited') {
         rejectedUnverified++
         continue
       }
-      const canonical = canonicalizeDiscoveryUrl(candidate.url)
+
+      const folderDoc = isFolderDocumentCandidate(candidate)
+      const canonical = folderDoc ? candidate.url : canonicalizeDiscoveryUrl(candidate.url)
       if (!canonical) continue
 
       const isExistingAcceptedT0 = candidate.lane === 'existing_accepted'
@@ -999,6 +1068,10 @@ export async function runDiscoveryWaterfall(
 
       if (isExistingAcceptedT0) {
         if (seenAcceptedIds.has(candidate.id)) continue
+        if (enforceRelevance && !matchesObjectiveGapRelevance(candidate, gapTerms)) {
+          rejectedUnverified++
+          continue
+        }
         const normalizedHash = candidate.verifiedContentHash?.trim().toLowerCase()
         const normalizedDoi = candidate.doi?.trim().toLowerCase()
         if ((normalizedHash && seenContentHashes.has(normalizedHash)) || (normalizedDoi && seenDois.has(normalizedDoi))) {
@@ -1008,11 +1081,13 @@ export async function runDiscoveryWaterfall(
         seenAcceptedIds.add(candidate.id)
         if (normalizedHash) seenContentHashes.add(normalizedHash)
         if (normalizedDoi) seenDois.add(normalizedDoi)
-        // Preserve full-path deduplication against later external stages without
-        // collapsing distinct accepted snapshots that share an origin-only locator.
-        const parsed = new URL(canonical)
-        if (parsed.pathname !== '/' || parsed.search !== '') {
-          seenUrls.add(canonical)
+        if (!folderDoc) {
+          // Preserve full-path deduplication against later external stages without
+          // collapsing distinct accepted snapshots that share an origin-only locator.
+          const parsed = new URL(canonical)
+          if (parsed.pathname !== '/' || parsed.search !== '') {
+            seenUrls.add(canonical)
+          }
         }
         collected.push({ ...candidate, url: canonical })
         added++
@@ -1052,6 +1127,10 @@ export async function runDiscoveryWaterfall(
         }
         if (!verification.verified || verification.rightsStatus === 'prohibited') {
           rejectedUnverified++
+          if (!verification.verified && verification.fatalDenial === true) {
+            fatalDenialReason = verification.reasonCode
+            break
+          }
           if (!verification.verified && verification.reasonCode === 'run_deadline_exceeded') {
             deadlineExceededDuringStage = true
             break
@@ -1070,6 +1149,10 @@ export async function runDiscoveryWaterfall(
           }
           continue
         }
+        if (verification.rightsStatus === 'unknown' && !verification.excerpt?.trim()) {
+          rejectedUnverified++
+          continue
+        }
         const verifiedUrl = canonicalizeDiscoveryUrl(verification.finalUrl)
         const normalizedContentHash = verification.contentHash.trim().toLowerCase()
         if (
@@ -1081,11 +1164,7 @@ export async function runDiscoveryWaterfall(
           rejectedUnverified++
           continue
         }
-        seenUrls.add(canonical)
-        seenUrls.add(verifiedUrl)
-        seenContentHashes.add(normalizedContentHash)
-        if (candidateDoi) seenDois.add(candidateDoi)
-        resolvedCandidate = {
+        const candidateWithVerification: DiscoveryCandidate = {
           ...resolvedCandidate,
           url: verifiedUrl,
           ...(verification.publicLocator ? { publicLocator: verification.publicLocator } : {}),
@@ -1095,9 +1174,23 @@ export async function runDiscoveryWaterfall(
           verifiedContentType: verification.contentType,
           ...(verification.excerpt ? { verifiedExcerpt: verification.excerpt } : {}),
           ...(verification.rightsProvenance ? { verifiedRightsProvenance: verification.rightsProvenance } : {}),
+          ...(verification.citationUrls && verification.citationUrls.length > 0 ? { citationUrls: verification.citationUrls } : {}),
         }
+        if (enforceRelevance && !matchesObjectiveGapRelevance(candidateWithVerification, gapTerms)) {
+          rejectedUnverified++
+          continue
+        }
+        seenUrls.add(canonical)
+        seenUrls.add(verifiedUrl)
+        seenContentHashes.add(normalizedContentHash)
+        if (candidateDoi) seenDois.add(candidateDoi)
+        resolvedCandidate = candidateWithVerification
       }
       else {
+        if (enforceRelevance && !matchesObjectiveGapRelevance(resolvedCandidate, gapTerms)) {
+          rejectedUnverified++
+          continue
+        }
         const preVerifiedHash = resolvedCandidate.verifiedContentHash?.trim().toLowerCase()
         if (preVerifiedHash && seenContentHashes.has(preVerifiedHash)) {
           rejectedUnverified++
@@ -1117,13 +1210,39 @@ export async function runDiscoveryWaterfall(
     traces.push({
       stage,
       attempted: true,
-      status: stageResult.status,
+      status: fatalDenialReason ? 'denied' : stageResult.status,
       addedCandidates: added,
       verifiedCandidates: verifiedAdded,
       rejectedUnverifiedCandidates: rejectedUnverified,
       costMicroUsd: stageCost,
-      ...(stageResult.reasonCode ? { reasonCode: stageResult.reasonCode } : {}),
+      ...((fatalDenialReason ?? stageResult.reasonCode) ? { reasonCode: fatalDenialReason ?? stageResult.reasonCode } : {}),
     })
+
+    if (fatalDenialReason) {
+      const notice = createLabelledT2FallbackNotice(fatalDenialReason)
+      traces.push({
+        stage: 'exhausted_t2_fallback',
+        attempted: true,
+        status: 'fallback_activated',
+        addedCandidates: 0,
+        verifiedCandidates: 0,
+        rejectedUnverifiedCandidates: 0,
+        costMicroUsd: 0,
+        reasonCode: notice.reason,
+      })
+      return {
+        policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+        coverageMet: false,
+        coverageThreshold,
+        verifiedCoverageCount,
+        stoppedAtStage: 'exhausted_t2_fallback',
+        candidates: collected,
+        totalCostMicroUsd,
+        traces,
+        allowLabelledT2Teaching: true,
+        t2FallbackNotice: notice,
+      }
+    }
 
     if (deadlineExceededDuringStage && verifiedCoverageCount < coverageThreshold) {
       const notice = createLabelledT2FallbackNotice('run_deadline_exceeded')

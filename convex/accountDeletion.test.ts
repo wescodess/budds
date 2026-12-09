@@ -1859,6 +1859,7 @@ describe('accountDeletion.drainPendingCleanup', () => {
     const reconciled = await t.mutation(internal.learnPhaseGSearch.reconcileAmbiguousHold, {
       reservationId: unresolvedIds[3]!,
       reconciliationIdempotencyKey: 'e2e-post-delete-reconcile',
+      billingEvidenceId: 'exa-stmt-e2e-post-delete-1',
       provider: 'web_exa_lite',
       providerWindowKey: '2026-12',
       productMonthKey: '2026-12',

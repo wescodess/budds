@@ -7,9 +7,13 @@
 
 export const LEARN_PHASE_G_CAPABILITIES = Object.freeze({
   discoveryWaterfall: false,
+  sharedPublicSourceCache: false,
   curatedOerCatalog: false,
+  nominatedUrlDiscovery: false,
+  citationHopDiscovery: false,
   openDatabaseWikimedia: false,
   openDatabaseCrossref: false,
+  freeWebSearch: false,
   paidOverflowExaLite: false,
   sharedReservationLedger: false,
 } as const)
@@ -59,6 +63,13 @@ export const LEARN_PHASE_G_COLLECTIONS = Object.freeze([
   'phaseGSearchProviderWindows',
   'phaseGSearchBudgetPeriods',
   'phaseGSearchLaneCounters',
+  'phaseGProviderProfiles',
+  'phaseGSearchBillingEvidenceReceipts',
+  'phaseGSearchRateEvents',
+  'phaseGSearchAlerts',
+  'phaseGSharedPublicSources',
+  'phaseGFolderlessVoids',
+  'phaseGFolderlessSources',
 ] as const)
 
 export type LearnPhaseGCollection = typeof LEARN_PHASE_G_COLLECTIONS[number]

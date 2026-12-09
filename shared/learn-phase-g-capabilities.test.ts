@@ -34,6 +34,13 @@ describe('Phase G default-off capability boundary (#642 dark-merge bar)', () => 
       'phaseGSearchProviderWindows',
       'phaseGSearchBudgetPeriods',
       'phaseGSearchLaneCounters',
+      'phaseGProviderProfiles',
+      'phaseGSearchBillingEvidenceReceipts',
+      'phaseGSearchRateEvents',
+      'phaseGSearchAlerts',
+      'phaseGSharedPublicSources',
+      'phaseGFolderlessVoids',
+      'phaseGFolderlessSources',
     ])
     for (const table of LEARN_PHASE_G_COLLECTIONS) {
       expect(isLearnPhaseGCollection(table)).toBe(true)

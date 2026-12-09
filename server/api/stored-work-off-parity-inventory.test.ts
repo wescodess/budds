@@ -157,6 +157,62 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnConcepts:renameConcept': conceptIdentityDisabledOutcome,
   'learnConcepts:revokeConceptMapping': conceptIdentityDisabledOutcome,
   'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,
+  'learnPhaseGEmptyKb:createOrResumeFolderlessVoid': {
+    status: 'ok',
+    value: {
+      enabled: false,
+      reason: 'phase_g_disabled',
+      voidId: null,
+      created: false,
+      revision: null,
+      workspace: null,
+    },
+  },
+  'learnPhaseGEmptyKb:getFolderlessVoidWorkspace': {
+    status: 'ok',
+    value: {
+      enabled: false,
+      reason: 'phase_g_disabled',
+      workspace: null,
+    },
+  },
+  'learnPhaseGEmptyKb:promoteDiscoveredSourceToT0': {
+    status: 'ok',
+    value: {
+      enabled: false,
+      reason: 'phase_g_disabled',
+      promoted: false,
+      workspace: null,
+    },
+  },
+  'learnPhaseGEmptyKb:saveFolderlessReflection': {
+    status: 'ok',
+    value: {
+      enabled: false,
+      reason: 'phase_g_disabled',
+      saved: false,
+      workspace: null,
+    },
+  },
+  'learnPhaseGEmptyKb:undoDiscoveredSourcePromotion': {
+    status: 'ok',
+    value: {
+      enabled: false,
+      reason: 'phase_g_disabled',
+      undone: false,
+      workspace: null,
+    },
+  },
+  'learnPhaseGEmptyKb:updateFolderlessVoidIntent': {
+    status: 'ok',
+    value: {
+      enabled: false,
+      reason: 'phase_g_disabled',
+      voidId: null,
+      revision: null,
+      workspace: null,
+    },
+  },
   'learnPhaseGSearch:getOwnerDiscoveryStatus': phaseGDiscoveryDisabledOutcome,
   'learnV2Assistance:authorizeFileChat': { status: 'error', value: 'Teaching input is unavailable' },
   'learnV2HowYoureLearning:getConceptProofDetail': proofOfLearningDisabledOutcome,

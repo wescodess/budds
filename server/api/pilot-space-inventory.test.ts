@@ -59,6 +59,7 @@ const alternateAuthority = {
   learnPhaseGDiscoveryAction: ['discoverSources'],
   learnPhaseGSearch: [
     'cancelUndispatchedReservation',
+    'commitDiscoveryDeliveryAuthority',
     'markPermitDispatched',
     'prepareDiscoveryContext',
     'reconcileAmbiguousHold',

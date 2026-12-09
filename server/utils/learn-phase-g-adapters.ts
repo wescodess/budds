@@ -14,10 +14,12 @@ export const EXA_LITE_SEARCH_ENDPOINT = 'https://api.exa.ai/search'
 
 export const WIKIMEDIA_TIMEOUT_MS = 6_000
 export const CROSSREF_TIMEOUT_MS = 8_000
+export const FREE_WEB_SEARCH_TIMEOUT_MS = 8_000
 export const EXA_LITE_TIMEOUT_MS = 10_000
 
 export const WIKIMEDIA_MAX_BODY_BYTES = 128 * 1024
 export const CROSSREF_MAX_BODY_BYTES = 192 * 1024
+export const FREE_WEB_SEARCH_MAX_BODY_BYTES = 128 * 1024
 export const EXA_LITE_MAX_BODY_BYTES = 128 * 1024
 
 export const PHASE_G_ADAPTER_MAX_RESULTS = 8
@@ -31,6 +33,7 @@ const MAX_URL_CHARS = 2_048
 export type PhaseGAdapterProvider =
   | 'open_database_wikimedia'
   | 'open_database_crossref'
+  | 'free_web_search'
   | 'web_exa_lite'
 
 export type PhaseGAdapterErrorKind =
@@ -41,6 +44,7 @@ export type PhaseGAdapterErrorKind =
 export type PhaseGAdapterErrorCode =
   | 'config_invalid'
   | 'provider_rejected_unbilled'
+  | 'provider_rejected_ambiguous'
   | 'provider_rate_limited'
   | 'provider_timeout'
   | 'provider_network_error'
@@ -56,6 +60,7 @@ export class PhaseGAdapterError extends Error {
   readonly code: PhaseGAdapterErrorCode
   readonly dispatched: boolean
   readonly httpStatus?: number
+  readonly retryAfterMs?: number
 
   constructor(options: {
     provider: PhaseGAdapterProvider
@@ -63,6 +68,7 @@ export class PhaseGAdapterError extends Error {
     code: PhaseGAdapterErrorCode
     dispatched: boolean
     httpStatus?: number
+    retryAfterMs?: number
     message?: string
   }) {
     super(options.message ?? `Discovery adapter failed (${options.code})`)
@@ -72,6 +78,7 @@ export class PhaseGAdapterError extends Error {
     this.code = options.code
     this.dispatched = options.dispatched
     this.httpStatus = options.httpStatus
+    this.retryAfterMs = options.retryAfterMs
   }
 }
 
@@ -91,9 +98,28 @@ export type ExaLiteSearchResult = {
 }
 
 export type OpenDatabaseSearchResult = {
-  provider: 'open_database_wikimedia' | 'open_database_crossref'
+  provider: 'open_database_wikimedia' | 'open_database_crossref' | 'free_web_search'
   costMicroUsd: 0
   candidates: DiscoveryCandidate[]
+}
+
+const MIN_RETRY_AFTER_MS = 1_000
+const MAX_RETRY_AFTER_MS = 60 * 60 * 1_000
+
+export function parseRetryAfterMs(headerValue: string | null, nowMs = Date.now()): number | undefined {
+  if (!headerValue) return undefined
+  const trimmed = headerValue.trim()
+  if (!trimmed) return undefined
+  if (/^\d+$/u.test(trimmed)) {
+    const seconds = Number(trimmed)
+    if (!Number.isFinite(seconds) || seconds <= 0) return undefined
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, seconds * 1_000))
+  }
+  const parsedDate = Date.parse(trimmed)
+  if (!Number.isFinite(parsedDate)) return undefined
+  const delta = parsedDate - nowMs
+  if (delta <= 0) return undefined
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, delta))
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -294,6 +320,8 @@ function classifyHttpFailure(
   provider: PhaseGAdapterProvider,
   status: number,
   paidProvider: boolean,
+  verifiedNoChargeHttpStatuses?: readonly number[],
+  retryAfterMs?: number,
 ): PhaseGAdapterError {
   if (!paidProvider) {
     return new PhaseGAdapterError({
@@ -302,20 +330,36 @@ function classifyHttpFailure(
       code: status === 429 ? 'provider_rate_limited' : status >= 500 ? 'provider_server_error' : 'provider_rejected_unbilled',
       dispatched: true,
       httpStatus: status,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     })
   }
 
-  // For paid providers (Exa Lite), only clear pre-execution client/auth/payment
-  // rejections classify as definitive_no_charge. 429, 5xx, 408, and unknown
-  // codes stay ambiguous_timeout so the ledger retains the full 4,000 micro-USD
-  // hold until reconciled (#482 Item 3).
-  if (status === 400 || status === 401 || status === 402 || status === 403) {
+  // #830 / #482 Item 3: Post-dispatch bare HTTP 400/401/402/403 errors on a paid
+  // provider MUST stay ambiguous holds unless the active owner-approved provider
+  // profile explicitly defines a verified no-charge contract for that status.
+  const allowedNoChargeStatus = (status === 400 || status === 401 || status === 402 || status === 403)
+    && Array.isArray(verifiedNoChargeHttpStatuses)
+    && verifiedNoChargeHttpStatuses.includes(status)
+
+  if (allowedNoChargeStatus) {
     return new PhaseGAdapterError({
       provider,
       outcomeKind: 'definitive_no_charge',
       code: 'provider_rejected_unbilled',
       dispatched: true,
       httpStatus: status,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    })
+  }
+
+  if (status === 400 || status === 401 || status === 402 || status === 403) {
+    return new PhaseGAdapterError({
+      provider,
+      outcomeKind: 'ambiguous_timeout',
+      code: 'provider_rejected_ambiguous',
+      dispatched: true,
+      httpStatus: status,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     })
   }
 
@@ -325,6 +369,7 @@ function classifyHttpFailure(
     code: status === 429 ? 'provider_rate_limited' : status === 408 || status === 504 ? 'provider_timeout' : 'provider_server_error',
     dispatched: true,
     httpStatus: status,
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
   })
 }
 
@@ -336,8 +381,10 @@ async function boundedJsonFetch(options: {
   maxBytes: number
   provider: PhaseGAdapterProvider
   paidProvider: boolean
+  verifiedNoChargeHttpStatuses?: readonly number[]
+  nowMs?: number
 }): Promise<unknown> {
-  const { fetcher, endpoint, init, timeoutMs, maxBytes, provider, paidProvider } = options
+  const { fetcher, endpoint, init, timeoutMs, maxBytes, provider, paidProvider, verifiedNoChargeHttpStatuses, nowMs } = options
   const controller = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => {
@@ -352,9 +399,12 @@ async function boundedJsonFetch(options: {
       signal: controller.signal,
     })
     if (!response.ok) {
+      const retryAfterMs = (response.status === 429 || response.status === 503)
+        ? parseRetryAfterMs(response.headers.get('retry-after'), nowMs)
+        : undefined
       controller.abort()
       cancelResponseBody(response)
-      throw classifyHttpFailure(provider, response.status, paidProvider)
+      throw classifyHttpFailure(provider, response.status, paidProvider, verifiedNoChargeHttpStatuses, retryAfterMs)
     }
     return await readBoundedJson({
       response,
@@ -391,6 +441,7 @@ export async function searchWikimediaOpenDatabase(
     timeoutMs?: number
     maxBytes?: number
     mailto?: string
+    nowMs?: number
     fetcher?: FetchLike
   } = {},
 ): Promise<OpenDatabaseSearchResult> {
@@ -414,6 +465,7 @@ export async function searchWikimediaOpenDatabase(
     maxBytes: options.maxBytes ?? WIKIMEDIA_MAX_BODY_BYTES,
     provider: 'open_database_wikimedia',
     paidProvider: false,
+    nowMs: options.nowMs,
   })
 
   if (!isRecord(payload) || !Array.isArray(payload.pages)) {
@@ -524,6 +576,7 @@ export async function searchCrossrefOpenDatabase(
     timeoutMs?: number
     maxBytes?: number
     mailto?: string
+    nowMs?: number
     env?: Record<string, string | undefined>
     fetcher?: FetchLike
   } = {},
@@ -551,6 +604,7 @@ export async function searchCrossrefOpenDatabase(
     maxBytes: options.maxBytes ?? CROSSREF_MAX_BODY_BYTES,
     provider: 'open_database_crossref',
     paidProvider: false,
+    nowMs: options.nowMs,
   })
 
   if (!isRecord(payload) || !isRecord(payload.message) || !Array.isArray(payload.message.items)) {
@@ -684,6 +738,8 @@ export async function searchExaLite(
     limit?: number
     timeoutMs?: number
     maxBytes?: number
+    verifiedNoChargeHttpStatuses?: readonly number[]
+    nowMs?: number
     fetcher?: FetchLike
   } = {},
 ): Promise<ExaLiteSearchResult> {
@@ -713,6 +769,8 @@ export async function searchExaLite(
     maxBytes: options.maxBytes ?? EXA_LITE_MAX_BODY_BYTES,
     provider: 'web_exa_lite',
     paidProvider: true,
+    verifiedNoChargeHttpStatuses: options.verifiedNoChargeHttpStatuses,
+    nowMs: options.nowMs,
   })
 
   if (
@@ -797,6 +855,141 @@ export async function searchExaLite(
     maxChargeMicroUsd: EXA_LITE_MAX_CHARGE_MICRO_USD,
     actualChargeMicroUsd,
     estimatedChargeMicroUsd,
+    candidates,
+  }
+}
+
+export type FreeWebSearchConfig = {
+  endpoint: string
+  apiKey?: string
+}
+
+/**
+ * Reads free-tier web search configuration (`PHASE_G_FREE_WEB_SEARCH_ENDPOINT`
+ * and optional `PHASE_G_FREE_WEB_SEARCH_API_KEY`) and fails closed when
+ * unconfigured or non-HTTPS/private.
+ */
+export function readFreeWebSearchConfig(
+  env: Record<string, string | undefined> = process.env,
+): FreeWebSearchConfig {
+  const rawEndpoint = env.PHASE_G_FREE_WEB_SEARCH_ENDPOINT?.trim()
+  const canonical = rawEndpoint ? canonicalizeDiscoveryUrl(rawEndpoint) : null
+  if (!canonical) {
+    throw new PhaseGAdapterError({
+      provider: 'free_web_search',
+      outcomeKind: 'definitive_no_charge',
+      code: 'config_invalid',
+      dispatched: false,
+      message: 'Free web search endpoint is unconfigured or invalid',
+    })
+  }
+  const apiKey = env.PHASE_G_FREE_WEB_SEARCH_API_KEY?.trim()
+  if (apiKey !== undefined && apiKey.length > 0 && (apiKey.length < 8 || apiKey.length > 512 || /\s/u.test(apiKey))) {
+    throw new PhaseGAdapterError({
+      provider: 'free_web_search',
+      outcomeKind: 'definitive_no_charge',
+      code: 'config_invalid',
+      dispatched: false,
+      message: 'Free web search API key is invalid',
+    })
+  }
+  return {
+    endpoint: canonical,
+    ...(apiKey ? { apiKey } : {}),
+  }
+}
+
+/**
+ * ADR-0011 free-tier web search adapter ($0 cost, single-account free tier ahead
+ * of paid Exa Lite overflow). Emits locator + title metadata only; publisher
+ * safe-fetch verifies the live page before coverage counts.
+ */
+export async function searchFreeWebTier(
+  rawQuery: string,
+  options: {
+    config?: FreeWebSearchConfig
+    env?: Record<string, string | undefined>
+    limit?: number
+    timeoutMs?: number
+    maxBytes?: number
+    mailto?: string
+    nowMs?: number
+    fetcher?: FetchLike
+  } = {},
+): Promise<OpenDatabaseSearchResult> {
+  const query = admitLearnV2PublicQuery(rawQuery)
+  const config = options.config ?? readFreeWebSearchConfig(options.env)
+  const limit = clampLimit(options.limit, 5)
+  const url = new URL(config.endpoint)
+  url.searchParams.set('q', query)
+  url.searchParams.set('limit', String(limit))
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'User-Agent': buildPoliteUserAgent(options.mailto),
+  }
+  if (config.apiKey) {
+    headers['X-Subscription-Token'] = config.apiKey
+  }
+
+  const payload = await boundedJsonFetch({
+    fetcher: options.fetcher ?? fetch,
+    endpoint: url.toString(),
+    init: {
+      method: 'GET',
+      headers,
+    },
+    timeoutMs: options.timeoutMs ?? FREE_WEB_SEARCH_TIMEOUT_MS,
+    maxBytes: options.maxBytes ?? FREE_WEB_SEARCH_MAX_BODY_BYTES,
+    provider: 'free_web_search',
+    paidProvider: false,
+    nowMs: options.nowMs,
+  })
+
+  const rawItems = isRecord(payload) && Array.isArray(payload.results)
+    ? payload.results
+    : isRecord(payload) && isRecord(payload.web) && Array.isArray(payload.web.results)
+      ? payload.web.results
+      : null
+  if (!rawItems) {
+    throw new PhaseGAdapterError({
+      provider: 'free_web_search',
+      outcomeKind: 'malformed_reply',
+      code: 'provider_response_invalid',
+      dispatched: true,
+    })
+  }
+
+  const candidates: DiscoveryCandidate[] = []
+  for (let index = 0; index < Math.min(rawItems.length, limit); index++) {
+    const item = rawItems[index]
+    if (!isRecord(item) || typeof item.url !== 'string' || typeof item.title !== 'string') continue
+    const candidateUrl = validateCandidateUrl(item.url)
+    const title = clampText(stripMarkup(item.title), MAX_TITLE_CHARS)
+    if (!candidateUrl || !title) continue
+    const originHost = new URL(candidateUrl).hostname
+    const snippet = clampText(`${title} (${originHost})`, MAX_SNIPPET_CHARS)
+    const hashBytes = new Uint8Array(
+      await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`free:${candidateUrl}#${index}`)),
+    )
+    const idHash = [...hashBytes.slice(0, 8)].map(b => b.toString(16).padStart(2, '0')).join('')
+    candidates.push({
+      id: `freeweb:${idHash}:${index}`,
+      title,
+      url: candidateUrl,
+      snippet,
+      lane: 'free_web_search',
+      provenanceTier: 'T1',
+      rightsStatus: 'unknown',
+      attribution: originHost,
+      publisher: originHost,
+      costMicroUsd: 0,
+    })
+  }
+
+  return {
+    provider: 'free_web_search',
+    costMicroUsd: 0,
     candidates,
   }
 }

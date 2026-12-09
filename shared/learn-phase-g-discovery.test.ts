@@ -273,9 +273,13 @@ describe('ADR-0011 ordered discovery waterfall', () => {
   test('declares the exact ordered waterfall stages', () => {
     expect(DISCOVERY_WATERFALL_STAGES).toEqual([
       'existing_accepted',
+      'shared_public_source',
       'curated_oer_catalog',
+      'nominated_url',
+      'citation_hop',
       'open_database_wikimedia',
       'open_database_crossref',
+      'free_web_search',
       'web_exa_lite',
       'exhausted_t2_fallback',
     ])
@@ -730,5 +734,118 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     expect(fetchBudgetExhaustedResult.stoppedAtStage).toBe('exhausted_t2_fallback')
     expect(fetchBudgetExhaustedResult.allowLabelledT2Teaching).toBe(true)
     expect(fetchBudgetExhaustedResult.t2FallbackNotice?.reason).toBe('publisher_fetch_budget_exhausted')
+  })
+
+  test('enforces objective-gap relevance, rejects excerpt-less rights-unknown pages, counts relevant folder docs, and halts on fatal publisher denial (#830)', async () => {
+    // 1. Excerpt-less rightsStatus === 'unknown' page NEVER satisfies verified coverage.
+    const unknownNoExcerpt = await runDiscoveryWaterfall(
+      {
+        query: 'eigenvalues linear algebra',
+        gapTerms: ['eigenvalues', 'linear', 'algebra'],
+        requireObjectiveGapRelevance: true,
+        coverageThreshold: 1,
+        verifyPublisherCandidate: candidate => ({
+          verified: true,
+          finalUrl: candidate.url,
+          rightsStatus: 'unknown',
+          contentHash: `hash-${candidate.id}`,
+          contentType: 'text/html',
+          rightsProvenance: 'none',
+        }),
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [makeCandidate('w-no-excerpt', 'https://en.wikipedia.org/wiki/Eigenvalues', 'open_database_wikimedia', { title: 'Eigenvalues in linear algebra' })],
+          costMicroUsd: 0,
+        }),
+      },
+    )
+    expect(unknownNoExcerpt.coverageMet).toBe(false)
+    expect(unknownNoExcerpt.verifiedCoverageCount).toBe(0)
+
+    // 2. Irrelevant accepted Void source & irrelevant publisher candidate are rejected,
+    // while relevant folder_document accepted T0 source satisfies coverage without URL canonicalization failure.
+    const relevanceResult = await runDiscoveryWaterfall(
+      {
+        query: 'eigenvalues eigenvectors',
+        gapTerms: ['eigenvalues', 'eigenvectors'],
+        requireObjectiveGapRelevance: true,
+        coverageThreshold: 2,
+        verifyPublisherCandidate: candidate => ({
+          verified: true,
+          finalUrl: candidate.url,
+          rightsStatus: 'permitted',
+          contentHash: `hash-${candidate.id}`,
+          contentType: 'text/html',
+          excerpt: candidate.id === 'w-relevant' ? 'Eigenvalues and eigenvectors characterize linear maps.' : 'Sourdough bread fermentation steps.',
+          rightsProvenance: 'html_license',
+        }),
+      },
+      {
+        existing_accepted: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('accepted:unrelated', 'https://example.org/cooking', 'existing_accepted', {
+              title: 'Baking Sourdough',
+              snippet: 'Flour and water starter guide',
+            }),
+            makeCandidate('accepted:folder:1', 'folder-doc:doc_123', 'existing_accepted', {
+              sourceKind: 'folder_document',
+              title: 'Lecture 4 Eigenvalues Notes.pdf',
+              snippet: 'Eigenvalues and characteristic polynomials',
+            }),
+          ],
+          costMicroUsd: 0,
+        }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('w-irrelevant', 'https://en.wikipedia.org/wiki/Sourdough', 'open_database_wikimedia', {
+              title: 'Sourdough Bread',
+              snippet: 'Fermented dough',
+            }),
+            makeCandidate('w-relevant', 'https://en.wikipedia.org/wiki/Eigenvalues', 'open_database_wikimedia', {
+              title: 'Eigenvalues',
+              snippet: 'Eigenvalues overview',
+            }),
+          ],
+          costMicroUsd: 0,
+        }),
+      },
+    )
+    expect(relevanceResult.coverageMet).toBe(true)
+    expect(relevanceResult.verifiedCoverageCount).toBe(2)
+    expect(relevanceResult.candidates.map(c => c.id)).toEqual(['accepted:folder:1', 'w-relevant'])
+
+    // 3. Fatal publisher authorization denial halts waterfall immediately before subsequent stages.
+    const crossrefAfterFatal = vi.fn(() => ({ status: 'ok' as const, candidates: [], costMicroUsd: 0 }))
+    const fatalResult = await runDiscoveryWaterfall(
+      {
+        query: 'eigenvalues',
+        coverageThreshold: 2,
+        verifyPublisherCandidate: () => ({
+          verified: false,
+          reasonCode: 'assessment_help_denied',
+          fatalDenial: true,
+        }),
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [makeCandidate('w-1', 'https://en.wikipedia.org/wiki/Eigenvalues', 'open_database_wikimedia')],
+          costMicroUsd: 0,
+        }),
+        open_database_crossref: crossrefAfterFatal,
+      },
+    )
+    expect(crossrefAfterFatal).not.toHaveBeenCalled()
+    expect(fatalResult.stoppedAtStage).toBe('exhausted_t2_fallback')
+    expect(fatalResult.t2FallbackNotice?.reason).toBe('assessment_help_denied')
   })
 })
