@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "kind": "html",
+  "file": "docs/design/learn-empty-kb-provenance/approved.html",
+  "notes": "Approved design \"Concept 3 — Evidence Strip\" (Round 2) for #484 / #816 (Folderless Cold-Start Creation + T0/T1/T2 Provenance Teaching & Recovery States), incorporating owner Round 1 refinements: synchronized T1->T0 acceptance both inline beneath T1 blocks and inside the expandable Sources tray (one filled amber primary action per view), auto-opening exploratory T2 model-bridge overview during active 4-lane discovery with calm pause/skip controls, and persisted editable Void Intent beneath the Void title across States 2-5. Captures the default Lesson (T0/T1/T2) view across dark and light themes at 1280x832, 390x844, and 320x640; interactive controls expose Empty start + scoping, Discovery searching/auto-opened/paused, Sources tray, inline Void Intent editor, Not yet measurable, Recovery (budget/rights/timeout), and Worst-case fixtures. Synthetic copy only, with no rubrics, scores, weights, answer keys, or mastery percentages. Fill separation compares the top Provenance Strip and T2 model-bridge block against the page.",
+  "themes": [
+    "dark",
+    "light"
+  ],
+  "viewports": [
+    {
+      "width": 1280,
+      "height": 832
+    },
+    {
+      "width": 390,
+      "height": 844
+    },
+    {
+      "width": 320,
+      "height": 640
+    }
+  ],
+  "readySelector": "body[data-ready=true][data-state=lesson] main[data-concept=evidence-strip-r2] [data-state-view=lesson].is-active",
+  "contentSelector": "main[data-concept=evidence-strip-r2]",
+  "requiredFonts": [
+    "DM Sans",
+    "Inter"
+  ],
+  "surfaceSeparation": [
+    {
+      "selectors": [
+        "#c3-lesson-strip",
+        "body"
+      ],
+      "minContrast": 1.06
+    },
+    {
+      "selectors": [
+        "#c3-lesson-t2",
+        "body"
+      ],
+      "minContrast": 1.06
+    }
+  ],
+  "cases": [
+    {
+      "kind": "concept",
+      "state": "lesson"
+    }
+  ]
+}
