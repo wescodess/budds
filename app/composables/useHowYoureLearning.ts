@@ -515,6 +515,16 @@ export function useHowYoureLearning(
     }
   })
 
+  watch(activeSection, (next, previous) => {
+    if (next !== previous) {
+      resetActionStates()
+      openDisputeKeys.clear()
+      withdrawDisputeKeys.clear()
+      flagMappingKeys.clear()
+      clearControlIdempotencyKeys()
+    }
+  })
+
   watch([learningVoidId, threadId], ([nextVoid, nextThread], [prevVoid, prevThread]) => {
     if (nextVoid !== prevVoid || nextThread !== prevThread) {
       resetActionStates()
@@ -1307,13 +1317,15 @@ export function useHowYoureLearning(
     const isCurrent = () => controlActionEpoch === epoch
     const reasonCode = approveOptions.reasonCode ?? 'learner_approved'
     const equivalenceBasis = approveOptions.equivalenceBasis
-      ?? 'Learner confirmed exact concept-to-objective association in How you\'re learning'
+      ?? (mapping.relation === 'exact'
+        ? 'Learner confirmed exact concept-to-objective association in How you\'re learning'
+        : undefined)
 
     const fingerprint = JSON.stringify([
       'approve',
       mapping.mappingId,
       mapping.mappingRevision,
-      equivalenceBasis,
+      equivalenceBasis ?? null,
       reasonCode,
     ])
     const idempotencyKey = mappingControlKeys.get(fingerprint)
@@ -1325,7 +1337,7 @@ export function useHowYoureLearning(
       const response = await approveMappingMutation.mutate({
         mappingId: mapping.mappingId,
         expectedMappingRevision: mapping.mappingRevision,
-        equivalenceBasis,
+        ...(equivalenceBasis !== undefined ? { equivalenceBasis } : {}),
         reasonCode,
         idempotencyKey,
       })

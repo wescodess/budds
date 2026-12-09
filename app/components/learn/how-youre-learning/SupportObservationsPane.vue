@@ -11,7 +11,10 @@ import {
   ShieldCheck,
 } from '@lucide/vue'
 import type { Id } from '~~/convex/_generated/dataModel'
-import type { SupportObservationsViewV1 } from '~~/shared/learn-v2-proof-of-learning'
+import type {
+  ProofOpenDisputeItemV1,
+  SupportObservationsViewV1,
+} from '~~/shared/learn-v2-proof-of-learning'
 import type {
   HowYoureLearningActionKind,
   HowYoureLearningActionState,
@@ -48,14 +51,14 @@ type SupportStripKind = 'clear-support' | 'support-withdraw-dispute'
 
 const activeStrip = ref<SupportStripKind | null>(null)
 const pendingWithdrawDisputeId = ref<Id<'learnLearnerModelEvents'> | null>(null)
+const pendingWithdrawDisputeSnapshot = ref<ProofOpenDisputeItemV1 | null>(null)
 const lastStripTriggerRef = ref<HTMLElement | null>(null)
+const headingRef = ref<HTMLElement | null>(null)
 
 const selectedDisputeForWithdraw = computed(() => {
-  const disputes = props.view?.openDisputes ?? []
-  if (!pendingWithdrawDisputeId.value) return disputes[0] ?? null
-  return disputes.find(item => item.disputeEventId === pendingWithdrawDisputeId.value)
-    ?? disputes[0]
-    ?? null
+  const id = pendingWithdrawDisputeId.value
+  if (!id) return null
+  return (props.view?.openDisputes ?? []).find(item => item.disputeEventId === id) ?? null
 })
 
 const isClearStripOpen = computed(() =>
@@ -68,11 +71,20 @@ const isClearStripOpen = computed(() =>
 
 const isWithdrawStripOpen = computed(() =>
   activeStrip.value === 'support-withdraw-dispute'
+  && pendingWithdrawDisputeId.value !== null
   && (selectedDisputeForWithdraw.value !== null
     || props.withdrawDisputeState.pending
     || Boolean(props.withdrawDisputeState.result)
     || Boolean(props.withdrawDisputeState.error)),
 )
+
+const withdrawStripHeadline = computed(() => {
+  const target = selectedDisputeForWithdraw.value ?? pendingWithdrawDisputeSnapshot.value
+  if (target?.conceptTitle) {
+    return `Withdraw open Support dispute for ${target.conceptTitle}?`
+  }
+  return 'Withdraw this open Support dispute?'
+})
 
 const isActiveStripPending = computed(() => {
   if (activeStrip.value === 'clear-support') return props.clearSupportState.pending
@@ -146,17 +158,21 @@ function dismissStrip(options: { restoreFocus?: boolean } = { restoreFocus: true
   }
   activeStrip.value = null
   pendingWithdrawDisputeId.value = null
+  pendingWithdrawDisputeSnapshot.value = null
   lastStripTriggerRef.value = null
-  if (options.restoreFocus !== false && triggerToRestore) {
+  if (options.restoreFocus !== false) {
     void nextTick(() => {
-      if (triggerToRestore.isConnected) {
+      if (triggerToRestore?.isConnected) {
         triggerToRestore.focus()
+      } else {
+        headingRef.value?.focus()
       }
     })
   }
 }
 
 function toggleClearStrip(event: Event) {
+  if (isActiveStripPending.value) return
   if (activeStrip.value === 'clear-support') {
     dismissStrip({ restoreFocus: false })
     return
@@ -166,14 +182,16 @@ function toggleClearStrip(event: Event) {
   }
   emit('clear-action-state', 'clear-support')
   pendingWithdrawDisputeId.value = null
+  pendingWithdrawDisputeSnapshot.value = null
   lastStripTriggerRef.value = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
   activeStrip.value = 'clear-support'
 }
 
-function onWithdrawRowClick(disputeEventId: Id<'learnLearnerModelEvents'>, event: Event) {
+function onWithdrawRowClick(dispute: ProofOpenDisputeItemV1, event: Event) {
+  if (isActiveStripPending.value) return
   if (
     activeStrip.value === 'support-withdraw-dispute'
-    && pendingWithdrawDisputeId.value === disputeEventId
+    && pendingWithdrawDisputeId.value === dispute.disputeEventId
   ) {
     dismissStrip({ restoreFocus: false })
     return
@@ -182,14 +200,15 @@ function onWithdrawRowClick(disputeEventId: Id<'learnLearnerModelEvents'>, event
     emit('clear-action-state', activeStrip.value)
   }
   emit('clear-action-state', 'support-withdraw-dispute')
-  pendingWithdrawDisputeId.value = disputeEventId
+  pendingWithdrawDisputeId.value = dispute.disputeEventId
+  pendingWithdrawDisputeSnapshot.value = dispute
   lastStripTriggerRef.value = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
   activeStrip.value = 'support-withdraw-dispute'
 }
 
 function confirmWithdrawDispute() {
   const dispute = selectedDisputeForWithdraw.value
-  if (!dispute) return
+  if (!dispute || dispute.disputeEventId !== pendingWithdrawDisputeId.value) return
   emit('withdraw-dispute', dispute.disputeEventId)
 }
 
@@ -212,7 +231,11 @@ function onPaneEscape(event: KeyboardEvent) {
         <span class="font-inter text-xs font-medium leading-normal text-muted-foreground">
           Layer 2 · Optional scaffolding only
         </span>
-        <h2 class="font-dm-sans text-[22px] font-bold leading-[1.33] tracking-[-0.015em] text-foreground">
+        <h2
+          ref="headingRef"
+          tabindex="-1"
+          class="font-dm-sans text-[22px] font-bold leading-[1.33] tracking-[-0.015em] text-foreground focus:outline-none"
+        >
           What support Budds noticed
         </h2>
       </div>
@@ -221,6 +244,7 @@ function onPaneEscape(event: KeyboardEvent) {
         v-if="view && !loading"
         type="button"
         data-testid="action-clear-support"
+        :disabled="isActiveStripPending"
         :aria-expanded="isClearStripOpen ? 'true' : 'false'"
         :aria-controls="isClearStripOpen ? 'consequence-clear-support' : undefined"
         :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
@@ -454,10 +478,11 @@ function onPaneEscape(event: KeyboardEvent) {
           <button
             type="button"
             :data-testid="`support-withdraw-dispute-btn-${dispute.disputeEventId}`"
-            :aria-expanded="isWithdrawStripOpen && selectedDisputeForWithdraw?.disputeEventId === dispute.disputeEventId ? 'true' : 'false'"
-            :aria-controls="isWithdrawStripOpen && selectedDisputeForWithdraw?.disputeEventId === dispute.disputeEventId ? 'consequence-support-withdraw-dispute' : undefined"
+            :disabled="isActiveStripPending"
+            :aria-expanded="isWithdrawStripOpen && pendingWithdrawDisputeId === dispute.disputeEventId ? 'true' : 'false'"
+            :aria-controls="isWithdrawStripOpen && pendingWithdrawDisputeId === dispute.disputeEventId ? 'consequence-support-withdraw-dispute' : undefined"
             :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
-            @click="onWithdrawRowClick(dispute.disputeEventId, $event)"
+            @click="onWithdrawRowClick(dispute, $event)"
           >
             Withdraw dispute
           </button>
@@ -467,7 +492,7 @@ function onPaneEscape(event: KeyboardEvent) {
           :open="isWithdrawStripOpen"
           strip-id="consequence-support-withdraw-dispute"
           tone="attention"
-          headline="Withdraw this open Support dispute?"
+          :headline="withdrawStripHeadline"
           consequence="Withdrawing returns this record to normal Support replay on the next projection. Authoritative mastery remains governed by unassisted checks."
           confirm-label="Withdraw dispute"
           pending-label="Withdrawing dispute…"

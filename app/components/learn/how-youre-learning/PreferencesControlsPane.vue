@@ -65,6 +65,7 @@ type PaneStripKind =
 
 const activeStrip = ref<PaneStripKind | null>(null)
 const lastStripTriggerRef = ref<HTMLElement | null>(null)
+const headingRef = ref<HTMLElement | null>(null)
 
 const modelEnabled = computed(() => props.view?.modelControlState.enabled ?? true)
 
@@ -200,10 +201,12 @@ function dismissStrip(options: { restoreFocus?: boolean } = { restoreFocus: true
   }
   activeStrip.value = null
   lastStripTriggerRef.value = null
-  if (options.restoreFocus !== false && triggerToRestore) {
+  if (options.restoreFocus !== false) {
     void nextTick(() => {
-      if (triggerToRestore.isConnected) {
+      if (triggerToRestore?.isConnected) {
         triggerToRestore.focus()
+      } else {
+        headingRef.value?.focus()
       }
     })
   }
@@ -214,6 +217,8 @@ function openPaneStrip(next: PaneStripKind, event: Event) {
   const current = activeStrip.value
   const isSame = current !== null
     && current.kind === next.kind
+    && (next.kind !== 'personalization'
+      || (current.kind === 'personalization' && current.targetEnabled === next.targetEnabled))
     && (next.kind !== 'pref-action'
       || (current.kind === 'pref-action' && current.key === next.key && current.operation === next.operation))
   if (isSame) {
@@ -230,6 +235,8 @@ function openPaneStrip(next: PaneStripKind, event: Event) {
 
 function onSelectChip(key: ChipPreferenceKey, optionValue: string) {
   if (props.preferenceStates[key].pending) return
+  const entry = findEntry(key)
+  if (entry && isChipSelected(entry, optionValue)) return
   if (activeStrip.value?.kind === 'pref-action' && activeStrip.value.key === key) {
     activeStrip.value = null
     lastStripTriggerRef.value = null
@@ -293,7 +300,11 @@ function onPaneEscape(event: KeyboardEvent) {
         <span class="font-inter text-xs font-medium leading-normal text-muted-foreground">
           Layer 3 · Learner-controlled choices
         </span>
-        <h2 class="font-dm-sans text-[22px] font-bold leading-[1.33] tracking-[-0.015em] text-foreground">
+        <h2
+          ref="headingRef"
+          tabindex="-1"
+          class="font-dm-sans text-[22px] font-bold leading-[1.33] tracking-[-0.015em] text-foreground focus:outline-none"
+        >
           Preferences &amp; Learner Model controls
         </h2>
       </div>
@@ -302,8 +313,8 @@ function onPaneEscape(event: KeyboardEvent) {
         v-if="view && !loading"
         type="button"
         data-testid="action-toggle-personalization"
-        :aria-expanded="isPersonalizationStripOpen ? 'true' : 'false'"
-        :aria-controls="isPersonalizationStripOpen ? 'consequence-personalization' : undefined"
+        :aria-expanded="isPersonalizationStripOpen && personalizationStripTarget === !modelEnabled ? 'true' : 'false'"
+        :aria-controls="isPersonalizationStripOpen && personalizationStripTarget === !modelEnabled ? 'consequence-personalization' : undefined"
         :class="modelEnabled ? HOW_YOURE_LEARNING_BUTTON_DANGER_OUTLINE : HOW_YOURE_LEARNING_BUTTON_PRIMARY"
         @click="openPaneStrip({ kind: 'personalization', targetEnabled: !modelEnabled }, $event)"
       >
@@ -331,10 +342,10 @@ function onPaneEscape(event: KeyboardEvent) {
       :pending-label="personalizationStripTarget ? 'Resuming personalization…' : 'Pausing personalization…'"
       :pending="personalizationState.pending"
       :error="personalizationState.error"
-      :success-headline="personalizationState.result
+      :success-headline="personalizationState.result && personalizationState.result.enabled === personalizationStripTarget
         ? (personalizationState.result.enabled ? 'Learner Model personalization resumed (fresh epoch started)' : 'Learner Model personalization paused')
         : null"
-      :success-body="personalizationState.result
+      :success-body="personalizationState.result && personalizationState.result.enabled === personalizationStripTarget
         ? (personalizationState.result.enabled
             ? 'A fresh epoch started with no catch-up, reusing only your active explicit preferences. Past work and Mastery Ladder rungs stay unchanged.'
             : 'Budds stopped new Model ingestion and removed Model context from future Briefs. Re-enabling starts a fresh epoch with no catch-up.')

@@ -47,6 +47,7 @@ type MappingStripActionKind = 'approve' | 'dispute' | 'revoke'
 const activeMappingSnapshot = ref<ConceptMappingControlSummaryV1 | null>(null)
 const activeActionKind = ref<MappingStripActionKind | null>(null)
 const lastStripTriggerRef = ref<HTMLElement | null>(null)
+const headingRef = ref<HTMLElement | null>(null)
 
 const isStripOpen = computed(() =>
   activeMappingSnapshot.value !== null
@@ -73,15 +74,20 @@ const stripCopy = computed(() => {
     : snapshot.conceptTitle
 
   if (action === 'approve') {
+    const isExact = snapshot.relation === 'exact'
     return {
       tone: 'attention' as const,
       headline: `Confirm concept association for ${label}?`,
-      consequence: 'Approving this association carries actual verified results without creating new ones. Future verified checks on this objective will count toward this concept capability.',
+      consequence: isExact
+        ? 'Approving this exact association carries actual verified results without creating new ones. Future verified checks on this objective will count toward this concept capability.'
+        : `Approving this ${snapshot.relation} association records the conceptual link for context without carrying cross-objective mastery evidence or creating new results.`,
       confirmLabel: 'Confirm association',
       confirmVariant: 'outline' as const,
       pendingLabel: 'Confirming association…',
       successHeadline: 'Concept association confirmed',
-      successBody: 'This association is now approved. Eligible verified evidence will replay without creating new results.',
+      successBody: isExact
+        ? 'This exact association is now approved. Eligible verified evidence will replay without creating new results.'
+        : `This ${snapshot.relation} association is now approved for context. Cross-objective mastery evidence remains limited to approved exact links.`,
     }
   }
   if (action === 'dispute') {
@@ -157,10 +163,12 @@ function dismissStrip(options: { restoreFocus?: boolean } = { restoreFocus: true
   activeMappingSnapshot.value = null
   activeActionKind.value = null
   lastStripTriggerRef.value = null
-  if (options.restoreFocus !== false && triggerToRestore) {
+  if (options.restoreFocus !== false) {
     void nextTick(() => {
-      if (triggerToRestore.isConnected) {
+      if (triggerToRestore?.isConnected) {
         triggerToRestore.focus()
+      } else {
+        headingRef.value?.focus()
       }
     })
   }
@@ -227,7 +235,11 @@ function formatMappingContextLine(item: ConceptMappingControlSummaryV1): string 
   >
     <div class="flex min-w-0 flex-wrap items-baseline justify-between gap-2">
       <div class="flex min-w-0 flex-col gap-0.5">
-        <h3 class="font-dm-sans text-base font-semibold leading-[1.45] text-foreground">
+        <h3
+          ref="headingRef"
+          tabindex="-1"
+          class="font-dm-sans text-base font-semibold leading-[1.45] text-foreground focus:outline-none"
+        >
           Concept associations
         </h3>
         <p class="font-inter text-xs font-medium leading-normal text-muted-foreground">

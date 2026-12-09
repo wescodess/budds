@@ -29,7 +29,8 @@ const emit = defineEmits<{
 }>()
 
 type InterestStripAction =
-  | { kind: 'remove', tag: string, remaining: string[] }
+  | { kind: 'add', topic: string, reactivatingDisabled: boolean }
+  | { kind: 'remove', tag: string, reactivatingDisabled: boolean }
   | { kind: 'disable' }
   | { kind: 'clear', removedTag?: string }
 
@@ -40,10 +41,13 @@ const draft = ref('')
 const validationError = ref<string | null>(null)
 const activeStripAction = ref<InterestStripAction | null>(null)
 const lastStripTriggerRef = ref<HTMLElement | null>(null)
+const inputRef = ref<HTMLInputElement | null>(null)
+const headingRef = ref<HTMLElement | null>(null)
 
 const currentInterests = computed(() => props.entry.exampleInterests)
 const atCap = computed(() => currentInterests.value.length >= maxInterests)
-const draftCodeUnits = computed(() => draft.value.length)
+const normalizedDraft = computed(() => draft.value.trim().replace(/\s+/gu, ' '))
+const draftCodeUnits = computed(() => normalizedDraft.value.length)
 const isOverCharLimit = computed(() => draftCodeUnits.value > maxCodeUnits)
 
 const ownerStateLabel = computed(() => {
@@ -83,6 +87,30 @@ const stripConfig = computed(() => {
       successBody: 'Erased from your profile, purged from dependent retained copies, and invalidated for future Briefs. Knowledge history and Mastery Ladder stay intact.',
     }
   }
+  if (action.kind === 'add') {
+    return {
+      tone: 'attention' as const,
+      headline: `Add "${action.topic}" and re-enable Example interests?`,
+      consequence: 'Your saved Example interests are currently disabled. Adding this topic saves and re-enables Example interests (Active) for future teaching analogies and invalidates affected future Briefs. Kept strictly out of assessments and search.',
+      confirmLabel: 'Add & re-enable',
+      confirmVariant: 'outline' as const,
+      pendingLabel: 'Saving & re-enabling…',
+      successHeadline: `Added "${action.topic}" and re-enabled Example interests`,
+      successBody: 'Your saved example interests are now active for future teaching analogies only. Kept strictly out of assessments and search.',
+    }
+  }
+  if (action.reactivatingDisabled) {
+    return {
+      tone: 'attention' as const,
+      headline: `Remove "${action.tag}" and re-enable Example interests?`,
+      consequence: 'Your saved Example interests are currently disabled. Saving the remaining topic(s) re-enables Example interests (Active) for future teaching analogies and invalidates affected future Briefs. Assessments, search, Knowledge history, and Mastery Ladder stay untouched.',
+      confirmLabel: 'Remove & re-enable',
+      confirmVariant: 'outline' as const,
+      pendingLabel: 'Updating & re-enabling…',
+      successHeadline: `Removed "${action.tag}" and re-enabled Example interests`,
+      successBody: 'Your remaining topics are now active for future teaching analogies only. Kept strictly out of assessments and search.',
+    }
+  }
   return {
     tone: 'attention' as const,
     headline: `Remove "${action.tag}" from example interests?`,
@@ -113,7 +141,7 @@ const inlineSaveError = computed(() => {
 watch(
   () => props.actionState.result,
   (result) => {
-    if (result && result.operation === 'set' && activeStripAction.value === null) {
+    if (result && result.operation === 'set' && (activeStripAction.value === null || activeStripAction.value.kind === 'add')) {
       draft.value = ''
       validationError.value = null
     }
@@ -126,28 +154,33 @@ function dismissStrip(options: { restoreFocus?: boolean } = { restoreFocus: true
   emit('clear-action-state')
   activeStripAction.value = null
   lastStripTriggerRef.value = null
-  if (options.restoreFocus !== false && triggerToRestore) {
+  if (options.restoreFocus !== false) {
     void nextTick(() => {
-      if (triggerToRestore.isConnected) {
+      if (triggerToRestore?.isConnected) {
         triggerToRestore.focus()
+      } else if (inputRef.value?.isConnected && !inputRef.value.disabled) {
+        inputRef.value.focus()
+      } else {
+        headingRef.value?.focus()
       }
     })
   }
 }
 
-function openStrip(action: InterestStripAction, event: Event) {
+function openStrip(action: InterestStripAction, event?: Event) {
   if (props.actionState.pending) return
   const current = activeStripAction.value
   const sameAction = current !== null
     && current.kind === action.kind
     && (action.kind !== 'remove' || (current.kind === 'remove' && current.tag === action.tag))
+    && (action.kind !== 'add' || (current.kind === 'add' && current.topic === action.topic))
   if (sameAction) {
     dismissStrip({ restoreFocus: false })
     return
   }
   validationError.value = null
   emit('clear-action-state')
-  lastStripTriggerRef.value = event.currentTarget instanceof HTMLElement ? event.currentTarget : null
+  lastStripTriggerRef.value = event?.currentTarget instanceof HTMLElement ? event.currentTarget : null
   activeStripAction.value = action
 }
 
@@ -157,7 +190,11 @@ function onRequestRemoveTag(tag: string, index: number, event: Event) {
     openStrip({ kind: 'clear', removedTag: tag }, event)
     return
   }
-  openStrip({ kind: 'remove', tag, remaining }, event)
+  openStrip({
+    kind: 'remove',
+    tag,
+    reactivatingDisabled: props.entry.ownerState === 'disabled',
+  }, event)
 }
 
 function onConfirmStrip() {
@@ -171,10 +208,30 @@ function onConfirmStrip() {
     emit('clear-preference')
     return
   }
-  emit('save-interests', action.remaining)
+  if (action.kind === 'add') {
+    const checked = validateExampleInterestDraft(action.topic, currentInterests.value)
+    if (!checked.ok) {
+      validationError.value = checked.message
+      dismissStrip({ restoreFocus: true })
+      return
+    }
+    emit('save-interests', [...currentInterests.value, checked.normalized])
+    return
+  }
+  if (!currentInterests.value.includes(action.tag)) {
+    dismissStrip({ restoreFocus: true })
+    return
+  }
+  const remaining = currentInterests.value.filter(item => item !== action.tag)
+  if (remaining.length === 0) {
+    activeStripAction.value = { kind: 'clear', removedTag: action.tag }
+    emit('clear-preference')
+    return
+  }
+  emit('save-interests', remaining)
 }
 
-function onSubmitAdd() {
+function onSubmitAdd(event?: Event) {
   if (props.actionState.pending) return
   const checked = validateExampleInterestDraft(draft.value, currentInterests.value)
   if (!checked.ok) {
@@ -182,6 +239,19 @@ function onSubmitAdd() {
     return
   }
   validationError.value = null
+  if (props.entry.ownerState === 'disabled') {
+    const submitTrigger = event?.target instanceof HTMLFormElement
+      ? event.target.querySelector<HTMLElement>('[data-testid="example-interest-add-btn"]')
+      : null
+    emit('clear-action-state')
+    lastStripTriggerRef.value = submitTrigger ?? inputRef.value
+    activeStripAction.value = {
+      kind: 'add',
+      topic: checked.normalized,
+      reactivatingDisabled: true,
+    }
+    return
+  }
   activeStripAction.value = null
   emit('clear-action-state')
   emit('save-interests', [...currentInterests.value, checked.normalized])
@@ -213,7 +283,11 @@ function onEditorEscape(event: KeyboardEvent) {
     <div class="flex min-w-0 flex-wrap items-start justify-between gap-2">
       <div class="flex min-w-0 flex-col gap-0.5">
         <div class="flex flex-wrap items-center gap-2">
-          <h3 class="text-sm font-medium leading-[1.6] text-foreground">
+          <h3
+            ref="headingRef"
+            tabindex="-1"
+            class="text-sm font-medium leading-[1.6] text-foreground focus:outline-none"
+          >
             Example interests
           </h3>
           <span
@@ -301,7 +375,7 @@ function onEditorEscape(event: KeyboardEvent) {
     <form
       data-testid="example-interests-form"
       class="flex min-w-0 flex-col gap-2"
-      @submit.prevent="onSubmitAdd"
+      @submit.prevent="onSubmitAdd($event)"
     >
       <div class="flex min-w-0 flex-wrap items-start gap-2">
         <div class="flex min-w-0 flex-1 flex-col gap-1 sm:max-w-sm">
@@ -310,6 +384,7 @@ function onEditorEscape(event: KeyboardEvent) {
           </label>
           <input
             id="hyl-example-interest-input"
+            ref="inputRef"
             v-model="draft"
             data-testid="example-interest-input"
             type="text"
@@ -341,6 +416,8 @@ function onEditorEscape(event: KeyboardEvent) {
           type="submit"
           data-testid="example-interest-add-btn"
           :disabled="atCap || actionState.pending"
+          :aria-expanded="entry.ownerState === 'disabled' ? (activeStripAction?.kind === 'add' ? 'true' : 'false') : undefined"
+          :aria-controls="activeStripAction?.kind === 'add' ? 'consequence-example-interests' : undefined"
           :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
         >
           {{ actionState.pending && activeStripAction === null ? 'Saving…' : 'Add' }}

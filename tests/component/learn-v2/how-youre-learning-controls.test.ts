@@ -114,6 +114,7 @@ const threadId2 = 'thread_macro_2' as Id<'learningThreads'>
 const objectiveId1 = 'obj_bio_kinetics' as Id<'learnObjectives'>
 const objectiveId2 = 'obj_macro_omo' as Id<'learnObjectives'>
 const disputeEventId1 = 'evt_support_dispute_1' as Id<'learnLearnerModelEvents'>
+const disputeEventId2 = 'evt_support_dispute_2' as Id<'learnLearnerModelEvents'>
 const mappingApprovedId = 'map_approved_1' as Id<'learnConceptMappings'>
 const mappingSuggestedId = 'map_suggested_2' as Id<'learnConceptMappings'>
 const mappingDisputedId = 'map_disputed_3' as Id<'learnConceptMappings'>
@@ -1244,6 +1245,276 @@ describe('Phase E15 — Support observations, Preferences / Model controls, Exam
       expect(clearKnowledgeMock).not.toHaveBeenCalled()
       expect(setPersonalizationMock).not.toHaveBeenCalled()
       expect(approveMappingMock).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('Review regression guards (P1/P2/P3)', () => {
+    it('[P1-1, P1-4, P3] never falls back to sibling dispute when targeted dispute vanishes, guards pending buttons, and restores fallback focus to pane heading', async () => {
+      const dispute1 = {
+        disputeEventId: disputeEventId1,
+        targetKey: `${conceptId1}:${capabilityId1}`,
+        conceptTitle: 'Michaelis-Menten curve interpretation',
+        disputeLayer: 'support' as const,
+        reasonCode: 'owner_dispute_support',
+        disputedSubmissionId: null,
+        createdAtUtcMs: Date.UTC(2026, 10, 19),
+        utcDate: '2026-11-19',
+      }
+      const dispute2 = {
+        disputeEventId: disputeEventId2,
+        targetKey: `${conceptId2}:${capabilityId2}`,
+        conceptTitle: 'Open-market operations',
+        disputeLayer: 'support' as const,
+        reasonCode: 'owner_dispute_assistance',
+        disputedSubmissionId: null,
+        createdAtUtcMs: Date.UTC(2026, 10, 20),
+        utcDate: '2026-11-20',
+      }
+
+      const wrapper = await mountSuspended(SupportObservationsPane, {
+        attachTo: document.body,
+        props: {
+          view: makeSupportView({ openDisputes: [dispute1, dispute2] }),
+          clearSupportState: emptyActionState(),
+          withdrawDisputeState: emptyActionState(),
+        },
+      })
+
+      try {
+        // Open withdraw strip on dispute1
+        await wrapper.get(`[data-testid="support-withdraw-dispute-btn-${disputeEventId1}"]`).trigger('click')
+        expect(wrapper.get(`[data-testid="support-withdraw-dispute-btn-${disputeEventId1}"]`).attributes('aria-expanded')).toBe('true')
+        expect(wrapper.get(`[data-testid="support-withdraw-dispute-btn-${disputeEventId2}"]`).attributes('aria-expanded')).toBe('false')
+        expect(wrapper.get(`[data-testid="support-withdraw-dispute-btn-${disputeEventId2}"]`).attributes('aria-controls')).toBeUndefined()
+
+        // While pending, Clear and sibling Withdraw buttons are disabled and cannot clobber active strip
+        await wrapper.setProps({
+          withdrawDisputeState: { pending: true, error: null, result: null },
+        })
+        expect(wrapper.get('[data-testid="action-clear-support"]').attributes('disabled')).toBeDefined()
+        expect(wrapper.get(`[data-testid="support-withdraw-dispute-btn-${disputeEventId2}"]`).attributes('disabled')).toBeDefined()
+        await wrapper.get('[data-testid="action-clear-support"]').trigger('click')
+        expect(wrapper.find('[data-testid="consequence-clear-support"]').exists()).toBe(false)
+        expect(wrapper.find('[data-testid="consequence-support-withdraw-dispute"]').exists()).toBe(true)
+
+        // If dispute1 vanishes before commit (idle state), strip closes cleanly and NEVER falls back to dispute2
+        await wrapper.setProps({
+          view: makeSupportView({ openDisputes: [dispute2] }),
+          withdrawDisputeState: emptyActionState(),
+        })
+        expect(wrapper.find('[data-testid="consequence-support-withdraw-dispute"]').exists()).toBe(false)
+        expect(wrapper.get(`[data-testid="support-withdraw-dispute-btn-${disputeEventId2}"]`).attributes('aria-expanded')).toBe('false')
+        expect(wrapper.emitted('withdraw-dispute')).toBeUndefined()
+
+        // Dismissing a completed withdraw whose row unmounted focuses the pane heading fallback (not document.body)
+        await wrapper.get(`[data-testid="support-withdraw-dispute-btn-${disputeEventId2}"]`).trigger('click')
+        await wrapper.setProps({
+          view: makeSupportView({ openDisputes: [] }),
+          withdrawDisputeState: { pending: false, error: null, result: { withdrawnDisputeEventId: disputeEventId2 } },
+        })
+        await wrapper.get('[data-testid="consequence-support-withdraw-dispute-close"]').trigger('click')
+        await flushPromises()
+        expect(document.activeElement).toBe(wrapper.get('h2').element)
+      }
+      finally {
+        wrapper.unmount()
+      }
+    })
+
+    it('[P1-2, P2-2, P3] discloses re-activation on disabled example_interests add/remove, recomputes remaining live, and normalizes live char counter', async () => {
+      const disabledEntry = makePreferenceEntry('example_interests', {
+        ownerState: 'disabled',
+        canDisable: false,
+        canClear: true,
+        exampleInterests: ['Coffee roasting', 'Endurance running'],
+      })
+
+      const wrapper = await mountSuspended(ExampleInterestsEditor, {
+        props: {
+          entry: disabledEntry,
+          actionState: emptyActionState<PreferenceActionResult>(),
+        },
+      })
+
+      // Normalized whitespace live count agrees with validation
+      const input = wrapper.get('[data-testid="example-interest-input"]')
+      await input.setValue('   Jazz   harmony   ')
+      expect(wrapper.get('[data-testid="example-interest-char-count"]').text()).toBe('12 / 120')
+
+      // Adding while disabled routes through pre-commit InlineConsequenceStrip disclosing re-activation
+      await wrapper.get('[data-testid="example-interests-form"]').trigger('submit')
+      expect(wrapper.emitted('save-interests')).toBeUndefined()
+      const addStrip = wrapper.get('[data-testid="consequence-example-interests"]')
+      expect(addStrip.text()).toContain('re-enable Example interests')
+      await wrapper.get('[data-testid="consequence-example-interests-confirm"]').trigger('click')
+      expect(wrapper.emitted('save-interests')?.[0]?.[0]).toEqual(['Coffee roasting', 'Endurance running', 'Jazz harmony'])
+
+      // Dismiss and open Remove while disabled -> discloses re-enablement and recomputes remaining live
+      await wrapper.get('[data-testid="consequence-example-interests-cancel"]').trigger('click')
+      await wrapper.get('[data-testid="remove-interest-0"]').trigger('click')
+      expect(wrapper.get('[data-testid="consequence-example-interests"]').text()).toContain('re-enable Example interests')
+
+      // Reactive update adds 'Jazz harmony' BEFORE user confirms removal of 'Coffee roasting'
+      await wrapper.setProps({
+        entry: makePreferenceEntry('example_interests', {
+          ownerState: 'disabled',
+          canDisable: false,
+          canClear: true,
+          exampleInterests: ['Coffee roasting', 'Endurance running', 'Jazz harmony'],
+        }),
+      })
+      await wrapper.get('[data-testid="consequence-example-interests-confirm"]').trigger('click')
+      expect(wrapper.emitted('save-interests')?.[1]?.[0]).toEqual(['Endurance running', 'Jazz harmony'])
+
+      // Reactive update removes sibling so 'Coffee roasting' is now the ONLY tag -> confirming routes to clear-preference
+      await wrapper.setProps({
+        entry: makePreferenceEntry('example_interests', {
+          ownerState: 'active',
+          exampleInterests: ['Coffee roasting'],
+        }),
+      })
+      await wrapper.get('[data-testid="consequence-example-interests-confirm"]').trigger('click')
+      expect(wrapper.emitted('clear-preference')).toHaveLength(1)
+    })
+
+    it('[P1-3] resets action states and drops mid-flight mutations when switching activeSection', async () => {
+      phaseEFlag.hasPhaseE = true
+      phaseEFlag.proofOfLearningUi = true
+      preferencesData.value = makePreferencesView()
+
+      let resolvePref!: (value: unknown) => void
+      setPreferenceMock.mockImplementationOnce(() => new Promise((resolve) => {
+        resolvePref = resolve
+      }))
+
+      const { useHowYoureLearning } = await import('~/composables/useHowYoureLearning')
+      let handle!: ReturnType<typeof useHowYoureLearning>
+      await mountSuspended(defineComponent({
+        setup() {
+          handle = useHowYoureLearning({ initialSection: 'preferences' })
+          return () => null
+        },
+      }))
+      await flushPromises()
+
+      const pendingCall = handle.setPreference({ key: 'pace', paceValue: 'shorter_steps' })
+      handle.selectSection('support')
+      await flushPromises()
+
+      resolvePref({ status: 'ok', receipt: { preferenceRevision: 4, state: 'active' } })
+      expect(await pendingCall).toBe(false)
+      expect(handle.preferenceStates.value.pace.result).toBeNull()
+      expect(handle.preferenceStates.value.pace.pending).toBe(false)
+    })
+
+    it('[P2-1] omits equivalenceBasis and uses context-only copy when approving a non-exact concept mapping', async () => {
+      phaseEFlag.hasPhaseE = true
+      phaseEFlag.proofOfLearningUi = true
+      indexData.value = {
+        version: LEARN_V2_PROOF_OF_LEARNING_VERSION,
+        status: 'ok',
+        modelEnabled: true,
+        hasOpenDisputes: false,
+        items: [makeIndexItem()],
+        hasMore: false,
+        asOfUtcMs: Date.UTC(2026, 10, 20),
+      }
+      preferencesData.value = makePreferencesView()
+      approveMappingMock.mockResolvedValueOnce({
+        status: 'ok',
+        receipt: { mappingId: mappingDisputedId, state: 'approved' },
+      })
+
+      const Page = (await import('~/pages/app/learn/how-youre-learning.vue')).default
+      const wrapper = await mountSuspended(Page)
+      await flushPromises()
+      await wrapper.get('[data-testid="index-section-preferences"]').trigger('click')
+      await flushPromises()
+
+      // mappingDisputedId has relation: 'narrower'
+      await wrapper.get(`[data-testid="mapping-confirm-${mappingDisputedId}"]`).trigger('click')
+      const strip = wrapper.get('[data-testid="consequence-concept-mapping"]')
+      expect(strip.text()).toContain('narrower association records the conceptual link for context without carrying cross-objective mastery evidence')
+      expect(strip.text()).not.toContain('exact association')
+
+      await wrapper.get('[data-testid="consequence-concept-mapping-confirm"]').trigger('click')
+      await flushPromises()
+      const callArg = approveMappingMock.mock.calls[0]![0] as Record<string, unknown>
+      expect(callArg.mappingId).toBe(mappingDisputedId)
+      expect(callArg).not.toHaveProperty('equivalenceBasis')
+      expect(wrapper.get('[data-testid="consequence-concept-mapping"]').text()).toContain('Cross-objective mastery evidence remains limited to approved exact links')
+    })
+
+    it('[P2-3, P3] opens Resume strip directly after Pause commit, ignores clicking an already-active chip, and falls back focus to heading when trigger unmounts', async () => {
+      const wrapper = await mountSuspended(PreferencesControlsPane, {
+        attachTo: document.body,
+        props: {
+          view: makePreferencesView(),
+          clearKnowledgeState: emptyActionState(),
+          personalizationState: emptyActionState(),
+          preferenceStates: emptyPreferenceStates(),
+          mappingControlState: emptyActionState(),
+        },
+      })
+
+      try {
+        // Clicking an already-active chip is a clean no-op
+        await wrapper.get('[data-testid="pref-chip-representation-rep.worked_examples_first.v1"]').trigger('click')
+        expect(wrapper.emitted('set-preference')).toBeUndefined()
+
+        // Pause personalization -> server flips enabled to false -> Resume button opens fresh Resume strip (not toggle-closing Pause!)
+        const toggleBtn = wrapper.get('[data-testid="action-toggle-personalization"]')
+        await toggleBtn.trigger('click')
+        await wrapper.setProps({
+          view: makePreferencesView({
+            modelControlState: {
+              ...makePreferencesView().modelControlState,
+              enabled: false,
+              stateRevision: 13,
+            },
+          }),
+          personalizationState: { pending: false, error: null, result: { enabled: false, useEpoch: 1 } },
+        })
+        expect(toggleBtn.text()).toContain('Resume personalization')
+        expect(toggleBtn.attributes('aria-expanded')).toBe('false')
+        expect(toggleBtn.attributes('aria-controls')).toBeUndefined()
+
+        await toggleBtn.trigger('click')
+        expect(wrapper.emitted('clear-action-state')).toContainEqual(['personalization'])
+        expect(wrapper.get('[data-testid="consequence-personalization"]').text()).toContain('Resume Learner Model personalization?')
+        expect(toggleBtn.attributes('aria-expanded')).toBe('true')
+
+        // Dismissing Disable strip after trigger unmounted focuses pane heading fallback
+        await wrapper.get('[data-testid="pref-disable-representation"]').trigger('click')
+        await wrapper.setProps({
+          view: makePreferencesView({
+            preferences: [
+              makePreferenceEntry('representation', {
+                ownerState: 'disabled',
+                canDisable: false,
+                canClear: true,
+              }),
+              makePreferenceEntry('practice_style'),
+              makePreferenceEntry('pace'),
+              makePreferenceEntry('example_interests'),
+            ],
+          }),
+          preferenceStates: {
+            ...emptyPreferenceStates(),
+            representation: {
+              pending: false,
+              error: null,
+              result: { key: 'representation', operation: 'disable', state: 'disabled', preferenceRevision: 3 },
+            },
+          },
+        })
+        await wrapper.get('[data-testid="consequence-pref-representation-close"]').trigger('click')
+        await flushPromises()
+        expect(document.activeElement).toBe(wrapper.get('h2').element)
+      }
+      finally {
+        wrapper.unmount()
+      }
     })
   })
 })
