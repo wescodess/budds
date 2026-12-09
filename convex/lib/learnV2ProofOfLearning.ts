@@ -1282,12 +1282,24 @@ async function computeConceptProofDetailCoreInTx(
     verdictIntactSummary = null
   } else {
     // Stage 1: metadata-only verification across candidate submissions (zero body reads).
+    // Filter `openCheckScan.scannedOpportunities` strictly to `mappingInfo.approvedTargets` so
+    // sealed work from `suggested`, `disputed`, or cross-void shield targets never leaks into Proof.
+    const approvedOpportunityTargetKeys = new Set(
+      mappingInfo.approvedTargets.map(
+        target => `${String(target.learningVoidId)}:${String(target.blueprintRevisionId)}:${String(target.objectiveId)}`,
+      ),
+    )
+    const approvedScannedOpportunities = openCheckScan.scannedOpportunities.filter(opp =>
+      approvedOpportunityTargetKeys.has(
+        `${String(opp.learningVoidId)}:${String(opp.blueprintRevisionId)}:${String(opp.objectiveId)}`,
+      ),
+    )
     const sealedMeta = await collectVerifiedSealedMetadataInTx(
       ctx,
       userId,
       targetKey,
       ladderRecord,
-      openCheckScan.scannedOpportunities,
+      approvedScannedOpportunities,
     )
     const selectedMeta = selectColdAndLaterEntries(sealedMeta)
 

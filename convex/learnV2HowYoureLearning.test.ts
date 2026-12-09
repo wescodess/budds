@@ -2821,4 +2821,341 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
     expect(dispDetail.knowledgeEstimate.withheldByOpenDispute).toBe(true)
     expect(dispDetail.proofComparison.unavailableReason).toBe('open_dispute')
   })
+
+  // ==========================================================================
+  // 16. [Round 2 P1] Sealed work on suggested or cross-void disputed mappings MUST NOT leak into Proof
+  // ==========================================================================
+  test('[Round 2 P1] excludes sealed work from suggested and cross-void disputed mappings when no check is open', async () => {
+    enableAllPhaseEFlags()
+    const t = convexTest(schema, modules)
+
+    const { ownerA } = await t.run(async (ctx) => {
+      // Seed Void A with an approved mapping and ONLY 1 cold check (so any leaked later check from Void B/C would turn Proof 'available' or appear in verdictIntactSummary!)
+      const a = await seedOwnerBase(ctx, OWNER_A, epoch)
+      await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'r2-void-a-cold',
+        kind: 'calibration',
+        acceptedAt: NOW - 8 * DAY,
+        phase: 'scored_fail',
+        responseText: 'Void A approved cold work.',
+      })
+
+      // Seed Void B with a `suggested` mapping to the SAME (conceptId, capabilityId) and a sealed later check
+      const folderBId = await ctx.db.insert('folders', { userId: OWNER_A, name: 'Void B Suggested', documentCount: 0 })
+      const voidB = await ctx.db.insert('learningVoids', {
+        userId: OWNER_A,
+        folderId: folderBId,
+        title: 'Void B Suggested',
+        status: 'active',
+        revision: 1,
+        createdAt: NOW - 20 * DAY,
+        updatedAt: NOW - 20 * DAY,
+      })
+      const bpBId = await ctx.db.insert('learnBlueprints', { userId: OWNER_A, learningVoidId: voidB, revision: 1, createdAt: NOW - 20 * DAY })
+      const bpRevBId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: OWNER_A,
+        learningVoidId: voidB,
+        blueprintId: bpBId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'active',
+        createdAt: NOW - 20 * DAY,
+        updatedAt: NOW - 20 * DAY,
+      })
+      const objBId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: bpRevBId,
+        order: 0,
+        title: 'Void B suggested objective',
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'bounded_rubric',
+          responseFormat: 'short_text',
+          instructions: 'Solve independently.',
+          passingScorePercent: 80,
+          criteria: [
+            { key: 'boundary', description: 'Boundary check', weightPercent: 50 },
+            { key: 'conservation', description: 'Conservation check', weightPercent: 50 },
+          ],
+        },
+      })
+
+      // Seed Void C with a `disputed` mapping to the SAME (conceptId, capabilityId) and a sealed later check
+      const folderCId = await ctx.db.insert('folders', { userId: OWNER_A, name: 'Void C Disputed', documentCount: 0 })
+      const voidC = await ctx.db.insert('learningVoids', {
+        userId: OWNER_A,
+        folderId: folderCId,
+        title: 'Void C Disputed',
+        status: 'active',
+        revision: 1,
+        createdAt: NOW - 20 * DAY,
+        updatedAt: NOW - 20 * DAY,
+      })
+      const bpCId = await ctx.db.insert('learnBlueprints', { userId: OWNER_A, learningVoidId: voidC, revision: 1, createdAt: NOW - 20 * DAY })
+      const bpRevCId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId: OWNER_A,
+        learningVoidId: voidC,
+        blueprintId: bpCId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'active',
+        createdAt: NOW - 20 * DAY,
+        updatedAt: NOW - 20 * DAY,
+      })
+      const objCId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: bpRevCId,
+        order: 0,
+        title: 'Void C disputed objective',
+        assessmentContract: {
+          version: 'learn-v2.assessment.v1',
+          kind: 'bounded_rubric',
+          responseFormat: 'short_text',
+          instructions: 'Solve independently.',
+          passingScorePercent: 80,
+          criteria: [
+            { key: 'boundary', description: 'Boundary check', weightPercent: 50 },
+            { key: 'conservation', description: 'Conservation check', weightPercent: 50 },
+          ],
+        },
+      })
+
+      const capDoc = (await ctx.db.get(a.capabilityId))!
+      await ctx.db.insert('learnConceptMappings', {
+        userId: OWNER_A,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        subjectKind: 'blueprint_objective',
+        subjectKey: `objective:${objBId}`,
+        subjectRevision: 1,
+        subjectDigest: DIGEST_B,
+        learningVoidId: voidB,
+        blueprintRevisionId: bpRevBId,
+        objectiveId: objBId,
+        conceptId: a.conceptId,
+        conceptRevision: 1,
+        capabilityId: a.capabilityId,
+        capabilityDemandDigest: capDoc.demandDigest,
+        relation: 'exact',
+        state: 'suggested',
+        authority: 'model_suggestion',
+        mappingRevision: 1,
+        mappingEpoch: 1,
+        lastEventSequence: 1,
+        coveredCriterionKeys: ['boundary', 'conservation'],
+        createdAt: NOW - 10 * DAY,
+        updatedAt: NOW - 10 * DAY,
+      })
+      await ctx.db.insert('learnConceptMappings', {
+        userId: OWNER_A,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        subjectKind: 'blueprint_objective',
+        subjectKey: `objective:${objCId}`,
+        subjectRevision: 1,
+        subjectDigest: DIGEST_B,
+        learningVoidId: voidC,
+        blueprintRevisionId: bpRevCId,
+        objectiveId: objCId,
+        conceptId: a.conceptId,
+        conceptRevision: 1,
+        capabilityId: a.capabilityId,
+        capabilityDemandDigest: capDoc.demandDigest,
+        relation: 'exact',
+        state: 'disputed',
+        authority: 'learner_dispute',
+        mappingRevision: 1,
+        mappingEpoch: 1,
+        lastEventSequence: 1,
+        coveredCriterionKeys: ['boundary', 'conservation'],
+        createdAt: NOW - 10 * DAY,
+        updatedAt: NOW - 10 * DAY,
+      })
+
+      // Helper to seed a sealed check directly on Void B or Void C
+      const seedCrossVoidSealed = async (
+        key: string,
+        targetVoidId: Id<'learningVoids'>,
+        targetBpRevId: Id<'learnBlueprintRevisions'>,
+        targetObjId: Id<'learnObjectives'>,
+        text: string,
+      ) => {
+        const docId = await ctx.db.insert('documents', {
+          userId: OWNER_A,
+          folderId: targetVoidId === voidB ? folderBId : folderCId,
+          filename: `${key}.txt`,
+          fileSize: 1,
+          status: 'success',
+          sourceRevision: 'source.r1',
+          contentHash: 'source-hash',
+        })
+        const srcIdentId = await ctx.db.insert('learnSourceIdentities', {
+          userId: OWNER_A,
+          learningVoidId: targetVoidId,
+          origin: 'folder_document',
+          externalKey: `src-${key}`,
+          folderDocumentId: docId,
+        })
+        const srcSnapId = await ctx.db.insert('learnSourceSnapshots', {
+          userId: OWNER_A,
+          learningVoidId: targetVoidId,
+          sourceIdentityId: srcIdentId,
+          revision: 1,
+          recordRevision: 1,
+          status: 'user_accepted',
+          effectiveStatus: 'user_accepted',
+          rightsStatus: 'permitted',
+          conflictStatus: 'clear',
+          contentHash: 'source-hash',
+          sourceRevision: 'source.r1',
+          createdAt: NOW - 15 * DAY,
+        })
+        const caseId = await ctx.db.insert('learnAssessmentCases', {
+          userId: OWNER_A,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          createdAt: NOW - 15 * DAY,
+          caseKey: `case-${key}`,
+          scenarioFingerprint: `sha256:${key.padEnd(64, '3').slice(0, 64)}`,
+          solutionFingerprint: `sha256:${key.padEnd(64, '4').slice(0, 64)}`,
+          identityPolicyVersion: 'identity.v1',
+          identityValidationId: a.measurement.rows.learnMeasurementValidations,
+          usageClass: 'instructional',
+          pilotSpaceId: targetVoidId,
+        })
+        const pins = {
+          kind: 'session_application' as const,
+          caseId,
+          promptDigest: `digest-${key}`,
+          rubricVersion: 'rubric.v1',
+          rubricDigest: 'rubric-digest',
+          supportManifestDigest: 'support-hash',
+        }
+        const acceptedAt = NOW - 2 * DAY
+        const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+          ...a.measurement.base,
+          ...a.measurement.scope,
+          learningVoidId: targetVoidId,
+          blueprintRevisionId: targetBpRevId,
+          objectiveId: targetObjId,
+          evidenceStatus: 'available',
+          delayedCheckId: `opp-${key}`,
+          purpose: { kind: 'independent_application' },
+          assessmentPins: pins,
+          scoringBinding: a.measurement.scoringBinding,
+          phase: 'scored_pass',
+          revision: 1,
+          eligibilityPolicyVersion: 'eligibility.v1',
+          operationalEligibility: 'eligible',
+          dueAt: acceptedAt - HOUR,
+          openAt: acceptedAt - HOUR,
+          closeAt: acceptedAt + 6 * HOUR,
+          checkSequence: 0,
+          originalSlot: true,
+          createdAt: acceptedAt - HOUR,
+        })
+        const expId = await ctx.db.insert('learnAssessmentExposures', {
+          ...a.measurement.base,
+          caseId,
+          learningVoidId: targetVoidId,
+          blueprintRevisionId: targetBpRevId,
+          objectiveId: targetObjId,
+          studySessionId: a.measurement.studySessionId,
+          assessmentOpportunityId: oppId,
+          purpose: 'retained_check',
+          status: 'granted',
+          projectionDigest: `proj-${key}`,
+          deliveryReceiptHash: `rcpt-${key}`,
+          serverTime: acceptedAt - 10 * 60_000,
+          policyVersion: 'disclosure.v1',
+          provenanceVersion: 'grant.v1',
+          createdAt: acceptedAt - 10 * 60_000,
+        })
+        const rcptId = await ctx.db.insert('learnResponseCommandReceipts', {
+          ...a.measurement.base,
+          learningVoidId: targetVoidId,
+          idempotencyKeyHash: `idem-${key}`,
+          requestDigest: `req-${key}`,
+          commandVersion: 'accept.v1',
+          result: { kind: 'rejected', reasonCode: 'prep' },
+          expiresAt: acceptedAt + 90 * DAY,
+          createdAt: acceptedAt,
+        })
+        const payload = { kind: 'text' as const, text }
+        const payloadDigest = await privacyDigest(payload)
+        const subId = await ctx.db.insert('learnResponses', {
+          ...a.measurement.base,
+          ...a.measurement.scope,
+          learningVoidId: targetVoidId,
+          blueprintRevisionId: targetBpRevId,
+          objectiveId: targetObjId,
+          evidenceStatus: 'available',
+          acceptedAt,
+          payloadDigest,
+          confidence: 4,
+          assistanceSnapshot: { ...a.measurement.assistanceSnapshot, state: 'unassisted', outsideHelp: 'not_reported' },
+          validitySnapshot: { ...a.measurement.validitySnapshot, masteryEligible: true },
+          bodyAvailability: 'available',
+          currentEligibility: 'eligible',
+          responseContractVersion: 'response.v1',
+          disclosurePolicyVersion: 'disclosure.v1',
+          receiptId: rcptId,
+          assessmentOpportunityId: oppId,
+          assessmentPins: pins,
+          scoringBinding: a.measurement.scoringBinding,
+          deliveryGrantId: expId,
+          baselineEpoch: 'fixture-epoch',
+          flow: 'v2_today',
+          createdAt: acceptedAt,
+        })
+        await ctx.db.patch(rcptId, { result: { kind: 'accepted', submissionId: subId, acceptedAt }, expiresAt: undefined })
+        await ctx.db.patch(oppId, { deliveryGrantId: expId, submissionId: subId })
+        await ctx.db.insert('learnResponseBodies', {
+          ...a.measurement.base,
+          learningVoidId: targetVoidId,
+          submissionId: subId,
+          payload,
+          payloadBytes: new TextEncoder().encode(JSON.stringify(payload)).byteLength,
+          payloadDigest,
+          createdAt: acceptedAt,
+        })
+        await ctx.db.insert('learnResponseEvidenceLinks', {
+          ...a.measurement.base,
+          evidenceStatus: 'available',
+          submissionId: subId,
+          learningVoidId: targetVoidId,
+          aggregate: { learningVoidId: targetVoidId },
+          dependency: {
+            kind: 'snapshot',
+            sourceSnapshotId: srcSnapId,
+            sourceSnapshotRevision: 1,
+            sourceRecordRevision: 1,
+            supportManifestDigest: 'support-hash',
+          },
+          createdAt: acceptedAt,
+        })
+      }
+
+      await seedCrossVoidSealed('r2-suggested-b', voidB, bpRevBId, objBId, 'SUGGESTED_VOID_B_SHOULD_NOT_LEAK')
+      await seedCrossVoidSealed('r2-disputed-c', voidC, bpRevCId, objCId, 'DISPUTED_VOID_C_SHOULD_NOT_LEAK')
+
+      return { ownerA: a }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    // Query scoped to Void A: NO check is open anywhere, yet Void B (suggested) & Void C (disputed)
+    // sealed checks MUST NOT appear in coldWork, laterWork, or verdictIntactSummary!
+    const detailVoidA = conceptProofDetailPayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+        learningVoidId: ownerA.learningVoidId,
+      }),
+    )
+    expect(detailVoidA.openCheck.isOpen).toBe(false)
+    expect(detailVoidA.proofComparison.availability).toBe('unavailable')
+    expect(detailVoidA.proofComparison.unavailableReason).toBe('sparse_unpaired')
+    expect(detailVoidA.proofComparison.coldWork?.responseExcerpt).toContain('Void A approved cold work')
+    expect(detailVoidA.proofComparison.laterWork).toBeNull()
+    expect(detailVoidA.proofComparison.verdictIntactSummary?.laterVerdict).toBeNull()
+    expect(JSON.stringify(detailVoidA)).not.toContain('SUGGESTED_VOID_B_SHOULD_NOT_LEAK')
+    expect(JSON.stringify(detailVoidA)).not.toContain('DISPUTED_VOID_C_SHOULD_NOT_LEAK')
+  })
 })
