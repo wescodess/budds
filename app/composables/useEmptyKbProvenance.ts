@@ -74,7 +74,10 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
   const intentSavedNotice = ref<boolean>(false)
   const recoveryScenario = ref<RecoveryScenario>(options.initialRecoveryScenario ?? 'budget')
   const exploratoryReflection = ref<string>('')
-  const reflectionSaved = ref<boolean>(false)
+  const savedReflectionSnapshot = ref<string | null>(null)
+  const reflectionSaved = computed<boolean>(() =>
+    savedReflectionSnapshot.value !== null && exploratoryReflection.value === savedReflectionSnapshot.value,
+  )
   const actionBusy = ref<boolean>(false)
   const actionError = ref<string | null>(null)
 
@@ -100,13 +103,20 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
   })
 
   const effectiveSources = computed<LessonSourceItem[]>(() => {
+    const baseT0Count = sources.value.filter(source => source.tier === 'T0').length
+    let promotedOffset = 0
     return sources.value.map((source) => {
       if (source.tier === 'T1' && promotedSourceIds.value.has(source.id)) {
+        promotedOffset += 1
+        const fallbackCitation = `[${baseT0Count + promotedOffset}]`
+        const fallbackStatusNote = source.displayHost.trim()
+          ? `${source.displayHost.trim()} · accepted study source`
+          : 'Accepted study source'
         return {
           ...source,
           tier: 'T0',
-          citationLabel: source.promotedCitationLabel ?? '[2]',
-          statusNote: source.promotedStatusNote ?? `${source.displayHost} · accepted study source`,
+          citationLabel: source.promotedCitationLabel ?? fallbackCitation,
+          statusNote: source.promotedStatusNote ?? fallbackStatusNote,
           canUndo: true,
         }
       }
@@ -126,13 +136,14 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
   )
 
   const hasT0EvidenceBlock = computed(() => {
+    // ADR-0009: mastery measurement requires accepted T0 source authority
+    // backing an entailment-verified T0 teaching block — never unverified T1 prose.
     const effectiveT0Ids = new Set(
       effectiveSources.value.filter(source => source.tier === 'T0').map(source => source.id),
     )
     if (effectiveT0Ids.size === 0) return false
     return blocks.value.some(block =>
-      (block.tier === 'T0' || block.tier === 'T1')
-      && effectiveT0Ids.has(block.sourceId),
+      block.tier === 'T0' && effectiveT0Ids.has(block.sourceId),
     )
   })
 
@@ -208,6 +219,13 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     clearAutoOpenTimer()
   }
 
+  function setIntentEditorOpen(open: boolean) {
+    intentEditorOpen.value = open
+    if (open) {
+      intentSavedNotice.value = false
+    }
+  }
+
   async function startDiscovery(): Promise<boolean> {
     const token = ++actionEpoch
     actionBusy.value = true
@@ -220,9 +238,9 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       applyStage('discovery', { enterFreshDiscovery: true })
       return true
     }
-    catch (cause) {
+    catch {
       if (token !== actionEpoch) return false
-      actionError.value = cause instanceof Error ? cause.message : 'Could not start source discovery.'
+      actionError.value = 'Could not start source discovery.'
       return false
     }
     finally {
@@ -249,9 +267,9 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       intentEditorOpen.value = false
       intentSavedNotice.value = true
     }
-    catch (cause) {
+    catch {
       if (token !== actionEpoch) return
-      actionError.value = cause instanceof Error ? cause.message : 'Could not save your Void intent.'
+      actionError.value = 'Could not save your Void intent.'
     }
     finally {
       if (token === actionEpoch) {
@@ -281,9 +299,9 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       promotedSourceIds.value = nextSet
       return true
     }
-    catch (cause) {
+    catch {
       if (token !== actionEpoch) return false
-      actionError.value = cause instanceof Error ? cause.message : 'Could not accept this source into your study sources.'
+      actionError.value = 'Could not accept this source into your study sources.'
       return false
     }
     finally {
@@ -307,9 +325,9 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       promotedSourceIds.value = nextSet
       return true
     }
-    catch (cause) {
+    catch {
       if (token !== actionEpoch) return false
-      actionError.value = cause instanceof Error ? cause.message : 'Could not undo source acceptance.'
+      actionError.value = 'Could not undo source acceptance.'
       return false
     }
     finally {
@@ -328,11 +346,11 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       await options.onSaveReflection?.(text)
       await nextTick()
       if (token !== actionEpoch) return
-      reflectionSaved.value = true
+      savedReflectionSnapshot.value = text
     }
-    catch (cause) {
+    catch {
       if (token !== actionEpoch) return
-      actionError.value = cause instanceof Error ? cause.message : 'Could not save your exploratory note.'
+      actionError.value = 'Could not save your exploratory note.'
     }
     finally {
       if (token === actionEpoch) {
@@ -352,9 +370,9 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       applyStage('discovery', { enterFreshDiscovery: true })
       return true
     }
-    catch (cause) {
+    catch {
       if (token !== actionEpoch) return false
-      actionError.value = cause instanceof Error ? cause.message : 'Could not retry discovery right now.'
+      actionError.value = 'Could not retry discovery right now.'
       return false
     }
     finally {
@@ -387,6 +405,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     actionBusy,
     actionError,
     isSourcePromoted,
+    setIntentEditorOpen,
     setStage,
     setDiscoveryPhase,
     togglePauseAutoOpen,

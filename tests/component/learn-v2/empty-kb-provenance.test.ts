@@ -293,11 +293,16 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="not-measurable-reflection-saved"]').text()).toContain('Not source-checked · saved as exploratory note')
 
-    // Promote candidate -> transitions to 1 accepted source ready for grounded checks
+    // Promote candidate -> updates accepted source count, while ADR-0009 keeps mastery
+    // honestly unmeasurable until an entailment-verified T0 teaching block backs it.
     await wrapper.get('[data-testid="not-measurable-accept-btn"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('1 accepted source · ready for grounded checks')
-    expect((wrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(true)
+    expect(wrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('1 accepted source · not yet measurable until verified evidence loads')
+    expect((wrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+    // Editing reflection after saving immediately clears the obsolete saved confirmation.
+    await wrapper.get('[data-testid="not-measurable-reflection-input"]').setValue('Edited draft reflection')
+    await nextTick()
+    expect(wrapper.find('[data-testid="not-measurable-reflection-saved"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -339,17 +344,19 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     expect((wrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
 
     // Reactively update sources with an uploaded T0 file while blocks remain T2-only:
-    // NotMeasurableView reflects 1 accepted source, but ADR-0009 mastery still requires a T0 evidence block.
+    // NotMeasurableView reflects 1 accepted source AND stays honestly unmeasurable until verified T0 evidence loads (ADR-0009).
     await wrapper.setProps({ sources: [t0Source] })
     await nextTick()
     expect((wrapper.vm as unknown as { acceptedSourceCount: number }).acceptedSourceCount).toBe(1)
-    expect(wrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('1 accepted source · ready for grounded checks')
+    expect(wrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('1 accepted source · not yet measurable until verified evidence loads')
+    expect(wrapper.get('[data-testid="not-measurable-ready-text"]').text()).not.toContain('ready for grounded checks')
     expect((wrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
 
-    // Once a T0 evidence block referencing the accepted source exists, mastery measurement is allowed
+    // Once a T0 evidence block referencing the accepted source exists, mastery measurement is allowed and copy updates
     await wrapper.setProps({ blocks: [t0Block, t2OnlyBlock] })
     await nextTick()
     expect((wrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(true)
+    expect(wrapper.get('[data-testid="not-measurable-ready-text"]').text()).toContain('1 accepted source · ready for grounded checks')
 
     // Adding a T1 candidate and promoting it updates count to 2 accepted sources, and removing it prunes promoted state
     await wrapper.setProps({ sources: [t0Source, t1Source] })
@@ -364,20 +371,22 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     expect((wrapper.vm as unknown as { acceptedSourceCount: number }).acceptedSourceCount).toBe(1)
     wrapper.unmount()
 
-    // Reactive backend T1 -> T0 persistence keeps inline block promoted, hides dead Undo, and preserves masteryMeasurementAllowed
+    // Reactive backend T1 -> T0 persistence keeps inline block promoted and hides dead Undo,
+    // while masteryMeasurementAllowed remains false until a server-verified T0 block backs the accepted source.
     const t1Block = dataset.blocks.find(block => block.tier === 'T1')!
     const persistedWrapper = mountWorkspace('lesson-tray-open', {
       sources: [t1Source],
       blocks: [t1Block, t2OnlyBlock],
     })
     expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+    expect(persistedWrapper.find('[data-testid="provenance-strip-not-measurable"]').exists()).toBe(true)
     await persistedWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
     await flushPromises()
     expect(persistedWrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(true)
     expect(persistedWrapper.find('[data-testid="inline-undo-source-src-nih-crispr"]').exists()).toBe(true)
-    expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(true)
+    expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
 
-    // Backend persists source as T0 (without canUndo) -> promotedSourceIds is pruned, but block stays T0 and mastery stays true
+    // Backend persists source as T0 (without canUndo) -> promotedSourceIds is pruned, and mastery stays false until block is verified T0
     await persistedWrapper.setProps({
       sources: [{ ...t1Source, tier: 'T0', citationLabel: '[1]', canUndo: false }],
     })
@@ -385,7 +394,15 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     expect(persistedWrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(true)
     expect(persistedWrapper.find('[data-testid="lesson-block-t1-block-t1-repair"]').exists()).toBe(false)
     expect(persistedWrapper.find('[data-testid="inline-undo-source-src-nih-crispr"]').exists()).toBe(false)
+    expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+
+    // Once backend delivers a verified T0 block referencing the accepted source, masteryMeasurementAllowed becomes true
+    await persistedWrapper.setProps({
+      blocks: [{ ...t0Block, sourceId: t1Source.id }, t2OnlyBlock],
+    })
+    await nextTick()
     expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(true)
+    expect(persistedWrapper.find('[data-testid="provenance-strip-not-measurable"]').exists()).toBe(false)
     persistedWrapper.unmount()
   })
 
@@ -534,10 +551,11 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     expect(removedMidFlightWrapper.find('[data-testid="tray-undo-source-src-openstax-bio"]').exists()).toBe(false)
     await removedMidFlightWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
     await flushPromises()
-    // While src-nih-crispr is missing from sources, the dangling T1 block hides its inline accept footer and avoids blank middots
+    // While src-nih-crispr is missing from sources, ADR-0007/ADR-0009 suppresses its protected passage
+    // behind an evidence_unavailable tombstone and hides its inline accept footer.
     expect(removedMidFlightWrapper.find('[data-testid="inline-accept-source-src-nih-crispr"]').exists()).toBe(false)
-    expect(removedMidFlightWrapper.get('[data-testid="lesson-block-t1-block-t1-repair"]').text()).toContain('From the web · not yet accepted')
-    expect(removedMidFlightWrapper.get('[data-testid="lesson-block-t1-block-t1-repair"]').text()).not.toContain('·  ·')
+    expect(removedMidFlightWrapper.find('[data-testid="lesson-block-t1-block-t1-repair"]').exists()).toBe(false)
+    expect(removedMidFlightWrapper.get('[data-testid="lesson-block-unavailable-block-t1-repair"]').text()).toContain('Evidence unavailable')
     // Re-adding staleT1 as T1 later must NOT auto-promote it without user consent
     await removedMidFlightWrapper.setProps({ sources: [t0WithCanUndo, staleT1] })
     await nextTick()
@@ -784,5 +802,87 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
       }
       stageWrapper.unmount()
     }
+  })
+
+  it('suppresses withdrawn T0 passages, strips raw error metadata, respects omitted reducedMotion, and handles DOI IDs and contradictory T2 labels', async () => {
+    const dataset = buildEmptyKbProvenanceDataset('lesson')
+    // 1. Withdrawing T0 source suppresses its protected passage behind an evidence_unavailable tombstone (ADR-0007/ADR-0009)
+    const withdrawalWrapper = mountWorkspace('lesson')
+    expect(withdrawalWrapper.find('[data-testid="lesson-block-t0-block-t0-pam"]').exists()).toBe(true)
+    await withdrawalWrapper.setProps({ sources: [] })
+    await nextTick()
+    expect(withdrawalWrapper.find('[data-testid="lesson-block-t0-block-t0-pam"]').exists()).toBe(false)
+    expect(withdrawalWrapper.get('[data-testid="lesson-block-unavailable-block-t0-pam"]').text()).toContain('Evidence unavailable')
+    expect(withdrawalWrapper.get('[data-testid="provenance-strip-not-measurable"]').text()).toContain('Not yet measurable')
+    withdrawalWrapper.unmount()
+
+    // 2. Rejected action handlers never leak provider names, request IDs, or dollar costs into learner alerts
+    const errorWrapper = mountWorkspace('empty', {
+      startDiscoveryHandler: async () => {
+        throw new Error('Provider web_exa_lite failed request_id=req_secret_99 cost=$0.004')
+      },
+    })
+    await errorWrapper.get('form').trigger('submit')
+    await flushPromises()
+    const alertText = errorWrapper.get('[data-testid="empty-kb-action-error"]').text()
+    expect(alertText).toBe('Could not start source discovery.')
+    expect(alertText).not.toContain('web_exa_lite')
+    expect(alertText).not.toContain('req_secret_99')
+    expect(alertText).not.toContain('0.004')
+    errorWrapper.unmount()
+
+    // 3. Contradictory T2 label prefix and missing label fail closed without throwing
+    expect(validateRenderableT2Block({
+      id: 'contradictory-t2',
+      tier: 'T2',
+      useKind: 'analogy',
+      label: 'Verified by Budds (previously not source-checked)',
+      boundaryNote: 'Analogy only',
+      paragraphs: ['Contradictory label'],
+    }).ok).toBe(false)
+    expect(validateRenderableT2Block({
+      id: 'missing-t2',
+      tier: 'T2',
+      useKind: 'analogy',
+      label: undefined as unknown as string,
+      boundaryNote: 'Analogy only',
+      paragraphs: ['Missing label'],
+    }).ok).toBe(false)
+
+    // 4. Omitting reducedMotion prop honors window.matchMedia('(prefers-reduced-motion: reduce)')
+    vi.useFakeTimers()
+    const originalMatchMedia = window.matchMedia
+    window.matchMedia = vi.fn().mockReturnValue({ matches: true }) as unknown as typeof window.matchMedia
+    try {
+      const rmWrapper = mount(EmptyKbProvenanceWorkspace, {
+        props: {
+          ...buildEmptyKbProvenanceDataset('discovery-searching'),
+        },
+      })
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect((rmWrapper.vm as unknown as { discoveryPhase: string }).discoveryPhase).toBe('searching')
+      rmWrapper.unmount()
+    }
+    finally {
+      window.matchMedia = originalMatchMedia
+      vi.useRealTimers()
+    }
+
+    // 5. ISO 26324 DOI containing quotes/backslashes in sourceId does not throw CSS selector SyntaxError on promotion
+    const doiId = 'crossref:10.1000/"quote"\\slash'
+    const doiSource = { ...dataset.sources[1]!, id: doiId, promotedCitationLabel: undefined }
+    const doiBlock = { ...(dataset.blocks[1]! as Extract<typeof dataset.blocks[number], { tier: 'T1' }>), sourceId: doiId }
+    const doiWrapper = mountWorkspace('lesson', {
+      sources: [dataset.sources[0]!, doiSource],
+      blocks: [dataset.blocks[0]!, doiBlock, dataset.blocks[2]!],
+    })
+    const doiAcceptBtn = doiWrapper.findAll('button').find(
+      button => button.attributes('data-testid') === `inline-accept-source-${doiId}`,
+    )
+    expect(doiAcceptBtn).toBeDefined()
+    await doiAcceptBtn!.trigger('click')
+    await flushPromises()
+    expect((doiWrapper.vm as unknown as { acceptedSourceCount: number }).acceptedSourceCount).toBe(2)
+    doiWrapper.unmount()
   })
 })

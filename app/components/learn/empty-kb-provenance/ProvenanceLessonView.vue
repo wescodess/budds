@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  CircleAlert,
   ExternalLink,
   Globe,
   Lightbulb,
@@ -41,12 +42,14 @@ const props = withDefaults(defineProps<{
   blocks: readonly LessonTeachingBlock[]
   promotedSourceIds: ReadonlySet<string>
   sourceTrayOpen?: boolean
+  masteryMeasurementAllowed?: boolean
   allowUndoPreview?: boolean
   busy?: boolean
 }>(), {
   intentEditorOpen: false,
   intentSavedNotice: false,
   sourceTrayOpen: false,
+  masteryMeasurementAllowed: true,
   allowUndoPreview: true,
   busy: false,
 })
@@ -134,31 +137,53 @@ watch(
   },
 )
 
+function findElementByTestId(root: HTMLElement | null, testId: string): HTMLElement | null {
+  if (!root) return null
+  for (const el of root.querySelectorAll<HTMLElement>('[data-testid]')) {
+    if (el.dataset.testid === testId) return el
+  }
+  return null
+}
+
+function isFocusInsideIntentEditor(): boolean {
+  if (typeof document === 'undefined') return false
+  const active = document.activeElement as HTMLElement | null
+  if (!active || active === document.body) return false
+  return Boolean(active.closest('[data-testid^="void-intent-editor-"]'))
+}
+
 watch(
   () => [props.sources, props.promotedSourceIds] as const,
   () => {
     const pending = pendingFocusRestore.value
     if (!pending) return
+    const sourceStillPresent = sourcesById.value.has(pending.sourceId)
     const promotedNow = isBlockPromoted(pending.sourceId)
-    if (pending.action === 'promote' && !promotedNow) return
-    if (pending.action === 'undo' && promotedNow) return
+    if (sourceStillPresent) {
+      if (pending.action === 'promote' && !promotedNow) return
+      if (pending.action === 'undo' && promotedNow) return
+    }
 
     pendingFocusRestore.value = null
+    if (isFocusInsideIntentEditor()) return
     void nextTick(() => {
+      if (isFocusInsideIntentEditor()) return
       const root = rootSectionRef.value
-      const selectors = pending.origin === 'inline'
-        ? (pending.action === 'promote'
-            ? [
-                `[data-testid="inline-undo-source-${pending.sourceId}"]`,
-                ...(pending.blockId ? [`[data-testid="cite-pill-promoted-${pending.blockId}"]`] : []),
-              ]
-            : [`[data-testid="inline-accept-source-${pending.sourceId}"]`])
-        : (pending.action === 'promote'
-            ? [`[data-testid="tray-undo-source-${pending.sourceId}"]`, `[data-testid="tray-source-link-${pending.sourceId}"]`]
-            : [`[data-testid="tray-accept-source-${pending.sourceId}"]`])
+      const testIds = !sourceStillPresent
+        ? ['provenance-inspect-sources-btn']
+        : pending.origin === 'inline'
+          ? (pending.action === 'promote'
+              ? [
+                  `inline-undo-source-${pending.sourceId}`,
+                  ...(pending.blockId ? [`cite-pill-promoted-${pending.blockId}`] : []),
+                ]
+              : [`inline-accept-source-${pending.sourceId}`])
+          : (pending.action === 'promote'
+              ? [`tray-undo-source-${pending.sourceId}`, `tray-source-link-${pending.sourceId}`]
+              : [`tray-accept-source-${pending.sourceId}`])
 
-      for (const selector of selectors) {
-        const el = root?.querySelector<HTMLElement>(selector)
+      for (const testId of testIds) {
+        const el = findElementByTestId(root, testId)
         if (el) {
           el.focus()
           return
@@ -233,6 +258,15 @@ function isValidT2(block: T2TeachingBlock): boolean {
         data-testid="provenance-primary-surface"
       >
         <div class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2" data-testid="provenance-strip-counts">
+          <span
+            v-if="!masteryMeasurementAllowed"
+            class="inline-flex min-w-0 items-center gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground"
+            data-testid="provenance-strip-not-measurable"
+          >
+            <CircleAlert class="size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+            <span>Not yet measurable</span>
+          </span>
+
           <span
             class="inline-flex min-w-0 items-center gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground"
             data-testid="provenance-strip-accepted-count"
@@ -321,7 +355,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
                   :class="['inline-flex min-h-[26px] min-w-0 flex-1 items-center gap-1 rounded-sm text-foreground underline decoration-input underline-offset-[3px] hover:decoration-primary', EVIDENCE_STRIP_FOCUS_RING]"
                   :data-testid="`tray-source-link-${source.id}`"
                 >
-                  <span class="min-w-0 [overflow-wrap:anywhere]">{{ source.title }}</span>
+                  <span class="min-w-0 [overflow-wrap:anywhere]">{{ source.title || source.displayHost || 'Source link' }}</span>
                   <ExternalLink class="size-[13px] shrink-0" aria-hidden="true" />
                 </a>
                 <span v-else class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ source.title }}</span>
@@ -381,9 +415,9 @@ function isValidT2(block: T2TeachingBlock): boolean {
 
     <!-- Editorial Teaching Blocks with Strict Visual & Epistemic Separation -->
     <template v-for="block in blocks" :key="block.id">
-      <!-- T0 Accepted Study Source Block -->
+      <!-- T0 Accepted Study Source Block (suppressed per ADR-0007/ADR-0009 if source withdrawn) -->
       <article
-        v-if="block.tier === 'T0'"
+        v-if="block.tier === 'T0' && sourcesById.get(block.sourceId)?.tier === 'T0'"
         class="flex min-w-0 flex-col gap-2.5 border-l-[3px] border-l-[var(--learn-success)] py-1 pl-[18px]"
         :data-testid="`lesson-block-t0-${block.id}`"
       >
@@ -450,7 +484,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
 
       <!-- T1 Web Candidate Block (Promotes Live to T0 in place, synced with tray & top strip) -->
       <article
-        v-else-if="block.tier === 'T1' && !isBlockPromoted(block.sourceId)"
+        v-else-if="block.tier === 'T1' && sourcesById.has(block.sourceId) && !isBlockPromoted(block.sourceId)"
         class="flex min-w-0 flex-col gap-2.5 border-l-[3px] border-l-input py-1 pl-[18px]"
         :data-testid="`lesson-block-t1-${block.id}`"
       >
@@ -498,7 +532,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
               :class="EVIDENCE_STRIP_SOURCE_LINK"
               :data-testid="`source-link-${block.id}`"
             >
-              <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.displayHost }}</span>
+              <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.displayHost || sourcesById.get(block.sourceId)?.title || 'Web source' }}</span>
               <ExternalLink class="size-[13px] shrink-0" aria-hidden="true" />
             </a>
             <span
@@ -538,7 +572,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
 
       <!-- Promoted T1 -> T0 Block (live-synced after acceptance) -->
       <article
-        v-else-if="block.tier === 'T1' && isBlockPromoted(block.sourceId)"
+        v-else-if="block.tier === 'T1' && sourcesById.has(block.sourceId) && isBlockPromoted(block.sourceId)"
         class="flex min-w-0 flex-col gap-2.5 border-l-[3px] border-l-[var(--learn-success)] py-1 pl-[18px]"
         :data-testid="`lesson-block-promoted-${block.id}`"
       >
@@ -596,7 +630,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
               :class="EVIDENCE_STRIP_SOURCE_LINK"
               :data-testid="`source-link-promoted-${block.id}`"
             >
-              <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.citationLabel ?? '[2]' }} {{ sourcesById.get(block.sourceId)?.title }}</span>
+              <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.citationLabel ?? '[2]' }} {{ sourcesById.get(block.sourceId)?.title || sourcesById.get(block.sourceId)?.displayHost || 'Study source' }}</span>
               <ExternalLink class="size-[13px] shrink-0" aria-hidden="true" />
             </a>
             <span
@@ -612,6 +646,17 @@ function isValidT2(block: T2TeachingBlock): boolean {
           </div>
         </div>
       </article>
+
+      <!-- Withdrawn / unavailable source tombstone (ADR-0007 preserved by ADR-0009) -->
+      <aside
+        v-else-if="block.tier === 'T0' || block.tier === 'T1'"
+        role="status"
+        class="flex min-w-0 items-start gap-2 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-attention)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground"
+        :data-testid="`lesson-block-unavailable-${block.id}`"
+      >
+        <CircleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+        <span class="min-w-0 [overflow-wrap:anywhere]">Evidence unavailable · this source was removed or its study access changed.</span>
+      </aside>
 
       <!-- T2 Model Bridge Block (dashed neutral left-bar, never amber, zero mastery) -->
       <aside

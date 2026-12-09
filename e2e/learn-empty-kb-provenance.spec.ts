@@ -161,7 +161,7 @@ test.describe('M1-C (#816 / #484) — Empty-KB Cold-Start & T0/T1/T2 Provenance 
     await page.getByTestId('not-measurable-save-reflection-btn').click()
     await expect(page.getByTestId('not-measurable-reflection-saved')).toBeVisible()
     await page.getByTestId('not-measurable-accept-btn').click()
-    await expect(page.getByTestId('not-measurable-ready-text')).toContainText('1 accepted source · ready for grounded checks')
+    await expect(page.getByTestId('not-measurable-ready-text')).toContainText('1 accepted source · not yet measurable until verified evidence loads')
 
     // State 5: Budget, Timeout, and Rights recovery (each system state renders cleanly with no leaked switcher tabs)
     await gotoHarness(page, 'recovery-budget')
@@ -191,6 +191,7 @@ test.describe('M1-C (#816 / #484) — Empty-KB Cold-Start & T0/T1/T2 Provenance 
           'discovery-searching',
           'discovery-auto-opened',
           'lesson',
+          'lesson-promoted',
           'lesson-tray-open',
           'lesson-intent-edit',
           'not-measurable',

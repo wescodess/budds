@@ -32,6 +32,7 @@ const props = withDefaults(defineProps<{
   candidateSource: LessonSourceItem | null
   candidatePromoted?: boolean
   acceptedSourceCount?: number
+  masteryMeasurementAllowed?: boolean
   sourceTrayOpen?: boolean
   practice: ExploratoryPracticeModel
   reflection: string
@@ -43,6 +44,7 @@ const props = withDefaults(defineProps<{
   intentSavedNotice: false,
   candidatePromoted: false,
   acceptedSourceCount: 0,
+  masteryMeasurementAllowed: false,
   sourceTrayOpen: false,
   reflectionSaved: false,
   allowUndoPreview: true,
@@ -69,7 +71,20 @@ const rootSectionRef = ref<HTMLElement | null>(null)
 const statusStripRef = ref<HTMLElement | null>(null)
 const inspectSourcesBtnRef = ref<HTMLButtonElement | null>(null)
 const sourceTrayRef = ref<HTMLElement | null>(null)
-const pendingFocusRestore = ref<'strip-promote' | 'strip-undo' | 'tray-promote' | 'tray-undo' | null>(null)
+const pendingFocusRestore = ref<{
+  kind: 'strip-promote' | 'strip-undo' | 'tray-promote' | 'tray-undo'
+  sourceId: string
+  baselineAcceptedCount: number
+} | null>(null)
+
+watch(
+  () => props.candidateSource,
+  (candidate, prevCandidate) => {
+    if (prevCandidate && !candidate && props.sourceTrayOpen) {
+      emit('update:sourceTrayOpen', false)
+    }
+  },
+)
 
 watch(
   () => props.sourceTrayOpen && Boolean(props.candidateSource),
@@ -86,24 +101,27 @@ watch(
 )
 
 watch(
-  () => [props.candidatePromoted, props.acceptedSourceCount] as const,
-  ([promoted, acceptedCount]) => {
+  () => [props.candidatePromoted, props.acceptedSourceCount, props.candidateSource?.id ?? null] as const,
+  ([promoted, acceptedCount, currentCandidateId]) => {
     const pending = pendingFocusRestore.value
     if (!pending) return
-    const isPromotedOrPersisted = promoted || acceptedCount > 0
-    if ((pending === 'strip-promote' || pending === 'tray-promote') && !isPromotedOrPersisted) return
-    if ((pending === 'strip-undo' || pending === 'tray-undo') && promoted) return
+    const targetDisappeared = currentCandidateId !== pending.sourceId
+    const isPromotedOrPersisted = promoted || acceptedCount > pending.baselineAcceptedCount || targetDisappeared
+    if ((pending.kind === 'strip-promote' || pending.kind === 'tray-promote') && !isPromotedOrPersisted) return
+    if ((pending.kind === 'strip-undo' || pending.kind === 'tray-undo') && promoted && !targetDisappeared) return
 
     pendingFocusRestore.value = null
     void nextTick(() => {
       const root = rootSectionRef.value
-      const selectors = pending === 'strip-promote'
-        ? ['[data-testid="not-measurable-undo-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
-        : pending === 'strip-undo'
-          ? ['[data-testid="not-measurable-accept-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
-          : pending === 'tray-promote'
-            ? ['[data-testid="not-measurable-tray-undo-btn"]', '[data-testid="not-measurable-tray-close"]', '[data-testid="not-measurable-inspect-sources-btn"]']
-            : ['[data-testid="not-measurable-tray-accept-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
+      const selectors = targetDisappeared && acceptedCount <= pending.baselineAcceptedCount
+        ? ['[data-testid="not-measurable-upload-primary-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
+        : pending.kind === 'strip-promote'
+          ? ['[data-testid="not-measurable-undo-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
+          : pending.kind === 'strip-undo'
+            ? ['[data-testid="not-measurable-accept-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
+            : pending.kind === 'tray-promote'
+              ? ['[data-testid="not-measurable-tray-undo-btn"]', '[data-testid="not-measurable-tray-close"]', '[data-testid="not-measurable-inspect-sources-btn"]']
+              : ['[data-testid="not-measurable-tray-accept-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
 
       for (const selector of selectors) {
         const el = root?.querySelector<HTMLElement>(selector)
@@ -127,12 +145,20 @@ watch(
 )
 
 function requestPromoteCandidate(sourceId: string, origin: 'strip' | 'tray') {
-  pendingFocusRestore.value = origin === 'strip' ? 'strip-promote' : 'tray-promote'
+  pendingFocusRestore.value = {
+    kind: origin === 'strip' ? 'strip-promote' : 'tray-promote',
+    sourceId,
+    baselineAcceptedCount: props.acceptedSourceCount,
+  }
   emit('promote-source', sourceId)
 }
 
 function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
-  pendingFocusRestore.value = origin === 'strip' ? 'strip-undo' : 'tray-undo'
+  pendingFocusRestore.value = {
+    kind: origin === 'strip' ? 'strip-undo' : 'tray-undo',
+    sourceId,
+    baselineAcceptedCount: props.acceptedSourceCount,
+  }
   emit('undo-promote-source', sourceId)
 }
 </script>
@@ -234,7 +260,9 @@ function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
           data-testid="not-measurable-ready-text"
         >
           <CheckCircle2 class="size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
-          <span>{{ formatCountLabel(acceptedSourceCount, 'accepted source') }} · ready for grounded checks</span>
+          <span>
+            {{ formatCountLabel(acceptedSourceCount, 'accepted source') }} · {{ masteryMeasurementAllowed ? 'ready for grounded checks' : 'not yet measurable until verified evidence loads' }}
+          </span>
         </span>
       </div>
 

@@ -167,13 +167,13 @@ export function canAwardMasteryForWorkspace(input: {
  * explicit "not source-checked" label, permitted teaching scaffold use,
  * no mastery or evidence credit, and no silent blending with T0/T1.
  */
-export function validateRenderableT2Block(block: T2TeachingBlock): T2ValidationResult {
-  const normalizedLabel = block.label.trim().toLowerCase()
-  const hasRequiredPhrase = normalizedLabel.includes(T2_REQUIRED_LABEL)
+export function validateRenderableT2Block(block: T2TeachingBlock | null | undefined): T2ValidationResult {
+  const normalizedLabel = typeof block?.label === 'string' ? block.label.trim().toLowerCase() : ''
+  const startsWithRequiredPhrase = normalizedLabel.startsWith(T2_REQUIRED_LABEL)
   return validateT2TeachingBlock({
     tier: 'T2',
-    useKind: block.useKind,
-    label: hasRequiredPhrase ? T2_REQUIRED_LABEL : block.label,
+    useKind: block?.useKind ?? 'analogy',
+    label: startsWithRequiredPhrase ? T2_REQUIRED_LABEL : '',
     awardsMastery: false,
     countsAsEvidence: false,
     separateTierLabels: true,

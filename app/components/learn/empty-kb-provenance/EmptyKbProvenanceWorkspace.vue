@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { CircleAlert } from '@lucide/vue'
 import { useEmptyKbProvenance } from '~/composables/useEmptyKbProvenance'
 import type {
@@ -60,6 +60,7 @@ const props = withDefaults(defineProps<{
   showDiscoveryPhaseToggle: false,
   showRecoveryScenarioToggle: false,
   allowUndoPreview: true,
+  reducedMotion: undefined,
 })
 
 const emit = defineEmits<{
@@ -116,24 +117,50 @@ const controller = useEmptyKbProvenance({
   onLinkFolder: () => emit('link-folder'),
 })
 
+const workspaceRootRef = ref<HTMLElement | null>(null)
+
 const pendingCandidateSource = computed<LessonSourceItem | null>(() => {
-  const candidate = controller.sources.value.find(item => item.tier === 'T1')
-  return candidate ?? null
+  const unacceptedT1 = controller.effectiveSources.value.find(item => item.tier === 'T1')
+  if (unacceptedT1) return unacceptedT1
+  if (props.allowUndoPreview) {
+    const promotedPreview = controller.effectiveSources.value.find(
+      item => item.tier === 'T0' && item.canUndo && controller.isSourcePromoted(item.id),
+    )
+    if (promotedPreview) return promotedPreview
+  }
+  return null
 })
 
 const isPendingCandidatePromoted = computed(() =>
   pendingCandidateSource.value ? controller.isSourcePromoted(pendingCandidateSource.value.id) : false,
 )
 
+function focusStageHeadingIfOrphaned() {
+  void nextTick(() => {
+    if (typeof document === 'undefined') return
+    const active = document.activeElement
+    if (active && active !== document.body && workspaceRootRef.value?.contains(active)) {
+      return
+    }
+    const heading = workspaceRootRef.value?.querySelector<HTMLElement>('h1, [data-testid="empty-kb-void-title"]')
+    if (heading) {
+      if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1')
+      heading.focus()
+    }
+  })
+}
+
 function goToStage(nextStage: EmptyKbWorkspaceStage) {
   controller.setStage(nextStage)
   emit('stage-change', nextStage)
+  focusStageHeadingIfOrphaned()
 }
 
 function handleStartDiscovery() {
   void controller.startDiscovery().then((transitioned) => {
     if (transitioned) {
       emit('stage-change', 'discovery')
+      focusStageHeadingIfOrphaned()
     }
   })
 }
@@ -142,6 +169,7 @@ function handleRetryDiscovery() {
   void controller.retryDiscovery().then((transitioned) => {
     if (transitioned) {
       emit('stage-change', 'discovery')
+      focusStageHeadingIfOrphaned()
     }
   })
 }
@@ -162,6 +190,7 @@ defineExpose({
 
 <template>
   <div
+    ref="workspaceRootRef"
     role="region"
     aria-label="Evidence Strip study workspace"
     data-concept="evidence-strip-r2"
@@ -205,7 +234,7 @@ defineExpose({
       :exploratory-bridge="exploratoryBridge"
       :show-phase-toggle="showDiscoveryPhaseToggle"
       :busy="controller.actionBusy.value"
-      @update:intent-editor-open="controller.intentEditorOpen.value = $event"
+      @update:intent-editor-open="controller.setIntentEditorOpen($event)"
       @save-intent="controller.saveIntent($event)"
       @select-phase="controller.setDiscoveryPhase($event)"
       @toggle-pause-auto-open="controller.togglePauseAutoOpen"
@@ -223,9 +252,10 @@ defineExpose({
       :blocks="blocks"
       :promoted-source-ids="controller.promotedSourceIds.value"
       :source-tray-open="controller.sourceTrayOpen.value"
+      :mastery-measurement-allowed="controller.masteryMeasurementAllowed.value"
       :allow-undo-preview="allowUndoPreview"
       :busy="controller.actionBusy.value"
-      @update:intent-editor-open="controller.intentEditorOpen.value = $event"
+      @update:intent-editor-open="controller.setIntentEditorOpen($event)"
       @update:source-tray-open="controller.sourceTrayOpen.value = $event"
       @save-intent="controller.saveIntent($event)"
       @promote-source="controller.promoteSourceToT0($event)"
@@ -241,13 +271,14 @@ defineExpose({
       :candidate-source="pendingCandidateSource"
       :candidate-promoted="isPendingCandidatePromoted"
       :accepted-source-count="controller.acceptedSourceCount.value"
+      :mastery-measurement-allowed="controller.masteryMeasurementAllowed.value"
       :source-tray-open="controller.sourceTrayOpen.value"
       :practice="practice"
       :reflection="controller.exploratoryReflection.value"
       :reflection-saved="controller.reflectionSaved.value"
       :allow-undo-preview="allowUndoPreview"
       :busy="controller.actionBusy.value"
-      @update:intent-editor-open="controller.intentEditorOpen.value = $event"
+      @update:intent-editor-open="controller.setIntentEditorOpen($event)"
       @update:source-tray-open="controller.sourceTrayOpen.value = $event"
       @update:reflection="controller.exploratoryReflection.value = $event"
       @save-intent="controller.saveIntent($event)"
@@ -266,7 +297,7 @@ defineExpose({
       :recovery="recovery"
       :show-scenario-toggle="showRecoveryScenarioToggle"
       :busy="controller.actionBusy.value"
-      @update:intent-editor-open="controller.intentEditorOpen.value = $event"
+      @update:intent-editor-open="controller.setIntentEditorOpen($event)"
       @update:scenario="controller.recoveryScenario.value = $event"
       @save-intent="controller.saveIntent($event)"
       @upload-file="controller.triggerUploadFile"
