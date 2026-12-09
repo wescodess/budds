@@ -37,6 +37,7 @@ const coverage = {
       pilotSpaceId: 'The pack proof pins this scope separately from the lesson payload.',
       providerModel: 'Provider diagnostics are not teaching content.',
       providerRequestId: 'Provider diagnostics are not teaching content.',
+      modelRoutingVersion: 'Internal model routing provenance is not teaching content.',
       createdAt: 'Creation time is operational; returned content ordering is pinned separately.',
       publishedAt: 'Publication time is operational, not content.',
       teachingExecutionRef: 'Internal teaching execution stamp controls arm isolation outside the teaching content projection.',
