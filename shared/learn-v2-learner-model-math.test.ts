@@ -460,6 +460,23 @@ describe('Knowledge Estimator v1 (learn-v2.knowledge-estimate.v1)', () => {
     })
     expect(offlineAfterSecond.estimate.groupCount).toBe(2)
     expect(offlineAfterSecond.estimate.uncertainty).toBe('ready')
+
+    // Regression (#4): live_teaching also excludes future-available non-held-out observations (availableAtUtcMs > asOfUtcMs).
+    const futureLive = computeKnowledgeEstimateV1({
+      asOfUtcMs: AS_OF,
+      view: 'live_teaching',
+      activeKnowledgeResetEpoch: 0,
+      observations: [
+        makeKnowledgeObs(1, {
+          passed: true,
+          heldOutMeasurement: false,
+          acceptedAtUtcMs: AS_OF - 1 * DAY,
+          availableAtUtcMs: AS_OF + 1_000,
+        }),
+      ],
+    })
+    expect(futureLive.estimate.uncertainty).toBe('unknown')
+    expect(futureLive.estimate.groupCount).toBe(0)
   })
 
   test('produces deterministic 6-decimal canonical JSON replay digests invariant to input ordering', () => {
@@ -558,15 +575,15 @@ describe('Support Estimator v1 (learn-v2.support-estimate.v1)', () => {
     expect(belowRate.estimate.errorSignalActionable).toBe(false)
   })
 
-  test('computes diagnostic confidence calibration c=(rating-1)/4 at n>=3 and caps window at 8 responses within 30d', () => {
-    // 2 pairs -> insufficient_data, null calibration metrics.
+  test('computes diagnostic confidence calibration c=(rating-1)/4 on unassisted responses at n>=3 and caps window at 8 responses within 30d', () => {
+    // 2 unassisted pairs -> insufficient_data, null calibration metrics.
     const twoPairs = computeSupportEstimateV1({
       asOfUtcMs: AS_OF,
       view: 'live_teaching',
       activeSupportResetEpoch: 0,
       observations: [
-        makeSupportObs(1, { confidenceRating: 5, passed: false }),
-        makeSupportObs(2, { confidenceRating: 5, passed: false }),
+        makeSupportObs(1, { usedSubstantiveHelp: false, confidenceRating: 5, passed: false }),
+        makeSupportObs(2, { usedSubstantiveHelp: false, confidenceRating: 5, passed: false }),
       ],
     })
     expect(twoPairs.estimate.confidencePairCount).toBe(2)
@@ -574,52 +591,89 @@ describe('Support Estimator v1 (learn-v2.support-estimate.v1)', () => {
     expect(twoPairs.estimate.confidenceMeanSquaredError).toBeNull()
     expect(twoPairs.confidenceCalibrationDiagnostic).toBe('insufficient_data')
 
-    // Overconfident: rating 5 (c=1.0) on 3 failures (y=0) -> meanError = +1.0, MSE = 1.0
+    // Regression (#5): assisted & unknown-assistance responses MUST be excluded from confidence calibration.
+    const assistedExcluded = computeSupportEstimateV1({
+      asOfUtcMs: AS_OF,
+      view: 'live_teaching',
+      activeSupportResetEpoch: 0,
+      observations: [
+        makeSupportObs(1, { usedSubstantiveHelp: true, confidenceRating: 5, passed: false }),
+        makeSupportObs(2, { usedSubstantiveHelp: 'unknown', confidenceRating: 5, passed: false }),
+        makeSupportObs(3, { confidenceRating: 5, passed: false }),
+      ],
+    })
+    expect(assistedExcluded.estimate.confidencePairCount).toBe(0)
+    expect(assistedExcluded.estimate.confidenceMeanError).toBeNull()
+    expect(assistedExcluded.confidenceCalibrationDiagnostic).toBe('insufficient_data')
+
+    // Overconfident: unassisted rating 5 (c=1.0) on 3 failures (y=0) -> meanError = +1.0, MSE = 1.0
     const overconfident = computeSupportEstimateV1({
       asOfUtcMs: AS_OF,
       view: 'live_teaching',
       activeSupportResetEpoch: 0,
       observations: [
-        makeSupportObs(1, { confidenceRating: 5, passed: false }),
-        makeSupportObs(2, { confidenceRating: 5, passed: false }),
-        makeSupportObs(3, { confidenceRating: 5, passed: false }),
+        makeSupportObs(1, { usedSubstantiveHelp: false, confidenceRating: 5, passed: false }),
+        makeSupportObs(2, { usedSubstantiveHelp: false, confidenceRating: 5, passed: false }),
+        makeSupportObs(3, { usedSubstantiveHelp: false, confidenceRating: 5, passed: false }),
       ],
     })
     expect(overconfident.estimate.confidenceMeanError).toBe(1)
     expect(overconfident.estimate.confidenceMeanSquaredError).toBe(1)
     expect(overconfident.confidenceCalibrationDiagnostic).toBe('overconfident')
 
-    // Underconfident: rating 1 (c=0.0) on 3 passes (y=1) -> meanError = -1.0, MSE = 1.0
+    // Underconfident: unassisted rating 1 (c=0.0) on 3 passes (y=1) -> meanError = -1.0, MSE = 1.0
     const underconfident = computeSupportEstimateV1({
       asOfUtcMs: AS_OF,
       view: 'live_teaching',
       activeSupportResetEpoch: 0,
       observations: [
-        makeSupportObs(1, { confidenceRating: 1, passed: true }),
-        makeSupportObs(2, { confidenceRating: 1, passed: true }),
-        makeSupportObs(3, { confidenceRating: 1, passed: true }),
+        makeSupportObs(1, { usedSubstantiveHelp: false, confidenceRating: 1, passed: true }),
+        makeSupportObs(2, { usedSubstantiveHelp: false, confidenceRating: 1, passed: true }),
+        makeSupportObs(3, { usedSubstantiveHelp: false, confidenceRating: 1, passed: true }),
       ],
     })
     expect(underconfident.estimate.confidenceMeanError).toBe(-1)
     expect(underconfident.estimate.confidenceMeanSquaredError).toBe(1)
     expect(underconfident.confidenceCalibrationDiagnostic).toBe('underconfident')
 
-    // Calibrated: rating 4 (c=0.75) pass (+e=-0.25), rating 2 (c=0.25) fail (+e=+0.25), rating 5 (c=1.0) pass (+e=0)
+    // Calibrated: rating 4 (c=0.75) pass (e=-0.25), rating 2 (c=0.25) fail (e=+0.25), rating 5 (c=1.0) pass (e=0)
     const calibrated = computeSupportEstimateV1({
       asOfUtcMs: AS_OF,
       view: 'live_teaching',
       activeSupportResetEpoch: 0,
       observations: [
-        makeSupportObs(1, { confidenceRating: 4, passed: true }),
-        makeSupportObs(2, { confidenceRating: 2, passed: false }),
-        makeSupportObs(3, { confidenceRating: 5, passed: true }),
+        makeSupportObs(1, { usedSubstantiveHelp: false, confidenceRating: 4, passed: true }),
+        makeSupportObs(2, { usedSubstantiveHelp: false, confidenceRating: 2, passed: false }),
+        makeSupportObs(3, { usedSubstantiveHelp: false, confidenceRating: 5, passed: true }),
       ],
     })
     expect(calibrated.estimate.confidenceMeanError).toBe(0)
     expect(calibrated.estimate.confidenceMeanSquaredError).toBe(roundLearnerModelDecimal((0.0625 + 0.0625 + 0) / 3))
     expect(calibrated.confidenceCalibrationDiagnostic).toBe('calibrated')
 
-    // Window cap: 10 responses in 30d + 1 response at 31d -> selects newest 8 only.
+    // Regression (#12): multi-row conflicting confidenceRating on same submission is order-invariant (omitted).
+    const conflictForward = computeSupportEstimateV1({
+      asOfUtcMs: AS_OF,
+      view: 'live_teaching',
+      activeSupportResetEpoch: 0,
+      observations: [
+        makeSupportObs(1, { submissionId: 'sub_conflict', usedSubstantiveHelp: false, confidenceRating: 5, passed: false }),
+        makeSupportObs(2, { submissionId: 'sub_conflict', usedSubstantiveHelp: false, confidenceRating: 2, passed: false }),
+      ],
+    })
+    const conflictReverse = computeSupportEstimateV1({
+      asOfUtcMs: AS_OF,
+      view: 'live_teaching',
+      activeSupportResetEpoch: 0,
+      observations: [
+        makeSupportObs(2, { submissionId: 'sub_conflict', usedSubstantiveHelp: false, confidenceRating: 2, passed: false }),
+        makeSupportObs(1, { submissionId: 'sub_conflict', usedSubstantiveHelp: false, confidenceRating: 5, passed: false }),
+      ],
+    })
+    expect(conflictForward.estimate.confidencePairCount).toBe(0)
+    expect(conflictForward.replayDigest).toBe(conflictReverse.replayDigest)
+
+    // Window cap & nextAgeTransitionAtUtcMs (#7): 10 responses in 30d + 1 response at 31d -> selects newest 8 only.
     const elevenObs = [
       ...Array.from({ length: 10 }, (_, idx) =>
         makeSupportObs(idx, {
@@ -640,9 +694,11 @@ describe('Support Estimator v1 (learn-v2.support-estimate.v1)', () => {
     })
     expect(capped.estimate.observationCount).toBe(8)
     expect(capped.estimate.helpUsedCount).toBe(0)
+    // Earliest of the 8 selected responses is at AS_OF - 8*DAY, expiring at AS_OF + 22*DAY.
+    expect(capped.nextAgeTransitionAtUtcMs).toBe(AS_OF - 8 * DAY + 30 * DAY)
   })
 
-  test('selects up to 2 recurring verified scorer misconception tags with deterministic ordering and emits zero learning styles', () => {
+  test('selects up to 2 recurring verified scorer misconception tags ordered by frequency then catalogue order and emits zero learning styles', () => {
     const result = computeSupportEstimateV1({
       asOfUtcMs: AS_OF,
       view: 'live_teaching',
@@ -657,9 +713,10 @@ describe('Support Estimator v1 (learn-v2.support-estimate.v1)', () => {
       ],
     })
     // 'sign-error' appears in 3 distinct responses.
-    // 'unit-mismatch' (count 2, latest -2d) beats 'boundary-skip' (count 2, latest -3d).
+    // Regression (#9): equal-frequency tags tie-break strictly by catalogue lexicographical order
+    // ('boundary-skip' < 'unit-mismatch'), regardless of recency.
     // 'single-sub-only' only appeared in 1 distinct response -> excluded.
-    expect(result.estimate.recurringMisconceptionTags).toEqual(['sign-error', 'unit-mismatch'])
+    expect(result.estimate.recurringMisconceptionTags).toEqual(['sign-error', 'boundary-skip'])
     expect(result.estimate.actionableReasonCodes).toContain('recurring_misconception')
 
     // Strictly zero learning-style labels or fields in output or canonical JSON.

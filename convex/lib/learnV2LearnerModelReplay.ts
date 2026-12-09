@@ -241,8 +241,9 @@ function linkVisibleInView(
   view: LearnerModelEvaluationView,
   asOfUtcMs: number,
 ): boolean {
+  if (link.availableAt > asOfUtcMs) return false
   if (view === 'live_teaching') return !link.heldOutMeasurement
-  return link.availableAt <= asOfUtcMs
+  return true
 }
 
 function toKnowledgeObservationInput(link: Doc<'learnConceptObservationLinks'>): KnowledgeObservationInput | null {
@@ -294,96 +295,120 @@ async function loadBoundedReplayInputsInTx(
 }> {
   const knowledgeWindowStart = asOfUtcMs - LEARNER_MODEL_KNOWLEDGE_WINDOW_MS
   const supportWindowStart = asOfUtcMs - LEARNER_MODEL_SUPPORT_WINDOW_MS
+  const reenabledFloorUtcMs = state.reenabledAtUtcMs
+  const knowledgeLowerExclusive = reenabledFloorUtcMs !== undefined
+    ? Math.max(knowledgeWindowStart, reenabledFloorUtcMs - 1)
+    : knowledgeWindowStart
+  const supportLowerExclusive = reenabledFloorUtcMs !== undefined
+    ? Math.max(supportWindowStart, reenabledFloorUtcMs - 1)
+    : supportWindowStart
+  const canHaveInWindowEvidence = reenabledFloorUtcMs === undefined || reenabledFloorUtcMs <= asOfUtcMs
+  const canHaveHistoricalKnowledge = reenabledFloorUtcMs === undefined || reenabledFloorUtcMs <= knowledgeWindowStart
 
   const [
-    inWindowKnowledgeLinks,
-    historicalKnowledgeLinks,
-    inWindowSupportOnlyLinks,
-    inWindowKnowledgeForSupportLinks,
-    disputedKnowledgeLinks,
-    disputedSupportOnlyLinks,
-    openTargetDisputeEvents,
+    inWindowKnowledgeLinksRaw,
+    historicalKnowledgeLinksRaw,
+    inWindowSupportOnlyLinksRaw,
+    inWindowKnowledgeForSupportLinksRaw,
+    disputedKnowledgeLinksRaw,
+    disputedSupportOnlyLinksRaw,
+    openTargetDisputeEventsRaw,
     disputedMappings,
   ] = await Promise.all([
-    ctx.db
-      .query('learnConceptObservationLinks')
-      .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
-        q.eq('userId', userId)
-          .eq('targetKey', targetKey)
-          .eq('useKind', 'knowledge')
-          .eq('status', 'admitted')
-          .gt('acceptedAt', knowledgeWindowStart)
-          .lte('acceptedAt', asOfUtcMs),
-      )
-      .order('desc')
-      .take(KNOWLEDGE_REPLAY_LINK_CAP),
+    canHaveInWindowEvidence
+      ? ctx.db
+          .query('learnConceptObservationLinks')
+          .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
+            q.eq('userId', userId)
+              .eq('targetKey', targetKey)
+              .eq('useKind', 'knowledge')
+              .eq('status', 'admitted')
+              .gt('acceptedAt', knowledgeLowerExclusive)
+              .lte('acceptedAt', asOfUtcMs),
+          )
+          .order('desc')
+          .take(KNOWLEDGE_REPLAY_LINK_CAP + 1)
+      : Promise.resolve([] as Doc<'learnConceptObservationLinks'>[]),
     // Single indexed historical lookup so `> 90d` eligible evidence is reported
-    // as `'stale'`, never misreported as `'unknown'`.
-    ctx.db
-      .query('learnConceptObservationLinks')
-      .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
-        q.eq('userId', userId)
-          .eq('targetKey', targetKey)
-          .eq('useKind', 'knowledge')
-          .eq('status', 'admitted')
-          .lte('acceptedAt', knowledgeWindowStart),
-      )
-      .order('desc')
-      .take(HISTORICAL_KNOWLEDGE_LOOKUP_CAP),
-    ctx.db
-      .query('learnConceptObservationLinks')
-      .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
-        q.eq('userId', userId)
-          .eq('targetKey', targetKey)
-          .eq('useKind', 'support_only')
-          .eq('status', 'admitted')
-          .gt('acceptedAt', supportWindowStart)
-          .lte('acceptedAt', asOfUtcMs),
-      )
-      .order('desc')
-      .take(SUPPORT_REPLAY_LINK_CAP),
-    ctx.db
-      .query('learnConceptObservationLinks')
-      .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
-        q.eq('userId', userId)
-          .eq('targetKey', targetKey)
-          .eq('useKind', 'knowledge')
-          .eq('status', 'admitted')
-          .gt('acceptedAt', supportWindowStart)
-          .lte('acceptedAt', asOfUtcMs),
-      )
-      .order('desc')
-      .take(SUPPORT_REPLAY_LINK_CAP),
-    ctx.db
-      .query('learnConceptObservationLinks')
-      .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
-        q.eq('userId', userId)
-          .eq('targetKey', targetKey)
-          .eq('useKind', 'knowledge')
-          .eq('status', 'disputed')
-          .gt('acceptedAt', knowledgeWindowStart)
-          .lte('acceptedAt', asOfUtcMs),
-      )
-      .order('desc')
-      .take(DISPUTED_LINK_SCAN_CAP),
-    ctx.db
-      .query('learnConceptObservationLinks')
-      .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
-        q.eq('userId', userId)
-          .eq('targetKey', targetKey)
-          .eq('useKind', 'support_only')
-          .eq('status', 'disputed')
-          .gt('acceptedAt', supportWindowStart)
-          .lte('acceptedAt', asOfUtcMs),
-      )
-      .order('desc')
-      .take(DISPUTED_LINK_SCAN_CAP),
+    // as `'stale'`, never misreported as `'unknown'`, respecting `reenabledAtUtcMs`.
+    canHaveHistoricalKnowledge
+      ? ctx.db
+          .query('learnConceptObservationLinks')
+          .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', (q) => {
+            const scoped = q.eq('userId', userId)
+              .eq('targetKey', targetKey)
+              .eq('useKind', 'knowledge')
+              .eq('status', 'admitted')
+            return reenabledFloorUtcMs !== undefined
+              ? scoped.gte('acceptedAt', reenabledFloorUtcMs).lte('acceptedAt', knowledgeWindowStart)
+              : scoped.lte('acceptedAt', knowledgeWindowStart)
+          })
+          .order('desc')
+          .take(HISTORICAL_KNOWLEDGE_LOOKUP_CAP + 1)
+      : Promise.resolve([] as Doc<'learnConceptObservationLinks'>[]),
+    canHaveInWindowEvidence
+      ? ctx.db
+          .query('learnConceptObservationLinks')
+          .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
+            q.eq('userId', userId)
+              .eq('targetKey', targetKey)
+              .eq('useKind', 'support_only')
+              .eq('status', 'admitted')
+              .gt('acceptedAt', supportLowerExclusive)
+              .lte('acceptedAt', asOfUtcMs),
+          )
+          .order('desc')
+          .take(SUPPORT_REPLAY_LINK_CAP + 1)
+      : Promise.resolve([] as Doc<'learnConceptObservationLinks'>[]),
+    canHaveInWindowEvidence
+      ? ctx.db
+          .query('learnConceptObservationLinks')
+          .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
+            q.eq('userId', userId)
+              .eq('targetKey', targetKey)
+              .eq('useKind', 'knowledge')
+              .eq('status', 'admitted')
+              .gt('acceptedAt', supportLowerExclusive)
+              .lte('acceptedAt', asOfUtcMs),
+          )
+          .order('desc')
+          .take(SUPPORT_REPLAY_LINK_CAP + 1)
+      : Promise.resolve([] as Doc<'learnConceptObservationLinks'>[]),
+    canHaveInWindowEvidence
+      ? ctx.db
+          .query('learnConceptObservationLinks')
+          .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
+            q.eq('userId', userId)
+              .eq('targetKey', targetKey)
+              .eq('useKind', 'knowledge')
+              .eq('status', 'disputed')
+              .gt('acceptedAt', knowledgeLowerExclusive)
+              .lte('acceptedAt', asOfUtcMs),
+          )
+          .order('desc')
+          .take(DISPUTED_LINK_SCAN_CAP + 1)
+      : Promise.resolve([] as Doc<'learnConceptObservationLinks'>[]),
+    canHaveInWindowEvidence
+      ? ctx.db
+          .query('learnConceptObservationLinks')
+          .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
+            q.eq('userId', userId)
+              .eq('targetKey', targetKey)
+              .eq('useKind', 'support_only')
+              .eq('status', 'disputed')
+              .gt('acceptedAt', supportLowerExclusive)
+              .lte('acceptedAt', asOfUtcMs),
+          )
+          .order('desc')
+          .take(DISPUTED_LINK_SCAN_CAP + 1)
+      : Promise.resolve([] as Doc<'learnConceptObservationLinks'>[]),
     ctx.db
       .query('learnLearnerModelEvents')
       .withIndex('by_userId_and_disputeStatus_and_targetKey', q =>
         q.eq('userId', userId).eq('disputeStatus', 'open').eq('targetKey', targetKey),
       )
-      .take(DISPUTE_EVENT_SCAN_CAP),
+      .order('desc')
+      .take(DISPUTE_EVENT_SCAN_CAP + 1),
     ctx.db
       .query('learnConceptMappings')
       .withIndex('by_userId_and_conceptId_and_capabilityId_and_state', q =>
@@ -395,20 +420,38 @@ async function loadBoundedReplayInputsInTx(
       .take(1),
   ])
 
+  const inWindowKnowledgeOverflow = inWindowKnowledgeLinksRaw.length > KNOWLEDGE_REPLAY_LINK_CAP
+  const historicalKnowledgeOverflow = historicalKnowledgeLinksRaw.length > HISTORICAL_KNOWLEDGE_LOOKUP_CAP
+  const inWindowSupportOnlyOverflow = inWindowSupportOnlyLinksRaw.length > SUPPORT_REPLAY_LINK_CAP
+  const inWindowKnowledgeForSupportOverflow = inWindowKnowledgeForSupportLinksRaw.length > SUPPORT_REPLAY_LINK_CAP
+  const disputedKnowledgeOverflow = disputedKnowledgeLinksRaw.length > DISPUTED_LINK_SCAN_CAP
+  const disputedSupportOnlyOverflow = disputedSupportOnlyLinksRaw.length > DISPUTED_LINK_SCAN_CAP
+  const openDisputeEventsOverflow = openTargetDisputeEventsRaw.length > DISPUTE_EVENT_SCAN_CAP
+
+  const inWindowKnowledgeLinks = inWindowKnowledgeLinksRaw.slice(0, KNOWLEDGE_REPLAY_LINK_CAP)
+  const historicalKnowledgeLinks = historicalKnowledgeLinksRaw.slice(0, HISTORICAL_KNOWLEDGE_LOOKUP_CAP)
+  const inWindowSupportOnlyLinks = inWindowSupportOnlyLinksRaw.slice(0, SUPPORT_REPLAY_LINK_CAP)
+  const inWindowKnowledgeForSupportLinks = inWindowKnowledgeForSupportLinksRaw.slice(0, SUPPORT_REPLAY_LINK_CAP)
+  const disputedKnowledgeLinks = disputedKnowledgeLinksRaw.slice(0, DISPUTED_LINK_SCAN_CAP)
+  const disputedSupportOnlyLinks = disputedSupportOnlyLinksRaw.slice(0, DISPUTED_LINK_SCAN_CAP)
+  const openTargetDisputeEvents = openTargetDisputeEventsRaw.slice(0, DISPUTE_EVENT_SCAN_CAP)
+
   // Determine open disputes touching Knowledge and/or Support without strengthening remaining evidence.
   let knowledgeDisputeCount = disputedMappings.length
   let supportDisputeCount = disputedMappings.length
 
   for (const link of disputedKnowledgeLinks) {
+    if (reenabledFloorUtcMs !== undefined && link.acceptedAt < reenabledFloorUtcMs) continue
     if (!linkVisibleInView(link, view, asOfUtcMs)) continue
     if (link.knowledgeResetEpoch === state.knowledgeResetEpoch) {
       knowledgeDisputeCount++
     }
-    if (link.supportResetEpoch === state.supportResetEpoch && link.acceptedAt > supportWindowStart) {
+    if (link.supportResetEpoch === state.supportResetEpoch && link.acceptedAt > supportLowerExclusive) {
       supportDisputeCount++
     }
   }
   for (const link of disputedSupportOnlyLinks) {
+    if (reenabledFloorUtcMs !== undefined && link.acceptedAt < reenabledFloorUtcMs) continue
     if (!linkVisibleInView(link, view, asOfUtcMs)) continue
     if (link.supportResetEpoch === state.supportResetEpoch) {
       supportDisputeCount++
@@ -423,20 +466,23 @@ async function loadBoundedReplayInputsInTx(
     if (event.disputedObservationLinkId) {
       const disputedLink = await ctx.db.get(event.disputedObservationLinkId)
       if (disputedLink && disputedLink.userId === userId) {
-        if (!linkVisibleInView(disputedLink, view, asOfUtcMs)) {
+        if (
+          (reenabledFloorUtcMs !== undefined && disputedLink.acceptedAt < reenabledFloorUtcMs)
+          || !linkVisibleInView(disputedLink, view, asOfUtcMs)
+        ) {
           touchesKnowledge = false
           touchesSupport = false
         } else {
           if (
             disputedLink.knowledgeResetEpoch !== state.knowledgeResetEpoch
-            || disputedLink.acceptedAt <= knowledgeWindowStart
+            || disputedLink.acceptedAt <= knowledgeLowerExclusive
             || disputedLink.acceptedAt > asOfUtcMs
           ) {
             touchesKnowledge = false
           }
           if (
             disputedLink.supportResetEpoch !== state.supportResetEpoch
-            || disputedLink.acceptedAt <= supportWindowStart
+            || disputedLink.acceptedAt <= supportLowerExclusive
             || disputedLink.acceptedAt > asOfUtcMs
           ) {
             touchesSupport = false
@@ -446,13 +492,21 @@ async function loadBoundedReplayInputsInTx(
     } else if (event.disputedSubmissionId) {
       const disputedSub = await ctx.db.get(event.disputedSubmissionId)
       if (disputedSub && disputedSub.userId === userId) {
-        if (disputedSub.acceptedAt <= knowledgeWindowStart || disputedSub.acceptedAt > asOfUtcMs) {
+        if (reenabledFloorUtcMs !== undefined && disputedSub.acceptedAt < reenabledFloorUtcMs) {
           touchesKnowledge = false
-        }
-        if (disputedSub.acceptedAt <= supportWindowStart || disputedSub.acceptedAt > asOfUtcMs) {
           touchesSupport = false
+        } else {
+          if (disputedSub.acceptedAt <= knowledgeLowerExclusive || disputedSub.acceptedAt > asOfUtcMs) {
+            touchesKnowledge = false
+          }
+          if (disputedSub.acceptedAt <= supportLowerExclusive || disputedSub.acceptedAt > asOfUtcMs) {
+            touchesSupport = false
+          }
         }
       }
+    } else if (reenabledFloorUtcMs !== undefined && event.createdAt < reenabledFloorUtcMs) {
+      touchesKnowledge = false
+      touchesSupport = false
     }
 
     if (touchesKnowledge) knowledgeDisputeCount++
@@ -461,6 +515,7 @@ async function loadBoundedReplayInputsInTx(
 
   let historicalLatestEligibleAcceptedAtUtcMs: number | null = null
   for (const link of historicalKnowledgeLinks) {
+    if (reenabledFloorUtcMs !== undefined && link.acceptedAt < reenabledFloorUtcMs) continue
     if (link.knowledgeResetEpoch !== state.knowledgeResetEpoch) continue
     if (typeof link.passed !== 'boolean') continue
     if (!linkVisibleInView(link, view, asOfUtcMs)) continue
@@ -469,15 +524,38 @@ async function loadBoundedReplayInputsInTx(
   }
 
   const knowledgeObservations: KnowledgeObservationInput[] = []
+  let hasEligibleInWindowKnowledge = false
   for (const link of inWindowKnowledgeLinks) {
+    if (reenabledFloorUtcMs !== undefined && link.acceptedAt < reenabledFloorUtcMs) continue
     const converted = toKnowledgeObservationInput(link)
-    if (converted) knowledgeObservations.push(converted)
+    if (!converted) continue
+    if (
+      link.knowledgeResetEpoch === state.knowledgeResetEpoch
+      && linkVisibleInView(link, view, asOfUtcMs)
+    ) {
+      hasEligibleInWindowKnowledge = true
+    }
+    knowledgeObservations.push(converted)
   }
 
-  const supportObservations: SupportObservationInput[] = [
-    ...inWindowSupportOnlyLinks.map(toSupportObservationInput),
-    ...inWindowKnowledgeForSupportLinks.map(toSupportObservationInput),
-  ]
+  const supportObservations: SupportObservationInput[] = []
+  for (const link of [...inWindowSupportOnlyLinks, ...inWindowKnowledgeForSupportLinks]) {
+    if (reenabledFloorUtcMs !== undefined && link.acceptedAt < reenabledFloorUtcMs) continue
+    supportObservations.push(toSupportObservationInput(link))
+  }
+
+  const historicalCompletenessUncertain = historicalKnowledgeOverflow
+    && historicalLatestEligibleAcceptedAtUtcMs === null
+    && !hasEligibleInWindowKnowledge
+  const knowledgeScanCapExceeded = inWindowKnowledgeOverflow
+    || historicalCompletenessUncertain
+    || disputedKnowledgeOverflow
+    || openDisputeEventsOverflow
+  const supportScanCapExceeded = inWindowSupportOnlyOverflow
+    || inWindowKnowledgeForSupportOverflow
+    || disputedKnowledgeOverflow
+    || disputedSupportOnlyOverflow
+    || openDisputeEventsOverflow
 
   const knowledgeResult = computeKnowledgeEstimateV1({
     asOfUtcMs,
@@ -485,6 +563,8 @@ async function loadBoundedReplayInputsInTx(
     activeKnowledgeResetEpoch: state.knowledgeResetEpoch,
     observations: knowledgeObservations,
     historicalLatestEligibleAcceptedAtUtcMs,
+    authorityFenceActive: knowledgeScanCapExceeded,
+    ...(knowledgeScanCapExceeded ? { unavailableReasonCode: 'replay_scan_cap_exceeded' } : {}),
     personalizationEnabled: state.enabled,
     openDisputeCount: knowledgeDisputeCount,
   })
@@ -494,6 +574,7 @@ async function loadBoundedReplayInputsInTx(
     view,
     activeSupportResetEpoch: state.supportResetEpoch,
     observations: supportObservations,
+    authorityFenceActive: supportScanCapExceeded,
     personalizationEnabled: state.enabled,
     openDisputeCount: supportDisputeCount,
   })
@@ -560,6 +641,18 @@ export async function rebuildLearnerModelProjectionInTx(
     .first()
   if (!state) {
     return { status: 'no_state', published: false, projectionId: null }
+  }
+
+  // When an authority fence is active, callers MUST explicitly supply the
+  // expectedInvalidationEpoch they are draining; unfenced callers cannot bypass the fence.
+  if (isAuthorityFenceActive(state) && input.expectedInvalidationEpoch === undefined) {
+    return {
+      status: 'epoch_mismatch',
+      published: false,
+      projectionId: null,
+      currentInvalidationEpoch: state.invalidationEpoch,
+      expectedInvalidationEpoch: state.appliedInvalidationEpoch,
+    }
   }
 
   const expectedEpoch = input.expectedInvalidationEpoch ?? state.invalidationEpoch
@@ -671,11 +764,16 @@ export async function rebuildLearnerModelProjectionInTx(
     updatedAt: now,
   }
 
+  // Combine Knowledge age-weight transition and Support 30-day expiry so neither layer is served stale.
+  const combinedNextAgeTransitionAtUtcMs = k.nextAgeTransitionAtUtcMs !== null && supportResult.nextAgeTransitionAtUtcMs !== null
+    ? Math.min(k.nextAgeTransitionAtUtcMs, supportResult.nextAgeTransitionAtUtcMs)
+    : (k.nextAgeTransitionAtUtcMs ?? supportResult.nextAgeTransitionAtUtcMs)
+
   let projectionId: Id<'learnLearnerModelProjections'>
   if (existing) {
     await ctx.db.patch(existing._id, {
       ...sharedFields,
-      nextAgeTransitionAtUtcMs: k.nextAgeTransitionAtUtcMs ?? undefined,
+      nextAgeTransitionAtUtcMs: combinedNextAgeTransitionAtUtcMs ?? undefined,
       knowledgeLatestAcceptedAtUtcMs: k.latestAcceptedAtUtcMs ?? undefined,
       supportHelpRate: s.helpRate ?? undefined,
       supportErrorRate: s.errorRate ?? undefined,
@@ -690,7 +788,7 @@ export async function rebuildLearnerModelProjectionInTx(
       conceptId: concept._id,
       capabilityId: capability._id,
       ...sharedFields,
-      ...(k.nextAgeTransitionAtUtcMs !== null ? { nextAgeTransitionAtUtcMs: k.nextAgeTransitionAtUtcMs } : {}),
+      ...(combinedNextAgeTransitionAtUtcMs !== null ? { nextAgeTransitionAtUtcMs: combinedNextAgeTransitionAtUtcMs } : {}),
       ...(k.latestAcceptedAtUtcMs !== null ? { knowledgeLatestAcceptedAtUtcMs: k.latestAcceptedAtUtcMs } : {}),
       ...(s.helpRate !== null ? { supportHelpRate: s.helpRate } : {}),
       ...(s.errorRate !== null ? { supportErrorRate: s.errorRate } : {}),
@@ -977,7 +1075,8 @@ export async function drainLearnerModelRebuildBatchInTx(
   }
 
   const rawBatchSize = options.batchSize ?? MAX_BATCH_SIZE
-  const batchSize = Math.max(1, Math.min(MAX_BATCH_SIZE, Math.trunc(rawBatchSize)))
+  const finiteBatchSize = Number.isFinite(rawBatchSize) ? Math.trunc(rawBatchSize) : MAX_BATCH_SIZE
+  const batchSize = Math.max(1, Math.min(MAX_BATCH_SIZE, finiteBatchSize))
   const targetEpoch = state.invalidationEpoch
   const now = options.now ?? Date.now()
   const asOfUtcMs = options.asOfUtcMs ?? now
@@ -1085,6 +1184,29 @@ export async function computeOfflineEvaluationEstimateInTx(
   }
 
   const targetKey = buildConceptTargetKey(concept._id, capability._id)
+  if (isAuthorityFenceActive(state)) {
+    return {
+      status: 'computed',
+      targetKey,
+      knowledge: computeKnowledgeEstimateV1({
+        asOfUtcMs: input.asOfUtcMs,
+        view: 'offline_eval',
+        activeKnowledgeResetEpoch: state.knowledgeResetEpoch,
+        observations: [],
+        authorityFenceActive: true,
+        unavailableReasonCode: 'authority_fence_active',
+      }),
+      support: computeSupportEstimateV1({
+        asOfUtcMs: input.asOfUtcMs,
+        view: 'offline_eval',
+        activeSupportResetEpoch: state.supportResetEpoch,
+        observations: [],
+        authorityFenceActive: true,
+      }),
+      openDisputeCount: 0,
+    }
+  }
+
   const { knowledgeResult, supportResult, openDisputeCount } = await loadBoundedReplayInputsInTx(
     ctx,
     userId,

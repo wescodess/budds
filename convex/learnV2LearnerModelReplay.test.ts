@@ -18,7 +18,10 @@ import {
   LEARN_V2_SUPPORT_ESTIMATE_VERSION,
 } from '../shared/learn-phase-e-capabilities'
 import { LEARNER_MODEL_MS_PER_UTC_DAY } from '../shared/learn-v2-learner-model-math'
-import { LEARN_V2_RESPONSE_CONTEXT_VERSION } from '../shared/learn-v2-responses'
+import {
+  LEARN_V2_RESPONSE_CONTEXT_VERSION,
+  LEARN_V2_RETAINED_PROMOTION_INELIGIBLE,
+} from '../shared/learn-v2-responses'
 import {
   approveConceptMappingInTx,
   buildConceptTargetKey,
@@ -309,6 +312,9 @@ async function createAssessmentSubmissionInTx(
     priorExposure?: 'prospectively_unexposed' | 'known' | 'unknown'
     confidence?: number
     scoringOutcome?: 'validated' | 'reconciliation_required'
+    masteryEligible?: boolean
+    measurementEligible?: boolean
+    exclusionReasons?: string[]
   },
 ): Promise<{
   caseId: Id<'learnAssessmentCases'>
@@ -363,8 +369,9 @@ async function createAssessmentSubmissionInTx(
     validitySnapshot: {
       ...m.validitySnapshot,
       status: 'valid',
-      masteryEligible: !assisted,
-      exclusionReasons: assisted ? ['assisted'] : [],
+      measurementEligible: options.measurementEligible ?? true,
+      masteryEligible: options.masteryEligible ?? !assisted,
+      exclusionReasons: options.exclusionReasons ?? (assisted ? ['assisted'] : []),
     },
     currentEligibility: assisted ? 'excluded' : 'eligible',
     bodyAvailability: 'available',
@@ -1284,15 +1291,17 @@ describe('Learner Model Engine & Replay (Phase E Ticket E9)', () => {
     })
   })
 
-  test('8. ingests and replays Support observations (Laplace rates, confidence calibration, top-2 misconceptions) with zero learning styles', async () => {
+  test('8. ingests and replays Support observations (Laplace rates, unassisted confidence calibration, catalogue-ordered misconceptions, 30d expiry) with zero learning styles', async () => {
     const fixture = await seedFixture()
 
     await fixture.t.run(async (ctx) => {
       const mctx = ctx as MutationCtx
       const supportCases = [
-        { acceptedAt: NOW - 3 * DAY, assisted: true, passed: false, confidence: 5, tags: ['sign-error', 'unit-mismatch'] },
-        { acceptedAt: NOW - 2 * DAY, assisted: true, passed: false, confidence: 5, tags: ['sign-error', 'frame-error'] },
-        { acceptedAt: NOW - 1 * DAY, assisted: false, passed: true, confidence: 4, tags: ['unit-mismatch'] },
+        { acceptedAt: NOW - 5 * DAY, assisted: true, passed: false, confidence: 5, tags: ['sign-error', 'unit-mismatch'] },
+        { acceptedAt: NOW - 4 * DAY, assisted: true, passed: false, confidence: 5, tags: ['sign-error', 'frame-error'] },
+        { acceptedAt: NOW - 3 * DAY, assisted: false, passed: false, confidence: 5, tags: ['unit-mismatch'] },
+        { acceptedAt: NOW - 2 * DAY, assisted: false, passed: false, confidence: 5, tags: [] },
+        { acceptedAt: NOW - 1 * DAY, assisted: false, passed: true, confidence: 4, tags: [] },
       ] as const
 
       for (let i = 0; i < supportCases.length; i++) {
@@ -1328,20 +1337,500 @@ describe('Learner Model Engine & Replay (Phase E Ticket E9)', () => {
       expect(pub.status).toBe('published')
       if (pub.status !== 'published') return
 
-      // Knowledge remains unknown (assisted/support-only observations never leak into Knowledge!).
+      // Knowledge remains unknown (support-only observations never leak into Knowledge!).
       expect(pub.knowledge.uncertainty).toBe('unknown')
 
-      // Support reflects exact Laplace rates (3/5 = 0.60 actionable), confidence calibration, and top-2 misconceptions.
+      // Support reflects exact Laplace rates (error: (1+4)/(2+5)=5/7=0.714286 actionable),
+      // unassisted-only confidence calibration (3 unassisted pairs only, excluding the 2 assisted responses!),
+      // and catalogue-ordered equal-frequency misconceptions ('sign-error' < 'unit-mismatch').
       expect(pub.support.availability).toBe('ready')
-      expect(pub.support.observationCount).toBe(3)
-      expect(pub.support.helpRate).toBe(0.6)
-      expect(pub.support.helpSignalActionable).toBe(true)
-      expect(pub.support.errorRate).toBe(0.6)
+      expect(pub.support.observationCount).toBe(5)
+      expect(pub.support.helpObservationCount).toBe(5)
+      expect(pub.support.helpUsedCount).toBe(2)
+      expect(pub.support.errorObservationCount).toBe(5)
+      expect(pub.support.errorCount).toBe(4)
       expect(pub.support.errorSignalActionable).toBe(true)
       expect(pub.support.confidencePairCount).toBe(3)
       expect(pub.support.confidenceMeanError).toBe(0.583333)
-      expect(pub.support.recurringMisconceptionTags).toEqual(['unit-mismatch', 'sign-error'])
-      expect(pub.support.actionableReasonCodes).toEqual(['high_help_rate', 'high_error_rate', 'recurring_misconception'])
+      expect(pub.support.recurringMisconceptionTags).toEqual(['sign-error', 'unit-mismatch'])
+      expect(pub.support.actionableReasonCodes).toEqual(['high_error_rate', 'recurring_misconception'])
+
+      // Regression (#7): Support-only projection persists 30-day expiry in nextAgeTransitionAtUtcMs
+      // and fences reads once the earliest selected Support observation expires.
+      const storedProj = await ctx.db.get(pub.projectionId)
+      const expectedSupportExpiry = (NOW - 5 * DAY) + 30 * DAY
+      expect(storedProj?.nextAgeTransitionAtUtcMs).toBe(expectedSupportExpiry)
+
+      const expiredSupportRead = await readFencedLearnerModelProjectionInTx(mctx, fixture.userId, {
+        targetKey: fixture.targetKey,
+        now: expectedSupportExpiry,
+      })
+      expect(expiredSupportRead.status).toBe('unavailable')
+      expect(expiredSupportRead.reasonCode).toBe('age_transition_elapsed')
+    })
+  })
+
+  test('9. enforces state.reenabledAtUtcMs floor across Knowledge, >90d historical lookup, Support, and pre-pause disputes (Regression #1)', async () => {
+    const fixture = await seedFixture()
+
+    await fixture.t.run(async (ctx) => {
+      const mctx = ctx as MutationCtx
+      // Pre-pause Knowledge pass (>90d before final replay), pre-pause Support observation, and pre-pause dispute.
+      const prePauseOld = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 100 * DAY,
+        caseSeed: 'pre-old',
+      })
+      const prePauseRecent = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 5 * DAY,
+        caseSeed: 'pre-recent',
+      })
+      const r1 = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: prePauseOld.submissionId,
+        scoringExecutionId: prePauseOld.scoringExecutionId,
+        caseId: prePauseOld.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW - 100 * DAY,
+      })
+      expect(r1.status).toBe('admitted')
+      const r2 = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: prePauseRecent.submissionId,
+        scoringExecutionId: prePauseRecent.scoringExecutionId,
+        caseId: prePauseRecent.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: false,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW - 5 * DAY,
+      })
+      expect(r2.status).toBe('admitted')
+
+      // Open a dispute on the pre-pause link before disable -> re-enable.
+      const state = (await mctx.db
+        .query('learnLearnerModelState')
+        .withIndex('by_userId', q => q.eq('userId', fixture.userId))
+        .first())!
+      await ctx.db.insert('learnLearnerModelEvents', {
+        userId: fixture.userId,
+        policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+        sequence: state.lastEventSequence + 1,
+        eventKind: 'evidence_disputed',
+        actor: 'owner',
+        reasonCode: 'pre_pause_dispute',
+        targetKey: fixture.targetKey,
+        disputeLayer: 'both',
+        disputeStatus: 'open',
+        disputedSubmissionId: prePauseRecent.submissionId,
+        disputedObservationLinkId: r2.status === 'admitted' ? r2.observationLinkId : undefined,
+        createdAt: NOW - 4 * DAY,
+      })
+
+      // Disable at NOW - 3*DAY, re-enable at NOW - 2*DAY.
+      await ctx.db.patch(state._id, {
+        enabled: true,
+        useEpoch: state.useEpoch + 1,
+        disabledAtUtcMs: NOW - 3 * DAY,
+        reenabledAtUtcMs: NOW - 2 * DAY,
+        stateRevision: state.stateRevision + 1,
+        lastEventSequence: state.lastEventSequence + 3,
+        updatedAt: NOW - 2 * DAY,
+      })
+
+      // Replaying at NOW MUST ignore pre-pause Knowledge, >90d historical Knowledge, Support, and pre-pause disputes!
+      const cleanEpochRebuild = await rebuildLearnerModelProjectionInTx(mctx, fixture.userId, {
+        conceptId: fixture.conceptId,
+        capabilityId: fixture.capabilityId,
+        asOfUtcMs: NOW,
+        now: NOW,
+      })
+      expect(cleanEpochRebuild.status).toBe('published')
+      if (cleanEpochRebuild.status !== 'published') return
+      expect(cleanEpochRebuild.knowledge.uncertainty).toBe('unknown')
+      expect(cleanEpochRebuild.knowledge.groupCount).toBe(0)
+      expect(cleanEpochRebuild.knowledge.latestAcceptedAtUtcMs).toBeNull()
+      expect(cleanEpochRebuild.support.availability).toBe('unknown')
+      expect(cleanEpochRebuild.support.observationCount).toBe(0)
+      expect(cleanEpochRebuild.openDisputeCount).toBe(0)
+    })
+  })
+
+  test('10. fences computeOfflineEvaluationEstimateInTx, blocks unfenced rebuild without expectedInvalidationEpoch, and fails closed on replay scan overflow (Regressions #2, #3, #4, #12)', async () => {
+    const fixture = await seedFixture()
+
+    await fixture.t.run(async (ctx) => {
+      const mctx = ctx as MutationCtx
+      const sub1 = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 2 * DAY,
+        caseSeed: 'fence-offline',
+      })
+      await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: sub1.submissionId,
+        scoringExecutionId: sub1.scoringExecutionId,
+        caseId: sub1.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        availableAtUtcMs: NOW + 5_000, // Future-available!
+        now: NOW,
+      })
+
+      // Regression (#4): live_teaching replay at NOW < availableAtUtcMs strictly excludes future-available observation.
+      const beforeAvailable = await rebuildLearnerModelProjectionInTx(mctx, fixture.userId, {
+        conceptId: fixture.conceptId,
+        capabilityId: fixture.capabilityId,
+        asOfUtcMs: NOW,
+        now: NOW,
+      })
+      expect(beforeAvailable.status).toBe('published')
+      if (beforeAvailable.status === 'published') {
+        expect(beforeAvailable.knowledge.uncertainty).toBe('unknown')
+        expect(beforeAvailable.knowledge.groupCount).toBe(0)
+      }
+
+      // Activate authority fence.
+      const fenced = await beginAuthorityFenceInTx(mctx, fixture.userId, {
+        reasonCode: 'withdrawal_in_flight',
+        now: NOW + 6_000,
+      })
+      expect(fenced.status).toBe('fenced')
+
+      // Regression (#2a): computeOfflineEvaluationEstimateInTx returns unavailable while fenced.
+      const fencedOffline = await computeOfflineEvaluationEstimateInTx(mctx, fixture.userId, {
+        conceptId: fixture.conceptId,
+        capabilityId: fixture.capabilityId,
+        asOfUtcMs: NOW + 10_000,
+      })
+      expect(fencedOffline.status).toBe('computed')
+      if (fencedOffline.status === 'computed') {
+        expect(fencedOffline.knowledge.estimate.uncertainty).toBe('unavailable')
+        expect(fencedOffline.knowledge.estimate.reasonCode).toBe('authority_fence_active')
+        expect(fencedOffline.support.estimate.availability).toBe('unavailable')
+      }
+
+      // Regression (#2b): rebuildLearnerModelProjectionInTx without expectedInvalidationEpoch refuses while fenced.
+      const omittedEpochRebuild = await rebuildLearnerModelProjectionInTx(mctx, fixture.userId, {
+        conceptId: fixture.conceptId,
+        capabilityId: fixture.capabilityId,
+        asOfUtcMs: NOW + 10_000,
+        now: NOW + 10_000,
+      })
+      expect(omittedEpochRebuild.status).toBe('epoch_mismatch')
+
+      // Regression (#12): drainLearnerModelRebuildBatchInTx handles NaN/Infinity batchSize defensively.
+      const drainedNan = await drainLearnerModelRebuildBatchInTx(mctx, fixture.userId, {
+        batchSize: Number.NaN,
+        completeFenceWhenDone: true,
+        asOfUtcMs: NOW + 10_000,
+        now: NOW + 10_000,
+      })
+      expect(drainedNan.status).toBe('drained')
+      expect(drainedNan.fenceCompleted).toBe(true)
+
+      // Regression (#3): > 16 open dispute events fail closed with 'replay_scan_cap_exceeded'.
+      const state = (await mctx.db
+        .query('learnLearnerModelState')
+        .withIndex('by_userId', q => q.eq('userId', fixture.userId))
+        .first())!
+      for (let i = 0; i < 17; i++) {
+        await ctx.db.insert('learnLearnerModelEvents', {
+          userId: fixture.userId,
+          policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+          sequence: state.lastEventSequence + 1 + i,
+          eventKind: 'evidence_disputed',
+          actor: 'owner',
+          reasonCode: `overflow_dispute_${i}`,
+          targetKey: fixture.targetKey,
+          disputeLayer: 'knowledge',
+          disputeStatus: 'open',
+          createdAt: NOW + 11_000 + i,
+        })
+      }
+      const overflowRebuild = await rebuildLearnerModelProjectionInTx(mctx, fixture.userId, {
+        conceptId: fixture.conceptId,
+        capabilityId: fixture.capabilityId,
+        asOfUtcMs: NOW + 12_000,
+        now: NOW + 12_000,
+      })
+      expect(overflowRebuild.status).toBe('published')
+      if (overflowRebuild.status === 'published') {
+        expect(overflowRebuild.knowledge.uncertainty).toBe('unavailable')
+        expect(overflowRebuild.knowledge.reasonCode).toBe('replay_scan_cap_exceeded')
+        expect(overflowRebuild.support.availability).toBe('unavailable')
+      }
+    })
+  })
+
+  test('11. enforces non-null scoringExecution, admits valid held-out delayed outcomes with retained_promotion_ineligible, omits multi-component confidence fallback, and validates Support scores (Regressions #5, #6, #10)', async () => {
+    const fixture = await seedFixture()
+
+    await fixture.t.run(async (ctx) => {
+      const mctx = ctx as MutationCtx
+
+      // Regression (#6a): missing scoringExecution (deleted / null) is rejected with 'pending_score_excluded'.
+      const unscored = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 3 * DAY,
+        caseSeed: 'unscored',
+      })
+      await ctx.db.delete(unscored.scoringExecutionId)
+
+      const missingExecResult = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: unscored.submissionId,
+        caseId: unscored.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(missingExecResult.status).toBe('excluded')
+      expect(missingExecResult.reasonCode).toBe('pending_score_excluded')
+
+      // Regression (#11a): excluded inputs above MUST NOT have created phantom learnLearnerModelState or stamped hasLearnerModelRecords!
+      const stateAfterExcluded = await mctx.db
+        .query('learnLearnerModelState')
+        .withIndex('by_userId', q => q.eq('userId', fixture.userId))
+        .first()
+      const userAfterExcluded = await ctx.db.get(fixture.userDocId)
+      expect(stateAfterExcluded).toBeNull()
+      expect(userAfterExcluded?.hasLearnerModelRecords).toBeUndefined()
+
+      // Regression (#10): recordSupportObservationInTx strips unverified score-derived fields when scoringExecution is missing.
+      const unverifiedSupport = await recordSupportObservationInTx(mctx, fixture.userId, {
+        mappingId: fixture.mappingId,
+        submissionId: unscored.submissionId,
+        caseId: unscored.caseId,
+        componentKey: 'c1',
+        usedSubstantiveHelp: true,
+        passed: false,
+        misconceptionTags: ['sign-error'],
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(unverifiedSupport.status).toBe('admitted')
+      if (unverifiedSupport.status === 'admitted') {
+        const storedLink = await ctx.db.get(unverifiedSupport.observationLinkId)
+        expect(storedLink?.usedSubstantiveHelp).toBe(true)
+        expect(storedLink?.passed).toBeUndefined()
+        expect(storedLink?.misconceptionTags).toBeUndefined()
+      }
+
+      // When no non-score signal remains and score is unverified, Support excludes completely.
+      const unscoredOnlyScore = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 2 * DAY,
+        caseSeed: 'unscored-sup-only',
+      })
+      await ctx.db.delete(unscoredOnlyScore.scoringExecutionId)
+      const excludedSupport = await recordSupportObservationInTx(mctx, fixture.userId, {
+        mappingId: fixture.mappingId,
+        submissionId: unscoredOnlyScore.submissionId,
+        caseId: unscoredOnlyScore.caseId,
+        componentKey: 'c1',
+        usedSubstantiveHelp: 'unknown',
+        passed: false,
+        misconceptionTags: ['sign-error'],
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(excludedSupport.status).toBe('excluded')
+      expect(excludedSupport.reasonCode).toBe('unverified_support_score_excluded')
+
+      // Regression (#6b): valid held-out delayed outcome with measurementEligible=true and retained_promotion_ineligible IS admitted.
+      const delayedHeldOut = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 2 * DAY,
+        caseSeed: 'delayed-held-out',
+        masteryEligible: false,
+        measurementEligible: true,
+        exclusionReasons: [LEARN_V2_RETAINED_PROMOTION_INELIGIBLE],
+      })
+      const admittedHeldOut = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: delayedHeldOut.submissionId,
+        scoringExecutionId: delayedHeldOut.scoringExecutionId,
+        caseId: delayedHeldOut.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: true,
+        availableAtUtcMs: NOW,
+        now: NOW,
+      })
+      expect(admittedHeldOut.status).toBe('admitted')
+
+      // Regression (#5): multi-component (m > 1) observation omits submission-level submission.confidence fallback.
+      const multiSub = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 1 * DAY,
+        caseSeed: 'multi-conf',
+        confidence: 5,
+      })
+      const multiLink = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: multiSub.submissionId,
+        scoringExecutionId: multiSub.scoringExecutionId,
+        caseId: multiSub.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(multiLink.status).toBe('admitted')
+      if (multiLink.status === 'admitted') {
+        const storedMulti = await ctx.db.get(multiLink.observationLinkId)
+        expect(storedMulti?.confidenceRating).toBeUndefined()
+      }
+    })
+  })
+
+  test('12. breaks same-ms disable/re-enable ties by sequence and prevents refilling withdrawn 1/m roster slots (Regressions #8, #11)', async () => {
+    const fixture = await seedFixture()
+
+    await fixture.t.run(async (ctx) => {
+      const mctx = ctx as MutationCtx
+      const ensured = await ensureLearnerModelStateInTx(mctx, fixture.userId, { now: NOW - 10_000 })
+      expect(ensured.status).toBe('ready')
+      if (ensured.status !== 'ready') return
+
+      // Regression (#8): same-ms model_disabled (seq 1) followed by model_reenabled (seq 2) at exact same timestamp.
+      const sameMs = NOW - 5_000
+      await ctx.db.insert('learnLearnerModelEvents', {
+        userId: fixture.userId,
+        policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+        sequence: 1,
+        eventKind: 'model_disabled',
+        actor: 'owner',
+        reasonCode: 'pause_same_ms',
+        createdAt: sameMs,
+      })
+      await ctx.db.insert('learnLearnerModelEvents', {
+        userId: fixture.userId,
+        policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+        sequence: 2,
+        eventKind: 'model_reenabled',
+        actor: 'owner',
+        reasonCode: 'resume_same_ms',
+        createdAt: sameMs,
+      })
+      await ctx.db.patch(ensured.state._id, {
+        enabled: true,
+        useEpoch: 2,
+        disabledAtUtcMs: sameMs,
+        reenabledAtUtcMs: sameMs,
+        lastEventSequence: 2,
+        updatedAt: sameMs,
+      })
+
+      const subAtSameMs = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: sameMs,
+        caseSeed: 'same-ms-resume',
+      })
+      const admittedAtSameMs = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: subAtSameMs.submissionId,
+        scoringExecutionId: subAtSameMs.scoringExecutionId,
+        caseId: subAtSameMs.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(admittedAtSameMs.status).toBe('admitted')
+
+      // Regression (#11b): add c2 of m=2, withdraw c2, then verify neither c2 nor a new c3 can refill the withdrawn 1/2 slot!
+      const c2 = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: subAtSameMs.submissionId,
+        scoringExecutionId: subAtSameMs.scoringExecutionId,
+        caseId: subAtSameMs.caseId,
+        componentKey: 'c2',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(c2.status).toBe('admitted')
+      if (c2.status === 'admitted') {
+        await ctx.db.patch(c2.observationLinkId, {
+          status: 'withdrawn',
+          invalidatedAt: NOW,
+          invalidationReason: 'withdrawn_slot_test',
+        })
+      }
+
+      const refillSameKey = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: subAtSameMs.submissionId,
+        scoringExecutionId: subAtSameMs.scoringExecutionId,
+        caseId: subAtSameMs.caseId,
+        componentKey: 'c2',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(refillSameKey.status).toBe('excluded')
+      expect(refillSameKey.reasonCode).toBe('component_slot_withdrawn')
+
+      const refillNewKey = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: subAtSameMs.submissionId,
+        scoringExecutionId: subAtSameMs.scoringExecutionId,
+        caseId: subAtSameMs.caseId,
+        componentKey: 'c3',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(refillNewKey.status).toBe('excluded')
+      expect(refillNewKey.reasonCode).toBe('component_roster_exhausted')
     })
   })
 })

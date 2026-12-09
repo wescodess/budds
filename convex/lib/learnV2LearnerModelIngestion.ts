@@ -17,6 +17,7 @@ import {
   LEARN_LEARNER_MODEL_LIMITS,
   roundLearnerModelDecimal,
 } from '../../shared/learn-v2-learner-model'
+import { LEARN_V2_RETAINED_PROMOTION_INELIGIBLE } from '../../shared/learn-v2-responses'
 import { sha256LearnDigest } from '../../shared/learn-v2-learner-brief'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -192,10 +193,26 @@ export async function captureLearnerModelEpochsAtAcceptanceInTx(
   })
 }
 
+function pickLatestModelEvent(
+  events: readonly Doc<'learnLearnerModelEvents'>[],
+): Doc<'learnLearnerModelEvents'> | null {
+  let latest: Doc<'learnLearnerModelEvents'> | null = null
+  for (const event of events) {
+    if (
+      latest === null
+      || event.createdAt > latest.createdAt
+      || (event.createdAt === latest.createdAt && event.sequence > latest.sequence)
+    ) {
+      latest = event
+    }
+  }
+  return latest
+}
+
 async function resolveAcceptancePinnedEpochsInTx(
   ctx: QueryCtx | MutationCtx,
   userId: string,
-  state: Doc<'learnLearnerModelState'>,
+  state: Doc<'learnLearnerModelState'> | null,
   acceptedAtUtcMs: number,
   explicitPin?: LearnerModelAcceptanceEpochPin,
 ): Promise<{
@@ -204,6 +221,15 @@ async function resolveAcceptancePinnedEpochsInTx(
   readonly acceptedWhilePaused: boolean
   readonly crossedPauseBoundary: boolean
 }> {
+  if (!state) {
+    return {
+      knowledgeResetEpoch: explicitPin?.knowledgeResetEpoch ?? 0,
+      supportResetEpoch: explicitPin?.supportResetEpoch ?? 0,
+      acceptedWhilePaused: explicitPin?.personalizationEnabledAtAcceptance === false,
+      crossedPauseBoundary: false,
+    }
+  }
+
   const [
     knowledgeResetsAfter,
     supportResetsAfter,
@@ -229,14 +255,14 @@ async function resolveAcceptancePinnedEpochsInTx(
         q.eq('userId', userId).eq('eventKind', 'model_disabled').lte('createdAt', acceptedAtUtcMs),
       )
       .order('desc')
-      .take(1),
+      .take(8),
     ctx.db
       .query('learnLearnerModelEvents')
       .withIndex('by_userId_and_eventKind_and_createdAt', q =>
         q.eq('userId', userId).eq('eventKind', 'model_reenabled').lte('createdAt', acceptedAtUtcMs),
       )
       .order('desc')
-      .take(1),
+      .take(8),
     ctx.db
       .query('learnLearnerModelEvents')
       .withIndex('by_userId_and_eventKind_and_createdAt', q =>
@@ -255,11 +281,19 @@ async function resolveAcceptancePinnedEpochsInTx(
     ? Math.min(explicitPin.supportResetEpoch, derivedSupportResetEpoch)
     : derivedSupportResetEpoch
 
-  const latestDisabledBefore = disabledBefore[0] ?? null
-  const latestReenabledBefore = reenabledBefore[0] ?? null
+  const latestDisabledBefore = pickLatestModelEvent(disabledBefore)
+  const latestReenabledBefore = pickLatestModelEvent(reenabledBefore)
   const pausedAtAcceptedByEvents = latestDisabledBefore !== null
-    && (latestReenabledBefore === null || latestDisabledBefore.createdAt >= latestReenabledBefore.createdAt)
-  const pausedAtAcceptedByState = state.disabledAtUtcMs !== undefined
+    && (
+      latestReenabledBefore === null
+      || latestDisabledBefore.createdAt > latestReenabledBefore.createdAt
+      || (
+        latestDisabledBefore.createdAt === latestReenabledBefore.createdAt
+        && latestDisabledBefore.sequence > latestReenabledBefore.sequence
+      )
+    )
+  const pausedAtAcceptedByState = !state.enabled
+    && state.disabledAtUtcMs !== undefined
     && state.disabledAtUtcMs <= acceptedAtUtcMs
     && (state.reenabledAtUtcMs === undefined || state.reenabledAtUtcMs <= state.disabledAtUtcMs)
   const acceptedWhilePaused = (explicitPin?.personalizationEnabledAtAcceptance === false)
@@ -614,19 +648,23 @@ export async function recordKnowledgeObservationInTx(
     }
   }
 
-  const ensured = await ensureLearnerModelStateInTx(ctx, userId, { now: input.now })
-  if (ensured.status !== 'ready') {
+  // Verify Phase E admission and read existing state without writing any state rows until eligibility passes.
+  const admission = await verifyOwnerLearnerModelAdmissionInTx(ctx, userId)
+  if (!admission.admitted) {
     return {
       status: 'excluded',
-      reasonCode: ensured.reasonCode,
+      reasonCode: admission.reasonCode,
       observationLinkId: null,
       targetKey: null,
       rebuildQueued: false,
     }
   }
 
-  const state = ensured.state
-  if (!state.enabled) {
+  const existingState = await ctx.db
+    .query('learnLearnerModelState')
+    .withIndex('by_userId', q => q.eq('userId', userId))
+    .first()
+  if (existingState && !existingState.enabled) {
     return {
       status: 'excluded',
       reasonCode: 'personalization_paused',
@@ -658,7 +696,7 @@ export async function recordKnowledgeObservationInTx(
   const pinned = await resolveAcceptancePinnedEpochsInTx(
     ctx,
     userId,
-    state,
+    existingState,
     acceptedAtUtcMs,
     input.pinnedEpochsAtAcceptance,
   )
@@ -718,7 +756,7 @@ export async function recordKnowledgeObservationInTx(
     throw new LearnAccessError('Assessment case not found for authenticated owner')
   }
 
-  // Verify scoring execution status when present; pending/failed/invalidated scores supply zero observations.
+  // Require a non-null validated, available, non-invalidated scoringExecution.
   let scoringExecution: Doc<'learnScoringExecutions'> | null
   if (input.scoringExecutionId) {
     scoringExecution = await ctx.db.get(input.scoringExecutionId)
@@ -737,12 +775,10 @@ export async function recordKnowledgeObservationInTx(
   }
 
   if (
-    scoringExecution !== null
-    && (
-      scoringExecution.outcome !== 'validated'
-      || scoringExecution.evidenceStatus !== 'available'
-      || scoringExecution.invalidatedAt !== undefined
-    )
+    !scoringExecution
+    || scoringExecution.outcome !== 'validated'
+    || scoringExecution.evidenceStatus !== 'available'
+    || scoringExecution.invalidatedAt !== undefined
   ) {
     return {
       status: 'excluded',
@@ -767,11 +803,24 @@ export async function recordKnowledgeObservationInTx(
         ? false
         : 'unknown'
 
-  const serverScoredValid = submission.validitySnapshot.status === 'valid'
-    && submission.validitySnapshot.masteryEligible === true
-    && submission.validitySnapshot.exclusionReasons.length === 0
+  const exclusionReasons = submission.validitySnapshot.exclusionReasons
+  const validityEligible = submission.validitySnapshot.status === 'valid'
     && submission.currentEligibility === 'eligible'
-    && (scoringExecution === null || scoringExecution.outcome === 'validated')
+    && (
+      (submission.validitySnapshot.masteryEligible === true && exclusionReasons.length === 0)
+      || (
+        input.heldOutMeasurement
+        && submission.validitySnapshot.measurementEligible === true
+        && (
+          exclusionReasons.length === 0
+          || exclusionReasons.every(reason => reason === LEARN_V2_RETAINED_PROMOTION_INELIGIBLE)
+        )
+      )
+    )
+  const serverScoredValid = validityEligible
+    && scoringExecution.outcome === 'validated'
+    && scoringExecution.evidenceStatus === 'available'
+    && scoringExecution.invalidatedAt === undefined
 
   const qualification = qualifiesConceptObservation({
     mappingState: mapping.state,
@@ -810,22 +859,34 @@ export async function recordKnowledgeObservationInTx(
 
   const targetKey = buildConceptTargetKey(mapping.conceptId, mapping.capabilityId)
 
-  // Enforce 1 observation group per `(targetKey, caseId)` and frozen `1/m` component roster.
-  const existingCaseLinks = await ctx.db
+  // Enforce 1 observation group per `(targetKey, caseId)` and frozen `1/m` component roster
+  // with fail-closed scan overflow protection.
+  const existingCaseLinksRaw = await ctx.db
     .query('learnConceptObservationLinks')
     .withIndex('by_userId_and_targetKey_and_caseId', q =>
       q.eq('userId', userId).eq('targetKey', targetKey).eq('caseId', effectiveCaseId),
     )
-    .take(MAX_CASE_LINK_CHECK)
+    .take(MAX_CASE_LINK_CHECK + 1)
+  if (existingCaseLinksRaw.length > MAX_CASE_LINK_CHECK) {
+    return {
+      status: 'excluded',
+      reasonCode: 'case_link_scan_cap_exceeded',
+      observationLinkId: null,
+      targetKey: null,
+      rebuildQueued: false,
+    }
+  }
 
-  const sameEpochAdmitted = existingCaseLinks.filter(link =>
+  const sameEpochKnowledgeLinks = existingCaseLinksRaw.filter(link =>
     link.useKind === 'knowledge'
-    && link.status === 'admitted'
     && link.knowledgeResetEpoch === pinned.knowledgeResetEpoch,
   )
 
   const normalizedComponentKey = input.componentKey.trim().replace(/\s+/gu, ' ')
-  const foreignSubmissionLink = sameEpochAdmitted.find(link => link.submissionId !== submission._id)
+  const foreignSubmissionLink = sameEpochKnowledgeLinks.find(link =>
+    link.submissionId !== submission._id
+    && (link.status === 'admitted' || link.status === 'disputed'),
+  )
   if (foreignSubmissionLink) {
     return {
       status: 'excluded',
@@ -836,17 +897,34 @@ export async function recordKnowledgeObservationInTx(
     }
   }
 
-  const sameSubmissionLinks = sameEpochAdmitted.filter(link => link.submissionId === submission._id)
+  const currentKnowledgeResetEpoch = existingState?.knowledgeResetEpoch ?? 0
+  // Inspect all same-epoch links for this canonical submission (including withdrawn/disputed)
+  // so withdrawn `1/m` roster slots can never be refilled.
+  const sameSubmissionLinks = sameEpochKnowledgeLinks.filter(link => link.submissionId === submission._id)
   if (sameSubmissionLinks.length > 0) {
-    const existingComponent = sameSubmissionLinks.find(link => link.componentKey === normalizedComponentKey)
-    if (existingComponent) {
+    const existingAdmittedComponent = sameSubmissionLinks.find(link =>
+      link.componentKey === normalizedComponentKey && link.status === 'admitted',
+    )
+    if (existingAdmittedComponent) {
       return {
         status: 'deduplicated',
         reasonCode: 'canonical_observation_exists',
-        observationLinkId: existingComponent._id,
+        observationLinkId: existingAdmittedComponent._id,
         targetKey,
-        pinnedKnowledgeResetEpoch: existingComponent.knowledgeResetEpoch,
-        currentKnowledgeResetEpoch: state.knowledgeResetEpoch,
+        pinnedKnowledgeResetEpoch: existingAdmittedComponent.knowledgeResetEpoch,
+        currentKnowledgeResetEpoch,
+        rebuildQueued: false,
+      }
+    }
+    const existingNonAdmittedComponent = sameSubmissionLinks.find(link =>
+      link.componentKey === normalizedComponentKey && link.status !== 'admitted',
+    )
+    if (existingNonAdmittedComponent) {
+      return {
+        status: 'excluded',
+        reasonCode: 'component_slot_withdrawn',
+        observationLinkId: null,
+        targetKey: null,
         rebuildQueued: false,
       }
     }
@@ -856,8 +934,8 @@ export async function recordKnowledgeObservationInTx(
         `Frozen componentRosterSize mismatch for canonical assessment: expected ${frozenRoster}, received ${input.componentRosterSize}`,
       )
     }
-    const distinctComponentKeys = new Set(sameSubmissionLinks.map(link => link.componentKey))
-    if (distinctComponentKeys.size >= frozenRoster) {
+    const occupiedComponentKeys = new Set(sameSubmissionLinks.map(link => link.componentKey))
+    if (occupiedComponentKeys.size >= frozenRoster) {
       return {
         status: 'excluded',
         reasonCode: 'component_roster_exhausted',
@@ -870,12 +948,32 @@ export async function recordKnowledgeObservationInTx(
 
   const sanitizedTags = sanitizeMisconceptionTags(input.misconceptionTags)
 
+  // All eligibility checks passed: now materialize state and stamp presence flags.
+  const ensured = await ensureLearnerModelStateInTx(ctx, userId, { now })
+  if (ensured.status !== 'ready') {
+    return {
+      status: 'excluded',
+      reasonCode: ensured.reasonCode,
+      observationLinkId: null,
+      targetKey: null,
+      rebuildQueued: false,
+    }
+  }
+  const state = ensured.state
+
+  // Multi-component assessments (`m > 1`) must supply target-specific confidence rather than submission-level fallback.
+  const effectiveConfidenceRating = input.confidenceRating !== undefined
+    ? input.confidenceRating
+    : input.componentRosterSize === 1
+      ? submission.confidence
+      : undefined
+
   const linkResult = await linkConceptObservationForOwnerInTx(ctx, userId, {
     mappingId: mapping._id,
     expectedMappingRevision: input.expectedMappingRevision,
     useKind: 'knowledge',
     submissionId: submission._id,
-    scoringExecutionId: scoringExecution?._id,
+    scoringExecutionId: scoringExecution._id,
     attemptId: input.attemptId,
     caseId: effectiveCaseId,
     learningVoidId: input.learningVoidId,
@@ -886,7 +984,7 @@ export async function recordKnowledgeObservationInTx(
     componentRosterSize: input.componentRosterSize,
     passed: input.passed,
     usedSubstantiveHelp: false,
-    confidenceRating: input.confidenceRating ?? submission.confidence,
+    confidenceRating: effectiveConfidenceRating,
     misconceptionTags: sanitizedTags,
     heldOutMeasurement: input.heldOutMeasurement,
     acceptedAt: acceptedAtUtcMs,
@@ -1014,19 +1112,23 @@ export async function recordSupportObservationInTx(
     }
   }
 
-  const ensured = await ensureLearnerModelStateInTx(ctx, userId, { now: input.now })
-  if (ensured.status !== 'ready') {
+  // Verify admission and inspect existing state read-only until eligibility passes.
+  const admission = await verifyOwnerLearnerModelAdmissionInTx(ctx, userId)
+  if (!admission.admitted) {
     return {
       status: 'excluded',
-      reasonCode: ensured.reasonCode,
+      reasonCode: admission.reasonCode,
       observationLinkId: null,
       targetKey: null,
       rebuildQueued: false,
     }
   }
 
-  const state = ensured.state
-  if (!state.enabled) {
+  const existingState = await ctx.db
+    .query('learnLearnerModelState')
+    .withIndex('by_userId', q => q.eq('userId', userId))
+    .first()
+  if (existingState && !existingState.enabled) {
     return {
       status: 'excluded',
       reasonCode: 'personalization_paused',
@@ -1062,7 +1164,7 @@ export async function recordSupportObservationInTx(
   const pinned = await resolveAcceptancePinnedEpochsInTx(
     ctx,
     userId,
-    state,
+    existingState,
     acceptedAtUtcMs,
     input.pinnedEpochsAtAcceptance,
   )
@@ -1090,6 +1192,19 @@ export async function recordSupportObservationInTx(
   if (!mapping || mapping.userId !== userId) {
     throw new LearnAccessError('Concept mapping not found for authenticated owner')
   }
+  if (mapping.state !== 'approved') {
+    return {
+      status: 'excluded',
+      reasonCode: mapping.state === 'revoked'
+        ? 'mapping_revoked'
+        : mapping.state === 'disputed'
+          ? 'mapping_disputed'
+          : 'mapping_not_approved',
+      observationLinkId: null,
+      targetKey: null,
+      rebuildQueued: false,
+    }
+  }
 
   const rosterSize = input.componentRosterSize ?? 1
   if (
@@ -1110,12 +1225,80 @@ export async function recordSupportObservationInTx(
       ? 'unknown'
       : !verifiedAssistance
 
+  // Multi-component assessments (`m > 1`) omit submission-level confidence fallback.
+  const effectiveConfidenceRating = input.confidenceRating !== undefined
+    ? input.confidenceRating
+    : rosterSize === 1
+      ? submission.confidence
+      : undefined
+
+  // Validate scoringExecution & submission validity whenever score-derived fields are supplied.
+  let effectivePassed = input.passed
+  let effectiveMisconceptionTags = sanitizedTags
+  let effectiveScoringExecutionId = input.scoringExecutionId
+
+  const hasScoreDerivedFields = input.passed !== undefined || (sanitizedTags?.length ?? 0) > 0
+  if (hasScoreDerivedFields || input.scoringExecutionId !== undefined) {
+    let scoringExecution: Doc<'learnScoringExecutions'> | null
+    if (input.scoringExecutionId) {
+      scoringExecution = await ctx.db.get(input.scoringExecutionId)
+      if (!scoringExecution || scoringExecution.userId !== userId || scoringExecution.submissionId !== submission._id) {
+        throw new LearnAccessError('Scoring execution not found for authenticated owner and submission')
+      }
+    } else {
+      const latestExecutions = await ctx.db
+        .query('learnScoringExecutions')
+        .withIndex('by_userId_and_submissionId', q =>
+          q.eq('userId', userId).eq('submissionId', submission._id),
+        )
+        .order('desc')
+        .take(1)
+      scoringExecution = latestExecutions[0] ?? null
+    }
+
+    const scoreVerified = scoringExecution !== null
+      && scoringExecution.outcome === 'validated'
+      && scoringExecution.evidenceStatus === 'available'
+      && scoringExecution.invalidatedAt === undefined
+      && submission.validitySnapshot.status === 'valid'
+
+    if (scoreVerified) {
+      effectiveScoringExecutionId = scoringExecution._id
+    } else if (hasScoreDerivedFields) {
+      effectivePassed = undefined
+      effectiveMisconceptionTags = undefined
+      effectiveScoringExecutionId = undefined
+      if (usedSubstantiveHelp === 'unknown' && effectiveConfidenceRating === undefined) {
+        return {
+          status: 'excluded',
+          reasonCode: 'unverified_support_score_excluded',
+          observationLinkId: null,
+          targetKey: null,
+          rebuildQueued: false,
+        }
+      }
+    }
+  }
+
+  // All eligibility checks passed: materialize state and record link.
+  const ensured = await ensureLearnerModelStateInTx(ctx, userId, { now })
+  if (ensured.status !== 'ready') {
+    return {
+      status: 'excluded',
+      reasonCode: ensured.reasonCode,
+      observationLinkId: null,
+      targetKey: null,
+      rebuildQueued: false,
+    }
+  }
+  const state = ensured.state
+
   const linkResult = await linkConceptObservationForOwnerInTx(ctx, userId, {
     mappingId: mapping._id,
     expectedMappingRevision: input.expectedMappingRevision,
     useKind: 'support_only',
     submissionId: submission._id,
-    scoringExecutionId: input.scoringExecutionId,
+    scoringExecutionId: effectiveScoringExecutionId,
     attemptId: input.attemptId,
     caseId: input.caseId ?? extractSubmissionCaseId(submission) ?? undefined,
     learningVoidId: input.learningVoidId,
@@ -1124,10 +1307,10 @@ export async function recordSupportObservationInTx(
     threadId: input.threadId,
     componentKey: input.componentKey,
     componentRosterSize: rosterSize,
-    passed: input.passed,
+    passed: effectivePassed,
     usedSubstantiveHelp,
-    confidenceRating: input.confidenceRating ?? submission.confidence,
-    misconceptionTags: sanitizedTags,
+    confidenceRating: effectiveConfidenceRating,
+    misconceptionTags: effectiveMisconceptionTags,
     heldOutMeasurement: input.heldOutMeasurement,
     acceptedAt: acceptedAtUtcMs,
     availableAt: availableAtUtcMs,

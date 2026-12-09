@@ -120,6 +120,7 @@ export type SupportEstimateInput = Readonly<{
 export type SupportEstimateResult = Readonly<{
   estimate: LearnSupportEstimateContract
   confidenceCalibrationDiagnostic: SupportConfidenceCalibrationDiagnostic
+  nextAgeTransitionAtUtcMs: number | null
   replayDigest: string
   canonicalJson: string
   selectedSubmissionIds: readonly string[]
@@ -243,11 +244,11 @@ function isObservationVisibleInView(
   availableAtUtcMs: number,
   asOfUtcMs: number,
 ): boolean {
+  if (availableAtUtcMs > asOfUtcMs) return false
   if (view === 'live_teaching') {
     return !heldOutMeasurement
   }
-  // Protected offline evaluation view admits held-out outcomes only after availability cutoff.
-  return availableAtUtcMs <= asOfUtcMs
+  return true
 }
 
 function buildUnavailableKnowledgeEstimate(
@@ -610,6 +611,7 @@ function buildUnavailableSupportEstimate(asOfUtcMs: number): SupportEstimateResu
   return Object.freeze({
     estimate,
     confidenceCalibrationDiagnostic: 'unavailable',
+    nextAgeTransitionAtUtcMs: null,
     replayDigest,
     canonicalJson,
     selectedSubmissionIds: Object.freeze([]),
@@ -622,6 +624,7 @@ type AggregatedSupportSubmission = {
   usedSubstantiveHelp?: boolean
   passed?: boolean
   confidenceRating?: number
+  confidenceRatingConflict: boolean
   misconceptionTags: Set<string>
 }
 
@@ -675,6 +678,7 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
       entry = {
         submissionId: obs.submissionId,
         acceptedAtUtcMs: obs.acceptedAtUtcMs,
+        confidenceRatingConflict: false,
         misconceptionTags: new Set<string>(),
       }
       bySubmission.set(obs.submissionId, entry)
@@ -700,7 +704,12 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
       && obs.confidenceRating >= 1
       && obs.confidenceRating <= 5
     ) {
-      entry.confidenceRating = obs.confidenceRating
+      if (entry.confidenceRating === undefined && !entry.confidenceRatingConflict) {
+        entry.confidenceRating = obs.confidenceRating
+      } else if (entry.confidenceRating !== obs.confidenceRating) {
+        entry.confidenceRating = undefined
+        entry.confidenceRatingConflict = true
+      }
     }
 
     if (obs.misconceptionTags) {
@@ -731,9 +740,15 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
   let confidenceErrorSum = 0
   let confidenceSquaredErrorSum = 0
 
-  const tagStats = new Map<string, { count: number, latestAcceptedAtUtcMs: number }>()
+  const tagCounts = new Map<string, number>()
+  let nextAgeTransitionAtUtcMs: number | null = null
 
   for (const response of distinctResponses) {
+    const responseExpiryAt = response.acceptedAtUtcMs + LEARNER_MODEL_SUPPORT_WINDOW_MS
+    if (nextAgeTransitionAtUtcMs === null || responseExpiryAt < nextAgeTransitionAtUtcMs) {
+      nextAgeTransitionAtUtcMs = responseExpiryAt
+    }
+
     if (typeof response.usedSubstantiveHelp === 'boolean') {
       helpObservationCount++
       if (response.usedSubstantiveHelp) helpUsedCount++
@@ -744,7 +759,12 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
       if (!response.passed) errorCount++
     }
 
-    if (typeof response.confidenceRating === 'number' && typeof response.passed === 'boolean') {
+    if (
+      response.usedSubstantiveHelp === false
+      && !response.confidenceRatingConflict
+      && typeof response.confidenceRating === 'number'
+      && typeof response.passed === 'boolean'
+    ) {
       const normalizedConfidence = (response.confidenceRating - 1) / 4
       const outcome = response.passed ? 1 : 0
       const signedError = normalizedConfidence - outcome
@@ -754,15 +774,7 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
     }
 
     for (const tag of response.misconceptionTags) {
-      const stat = tagStats.get(tag)
-      if (!stat) {
-        tagStats.set(tag, { count: 1, latestAcceptedAtUtcMs: response.acceptedAtUtcMs })
-      } else {
-        stat.count++
-        if (response.acceptedAtUtcMs > stat.latestAcceptedAtUtcMs) {
-          stat.latestAcceptedAtUtcMs = response.acceptedAtUtcMs
-        }
-      }
+      tagCounts.set(tag, (tagCounts.get(tag) ?? 0) + 1)
     }
   }
 
@@ -794,13 +806,10 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
         ? 'underconfident'
         : 'calibrated'
 
-  const recurringMisconceptionTags = [...tagStats.entries()]
-    .filter(([, stat]) => stat.count >= LEARN_LEARNER_MODEL_LIMITS.minMisconceptionOccurrences)
-    .sort(([leftTag, leftStat], [rightTag, rightStat]) => {
-      if (rightStat.count !== leftStat.count) return rightStat.count - leftStat.count
-      if (rightStat.latestAcceptedAtUtcMs !== leftStat.latestAcceptedAtUtcMs) {
-        return rightStat.latestAcceptedAtUtcMs - leftStat.latestAcceptedAtUtcMs
-      }
+  const recurringMisconceptionTags = [...tagCounts.entries()]
+    .filter(([, count]) => count >= LEARN_LEARNER_MODEL_LIMITS.minMisconceptionOccurrences)
+    .sort(([leftTag, leftCount], [rightTag, rightCount]) => {
+      if (rightCount !== leftCount) return rightCount - leftCount
       return binaryCompare(leftTag, rightTag)
     })
     .slice(0, LEARN_LEARNER_MODEL_LIMITS.maxRecurringMisconceptions)
@@ -850,6 +859,7 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
   return Object.freeze({
     estimate,
     confidenceCalibrationDiagnostic,
+    nextAgeTransitionAtUtcMs,
     replayDigest,
     canonicalJson,
     selectedSubmissionIds: Object.freeze(distinctResponses.map(response => response.submissionId)),
