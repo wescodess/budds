@@ -1265,6 +1265,17 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2LearnerModelControls:clearKnowledgeEstimates": null,
+  "learnV2LearnerModelControls:clearPreference": null,
+  "learnV2LearnerModelControls:clearSupportObservations": null,
+  "learnV2LearnerModelControls:disablePreference": null,
+  "learnV2LearnerModelControls:drainLearnerModelControlBatch": null,
+  "learnV2LearnerModelControls:getLearnerModelProjections": null,
+  "learnV2LearnerModelControls:getLearnerModelState": null,
+  "learnV2LearnerModelControls:openEvidenceDispute": null,
+  "learnV2LearnerModelControls:setPersonalizationEnabled": null,
+  "learnV2LearnerModelControls:setPreference": null,
+  "learnV2LearnerModelControls:withdrawEvidenceDispute": null,
   "learnV2MapCalibration:acceptCalibrationSubmission": {
     "status": "error",
     "sha256": "f31f6c059462c43c8f01c68cfa80b3d3fa665491a3e3d7556dab71fee23f651d",

@@ -1379,10 +1379,10 @@ export async function recordSupportObservationInTx(
       && scoringExecution.verdict !== undefined
       && submission.validitySnapshot.status === 'valid'
 
-    if (scoreVerified) {
+    if (scoreVerified && scoringExecution && scoringExecution.verdict) {
       effectiveScoringExecutionId = scoringExecution._id
       effectiveMisconceptionTags = resolveVerifiedScorerMisconceptionTags(
-        scoringExecution.verdict!,
+        scoringExecution.verdict,
         input.misconceptionTags,
       )
       if (

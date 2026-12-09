@@ -6,6 +6,7 @@ import { expect, test, vi } from 'vitest'
 import { mutation, query } from '../../convex/_generated/server'
 import { LEARN_HELP_ADMISSION_VERSION } from '../../convex/lib/learnV2HelpContract'
 import { LEARN_CONCEPT_MAPPING_POLICY_VERSION } from '../../shared/learn-concept-identity'
+import { LEARN_V2_LEARNER_MODEL_VERSION } from '../../shared/learn-phase-e-capabilities'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../../shared/learn-v2-measurement-report'
 import schema from '../../convex/schema'
 import {
@@ -84,6 +85,15 @@ const conceptIdentityDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const learnerModelControlsDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    version: LEARN_V2_LEARNER_MODEL_VERSION,
+    status: 'disabled',
+    reasonCodes: ['disabled'],
+  },
+}
+
 const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnConcepts:approveConceptMapping': conceptIdentityDisabledOutcome,
   'learnConcepts:correctConceptMapping': conceptIdentityDisabledOutcome,
@@ -96,6 +106,16 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnConcepts:renameConcept': conceptIdentityDisabledOutcome,
   'learnConcepts:revokeConceptMapping': conceptIdentityDisabledOutcome,
   'learnV2Assistance:authorizeFileChat': { status: 'error', value: 'Teaching input is unavailable' },
+  'learnV2LearnerModelControls:clearKnowledgeEstimates': learnerModelControlsDisabledOutcome,
+  'learnV2LearnerModelControls:clearPreference': learnerModelControlsDisabledOutcome,
+  'learnV2LearnerModelControls:clearSupportObservations': learnerModelControlsDisabledOutcome,
+  'learnV2LearnerModelControls:disablePreference': learnerModelControlsDisabledOutcome,
+  'learnV2LearnerModelControls:getLearnerModelProjections': learnerModelControlsDisabledOutcome,
+  'learnV2LearnerModelControls:getLearnerModelState': learnerModelControlsDisabledOutcome,
+  'learnV2LearnerModelControls:openEvidenceDispute': learnerModelControlsDisabledOutcome,
+  'learnV2LearnerModelControls:setPersonalizationEnabled': learnerModelControlsDisabledOutcome,
+  'learnV2LearnerModelControls:setPreference': learnerModelControlsDisabledOutcome,
+  'learnV2LearnerModelControls:withdrawEvidenceDispute': learnerModelControlsDisabledOutcome,
   'learnV2Mastery:deliverOpportunityAssistance': { status: 'ok', value: { status: 'unavailable', version: 'learn-v2.assistance-delivery.v1', reasonCode: 'phase_d_progression_disabled' } },
   'learnV2Mastery:getIndependentApplicationPrompt': { status: 'ok', value: { status: 'unavailable', studySessionId: expect.any(String), reasonCode: 'phase_d_progression_disabled' } },
   'learnV2Mastery:openIndependentApplication': { status: 'ok', value: { status: 'unavailable', version: 'learn-v2.open-independent-application.v1', studySessionId: expect.any(String), code: 'phase_d_progression_disabled', reasonCodes: ['phase_d_progression_disabled'] } },
