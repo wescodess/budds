@@ -9,7 +9,7 @@ The orchestrator runs the climb, triages findings and talks to the human dev. An
 ## Fixed rules
 
 - `DESIGN.md` wins. Palette and fonts are locked. A finding that needs a new token or rule goes to the human dev, never into code.
-- Opus 5.5 does all UI design, implementation and fixes. Gemini 4 Neon only judges screenshots, read-only.
+- UI design, implementation, and fixes follow [ui-design-gate](../../.agents/skills/ui-design-gate/SKILL.md#model-routing) (Opus 5.5 by default, with that gate's narrow current-directive owner override for UI implementation or UI fixes). Gemini 4 Neon screenshot judging is read-only.
 - Judge output is never approval, whatever it scores.
 - Reference screenshots of NotebookLM and ChatGPT study mode live in the private Cloudflare R2 bucket `budds-design-anchors`, under `<product>/`, with a README per product. They are kept only while a run needs them and deleted when it ends; capture them again for the next run. Judges download each one with `wrangler r2 object get budds-design-anchors/<product>/<file> --remote --file <temporary-folder>/<file>` and delete it after their round. They never stay on a local disk. This repository is public, so they stay out of git, PRs, issues, candidates and taste cases.
 
@@ -44,7 +44,7 @@ Commit before every capture, because the output folder is named by commit. A mis
 1. `pnpm design:ratchet` passes, if `app/` changed. Follow its output if it is red.
 2. The capture has no new violation. Use `--compare` with this surface's baseline capture. In fidelity, on a surface that existed before the branch, compare with its capture at the branch's base commit so existing debt does not block. With no such capture, run the plain command and treat any violation in `floor.json` as red.
 
-Fix red checks with Opus before spending judges. This does not use a round. If the same failure survives two fix attempts, stop and label the run inconclusive.
+Fix red checks before spending judges using a fresh delegate routed under [ui-design-gate](../../.agents/skills/ui-design-gate/SKILL.md#model-routing) (Opus 5.5 by default, or an explicit current-directive owner override permitted for UI implementation or UI fixes). This does not use a round. If the same failure survives two fix attempts, stop and label the run inconclusive.
 
 ## Prepare a run
 
@@ -156,7 +156,7 @@ Concepts are never ranked against each other, so five concepts stay different.
 
 1. Commit the options. Run the automated checks on each surface.
 2. Blind each option into its own folder. Run one fresh Neon judge per option with the concept critique task.
-3. Triage each option's findings against `DESIGN.md`. Fix confirmed defects using a fresh delegate routed under [ui-design-gate](../../.agents/skills/ui-design-gate/SKILL.md#model-routing) (`claudeAgent`, `claude-opus-5-5` by default, or the owner-authorized temporary override in the current directive), seeing only that option's findings. Findings marked "changes concept" are not fixed; they go to the human dev as objections. Rerun automated checks after fixes. There is no second critique.
+3. Triage each option's findings against `DESIGN.md`. Fix confirmed defects using a fresh delegate routed under [ui-design-gate](../../.agents/skills/ui-design-gate/SKILL.md#model-routing) (`claudeAgent`, `claude-opus-5-5` by default, or an explicit current-directive owner override permitted for UI fixes), seeing only that option's findings. Findings marked "changes concept" are not fixed; they go to the human dev as objections. Rerun automated checks after fixes. There is no second critique.
 4. Write the gate's recommendation from design reasoning, not from counting findings.
 5. Follow [Presentation](#presentation).
 
@@ -175,7 +175,7 @@ Measure noise once, before the first round that compares a candidate with a base
    - Otherwise confirm it for fixing.
 5. **Opus** judges the same commit only if, after triage, Neon's result meets the [stop rule](#stop-rule) on its own. Triage its findings the same way. Each round therefore costs one judge until Neon is satisfied.
 6. **Stop** if the stop rule is met for every judge.
-7. **Fix** confirmed findings with a fresh delegate routed under [ui-design-gate](../../.agents/skills/ui-design-gate/SKILL.md#model-routing) (`claudeAgent`, `claude-opus-5-5` by default, or the owner-authorized temporary override in the current directive). Give it the findings, `DESIGN.md`, the surface, and `approved.html` in fidelity. Revamp fixes stay in HTML. Judge selection and human visual approval remain unchanged. Return to step 2 for the next round.
+7. **Fix** confirmed findings with a fresh delegate routed under [ui-design-gate](../../.agents/skills/ui-design-gate/SKILL.md#model-routing) (`claudeAgent`, `claude-opus-5-5` by default, or an explicit current-directive owner override permitted for UI fixes). Give it the findings, `DESIGN.md`, the surface, and `approved.html` in fidelity. Revamp fixes stay in HTML. Judge selection and human visual approval remain unchanged. Return to step 2 for the next round.
 
 Update the ledger after every round.
 
