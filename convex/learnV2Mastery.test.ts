@@ -762,9 +762,12 @@ describe('LA2-12 server-scored mastery attempts', () => {
       vi.unstubAllGlobals()
     })
     const replay = await owner.action(api.learnV2Mastery.submitMasteryAttempt, publicArgs)
-    expect(replay).toMatchObject({ status: 'completed', attemptId: recorded.attemptId, replayed: true, feedback: { templateVersion: 'learn-adaptive.feedback-templates.v1', taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1', misconceptionTags: ['evidence_mismatch'] } })
+    expect(replay).toMatchObject({ status: 'completed', attemptId: recorded.attemptId, replayed: true, feedback: { templateVersion: 'learn-adaptive.feedback-templates.v1', taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1', criterionResults: [], misconceptionTags: ['evidence_mismatch'] } })
     expect(JSON.stringify(replay)).not.toContain('Legacy provider prose')
     expect(JSON.stringify(replay)).not.toContain('legacy-open-tag')
+    expect(JSON.stringify(replay)).not.toContain('Core correctness.')
+    expect(JSON.stringify(replay)).not.toContain('Boundary correctness.')
+    expect(JSON.stringify(replay)).not.toContain('Complete correctness.')
     expect(provider).not.toHaveBeenCalled()
   })
 
@@ -1148,13 +1151,15 @@ describe('LA2-12 server-scored mastery attempts', () => {
       templateVersion: 'learn-adaptive.feedback-templates.v1',
       taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1',
       misconceptionTags: ['missing_required_step'],
-      criterionResults: verdict(80).criterionResults.map(row => expect.objectContaining(row)),
+      criterionResults: [],
     })
     const state = await setup.t.run(async ctx => ({ activity: await ctx.db.get(activity.activityDocumentId), attempt: await ctx.db.get(result.attemptId) }))
     expect(state.activity).toMatchObject({ status: 'feedback', scoringJobId: acquired.jobId, masteryAttemptId: result.attemptId, feedbackProjection: result.feedback })
     expect(state.attempt).toMatchObject({ misconceptionTagsJson: JSON.stringify(['missing_required_step']), feedbackTemplateVersion: 'learn-adaptive.feedback-templates.v1', misconceptionTaxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1' })
     expect(JSON.parse(state.attempt!.criterionResultsJson!)).toEqual(command.scorerVerdict.criterionResults)
-    expect(JSON.stringify(result.feedback)).toContain('Core correctness.')
+    expect(JSON.stringify(result.feedback)).not.toContain('Core correctness.')
+    expect(JSON.stringify(result.feedback)).not.toContain('Boundary correctness.')
+    expect(JSON.stringify(result.feedback)).not.toContain('Complete correctness.')
     expect(JSON.stringify(state)).not.toContain('provider-response-private')
     const committedEvents = await setup.t.run(ctx => ctx.db.query('learnActivityEvents').withIndex('by_userId_and_threadId_and_occurredAt', q => q.eq('userId', OWNER.tokenIdentifier).eq('threadId', activity.threadId)).take(8))
     expect(committedEvents.map(event => event.eventType)).toEqual(['activity_completed', 'representative_pass'])
@@ -1480,9 +1485,10 @@ describe('LA2-12 server-scored mastery attempts', () => {
     await expect(t.mutation(legacyMasteryAttempt, { ...args('unsafe-tag'), expectedSessionRevision: 8, scorerVerdict: { ...verdict(100), misconceptionTags: ['explain-boundary'] } })).rejects.toThrow(/verdict is invalid/i)
     const command = { ...args('revealed'), expectedSessionRevision: 8, scorerVerdict: { ...verdict(100), misconceptionTags: ['evidence_mismatch'] } }
     const result = await t.mutation(legacyMasteryAttempt, command)
-    expect(result).toMatchObject({ scorePercent: 100, state: 'guided', nextReviewAt: expect.any(Number), feedback: { templateVersion: 'learn-adaptive.feedback-templates.v1', taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1', misconceptionTags: ['evidence_mismatch'], criterionResults: verdict(100).criterionResults.map(row => expect.objectContaining(row)) } })
+    expect(result).toMatchObject({ scorePercent: 100, state: 'guided', nextReviewAt: expect.any(Number), feedback: { templateVersion: 'learn-adaptive.feedback-templates.v1', taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1', misconceptionTags: ['evidence_mismatch'], criterionResults: [] } })
     expect(JSON.stringify(result)).not.toContain('Provider prose')
-    expect(await t.mutation(legacyMasteryAttempt, command)).toMatchObject({ replayed: true, feedback: { misconceptionTags: ['evidence_mismatch'] } })
+    expect(JSON.stringify(result.feedback)).not.toContain('Core correctness.')
+    expect(await t.mutation(legacyMasteryAttempt, command)).toMatchObject({ replayed: true, feedback: { misconceptionTags: ['evidence_mismatch'], criterionResults: [] } })
     const sessions = await t.run(ctx => ctx.db.query('studySessions').withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q => q.eq('userId', OWNER.tokenIdentifier).eq('studyPlanRevisionId', ids.planRevisionId)).take(3))
     expect(sessions.filter(row => row._id !== ids.sessionId)).toHaveLength(1)
   })
@@ -1715,6 +1721,114 @@ describe('LA2-12 server-scored mastery attempts', () => {
     finally {
       fetchMock.mockRestore()
     }
+  })
+
+  test('strips rubric criterionResults from fresh submissions, idempotent replays, and legacy stored feedbackProjectionJson while capabilities are off (#833)', async () => {
+    const setup = await fixture()
+    const internalArgs = setup.args('strip-criteria-833', 80)
+    const { tokenIdentifier: _tokenIdentifier, scorerVerdict: _scorerVerdict, ...publicArgs } = internalArgs
+    const provider = vi.fn(async () => new Response(JSON.stringify({
+      id: 'score-833',
+      model: 'test/mastery-model',
+      choices: [{
+        index: 0,
+        finish_reason: 'stop',
+        message: {
+          role: 'assistant',
+          content: JSON.stringify({
+            criterionResults: verdict(80).criterionResults,
+            misconceptionTags: ['missing_required_step'],
+          }),
+        },
+      }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    vi.stubGlobal('fetch', provider)
+    process.env.OPENROUTER_API_KEY = 'test-key'
+    process.env.CF_ACCOUNT_ID = 'test-account'
+    process.env.CLOUDFLARE_AI_GATEWAY_ID = 'test-gateway'
+    onTestFinished(() => {
+      delete process.env.OPENROUTER_API_KEY
+      delete process.env.CF_ACCOUNT_ID
+      delete process.env.CLOUDFLARE_AI_GATEWAY_ID
+      vi.unstubAllGlobals()
+    })
+
+    const fresh = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicArgs)
+    expect(fresh).toMatchObject({
+      status: 'completed',
+      scorePercent: 80,
+      state: 'independent',
+      replayed: false,
+      feedback: {
+        templateVersion: 'learn-adaptive.feedback-templates.v1',
+        taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1',
+        criterionResults: [],
+        misconceptionTags: ['missing_required_step'],
+        misconceptionFeedback: [{ tag: 'missing_required_step', message: expect.any(String) }],
+      },
+    })
+    const freshSerialized = JSON.stringify(fresh)
+    for (const forbidden of ['Core correctness.', 'Boundary correctness.', 'Complete correctness.', '"core"', '"boundary"', '"edge"', 'criterion_met', 'criterion_not_met']) {
+      expect(freshSerialized).not.toContain(forbidden)
+    }
+
+    // Internal audit/scoring storage preserves criterionResultsJson and rubricSnapshot unchanged,
+    // while persisted feedbackProjectionJson is criterion-free.
+    const storedAttempt = await setup.t.run(ctx => ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('idempotencyKey', publicArgs.idempotencyKey)).unique())
+    expect(storedAttempt).not.toBeNull()
+    expect(JSON.parse(storedAttempt!.criterionResultsJson!)).toEqual(verdict(80).criterionResults)
+    expect(storedAttempt!.rubricSnapshot).toBe(rubric)
+    expect(JSON.parse(storedAttempt!.feedbackProjectionJson!)).toMatchObject({
+      criterionResults: [],
+      misconceptionTags: ['missing_required_step'],
+    })
+
+    // Idempotent replay of the fresh attempt remains criterion-free with zero provider I/O.
+    const replay = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicArgs)
+    expect(replay).toMatchObject({
+      status: 'completed',
+      scorePercent: 80,
+      state: 'independent',
+      replayed: true,
+      feedback: {
+        criterionResults: [],
+        misconceptionTags: ['missing_required_step'],
+        misconceptionFeedback: [{ tag: 'missing_required_step', message: expect.any(String) }],
+      },
+    })
+    expect(provider).toHaveBeenCalledTimes(1)
+
+    // Historical stored feedbackProjectionJson containing legacy criterionResults MUST ALSO be redacted on replay.
+    await setup.t.run(ctx => ctx.db.patch(storedAttempt!._id, {
+      feedbackProjectionJson: JSON.stringify({
+        templateVersion: 'learn-adaptive.feedback-templates.v1',
+        taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1',
+        criterionResults: [
+          { key: 'core', label: 'Core correctness.', awarded: true, template: 'criterion_met', message: 'Core correctness.: criterion met.' },
+          { key: 'edge', label: 'Complete correctness.', awarded: false, template: 'criterion_not_met', message: 'Complete correctness.: not yet demonstrated.' },
+        ],
+        misconceptionTags: ['missing_required_step'],
+        misconceptionFeedback: [{ tag: 'missing_required_step', template: 'missing_required_step', message: 'A required step is missing from the explanation.' }],
+      }),
+    }))
+    const historicalReplay = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicArgs)
+    expect(historicalReplay).toMatchObject({
+      status: 'completed',
+      scorePercent: 80,
+      state: 'independent',
+      replayed: true,
+      feedback: {
+        criterionResults: [],
+        misconceptionTags: ['missing_required_step'],
+        misconceptionFeedback: [{ tag: 'missing_required_step', message: expect.any(String) }],
+      },
+    })
+    const historicalSerialized = JSON.stringify(historicalReplay)
+    for (const forbidden of ['Core correctness.', 'Complete correctness.', '"core"', '"edge"', 'criterion_met', 'criterion_not_met']) {
+      expect(historicalSerialized).not.toContain(forbidden)
+    }
+    expect(provider).toHaveBeenCalledTimes(1)
   })
 })
 

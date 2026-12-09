@@ -503,4 +503,123 @@ describe('registered assessment disclosure inventory', () => {
       expect(payload).not.toHaveProperty('futurePrivate')
     }
   })
+
+  test('submitMasteryAttempt never exposes rubric criterion keys or descriptions on fresh submission or historical replay (#833)', async () => {
+    policy.responses = false
+    const t = convexTest(schema, modules)
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    const now = 1_800_000_000_000
+    const ids = await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: owner.tokenIdentifier, name: 'Owner', learnV2Entitlement: { enabled: true, updatedAt: now } })
+      const folderId = await ctx.db.insert('folders', { userId: owner.tokenIdentifier, name: 'Sources', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', { userId: owner.tokenIdentifier, folderId, title: 'Void', status: 'active', revision: 1, createdAt: now, updatedAt: now })
+      const blueprintId = await ctx.db.insert('learnBlueprints', { userId: owner.tokenIdentifier, learningVoidId, revision: 1, createdAt: now })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId: owner.tokenIdentifier, blueprintId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted', createdAt: now, updatedAt: now })
+      await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+      const contract = {
+        version: 'learn-v2.assessment.v1' as const,
+        kind: 'bounded_rubric' as const,
+        responseFormat: 'short_text' as const,
+        instructions: 'Explain the mechanism.',
+        passingScorePercent: 80 as const,
+        criteria: [{ key: canaries.key, description: canaries.rubric, weightPercent: 100 }],
+      }
+      const objectiveId = await ctx.db.insert('learnObjectives', { userId: owner.tokenIdentifier, blueprintRevisionId, order: 0, title: 'Objective', depth: 'working', assessmentContract: contract })
+      const studyPlanId = await ctx.db.insert('studyPlans', { userId: owner.tokenIdentifier, learningVoidId, revision: 1, createdAt: now })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId: owner.tokenIdentifier, studyPlanId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted', blueprintRevisionId, blueprintRecordRevision: 1, timezone: 'UTC', createdAt: now })
+      await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+      const studySessionId = await ctx.db.insert('studySessions', { userId: owner.tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'in_progress', revision: 1, scheduledStartAt: now, timezone: 'UTC', placementKind: 'learning', startedSessionContentRevision: 1 })
+      const sessionContentId = await ctx.db.insert('sessionContent', {
+        userId: owner.tokenIdentifier,
+        studySessionId,
+        studyPlanRevisionId,
+        blueprintRevisionId,
+        objectiveId,
+        revision: 1,
+        status: 'published',
+        assessmentRubricSnapshot: JSON.stringify(contract),
+        providerModel: 'openai/gpt-4o-mini',
+        createdAt: now,
+        publishedAt: now,
+      })
+      await ctx.db.patch(studySessionId, { startedSessionContentId: sessionContentId })
+      await ctx.db.insert('sessionContentBlocks', { userId: owner.tokenIdentifier, sessionContentId, order: 0, kind: 'independent_application', content: 'Apply the concept.' })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: owner.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'disclosure-833-source' })
+      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: owner.tokenIdentifier, sourceIdentityId, learningVoidId, revision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now })
+      await ctx.db.insert('learnObjectiveSources', { userId: owner.tokenIdentifier, objectiveId, sourceSnapshotId, coverage: 'strong' })
+      const excerptId = await ctx.db.insert('learnSourceExcerpts', { userId: owner.tokenIdentifier, sourceSnapshotId, locator: 'paragraph:1', excerpt: 'Supported excerpt.', rightsStatus: 'permitted' })
+      const claimId = await ctx.db.insert('sessionContentClaims', { userId: owner.tokenIdentifier, sessionContentId, order: 1, claim: 'Supported claim.', verifierVersion: 'verifier.v1', confidence: 0.9 })
+      await ctx.db.insert('learnClaimSupports', { userId: owner.tokenIdentifier, sessionContentClaimId: claimId, sourceExcerptId: excerptId, sourceSnapshotId, entailment: 'entailed', verifierVersion: 'verifier.v1', confidence: 0.9, conflictStatus: 'clear', evidenceStatus: 'evidence_available' })
+      return { studySessionId }
+    })
+
+    const provider = vi.fn(async () => new Response(JSON.stringify({
+      id: 'disclosure-833-score',
+      model: 'openai/gpt-4o-mini',
+      choices: [{
+        index: 0,
+        finish_reason: 'stop',
+        message: {
+          role: 'assistant',
+          content: JSON.stringify({
+            criterionResults: [{ key: canaries.key, awarded: true }],
+            misconceptionTags: ['evidence_mismatch'],
+          }),
+        },
+      }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    vi.stubGlobal('fetch', provider)
+    vi.stubEnv('OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('CF_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+
+    try {
+      const request = {
+        studySessionId: ids.studySessionId,
+        expectedSessionRevision: 1,
+        expectedContentRevision: 1,
+        expectedPlanRecordRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        response: 'My explanation grounded in evidence.',
+        confidence: 4,
+        idempotencyKey: 'disclosure-833-key',
+      }
+      const asOwner = t.withIdentity(owner)
+      const fresh = await asOwner.action(api.learnV2Mastery.submitMasteryAttempt, request)
+      const replay = await asOwner.action(api.learnV2Mastery.submitMasteryAttempt, request)
+
+      const attempt = await t.run(ctx => ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', owner.tokenIdentifier).eq('idempotencyKey', request.idempotencyKey)).unique())
+      expect(attempt).not.toBeNull()
+      await t.run(ctx => ctx.db.patch(attempt!._id, {
+        feedbackProjectionJson: JSON.stringify({
+          templateVersion: 'learn-adaptive.feedback-templates.v1',
+          taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1',
+          criterionResults: [{ key: canaries.key, label: canaries.rubric, awarded: true, template: 'criterion_met', message: `${canaries.rubric}: criterion met.` }],
+          misconceptionTags: ['evidence_mismatch'],
+          misconceptionFeedback: [{ tag: 'evidence_mismatch', template: 'evidence_insufficient', message: 'The available evidence is not sufficient to score this response.' }],
+        }),
+      }))
+      const legacyProjectionReplay = await asOwner.action(api.learnV2Mastery.submitMasteryAttempt, request)
+
+      for (const payload of [fresh, replay, legacyProjectionReplay]) {
+        assertNoPrivateFields(payload)
+        expect(payload).toMatchObject({
+          status: 'completed',
+          scorePercent: 100,
+          feedback: {
+            criterionResults: [],
+            misconceptionTags: ['evidence_mismatch'],
+            misconceptionFeedback: [{ tag: 'evidence_mismatch', message: expect.any(String) }],
+          },
+        })
+        const serialized = JSON.stringify(payload)
+        expect(serialized).not.toContain(canaries.key)
+        expect(serialized).not.toContain(canaries.rubric)
+      }
+    }
+    finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })

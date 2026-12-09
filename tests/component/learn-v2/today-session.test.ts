@@ -367,10 +367,37 @@ describe('LearnV2TodaySession', () => {
     finally { vi.useRealTimers() }
     expect(submit).toHaveBeenCalledTimes(1)
   })
-  it('announces and displays server feedback and next review', async () => {
+  it('announces and displays server feedback and next review without rendering rubric criterionResults (#833)', async () => {
+    submit.mockReset().mockResolvedValue({
+      status: 'completed',
+      scorePercent: 80,
+      state: 'independent',
+      nextReviewAt: Date.UTC(2026, 8, 24, 13),
+      feedback: {
+        criterionResults: [
+          { key: 'accuracy', label: 'Accuracy rubric description', awarded: true, message: 'Accuracy rubric description: criterion met.' },
+          { key: 'edge', label: 'Hidden boundary criterion', awarded: false, message: 'Hidden boundary criterion: not yet demonstrated.' },
+        ],
+        misconceptionFeedback: [
+          { tag: 'missing_required_step', message: 'A required step is missing from the explanation.' },
+        ],
+      },
+    })
     const wrapper = await mount(); await startSession(wrapper); await reachConfidence(wrapper)
     await wrapper.find('textarea[aria-label="Teach it back"]').setValue('teach'); await wrapper.find('input[value="5"]').setValue(); await wrapper.find('[data-testid="learn-v2-submit"]').trigger('click')
-    await vi.waitFor(() => expect(wrapper.text()).toContain('Score: 80%')); expect(wrapper.text()).toContain('Accuracy: criterion met.'); expect(submit).toHaveBeenCalledWith(expect.objectContaining({ response: 'transfer answer' })); expect(wrapper.find('[data-testid="learn-v2-live"]').attributes('aria-live')).toBe('polite'); await wrapper.find('[data-testid="learn-v2-next-review"]').trigger('click'); expect(wrapper.find('[data-testid="learn-v2-next-review-panel"]').text()).not.toContain('No further review')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('Score: 80%'))
+    const feedbackText = wrapper.get('[data-testid="learn-v2-feedback"]').text()
+    expect(feedbackText).toContain('Score: 80%')
+    expect(feedbackText).toContain('independent')
+    expect(feedbackText).toContain('A required step is missing from the explanation.')
+    expect(feedbackText).not.toContain('Accuracy rubric description')
+    expect(feedbackText).not.toContain('Hidden boundary criterion')
+    expect(feedbackText).not.toContain('criterion met')
+    expect(feedbackText).not.toContain('not yet')
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ response: 'transfer answer' }))
+    expect(wrapper.find('[data-testid="learn-v2-live"]').attributes('aria-live')).toBe('polite')
+    await wrapper.find('[data-testid="learn-v2-next-review"]').trigger('click')
+    expect(wrapper.find('[data-testid="learn-v2-next-review-panel"]').text()).not.toContain('No further review')
   })
 
   it('matches dev while responses are off: a stale query error never hides content that later arrives', async () => {

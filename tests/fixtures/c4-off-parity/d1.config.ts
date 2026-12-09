@@ -60,7 +60,7 @@ export default defineConfig({
           const comparison = [
             'expect(Object.hasOwn(d1ExpectedValues, key)).toBe(true)',
             helper.group === 'C5'
-              ? 'expect(serialized).toEqual(stripReviewed828PinnedRubric(key, d1ExpectedValues[key]))'
+              ? 'expect(serialized).toEqual(adaptReviewedPinnedBaseline(key, d1ExpectedValues[key]))'
               : 'expect(serialized).toEqual(d1ExpectedValues[key])',
             `console.log(${JSON.stringify(D1_COMPARISON_MARKER)} + ${namespacedKey})`,
           ].join('\n  ')
