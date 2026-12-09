@@ -37,8 +37,10 @@ const props = withDefaults(defineProps<{
   practice: ExploratoryPracticeModel
   reflection: string
   reflectionSaved?: boolean
+  reflectionRedacted?: boolean
   allowUndoPreview?: boolean
   busy?: boolean
+  resetEpoch?: number
 }>(), {
   intentEditorOpen: false,
   intentSavedNotice: false,
@@ -47,8 +49,10 @@ const props = withDefaults(defineProps<{
   masteryMeasurementAllowed: false,
   sourceTrayOpen: false,
   reflectionSaved: false,
+  reflectionRedacted: false,
   allowUndoPreview: true,
   busy: false,
+  resetEpoch: 0,
 })
 
 const emit = defineEmits<{
@@ -75,6 +79,7 @@ const pendingFocusRestore = ref<{
   kind: 'strip-promote' | 'strip-undo' | 'tray-promote' | 'tray-undo'
   sourceId: string
   baselineAcceptedCount: number
+  triggerEl: HTMLElement | null
 } | null>(null)
 
 watch(
@@ -107,20 +112,35 @@ function isFocusInsideIntentEditor(): boolean {
   return Boolean(active.closest('[data-testid="void-intent-editor"], [data-testid^="void-intent-editor-"]'))
 }
 
+function shouldRestoreFocusAfterReplacement(triggerEl: HTMLElement | null): boolean {
+  if (typeof document === 'undefined') return false
+  if (isFocusInsideIntentEditor()) return false
+  const active = document.activeElement as HTMLElement | null
+  if (!active || active === document.body || active === document.documentElement || !active.isConnected) {
+    return true
+  }
+  if (triggerEl && (active === triggerEl || triggerEl.contains(active))) {
+    return true
+  }
+  return false
+}
+
 watch(
-  () => [props.candidatePromoted, props.acceptedSourceCount, props.candidateSource?.id ?? null] as const,
-  ([promoted, acceptedCount, currentCandidateId]) => {
+  () => [props.candidatePromoted, props.acceptedSourceCount, props.candidateSource?.id ?? null, props.busy] as const,
+  ([promoted, acceptedCount, currentCandidateId, busy]) => {
     const pending = pendingFocusRestore.value
-    if (!pending) return
+    if (!pending || busy) return
     const targetDisappeared = currentCandidateId !== pending.sourceId
     const isPromotedOrPersisted = promoted || acceptedCount > pending.baselineAcceptedCount || targetDisappeared
     if ((pending.kind === 'strip-promote' || pending.kind === 'tray-promote') && !isPromotedOrPersisted) return
     if ((pending.kind === 'strip-undo' || pending.kind === 'tray-undo') && promoted && !targetDisappeared) return
 
     pendingFocusRestore.value = null
-    if (isFocusInsideIntentEditor()) return
+    if (!shouldRestoreFocusAfterReplacement(pending.triggerEl)) return
+    const capturedResetEpoch = props.resetEpoch
     void nextTick(() => {
-      if (isFocusInsideIntentEditor()) return
+      if (props.resetEpoch !== capturedResetEpoch) return
+      if (!shouldRestoreFocusAfterReplacement(pending.triggerEl)) return
       const root = rootSectionRef.value
       const selectors = targetDisappeared && acceptedCount <= pending.baselineAcceptedCount
         ? ['[data-testid="not-measurable-upload-primary-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
@@ -145,6 +165,14 @@ watch(
 )
 
 watch(
+  () => props.resetEpoch,
+  () => {
+    pendingFocusRestore.value = null
+  },
+  { flush: 'sync' },
+)
+
+watch(
   () => props.busy,
   (busy, prevBusy) => {
     if (prevBusy === true && !busy) {
@@ -153,20 +181,22 @@ watch(
   },
 )
 
-function requestPromoteCandidate(sourceId: string, origin: 'strip' | 'tray') {
+function requestPromoteCandidate(sourceId: string, origin: 'strip' | 'tray', event?: Event) {
   pendingFocusRestore.value = {
     kind: origin === 'strip' ? 'strip-promote' : 'tray-promote',
     sourceId,
     baselineAcceptedCount: props.acceptedSourceCount,
+    triggerEl: (event?.currentTarget as HTMLElement | null) ?? null,
   }
   emit('promote-source', sourceId)
 }
 
-function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
+function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray', event?: Event) {
   pendingFocusRestore.value = {
     kind: origin === 'strip' ? 'strip-undo' : 'tray-undo',
     sourceId,
     baselineAcceptedCount: props.acceptedSourceCount,
+    triggerEl: (event?.currentTarget as HTMLElement | null) ?? null,
   }
   emit('undo-promote-source', sourceId)
 }
@@ -238,7 +268,7 @@ function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
           :disabled="busy"
           :class="EVIDENCE_STRIP_BTN_PRIMARY"
           data-testid="not-measurable-accept-btn"
-          @click="requestPromoteCandidate(candidateSource.id, 'strip')"
+          @click="requestPromoteCandidate(candidateSource.id, 'strip', $event)"
         >
           Accept into study sources
         </button>
@@ -297,7 +327,7 @@ function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
           :disabled="busy"
           :class="EVIDENCE_STRIP_BTN_GHOST"
           data-testid="not-measurable-undo-btn"
-          @click="requestUndoCandidate(candidateSource.id, 'strip')"
+          @click="requestUndoCandidate(candidateSource.id, 'strip', $event)"
         >
           Undo preview
         </button>
@@ -351,7 +381,7 @@ function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
           :disabled="busy"
           :class="EVIDENCE_STRIP_BTN_OUTLINE"
           data-testid="not-measurable-tray-accept-btn"
-          @click="requestPromoteCandidate(candidateSource.id, 'tray')"
+          @click="requestPromoteCandidate(candidateSource.id, 'tray', $event)"
         >
           <Plus class="size-4 shrink-0" aria-hidden="true" />
           <span>Accept into study sources</span>
@@ -384,7 +414,7 @@ function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
           :disabled="busy"
           :class="EVIDENCE_STRIP_BTN_GHOST"
           data-testid="not-measurable-tray-undo-btn"
-          @click="requestUndoCandidate(candidateSource.id, 'tray')"
+          @click="requestUndoCandidate(candidateSource.id, 'tray', $event)"
         >
           Undo
         </button>
@@ -407,11 +437,22 @@ function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
         >
           {{ practice.prompt }}
         </label>
+        <div
+          v-if="reflectionRedacted"
+          role="status"
+          data-testid="not-measurable-reflection-redacted"
+          class="flex min-w-0 items-start gap-2 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-attention)] bg-background px-3.5 py-2.5 text-sm font-medium text-foreground"
+        >
+          <CircleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+          <span class="min-w-0 [overflow-wrap:anywhere]">Your saved exploratory reflection is hidden while an assessment is open. Finish your check to view or edit it.</span>
+        </div>
+
         <textarea
           id="empty-kb-exploratory-response"
           :value="reflection"
+          :disabled="reflectionRedacted"
           :class="EVIDENCE_STRIP_TEXTAREA"
-          :placeholder="practice.placeholder"
+          :placeholder="reflectionRedacted ? 'Hidden while an assessment is open…' : practice.placeholder"
           data-testid="not-measurable-reflection-input"
           @input="emit('update:reflection', ($event.target as HTMLTextAreaElement).value)"
         />
@@ -419,7 +460,7 @@ function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
         <div class="flex min-w-0 flex-wrap items-center gap-2">
           <button
             type="button"
-            :disabled="busy"
+            :disabled="busy || reflectionRedacted"
             :class="EVIDENCE_STRIP_BTN_OUTLINE"
             data-testid="not-measurable-save-reflection-btn"
             @click="emit('save-reflection')"

@@ -44,15 +44,19 @@ const props = withDefaults(defineProps<{
   promotedSourceIds: ReadonlySet<string>
   sourceTrayOpen?: boolean
   masteryMeasurementAllowed?: boolean
+  excerptsRedacted?: boolean
   allowUndoPreview?: boolean
   busy?: boolean
+  resetEpoch?: number
 }>(), {
   intentEditorOpen: false,
   intentSavedNotice: false,
   sourceTrayOpen: false,
   masteryMeasurementAllowed: true,
+  excerptsRedacted: false,
   allowUndoPreview: true,
   busy: false,
+  resetEpoch: 0,
 })
 
 const emit = defineEmits<{
@@ -147,10 +151,23 @@ function findElementByTestId(root: HTMLElement | null, testId: string): HTMLElem
 }
 
 function hasAuthoritativeT0Source(sourceId: string): boolean {
+  const source = sourcesById.value.get(sourceId)
+  if (source?.hasEntailmentVerifiedT0Block === false) {
+    return false
+  }
   if (props.authoritativeT0SourceIds) {
     return props.authoritativeT0SourceIds.has(sourceId)
   }
-  return sourcesById.value.get(sourceId)?.tier === 'T0' && !props.promotedSourceIds.has(sourceId)
+  return source?.tier === 'T0' && !props.promotedSourceIds.has(sourceId)
+}
+
+function hasVerifiedT0BlockForSource(sourceId: string): boolean {
+  if (!hasAuthoritativeT0Source(sourceId)) return false
+  return sourcesById.value.get(sourceId)?.hasEntailmentVerifiedT0Block === true
+}
+
+function isExcerptRedacted(sourceId: string): boolean {
+  return Boolean(props.excerptsRedacted || sourcesById.value.get(sourceId)?.excerptRedacted)
 }
 
 function isFocusInsideIntentEditor(): boolean {
@@ -161,10 +178,10 @@ function isFocusInsideIntentEditor(): boolean {
 }
 
 watch(
-  () => [props.sources, props.promotedSourceIds] as const,
-  () => {
+  () => [props.sources, props.promotedSourceIds, props.busy] as const,
+  ([, , busy]) => {
     const pending = pendingFocusRestore.value
-    if (!pending) return
+    if (!pending || busy) return
     const sourceStillPresent = sourcesById.value.has(pending.sourceId)
     const promotedNow = isBlockPromoted(pending.sourceId)
     if (sourceStillPresent) {
@@ -174,7 +191,9 @@ watch(
 
     pendingFocusRestore.value = null
     if (isFocusInsideIntentEditor()) return
+    const capturedResetEpoch = props.resetEpoch
     void nextTick(() => {
+      if (props.resetEpoch !== capturedResetEpoch) return
       if (isFocusInsideIntentEditor()) return
       const root = rootSectionRef.value
       const testIds = !sourceStillPresent
@@ -200,6 +219,14 @@ watch(
       inspectSourcesBtnRef.value?.focus()
     })
   },
+)
+
+watch(
+  () => props.resetEpoch,
+  () => {
+    pendingFocusRestore.value = null
+  },
+  { flush: 'sync' },
 )
 
 watch(
@@ -421,6 +448,17 @@ function isValidT2(block: T2TeachingBlock): boolean {
       </div>
     </div>
 
+    <!-- Open-assessment excerpt redaction notice -->
+    <div
+      v-if="excerptsRedacted"
+      role="status"
+      data-testid="provenance-assessment-redacted-notice"
+      class="flex min-w-0 items-start gap-2 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-attention)] bg-card px-3.5 py-2.5 text-sm font-medium text-foreground"
+    >
+      <CircleAlert class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+      <span class="min-w-0 [overflow-wrap:anywhere]">Study excerpts are hidden while an assessment is open. Finish your check to view source passages again.</span>
+    </div>
+
     <!-- Editorial Teaching Blocks with Strict Visual & Epistemic Separation -->
     <template v-for="block in blocks" :key="block.id">
       <!-- T0 Accepted Study Source Block (suppressed per ADR-0007/ADR-0009 if source withdrawn or downgraded) -->
@@ -461,7 +499,14 @@ function isValidT2(block: T2TeachingBlock): boolean {
           class="flex min-w-0 flex-col gap-1.5 rounded-r-lg border-l-2 border-l-primary bg-[var(--source-highlight)] px-3.5 py-3"
           :data-testid="`source-quote-${block.id}`"
         >
-          <p class="font-mono text-[13px] font-normal leading-[1.54] text-foreground [overflow-wrap:anywhere]">
+          <p
+            v-if="isExcerptRedacted(block.sourceId)"
+            class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]"
+            :data-testid="`redacted-quote-${block.id}`"
+          >
+            Excerpt hidden while an assessment is open.
+          </p>
+          <p v-else class="font-mono text-[13px] font-normal leading-[1.54] text-foreground [overflow-wrap:anywhere]">
             "{{ block.passage }}"
           </p>
           <div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -528,7 +573,14 @@ function isValidT2(block: T2TeachingBlock): boolean {
           class="flex min-w-0 flex-col gap-1.5 rounded-r-lg border border-border border-l-2 border-l-input bg-card px-3.5 py-3"
           :data-testid="`web-quote-${block.id}`"
         >
-          <p class="font-mono text-[13px] font-normal leading-[1.54] text-foreground [overflow-wrap:anywhere]">
+          <p
+            v-if="isExcerptRedacted(block.sourceId)"
+            class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]"
+            :data-testid="`redacted-quote-${block.id}`"
+          >
+            Excerpt hidden while an assessment is open.
+          </p>
+          <p v-else class="font-mono text-[13px] font-normal leading-[1.54] text-foreground [overflow-wrap:anywhere]">
             "{{ block.passage }}"
           </p>
           <div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -613,7 +665,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
               :class="EVIDENCE_STRIP_CITE_PILL_T0"
               :aria-expanded="isQuoteExpanded(block.id) ? 'true' : 'false'"
               :aria-controls="`promoted-quote-${block.id}`"
-              :aria-label="`${sourcesById.get(block.sourceId)?.citationLabel ?? '[2]'} toggle verified passage`"
+              :aria-label="`${sourcesById.get(block.sourceId)?.citationLabel ?? '[2]'} ${hasVerifiedT0BlockForSource(block.sourceId) ? 'toggle verified passage' : 'toggle fetched excerpt'}`"
               :data-testid="`cite-pill-promoted-${block.id}`"
               @click="toggleQuote(block.id)"
             >{{ sourcesById.get(block.sourceId)?.citationLabel ?? '[2]' }}</button>
@@ -626,7 +678,14 @@ function isValidT2(block: T2TeachingBlock): boolean {
           class="flex min-w-0 flex-col gap-1.5 rounded-r-lg border-l-2 border-l-primary bg-[var(--source-highlight)] px-3.5 py-3"
           :data-testid="`promoted-quote-${block.id}`"
         >
-          <p class="font-mono text-[13px] font-normal leading-[1.54] text-foreground [overflow-wrap:anywhere]">
+          <p
+            v-if="isExcerptRedacted(block.sourceId)"
+            class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]"
+            :data-testid="`redacted-quote-${block.id}`"
+          >
+            Excerpt hidden while an assessment is open.
+          </p>
+          <p v-else class="font-mono text-[13px] font-normal leading-[1.54] text-foreground [overflow-wrap:anywhere]">
             "{{ block.passage }}"
           </p>
           <div class="flex min-w-0 flex-wrap items-center gap-2">

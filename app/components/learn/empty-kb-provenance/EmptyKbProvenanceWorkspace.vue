@@ -40,6 +40,9 @@ const props = withDefaults(defineProps<{
   showDiscoveryPhaseToggle?: boolean
   showRecoveryScenarioToggle?: boolean
   allowUndoPreview?: boolean
+  excerptsRedacted?: boolean
+  reflectionRedacted?: boolean
+  serverMasteryMeasurementAllowed?: boolean
   autoOpenDelayMs?: number
   reducedMotion?: boolean
   startDiscoveryHandler?: (intent: VoidIntentState) => void | Promise<void>
@@ -60,6 +63,9 @@ const props = withDefaults(defineProps<{
   showDiscoveryPhaseToggle: false,
   showRecoveryScenarioToggle: false,
   allowUndoPreview: true,
+  excerptsRedacted: false,
+  reflectionRedacted: false,
+  serverMasteryMeasurementAllowed: undefined,
   reducedMotion: undefined,
 })
 
@@ -89,6 +95,8 @@ const controller = useEmptyKbProvenance({
   initialRecoveryScenario: props.initialRecoveryScenario,
   autoOpenDelayMs: props.autoOpenDelayMs,
   reducedMotion: props.reducedMotion,
+  hasLiveUndoHandler: Boolean(props.undoPromoteSourceHandler),
+  serverMasteryMeasurementAllowed: () => props.serverMasteryMeasurementAllowed,
   onStartDiscovery: async (intent) => {
     emit('start-discovery', intent)
     await props.startDiscoveryHandler?.(intent)
@@ -115,6 +123,10 @@ const controller = useEmptyKbProvenance({
   },
   onUploadFile: () => emit('upload-file'),
   onLinkFolder: () => emit('link-folder'),
+  onStageSynced: (nextStage) => {
+    emit('stage-change', nextStage)
+    focusStageHeadingIfOrphaned()
+  },
 })
 
 const workspaceRootRef = ref<HTMLElement | null>(null)
@@ -124,7 +136,7 @@ const pendingCandidateSource = computed<LessonSourceItem | null>(() => {
   if (unacceptedT1) return unacceptedT1
   if (props.allowUndoPreview) {
     const promotedPreview = controller.effectiveSources.value.find(
-      item => item.tier === 'T0' && item.canUndo && controller.isSourcePromoted(item.id),
+      item => item.tier === 'T0' && item.canUndo && (controller.isSourcePromoted(item.id) || Boolean(props.undoPromoteSourceHandler)),
     )
     if (promotedPreview) return promotedPreview
   }
@@ -132,11 +144,15 @@ const pendingCandidateSource = computed<LessonSourceItem | null>(() => {
 })
 
 const isPendingCandidatePromoted = computed(() =>
-  pendingCandidateSource.value ? controller.isSourcePromoted(pendingCandidateSource.value.id) : false,
+  pendingCandidateSource.value
+    ? (controller.isSourcePromoted(pendingCandidateSource.value.id) || pendingCandidateSource.value.tier === 'T0')
+    : false,
 )
 
 function focusStageHeadingIfOrphaned() {
+  const capturedResetEpoch = controller.workspaceResetEpoch.value
   void nextTick(() => {
+    if (controller.workspaceResetEpoch.value !== capturedResetEpoch) return
     if (typeof document === 'undefined') return
     const active = document.activeElement
     if (active && active !== document.body && workspaceRootRef.value?.contains(active)) {
@@ -150,8 +166,8 @@ function focusStageHeadingIfOrphaned() {
   })
 }
 
-function goToStage(nextStage: EmptyKbWorkspaceStage) {
-  controller.setStage(nextStage)
+function goToStage(nextStage: EmptyKbWorkspaceStage, opts?: { enterFreshDiscovery?: boolean }) {
+  controller.setStage(nextStage, opts)
   emit('stage-change', nextStage)
   focusStageHeadingIfOrphaned()
 }
@@ -183,6 +199,11 @@ defineExpose({
   candidateSourceCount: controller.candidateSourceCount,
   masteryMeasurementAllowed: controller.masteryMeasurementAllowed,
   setStage: goToStage,
+  setRecoveryScenario: (scenario: RecoveryScenario) => {
+    controller.recoveryScenario.value = scenario
+  },
+  syncFromWorkspace: controller.syncFromWorkspace,
+  focusStageHeadingIfOrphaned,
   promoteSourceToT0: controller.promoteSourceToT0,
   undoPromoteSource: controller.undoPromoteSource,
 })
@@ -254,8 +275,10 @@ defineExpose({
       :promoted-source-ids="controller.promotedSourceIds.value"
       :source-tray-open="controller.sourceTrayOpen.value"
       :mastery-measurement-allowed="controller.masteryMeasurementAllowed.value"
+      :excerpts-redacted="excerptsRedacted"
       :allow-undo-preview="allowUndoPreview"
       :busy="controller.actionBusy.value"
+      :reset-epoch="controller.workspaceResetEpoch.value"
       @update:intent-editor-open="controller.setIntentEditorOpen($event)"
       @update:source-tray-open="controller.sourceTrayOpen.value = $event"
       @save-intent="controller.saveIntent($event)"
@@ -277,8 +300,10 @@ defineExpose({
       :practice="practice"
       :reflection="controller.exploratoryReflection.value"
       :reflection-saved="controller.reflectionSaved.value"
+      :reflection-redacted="reflectionRedacted"
       :allow-undo-preview="allowUndoPreview"
       :busy="controller.actionBusy.value"
+      :reset-epoch="controller.workspaceResetEpoch.value"
       @update:intent-editor-open="controller.setIntentEditorOpen($event)"
       @update:source-tray-open="controller.sourceTrayOpen.value = $event"
       @update:reflection="controller.exploratoryReflection.value = $event"
