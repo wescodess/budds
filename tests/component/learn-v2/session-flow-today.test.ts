@@ -1419,7 +1419,10 @@ describe('TodaySession Phase D approved session flow (D14)', () => {
     await flushPromises()
 
     expect(submitAction).toHaveBeenCalledWith(expect.objectContaining({ expectedSessionRevision: 2 }))
-    expect(wrapper.get('[data-testid="learn-v2-feedback"]').exists()).toBe(true)
+    const feedbackCard = wrapper.get('[data-testid="learn-v2-feedback"]')
+    expect(feedbackCard.text()).toContain('Score: 90%')
+    expect(feedbackCard.text()).not.toContain('Core idea')
+    expect(feedbackCard.text()).not.toContain('Clear explanation.')
     wrapper.unmount()
   })
 

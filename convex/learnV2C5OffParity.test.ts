@@ -69,6 +69,27 @@ function stripReviewed828PinnedRubric(key: string, expected: unknown): unknown {
   throw new Error(`Expected pinned baseline ${key} to include assessmentRubricSnapshot`)
 }
 
+// Reviewed #833 keys (Learn Standard #20): pinned dev baseline 427bd0fa included
+// rubric criterion keys/descriptions in `feedback.criterionResults` on mastery replay.
+// Clearing only `feedback.criterionResults` verifies every remaining field matches dev verbatim.
+const reviewed833PinnedKeys = new Set([
+  'feedback.legacy',
+  'feedback.persisted',
+])
+
+function adaptReviewedPinnedBaseline(key: string, expected: unknown): unknown {
+  const after828 = stripReviewed828PinnedRubric(key, expected)
+  if (!reviewed833PinnedKeys.has(key) || !after828 || typeof after828 !== 'object') return after828
+  const record = after828 as Record<string, unknown>
+  if (record.feedback && typeof record.feedback === 'object') {
+    const feedback = record.feedback as Record<string, unknown>
+    if (Array.isArray(feedback.criterionResults) && feedback.criterionResults.length > 0) {
+      return { ...record, feedback: { ...feedback, criterionResults: [] } }
+    }
+  }
+  throw new Error(`Expected pinned baseline ${key} to include non-empty feedback.criterionResults`)
+}
+
 function expectPinned(key: string, value: unknown) {
   const serialized: unknown = JSON.parse(JSON.stringify(value))
   if (import.meta.env.C5_RECORD_DEV === pin) console.log(`C5_DEV_FIXTURE ${JSON.stringify({ key, value: serialized })}`)
@@ -77,7 +98,12 @@ function expectPinned(key: string, value: unknown) {
     if (reviewed828PinnedKeys.has(key)) {
       expect(JSON.stringify(serialized), `${key} must not disclose assessmentRubricSnapshot`).not.toContain('assessmentRubricSnapshot')
     }
-    expect(serialized).toEqual(stripReviewed828PinnedRubric(key, (baseline as Record<string, unknown>)[key]))
+    if (reviewed833PinnedKeys.has(key)) {
+      const feedbackObj = (serialized as { feedback?: { criterionResults?: unknown[] } } | null)?.feedback
+      expect(feedbackObj?.criterionResults, `${key} must not disclose rubric criterionResults`).toEqual([])
+      expect(JSON.stringify(serialized), `${key} must not disclose rubric criterion description`).not.toContain('Apply the rule correctly.')
+    }
+    expect(serialized).toEqual(adaptReviewedPinnedBaseline(key, (baseline as Record<string, unknown>)[key]))
   }
 }
 

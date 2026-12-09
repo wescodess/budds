@@ -43,7 +43,7 @@
     "app/components/learn-v2/MissionWorkspaceShell.vue": 1,
     "app/components/learn-v2/SearchCapacityNotice.vue": 2,
     "app/components/learn-v2/StudyRhythm.vue": 3,
-    "app/components/learn-v2/TodaySession.vue": 11,
+    "app/components/learn-v2/TodaySession.vue": 10,
     "app/components/learn/AudioBlock.vue": 5,
     "app/components/learn/CalendarConnectionCard.vue": 2,
     "app/components/learn/CourseCard.vue": 6,
