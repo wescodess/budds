@@ -3,12 +3,15 @@ import {
   applyLearnModelRouteToGenerateParams,
   buildLearnModelCostTelemetry,
   emitLearnModelCostTelemetry,
+  isObservedLearnModelCompatibleWithRequested,
+  reconstructLearnModelRouteFromDispatchSnapshot,
   resolveLearnBaselineMasteryScorerModel,
   resolveLearnJobProviderModel,
   resolveLearnModelRoute,
   resolveLearnRollbackSafeLegacyModel,
+  snapshotLearnModelRouteForDispatch,
 } from './learn-model-router'
-import type { GenerateParams } from './ai-gateway'
+import { serializeCompletionRequest, type GenerateParams } from './ai-gateway'
 
 describe('server/utils/learn-model-router', () => {
   test('preserves exact legacy passthrough when LEARN_OPEN_WEIGHT_ROUTING_ENABLED is off (#642 parity)', () => {
@@ -375,5 +378,102 @@ describe('server/utils/learn-model-router', () => {
       totalTokens: 150,
       costUsd: 0.0001,
     })
+  })
+
+  test('snapshots and reconstructs wire-affecting R2/R4 dispatch routes deterministically independent of live env overrides (#829)', () => {
+    const baseParams: GenerateParams = {
+      model: 'openai/gpt-4o-mini',
+      temperature: 0,
+      maxAttempts: 1,
+      allowProviderFallbacks: false,
+      requireZeroDataRetention: true,
+      denyProviderDataCollection: true,
+      collectLogPayload: false,
+      skipGatewayCache: true,
+      jsonMode: true,
+      messages: [
+        { role: 'system', content: 'Return JSON only.' },
+        { role: 'user', content: '{"claim":"momentum"}' },
+      ],
+    }
+
+    const scenarios = [
+      resolveLearnModelRoute('R2_session_content', { legacyModel: 'openai/gpt-4o-mini', env: {} }),
+      resolveLearnModelRoute('R2_session_content', { legacyModel: '', enabled: true, env: {} }),
+      resolveLearnModelRoute('R2_session_content', {
+        legacyModel: '',
+        enabled: true,
+        env: { LEARN_MODEL_SLOT_R2_SESSION_CONTENT: 'deepseek/deepseek-v3.2' },
+      }),
+      resolveLearnModelRoute('R2_session_content', {
+        legacyModel: '',
+        enabled: true,
+        env: { LEARN_MODEL_SLOT_R2_SESSION_CONTENT: 'openai/gpt-4o-mini' },
+      }),
+      resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: 'openai/gpt-4o-mini', env: {} }),
+      resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: '', enabled: true, env: {} }),
+      resolveLearnModelRoute('R4_entailment_verifier', {
+        legacyModel: '',
+        enabled: true,
+        env: { LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER: 'qwen/qwen3-32b' },
+      }),
+      resolveLearnModelRoute('R4_entailment_verifier', {
+        legacyModel: '',
+        enabled: true,
+        env: { LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER: 'openai/gpt-4o-mini' },
+      }),
+    ]
+
+    for (const route of scenarios) {
+      const snapshot = snapshotLearnModelRouteForDispatch(route)
+      const reconstructed = reconstructLearnModelRouteFromDispatchSnapshot(snapshot)
+      const originalWire = serializeCompletionRequest(applyLearnModelRouteToGenerateParams(baseParams, route))
+      const reconstructedWire = serializeCompletionRequest(applyLearnModelRouteToGenerateParams(baseParams, reconstructed))
+      expect(reconstructedWire).toBe(originalWire)
+      expect(reconstructed.mode).toBe(route.mode)
+      expect(reconstructed.model).toBe(route.model)
+      expect(reconstructed.maxOutputTokens).toBe(route.maxOutputTokens)
+      expect(reconstructed.gatewayOverrides).toEqual(route.gatewayOverrides)
+    }
+
+    const byoRoute = resolveLearnModelRoute('R2_session_content', {
+      legacyModel: 'openai/gpt-4o-mini',
+      lane: 'lane4_byok',
+      byoModel: 'anthropic/claude-sonnet-4-5',
+      enabled: true,
+      env: {},
+    })
+    expect(() => snapshotLearnModelRouteForDispatch(byoRoute)).toThrow(/cannot be snapshotted/i)
+
+    const r1Route = resolveLearnModelRoute('R1_blueprint', { legacyModel: '', enabled: true, env: {} })
+    expect(() => snapshotLearnModelRouteForDispatch(r1Route)).toThrow(/only supports R2\/R4/i)
+  })
+
+  test('validates observed R4 verifier model identity with approved aliases/date snapshots and fails closed on substitution (#829)', () => {
+    // Exact, case-insensitive, gateway-prefixed, vendor-stripped, dated snapshot, and approved aliases
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'MistralAI/Mistral-Small-2603')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'openrouter/mistralai/mistral-small-2603')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistral-small-2603')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-20260317')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-2026-03-17')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('openai/gpt-4o-mini', 'gpt-4o-mini-2024-07-18')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('anthropic/claude-3.5-haiku', 'anthropic/claude-3-5-haiku-20241022')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('anthropic/claude-3.5-haiku', 'claude-3-5-haiku-20241022')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('qwen/qwen3-235b-a22b-2507', 'qwen/qwen3-235b-a22b-instruct-2507')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('deepseek/deepseek-v3.2', 'deepseek/deepseek-v3-2')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('google/gemini-2.5-flash-preview', 'google/gemini-2.5-flash-preview-05-20')).toBe(true)
+
+    // Fail-closed on substitution, downgrade collision, unapproved suffix/modifier, vendor mismatch, or malformed input
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'openai/gpt-4o-mini')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'qwen/qwen3-32b')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-large-latest')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-mini')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603:free')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'spoofed/mistral-small-2603')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('openai/gpt-4o', 'openai/gpt-4o-mini')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('openai/gpt-4o', 'gpt-4o-mini')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', '')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603\n')).toBe(false)
   })
 })

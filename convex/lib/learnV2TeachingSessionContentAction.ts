@@ -9,9 +9,12 @@ import {
 import {
   applyLearnModelRouteToGenerateParams,
   emitLearnModelCostTelemetry,
+  reconstructLearnModelRouteFromDispatchSnapshot,
   resolveLearnModelRoute,
   resolveLearnRollbackSafeLegacyModel,
+  snapshotLearnModelRouteForDispatch,
 } from '../../server/utils/learn-model-router'
+import type { PhaseDSerializedGenerationInput } from '../learnV2SessionContent'
 import { isLearnOpenWeightRoutingEnabled } from '../../shared/learn-model-routing'
 import {
   LearnFolderEvidenceError,
@@ -38,6 +41,7 @@ type TreatmentProviderInput = {
   providerEnabled: boolean
   model: string | null
   modelRoutingVersion?: string
+  phaseDJson?: string
   objective: { title: string, capability: string, assessmentRubric: LearnV2AssessmentContract }
   sources: Array<{
     alias: string
@@ -187,7 +191,17 @@ export async function runTreatmentSessionContentGeneration(
   })
   if (begun.kind !== 'running') return { status: begun.kind }
 
-  const terminalize = async (reason: string, sessionStatus: 'blocked' | 'generation_failed') => {
+  const terminalize = async (
+    reason: string,
+    sessionStatus: 'blocked' | 'generation_failed',
+    extra?: {
+      reconciliationState?: 'not_required' | 'required'
+      providerRequestDigest?: string
+      verifierRequestDigest?: string
+      candidateDigest?: string
+      verifierModel?: string
+    },
+  ) => {
     await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
       action: 'terminalize',
       ...workArgs,
@@ -195,6 +209,7 @@ export async function runTreatmentSessionContentGeneration(
       expectedRevision: begun.revision,
       reason,
       sessionStatus,
+      ...(extra ?? {}),
     })
   }
 
@@ -214,8 +229,24 @@ export async function runTreatmentSessionContentGeneration(
   catch (error) {
     if (isTeachingUnavailableError(error)) return { status: 'unavailable' }
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnSessionContentInputError || error instanceof LearnBlueprintAuthorityError)) throw error
-    await terminalize('evidence_unavailable', 'blocked')
+    let reason = 'evidence_unavailable'
+    if (error instanceof LearnSessionContentInputError) {
+      const { isBlockingPhaseDFailureReason } = await import('../learnV2SessionContent')
+      if (isBlockingPhaseDFailureReason(error.message)) reason = error.message
+    }
+    await terminalize(reason, 'blocked')
     return { status: 'blocked' }
+  }
+
+  let phaseD: PhaseDSerializedGenerationInput | undefined
+  if (input.phaseDJson) {
+    try {
+      phaseD = JSON.parse(input.phaseDJson) as PhaseDSerializedGenerationInput
+    }
+    catch {
+      await terminalize('stale_brief_input', 'blocked', { reconciliationState: 'not_required' })
+      return { status: 'blocked' }
+    }
   }
 
   const rollbackSafeLegacyModel = resolveLearnRollbackSafeLegacyModel(
@@ -224,13 +255,87 @@ export async function runTreatmentSessionContentGeneration(
     undefined,
     input.modelRoutingVersion,
   )
-  const sessionContentRoute = resolveLearnModelRoute('R2_session_content', {
-    legacyModel: rollbackSafeLegacyModel,
-  })
+  const sessionContentRoute = phaseD?.r2RouteSnapshot
+    ? reconstructLearnModelRouteFromDispatchSnapshot(phaseD.r2RouteSnapshot)
+    : resolveLearnModelRoute('R2_session_content', {
+        legacyModel: rollbackSafeLegacyModel,
+      })
   const providerModel = sessionContentRoute.model.trim()
   if (!input.providerEnabled || !providerModel) {
-    await terminalize('provider_unavailable', 'generation_failed')
+    await terminalize(
+      'provider_unavailable',
+      'generation_failed',
+      phaseD ? { reconciliationState: 'not_required' } : undefined,
+    )
     return { status: 'generation_failed' }
+  }
+
+  if (phaseD) {
+    const { executePhaseDSessionContentPipeline } = await import('../learnV2SessionContent')
+    const outcome = await executePhaseDSessionContentPipeline({
+      tokenIdentifier: args.tokenIdentifier,
+      phaseD,
+      sessionContentRoute,
+      bridge: {
+        leaseUnavailableStatus: 'unavailable',
+        isLeaseUnavailable: isTeachingUnavailableError,
+        markDispatch: async (dispatchArgs) => {
+          const res = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'mark_dispatch',
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            ...dispatchArgs,
+          })
+          return res.kind === 'stale'
+            ? { status: 'stale' as const, reason: res.reason }
+            : { status: 'ok' as const }
+        },
+        recordResponse: async (responseArgs) => {
+          await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'record_response',
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            ...responseArgs,
+          })
+        },
+        markVerifierDispatch: async (verifierArgs) => {
+          const res = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'mark_verifier_dispatch',
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            ...verifierArgs,
+          })
+          return res.kind === 'stale'
+            ? { status: 'stale' as const, reason: res.reason }
+            : { status: 'ok' as const }
+        },
+        commit: async (commitArgs) => {
+          const committed = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'commit',
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            ...commitArgs,
+          })
+          return committed.kind === 'ready'
+            ? { status: 'ready', sessionContentId: committed.sessionContentId }
+            : { status: committed.kind }
+        },
+        terminalize: async (termArgs) => {
+          await terminalize(termArgs.reason, termArgs.sessionStatus, {
+            reconciliationState: termArgs.reconciliationState,
+            ...(termArgs.providerRequestDigest !== undefined ? { providerRequestDigest: termArgs.providerRequestDigest } : {}),
+            ...(termArgs.verifierRequestDigest !== undefined ? { verifierRequestDigest: termArgs.verifierRequestDigest } : {}),
+            ...(termArgs.candidateDigest !== undefined ? { candidateDigest: termArgs.candidateDigest } : {}),
+            ...(termArgs.verifierModel !== undefined ? { verifierModel: termArgs.verifierModel } : {}),
+          })
+        },
+      },
+    })
+    return { status: outcome.status }
   }
 
   const folderSources = input.sources.flatMap(source => source.folderEvidence
@@ -377,7 +482,13 @@ export async function runTreatmentSessionContentGeneration(
       ...workArgs,
       leaseToken: lease.leaseToken,
       expectedRevision: begun.revision,
-      ...(entailmentRoute.mode !== 'legacy_passthrough' ? { verifierModel: entailmentRoute.model, verifierRouted: true } : {}),
+      ...(entailmentRoute.mode !== 'legacy_passthrough'
+        ? {
+            verifierModel: entailmentRoute.model,
+            verifierRouted: true,
+            dispatchRouteSnapshotR4: snapshotLearnModelRouteForDispatch(entailmentRoute),
+          }
+        : {}),
     })
   }
   catch (error) {
@@ -427,6 +538,7 @@ export async function runTreatmentSessionContentGeneration(
       expectedRevision: begun.revision,
       candidateJson: JSON.stringify(raw),
       verifierDecisionsJson: verifier.choices[0]!.message.content,
+      ...(entailmentRoute.mode !== 'legacy_passthrough' ? { verifierObservedModel: verifier.model } : {}),
     })
     return { status: committed.kind }
   }

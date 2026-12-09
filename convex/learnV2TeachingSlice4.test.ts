@@ -27,7 +27,21 @@ import {
 import { LEARN_TEACHING_FIELD_CLASSIFICATION } from './lib/learnV2TeachingFieldClassification'
 import { patchLearnSession, promoteLearnSession } from './lib/learnV2SessionStates'
 import { runTreatmentSessionContentGeneration } from './lib/learnV2TeachingSessionContentAction'
-import { LEARN_V2_MASTERY_LOOP_BLOCKS } from '../shared/learn-v2-session-content'
+import {
+  LEARN_RICH_CONTENT_VERSION,
+  type LearnRichContentBody,
+} from '../shared/learn-rich-content'
+import {
+  LEARN_V2_MASTERY_LOOP_BLOCKS,
+  LEARN_V2_PROSE_COVERAGE_VERSION,
+  LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+  LEARN_V2_SURFACE_REGISTRY,
+  canonicalLearnV2SurfaceText,
+  type LearnV2ComparisonGuideMetadata,
+  type LearnV2FadedPracticeMetadata,
+} from '../shared/learn-v2-session-content'
+import type { LearnTeachingSurfaceRole } from '../shared/learn-v2-formative'
+import { sha256LearnDigest } from '../shared/learn-v2-learner-brief'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
@@ -2443,6 +2457,555 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
       expect(fetchMock).not.toHaveBeenCalled()
       const failedRollbackJob = await t.run(ctx => ctx.db.get(rolledBackJobId))
       expect(failedRollbackJob?.terminalReason).toBe('provider_unavailable')
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  test('carries Phase D context, frozen providerRequestDigest, byte limits, route snapshot, and R4 model identity checks end-to-end through treatment entrypoint and preserves off-mode parity (#829)', async () => {
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+
+    const assessmentRubric = {
+      version: 'learn-v2.assessment.v1' as const,
+      kind: 'bounded_rubric' as const,
+      responseFormat: 'short_text' as const,
+      instructions: 'Compute momentum transfer and explain conservation across the collision boundary.',
+      passingScorePercent: 80 as const,
+      criteria: [
+        { key: 'accuracy', description: 'Applies conservation of linear momentum accurately.', weightPercent: 60 },
+        { key: 'application', description: 'Explains why external net force must vanish.', weightPercent: 40 },
+      ],
+    }
+
+    const buildPhaseDV2Surface = (spec: {
+      role: LearnTeachingSurfaceRole
+      targetObjectiveAlias: string
+      caseAlias: string | null
+      claimOrders: number[]
+      body: LearnRichContentBody
+      comparisonGuide?: LearnV2ComparisonGuideMetadata | null
+      fadedPractice?: LearnV2FadedPracticeMetadata | null
+    }) => {
+      const descriptor = LEARN_V2_SURFACE_REGISTRY[spec.role]
+      const comparisonGuide = spec.comparisonGuide ?? null
+      const fadedPractice = spec.fadedPractice ?? null
+      const canonicalText = canonicalLearnV2SurfaceText(spec.body, comparisonGuide)
+      return {
+        surfaceId: `surface_${spec.role}`,
+        role: spec.role,
+        path: descriptor.path,
+        targetObjectiveId: spec.targetObjectiveAlias,
+        evidenceGroup: descriptor.evidenceGroup,
+        caseRole: descriptor.caseRole,
+        caseAlias: spec.caseAlias,
+        releaseBoundary: descriptor.releaseBoundary,
+        provenanceTier: 'T0_accepted_evidence' as const,
+        provenanceLabel: 'source_checked' as const,
+        claimOrders: spec.claimOrders,
+        body: spec.body,
+        canonicalText,
+        canonicalTextDigest: sha256LearnDigest(canonicalText),
+        ranges: [{
+          startCodeUnit: 0,
+          endCodeUnit: canonicalText.length,
+          kind: 'assertion' as const,
+          claimOrders: spec.claimOrders,
+        }],
+        comparisonGuide,
+        fadedPractice,
+        t1Attribution: null,
+      }
+    }
+
+    const makeBody = (source: string, claimOrders: number[]): LearnRichContentBody => ({
+      version: LEARN_RICH_CONTENT_VERSION,
+      segments: [{ kind: 'markdown', source, claimOrders }],
+    })
+
+    const buildTreatmentV2Candidate = (primaryObjectiveAlias: string, primarySourceAlias: string, tag: string) => {
+      const finalStepSummary = `Divide combined momentum 18 kg m/s by 6 kg total mass to obtain 3 m/s (${tag}).`
+      return {
+        version: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+        proseCoverageVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+        richContentVersion: LEARN_RICH_CONTENT_VERSION,
+        generatorVersion: 'learn-v2.session-content-generator.v2',
+        purpose: 'first_lesson' as const,
+        workload: 'standard' as const,
+        primaryObjectiveId: primaryObjectiveAlias,
+        retrievalState: { status: 'not_applicable_no_prior_teaching' as const, briefMarker: 'no_prior_target' as const },
+        teachingAvailability: 't0_backed' as const,
+        assessmentEligibility: 'eligible_t0' as const,
+        assessmentRubric,
+        surfaces: [
+          buildPhaseDV2Surface({
+            role: 'prediction_prompt',
+            targetObjectiveAlias: primaryObjectiveAlias,
+            caseAlias: null,
+            claimOrders: [0],
+            body: makeBody(`Predict how total momentum behaves when two carts lock together (${tag}).`, [0]),
+          }),
+          buildPhaseDV2Surface({
+            role: 'prediction_guide',
+            targetObjectiveAlias: primaryObjectiveAlias,
+            caseAlias: null,
+            claimOrders: [1],
+            body: makeBody(`Reference comparison: total momentum before impact equals total momentum after coupling (${tag}).`, [1]),
+            comparisonGuide: {
+              feedbackMode: 'reference_comparison',
+              evaluationStatus: 'not_evaluated',
+              essentialPoints: [`Sum initial momenta before dividing by combined mass (${tag}).`],
+            },
+          }),
+          buildPhaseDV2Surface({
+            role: 'explanation_body',
+            targetObjectiveAlias: primaryObjectiveAlias,
+            caseAlias: null,
+            claimOrders: [0],
+            body: makeBody(`In an isolated collision (${tag}), internal impulses cancel so total momentum remains invariant.`, [0]),
+          }),
+          buildPhaseDV2Surface({
+            role: 'worked_example_body',
+            targetObjectiveAlias: primaryObjectiveAlias,
+            caseAlias: 'case_worked_a',
+            claimOrders: [0],
+            body: makeBody(`Worked Case A (${tag}): A 2 kg trolley at 5 m/s couples with a stationary 3 kg trolley for 2 m/s final velocity.`, [0]),
+          }),
+          buildPhaseDV2Surface({
+            role: 'practice_prompt',
+            targetObjectiveAlias: primaryObjectiveAlias,
+            caseAlias: 'case_practice_p',
+            claimOrders: [0],
+            body: makeBody(`Faded Practice P (${tag}): A 4 kg sled at 4.5 m/s links with a 2 kg resting sled; Step 1 gives 18 kg m/s, Step 2 gives 6 kg. Complete Step 3.`, [0]),
+            fadedPractice: { totalSteps: 3, suppliedStepCount: 2, omittedStepIndexes: [2], finalStepSummary },
+          }),
+          buildPhaseDV2Surface({
+            role: 'practice_guide',
+            targetObjectiveAlias: primaryObjectiveAlias,
+            caseAlias: 'case_practice_p',
+            claimOrders: [1],
+            body: makeBody(`Practice Guide (${tag}): Confirm Step 3. ${finalStepSummary}`, [1]),
+            comparisonGuide: {
+              feedbackMode: 'reference_comparison',
+              evaluationStatus: 'not_evaluated',
+              essentialPoints: [finalStepSummary],
+            },
+            fadedPractice: { totalSteps: 3, suppliedStepCount: 2, omittedStepIndexes: [2], finalStepSummary },
+          }),
+          buildPhaseDV2Surface({
+            role: 'independent_application_prompt',
+            targetObjectiveAlias: primaryObjectiveAlias,
+            caseAlias: 'case_app_b',
+            claimOrders: [0],
+            body: makeBody(`Independent Application B (${tag}): A 500 kg pod drifting at 1.6 m/s latches onto a 300 kg satellite at rest. Compute coupled speed and boundary condition.`, [0]),
+          }),
+          buildPhaseDV2Surface({
+            role: 'teach_back_prompt',
+            targetObjectiveAlias: primaryObjectiveAlias,
+            caseAlias: null,
+            claimOrders: [0],
+            body: makeBody(`Teach-back (${tag}): Summarize when momentum conservation fails across a system boundary.`, [0]),
+          }),
+          buildPhaseDV2Surface({
+            role: 'teach_back_guide',
+            targetObjectiveAlias: primaryObjectiveAlias,
+            caseAlias: null,
+            claimOrders: [1],
+            body: makeBody(`Teach-back reference (${tag}): Momentum changes only when an unbalanced external net force acts.`, [1]),
+            comparisonGuide: {
+              feedbackMode: 'reference_comparison',
+              evaluationStatus: 'not_evaluated',
+              essentialPoints: [`External unbalanced net force breaks system momentum conservation (${tag}).`],
+            },
+          }),
+        ],
+        claims: [
+          {
+            order: 0,
+            claim: `Total linear momentum stays conserved in an isolated system when net external force is zero (${tag}).`,
+            provenanceTier: 'T0_accepted_evidence' as const,
+            evidenceGroup: 'primary' as const,
+            targetObjectiveId: primaryObjectiveAlias,
+            supportSourceSnapshotIds: [primarySourceAlias],
+            t1Attribution: null,
+          },
+          {
+            order: 1,
+            claim: `Sum initial momenta before dividing by combined mass (${tag}).`,
+            provenanceTier: 'T0_accepted_evidence' as const,
+            evidenceGroup: 'primary' as const,
+            targetObjectiveId: primaryObjectiveAlias,
+            supportSourceSnapshotIds: [primarySourceAlias],
+            t1Attribution: null,
+          },
+        ],
+        remediationManifest: null,
+      }
+    }
+
+    const buildPassingV2VerifierJson = (rawBody: string) => {
+      const wire = JSON.parse(rawBody) as { messages: Array<{ role: string, content: string }> }
+      const userPayload = JSON.parse(wire.messages[1]!.content) as {
+        surfaceManifestDigest: string
+        entailmentPairs: Array<{ claimOrder: number, sourceAlias: string, excerptAlias: string, excerptDigest: string }>
+        surfaces: Array<{ surfaceId: string, role: string, canonicalTextDigest: string }>
+      }
+      return JSON.stringify({
+        version: LEARN_V2_PROSE_COVERAGE_VERSION,
+        surfaceManifestDigest: userPayload.surfaceManifestDigest,
+        entailmentDecisions: userPayload.entailmentPairs.map(pair => ({
+          claimOrder: pair.claimOrder,
+          sourceAlias: pair.sourceAlias,
+          excerptAlias: pair.excerptAlias,
+          excerptDigest: pair.excerptDigest,
+          decision: 'entailed',
+          verifierVersion: 'learn-v2.entailment.v2',
+          confidence: 0.96,
+        })),
+        surfaceVerdicts: userPayload.surfaces.map(surface => ({
+          surfaceId: surface.surfaceId,
+          role: surface.role,
+          canonicalTextDigest: surface.canonicalTextDigest,
+          decision: 'pass',
+          tierPolicyCompliant: true,
+          verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+          confidence: 0.95,
+          reasonCodes: [],
+        })),
+        retrievalTargetVerdict: null,
+        remediationChangeVerdict: null,
+      })
+    }
+
+    const seedQueuedPhaseDTreatmentJob = async (suffix: string) => {
+      const stampA = refFor(treatmentEpochA)
+      const t = convexTest(schema, modules)
+      await setupUser(t, LEARNER, treatmentEpochA)
+      const ids = await t.run(async (ctx) => {
+        const folderId = await ctx.db.insert('folders', { userId: LEARNER.tokenIdentifier, name: `PhaseD Treat Folder ${suffix}`, documentCount: 0 })
+        const voidId = await ctx.db.insert('learningVoids', {
+          userId: LEARNER.tokenIdentifier, folderId, title: `PhaseD Treat Void ${suffix}`, status: 'scheduled',
+          revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+        const bpRootId = await ctx.db.insert('learnBlueprints', { userId: LEARNER.tokenIdentifier, learningVoidId: voidId, revision: 1, createdAt: BASE_NOW })
+        const bpId = await ctx.db.insert('learnBlueprintRevisions', {
+          userId: LEARNER.tokenIdentifier, blueprintId: bpRootId, learningVoidId: voidId, revision: 1, recordRevision: 1,
+          status: 'accepted', teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+        const milestoneId = await ctx.db.insert('learnMilestones', {
+          userId: LEARNER.tokenIdentifier,
+          blueprintRevisionId: bpId,
+          order: 0,
+          title: 'Momentum Milestone',
+        })
+        const objId = await ctx.db.insert('learnObjectives', {
+          userId: LEARNER.tokenIdentifier,
+          blueprintRevisionId: bpId,
+          milestoneId,
+          order: 0,
+          title: 'Conservation of Linear Momentum',
+          capability: 'Compute post-collision velocities in isolated collisions using total momentum conservation.',
+          estimatedMinutes: 30,
+          depth: 'working',
+          coverage: 'strong',
+          assessmentContract: assessmentRubric,
+        })
+        const identityId = await ctx.db.insert('learnSourceIdentities', {
+          userId: LEARNER.tokenIdentifier,
+          learningVoidId: voidId,
+          origin: 'user_url',
+          externalKey: `phase-d-treat-src-${suffix}`,
+          publicLocator: `https://example.edu/momentum-${suffix}`,
+          title: 'Momentum Notes',
+        })
+        const snapshotId = await ctx.db.insert('learnSourceSnapshots', {
+          userId: LEARNER.tokenIdentifier,
+          learningVoidId: voidId,
+          blueprintRevisionId: bpId,
+          sourceIdentityId: identityId,
+          revision: 1,
+          recordRevision: 1,
+          status: 'user_accepted',
+          effectiveStatus: 'user_accepted',
+          conflictStatus: 'clear',
+          rightsStatus: 'permitted',
+          createdAt: BASE_NOW,
+        })
+        await ctx.db.insert('learnObjectiveSources', {
+          userId: LEARNER.tokenIdentifier,
+          objectiveId: objId,
+          sourceSnapshotId: snapshotId,
+          coverage: 'strong',
+        })
+        await ctx.db.insert('learnSourceExcerpts', {
+          userId: LEARNER.tokenIdentifier,
+          sourceSnapshotId: snapshotId,
+          locator: 'page:1',
+          rightsStatus: 'permitted',
+          excerpt: 'Total linear momentum remains conserved in an isolated system when net external force is zero. Sum initial momenta before dividing by combined mass.',
+        })
+        const spId = await ctx.db.insert('studyPlans', { userId: LEARNER.tokenIdentifier, learningVoidId: voidId, revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW })
+        const planRevId = await ctx.db.insert('studyPlanRevisions', {
+          userId: LEARNER.tokenIdentifier, studyPlanId: spId, learningVoidId: voidId, blueprintRevisionId: bpId,
+          blueprintRecordRevision: 1, revision: 1, recordRevision: 1, status: 'accepted', timezone: 'UTC',
+          teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+        await ctx.db.patch(spId, { activeRevisionId: planRevId })
+        await ctx.db.patch(voidId, { activeBlueprintRevisionId: bpId })
+        await ctx.db.insert('learnAssessmentCatalogs', {
+          userId: LEARNER.tokenIdentifier,
+          storageVersion: 'learn-v2.measurement-storage.v1',
+          catalogRevision: 1,
+          historyCompleteness: 'prospective_complete',
+          historyBasisVersion: 'learn-v2.history-basis.v1',
+          historyCoverageWatermark: `wm-treat-${suffix}`,
+          instrumentationEpoch: 'epoch-2026-treat-829',
+          measurementCapability: { enabled: false },
+          createdAt: BASE_NOW - 10_000,
+        })
+        const sessionId = await ctx.db.insert('studySessions', {
+          userId: LEARNER.tokenIdentifier, studyPlanRevisionId: planRevId, primaryObjectiveId: objId,
+          status: 'planned', revision: 1, scheduledStartAt: BASE_NOW + 60_000, scheduledEndAt: BASE_NOW + 1_860_000,
+          timezone: 'UTC', teachingExecutionRef: stampA,
+        })
+        const jobId = await ctx.db.insert('learnJobs', {
+          userId: LEARNER.tokenIdentifier, learningVoidId: voidId, blueprintRevisionId: bpId,
+          studyPlanRevisionId: planRevId, studySessionId: sessionId, type: 'session_content_generation',
+          status: 'queued', revision: 1, idempotencyKey: `phase-d-treat-job-${suffix}`,
+          inputDigest: `sha256:queued-${suffix}`, expectedVoidRevision: 1,
+          expectedBlueprintRecordRevision: 1, expectedSessionRevision: 1, attempts: 0,
+          dispatchSupportingSourceSnapshotIds: [snapshotId],
+          providerEnabled: true, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+        return { jobId, sessionId, snapshotId }
+      })
+      return { t, ids, stampA }
+    }
+
+    useMockRegistry([treatmentEpochA])
+    registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    try {
+      // 1. End-to-end queued -> published Phase D treatment execution with mid-flight R2/R4 env mutation + R4 dated alias
+      const happy = await seedQueuedPhaseDTreatmentJob('happy-829')
+      fetchMock
+        .mockImplementationOnce(async (_url, init) => {
+          vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', 'deepseek/deepseek-v3.2')
+          const wire = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }
+          const payload = JSON.parse(wire.messages[1]!.content) as {
+            brief: { goal: { primaryObjective: { alias: string } } }
+            primarySources: Array<{ alias: string }>
+          }
+          return new Response(JSON.stringify({
+            id: 'treat-phased-gen-829',
+            model: 'mistralai/mistral-small-2603',
+            choices: [{
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: JSON.stringify(buildTreatmentV2Candidate(
+                  payload.brief.goal.primaryObjective.alias,
+                  payload.primarySources[0]!.alias,
+                  'treat829',
+                )),
+              },
+              finish_reason: 'stop',
+            }],
+            usage: { prompt_tokens: 400, completion_tokens: 800, total_tokens: 1200, cost: 0.0005 },
+          }), { status: 200 })
+        })
+        .mockImplementationOnce(async (_url, init) => {
+          vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', 'openai/gpt-4o-mini')
+          return new Response(JSON.stringify({
+            id: 'treat-phased-ver-829',
+            model: 'mistralai/mistral-small-2603-20260317',
+            choices: [{
+              index: 0,
+              message: { role: 'assistant', content: buildPassingV2VerifierJson(String(init?.body)) },
+              finish_reason: 'stop',
+            }],
+            usage: { prompt_tokens: 250, completion_tokens: 150, total_tokens: 400, cost: 0.0002 },
+          }), { status: 200 })
+        })
+
+      const happyRes = await happy.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: happy.ids.jobId,
+        expectedRevision: 1,
+      })
+      const happyJob = (await happy.t.run(ctx => ctx.db.get(happy.ids.jobId)))!
+      expect({ res: happyRes, terminalReason: happyJob.terminalReason }).toEqual({ res: { status: 'ready' }, terminalReason: undefined })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(happyJob.status).toBe('succeeded')
+      expect(happyJob.providerRequestDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
+      expect(happyJob.verifierRequestDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
+      expect(happyJob.providerRequestBytes).toBeGreaterThan(0)
+      expect(happyJob.providerMaxRequestBytes).toBeGreaterThan(0)
+      expect(happyJob.providerMaxResponseBytes).toBeGreaterThan(0)
+      expect(happyJob.providerTimeoutMs).toBeGreaterThan(0)
+      expect(happyJob.dispatchRouteSnapshot?.r2).toMatchObject({
+        mode: 'open_weight_default',
+        slot: 'R2_session_content',
+        model: 'mistralai/mistral-small-2603',
+      })
+      expect(happyJob.dispatchRouteSnapshot?.r4).toMatchObject({
+        mode: 'open_weight_default',
+        slot: 'R4_entailment_verifier',
+        model: 'mistralai/mistral-small-2603',
+      })
+      expect(happyJob.verifierModel).toBe('mistralai/mistral-small-2603')
+      expect(happyJob.verifierObservedModel).toBe('mistralai/mistral-small-2603-20260317')
+
+      const happyContent = await happy.t.run(ctx => ctx.db.query('sessionContent').collect())
+      expect(happyContent).toHaveLength(1)
+      expect(happyContent[0]?.contentVersion).toBe(LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION)
+      expect(happyContent[0]?.teachingExecutionRef).toEqual(happy.stampA)
+      expect(happyContent[0]?.modelRoutingVersion).toBe('learn-model-routing.v1')
+
+      // 2. Unexpected R4 verifier model substitution in Phase D treatment path fails closed
+      vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+      vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+      fetchMock.mockReset()
+      const subst = await seedQueuedPhaseDTreatmentJob('subst-829')
+      fetchMock
+        .mockImplementationOnce(async (_url, init) => {
+          const wire = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }
+          const payload = JSON.parse(wire.messages[1]!.content) as {
+            brief: { goal: { primaryObjective: { alias: string } } }
+            primarySources: Array<{ alias: string }>
+          }
+          return new Response(JSON.stringify({
+            id: 'treat-phased-subst-gen-829',
+            model: 'mistralai/mistral-small-2603',
+            choices: [{
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: JSON.stringify(buildTreatmentV2Candidate(
+                  payload.brief.goal.primaryObjective.alias,
+                  payload.primarySources[0]!.alias,
+                  'treatsubst829',
+                )),
+              },
+              finish_reason: 'stop',
+            }],
+          }), { status: 200 })
+        })
+        .mockImplementationOnce(async (_url, init) => new Response(JSON.stringify({
+          id: 'treat-phased-subst-ver-829',
+          model: 'openai/gpt-4o-mini',
+          choices: [{
+            index: 0,
+            message: { role: 'assistant', content: buildPassingV2VerifierJson(String(init?.body)) },
+            finish_reason: 'stop',
+          }],
+        }), { status: 200 }))
+
+      const substRes = await subst.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: subst.ids.jobId,
+        expectedRevision: 1,
+      })
+      expect(substRes).toEqual({ status: 'generation_failed' })
+      const substJob = (await subst.t.run(ctx => ctx.db.get(subst.ids.jobId)))!
+      expect(substJob.status).toBe('failed')
+      expect(substJob.terminalReason).toBe('prose_coverage_unverified')
+      expect(substJob.verifierModel).toBe('mistralai/mistral-small-2603')
+      expect(substJob.verifierObservedModel).toBeUndefined()
+      expect(await subst.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+
+      // 2b. Routed v1 treatment R4 verifier unexpected model substitution also fails closed
+      registryControl.controls = { phaseDAdmission: false, phaseDCanvasAdmission: false }
+      fetchMock.mockReset()
+      const v1Subst = await seedQueuedPhaseDTreatmentJob('v1-subst-829')
+      const v1CandidatePayload = {
+        version: 'learn-v2.session-content.v1',
+        generatorVersion: 'treatment-v1-subst-test',
+        assessmentRubric,
+        blocks: LEARN_V2_MASTERY_LOOP_BLOCKS.map((kind, order) => ({
+          order,
+          kind,
+          content: `${kind} grounded text`,
+          claimOrders: [0],
+        })),
+        claims: [{ order: 0, claim: 'Total linear momentum remains conserved.', supportSourceSnapshotIds: ['source-001'] }],
+      }
+      const v1ExcerptId = (await v1Subst.t.run(ctx => ctx.db.query('learnSourceExcerpts').first()))!._id
+      fetchMock
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          id: 'treat-v1-subst-gen-829',
+          model: 'mistralai/mistral-small-2603',
+          choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(v1CandidatePayload) }, finish_reason: 'stop' }],
+        }), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          id: 'treat-v1-subst-ver-829',
+          model: 'openai/gpt-4o-mini',
+          choices: [{
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                version: 'learn-v2.entailment.v2',
+                decisions: [{
+                  claimOrder: 0,
+                  sourceSnapshotId: String(v1Subst.ids.snapshotId),
+                  sourceExcerptId: String(v1ExcerptId),
+                  decision: 'entailed',
+                  verifierVersion: 'learn-v2.entailment.v2',
+                  confidence: 0.96,
+                }],
+              }),
+            },
+            finish_reason: 'stop',
+          }],
+        }), { status: 200 }))
+
+      const v1SubstRes = await v1Subst.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: v1Subst.ids.jobId,
+        expectedRevision: 1,
+      })
+      expect(v1SubstRes).toEqual({ status: 'generation_failed' })
+      const v1SubstJob = (await v1Subst.t.run(ctx => ctx.db.get(v1Subst.ids.jobId)))!
+      expect(v1SubstJob.status).toBe('failed')
+      expect(v1SubstJob.terminalReason).toBe('entailment_verification_failed')
+      expect(v1SubstJob.verifierModel).toBe('mistralai/mistral-small-2603')
+      expect(v1SubstJob.verifierObservedModel).toBeUndefined()
+      expect(await v1Subst.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+
+      // 3. Off-mode parity when APPROVED_LEARN_TEACHING_EPOCHS is empty: returns unavailable/null with zero writes or provider calls
+      resetRegistry()
+      fetchMock.mockReset()
+      const offSeed = await seedQueuedPhaseDTreatmentJob('off-829')
+      expect(await offSeed.t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: offSeed.ids.jobId,
+        leaseToken: 'unused-lease',
+        expectedRevision: 1,
+      })).toBeNull()
+      expect(await offSeed.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'lease',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: offSeed.ids.jobId,
+        expectedRevision: 1,
+      })).toEqual({ kind: 'unavailable' })
+      expect(await offSeed.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: offSeed.ids.jobId,
+        expectedRevision: 1,
+      })).toEqual({ status: 'unavailable' })
+      expect(fetchMock).not.toHaveBeenCalled()
+      const untouchedJob = (await offSeed.t.run(ctx => ctx.db.get(offSeed.ids.jobId)))!
+      expect(untouchedJob.status).toBe('queued')
+      expect(untouchedJob.revision).toBe(1)
     }
     finally {
       fetchMock.mockRestore()

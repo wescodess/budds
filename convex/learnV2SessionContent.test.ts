@@ -855,4 +855,76 @@ describe('Learn V2 session-content publication contract', () => {
       verifierRouted: true,
     })).rejects.toThrow(/Session-content verifier routing rolled back/)
   })
+
+  test('routed legacy v1 R4 verifier accepts approved dated alias preserving requested verifierModel and fails closed on model substitution (#829)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+
+    const candidatePayload = {
+      ...candidate(),
+      claims: [{ order: 0, claim: 'The source supports this fact.', supportSourceSnapshotIds: ['source-001'] }],
+    }
+
+    // 1. Approved alias passes and records requested verifierModel separately from verifierObservedModel
+    const aliasSeed = await seedGenerationGraph()
+    await aliasSeed.t.run(ctx => ctx.db.patch(aliasSeed.graph.jobId, { providerEnabled: true, providerModel: undefined }))
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'v1-alias-gen',
+        model: 'mistralai/mistral-small-2603',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'v1-alias-ver',
+        model: 'mistralai/mistral-small-2603-20260317',
+        choices: [{ index: 0, message: { role: 'assistant', content: verifierDecisionsJson(aliasSeed.graph.snapshotId, aliasSeed.graph.excerptId) }, finish_reason: 'stop' }],
+      }), { status: 200 }))
+
+    try {
+      const aliasRes = await aliasSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: aliasSeed.graph.jobId,
+        expectedRevision: 1,
+      })
+      expect(aliasRes).toMatchObject({ status: 'ready' })
+      const aliasJob = await aliasSeed.t.run(ctx => ctx.db.get(aliasSeed.graph.jobId))
+      expect(aliasJob?.verifierModel).toBe('mistralai/mistral-small-2603')
+      expect(aliasJob?.verifierObservedModel).toBe('mistralai/mistral-small-2603-20260317')
+
+      // 2. Unexpected model substitution fails closed and leaves zero sessionContent published
+      const substSeed = await seedGenerationGraph()
+      await substSeed.t.run(ctx => ctx.db.patch(substSeed.graph.jobId, { providerEnabled: true, providerModel: undefined }))
+      fetchMock
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          id: 'v1-subst-gen',
+          model: 'mistralai/mistral-small-2603',
+          choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+        }), { status: 200 }))
+        .mockResolvedValueOnce(new Response(JSON.stringify({
+          id: 'v1-subst-ver',
+          model: 'openai/gpt-4o-mini',
+          choices: [{ index: 0, message: { role: 'assistant', content: verifierDecisionsJson(substSeed.graph.snapshotId, substSeed.graph.excerptId) }, finish_reason: 'stop' }],
+        }), { status: 200 }))
+
+      const substRes = await substSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: substSeed.graph.jobId,
+        expectedRevision: 1,
+      })
+      expect(substRes).toEqual({ status: 'generation_failed' })
+      const substJob = await substSeed.t.run(ctx => ctx.db.get(substSeed.graph.jobId))
+      expect(substJob?.status).toBe('failed')
+      expect(substJob?.terminalReason).toBe('entailment_verification_failed')
+      expect(substJob?.verifierModel).toBe('mistralai/mistral-small-2603')
+      expect(substJob?.verifierObservedModel).toBeUndefined()
+      const substPublished = await substSeed.t.run(ctx => ctx.db.query('sessionContent').collect())
+      expect(substPublished).toHaveLength(0)
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
 })

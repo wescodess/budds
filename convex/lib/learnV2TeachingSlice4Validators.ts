@@ -127,6 +127,35 @@ export const calendarConnectionDocValidator = v.object({
   })),
 })
 
+export const learnDispatchSlotRouteSnapshotValidator = v.object({
+  routingVersion: v.literal('learn-model-routing.v1'),
+  mode: v.union(v.literal('legacy_passthrough'), v.literal('open_weight_default')),
+  slot: v.union(v.literal('R2_session_content'), v.literal('R4_entailment_verifier')),
+  lane: v.union(
+    v.literal('lane1_open_default'),
+    v.literal('lane2_local_bridge'),
+    v.literal('lane3_remote_mcp'),
+    v.literal('lane4_byok'),
+  ),
+  model: v.string(),
+  maxOutputTokens: v.union(v.number(), v.null()),
+  providerOrder: v.optional(v.array(v.string())),
+  allowProviderFallbacks: v.optional(v.boolean()),
+  denyProviderDataCollection: v.optional(v.boolean()),
+  requireZeroDataRetention: v.optional(v.boolean()),
+  collectLogPayload: v.optional(v.boolean()),
+  reasoningEnabled: v.optional(v.boolean()),
+  maxPricePer1M: v.optional(v.object({
+    prompt: v.number(),
+    completion: v.number(),
+  })),
+})
+
+export const learnDispatchRouteSnapshotValidator = v.object({
+  r2: v.optional(learnDispatchSlotRouteSnapshotValidator),
+  r4: v.optional(learnDispatchSlotRouteSnapshotValidator),
+})
+
 export const treatmentSessionContentInputValidator = v.union(
   v.null(),
   v.object({ kind: v.literal('validated_item') }),
@@ -135,6 +164,7 @@ export const treatmentSessionContentInputValidator = v.union(
     providerEnabled: v.boolean(),
     model: v.union(v.string(), v.null()),
     modelRoutingVersion: v.optional(v.string()),
+    phaseDJson: v.optional(v.string()),
     objective: v.object({
       title: v.string(),
       capability: v.string(),
@@ -330,6 +360,7 @@ export const projectSessionOutcomeValidator = v.union(
 export const treatmentSessionContentTransitionResultValidator = v.union(
   v.object({ kind: v.literal('unavailable') }),
   v.object({ kind: v.literal('skipped') }),
+  v.object({ kind: v.literal('stale'), reason: v.literal('stale_brief_input') }),
   v.object({ kind: v.literal('blocked'), revision: v.optional(v.number()) }),
   v.object({ kind: v.literal('leased'), leaseToken: v.string(), revision: v.number() }),
   v.object({ kind: v.literal('running'), revision: v.number() }),

@@ -172,6 +172,137 @@ export const LEARN_SLOT_ENV_OVERRIDE_KEYS: Readonly<Record<LearnModelSlot, strin
   R6_interactive_lab: 'LEARN_MODEL_SLOT_R6_INTERACTIVE_LAB',
 })
 
+export type LearnDispatchPinnedSlot = 'R2_session_content' | 'R4_entailment_verifier'
+
+export interface LearnDispatchSlotRouteSnapshot {
+  readonly routingVersion: typeof LEARN_MODEL_ROUTING_VERSION
+  readonly mode: 'legacy_passthrough' | 'open_weight_default'
+  readonly slot: LearnDispatchPinnedSlot
+  readonly lane: LearnInferenceLane
+  readonly model: string
+  readonly maxOutputTokens: number | null
+  readonly providerOrder?: string[]
+  readonly allowProviderFallbacks?: boolean
+  readonly denyProviderDataCollection?: boolean
+  readonly requireZeroDataRetention?: boolean
+  readonly collectLogPayload?: boolean
+  readonly reasoningEnabled?: boolean
+  readonly maxPricePer1M?: {
+    readonly prompt: number
+    readonly completion: number
+  }
+}
+
+export interface LearnPhaseDDispatchRouteSnapshot {
+  readonly r2?: LearnDispatchSlotRouteSnapshot
+  readonly r4?: LearnDispatchSlotRouteSnapshot
+}
+
+/**
+ * Approved canonical vendor/slug aliases that upstream providers or OpenRouter
+ * may report in `response.model` for a requested Learn router model.
+ * Kept strictly explicit so weaker/smaller sibling variants (e.g. `gpt-4o-mini`
+ * when `gpt-4o` was requested) or unrelated models always fail closed.
+ */
+export const LEARN_MODEL_OBSERVED_ALIASES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  'anthropic/claude-3.5-haiku': Object.freeze(['anthropic/claude-3-5-haiku']),
+  'anthropic/claude-sonnet-4-5': Object.freeze([
+    'anthropic/claude-sonnet-4.5',
+    'anthropic/claude-4.5-sonnet',
+    'anthropic/claude-4-5-sonnet',
+  ]),
+  'deepseek/deepseek-v3.2': Object.freeze(['deepseek/deepseek-v3-2']),
+  'deepseek/deepseek-chat-v3-0324': Object.freeze(['deepseek/deepseek-v3-0324']),
+  'qwen/qwen3-235b-a22b-2507': Object.freeze(['qwen/qwen3-235b-a22b-instruct-2507']),
+  'mistralai/mistral-large-latest': Object.freeze([
+    'mistralai/mistral-large',
+    'mistralai/mistral-large-2411',
+    'mistralai/mistral-large-2512',
+  ]),
+})
+
+const STRICT_OBSERVED_MODEL_ASCII_RE = /^[\x20-\x7e]{1,200}$/
+const STRICT_DATE_SNAPSHOT_SUFFIX_RE = /^(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{2})$/
+
+function stripGatewayModelPrefix(normalized: string): string {
+  return normalized.startsWith('openrouter/') ? normalized.slice('openrouter/'.length) : normalized
+}
+
+function splitVendorAndSlug(model: string): { vendor: string | null, slug: string } {
+  const slashIndex = model.indexOf('/')
+  if (slashIndex <= 0 || slashIndex === model.length - 1) {
+    return { vendor: null, slug: model }
+  }
+  return {
+    vendor: model.slice(0, slashIndex),
+    slug: model.slice(slashIndex + 1),
+  }
+}
+
+function matchesSlugOrDateSnapshot(observedSlug: string, candidateSlug: string): boolean {
+  if (observedSlug === candidateSlug) return true
+  if (!observedSlug.startsWith(`${candidateSlug}-`)) return false
+  const suffix = observedSlug.slice(candidateSlug.length + 1)
+  return STRICT_DATE_SNAPSHOT_SUFFIX_RE.test(suffix)
+}
+
+/**
+ * Validates that a provider-reported `observedModel` matches the frozen
+ * `requestedModel` (allowing case normalization, optional `openrouter/` gateway
+ * prefix, upstream vendor-prefix omission, explicit approved aliases, and
+ * strict calendar date snapshot suffixes such as `-20260317` or `-2024-07-18`).
+ * Fails closed on cross-vendor mismatches, variant downgrades (e.g. `gpt-4o` ->
+ * `gpt-4o-mini`), unapproved suffixes, or unrelated model substitutions.
+ */
+export function isObservedLearnModelCompatibleWithRequested(
+  requestedModel: string,
+  observedModel: string,
+): boolean {
+  if (typeof requestedModel !== 'string' || typeof observedModel !== 'string') return false
+  if (
+    !STRICT_OBSERVED_MODEL_ASCII_RE.test(requestedModel)
+    || !STRICT_OBSERVED_MODEL_ASCII_RE.test(observedModel)
+  ) {
+    return false
+  }
+  const reqTrimmed = requestedModel.trim()
+  const obsTrimmed = observedModel.trim()
+  if (!reqTrimmed || !obsTrimmed) {
+    return false
+  }
+  const reqCanonical = stripGatewayModelPrefix(reqTrimmed.toLowerCase())
+  const obsCanonical = stripGatewayModelPrefix(obsTrimmed.toLowerCase())
+  if (!reqCanonical || !obsCanonical) return false
+
+  const reqParts = splitVendorAndSlug(reqCanonical)
+  const obsParts = splitVendorAndSlug(obsCanonical)
+
+  if (reqParts.vendor !== null) {
+    if (obsParts.vendor !== null && obsParts.vendor !== reqParts.vendor) {
+      return false
+    }
+  }
+  else if (obsParts.vendor !== null) {
+    return false
+  }
+
+  const aliasEntries = LEARN_MODEL_OBSERVED_ALIASES[reqCanonical] ?? []
+  const candidateSlugs = new Set<string>([reqParts.slug])
+  for (const alias of aliasEntries) {
+    const aliasParts = splitVendorAndSlug(alias.toLowerCase())
+    if (reqParts.vendor === null || aliasParts.vendor === reqParts.vendor || aliasParts.vendor === null) {
+      candidateSlugs.add(aliasParts.slug)
+    }
+  }
+
+  for (const candidateSlug of candidateSlugs) {
+    if (matchesSlugOrDateSnapshot(obsParts.slug, candidateSlug)) {
+      return true
+    }
+  }
+  return false
+}
+
 export function isLearnModelSlot(value: string): value is LearnModelSlot {
   return (LEARN_MODEL_SLOTS as readonly string[]).includes(value)
 }

@@ -4378,4 +4378,209 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       expect(JSON.stringify(payload)).not.toContain('passingScorePercent')
     }
   })
+
+  test('Phase D pins R2/R4 dispatch route snapshot so mid-flight slot env mutations commit cleanly while new dispatches use live overrides (#829)', async () => {
+    phaseDControl.generateCompletionMock.mockReset()
+    const seeded = await seedPhaseDGraph()
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+    await seeded.t.run(ctx => ctx.db.patch(seeded.graph.jobId, { providerModel: undefined }))
+
+    phaseDControl.generateCompletionMock
+      .mockImplementationOnce(async (params) => {
+        // Mutate R2 slot override mid-flight while R2 call is executing!
+        vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', 'deepseek/deepseek-v3.2')
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse(
+          'gen-midflight-pin-829',
+          'mistralai/mistral-small-2603',
+          JSON.stringify(makeStandardV2Candidate({
+            purpose: 'first_lesson',
+            workload: 'standard',
+            primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+            primarySourceAlias: payload.primarySources[0]!.alias,
+            retrievalStatus: 'not_applicable_no_prior_teaching',
+            variantTag: 'midflightpin829',
+          })),
+        )
+      })
+      .mockImplementationOnce(async (verifierParams) => {
+        // Mutate R4 slot override AND flip routing flag mid-flight while R4 call is executing!
+        vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', 'openai/gpt-4o-mini')
+        vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+        return makeCompletionResponse(
+          'ver-midflight-pin-829',
+          'mistralai/mistral-small-2603',
+          buildPassingVerifierContentFromRequest(verifierParams),
+        )
+      })
+
+    const res = await seeded.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: seeded.graph.jobId,
+      expectedRevision: 1,
+    })
+
+    expect(res).toMatchObject({ status: 'ready' })
+    const completedJob = (await seeded.t.run(ctx => ctx.db.get(seeded.graph.jobId)))!
+    expect(completedJob.status).toBe('succeeded')
+    expect(completedJob.reconciliationState).toBe('not_required')
+    expect(completedJob.terminalReason).toBeUndefined()
+    expect(completedJob.dispatchRouteSnapshot?.r2).toMatchObject({
+      mode: 'open_weight_default',
+      slot: 'R2_session_content',
+      model: 'mistralai/mistral-small-2603',
+      providerOrder: ['Mistral'],
+      reasoningEnabled: false,
+      maxOutputTokens: 4096,
+    })
+    expect(completedJob.dispatchRouteSnapshot?.r4).toMatchObject({
+      mode: 'open_weight_default',
+      slot: 'R4_entailment_verifier',
+      model: 'mistralai/mistral-small-2603',
+      providerOrder: ['Mistral'],
+      reasoningEnabled: false,
+      maxOutputTokens: 16384,
+      requireZeroDataRetention: true,
+    })
+
+    // Newly authorized dispatch picks up the live env overrides cleanly
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', 'deepseek/deepseek-v3.2')
+    vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', 'qwen/qwen3-32b')
+    phaseDControl.generateCompletionMock.mockReset()
+    const freshSeed = await seedPhaseDGraph()
+    await freshSeed.t.run(ctx => ctx.db.patch(freshSeed.graph.jobId, { providerModel: undefined }))
+
+    phaseDControl.generateCompletionMock
+      .mockImplementationOnce(async (params) => {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse(
+          'gen-new-dispatch-829',
+          'deepseek/deepseek-v3.2',
+          JSON.stringify(makeStandardV2Candidate({
+            purpose: 'first_lesson',
+            workload: 'standard',
+            primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+            primarySourceAlias: payload.primarySources[0]!.alias,
+            retrievalStatus: 'not_applicable_no_prior_teaching',
+            variantTag: 'newdispatch829',
+          })),
+        )
+      })
+      .mockImplementationOnce(async (verifierParams) => makeCompletionResponse(
+        'ver-new-dispatch-829',
+        'qwen/qwen3-32b',
+        buildPassingVerifierContentFromRequest(verifierParams),
+      ))
+
+    const freshRes = await freshSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: freshSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(freshRes).toMatchObject({ status: 'ready' })
+    expect(phaseDControl.generateCompletionMock.mock.calls[0]![0]!.model).toBe('deepseek/deepseek-v3.2')
+    expect(phaseDControl.generateCompletionMock.mock.calls[1]![0]!.model).toBe('qwen/qwen3-32b')
+  })
+
+  test('Phase D validates observed R4 verifier model identity: accepts approved alias preserving requested verifierModel and fails closed on substitution (#829)', async () => {
+    phaseDControl.generateCompletionMock.mockReset()
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+
+    // 1. Approved dated snapshot alias commits cleanly and preserves requested verifierModel separately from verifierObservedModel
+    const aliasSeed = await seedPhaseDGraph()
+    await aliasSeed.t.run(ctx => ctx.db.patch(aliasSeed.graph.jobId, { providerModel: undefined }))
+    phaseDControl.generateCompletionMock
+      .mockImplementationOnce(async (params) => {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse(
+          'gen-alias-829',
+          'mistralai/mistral-small-2603',
+          JSON.stringify(makeStandardV2Candidate({
+            purpose: 'first_lesson',
+            workload: 'standard',
+            primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+            primarySourceAlias: payload.primarySources[0]!.alias,
+            retrievalStatus: 'not_applicable_no_prior_teaching',
+            variantTag: 'veralias829',
+          })),
+        )
+      })
+      .mockImplementationOnce(async (verifierParams) => makeCompletionResponse(
+        'ver-alias-829',
+        'mistralai/mistral-small-2603-20260317',
+        buildPassingVerifierContentFromRequest(verifierParams),
+      ))
+
+    const aliasRes = await aliasSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: aliasSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(aliasRes).toMatchObject({ status: 'ready' })
+    const aliasJob = (await aliasSeed.t.run(ctx => ctx.db.get(aliasSeed.graph.jobId)))!
+    expect(aliasJob.status).toBe('succeeded')
+    expect(aliasJob.verifierModel).toBe('mistralai/mistral-small-2603')
+    expect(aliasJob.verifierObservedModel).toBe('mistralai/mistral-small-2603-20260317')
+
+    // 2. Unexpected model substitution fails closed and blocks publication without overwriting requested verifierModel
+    phaseDControl.generateCompletionMock.mockReset()
+    const substSeed = await seedPhaseDGraph()
+    await substSeed.t.run(ctx => ctx.db.patch(substSeed.graph.jobId, { providerModel: undefined }))
+    phaseDControl.generateCompletionMock
+      .mockImplementationOnce(async (params) => {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse(
+          'gen-subst-829',
+          'mistralai/mistral-small-2603',
+          JSON.stringify(makeStandardV2Candidate({
+            purpose: 'first_lesson',
+            workload: 'standard',
+            primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+            primarySourceAlias: payload.primarySources[0]!.alias,
+            retrievalStatus: 'not_applicable_no_prior_teaching',
+            variantTag: 'versubst829',
+          })),
+        )
+      })
+      .mockImplementationOnce(async (verifierParams) => makeCompletionResponse(
+        'ver-subst-829',
+        'openai/gpt-4o-mini',
+        buildPassingVerifierContentFromRequest(verifierParams),
+      ))
+
+    const substRes = await substSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: substSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(substRes).toEqual({ status: 'generation_failed' })
+    const substJob = (await substSeed.t.run(ctx => ctx.db.get(substSeed.graph.jobId)))!
+    expect(substJob.status).toBe('failed')
+    expect(substJob.terminalReason).toBe('prose_coverage_unverified')
+    expect(substJob.verifierModel).toBe('mistralai/mistral-small-2603')
+    expect(substJob.verifierObservedModel).toBeUndefined()
+    const substPublished = await substSeed.t.run(ctx => ctx.db.query('sessionContent').collect())
+    expect(substPublished).toHaveLength(0)
+  })
 })

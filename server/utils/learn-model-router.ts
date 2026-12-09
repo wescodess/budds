@@ -8,8 +8,11 @@ import {
   isApprovedBaselineMasteryScorerModel,
   isLearnInferenceLane,
   isLearnOpenWeightRoutingEnabled,
+  isObservedLearnModelCompatibleWithRequested,
   isReasoningCapableLearnModel,
   isServerLockedLearnSlot,
+  type LearnDispatchPinnedSlot,
+  type LearnDispatchSlotRouteSnapshot,
   type LearnInferenceLane,
   type LearnModelSlot,
   type LearnModelSlotPolicy,
@@ -276,6 +279,137 @@ export function applyLearnModelRouteToGenerateParams(
     ...(restBaseParams.max_tokens === undefined && route.maxOutputTokens !== null
       ? { max_tokens: route.maxOutputTokens }
       : {}),
+  }
+}
+
+export { isObservedLearnModelCompatibleWithRequested }
+
+/**
+ * Captures the wire-affecting fields of a resolved R2/R4 Learn model route at
+ * dispatch time so commit & reconciliation reconstruct the exact serialized
+ * request digest without re-reading mutable live slot env vars (#829).
+ */
+export function snapshotLearnModelRouteForDispatch(
+  route: ResolvedLearnModelRoute,
+): LearnDispatchSlotRouteSnapshot {
+  if (route.mode === 'byo_override') {
+    throw new Error(`BYO model override for slot ${route.slot} cannot be snapshotted for server dispatch`)
+  }
+  if (route.slot !== 'R2_session_content' && route.slot !== 'R4_entailment_verifier') {
+    throw new Error(`Dispatch route snapshot only supports R2/R4 slots, received ${route.slot}`)
+  }
+  const slot: LearnDispatchPinnedSlot = route.slot
+  const model = route.model.trim()
+  if (route.mode === 'legacy_passthrough') {
+    return {
+      routingVersion: route.routingVersion,
+      mode: 'legacy_passthrough',
+      slot,
+      lane: route.lane,
+      model,
+      maxOutputTokens: null,
+    }
+  }
+  const overrides = route.gatewayOverrides
+  return {
+    routingVersion: route.routingVersion,
+    mode: 'open_weight_default',
+    slot,
+    lane: route.lane,
+    model,
+    maxOutputTokens: route.maxOutputTokens,
+    ...(overrides.providerOrder && overrides.providerOrder.length > 0
+      ? { providerOrder: [...overrides.providerOrder] }
+      : {}),
+    ...(overrides.allowProviderFallbacks !== undefined
+      ? { allowProviderFallbacks: overrides.allowProviderFallbacks }
+      : {}),
+    ...(overrides.denyProviderDataCollection !== undefined
+      ? { denyProviderDataCollection: overrides.denyProviderDataCollection }
+      : {}),
+    ...(overrides.requireZeroDataRetention !== undefined
+      ? { requireZeroDataRetention: overrides.requireZeroDataRetention }
+      : {}),
+    ...(overrides.collectLogPayload !== undefined
+      ? { collectLogPayload: overrides.collectLogPayload }
+      : {}),
+    ...(overrides.reasoning !== undefined
+      ? { reasoningEnabled: overrides.reasoning.enabled }
+      : {}),
+    ...(overrides.maxPrice !== undefined
+      ? {
+          maxPricePer1M: {
+            prompt: overrides.maxPrice.prompt,
+            completion: overrides.maxPrice.completion,
+          },
+        }
+      : {}),
+  }
+}
+
+/**
+ * Reconstructs a `ResolvedLearnModelRoute` deterministically from a persisted
+ * dispatch route snapshot without consulting live environment variables (#829).
+ */
+export function reconstructLearnModelRouteFromDispatchSnapshot(
+  snapshot: LearnDispatchSlotRouteSnapshot,
+): ResolvedLearnModelRoute {
+  const policy = getLearnModelSlotPolicy(snapshot.slot)
+  if (snapshot.mode === 'legacy_passthrough') {
+    return {
+      routingVersion: snapshot.routingVersion,
+      mode: 'legacy_passthrough',
+      slot: snapshot.slot,
+      lane: snapshot.lane,
+      authority: policy.authority,
+      model: snapshot.model,
+      guardModel: null,
+      fallbackModel: null,
+      maxOutputTokens: null,
+      byoOverrideRejected: false,
+      gatewayOverrides: {},
+    }
+  }
+  const gatewayOverrides: LearnModelGatewayOverrides = {
+    ...(snapshot.providerOrder && snapshot.providerOrder.length > 0
+      ? { providerOrder: [...snapshot.providerOrder] }
+      : {}),
+    ...(snapshot.allowProviderFallbacks !== undefined
+      ? { allowProviderFallbacks: snapshot.allowProviderFallbacks }
+      : {}),
+    ...(snapshot.denyProviderDataCollection !== undefined
+      ? { denyProviderDataCollection: snapshot.denyProviderDataCollection }
+      : {}),
+    ...(snapshot.requireZeroDataRetention !== undefined
+      ? { requireZeroDataRetention: snapshot.requireZeroDataRetention }
+      : {}),
+    ...(snapshot.collectLogPayload !== undefined
+      ? { collectLogPayload: snapshot.collectLogPayload }
+      : {}),
+    ...(snapshot.reasoningEnabled !== undefined
+      ? { reasoning: { enabled: snapshot.reasoningEnabled } }
+      : {}),
+    ...(snapshot.maxPricePer1M !== undefined
+      ? {
+          maxPrice: {
+            prompt: snapshot.maxPricePer1M.prompt,
+            completion: snapshot.maxPricePer1M.completion,
+          },
+        }
+      : {}),
+  }
+  return {
+    routingVersion: snapshot.routingVersion,
+    mode: 'open_weight_default',
+    slot: snapshot.slot,
+    lane: snapshot.lane,
+    authority: policy.authority,
+    model: snapshot.model,
+    guardModel: policy.guardModel ?? null,
+    fallbackModel: policy.fallbackModel,
+    maxOutputTokens: snapshot.maxOutputTokens,
+    byoOverrideRejected: false,
+    gatewayOverrides,
   }
 }
 
