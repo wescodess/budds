@@ -38,8 +38,8 @@ import { hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { addCalendarDays, deriveMastery, LEARN_V2_MASTERY_SCORER_VERSION, LEARN_V2_MASTERY_THRESHOLD, masteryAttemptTime, scoreCriteria, deriveEligibleMeasurementMastery, localDateAt } from '../shared/learn-v2-mastery'
 import { representativeNextAction } from '../shared/learn-adaptive-completion'
 import { buildBaselineMasteryScoringPayload, buildBaselineMasteryScoringRequest, parseBaselineMasteryScoringResponse, scorerCanonicalJson } from '../server/utils/learn-v2-mastery-scorer'
-import { resolveLearnBaselineMasteryScorerModel, resolveLearnJobProviderModel } from '../server/utils/learn-model-router'
-import { isApprovedBaselineMasteryScorerModel, isLearnOpenWeightRoutingEnabled, isOpenWeightLearnModel } from '../shared/learn-model-routing'
+import { requiresApprovedBaselineMasteryScorer, resolveLearnBaselineMasteryScorerModel, resolveLearnJobProviderModel } from '../server/utils/learn-model-router'
+import { isApprovedBaselineMasteryScorerModel, isLearnOpenWeightRoutingEnabled } from '../shared/learn-model-routing'
 import { executeOpenWeightMasteryScoringCascade, isOpenWeightR5ScorerEnabled } from '../server/utils/learn-open-weight-scorer'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { matchesLegacyFingerprint, privacyDigest } from './lib/learnV2ResponsePrivacy'
@@ -734,7 +734,7 @@ async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: 
     ...(LEARN_MEASUREMENT_CAPABILITIES.responses ? { placementId: `mastery-followup:${input.attemptId}` } : {}), ...teachingPatch })
   if (kind === 'retained_review' && input.testOnly) return await resolveLearnRetainedShell(ctx, input.userId, sessionId, input.attemptId)
   const inputDigest = await digest({ attemptId: String(input.attemptId), planRevisionId: String(plan._id), sessionId: String(sessionId), objectiveId: String(input.scope.objective._id), sourceIds: input.sourceIds.map(String).sort() })
-  const jobId = await ctx.db.insert('learnJobs', { userId: input.userId, learningVoidId: input.scope.voidRow._id, blueprintRevisionId: input.scope.blueprint._id, studyPlanRevisionId: plan._id, studySessionId: sessionId, type: FOLLOW_UP_JOB_TYPE, status: 'queued', revision: 1, idempotencyKey: `mastery-followup:${input.attemptId}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: input.scope.voidRow.revision, expectedBlueprintRecordRevision: input.scope.blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: input.sourceIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: isLearnOpenWeightRoutingEnabled() ? resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL) : process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim(), providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: input.now, updatedAt: input.now, ...teachingPatch })
+  const jobId = await ctx.db.insert('learnJobs', { userId: input.userId, learningVoidId: input.scope.voidRow._id, blueprintRevisionId: input.scope.blueprint._id, studyPlanRevisionId: plan._id, studySessionId: sessionId, type: FOLLOW_UP_JOB_TYPE, status: 'queued', revision: 1, idempotencyKey: `mastery-followup:${input.attemptId}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: input.scope.voidRow.revision, expectedBlueprintRecordRevision: input.scope.blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: input.sourceIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: isLearnOpenWeightRoutingEnabled() ? resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL) : (process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined), providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: input.now, updatedAt: input.now, ...teachingPatch })
   await ctx.scheduler.runAfter(
     0,
     input.teachingRef
@@ -789,7 +789,7 @@ async function schedulePhaseDFollowUpContentGeneration(
     providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
     providerModel: isLearnOpenWeightRoutingEnabled()
       ? resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL)
-      : process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim(),
+      : (process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined),
     providerPolicyVersion: 'learn-v2.session-content-provider.v1',
     createdAt: input.now,
     updatedAt: input.now,
@@ -1058,7 +1058,7 @@ export const beginMasteryScoring = internalMutation({
         ? scope.content.providerModel
         : resolveLearnBaselineMasteryScorerModel(scope.content.providerModel)
       const shouldPatchRetryModel = !isOpenWeightR5ScorerEnabled()
-        && (isLearnOpenWeightRoutingEnabled() || isOpenWeightLearnModel(scope.content.providerModel ?? ''))
+        && requiresApprovedBaselineMasteryScorer(scope.content.providerModel)
       await ctx.db.patch(existing._id, { ...await masteryScoringLedger(args, args.adaptiveAdmission), requestFingerprint: fingerprints.digest, ...(shouldPatchRetryModel ? { providerModel: retryScoringProviderModel } : {}), status: 'leased', leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', terminalReason: undefined, revision: existing.revision + 1, updatedAt: now })
       if (adaptiveActivity) {
         await ctx.db.patch(adaptiveActivity._id, { status: 'scoring', scoringJobId: existing._id, submittedResponse: args.response, reconciliationReason: undefined, recoveryFeedback: undefined, updatedAt: now })
@@ -1384,7 +1384,7 @@ export const getMasteryScoringInput = internalQuery({
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
     const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
     const requireApprovedBaseline = !isOpenWeightR5ScorerEnabled()
-      && (isLearnOpenWeightRoutingEnabled() || isOpenWeightLearnModel(scope.content.providerModel ?? ''))
+      && requiresApprovedBaselineMasteryScorer(scope.content.providerModel)
     let scorerModel = isOpenWeightR5ScorerEnabled()
       ? scope.content.providerModel
       : resolveLearnBaselineMasteryScorerModel(scope.content.providerModel)
@@ -1520,6 +1520,11 @@ if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnFolderEv
           admission: providerAdmissionMetadata('provider_dispatch', 'retryAfterMs' in io ? io.retryAfterMs : undefined) }
       }
     }
+    const useOpenWeightR5AtDispatch = isOpenWeightR5ScorerEnabled()
+    if (!useOpenWeightR5AtDispatch && requiresApprovedBaselineMasteryScorer(input.model) && !isApprovedBaselineMasteryScorerModel(input.model)) {
+      await ctx.runMutation(internal.learnV2Mastery.finishMasteryScoringFailure, { tokenIdentifier, jobId, leaseToken, outcome: 'not_dispatched' })
+      throw new Error('Mastery scorer is unavailable')
+    }
     try {
       const dispatch = await ctx.runMutation(internal.learnV2Mastery.markMasteryScoringDispatched, { tokenIdentifier, jobId, leaseToken, ...(adaptiveAdmission ? { adaptiveAdmission } : {}) })
       if (adaptiveAdmission && dispatch?.kind !== 'allowed') {
@@ -1553,6 +1558,9 @@ if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnFolderEv
         result = { criterionResults: cascade.criterionResults, misconceptionTags: cascade.misconceptionTags }
       }
       else {
+        if (useOpenWeightR5AtDispatch || (requiresApprovedBaselineMasteryScorer(input.model) && !isApprovedBaselineMasteryScorerModel(input.model))) {
+          throw Object.assign(new Error('Mastery scorer is unavailable'), { statusCode: 503, aiGatewayFailureKind: 'not_dispatched' as const })
+        }
         const completion = await generateCompletion({ ...buildBaselineMasteryScoringRequest(input.model, providerPayloadJson, AbortSignal.timeout(ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs)), strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses })
         providerResponseId = completion.id
         result = parseBaselineMasteryScoringResponse(completion.choices[0]!.message.content)
@@ -2702,7 +2710,7 @@ export async function beginTreatmentMasteryScoringInTx(
         ? scope.content.providerModel
         : resolveLearnBaselineMasteryScorerModel(scope.content.providerModel)
       const shouldPatchTreatmentRetryModel = !isOpenWeightR5ScorerEnabled()
-        && (isLearnOpenWeightRoutingEnabled() || isOpenWeightLearnModel(scope.content.providerModel ?? ''))
+        && requiresApprovedBaselineMasteryScorer(scope.content.providerModel)
       await ctx.db.patch(existing._id, { ...await masteryScoringLedger(args), requestFingerprint: fingerprints.digest, ...(shouldPatchTreatmentRetryModel ? { providerModel: retryTreatmentScoringModel } : {}), status: 'leased', leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', terminalReason: undefined, revision: existing.revision + 1, updatedAt: now })
       return { kind: 'acquired' as const, jobId: existing._id, leaseToken }
     }
@@ -2768,7 +2776,7 @@ export async function getTreatmentMasteryScoringInputInTx(
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
     const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
     const requireApprovedTreatmentBaseline = !isOpenWeightR5ScorerEnabled()
-      && (isLearnOpenWeightRoutingEnabled() || isOpenWeightLearnModel(scope.content.providerModel ?? ''))
+      && requiresApprovedBaselineMasteryScorer(scope.content.providerModel)
     const scorerModel = isOpenWeightR5ScorerEnabled()
       ? scope.content.providerModel
       : (requireApprovedTreatmentBaseline

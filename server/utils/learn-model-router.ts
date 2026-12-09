@@ -330,21 +330,42 @@ export function resolveLearnJobProviderModel(
  *   an explicit baseline scorer (`LEARN_V2_MASTERY_MODEL` / `LEARN_V2_SESSION_CONTENT_MODEL`),
  *   failing closed (`undefined`) if none is configured or if it is an open-weight model.
  */
+/**
+ * Returns true when compatibility baseline mastery scoring must enforce the
+ * approved proprietary scorer allowlist (`LEARN_BASELINE_PROPRIETARY_SCORER_MODELS`):
+ * - Always when `LEARN_OPEN_WEIGHT_ROUTING_ENABLED` is enabled.
+ * - After emergency rollback (`LEARN_OPEN_WEIGHT_ROUTING_ENABLED=false`) when
+ *   `contentProviderModel` is an open-weight model that is NOT explicitly
+ *   configured as the active legacy `LEARN_V2_MASTERY_MODEL` /
+ *   `LEARN_V2_SESSION_CONTENT_MODEL` env value (preserving exact #642 off-parity
+ *   for pre-existing legacy open-weight configurations).
+ */
+export function requiresApprovedBaselineMasteryScorer(
+  contentProviderModel: string | null | undefined,
+  env?: Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (isLearnOpenWeightRoutingEnabled(env)) {
+    return true
+  }
+  const trimmedContent = contentProviderModel?.trim() || ''
+  if (!trimmedContent || !isOpenWeightLearnModel(trimmedContent)) {
+    return false
+  }
+  const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)
+  const legacyMastery = source?.LEARN_V2_MASTERY_MODEL?.trim() || ''
+  const legacySessionContent = source?.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || ''
+  return trimmedContent !== legacyMastery && trimmedContent !== legacySessionContent
+}
+
 export function resolveLearnBaselineMasteryScorerModel(
   contentProviderModel: string | null | undefined,
   env?: Readonly<Record<string, string | undefined>>,
 ): string | undefined {
   const trimmedContent = contentProviderModel?.trim() || ''
-  const routingEnabled = isLearnOpenWeightRoutingEnabled(env)
-  if (!routingEnabled) {
-    if (!trimmedContent) {
-      return undefined
-    }
-    if (!isOpenWeightLearnModel(trimmedContent)) {
-      return contentProviderModel ?? undefined
-    }
+  if (!requiresApprovedBaselineMasteryScorer(contentProviderModel, env)) {
+    return trimmedContent ? (contentProviderModel ?? undefined) : undefined
   }
-  else if (trimmedContent && isApprovedBaselineMasteryScorerModel(trimmedContent)) {
+  if (trimmedContent && isApprovedBaselineMasteryScorerModel(trimmedContent)) {
     return trimmedContent
   }
   const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)

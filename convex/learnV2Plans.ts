@@ -512,7 +512,7 @@ async function scheduleOrderedSessionContentJobs(
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
       providerModel: isLearnOpenWeightRoutingEnabled()
         ? resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL)
-        : process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim(),
+        : (process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined),
       providerPolicyVersion: 'learn-v2.session-content-provider.v1',
       ...(params.teachingExecutionRef ? { teachingExecutionRef: params.teachingExecutionRef } : {}),
       createdAt: params.now,

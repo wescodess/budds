@@ -5836,10 +5836,12 @@ export const executeSessionContentGeneration = internalAction({
         }
       }
 
-      const rollbackSafeVerifierModel = resolveLearnRollbackSafeLegacyModel(
-        phaseD.verifierModel,
-        process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
-      );
+      const liveLegacyVerifierEnv = process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim()
+        || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+        || "";
+      const rollbackSafeVerifierModel = sessionContentRoute.mode !== "legacy_passthrough" && !isLearnOpenWeightRoutingEnabled()
+        ? liveLegacyVerifierEnv
+        : resolveLearnRollbackSafeLegacyModel(phaseD.verifierModel, liveLegacyVerifierEnv);
       const verifierRoute = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: rollbackSafeVerifierModel });
       if (!verifierRoute.model.trim()) {
         await ctx.runMutation(
@@ -6177,10 +6179,12 @@ export const executeSessionContentGeneration = internalAction({
           };
         }),
       );
-    const rollbackSafeLegacyVerifierModel = resolveLearnRollbackSafeLegacyModel(
-      providerModel,
-      process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
-    );
+    const liveLegacyVerifierEnv = process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim()
+      || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+      || "";
+    const rollbackSafeLegacyVerifierModel = sessionContentRoute.mode !== "legacy_passthrough" && !isLearnOpenWeightRoutingEnabled()
+      ? liveLegacyVerifierEnv
+      : resolveLearnRollbackSafeLegacyModel(providerModel, liveLegacyVerifierEnv);
     const entailmentRoute = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: rollbackSafeLegacyVerifierModel });
     if (!entailmentRoute.model.trim()) {
       await ctx.runMutation(
@@ -6628,7 +6632,7 @@ export const retrySessionContentGeneration = mutation({
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
       providerModel: isLearnOpenWeightRoutingEnabled()
         ? resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
-        : process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim(),
+        : (process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined),
       providerPolicyVersion: "learn-v2.session-content-provider.v1",
       createdAt: now,
       updatedAt: now,
@@ -7978,7 +7982,7 @@ export async function retrySessionContentGenerationInTx(
     providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
     providerModel: isLearnOpenWeightRoutingEnabled()
       ? resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
-      : process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim(),
+      : (process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined),
     providerPolicyVersion: "learn-v2.session-content-provider.v1",
     teachingExecutionRef,
     createdAt: now,

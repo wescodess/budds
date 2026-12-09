@@ -12,6 +12,7 @@ import {
   resolveLearnModelRoute,
   resolveLearnRollbackSafeLegacyModel,
 } from '../../server/utils/learn-model-router'
+import { isLearnOpenWeightRoutingEnabled } from '../../shared/learn-model-routing'
 import {
   LearnFolderEvidenceError,
   retrieveLearnV2FolderEvidence,
@@ -355,10 +356,12 @@ export async function runTreatmentSessionContentGeneration(
     }),
   )
 
-  const rollbackSafeLegacyVerifierModel = resolveLearnRollbackSafeLegacyModel(
-    providerModel,
-    process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
-  )
+  const liveLegacyVerifierEnv = process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim()
+    || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+    || ''
+  const rollbackSafeLegacyVerifierModel = sessionContentRoute.mode !== 'legacy_passthrough' && !isLearnOpenWeightRoutingEnabled()
+    ? liveLegacyVerifierEnv
+    : resolveLearnRollbackSafeLegacyModel(providerModel, liveLegacyVerifierEnv)
   const entailmentRoute = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: rollbackSafeLegacyVerifierModel })
   if (!entailmentRoute.model.trim()) {
     await terminalize('provider_unavailable', 'blocked')

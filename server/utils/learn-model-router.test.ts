@@ -320,6 +320,10 @@ describe('server/utils/learn-model-router', () => {
     // and strict proprietary scorer allowlist when routing is on
     expect(resolveLearnBaselineMasteryScorerModel('openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
     expect(resolveLearnBaselineMasteryScorerModel(' openai/gpt-4o-mini ', {})).toBe(' openai/gpt-4o-mini ')
+    expect(resolveLearnBaselineMasteryScorerModel('meta-llama/llama-3.1-70b-instruct', {
+      LEARN_V2_SESSION_CONTENT_MODEL: 'meta-llama/llama-3.1-70b-instruct',
+    })).toBe('meta-llama/llama-3.1-70b-instruct')
+    expect(resolveLearnBaselineMasteryScorerModel('meta-llama/llama-3.1-70b-instruct', {})).toBeUndefined()
     expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603', {})).toBeUndefined()
     expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603:nitro', {})).toBeUndefined()
     expect(resolveLearnBaselineMasteryScorerModel('mistralai/mistral-small-2603-20260317', {
