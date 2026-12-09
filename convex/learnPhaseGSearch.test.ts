@@ -4789,4 +4789,198 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     })
     expect(denied).toMatchObject({ kind: 'denied', reason: 'provider_profile_corrupt' })
   })
+
+  test('R4a P2+P3: invalidateSharedPublicSourceRights is idempotent on already-prohibited rows and commitDiscoveryDeliveryAuthority refreshes reinstated rights for unchanged hash', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 20, 12, 0, 0)
+    await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
+
+    const { folderlessVoidId, sourceId, unrelatedVoidId, unrelatedSourceId } = await t.run(async (ctx) => {
+      const vid = await ctx.db.insert('phaseGFolderlessVoids', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        title: 'Quantum harmonic oscillator',
+        familiarity: 'Heard the terms',
+        focus: 'Ladder operators',
+        stage: 'lesson',
+        intentRevision: 1,
+        lastDiscoveryIntentRevision: 1,
+        status: 'active',
+        revision: 3,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const sid = await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        folderlessVoidId: vid,
+        sourceKey: 'cand:1111111111111111',
+        publicSourceId: 'cand:1111111111111111',
+        canonicalUrl: 'https://openstax.org/books/quantum-oscillator',
+        intentRevision: 1,
+        tier: 'T0',
+        originalTier: 'T1',
+        title: 'Quantum Oscillator',
+        displayHost: 'openstax.org',
+        publicLocator: 'https://openstax.org/books/quantum-oscillator',
+        attribution: 'OpenStax',
+        license: 'CC BY 4.0',
+        licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        verifiedContentHash: 'sha256:same-hash-p2-p3',
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: 'Initial verified excerpt.',
+        hasEntailmentVerifiedT0Block: true,
+        verifiedTeachingBlockId: 'blk-1',
+        verifiedBlockAt: now,
+        promotedAt: now,
+        revision: 2,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const olderVid = await ctx.db.insert('phaseGFolderlessVoids', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        title: 'Older unrelated Void',
+        familiarity: 'Heard the terms',
+        focus: 'Basics',
+        stage: 'lesson',
+        intentRevision: 1,
+        lastDiscoveryIntentRevision: 1,
+        status: 'active',
+        revision: 7,
+        createdAt: now - 10_000,
+        updatedAt: now - 10_000,
+      })
+      const olderSid = await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        folderlessVoidId: olderVid,
+        sourceKey: 'cand:2222222222222222',
+        publicSourceId: 'cand:2222222222222222',
+        canonicalUrl: 'https://openstax.org/books/quantum-oscillator',
+        intentRevision: 1,
+        tier: 'T1',
+        originalTier: 'T1',
+        title: 'Quantum Oscillator',
+        displayHost: 'openstax.org',
+        publicLocator: 'https://openstax.org/books/quantum-oscillator',
+        attribution: 'OpenStax',
+        rightsStatus: 'prohibited',
+        verifiedContentHash: 'sha256:older-hash',
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: '',
+        hasEntailmentVerifiedT0Block: false,
+        revision: 5,
+        createdAt: now - 10_000,
+        updatedAt: now - 5_000,
+      })
+      return { folderlessVoidId: vid, sourceId: sid, unrelatedVoidId: olderVid, unrelatedSourceId: olderSid }
+    })
+
+    // First invalidation: transitions active T0 row -> prohibited T1, bumps active source & Void revisions,
+    // and leaves already-invalidated older Void + source untouched.
+    const firstInv = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: ['https://openstax.org/books/quantum-oscillator'],
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      nowMs: now + 100,
+    })
+    expect(firstInv).toMatchObject({ kind: 'invalidated', invalidatedOwnerSources: 1 })
+    const afterFirst = await t.run(async ctx => ({
+      voidRow: await ctx.db.get(folderlessVoidId),
+      sourceRow: await ctx.db.get(sourceId),
+      unrelatedVoid: await ctx.db.get(unrelatedVoidId),
+      unrelatedSource: await ctx.db.get(unrelatedSourceId),
+    }))
+    expect(afterFirst.voidRow?.revision).toBe(4)
+    expect(afterFirst.sourceRow).toMatchObject({
+      rightsStatus: 'prohibited',
+      verifiedExcerpt: '',
+      tier: 'T1',
+      hasEntailmentVerifiedT0Block: false,
+      revision: 3,
+    })
+    expect(afterFirst.sourceRow?.promotedAt).toBeUndefined()
+    expect(afterFirst.sourceRow?.verifiedTeachingBlockId).toBeUndefined()
+    expect(afterFirst.sourceRow?.verifiedBlockAt).toBeUndefined()
+    expect(afterFirst.unrelatedVoid?.revision).toBe(7)
+    expect(afterFirst.unrelatedSource?.revision).toBe(5)
+
+    // Second invalidation on same already-prohibited URL: strict no-op (0 owner rows, no revision bumps).
+    const secondInv = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: ['https://openstax.org/books/quantum-oscillator'],
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      nowMs: now + 200,
+    })
+    expect(secondInv).toMatchObject({ kind: 'invalidated', invalidatedOwnerSources: 0 })
+    const afterSecond = await t.run(async ctx => ({
+      voidRow: await ctx.db.get(folderlessVoidId),
+      sourceRow: await ctx.db.get(sourceId),
+    }))
+    expect(afterSecond.voidRow?.revision).toBe(4)
+    expect(afterSecond.sourceRow?.revision).toBe(3)
+
+    // Publisher reinstates rights with unchanged content hash -> commitDiscoveryDeliveryAuthority refreshes
+    // the stale prohibited row in place and bumps folderlessVoid.revision once.
+    const owner = t.withIdentity(OWNER_A)
+    const commitRes = await owner.mutation(commitDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId,
+        expectedVoidRevision: 4,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: 'r4a-p3-reinstate',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: 'https://openstax.org/books/quantum-oscillator',
+            publicLocator: 'https://openstax.org/books/quantum-oscillator',
+            title: 'Quantum Oscillator (Reinstated)',
+            attribution: 'OpenStax',
+            license: 'CC BY 4.0',
+            licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'link_license',
+            verifiedContentHash: 'sha256:same-hash-p2-p3',
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Reinstated verified excerpt.',
+          },
+        ],
+      },
+      nowMs: now + 300,
+    }) as {
+      admitted: boolean
+      folderlessVoidRevision?: number
+      persistedFolderlessSources?: Array<{ sourceId: Id<'phaseGFolderlessSources'>, revision: number }>
+    }
+    expect(commitRes.admitted).toBe(true)
+    expect(commitRes.folderlessVoidRevision).toBe(5)
+    expect(commitRes.persistedFolderlessSources).toHaveLength(1)
+    expect(commitRes.persistedFolderlessSources![0]).toMatchObject({
+      sourceId,
+      revision: 4,
+    })
+
+    const afterReinstate = await t.run(async ctx => ({
+      voidRow: await ctx.db.get(folderlessVoidId),
+      sourceRow: await ctx.db.get(sourceId),
+    }))
+    expect(afterReinstate.voidRow?.revision).toBe(5)
+    expect(afterReinstate.sourceRow).toMatchObject({
+      title: 'Quantum Oscillator (Reinstated)',
+      rightsStatus: 'permitted',
+      rightsProvenance: 'link_license',
+      license: 'CC BY 4.0',
+      licenseUrl: 'https://creativecommons.org/licenses/by/4.0',
+      verifiedExcerpt: 'Reinstated verified excerpt.',
+      tier: 'T1',
+      hasEntailmentVerifiedT0Block: false,
+      revision: 4,
+    })
+  })
 })

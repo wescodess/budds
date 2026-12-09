@@ -1885,4 +1885,433 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       phaseGFlags.measurementResponses = false
     }
   })
+
+  test('P2 (R4a): invalidateSharedPublicSourceRights is idempotent on already-prohibited rows so discovery retries and T2 fallback succeed cleanly', async () => {
+    const t = convexTest(schema, modules)
+    const owner = t.withIdentity(OWNER)
+    const seeded = await seedEntitledScope(t)
+    const prohibitedUrl = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+    const validWikiUrl = 'https://en.wikipedia.org/wiki/Creation_and_annihilation_operators'
+
+    // Seed an unrelated older Void that already has an invalidated/prohibited copy of U.
+    const olderVoid = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Older physics notes',
+      familiarity: 'Heard the terms',
+      focus: 'Wavefunctions',
+      clientDraftKey: 'older-void-p2',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+    await t.mutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      folderlessVoidId: olderVoid.voidId,
+      expectedVoidRevision: olderVoid.revision,
+      stage: 'lesson',
+      candidates: [
+        {
+          canonicalUrl: prohibitedUrl,
+          title: 'Quantum harmonic oscillator',
+          publicLocator: prohibitedUrl,
+          attribution: 'Wikipedia',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          verifiedContentHash: 'sha256:older-qho',
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: 'Older excerpt.',
+        },
+      ],
+    })
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [prohibitedUrl],
+      tokenIdentifier: OWNER.tokenIdentifier,
+      nowMs: seeded.now - 10_000,
+    })
+    const olderVoidBefore = await t.run(ctx => ctx.db.get(olderVoid.voidId))
+    expect(olderVoidBefore).not.toBeNull()
+
+    // Active Void with an active non-prohibited T1 source U that loses rights during live safeFetch
+    // in the first discovery run (T0 accepted sources are deduplicated by existing_accepted).
+    const activeVoid = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Quantum harmonic oscillator',
+      familiarity: 'Heard the terms',
+      focus: 'Ladder operators',
+      clientDraftKey: 'active-void-p2',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+    await t.mutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      folderlessVoidId: activeVoid.voidId,
+      expectedVoidRevision: activeVoid.revision,
+      stage: 'lesson',
+      candidates: [
+        {
+          canonicalUrl: prohibitedUrl,
+          title: 'Quantum harmonic oscillator',
+          publicLocator: prohibitedUrl,
+          attribution: 'Wikipedia',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          verifiedContentHash: 'sha256:active-qho',
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: 'Zero-point energy ladder operators.',
+        },
+      ],
+    })
+
+    const wsBefore = await owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: activeVoid.voidId,
+    }) as {
+      workspace: {
+        revision: number
+        sources: Array<{ id: Id<'phaseGFolderlessSources'>, revision: number, rightsStatus: string, tier: string }>
+      }
+    }
+    expect(wsBefore.workspace.sources[0]).toMatchObject({
+      tier: 'T1',
+      rightsStatus: 'permitted',
+    })
+
+    const makeDiscoveryFetcher = (includeValidCandidate: boolean): FetchLike => async (input) => {
+      const url = String(input)
+      if (url.startsWith('https://en.wikipedia.org/')) {
+        return new Response(JSON.stringify({
+          pages: includeValidCandidate
+            ? [
+                { id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' },
+                { id: 2, key: 'Creation_and_annihilation_operators', title: 'Creation and annihilation operators' },
+              ]
+            : [
+                { id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' },
+              ],
+        }), { status: 200 })
+      }
+      if (url.startsWith('https://api.crossref.org/')) {
+        return new Response(JSON.stringify({
+          message: {
+            items: includeValidCandidate
+              ? [
+                  {
+                    DOI: '10.1000/qho-valid-p2',
+                    URL: 'https://journals.example.org/qho-valid-p2',
+                    title: ['Quantum Harmonic Oscillator Ladder Operators'],
+                    publisher: 'Example Physics Society',
+                  },
+                ]
+              : [],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+    }
+
+    const makeRightsSafeFetch = () => async (url: string): Promise<SafeFetchResult> => {
+      if (url === prohibitedUrl) {
+        return makeSafeFetchSuccess(url, 'prohibited', undefined)
+      }
+      return makeSafeFetchSuccess(
+        url,
+        'permitted',
+        `Quantum harmonic oscillator ladder operators tutorial (${url}).`,
+      )
+    }
+
+    // 1. First run: active T0 source U loses rights -> invalidated + active Void revision bumped
+    //    + run aborts cleanly (F6), while unrelated older Void is NOT bumped!
+    const firstRun = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: activeVoid.voidId,
+          expectedVoidRevision: wsBefore.workspace.revision,
+        },
+        idempotencyKey: 'p2-first-rights-loss',
+      },
+      {
+        fetcher: makeDiscoveryFetcher(true),
+        safeFetch: makeRightsSafeFetch(),
+        nowMs: () => seeded.now,
+      },
+    )
+    expect(firstRun).toMatchObject({
+      ok: false,
+      candidates: [],
+      allowLabelledT2Teaching: false,
+      reason: 'scope_changed_before_dispatch',
+    })
+
+    const wsAfterFirst = await owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: activeVoid.voidId,
+    }) as {
+      workspace: {
+        revision: number
+        sources: Array<{ id: Id<'phaseGFolderlessSources'>, publicLocator: string, revision: number, rightsStatus: string, tier: string, verifiedExcerpt: string }>
+      }
+    }
+    expect(wsAfterFirst.workspace.revision).toBe(wsBefore.workspace.revision + 1)
+    const prohibitedRowAfterFirst = wsAfterFirst.workspace.sources.find(s => s.publicLocator === prohibitedUrl)
+    expect(prohibitedRowAfterFirst).toMatchObject({
+      rightsStatus: 'prohibited',
+      tier: 'T1',
+      verifiedExcerpt: '',
+    })
+    const olderVoidAfterFirst = await t.run(ctx => ctx.db.get(olderVoid.voidId))
+    expect(olderVoidAfterFirst?.revision).toBe(olderVoidBefore!.revision)
+
+    // 2. Subsequent retry on updated expectedVoidRevision encountering the same already-prohibited
+    //    URL U alongside valid candidate V succeeds cleanly without re-bumping U or olderVoid!
+    const retryNow = seeded.now + 10 * 60_000
+    const retryRun = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: activeVoid.voidId,
+          expectedVoidRevision: wsAfterFirst.workspace.revision,
+        },
+        idempotencyKey: 'p2-retry-after-rights-loss',
+      },
+      {
+        fetcher: makeDiscoveryFetcher(true),
+        safeFetch: makeRightsSafeFetch(),
+        nowMs: () => retryNow,
+      },
+    )
+    expect(retryRun.ok).toBe(true)
+    expect(retryRun.candidates.some(c => c.url === validWikiUrl)).toBe(true)
+    expect(retryRun.candidates.some(c => c.url === prohibitedUrl)).toBe(false)
+
+    const wsAfterRetry = await owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: activeVoid.voidId,
+    }) as {
+      workspace: {
+        revision: number
+        sources: Array<{ id: Id<'phaseGFolderlessSources'>, publicLocator: string, revision: number, rightsStatus: string }>
+      }
+    }
+    const prohibitedRowAfterRetry = wsAfterRetry.workspace.sources.find(s => s.publicLocator === prohibitedUrl)
+    expect(prohibitedRowAfterRetry?.revision).toBe(prohibitedRowAfterFirst!.revision)
+    expect(wsAfterRetry.workspace.sources.some(s => s.publicLocator === validWikiUrl && s.rightsStatus === 'permitted')).toBe(true)
+    const olderVoidAfterRetry = await t.run(ctx => ctx.db.get(olderVoid.voidId))
+    expect(olderVoidAfterRetry?.revision).toBe(olderVoidBefore!.revision)
+
+    // 3. T2 fallback run encountering ONLY the already-prohibited URL U succeeds cleanly
+    //    instead of failing closed with scope_changed_before_delivery!
+    const fallbackNow = retryNow + 10 * 60_000
+    const t2FallbackRun = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: activeVoid.voidId,
+          expectedVoidRevision: wsAfterRetry.workspace.revision,
+        },
+        idempotencyKey: 'p2-t2-fallback-with-already-prohibited',
+      },
+      {
+        fetcher: makeDiscoveryFetcher(false),
+        safeFetch: makeRightsSafeFetch(),
+        nowMs: () => fallbackNow,
+      },
+    )
+    expect(t2FallbackRun).toMatchObject({
+      ok: true,
+      candidates: [],
+      stoppedAtStage: 'exhausted_t2_fallback',
+      allowLabelledT2Teaching: true,
+    })
+  })
+
+  test('P3 (R4a): commitDiscoveryDeliveryAuthority refreshes a stale prohibited folderless source when publisher reinstates rights for unchanged content hash', async () => {
+    const t = convexTest(schema, modules)
+    const owner = t.withIdentity(OWNER)
+    const seeded = await seedEntitledScope(t)
+    const targetUrl = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+    const unchangedContentHash = 'sha256:qho-unchanged-content-hash-v1'
+
+    const voidCreated = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Quantum harmonic oscillator',
+      familiarity: 'Heard the terms',
+      focus: 'Ladder operators',
+      clientDraftKey: 'reinstate-void-p3',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const singleCandidateFetcher: FetchLike = async (input) => {
+      const url = String(input)
+      if (url.startsWith('https://en.wikipedia.org/')) {
+        return new Response(JSON.stringify({
+          pages: [
+            { id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' },
+          ],
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+    }
+
+    // 1. Initial discovery records T1 source with unchangedContentHash, setting stage='lesson' and lastDiscoveryIntentRevision=1.
+    const initialRun = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: voidCreated.voidId,
+          expectedVoidRevision: voidCreated.revision,
+        },
+        idempotencyKey: 'p3-initial-discovery',
+      },
+      {
+        fetcher: singleCandidateFetcher,
+        safeFetch: async url => ({
+          ...makeSafeFetchSuccess(url, 'permitted', 'Initial verified excerpt on quantum harmonic oscillator ladder operators.', {
+            title: 'Quantum Harmonic Oscillator (Initial)',
+            license: 'CC BY-SA 4.0',
+            licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+          }),
+          contentHash: unchangedContentHash,
+        }),
+        nowMs: () => seeded.now,
+      },
+    )
+    expect(initialRun.ok).toBe(true)
+
+    const wsInitial = await owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: voidCreated.voidId,
+    }) as {
+      workspace: {
+        revision: number
+        stage: string
+        lastDiscoveryIntentRevision: number | null
+        sources: Array<{ id: Id<'phaseGFolderlessSources'>, revision: number, rightsStatus: string }>
+      }
+    }
+    expect(wsInitial.workspace.stage).toBe('lesson')
+    expect(wsInitial.workspace.lastDiscoveryIntentRevision).toBe(1)
+    expect(wsInitial.workspace.sources).toHaveLength(1)
+
+    // Promote to T0 so we also verify reinstatement leaves the row at T1 (requiring explicit re-promotion).
+    await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: voidCreated.voidId,
+      sourceId: wsInitial.workspace.sources[0]!.id,
+      expectedSourceRevision: wsInitial.workspace.sources[0]!.revision,
+    })
+
+    // 2. Publisher withdraws rights -> invalidated to prohibited T1 with empty excerpt.
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [targetUrl],
+      tokenIdentifier: OWNER.tokenIdentifier,
+      nowMs: seeded.now + 1_000,
+    })
+    const wsRevoked = await owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: voidCreated.voidId,
+    }) as {
+      workspace: {
+        revision: number
+        sources: Array<{
+          id: Id<'phaseGFolderlessSources'>
+          revision: number
+          rightsStatus: string
+          tier: string
+          verifiedExcerpt: string
+          rightsWithdrawn?: boolean
+        }>
+      }
+    }
+    expect(wsRevoked.workspace.sources[0]).toMatchObject({
+      rightsStatus: 'prohibited',
+      tier: 'T1',
+      verifiedExcerpt: '',
+      rightsWithdrawn: true,
+    })
+
+    // 3. Publisher later reinstates rights for the EXACT SAME content hash!
+    const reinstateNow = seeded.now + 10 * 60_000
+    const reinstatedExcerpt = 'Reinstated verified publisher excerpt explaining raising and lowering ladder operators.'
+    const reinstatedRun = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: voidCreated.voidId,
+          expectedVoidRevision: wsRevoked.workspace.revision,
+        },
+        idempotencyKey: 'p3-reinstated-rights-discovery',
+      },
+      {
+        fetcher: singleCandidateFetcher,
+        safeFetch: async url => ({
+          ...makeSafeFetchSuccess(url, 'permitted', reinstatedExcerpt, {
+            title: 'Quantum Harmonic Oscillator (Reinstated)',
+            license: 'CC BY 4.0',
+            licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+          }),
+          contentHash: unchangedContentHash,
+          rights: {
+            status: 'permitted',
+            provenance: 'link_license',
+            policyVersion: LEARN_V2_RIGHTS_POLICY_VERSION,
+          },
+        }),
+        nowMs: () => reinstateNow,
+      },
+    )
+    expect(reinstatedRun.ok).toBe(true)
+
+    // Workspace reflects the refreshed source in place, bumps folderlessVoid.revision once,
+    // shows the newly verified excerpt, and keeps tier='T1' until learner promotes again.
+    const wsReinstated = await owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: voidCreated.voidId,
+    }) as {
+      workspace: {
+        revision: number
+        sources: Array<{
+          id: Id<'phaseGFolderlessSources'>
+          revision: number
+          title: string
+          license?: string
+          licenseUrl?: string
+          rightsStatus: string
+          rightsProvenance?: string
+          rightsWithdrawn?: boolean
+          tier: string
+          hasEntailmentVerifiedT0Block: boolean
+          promotedAt: number | null
+          verifiedExcerpt: string
+        }>
+      }
+    }
+    expect(wsReinstated.workspace.revision).toBe(wsRevoked.workspace.revision + 1)
+    expect(wsReinstated.workspace.sources).toHaveLength(1)
+    const refreshedSource = wsReinstated.workspace.sources[0]!
+    expect(refreshedSource).toMatchObject({
+      id: wsRevoked.workspace.sources[0]!.id,
+      title: 'Quantum Harmonic Oscillator (Reinstated)',
+      license: 'CC BY 4.0',
+      licenseUrl: 'https://creativecommons.org/licenses/by/4.0',
+      rightsStatus: 'permitted',
+      rightsProvenance: 'link_license',
+      tier: 'T1',
+      hasEntailmentVerifiedT0Block: false,
+      promotedAt: null,
+      verifiedExcerpt: reinstatedExcerpt,
+      revision: wsRevoked.workspace.sources[0]!.revision + 1,
+    })
+    expect(refreshedSource.rightsWithdrawn).toBeUndefined()
+
+    // 4. Learner can now promote the refreshed source back to T0!
+    const promoted = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: voidCreated.voidId,
+      sourceId: refreshedSource.id,
+      expectedSourceRevision: refreshedSource.revision,
+    }) as {
+      promoted: boolean
+      workspace: {
+        provenance: { acceptedT0Count: number }
+        sources: Array<{ id: Id<'phaseGFolderlessSources'>, tier: string, rightsStatus: string }>
+      }
+    }
+    expect(promoted.promoted).toBe(true)
+    expect(promoted.workspace.provenance.acceptedT0Count).toBe(1)
+    expect(promoted.workspace.sources[0]).toMatchObject({
+      id: refreshedSource.id,
+      tier: 'T0',
+      rightsStatus: 'permitted',
+    })
+  })
 })

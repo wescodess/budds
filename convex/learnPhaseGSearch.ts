@@ -2088,6 +2088,14 @@ export const invalidateSharedPublicSourceRights = internalMutation({
             .eq('canonicalUrl', url))
           .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
         for (const source of ownerSources) {
+          const alreadyInvalidated = source.rightsStatus === 'prohibited'
+            && source.verifiedExcerpt === ''
+            && source.tier === 'T1'
+            && source.promotedAt === undefined
+            && source.hasEntailmentVerifiedT0Block === false
+            && source.verifiedTeachingBlockId === undefined
+            && source.verifiedBlockAt === undefined
+          if (alreadyInvalidated) continue
           await ctx.db.patch(source._id, {
             rightsStatus: 'prohibited',
             verifiedExcerpt: '',
@@ -2879,6 +2887,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       }
 
       let recorded = 0
+      let refreshed = 0
       for (const candidate of args.folderlessDelivery.candidates) {
         const canonical = canonicalizeDiscoveryUrl(candidate.canonicalUrl)
         const publicLoc = canonicalizeDiscoveryUrl(candidate.publicLocator) ?? canonical
@@ -2890,6 +2899,57 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         const existingMatch = existingByDedupKey.get(dedupKey)
         if (existingMatch) {
           const publicSourceId = existingMatch.publicSourceId ?? await computeOpaquePublicSourceId(canonical, contentHash)
+          if (existingMatch.rightsStatus === 'prohibited') {
+            const displayHost = new URL(canonical).hostname
+            const nextRevision = existingMatch.revision + 1
+            const refreshedTitle = candidate.title.trim().slice(0, 300) || displayHost
+            const refreshedLicense = candidate.license?.trim() ? candidate.license.trim().slice(0, 80) : undefined
+            const refreshedLicenseUrl = candidate.licenseUrl
+              ? (canonicalizeDiscoveryUrl(candidate.licenseUrl) ?? undefined)
+              : undefined
+            const refreshedExcerpt = excerpt.slice(0, 2_000)
+            await ctx.db.patch(existingMatch._id, {
+              publicSourceId,
+              title: refreshedTitle,
+              license: refreshedLicense,
+              licenseUrl: refreshedLicenseUrl,
+              rightsStatus: candidate.rightsStatus,
+              rightsProvenance: candidate.rightsProvenance,
+              verifiedExcerpt: refreshedExcerpt,
+              tier: 'T1',
+              promotedAt: undefined,
+              hasEntailmentVerifiedT0Block: false,
+              verifiedTeachingBlockId: undefined,
+              verifiedBlockAt: undefined,
+              revision: nextRevision,
+              updatedAt: now,
+            })
+            existingByDedupKey.set(dedupKey, {
+              ...existingMatch,
+              publicSourceId,
+              title: refreshedTitle,
+              license: refreshedLicense,
+              licenseUrl: refreshedLicenseUrl,
+              rightsStatus: candidate.rightsStatus,
+              rightsProvenance: candidate.rightsProvenance,
+              verifiedExcerpt: refreshedExcerpt,
+              tier: 'T1',
+              promotedAt: undefined,
+              hasEntailmentVerifiedT0Block: false,
+              verifiedTeachingBlockId: undefined,
+              verifiedBlockAt: undefined,
+              revision: nextRevision,
+              updatedAt: now,
+            })
+            refreshed++
+            persistedFolderlessSources.push({
+              canonicalUrl: canonical,
+              publicSourceId,
+              sourceId: existingMatch._id,
+              revision: nextRevision,
+            })
+            continue
+          }
           if (!existingMatch.publicSourceId) {
             await ctx.db.patch(existingMatch._id, { publicSourceId, updatedAt: now })
           }
@@ -2945,7 +3005,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         })
       }
 
-      if (recorded > 0) {
+      if (recorded > 0 || refreshed > 0) {
         const ownerRow = await ctx.db
           .query('users')
           .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', args.tokenIdentifier))
@@ -2958,6 +3018,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       folderlessVoidRevision = folderlessVoid.revision
       if (
         recorded > 0
+        || refreshed > 0
         || folderlessVoid.stage !== args.folderlessDelivery.stage
         || folderlessVoid.lastDiscoveryIntentRevision !== currentIntentRevision
       ) {
