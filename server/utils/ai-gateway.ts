@@ -346,6 +346,14 @@ function getGatewayConfig() {
 }
 
 export function serializeCompletionRequest(params: GenerateParams): string {
+  const nonJsonProvider = {
+    ...(params.allowProviderFallbacks === false ? { allow_fallbacks: false } : {}),
+    ...(params.requireZeroDataRetention ? { zdr: true } : {}),
+    ...(params.denyProviderDataCollection ? { data_collection: 'deny' } : {}),
+    ...(params.providerOrder?.length ? { order: params.providerOrder, only: params.providerOrder } : {}),
+    ...(params.maxPrice ? { max_price: params.maxPrice } : {}),
+  }
+
   return JSON.stringify({
     model: params.model,
     messages: params.messages,
@@ -380,7 +388,7 @@ export function serializeCompletionRequest(params: GenerateParams): string {
             ...(params.maxPrice ? { max_price: params.maxPrice } : {}),
           },
         }
-      : params.maxPrice ? { provider: { max_price: params.maxPrice } } : {}),
+      : Object.keys(nonJsonProvider).length > 0 ? { provider: nonJsonProvider } : {}),
   })
 }
 
@@ -446,8 +454,20 @@ export async function generateCompletion(params: GenerateParams): Promise<Genera
 }
 
 export async function generateCompletionStream(params: GenerateParams): Promise<ReadableStream> {
-  const { baseUrl, headers } = getGatewayConfig()
+  const { baseUrl, headers: baseHeaders } = getGatewayConfig()
+  const headers = { ...baseHeaders }
+  if (params.maxAttempts !== undefined) headers['cf-aig-max-attempts'] = String(params.maxAttempts)
+  if (params.collectLogPayload !== undefined) headers['cf-aig-collect-log-payload'] = String(params.collectLogPayload)
+  if (params.skipGatewayCache !== undefined) headers['cf-aig-skip-cache'] = String(params.skipGatewayCache)
   const url = `${baseUrl}/openrouter/v1/chat/completions`
+
+  const provider = {
+    ...(params.allowProviderFallbacks === false ? { allow_fallbacks: false } : {}),
+    ...(params.requireZeroDataRetention ? { zdr: true } : {}),
+    ...(params.denyProviderDataCollection ? { data_collection: 'deny' } : {}),
+    ...(params.providerOrder?.length ? { order: params.providerOrder, only: params.providerOrder } : {}),
+    ...(params.maxPrice ? { max_price: params.maxPrice } : {}),
+  }
 
   const response = await fetch(url, {
     method: 'POST',
@@ -459,11 +479,16 @@ export async function generateCompletionStream(params: GenerateParams): Promise<
       temperature: params.temperature ?? 0.7,
       max_tokens: params.max_tokens ?? 2048,
       stream: true,
+      ...(params.reasoning ? { reasoning: params.reasoning } : {}),
+      ...(Object.keys(provider).length > 0 ? { provider } : {}),
     }),
   })
 
   if (!response.ok) {
-    const error = await readBoundedResponseText(response, params.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES)
+    const error = params.redactUpstreamErrorBody
+      ? 'Upstream provider request failed'
+      : await readBoundedResponseText(response, params.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES)
+    if (params.redactUpstreamErrorBody) cancelBody(response.body)
     throw providerError({ statusCode: response.status, message: `AI Gateway error: ${error}` })
   }
 

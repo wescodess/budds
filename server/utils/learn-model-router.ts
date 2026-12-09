@@ -7,6 +7,7 @@ import {
   getLearnModelSlotPolicy,
   isLearnInferenceLane,
   isLearnOpenWeightRoutingEnabled,
+  isReasoningCapableLearnModel,
   isServerLockedLearnSlot,
   type LearnInferenceLane,
   type LearnModelSlot,
@@ -102,7 +103,7 @@ function normalizeByoModel(byoModel?: string | null): string | null {
 
 function sanitizeTelemetryModelLabel(value: unknown): string | null {
   if (typeof value !== 'string') return null
-  const cleaned = value.trim().replace(/[^\x20-\x7e]/g, '')
+  const cleaned = value.replace(/[^\x20-\x7e]/g, '').trim()
   if (!cleaned) return null
   return cleaned.slice(0, MAX_RETURNED_MODEL_LENGTH)
 }
@@ -191,7 +192,7 @@ export function resolveLearnModelRoute(
     ...(usesDefaultProviderPin && policy.providerOrder.length > 0
       ? { providerOrder: [...policy.providerOrder] }
       : {}),
-    ...(policy.disableReasoning
+    ...(policy.disableReasoning && isReasoningCapableLearnModel(selectedModel)
       ? { reasoning: { enabled: false } }
       : {}),
     ...(usesDefaultProviderPin
@@ -250,8 +251,15 @@ export function applyLearnModelRouteToGenerateParams(
     ? false
     : overrides.collectLogPayload ?? baseParams.collectLogPayload
 
+  const {
+    providerOrder: _droppedProviderOrder,
+    maxPrice: _droppedMaxPrice,
+    reasoning: _droppedReasoning,
+    ...restBaseParams
+  } = baseParams
+
   return {
-    ...baseParams,
+    ...restBaseParams,
     model: route.model,
     ...(overrides.providerOrder ? { providerOrder: [...overrides.providerOrder] } : {}),
     ...(overrides.reasoning ? { reasoning: overrides.reasoning } : {}),
@@ -260,10 +268,52 @@ export function applyLearnModelRouteToGenerateParams(
     ...(mergedDenyDataCollection ? { denyProviderDataCollection: true } : {}),
     ...(mergedRequireZdr ? { requireZeroDataRetention: true } : {}),
     ...(mergedCollectLogPayload !== undefined ? { collectLogPayload: mergedCollectLogPayload } : {}),
-    ...(baseParams.max_tokens === undefined && route.maxOutputTokens !== null
+    ...(restBaseParams.max_tokens === undefined && route.maxOutputTokens !== null
       ? { max_tokens: route.maxOutputTokens }
       : {}),
   }
+}
+
+/**
+ * Resolves the effective `providerModel` to record on a `learnJobs` row or use
+ * when loading job context. Preserves exact `legacyModel` passthrough when
+ * `LEARN_OPEN_WEIGHT_ROUTING_ENABLED` is off; supplies the resolved slot model
+ * (including any valid per-slot env override) when enabled without requiring
+ * legacy `LEARN_V2_*_MODEL` env vars.
+ */
+export function resolveLearnJobProviderModel(
+  slot: LearnModelSlot,
+  legacyModel: string | null | undefined,
+  env?: Readonly<Record<string, string | undefined>>,
+): string | undefined {
+  const trimmedLegacy = legacyModel?.trim() || ''
+  const route = resolveLearnModelRoute(slot, { legacyModel: trimmedLegacy, env })
+  return route.model.trim() || undefined
+}
+
+export type LearnModelCostTelemetrySink = (telemetry: LearnModelCostTelemetry) => void
+
+/**
+ * Emits payload-free cost and token telemetry only when open-weight routing is
+ * active (`mode !== 'legacy_passthrough'`), preserving exact off-parity when
+ * disabled and never retaining prompts, learner answers, or source excerpts.
+ */
+export function emitLearnModelCostTelemetry(
+  route: ResolvedLearnModelRoute,
+  response: Pick<GenerateResponse, 'model' | 'usage'>,
+  sink?: LearnModelCostTelemetrySink,
+): LearnModelCostTelemetry | null {
+  if (route.mode === 'legacy_passthrough') {
+    return null
+  }
+  const telemetry = buildLearnModelCostTelemetry(route, response)
+  if (sink) {
+    sink(telemetry)
+  }
+  else {
+    console.info('learn.model_routing.telemetry', telemetry)
+  }
+  return telemetry
 }
 
 /**

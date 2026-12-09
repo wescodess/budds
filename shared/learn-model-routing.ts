@@ -11,6 +11,8 @@ export const LEARN_OPEN_WEIGHT_ROUTING_DEFAULT_ENABLED = false as const
 
 export const LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY = 'LEARN_OPEN_WEIGHT_ROUTING_ENABLED' as const
 
+export const LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY = 'LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED' as const
+
 export const LEARN_MODEL_SLOTS = [
   'R1_blueprint',
   'R2_session_content',
@@ -79,6 +81,24 @@ export const LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS = Object.freeze([
   'meta-llama/llama-4-maverick',
 ] as const)
 
+/**
+ * Subset of Learn router models that accept OpenRouter's `reasoning` parameter
+ * (so sending `reasoning: { enabled: false }` alongside `require_parameters: true`
+ * succeeds). Non-reasoning rollback models (e.g. `openai/gpt-4o-mini`,
+ * `anthropic/claude-3.5-haiku`, `meta-llama/llama-4-maverick`) are intentionally
+ * excluded so OpenRouter never rejects emergency rollbacks.
+ */
+export const LEARN_REASONING_CAPABLE_MODELS: ReadonlySet<string> = new Set([
+  'qwen/qwen3-32b',
+  'mistralai/mistral-small-2603',
+  'deepseek/deepseek-v3.2',
+  'qwen/qwen3-235b-a22b-2507',
+])
+
+export function isReasoningCapableLearnModel(model: string): boolean {
+  return LEARN_REASONING_CAPABLE_MODELS.has(model.trim())
+}
+
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
     Object.freeze(value)
@@ -125,6 +145,19 @@ export function isLearnOpenWeightRoutingEnabled(
   const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)
   if (!source) return LEARN_OPEN_WEIGHT_ROUTING_DEFAULT_ENABLED
   return source[LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY]?.trim() === 'true'
+}
+
+/**
+ * R5 open-weight dual-family mastery scoring stays default-off behind BOTH
+ * LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true AND explicit dual-family certification.
+ */
+export function isOpenWeightR5ScorerCertified(
+  env?: Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (!isLearnOpenWeightRoutingEnabled(env)) return false
+  const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)
+  if (!source) return false
+  return source[LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY]?.trim() === 'true'
 }
 
 export function getLearnModelSlotPolicy(slot: LearnModelSlot): LearnModelSlotPolicy {

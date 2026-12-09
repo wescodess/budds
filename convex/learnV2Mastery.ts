@@ -38,6 +38,8 @@ import { hasAdaptiveExperienceAccess } from './lib/adaptiveLearnAccess'
 import { addCalendarDays, deriveMastery, LEARN_V2_MASTERY_SCORER_VERSION, LEARN_V2_MASTERY_THRESHOLD, masteryAttemptTime, scoreCriteria, deriveEligibleMeasurementMastery, localDateAt } from '../shared/learn-v2-mastery'
 import { representativeNextAction } from '../shared/learn-adaptive-completion'
 import { buildBaselineMasteryScoringPayload, buildBaselineMasteryScoringRequest, parseBaselineMasteryScoringResponse, scorerCanonicalJson } from '../server/utils/learn-v2-mastery-scorer'
+import { resolveLearnJobProviderModel } from '../server/utils/learn-model-router'
+import { executeOpenWeightMasteryScoringCascade, isOpenWeightR5ScorerEnabled } from '../server/utils/learn-open-weight-scorer'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { matchesLegacyFingerprint, privacyDigest } from './lib/learnV2ResponsePrivacy'
 import {
@@ -728,7 +730,7 @@ async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: 
     ...(LEARN_MEASUREMENT_CAPABILITIES.responses ? { placementId: `mastery-followup:${input.attemptId}` } : {}), ...teachingPatch })
   if (kind === 'retained_review' && input.testOnly) return await resolveLearnRetainedShell(ctx, input.userId, sessionId, input.attemptId)
   const inputDigest = await digest({ attemptId: String(input.attemptId), planRevisionId: String(plan._id), sessionId: String(sessionId), objectiveId: String(input.scope.objective._id), sourceIds: input.sourceIds.map(String).sort() })
-  const jobId = await ctx.db.insert('learnJobs', { userId: input.userId, learningVoidId: input.scope.voidRow._id, blueprintRevisionId: input.scope.blueprint._id, studyPlanRevisionId: plan._id, studySessionId: sessionId, type: FOLLOW_UP_JOB_TYPE, status: 'queued', revision: 1, idempotencyKey: `mastery-followup:${input.attemptId}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: input.scope.voidRow.revision, expectedBlueprintRecordRevision: input.scope.blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: input.sourceIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: input.now, updatedAt: input.now, ...teachingPatch })
+  const jobId = await ctx.db.insert('learnJobs', { userId: input.userId, learningVoidId: input.scope.voidRow._id, blueprintRevisionId: input.scope.blueprint._id, studyPlanRevisionId: plan._id, studySessionId: sessionId, type: FOLLOW_UP_JOB_TYPE, status: 'queued', revision: 1, idempotencyKey: `mastery-followup:${input.attemptId}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: input.scope.voidRow.revision, expectedBlueprintRecordRevision: input.scope.blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: input.sourceIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL), providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: input.now, updatedAt: input.now, ...teachingPatch })
   await ctx.scheduler.runAfter(
     0,
     input.teachingRef
@@ -781,7 +783,7 @@ async function schedulePhaseDFollowUpContentGeneration(
     attempts: 0,
     dispatchSupportingSourceSnapshotIds: input.sourceIds,
     providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
-    providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined,
+    providerModel: resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL),
     providerPolicyVersion: 'learn-v2.session-content-provider.v1',
     createdAt: input.now,
     updatedAt: input.now,
@@ -1506,10 +1508,29 @@ if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnFolderEv
       throw error
     }
     try {
-      const completion = await generateCompletion({ ...buildBaselineMasteryScoringRequest(input.model, providerPayloadJson, AbortSignal.timeout(ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs)), strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses })
-      const result = parseBaselineMasteryScoringResponse(completion.choices[0]!.message.content)
+      let providerResponseId: string
+      let result: { criterionResults: Array<{ key: string, awarded: boolean }>, misconceptionTags: string[] }
+      if (isOpenWeightR5ScorerEnabled()) {
+        const cascade = await executeOpenWeightMasteryScoringCascade({
+          providerPayloadJson,
+          criteria: input.rubric.criteria,
+          passingScorePercent: LEARN_V2_MASTERY_THRESHOLD,
+          timeoutMs: ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs,
+          strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses || true,
+        })
+        if (cascade.status !== 'agreed') {
+          throw new LearnScoringProtocolError(`Open-weight R5 mastery cascade did not agree (${cascade.status})`)
+        }
+        providerResponseId = cascade.primaryResponseId
+        result = { criterionResults: cascade.criterionResults, misconceptionTags: cascade.misconceptionTags }
+      }
+      else {
+        const completion = await generateCompletion({ ...buildBaselineMasteryScoringRequest(input.model, providerPayloadJson, AbortSignal.timeout(ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs)), strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses })
+        providerResponseId = completion.id
+        result = parseBaselineMasteryScoringResponse(completion.choices[0]!.message.content)
+      }
       const recorded = await ctx.runMutation(internal.learnV2Mastery.recordMasteryAttempt, {
-        tokenIdentifier, ...args, scoringJobId: jobId, scoringLeaseToken: leaseToken, providerResponseId: completion.id,
+        tokenIdentifier, ...args, scoringJobId: jobId, scoringLeaseToken: leaseToken, providerResponseId,
         scoredSourceSnapshotIds: input.sourceSnapshotIds, scoredContentRevisionPins: input.contentRevisionPins,
         scorerVerdict: { scorerVersion: LEARN_V2_MASTERY_SCORER_VERSION, criterionResults: result.criterionResults, misconceptionTags: result.misconceptionTags, verifierVersions: input.verifierVersions },
       })

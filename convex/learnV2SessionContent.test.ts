@@ -668,4 +668,96 @@ describe('Learn V2 session-content publication contract', () => {
       studySessionId: future.graph.sessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'start-too-early',
     })).rejects.toThrow(/not scheduled for today/)
   })
+
+  test('routes R2_session_content and R4_entailment_verifier when LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true without legacy LEARN_V2_SESSION_CONTENT_MODEL and preserves off-parity (#820)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+
+    // 1. Default-off parity: missing legacy model fails closed with provider_unavailable
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+    const offSeed = await seedGenerationGraph()
+    await offSeed.t.run(ctx => ctx.db.patch(offSeed.graph.jobId, { providerEnabled: true, providerModel: undefined }))
+    const offResult = await offSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: offSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(offResult).toEqual({ status: 'generation_failed' })
+    const offJob = await offSeed.t.run(ctx => ctx.db.get(offSeed.graph.jobId))
+    expect(offJob?.terminalReason).toBe('provider_unavailable')
+
+    // 2. Enabled mode: open-weight routing supplies R2/R4 slot models without legacy env var and records resolved models on learnJobs
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    const onSeed = await seedGenerationGraph()
+    await onSeed.t.run(ctx => ctx.db.patch(onSeed.graph.jobId, { providerEnabled: true, providerModel: undefined }))
+
+    const candidatePayload = {
+      ...candidate(),
+      claims: [{ order: 0, claim: 'The source supports this fact.', supportSourceSnapshotIds: ['source-001'] }],
+    }
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'open-weight-r2-gen',
+        model: 'mistralai/mistral-small-2603',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 350, completion_tokens: 720, total_tokens: 1070, cost: 0.0004 },
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'open-weight-r4-ver',
+        model: 'mistralai/mistral-small-2603',
+        choices: [{ index: 0, message: { role: 'assistant', content: verifierDecisionsJson(onSeed.graph.snapshotId, onSeed.graph.excerptId) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 220, completion_tokens: 110, total_tokens: 330, cost: 0.0001 },
+      }), { status: 200 }))
+
+    const onResult = await onSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: onSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(onResult).toMatchObject({ status: 'ready' })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    const genInit = fetchMock.mock.calls[0]?.[1]
+    const genHeaders = genInit?.headers as Record<string, string>
+    const genBody = JSON.parse(String(genInit?.body)) as {
+      model: string
+      max_tokens: number
+      reasoning?: { enabled: boolean }
+      provider?: { data_collection?: string, order?: string[], allow_fallbacks?: boolean, zdr?: boolean }
+    }
+    expect(genHeaders['cf-aig-collect-log-payload']).toBe('false')
+    expect(genBody.model).toBe('mistralai/mistral-small-2603')
+    expect(genBody.max_tokens).toBe(4096)
+    expect(genBody.reasoning).toEqual({ enabled: false })
+    expect(genBody.provider).toMatchObject({
+      data_collection: 'deny',
+      order: ['Mistral'],
+      allow_fallbacks: false,
+    })
+
+    const verInit = fetchMock.mock.calls[1]?.[1]
+    const verHeaders = verInit?.headers as Record<string, string>
+    const verBody = JSON.parse(String(verInit?.body)) as {
+      model: string
+      max_tokens: number
+      reasoning?: { enabled: boolean }
+      provider?: { data_collection?: string, order?: string[], allow_fallbacks?: boolean, zdr?: boolean }
+    }
+    expect(verHeaders['cf-aig-collect-log-payload']).toBe('false')
+    expect(verBody.model).toBe('mistralai/mistral-small-2603')
+    expect(verBody.max_tokens).toBe(4096)
+    expect(verBody.reasoning).toEqual({ enabled: false })
+    expect(verBody.provider).toMatchObject({
+      data_collection: 'deny',
+      zdr: true,
+      order: ['Mistral'],
+      allow_fallbacks: false,
+    })
+
+    const finishedJob = await onSeed.t.run(ctx => ctx.db.get(onSeed.graph.jobId))
+    expect(finishedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+    expect(finishedJob?.verifierModel).toBe('mistralai/mistral-small-2603')
+  })
 })

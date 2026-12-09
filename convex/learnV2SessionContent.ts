@@ -7,6 +7,8 @@ import { isKnownAiGatewayFailure,
   type GenerateResponse } from '../server/utils/ai-gateway'
 import {
   applyLearnModelRouteToGenerateParams,
+  emitLearnModelCostTelemetry,
+  resolveLearnJobProviderModel,
   resolveLearnModelRoute,
 } from '../server/utils/learn-model-router'
 import {
@@ -570,9 +572,10 @@ async function preparePhaseDBeginForJob(
     };
   }
 
-  const providerModel = job.providerModel?.trim()
-    || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
-    || "learn-v2.unconfigured-model";
+  const providerModel = resolveLearnJobProviderModel(
+    "R2_session_content",
+    job.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+  ) || "learn-v2.unconfigured-model";
 
   const frozen = await freezeAssembledLearnerBriefForOwner(ctx, userId, {
     learningVoidId: input.learningVoid._id,
@@ -919,10 +922,14 @@ async function loadPhaseDGenerationContextForOwner(
     };
   }
 
-  const providerModel = job.providerModel?.trim()
-    || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
-    || "learn-v2.unconfigured-model";
-  const verifierModel = process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim() || providerModel;
+  const providerModel = resolveLearnJobProviderModel(
+    "R2_session_content",
+    job.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+  ) || "learn-v2.unconfigured-model";
+  const verifierModel = resolveLearnJobProviderModel(
+    "R4_entailment_verifier",
+    process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim() || providerModel,
+  ) || providerModel;
 
   const watermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
     learningVoidId: snapshot.learningVoidId,
@@ -3428,6 +3435,7 @@ export async function markSessionContentDispatchStartedInTx(
     providerMaxResponseBytes?: number;
     providerTimeoutMs?: number;
     providerPayloadPolicyVersion?: string;
+    providerModel?: string;
   },
   guard?: InternalTeachingContinuationGuard,
 ) {
@@ -3479,6 +3487,7 @@ export async function markSessionContentDispatchStartedInTx(
     ...(args.providerMaxResponseBytes !== undefined ? { providerMaxResponseBytes: args.providerMaxResponseBytes } : {}),
     ...(args.providerTimeoutMs !== undefined ? { providerTimeoutMs: args.providerTimeoutMs } : {}),
     ...(args.providerPayloadPolicyVersion !== undefined ? { providerPayloadPolicyVersion: args.providerPayloadPolicyVersion } : {}),
+    ...(args.providerModel !== undefined ? { providerModel: args.providerModel } : {}),
     updatedAt: now,
   });
   return { status: "ok" as const };
@@ -3497,6 +3506,7 @@ export const markSessionContentDispatchStarted = internalMutation({
     providerMaxResponseBytes: v.optional(v.number()),
     providerTimeoutMs: v.optional(v.number()),
     providerPayloadPolicyVersion: v.optional(v.string()),
+    providerModel: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
@@ -3546,6 +3556,7 @@ export const markSessionContentDispatchStarted = internalMutation({
       ...(args.providerMaxResponseBytes !== undefined ? { providerMaxResponseBytes: args.providerMaxResponseBytes } : {}),
       ...(args.providerTimeoutMs !== undefined ? { providerTimeoutMs: args.providerTimeoutMs } : {}),
       ...(args.providerPayloadPolicyVersion !== undefined ? { providerPayloadPolicyVersion: args.providerPayloadPolicyVersion } : {}),
+      ...(args.providerModel !== undefined ? { providerModel: args.providerModel } : {}),
       updatedAt: now,
     });
     return { status: "ok" as const };
@@ -4390,6 +4401,8 @@ async function commitPhaseDV2SessionContentAtomically(
 
   // 6. Rebuild frozen D9 publication verification request server-side and verify exact verifierRequestDigest!
   const verifierRequestedModel = job.verifierModel?.trim() || initialCtx.serialized.verifierModel;
+  const verifierRoute = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: verifierRequestedModel });
+  const effectiveVerifierModel = verifierRoute.model.trim() || verifierRequestedModel;
   const generatorPin = job.providerResponseId && job.providerResponseModel
     ? {
         generatorObservedModel: job.providerResponseModel,
@@ -4398,7 +4411,8 @@ async function commitPhaseDV2SessionContentAtomically(
       }
     : null;
   const frozenVerifier = buildFrozenPublicationVerificationRequest({
-    requestedModel: verifierRequestedModel,
+    requestedModel: effectiveVerifierModel,
+    modelRoute: verifierRoute,
     candidate,
     consumedEvidence: initialCtx.serialized.consumedEvidence,
     primaryObjective: initialCtx.serialized.primaryObjective,
@@ -4426,7 +4440,7 @@ async function commitPhaseDV2SessionContentAtomically(
     verifierResponse = buildVerifierGenerateResponseFromCommitArgs(
       args.verifierDecisionsJson,
       args.verifierResponseEnvelopeJson,
-      verifierRequestedModel,
+      effectiveVerifierModel,
     );
   } catch (error) {
     const reason = mapPhaseDCandidateFailureReason(error);
@@ -5400,7 +5414,11 @@ export const executeSessionContentGeneration = internalAction({
       );
       return { status: "blocked" };
     }
-    if (!input.providerEnabled || !input.model) {
+    const sessionContentRoute = resolveLearnModelRoute("R2_session_content", {
+      legacyModel: input.model?.trim() ?? "",
+    });
+    const providerModel = sessionContentRoute.model.trim();
+    if (!input.providerEnabled || !providerModel) {
       await ctx.runMutation(
         internal.learnV2SessionContent.terminalizeSessionContentGeneration,
         {
@@ -5414,7 +5432,6 @@ export const executeSessionContentGeneration = internalAction({
       );
       return { status: "generation_failed" };
     }
-    const providerModel = input.model;
 
     // Phase D v2 generation, independent D9 publication verification, and atomic commit.
     if (input.phaseD) {
@@ -5574,6 +5591,7 @@ export const executeSessionContentGeneration = internalAction({
       const frozenGen = buildFrozenGenerationRequest({
         teachingAvailability: "t0_backed",
         requestedModel: providerModel,
+        modelRoute: sessionContentRoute,
         payload: payloadDecision.payload,
         forbiddenRawIds: phaseD.forbiddenRawIds,
         commandIntentDigest: phaseD.commandIntentDigest,
@@ -5608,6 +5626,7 @@ export const executeSessionContentGeneration = internalAction({
           providerMaxResponseBytes: frozenGen.frozen.requestedExecution.maxResponseBytes,
           providerTimeoutMs: frozenGen.frozen.requestedExecution.timeoutMs,
           providerPayloadPolicyVersion: frozenGen.frozen.policyVersion,
+          ...(sessionContentRoute.mode !== "legacy_passthrough" ? { providerModel } : {}),
         });
       } catch (error) {
         if (isLeaseUnavailableError(error)) return { status: "blocked" };
@@ -5620,6 +5639,7 @@ export const executeSessionContentGeneration = internalAction({
       let genResponse: GenerateResponse;
       try {
         genResponse = await generateCompletion(frozenGen.frozen.generateParams);
+        emitLearnModelCostTelemetry(sessionContentRoute, genResponse);
       } catch (error) {
         const classified = classifyProviderDispatchFailure({
           stage: "generator_dispatched",
@@ -5774,8 +5794,10 @@ export const executeSessionContentGeneration = internalAction({
         }
       }
 
+      const verifierRoute = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: phaseD.verifierModel });
       const frozenVerifier = buildFrozenPublicationVerificationRequest({
-        requestedModel: phaseD.verifierModel,
+        requestedModel: verifierRoute.model.trim() || phaseD.verifierModel,
+        modelRoute: verifierRoute,
         candidate: canonicalCandidate,
         consumedEvidence,
         primaryObjective: phaseD.primaryObjective,
@@ -5833,6 +5855,7 @@ export const executeSessionContentGeneration = internalAction({
       let verifierResponse: GenerateResponse;
       try {
         verifierResponse = await generateCompletion(frozenVerifier.frozen.generateParams);
+        emitLearnModelCostTelemetry(verifierRoute, verifierResponse);
       } catch (error) {
         const classified = classifyProviderDispatchFailure({
           stage: "verifier_dispatched",
@@ -5970,10 +5993,10 @@ export const executeSessionContentGeneration = internalAction({
         ...workArgs,
         leaseToken: lease.leaseToken,
         expectedRevision: begun.revision,
+        ...(sessionContentRoute.mode !== "legacy_passthrough" ? { providerModel } : {}),
       },
     );
     let response: Awaited<ReturnType<typeof generateCompletion>>;
-    const sessionContentRoute = resolveLearnModelRoute("R2_session_content", { legacyModel: providerModel });
     try {
       response = await generateCompletion(applyLearnModelRouteToGenerateParams({
         strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
@@ -6010,6 +6033,7 @@ export const executeSessionContentGeneration = internalAction({
           },
         ],
       }, sessionContentRoute));
+      emitLearnModelCostTelemetry(sessionContentRoute, response);
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !isKnownAiGatewayFailure(error)) throw error
       const kind = classifyAiGatewayFailure(error);
@@ -6091,13 +6115,14 @@ export const executeSessionContentGeneration = internalAction({
           };
         }),
       );
+    const entailmentRoute = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: providerModel });
     await ctx.runMutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
       ...workArgs,
       leaseToken: lease.leaseToken,
       expectedRevision: begun.revision,
+      ...(entailmentRoute.mode !== "legacy_passthrough" ? { verifierModel: entailmentRoute.model } : {}),
     });
     let verifier: Awaited<ReturnType<typeof generateCompletion>>;
-    const entailmentRoute = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: providerModel });
     try {
       verifier = await generateCompletion(applyLearnModelRouteToGenerateParams({
         strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
@@ -6119,6 +6144,7 @@ export const executeSessionContentGeneration = internalAction({
           { role: "user", content: JSON.stringify({ pairs }) },
         ],
       }, entailmentRoute));
+      emitLearnModelCostTelemetry(entailmentRoute, verifier);
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !isKnownAiGatewayFailure(error)) throw error
       const kind = classifyAiGatewayFailure(error);
@@ -6285,7 +6311,7 @@ export const retrySessionContentGeneration = mutation({
           }
         } else {
           const providerModel = priorJob.providerModel?.trim()
-            || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+            || resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
             || "learn-v2.unconfigured-model";
           const precheckWatermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
             learningVoidId: priorBrief.learningVoidId,
@@ -6404,7 +6430,7 @@ export const retrySessionContentGeneration = mutation({
         attempts: attemptsUsed,
         dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
         providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
-        providerModel: priorJob.providerModel ?? (process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined),
+        providerModel: priorJob.providerModel ?? resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL),
         providerPolicyVersion: priorJob.providerPolicyVersion ?? "learn-v2.session-content-provider.v1",
         providerPayloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
         providerMaxRequestBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxGenerationRequestBytes,
@@ -6417,7 +6443,7 @@ export const retrySessionContentGeneration = mutation({
 
       if (reuseBriefSnapshot) {
         const providerModel = priorJob.providerModel?.trim()
-          || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+          || resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
           || "learn-v2.unconfigured-model";
         const postRetryAssembled = await assembleLearnerBriefForOwner(ctx, userId, {
           learningVoidId: reuseBriefSnapshot.learningVoidId,
@@ -6510,7 +6536,7 @@ export const retrySessionContentGeneration = mutation({
       attempts: 0,
       dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
-      providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined,
+      providerModel: resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL),
       providerPolicyVersion: "learn-v2.session-content-provider.v1",
       createdAt: now,
       updatedAt: now,
@@ -7628,7 +7654,7 @@ export async function retrySessionContentGenerationInTx(
         }
       } else {
         const providerModel = priorJob.providerModel?.trim()
-          || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+          || resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
           || "learn-v2.unconfigured-model";
         const precheckWatermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
           learningVoidId: priorBrief.learningVoidId,
@@ -7741,7 +7767,7 @@ export async function retrySessionContentGenerationInTx(
       attempts: attemptsUsed,
       dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
       providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
-      providerModel: priorJob.providerModel ?? (process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined),
+      providerModel: priorJob.providerModel ?? resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL),
       providerPolicyVersion: priorJob.providerPolicyVersion ?? "learn-v2.session-content-provider.v1",
       providerPayloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
       providerMaxRequestBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxGenerationRequestBytes,
@@ -7754,7 +7780,7 @@ export async function retrySessionContentGenerationInTx(
     });
     if (reuseBriefSnapshot) {
       const providerModel = priorJob.providerModel?.trim()
-        || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+        || resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
         || "learn-v2.unconfigured-model";
       const postRetryAssembled = await assembleLearnerBriefForOwner(ctx, userId, {
         learningVoidId: reuseBriefSnapshot.learningVoidId,
@@ -7847,7 +7873,7 @@ export async function retrySessionContentGenerationInTx(
     attempts: 0,
     dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
     providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
-    providerModel: process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined,
+    providerModel: resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL),
     providerPolicyVersion: "learn-v2.session-content-provider.v1",
     teachingExecutionRef,
     createdAt: now,

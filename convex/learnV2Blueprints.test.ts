@@ -1130,4 +1130,53 @@ describe('Learn V2 evidence-bound Blueprint generation', () => {
       delete process.env.NUXT_OPENROUTER_API_KEY
     }
   })
+
+  test('routes Blueprint generation without legacy LEARN_V2_BLUEPRINT_MODEL and stamps resolved slot model on learnJobs when LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true (#820)', async () => {
+    const setupResult = await setup()
+    process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED = 'true'
+    delete process.env.LEARN_V2_BLUEPRINT_MODEL
+    process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED = 'true'
+    process.env.NUXT_CLOUDFLARE_ACCOUNT_ID = 'test-account'
+    process.env.NUXT_CLOUDFLARE_AI_GATEWAY_ID = 'test-gateway'
+    process.env.NUXT_OPENROUTER_API_KEY = 'test-key'
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
+      id: 'open-weight-blueprint-no-legacy-env',
+      model: 'mistralai/mistral-small-2603',
+      choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(providerCandidate()) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 380, completion_tokens: 850, total_tokens: 1230, cost: 0.00055 },
+    }), { status: 200 }))
+
+    try {
+      const started = await setupResult.owner.mutation(api.learnV2Blueprints.startBlueprintGeneration, {
+        learningVoidId: setupResult.learningVoidId,
+        blueprintRevisionId: setupResult.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        idempotencyKey: 'open-weight-no-legacy-env-test',
+      })
+      const queuedJob = await setupResult.t.run(ctx => ctx.db.get(started._id))
+      expect(queuedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+
+      await setupResult.t.finishAllScheduledFunctions(() => {})
+
+      const finishedJob = await setupResult.t.run(ctx => ctx.db.get(started._id))
+      expect(finishedJob?.status).toBe('awaiting_approval')
+      expect(finishedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+      const map = await setupResult.owner.query(api.learnV2Blueprints.getBlueprintMap, {
+        blueprintRevisionId: setupResult.blueprintRevisionId,
+      })
+      expect(map?.objectives).toHaveLength(6)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    }
+    finally {
+      fetchMock.mockRestore()
+      delete process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED
+      delete process.env.LEARN_V2_BLUEPRINT_MODEL
+      delete process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED
+      delete process.env.NUXT_CLOUDFLARE_ACCOUNT_ID
+      delete process.env.NUXT_CLOUDFLARE_AI_GATEWAY_ID
+      delete process.env.NUXT_OPENROUTER_API_KEY
+    }
+  })
 })

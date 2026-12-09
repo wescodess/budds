@@ -1,14 +1,35 @@
-import type { GenerateParams } from './ai-gateway'
+import {
+  generateCompletion,
+  type GenerateParams,
+  type GenerateResponse,
+  type ScoringGenerateResponse,
+} from './ai-gateway'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../../shared/adaptive-v2-pilot-policy'
 import { ADAPTIVE_MISCONCEPTION_TAGS } from '../../shared/adaptive-controlled-feedback'
 import {
   getLearnModelFamily,
   getLearnModelSlotPolicy,
+  isOpenWeightR5ScorerCertified,
+  isReasoningCapableLearnModel,
 } from '../../shared/learn-model-routing'
 import { scoreCriteria } from '../../shared/learn-v2-mastery'
-import { resolveLearnModelRoute } from './learn-model-router'
+import {
+  emitLearnModelCostTelemetry,
+  resolveLearnModelRoute,
+  type LearnModelCostTelemetry,
+  type LearnModelCostTelemetrySink,
+  type ResolvedLearnModelRoute,
+} from './learn-model-router'
 
 export const OPEN_WEIGHT_SCORER_RESPONSE_SCHEMA_VERSION = 'learn-v2.mastery-response-schema.v2' as const
+export const OPEN_WEIGHT_R5_SCORER_EPOCH = 'learn-v2.open-weight-r5-cascade.v1' as const
+export const OPEN_WEIGHT_R5_SCORER_VERSION = 'learn-v2.open-weight-mastery-cascade.v1' as const
+
+export function isOpenWeightR5ScorerEnabled(
+  env?: Readonly<Record<string, string | undefined>>,
+): boolean {
+  return isOpenWeightR5ScorerCertified(env)
+}
 
 const MAX_MISCONCEPTIONS = ADAPTIVE_MISCONCEPTION_TAGS.length
 const ALLOWED_MISCONCEPTION_TAG_SET = new Set<string>(ADAPTIVE_MISCONCEPTION_TAGS)
@@ -131,15 +152,16 @@ export function buildOpenWeightMasteryCascadeRequests(
   }
   const usesPolicyGuard = guardModel === policy.guardModel
   const usesPolicyDefaultAsGuard = guardModel === policy.defaultModel
+  const guardDisableReasoning = usesPolicyGuard
+    ? (policy.guardDisableReasoning ?? policy.disableReasoning)
+    : policy.disableReasoning
   const guardOptions: OpenWeightScorerRequestOptions = {
     providerOrder: usesPolicyGuard
       ? policy.guardProviderOrder
       : usesPolicyDefaultAsGuard
         ? policy.providerOrder
         : undefined,
-    disableReasoning: usesPolicyGuard
-      ? (policy.guardDisableReasoning ?? policy.disableReasoning)
-      : policy.disableReasoning,
+    disableReasoning: guardDisableReasoning && isReasoningCapableLearnModel(guardModel),
     maxPrice: usesPolicyGuard
       ? policy.guardMaxPricePer1M
       : usesPolicyDefaultAsGuard
@@ -297,8 +319,8 @@ export type OpenWeightCascadeDecision =
  * misconception tag set; escalates to an independent tie-breaker on any disagreement.
  */
 export function evaluateOpenWeightMasteryCascade(
-  primaryVerdict: CriterionVerdictInput,
-  guardVerdict: CriterionVerdictInput,
+  primaryVerdict: CriterionVerdictInput | null,
+  guardVerdict: CriterionVerdictInput | null,
   criteria: readonly EssentialCriterionSpec[],
   passingScorePercent = 80,
 ): OpenWeightCascadeDecision {
@@ -311,7 +333,8 @@ export function evaluateOpenWeightMasteryCascade(
   let guardInvalid = false
 
   try {
-    primaryAwarded = validateAwardedRows(declaredByKey, primaryVerdict?.criterionResults)
+    if (!primaryVerdict) throw new Error('Missing primary verdict')
+    primaryAwarded = validateAwardedRows(declaredByKey, primaryVerdict.criterionResults)
   }
   catch {
     primaryInvalid = true
@@ -324,7 +347,8 @@ export function evaluateOpenWeightMasteryCascade(
   }
 
   try {
-    guardAwarded = validateAwardedRows(declaredByKey, guardVerdict?.criterionResults)
+    if (!guardVerdict) throw new Error('Missing guard verdict')
+    guardAwarded = validateAwardedRows(declaredByKey, guardVerdict.criterionResults)
   }
   catch {
     guardInvalid = true
@@ -336,7 +360,7 @@ export function evaluateOpenWeightMasteryCascade(
     invalidFields.add('misconceptionTags')
   }
 
-  if (primaryInvalid || guardInvalid || !primaryAwarded || !guardAwarded || !primaryTags || !guardTags) {
+  if (primaryInvalid || guardInvalid || !primaryAwarded || !guardAwarded || !primaryTags || !guardTags || !primaryVerdict || !guardVerdict) {
     return {
       status: 'invalid_verdict',
       reason: primaryInvalid && guardInvalid
@@ -393,5 +417,256 @@ export function evaluateOpenWeightMasteryCascade(
     scorePercent: primaryEval.scorePercent,
     missedEssentialKeys: primaryEval.missedEssentialKeys,
     misconceptionTags: primaryTags,
+  }
+}
+
+/**
+ * Strictly parses a raw JSON completion string conforming to
+ * OPEN_WEIGHT_SCORER_RESPONSE_SCHEMA_V2. Returns null on any malformed shape
+ * so the cascade fails closed instead of silently coercing or dropping fields.
+ */
+export function parseOpenWeightMasteryScoringResponse(content: string): CriterionVerdictInput | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(content)
+  }
+  catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const record = parsed as Record<string, unknown>
+  const keys = Object.keys(record).sort()
+  if (keys.length !== 2 || keys[0] !== 'criterionResults' || keys[1] !== 'misconceptionTags') {
+    return null
+  }
+  if (!Array.isArray(record.criterionResults) || !Array.isArray(record.misconceptionTags)) {
+    return null
+  }
+  const normalizedCriteria: Array<{ key: string, awarded: boolean }> = []
+  for (const row of record.criterionResults) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return null
+    const entry = row as Record<string, unknown>
+    const entryKeys = Object.keys(entry).sort()
+    if (
+      entryKeys.length !== 2
+      || entryKeys[0] !== 'awarded'
+      || entryKeys[1] !== 'key'
+      || typeof entry.key !== 'string'
+      || typeof entry.awarded !== 'boolean'
+    ) {
+      return null
+    }
+    normalizedCriteria.push({ key: entry.key, awarded: entry.awarded })
+  }
+  if (record.misconceptionTags.some(tag => typeof tag !== 'string')) return null
+  return {
+    criterionResults: normalizedCriteria,
+    misconceptionTags: record.misconceptionTags as string[],
+  }
+}
+
+export type OpenWeightCascadeInferFn = (
+  params: GenerateParams,
+) => Promise<GenerateResponse | ScoringGenerateResponse>
+
+export interface ExecuteOpenWeightMasteryCascadeInput {
+  providerPayloadJson: string
+  criteria: readonly EssentialCriterionSpec[]
+  passingScorePercent?: number
+  timeoutMs?: number
+  strictErrors?: boolean
+  env?: Readonly<Record<string, string | undefined>>
+  infer?: OpenWeightCascadeInferFn
+  onTelemetry?: LearnModelCostTelemetrySink
+}
+
+export type ExecuteOpenWeightMasteryCascadeResult =
+  | { status: 'disabled' }
+  | {
+    status: 'agreed'
+    epoch: typeof OPEN_WEIGHT_R5_SCORER_EPOCH
+    scorerVersion: typeof OPEN_WEIGHT_R5_SCORER_VERSION
+    primaryResponseId: string
+    guardResponseId: string
+    evaluation: EssentialMasteryPassEvaluation
+    criterionResults: Array<{ key: string, awarded: boolean }>
+    misconceptionTags: string[]
+    telemetry: [LearnModelCostTelemetry, LearnModelCostTelemetry]
+  }
+  | {
+    status: 'escalate_tie_break'
+    epoch: typeof OPEN_WEIGHT_R5_SCORER_EPOCH
+    decision: Extract<OpenWeightCascadeDecision, { status: 'escalate_tie_break' }>
+    primaryResponseId: string | null
+    guardResponseId: string | null
+    telemetry: [LearnModelCostTelemetry, LearnModelCostTelemetry]
+  }
+  | {
+    status: 'invalid_verdict'
+    epoch: typeof OPEN_WEIGHT_R5_SCORER_EPOCH
+    decision: Extract<OpenWeightCascadeDecision, { status: 'invalid_verdict' }>
+    primaryResponseId: string | null
+    guardResponseId: string | null
+    telemetry: [LearnModelCostTelemetry, LearnModelCostTelemetry]
+  }
+
+function toTelemetryResponse(
+  response: GenerateResponse | ScoringGenerateResponse,
+): Pick<GenerateResponse, 'model' | 'usage'> {
+  const usage = response.usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+  const costFromProvenance = response.scoringProvenance?.usage?.costMicroUsd
+  return {
+    model: response.model ?? '',
+    usage: {
+      prompt_tokens: usage.prompt_tokens,
+      completion_tokens: usage.completion_tokens,
+      total_tokens: usage.total_tokens,
+      ...(usage.cost !== undefined
+        ? { cost: usage.cost }
+        : typeof costFromProvenance === 'number'
+          ? { cost: costFromProvenance / 1_000_000 }
+          : {}),
+    },
+  }
+}
+
+/**
+ * Default-off reviewed R5 open-weight mastery scorer adapter seam.
+ * Stays completely inert (`{ status: 'disabled' }`) until BOTH
+ * `LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true` and
+ * `LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED=true` are explicitly enabled.
+ * Keeps `server/utils/learn-v2-mastery-scorer.ts` untouched so Phase C SHA-256
+ * pins stay intact.
+ */
+export async function executeOpenWeightMasteryScoringCascade(
+  input: ExecuteOpenWeightMasteryCascadeInput,
+): Promise<ExecuteOpenWeightMasteryCascadeResult> {
+  if (!isOpenWeightR5ScorerEnabled(input.env)) {
+    return { status: 'disabled' }
+  }
+
+  const timeoutMs = input.timeoutMs ?? ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs
+  const { primary, guard } = buildOpenWeightMasteryCascadeRequests(
+    input.providerPayloadJson,
+    AbortSignal.timeout(timeoutMs),
+    AbortSignal.timeout(timeoutMs),
+    input.env,
+  )
+  const infer: OpenWeightCascadeInferFn = input.infer ?? generateCompletion
+  const strictErrors = input.strictErrors ?? true
+
+  const [primaryResponse, guardResponse] = await Promise.all([
+    infer({ ...primary, strictErrors }),
+    infer({ ...guard, strictErrors }),
+  ])
+
+  const primaryRoute = resolveLearnModelRoute('R5_mastery_scorer', {
+    legacyModel: primary.model,
+    enabled: true,
+    env: input.env,
+  })
+  const guardRoute: ResolvedLearnModelRoute = {
+    ...primaryRoute,
+    model: guard.model,
+  }
+  const primaryTelemetry = emitLearnModelCostTelemetry(
+    primaryRoute,
+    toTelemetryResponse(primaryResponse),
+    input.onTelemetry,
+  )!
+  const guardTelemetry = emitLearnModelCostTelemetry(
+    guardRoute,
+    toTelemetryResponse(guardResponse),
+    input.onTelemetry,
+  )!
+
+  const isTerminalHealthy = (response: GenerateResponse | ScoringGenerateResponse): boolean => {
+    const choice = response.choices[0]
+    if (!choice || choice.finish_reason !== 'stop') return false
+    const provenance = response.scoringProvenance
+    if (provenance && (!provenance.metadataValid || provenance.refused || provenance.errored)) {
+      return false
+    }
+    return true
+  }
+
+  const primaryVerdict = isTerminalHealthy(primaryResponse)
+    ? parseOpenWeightMasteryScoringResponse(primaryResponse.choices[0]?.message?.content ?? '')
+    : null
+  const guardVerdict = isTerminalHealthy(guardResponse)
+    ? parseOpenWeightMasteryScoringResponse(guardResponse.choices[0]?.message?.content ?? '')
+    : null
+
+  const passingScorePercent = input.passingScorePercent ?? 80
+  const decision = evaluateOpenWeightMasteryCascade(
+    primaryVerdict,
+    guardVerdict,
+    input.criteria,
+    passingScorePercent,
+  )
+
+  if (decision.status === 'invalid_verdict') {
+    return {
+      status: 'invalid_verdict',
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      decision,
+      primaryResponseId: primaryResponse.id ?? null,
+      guardResponseId: guardResponse.id ?? null,
+      telemetry: [primaryTelemetry, guardTelemetry],
+    }
+  }
+
+  if (decision.status === 'escalate_tie_break') {
+    return {
+      status: 'escalate_tie_break',
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      decision,
+      primaryResponseId: primaryResponse.id ?? null,
+      guardResponseId: guardResponse.id ?? null,
+      telemetry: [primaryTelemetry, guardTelemetry],
+    }
+  }
+
+  const primaryResponseId = typeof primaryResponse.id === 'string' && primaryResponse.id.trim()
+    ? primaryResponse.id
+    : null
+  const guardResponseId = typeof guardResponse.id === 'string' && guardResponse.id.trim()
+    ? guardResponse.id
+    : null
+  if (!primaryResponseId || !guardResponseId) {
+    return {
+      status: 'invalid_verdict',
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      decision: {
+        status: 'invalid_verdict',
+        reason: !primaryResponseId && !guardResponseId
+          ? 'malformed_both_verdicts'
+          : !primaryResponseId
+            ? 'malformed_primary_verdict'
+            : 'malformed_guard_verdict',
+        invalidFields: ['criterionResults'],
+      },
+      primaryResponseId,
+      guardResponseId,
+      telemetry: [primaryTelemetry, guardTelemetry],
+    }
+  }
+
+  const evaluation = evaluateEssentialMasteryPass(
+    input.criteria,
+    primaryVerdict!.criterionResults,
+    passingScorePercent,
+  )
+
+  return {
+    status: 'agreed',
+    epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+    scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+    primaryResponseId,
+    guardResponseId,
+    evaluation,
+    criterionResults: primaryVerdict!.criterionResults,
+    misconceptionTags: decision.misconceptionTags,
+    telemetry: [primaryTelemetry, guardTelemetry],
   }
 }

@@ -4172,4 +4172,72 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
     })
     expect(fenceMidRes).toEqual({ status: 'blocked' })
   })
+
+  test('Phase D wires R2_session_content and R4_entailment_verifier into frozen requests and preserves digests without legacy env vars when LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true (#820)', async () => {
+    phaseDControl.generateCompletionMock.mockReset()
+    const seeded = await seedPhaseDGraph()
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', '')
+    await seeded.t.run(ctx => ctx.db.patch(seeded.graph.jobId, { providerModel: undefined }))
+
+    phaseDControl.generateCompletionMock
+      .mockImplementationOnce(async (params) => {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse(
+          'gen-phase-d-open-weight',
+          'mistralai/mistral-small-2603',
+          JSON.stringify(makeStandardV2Candidate({
+            purpose: 'first_lesson',
+            workload: 'standard',
+            primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+            primarySourceAlias: payload.primarySources[0]!.alias,
+            retrievalStatus: 'not_applicable_no_prior_teaching',
+            variantTag: 'openweight820',
+          })),
+        )
+      })
+      .mockImplementationOnce(async (verifierParams) => makeCompletionResponse(
+        'ver-phase-d-open-weight',
+        'mistralai/mistral-small-2603',
+        buildPassingVerifierContentFromRequest(verifierParams),
+      ))
+
+    const res = await seeded.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: seeded.graph.jobId,
+      expectedRevision: 1,
+    })
+
+    expect(res).toMatchObject({ status: 'ready' })
+    expect(phaseDControl.generateCompletionMock).toHaveBeenCalledTimes(2)
+
+    const genParams = phaseDControl.generateCompletionMock.mock.calls[0]![0]!
+    expect(genParams.model).toBe('mistralai/mistral-small-2603')
+    expect(genParams.max_tokens).toBe(4096)
+    expect(genParams.providerOrder).toEqual(['Mistral'])
+    expect(genParams.reasoning).toEqual({ enabled: false })
+    expect(genParams.requireZeroDataRetention).toBe(true)
+    expect(genParams.denyProviderDataCollection).toBe(true)
+    expect(genParams.collectLogPayload).toBe(false)
+
+    const verParams = phaseDControl.generateCompletionMock.mock.calls[1]![0]!
+    expect(verParams.model).toBe('mistralai/mistral-small-2603')
+    expect(verParams.max_tokens).toBe(4096)
+    expect(verParams.providerOrder).toEqual(['Mistral'])
+    expect(verParams.reasoning).toEqual({ enabled: false })
+    expect(verParams.requireZeroDataRetention).toBe(true)
+    expect(verParams.denyProviderDataCollection).toBe(true)
+    expect(verParams.collectLogPayload).toBe(false)
+
+    const completedJob = (await seeded.t.run(ctx => ctx.db.get(seeded.graph.jobId)))!
+    expect(completedJob.status).toBe('succeeded')
+    expect(completedJob.providerModel).toBe('mistralai/mistral-small-2603')
+    expect(completedJob.verifierModel).toBe('mistralai/mistral-small-2603')
+    expect(completedJob.providerRequestDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
+    expect(completedJob.verifierRequestDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
+  })
 })

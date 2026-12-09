@@ -8,6 +8,7 @@ import {
 } from '../../server/utils/ai-gateway'
 import {
   applyLearnModelRouteToGenerateParams,
+  emitLearnModelCostTelemetry,
   resolveLearnModelRoute,
 } from '../../server/utils/learn-model-router'
 import {
@@ -214,12 +215,15 @@ export async function runTreatmentSessionContentGeneration(
     return { status: 'blocked' }
   }
 
-  if (!input.providerEnabled || !input.model) {
+  const sessionContentRoute = resolveLearnModelRoute('R2_session_content', {
+    legacyModel: input.model?.trim() ?? '',
+  })
+  const providerModel = sessionContentRoute.model.trim()
+  if (!input.providerEnabled || !providerModel) {
     await terminalize('provider_unavailable', 'generation_failed')
     return { status: 'generation_failed' }
   }
 
-  const providerModel = input.model
   const folderSources = input.sources.flatMap(source => source.folderEvidence
     ? [{ alias: source.alias, ...source.folderEvidence }]
     : [])
@@ -254,10 +258,10 @@ export async function runTreatmentSessionContentGeneration(
     ...workArgs,
     leaseToken: lease.leaseToken,
     expectedRevision: begun.revision,
+    ...(sessionContentRoute.mode !== 'legacy_passthrough' ? { providerModel } : {}),
   })
 
   let response: Awaited<ReturnType<typeof generateCompletion>>
-  const sessionContentRoute = resolveLearnModelRoute('R2_session_content', { legacyModel: providerModel })
   try {
     response = await generateCompletion(applyLearnModelRouteToGenerateParams({
       strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
@@ -286,6 +290,7 @@ export async function runTreatmentSessionContentGeneration(
         },
       ],
     }, sessionContentRoute))
+    emitLearnModelCostTelemetry(sessionContentRoute, response)
   }
   catch (error) {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !isKnownAiGatewayFailure(error)) throw error
@@ -345,15 +350,16 @@ export async function runTreatmentSessionContentGeneration(
     }),
   )
 
+  const entailmentRoute = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: providerModel })
   await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
     action: 'mark_verifier_dispatch',
     ...workArgs,
     leaseToken: lease.leaseToken,
     expectedRevision: begun.revision,
+    ...(entailmentRoute.mode !== 'legacy_passthrough' ? { verifierModel: entailmentRoute.model } : {}),
   })
 
   let verifier: Awaited<ReturnType<typeof generateCompletion>>
-  const entailmentRoute = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: providerModel })
   try {
     verifier = await generateCompletion(applyLearnModelRouteToGenerateParams({
       strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
@@ -371,6 +377,7 @@ export async function runTreatmentSessionContentGeneration(
         { role: 'user', content: JSON.stringify({ pairs }) },
       ],
     }, entailmentRoute))
+    emitLearnModelCostTelemetry(entailmentRoute, verifier)
   }
   catch (error) {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !isKnownAiGatewayFailure(error)) throw error

@@ -17,6 +17,10 @@ import {
   parseBaselineMasteryScoringResponse,
 } from '../../server/utils/learn-v2-mastery-scorer'
 import {
+  executeOpenWeightMasteryScoringCascade,
+  isOpenWeightR5ScorerEnabled,
+} from '../../server/utils/learn-open-weight-scorer'
+import {
   ADAPTIVE_V2_PILOT_MANIFEST,
   validateAdaptiveProviderPayload,
 } from '../../shared/adaptive-v2-pilot-policy'
@@ -25,7 +29,7 @@ import {
   LearnScoringInputError,
   LearnScoringProtocolError,
 } from '../../shared/learn-v2-errors'
-import { LEARN_V2_MASTERY_SCORER_VERSION } from '../../shared/learn-v2-mastery'
+import { LEARN_V2_MASTERY_SCORER_VERSION, LEARN_V2_MASTERY_THRESHOLD } from '../../shared/learn-v2-mastery'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_PUBLIC_API_VERSION } from './learnV2PublicContract'
@@ -258,11 +262,30 @@ export async function runTreatmentMasteryAttempt(
     throw error
   }
   try {
-    const completion = await generateCompletion({
-      ...buildBaselineMasteryScoringRequest(input.model, providerPayloadJson, AbortSignal.timeout(ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs)),
-      strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
-    })
-    const result = parseBaselineMasteryScoringResponse(completion.choices[0]!.message.content)
+    let providerResponseId: string
+    let result: { criterionResults: Array<{ key: string, awarded: boolean }>, misconceptionTags: string[] }
+    if (isOpenWeightR5ScorerEnabled()) {
+      const cascade = await executeOpenWeightMasteryScoringCascade({
+        providerPayloadJson,
+        criteria: input.rubric.criteria,
+        passingScorePercent: LEARN_V2_MASTERY_THRESHOLD,
+        timeoutMs: ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs,
+        strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses || true,
+      })
+      if (cascade.status !== 'agreed') {
+        throw new LearnScoringProtocolError(`Open-weight R5 mastery cascade did not agree (${cascade.status})`)
+      }
+      providerResponseId = cascade.primaryResponseId
+      result = { criterionResults: cascade.criterionResults, misconceptionTags: cascade.misconceptionTags }
+    }
+    else {
+      const completion = await generateCompletion({
+        ...buildBaselineMasteryScoringRequest(input.model, providerPayloadJson, AbortSignal.timeout(ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs)),
+        strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
+      })
+      providerResponseId = completion.id
+      result = parseBaselineMasteryScoringResponse(completion.choices[0]!.message.content)
+    }
     const recorded: Infer<typeof treatmentRecordMasteryAttemptResultValidator> = await ctx.runMutation(
       internal.learnV2Teaching.recordTreatmentMasteryAttempt,
       {
@@ -270,7 +293,7 @@ export async function runTreatmentMasteryAttempt(
         ...args,
         scoringJobId: jobId,
         scoringLeaseToken: leaseToken,
-        providerResponseId: completion.id,
+        providerResponseId,
         scoredSourceSnapshotIds: input.sourceSnapshotIds,
         scoredContentRevisionPins: input.contentRevisionPins,
         scorerVerdict: {

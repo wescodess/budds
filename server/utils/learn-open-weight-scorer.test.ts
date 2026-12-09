@@ -1,12 +1,19 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import {
+  OPEN_WEIGHT_R5_SCORER_EPOCH,
+  OPEN_WEIGHT_R5_SCORER_VERSION,
   OPEN_WEIGHT_SCORER_RESPONSE_SCHEMA_V2,
   OPEN_WEIGHT_SCORER_RESPONSE_SCHEMA_VERSION,
   buildOpenWeightMasteryCascadeRequests,
   buildOpenWeightMasteryScoringRequest,
   evaluateEssentialMasteryPass,
   evaluateOpenWeightMasteryCascade,
+  executeOpenWeightMasteryScoringCascade,
+  isOpenWeightR5ScorerEnabled,
+  parseOpenWeightMasteryScoringResponse,
 } from './learn-open-weight-scorer'
+import type { GenerateParams } from './ai-gateway'
+import type { LearnModelCostTelemetry } from './learn-model-router'
 import { ADAPTIVE_MISCONCEPTION_TAGS } from '../../shared/adaptive-controlled-feedback'
 
 describe('server/utils/learn-open-weight-scorer', () => {
@@ -66,6 +73,18 @@ describe('server/utils/learn-open-weight-scorer', () => {
     expect(overridden.guard.model).toBe('qwen/qwen3-32b')
     expect(overridden.primary.providerOrder).toBeUndefined()
     expect(overridden.guard.providerOrder).toEqual(['DeepInfra'])
+
+    // Emergency rollback to non-reasoning allowlisted model omits reasoning on primary while keeping distinct reasoning guard (#821)
+    const rollback = buildOpenWeightMasteryCascadeRequests(
+      '{"rubric":{}}',
+      new AbortController().signal,
+      new AbortController().signal,
+      { LEARN_MODEL_SLOT_R5_MASTERY_SCORER: 'openai/gpt-4o-mini' },
+    )
+    expect(rollback.primary.model).toBe('openai/gpt-4o-mini')
+    expect(rollback.primary.reasoning).toBeUndefined()
+    expect(rollback.guard.model).toBe('deepseek/deepseek-v3.2')
+    expect(rollback.guard.reasoning).toEqual({ enabled: false })
   })
 
   test('fails closed when a low-weight essential criterion is missed and rejects malformed rubric/awarded inputs', () => {
@@ -191,5 +210,138 @@ describe('server/utils/learn-open-weight-scorer', () => {
       guardPassed: true,
       disagreeingKeys: ['k3'],
     })
+  })
+
+  test('executes default-off reviewed R5 open-weight cascade seam with dual-family certification guard and payload-free telemetry (#821)', async () => {
+    const criteria = [
+      { key: 'k1', weightPercent: 79, essential: true },
+      { key: 'k2', weightPercent: 1, essential: true },
+      { key: 'k3', weightPercent: 20, essential: false },
+    ]
+    const secretPayload = JSON.stringify({
+      learnerResponse: 'PRIVATE_LEARNER_CANARY_TEXT',
+      evidence: [{ excerpt: 'PRIVATE_EXCERPT_CANARY_TEXT' }],
+    })
+    const infer = vi.fn(async (params: GenerateParams) => ({
+      id: `gen-${params.model}`,
+      model: params.model,
+      choices: [{
+        index: 0,
+        message: {
+          role: 'assistant' as const,
+          content: JSON.stringify({
+            criterionResults: [
+              { key: 'k1', awarded: true },
+              { key: 'k2', awarded: false },
+              { key: 'k3', awarded: true },
+            ],
+            misconceptionTags: ['missing_required_step'],
+          }),
+        },
+        finish_reason: 'stop',
+      }],
+      usage: { prompt_tokens: 210, completion_tokens: 45, total_tokens: 255, cost: 0.0002 },
+    }))
+
+    // Default-off: disabled when routing flag OR dual-family certification guard is missing
+    expect(isOpenWeightR5ScorerEnabled({})).toBe(false)
+    expect(isOpenWeightR5ScorerEnabled({ LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true' })).toBe(false)
+    const disabledResult = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria,
+      env: { LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true' },
+      infer,
+    })
+    expect(disabledResult).toEqual({ status: 'disabled' })
+    expect(infer).not.toHaveBeenCalled()
+
+    // Enabled ONLY when BOTH LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true AND LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED=true
+    const telemetryEvents: LearnModelCostTelemetry[] = []
+    const agreed = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria,
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      },
+      infer,
+      onTelemetry: event => telemetryEvents.push(event),
+    })
+
+    expect(infer).toHaveBeenCalledTimes(2)
+    expect(infer.mock.calls[0]?.[0].model).toBe('qwen/qwen3-32b')
+    expect(infer.mock.calls[1]?.[0].model).toBe('deepseek/deepseek-v3.2')
+    expect(infer.mock.calls[0]?.[0].jsonSchema?.schema).toBe(OPEN_WEIGHT_SCORER_RESPONSE_SCHEMA_V2)
+    expect(infer.mock.calls[0]?.[0].strictErrors).toBe(true)
+    expect(agreed.status).toBe('agreed')
+    if (agreed.status !== 'agreed') throw new Error('expected agreed cascade decision')
+    expect(agreed.epoch).toBe(OPEN_WEIGHT_R5_SCORER_EPOCH)
+    expect(agreed.scorerVersion).toBe(OPEN_WEIGHT_R5_SCORER_VERSION)
+    expect(agreed.primaryResponseId).toBe('gen-qwen/qwen3-32b')
+    expect(agreed.guardResponseId).toBe('gen-deepseek/deepseek-v3.2')
+    // Essential-criterion gating catches missed 1%-weight essential criterion despite 99% score
+    expect(agreed.evaluation).toEqual({
+      scorePercent: 99,
+      weightThresholdMet: true,
+      allEssentialCriteriaMet: false,
+      missedEssentialKeys: ['k2'],
+      passed: false,
+    })
+    expect(agreed.misconceptionTags).toEqual(['missing_required_step'])
+    expect(telemetryEvents).toHaveLength(2)
+    expect(telemetryEvents.map(event => event.requestedModel)).toEqual([
+      'qwen/qwen3-32b',
+      'deepseek/deepseek-v3.2',
+    ])
+    const serializedTelemetry = JSON.stringify(telemetryEvents)
+    expect(serializedTelemetry).not.toContain('PRIVATE_LEARNER_CANARY_TEXT')
+    expect(serializedTelemetry).not.toContain('PRIVATE_EXCERPT_CANARY_TEXT')
+
+    // Disagreement escalates fail-closed instead of committing
+    const disagreeInfer = vi.fn()
+      .mockResolvedValueOnce({
+        id: 'gen-p',
+        model: 'qwen/qwen3-32b',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: JSON.stringify({ criterionResults: [{ key: 'k1', awarded: true }, { key: 'k2', awarded: true }, { key: 'k3', awarded: true }], misconceptionTags: [] }) } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-g',
+        model: 'deepseek/deepseek-v3.2',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: JSON.stringify({ criterionResults: [{ key: 'k1', awarded: true }, { key: 'k2', awarded: false }, { key: 'k3', awarded: true }], misconceptionTags: ['missing_required_step'] }) } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      })
+    const escalated = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria,
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      },
+      infer: disagreeInfer,
+      onTelemetry: () => {},
+    })
+    expect(escalated.status).toBe('escalate_tie_break')
+
+    // Truncated (finish_reason !== 'stop') or malformed JSON fails closed as invalid_verdict
+    expect(parseOpenWeightMasteryScoringResponse('{bad json')).toBeNull()
+    expect(parseOpenWeightMasteryScoringResponse(JSON.stringify({ criterionResults: [], misconceptionTags: [], extra: 1 }))).toBeNull()
+    const truncatedInfer = vi.fn().mockResolvedValue({
+      id: 'gen-trunc',
+      model: 'qwen/qwen3-32b',
+      choices: [{ index: 0, finish_reason: 'length', message: { role: 'assistant' as const, content: JSON.stringify({ criterionResults: [{ key: 'k1', awarded: true }, { key: 'k2', awarded: true }, { key: 'k3', awarded: true }], misconceptionTags: [] }) } }],
+      usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+    })
+    const invalidRes = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria,
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      },
+      infer: truncatedInfer,
+      onTelemetry: () => {},
+    })
+    expect(invalidRes.status).toBe('invalid_verdict')
   })
 })

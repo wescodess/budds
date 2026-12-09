@@ -1,7 +1,9 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import {
   applyLearnModelRouteToGenerateParams,
   buildLearnModelCostTelemetry,
+  emitLearnModelCostTelemetry,
+  resolveLearnJobProviderModel,
   resolveLearnModelRoute,
 } from './learn-model-router'
 import type { GenerateParams } from './ai-gateway'
@@ -136,7 +138,49 @@ describe('server/utils/learn-model-router', () => {
     expect(validOverride.gatewayOverrides.providerOrder).toBeUndefined()
     expect(validOverride.gatewayOverrides.maxPrice).toBeUndefined()
     expect(validOverride.gatewayOverrides.allowProviderFallbacks).toBe(false)
-    expect(validOverride.gatewayOverrides.reasoning).toEqual({ enabled: false })
+    // Non-reasoning override models must NOT send reasoning:{enabled:false} under require_parameters:true (#821)
+    expect(validOverride.gatewayOverrides.reasoning).toBeUndefined()
+
+    // Emergency rollback to non-reasoning allowlisted models must omit reasoning and open-weight maxPrice (#821)
+    for (const rollbackModel of ['openai/gpt-4o-mini', 'anthropic/claude-3.5-haiku', 'meta-llama/llama-4-maverick']) {
+      const rollback = resolveLearnModelRoute('R4_entailment_verifier', {
+        legacyModel: 'openai/gpt-4o-mini',
+        enabled: true,
+        env: { LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER: rollbackModel },
+      })
+      expect(rollback.model).toBe(rollbackModel)
+      expect(rollback.gatewayOverrides.reasoning).toBeUndefined()
+      expect(rollback.gatewayOverrides.providerOrder).toBeUndefined()
+      expect(rollback.gatewayOverrides.maxPrice).toBeUndefined()
+      expect(rollback.gatewayOverrides.allowProviderFallbacks).toBe(false)
+      expect(rollback.gatewayOverrides.requireZeroDataRetention).toBe(true)
+    }
+
+    // Reasoning-capable override model keeps reasoning:{enabled:false}
+    const reasoningOverride = resolveLearnModelRoute('R2_session_content', {
+      legacyModel: 'openai/gpt-4o-mini',
+      enabled: true,
+      env: { LEARN_MODEL_SLOT_R2_SESSION_CONTENT: 'deepseek/deepseek-v3.2' },
+    })
+    expect(reasoningOverride.model).toBe('deepseek/deepseek-v3.2')
+    expect(reasoningOverride.gatewayOverrides.reasoning).toEqual({ enabled: false })
+    expect(reasoningOverride.gatewayOverrides.providerOrder).toBeUndefined()
+    expect(reasoningOverride.gatewayOverrides.maxPrice).toBeUndefined()
+
+    // Applying an env-override route clears stale baseParams.providerOrder, maxPrice, and reasoning (#821)
+    const strippedMerged = applyLearnModelRouteToGenerateParams({
+      model: 'mistralai/mistral-small-2603',
+      providerOrder: ['Mistral'],
+      maxPrice: { prompt: 0.30, completion: 1.00 },
+      reasoning: { enabled: false },
+      requireZeroDataRetention: true,
+      messages: [{ role: 'user', content: 'verify claims' }],
+    }, validOverride)
+    expect(strippedMerged.model).toBe('meta-llama/llama-4-maverick')
+    expect(strippedMerged.providerOrder).toBeUndefined()
+    expect(strippedMerged.maxPrice).toBeUndefined()
+    expect(strippedMerged.reasoning).toBeUndefined()
+    expect(strippedMerged.requireZeroDataRetention).toBe(true)
 
     // Emergency rollback to closed allowlisted model must omit open-weight maxPrice and keep fallback lock
     const rollbackOverride = resolveLearnModelRoute('R4_entailment_verifier', {
@@ -146,6 +190,7 @@ describe('server/utils/learn-model-router', () => {
     })
     expect(rollbackOverride.model).toBe('anthropic/claude-sonnet-4-5')
     expect(rollbackOverride.gatewayOverrides.maxPrice).toBeUndefined()
+    expect(rollbackOverride.gatewayOverrides.reasoning).toBeUndefined()
     expect(rollbackOverride.gatewayOverrides.allowProviderFallbacks).toBe(false)
     expect(rollbackOverride.gatewayOverrides.requireZeroDataRetention).toBe(true)
 
@@ -227,5 +272,55 @@ describe('server/utils/learn-model-router', () => {
     expect(malformedTelemetry.completionTokens).toBe(0)
     expect(malformedTelemetry.totalTokens).toBe(0)
     expect(malformedTelemetry.costUsd).toBeNull()
+
+    // Control characters are stripped BEFORE trim so inner whitespace is also trimmed cleanly (#821)
+    const wrappedControlTelemetry = buildLearnModelCostTelemetry(route, {
+      model: '\u0000   mistralai/mistral-small-2603   \u0007',
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    })
+    expect(wrappedControlTelemetry.returnedModel).toBe('mistralai/mistral-small-2603')
+
+    const onlyControlAndSpaceTelemetry = buildLearnModelCostTelemetry(route, {
+      model: '\u0000   \t\n\u0007',
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    })
+    expect(onlyControlAndSpaceTelemetry.returnedModel).toBeNull()
+  })
+
+  test('resolves learnJobs providerModel cleanly across off/on modes and emits payload-free telemetry only when active (#820/#821)', () => {
+    expect(resolveLearnJobProviderModel('R1_blueprint', undefined, {})).toBeUndefined()
+    expect(resolveLearnJobProviderModel('R1_blueprint', 'openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnJobProviderModel('R1_blueprint', undefined, { LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true' }))
+      .toBe('mistralai/mistral-small-2603')
+    expect(resolveLearnJobProviderModel('R2_session_content', 'openai/gpt-4o-mini', {
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_MODEL_SLOT_R2_SESSION_CONTENT: 'deepseek/deepseek-v3.2',
+    })).toBe('deepseek/deepseek-v3.2')
+
+    const sink = vi.fn()
+    const offRoute = resolveLearnModelRoute('R2_session_content', { legacyModel: 'openai/gpt-4o-mini', env: {} })
+    expect(emitLearnModelCostTelemetry(offRoute, {
+      model: 'openai/gpt-4o-mini',
+      usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 },
+    }, sink)).toBeNull()
+    expect(sink).not.toHaveBeenCalled()
+
+    const onRoute = resolveLearnModelRoute('R2_session_content', {
+      legacyModel: '',
+      enabled: true,
+      env: {},
+    })
+    const emitted = emitLearnModelCostTelemetry(onRoute, {
+      model: 'mistralai/mistral-small-2603',
+      usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150, cost: 0.0001 },
+    }, sink)
+    expect(sink).toHaveBeenCalledOnce()
+    expect(emitted).toMatchObject({
+      slot: 'R2_session_content',
+      requestedModel: 'mistralai/mistral-small-2603',
+      returnedModel: 'mistralai/mistral-small-2603',
+      totalTokens: 150,
+      costUsd: 0.0001,
+    })
   })
 })

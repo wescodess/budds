@@ -37,7 +37,7 @@ export const LEARN_MASTERY_IMPLEMENTATION_PINS = {
   arithmeticAndTransition: 'sha256:2a4f659d03832281753f0ccab5fc3b0f6136745c733f437ecc0c6e05ad6505aa',
   executionGuard: 'sha256:67515dec4b35050c4edb03496c2099423eb9a2d58e4cfdaa48a992539c774d10',
   gatewayResponseReader: 'sha256:f440402f86ee4f3259c7370755c29329319db3119b1a03994e33b6f3cc5fdbe5',
-  gatewaySerializer: 'sha256:d88eb19ad882397b5263e9d2404934385586b513809010ac08aa5fc60e198583',
+  gatewaySerializer: 'sha256:e8c44063b56f1ab8e380f9ff60a292dd018b632a2ae6e9425552d622d0673682',
   gatewayProvenance: 'sha256:1762159ae5f545a1c3052797fc008201fe1460e368c4c4ee6ce1e604eef39b7d',
   gatewayTransport: 'sha256:84c6b88235df95cb7dbb105e5d5d5294fdafc72c53cc471e262d23a068cf729a',
   gatewayErrorPolicy: 'sha256:b89071d7935dbad60988177cee2dcbb0cf5d6ea9ad6df76e8e2fb622aab1b945',

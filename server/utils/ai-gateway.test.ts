@@ -410,6 +410,63 @@ describe('generateCompletion', () => {
     expect(text).not.toHaveBeenCalled()
   })
 
+  test('forwards provider privacy, pin, price, reasoning, and log-suppression controls on non-JSON completions without require_parameters (#819)', async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(JSON.stringify(minimalResponse)))
+
+    await generateCompletion({
+      ...baseParams,
+      model: 'qwen/qwen3-32b',
+      temperature: 0.4,
+      max_tokens: 1200,
+      allowProviderFallbacks: false,
+      requireZeroDataRetention: true,
+      denyProviderDataCollection: true,
+      providerOrder: ['DeepInfra'],
+      maxPrice: { prompt: 0.25, completion: 0.80 },
+      reasoning: { enabled: false },
+      collectLogPayload: false,
+      skipGatewayCache: true,
+      maxAttempts: 1,
+    })
+
+    const [, init] = vi.mocked(globalThis.fetch).mock.calls[0]!
+    const headers = init!.headers as Record<string, string>
+    const body = JSON.parse(init!.body as string)
+    expect(headers['cf-aig-collect-log-payload']).toBe('false')
+    expect(headers['cf-aig-skip-cache']).toBe('true')
+    expect(headers['cf-aig-max-attempts']).toBe('1')
+    expect(body).toEqual({
+      model: 'qwen/qwen3-32b',
+      messages: baseParams.messages,
+      temperature: 0.4,
+      max_tokens: 1200,
+      stream: false,
+      reasoning: { enabled: false },
+      provider: {
+        allow_fallbacks: false,
+        zdr: true,
+        data_collection: 'deny',
+        order: ['DeepInfra'],
+        only: ['DeepInfra'],
+        max_price: { prompt: 0.25, completion: 0.80 },
+      },
+    })
+    expect(body.provider).not.toHaveProperty('require_parameters')
+  })
+
+  test('omits provider and reasoning on non-JSON completions when controls are not supplied (#819 parity)', () => {
+    const body = JSON.parse(serializeCompletionRequest(baseParams))
+    expect(body).toEqual({
+      model: 'openai/gpt-4o',
+      messages: baseParams.messages,
+      temperature: 0.7,
+      max_tokens: 2048,
+      stream: false,
+    })
+    expect(body).not.toHaveProperty('provider')
+    expect(body).not.toHaveProperty('reasoning')
+  })
+
   test('includes cf-aig-authorization header when gateway API key is set', async () => {
     vi.mocked((globalThis as any).useRuntimeConfig).mockReturnValue({
       ...validConfig,
@@ -463,6 +520,85 @@ describe('generateCompletionStream', () => {
 
     const body = JSON.parse(vi.mocked(globalThis.fetch).mock.calls[0][1]!.body as string)
     expect(body.stream).toBe(true)
+  })
+
+  test('forwards provider controls, reasoning, and cf-aig headers on streaming completions without altering ordinary callers (#819)', async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: true,
+      body: new ReadableStream(),
+    } as any)
+
+    await generateCompletionStream({
+      ...baseParams,
+      model: 'qwen/qwen3-32b',
+      temperature: 0.3,
+      max_tokens: 1200,
+      stream: true,
+      allowProviderFallbacks: false,
+      requireZeroDataRetention: true,
+      denyProviderDataCollection: true,
+      providerOrder: ['DeepInfra'],
+      maxPrice: { prompt: 0.25, completion: 0.80 },
+      reasoning: { enabled: false },
+      collectLogPayload: false,
+      skipGatewayCache: true,
+      maxAttempts: 1,
+    })
+
+    const [, init] = vi.mocked(globalThis.fetch).mock.calls[0]!
+    const headers = init!.headers as Record<string, string>
+    const body = JSON.parse(init!.body as string)
+    expect(headers['cf-aig-collect-log-payload']).toBe('false')
+    expect(headers['cf-aig-skip-cache']).toBe('true')
+    expect(headers['cf-aig-max-attempts']).toBe('1')
+    expect(body).toEqual({
+      model: 'qwen/qwen3-32b',
+      messages: baseParams.messages,
+      temperature: 0.3,
+      max_tokens: 1200,
+      stream: true,
+      reasoning: { enabled: false },
+      provider: {
+        allow_fallbacks: false,
+        zdr: true,
+        data_collection: 'deny',
+        order: ['DeepInfra'],
+        only: ['DeepInfra'],
+        max_price: { prompt: 0.25, completion: 0.80 },
+      },
+    })
+
+    // Ordinary callers omitting optional controls preserve exact existing wire body and headers
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: true,
+      body: new ReadableStream(),
+    } as any)
+    await generateCompletionStream({ ...baseParams, stream: true })
+    const [, ordinaryInit] = vi.mocked(globalThis.fetch).mock.calls[1]!
+    const ordinaryHeaders = ordinaryInit!.headers as Record<string, string>
+    const ordinaryBody = JSON.parse(ordinaryInit!.body as string)
+    expect(ordinaryHeaders).not.toHaveProperty('cf-aig-collect-log-payload')
+    expect(ordinaryHeaders).not.toHaveProperty('cf-aig-skip-cache')
+    expect(ordinaryHeaders).not.toHaveProperty('cf-aig-max-attempts')
+    expect(ordinaryBody).toEqual({
+      model: 'openai/gpt-4o',
+      messages: baseParams.messages,
+      temperature: 0.7,
+      max_tokens: 2048,
+      stream: true,
+    })
+  })
+
+  test('redacts upstream error body on streaming completions when redactUpstreamErrorBody is true', async () => {
+    const cancel = vi.fn()
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(
+      new Response(new ReadableStream({ cancel }), { status: 429 }),
+    )
+
+    await expect(
+      generateCompletionStream({ ...baseParams, stream: true, redactUpstreamErrorBody: true }),
+    ).rejects.toThrow('AI Gateway error: Upstream provider request failed')
+    expect(cancel).toHaveBeenCalledOnce()
   })
 
   test('throws on API error response', async () => {

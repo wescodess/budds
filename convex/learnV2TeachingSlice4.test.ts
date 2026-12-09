@@ -2156,4 +2156,131 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
       idempotencyKey: 'r2_attach_deleted_folder_01',
     })).toEqual({ status: 'unavailable' })
   })
+
+  test('routes treatment session content generation via R2/R4 open-weight slots without legacy LEARN_V2_SESSION_CONTENT_MODEL when LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true (#820)', async () => {
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+
+    const assessmentRubric = {
+      version: 'learn-v2.assessment.v1' as const,
+      kind: 'machine_checkable' as const,
+      responseFormat: 'short_text' as const,
+      instructions: 'Explain the principle clearly.',
+      passingScorePercent: 80 as const,
+      criteria: [{ key: 'accuracy', description: 'States the exact principle.', weightPercent: 100 }],
+    }
+    const candidatePayload = {
+      version: 'learn-v2.session-content.v1',
+      generatorVersion: 'treatment-open-weight-test',
+      assessmentRubric,
+      blocks: LEARN_V2_MASTERY_LOOP_BLOCKS.map((kind, order) => ({
+        order,
+        kind,
+        content: `${kind} grounded text`,
+        claimOrders: [0],
+      })),
+      claims: [{ order: 0, claim: 'Grounded statement.', supportSourceSnapshotIds: ['source-001'] }],
+    }
+    const verifierPayload = {
+      version: 'learn-v2.entailment.v2',
+      decisions: [{
+        claimOrder: 0,
+        sourceSnapshotId: 'snap-treatment-1',
+        sourceExcerptId: 'excerpt-treatment-1',
+        decision: 'entailed',
+        verifierVersion: 'learn-v2.entailment.v2',
+        confidence: 0.95,
+      }],
+    }
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'treatment-r2-gen',
+        model: 'mistralai/mistral-small-2603',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 300, completion_tokens: 600, total_tokens: 900, cost: 0.0003 },
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'treatment-r4-ver',
+        model: 'mistralai/mistral-small-2603',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(verifierPayload) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 200, completion_tokens: 100, total_tokens: 300, cost: 0.0001 },
+      }), { status: 200 }))
+
+    const mutationCalls: Array<Record<string, unknown>> = []
+    const fakeActionCtx = {
+      runMutation: vi.fn(async (_fn: unknown, args: Record<string, unknown>) => {
+        mutationCalls.push(args)
+        if (args.action === 'lease') return { kind: 'leased', leaseToken: 'ow-lease', revision: 2 }
+        if (args.action === 'begin') return { kind: 'running', revision: 3 }
+        if (args.action === 'commit') return { kind: 'ready', sessionContentId: 'sc-1' }
+        return { kind: 'ok' }
+      }),
+      runQuery: vi.fn(async () => ({
+        kind: 'provider',
+        providerEnabled: true,
+        model: null,
+        objective: {
+          title: 'Conservation of Momentum',
+          capability: 'Apply conservation of linear momentum',
+          assessmentRubric,
+        },
+        sources: [{
+          alias: 'source-001',
+          sourceSnapshotId: 'snap-treatment-1' as Id<'learnSourceSnapshots'>,
+          sourceExcerptId: 'excerpt-treatment-1' as Id<'learnSourceExcerpts'>,
+          excerpt: 'Momentum is conserved in isolated collisions.',
+        }],
+      })),
+    } as unknown as ActionCtx
+
+    try {
+      const result = await runTreatmentSessionContentGeneration(fakeActionCtx, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: '10002learnJobs' as Id<'learnJobs'>,
+        expectedRevision: 1,
+      })
+      expect(result).toEqual({ status: 'ready' })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      const genInit = fetchMock.mock.calls[0]?.[1]
+      const genHeaders = genInit?.headers as Record<string, string>
+      const genBody = JSON.parse(String(genInit?.body)) as {
+        model: string
+        max_tokens: number
+        reasoning?: { enabled: boolean }
+        provider?: { data_collection?: string, order?: string[], allow_fallbacks?: boolean }
+      }
+      expect(genHeaders['cf-aig-collect-log-payload']).toBe('false')
+      expect(genBody.model).toBe('mistralai/mistral-small-2603')
+      expect(genBody.max_tokens).toBe(4096)
+      expect(genBody.reasoning).toEqual({ enabled: false })
+      expect(genBody.provider).toMatchObject({ data_collection: 'deny', order: ['Mistral'], allow_fallbacks: false })
+
+      const verInit = fetchMock.mock.calls[1]?.[1]
+      const verHeaders = verInit?.headers as Record<string, string>
+      const verBody = JSON.parse(String(verInit?.body)) as {
+        model: string
+        max_tokens: number
+        reasoning?: { enabled: boolean }
+        provider?: { data_collection?: string, zdr?: boolean, order?: string[], allow_fallbacks?: boolean }
+      }
+      expect(verHeaders['cf-aig-collect-log-payload']).toBe('false')
+      expect(verBody.model).toBe('mistralai/mistral-small-2603')
+      expect(verBody.max_tokens).toBe(4096)
+      expect(verBody.reasoning).toEqual({ enabled: false })
+      expect(verBody.provider).toMatchObject({ data_collection: 'deny', zdr: true, order: ['Mistral'], allow_fallbacks: false })
+
+      const markDispatchCall = mutationCalls.find(call => call.action === 'mark_dispatch')
+      expect(markDispatchCall?.providerModel).toBe('mistralai/mistral-small-2603')
+      const markVerifierCall = mutationCalls.find(call => call.action === 'mark_verifier_dispatch')
+      expect(markVerifierCall?.verifierModel).toBe('mistralai/mistral-small-2603')
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
 })
