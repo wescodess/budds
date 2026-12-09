@@ -16,6 +16,7 @@ import {
   EVIDENCE_STRIP_BTN_PRIMARY,
   EVIDENCE_STRIP_TEXTAREA,
   canPromoteSourceToT0,
+  formatCountLabel,
   formatVoidTitle,
   type ExploratoryPracticeModel,
   type LessonSourceItem,
@@ -29,6 +30,7 @@ const props = withDefaults(defineProps<{
   intentSavedNotice?: boolean
   candidateSource: LessonSourceItem | null
   candidatePromoted?: boolean
+  acceptedSourceCount?: number
   sourceTrayOpen?: boolean
   practice: ExploratoryPracticeModel
   reflection: string
@@ -39,6 +41,7 @@ const props = withDefaults(defineProps<{
   intentEditorOpen: false,
   intentSavedNotice: false,
   candidatePromoted: false,
+  acceptedSourceCount: 0,
   sourceTrayOpen: false,
   reflectionSaved: false,
   allowUndoPreview: true,
@@ -86,9 +89,9 @@ const canAcceptCandidate = computed(() =>
       />
     </div>
 
-    <!-- Top Status Strip: Attention (0 accepted sources) vs Success (1 accepted source) -->
+    <!-- Top Status Strip: Attention (0 accepted sources) vs Success (>=1 accepted sources) -->
     <div
-      v-if="!candidatePromoted"
+      v-if="acceptedSourceCount === 0"
       role="status"
       class="flex min-w-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-attention)] bg-card px-3.5 py-2.5"
       data-testid="provenance-primary-surface"
@@ -153,7 +156,7 @@ const canAcceptCandidate = computed(() =>
           data-testid="not-measurable-ready-text"
         >
           <CheckCircle2 class="size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
-          <span>1 accepted source · ready for grounded checks</span>
+          <span>{{ formatCountLabel(acceptedSourceCount, 'accepted source') }} · ready for grounded checks</span>
         </span>
       </div>
 
@@ -173,7 +176,7 @@ const canAcceptCandidate = computed(() =>
         </button>
 
         <button
-          v-if="allowUndoPreview && candidateSource"
+          v-if="allowUndoPreview && candidatePromoted && candidateSource"
           type="button"
           :disabled="busy"
           :class="EVIDENCE_STRIP_BTN_GHOST"
@@ -248,7 +251,7 @@ const canAcceptCandidate = computed(() =>
               class="inline-flex min-h-[26px] min-w-[28px] shrink-0 items-center justify-center rounded-lg bg-primary px-[7px] font-inter text-xs font-semibold leading-none text-primary-foreground"
               aria-hidden="true"
             >
-              [1]
+              [{{ Math.max(1, acceptedSourceCount) }}]
             </span>
             <span class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ candidateSource.title }}</span>
           </div>

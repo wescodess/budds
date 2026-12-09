@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, ref } from 'vue'
 import {
   CheckCircle2,
   ChevronDown,
@@ -60,7 +60,6 @@ const emit = defineEmits<{
 }>()
 
 const collapsedQuoteIds = ref<Set<string>>(new Set())
-const sourceTrayRef = ref<HTMLElement | null>(null)
 
 const voidTitle = computed(() => formatVoidTitle(props.intent.title))
 
@@ -86,6 +85,13 @@ const validT2Count = computed(() =>
   ).length,
 )
 
+const firstUnacceptedT1BlockId = computed(() => {
+  const first = props.blocks.find(
+    block => block.tier === 'T1' && !isBlockPromoted(block.sourceId),
+  )
+  return first?.id ?? null
+})
+
 function isQuoteExpanded(blockId: string): boolean {
   return !collapsedQuoteIds.value.has(blockId)
 }
@@ -98,19 +104,6 @@ function toggleQuote(blockId: string) {
     next.add(blockId)
   }
   collapsedQuoteIds.value = next
-}
-
-function openSourcesTray() {
-  emit('update:sourceTrayOpen', true)
-  void nextTick(() => {
-    const reducedMotion = typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    sourceTrayRef.value?.scrollIntoView({
-      behavior: reducedMotion ? 'auto' : 'smooth',
-      block: 'nearest',
-    })
-  })
 }
 
 function isBlockPromoted(sourceId: string): boolean {
@@ -206,7 +199,6 @@ function isValidT2(block: T2TeachingBlock): boolean {
       <div
         v-if="sourceTrayOpen"
         id="c3-source-panel"
-        ref="sourceTrayRef"
         class="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4"
         data-testid="provenance-source-tray"
       >
@@ -240,7 +232,18 @@ function isValidT2(block: T2TeachingBlock): boolean {
                 >
                   {{ source.citationLabel }}
                 </span>
-                <span class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ source.title }}</span>
+                <a
+                  v-if="safeHref(source)"
+                  :href="safeHref(source)!"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="inline-flex min-w-0 flex-1 items-start gap-1 rounded-sm text-foreground underline decoration-input underline-offset-[3px] hover:decoration-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)]"
+                  :data-testid="`tray-source-link-${source.id}`"
+                >
+                  <span class="min-w-0 [overflow-wrap:anywhere]">{{ source.title }}</span>
+                  <ExternalLink class="mt-1 size-[13px] shrink-0" aria-hidden="true" />
+                </a>
+                <span v-else class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ source.title }}</span>
               </div>
               <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]">
                 {{ source.statusNote }}
@@ -304,9 +307,9 @@ function isValidT2(block: T2TeachingBlock): boolean {
         :data-testid="`lesson-block-t0-${block.id}`"
       >
         <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
-          <span class="inline-flex items-center gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground">
-            <CheckCircle2 class="size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
-            <span>Accepted study source · {{ sourcesById.get(block.sourceId)?.shortTitle ?? 'Study source' }}</span>
+          <span class="inline-flex min-w-0 items-start gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground">
+            <CheckCircle2 class="mt-0.5 size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
+            <span class="min-w-0 [overflow-wrap:anywhere]">Accepted study source · {{ sourcesById.get(block.sourceId)?.shortTitle ?? 'Study source' }}</span>
           </span>
         </div>
 
@@ -346,11 +349,17 @@ function isValidT2(block: T2TeachingBlock): boolean {
               rel="noopener noreferrer"
               :class="EVIDENCE_STRIP_SOURCE_LINK"
               :data-testid="`source-link-${block.id}`"
-              @click.prevent="openSourcesTray"
             >
               <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.citationLabel ?? '[1]' }} {{ sourcesById.get(block.sourceId)?.title }}</span>
               <ExternalLink class="size-[13px] shrink-0" aria-hidden="true" />
             </a>
+            <span
+              v-else
+              class="min-w-0 font-inter text-xs font-medium leading-[1.5] text-foreground [overflow-wrap:anywhere]"
+              :data-testid="`source-attribution-${block.id}`"
+            >
+              {{ sourcesById.get(block.sourceId)?.citationLabel ?? '[1]' }} {{ sourcesById.get(block.sourceId)?.title ?? 'Study source' }}
+            </span>
             <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground">
               · {{ block.verifiedLabel }}
             </span>
@@ -365,9 +374,9 @@ function isValidT2(block: T2TeachingBlock): boolean {
         :data-testid="`lesson-block-t1-${block.id}`"
       >
         <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
-          <span class="inline-flex items-center gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground">
-            <Globe class="size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
-            <span>From the web · {{ sourcesById.get(block.sourceId)?.title }} · not yet accepted</span>
+          <span class="inline-flex min-w-0 items-start gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground">
+            <Globe class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+            <span class="min-w-0 [overflow-wrap:anywhere]">From the web · {{ sourcesById.get(block.sourceId)?.title }} · not yet accepted</span>
           </span>
         </div>
 
@@ -407,11 +416,17 @@ function isValidT2(block: T2TeachingBlock): boolean {
               rel="noopener noreferrer"
               :class="EVIDENCE_STRIP_SOURCE_LINK"
               :data-testid="`source-link-${block.id}`"
-              @click.prevent="openSourcesTray"
             >
               <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.displayHost }}</span>
               <ExternalLink class="size-[13px] shrink-0" aria-hidden="true" />
             </a>
+            <span
+              v-else
+              class="min-w-0 font-inter text-xs font-medium leading-[1.5] text-foreground [overflow-wrap:anywhere]"
+              :data-testid="`source-attribution-${block.id}`"
+            >
+              {{ sourcesById.get(block.sourceId)?.displayHost || sourcesById.get(block.sourceId)?.title || 'Web source' }}
+            </span>
             <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground">
               · {{ block.fetchedLabel }}
             </span>
@@ -429,7 +444,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
           <button
             type="button"
             :disabled="busy"
-            :class="EVIDENCE_STRIP_BTN_PRIMARY"
+            :class="block.id === firstUnacceptedT1BlockId ? EVIDENCE_STRIP_BTN_PRIMARY : EVIDENCE_STRIP_BTN_OUTLINE"
             :data-testid="`inline-accept-source-${block.sourceId}`"
             @click="emit('promote-source', block.sourceId)"
           >
@@ -446,9 +461,9 @@ function isValidT2(block: T2TeachingBlock): boolean {
         :data-testid="`lesson-block-promoted-${block.id}`"
       >
         <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2" role="status">
-          <span class="inline-flex items-center gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground">
-            <CheckCircle2 class="size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
-            <span>Accepted study source · {{ sourcesById.get(block.sourceId)?.title }}</span>
+          <span class="inline-flex min-w-0 items-start gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground">
+            <CheckCircle2 class="mt-0.5 size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
+            <span class="min-w-0 [overflow-wrap:anywhere]">Accepted study source · {{ sourcesById.get(block.sourceId)?.title }}</span>
           </span>
           <button
             v-if="allowUndoPreview"
@@ -497,11 +512,18 @@ function isValidT2(block: T2TeachingBlock): boolean {
               target="_blank"
               rel="noopener noreferrer"
               :class="EVIDENCE_STRIP_SOURCE_LINK"
-              @click.prevent="openSourcesTray"
+              :data-testid="`source-link-promoted-${block.id}`"
             >
               <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.citationLabel ?? '[2]' }} {{ sourcesById.get(block.sourceId)?.title }}</span>
               <ExternalLink class="size-[13px] shrink-0" aria-hidden="true" />
             </a>
+            <span
+              v-else
+              class="min-w-0 font-inter text-xs font-medium leading-[1.5] text-foreground [overflow-wrap:anywhere]"
+              :data-testid="`source-attribution-promoted-${block.id}`"
+            >
+              {{ sourcesById.get(block.sourceId)?.citationLabel ?? '[2]' }} {{ sourcesById.get(block.sourceId)?.title ?? 'Study source' }}
+            </span>
             <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground">
               · {{ block.acceptedLabel }}
             </span>
@@ -512,15 +534,15 @@ function isValidT2(block: T2TeachingBlock): boolean {
       <!-- T2 Model Bridge Block (dashed neutral left-bar, never amber, zero mastery) -->
       <aside
         v-else-if="block.tier === 'T2' && isValidT2(block)"
-        id="c3-lesson-t2"
+        :id="`c3-lesson-t2-${block.id}`"
         aria-label="Not source-checked model bridge"
         class="flex min-w-0 flex-col gap-2.5 rounded-r-[var(--radius-md)] border border-border border-l-2 border-l-input [border-left-style:dashed] bg-secondary p-4"
         :data-testid="`lesson-block-t2-${block.id}`"
       >
         <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
-          <span class="inline-flex items-center gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground">
-            <Lightbulb class="size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
-            <span>{{ block.label }}</span>
+          <span class="inline-flex min-w-0 items-start gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground">
+            <Lightbulb class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+            <span class="min-w-0 [overflow-wrap:anywhere]">{{ block.label }}</span>
           </span>
           <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground">
             {{ block.boundaryNote }}

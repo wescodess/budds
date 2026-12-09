@@ -80,7 +80,8 @@ const controller = useEmptyKbProvenance({
   initialIntent: props.initialIntent,
   initialDiscoveryPhase: props.initialDiscoveryPhase,
   initialAutoOpenPaused: props.initialAutoOpenPaused,
-  initialSources: props.sources,
+  initialSources: () => props.sources,
+  blocks: () => props.blocks,
   initialPromotedSourceIds: props.initialPromotedSourceIds,
   initialSourceTrayOpen: props.initialSourceTrayOpen,
   initialIntentEditorOpen: props.initialIntentEditorOpen,
@@ -130,8 +131,16 @@ function goToStage(nextStage: EmptyKbWorkspaceStage) {
 }
 
 function handleStartDiscovery() {
-  void controller.startDiscovery().then(() => {
-    if (controller.stage.value === 'discovery') {
+  void controller.startDiscovery().then((transitioned) => {
+    if (transitioned) {
+      emit('stage-change', 'discovery')
+    }
+  })
+}
+
+function handleRetryDiscovery() {
+  void controller.retryDiscovery().then((transitioned) => {
+    if (transitioned) {
       emit('stage-change', 'discovery')
     }
   })
@@ -191,6 +200,7 @@ defineExpose({
       :intent-saved-notice="controller.intentSavedNotice.value"
       :discovery-phase="controller.discoveryPhase.value"
       :auto-open-paused="controller.autoOpenPaused.value"
+      :reduced-motion="controller.reducedMotion"
       :lanes="discoveryLanes"
       :exploratory-bridge="exploratoryBridge"
       :show-phase-toggle="showDiscoveryPhaseToggle"
@@ -230,6 +240,7 @@ defineExpose({
       :intent-saved-notice="controller.intentSavedNotice.value"
       :candidate-source="pendingCandidateSource"
       :candidate-promoted="isPendingCandidatePromoted"
+      :accepted-source-count="controller.acceptedSourceCount.value"
       :source-tray-open="controller.sourceTrayOpen.value"
       :practice="practice"
       :reflection="controller.exploratoryReflection.value"
@@ -260,7 +271,7 @@ defineExpose({
       @save-intent="controller.saveIntent($event)"
       @upload-file="controller.triggerUploadFile"
       @continue-exploratory="goToStage('not-measurable')"
-      @retry-discovery="controller.retryDiscovery"
+      @retry-discovery="handleRetryDiscovery"
     />
   </div>
 </template>

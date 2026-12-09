@@ -1,4 +1,4 @@
-import { computed, nextTick, onScopeDispose, ref } from 'vue'
+import { computed, nextTick, onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import {
   EMPTY_KB_AUTO_OPEN_DELAY_MS,
   canAwardMasteryForWorkspace,
@@ -7,6 +7,7 @@ import {
   type EmptyKbEntryMode,
   type EmptyKbWorkspaceStage,
   type LessonSourceItem,
+  type LessonTeachingBlock,
   type RecoveryScenario,
   type VoidIntentState,
 } from '~/utils/learn-empty-kb-provenance'
@@ -17,7 +18,8 @@ export type EmptyKbProvenanceControllerOptions = {
   initialIntent: VoidIntentState
   initialDiscoveryPhase?: DiscoveryPhase
   initialAutoOpenPaused?: boolean
-  initialSources: readonly LessonSourceItem[]
+  initialSources: MaybeRefOrGetter<readonly LessonSourceItem[]>
+  blocks?: MaybeRefOrGetter<readonly LessonTeachingBlock[]>
   initialPromotedSourceIds?: readonly string[]
   initialSourceTrayOpen?: boolean
   initialIntentEditorOpen?: boolean
@@ -46,8 +48,22 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
   const voidIntent = ref<VoidIntentState>({ ...options.initialIntent })
   const discoveryPhase = ref<DiscoveryPhase>(options.initialDiscoveryPhase ?? 'auto-opened')
   const autoOpenPaused = ref<boolean>(options.initialAutoOpenPaused ?? false)
-  const sources = ref<LessonSourceItem[]>(options.initialSources.map(source => ({ ...source })))
+  const sources = computed<LessonSourceItem[]>(() =>
+    toValue(options.initialSources).map(source => ({ ...source })),
+  )
+  const blocks = computed<readonly LessonTeachingBlock[]>(() => toValue(options.blocks) ?? [])
   const promotedSourceIds = ref<Set<string>>(new Set(options.initialPromotedSourceIds ?? []))
+
+  watch(sources, (nextSources) => {
+    if (promotedSourceIds.value.size === 0) return
+    const promotableT1Ids = new Set(
+      nextSources.filter(source => source.tier === 'T1').map(source => source.id),
+    )
+    const pruned = new Set([...promotedSourceIds.value].filter(id => promotableT1Ids.has(id)))
+    if (pruned.size !== promotedSourceIds.value.size) {
+      promotedSourceIds.value = pruned
+    }
+  })
   const sourceTrayOpen = ref<boolean>(options.initialSourceTrayOpen ?? false)
   const uploadDrawerOpen = ref<boolean>(false)
   const intentEditorOpen = ref<boolean>(options.initialIntentEditorOpen ?? false)
@@ -102,10 +118,21 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     effectiveSources.value.filter(source => source.tier === 'T1').length,
   )
 
+  const hasT0EvidenceBlock = computed(() => {
+    const effectiveT0Ids = new Set(
+      effectiveSources.value.filter(source => source.tier === 'T0').map(source => source.id),
+    )
+    if (effectiveT0Ids.size === 0) return false
+    return blocks.value.some(block =>
+      (block.tier === 'T0' || (block.tier === 'T1' && promotedSourceIds.value.has(block.sourceId)))
+      && effectiveT0Ids.has(block.sourceId),
+    )
+  })
+
   const masteryMeasurementAllowed = computed(() =>
     canAwardMasteryForWorkspace({
       acceptedT0Count: acceptedSourceCount.value,
-      hasT0EvidenceBlock: acceptedSourceCount.value > 0,
+      hasT0EvidenceBlock: hasT0EvidenceBlock.value,
     }),
   )
 
@@ -128,7 +155,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     }, autoOpenDelayMs)
   }
 
-  function setStage(nextStage: EmptyKbWorkspaceStage, opts?: { enterFreshDiscovery?: boolean }) {
+  function applyStage(nextStage: EmptyKbWorkspaceStage, opts?: { enterFreshDiscovery?: boolean }) {
     clearAutoOpenTimer()
     stage.value = nextStage
     intentEditorOpen.value = false
@@ -139,6 +166,12 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       discoveryPhase.value = 'searching'
       scheduleAutoOpenIfEligible()
     }
+  }
+
+  function setStage(nextStage: EmptyKbWorkspaceStage, opts?: { enterFreshDiscovery?: boolean }) {
+    actionEpoch += 1
+    actionBusy.value = false
+    applyStage(nextStage, opts)
   }
 
   function setDiscoveryPhase(phase: DiscoveryPhase, opts?: { scheduleAutoOpen?: boolean }) {
@@ -168,7 +201,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     clearAutoOpenTimer()
   }
 
-  async function startDiscovery() {
+  async function startDiscovery(): Promise<boolean> {
     const token = ++actionEpoch
     actionBusy.value = true
     actionError.value = null
@@ -176,12 +209,14 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     try {
       await options.onStartDiscovery?.(snapshot)
       await nextTick()
-      if (token !== actionEpoch) return
-      setStage('discovery', { enterFreshDiscovery: true })
+      if (token !== actionEpoch) return false
+      applyStage('discovery', { enterFreshDiscovery: true })
+      return true
     }
     catch (cause) {
-      if (token !== actionEpoch) return
+      if (token !== actionEpoch) return false
       actionError.value = cause instanceof Error ? cause.message : 'Could not start source discovery.'
+      return false
     }
     finally {
       if (token === actionEpoch) {
@@ -295,19 +330,21 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     }
   }
 
-  async function retryDiscovery() {
+  async function retryDiscovery(): Promise<boolean> {
     const token = ++actionEpoch
     actionBusy.value = true
     actionError.value = null
     try {
       await options.onRetryDiscovery?.()
       await nextTick()
-      if (token !== actionEpoch) return
-      setStage('discovery', { enterFreshDiscovery: true })
+      if (token !== actionEpoch) return false
+      applyStage('discovery', { enterFreshDiscovery: true })
+      return true
     }
     catch (cause) {
-      if (token !== actionEpoch) return
+      if (token !== actionEpoch) return false
       actionError.value = cause instanceof Error ? cause.message : 'Could not retry discovery right now.'
+      return false
     }
     finally {
       if (token === actionEpoch) {

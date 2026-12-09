@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { CheckCircle2, CircleDot, Lightbulb, LoaderCircle, Pause } from '@lucide/vue'
+import { CheckCircle2, CircleAlert, CircleDot, Lightbulb, LoaderCircle, Pause } from '@lucide/vue'
 import {
   EVIDENCE_STRIP_BTN_GHOST,
   EVIDENCE_STRIP_BTN_OUTLINE,
@@ -24,6 +24,7 @@ const props = withDefaults(defineProps<{
   intentSavedNotice?: boolean
   discoveryPhase: DiscoveryPhase
   autoOpenPaused?: boolean
+  reducedMotion?: boolean
   lanes: readonly DiscoveryLaneState[]
   exploratoryBridge: T2TeachingBlock
   showPhaseToggle?: boolean
@@ -32,6 +33,7 @@ const props = withDefaults(defineProps<{
   intentEditorOpen: false,
   intentSavedNotice: false,
   autoOpenPaused: false,
+  reducedMotion: false,
   showPhaseToggle: false,
   busy: false,
 })
@@ -64,23 +66,34 @@ const discoverySubstatus = computed(() => {
   if (isAutoOpened.value) {
     return 'Upgrades automatically when sources land'
   }
+  if (props.reducedMotion) {
+    return 'Auto-open off (reduced motion)'
+  }
   if (props.autoOpenPaused) {
     return 'Auto-open paused'
   }
   return 'Opening exploratory overview shortly'
 })
 
-const searchingNote = computed(() =>
-  props.autoOpenPaused
-    ? 'Auto-open paused. Budds will open your lesson as soon as study sources land.'
-    : 'Opening a clearly labelled model-bridge overview shortly while discovery continues.',
-)
+const searchingNote = computed(() => {
+  if (props.reducedMotion) {
+    return 'Auto-open is off because reduced motion is enabled. Open the exploratory overview anytime or wait for study sources.'
+  }
+  if (props.autoOpenPaused) {
+    return 'Auto-open paused. Budds will open your lesson as soon as study sources land.'
+  }
+  return 'Opening a clearly labelled model-bridge overview shortly while discovery continues.'
+})
 
-const searchingSub = computed(() =>
-  props.autoOpenPaused
-    ? 'No model bridge shown while paused.'
-    : 'Not source-checked · upgrades automatically as soon as study sources land.',
-)
+const searchingSub = computed(() => {
+  if (props.reducedMotion) {
+    return 'Not source-checked · upgrades automatically as soon as study sources land.'
+  }
+  if (props.autoOpenPaused) {
+    return 'No model bridge shown while paused.'
+  }
+  return 'Not source-checked · upgrades automatically as soon as study sources land.'
+})
 
 function laneDetail(lane: DiscoveryLaneState): string {
   if (!isAutoOpened.value && lane.searchingDetail) {
@@ -201,6 +214,18 @@ function laneDetail(lane: DiscoveryLaneState): string {
                 class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)] motion-safe:animate-spin motion-reduce:animate-none"
                 aria-hidden="true"
               />
+              <CircleAlert
+                v-else-if="lane.status === 'error'"
+                class="mt-0.5 size-4 shrink-0 text-[var(--learn-error)]"
+                aria-hidden="true"
+                data-testid="discovery-lane-icon-error"
+              />
+              <CircleAlert
+                v-else-if="lane.status === 'exhausted'"
+                class="mt-0.5 size-4 shrink-0 text-[var(--learn-attention)]"
+                aria-hidden="true"
+                data-testid="discovery-lane-icon-exhausted"
+              />
               <CircleDot
                 v-else
                 class="mt-0.5 size-4 shrink-0 text-muted-foreground"
@@ -239,6 +264,7 @@ function laneDetail(lane: DiscoveryLaneState): string {
 
           <div class="flex min-w-0 flex-wrap items-center gap-2">
             <button
+              v-if="!reducedMotion"
               type="button"
               :aria-pressed="autoOpenPaused ? 'true' : 'false'"
               :class="EVIDENCE_STRIP_BTN_OUTLINE"
@@ -283,7 +309,7 @@ function laneDetail(lane: DiscoveryLaneState): string {
               @click="emit('pause-and-hide')"
             >
               <Pause class="size-4 shrink-0" aria-hidden="true" />
-              <span>Pause auto-open · wait for sources</span>
+              <span>{{ reducedMotion ? 'Hide overview · wait for sources' : 'Pause auto-open · wait for sources' }}</span>
             </button>
             <button
               type="button"

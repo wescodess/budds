@@ -41,17 +41,34 @@ const editorId = computed(() => `c3-intent-editor-${props.stateId}`)
 const focusLine = computed(() => formatVoidFocusLine(props.intent.focus))
 
 watch(
-  () => [props.editorOpen, props.intent.familiarity, props.intent.focus] as const,
-  ([open, familiarity, focus]) => {
+  () => props.editorOpen,
+  (open, prevOpen) => {
     if (open) {
-      draftFamiliarity.value = familiarity
-      draftFocus.value = focus
+      draftFamiliarity.value = props.intent.familiarity
+      draftFocus.value = props.intent.focus
+      if (prevOpen === false) {
+        void nextTick(() => {
+          focusInputRef.value?.focus()
+        })
+      }
+    }
+    else if (prevOpen === true) {
       void nextTick(() => {
-        focusInputRef.value?.focus()
+        editTriggerRef.value?.focus()
       })
     }
   },
   { immediate: true },
+)
+
+watch(
+  () => [props.intent.familiarity, props.intent.focus] as const,
+  ([familiarity, focus]) => {
+    if (!props.editorOpen) {
+      draftFamiliarity.value = familiarity
+      draftFocus.value = focus
+    }
+  },
 )
 
 function openEditor() {
@@ -61,20 +78,16 @@ function openEditor() {
 }
 
 function cancelEditor() {
+  if (props.busy) return
   emit('update:editorOpen', false)
-  void nextTick(() => {
-    editTriggerRef.value?.focus()
-  })
 }
 
 function submitEditor() {
+  if (props.busy) return
   emit('save', {
     title: props.intent.title,
     familiarity: draftFamiliarity.value,
     focus: draftFocus.value.trim(),
-  })
-  void nextTick(() => {
-    editTriggerRef.value?.focus()
   })
 }
 </script>

@@ -433,7 +433,7 @@ jobs:
           key: ${{ steps.convex-cache.outputs.cache-primary-key }}
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test:design-capture
-      - run: pnpm test:e2e:learn e2e/learn-phase-e-how-youre-learning.spec.ts
+      - run: pnpm test:e2e:learn e2e/learn-phase-e-how-youre-learning.spec.ts e2e/learn-empty-kb-provenance.spec.ts
       - run: pnpm test:e2e:learn:authority
       - if: always()
         uses: actions/upload-artifact@v7

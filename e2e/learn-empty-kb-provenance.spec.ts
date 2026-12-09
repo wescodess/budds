@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type Page } from '@playwright/test'
 import type { EmptyKbHarnessState } from '../tests/fixtures/learn-empty-kb-provenance'
+import { waitForView } from './helpers/wait-for-view'
 
 const e2eToken = process.env.BUDDS_E2E_AUTH_TOKEN ?? 'e2e-local-token-please-do-not-use-outside-tests'
 const e2eBaseUrl = process.env.BUDDS_E2E_BASE_URL ?? 'http://127.0.0.1:3102'
@@ -99,6 +100,9 @@ test.describe('M1-C (#816 / #484) — Empty-KB Cold-Start & T0/T1/T2 Provenance 
 
     await page.goto('/app/learn/create', { waitUntil: 'domcontentloaded' })
     await expect(page).not.toHaveTitle(/500 - Internal Server Error/)
+    await expect(page).toHaveURL(/\/app\/learn\/create/)
+    await waitForView(page, 'learn-v2-outcome-canvas')
+    await expect(page.getByTestId('learn-v2-create-folder')).toBeVisible({ timeout: 30_000 })
     await expect(page.getByTestId('learn-v2-folderless-empty-kb')).toHaveCount(0)
     await expect(page.getByTestId('empty-kb-provenance-workspace')).toHaveCount(0)
   })
