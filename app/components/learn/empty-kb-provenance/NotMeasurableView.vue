@@ -1,0 +1,336 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  CircleAlert,
+  Plus,
+  Upload,
+  X,
+} from '@lucide/vue'
+import {
+  EVIDENCE_STRIP_BTN_GHOST,
+  EVIDENCE_STRIP_BTN_ICON,
+  EVIDENCE_STRIP_BTN_OUTLINE,
+  EVIDENCE_STRIP_BTN_PRIMARY,
+  EVIDENCE_STRIP_TEXTAREA,
+  canPromoteSourceToT0,
+  formatVoidTitle,
+  type ExploratoryPracticeModel,
+  type LessonSourceItem,
+  type VoidIntentState,
+} from '~/utils/learn-empty-kb-provenance'
+import VoidIntentRow from './VoidIntentRow.vue'
+
+const props = withDefaults(defineProps<{
+  intent: VoidIntentState
+  intentEditorOpen?: boolean
+  intentSavedNotice?: boolean
+  candidateSource: LessonSourceItem | null
+  candidatePromoted?: boolean
+  sourceTrayOpen?: boolean
+  practice: ExploratoryPracticeModel
+  reflection: string
+  reflectionSaved?: boolean
+  allowUndoPreview?: boolean
+  busy?: boolean
+}>(), {
+  intentEditorOpen: false,
+  intentSavedNotice: false,
+  candidatePromoted: false,
+  sourceTrayOpen: false,
+  reflectionSaved: false,
+  allowUndoPreview: true,
+  busy: false,
+})
+
+const emit = defineEmits<{
+  'update:intentEditorOpen': [open: boolean]
+  'update:sourceTrayOpen': [open: boolean]
+  'update:reflection': [value: string]
+  'save-intent': [intent: VoidIntentState]
+  'promote-source': [sourceId: string]
+  'undo-promote-source': [sourceId: string]
+  'save-reflection': []
+  'upload-file': []
+}>()
+
+const voidTitle = computed(() => formatVoidTitle(props.intent.title))
+const canAcceptCandidate = computed(() =>
+  Boolean(props.candidateSource && !props.candidatePromoted && canPromoteSourceToT0(props.candidateSource.tier)),
+)
+</script>
+
+<template>
+  <section
+    class="flex min-w-0 flex-col gap-4"
+    aria-label="Not yet measurable exploratory practice"
+    data-testid="empty-kb-stage-not-measurable"
+  >
+    <div class="flex min-w-0 flex-col gap-2">
+      <h1
+        class="font-dm-sans text-2xl font-bold leading-[1.33] tracking-[-0.015em] text-foreground [overflow-wrap:anywhere]"
+        data-testid="empty-kb-void-title"
+      >
+        {{ voidTitle }}
+      </h1>
+      <VoidIntentRow
+        state-id="not-measurable"
+        :intent="intent"
+        :editor-open="intentEditorOpen"
+        :saved-notice="intentSavedNotice"
+        :busy="busy"
+        @update:editor-open="emit('update:intentEditorOpen', $event)"
+        @save="emit('save-intent', $event)"
+      />
+    </div>
+
+    <!-- Top Status Strip: Attention (0 accepted sources) vs Success (1 accepted source) -->
+    <div
+      v-if="!candidatePromoted"
+      role="status"
+      class="flex min-w-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-attention)] bg-card px-3.5 py-2.5"
+      data-testid="provenance-primary-surface"
+    >
+      <div class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
+        <span
+          class="inline-flex min-w-0 items-center gap-1.5 text-sm font-medium leading-[1.6] text-foreground"
+          data-testid="not-measurable-status-text"
+        >
+          <CircleAlert class="size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+          <span>Not yet measurable · 0 accepted sources</span>
+        </span>
+      </div>
+
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
+        <button
+          v-if="candidateSource"
+          type="button"
+          :class="EVIDENCE_STRIP_BTN_OUTLINE"
+          :aria-expanded="sourceTrayOpen ? 'true' : 'false'"
+          aria-controls="not-measurable-source-panel"
+          data-testid="not-measurable-inspect-sources-btn"
+          @click="emit('update:sourceTrayOpen', !sourceTrayOpen)"
+        >
+          <span>Inspect sources</span>
+          <ChevronUp v-if="sourceTrayOpen" class="size-4 shrink-0" aria-hidden="true" />
+          <ChevronDown v-else class="size-4 shrink-0" aria-hidden="true" />
+        </button>
+
+        <button
+          v-if="canAcceptCandidate && candidateSource"
+          type="button"
+          :disabled="busy"
+          :class="EVIDENCE_STRIP_BTN_PRIMARY"
+          data-testid="not-measurable-accept-btn"
+          @click="emit('promote-source', candidateSource.id)"
+        >
+          Accept into study sources
+        </button>
+        <button
+          v-else
+          type="button"
+          :class="EVIDENCE_STRIP_BTN_PRIMARY"
+          data-testid="not-measurable-upload-primary-btn"
+          @click="emit('upload-file')"
+        >
+          <Upload class="size-4 shrink-0" aria-hidden="true" />
+          <span>Upload a file</span>
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-else
+      role="status"
+      class="flex min-w-0 flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border border-l-[3px] border-l-[var(--learn-success)] bg-card px-3.5 py-2.5"
+      data-testid="provenance-primary-surface"
+    >
+      <div class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
+        <span
+          class="inline-flex min-w-0 items-center gap-1.5 text-sm font-medium leading-[1.6] text-foreground"
+          data-testid="not-measurable-ready-text"
+        >
+          <CheckCircle2 class="size-4 shrink-0 text-green-700 dark:text-green-400" aria-hidden="true" />
+          <span>1 accepted source · ready for grounded checks</span>
+        </span>
+      </div>
+
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
+        <button
+          v-if="candidateSource"
+          type="button"
+          :class="EVIDENCE_STRIP_BTN_OUTLINE"
+          :aria-expanded="sourceTrayOpen ? 'true' : 'false'"
+          aria-controls="not-measurable-source-panel"
+          data-testid="not-measurable-inspect-sources-btn"
+          @click="emit('update:sourceTrayOpen', !sourceTrayOpen)"
+        >
+          <span>Inspect sources</span>
+          <ChevronUp v-if="sourceTrayOpen" class="size-4 shrink-0" aria-hidden="true" />
+          <ChevronDown v-else class="size-4 shrink-0" aria-hidden="true" />
+        </button>
+
+        <button
+          v-if="allowUndoPreview && candidateSource"
+          type="button"
+          :disabled="busy"
+          :class="EVIDENCE_STRIP_BTN_GHOST"
+          data-testid="not-measurable-undo-btn"
+          @click="emit('undo-promote-source', candidateSource.id)"
+        >
+          Undo preview
+        </button>
+      </div>
+    </div>
+
+    <!-- Pending Candidate Source Tray -->
+    <div
+      v-if="sourceTrayOpen && candidateSource"
+      id="not-measurable-source-panel"
+      class="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4"
+      data-testid="not-measurable-source-tray"
+    >
+      <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <span class="text-sm font-medium leading-[1.6] text-foreground">Pending candidate source</span>
+        <button
+          type="button"
+          :class="EVIDENCE_STRIP_BTN_ICON"
+          aria-label="Close pending source tray"
+          data-testid="not-measurable-tray-close"
+          @click="emit('update:sourceTrayOpen', false)"
+        >
+          <X class="size-4 shrink-0" aria-hidden="true" />
+        </button>
+      </div>
+
+      <div
+        v-if="!candidatePromoted"
+        class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2"
+        data-testid="not-measurable-tray-pending-row"
+      >
+        <div class="flex min-w-0 flex-[1_1_200px] flex-col gap-0.5">
+          <span class="text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">
+            <span
+              class="mr-1.5 inline-flex min-h-[26px] min-w-[28px] items-center justify-center rounded-lg border border-input bg-background px-2 align-baseline font-inter text-xs font-medium leading-none text-foreground"
+              aria-hidden="true"
+            >
+              {{ candidateSource.citationLabel }}
+            </span>
+            <span>{{ candidateSource.title }}</span>
+          </span>
+          <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]">
+            {{ candidateSource.statusNote }}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          :disabled="busy"
+          :class="EVIDENCE_STRIP_BTN_OUTLINE"
+          data-testid="not-measurable-tray-accept-btn"
+          @click="emit('promote-source', candidateSource.id)"
+        >
+          <Plus class="size-4 shrink-0" aria-hidden="true" />
+          <span>Accept into study sources</span>
+        </button>
+      </div>
+
+      <div
+        v-else
+        class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2"
+        data-testid="not-measurable-tray-accepted-row"
+      >
+        <div class="flex min-w-0 flex-[1_1_200px] flex-col gap-0.5">
+          <span class="text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">
+            <span
+              class="mr-1.5 inline-flex min-h-[26px] min-w-[28px] items-center justify-center rounded-lg bg-primary px-[7px] align-baseline font-inter text-xs font-semibold leading-none text-primary-foreground"
+              aria-hidden="true"
+            >
+              [1]
+            </span>
+            <span>{{ candidateSource.title }}</span>
+          </span>
+          <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]">
+            Accepted study source · grounded checks enabled
+          </span>
+        </div>
+
+        <button
+          v-if="allowUndoPreview"
+          type="button"
+          :disabled="busy"
+          :class="EVIDENCE_STRIP_BTN_GHOST"
+          data-testid="not-measurable-tray-undo-btn"
+          @click="emit('undo-promote-source', candidateSource.id)"
+        >
+          Undo
+        </button>
+      </div>
+    </div>
+
+    <!-- Exploratory Practice (Ungraded) -->
+    <div class="rounded-xl border border-border bg-card p-[18px]">
+      <div class="flex min-w-0 flex-col gap-3">
+        <h2 class="font-dm-sans text-lg font-semibold leading-[1.44] text-foreground [overflow-wrap:anywhere]">
+          {{ practice.heading }}
+        </h2>
+        <p class="text-sm font-normal leading-[1.6] text-muted-foreground [overflow-wrap:anywhere]">
+          {{ practice.description }}
+        </p>
+
+        <label
+          for="empty-kb-exploratory-response"
+          class="text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]"
+        >
+          {{ practice.prompt }}
+        </label>
+        <textarea
+          id="empty-kb-exploratory-response"
+          :value="reflection"
+          :class="EVIDENCE_STRIP_TEXTAREA"
+          :placeholder="practice.placeholder"
+          data-testid="not-measurable-reflection-input"
+          @input="emit('update:reflection', ($event.target as HTMLTextAreaElement).value)"
+        />
+
+        <div class="flex min-w-0 flex-wrap items-center gap-2">
+          <button
+            type="button"
+            :disabled="busy"
+            :class="EVIDENCE_STRIP_BTN_OUTLINE"
+            data-testid="not-measurable-save-reflection-btn"
+            @click="emit('save-reflection')"
+          >
+            Save ungraded reflection
+          </button>
+          <button
+            type="button"
+            :class="EVIDENCE_STRIP_BTN_GHOST"
+            data-testid="not-measurable-upload-file-btn"
+            @click="emit('upload-file')"
+          >
+            <Upload class="size-4 shrink-0" aria-hidden="true" />
+            <span>Upload a file instead</span>
+          </button>
+        </div>
+
+        <div
+          v-if="reflectionSaved"
+          role="status"
+          data-tone="neutral"
+          class="flex flex-col gap-2 rounded-r-lg border-l-2 border-l-input border-dashed bg-secondary px-3.5 py-3"
+          data-testid="not-measurable-reflection-saved"
+        >
+          <span class="font-inter text-xs font-medium leading-[1.5] text-foreground">
+            {{ practice.savedLabel }}
+          </span>
+          <p class="text-sm font-normal leading-[1.6] text-foreground">
+            {{ practice.savedBody }}
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+</template>

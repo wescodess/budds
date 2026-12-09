@@ -1,0 +1,343 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { CheckCircle2, CircleDot, Lightbulb, LoaderCircle, Pause } from '@lucide/vue'
+import {
+  EVIDENCE_STRIP_BTN_GHOST,
+  EVIDENCE_STRIP_BTN_OUTLINE,
+  EVIDENCE_STRIP_BTN_PRIMARY,
+  EVIDENCE_STRIP_SEG_BTN_ACTIVE,
+  EVIDENCE_STRIP_SEG_BTN_BASE,
+  EVIDENCE_STRIP_SEG_BTN_INACTIVE,
+  EVIDENCE_STRIP_SEG_CONTAINER,
+  formatVoidTitle,
+  validateRenderableT2Block,
+  type DiscoveryLaneState,
+  type DiscoveryPhase,
+  type T2TeachingBlock,
+  type VoidIntentState,
+} from '~/utils/learn-empty-kb-provenance'
+import VoidIntentRow from './VoidIntentRow.vue'
+
+const props = withDefaults(defineProps<{
+  intent: VoidIntentState
+  intentEditorOpen?: boolean
+  intentSavedNotice?: boolean
+  discoveryPhase: DiscoveryPhase
+  autoOpenPaused?: boolean
+  lanes: readonly DiscoveryLaneState[]
+  exploratoryBridge: T2TeachingBlock
+  showPhaseToggle?: boolean
+  busy?: boolean
+}>(), {
+  intentEditorOpen: false,
+  intentSavedNotice: false,
+  autoOpenPaused: false,
+  showPhaseToggle: false,
+  busy: false,
+})
+
+const emit = defineEmits<{
+  'update:intentEditorOpen': [open: boolean]
+  'save-intent': [intent: VoidIntentState]
+  'select-phase': [phase: DiscoveryPhase]
+  'toggle-pause-auto-open': []
+  'pause-and-hide': []
+  'open-overview-now': []
+  'continue-to-lesson': []
+}>()
+
+const voidTitle = computed(() => formatVoidTitle(props.intent.title))
+const isAutoOpened = computed(() => props.discoveryPhase === 'auto-opened')
+const bridgeValidation = computed(() => validateRenderableT2Block(props.exploratoryBridge))
+
+const discoveryHeadline = computed(() => {
+  if (isAutoOpened.value) {
+    return 'Still finding sources · exploratory overview open below'
+  }
+  if (props.autoOpenPaused) {
+    return 'Running budgeted source discovery · waiting for sources'
+  }
+  return 'Running budgeted source discovery'
+})
+
+const discoverySubstatus = computed(() => {
+  if (isAutoOpened.value) {
+    return 'Upgrades automatically when sources land'
+  }
+  if (props.autoOpenPaused) {
+    return 'Auto-open paused'
+  }
+  return 'Auto-opening exploratory overview in ~3s'
+})
+
+const searchingNote = computed(() =>
+  props.autoOpenPaused
+    ? 'Auto-open paused. Budds will open your lesson as soon as study sources land.'
+    : 'Opening a clearly labelled model-bridge overview shortly while discovery continues.',
+)
+
+const searchingSub = computed(() =>
+  props.autoOpenPaused
+    ? 'No model bridge shown while paused.'
+    : 'Not source-checked · upgrades automatically as soon as study sources land.',
+)
+
+function laneDetail(lane: DiscoveryLaneState): string {
+  if (!isAutoOpened.value && lane.searchingDetail) {
+    return lane.searchingDetail
+  }
+  return lane.detail
+}
+</script>
+
+<template>
+  <section
+    class="flex min-w-0 flex-col gap-4"
+    aria-label="Active source discovery"
+    data-testid="empty-kb-stage-discovery"
+  >
+    <div class="flex min-w-0 flex-col gap-2">
+      <h1
+        class="font-dm-sans text-2xl font-bold leading-[1.33] tracking-[-0.015em] text-foreground [overflow-wrap:anywhere]"
+        data-testid="empty-kb-void-title"
+      >
+        {{ voidTitle }}
+      </h1>
+      <VoidIntentRow
+        state-id="discovery"
+        :intent="intent"
+        :editor-open="intentEditorOpen"
+        :saved-notice="intentSavedNotice"
+        :busy="busy"
+        @update:editor-open="emit('update:intentEditorOpen', $event)"
+        @save="emit('save-intent', $event)"
+      />
+    </div>
+
+    <div
+      v-if="showPhaseToggle"
+      :class="EVIDENCE_STRIP_SEG_CONTAINER"
+      role="group"
+      aria-label="Discovery wait phase"
+    >
+      <button
+        type="button"
+        :aria-pressed="!isAutoOpened ? 'true' : 'false'"
+        :class="[
+          EVIDENCE_STRIP_SEG_BTN_BASE,
+          !isAutoOpened ? EVIDENCE_STRIP_SEG_BTN_ACTIVE : EVIDENCE_STRIP_SEG_BTN_INACTIVE,
+        ]"
+        data-testid="discovery-phase-searching-btn"
+        @click="emit('select-phase', 'searching')"
+      >
+        Searching (auto-opening in 3s)
+      </button>
+      <button
+        type="button"
+        :aria-pressed="isAutoOpened ? 'true' : 'false'"
+        :class="[
+          EVIDENCE_STRIP_SEG_BTN_BASE,
+          isAutoOpened ? EVIDENCE_STRIP_SEG_BTN_ACTIVE : EVIDENCE_STRIP_SEG_BTN_INACTIVE,
+        ]"
+        data-testid="discovery-phase-auto-opened-btn"
+        @click="emit('select-phase', 'auto-opened')"
+      >
+        Auto-opened exploratory overview · still finding sources
+      </button>
+    </div>
+
+    <div
+      class="rounded-xl border border-border bg-card p-4"
+      data-testid="provenance-primary-surface"
+    >
+      <div class="flex min-w-0 flex-col gap-3">
+        <div
+          class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2"
+          role="status"
+          aria-live="polite"
+          data-testid="discovery-status-row"
+        >
+          <div class="flex min-w-0 flex-wrap items-center gap-2">
+            <LoaderCircle
+              class="size-4 shrink-0 text-[var(--learn-attention)] motion-safe:animate-spin motion-reduce:animate-none"
+              aria-hidden="true"
+            />
+            <span class="text-sm font-medium leading-[1.6] text-foreground" data-testid="discovery-headline">
+              {{ discoveryHeadline }}
+            </span>
+          </div>
+          <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground" data-testid="discovery-substatus">
+            {{ discoverySubstatus }}
+          </span>
+        </div>
+
+        <div
+          class="grid grid-cols-1 gap-2 min-[361px]:grid-cols-2 min-[641px]:grid-cols-4"
+          role="region"
+          aria-label="Ordered source discovery lanes"
+          data-testid="discovery-waterfall-track"
+        >
+          <div
+            v-for="lane in lanes"
+            :key="lane.id"
+            :class="[
+              'flex min-w-0 flex-col gap-1 rounded-[var(--radius-md)] border px-3 py-2.5',
+              lane.status === 'active'
+                ? 'border-primary bg-[var(--learn-evidence)]'
+                : 'border-border bg-background',
+            ]"
+            :data-testid="`discovery-lane-${lane.id}`"
+          >
+            <div class="flex min-w-0 flex-wrap items-center gap-2">
+              <CheckCircle2
+                v-if="lane.status === 'completed'"
+                class="size-4 shrink-0 text-green-700 dark:text-green-400"
+                aria-hidden="true"
+              />
+              <LoaderCircle
+                v-else-if="lane.status === 'active'"
+                class="size-4 shrink-0 text-[var(--learn-attention)] motion-safe:animate-spin motion-reduce:animate-none"
+                aria-hidden="true"
+              />
+              <CircleDot
+                v-else
+                class="size-4 shrink-0 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <span
+                :class="[
+                  'font-inter text-xs font-medium leading-[1.5] [overflow-wrap:anywhere]',
+                  lane.status === 'completed' || lane.status === 'active'
+                    ? 'text-foreground'
+                    : 'text-muted-foreground',
+                ]"
+              >
+                {{ lane.label }}
+              </span>
+            </div>
+            <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]">
+              {{ laneDetail(lane) }}
+            </span>
+          </div>
+        </div>
+
+        <div
+          v-if="!isAutoOpened"
+          class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2.5 border-t border-border pt-2.5"
+          data-testid="discovery-searching-footer"
+        >
+          <div class="flex min-w-0 flex-[1_1_220px] flex-col gap-0.5">
+            <span class="font-inter text-xs font-medium leading-[1.5] text-foreground [overflow-wrap:anywhere]" data-testid="discovery-autoopen-note">
+              {{ searchingNote }}
+            </span>
+            <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]" data-testid="discovery-autoopen-sub">
+              {{ searchingSub }}
+            </span>
+          </div>
+
+          <div class="flex min-w-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              :aria-pressed="autoOpenPaused ? 'true' : 'false'"
+              :class="EVIDENCE_STRIP_BTN_OUTLINE"
+              data-testid="discovery-pause-toggle-btn"
+              @click="emit('toggle-pause-auto-open')"
+            >
+              <Pause class="size-4 shrink-0" aria-hidden="true" />
+              <span>{{ autoOpenPaused ? 'Resume auto-open' : 'Pause auto-open · wait for sources' }}</span>
+            </button>
+            <button
+              type="button"
+              :class="EVIDENCE_STRIP_BTN_GHOST"
+              data-testid="discovery-open-overview-now-btn"
+              @click="emit('open-overview-now')"
+            >
+              Open overview now
+            </button>
+            <button
+              type="button"
+              :class="EVIDENCE_STRIP_BTN_PRIMARY"
+              data-testid="discovery-continue-lesson-btn"
+              @click="emit('continue-to-lesson')"
+            >
+              Preview grounded lesson
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-else
+          class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2.5 border-t border-border pt-2.5"
+          data-testid="discovery-auto-opened-footer"
+        >
+          <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]">
+            Discovery stays active above while you read. You can pause auto-open anytime to wait for sources only.
+          </span>
+          <div class="flex min-w-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              :class="EVIDENCE_STRIP_BTN_GHOST"
+              data-testid="discovery-pause-and-hide-btn"
+              @click="emit('pause-and-hide')"
+            >
+              <Pause class="size-4 shrink-0" aria-hidden="true" />
+              <span>Pause auto-open · wait for sources</span>
+            </button>
+            <button
+              type="button"
+              :class="EVIDENCE_STRIP_BTN_PRIMARY"
+              data-testid="discovery-continue-lesson-btn"
+              @click="emit('continue-to-lesson')"
+            >
+              Continue into grounded lesson
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <aside
+      v-if="isAutoOpened && bridgeValidation.ok"
+      aria-label="Auto-opened exploratory model bridge"
+      class="flex min-w-0 flex-col gap-2.5 rounded-r-[var(--radius-md)] border border-border border-l-2 border-l-input border-dashed bg-secondary p-4"
+      data-testid="discovery-t2-overview"
+    >
+      <div class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <span class="inline-flex items-center gap-1.5 font-inter text-xs font-medium leading-[1.5] text-foreground">
+          <Lightbulb class="size-4 shrink-0 text-[var(--learn-attention)]" aria-hidden="true" />
+          <span>{{ exploratoryBridge.label }}</span>
+        </span>
+        <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground">
+          {{ exploratoryBridge.boundaryNote }}
+        </span>
+      </div>
+
+      <h2
+        v-if="exploratoryBridge.heading"
+        class="font-dm-sans text-lg font-semibold leading-[1.44] text-foreground [overflow-wrap:anywhere]"
+      >
+        {{ exploratoryBridge.heading }}
+      </h2>
+
+      <p
+        v-for="(paragraph, index) in exploratoryBridge.paragraphs"
+        :key="index"
+        class="text-sm font-normal leading-[1.6] text-foreground [overflow-wrap:anywhere]"
+      >
+        {{ paragraph }}
+      </p>
+
+      <div
+        v-if="exploratoryBridge.footerLeft || exploratoryBridge.footerRight"
+        class="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-t border-border pt-1.5"
+      >
+        <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground">
+          {{ exploratoryBridge.footerLeft }}
+        </span>
+        <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground">
+          {{ exploratoryBridge.footerRight }}
+        </span>
+      </div>
+    </aside>
+  </section>
+</template>
