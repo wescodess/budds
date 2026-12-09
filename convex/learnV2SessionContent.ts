@@ -4591,9 +4591,7 @@ async function commitPhaseDV2SessionContentAtomically(
     inputDigest: initialCtx.snapshot.executionInputDigest,
     candidateDigest,
     providerModel: job.providerResponseModel,
-    ...((job.modelRoutingVersion || isLearnOpenWeightRoutingEnabled())
-      ? { modelRoutingVersion: job.modelRoutingVersion ?? LEARN_MODEL_ROUTING_VERSION }
-      : {}),
+    ...(job.modelRoutingVersion ? { modelRoutingVersion: job.modelRoutingVersion } : {}),
     providerRequestId: job.providerResponseId,
     ...(candidate.assessmentRubric ? { assessmentRubricSnapshot: JSON.stringify(candidate.assessmentRubric) } : {}),
     generatorVersion: candidate.generatorVersion,
@@ -4952,9 +4950,7 @@ export async function commitTreatmentSessionContentCandidateInTx(
     inputDigest: job.inputDigest,
     candidateDigest: await digest(candidate),
     providerModel: job.providerResponseModel,
-    ...((job.modelRoutingVersion || isLearnOpenWeightRoutingEnabled())
-      ? { modelRoutingVersion: job.modelRoutingVersion ?? LEARN_MODEL_ROUTING_VERSION }
-      : {}),
+    ...(job.modelRoutingVersion ? { modelRoutingVersion: job.modelRoutingVersion } : {}),
     providerRequestId: job.providerResponseId,
     assessmentRubricSnapshot: JSON.stringify(candidate.assessmentRubric),
     generatorVersion: candidate.generatorVersion,
@@ -5262,9 +5258,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       inputDigest: job.inputDigest,
       candidateDigest: await digest(candidate),
       providerModel: job.providerResponseModel,
-      ...((job.modelRoutingVersion || isLearnOpenWeightRoutingEnabled())
-        ? { modelRoutingVersion: job.modelRoutingVersion ?? LEARN_MODEL_ROUTING_VERSION }
-        : {}),
+      ...(job.modelRoutingVersion ? { modelRoutingVersion: job.modelRoutingVersion } : {}),
       providerRequestId: job.providerResponseId,
       assessmentRubricSnapshot: JSON.stringify(candidate.assessmentRubric),
       generatorVersion: candidate.generatorVersion,

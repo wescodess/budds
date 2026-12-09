@@ -134,6 +134,7 @@ export const treatmentSessionContentInputValidator = v.union(
     kind: v.literal('provider'),
     providerEnabled: v.boolean(),
     model: v.union(v.string(), v.null()),
+    modelRoutingVersion: v.optional(v.string()),
     objective: v.object({
       title: v.string(),
       capability: v.string(),

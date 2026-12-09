@@ -814,17 +814,22 @@ describe('Learn V2 session-content publication contract', () => {
         model: 'meta-llama/llama-3.1-70b-instruct',
         choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
       }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({
-        id: 'legacy-llama-ver',
-        model: 'meta-llama/llama-3.1-70b-instruct',
-        choices: [{ index: 0, message: { role: 'assistant', content: verifierDecisionsJson(legacySeed.graph.snapshotId, legacySeed.graph.excerptId) }, finish_reason: 'stop' }],
-      }), { status: 200 }))
+      .mockImplementationOnce(async () => {
+        // Mid-flight routing enablement during an unmarked legacy verifier must NOT falsely mark ordinary content as routed
+        vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+        return new Response(JSON.stringify({
+          id: 'legacy-llama-ver',
+          model: 'meta-llama/llama-3.1-70b-instruct',
+          choices: [{ index: 0, message: { role: 'assistant', content: verifierDecisionsJson(legacySeed.graph.snapshotId, legacySeed.graph.excerptId) }, finish_reason: 'stop' }],
+        }), { status: 200 })
+      })
 
     const legacyRes = await legacySeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
       tokenIdentifier: identity.tokenIdentifier,
       jobId: legacySeed.graph.jobId,
       expectedRevision: 1,
     })
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
     expect(legacyRes).toMatchObject({ status: 'ready' })
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect((JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { model: string }).model).toBe('meta-llama/llama-3.1-70b-instruct')

@@ -1091,6 +1091,7 @@ export const getTreatmentSessionContentInput = pilotInternalQuery({
       kind: 'provider' as const,
       providerEnabled: input.providerEnabled,
       model: input.model,
+      ...('modelRoutingVersion' in input && input.modelRoutingVersion ? { modelRoutingVersion: input.modelRoutingVersion } : {}),
       objective: {
         title: input.objective.title,
         capability: input.objective.capability,
