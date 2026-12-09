@@ -44,6 +44,7 @@ import {
   computeScopedHistoryWatermarkForOwner,
   freezeAssembledLearnerBriefForOwner,
   invalidateLearnerBriefDependenciesBatch,
+  isLearnerBriefModelContextEnabled,
   pinBriefProviderRequestDigestForOwner,
   reconstructFrozenLearnerBriefPayloadForOwner,
 } from './lib/learnV2LearnerBrief'
@@ -1652,5 +1653,511 @@ describe('Phase E11: Learner Brief Model Context (`learn-v2.learner-brief-model-
     expect(canonicalLearnJson(a.brief)).toBe(canonicalLearnJson(c.brief))
     expect(canonicalLearnerBriefDigest(a.brief)).toBe(canonicalLearnerBriefDigest(b.brief))
     expect(canonicalLearnerBriefDigest(a.brief)).toBe(canonicalLearnerBriefDigest(c.brief))
+  })
+
+  test('[P1-1] overflow-shed Briefs (both 2 KiB modelContext overflow and 16 KiB Brief overflow) freeze and reconstruct bit-for-bit without leaking model-preference omissions', async () => {
+    // 1. Pure check: buffered modelContext preference protected-content omissions do NOT leak when modelContext overflows.
+    const base = makeBasePureBriefInput()
+    const shedPure = buildLearnerBrief(
+      {
+        ...base,
+        modelContext: {
+          targets: [{
+            targetRole: 'primary',
+            objectiveId: 'obj_primary_id',
+            conceptId: 'con_1',
+            capabilityId: 'cap_1',
+            availability: 'ready',
+            direction: 'more_passes',
+            supportAvailability: 'ready',
+            supportReasonCodes: ['high_help_dependence'],
+            recurringMisconceptionTags: ['missing_required_step'],
+          }],
+          preferences: {
+            // Contains protected email content that would otherwise emit preference_text protected_content_omitted.
+            exampleInterests: ['contact learner@example.com for details', 'Astrophysics'],
+          },
+        },
+      },
+      { maxModelContextUtf8Bytes: 120 },
+    )
+    expect(shedPure.ok).toBe(true)
+    if (!shedPure.ok) return
+    expect(shedPure.brief.modelContext).toBeUndefined()
+    expect(shedPure.brief.omissions).toContainEqual({ field: 'model_context', reason: 'byte_budget_overflow' })
+    expect(shedPure.brief.omissions).not.toContainEqual({ field: 'preference_text', reason: 'protected_content_omitted' })
+
+    // 2. End-to-end Convex freeze -> reconstruct under BOTH 2 KiB cap overflow AND 16 KiB Brief cap overflow!
+    const t = convexTest(schema, modules)
+    const env = await t.run(ctx => seedPhaseEBriefEnvironment(ctx, { withReadyProjection: true, withSupportSignals: true }))
+
+    testFlags.learnerModel = true
+    testFlags.conceptIdentity = true
+    testFlags.learnerBriefModelContext = true
+    testFlags.phaseDAdmission = true
+    testFlags.phaseEAdmission = true
+
+    const baseFreezeArgs = {
+      learningVoidId: env.learningVoidId,
+      blueprintRevisionId: env.blueprintRevisionId,
+      studyPlanRevisionId: env.studyPlanRevisionId,
+      studySessionId: env.studySessionId,
+      purpose: 'continuing_lesson' as const,
+      followUpReason: 'continuation' as const,
+      asOfUtcMs: NOW,
+      generatorVersion: 'learn-v2.session-content-generator.v2',
+      schemaVersion: 'learn-v2.session-generator-schema.v2',
+      promptVersion: 'learn-v2.session-generator-prompt.v2',
+      verifierVersion: 'learn-v2.prose-coverage.v1',
+      providerModel: 'openai/gpt-4.1-mini',
+      teachingEpochPin: env.epochRef,
+      now: NOW,
+    }
+
+    // 2a. 2 KiB modelContext overflow -> freeze & reconstruct cleanly!
+    const frozen2k = await t.run(ctx =>
+      freezeAssembledLearnerBriefForOwner(ctx, env.userId, {
+        ...baseFreezeArgs,
+        maxModelContextUtf8Bytes: 80,
+      }),
+    )
+    expect(frozen2k.status).toBe('frozen')
+    if (frozen2k.status !== 'frozen') return
+    expect(frozen2k.built.brief.modelContext).toBeUndefined()
+    expect(frozen2k.built.brief.omissions).toContainEqual({ field: 'model_context', reason: 'byte_budget_overflow' })
+
+    const snap2k = (await t.run(ctx => ctx.db.get(frozen2k.briefSnapshotId)))!
+    expect(snap2k.modelContextDigest).toBeUndefined()
+    expect(snap2k.modelContextReasonCode).toBe('byte_budget_overflow')
+
+    const reconstructed2k = await t.run(ctx =>
+      reconstructFrozenLearnerBriefPayloadForOwner(ctx, env.userId, {
+        briefSnapshotId: frozen2k.briefSnapshotId,
+        generatorVersion: baseFreezeArgs.generatorVersion,
+        schemaVersion: baseFreezeArgs.schemaVersion,
+        promptVersion: baseFreezeArgs.promptVersion,
+        verifierVersion: baseFreezeArgs.verifierVersion,
+        providerModel: baseFreezeArgs.providerModel,
+        nowUtcMs: NOW + 1000,
+      }),
+    )
+    expect(reconstructed2k.status).toBe('ready')
+    if (reconstructed2k.status !== 'ready') return
+    expect(reconstructed2k.briefDigest).toBe(snap2k.briefDigest)
+    expect(reconstructed2k.brief.modelContext).toBeUndefined()
+    expect(reconstructed2k.brief.omissions).toContainEqual({ field: 'model_context', reason: 'byte_budget_overflow' })
+
+    // 2b. 16 KiB Brief overflow (modelContext fits 2 KiB, but Brief + modelContext exceeds Brief ceiling) -> freeze & reconstruct!
+    const fullWithModel = await t.run(ctx => assembleLearnerBriefForOwner(ctx, env.userId, baseFreezeArgs))
+    expect(fullWithModel.status).toBe('assembled')
+    if (fullWithModel.status !== 'assembled') return
+    expect(fullWithModel.built.brief.modelContext).toBeDefined()
+    const fullBytes = new TextEncoder().encode(canonicalLearnJson(fullWithModel.built.brief)).byteLength
+    const tightBriefBudget = fullBytes - 20
+
+    const frozen16k = await t.run(ctx =>
+      freezeAssembledLearnerBriefForOwner(ctx, env.userId, {
+        ...baseFreezeArgs,
+        maxBriefUtf8Bytes: tightBriefBudget,
+      }),
+    )
+    expect(frozen16k.status).toBe('frozen')
+    if (frozen16k.status !== 'frozen') return
+    expect(frozen16k.built.brief.modelContext).toBeUndefined()
+    expect(frozen16k.built.brief.omissions).toContainEqual({ field: 'model_context', reason: 'byte_budget_overflow' })
+
+    const snap16k = (await t.run(ctx => ctx.db.get(frozen16k.briefSnapshotId)))!
+    expect(snap16k.modelContextDigest).toBeUndefined()
+    expect(snap16k.modelContextReasonCode).toBe('byte_budget_overflow')
+
+    const reconstructed16k = await t.run(ctx =>
+      reconstructFrozenLearnerBriefPayloadForOwner(ctx, env.userId, {
+        briefSnapshotId: frozen16k.briefSnapshotId,
+        generatorVersion: baseFreezeArgs.generatorVersion,
+        schemaVersion: baseFreezeArgs.schemaVersion,
+        promptVersion: baseFreezeArgs.promptVersion,
+        verifierVersion: baseFreezeArgs.verifierVersion,
+        providerModel: baseFreezeArgs.providerModel,
+        maxBriefUtf8Bytes: tightBriefBudget,
+        nowUtcMs: NOW + 1000,
+      }),
+    )
+    expect(reconstructed16k.status).toBe('ready')
+    if (reconstructed16k.status !== 'ready') return
+    expect(reconstructed16k.briefDigest).toBe(snap16k.briefDigest)
+    expect(reconstructed16k.brief.modelContext).toBeUndefined()
+  })
+
+  test('[P1-2] restricted payload guard prevents false positives on short substrings (art/AI) & authorized T0 evidence while blocking structural or verbatim injected leaks', () => {
+    const authorizedEvidence = [
+      {
+        alias: 'S1',
+        claim: 'Start by computing the orthogonal part of each vector.',
+        excerpt: 'In linear algebra and fine art perspective, explain each part from the start.',
+      },
+    ]
+    const scoringContractInput = {
+      rubric: {
+        criteria: [
+          { key: 'dot-product', description: 'Explain how to start the inner product and isolate each part.', weightPercent: 100 },
+        ],
+      },
+      challenge: 'Start with vectors u and v, explain each part of the orthogonal projection.',
+      evidence: authorizedEvidence,
+      learnerResponse: 'x',
+    }
+    const allowedReferenceTexts = [
+      ...authorizedEvidence.map(e => e.excerpt),
+      'Compute orthogonal projections',
+    ]
+
+    // Short interests ('art', 'AI') MUST NOT false-positive on 'start', 'part', 'explain', or authorized T0 evidence!
+    expect(() =>
+      assertNoModelContextOrInterestsInRestrictedPayload(
+        'assessment_scoring',
+        scoringContractInput,
+        ['art', 'AI', 'Quantum Origami'],
+        {
+          allowedReferenceTexts,
+          excludeKeysFromInterestTextCheck: ['evidence'],
+        },
+      ),
+    ).not.toThrow()
+
+    // Structural leakage (forbidden key or version token) even inside `evidence` MUST still fail closed!
+    expect(() =>
+      assertNoModelContextOrInterestsInRestrictedPayload(
+        'assessment_scoring',
+        {
+          ...scoringContractInput,
+          evidence: [{ ...authorizedEvidence[0]!, modelContext: { targets: [] } }],
+        },
+        ['art', 'AI'],
+        { allowedReferenceTexts, excludeKeysFromInterestTextCheck: ['evidence'] },
+      ),
+    ).toThrow(/forbidden/u)
+
+    expect(() =>
+      assertNoModelContextOrInterestsInRestrictedPayload(
+        'assessment_scoring',
+        {
+          ...scoringContractInput,
+          evidence: [{ ...authorizedEvidence[0]!, excerpt: `Leaked ${LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION}` }],
+        },
+        ['art', 'AI'],
+        { allowedReferenceTexts, excludeKeysFromInterestTextCheck: ['evidence'] },
+      ),
+    ).toThrow(/forbidden/u)
+
+    // Verbatim injected non-source interest ('Quantum Origami' or standalone 'AI') in challenge/rubric MUST still fail closed!
+    expect(() =>
+      assertNoModelContextOrInterestsInRestrictedPayload(
+        'assessment_scoring',
+        {
+          ...scoringContractInput,
+          challenge: 'Use Quantum Origami folds to compute the projection.',
+        },
+        ['art', 'AI', 'Quantum Origami'],
+        { allowedReferenceTexts, excludeKeysFromInterestTextCheck: ['evidence'] },
+      ),
+    ).toThrow(/forbidden/u)
+
+    expect(() =>
+      assertNoModelContextOrInterestsInRestrictedPayload(
+        'assessment_scoring',
+        {
+          ...scoringContractInput,
+          challenge: 'Apply this projection formula to an AI model.',
+        },
+        ['art', 'AI', 'Quantum Origami'],
+        { allowedReferenceTexts, excludeKeysFromInterestTextCheck: ['evidence'] },
+      ),
+    ).toThrow(/forbidden/u)
+  })
+
+  test('[P1-3] 48,000-byte complete serialized request overflow drops modelContext first at both freeze and provider payload construction', async () => {
+    // 1. Pure provider payload check: Brief <= 16 KiB + sources exceeds maxRequestBytes -> drops modelContext first and succeeds!
+    const built = buildLearnerBrief({
+      ...makeBasePureBriefInput(),
+      modelContext: {
+        targets: [{
+          targetRole: 'primary',
+          objectiveId: 'obj_primary_id',
+          conceptId: 'con_1',
+          capabilityId: 'cap_1',
+          availability: 'ready',
+          direction: 'more_passes',
+          supportAvailability: 'ready',
+          supportReasonCodes: ['high_help_dependence'],
+          recurringMisconceptionTags: ['missing_required_step'],
+        }],
+        preferences: {
+          representation: 'worked_examples.v1',
+          pace: 'shorter_steps',
+          exampleInterests: ['Signal Processing', 'Orbital Mechanics'],
+        },
+      },
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) return
+    expect(built.brief.modelContext).toBeDefined()
+
+    const primarySources = [{
+      alias: 'src_01',
+      excerpt: 'Projection of u onto v is ((u dot v) / (v dot v)) times v.',
+      excerptDigest: sha256LearnDigest('Projection of u onto v is ((u dot v) / (v dot v)) times v.'),
+    }]
+    const assessmentContract = {
+      version: 'learn-v2.assessment.v1' as const,
+      kind: 'bounded_rubric' as const,
+      responseFormat: 'short_text' as const,
+      instructions: 'Compute the orthogonal projection.',
+      passingScorePercent: 80 as const,
+      criteriaKeys: ['dot-product'],
+    }
+    const baseline = buildLearnGenerationProviderPayload({
+      brief: built.brief,
+      primarySources,
+      retrievalSources: [],
+      assessmentContract,
+    })
+    expect(baseline.allowed).toBe(true)
+    if (!baseline.allowed) return
+
+    const tightRequestCeiling = baseline.requestBytes - 20
+    const dropped = buildLearnGenerationProviderPayload(
+      {
+        brief: built.brief,
+        primarySources,
+        retrievalSources: [],
+        assessmentContract,
+      },
+      { maxRequestBytes: tightRequestCeiling },
+    )
+    expect(dropped.allowed).toBe(true)
+    if (!dropped.allowed) return
+    expect(dropped.requestBytes).toBeLessThanOrEqual(tightRequestCeiling)
+    expect(dropped.payload.brief.modelContext).toBeUndefined()
+    expect(dropped.payload.brief.omissions).toContainEqual({ field: 'model_context', reason: 'byte_budget_overflow' })
+
+    // 2. End-to-end Convex freeze -> reconstruct with tight maxRequestBytes drops modelContext at freeze time!
+    const t = convexTest(schema, modules)
+    const env = await t.run(ctx => seedPhaseEBriefEnvironment(ctx, { withReadyProjection: true, withSupportSignals: true }))
+
+    testFlags.learnerModel = true
+    testFlags.conceptIdentity = true
+    testFlags.learnerBriefModelContext = true
+    testFlags.phaseDAdmission = true
+    testFlags.phaseEAdmission = true
+
+    const baseArgs = {
+      learningVoidId: env.learningVoidId,
+      blueprintRevisionId: env.blueprintRevisionId,
+      studyPlanRevisionId: env.studyPlanRevisionId,
+      studySessionId: env.studySessionId,
+      purpose: 'continuing_lesson' as const,
+      followUpReason: 'continuation' as const,
+      asOfUtcMs: NOW,
+      generatorVersion: 'learn-v2.session-content-generator.v2',
+      schemaVersion: 'learn-v2.session-generator-schema.v2',
+      promptVersion: 'learn-v2.session-generator-prompt.v2',
+      verifierVersion: 'learn-v2.prose-coverage.v1',
+      providerModel: 'openai/gpt-4.1-mini',
+      teachingEpochPin: env.epochRef,
+      now: NOW,
+    }
+    const unfettered = await t.run(ctx => freezeAssembledLearnerBriefForOwner(ctx, env.userId, baseArgs))
+    expect(unfettered.status).toBe('frozen')
+    if (unfettered.status !== 'frozen') return
+    const unfetteredPayload = await t.run(ctx =>
+      reconstructFrozenLearnerBriefPayloadForOwner(ctx, env.userId, {
+        briefSnapshotId: unfettered.briefSnapshotId,
+        generatorVersion: baseArgs.generatorVersion,
+        schemaVersion: baseArgs.schemaVersion,
+        promptVersion: baseArgs.promptVersion,
+        verifierVersion: baseArgs.verifierVersion,
+        providerModel: baseArgs.providerModel,
+        nowUtcMs: NOW + 1000,
+      }),
+    )
+    expect(unfetteredPayload.status).toBe('ready')
+    if (unfetteredPayload.status !== 'ready') return
+    const requestCap = unfetteredPayload.requestBytes - 20
+
+    const frozenShed = await t.run(ctx =>
+      freezeAssembledLearnerBriefForOwner(ctx, env.userId, {
+        ...baseArgs,
+        maxRequestBytes: requestCap,
+      }),
+    )
+    expect(frozenShed.status).toBe('frozen')
+    if (frozenShed.status !== 'frozen') return
+    expect(frozenShed.built.brief.modelContext).toBeUndefined()
+    expect(frozenShed.built.brief.omissions).toContainEqual({ field: 'model_context', reason: 'byte_budget_overflow' })
+
+    const shedSnap = (await t.run(ctx => ctx.db.get(frozenShed.briefSnapshotId)))!
+    expect(shedSnap.modelContextDigest).toBeUndefined()
+    expect(shedSnap.modelContextReasonCode).toBe('byte_budget_overflow')
+
+    const reconstructedShed = await t.run(ctx =>
+      reconstructFrozenLearnerBriefPayloadForOwner(ctx, env.userId, {
+        briefSnapshotId: frozenShed.briefSnapshotId,
+        generatorVersion: baseArgs.generatorVersion,
+        schemaVersion: baseArgs.schemaVersion,
+        promptVersion: baseArgs.promptVersion,
+        verifierVersion: baseArgs.verifierVersion,
+        providerModel: baseArgs.providerModel,
+        maxRequestBytes: requestCap,
+        nowUtcMs: NOW + 1000,
+      }),
+    )
+    expect(reconstructedShed.status).toBe('ready')
+    if (reconstructedShed.status !== 'ready') return
+    expect(reconstructedShed.briefDigest).toBe(shedSnap.briefDigest)
+    expect(reconstructedShed.requestBytes).toBeLessThanOrEqual(requestCap)
+    expect(reconstructedShed.brief.modelContext).toBeUndefined()
+  })
+
+  test('[P1-4 & P2-1] gates on learnerModel, returns stale instead of throwing on deleted originatingThread, and fails closed on inactive concept or >16 objective mappings', async () => {
+    // 1. P1-4: learnerBriefModelContext = true with learnerModel = false MUST stay disabled!
+    testFlags.learnerModel = false
+    testFlags.learnerBriefModelContext = true
+    expect(isLearnerBriefModelContextEnabled()).toBe(false)
+
+    const t = convexTest(schema, modules)
+    const env = await t.run(ctx => seedPhaseEBriefEnvironment(ctx, { withReadyProjection: true, withThreadOverrides: true }))
+
+    testFlags.learnerModel = true
+    testFlags.conceptIdentity = true
+    testFlags.learnerBriefModelContext = true
+    testFlags.phaseDAdmission = true
+    testFlags.phaseEAdmission = true
+
+    const freezeArgs = {
+      learningVoidId: env.learningVoidId,
+      blueprintRevisionId: env.blueprintRevisionId,
+      studyPlanRevisionId: env.studyPlanRevisionId,
+      studySessionId: env.studySessionId,
+      originatingThreadId: env.threadId,
+      purpose: 'continuing_lesson' as const,
+      followUpReason: 'continuation' as const,
+      asOfUtcMs: NOW,
+      generatorVersion: 'learn-v2.session-content-generator.v2',
+      schemaVersion: 'learn-v2.session-generator-schema.v2',
+      promptVersion: 'learn-v2.session-generator-prompt.v2',
+      verifierVersion: 'learn-v2.prose-coverage.v1',
+      providerModel: 'openai/gpt-4.1-mini',
+      teachingEpochPin: env.epochRef,
+      now: NOW,
+    }
+    const frozen = await t.run(ctx => freezeAssembledLearnerBriefForOwner(ctx, env.userId, freezeArgs))
+    expect(frozen.status).toBe('frozen')
+    if (frozen.status !== 'frozen') return
+
+    // 2. P1-4: Soft-deleting originatingThread (deletionStartedAt) causes assertLearnerBriefCurrent
+    // to return `{ status: 'stale', reasonCodes: [... 'thread_dependency_deleted'] }` cleanly (never throwing!).
+    await t.run(async (ctx) => {
+      await ctx.db.patch(env.threadId, { deletionStartedAt: NOW + 500 })
+    })
+    const staleAfterThreadDelete = await t.run(async (ctx) => {
+      const wm = await computeScopedHistoryWatermarkForOwner(ctx, env.userId, {
+        learningVoidId: env.learningVoidId,
+        blueprintRevisionId: env.blueprintRevisionId,
+        studyPlanRevisionId: env.studyPlanRevisionId,
+        studySessionId: env.studySessionId,
+        primaryObjectiveId: env.primaryObjectiveId,
+        originatingThreadId: env.threadId,
+      })
+      return await assertLearnerBriefCurrent(ctx, env.userId, frozen.briefSnapshotId, {
+        catalogRevision: wm.catalogRevision,
+        historyCoverageWatermark: wm.historyCoverageWatermark,
+        nowUtcMs: NOW + 1000,
+      })
+    })
+    expect(staleAfterThreadDelete.status).toBe('stale')
+    if (staleAfterThreadDelete.status === 'stale') {
+      expect(staleAfterThreadDelete.reasonCodes).toContain('thread_dependency_deleted')
+    }
+
+    // Restore thread and verify P2-1: archiving pinned concept marks snapshot stale (`concept_mapping_changed`).
+    await t.run(async (ctx) => {
+      await ctx.db.patch(env.threadId, { deletionStartedAt: undefined })
+      await ctx.db.patch(env.conceptId, { status: 'archived' })
+    })
+    const staleAfterConceptArchive = await t.run(async (ctx) => {
+      const wm = await computeScopedHistoryWatermarkForOwner(ctx, env.userId, {
+        learningVoidId: env.learningVoidId,
+        blueprintRevisionId: env.blueprintRevisionId,
+        studyPlanRevisionId: env.studyPlanRevisionId,
+        studySessionId: env.studySessionId,
+        primaryObjectiveId: env.primaryObjectiveId,
+        originatingThreadId: env.threadId,
+      })
+      return await assertLearnerBriefCurrent(ctx, env.userId, frozen.briefSnapshotId, {
+        catalogRevision: wm.catalogRevision,
+        historyCoverageWatermark: wm.historyCoverageWatermark,
+        nowUtcMs: NOW + 1000,
+      })
+    })
+    expect(staleAfterConceptArchive.status).toBe('stale')
+    if (staleAfterConceptArchive.status === 'stale') {
+      expect(staleAfterConceptArchive.reasonCodes).toContain('concept_mapping_changed')
+    }
+
+    // 3. P2-1: > 16 mappings on the same objective fails closed with `ambiguous_mapping` / `concept_mapping_changed`!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(env.conceptId, { status: 'active' })
+      for (let i = 0; i < 16; i++) {
+        await ctx.db.insert('learnConceptMappings', {
+          userId: env.userId,
+          policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+          subjectKind: 'blueprint_objective',
+          subjectKey: `objective:${env.primaryObjectiveId}:overflow-${i}`,
+          subjectRevision: 1,
+          subjectDigest: sha256LearnDigest({ overflow: i }),
+          learningVoidId: env.learningVoidId,
+          blueprintRevisionId: env.blueprintRevisionId,
+          objectiveId: env.primaryObjectiveId,
+          conceptId: env.conceptId,
+          conceptRevision: 1,
+          capabilityId: env.capabilityId,
+          capabilityDemandDigest: sha256LearnDigest({ capOverflow: i }),
+          relation: 'exact',
+          coveredCriterionKeys: ['dot-product'],
+          state: 'rejected',
+          authority: 'learner_rejection',
+          mappingRevision: 1,
+          mappingEpoch: 1,
+          lastEventSequence: 1,
+          createdAt: NOW + 100 + i,
+          updatedAt: NOW + 100 + i,
+        })
+      }
+    })
+    const overflowAssembly = await t.run(ctx => assembleLearnerBriefForOwner(ctx, env.userId, freezeArgs))
+    expect(overflowAssembly.status).toBe('assembled')
+    if (overflowAssembly.status !== 'assembled') return
+    expect(overflowAssembly.built.brief.modelContext).toBeUndefined()
+    expect(overflowAssembly.snapshotInput.modelContextReasonCode).toBe('ambiguous_mapping')
+
+    const staleAfterMappingOverflow = await t.run(async (ctx) => {
+      const wm = await computeScopedHistoryWatermarkForOwner(ctx, env.userId, {
+        learningVoidId: env.learningVoidId,
+        blueprintRevisionId: env.blueprintRevisionId,
+        studyPlanRevisionId: env.studyPlanRevisionId,
+        studySessionId: env.studySessionId,
+        primaryObjectiveId: env.primaryObjectiveId,
+        originatingThreadId: env.threadId,
+      })
+      return await assertLearnerBriefCurrent(ctx, env.userId, frozen.briefSnapshotId, {
+        catalogRevision: wm.catalogRevision,
+        historyCoverageWatermark: wm.historyCoverageWatermark,
+        nowUtcMs: NOW + 1000,
+      })
+    })
+    expect(staleAfterMappingOverflow.status).toBe('stale')
+    if (staleAfterMappingOverflow.status === 'stale') {
+      expect(staleAfterMappingOverflow.reasonCodes).toContain('concept_mapping_changed')
+    }
   })
 })

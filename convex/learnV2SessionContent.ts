@@ -961,6 +961,8 @@ async function loadPhaseDGenerationContextForOwner(
     providerModel,
     teachingEpochPin: snapshot.teachingEpochPin,
     skipModelContext: snapshot.modelContextDigest === undefined,
+    pinnedModelContextOverflow: snapshot.modelContextDigest === undefined
+      && snapshot.modelContextReasonCode === "byte_budget_overflow",
     now: snapshot.createdAt,
   });
   if (assembled.status !== "assembled") {
@@ -4466,11 +4468,24 @@ async function commitPhaseDV2SessionContentAtomically(
       })))
       .map((row, index) => ({ ...row, alias: `S${index + 1}` }));
     const scoringContractInput = { rubric: candidate.assessmentRubric, challenge: appSurface.canonicalText, evidence, learnerResponse: "x" };
+    const objectiveCriteriaDescriptions = initialCtx.serialized.assessmentRubric.criteria.map(c => c.description);
+    const allowedReferenceTexts = [
+      ...initialCtx.serialized.consumedEvidence.map(entry => entry.excerptText),
+      initialCtx.serialized.brief.goal.primaryObjective.title,
+      initialCtx.serialized.brief.goal.primaryObjective.capability,
+      initialCtx.serialized.assessmentContract.instructions,
+      ...initialCtx.serialized.assessmentContract.criteriaKeys,
+      ...objectiveCriteriaDescriptions,
+    ];
     try {
       assertNoModelContextOrInterestsInRestrictedPayload(
         "assessment_scoring",
         scoringContractInput,
         initialCtx.serialized.brief.modelContext?.preferences.exampleInterests ?? [],
+        {
+          allowedReferenceTexts,
+          excludeKeysFromInterestTextCheck: ["evidence"],
+        },
       );
     } catch {
       return await failAndTerminalize("protected_payload_blocked", "blocked");

@@ -460,4 +460,392 @@ describe('Phase E11: Offline Shadow Evaluation Harness (#474 §7)', () => {
       }
     }
   })
+
+  test('[P2-2] excludes same formId without targetFormId, requires beating neutral_prior_baseline for modelAdvicePermitted, and enforces cutoff/dispute/fence in DB runner', async () => {
+    // 1. Pure harness: formId fallback excludes matching observation form even when targetFormId is omitted.
+    const formTarget: OfflineEvalTargetInput = {
+      targetId: 't_form_fallback',
+      learnerKey: 'learner_form',
+      targetKey: 'con_1:cap_1',
+      population: 'today',
+      horizon: 'day_7',
+      forecastAtUtcMs: BASE_TIME,
+      activeKnowledgeResetEpoch: 0,
+      formId: 'form_B',
+      outcomeStatus: 'observed',
+      outcomePassed: true,
+      observations: [
+        makeObservation('same-form-via-formId', true, 1, 'instructional', { formId: 'form_B' }),
+      ],
+    }
+    const formReport = evaluateLearnerModelOfflineShadow({
+      evaluationId: 'eval-form-fallback',
+      bootstrapSeed: 'seed-form',
+      bootstrapReplicates: 100,
+      targets: [formTarget],
+    })
+    const formStratum = formReport.strata.find(s => s.stratumKey === 'today:day_7')!
+    expect(formStratum.estimators.exact_teaching.uncertaintyCounts.unknown).toBe(1)
+    expect(formStratum.estimators.exact_teaching.abstentionCount).toBe(1)
+
+    // 2. Pure harness: `modelAdvicePermitted` MUST be false when beating delayed_pass_rate_baseline
+    //    but NOT strictly beating neutral_prior_baseline (0.5)!
+    // Construct 20 learners where delayed baseline is badly miscalibrated (predicts ~1.0 when actual is false
+    // and ~0.0 when actual is true) while exact_teaching abstains (`unknown` -> 0.5, identical to neutral prior).
+    const neutralTieTargets: OfflineEvalTargetInput[] = []
+    for (let i = 0; i < 20; i++) {
+      const passed = i % 2 === 0
+      neutralTieTargets.push({
+        targetId: `t_neutral_tie_${i}`,
+        learnerKey: `learner_tie_${i}`,
+        targetKey: 'con_tie:cap_tie',
+        population: 'today',
+        horizon: 'day_7',
+        forecastAtUtcMs: BASE_TIME,
+        activeKnowledgeResetEpoch: 0,
+        outcomeStatus: 'observed',
+        outcomePassed: passed,
+        // Delayed observations contradict outcome (making delayed_pass_rate_baseline Brier > 0.25),
+        // while exact_teaching is excluded from heldOutMeasurement -> abstains at 0.5 (ties neutral_prior_baseline)!
+        observations: [
+          makeObservation(`d1-${i}`, !passed, 3, 'measurement_delayed', { heldOutMeasurement: true }),
+          makeObservation(`d2-${i}`, !passed, 2, 'measurement_delayed', { heldOutMeasurement: true }),
+        ],
+      })
+    }
+    const neutralTieReport = evaluateLearnerModelOfflineShadow({
+      evaluationId: 'eval-neutral-gate',
+      bootstrapSeed: 'seed-neutral-gate',
+      bootstrapReplicates: 500,
+      evidenceOrigin: 'real_production_shadow',
+      targets: neutralTieTargets,
+    })
+    const tieStratum = neutralTieReport.strata.find(s => s.stratumKey === 'today:day_7')!
+    expect(tieStratum.floorPassed).toBe(true)
+    expect(tieStratum.pairedComparisons.delayed_pass_rate_baseline.bootstrap?.strictlyAboveZero).toBe(true)
+    expect(tieStratum.pairedComparisons.neutral_prior_baseline.bootstrap?.strictlyAboveZero).toBe(false)
+    expect(tieStratum.modelAdvicePermitted).toBe(false)
+    expect(neutralTieReport.modelAdvicePermitted).toBe(false)
+
+    // 3. DB-backed runner: future response acceptedAt > cutoffUtcMs is NOT observed,
+    //    disputed objectives are excluded, and active authority fence forces abstention!
+    const t = convexTest(schema, modules)
+    const prevLearnV2Enabled = process.env.LEARN_V2_ENABLED
+    process.env.LEARN_V2_ENABLED = 'true'
+    testFlags.learnerModel = true
+    try {
+      await t.run(async (ctx) => {
+        const m = await seedMeasurementStorage(ctx, OWNER)
+        const existingUser = await ctx.db
+          .query('users')
+          .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER))
+          .unique()
+        if (existingUser) {
+          await ctx.db.patch(existingUser._id, { learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME } })
+        }
+        else {
+          await ctx.db.insert('users', {
+            tokenIdentifier: OWNER,
+            name: 'Eval Hardening Owner',
+            learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
+          })
+        }
+
+        // Seed learner model state with an active authority fence (invalidationEpoch > appliedInvalidationEpoch).
+        await ctx.db.insert('learnLearnerModelState', {
+          userId: OWNER,
+          policyVersion: 'learn-v2.learner-model.v1',
+          enabled: true,
+          useEpoch: 1,
+          invalidationEpoch: 3,
+          appliedInvalidationEpoch: 1,
+          knowledgeResetEpoch: 0,
+          supportResetEpoch: 0,
+          stateRevision: 1,
+          lastEventSequence: 1,
+          createdAt: BASE_TIME - 10 * DAY,
+          updatedAt: BASE_TIME - DAY,
+        })
+
+        // Seed concept + capability + approved exact mapping for primary objective.
+        const conceptId = await ctx.db.insert('learnConcepts', {
+          userId: OWNER,
+          conceptKey: 'eval-hardening-concept',
+          policyVersion: 'learn.concept-mapping.v1',
+          status: 'active',
+          currentRevision: 1,
+          label: 'Eval Hardening Concept',
+          aliases: [],
+          canonicalDefinition: 'Concept for DB runner hardening verification.',
+          disambiguators: [],
+          inclusions: [],
+          exclusions: [],
+          definitionDigest: 'f'.repeat(64),
+          createdAt: BASE_TIME - 10 * DAY,
+          updatedAt: BASE_TIME - 10 * DAY,
+        })
+        const capabilityId = await ctx.db.insert('learnConceptCapabilities', {
+          userId: OWNER,
+          conceptId,
+          capabilityKey: 'eval-hardening-cap',
+          policyVersion: 'learn.concept-mapping.v1',
+          operation: 'apply',
+          coverageSummary: 'Apply concept in novel context',
+          exclusions: [],
+          depth: 'working',
+          assumptionsContext: 'standard',
+          transferDemand: 'near',
+          permittedSupport: 'unassisted',
+          responseRequirement: 'short_text',
+          scoringDemandDigest: 'a'.repeat(64),
+          assessmentContractVersion: 'learn-v2.assessment.v1',
+          criterionKeys: ['c1'],
+          demandDigest: 'a'.repeat(64),
+          createdAt: BASE_TIME - 10 * DAY,
+        })
+        const approvedMappingId = await ctx.db.insert('learnConceptMappings', {
+          userId: OWNER,
+          policyVersion: 'learn.concept-mapping.v1',
+          subjectKind: 'blueprint_objective',
+          subjectKey: `objective:${m.scope.objectiveId}`,
+          subjectRevision: 1,
+          subjectDigest: 'b'.repeat(64),
+          learningVoidId: m.scope.learningVoidId,
+          blueprintRevisionId: m.scope.blueprintRevisionId,
+          objectiveId: m.scope.objectiveId,
+          conceptId,
+          conceptRevision: 1,
+          capabilityId,
+          capabilityDemandDigest: 'a'.repeat(64),
+          relation: 'exact',
+          coveredCriterionKeys: ['c1'],
+          state: 'approved',
+          authority: 'learner_approval',
+          mappingRevision: 1,
+          mappingEpoch: 1,
+          lastEventSequence: 1,
+          createdAt: BASE_TIME - 10 * DAY,
+          updatedAt: BASE_TIME - 10 * DAY,
+        })
+
+        // Seed a delayed opportunity whose response was accepted AFTER cutoffUtcMs!
+        const futureResponseId = await ctx.db.insert('learnResponses', {
+          ...m.base,
+          ...m.scope,
+          evidenceStatus: 'available',
+          assessmentOpportunityId: m.rows.learnAssessmentOpportunities,
+          deliveryGrantId: m.rows.learnAssessmentExposures,
+          receiptId: m.rows.learnResponseCommandReceipts,
+          responseContextVersion: 'learn-v2.response-context.v1',
+          flow: 'today',
+          contextPins: { kind: 'calibration', origin: 'today' },
+          measurementContext: { status: 'not_enrolled' },
+          assessmentPins: { kind: 'measurement', itemPins: m.itemPins },
+          scoringBinding: m.scoringBinding,
+          acceptedAt: BASE_TIME + 5 * DAY,
+          payloadDigest: 'c'.repeat(64),
+          assistanceSnapshot: {
+            ...m.assistanceSnapshot,
+            state: 'unassisted',
+            priorExposure: 'prospectively_unexposed',
+          },
+          validitySnapshot: {
+            ...m.validitySnapshot,
+            status: 'valid',
+            measurementEligible: true,
+            masteryEligible: true,
+            exclusionReasons: [],
+          },
+          currentEligibility: 'eligible',
+          bodyAvailability: 'available',
+          responseContractVersion: 'learn-v2.response.v1',
+          disclosurePolicyVersion: 'disclosure.v1',
+        })
+        await ctx.db.insert('learnAssessmentOpportunities', {
+          ...m.base,
+          ...m.scope,
+          evidenceStatus: 'available',
+          delayedCheckId: 'delayed-future-accepted',
+          purpose: {
+            kind: 'measurement_delayed',
+            assignmentId: m.rows.learnMeasurementAssignments,
+            horizonDays: 7,
+            clock: {
+              protocolVersion: 'p.1',
+              schedulingPolicyVersion: 's.1',
+              anchorKind: 'sealed_cold',
+              anchorEventId: 'e1',
+              anchorAt: BASE_TIME - 8 * DAY,
+              horizonDays: 7,
+              timezone: 'UTC',
+              dueLocalDate: '2026-12-01',
+              dueAt: BASE_TIME - DAY,
+              openAt: BASE_TIME - 2 * DAY,
+              closeAt: BASE_TIME + 10 * DAY,
+            },
+          },
+          assessmentPins: { kind: 'measurement', itemPins: m.itemPins },
+          scoringBinding: m.scoringBinding,
+          assignmentId: m.rows.learnMeasurementAssignments,
+          horizonDays: 7,
+          phase: 'scored_pass',
+          submissionId: futureResponseId,
+          revision: 1,
+          eligibilityPolicyVersion: 'eligibility.v1',
+          operationalEligibility: 'eligible',
+          dueAt: BASE_TIME - DAY,
+          openAt: BASE_TIME - 2 * DAY,
+          closeAt: BASE_TIME + 10 * DAY,
+          checkSequence: 1,
+          originalSlot: true,
+        })
+
+        // Also seed an earlier observed response + 2 historical knowledge observation links;
+        // because the authority fence is active, exact_teaching MUST still abstain (`unavailable`)!
+        const pastResponseId = await ctx.db.insert('learnResponses', {
+          ...m.base,
+          ...m.scope,
+          evidenceStatus: 'available',
+          assessmentOpportunityId: m.rows.learnAssessmentOpportunities,
+          deliveryGrantId: m.rows.learnAssessmentExposures,
+          receiptId: m.rows.learnResponseCommandReceipts,
+          responseContextVersion: 'learn-v2.response-context.v1',
+          flow: 'today',
+          contextPins: { kind: 'calibration', origin: 'today' },
+          measurementContext: { status: 'not_enrolled' },
+          assessmentPins: { kind: 'measurement', itemPins: m.itemPins },
+          scoringBinding: m.scoringBinding,
+          acceptedAt: BASE_TIME - DAY,
+          payloadDigest: 'd'.repeat(64),
+          assistanceSnapshot: {
+            ...m.assistanceSnapshot,
+            state: 'unassisted',
+            priorExposure: 'prospectively_unexposed',
+          },
+          validitySnapshot: {
+            ...m.validitySnapshot,
+            status: 'valid',
+            measurementEligible: true,
+            masteryEligible: true,
+            exclusionReasons: [],
+          },
+          currentEligibility: 'eligible',
+          bodyAvailability: 'available',
+          responseContractVersion: 'learn-v2.response.v1',
+          disclosurePolicyVersion: 'disclosure.v1',
+        })
+        await ctx.db.insert('learnAssessmentOpportunities', {
+          ...m.base,
+          ...m.scope,
+          evidenceStatus: 'available',
+          delayedCheckId: 'delayed-past-accepted',
+          purpose: {
+            kind: 'measurement_delayed',
+            assignmentId: m.rows.learnMeasurementAssignments,
+            horizonDays: 7,
+            clock: {
+              protocolVersion: 'p.1',
+              schedulingPolicyVersion: 's.1',
+              anchorKind: 'sealed_cold',
+              anchorEventId: 'e2',
+              anchorAt: BASE_TIME - 9 * DAY,
+              horizonDays: 7,
+              timezone: 'UTC',
+              dueLocalDate: '2026-11-30',
+              dueAt: BASE_TIME - 2 * DAY,
+              openAt: BASE_TIME - 3 * DAY,
+              closeAt: BASE_TIME + 2 * DAY,
+            },
+          },
+          assessmentPins: { kind: 'measurement', itemPins: m.itemPins },
+          scoringBinding: m.scoringBinding,
+          assignmentId: m.rows.learnMeasurementAssignments,
+          horizonDays: 7,
+          phase: 'scored_pass',
+          submissionId: pastResponseId,
+          revision: 1,
+          eligibilityPolicyVersion: 'eligibility.v1',
+          operationalEligibility: 'eligible',
+          dueAt: BASE_TIME - 2 * DAY,
+          openAt: BASE_TIME - 3 * DAY,
+          closeAt: BASE_TIME + 2 * DAY,
+          checkSequence: 2,
+          originalSlot: true,
+        })
+
+        // Keep approvedMappingId referenced to test disputed exclusion right after.
+        expect(approvedMappingId).toBeDefined()
+      })
+
+      const fencedRun = await t.query(internal.learnV2LearnerModelEval.runOfflineShadowEvaluation, {
+        userId: OWNER,
+        evaluationId: 'eval-cutoff-fence',
+        bootstrapSeed: 'seed-cutoff-fence',
+        bootstrapReplicates: 100,
+        cutoffUtcMs: BASE_TIME,
+      })
+      expect(fencedRun.status).toBe('ok')
+      if (fencedRun.status !== 'ok') return
+      const d7 = fencedRun.report.strata.find(s => s.stratumKey === 'today:day_7')!
+      // Only the past-accepted opportunity is observed; the future-accepted one is missing!
+      expect(d7.counts.totalInputCount).toBe(2)
+      expect(d7.counts.observedCount).toBe(1)
+      expect(d7.counts.missingCount).toBe(1)
+      // Because authorityFenceActive is true, exact_teaching reports `unavailable` & abstains!
+      expect(d7.estimators.exact_teaching.uncertaintyCounts.unavailable).toBe(1)
+      expect(d7.estimators.exact_teaching.abstentionCount).toBe(1)
+
+      // Now add a disputed mapping on the same objective -> objective MUST be excluded from DB runner!
+      await t.run(async (ctx) => {
+        const mappings = await ctx.db
+          .query('learnConceptMappings')
+          .withIndex('by_userId', q => q.eq('userId', OWNER))
+          .take(8)
+        const baseMap = mappings[0]!
+        await ctx.db.insert('learnConceptMappings', {
+          userId: OWNER,
+          policyVersion: 'learn.concept-mapping.v1',
+          subjectKind: 'blueprint_objective',
+          subjectKey: `${baseMap.subjectKey}:disputed`,
+          subjectRevision: 1,
+          subjectDigest: 'e'.repeat(64),
+          learningVoidId: baseMap.learningVoidId,
+          blueprintRevisionId: baseMap.blueprintRevisionId,
+          objectiveId: baseMap.objectiveId,
+          conceptId: baseMap.conceptId,
+          conceptRevision: 1,
+          capabilityId: baseMap.capabilityId,
+          capabilityDemandDigest: baseMap.capabilityDemandDigest,
+          relation: 'exact',
+          coveredCriterionKeys: ['c1'],
+          state: 'disputed',
+          authority: 'learner_dispute',
+          mappingRevision: 1,
+          mappingEpoch: 1,
+          lastEventSequence: 1,
+          createdAt: BASE_TIME - DAY,
+          updatedAt: BASE_TIME - DAY,
+        })
+      })
+      const disputedRun = await t.query(internal.learnV2LearnerModelEval.runOfflineShadowEvaluation, {
+        userId: OWNER,
+        evaluationId: 'eval-disputed-excluded',
+        bootstrapSeed: 'seed-disputed',
+        bootstrapReplicates: 100,
+        cutoffUtcMs: BASE_TIME,
+      })
+      expect(disputedRun.status).toBe('ok')
+      if (disputedRun.status !== 'ok') return
+      const d7Disputed = disputedRun.report.strata.find(s => s.stratumKey === 'today:day_7')!
+      expect(d7Disputed.counts.totalInputCount).toBe(0)
+    }
+    finally {
+      if (prevLearnV2Enabled === undefined) {
+        delete process.env.LEARN_V2_ENABLED
+      }
+      else {
+        process.env.LEARN_V2_ENABLED = prevLearnV2Enabled
+      }
+    }
+  })
 })

@@ -1237,6 +1237,7 @@ export type BuildLearnerBriefInput = {
   }>
   allSourceSnapshotIds?: readonly string[]
   modelContext?: BuildLearnerBriefModelContextInput | null
+  pinnedModelContextOverflow?: boolean
 }
 
 export type BuildLearnerBriefModelContextTargetInput = Readonly<{
@@ -1857,12 +1858,14 @@ export function buildLearnerBrief(
     if (primaryModelTarget) orderedTargets.push(primaryModelTarget)
     if (retrievalModelTarget) orderedTargets.push(retrievalModelTarget)
 
+    const omissionsBeforeModelContext = candidateBrief.omissions.map(o => ({ ...o }))
+    let modelContextPrefProtectedOmitted = false
     const rawPrefs = input.modelContext.preferences ?? null
     const modelPreferences: LearnBriefModelContextPreferencesV1 = {}
     if (rawPrefs) {
       if (typeof rawPrefs.representation === 'string' && rawPrefs.representation.trim().length > 0) {
         if (containsProtectedGenerationContent(rawPrefs.representation)) {
-          pushOmission('preference_text', 'protected_content_omitted')
+          modelContextPrefProtectedOmitted = true
         }
         else {
           modelPreferences.representation = truncateCodeUnitsSafe(
@@ -1873,7 +1876,7 @@ export function buildLearnerBrief(
       }
       if (typeof rawPrefs.practiceStyle === 'string' && rawPrefs.practiceStyle.trim().length > 0) {
         if (containsProtectedGenerationContent(rawPrefs.practiceStyle)) {
-          pushOmission('preference_text', 'protected_content_omitted')
+          modelContextPrefProtectedOmitted = true
         }
         else {
           modelPreferences.practiceStyle = truncateCodeUnitsSafe(
@@ -1893,7 +1896,7 @@ export function buildLearnerBrief(
           const trimmed = interest.trim().replace(/\s+/gu, ' ')
           if (!trimmed) continue
           if (containsProtectedGenerationContent(trimmed)) {
-            pushOmission('preference_text', 'protected_content_omitted')
+            modelContextPrefProtectedOmitted = true
             continue
           }
           const bounded = truncateCodeUnitsSafe(trimmed, LEARN_LEARNER_MODEL_LIMITS.maxExampleInterestCodeUnits).text
@@ -1924,7 +1927,21 @@ export function buildLearnerBrief(
         return { ok: false, errorCode: 'candidate_invalid', message: 'Learner Brief modelContext failed strict contract validation' }
       }
       candidateBrief.modelContext = parsedModelContext.data
+      if (modelContextPrefProtectedOmitted) {
+        pushOmission('preference_text', 'protected_content_omitted')
+      }
     }
+
+    // Drop-first overflow inside the 16 KiB Brief budget: if dropping modelContext, also roll back
+    // any modelContext-only preference omissions so overflow-shed Briefs reconstruct deterministically.
+    if (candidateBrief.modelContext !== undefined && new TextEncoder().encode(canonicalLearnJson(candidateBrief)).byteLength > maxBriefUtf8Bytes) {
+      delete candidateBrief.modelContext
+      omissions.splice(0, omissions.length, ...omissionsBeforeModelContext.map(o => ({ ...o })))
+      pushOmission('model_context', 'byte_budget_overflow')
+    }
+  }
+  else if (input.pinnedModelContextOverflow) {
+    pushOmission('model_context', 'byte_budget_overflow')
   }
 
   // Deterministic byte-overflow shedding order (#371 + #474 §6):
@@ -2163,6 +2180,19 @@ export type BuildLearnGenerationProviderPayloadResult =
   }
   | Extract<LearnGenerationPayloadDecision, { allowed: false }>
 
+export function omitBriefModelContextForOverflow(brief: LearnLearnerBrief): LearnLearnerBrief {
+  const { modelContext: _omitted, ...rest } = brief
+  const hasOverflowOmission = rest.omissions.some(
+    o => o.field === 'model_context' && o.reason === 'byte_budget_overflow',
+  )
+  return {
+    ...rest,
+    omissions: hasOverflowOmission
+      ? rest.omissions.map(o => ({ ...o }))
+      : [...rest.omissions.map(o => ({ ...o })), { field: 'model_context', reason: 'byte_budget_overflow' }],
+  }
+}
+
 export function buildLearnGenerationProviderPayload(
   input: {
     brief: LearnLearnerBrief
@@ -2184,7 +2214,27 @@ export function buildLearnGenerationProviderPayload(
     assessmentContract: input.assessmentContract,
   }
   const decision = validateLearnGenerationProviderPayload(payload, options)
-  if (!decision.allowed) return decision
+  if (!decision.allowed) {
+    // Drop-first overflow rule inside the 48,000-byte complete serialized request ceiling (#474 §6):
+    // shed optional Phase E modelContext before failing with generation_input_too_large.
+    if (decision.code === 'generation_input_too_large' && input.brief.modelContext !== undefined) {
+      const shedBrief = omitBriefModelContextForOverflow(input.brief)
+      const shedPayload: LearnGenerationProviderPayload = {
+        ...payload,
+        brief: shedBrief,
+      }
+      const shedDecision = validateLearnGenerationProviderPayload(shedPayload, options)
+      if (!shedDecision.allowed) return shedDecision
+      return {
+        allowed: true,
+        payload: shedPayload,
+        requestBytes: shedDecision.requestBytes,
+        providerRequestDigest: shedDecision.providerRequestDigest,
+        totalSourceExcerptChars: shedDecision.totalSourceExcerptChars,
+      }
+    }
+    return decision
+  }
   return {
     allowed: true,
     payload,
@@ -2417,6 +2467,34 @@ export type LearnRestrictedModelContextSurface =
 
 const FORBIDDEN_RESTRICTED_KEYS = new Set(['modelContext', 'exampleInterests', 'example_interests'])
 
+export type LearnRestrictedModelContextGuardOptions = Readonly<{
+  /**
+   * Authorized T0 source or objective texts; any untrusted `example_interests` term
+   * that already occurs as a bounded token in these texts is exempted from text-matching
+   * so legitimate subject vocabulary is never falsely rejected.
+   */
+  allowedReferenceTexts?: readonly string[]
+  /**
+   * Object property keys whose subtrees are exempt from untrusted `example_interests`
+   * text matching (e.g., authorized T0 `evidence` excerpts in assessment scoring),
+   * while STILL enforcing strict structural key and version-token prohibitions.
+   */
+  excludeKeysFromInterestTextCheck?: readonly string[]
+}>
+
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+}
+
+function buildBoundedInterestRegex(interest: string): RegExp | null {
+  const normalized = interest.trim().replace(/\s+/gu, ' ')
+  if (!normalized) return null
+  const escaped = escapeRegexLiteral(normalized).replace(/\s+/gu, '\\s+')
+  const prefix = /^[\p{L}\p{N}_]/u.test(normalized) ? '(?:^|[^\\p{L}\\p{N}_])' : '(?:^|\\s)'
+  const suffix = /[\p{L}\p{N}_]$/u.test(normalized) ? '(?:$|[^\\p{L}\\p{N}_])' : '(?:$|\\s|[,.;:!?)\\]])'
+  return new RegExp(`${prefix}${escaped}${suffix}`, 'iu')
+}
+
 /**
  * Hard-asserts exclusion of `modelContext` and untrusted `example_interests`
  * from assessment item generation, delivery, scoring, and public search (#474 §3, §6).
@@ -2425,20 +2503,31 @@ export function assertNoModelContextOrInterestsInRestrictedPayload(
   surface: LearnRestrictedModelContextSurface,
   payload: unknown,
   untrustedExampleInterests: readonly string[] = [],
+  options: LearnRestrictedModelContextGuardOptions = {},
 ): void {
-  const normalizedInterests = untrustedExampleInterests
-    .map(item => item.trim().toLowerCase())
-    .filter(item => item.length > 0)
+  const referenceCorpus = (options.allowedReferenceTexts ?? [])
+    .map(text => text.trim())
+    .filter(text => text.length > 0)
+  const excludedInterestKeys = new Set(options.excludeKeysFromInterestTextCheck ?? [])
 
-  const inspect = (value: unknown, path: string): void => {
+  const interestMatchers: RegExp[] = []
+  for (const rawInterest of untrustedExampleInterests) {
+    const matcher = buildBoundedInterestRegex(rawInterest)
+    if (!matcher) continue
+    if (referenceCorpus.some(ref => matcher.test(ref))) {
+      continue
+    }
+    interestMatchers.push(matcher)
+  }
+
+  const inspect = (value: unknown, path: string, checkInterestText: boolean): void => {
     if (typeof value === 'string') {
       if (value.includes(LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION)) {
         throw new Error(`Model context version token is forbidden in ${surface} payload at ${path}`)
       }
-      if (normalizedInterests.length > 0) {
-        const lower = value.toLowerCase()
-        for (const interest of normalizedInterests) {
-          if (lower.includes(interest)) {
+      if (checkInterestText && interestMatchers.length > 0) {
+        for (const matcher of interestMatchers) {
+          if (matcher.test(value)) {
             throw new Error(`Untrusted example_interests text is forbidden in ${surface} payload at ${path}`)
           }
         }
@@ -2447,7 +2536,7 @@ export function assertNoModelContextOrInterestsInRestrictedPayload(
     }
     if (Array.isArray(value)) {
       for (let idx = 0; idx < value.length; idx++) {
-        inspect(value[idx], `${path}[${idx}]`)
+        inspect(value[idx], `${path}[${idx}]`, checkInterestText)
       }
       return
     }
@@ -2456,12 +2545,13 @@ export function assertNoModelContextOrInterestsInRestrictedPayload(
         if (FORBIDDEN_RESTRICTED_KEYS.has(key) && entry !== undefined) {
           throw new Error(`Field '${key}' is forbidden in ${surface} payload at ${path}.${key}`)
         }
-        inspect(entry, `${path}.${key}`)
+        const nextCheckInterestText = checkInterestText && !excludedInterestKeys.has(key)
+        inspect(entry, `${path}.${key}`, nextCheckInterestText)
       }
     }
   }
 
-  inspect(payload, '$')
+  inspect(payload, '$', true)
 }
 
 // Reconciliation policy (#371 + #392): blocks shortcutting unknown post-dispatch outcomes.

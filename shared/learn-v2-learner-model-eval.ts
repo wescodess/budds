@@ -502,7 +502,8 @@ function filterAllowedHistoryObservations(
     if (obs.availableAtUtcMs > target.forecastAtUtcMs) return false
     if (obs.acceptedAtUtcMs > target.forecastAtUtcMs) return false
     if (target.targetSubmissionId && obs.submissionId === target.targetSubmissionId) return false
-    if (target.targetFormId && obs.formId && obs.formId === target.targetFormId) return false
+    const excludedFormId = target.targetFormId ?? target.formId
+    if (excludedFormId && obs.formId && obs.formId === excludedFormId) return false
     return true
   })
 }
@@ -854,11 +855,15 @@ function evaluateStratum(
   }
 
   const primaryDelayedComparison = pairedComparisons.delayed_pass_rate_baseline
+  const neutralPriorComparison = pairedComparisons.neutral_prior_baseline
   const modelAdvicePermitted = evidenceOrigin === 'real_production_shadow'
     && floorPassed
     && primaryDelayedComparison.bootstrap !== null
     && primaryDelayedComparison.bootstrap.strictlyAboveZero
     && primaryDelayedComparison.aucDegraded === false
+    && neutralPriorComparison.bootstrap !== null
+    && neutralPriorComparison.bootstrap.strictlyAboveZero
+    && neutralPriorComparison.aucDegraded === false
 
   const cleanRows = rows.filter(row => row.target.pasteOrFocusFlagged !== true)
   const flaggedRows = rows.filter(row => row.target.pasteOrFocusFlagged === true)

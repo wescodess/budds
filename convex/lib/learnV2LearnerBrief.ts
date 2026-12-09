@@ -17,6 +17,7 @@ import {
   buildLearnGenerationProviderPayload,
   buildLearnerBrief,
   canonicalLearnBriefModelContextDigest,
+  canonicalLearnJson,
   canonicalLearnerBriefDigest,
   computeFrozenGenerationInputDigest,
   computeGenerationCommandIntentDigest,
@@ -38,6 +39,7 @@ import {
   type LearnV2TeachingPurpose,
   type SelectBriefRetrievalTargetResult,
 } from '../../shared/learn-v2-learner-brief'
+import { LearnAccessError } from '../../shared/learn-v2-errors'
 import {
   LEARN_EXPLICIT_PACE_VALUES,
   type LearnBriefModelContextReasonCode,
@@ -120,12 +122,16 @@ export function isAnyPhaseDTeachingEnabled(): boolean {
   return isPhaseDTeachingEnabled('today') || isPhaseDTeachingEnabled('canvas')
 }
 
+const MAX_OBJECTIVE_MAPPINGS_SCAN = 16
+
 /**
  * Module-load-pure gate for Phase E Learner Brief model context (`#474` §6).
- * Guarantees zero extra DB reads/writes while `learnerBriefModelContext` is off (`#642`).
+ * Guarantees zero extra DB reads/writes while `learnerModel` or `learnerBriefModelContext` is off (`#642`).
  */
 export function isLearnerBriefModelContextEnabled(): boolean {
-  return HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.learnerBriefModelContext
+  return HAS_PHASE_E_CAPABILITIES
+    && LEARN_PHASE_E_CAPABILITIES.learnerModel
+    && LEARN_PHASE_E_CAPABILITIES.learnerBriefModelContext
 }
 
 export function computeLearnerBriefConceptMappingDigest(
@@ -231,7 +237,10 @@ async function resolveTargetModelContextInTx(
   const mappings = await ctx.db
     .query('learnConceptMappings')
     .withIndex('by_userId_and_objectiveId', q => q.eq('userId', userId).eq('objectiveId', args.objectiveId))
-    .take(8)
+    .take(MAX_OBJECTIVE_MAPPINGS_SCAN + 1)
+  if (mappings.length > MAX_OBJECTIVE_MAPPINGS_SCAN) {
+    return { ok: false, reasonCode: 'ambiguous_mapping' }
+  }
 
   const scopedMappings = mappings.filter(
     mapping => mapping.blueprintRevisionId === undefined || mapping.blueprintRevisionId === args.blueprintRevisionId,
@@ -1760,7 +1769,7 @@ export async function assertLearnerBriefCurrent(
   } | undefined
   if (snapshot.modelContextDigest !== undefined || snapshot.modelContextPins !== undefined) {
     const nowUtcMs = current.nowUtcMs ?? Date.now()
-    const capabilityDisabled = !isLearnerBriefModelContextEnabled()
+    let capabilityDisabled = !isLearnerBriefModelContextEnabled()
     const ageTransitionElapsed = snapshot.modelContextExpiryAt !== undefined && nowUtcMs >= snapshot.modelContextExpiryAt
     let personalizationPaused = false
     let invalidationEpochChanged = false
@@ -1791,23 +1800,61 @@ export async function assertLearnerBriefCurrent(
       }
 
       if (!capabilityDisabled) {
-        const effectivePrefs = await resolveEffectivePreferencesInTx(ctx, userId, {
-          learningVoidId: snapshot.learningVoidId,
-          ...(snapshot.originatingThreadId ? { threadId: snapshot.originatingThreadId } : {}),
-        })
-        if (effectivePrefs.status === 'ok') {
-          if (effectivePrefs.preferenceRevisionsDigest !== snapshot.modelContextPins.preferenceRevisionsDigest) {
+        let threadLiveForPrefs = true
+        if (snapshot.originatingThreadId) {
+          const threadDoc = await ctx.db.get(snapshot.originatingThreadId)
+          if (
+            !threadDoc
+            || threadDoc.userId !== userId
+            || threadDoc.deletionStartedAt !== undefined
+            || threadDoc.lifecycle === 'ended'
+            || threadDoc.lifecycle === 'rollback'
+          ) {
+            threadLiveForPrefs = false
             preferenceDigestChanged = true
+          }
+        }
+        if (threadLiveForPrefs) {
+          try {
+            const effectivePrefs = await resolveEffectivePreferencesInTx(ctx, userId, {
+              learningVoidId: snapshot.learningVoidId,
+              ...(snapshot.originatingThreadId ? { threadId: snapshot.originatingThreadId } : {}),
+            })
+            if (effectivePrefs.status === 'ok') {
+              if (effectivePrefs.preferenceRevisionsDigest !== snapshot.modelContextPins.preferenceRevisionsDigest) {
+                preferenceDigestChanged = true
+              }
+            }
+            else if (effectivePrefs.status === 'disabled') {
+              capabilityDisabled = true
+            }
+            else {
+              preferenceDigestChanged = true
+            }
+          }
+          catch (error) {
+            if (error instanceof LearnAccessError) {
+              invalidationEpochChanged = true
+              preferenceDigestChanged = true
+            }
+            else {
+              throw error
+            }
           }
         }
       }
 
-      // Check each pinned target objective for newly introduced ambiguity or disputed mappings.
+      // Check each pinned target objective for newly introduced ambiguity, disputed mappings,
+      // bounded scan overflow, or inactive/deleted concepts and capabilities.
       for (const targetPin of snapshot.modelContextPins.targetPins) {
         const mappings = await ctx.db
           .query('learnConceptMappings')
           .withIndex('by_userId_and_objectiveId', q => q.eq('userId', userId).eq('objectiveId', targetPin.objectiveId))
-          .take(8)
+          .take(MAX_OBJECTIVE_MAPPINGS_SCAN + 1)
+        if (mappings.length > MAX_OBJECTIVE_MAPPINGS_SCAN) {
+          mappingAmbiguousOrDisputed = true
+          break
+        }
         const scoped = mappings.filter(
           m => m.blueprintRevisionId === undefined || m.blueprintRevisionId === snapshot.blueprintRevisionId,
         )
@@ -1819,6 +1866,22 @@ export async function assertLearnerBriefCurrent(
           || approvedExact[0]!._id !== targetPin.mappingId
           || approvedExact[0]!.mappingRevision !== targetPin.mappingRevision
           || approvedExact[0]!.mappingEpoch !== targetPin.mappingEpoch
+        ) {
+          mappingAmbiguousOrDisputed = true
+          break
+        }
+        const pinnedMapping = approvedExact[0]!
+        const [concept, capability] = await Promise.all([
+          ctx.db.get(pinnedMapping.conceptId),
+          ctx.db.get(pinnedMapping.capabilityId!),
+        ])
+        if (
+          !concept
+          || concept.userId !== userId
+          || concept.status !== 'active'
+          || !capability
+          || capability.userId !== userId
+          || capability.conceptId !== concept._id
         ) {
           mappingAmbiguousOrDisputed = true
           break
@@ -4297,7 +4360,9 @@ export type AssembleLearnerBriefArgs = {
   teachingEpochPin?: LearnTeachingExecutionRef
   maxBriefUtf8Bytes?: number
   maxModelContextUtf8Bytes?: number
+  maxRequestBytes?: number
   skipModelContext?: boolean
+  pinnedModelContextOverflow?: boolean
   now?: number
 }
 
@@ -4623,9 +4688,10 @@ export async function assembleLearnerBriefForOwner(
     ...(resolvedModelContext.active && resolvedModelContext.included
       ? { modelContext: resolvedModelContext.briefModelContextInput }
       : {}),
+    ...(args.pinnedModelContextOverflow ? { pinnedModelContextOverflow: true } : {}),
   }
 
-  const built = buildLearnerBrief(briefInput, {
+  let built = buildLearnerBrief(briefInput, {
     maxBriefUtf8Bytes: args.maxBriefUtf8Bytes,
     maxModelContextUtf8Bytes: args.maxModelContextUtf8Bytes,
   })
@@ -4634,6 +4700,52 @@ export async function assembleLearnerBriefForOwner(
       status: 'failed',
       reasonCode: built.errorCode,
       message: built.message,
+    }
+  }
+
+  // Drop-first overflow against the 48,000-byte complete serialized request ceiling (#474 §6):
+  // if the assembled Brief + authorized sources + assessment contract would exceed maxRequestBytes,
+  // shed optional modelContext BEFORE freezing so snapshot.briefDigest matches the dispatched payload.
+  if (built.brief.modelContext !== undefined) {
+    const maxRequestBytes = args.maxRequestBytes ?? LEARN_V2_LEARNER_BRIEF_LIMITS.maxSerializedRequestBytes
+    const buildProspectiveEntries = (sources: ReadonlyArray<AuthorizedObjectiveSource>) =>
+      sources
+        .map(src => ({
+          alias: built.ok ? (built.sourceAliases[String(src.snapshot._id)] ?? '') : '',
+          excerpt: src.storedExcerpt?.trim() ?? '',
+          excerptDigest: src.excerptDigest,
+        }))
+        .sort((a, b) => binaryIdCompare(a.alias, b.alias))
+    const prospectivePayload = {
+      policyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+      purpose: built.brief.purpose,
+      workload: built.brief.workload.treatment,
+      brief: built.brief,
+      primarySources: buildProspectiveEntries(retrievalResolution.primarySources),
+      retrievalSources: buildProspectiveEntries(retrievalResolution.retrievalSources),
+      assessmentContract,
+    }
+    const prospectiveBytes = new TextEncoder().encode(canonicalLearnJson(prospectivePayload)).byteLength
+    if (prospectiveBytes > maxRequestBytes) {
+      const rebuiltWithoutModel = buildLearnerBrief(
+        {
+          ...briefInput,
+          modelContext: undefined,
+          pinnedModelContextOverflow: true,
+        },
+        {
+          maxBriefUtf8Bytes: args.maxBriefUtf8Bytes,
+          maxModelContextUtf8Bytes: args.maxModelContextUtf8Bytes,
+        },
+      )
+      if (!rebuiltWithoutModel.ok) {
+        return {
+          status: 'failed',
+          reasonCode: rebuiltWithoutModel.errorCode,
+          message: rebuiltWithoutModel.message,
+        }
+      }
+      built = rebuiltWithoutModel
     }
   }
 
@@ -5104,7 +5216,10 @@ export async function reconstructFrozenLearnerBriefPayloadForOwner(
     providerModel: args.providerModel,
     teachingEpochPin: snapshot.teachingEpochPin,
     maxBriefUtf8Bytes: args.maxBriefUtf8Bytes,
+    maxRequestBytes: args.maxRequestBytes,
     skipModelContext: snapshot.modelContextDigest === undefined,
+    pinnedModelContextOverflow: snapshot.modelContextDigest === undefined
+      && snapshot.modelContextReasonCode === 'byte_budget_overflow',
     now: snapshot.createdAt,
   })
   if (reconstructed.status !== 'assembled') {
@@ -5217,7 +5332,7 @@ export async function reconstructFrozenLearnerBriefPayloadForOwner(
 
   return {
     status: 'ready',
-    brief: reconstructed.built.brief,
+    brief: payloadDecision.payload.brief,
     briefDigest: reconstructedDigest,
     payload: payloadDecision.payload,
     envelope: buildLearnGenerationPromptEnvelope(payloadDecision.payload),

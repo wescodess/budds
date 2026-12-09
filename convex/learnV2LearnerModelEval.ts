@@ -24,6 +24,7 @@ import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { buildConceptTargetKey } from './lib/learnConceptIdentity'
 import { hasLearnV2Access } from './lib/learnV2Access'
 import { assertOwnerIdentityMatchInTx } from './lib/learnV2LearnerModelIngestion'
+import { isAuthorityFenceActive } from './lib/learnV2LearnerModelReplay'
 import { internalQuery } from './lib/pilotSpaceFunctions'
 
 const MAX_OWNER_MAPPINGS_SCAN = 32
@@ -152,13 +153,20 @@ export async function runOfflineShadowEvaluationInTx(
   ])
 
   // Map approved exact objective mappings to `(conceptId, capabilityId)` targetKeys.
+  // Exclude any objective with ambiguous approved exact mappings OR any open disputed mapping.
   const exactTargetByObjective = new Map<string, string>()
   const ambiguousObjectives = new Set<string>()
+  const disputedObjectives = new Set<string>()
   for (const mapping of mappings) {
-    if (mapping.state !== 'approved' || mapping.relation !== 'exact' || !mapping.objectiveId || !mapping.capabilityId) {
+    if (!mapping.objectiveId) continue
+    const objKey = String(mapping.objectiveId)
+    if (mapping.state === 'disputed') {
+      disputedObjectives.add(objKey)
       continue
     }
-    const objKey = String(mapping.objectiveId)
+    if (mapping.state !== 'approved' || mapping.relation !== 'exact' || !mapping.capabilityId) {
+      continue
+    }
     const targetKey = buildConceptTargetKey(mapping.conceptId, mapping.capabilityId)
     const existing = exactTargetByObjective.get(objKey)
     if (existing && existing !== targetKey) {
@@ -169,6 +177,9 @@ export async function runOfflineShadowEvaluationInTx(
     }
   }
   for (const objKey of ambiguousObjectives) {
+    exactTargetByObjective.delete(objKey)
+  }
+  for (const objKey of disputedObjectives) {
     exactTargetByObjective.delete(objKey)
   }
 
@@ -238,13 +249,20 @@ export async function runOfflineShadowEvaluationInTx(
     if (opp.phase === 'scored_pass' || opp.phase === 'scored_fail') {
       const response = opp.submissionId ? await ctx.db.get(opp.submissionId) : null
       if (response && response.userId === userId) {
-        outcomeAuthorized = response.evidenceStatus === 'available' && response.invalidatedAt === undefined
-        outcomeRetained = response.evidenceStatus === 'available'
-        outcomeCaseNovel = response.assistanceSnapshot.priorExposure === 'prospectively_unexposed'
-        outcomeUnassisted = response.assistanceSnapshot.state === 'unassisted'
-        outcomeT0Backed = response.currentEligibility === 'eligible' && response.validitySnapshot.status === 'valid'
-        outcomeStatus = 'observed'
-        outcomePassed = opp.phase === 'scored_pass'
+        if (response.acceptedAt > cutoffUtcMs) {
+          // Do not leak outcomes accepted after cutoffUtcMs into an evaluation snapshot.
+          outcomeStatus = 'missing'
+          outcomePassed = null
+        }
+        else {
+          outcomeAuthorized = response.evidenceStatus === 'available' && response.invalidatedAt === undefined
+          outcomeRetained = response.evidenceStatus === 'available'
+          outcomeCaseNovel = response.assistanceSnapshot.priorExposure === 'prospectively_unexposed'
+          outcomeUnassisted = response.assistanceSnapshot.state === 'unassisted'
+          outcomeT0Backed = response.currentEligibility === 'eligible' && response.validitySnapshot.status === 'valid'
+          outcomeStatus = 'observed'
+          outcomePassed = opp.phase === 'scored_pass'
+        }
       }
       else {
         outcomeStatus = 'unscored'
@@ -287,6 +305,7 @@ export async function runOfflineShadowEvaluationInTx(
       outcomeUnassisted,
       outcomeT0Backed,
       observations,
+      authorityFenceActive: state ? isAuthorityFenceActive(state) : false,
       personalizationEnabled: state?.enabled ?? true,
     })
   }
