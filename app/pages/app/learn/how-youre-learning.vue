@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { Id } from '~~/convex/_generated/dataModel'
+import PreferencesControlsPane from '~/components/learn/how-youre-learning/PreferencesControlsPane.vue'
 import SplitNotebookShell from '~/components/learn/how-youre-learning/SplitNotebookShell.vue'
+import SupportObservationsPane from '~/components/learn/how-youre-learning/SupportObservationsPane.vue'
 import { useHowYoureLearning } from '~/composables/useHowYoureLearning'
 import { HOW_YOURE_LEARNING_BUTTON_OUTLINE } from '~/utils/learn-how-youre-learning'
 
@@ -15,6 +17,13 @@ const learningVoidId = computed<Id<'learningVoids'> | undefined>(() => {
   const raw = route.query.learningVoidId
   return typeof raw === 'string' && raw.trim().length > 0
     ? raw.trim() as Id<'learningVoids'>
+    : undefined
+})
+
+const threadId = computed<Id<'learningThreads'> | undefined>(() => {
+  const raw = route.query.threadId
+  return typeof raw === 'string' && raw.trim().length > 0
+    ? raw.trim() as Id<'learningThreads'>
     : undefined
 })
 
@@ -32,22 +41,50 @@ const {
   conceptDetail,
   detailDisabledByServer,
   detailLoading,
+  supportView,
+  supportDisabledByServer,
+  supportLoading,
+  preferencesView,
+  preferencesDisabledByServer,
+  preferencesLoading,
   modelEnabled,
   freshCheckState,
   disputeState,
   withdrawDisputeState,
   flagMappingState,
+  clearSupportState,
+  supportWithdrawDisputeState,
+  clearKnowledgeState,
+  personalizationState,
+  preferenceStates,
+  mappingControlState,
   clearActionState,
+  clearPreferenceActionState,
   requestFreshCheck,
   openDispute,
   withdrawDispute,
   flagConceptMapping,
+  setPreference,
+  disablePreference,
+  clearPreference,
+  clearKnowledgeEstimates,
+  clearSupportObservations,
+  setPersonalizationEnabled,
+  withdrawSupportDispute,
+  approveConceptMapping,
+  disputeConceptMappingById,
+  revokeConceptMappingById,
 } = useHowYoureLearning({
   learningVoidId,
+  threadId,
 })
 
 const unavailableByFlag = computed(
-  () => !enabled.value || indexDisabledByServer.value || detailDisabledByServer.value,
+  () => !enabled.value
+    || indexDisabledByServer.value
+    || detailDisabledByServer.value
+    || supportDisabledByServer.value
+    || preferencesDisabledByServer.value,
 )
 </script>
 
@@ -119,6 +156,39 @@ const unavailableByFlag = computed(
       @withdraw-dispute="withdrawDispute"
       @flag-mapping="flagConceptMapping"
       @clear-action-state="clearActionState"
-    />
+    >
+      <template #support>
+        <SupportObservationsPane
+          :view="supportView"
+          :loading="supportLoading"
+          :clear-support-state="clearSupportState"
+          :withdraw-dispute-state="supportWithdrawDisputeState"
+          @clear-support="clearSupportObservations"
+          @withdraw-dispute="withdrawSupportDispute"
+          @clear-action-state="clearActionState"
+        />
+      </template>
+
+      <template #preferences>
+        <PreferencesControlsPane
+          :view="preferencesView"
+          :loading="preferencesLoading"
+          :clear-knowledge-state="clearKnowledgeState"
+          :personalization-state="personalizationState"
+          :preference-states="preferenceStates"
+          :mapping-control-state="mappingControlState"
+          @set-preference="setPreference"
+          @disable-preference="disablePreference"
+          @clear-preference="clearPreference"
+          @clear-knowledge="clearKnowledgeEstimates"
+          @set-personalization="setPersonalizationEnabled"
+          @approve-mapping="approveConceptMapping"
+          @dispute-mapping="disputeConceptMappingById"
+          @revoke-mapping="revokeConceptMappingById"
+          @clear-action-state="clearActionState"
+          @clear-preference-action-state="clearPreferenceActionState"
+        />
+      </template>
+    </SplitNotebookShell>
   </div>
 </template>
