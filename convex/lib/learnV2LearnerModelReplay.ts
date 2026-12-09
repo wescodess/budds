@@ -688,7 +688,7 @@ async function loadBoundedReplayInputsInTx(
             && link.acceptedAt <= asOfUtcMs
           ) {
             eligibleKnowledgeMatch = true
-            recordKnowledgeDisputeExpiry(link.acceptedAt)
+            if (touchesKnowledge) recordKnowledgeDisputeExpiry(link.acceptedAt)
           }
           if (
             link.supportResetEpoch === state.supportResetEpoch
@@ -696,7 +696,7 @@ async function loadBoundedReplayInputsInTx(
             && link.acceptedAt <= asOfUtcMs
           ) {
             eligibleSupportMatch = true
-            recordSupportDisputeExpiry(link.acceptedAt)
+            if (touchesSupport) recordSupportDisputeExpiry(link.acceptedAt)
           }
         }
         touchesKnowledge = touchesKnowledge && eligibleKnowledgeMatch

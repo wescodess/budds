@@ -373,7 +373,7 @@ export function computeKnowledgeEstimateV1(input: KnowledgeEstimateInput): Knowl
       if (!isObservationVisibleInView(view, obs.heldOutMeasurement, obs.availableAtUtcMs, asOfUtcMs)) continue
       const ageMs = asOfUtcMs - obs.acceptedAtUtcMs
       if (ageMs < 0 || ageMs >= LEARNER_MODEL_KNOWLEDGE_WINDOW_MS) continue
-      if (obs.status === 'disputed') {
+      if (input.openDisputeNextExpiryAtUtcMs !== null && obs.status === 'disputed') {
         const expiry = obs.acceptedAtUtcMs + LEARNER_MODEL_KNOWLEDGE_WINDOW_MS
         if (expiry > asOfUtcMs && (disputeExpiryAtUtcMs === null || expiry < disputeExpiryAtUtcMs)) {
           disputeExpiryAtUtcMs = expiry
@@ -720,7 +720,7 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
       if (!isObservationVisibleInView(view, obs.heldOutMeasurement, obs.availableAtUtcMs, asOfUtcMs)) continue
       const ageMs = asOfUtcMs - obs.acceptedAtUtcMs
       if (ageMs < 0 || ageMs >= LEARNER_MODEL_SUPPORT_WINDOW_MS) continue
-      if (obs.status === 'disputed') {
+      if (input.openDisputeNextExpiryAtUtcMs !== null && obs.status === 'disputed') {
         const expiry = obs.acceptedAtUtcMs + LEARNER_MODEL_SUPPORT_WINDOW_MS
         if (expiry > asOfUtcMs && (disputeExpiryAtUtcMs === null || expiry < disputeExpiryAtUtcMs)) {
           disputeExpiryAtUtcMs = expiry

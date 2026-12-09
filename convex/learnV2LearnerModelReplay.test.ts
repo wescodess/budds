@@ -2107,6 +2107,97 @@ describe('Learner Model Engine & Replay (Phase E Ticket E9)', () => {
       })
       expect(exhaustedCrossTarget.status).toBe('excluded')
       expect(exhaustedCrossTarget.reasonCode).toBe('component_roster_exhausted')
+
+      // (c) Stage B Delta (#2): Withdrawn `1/m` slot on targetA CANNOT be refilled on targetB,
+      // while `invalidated` (mapping revocation) remains distinct and CAN be remapped to targetB.
+      const subWithdrawn = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 1 * DAY,
+        caseSeed: 'cross-target-withdrawn',
+      })
+      const admittedOnA = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: subWithdrawn.submissionId,
+        scoringExecutionId: subWithdrawn.scoringExecutionId,
+        caseId: subWithdrawn.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(admittedOnA.status).toBe('admitted')
+      if (admittedOnA.status === 'admitted') {
+        await ctx.db.patch(admittedOnA.observationLinkId, {
+          status: 'withdrawn',
+          invalidatedAt: NOW,
+          invalidationReason: 'withdrawn_slot_cross_target',
+        })
+      }
+      const refillWithdrawnOnB = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: propB.mappingId,
+        submissionId: subWithdrawn.submissionId,
+        scoringExecutionId: subWithdrawn.scoringExecutionId,
+        caseId: subWithdrawn.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(refillWithdrawnOnB.status).toBe('excluded')
+      expect(refillWithdrawnOnB.reasonCode).toBe('component_slot_withdrawn')
+
+      const subInvalidated = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 1 * DAY,
+        caseSeed: 'cross-target-invalidated',
+      })
+      const admittedInvalidatedOnA = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: subInvalidated.submissionId,
+        scoringExecutionId: subInvalidated.scoringExecutionId,
+        caseId: subInvalidated.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(admittedInvalidatedOnA.status).toBe('admitted')
+      if (admittedInvalidatedOnA.status === 'admitted') {
+        await ctx.db.patch(admittedInvalidatedOnA.observationLinkId, {
+          status: 'invalidated',
+          invalidatedAt: NOW,
+          invalidationReason: 'mapping_revoked_remap',
+        })
+      }
+      const remappedInvalidatedOnB = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: propB.mappingId,
+        submissionId: subInvalidated.submissionId,
+        scoringExecutionId: subInvalidated.scoringExecutionId,
+        caseId: subInvalidated.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(remappedInvalidatedOnB.status).toBe('admitted')
     })
   })
 
@@ -2533,6 +2624,158 @@ describe('Learner Model Engine & Replay (Phase E Ticket E9)', () => {
       })
       expect(resetOverflowResult.status).toBe('excluded')
       expect(resetOverflowResult.reasonCode).toBe('reset_epoch_scan_cap_exceeded')
+    })
+  })
+
+  test('18. isolates cross-layer disputedSubmissionId expiry transitions between Knowledge and Support (Stage B Delta #1)', async () => {
+    // Case A: older Support-only dispute + newer Knowledge-only dispute -> Knowledge expiry NOT polluted by older Support dispute.
+    const fixtureA = await seedFixture()
+    await fixtureA.t.run(async (ctx) => {
+      const mctx = ctx as MutationCtx
+      const olderAcceptedAt = NOW - 5 * DAY
+      const newerAcceptedAt = NOW - 1 * DAY
+      const subOlder = await createAssessmentSubmissionInTx(mctx, fixtureA, { acceptedAt: olderAcceptedAt, caseSeed: 'cl-a-old' })
+      const subNewer = await createAssessmentSubmissionInTx(mctx, fixtureA, { acceptedAt: newerAcceptedAt, caseSeed: 'cl-a-new' })
+
+      for (const sub of [subOlder, subNewer]) {
+        const res = await recordKnowledgeObservationInTx(mctx, fixtureA.userId, {
+          signalKind: 'canonical_scored_assessment',
+          mappingId: fixtureA.mappingId,
+          submissionId: sub.submissionId,
+          scoringExecutionId: sub.scoringExecutionId,
+          caseId: sub.caseId,
+          componentKey: 'c1',
+          componentRosterSize: 1,
+          passed: true,
+          t0Backed: true,
+          assessedCapability: true,
+          completePins: true,
+          heldOutMeasurement: false,
+          now: NOW,
+        })
+        expect(res.status).toBe('admitted')
+      }
+
+      const state = (await mctx.db
+        .query('learnLearnerModelState')
+        .withIndex('by_userId', q => q.eq('userId', fixtureA.userId))
+        .first())!
+      await ctx.db.insert('learnLearnerModelEvents', {
+        userId: fixtureA.userId,
+        policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+        sequence: state.lastEventSequence + 1,
+        eventKind: 'evidence_disputed',
+        actor: 'owner',
+        reasonCode: 'older_support_only',
+        targetKey: fixtureA.targetKey,
+        disputeLayer: 'support',
+        disputeStatus: 'open',
+        disputedSubmissionId: subOlder.submissionId,
+        createdAt: NOW,
+      })
+      await ctx.db.insert('learnLearnerModelEvents', {
+        userId: fixtureA.userId,
+        policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+        sequence: state.lastEventSequence + 2,
+        eventKind: 'evidence_disputed',
+        actor: 'owner',
+        reasonCode: 'newer_knowledge_only',
+        targetKey: fixtureA.targetKey,
+        disputeLayer: 'knowledge',
+        disputeStatus: 'open',
+        disputedSubmissionId: subNewer.submissionId,
+        createdAt: NOW,
+      })
+
+      const rebuilt = await rebuildLearnerModelProjectionInTx(mctx, fixtureA.userId, {
+        conceptId: fixtureA.conceptId,
+        capabilityId: fixtureA.capabilityId,
+        asOfUtcMs: NOW,
+        now: NOW,
+      })
+      expect(rebuilt.status).toBe('published')
+      if (rebuilt.status !== 'published') return
+      expect(rebuilt.knowledge.uncertainty).toBe('unavailable')
+      expect(rebuilt.support.availability).toBe('unavailable')
+      // Knowledge expiry MUST match newerAcceptedAt + 90d (NOT olderAcceptedAt + 90d!).
+      expect(rebuilt.knowledge.nextAgeTransitionAtUtcMs).toBe(newerAcceptedAt + 90 * DAY)
+      const projA = await ctx.db.get(rebuilt.projectionId)
+      expect(projA?.nextAgeTransitionAtUtcMs).toBe(olderAcceptedAt + 30 * DAY)
+    })
+
+    // Case B: older Knowledge-only dispute + newer Support-only dispute -> Support expiry NOT polluted by older Knowledge dispute.
+    const fixtureB = await seedFixture()
+    await fixtureB.t.run(async (ctx) => {
+      const mctx = ctx as MutationCtx
+      const olderAcceptedAt = NOW - 5 * DAY
+      const newerAcceptedAt = NOW - 1 * DAY
+      const subOlder = await createAssessmentSubmissionInTx(mctx, fixtureB, { acceptedAt: olderAcceptedAt, caseSeed: 'cl-b-old' })
+      const subNewer = await createAssessmentSubmissionInTx(mctx, fixtureB, { acceptedAt: newerAcceptedAt, caseSeed: 'cl-b-new' })
+
+      for (const sub of [subOlder, subNewer]) {
+        const res = await recordKnowledgeObservationInTx(mctx, fixtureB.userId, {
+          signalKind: 'canonical_scored_assessment',
+          mappingId: fixtureB.mappingId,
+          submissionId: sub.submissionId,
+          scoringExecutionId: sub.scoringExecutionId,
+          caseId: sub.caseId,
+          componentKey: 'c1',
+          componentRosterSize: 1,
+          passed: true,
+          t0Backed: true,
+          assessedCapability: true,
+          completePins: true,
+          heldOutMeasurement: false,
+          now: NOW,
+        })
+        expect(res.status).toBe('admitted')
+      }
+
+      const state = (await mctx.db
+        .query('learnLearnerModelState')
+        .withIndex('by_userId', q => q.eq('userId', fixtureB.userId))
+        .first())!
+      await ctx.db.insert('learnLearnerModelEvents', {
+        userId: fixtureB.userId,
+        policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+        sequence: state.lastEventSequence + 1,
+        eventKind: 'evidence_disputed',
+        actor: 'owner',
+        reasonCode: 'older_knowledge_only',
+        targetKey: fixtureB.targetKey,
+        disputeLayer: 'knowledge',
+        disputeStatus: 'open',
+        disputedSubmissionId: subOlder.submissionId,
+        createdAt: NOW,
+      })
+      await ctx.db.insert('learnLearnerModelEvents', {
+        userId: fixtureB.userId,
+        policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+        sequence: state.lastEventSequence + 2,
+        eventKind: 'evidence_disputed',
+        actor: 'owner',
+        reasonCode: 'newer_support_only',
+        targetKey: fixtureB.targetKey,
+        disputeLayer: 'support',
+        disputeStatus: 'open',
+        disputedSubmissionId: subNewer.submissionId,
+        createdAt: NOW,
+      })
+
+      const rebuilt = await rebuildLearnerModelProjectionInTx(mctx, fixtureB.userId, {
+        conceptId: fixtureB.conceptId,
+        capabilityId: fixtureB.capabilityId,
+        asOfUtcMs: NOW,
+        now: NOW,
+      })
+      expect(rebuilt.status).toBe('published')
+      if (rebuilt.status !== 'published') return
+      expect(rebuilt.knowledge.uncertainty).toBe('unavailable')
+      expect(rebuilt.support.availability).toBe('unavailable')
+      expect(rebuilt.knowledge.nextAgeTransitionAtUtcMs).toBe(olderAcceptedAt + 90 * DAY)
+      // Support expiry MUST match newerAcceptedAt + 30d (NOT olderAcceptedAt + 30d!), so projection transition is newerAcceptedAt + 30d.
+      const projB = await ctx.db.get(rebuilt.projectionId)
+      expect(projB?.nextAgeTransitionAtUtcMs).toBe(newerAcceptedAt + 30 * DAY)
     })
   })
 })

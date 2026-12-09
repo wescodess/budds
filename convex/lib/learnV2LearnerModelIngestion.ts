@@ -937,6 +937,22 @@ export async function recordKnowledgeObservationInTx(
     }
   }
 
+  // A withdrawn `1/m` component slot cannot be refilled on this or another target (mapping `invalidated` stays distinct).
+  const withdrawnComponentSlot = componentLinksRaw.find(link =>
+    link.useKind === 'knowledge'
+    && link.knowledgeResetEpoch === pinned.knowledgeResetEpoch
+    && link.status === 'withdrawn',
+  )
+  if (withdrawnComponentSlot) {
+    return {
+      status: 'excluded',
+      reasonCode: 'component_slot_withdrawn',
+      observationLinkId: null,
+      targetKey: null,
+      rebuildQueued: false,
+    }
+  }
+
   // Same `(submissionId, componentKey)` cannot be mapped to multiple Knowledge targets in the same epoch.
   const crossTargetComponentConflict = componentLinksRaw.find(link =>
     link.useKind === 'knowledge'

@@ -768,6 +768,34 @@ describe('Support Estimator v1 (learn-v2.support-estimate.v1)', () => {
     expect(disputedSupport.estimate.availability).toBe('unavailable')
     expect(disputedSupport.nextAgeTransitionAtUtcMs).toBe(disputedSupportAcceptedAt + 30 * DAY)
 
+    // Stage B Delta (#3): explicit `openDisputeNextExpiryAtUtcMs: null` (non-expiring dispute) stays null
+    // even when an in-window `status: 'disputed'` observation is also present.
+    const nonExpiringSupportDispute = computeSupportEstimateV1({
+      asOfUtcMs: AS_OF,
+      view: 'live_teaching',
+      activeSupportResetEpoch: 0,
+      openDisputeCount: 1,
+      openDisputeNextExpiryAtUtcMs: null,
+      observations: [
+        makeSupportObs(4, { status: 'disputed', usedSubstantiveHelp: true, acceptedAtUtcMs: disputedSupportAcceptedAt }),
+      ],
+    })
+    expect(nonExpiringSupportDispute.estimate.availability).toBe('unavailable')
+    expect(nonExpiringSupportDispute.nextAgeTransitionAtUtcMs).toBeNull()
+
+    const nonExpiringKnowledgeDispute = computeKnowledgeEstimateV1({
+      asOfUtcMs: AS_OF,
+      view: 'live_teaching',
+      activeKnowledgeResetEpoch: 0,
+      openDisputeCount: 1,
+      openDisputeNextExpiryAtUtcMs: null,
+      observations: [
+        makeKnowledgeObs(4, { status: 'disputed', passed: true, acceptedAtUtcMs: AS_OF - 5 * DAY }),
+      ],
+    })
+    expect(nonExpiringKnowledgeDispute.estimate.uncertainty).toBe('unavailable')
+    expect(nonExpiringKnowledgeDispute.estimate.nextAgeTransitionAtUtcMs).toBeNull()
+
     // Held-out Support observation is excluded in live_teaching, admitted in offline_eval once available.
     const heldOut = [
       makeSupportObs(1, {
