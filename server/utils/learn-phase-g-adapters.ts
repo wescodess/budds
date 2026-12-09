@@ -586,7 +586,7 @@ export async function searchCrossrefOpenDatabase(
     const licenseInfo = classifyCrossrefLicense(item.license)
     const publisher = typeof item.publisher === 'string' && item.publisher.trim()
       ? clampText(item.publisher, 160)
-      : 'Crossref'
+      : undefined
 
     candidates.push({
       id: `crossref:${doi.slice(0, 128)}`,
@@ -599,7 +599,7 @@ export async function searchCrossrefOpenDatabase(
       ...(licenseInfo.license ? { license: licenseInfo.license } : {}),
       ...(licenseInfo.licenseUrl ? { licenseUrl: licenseInfo.licenseUrl } : {}),
       attribution,
-      publisher,
+      ...(publisher ? { publisher } : {}),
       doi,
       costMicroUsd: 0,
     })

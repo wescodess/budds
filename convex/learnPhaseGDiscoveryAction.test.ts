@@ -380,7 +380,6 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
                 DOI: '10.1000/verified-paper',
                 title: ['Verified Open Paper'],
                 URL: 'https://doi.org/10.1000/verified-paper',
-                publisher: 'Open Press',
               },
             ],
           },
@@ -426,6 +425,9 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
       'https://en.wikipedia.org/wiki/Verified_Wiki_Page',
       'https://doi.org/10.1000/verified-paper',
     ])
+    const clientProjected = await projectPhaseGDiscoveryResultForClient(result)
+    expect(clientProjected.candidates[1]?.publisher).toBeUndefined()
+    expect(JSON.stringify(clientProjected)).not.toContain('Crossref')
     // Paid Exa Lite was NEVER called because verified free coverage reached threshold!
     expect(calledUrls.some(url => url.includes('api.exa.ai'))).toBe(false)
     expect(safeFetch).toHaveBeenCalledTimes(4)

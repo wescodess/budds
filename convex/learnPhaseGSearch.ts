@@ -13,7 +13,9 @@ import {
   assertInternalPilotGenerationAllowed,
   assertStoredOrdinaryScope,
   assertUnloadedPilotRoots,
+  pilotMarker,
 } from './lib/learnV2PilotBoundary'
+import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
@@ -385,6 +387,12 @@ async function requireCurrentPhaseGBlueprint(
   const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
   if (!folder) throw new Error('Learning Void not found')
   assertStoredOrdinaryScope(folder)
+  if (
+    await pilotMarker(ctx, { learningVoidId: learningVoid._id })
+    || await pilotMarker(ctx, { folderId: folder._id })
+  ) {
+    throw new ConvexError({ code: PILOT_GENERATION_OFF })
+  }
   if (learningVoid.revision !== expectedVoidRevision) throw new Error('Learning Void revision conflict')
 
   const revision = await ctx.db.get(blueprintRevisionId)
@@ -397,6 +405,7 @@ async function requireCurrentPhaseGBlueprint(
   ) {
     throw new Error('Blueprint revision conflict')
   }
+  assertStoredOrdinaryScope(revision)
   const newest = await ctx.db
     .query('learnBlueprintRevisions')
     .withIndex('by_userId_and_blueprintId_and_revision', q => q
@@ -1303,6 +1312,17 @@ export const markPermitDispatched = pilotInternalMutation({
       throw new Error('Phase G reservation revision conflict')
     }
 
+    if (reservation.learningVoidId || reservation.blueprintRevisionId) {
+      await assertUnloadedPilotRoots(
+        ctx,
+        args.tokenIdentifier,
+        [
+          ...(reservation.learningVoidId ? [{ table: 'learningVoids' as const, id: reservation.learningVoidId }] : []),
+          ...(reservation.blueprintRevisionId ? [{ table: 'learnBlueprintRevisions' as const, id: reservation.blueprintRevisionId }] : []),
+        ],
+      )
+    }
+
     const now = resolveNowMs(args.nowMs)
 
     // #482 Items 1 & 2: re-verify live access, tombstone, assessment-help,
@@ -1942,7 +1962,7 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
 
     const wasDispatched = reservation.dispatchState === 'dispatched' || reservation.dispatchedAt !== undefined
     const wasExpiryQuarantined = reservation.status === 'ambiguous_hold'
-      && (reservation.outcomeCode === 'expiry_ledger_integrity_error' || reservation.outcomeCode === 'expiry_permit_already_used')
+      && reservation.quarantinedByExpiry === true
     const decrementsUnresolved = reservation.status === 'ambiguous_hold' && !wasExpiryQuarantined
     const charged = args.confirmedChargeMicroUsd > 0
     const releaseUndispatched = wasExpiryQuarantined && !wasDispatched && !charged
@@ -1997,7 +2017,7 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       reconciliationRequired: false,
       reconciliationKeyHash,
       reconciliationEvidenceDigest: evidenceDigest,
-      ...(releaseUndispatched ? { productDayKey: undefined, voidScopeKey: undefined } : {}),
+      ...(releaseUndispatched && reservation.productDayKey !== undefined ? { productDayKey: undefined, voidScopeKey: undefined } : {}),
       outcomeCode: releaseUndispatched
         ? 'reconciled_released_undispatched'
         : charged
@@ -2093,11 +2113,101 @@ export const cancelUndispatchedReservation = pilotInternalMutation({
   },
 })
 
+async function runExpireUndispatchedReservations(
+  ctx: MutationCtx,
+  nowMs?: number,
+) {
+  const now = resolveNowMs(nowMs)
+  const expired = await ctx.db
+    .query('phaseGSearchReservations')
+    .withIndex('by_status_and_dispatchState_and_expiresAt', q => q
+      .eq('status', 'reserved')
+      .eq('dispatchState', 'permit_sealed')
+      .lte('expiresAt', now))
+    .take(EXPIRY_CLEANUP_BATCH)
+
+  let released = 0
+  for (const row of expired) {
+    if (row.permitUsedAt !== undefined) {
+      await ctx.db.patch(row._id, {
+        status: 'ambiguous_hold',
+        reconciliationRequired: true,
+        quarantinedByExpiry: true,
+        outcomeCode: 'expiry_permit_already_used',
+        updatedAt: now,
+        revision: row.revision + 1,
+      })
+      continue
+    }
+    const [budgetPeriod, providerWindow] = await Promise.all([
+      ctx.db.get(row.budgetPeriodId),
+      ctx.db.get(row.providerWindowId),
+    ])
+    if (
+      !budgetPeriod
+      || !providerWindow
+      || isBudgetPeriodCorrupt(budgetPeriod)
+      || isProviderWindowCorrupt(providerWindow)
+      || budgetPeriod.reservedMicroUsd < row.heldMicroUsd
+      || providerWindow.reservedMicroUsd < row.heldMicroUsd
+      || providerWindow.reservedRequests < 1
+    ) {
+      // Move corrupt/inconsistent expired holds out of the reserved expiry
+      // index into explicit reconciliation so healthy holds behind them are
+      // never starved while held funds remain conservatively preserved.
+      await ctx.db.patch(row._id, {
+        status: 'ambiguous_hold',
+        reconciliationRequired: true,
+        quarantinedByExpiry: true,
+        outcomeCode: 'expiry_ledger_integrity_error',
+        updatedAt: now,
+        revision: row.revision + 1,
+      })
+      continue
+    }
+    await ctx.db.patch(budgetPeriod._id, {
+      reservedMicroUsd: budgetPeriod.reservedMicroUsd - row.heldMicroUsd,
+      revision: budgetPeriod.revision + 1,
+      updatedAt: now,
+    })
+    await ctx.db.patch(providerWindow._id, {
+      reservedRequests: providerWindow.reservedRequests - 1,
+      reservedMicroUsd: providerWindow.reservedMicroUsd - row.heldMicroUsd,
+      revision: providerWindow.revision + 1,
+      updatedAt: now,
+    })
+    await ctx.db.patch(row._id, {
+      status: 'released_undispatched',
+      heldMicroUsd: 0,
+      reconciliationRequired: false,
+      ...(row.productDayKey !== undefined ? { productDayKey: undefined, voidScopeKey: undefined } : {}),
+      outcomeCode: 'expired_before_dispatch',
+      settledAt: now,
+      updatedAt: now,
+      revision: row.revision + 1,
+    })
+    released++
+  }
+  return { released, hasMore: expired.length === EXPIRY_CLEANUP_BATCH }
+}
+
 /**
  * Bounded sweep releasing ONLY expired UNDISPATCHED reservations (`status === 'reserved'`
  * and `dispatchState === 'permit_sealed'`). Never touches `dispatched` or `ambiguous_hold` rows.
+ * Preserves rollback authority to expire already-stored undispatched holds even when Phase G is off.
  */
 export const expireUndispatchedReservations = internalMutation({
+  args: {
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => await runExpireUndispatchedReservations(ctx, args.nowMs),
+})
+
+/**
+ * Scheduled cron wrapper for expiring undispatched Phase G reservations.
+ * Short-circuits with 0 DB reads when Phase G is disabled (Learn Standard #1 / #642 Condition 2).
+ */
+export const expireUndispatchedReservationsCron = internalMutation({
   args: {
     nowMs: v.optional(v.number()),
   },
@@ -2105,77 +2215,7 @@ export const expireUndispatchedReservations = internalMutation({
     if (!isLedgerEnabled()) {
       return { released: 0, hasMore: false }
     }
-    const now = resolveNowMs(args.nowMs)
-    const expired = await ctx.db
-      .query('phaseGSearchReservations')
-      .withIndex('by_status_and_dispatchState_and_expiresAt', q => q
-        .eq('status', 'reserved')
-        .eq('dispatchState', 'permit_sealed')
-        .lte('expiresAt', now))
-      .take(EXPIRY_CLEANUP_BATCH)
-
-    let released = 0
-    for (const row of expired) {
-      if (row.permitUsedAt !== undefined) {
-        await ctx.db.patch(row._id, {
-          status: 'ambiguous_hold',
-          reconciliationRequired: true,
-          outcomeCode: 'expiry_permit_already_used',
-          updatedAt: now,
-          revision: row.revision + 1,
-        })
-        continue
-      }
-      const [budgetPeriod, providerWindow] = await Promise.all([
-        ctx.db.get(row.budgetPeriodId),
-        ctx.db.get(row.providerWindowId),
-      ])
-      if (
-        !budgetPeriod
-        || !providerWindow
-        || isBudgetPeriodCorrupt(budgetPeriod)
-        || isProviderWindowCorrupt(providerWindow)
-        || budgetPeriod.reservedMicroUsd < row.heldMicroUsd
-        || providerWindow.reservedMicroUsd < row.heldMicroUsd
-        || providerWindow.reservedRequests < 1
-      ) {
-        // Move corrupt/inconsistent expired holds out of the reserved expiry
-        // index into explicit reconciliation so healthy holds behind them are
-        // never starved while held funds remain conservatively preserved.
-        await ctx.db.patch(row._id, {
-          status: 'ambiguous_hold',
-          reconciliationRequired: true,
-          outcomeCode: 'expiry_ledger_integrity_error',
-          updatedAt: now,
-          revision: row.revision + 1,
-        })
-        continue
-      }
-      await ctx.db.patch(budgetPeriod._id, {
-        reservedMicroUsd: budgetPeriod.reservedMicroUsd - row.heldMicroUsd,
-        revision: budgetPeriod.revision + 1,
-        updatedAt: now,
-      })
-      await ctx.db.patch(providerWindow._id, {
-        reservedRequests: providerWindow.reservedRequests - 1,
-        reservedMicroUsd: providerWindow.reservedMicroUsd - row.heldMicroUsd,
-        revision: providerWindow.revision + 1,
-        updatedAt: now,
-      })
-      await ctx.db.patch(row._id, {
-        status: 'released_undispatched',
-        heldMicroUsd: 0,
-        reconciliationRequired: false,
-        productDayKey: undefined,
-        voidScopeKey: undefined,
-        outcomeCode: 'expired_before_dispatch',
-        settledAt: now,
-        updatedAt: now,
-        revision: row.revision + 1,
-      })
-      released++
-    }
-    return { released, hasMore: expired.length === EXPIRY_CLEANUP_BATCH }
+    return await runExpireUndispatchedReservations(ctx, args.nowMs)
   },
 })
 

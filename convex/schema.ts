@@ -2678,6 +2678,7 @@ export default defineSchema({
     ),
     dispatchState: v.union(v.literal('not_started'), v.literal('permit_sealed'), v.literal('dispatched')),
     reconciliationRequired: v.boolean(),
+    quarantinedByExpiry: v.optional(v.boolean()),
     permitNonceHash: v.string(),
     permitUsedAt: v.optional(v.number()),
     idempotencyKeyHash: v.optional(v.string()),

@@ -468,6 +468,7 @@ learnPhaseGDiscoveryAction
 learnPhaseGSearch
   cancelUndispatchedReservation [specific authority]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations
   expireUndispatchedReservations [shared guard]
+  expireUndispatchedReservationsCron [shared guard]
   getBudgetLedgerStatus [shared guard]: productMonthKey -> identifier or key
   getOwnerDiscoveryStatus [shared guard]
   markPermitDispatched [specific authority]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations

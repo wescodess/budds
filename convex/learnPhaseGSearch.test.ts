@@ -58,6 +58,7 @@ const settleReservationRef = internal.learnPhaseGSearch.settleReservation
 const reconcileAmbiguousHoldRef = internal.learnPhaseGSearch.reconcileAmbiguousHold
 const cancelUndispatchedReservationRef = internal.learnPhaseGSearch.cancelUndispatchedReservation
 const expireUndispatchedReservationsRef = internal.learnPhaseGSearch.expireUndispatchedReservations
+const expireUndispatchedReservationsCronRef = internal.learnPhaseGSearch.expireUndispatchedReservationsCron
 const setBudgetPeriodStatusRef = internal.learnPhaseGSearch.setBudgetPeriodStatus
 const getBudgetLedgerStatusRef = internal.learnPhaseGSearch.getBudgetLedgerStatus
 const getOwnerDiscoveryStatusRef = api.learnPhaseGSearch.getOwnerDiscoveryStatus
@@ -196,7 +197,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
 
     // Scheduled expiry cron short-circuits with literally 0 DB queries and 0 reads when capability is off.
     const expiryWithCost = await t.mutation(async (ctx) => {
-      const result = await ctx.runMutation(expireUndispatchedReservationsRef, {})
+      const result = await ctx.runMutation(expireUndispatchedReservationsCronRef, {})
       const metrics = await ctx.meta.getTransactionMetrics()
       return { result, queries: metrics.databaseQueries.used, rows: metrics.documentsRead.used }
     })
@@ -2104,5 +2105,146 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     }))
     expect(afterUsedReconcile.bp?.unresolvedHoldCount).toBe(1)
     expect(afterUsedReconcile.pw?.unresolvedHoldCount).toBe(1)
+
+    // 3g. Rollback expiry preserves authority on expireUndispatchedReservations while cron stays 0-read.
+    const tRollbackExpire = convexTest(schema, modules)
+    const { scope: rollbackExpScope } = await seedEntitledOwnerAndVoid(tRollbackExpire, OWNER_A, { now: expNow })
+    const rollbackPaidRes = await tRollbackExpire.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...rollbackExpScope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('rb01'),
+      requestFingerprint: hexHash('rb02'),
+      queryDigest: hexHash('rb03'),
+      nowMs: expNow,
+    }) as { reservationId: Id<'phaseGSearchReservations'> }
+    await tRollbackExpire.run(async (ctx) => {
+      await ctx.db.patch(rollbackPaidRes.reservationId, {
+        productDayKey: undefined,
+        voidScopeKey: 'legacy-rollback-void-key',
+      })
+    })
+    phaseGFlags.enabled = false
+    const cronOff = await tRollbackExpire.mutation(async (ctx) => {
+      const result = await ctx.runMutation(expireUndispatchedReservationsCronRef, {
+        nowMs: expNow + PHASE_G_RESERVATION_TTL_MS,
+      })
+      const metrics = await ctx.meta.getTransactionMetrics()
+      return { result, queries: metrics.databaseQueries.used, rows: metrics.documentsRead.used }
+    })
+    expect(cronOff).toEqual({ result: { released: 0, hasMore: false }, queries: 0, rows: 0 })
+    expect(await tRollbackExpire.mutation(expireUndispatchedReservationsRef, {
+      nowMs: expNow + PHASE_G_RESERVATION_TTL_MS,
+    })).toEqual({ released: 1, hasMore: false })
+    const afterRollbackExp = await tRollbackExpire.run(async (ctx) => {
+      const row = await ctx.db.get(rollbackPaidRes.reservationId)
+      const bp = row ? await ctx.db.get(row.budgetPeriodId) : null
+      return { row, bp }
+    })
+    expect(afterRollbackExp.row).toMatchObject({
+      status: 'released_undispatched',
+      heldMicroUsd: 0,
+      voidScopeKey: 'legacy-rollback-void-key',
+    })
+    expect(afterRollbackExp.bp?.reservedMicroUsd).toBe(0)
+    phaseGFlags.enabled = true
+
+    // 3h. Independent pilot signals: (i) blueprintRevision.pilotScoped alone fails delivery check,
+    // (ii) provisionedOnly marker added between reserve and markPermitDispatched fails dispatch.
+    const tBpPilot = convexTest(schema, modules)
+    const { scope: bpPilotScope } = await seedEntitledOwnerAndVoid(tBpPilot, OWNER_A, { now: expNow })
+    await tBpPilot.run(async (ctx) => {
+      await ctx.db.patch(bpPilotScope.blueprintRevisionId, { pilotScoped: true })
+    })
+    await expect(tBpPilot.query(verifyDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...bpPilotScope,
+      nowMs: expNow,
+    })).rejects.toThrow(/pilot_space_generation_off/)
+
+    const tMidFlightPilot = convexTest(schema, modules)
+    const { scope: midPilotScope } = await seedEntitledOwnerAndVoid(tMidFlightPilot, OWNER_A, { now: expNow })
+    const midPilotRes = await tMidFlightPilot.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...midPilotScope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('mp01'),
+      requestFingerprint: hexHash('mp02'),
+      queryDigest: hexHash('mp03'),
+      nowMs: expNow,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    await tMidFlightPilot.run(async (ctx) => {
+      const voidRow = await ctx.db.get(midPilotScope.learningVoidId)
+      if (voidRow?.folderId) {
+        await ctx.db.insert('learnPilotFolderTombstones', {
+          userId: OWNER_A.tokenIdentifier,
+          folderId: voidRow.folderId,
+          learningVoidId: midPilotScope.learningVoidId,
+          provisionedOnly: true,
+        })
+      }
+    })
+    await expect(tMidFlightPilot.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: midPilotRes.reservationId,
+      permitToken: midPilotRes.permitToken,
+      expectedRevision: midPilotRes.revision,
+      nowMs: expNow + 50,
+    })).rejects.toThrow(/pilot_space_generation_off/)
+    expect((await tMidFlightPilot.run(ctx => ctx.db.get(midPilotRes.reservationId)))?.dispatchState).toBe('permit_sealed')
+
+    // 3i. Caller-supplied outcomeCode 'expiry_permit_already_used' on settleReservation is NOT treated as expiry quarantine:
+    // rollback reconcileAmbiguousHold decrements both unresolvedHoldCount counters back to 0.
+    const tCallerCode = convexTest(schema, modules)
+    const { scope: callerCodeScope } = await seedEntitledOwnerAndVoid(tCallerCode, OWNER_A, { now: expNow })
+    const callerRes = await tCallerCode.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...callerCodeScope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('cc01'),
+      requestFingerprint: hexHash('cc02'),
+      queryDigest: hexHash('cc03'),
+      nowMs: expNow,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    const callerDispatched = await tCallerCode.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: callerRes.reservationId,
+      permitToken: callerRes.permitToken,
+      expectedRevision: callerRes.revision,
+      nowMs: expNow + 50,
+    }) as { revision: number }
+    await tCallerCode.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: callerRes.reservationId,
+      permitToken: callerRes.permitToken,
+      settlementIdempotencyKey: 'caller-code-timeout-1',
+      outcome: 'ambiguous_timeout',
+      outcomeCode: 'expiry_permit_already_used',
+      nowMs: expNow + 100,
+    })
+    expect(callerDispatched.revision).toBe(2)
+    phaseGFlags.enabled = false
+    await tCallerCode.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: callerRes.reservationId,
+      reconciliationIdempotencyKey: 'caller-code-reconcile-1',
+      provider: 'web_exa_lite',
+      providerWindowKey: '2026-12',
+      productMonthKey: '2026-12',
+      confirmedChargeMicroUsd: 0,
+      evidenceSource: 'billing_statement_verified_no_charge',
+      nowMs: expNow + 200,
+    })
+    const afterCallerReconcile = await tCallerCode.run(async (ctx) => {
+      const row = await ctx.db.get(callerRes.reservationId)
+      return {
+        row,
+        bp: row ? await ctx.db.get(row.budgetPeriodId) : null,
+        pw: row ? await ctx.db.get(row.providerWindowId) : null,
+      }
+    })
+    expect(afterCallerReconcile.row?.status).toBe('settled_no_charge')
+    expect(afterCallerReconcile.bp?.unresolvedHoldCount).toBe(0)
+    expect(afterCallerReconcile.pw?.unresolvedHoldCount).toBe(0)
+    phaseGFlags.enabled = true
   })
 })
