@@ -14,10 +14,11 @@ import { ADAPTIVE_LEARN_EXPORT_COLLECTIONS } from '../../../shared/adaptive-lear
 import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, LEARN_V2_RESPONSE_TERMINALIZATION_VERSION } from '../../../shared/learn-v2-responses'
 import { deriveLearnAssessmentResponseContext } from '../../../shared/learn-v2-measurement'
-import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { recordLearnerBriefSnapshot } from '../../../convex/lib/learnV2LearnerBrief'
 import { LEARN_TEACHING_BRIEF_STORAGE_VERSION } from '../../../shared/learn-v2-teaching-storage-manifest'
 import { LEARN_CONCEPT_MAPPING_POLICY_VERSION, LEARN_PHASE_E_STORAGE_VERSION, LEARN_V2_EXPLICIT_PREFERENCES_VERSION } from '../../../shared/learn-phase-e-capabilities'
+import { LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD, LEARN_PHASE_G_STORAGE_VERSION } from '../../../shared/learn-phase-g-capabilities'
 import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportContent } from '../../../tests/fixtures/learn-v2-export-content'
 import { standaloneResponseFixture } from '../../../tests/fixtures/learn-v2-standalone-response'
 import { BACKING_SOURCE_CASES, BACKING_SOURCE_KINDS, backingResponseFixture, replaceBackingDocument, purgeBackingResponse } from '../../../tests/fixtures/learn-v2-backing-response'
@@ -29,13 +30,20 @@ import { recordReadinessAdmissionSnapshot } from '../../../convex/lib/learnV2Rev
 import { getUserDataPage as publicExportPage } from '../../../convex/dataExport'
 import * as privacyReads from '../../../convex/lib/learnV2PrivacyReadContext'
 
-const capabilities = vi.hoisted(() => ({ reports: false, responses: true }))
+const capabilities = vi.hoisted(() => ({ reports: false, responses: true, phaseG: false }))
 vi.mock('../../../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../../../shared/learn-v2-measurement-storage-manifest')>()
   return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
     get responses() { return capabilities.responses }, get reports() { return capabilities.reports } } }
 })
-afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
+vi.mock('../../../shared/learn-phase-g-capabilities', async importOriginal => {
+  const original = await importOriginal<typeof import('../../../shared/learn-phase-g-capabilities')>()
+  return {
+    ...original,
+    get HAS_PHASE_G_CAPABILITIES() { return capabilities.phaseG },
+  }
+})
+afterEach(() => { capabilities.phaseG = false; vi.useRealTimers(); vi.unstubAllEnvs() })
 
 const recordedHeaders: Record<string, string> = {}
 
@@ -480,7 +488,8 @@ describe('GET /api/export/me', () => {
           && !Object.hasOwn(PILOT_EXPORT_FLAGS, collection)
           && !Object.hasOwn(PROGRESSION_EXPORT_FLAGS, collection)
           && !Object.hasOwn(TEACHING_BRIEF_EXPORT_FLAGS, collection)
-          && !Object.hasOwn(PHASE_E_EXPORT_FLAGS, collection))))
+          && !Object.hasOwn(PHASE_E_EXPORT_FLAGS, collection)
+          && !Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection))))
       expect(getResponseReceiptPageMock).toHaveBeenCalled()
     }
     finally { vi.restoreAllMocks() }
@@ -633,7 +642,7 @@ describe('GET /api/export/me', () => {
 
   test('ZIP and Convex share the classified collection inventory and preserve permitted work and withhold copies without source authority', async () => {
     expect(EXPORT_COLLECTIONS).toBe(PERSONAL_EXPORT_COLLECTIONS)
-    expect(EXPORT_COLLECTIONS).toHaveLength(162)
+    expect(EXPORT_COLLECTIONS).toHaveLength(163)
     expect(EXPORT_COLLECTIONS).toEqual(expect.arrayContaining(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents']))
     expect(EXPORT_COLLECTIONS).not.toContain('learnMeasurementTodayAvailability')
     expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
@@ -1467,5 +1476,197 @@ describe('GET /api/export/me', () => {
       if (!name.endsWith('.json')) continue
       expect(strFromU8(bytes), name).not.toContain(secretDigest)
     }
+  })
+
+  test('decoded ZIP omits phaseGSearchReservations while Phase G is off and exports redacted reservation records with manifest.phaseGStorage when enabled', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'false')
+    const f = await folderBackedExportFixture(convexTest(schema, import.meta.glob('../../../convex/**/*.ts')), 'https://owner.example|zip-phase-g-redaction')
+    const secretCanary = `sha256:${'f'.repeat(64)}`
+    await f.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', f.userId)).unique()
+      if (user) await ctx.db.patch(user._id, { hasPhaseGSearchRecords: true })
+      else await ctx.db.insert('users', { tokenIdentifier: f.userId, name: 'Phase G Owner', hasPhaseGSearchRecords: true })
+      const budgetPeriodId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        productMonthKey: '2026-12',
+        ceilingMicroUsd: LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: 4_000,
+        unresolvedHoldCount: 0,
+        ledgerStatus: 'active',
+        revision: 1,
+        createdAt: f.base.createdAt,
+        updatedAt: f.base.createdAt,
+      })
+      const providerWindowId = await ctx.db.insert('phaseGSearchProviderWindows', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        provider: 'web_exa_lite',
+        providerAccountKey: 'exa-billing-secret-zip',
+        providerWindowKey: '2026-12',
+        windowStartsAt: f.base.createdAt,
+        windowEndsAt: f.base.createdAt + 86_400_000,
+        maxRequests: 100,
+        maxSpendMicroUsd: LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        reservedRequests: 0,
+        consumedRequests: 1,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: 4_000,
+        unresolvedHoldCount: 0,
+        status: 'active',
+        revision: 1,
+        createdAt: f.base.createdAt,
+        updatedAt: f.base.createdAt,
+      })
+      await ctx.db.insert('phaseGSearchReservations', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: f.userId,
+        lane: 'web_exa_lite',
+        provider: 'web_exa_lite',
+        providerAccountKey: 'exa-billing-secret-zip',
+        productMonthKey: '2026-12',
+        productDayKey: '2026-12-09',
+        providerWindowKey: '2026-12',
+        providerWindowEndsAt: f.base.createdAt + 86_400_000,
+        budgetPeriodId,
+        providerWindowId,
+        idempotencyKeyHash: secretCanary,
+        requestFingerprint: secretCanary,
+        queryDigest: secretCanary,
+        permitNonceHash: secretCanary,
+        status: 'settled_charged',
+        dispatchState: 'dispatched',
+        maxChargeMicroUsd: 4_000,
+        heldMicroUsd: 0,
+        settledMicroUsd: 4_000,
+        reconciliationRequired: false,
+        expiresAt: f.base.createdAt + 60_000,
+        revision: 2,
+        createdAt: f.base.createdAt,
+        updatedAt: f.base.createdAt,
+      })
+    })
+
+    authorizeExportMock.mockImplementation(args => f.owner.mutation(api.dataExport.authorizePersonalExport, args))
+    getExportMetadataMock.mockImplementation(() => f.owner.query(api.dataExport.getExportMetadata, {}))
+    getUserDataPageMock.mockImplementation(args => f.owner.query(api.dataExport.getUserDataPage, args))
+    getResponseReceiptPageMock.mockImplementation(args => f.owner.mutation(api.dataExport.getResponseReceiptPage, args))
+    getAttemptAnswersPageMock.mockImplementation(args => f.owner.query(api.dataExport.getAttemptAnswersPage, args))
+    getCourseSourceDocsPageMock.mockImplementation(args => f.owner.query(api.dataExport.getCourseSourceDocsPage, args))
+    getDocumentDownloadUrlMock.mockResolvedValue(null)
+
+    // 1. Capability off (default): phaseGSearchReservations.json and manifest.phaseGStorage are omitted,
+    // and direct getUserDataPage for phaseGSearchReservations is rejected by argument validation with zero DB work.
+    const entriesOff = unzipSync(await handler(makeEvent('fixture-jwt')))
+    const manifestOff = JSON.parse(strFromU8(entriesOff['manifest.json']!)) as Record<string, unknown>
+    expect(entriesOff['phaseGSearchReservations.json']).toBeUndefined()
+    expect(manifestOff).not.toHaveProperty('phaseGStorage')
+    const directAuthOff = await authorizeExport(f.owner)
+    await expect(f.owner.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGSearchReservations',
+      authorizationId: directAuthOff,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })).rejects.toThrow()
+
+    // 2. When Phase G capability is enabled and owner hasPhaseGSearchRecords === true,
+    // reload convex/dataExport with the enabled collection validator and verify redacted export ZIP.
+    capabilities.phaseG = true
+    vi.resetModules()
+    const enabledDataExport = await import('../../../convex/dataExport')
+    const enabledModules = {
+      ...import.meta.glob('../../../convex/**/*.ts'),
+      '../../../convex/dataExport.ts': async () => enabledDataExport,
+    }
+    const fOn = await folderBackedExportFixture(convexTest(schema, enabledModules), 'https://owner.example|zip-phase-g-redaction-on')
+    await fOn.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', fOn.userId)).unique()
+      if (user) await ctx.db.patch(user._id, { hasPhaseGSearchRecords: true })
+      else await ctx.db.insert('users', { tokenIdentifier: fOn.userId, name: 'Phase G Owner On', hasPhaseGSearchRecords: true })
+      const budgetPeriodId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        productMonthKey: '2026-12',
+        ceilingMicroUsd: LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: 4_000,
+        unresolvedHoldCount: 0,
+        ledgerStatus: 'active',
+        revision: 1,
+        createdAt: fOn.base.createdAt,
+        updatedAt: fOn.base.createdAt,
+      })
+      const providerWindowId = await ctx.db.insert('phaseGSearchProviderWindows', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        provider: 'web_exa_lite',
+        providerAccountKey: 'exa-billing-secret-zip',
+        providerWindowKey: '2026-12',
+        windowStartsAt: fOn.base.createdAt,
+        windowEndsAt: fOn.base.createdAt + 86_400_000,
+        maxRequests: 100,
+        maxSpendMicroUsd: LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        reservedRequests: 0,
+        consumedRequests: 1,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: 4_000,
+        unresolvedHoldCount: 0,
+        status: 'active',
+        revision: 1,
+        createdAt: fOn.base.createdAt,
+        updatedAt: fOn.base.createdAt,
+      })
+      await ctx.db.insert('phaseGSearchReservations', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: fOn.userId,
+        lane: 'web_exa_lite',
+        provider: 'web_exa_lite',
+        providerAccountKey: 'exa-billing-secret-zip',
+        productMonthKey: '2026-12',
+        productDayKey: '2026-12-09',
+        providerWindowKey: '2026-12',
+        providerWindowEndsAt: fOn.base.createdAt + 86_400_000,
+        budgetPeriodId,
+        providerWindowId,
+        idempotencyKeyHash: secretCanary,
+        requestFingerprint: secretCanary,
+        queryDigest: secretCanary,
+        permitNonceHash: secretCanary,
+        status: 'settled_charged',
+        dispatchState: 'dispatched',
+        maxChargeMicroUsd: 4_000,
+        heldMicroUsd: 0,
+        settledMicroUsd: 4_000,
+        reconciliationRequired: false,
+        expiresAt: fOn.base.createdAt + 60_000,
+        revision: 2,
+        createdAt: fOn.base.createdAt,
+        updatedAt: fOn.base.createdAt,
+      })
+    })
+    authorizeExportMock.mockImplementation(args => fOn.owner.mutation(api.dataExport.authorizePersonalExport, args))
+    getExportMetadataMock.mockImplementation(() => fOn.owner.query(api.dataExport.getExportMetadata, {}))
+    getUserDataPageMock.mockImplementation(args => fOn.owner.query(api.dataExport.getUserDataPage, args))
+    getResponseReceiptPageMock.mockImplementation(args => fOn.owner.mutation(api.dataExport.getResponseReceiptPage, args))
+    getAttemptAnswersPageMock.mockImplementation(args => fOn.owner.query(api.dataExport.getAttemptAnswersPage, args))
+    getCourseSourceDocsPageMock.mockImplementation(args => fOn.owner.query(api.dataExport.getCourseSourceDocsPage, args))
+
+    const entriesOn = unzipSync(await handler(makeEvent('fixture-jwt')))
+    const manifestOn = JSON.parse(strFromU8(entriesOn['manifest.json']!)) as Record<string, unknown>
+    expect(manifestOn.phaseGStorage).toMatchObject({
+      version: LEARN_PHASE_G_STORAGE_VERSION,
+      policies: [{ collection: 'phaseGSearchReservations', projection: 'redacted_metadata' }],
+      omitted: expect.arrayContaining(['provider_names', 'provider_accounts', 'budget_periods', 'dollar_balances', 'permit_hashes', 'query_digests']),
+    })
+    const exportedJson = strFromU8(entriesOn['phaseGSearchReservations.json']!)
+    const exportedRows = JSON.parse(exportedJson) as Array<Record<string, unknown>>
+    expect(exportedRows).toHaveLength(1)
+    expect(Object.keys(exportedRows[0]!).sort()).toEqual([
+      '_creationTime',
+      '_id',
+      'createdAt',
+      'reconciliationRequired',
+      'status',
+      'updatedAt',
+    ])
+    expect(exportedJson).not.toContain('exa-billing-secret-zip')
+    expect(exportedJson).not.toContain('web_exa_lite')
+    expect(exportedJson).not.toContain(secretCanary)
   })
 })

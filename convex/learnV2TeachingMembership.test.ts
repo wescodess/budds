@@ -20,7 +20,8 @@ import { resolveLearnTeachingDispatch } from './lib/learnV2TeachingDispatch'
 import { APPROVED_LEARN_TEACHING_EPOCHS, buildLearnTeachingEpochRegistry } from './lib/learnV2TeachingEpochRegistry'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 import { LEARN_TEACHING_FIELD_CLASSIFICATION } from './lib/learnV2TeachingFieldClassification'
-import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PHASE_G_EXPORT_FLAGS } from './lib/learnV2PersonalExportCollections'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import * as teachingMembershipModule from './learnV2TeachingMembership'
 
@@ -712,6 +713,7 @@ describe('D1 slice 2 retention, deletion, export withholding, and classification
       const authorizationId = await authorizeExport(asUser)
       const payloads: string[] = [JSON.stringify(publicUser), JSON.stringify(metadata)]
       for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
+        if (!HAS_PHASE_G_CAPABILITIES && Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection)) continue
         const args = { authorizationId, paginationOpts: { cursor: null, numItems: 8 } }
         const page = collection === 'learnResponseCommandReceipts'
           ? await asUser.mutation(api.dataExport.getResponseReceiptPage, args)

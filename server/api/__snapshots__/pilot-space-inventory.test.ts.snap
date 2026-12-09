@@ -462,16 +462,22 @@ learnConcepts
   renameConcept [shared guard]
   revokeConceptMapping [shared guard]: idempotencyKey -> identifier or key, mappingId -> learnConceptMappings
 
+learnPhaseGDiscoveryAction
+  discoverSources [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+
 learnPhaseGSearch
-  cancelUndispatchedReservation [shared guard]: permitToken -> identifier or key
+  cancelUndispatchedReservation [specific authority]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations
   expireUndispatchedReservations [shared guard]
+  expireUndispatchedReservationsCron [shared guard]
   getBudgetLedgerStatus [shared guard]: productMonthKey -> identifier or key
   getOwnerDiscoveryStatus [shared guard]
-  markPermitDispatched [shared guard]: permitToken -> identifier or key
-  reconcileAmbiguousHold [shared guard]: billedProductMonthKey -> identifier or key, productMonthKey -> identifier or key, providerWindowKey -> identifier or key, reconciliationIdempotencyKey -> identifier or key
-  reserveAndSealDispatchPermit [shared guard]: providerAccountKey -> identifier or key, providerWindowKey -> identifier or key, voidScopeKey -> identifier or key
+  markPermitDispatched [specific authority]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations
+  prepareDiscoveryContext [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
+  reconcileAmbiguousHold [specific authority]: billedProductMonthKey -> identifier or key, productMonthKey -> identifier or key, providerWindowKey -> identifier or key, reconciliationIdempotencyKey -> identifier or key, reservationId -> phaseGSearchReservations
+  reserveAndSealDispatchPermit [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, providerAccountKey -> identifier or key, providerWindowKey -> identifier or key, voidScopeKey -> identifier or key
   setBudgetPeriodStatus [shared guard]: productMonthKey -> identifier or key
-  settleReservation [shared guard]: permitToken -> identifier or key, providerRequestId -> identifier or key, settlementIdempotencyKey -> identifier or key
+  settleReservation [specific authority]: permitToken -> identifier or key, providerRequestId -> identifier or key, reservationId -> phaseGSearchReservations, settlementIdempotencyKey -> identifier or key
+  verifyDiscoveryDeliveryAuthority [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
 
 learnProfile
   getProfile [shared guard]
@@ -2031,6 +2037,9 @@ pendingCleanup [owner]
   documentId -> documents
   learningThreadArtifactId -> learningThreadArtifacts
   pilotRetirementId -> learnPilotFolderTombstones
+phaseGSearchReservations [owner]
+  blueprintRevisionId -> learnBlueprintRevisions
+  learningVoidId -> learningVoids
 quizAnswerAssessments [owner]
   attemptAnswerId -> attemptAnswers
   attemptId -> quizAttempts

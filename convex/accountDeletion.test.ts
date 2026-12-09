@@ -1634,4 +1634,238 @@ describe('accountDeletion.drainPendingCleanup', () => {
       })).toMatchObject({ active: false, phase: 'complete' })
     },
   )
+
+  test('[P0] deleteAccountCascade drains >1 batch of Phase G reservations, strips all owner links, and preserves unresolved aggregate holds (#822)', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    const userId = TEST_IDENTITY.tokenIdentifier
+    const now = Date.UTC(2026, 11, 9, 12, 0, 0)
+
+    const { periodId, windowId, unresolvedIds, deletedIds } = await t.run(async (ctx) => {
+      await ctx.db.insert('users', {
+        tokenIdentifier: userId,
+        name: TEST_IDENTITY.name,
+        hasPhaseGSearchRecords: true,
+      })
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Phase G Deletion Folder', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId,
+        folderId,
+        title: 'Phase G Void',
+        status: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const blueprintId = await ctx.db.insert('learnBlueprints', {
+        userId,
+        learningVoidId,
+        revision: 1,
+        createdAt: now,
+      })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+        userId,
+        blueprintId,
+        learningVoidId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'source_review',
+        sourcePolicy: 'folder_plus_web',
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      // 4 undispatched reserved ($0.016) + 4 terminal settled ($0.016 consumed)
+      // + 2 dispatched ($0.008 held) + 2 ambiguous_hold ($0.008 held) = 12 rows (> DELETE_BATCH_SIZE = 8!)
+      const periodId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        productMonthKey: '2026-12',
+        ceilingMicroUsd: 25_000_000,
+        reservedMicroUsd: 8 * 4_000, // 4 reserved + 2 dispatched + 2 ambiguous_hold
+        consumedMicroUsd: 4 * 4_000, // 4 settled_charged
+        unresolvedHoldCount: 2,
+        ledgerStatus: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const windowId = await ctx.db.insert('phaseGSearchProviderWindows', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        provider: 'web_exa_lite',
+        providerAccountKey: 'default',
+        providerWindowKey: '2026-12',
+        windowStartsAt: Date.UTC(2026, 11, 1, 0, 0, 0),
+        windowEndsAt: Date.UTC(2027, 0, 1, 0, 0, 0),
+        maxRequests: 10_000,
+        maxSpendMicroUsd: 25_000_000,
+        reservedRequests: 8,
+        consumedRequests: 4,
+        reservedMicroUsd: 8 * 4_000,
+        consumedMicroUsd: 4 * 4_000,
+        unresolvedHoldCount: 2,
+        status: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      const makeBase = (idx: number) => ({
+        storageVersion: 'learn-v2.phase-g-storage.v1' as const,
+        userId,
+        learningVoidId,
+        blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        voidScopeKey: `sha256:${String(idx).padStart(64, 'a')}`,
+        productDayKey: '2026-12-09',
+        lane: 'web_exa_lite' as const,
+        provider: 'web_exa_lite' as const,
+        providerAccountKey: 'default',
+        budgetPeriodId: periodId,
+        providerWindowId: windowId,
+        productMonthKey: '2026-12',
+        providerWindowKey: '2026-12',
+        providerWindowEndsAt: Date.UTC(2027, 0, 1, 0, 0, 0),
+        maxChargeMicroUsd: 4_000,
+        permitNonceHash: `sha256:${String(idx).padStart(64, 'b')}`,
+        idempotencyKeyHash: `sha256:${String(idx).padStart(64, 'c')}`,
+        requestFingerprint: `sha256:${String(idx).padStart(64, 'd')}`,
+        queryDigest: `sha256:${String(idx).padStart(64, 'e')}`,
+        revision: 1,
+        createdAt: now + idx,
+        updatedAt: now + idx,
+        expiresAt: now + 300_000,
+      })
+
+      const deletedIds = []
+      const unresolvedIds = []
+
+      for (let idx = 0; idx < 4; idx++) {
+        deletedIds.push(await ctx.db.insert('phaseGSearchReservations', {
+          ...makeBase(idx),
+          heldMicroUsd: 4_000,
+          settledMicroUsd: 0,
+          status: 'reserved',
+          dispatchState: 'permit_sealed',
+          reconciliationRequired: false,
+        }))
+      }
+      for (let idx = 4; idx < 8; idx++) {
+        deletedIds.push(await ctx.db.insert('phaseGSearchReservations', {
+          ...makeBase(idx),
+          heldMicroUsd: 0,
+          settledMicroUsd: 4_000,
+          status: 'settled_charged',
+          dispatchState: 'dispatched',
+          reconciliationRequired: false,
+          permitUsedAt: now + idx,
+          dispatchedAt: now + idx,
+          settledAt: now + idx + 1,
+        }))
+      }
+      for (let idx = 8; idx < 10; idx++) {
+        unresolvedIds.push(await ctx.db.insert('phaseGSearchReservations', {
+          ...makeBase(idx),
+          heldMicroUsd: 4_000,
+          settledMicroUsd: 0,
+          status: 'dispatched',
+          dispatchState: 'dispatched',
+          reconciliationRequired: true,
+          permitUsedAt: now + idx,
+          dispatchedAt: now + idx,
+        }))
+      }
+      for (let idx = 10; idx < 12; idx++) {
+        unresolvedIds.push(await ctx.db.insert('phaseGSearchReservations', {
+          ...makeBase(idx),
+          heldMicroUsd: 4_000,
+          settledMicroUsd: 0,
+          status: 'ambiguous_hold',
+          dispatchState: 'dispatched',
+          reconciliationRequired: true,
+          permitUsedAt: now + idx,
+          dispatchedAt: now + idx,
+        }))
+      }
+
+      return { periodId, windowId, unresolvedIds, deletedIds }
+    })
+
+    const fetchFn = fetch as unknown as ReturnType<typeof vi.fn>
+    fetchFn.mockImplementation(async () => Response.json({
+      success: true,
+      result: [],
+      result_info: { page: 1, per_page: 50, count: 0, total_count: 0 },
+    }))
+
+    await t.mutation(internal.accountDeletion.deleteAccountCascade, { userId })
+
+    // Track how many user-phase batches run to prove multi-batch draining (>1 batch for 12 rows).
+    let userPhaseBatches = 0
+    for (let step = 0; step < 60; step++) {
+      const before = await t.query(internal.accountDeletion.getDeletionTombstone, { userId })
+      if (before?.phase === 'user') userPhaseBatches++
+      await t.mutation(internal.accountDeletion.runDeletionBatch, { userId })
+      const after = await t.query(internal.accountDeletion.getDeletionTombstone, { userId })
+      if (after?.phase === 'waitingExternal' || after?.phase === 'complete') break
+    }
+    expect(userPhaseBatches).toBeGreaterThanOrEqual(3)
+
+    // Complete external cleanup so deletion reaches terminal complete state.
+    await finishDatabaseDeletion(t, userId)
+
+    // Zero reservations remain linked to the deleted owner, and user row is gone!
+    const [remainingOwnerRows, remainingUser, periodAfter, windowAfter, survivingUnresolved, deletedCheck] = await t.run(async ctx => ([
+      await ctx.db.query('phaseGSearchReservations').withIndex('by_userId', q => q.eq('userId', userId)).collect(),
+      await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique(),
+      await ctx.db.get(periodId),
+      await ctx.db.get(windowId),
+      await Promise.all(unresolvedIds.map(id => ctx.db.get(id))),
+      await Promise.all(deletedIds.map(id => ctx.db.get(id))),
+    ]))
+
+    expect(remainingOwnerRows).toHaveLength(0)
+    expect(remainingUser).toBeNull()
+    expect(deletedCheck.every(row => row === null)).toBe(true)
+
+    // All 4 unresolved holds (2 dispatched + 2 ambiguous_hold) survived anonymized with zero owner/scope/request links!
+    for (const row of survivingUnresolved) {
+      expect(row).not.toBeNull()
+      expect(row?.userId).toBe('__learn_phase_g_deleted_owner__')
+      expect(row?.learningVoidId).toBeUndefined()
+      expect(row?.blueprintRevisionId).toBeUndefined()
+      expect(row?.voidScopeKey).toBeUndefined()
+      expect(row?.idempotencyKeyHash).toBeUndefined()
+      expect(row?.requestFingerprint).toBeUndefined()
+      expect(row?.queryDigest).toBeUndefined()
+      expect(row?.ownerDeletedAt).toBeTypeOf('number')
+      expect(row?.heldMicroUsd).toBe(4_000)
+    }
+
+    // Aggregate holds: 4 undispatched released (-16,000), 4 unresolved preserved (+16,000), 4 consumed preserved (+16,000)!
+    expect(periodAfter).toMatchObject({
+      reservedMicroUsd: 4 * 4_000,
+      consumedMicroUsd: 4 * 4_000,
+      unresolvedHoldCount: 2,
+    })
+    expect(windowAfter).toMatchObject({
+      reservedRequests: 4,
+      consumedRequests: 4,
+      reservedMicroUsd: 4 * 4_000,
+      consumedMicroUsd: 4 * 4_000,
+      unresolvedHoldCount: 2,
+    })
+
+    // Anonymized holds remain reconcilable after full account deletion completes!
+    const reconciled = await t.mutation(internal.learnPhaseGSearch.reconcileAmbiguousHold, {
+      reservationId: unresolvedIds[3]!,
+      reconciliationIdempotencyKey: 'e2e-post-delete-reconcile',
+      provider: 'web_exa_lite',
+      providerWindowKey: '2026-12',
+      productMonthKey: '2026-12',
+      confirmedChargeMicroUsd: 4_000,
+      evidenceSource: 'exa_monthly_statement',
+      nowMs: now + 50_000,
+    }) as Record<string, unknown>
+    expect(reconciled).toMatchObject({ kind: 'reconciled', status: 'settled_charged', settledMicroUsd: 4_000 })
+  })
 })

@@ -179,6 +179,8 @@ describe('Keyless Crossref Works API adapter ($0, polite mailto)', () => {
       rightsStatus: 'unknown',
     })
     expect(result.candidates[1]?.license).toBeUndefined()
+    // Never disclose discovery provider ("Crossref") as publisher when upstream publisher metadata is omitted.
+    expect(result.candidates[1]?.publisher).toBeUndefined()
   })
 })
 

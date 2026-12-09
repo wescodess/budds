@@ -586,7 +586,7 @@ export async function searchCrossrefOpenDatabase(
     const licenseInfo = classifyCrossrefLicense(item.license)
     const publisher = typeof item.publisher === 'string' && item.publisher.trim()
       ? clampText(item.publisher, 160)
-      : 'Crossref'
+      : undefined
 
     candidates.push({
       id: `crossref:${doi.slice(0, 128)}`,
@@ -599,7 +599,7 @@ export async function searchCrossrefOpenDatabase(
       ...(licenseInfo.license ? { license: licenseInfo.license } : {}),
       ...(licenseInfo.licenseUrl ? { licenseUrl: licenseInfo.licenseUrl } : {}),
       attribution,
-      publisher,
+      ...(publisher ? { publisher } : {}),
       doi,
       costMicroUsd: 0,
     })
@@ -771,8 +771,13 @@ export async function searchExaLite(
     // #482 Result contract: discard provider summaries/text; emit locator + title metadata only.
     const snippet = clampText(`${title} (${originHost})`, MAX_SNIPPET_CHARS)
 
+    const candidateHashBytes = new Uint8Array(
+      await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${candidateUrl}#${index}`)),
+    )
+    const candidateHash = [...candidateHashBytes.slice(0, 8)].map(b => b.toString(16).padStart(2, '0')).join('')
+
     candidates.push({
-      id: `exa:${payload.requestId.slice(0, 48)}:${index}`,
+      id: `web:${candidateHash}:${index}`,
       title,
       url: candidateUrl,
       snippet,

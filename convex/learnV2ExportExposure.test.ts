@@ -5,7 +5,8 @@ import { api } from './_generated/api'
 import type { GenericValidator } from 'convex/values'
 import { ConvexError } from 'convex/values'
 import schema from './schema'
-import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PERSONAL_EXPORT_CHILD_CONTENT_PARENTS, PERSONAL_EXPORT_COLLECTION_POLICY } from './lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PERSONAL_EXPORT_CHILD_CONTENT_PARENTS, PERSONAL_EXPORT_COLLECTION_POLICY, PHASE_G_EXPORT_FLAGS } from './lib/learnV2PersonalExportCollections'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { PERSONAL_EXPORT_CONTENT_CASES, measurementExportFixture, seedExportContent } from '../tests/fixtures/learn-v2-export-content'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { LINEAGE_EXPORT_FIELDS, seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
@@ -30,7 +31,7 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })
 
 test('every audited content projection is in the inventory and every classified collection has a direct page', async () => {
-  expect(PERSONAL_EXPORT_COLLECTIONS).toHaveLength(162)
+  expect(PERSONAL_EXPORT_COLLECTIONS).toHaveLength(163)
   expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
   expect(LEARN_MEASUREMENT_COLLECTIONS).toHaveLength(39)
   expect(LEARN_MEASUREMENT_STORAGE_MANIFEST.find(entry => entry.table === 'learnMeasurementTodayWindowEvents')?.export).toBe('withheld')
@@ -44,6 +45,10 @@ test('every audited content projection is in the inventory and every classified 
   const authorizationId = await authorizeExport(owner)
   for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
     const args = { authorizationId, paginationOpts: { cursor: null, numItems: 1 } }
+    if (!HAS_PHASE_G_CAPABILITIES && Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection)) {
+      await expect(owner.query(api.dataExport.getUserDataPage, { ...args, collection })).rejects.toThrow(/Validator error/u)
+      continue
+    }
     expect(collection === 'learnResponseCommandReceipts'
       ? await owner.mutation(api.dataExport.getResponseReceiptPage, args)
       : await owner.query(api.dataExport.getUserDataPage, { ...args, collection })).toMatchObject({ page: [], isDone: true })
@@ -266,6 +271,7 @@ test.each(['baseline', 'treatment'] as const)(
     const authorizationId = await authorizeExport(owner)
     const serializedPages: string[] = [JSON.stringify(metadata)]
     for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
+      if (!HAS_PHASE_G_CAPABILITIES && Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection)) continue
       const args = { authorizationId, paginationOpts: { cursor: null, numItems: 1 } }
       const result = collection === 'learnResponseCommandReceipts'
         ? await owner.mutation(api.dataExport.getResponseReceiptPage, args)

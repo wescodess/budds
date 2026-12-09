@@ -11,13 +11,27 @@ import {
   DISCOVERY_WATERFALL_STAGES,
   isProvenanceTier,
   matchCuratedOerCatalog,
+  PHASE_G_DISCOVERY_RUN_DEADLINE_MS,
+  PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
+  PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE,
   ProvenanceTierViolationError,
   runDiscoveryWaterfall,
   T0_ONLY_CONTENT_KINDS,
   T2_REQUIRED_LABEL,
   validateT2TeachingBlock,
   type DiscoveryCandidate,
+  type PublisherCoverageVerifier,
 } from './learn-phase-g-discovery'
+
+const verifyAnyPermittedPublisher: PublisherCoverageVerifier = candidate => ({
+  verified: true,
+  finalUrl: candidate.url,
+  rightsStatus: candidate.rightsStatus === 'prohibited' ? 'prohibited' : 'permitted',
+  contentHash: `hash-${candidate.id}`,
+  contentType: 'text/html',
+  excerpt: candidate.snippet,
+  rightsProvenance: 'html_license',
+})
 
 function makeCandidate(
   id: string,
@@ -124,11 +138,63 @@ describe('ADR-0009 tiered provenance guards', () => {
       separateTierLabels: false,
     })).toMatchObject({ ok: false, code: 'unlabelled_tier_blend' })
 
-    // Explicit separate labels permit presentation of distinct tier blocks
+    // Explicit separate labels + T2 required label permit blended T0+T2 scaffolding blocks,
+    // while blended T2 without T2 label or with disallowed useKind is rejected (ADR-0009).
+    expect(validateT2TeachingBlock({
+      tier: 'T0',
+      useKind: 'example',
+      label: T2_REQUIRED_LABEL,
+      blendedTiers: ['T2'],
+      separateTierLabels: true,
+    })).toMatchObject({ ok: true })
     expect(validateT2TeachingBlock({
       tier: 'T0',
       useKind: 'example',
       blendedTiers: ['T2'],
+      separateTierLabels: true,
+    })).toMatchObject({ ok: false, code: 't2_missing_required_label' })
+    expect(validateT2TeachingBlock({
+      tier: 'T0',
+      useKind: 'definition',
+      label: T2_REQUIRED_LABEL,
+      blendedTiers: ['T2'],
+      separateTierLabels: true,
+    })).toMatchObject({ ok: false, code: 't2_disallowed_use' })
+
+    // ADR-0009 (#822 Stage B): T0-only authoritative uses MUST be rejected whenever
+    // blendedTiers contains ANY non-T0 tier (T1 or T2), even if tier === 'T0' and separateTierLabels === true!
+    for (const nonT0 of ['T1', 'T2'] as const) {
+      for (const kind of T0_ONLY_CONTENT_KINDS) {
+        expect(validateT2TeachingBlock({
+          tier: 'T0',
+          useKind: kind,
+          blendedTiers: [nonT0],
+          separateTierLabels: true,
+        }), `${nonT0} blended in ${kind}`).toMatchObject({ ok: false, code: 't0_required_for_mastery' })
+      }
+      expect(validateT2TeachingBlock({
+        tier: 'T0',
+        useKind: 'example',
+        countsAsEvidence: true,
+        blendedTiers: [nonT0],
+        separateTierLabels: true,
+      }), `${nonT0} blended with countsAsEvidence`).toMatchObject({ ok: false, code: 't0_required_for_mastery' })
+      expect(validateT2TeachingBlock({
+        tier: 'T0',
+        useKind: 'example',
+        awardsMastery: true,
+        blendedTiers: [nonT0],
+        separateTierLabels: true,
+      }), `${nonT0} blended with awardsMastery`).toMatchObject({ ok: false, code: 't0_required_for_mastery' })
+    }
+
+    // Pure T0 blended with T0 remains allowed for T0-only authoritative outputs
+    expect(validateT2TeachingBlock({
+      tier: 'T0',
+      useKind: 'answer_key',
+      countsAsEvidence: true,
+      awardsMastery: true,
+      blendedTiers: ['T0'],
       separateTierLabels: true,
     })).toMatchObject({ ok: true })
 
@@ -224,7 +290,11 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     }))
 
     const result = await runDiscoveryWaterfall(
-      { query: 'linear algebra eigenvalues and probability', coverageThreshold: 2 },
+      {
+        query: 'linear algebra eigenvalues and probability',
+        coverageThreshold: 2,
+        verifyPublisherCandidate: verifyAnyPermittedPublisher,
+      },
       {
         existing_accepted: () => {
           callOrder.push('existing_accepted')
@@ -254,7 +324,11 @@ describe('ADR-0011 ordered discovery waterfall', () => {
   test('escalates through open databases before paid overflow and deduplicates URLs', async () => {
     const order: string[] = []
     const result = await runDiscoveryWaterfall(
-      { query: 'obscure topic quantum topology braiding', coverageThreshold: 3 },
+      {
+        query: 'obscure topic quantum topology braiding',
+        coverageThreshold: 3,
+        verifyPublisherCandidate: verifyAnyPermittedPublisher,
+      },
       {
         existing_accepted: () => {
           order.push('existing_accepted')
@@ -327,7 +401,11 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     }))
 
     const result = await runDiscoveryWaterfall(
-      { query: 'niche unindexed topic xyz987', coverageThreshold: 2 },
+      {
+        query: 'niche unindexed topic xyz987',
+        coverageThreshold: 2,
+        verifyPublisherCandidate: verifyAnyPermittedPublisher,
+      },
       {
         existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
         curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
@@ -361,7 +439,11 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     // Hard denial at any stage halts immediately without invoking subsequent stages
     const laterStageSpy = vi.fn(async () => ({ status: 'ok' as const, candidates: [], costMicroUsd: 0 }))
     const deniedResult = await runDiscoveryWaterfall(
-      { query: 'niche unindexed topic xyz987', coverageThreshold: 2 },
+      {
+        query: 'niche unindexed topic xyz987',
+        coverageThreshold: 2,
+        verifyPublisherCandidate: verifyAnyPermittedPublisher,
+      },
       {
         existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
         curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
@@ -374,5 +456,279 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     expect(deniedResult.stoppedAtStage).toBe('exhausted_t2_fallback')
     expect(deniedResult.allowLabelledT2Teaching).toBe(true)
     expect(deniedResult.t2FallbackNotice?.reason).toBe('ledger_paused')
+  })
+
+  test('requires verified publisher safe-fetch coverage (not raw candidate count alone) to satisfy coverageMet (#822)', async () => {
+    // 1. Without a publisher verifier, raw unverified T1 candidates NEVER satisfy coverageMet!
+    const unverifiedResult = await runDiscoveryWaterfall(
+      { query: 'linear algebra eigenvalues and probability', coverageThreshold: 2 },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+      },
+    )
+    expect(unverifiedResult.coverageMet).toBe(false)
+    expect(unverifiedResult.verifiedCoverageCount).toBe(0)
+    expect(unverifiedResult.candidates).toHaveLength(0)
+    expect(unverifiedResult.stoppedAtStage).toBe('exhausted_t2_fallback')
+    expect(unverifiedResult.allowLabelledT2Teaching).toBe(true)
+    expect(unverifiedResult.traces.find(t => t.stage === 'curated_oer_catalog')?.rejectedUnverifiedCandidates).toBeGreaterThanOrEqual(2)
+
+    // 2. When safe-fetch rejects robots_denied and noarchive/prohibited candidates,
+    // waterfall escalates until verified publisher coverage reaches coverageThreshold.
+    const verifiedUrls: string[] = []
+    const mixedResult = await runDiscoveryWaterfall(
+      {
+        query: 'obscure topic photonic lattices',
+        coverageThreshold: 2,
+        verifyPublisherCandidate: (candidate) => {
+          verifiedUrls.push(candidate.url)
+          if (candidate.url.includes('robots-blocked')) {
+            return { verified: false, reasonCode: 'robots_denied' }
+          }
+          if (candidate.url.includes('noarchive-page')) {
+            return {
+              verified: true,
+              finalUrl: candidate.url,
+              rightsStatus: 'prohibited',
+              contentHash: 'prohibited-hash',
+              contentType: 'text/html',
+              rightsProvenance: 'noarchive',
+            }
+          }
+          return {
+            verified: true,
+            finalUrl: candidate.url,
+            rightsStatus: 'permitted',
+            contentHash: `sha256-${candidate.id}`,
+            contentType: 'text/html',
+            rightsProvenance: 'html_license',
+          }
+        },
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('w-robots-1', 'https://en.wikipedia.org/wiki/robots-blocked-1', 'open_database_wikimedia'),
+            makeCandidate('w-ok', 'https://en.wikipedia.org/wiki/Photonic_crystal', 'open_database_wikimedia'),
+            makeCandidate('w-over-cap', 'https://en.wikipedia.org/wiki/Should_Not_Fetch', 'open_database_wikimedia'),
+          ],
+          costMicroUsd: 0,
+        }),
+        open_database_crossref: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('c-noarchive', 'https://doi.org/10.1000/noarchive-page', 'open_database_crossref'),
+            makeCandidate('c-ok', 'https://doi.org/10.1000/photonic-lattice', 'open_database_crossref'),
+          ],
+          costMicroUsd: 0,
+        }),
+      },
+    )
+
+    expect(mixedResult.coverageMet).toBe(true)
+    expect(mixedResult.verifiedCoverageCount).toBe(2)
+    expect(mixedResult.stoppedAtStage).toBe('open_database_crossref')
+    expect(mixedResult.candidates.map(c => c.id)).toEqual(['w-ok', 'c-ok'])
+    expect(mixedResult.candidates.every(c => c.publisherFetchVerified === true && Boolean(c.verifiedContentHash))).toBe(true)
+    expect(mixedResult.traces.find(t => t.stage === 'open_database_wikimedia')).toMatchObject({
+      verifiedCandidates: 1,
+      rejectedUnverifiedCandidates: 1,
+    })
+    expect(mixedResult.traces.find(t => t.stage === 'open_database_crossref')).toMatchObject({
+      verifiedCandidates: 1,
+      rejectedUnverifiedCandidates: 1,
+    })
+    // Strict #482 bound: at most 2 publisher fetches per provider result set (w-over-cap is never fetched!).
+    expect(verifiedUrls).toHaveLength(4)
+    expect(verifiedUrls.some(url => url.includes('Should_Not_Fetch'))).toBe(false)
+
+    // 2b. Content-hash & DOI deduplication prevents mirror URLs from double-counting coverage,
+    // and transient free-route verification failure blocks paid Exa escalation (#482).
+    const exaCalledAfterVerifyTimeout = vi.fn(() => ({ status: 'ok' as const, candidates: [], costMicroUsd: 4000 }))
+    const dedupResult = await runDiscoveryWaterfall(
+      {
+        query: 'mirror dedup and transient fetch test',
+        coverageThreshold: 2,
+        verifyPublisherCandidate: (candidate) => {
+          if (candidate.id === 'c-timeout') {
+            return { verified: false, reasonCode: 'deadline_exceeded', retryable: true }
+          }
+          return {
+            verified: true,
+            finalUrl: candidate.url,
+            publicLocator: `${new URL(candidate.url).origin}/`,
+            rightsStatus: 'permitted',
+            contentHash: 'sha256-identical-mirror',
+            contentType: 'text/html',
+            rightsProvenance: 'html_license',
+          }
+        },
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('w-mirror-1', 'https://en.wikipedia.org/wiki/Mirror_A', 'open_database_wikimedia'),
+            makeCandidate('w-mirror-2', 'https://en.wikipedia.org/wiki/Mirror_B', 'open_database_wikimedia'),
+          ],
+          costMicroUsd: 0,
+        }),
+        open_database_crossref: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('c-timeout', 'https://doi.org/10.1000/timeout-paper', 'open_database_crossref'),
+          ],
+          costMicroUsd: 0,
+        }),
+        web_exa_lite: exaCalledAfterVerifyTimeout,
+      },
+    )
+    expect(dedupResult.coverageMet).toBe(false)
+    expect(dedupResult.verifiedCoverageCount).toBe(1)
+    expect(dedupResult.candidates[0]?.publicLocator).toBe('https://en.wikipedia.org/')
+    expect(exaCalledAfterVerifyTimeout).not.toHaveBeenCalled()
+
+    // 3. Existing accepted T0 sources sharing an origin-only publicLocator are NOT collapsed into 1,
+    // and server-only initialExcludeUrls deduplicates external stages without echoing canonical URLs!
+    const verifierSpy = vi.fn(verifyAnyPermittedPublisher)
+    const t0Result = await runDiscoveryWaterfall(
+      {
+        query: 'already accepted topic',
+        coverageThreshold: 2,
+        verifyPublisherCandidate: verifierSpy,
+      },
+      {
+        existing_accepted: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('accepted:id-1', 'https://openstax.org/', 'existing_accepted'),
+            makeCandidate('accepted:id-2', 'https://openstax.org/', 'existing_accepted'),
+          ],
+          costMicroUsd: 0,
+        }),
+      },
+    )
+    expect(t0Result.coverageMet).toBe(true)
+    expect(t0Result.verifiedCoverageCount).toBe(2)
+    expect(t0Result.stoppedAtStage).toBe('existing_accepted')
+    expect(verifierSpy).not.toHaveBeenCalled()
+
+    // 4. Default coverageThreshold (3) respects #482 bound of 2 publisher fetches/provider result set,
+    // advancing from Wikimedia (2 verified) to Crossref (1 verified) at $0 without invoking Exa Lite.
+    expect(PHASE_G_DISCOVERY_RUN_DEADLINE_MS).toBe(45_000)
+    expect(PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE).toBe(2)
+    expect(PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN).toBe(12)
+    const exaNotNeededSpy = vi.fn(async () => ({ status: 'ok' as const, candidates: [], costMicroUsd: 4_000 }))
+    const freeStagesDefaultCoverage = await runDiscoveryWaterfall(
+      {
+        query: 'non-oer engineering systems topic',
+        verifyPublisherCandidate: verifyAnyPermittedPublisher,
+        initialExcludeUrls: ['https://en.wikipedia.org/wiki/Already_Accepted_Full_Path'],
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('w-dup-excluded', 'https://en.wikipedia.org/wiki/Already_Accepted_Full_Path', 'open_database_wikimedia'),
+            makeCandidate('w-1', 'https://en.wikipedia.org/wiki/Topic_One', 'open_database_wikimedia'),
+            makeCandidate('w-2', 'https://en.wikipedia.org/wiki/Topic_Two', 'open_database_wikimedia'),
+            makeCandidate('w-3', 'https://en.wikipedia.org/wiki/Topic_Three', 'open_database_wikimedia'),
+          ],
+          costMicroUsd: 0,
+        }),
+        open_database_crossref: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('c-1', 'https://doi.org/10.1000/topic-three', 'open_database_crossref'),
+          ],
+          costMicroUsd: 0,
+        }),
+        web_exa_lite: exaNotNeededSpy,
+      },
+    )
+    expect(freeStagesDefaultCoverage.coverageMet).toBe(true)
+    expect(freeStagesDefaultCoverage.verifiedCoverageCount).toBe(3)
+    expect(freeStagesDefaultCoverage.stoppedAtStage).toBe('open_database_crossref')
+    expect(freeStagesDefaultCoverage.candidates.map(c => c.id)).toEqual(['w-1', 'w-2', 'c-1'])
+    expect(exaNotNeededSpy).not.toHaveBeenCalled()
+    let clock = 1_000
+    const deadlineVerifier = vi.fn((candidate: DiscoveryCandidate) => {
+      clock += 50_000
+      return verifyAnyPermittedPublisher(candidate)
+    })
+    const deadlineResult = await runDiscoveryWaterfall(
+      {
+        query: 'deadline bounded topic',
+        coverageThreshold: 3,
+        verifyPublisherCandidate: deadlineVerifier,
+        runDeadlineAt: 1_000 + PHASE_G_DISCOVERY_RUN_DEADLINE_MS,
+        nowMs: () => clock,
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('w-1', 'https://en.wikipedia.org/wiki/One', 'open_database_wikimedia'),
+            makeCandidate('w-2', 'https://en.wikipedia.org/wiki/Two', 'open_database_wikimedia'),
+          ],
+          costMicroUsd: 0,
+        }),
+        open_database_crossref: () => ({
+          status: 'ok',
+          candidates: [makeCandidate('c-1', 'https://doi.org/10.1000/never-run', 'open_database_crossref')],
+          costMicroUsd: 0,
+        }),
+      },
+    )
+    expect(deadlineVerifier).toHaveBeenCalledTimes(1)
+    expect(deadlineResult.coverageMet).toBe(false)
+    expect(deadlineResult.stoppedAtStage).toBe('exhausted_t2_fallback')
+    expect(deadlineResult.t2FallbackNotice?.reason).toBe('run_deadline_exceeded')
+
+    // 5. Exhausting the per-run publisher verification ceiling (12 total across OER/Wikimedia/Crossref)
+    // halts BEFORE invoking or charging paid web_exa_lite!
+    const exaBlockedByFetchBudget = vi.fn(async () => ({
+      status: 'ok' as const,
+      candidates: [makeCandidate('exa-wasted', 'https://example.org/wasted-paid', 'web_exa_lite')],
+      costMicroUsd: 4_000,
+    }))
+    const failAllPublisherFetches = vi.fn<PublisherCoverageVerifier>(() => ({
+      verified: false,
+      reasonCode: 'robots_denied',
+    }))
+    const makeBatch = (prefix: string, lane: DiscoveryCandidate['lane']) =>
+      Array.from({ length: 4 }, (_, index) =>
+        makeCandidate(`${prefix}-${index}`, `https://example.org/${prefix}/${index}`, lane))
+    const fetchBudgetExhaustedResult = await runDiscoveryWaterfall(
+      {
+        query: 'all publisher fetches blocked topic',
+        coverageThreshold: 3,
+        maxPublisherFetchesPerStage: 4,
+        verifyPublisherCandidate: failAllPublisherFetches,
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: makeBatch('oer', 'curated_oer_catalog'), costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({ status: 'ok', candidates: makeBatch('wiki', 'open_database_wikimedia'), costMicroUsd: 0 }),
+        open_database_crossref: () => ({ status: 'ok', candidates: makeBatch('xref', 'open_database_crossref'), costMicroUsd: 0 }),
+        web_exa_lite: exaBlockedByFetchBudget,
+      },
+    )
+    expect(failAllPublisherFetches).toHaveBeenCalledTimes(12)
+    expect(exaBlockedByFetchBudget).not.toHaveBeenCalled()
+    expect(fetchBudgetExhaustedResult.totalCostMicroUsd).toBe(0)
+    expect(fetchBudgetExhaustedResult.coverageMet).toBe(false)
+    expect(fetchBudgetExhaustedResult.stoppedAtStage).toBe('exhausted_t2_fallback')
+    expect(fetchBudgetExhaustedResult.allowLabelledT2Teaching).toBe(true)
+    expect(fetchBudgetExhaustedResult.t2FallbackNotice?.reason).toBe('publisher_fetch_budget_exhausted')
   })
 })
