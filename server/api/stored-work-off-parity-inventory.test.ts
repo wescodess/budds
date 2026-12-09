@@ -9,7 +9,7 @@ import { LEARN_CONCEPT_MAPPING_POLICY_VERSION } from '../../shared/learn-concept
 import { LEARN_V2_LEARNER_MODEL_VERSION } from '../../shared/learn-phase-e-capabilities'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../../shared/learn-v2-measurement-report'
 import { LEARN_V2_PROOF_OF_LEARNING_VERSION } from '../../shared/learn-v2-proof-of-learning'
-import { LEARN_PHASE_G_LEDGER_POLICY_VERSION } from '../../shared/learn-phase-g-capabilities'
+import { LEARN_PHASE_G_LEDGER_POLICY_VERSION, LEARN_PHASE_G_PROVENANCE_POLICY_VERSION, LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../../shared/learn-phase-g-capabilities'
 import { ALLOWED_T2_TEACHING_USES, T2_REQUIRED_LABEL } from '../../shared/learn-phase-g-discovery'
 import schema from '../../convex/schema'
 import {
@@ -121,6 +121,33 @@ const phaseGDiscoveryDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const phaseGDiscoveryActionDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    ok: false,
+    enabled: false,
+    policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+    coverageMet: false,
+    coverageThreshold: 3,
+    verifiedCoverageCount: 0,
+    stoppedAtStage: 'exhausted_t2_fallback',
+    candidates: [],
+    totalCostMicroUsd: 0,
+    traces: [],
+    allowLabelledT2Teaching: true,
+    t2FallbackNotice: {
+      tier: 'T2',
+      label: T2_REQUIRED_LABEL,
+      allowLabelledT2Teaching: true,
+      canAwardMastery: false,
+      allowedUses: [...ALLOWED_T2_TEACHING_USES],
+      reason: 'phase_g_disabled',
+      policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+    },
+    reason: 'phase_g_disabled',
+  },
+}
+
 const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnConcepts:approveConceptMapping': conceptIdentityDisabledOutcome,
   'learnConcepts:correctConceptMapping': conceptIdentityDisabledOutcome,
@@ -132,6 +159,7 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnConcepts:rejectConceptMapping': conceptIdentityDisabledOutcome,
   'learnConcepts:renameConcept': conceptIdentityDisabledOutcome,
   'learnConcepts:revokeConceptMapping': conceptIdentityDisabledOutcome,
+  'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,
   'learnPhaseGSearch:getOwnerDiscoveryStatus': phaseGDiscoveryDisabledOutcome,
   'learnV2Assistance:authorizeFileChat': { status: 'error', value: 'Teaching input is unavailable' },
   'learnV2HowYoureLearning:getConceptProofDetail': proofOfLearningDisabledOutcome,

@@ -2,8 +2,9 @@ import { definePilotRoute } from '../../utils/pilot-space-route'
 import { ConvexHttpClient } from 'convex/browser'
 import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
-import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { LEARN_PHASE_E_STORAGE_VERSION } from '../../../shared/learn-phase-e-capabilities'
+import { LEARN_PHASE_G_STORAGE_VERSION } from '../../../shared/learn-phase-g-capabilities'
 import { LEARN_CONCEPT_STORAGE_MANIFEST } from '../../../shared/learn-concept-identity'
 import { LEARN_REVIEW_CLOCK_STORAGE_MANIFEST } from '../../../shared/learn-review-clock'
 import { LEARN_MASTERY_LADDER_STORAGE_MANIFEST } from '../../../shared/learn-v2-mastery-ladder'
@@ -324,12 +325,14 @@ export default definePilotRoute(async (event) => {
         const progressionCollection = Object.hasOwn(PROGRESSION_EXPORT_FLAGS, collection)
         const teachingBriefCollection = Object.hasOwn(TEACHING_BRIEF_EXPORT_FLAGS, collection)
         const phaseECollection = Object.hasOwn(PHASE_E_EXPORT_FLAGS, collection)
+        const phaseGCollection = Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection)
         if (collection === 'learnSeparationProofs' && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
         if (pilotCollection && !metadata.pilotCollections?.some(table => table === collection)) continue
         if (progressionCollection && !metadata.progressionCollections?.some(table => table === collection)) continue
         if (teachingBriefCollection && !metadata.teachingBriefCollections?.some(table => table === collection)) continue
         if (phaseECollection && !metadata.phaseECollections?.some(table => table === collection)) continue
-        const conditionalCollection = pilotCollection || progressionCollection || teachingBriefCollection || phaseECollection
+        if (phaseGCollection && !metadata.phaseGCollections?.some(table => table === collection)) continue
+        const conditionalCollection = pilotCollection || progressionCollection || teachingBriefCollection || phaseECollection || phaseGCollection
         const count = await addJsonStream(`${collection}.json`, readCollection(collection), conditionalCollection)
         if (!conditionalCollection || count > 0) counts[collection] = count
       }
@@ -381,6 +384,15 @@ export default definePilotRoute(async (event) => {
                 policies: LEARN_PHASE_E_STORAGE_MANIFEST.filter(entry => Object.hasOwn(counts, entry.table))
                   .map(entry => ({ collection: entry.table, projection: entry.export })),
                 omitted: ['private_rubrics', 'answer_keys', 'held_out_features', 'case_aliases', 'request_digests', 'idempotency_key_hashes', 'model_suggestions', 'teaching_epoch_pins', 'source_references', 'weights_digests'],
+              },
+            }
+          : {}),
+        ...(Object.hasOwn(counts, 'phaseGSearchReservations')
+          ? {
+              phaseGStorage: {
+                version: LEARN_PHASE_G_STORAGE_VERSION,
+                policies: [{ collection: 'phaseGSearchReservations', projection: 'redacted_metadata' }],
+                omitted: ['provider_names', 'provider_accounts', 'provider_windows', 'provider_request_ids', 'budget_periods', 'dollar_balances', 'permit_hashes', 'idempotency_key_hashes', 'request_fingerprints', 'query_digests'],
               },
             }
           : {}),

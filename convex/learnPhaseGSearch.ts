@@ -1,5 +1,5 @@
 import { v } from 'convex/values'
-import type { Doc } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
 import {
   internalMutation,
   internalQuery,
@@ -7,6 +7,9 @@ import {
   type MutationCtx,
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
+import { getLiveFolder } from './lib/folderAncestry'
+import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
+import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import {
   HAS_PHASE_G_CAPABILITIES,
   LEARN_PHASE_G_CAPABILITIES,
@@ -18,7 +21,9 @@ import {
 } from '../shared/learn-phase-g-capabilities'
 import {
   ALLOWED_T2_TEACHING_USES,
+  canonicalizeDiscoveryUrl,
   T2_REQUIRED_LABEL,
+  type DiscoveryCandidate,
 } from '../shared/learn-phase-g-discovery'
 
 export const PHASE_G_MONTHLY_BUDGET_MICRO_USD = LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD
@@ -27,9 +32,14 @@ export const PHASE_G_DELETED_OWNER = '__learn_phase_g_deleted_owner__'
 export const PHASE_G_RESERVATION_TTL_MS = 5 * 60 * 1000
 export const PHASE_G_DEFAULT_PROVIDER_MAX_REQUESTS = 10_000
 export const PHASE_G_DEFAULT_PROVIDER_MAX_SPEND_MICRO_USD = PHASE_G_MONTHLY_BUDGET_MICRO_USD
+export const PHASE_G_PAID_OWNER_DAILY_LIMIT = 4
+export const PHASE_G_PAID_VOID_LIFETIME_LIMIT = 2
 
 const EXPIRY_CLEANUP_BATCH = 32
 const MAX_CARRYOVER_SCAN = 256
+const FAIR_USE_SCAN_CAP = 32
+const EXISTING_ACCEPTED_SCAN_LIMIT = 12
+const EDITABLE_BLUEPRINT_STATUSES = new Set(['draft', 'source_review', 'map_review'])
 const HASH_PATTERN = /^sha256:[a-f0-9]{64}$/u
 const UTC_MONTH_PATTERN = /^\d{4}-(?:0[1-9]|1[0-2])$/u
 const WINDOW_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,80}$/u
@@ -86,6 +96,18 @@ function t2FallbackEnvelope(reason: string) {
   }
 }
 
+function blockedHelpEnvelope(reason: string) {
+  return {
+    policyVersion: LEARN_PHASE_G_LEDGER_POLICY_VERSION,
+    allowLabelledT2Teaching: false as const,
+    fallbackTier: 'T2' as const,
+    fallbackLabel: T2_REQUIRED_LABEL,
+    canAwardMastery: false as const,
+    allowedT2Uses: [] as const,
+    reason,
+  }
+}
+
 async function sha256(value: string): Promise<string> {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))
   return `sha256:${[...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
@@ -120,6 +142,13 @@ export function utcMonthKeyFromTimestamp(timestampMs: number): string {
     throw new Error('Invalid timestamp')
   }
   return new Date(timestampMs).toISOString().slice(0, 7)
+}
+
+export function utcDayKeyFromTimestamp(timestampMs: number): string {
+  if (!Number.isSafeInteger(timestampMs) || timestampMs <= 0) {
+    throw new Error('Invalid timestamp')
+  }
+  return new Date(timestampMs).toISOString().slice(0, 10)
 }
 
 export function utcMonthStartMs(monthKey: string): number {
@@ -309,6 +338,97 @@ async function hasActiveKillSwitch(ctx: QueryCtx | MutationCtx): Promise<boolean
   return killed !== null
 }
 
+async function hasOpenAssessmentTest(
+  ctx: QueryCtx | MutationCtx,
+  tokenIdentifier: string,
+): Promise<boolean> {
+  const openTest = await ctx.db
+    .query('learnAssessmentOpportunities')
+    .withIndex('by_userId_and_phase', q => q.eq('userId', tokenIdentifier).eq('phase', 'test_open'))
+    .first()
+  return openTest !== null
+}
+
+async function requireCurrentPhaseGBlueprint(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  expectedVoidRevision: number,
+  expectedBlueprintRecordRevision: number,
+) {
+  const learningVoid = await ctx.db.get(learningVoidId)
+  if (!learningVoid || learningVoid.userId !== userId || learningVoid.status === 'archived') {
+    throw new Error('Learning Void not found')
+  }
+  const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+  if (!folder) throw new Error('Learning Void not found')
+  if (learningVoid.revision !== expectedVoidRevision) throw new Error('Learning Void revision conflict')
+
+  const revision = await ctx.db.get(blueprintRevisionId)
+  if (
+    !revision
+    || revision.userId !== userId
+    || revision.learningVoidId !== learningVoidId
+    || revision.recordRevision !== expectedBlueprintRecordRevision
+    || !EDITABLE_BLUEPRINT_STATUSES.has(revision.status)
+  ) {
+    throw new Error('Blueprint revision conflict')
+  }
+  const newest = await ctx.db
+    .query('learnBlueprintRevisions')
+    .withIndex('by_userId_and_blueprintId_and_revision', q => q
+      .eq('userId', userId)
+      .eq('blueprintId', revision.blueprintId))
+    .order('desc')
+    .first()
+  if (!newest || newest._id !== revision._id) throw new Error('Blueprint revision conflict')
+  // #482 Item 1: folder_only is a hard server authority boundary.
+  if (revision.sourcePolicy === 'folder_only') {
+    throw new Error('Web research is disabled by this source policy')
+  }
+  return { learningVoid, revision }
+}
+
+async function checkPaidFairUseLimits(
+  ctx: QueryCtx | MutationCtx,
+  args: {
+    tokenIdentifier: string
+    provider: PhaseGProvider
+    voidScopeKey: string
+    productDayKey: string
+  },
+): Promise<{ allowed: true } | { allowed: false, reason: 'owner_fair_use_limit_reached' | 'void_fair_use_limit_reached' }> {
+  const [ownerDayRows, voidLifetimeRows] = await Promise.all([
+    ctx.db
+      .query('phaseGSearchReservations')
+      .withIndex('by_userId_and_provider_and_productDayKey', q => q
+        .eq('userId', args.tokenIdentifier)
+        .eq('provider', args.provider)
+        .eq('productDayKey', args.productDayKey))
+      .take(FAIR_USE_SCAN_CAP),
+    ctx.db
+      .query('phaseGSearchReservations')
+      .withIndex('by_userId_and_voidScopeKey_and_provider', q => q
+        .eq('userId', args.tokenIdentifier)
+        .eq('voidScopeKey', args.voidScopeKey)
+        .eq('provider', args.provider))
+      .take(FAIR_USE_SCAN_CAP),
+  ])
+
+  const ownerDayActiveCount = ownerDayRows.filter(row => row.status !== 'released_undispatched').length
+  if (ownerDayRows.length >= FAIR_USE_SCAN_CAP || ownerDayActiveCount >= PHASE_G_PAID_OWNER_DAILY_LIMIT) {
+    return { allowed: false, reason: 'owner_fair_use_limit_reached' }
+  }
+
+  const voidActiveCount = voidLifetimeRows.filter(row => row.status !== 'released_undispatched').length
+  if (voidLifetimeRows.length >= FAIR_USE_SCAN_CAP || voidActiveCount >= PHASE_G_PAID_VOID_LIFETIME_LIMIT) {
+    return { allowed: false, reason: 'void_fair_use_limit_reached' }
+  }
+
+  return { allowed: true }
+}
+
 /**
  * Computes unresolved carryover exposure (in micro-USD) from prior UTC spend
  * months whose pinned provider accounting window still overlaps or touches
@@ -448,6 +568,8 @@ export async function preparePhaseGReservationForAccountDeletion(
   // both `phaseGSearchBudgetPeriods` and `phaseGSearchProviderWindows`.
   await ctx.db.patch(reservation._id, {
     userId: PHASE_G_DELETED_OWNER,
+    learningVoidId: undefined,
+    blueprintRevisionId: undefined,
     voidScopeKey: undefined,
     idempotencyKeyHash: undefined,
     requestFingerprint: undefined,
@@ -476,6 +598,98 @@ export async function drainPhaseGReservationsForAccountDeletion(
 }
 
 /**
+ * Pre-flight authority and accepted-source context read for the Phase G
+ * discovery action. Enforces Learn V2 entitlement, account-deletion tombstone,
+ * live Void/Blueprint/`folder_only` authority, and open-assessment gating
+ * before any external discovery stage runs.
+ */
+export const prepareDiscoveryContext = internalQuery({
+  args: {
+    tokenIdentifier: v.string(),
+    learningVoidId: v.id('learningVoids'),
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    expectedVoidRevision: v.number(),
+    expectedBlueprintRecordRevision: v.number(),
+  },
+  handler: async (ctx, args) => {
+    if (!isLedgerEnabled() || !LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall) {
+      return {
+        enabled: false as const,
+        admitted: false as const,
+        reason: 'phase_g_disabled' as const,
+        existingAcceptedCandidates: [] as DiscoveryCandidate[],
+      }
+    }
+
+    assertPositiveRevision(args.expectedVoidRevision, 'Learning Void revision')
+    assertPositiveRevision(args.expectedBlueprintRecordRevision, 'Blueprint record revision')
+
+    if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
+      throw new Error('Account deletion is in progress')
+    }
+    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      throw new Error('Learn V2 access denied')
+    }
+
+    await requireCurrentPhaseGBlueprint(
+      ctx,
+      args.tokenIdentifier,
+      args.learningVoidId,
+      args.blueprintRevisionId,
+      args.expectedVoidRevision,
+      args.expectedBlueprintRecordRevision,
+    )
+
+    if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier)) {
+      return {
+        enabled: true as const,
+        admitted: false as const,
+        reason: 'assessment_help_denied' as const,
+        existingAcceptedCandidates: [] as DiscoveryCandidate[],
+      }
+    }
+
+    const acceptedSnapshots = await ctx.db
+      .query('learnSourceSnapshots')
+      .withIndex('by_userId_and_learningVoidId_and_effectiveStatus', q => q
+        .eq('userId', args.tokenIdentifier)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('effectiveStatus', 'user_accepted'))
+      .take(EXISTING_ACCEPTED_SCAN_LIMIT)
+
+    const existingAcceptedCandidates: DiscoveryCandidate[] = []
+    for (const snapshot of acceptedSnapshots) {
+      if (snapshot.evidencePurgedAt !== undefined || snapshot.rightsStatus === 'prohibited') continue
+      const canonical = snapshot.publicLocator ? canonicalizeDiscoveryUrl(snapshot.publicLocator) : null
+      if (!canonical) continue
+      const title = snapshot.filename?.trim() || new URL(canonical).hostname
+      existingAcceptedCandidates.push({
+        id: `accepted:${String(snapshot._id)}`,
+        title,
+        url: canonical,
+        snippet: title,
+        lane: 'existing_accepted',
+        provenanceTier: 'T0',
+        rightsStatus: snapshot.rightsStatus ?? 'unknown',
+        attribution: new URL(canonical).hostname,
+        publisher: new URL(canonical).hostname,
+        costMicroUsd: 0,
+        publisherFetchVerified: true,
+        ...(snapshot.contentHash ? { verifiedContentHash: snapshot.contentHash } : {}),
+        ...(snapshot.contentType ? { verifiedContentType: snapshot.contentType } : {}),
+        ...(snapshot.rightsProvenance ? { verifiedRightsProvenance: snapshot.rightsProvenance } : {}),
+      })
+    }
+
+    return {
+      enabled: true as const,
+      admitted: true as const,
+      existingAcceptedCandidates,
+    }
+  },
+})
+
+/**
  * Single-transaction reservation & sealed single-use dispatch permit (ADR-0014):
  * Commits both the provider accounting window allowance AND the shared USD 25/mo
  * UTC spend month ceiling before emitting a single-use permit for egress.
@@ -483,7 +697,10 @@ export async function drainPhaseGReservationsForAccountDeletion(
 export const reserveAndSealDispatchPermit = internalMutation({
   args: {
     tokenIdentifier: v.string(),
-    voidScopeKey: v.optional(v.string()),
+    learningVoidId: v.id('learningVoids'),
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    expectedVoidRevision: v.number(),
+    expectedBlueprintRecordRevision: v.number(),
     provider: phaseGProviderValidator,
     providerAccountKey: v.optional(v.string()),
     providerWindowKey: v.optional(v.string()),
@@ -504,10 +721,20 @@ export const reserveAndSealDispatchPermit = internalMutation({
       }
     }
 
+    assertPositiveRevision(args.expectedVoidRevision, 'Learning Void revision')
+    assertPositiveRevision(args.expectedBlueprintRecordRevision, 'Blueprint record revision')
     assertHash(args.idempotencyKeyHash, 'idempotency key hash')
     assertHash(args.requestFingerprint, 'request fingerprint')
     assertHash(args.queryDigest, 'query digest')
-    if (args.voidScopeKey !== undefined) assertHash(args.voidScopeKey, 'void scope key')
+
+    // #482 Items 1 & 2: enforce live account-deletion tombstone and Learn V2
+    // entitlement authority before reading or reserving any search capacity.
+    if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
+      throw new Error('Account deletion is in progress')
+    }
+    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      throw new Error('Learn V2 access denied')
+    }
 
     const existing = await ctx.db
       .query('phaseGSearchReservations')
@@ -526,8 +753,30 @@ export const reserveAndSealDispatchPermit = internalMutation({
       }
     }
 
+    // #482 Item 1: enforce live Learning Void / editable Blueprint / folder_only authority.
+    await requireCurrentPhaseGBlueprint(
+      ctx,
+      args.tokenIdentifier,
+      args.learningVoidId,
+      args.blueprintRevisionId,
+      args.expectedVoidRevision,
+      args.expectedBlueprintRecordRevision,
+    )
+
     const now = resolveNowMs(args.nowMs)
     const productMonthKey = utcMonthKeyFromTimestamp(now)
+    const productDayKey = utcDayKeyFromTimestamp(now)
+
+    // #482 Item 2: deny discovery while an assessment opportunity is in `test_open`.
+    if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier)) {
+      await incrementLaneCounter(ctx, productMonthKey, args.provider, { deniedCount: 1 }, now)
+      return {
+        kind: 'denied' as const,
+        ...blockedHelpEnvelope('assessment_help_denied'),
+      }
+    }
+
+    const voidScopeKey = await sha256(`void:${String(args.learningVoidId)}`)
     const defaultWindowStart = utcMonthStartMs(productMonthKey)
     const defaultWindowEnd = utcMonthEndMs(productMonthKey)
     const providerAccountKey = (args.providerAccountKey ?? (args.provider === 'web_exa_lite' ? 'default' : 'keyless')).trim()
@@ -562,6 +811,24 @@ export const reserveAndSealDispatchPermit = internalMutation({
       return {
         kind: 'denied' as const,
         ...t2FallbackEnvelope('kill_switch_active'),
+      }
+    }
+
+    // #482 Item 5: enforce per-owner daily and per-Void lifetime fair-use
+    // limits before admitting paid Exa Lite calls.
+    if (maxChargeMicroUsd > 0) {
+      const fairUse = await checkPaidFairUseLimits(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        provider: args.provider,
+        voidScopeKey,
+        productDayKey,
+      })
+      if (!fairUse.allowed) {
+        await incrementLaneCounter(ctx, productMonthKey, args.provider, { deniedCount: 1 }, now)
+        return {
+          kind: 'denied' as const,
+          ...t2FallbackEnvelope(fairUse.reason),
+        }
       }
     }
 
@@ -663,7 +930,12 @@ export const reserveAndSealDispatchPermit = internalMutation({
     const reservationId = await ctx.db.insert('phaseGSearchReservations', {
       storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
       userId: args.tokenIdentifier,
-      ...(args.voidScopeKey ? { voidScopeKey: args.voidScopeKey } : {}),
+      learningVoidId: args.learningVoidId,
+      blueprintRevisionId: args.blueprintRevisionId,
+      expectedVoidRevision: args.expectedVoidRevision,
+      expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
+      voidScopeKey,
+      productDayKey,
       lane: args.provider,
       provider: args.provider,
       providerAccountKey,
@@ -760,6 +1032,59 @@ export const markPermitDispatched = internalMutation({
     }
 
     const now = resolveNowMs(args.nowMs)
+
+    // #482 Items 1 & 2: re-verify live access, tombstone, assessment-help,
+    // and Void/Blueprint/folder_only scope right before external egress;
+    // release the undispatched hold cleanly if authority changed.
+    const releaseBeforeDispatch = async (reason: string) => {
+      await releaseUndispatchedHold(ctx, reservation, now)
+      await ctx.db.patch(reservation._id, {
+        status: 'released_undispatched',
+        heldMicroUsd: 0,
+        reconciliationRequired: false,
+        outcomeCode: reason,
+        settledAt: now,
+        updatedAt: now,
+        revision: reservation.revision + 1,
+      })
+      return {
+        kind: 'denied' as const,
+        ...blockedHelpEnvelope(reason),
+        reservationId: reservation._id,
+        revision: reservation.revision + 1,
+      }
+    }
+
+    if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
+      return await releaseBeforeDispatch('account_deletion_active')
+    }
+    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      return await releaseBeforeDispatch('learn_v2_access_denied')
+    }
+    if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier)) {
+      return await releaseBeforeDispatch('assessment_help_denied')
+    }
+    if (
+      reservation.learningVoidId
+      && reservation.blueprintRevisionId
+      && reservation.expectedVoidRevision !== undefined
+      && reservation.expectedBlueprintRecordRevision !== undefined
+    ) {
+      try {
+        await requireCurrentPhaseGBlueprint(
+          ctx,
+          args.tokenIdentifier,
+          reservation.learningVoidId,
+          reservation.blueprintRevisionId,
+          reservation.expectedVoidRevision,
+          reservation.expectedBlueprintRecordRevision,
+        )
+      }
+      catch {
+        return await releaseBeforeDispatch('scope_changed_before_dispatch')
+      }
+    }
+
     if (now >= reservation.expiresAt) {
       await releaseUndispatchedHold(ctx, reservation, now)
       await ctx.db.patch(reservation._id, {
@@ -1252,6 +1577,9 @@ export const reconcileAmbiguousHold = internalMutation({
     }
 
     const billedMonthKey = args.billedProductMonthKey ?? reservation.productMonthKey
+    if (billedMonthKey < reservation.productMonthKey) {
+      throw new Error('Billed product month cannot precede reservation product month')
+    }
     if (billedMonthKey !== reservation.productMonthKey) {
       const billedMonthStart = utcMonthStartMs(billedMonthKey)
       const billedMonthEnd = utcMonthEndMs(billedMonthKey)
@@ -1401,6 +1729,9 @@ export const expireUndispatchedReservations = internalMutation({
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
+    if (!isLedgerEnabled()) {
+      return { released: 0, hasMore: false }
+    }
     const now = resolveNowMs(args.nowMs)
     const expired = await ctx.db
       .query('phaseGSearchReservations')
@@ -1477,21 +1808,25 @@ export const getBudgetLedgerStatus = internalQuery({
       }
     }
     assertUtcMonthKey(args.productMonthKey)
-    const period = await ctx.db
-      .query('phaseGSearchBudgetPeriods')
-      .withIndex('by_productMonthKey', q => q.eq('productMonthKey', args.productMonthKey))
-      .unique()
-    const carryover = await computePriorMonthCarryoverExposure(ctx, args.productMonthKey)
+    const [period, carryover, killSwitched] = await Promise.all([
+      ctx.db
+        .query('phaseGSearchBudgetPeriods')
+        .withIndex('by_productMonthKey', q => q.eq('productMonthKey', args.productMonthKey))
+        .unique(),
+      computePriorMonthCarryoverExposure(ctx, args.productMonthKey),
+      hasActiveKillSwitch(ctx),
+    ])
     const ceilingMicroUsd = period?.ceilingMicroUsd ?? PHASE_G_MONTHLY_BUDGET_MICRO_USD
     const reservedMicroUsd = period?.reservedMicroUsd ?? 0
     const consumedMicroUsd = period?.consumedMicroUsd ?? 0
     const effectiveExposureMicroUsd = reservedMicroUsd + consumedMicroUsd + carryover.carryoverMicroUsd
     const availableMicroUsd = Math.max(0, ceilingMicroUsd - effectiveExposureMicroUsd)
+    const ledgerStatus = killSwitched ? ('kill_switched' as const) : (period?.ledgerStatus ?? 'active')
 
     return {
       enabled: true as const,
       productMonthKey: args.productMonthKey,
-      ledgerStatus: period?.ledgerStatus ?? 'active',
+      ledgerStatus,
       ceilingMicroUsd,
       reservedMicroUsd,
       consumedMicroUsd,
@@ -1520,12 +1855,11 @@ export const getOwnerDiscoveryStatus = query({
         ...t2FallbackEnvelope('phase_g_disabled'),
       }
     }
-    const identity = await ctx.auth.getUserIdentity()
-    if (!identity) throw new Error('Unauthorized')
+    const tokenIdentifier = await requireLearnV2QueryAccess(ctx)
 
     const rows = await ctx.db
       .query('phaseGSearchReservations')
-      .withIndex('by_userId', q => q.eq('userId', identity.tokenIdentifier))
+      .withIndex('by_userId', q => q.eq('userId', tokenIdentifier))
       .order('desc')
       .take(16)
 

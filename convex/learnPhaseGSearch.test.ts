@@ -4,14 +4,18 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
+import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { LEARN_PHASE_G_COLLECTIONS } from '../shared/learn-phase-g-capabilities'
 import {
   drainPhaseGReservationsForAccountDeletion,
   PHASE_G_DELETED_OWNER,
   PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
   PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+  PHASE_G_PAID_OWNER_DAILY_LIMIT,
+  PHASE_G_PAID_VOID_LIFETIME_LIMIT,
   PHASE_G_RESERVATION_TTL_MS,
   projectPhaseGReservationForOwnerExport,
+  utcMonthStartMs,
 } from './learnPhaseGSearch'
 
 const phaseGFlags = vi.hoisted(() => ({
@@ -41,6 +45,10 @@ vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
 })
 
 const modules = import.meta.glob('./**/*.ts')
+function _createTestConvex() {
+  return convexTest(schema, modules)
+}
+type TestConvex = ReturnType<typeof _createTestConvex>
 
 const reserveAndSealDispatchPermitRef = internal.learnPhaseGSearch.reserveAndSealDispatchPermit
 const markPermitDispatchedRef = internal.learnPhaseGSearch.markPermitDispatched
@@ -60,12 +68,88 @@ function hexHash(seed: string): string {
   return `sha256:${repeated}`
 }
 
+async function seedEntitledOwnerAndVoid(
+  t: TestConvex,
+  identity: { tokenIdentifier: string, name: string },
+  options: {
+    entitled?: boolean
+    sourcePolicy?: 'folder_only' | 'folder_plus_web' | 'web_only'
+    voidStatus?: 'sourcing' | 'archived'
+    blueprintStatus?: 'draft' | 'source_review' | 'accepted'
+    now?: number
+  } = {},
+) {
+  const now = options.now ?? Date.UTC(2026, 11, 5, 12, 0, 0)
+  return await t.run(async (ctx) => {
+    const existingUser = await ctx.db
+      .query('users')
+      .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', identity.tokenIdentifier))
+      .unique()
+    const userDocId = existingUser
+      ? existingUser._id
+      : await ctx.db.insert('users', {
+          tokenIdentifier: identity.tokenIdentifier,
+          name: identity.name,
+          ...(options.entitled !== false
+            ? { learnV2Entitlement: { enabled: true, updatedAt: now } }
+            : {}),
+        })
+    const folderId = await ctx.db.insert('folders', {
+      userId: identity.tokenIdentifier,
+      name: `${identity.name} Folder`,
+      documentCount: 0,
+    })
+    const learningVoidId = await ctx.db.insert('learningVoids', {
+      userId: identity.tokenIdentifier,
+      folderId,
+      title: `${identity.name} Void`,
+      status: options.voidStatus ?? 'sourcing',
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    })
+    const blueprintId = await ctx.db.insert('learnBlueprints', {
+      userId: identity.tokenIdentifier,
+      learningVoidId,
+      revision: 1,
+      createdAt: now,
+    })
+    const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+      userId: identity.tokenIdentifier,
+      blueprintId,
+      learningVoidId,
+      revision: 1,
+      recordRevision: 1,
+      status: options.blueprintStatus ?? 'source_review',
+      sourcePolicy: options.sourcePolicy ?? 'folder_plus_web',
+      createdAt: now,
+      updatedAt: now,
+    })
+    return {
+      userDocId,
+      folderId,
+      learningVoidId,
+      blueprintId,
+      blueprintRevisionId,
+      scope: {
+        learningVoidId,
+        blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+      },
+    }
+  })
+}
+
 beforeEach(() => {
   phaseGFlags.enabled = true
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-phase-g-export-secret')
 })
 
 afterEach(() => {
   phaseGFlags.enabled = true
+  vi.unstubAllEnvs()
 })
 
 describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0014)', () => {
@@ -74,10 +158,12 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     phaseGFlags.enabled = false
 
     const t = convexTest(schema, modules)
+    const { scope } = await seedEntitledOwnerAndVoid(t, OWNER_A)
     const owner = t.withIdentity(OWNER_A)
 
     const reserved = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scope,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('1111'),
       requestFingerprint: hexHash('2222'),
@@ -106,8 +192,17 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       allowLabelledT2Teaching: true,
     })
 
-    const expiry = await t.mutation(expireUndispatchedReservationsRef, {})
-    expect(expiry).toEqual({ released: 0, hasMore: false })
+    // Scheduled expiry cron short-circuits with literally 0 DB queries and 0 reads when capability is off.
+    const expiryWithCost = await t.mutation(async (ctx) => {
+      const result = await ctx.runMutation(expireUndispatchedReservationsRef, {})
+      const metrics = await ctx.meta.getTransactionMetrics()
+      return { result, queries: metrics.databaseQueries.used, rows: metrics.documentsRead.used }
+    })
+    expect(expiryWithCost).toEqual({
+      result: { released: 0, hasMore: false },
+      queries: 0,
+      rows: 0,
+    })
 
     // Zero documents inserted across all 4 Phase G tables!
     const counts = await t.run(async ctx => ({
@@ -122,6 +217,8 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
   test('concurrent requests competing for the last 4,000 micro-USD admit at most ONE and preserve T2 fallback', async () => {
     const t = convexTest(schema, modules)
     const now = Date.UTC(2026, 11, 5, 12, 0, 0)
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
+    const { scope: scopeB } = await seedEntitledOwnerAndVoid(t, OWNER_B, { now })
 
     // Pre-fill 2026-12 so exactly 4,000 micro-USD remains under the $25.00 ceiling.
     await t.run(async (ctx) => {
@@ -142,6 +239,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     const [first, second] = await Promise.all([
       t.mutation(reserveAndSealDispatchPermitRef, {
         tokenIdentifier: OWNER_A.tokenIdentifier,
+        ...scopeA,
         provider: 'web_exa_lite',
         idempotencyKeyHash: hexHash('aaaa1'),
         requestFingerprint: hexHash('bbbb1'),
@@ -150,6 +248,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       }),
       t.mutation(reserveAndSealDispatchPermitRef, {
         tokenIdentifier: OWNER_B.tokenIdentifier,
+        ...scopeB,
         provider: 'web_exa_lite',
         idempotencyKeyHash: hexHash('aaaa2'),
         requestFingerprint: hexHash('bbbb2'),
@@ -183,9 +282,11 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
   test('seals single-use dispatch permits, handles lost dispatch ack, and keeps duplicate settlement strictly idempotent', async () => {
     const t = convexTest(schema, modules)
     const now = Date.UTC(2026, 11, 6, 10, 0, 0)
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
 
     const admitted = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('d001'),
       requestFingerprint: hexHash('f001'),
@@ -281,6 +382,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     // Also test lost dispatch ack: settle directly from `permit_sealed` using valid permitToken.
     const lostAck = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('d002'),
       requestFingerprint: hexHash('f002'),
@@ -304,10 +406,13 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
   test('definitive_no_charge releases hold while ambiguous_timeout and malformed_reply retain full 4,000 micro-USD hold', async () => {
     const t = convexTest(schema, modules)
     const now = Date.UTC(2026, 11, 7, 10, 0, 0)
+    const { scope: scopeA1 } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
+    const { scope: scopeA2 } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
 
     // 1. Definitive no-charge releases hold back to 0.
     const noCharge = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA1,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('1001'),
       requestFingerprint: hexHash('2001'),
@@ -335,6 +440,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     // 2. Ambiguous timeout retains full 4,000 micro-USD hold.
     const timeoutRes = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA1,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('1002'),
       requestFingerprint: hexHash('2002'),
@@ -368,6 +474,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     // 3. Empty/malformed reply also retains full 4,000 micro-USD hold.
     const malformedRes = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA2,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('1003'),
       requestFingerprint: hexHash('2003'),
@@ -449,9 +556,12 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
   test('expiry and cancellation release ONLY undispatched reservations', async () => {
     const t = convexTest(schema, modules)
     const now = Date.UTC(2026, 11, 8, 10, 0, 0)
+    const { scope: scopeA1 } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
+    const { scope: scopeA2 } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
 
     const cancelledRes = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA1,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('5001'),
       requestFingerprint: hexHash('6001'),
@@ -461,6 +571,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
 
     const expiredRes = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA1,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('5002'),
       requestFingerprint: hexHash('6002'),
@@ -470,6 +581,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
 
     const dispatchedRes = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA2,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('5003'),
       requestFingerprint: hexHash('6003'),
@@ -518,10 +630,13 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     const windowStartsAt = Date.UTC(2026, 10, 15, 0, 0, 0) // 2026-11-15
     const windowEndsAt = Date.UTC(2026, 11, 15, 0, 0, 0) // 2026-12-15
     const windowKey = '2026-11-15_2026-12-15'
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now: novTime })
+    const { scope: scopeB } = await seedEntitledOwnerAndVoid(t, OWNER_B, { now: novTime })
 
     // Create an ambiguous hold in November on a provider window spanning into December.
     const novRes = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
       provider: 'web_exa_lite',
       providerWindowKey: windowKey,
       providerWindowStartsAt: windowStartsAt,
@@ -567,6 +682,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
 
     const decBlocked = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_B.tokenIdentifier,
+      ...scopeB,
       provider: 'web_exa_lite',
       providerWindowKey: windowKey,
       providerWindowStartsAt: windowStartsAt,
@@ -621,9 +737,11 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
   test('zero-dollar routes record payload-free counters without charging $25 ceiling and fail closed when ledger is paused', async () => {
     const t = convexTest(schema, modules)
     const now = Date.UTC(2026, 11, 8, 12, 0, 0)
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
 
     const wikiAdmitted = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
       provider: 'open_database_wikimedia',
       idempotencyKeyHash: hexHash('a101'),
       requestFingerprint: hexHash('a102'),
@@ -670,6 +788,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     for (const provider of ['curated_oer_catalog', 'open_database_wikimedia', 'open_database_crossref', 'web_exa_lite'] as const) {
       const denied = await t.mutation(reserveAndSealDispatchPermitRef, {
         tokenIdentifier: OWNER_A.tokenIdentifier,
+        ...scopeA,
         provider,
         idempotencyKeyHash: hexHash(`b${provider.length}`),
         requestFingerprint: hexHash(`c${provider.length}`),
@@ -688,11 +807,12 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
   test('account deletion releases unused holds, strips owner link & fingerprints from unresolved holds, preserves aggregate hold, and owner export excludes provider/account details', async () => {
     const t = convexTest(schema, modules)
     const now = Date.UTC(2026, 11, 9, 10, 0, 0)
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
 
     // Unused reservation (should be released + deleted on account deletion)
     const unused = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
-      voidScopeKey: hexHash('abcd'),
+      ...scopeA,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('e101'),
       requestFingerprint: hexHash('e102'),
@@ -703,7 +823,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     // Unresolved ambiguous billing hold (must survive anonymized with aggregate dollar hold intact!)
     const unresolved = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
-      voidScopeKey: hexHash('dcba'),
+      ...scopeA,
       provider: 'web_exa_lite',
       providerAccountKey: 'exa-prod-acct-7',
       idempotencyKeyHash: hexHash('f101'),
@@ -802,16 +922,35 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     expect(reconciled).toMatchObject({ kind: 'reconciled', status: 'settled_charged', settledMicroUsd: 4_000 })
   })
 
-  test('fails closed with labelled T2 fallback when ledger integrity is corrupted and verifies Phase G schema tables', async () => {
+  test('fails closed with labelled T2 fallback when ledger integrity is corrupted and verifies Phase G schema tables and wired indexes', async () => {
     const t = convexTest(schema, modules)
     const now = Date.UTC(2026, 11, 9, 14, 0, 0)
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
 
-    // Verify every table in LEARN_PHASE_G_COLLECTIONS exists in schema with zero v.any().
+    // Verify every table in LEARN_PHASE_G_COLLECTIONS exists in schema with zero v.any() and only live-wired indexes.
     for (const table of LEARN_PHASE_G_COLLECTIONS) {
       const def = schema.tables[table]
       expect(def, table).toBeDefined()
       expect(JSON.stringify(def.validator)).not.toContain('"kind":"any"')
     }
+    expect(schema.tables.phaseGSearchBudgetPeriods[' indexes']().map(i => i.indexDescriptor).sort()).toEqual([
+      'by_ledgerStatus_and_productMonthKey',
+      'by_productMonthKey',
+    ])
+    expect(schema.tables.phaseGSearchProviderWindows[' indexes']().map(i => i.indexDescriptor).sort()).toEqual([
+      'by_provider_and_providerAccountKey_and_providerWindowKey',
+    ])
+    expect(schema.tables.phaseGSearchReservations[' indexes']().map(i => i.indexDescriptor).sort()).toEqual([
+      'by_reconciliationRequired_and_providerWindowEndsAt',
+      'by_status_and_dispatchState_and_expiresAt',
+      'by_userId',
+      'by_userId_and_idempotencyKeyHash',
+      'by_userId_and_provider_and_productDayKey',
+      'by_userId_and_voidScopeKey_and_provider',
+    ])
+    expect(schema.tables.phaseGSearchLaneCounters[' indexes']().map(i => i.indexDescriptor).sort()).toEqual([
+      'by_productMonthKey_and_lane',
+    ])
 
     // Seed a corrupted budget period where reserved + consumed > ceiling.
     await t.run(async (ctx) => {
@@ -831,6 +970,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
 
     const denied = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('cc01'),
       requestFingerprint: hexHash('cc02'),
@@ -847,14 +987,17 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     })
   })
 
-  test('enforces cross-boundary permit staleness, persistent cross-month kill switch, $0 timeout non-saturation, provider_charge_exceeded pause, and rollback-safe settlement', async () => {
+  test('enforces cross-boundary permit staleness, persistent cross-month kill switch & diagnostics, $0 timeout non-saturation, provider_charge_exceeded pause, and rollback-safe settlement', async () => {
     const t = convexTest(schema, modules)
     const novEnd = Date.UTC(2026, 10, 30, 23, 59, 50) // 2026-11-30T23:59:50Z
     const decStart = Date.UTC(2026, 11, 1, 0, 0, 10) // 2026-12-01T00:00:10Z
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now: novEnd })
+    const { scope: scopeB } = await seedEntitledOwnerAndVoid(t, OWNER_B, { now: novEnd })
 
     // 1. Undispatched permit sealed in November cannot dispatch after UTC month rollover into December.
     const lateNovPermit = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('dd01'),
       requestFingerprint: hexHash('dd02'),
@@ -878,6 +1021,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     // 2. Zero-dollar Wikimedia timeout closes without setting reconciliationRequired (cannot saturate paid carryover).
     const wikiRes = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
       provider: 'open_database_wikimedia',
       idempotencyKeyHash: hexHash('ee01'),
       requestFingerprint: hexHash('ee02'),
@@ -903,6 +1047,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     // 3. provider_charge_exceeded pauses providerWindow to review_required AND remains settleable/reconcilable during rollback.
     const driftRes = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
       provider: 'web_exa_lite',
       idempotencyKeyHash: hexHash('ff01'),
       requestFingerprint: hexHash('ff02'),
@@ -954,6 +1099,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     })
     const janAttempt = await t.mutation(reserveAndSealDispatchPermitRef, {
       tokenIdentifier: OWNER_B.tokenIdentifier,
+      ...scopeB,
       provider: 'open_database_wikimedia',
       idempotencyKeyHash: hexHash('1a01'),
       requestFingerprint: hexHash('1a02'),
@@ -965,5 +1111,397 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       reason: 'kill_switch_active',
       allowLabelledT2Teaching: true,
     })
+
+    // #822 Stage A hygiene: getBudgetLedgerStatus consults hasActiveKillSwitch across UTC month rollovers!
+    const janLedgerStatus = await t.query(getBudgetLedgerStatusRef, { productMonthKey: '2027-01' }) as Record<string, unknown>
+    expect(janLedgerStatus).toMatchObject({
+      enabled: true,
+      productMonthKey: '2027-01',
+      ledgerStatus: 'kill_switched',
+    })
+  })
+
+  test('reconcileAmbiguousHold enforces forward-only cross-month billedProductMonthKey attribution and exact boundary equality (#822)', async () => {
+    const t = convexTest(schema, modules)
+    const novTime = Date.UTC(2026, 10, 25, 12, 0, 0) // 2026-11-25
+    const { scope: scopeA1 } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now: novTime })
+    const { scope: scopeA2 } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now: novTime })
+
+    // 1. Spanning provider window: 2026-10-15 -> 2026-12-15 (overlaps Oct, Nov, Dec; does NOT overlap Jan)
+    const spanStart = Date.UTC(2026, 9, 15, 0, 0, 0)
+    const spanEnd = Date.UTC(2026, 11, 15, 0, 0, 0)
+    const spanRes = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA1,
+      provider: 'web_exa_lite',
+      providerWindowKey: 'span-oct-dec',
+      providerWindowStartsAt: spanStart,
+      providerWindowEndsAt: spanEnd,
+      idempotencyKeyHash: hexHash('b101'),
+      requestFingerprint: hexHash('b102'),
+      queryDigest: hexHash('b103'),
+      nowMs: novTime,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: spanRes.reservationId,
+      permitToken: spanRes.permitToken,
+      expectedRevision: spanRes.revision,
+      nowMs: novTime + 100,
+    })
+    await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: spanRes.reservationId,
+      permitToken: spanRes.permitToken,
+      settlementIdempotencyKey: 'span-timeout',
+      outcome: 'ambiguous_timeout',
+      nowMs: novTime + 200,
+    })
+
+    // Negative: backward attribution (billedMonthKey < reservation.productMonthKey) MUST be rejected
+    // even when providerWindowStartsAt falls in 2026-10!
+    await expect(t.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: spanRes.reservationId,
+      reconciliationIdempotencyKey: 'backwards-month-reject',
+      provider: 'web_exa_lite',
+      providerWindowKey: 'span-oct-dec',
+      productMonthKey: '2026-11',
+      billedProductMonthKey: '2026-10',
+      confirmedChargeMicroUsd: 4_000,
+      evidenceSource: 'exa_invoice',
+      nowMs: novTime + 300,
+    })).rejects.toThrow(/cannot precede reservation product month/u)
+
+    // Negative: out-of-window future month (2027-01 when window ends 2026-12-15) MUST be rejected!
+    await expect(t.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: spanRes.reservationId,
+      reconciliationIdempotencyKey: 'out-of-window-reject',
+      provider: 'web_exa_lite',
+      providerWindowKey: 'span-oct-dec',
+      productMonthKey: '2026-11',
+      billedProductMonthKey: '2027-01',
+      confirmedChargeMicroUsd: 4_000,
+      evidenceSource: 'exa_invoice',
+      nowMs: novTime + 400,
+    })).rejects.toThrow(/does not overlap pinned provider accounting window/u)
+
+    // Positive: valid forward overlapping month (2026-12) debits 2026-12 consumedMicroUsd and releases 2026-11 reservedMicroUsd!
+    const forwardOk = await t.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: spanRes.reservationId,
+      reconciliationIdempotencyKey: 'forward-month-ok',
+      provider: 'web_exa_lite',
+      providerWindowKey: 'span-oct-dec',
+      productMonthKey: '2026-11',
+      billedProductMonthKey: '2026-12',
+      confirmedChargeMicroUsd: 4_000,
+      evidenceSource: 'exa_invoice',
+      nowMs: novTime + 500,
+    }) as Record<string, unknown>
+    expect(forwardOk).toMatchObject({
+      kind: 'reconciled',
+      status: 'settled_charged',
+      billedProductMonthKey: '2026-12',
+      settledMicroUsd: 4_000,
+    })
+
+    const [novStatus, decStatus] = await Promise.all([
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-11' }),
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-12' }),
+    ])
+    expect(novStatus).toMatchObject({ reservedMicroUsd: 0, consumedMicroUsd: 0, unresolvedHoldCount: 0 })
+    expect(decStatus).toMatchObject({ reservedMicroUsd: 0, consumedMicroUsd: 4_000 })
+
+    // 2. Exact boundary equality: providerWindowEndsAt === utcMonthStartMs('2026-12') MUST be accepted for 2026-12!
+    const exactBoundaryEnd = utcMonthStartMs('2026-12')
+    const boundaryRes = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA2,
+      provider: 'web_exa_lite',
+      providerWindowKey: 'exact-nov-boundary',
+      providerWindowStartsAt: utcMonthStartMs('2026-11'),
+      providerWindowEndsAt: exactBoundaryEnd,
+      idempotencyKeyHash: hexHash('b201'),
+      requestFingerprint: hexHash('b202'),
+      queryDigest: hexHash('b203'),
+      nowMs: novTime + 600,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: boundaryRes.reservationId,
+      permitToken: boundaryRes.permitToken,
+      expectedRevision: boundaryRes.revision,
+      nowMs: novTime + 700,
+    })
+    await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: boundaryRes.reservationId,
+      permitToken: boundaryRes.permitToken,
+      settlementIdempotencyKey: 'boundary-timeout',
+      outcome: 'ambiguous_timeout',
+      nowMs: novTime + 800,
+    })
+
+    const boundaryReconciled = await t.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: boundaryRes.reservationId,
+      reconciliationIdempotencyKey: 'boundary-ok',
+      provider: 'web_exa_lite',
+      providerWindowKey: 'exact-nov-boundary',
+      productMonthKey: '2026-11',
+      billedProductMonthKey: '2026-12',
+      confirmedChargeMicroUsd: 4_000,
+      evidenceSource: 'exa_boundary_invoice',
+      nowMs: novTime + 900,
+    }) as Record<string, unknown>
+    expect(boundaryReconciled).toMatchObject({
+      kind: 'reconciled',
+      status: 'settled_charged',
+      billedProductMonthKey: '2026-12',
+      settledMicroUsd: 4_000,
+    })
+  })
+
+  test('enforces live access, entitlement, tombstone, folder_only, test_open, pre-dispatch re-validation, and per-owner / per-Void paid fair-use limits (#822)', async () => {
+    const t = convexTest(schema, modules)
+    const day1 = Date.UTC(2026, 11, 9, 10, 0, 0)
+    const day2 = Date.UTC(2026, 11, 10, 10, 0, 0)
+
+    // 1. getOwnerDiscoveryStatus enforces requireLearnV2QueryAccess when enabled
+    await expect(t.query(getOwnerDiscoveryStatusRef, {})).rejects.toThrow('Learn V2 access denied')
+    const unentitledIdentity = { tokenIdentifier: 'https://auth.example.com|unentitled-g', name: 'Unentitled' }
+    const { scope: unentitledScope } = await seedEntitledOwnerAndVoid(t, unentitledIdentity, { entitled: false, now: day1 })
+    await expect(t.withIdentity(unentitledIdentity).query(getOwnerDiscoveryStatusRef, {})).rejects.toThrow('Learn V2 access denied')
+    await expect(t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: unentitledIdentity.tokenIdentifier,
+      ...unentitledScope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('u101'),
+      requestFingerprint: hexHash('u102'),
+      queryDigest: hexHash('u103'),
+      nowMs: day1,
+    })).rejects.toThrow('Learn V2 access denied')
+
+    // 2. folder_only Blueprint blocks discovery admission
+    const { scope: folderOnlyScope } = await seedEntitledOwnerAndVoid(t, OWNER_A, { sourcePolicy: 'folder_only', now: day1 })
+    await expect(t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...folderOnlyScope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('fo01'),
+      requestFingerprint: hexHash('fo02'),
+      queryDigest: hexHash('fo03'),
+      nowMs: day1,
+    })).rejects.toThrow('Web research is disabled by this source policy')
+
+    // 3. Per-Void lifetime limit (2) and per-owner daily limit (4) on paid Exa Lite calls
+    const void1 = await seedEntitledOwnerAndVoid(t, OWNER_A, { now: day1 })
+    const void2 = await seedEntitledOwnerAndVoid(t, OWNER_A, { now: day1 })
+    const void3 = await seedEntitledOwnerAndVoid(t, OWNER_A, { now: day1 })
+
+    // Void 1: 2 paid calls admitted; 3rd denied with void_fair_use_limit_reached
+    for (let i = 1; i <= PHASE_G_PAID_VOID_LIFETIME_LIMIT; i++) {
+      const admitted = await t.mutation(reserveAndSealDispatchPermitRef, {
+        tokenIdentifier: OWNER_A.tokenIdentifier,
+        ...void1.scope,
+        provider: 'web_exa_lite',
+        idempotencyKeyHash: hexHash(`v10${i}`),
+        requestFingerprint: hexHash(`v11${i}`),
+        queryDigest: hexHash(`v12${i}`),
+        nowMs: day1 + i * 10,
+      }) as Record<string, unknown>
+      expect(admitted.kind).toBe('admitted')
+    }
+    const void1Third = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...void1.scope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('v103'),
+      requestFingerprint: hexHash('v113'),
+      queryDigest: hexHash('v123'),
+      nowMs: day1 + 100,
+    }) as Record<string, unknown>
+    expect(void1Third).toMatchObject({
+      kind: 'denied',
+      reason: 'void_fair_use_limit_reached',
+      allowLabelledT2Teaching: true,
+    })
+
+    // Void 2: 2 more paid calls admitted (brings owner total on day1 to 4 = PHASE_G_PAID_OWNER_DAILY_LIMIT)
+    for (let i = 1; i <= 2; i++) {
+      const admitted = await t.mutation(reserveAndSealDispatchPermitRef, {
+        tokenIdentifier: OWNER_A.tokenIdentifier,
+        ...void2.scope,
+        provider: 'web_exa_lite',
+        idempotencyKeyHash: hexHash(`v20${i}`),
+        requestFingerprint: hexHash(`v21${i}`),
+        queryDigest: hexHash(`v22${i}`),
+        nowMs: day1 + 200 + i * 10,
+      }) as Record<string, unknown>
+      expect(admitted.kind).toBe('admitted')
+    }
+
+    // Void 3 on day1: 5th owner paid call denied with owner_fair_use_limit_reached!
+    expect(PHASE_G_PAID_OWNER_DAILY_LIMIT).toBe(4)
+    const ownerFifth = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...void3.scope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('v301'),
+      requestFingerprint: hexHash('v311'),
+      queryDigest: hexHash('v321'),
+      nowMs: day1 + 300,
+    }) as Record<string, unknown>
+    expect(ownerFifth).toMatchObject({
+      kind: 'denied',
+      reason: 'owner_fair_use_limit_reached',
+      allowLabelledT2Teaching: true,
+    })
+
+    // Zero-dollar Wikimedia route is NOT blocked by the paid Exa Lite fair-use limit!
+    const wikiStillOk = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...void3.scope,
+      provider: 'open_database_wikimedia',
+      idempotencyKeyHash: hexHash('w301'),
+      requestFingerprint: hexHash('w311'),
+      queryDigest: hexHash('w321'),
+      nowMs: day1 + 310,
+    }) as Record<string, unknown>
+    expect(wikiStillOk.kind).toBe('admitted')
+
+    // Next UTC day resets per-owner daily limit on Void 3!
+    const nextDayAdmitted = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...void3.scope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('v302'),
+      requestFingerprint: hexHash('v312'),
+      queryDigest: hexHash('v322'),
+      nowMs: day2,
+    }) as { kind: string, reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    expect(nextDayAdmitted.kind).toBe('admitted')
+
+    // 4. Pre-dispatch re-check: if Blueprint switches to folder_only before dispatch,
+    // markPermitDispatched denies AND releases the undispatched hold cleanly!
+    await t.run(async ctx => ctx.db.patch(void3.blueprintRevisionId, { sourcePolicy: 'folder_only' }))
+    const blockedDispatch = await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: nextDayAdmitted.reservationId,
+      permitToken: nextDayAdmitted.permitToken,
+      expectedRevision: nextDayAdmitted.revision,
+      nowMs: day2 + 100,
+    }) as Record<string, unknown>
+    expect(blockedDispatch).toMatchObject({
+      kind: 'denied',
+      reason: 'scope_changed_before_dispatch',
+      allowLabelledT2Teaching: false,
+    })
+    const releasedDoc = await t.run(ctx => ctx.db.get(nextDayAdmitted.reservationId))
+    expect(releasedDoc).toMatchObject({ status: 'released_undispatched', heldMicroUsd: 0 })
+
+    // 5. Account deletion tombstone blocks admission AND getOwnerDiscoveryStatus!
+    await t.run(async (ctx) => {
+      await ctx.db.insert('accountDeletionJobs', {
+        userId: OWNER_A.tokenIdentifier,
+        status: 'active',
+        phase: 'documents',
+        startedAt: day2 + 200,
+        updatedAt: day2 + 200,
+      })
+    })
+    await expect(t.withIdentity(OWNER_A).query(getOwnerDiscoveryStatusRef, {})).rejects.toThrow('Learn V2 access denied')
+    await expect(t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...void2.scope,
+      provider: 'open_database_wikimedia',
+      idempotencyKeyHash: hexHash('t901'),
+      requestFingerprint: hexHash('t902'),
+      queryDigest: hexHash('t903'),
+      nowMs: day2 + 300,
+    })).rejects.toThrow('Account deletion is in progress')
+  })
+
+  test('owner personal export preserves 0-read off-parity and exports redacted Phase G reservations when enabled (#822)', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 9, 15, 0, 0)
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
+    const { scope: scopeB } = await seedEntitledOwnerAndVoid(t, OWNER_B, { now })
+
+    const ownerA = t.withIdentity(OWNER_A)
+    const ownerB = t.withIdentity(OWNER_B)
+
+    // 1. Before any Phase G records exist (hasPhaseGSearchRecords unset), getExportMetadata emits NO phaseGCollections key!
+    const metaBefore = await ownerA.query(api.dataExport.getExportMetadata, {})
+    expect(metaBefore).not.toHaveProperty('phaseGCollections')
+
+    // Seed Phase G reservations for both OWNER_A and OWNER_B.
+    await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-secret-account-alpha',
+      idempotencyKeyHash: hexHash('ea01'),
+      requestFingerprint: hexHash('ea02'),
+      queryDigest: hexHash('ea03'),
+      nowMs: now,
+    })
+    await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_B.tokenIdentifier,
+      ...scopeB,
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-secret-account-beta',
+      idempotencyKeyHash: hexHash('eb01'),
+      requestFingerprint: hexHash('eb02'),
+      queryDigest: hexHash('eb03'),
+      nowMs: now + 10,
+    })
+
+    // 2. When HAS_PHASE_G_CAPABILITIES === false, getExportMetadata STILL omits phaseGCollections (strict off-parity)!
+    phaseGFlags.enabled = false
+    const metaOff = await ownerA.query(api.dataExport.getExportMetadata, {})
+    expect(metaOff).not.toHaveProperty('phaseGCollections')
+
+    // 3. When HAS_PHASE_G_CAPABILITIES === true && user.hasPhaseGSearchRecords === true,
+    // getExportMetadata exposes phaseGCollections and getUserDataPage exports ONLY redacted owner rows!
+    phaseGFlags.enabled = true
+    const metaEnabled = await ownerA.query(api.dataExport.getExportMetadata, {})
+    expect(metaEnabled.phaseGCollections).toEqual(['phaseGSearchReservations'])
+
+    const authIdA = await authorizeExport(ownerA)
+    const pageA = await ownerA.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGSearchReservations',
+      authorizationId: authIdA,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(pageA.isDone).toBe(true)
+    expect(pageA.page).toHaveLength(1)
+
+    const serialized = JSON.stringify(pageA.page)
+    expect(serialized).not.toContain('web_exa_lite')
+    expect(serialized).not.toContain('exa-secret-account-alpha')
+    expect(serialized).not.toContain('exa-secret-account-beta')
+    expect(serialized).not.toContain('permitNonceHash')
+    expect(serialized).not.toContain('idempotencyKeyHash')
+    expect(serialized).not.toContain('requestFingerprint')
+    expect(serialized).not.toContain('queryDigest')
+    expect(serialized).not.toContain('maxChargeMicroUsd')
+    expect(serialized).not.toContain('budgetPeriodId')
+    expect(serialized).not.toContain('providerWindowId')
+    expect(Object.keys(pageA.page[0]!).sort()).toEqual([
+      '_creationTime',
+      '_id',
+      'createdAt',
+      'reconciliationRequired',
+      'status',
+      'updatedAt',
+    ])
+
+    // Foreign owner cannot reuse OWNER_A's export authorization
+    await expect(ownerB.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGSearchReservations',
+      authorizationId: authIdA,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })).rejects.toThrow('Export authorization unavailable')
   })
 })

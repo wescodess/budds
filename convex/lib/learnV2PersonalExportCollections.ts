@@ -56,6 +56,10 @@ export const PHASE_E_EXPORT_FLAGS = {
   learnConcepts: 'hasConceptRecords',
 } as const satisfies Record<typeof LEARN_PHASE_E_COLLECTIONS[number], keyof Doc<'users'>>
 
+export const PHASE_G_EXPORT_FLAGS = {
+  phaseGSearchReservations: 'hasPhaseGSearchRecords',
+} as const satisfies Record<'phaseGSearchReservations', keyof Doc<'users'>>
+
 export async function setPilotExportFlag(ctx: Pick<MutationCtx, 'db'>, userId: string, collection: keyof typeof PILOT_EXPORT_FLAGS, present: true | undefined) {
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
   const field = PILOT_EXPORT_FLAGS[collection]
@@ -231,6 +235,7 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   learnConceptCapabilities: 'metadata',
   learnConceptRevisions: 'metadata',
   learnConcepts: 'metadata',
+  phaseGSearchReservations: 'metadata',
 } as const satisfies Record<RegisteredCollection, ContentKind> & Record<string, ContentKind>
 
 export type PersonalExportCollection = keyof typeof PERSONAL_EXPORT_COLLECTION_POLICY

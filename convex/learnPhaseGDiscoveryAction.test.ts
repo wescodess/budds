@@ -1,0 +1,579 @@
+/// <reference types="vite/client" />
+import { convexTest } from 'convex-test'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { internal } from './_generated/api'
+import type { ActionCtx } from './_generated/server'
+import schema from './schema'
+import { orchestratePhaseGDiscovery } from './learnPhaseGDiscoveryAction'
+import { PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD } from './learnPhaseGSearch'
+import type { FetchLike } from '../server/utils/learn-phase-g-adapters'
+import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import { LEARN_V2_FETCH_POLICY_VERSION, LEARN_V2_RIGHTS_POLICY_VERSION, SafeFetchError, type SafeFetchResult } from '../server/utils/learn-v2-safe-fetch'
+
+const phaseGFlags = vi.hoisted(() => ({
+  enabled: true,
+  actualHasPhaseG: false,
+}))
+
+vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  phaseGFlags.actualHasPhaseG = actual.HAS_PHASE_G_CAPABILITIES
+  return {
+    ...actual,
+    get HAS_PHASE_G_CAPABILITIES() {
+      return phaseGFlags.enabled
+    },
+    get LEARN_PHASE_G_CAPABILITIES() {
+      return {
+        discoveryWaterfall: phaseGFlags.enabled,
+        curatedOerCatalog: phaseGFlags.enabled,
+        openDatabaseWikimedia: phaseGFlags.enabled,
+        openDatabaseCrossref: phaseGFlags.enabled,
+        paidOverflowExaLite: phaseGFlags.enabled,
+        sharedReservationLedger: phaseGFlags.enabled,
+      }
+    },
+  }
+})
+
+const modules = import.meta.glob('./**/*.ts')
+function _createTestConvex() {
+  return convexTest(schema, modules)
+}
+type TestConvex = ReturnType<typeof _createTestConvex>
+
+const OWNER = { tokenIdentifier: 'https://auth.example.com|phase-g-action-owner', name: 'Action Owner' }
+
+function makeSafeFetchSuccess(url: string, rightsStatus: 'permitted' | 'unknown' | 'prohibited' = 'permitted'): SafeFetchResult {
+  return {
+    finalUrl: url,
+    publicLocator: url,
+    contentHash: `hash-${url.length}-${rightsStatus}`,
+    contentType: 'text/html',
+    wireBytes: 256,
+    decodedBytes: 256,
+    excerpt: rightsStatus === 'permitted' ? `Verified publisher excerpt for ${url}` : undefined,
+    trustClassification: 'untrusted_source_data',
+    rights: {
+      status: rightsStatus,
+      provenance: rightsStatus === 'permitted' ? 'html_license' : rightsStatus === 'prohibited' ? 'noarchive' : 'none',
+      policyVersion: LEARN_V2_RIGHTS_POLICY_VERSION,
+    },
+    fetchPolicyVersion: LEARN_V2_FETCH_POLICY_VERSION,
+  }
+}
+
+async function seedEntitledScope(
+  t: TestConvex,
+  options: {
+    entitled?: boolean
+    sourcePolicy?: 'folder_only' | 'folder_plus_web' | 'web_only'
+    withAcceptedUrls?: string[]
+    withOpenTest?: boolean
+    withDeletionTombstone?: boolean
+  } = {},
+) {
+  const now = Date.UTC(2026, 11, 9, 12, 0, 0)
+  return await t.run(async (ctx) => {
+    const userId = await ctx.db.insert('users', {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      name: OWNER.name,
+      ...(options.entitled !== false
+        ? { learnV2Entitlement: { enabled: true, updatedAt: now } }
+        : {}),
+    })
+    const folderId = await ctx.db.insert('folders', {
+      userId: OWNER.tokenIdentifier,
+      name: 'Discovery Folder',
+      documentCount: 0,
+    })
+    const learningVoidId = await ctx.db.insert('learningVoids', {
+      userId: OWNER.tokenIdentifier,
+      folderId,
+      title: 'Discovery Void',
+      status: 'sourcing',
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    })
+    const blueprintId = await ctx.db.insert('learnBlueprints', {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId,
+      revision: 1,
+      createdAt: now,
+    })
+    const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+      userId: OWNER.tokenIdentifier,
+      blueprintId,
+      learningVoidId,
+      revision: 1,
+      recordRevision: 1,
+      status: 'source_review',
+      sourcePolicy: options.sourcePolicy ?? 'folder_plus_web',
+      createdAt: now,
+      updatedAt: now,
+    })
+
+    for (let index = 0; index < (options.withAcceptedUrls?.length ?? 0); index++) {
+      const url = options.withAcceptedUrls![index]!
+      const identityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId,
+        origin: 'user_url',
+        externalKey: `accepted:${index}`,
+        publicLocator: url,
+      })
+      await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER.tokenIdentifier,
+        sourceIdentityId: identityId,
+        learningVoidId,
+        blueprintRevisionId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        publicLocator: url,
+        contentHash: `accepted-hash-${index}`,
+        contentType: 'text/html',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        createdAt: now,
+      })
+    }
+
+    if (options.withOpenTest) {
+      const seeded = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
+      await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, { phase: 'test_open' })
+    }
+
+    if (options.withDeletionTombstone) {
+      await ctx.db.insert('accountDeletionJobs', {
+        userId: OWNER.tokenIdentifier,
+        status: 'active',
+        phase: 'documents',
+        startedAt: now,
+        updatedAt: now,
+      })
+    }
+
+    return { userId, folderId, learningVoidId, blueprintRevisionId, now }
+  })
+}
+
+function makeActionCtx(t: TestConvex, authenticated = true): Pick<ActionCtx, 'auth' | 'runQuery' | 'runMutation'> {
+  const client = authenticated ? t.withIdentity(OWNER) : t
+  return {
+    auth: {
+      getUserIdentity: async () => authenticated ? { ...OWNER, subject: 'phase-g-action-owner', issuer: 'https://auth.example.com' } : null,
+    },
+    runQuery: ((ref: Parameters<ActionCtx['runQuery']>[0], ...args: unknown[]) =>
+      (client.query as (...params: unknown[]) => Promise<unknown>)(ref, ...args)) as ActionCtx['runQuery'],
+    runMutation: ((ref: Parameters<ActionCtx['runMutation']>[0], ...args: unknown[]) =>
+      (client.mutation as (...params: unknown[]) => Promise<unknown>)(ref, ...args)) as ActionCtx['runMutation'],
+  }
+}
+
+beforeEach(() => {
+  phaseGFlags.enabled = true
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+})
+
+afterEach(() => {
+  phaseGFlags.enabled = true
+  vi.unstubAllEnvs()
+})
+
+describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)', () => {
+  test('short-circuits with ZERO DB reads/writes and ZERO network calls when HAS_PHASE_G_CAPABILITIES === false', async () => {
+    expect(phaseGFlags.actualHasPhaseG).toBe(false)
+    phaseGFlags.enabled = false
+
+    const t = convexTest(schema, modules)
+    const scope = await seedEntitledScope(t)
+    const fetcher = vi.fn<FetchLike>()
+    const safeFetch = vi.fn<(url: string) => Promise<SafeFetchResult>>()
+    const runQuery = vi.fn()
+    const runMutation = vi.fn()
+
+    const result = await orchestratePhaseGDiscovery(
+      {
+        auth: { getUserIdentity: async () => ({ ...OWNER, subject: 'sub', issuer: 'iss' }) },
+        runQuery,
+        runMutation,
+      },
+      {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'topological quantum braiding',
+        idempotencyKey: 'off-parity-key-1',
+      },
+      { fetcher, safeFetch },
+    )
+
+    expect(result).toMatchObject({
+      ok: false,
+      enabled: false,
+      coverageMet: false,
+      stoppedAtStage: 'exhausted_t2_fallback',
+      candidates: [],
+      totalCostMicroUsd: 0,
+      allowLabelledT2Teaching: true,
+      reason: 'phase_g_disabled',
+    })
+    expect(runQuery).not.toHaveBeenCalled()
+    expect(runMutation).not.toHaveBeenCalled()
+    expect(fetcher).not.toHaveBeenCalled()
+    expect(safeFetch).not.toHaveBeenCalled()
+  })
+
+  test('screens private queries, enforces folder_only, tombstone, entitlement, and test_open assessment denial before any egress', async () => {
+    const t = convexTest(schema, modules)
+    const fetcher = vi.fn<FetchLike>()
+    const safeFetch = vi.fn<(url: string) => Promise<SafeFetchResult>>()
+
+    // 1. Privacy screen blocks PII/secret queries before any DB call or egress
+    const scope = await seedEntitledScope(t)
+    await expect(orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'contact alice@example.com about notes',
+        idempotencyKey: 'priv-query-1',
+      },
+      { fetcher, safeFetch },
+    )).rejects.toThrow('Public search query denied')
+    expect(fetcher).not.toHaveBeenCalled()
+
+    // 2. folder_only Blueprint sourcePolicy blocks web discovery
+    const tFolderOnly = convexTest(schema, modules)
+    const folderOnlyScope = await seedEntitledScope(tFolderOnly, { sourcePolicy: 'folder_only' })
+    await expect(orchestratePhaseGDiscovery(
+      makeActionCtx(tFolderOnly),
+      {
+        learningVoidId: folderOnlyScope.learningVoidId,
+        blueprintRevisionId: folderOnlyScope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'eigenvalues in linear algebra',
+        idempotencyKey: 'folder-only-1',
+      },
+      { fetcher, safeFetch },
+    )).rejects.toThrow('Web research is disabled by this source policy')
+
+    // 3. Account deletion tombstone blocks discovery
+    const tDeleting = convexTest(schema, modules)
+    const deletingScope = await seedEntitledScope(tDeleting, { withDeletionTombstone: true })
+    await expect(orchestratePhaseGDiscovery(
+      makeActionCtx(tDeleting),
+      {
+        learningVoidId: deletingScope.learningVoidId,
+        blueprintRevisionId: deletingScope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'eigenvalues in linear algebra',
+        idempotencyKey: 'tombstone-1',
+      },
+      { fetcher, safeFetch },
+    )).rejects.toThrow('Account deletion is in progress')
+
+    // 4. Open assessment test denies discovery with allowLabelledT2Teaching: false and 0 egress
+    const tTestOpen = convexTest(schema, modules)
+    const testOpenScope = await seedEntitledScope(tTestOpen, { withOpenTest: true })
+    const denied = await orchestratePhaseGDiscovery(
+      makeActionCtx(tTestOpen),
+      {
+        learningVoidId: testOpenScope.learningVoidId,
+        blueprintRevisionId: testOpenScope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'eigenvalues in linear algebra',
+        idempotencyKey: 'test-open-1',
+      },
+      { fetcher, safeFetch },
+    )
+    expect(denied).toMatchObject({
+      ok: false,
+      coverageMet: false,
+      allowLabelledT2Teaching: false,
+      t2FallbackNotice: null,
+      reason: 'assessment_help_denied',
+      candidates: [],
+    })
+    expect(fetcher).not.toHaveBeenCalled()
+    expect(safeFetch).not.toHaveBeenCalled()
+  })
+
+  test('short-circuits at existing_accepted T0 sources with zero reservations or network calls', async () => {
+    const t = convexTest(schema, modules)
+    const scope = await seedEntitledScope(t, {
+      withAcceptedUrls: [
+        'https://openstax.org/books/calculus-1',
+        'https://openstax.org/books/calculus-2',
+      ],
+    })
+    const fetcher = vi.fn<FetchLike>()
+    const safeFetch = vi.fn<(url: string) => Promise<SafeFetchResult>>()
+
+    const result = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'riemann sums integration',
+        idempotencyKey: 'existing-t0-1',
+        coverageThreshold: 2,
+      },
+      { fetcher, safeFetch },
+    )
+
+    expect(result).toMatchObject({
+      ok: true,
+      coverageMet: true,
+      verifiedCoverageCount: 2,
+      stoppedAtStage: 'existing_accepted',
+      totalCostMicroUsd: 0,
+      allowLabelledT2Teaching: false,
+    })
+    expect(fetcher).not.toHaveBeenCalled()
+    expect(safeFetch).not.toHaveBeenCalled()
+    const reservations = await t.run(ctx => ctx.db.query('phaseGSearchReservations').collect())
+    expect(reservations).toHaveLength(0)
+  })
+
+  test('requires verified publisher safe-fetch coverage across Wikimedia -> Crossref before stopping at $0 without invoking Exa Lite', async () => {
+    const t = convexTest(schema, modules)
+    const scope = await seedEntitledScope(t)
+    const calledUrls: string[] = []
+
+    const fetcher: FetchLike = async (input) => {
+      const url = String(input)
+      calledUrls.push(url)
+      if (url.startsWith('https://en.wikipedia.org/w/rest.php/v1/search/page')) {
+        return new Response(JSON.stringify({
+          pages: [
+            { id: 1, key: 'Blocked_By_Robots', title: 'Blocked By Robots' },
+            { id: 2, key: 'Prohibited_NoArchive', title: 'Prohibited NoArchive' },
+            { id: 3, key: 'Verified_Wiki_Page', title: 'Verified Wiki Page' },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (url.startsWith('https://api.crossref.org/works')) {
+        return new Response(JSON.stringify({
+          message: {
+            items: [
+              {
+                DOI: '10.1000/verified-paper',
+                title: ['Verified Open Paper'],
+                URL: 'https://doi.org/10.1000/verified-paper',
+                publisher: 'Open Press',
+              },
+            ],
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`)
+    }
+
+    const safeFetch = vi.fn(async (url: string): Promise<SafeFetchResult> => {
+      if (url.includes('Blocked_By_Robots')) throw new SafeFetchError('robots_denied')
+      if (url.includes('Prohibited_NoArchive')) return makeSafeFetchSuccess(url, 'prohibited')
+      return makeSafeFetchSuccess(url, 'permitted')
+    })
+
+    const result = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'quantum braiding nonabelian anyons',
+        idempotencyKey: 'wiki-crossref-verified-1',
+        coverageThreshold: 2,
+      },
+      {
+        fetcher,
+        safeFetch,
+        env: { EXA_API_KEY: 'exa_test_secret_key_123456' },
+        nowMs: () => scope.now,
+      },
+    )
+
+    expect(result).toMatchObject({
+      ok: true,
+      coverageMet: true,
+      verifiedCoverageCount: 2,
+      stoppedAtStage: 'open_database_crossref',
+      totalCostMicroUsd: 0,
+      allowLabelledT2Teaching: false,
+    })
+    expect(result.candidates.map(c => c.url)).toEqual([
+      'https://en.wikipedia.org/wiki/Verified_Wiki_Page',
+      'https://doi.org/10.1000/verified-paper',
+    ])
+    // Paid Exa Lite was NEVER called because verified free coverage reached threshold!
+    expect(calledUrls.some(url => url.includes('api.exa.ai'))).toBe(false)
+    expect(safeFetch).toHaveBeenCalledTimes(4)
+  })
+
+  test('executes paid Exa Lite overflow under single-use permit, settles conservatively, and retains full hold on timeout/malformed reply', async () => {
+    const t = convexTest(schema, modules)
+    const scope = await seedEntitledScope(t)
+
+    // 1. Successful paid Exa Lite overflow when free stages return 0 candidates
+    const successFetcher: FetchLike = async (input) => {
+      const url = String(input)
+      if (url.startsWith('https://en.wikipedia.org/')) {
+        return new Response(JSON.stringify({ pages: [] }), { status: 200 })
+      }
+      if (url.startsWith('https://api.crossref.org/')) {
+        return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+      }
+      if (url === 'https://api.exa.ai/search') {
+        return new Response(JSON.stringify({
+          requestId: 'exa-req-verified-1',
+          costDollars: { total: 0.0025 },
+          results: [
+            { url: 'https://verified.example.org/lesson-1', title: 'Verified Lesson 1', score: 0.91 },
+          ],
+        }), { status: 200 })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+
+    const paidSuccess = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'obscure photonic quasicrystals',
+        idempotencyKey: 'exa-success-1',
+        coverageThreshold: 1,
+      },
+      {
+        fetcher: successFetcher,
+        safeFetch: async url => makeSafeFetchSuccess(url, 'permitted'),
+        env: { EXA_API_KEY: 'exa_test_secret_key_123456' },
+        nowMs: () => scope.now,
+      },
+    )
+
+    expect(paidSuccess).toMatchObject({
+      ok: true,
+      coverageMet: true,
+      verifiedCoverageCount: 1,
+      stoppedAtStage: 'web_exa_lite',
+      totalCostMicroUsd: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+      allowLabelledT2Teaching: false,
+    })
+
+    // 2. Exa Lite 504 timeout -> retains FULL 4,000 micro-USD ambiguous hold and falls back to labelled T2!
+    const timeoutFetcher: FetchLike = async (input) => {
+      const url = String(input)
+      if (url.startsWith('https://en.wikipedia.org/')) {
+        return new Response(JSON.stringify({ pages: [] }), { status: 200 })
+      }
+      if (url.startsWith('https://api.crossref.org/')) {
+        return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+      }
+      if (url === 'https://api.exa.ai/search') {
+        return new Response('Gateway Timeout', { status: 504 })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+
+    const paidTimeout = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'obscure photonic quasicrystals',
+        idempotencyKey: 'exa-timeout-2',
+        coverageThreshold: 1,
+      },
+      {
+        fetcher: timeoutFetcher,
+        safeFetch: async url => makeSafeFetchSuccess(url, 'permitted'),
+        env: { EXA_API_KEY: 'exa_test_secret_key_123456' },
+        nowMs: () => scope.now + 1_000,
+      },
+    )
+
+    expect(paidTimeout).toMatchObject({
+      ok: true,
+      coverageMet: false,
+      stoppedAtStage: 'exhausted_t2_fallback',
+      allowLabelledT2Teaching: true,
+      t2FallbackNotice: {
+        tier: 'T2',
+        label: 'not source-checked',
+        canAwardMastery: false,
+      },
+    })
+
+    const ledgerStatus = await t.query(internal.learnPhaseGSearch.getBudgetLedgerStatus, {
+      productMonthKey: '2026-12',
+    }) as Record<string, unknown>
+    expect(ledgerStatus).toMatchObject({
+      consumedMicroUsd: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+      reservedMicroUsd: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+      unresolvedHoldCount: 1,
+    })
+
+    // 3. Transient Wikimedia error (503) tries Crossref but NEVER escalates to paid Exa Lite!
+    const exaCalledOnFreeError = vi.fn()
+    const freeErrorFetcher: FetchLike = async (input) => {
+      const url = String(input)
+      if (url.startsWith('https://en.wikipedia.org/')) {
+        return new Response('Service Unavailable', { status: 503 })
+      }
+      if (url.startsWith('https://api.crossref.org/')) {
+        return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+      }
+      if (url === 'https://api.exa.ai/search') {
+        exaCalledOnFreeError()
+        return new Response(JSON.stringify({ requestId: 'should-not-run', results: [] }), { status: 200 })
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+
+    const freeErrorResult = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        learningVoidId: scope.learningVoidId,
+        blueprintRevisionId: scope.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'obscure photonic quasicrystals',
+        idempotencyKey: 'free-error-no-paid-3',
+        coverageThreshold: 1,
+      },
+      {
+        fetcher: freeErrorFetcher,
+        safeFetch: async url => makeSafeFetchSuccess(url, 'permitted'),
+        env: { EXA_API_KEY: 'exa_test_secret_key_123456' },
+        nowMs: () => scope.now + 2_000,
+      },
+    )
+
+    expect(exaCalledOnFreeError).not.toHaveBeenCalled()
+    expect(freeErrorResult.coverageMet).toBe(false)
+    expect(freeErrorResult.allowLabelledT2Teaching).toBe(true)
+    expect(freeErrorResult.traces.find(tr => tr.stage === 'web_exa_lite')).toMatchObject({
+      attempted: false,
+      status: 'skipped',
+      reasonCode: 'free_route_transient_error',
+    })
+  })
+})

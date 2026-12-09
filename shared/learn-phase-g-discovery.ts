@@ -157,12 +157,15 @@ export function validateT2TeachingBlock(input: T2TeachingBlockInput): T2Validati
       }
     }
   }
-  if (input.tier !== 'T0') {
+  const nonT0Tier = input.tier !== 'T0'
+    ? input.tier
+    : input.blendedTiers?.find(tier => tier !== 'T0')
+  if (nonT0Tier !== undefined) {
     if (input.awardsMastery === true || input.countsAsEvidence === true || t0OnlyKindSet.has(input.useKind)) {
       return {
         ok: false,
         code: 't0_required_for_mastery',
-        reason: `${input.tier} content cannot satisfy assessments, answer keys, rubrics, or mastery decisions`,
+        reason: `${nonT0Tier} content cannot satisfy assessments, answer keys, rubrics, or mastery decisions`,
         policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
       }
     }
@@ -242,7 +245,31 @@ export type DiscoveryCandidate = {
   doi?: string
   score?: number
   costMicroUsd: number
+  publisherFetchVerified?: boolean
+  verifiedContentHash?: string
+  verifiedContentType?: 'text/html' | 'text/plain' | 'application/pdf'
+  verifiedExcerpt?: string
+  verifiedRightsProvenance?: 'noarchive' | 'link_license' | 'html_license' | 'none'
 }
+
+export type VerifiedPublisherCoverage =
+  | {
+      verified: true
+      finalUrl: string
+      rightsStatus: DiscoveryRightsStatus
+      contentHash: string
+      contentType: 'text/html' | 'text/plain' | 'application/pdf'
+      excerpt?: string
+      rightsProvenance?: 'noarchive' | 'link_license' | 'html_license' | 'none'
+    }
+  | {
+      verified: false
+      reasonCode: string
+    }
+
+export type PublisherCoverageVerifier = (
+  candidate: DiscoveryCandidate,
+) => Promise<VerifiedPublisherCoverage> | VerifiedPublisherCoverage
 
 export type CuratedOerSubjectArea =
   | 'cs_js_sql_git'
@@ -728,6 +755,8 @@ export type WaterfallStageTrace = {
   attempted: boolean
   status: 'ok' | 'skipped' | 'denied' | 'unavailable' | 'error' | 'fallback_activated'
   addedCandidates: number
+  verifiedCandidates: number
+  rejectedUnverifiedCandidates: number
   costMicroUsd: number
   reasonCode?: string
 }
@@ -736,6 +765,7 @@ export type DiscoveryWaterfallResult = {
   policyVersion: typeof LEARN_PHASE_G_WATERFALL_POLICY_VERSION
   coverageMet: boolean
   coverageThreshold: number
+  verifiedCoverageCount: number
   stoppedAtStage: DiscoveryWaterfallStage
   candidates: DiscoveryCandidate[]
   totalCostMicroUsd: number
@@ -744,9 +774,18 @@ export type DiscoveryWaterfallResult = {
   t2FallbackNotice: LabelledT2FallbackNotice | null
 }
 
+function isCandidateVerifiedForCoverage(candidate: DiscoveryCandidate): boolean {
+  return (candidate.lane === 'existing_accepted' && candidate.provenanceTier === 'T0' && candidate.rightsStatus !== 'prohibited')
+    || (candidate.publisherFetchVerified === true && candidate.rightsStatus !== 'prohibited')
+}
+
 /**
  * Runs the ADR-0011 ordered discovery waterfall deterministically and stops as
- * soon as `coverageThreshold` distinct valid candidates are collected.
+ * soon as `coverageThreshold` distinct publisher-verified candidates are collected.
+ * Raw discovery candidates alone never satisfy `coverageMet`: external T1
+ * candidates must pass publisher safe-fetch verification (or carry prior
+ * `publisherFetchVerified: true` attestation) while `existing_accepted` T0
+ * sources already satisfy coverage.
  * Never logs or persists raw query strings in traces.
  */
 export async function runDiscoveryWaterfall(
@@ -754,6 +793,7 @@ export async function runDiscoveryWaterfall(
     query: string
     coverageThreshold?: number
     subjectArea?: CuratedOerSubjectArea
+    verifyPublisherCandidate?: PublisherCoverageVerifier
   },
   executors: DiscoveryWaterfallExecutors = {},
 ): Promise<DiscoveryWaterfallResult> {
@@ -761,6 +801,7 @@ export async function runDiscoveryWaterfall(
   const seenUrls = new Set<string>()
   const collected: DiscoveryCandidate[] = []
   const traces: WaterfallStageTrace[] = []
+  let verifiedCoverageCount = 0
   let totalCostMicroUsd = 0
   let sawTransientFreeError = false
 
@@ -782,6 +823,8 @@ export async function runDiscoveryWaterfall(
         attempted: true,
         status: 'fallback_activated',
         addedCandidates: 0,
+        verifiedCandidates: 0,
+        rejectedUnverifiedCandidates: 0,
         costMicroUsd: 0,
         reasonCode: notice.reason,
       })
@@ -789,6 +832,7 @@ export async function runDiscoveryWaterfall(
         policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
         coverageMet: false,
         coverageThreshold,
+        verifiedCoverageCount,
         stoppedAtStage: stage,
         candidates: collected,
         totalCostMicroUsd,
@@ -806,6 +850,8 @@ export async function runDiscoveryWaterfall(
         attempted: false,
         status: 'skipped',
         addedCandidates: 0,
+        verifiedCandidates: 0,
+        rejectedUnverifiedCandidates: 0,
         costMicroUsd: 0,
         reasonCode: 'free_route_transient_error',
       })
@@ -819,13 +865,15 @@ export async function runDiscoveryWaterfall(
         attempted: false,
         status: 'skipped',
         addedCandidates: 0,
+        verifiedCandidates: 0,
+        rejectedUnverifiedCandidates: 0,
         costMicroUsd: 0,
         reasonCode: 'stage_not_configured',
       })
       continue
     }
 
-    const remainingNeeded = coverageThreshold - collected.length
+    const remainingNeeded = coverageThreshold - verifiedCoverageCount
     let stageResult: WaterfallStageExecutionResult
     try {
       stageResult = await executor({
@@ -849,14 +897,60 @@ export async function runDiscoveryWaterfall(
     totalCostMicroUsd += stageCost
 
     let added = 0
+    let verifiedAdded = 0
+    let rejectedUnverified = 0
     for (const candidate of stageResult.candidates) {
-      if (collected.length >= coverageThreshold) break
-      if (candidate.rightsStatus === 'prohibited') continue
+      if (verifiedCoverageCount >= coverageThreshold) break
+      if (candidate.rightsStatus === 'prohibited') {
+        rejectedUnverified++
+        continue
+      }
       const canonical = canonicalizeDiscoveryUrl(candidate.url)
       if (!canonical || seenUrls.has(canonical)) continue
-      seenUrls.add(canonical)
-      collected.push({ ...candidate, url: canonical })
+
+      let resolvedCandidate: DiscoveryCandidate = { ...candidate, url: canonical }
+      if (!isCandidateVerifiedForCoverage(resolvedCandidate)) {
+        if (!input.verifyPublisherCandidate) {
+          rejectedUnverified++
+          continue
+        }
+        let verification: VerifiedPublisherCoverage
+        try {
+          verification = await input.verifyPublisherCandidate(resolvedCandidate)
+        }
+        catch {
+          verification = { verified: false, reasonCode: 'safe_fetch_error' }
+        }
+        if (!verification.verified || verification.rightsStatus === 'prohibited') {
+          rejectedUnverified++
+          continue
+        }
+        const verifiedUrl = canonicalizeDiscoveryUrl(verification.finalUrl)
+        if (!verifiedUrl || seenUrls.has(verifiedUrl) || !verification.contentHash.trim()) {
+          rejectedUnverified++
+          continue
+        }
+        seenUrls.add(canonical)
+        seenUrls.add(verifiedUrl)
+        resolvedCandidate = {
+          ...resolvedCandidate,
+          url: verifiedUrl,
+          rightsStatus: verification.rightsStatus,
+          publisherFetchVerified: true,
+          verifiedContentHash: verification.contentHash,
+          verifiedContentType: verification.contentType,
+          ...(verification.excerpt ? { verifiedExcerpt: verification.excerpt } : {}),
+          ...(verification.rightsProvenance ? { verifiedRightsProvenance: verification.rightsProvenance } : {}),
+        }
+      }
+      else {
+        seenUrls.add(canonical)
+      }
+
+      collected.push(resolvedCandidate)
       added++
+      verifiedAdded++
+      verifiedCoverageCount++
     }
 
     traces.push({
@@ -864,6 +958,8 @@ export async function runDiscoveryWaterfall(
       attempted: true,
       status: stageResult.status,
       addedCandidates: added,
+      verifiedCandidates: verifiedAdded,
+      rejectedUnverifiedCandidates: rejectedUnverified,
       costMicroUsd: stageCost,
       ...(stageResult.reasonCode ? { reasonCode: stageResult.reasonCode } : {}),
     })
@@ -877,6 +973,8 @@ export async function runDiscoveryWaterfall(
         attempted: true,
         status: 'fallback_activated',
         addedCandidates: 0,
+        verifiedCandidates: 0,
+        rejectedUnverifiedCandidates: 0,
         costMicroUsd: 0,
         reasonCode: notice.reason,
       })
@@ -884,6 +982,7 @@ export async function runDiscoveryWaterfall(
         policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
         coverageMet: false,
         coverageThreshold,
+        verifiedCoverageCount,
         stoppedAtStage: 'exhausted_t2_fallback',
         candidates: collected,
         totalCostMicroUsd,
@@ -897,11 +996,12 @@ export async function runDiscoveryWaterfall(
       sawTransientFreeError = true
     }
 
-    if (collected.length >= coverageThreshold) {
+    if (verifiedCoverageCount >= coverageThreshold) {
       return {
         policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
         coverageMet: true,
         coverageThreshold,
+        verifiedCoverageCount,
         stoppedAtStage: stage,
         candidates: collected,
         totalCostMicroUsd,
@@ -917,6 +1017,7 @@ export async function runDiscoveryWaterfall(
     policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
     coverageMet: false,
     coverageThreshold,
+    verifiedCoverageCount,
     stoppedAtStage: 'exhausted_t2_fallback',
     candidates: collected,
     totalCostMicroUsd,

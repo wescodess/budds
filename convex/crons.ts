@@ -18,6 +18,7 @@ crons.interval('resume stale course deletion jobs', { minutes: 15 }, internal.co
 crons.interval('resume stale folder deletion jobs', { minutes: 15 }, internal.folders.resumeStaleFolderDeletionJobs, {})
 crons.interval('cleanup distributed rate limits', { hours: 1 }, internal.rateLimits.cleanupExpired, {})
 crons.interval('cleanup undispatched Learn V2 searches', { minutes: 5 }, internal.learnV2Search.cleanupExpiredUndispatched, {})
+crons.interval('cleanup undispatched Phase G searches', { minutes: 5 }, internal.learnPhaseGSearch.expireUndispatchedReservations, {})
 crons.interval('recover expired Learn V2 blueprint jobs', { minutes: 5 }, internal.learnV2Blueprints.recoverExpiredBlueprintJobs, {})
 crons.interval('recover expired Learn V2 session-content jobs', { minutes: 5 }, internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
 crons.interval('materialize Learn V2 delayed checks', { minutes: 1 }, makeFunctionReference<'mutation'>('learnV2MeasurementDueWork:sweepDelayedCheckEligibility'), {})
