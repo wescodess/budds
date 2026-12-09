@@ -1131,6 +1131,7 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
     providerPayloadPolicyVersion: v.optional(v.string()),
     dispatchRouteSnapshotR2: v.optional(learnDispatchSlotRouteSnapshotValidator),
     dispatchRouteSnapshotR4: v.optional(learnDispatchSlotRouteSnapshotValidator),
+    dispatchProtocolVersion: v.optional(v.literal(2)),
     verifierModel: v.optional(v.string()),
     verifierRouted: v.optional(v.boolean()),
     verifierObservedModel: v.optional(v.string()),
@@ -1189,6 +1190,7 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         ...(args.providerPayloadPolicyVersion !== undefined ? { providerPayloadPolicyVersion: args.providerPayloadPolicyVersion } : {}),
         ...(args.providerModel !== undefined ? { providerModel: args.providerModel } : {}),
         ...(args.dispatchRouteSnapshotR2 !== undefined ? { dispatchRouteSnapshotR2: args.dispatchRouteSnapshotR2 } : {}),
+        ...(args.dispatchProtocolVersion !== undefined ? { dispatchProtocolVersion: args.dispatchProtocolVersion } : {}),
       }, guard)
       if (res.status === 'stale') return { kind: 'stale' as const, reason: res.reason }
       if (res.status === 'blocked') return { kind: 'blocked' as const, reason: res.reason }
@@ -1213,6 +1215,7 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
         ...(args.verifierRouted !== undefined ? { verifierRouted: args.verifierRouted } : {}),
         ...(args.dispatchRouteSnapshotR4 !== undefined ? { dispatchRouteSnapshotR4: args.dispatchRouteSnapshotR4 } : {}),
+        ...(args.dispatchProtocolVersion !== undefined ? { dispatchProtocolVersion: args.dispatchProtocolVersion } : {}),
       }, guard)
       if (res.status === 'stale') return { kind: 'stale' as const, reason: res.reason }
       if (res.status === 'blocked') return { kind: 'blocked' as const, reason: res.reason }

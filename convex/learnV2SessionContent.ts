@@ -8,6 +8,7 @@ import { isKnownAiGatewayFailure,
 import {
   applyLearnModelRouteToGenerateParams,
   emitLearnModelCostTelemetry,
+  isAllowedLearnRouterModel,
   isObservedLearnModelCompatibleWithRequested,
   reconstructHistoricalLearnModelRoute,
   reconstructLearnModelRouteFromDispatchSnapshot,
@@ -473,6 +474,22 @@ function sameDispatchRouteSnapshot(
   return canonicalJson(left) === canonicalJson(right);
 }
 
+function isHistoricalRoutedV1VerifierJob(job: Doc<"learnJobs">): boolean {
+  if (job.briefSnapshotId !== undefined) return false;
+  if (job.dispatchRouteSnapshot?.r4 !== undefined) return false;
+  const verifierModel = job.verifierModel?.trim();
+  if (!verifierModel) return false;
+  return isAllowedLearnRouterModel(verifierModel);
+}
+
+function hasRoutedExecutionEvidence(job: Doc<"learnJobs">): boolean {
+  return (
+    job.modelRoutingVersion !== undefined
+    || job.dispatchRouteSnapshot !== undefined
+    || isHistoricalRoutedV1VerifierJob(job)
+  );
+}
+
 async function rebindUnsentPhaseDBriefToProviderModel(
   ctx: MutationCtx,
   userId: string,
@@ -481,7 +498,7 @@ async function rebindUnsentPhaseDBriefToProviderModel(
   providerModel: string,
   now: number,
 ): Promise<
-  | { ok: true; executionInputDigest: string }
+  | { ok: true; executionInputDigest: string; changed: boolean }
   | { ok: false; reason: string }
 > {
   if (snapshot.status !== "frozen" || snapshot.userId !== userId || Boolean(job.providerRequestDigest)) {
@@ -535,7 +552,8 @@ async function rebindUnsentPhaseDBriefToProviderModel(
   ) {
     return { ok: false, reason: "stale_brief_input" };
   }
-  if (reAssembled.snapshotInput.executionInputDigest !== snapshot.executionInputDigest) {
+  const changed = reAssembled.snapshotInput.executionInputDigest !== snapshot.executionInputDigest;
+  if (changed) {
     await ctx.db.patch(snapshot._id, {
       executionInputDigest: reAssembled.snapshotInput.executionInputDigest,
       updatedAt: now,
@@ -544,6 +562,7 @@ async function rebindUnsentPhaseDBriefToProviderModel(
   return {
     ok: true,
     executionInputDigest: reAssembled.snapshotInput.executionInputDigest,
+    changed,
   };
 }
 
@@ -2907,7 +2926,7 @@ async function settleExhaustedPlannedSessionIfTracked(
   preloadedSession?: Doc<"studySessions"> | null,
 ) {
   if (!job.studySessionId) return;
-  if (!isPhaseDTrackedJob(job) && !job.modelRoutingVersion && !job.teachingExecutionRef) return;
+  if (!hasRoutedExecutionEvidence(job)) return;
   const session = preloadedSession !== undefined
     ? preloadedSession
     : await getLearnSession(ctx, job.studySessionId);
@@ -3285,9 +3304,16 @@ export async function beginSessionContentGenerationInTx(
     (job.leaseExpiresAt ?? 0) <= Date.now()
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
-  if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
-    await settleRevokedSessionContentJob(ctx, job, guard);
-    return { status: "blocked" as const, revision: job.revision + 1 };
+  if (
+    guard !== undefined
+    || job.teachingExecutionRef !== undefined
+    || isLearnOpenWeightRoutingEnabled()
+    || hasRoutedExecutionEvidence(job)
+  ) {
+    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      await settleRevokedSessionContentJob(ctx, job, guard);
+      return { status: "blocked" as const, revision: job.revision + 1 };
+    }
   }
   let loadedInput: Awaited<ReturnType<typeof inputsGuarded>>;
   try {
@@ -3384,7 +3410,11 @@ export const beginSessionContentGeneration = internalMutation({
       && !hasStoredPilotScope(loadedInput.session)
       && !hasStoredPilotScope(job)
       && (job.briefSnapshotId !== undefined || isPhaseDTeachingJobActive(loadedInput.session, job));
-    if (isPhaseDBegin || Boolean(job.modelRoutingVersion) || isLearnOpenWeightRoutingEnabled()) {
+    if (
+      job.teachingExecutionRef !== undefined
+      || isLearnOpenWeightRoutingEnabled()
+      || hasRoutedExecutionEvidence(job)
+    ) {
       if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
         await settleRevokedSessionContentJob(ctx, job);
         return { status: "blocked" as const, revision: job.revision + 1 };
@@ -3742,6 +3772,7 @@ export async function markSessionContentDispatchStartedInTx(
     providerPayloadPolicyVersion?: string;
     providerModel?: string;
     dispatchRouteSnapshotR2?: LearnDispatchSlotRouteSnapshot;
+    dispatchProtocolVersion?: 2;
   },
   guard?: InternalTeachingContinuationGuard,
 ) {
@@ -3758,9 +3789,25 @@ export async function markSessionContentDispatchStartedInTx(
     (job.leaseExpiresAt ?? 0) <= now
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
-  if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
-    await settleRevokedSessionContentJob(ctx, job, guard);
-    return { status: "blocked" as const, reason: "access_revoked" as const };
+  const routingEnabled = isLearnOpenWeightRoutingEnabled();
+  if (
+    guard !== undefined
+    || job.teachingExecutionRef !== undefined
+    || routingEnabled
+    || args.dispatchRouteSnapshotR2?.mode === "open_weight_default"
+    || hasRoutedExecutionEvidence(job)
+  ) {
+    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      if (args.dispatchProtocolVersion === 2) {
+        await settleRevokedSessionContentJob(ctx, job, guard);
+        return { status: "blocked" as const, reason: "access_revoked" as const };
+      }
+      if (job.briefSnapshotId !== undefined) {
+        await settleRevokedSessionContentJob(ctx, job, guard);
+        return { status: "stale" as const, reason: "stale_brief_input" as const };
+      }
+      throw new LearnSessionContentInputError("access_revoked");
+    }
   }
   if (args.dispatchRouteSnapshotR2 !== undefined) {
     if (
@@ -3771,7 +3818,6 @@ export async function markSessionContentDispatchStartedInTx(
       throw new LearnSessionContentInputError("Session-content lease unavailable");
     }
   }
-  const routingEnabled = isLearnOpenWeightRoutingEnabled();
   if (
     !routingEnabled
     && (args.dispatchRouteSnapshotR2?.mode === "open_weight_default"
@@ -3784,33 +3830,52 @@ export async function markSessionContentDispatchStartedInTx(
     const liveR2Route = resolveLearnModelRoute("R2_session_content", { legacyModel: "" });
     const liveR2Snapshot = snapshotLearnModelRouteForDispatch(liveR2Route);
     const submittedSnapshot = args.dispatchRouteSnapshotR2;
-    const submittedModel = args.providerModel?.trim();
-    const routeMismatched = submittedSnapshot !== undefined
-      ? !sameDispatchRouteSnapshot(submittedSnapshot, liveR2Snapshot)
-      : (submittedModel !== undefined
-          ? submittedModel !== liveR2Snapshot.model
-          : job.briefSnapshotId !== undefined);
-    if (routeMismatched) {
-      if (job.briefSnapshotId) {
-        const snapshot = await ctx.db.get(job.briefSnapshotId);
-        if (!snapshot || snapshot.userId !== args.tokenIdentifier || snapshot.status !== "frozen") {
-          await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
-          await blockGuarded(ctx, job, "stale_brief_input", guard);
-          return { status: "stale" as const, reason: "stale_brief_input" as const };
+    const routeMismatched =
+      submittedSnapshot === undefined
+      || submittedSnapshot.mode !== "open_weight_default"
+      || !sameDispatchRouteSnapshot(submittedSnapshot, liveR2Snapshot);
+    if (job.briefSnapshotId !== undefined) {
+      const snapshot = await ctx.db.get(job.briefSnapshotId);
+      if (!snapshot || snapshot.userId !== args.tokenIdentifier || snapshot.status !== "frozen") {
+        await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
+        if (job.studySessionId) {
+          const session = await getLearnSession(ctx, job.studySessionId);
+          if (session?.status === "planned") {
+            await patchLearnSession(ctx, session._id, {
+              status: "blocked",
+              revision: session.revision + 1,
+              auditReasonCode: "stale_brief_input",
+            });
+          }
         }
-        const rebound = await rebindUnsentPhaseDBriefToProviderModel(
-          ctx,
-          args.tokenIdentifier,
-          job,
-          snapshot,
-          liveR2Snapshot.model,
-          now,
-        );
-        if (!rebound.ok) {
-          await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
-          await blockGuarded(ctx, job, "stale_brief_input", guard);
-          return { status: "stale" as const, reason: "stale_brief_input" as const };
+        await blockGuarded(ctx, job, "stale_brief_input", guard);
+        return { status: "stale" as const, reason: "stale_brief_input" as const };
+      }
+      const rebound = await rebindUnsentPhaseDBriefToProviderModel(
+        ctx,
+        args.tokenIdentifier,
+        job,
+        snapshot,
+        liveR2Snapshot.model,
+        now,
+      );
+      if (!rebound.ok) {
+        await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
+        if (job.studySessionId) {
+          const session = await getLearnSession(ctx, job.studySessionId);
+          if (session?.status === "planned") {
+            await patchLearnSession(ctx, session._id, {
+              status: "blocked",
+              revision: session.revision + 1,
+              auditReasonCode: "stale_brief_input",
+            });
+          }
         }
+        await blockGuarded(ctx, job, "stale_brief_input", guard);
+        return { status: "stale" as const, reason: "stale_brief_input" as const };
+      }
+      const needsBriefRebind = rebound.changed || job.inputDigest !== rebound.executionInputDigest;
+      if (routeMismatched || needsBriefRebind) {
         await ctx.db.patch(job._id, {
           inputDigest: rebound.executionInputDigest,
           requestFingerprint: rebound.executionInputDigest,
@@ -3818,16 +3883,23 @@ export async function markSessionContentDispatchStartedInTx(
           modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION,
           updatedAt: now,
         });
+        if (args.dispatchProtocolVersion === 2) {
+          return {
+            status: "route_changed" as const,
+            r2RouteSnapshot: liveR2Snapshot,
+            executionInputDigest: rebound.executionInputDigest,
+          };
+        }
+        return { status: "stale" as const, reason: "stale_brief_input" as const };
+      }
+    } else if (routeMismatched) {
+      if (args.dispatchProtocolVersion === 2) {
         return {
           status: "route_changed" as const,
           r2RouteSnapshot: liveR2Snapshot,
-          executionInputDigest: rebound.executionInputDigest,
         };
       }
-      return {
-        status: "route_changed" as const,
-        r2RouteSnapshot: liveR2Snapshot,
-      };
+      throw new LearnSessionContentInputError("Session-content provider routing changed");
     }
   }
   if (job.briefSnapshotId) {
@@ -3892,6 +3964,7 @@ export const markSessionContentDispatchStarted = internalMutation({
     providerPayloadPolicyVersion: v.optional(v.string()),
     providerModel: v.optional(v.string()),
     dispatchRouteSnapshotR2: v.optional(learnDispatchSlotRouteSnapshotValidator),
+    dispatchProtocolVersion: v.optional(v.literal(2)),
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
@@ -3908,15 +3981,21 @@ export const markSessionContentDispatchStarted = internalMutation({
       throw new LearnSessionContentInputError("Session-content lease unavailable");
     const routingEnabled = isLearnOpenWeightRoutingEnabled();
     if (
-      job.briefSnapshotId !== undefined
-      || isPhaseDTrackedJob(job)
-      || args.dispatchRouteSnapshotR2?.mode === "open_weight_default"
-      || Boolean(job.modelRoutingVersion)
+      job.teachingExecutionRef !== undefined
       || routingEnabled
+      || args.dispatchRouteSnapshotR2?.mode === "open_weight_default"
+      || hasRoutedExecutionEvidence(job)
     ) {
       if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
-        await settleRevokedSessionContentJob(ctx, job);
-        return { status: "blocked" as const, reason: "access_revoked" as const };
+        if (args.dispatchProtocolVersion === 2) {
+          await settleRevokedSessionContentJob(ctx, job);
+          return { status: "blocked" as const, reason: "access_revoked" as const };
+        }
+        if (job.briefSnapshotId !== undefined) {
+          await settleRevokedSessionContentJob(ctx, job);
+          return { status: "stale" as const, reason: "stale_brief_input" as const };
+        }
+        throw new LearnSessionContentInputError("access_revoked");
       }
     }
     if (args.dispatchRouteSnapshotR2 !== undefined) {
@@ -3940,33 +4019,52 @@ export const markSessionContentDispatchStarted = internalMutation({
       const liveR2Route = resolveLearnModelRoute("R2_session_content", { legacyModel: "" });
       const liveR2Snapshot = snapshotLearnModelRouteForDispatch(liveR2Route);
       const submittedSnapshot = args.dispatchRouteSnapshotR2;
-      const submittedModel = args.providerModel?.trim();
-      const routeMismatched = submittedSnapshot !== undefined
-        ? !sameDispatchRouteSnapshot(submittedSnapshot, liveR2Snapshot)
-        : (submittedModel !== undefined
-            ? submittedModel !== liveR2Snapshot.model
-            : job.briefSnapshotId !== undefined);
-      if (routeMismatched) {
-        if (job.briefSnapshotId) {
-          const snapshot = await ctx.db.get(job.briefSnapshotId);
-          if (!snapshot || snapshot.userId !== args.tokenIdentifier || snapshot.status !== "frozen") {
-            await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
-            await block(ctx, job, "stale_brief_input");
-            return { status: "stale" as const, reason: "stale_brief_input" as const };
+      const routeMismatched =
+        submittedSnapshot === undefined
+        || submittedSnapshot.mode !== "open_weight_default"
+        || !sameDispatchRouteSnapshot(submittedSnapshot, liveR2Snapshot);
+      if (job.briefSnapshotId !== undefined) {
+        const snapshot = await ctx.db.get(job.briefSnapshotId);
+        if (!snapshot || snapshot.userId !== args.tokenIdentifier || snapshot.status !== "frozen") {
+          await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
+          if (job.studySessionId) {
+            const session = await getLearnSession(ctx, job.studySessionId);
+            if (session?.status === "planned") {
+              await patchLearnSession(ctx, session._id, {
+                status: "blocked",
+                revision: session.revision + 1,
+                auditReasonCode: "stale_brief_input",
+              });
+            }
           }
-          const rebound = await rebindUnsentPhaseDBriefToProviderModel(
-            ctx,
-            args.tokenIdentifier,
-            job,
-            snapshot,
-            liveR2Snapshot.model,
-            now,
-          );
-          if (!rebound.ok) {
-            await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
-            await block(ctx, job, "stale_brief_input");
-            return { status: "stale" as const, reason: "stale_brief_input" as const };
+          await block(ctx, job, "stale_brief_input");
+          return { status: "stale" as const, reason: "stale_brief_input" as const };
+        }
+        const rebound = await rebindUnsentPhaseDBriefToProviderModel(
+          ctx,
+          args.tokenIdentifier,
+          job,
+          snapshot,
+          liveR2Snapshot.model,
+          now,
+        );
+        if (!rebound.ok) {
+          await invalidateStaleBriefOnTerminalFailure(ctx, args.tokenIdentifier, job.briefSnapshotId, "stale_brief_input", now);
+          if (job.studySessionId) {
+            const session = await getLearnSession(ctx, job.studySessionId);
+            if (session?.status === "planned") {
+              await patchLearnSession(ctx, session._id, {
+                status: "blocked",
+                revision: session.revision + 1,
+                auditReasonCode: "stale_brief_input",
+              });
+            }
           }
+          await block(ctx, job, "stale_brief_input");
+          return { status: "stale" as const, reason: "stale_brief_input" as const };
+        }
+        const needsBriefRebind = rebound.changed || job.inputDigest !== rebound.executionInputDigest;
+        if (routeMismatched || needsBriefRebind) {
           await ctx.db.patch(job._id, {
             inputDigest: rebound.executionInputDigest,
             requestFingerprint: rebound.executionInputDigest,
@@ -3974,16 +4072,23 @@ export const markSessionContentDispatchStarted = internalMutation({
             modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION,
             updatedAt: now,
           });
+          if (args.dispatchProtocolVersion === 2) {
+            return {
+              status: "route_changed" as const,
+              r2RouteSnapshot: liveR2Snapshot,
+              executionInputDigest: rebound.executionInputDigest,
+            };
+          }
+          return { status: "stale" as const, reason: "stale_brief_input" as const };
+        }
+      } else if (routeMismatched) {
+        if (args.dispatchProtocolVersion === 2) {
           return {
             status: "route_changed" as const,
             r2RouteSnapshot: liveR2Snapshot,
-            executionInputDigest: rebound.executionInputDigest,
           };
         }
-        return {
-          status: "route_changed" as const,
-          r2RouteSnapshot: liveR2Snapshot,
-        };
+        throw new LearnSessionContentInputError("Session-content provider routing changed");
       }
     }
     if (job.briefSnapshotId) {
@@ -4047,6 +4152,7 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     verifierModel?: string;
     verifierRouted?: boolean;
     dispatchRouteSnapshotR4?: LearnDispatchSlotRouteSnapshot;
+    dispatchProtocolVersion?: 2;
   },
   guard?: InternalTeachingContinuationGuard,
 ) {
@@ -4063,9 +4169,26 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     (job.leaseExpiresAt ?? 0) <= now
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
-  if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
-    await settleRevokedSessionContentJob(ctx, job, guard);
-    return { status: "blocked" as const, reason: "access_revoked" as const };
+  const routingEnabled = isLearnOpenWeightRoutingEnabled();
+  if (
+    guard !== undefined
+    || job.teachingExecutionRef !== undefined
+    || routingEnabled
+    || args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
+    || args.verifierRouted === true
+    || hasRoutedExecutionEvidence(job)
+  ) {
+    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      if (args.dispatchProtocolVersion === 2) {
+        await settleRevokedSessionContentJob(ctx, job, guard);
+        return { status: "blocked" as const, reason: "access_revoked" as const };
+      }
+      if (job.briefSnapshotId !== undefined) {
+        await settleRevokedSessionContentJob(ctx, job, guard);
+        return { status: "stale" as const, reason: "stale_brief_input" as const };
+      }
+      throw new LearnSessionContentInputError("access_revoked");
+    }
   }
   if (args.dispatchRouteSnapshotR4 !== undefined) {
     if (
@@ -4076,7 +4199,6 @@ export async function markSessionContentVerifierDispatchStartedInTx(
       throw new LearnSessionContentInputError("Session-content lease unavailable");
     }
   }
-  const routingEnabled = isLearnOpenWeightRoutingEnabled();
   if (
     !routingEnabled
     && (args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
@@ -4152,14 +4274,18 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     const liveR4Route = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: "" });
     const liveR4Snapshot = snapshotLearnModelRouteForDispatch(liveR4Route);
     const submittedSnapshot = args.dispatchRouteSnapshotR4;
-    const submittedModel = args.verifierModel?.trim();
-    const routeMismatched = submittedSnapshot !== undefined
-      ? !sameDispatchRouteSnapshot(submittedSnapshot, liveR4Snapshot)
-      : (submittedModel !== undefined
-          ? submittedModel !== liveR4Snapshot.model
-          : job.briefSnapshotId !== undefined);
+    const routeMismatched =
+      submittedSnapshot === undefined
+      || submittedSnapshot.mode !== "open_weight_default"
+      || !sameDispatchRouteSnapshot(submittedSnapshot, liveR4Snapshot);
     if (routeMismatched) {
-      return { status: "route_changed" as const, r4RouteSnapshot: liveR4Snapshot };
+      if (args.dispatchProtocolVersion === 2) {
+        return { status: "route_changed" as const, r4RouteSnapshot: liveR4Snapshot };
+      }
+      if (job.briefSnapshotId !== undefined) {
+        return { status: "stale" as const, reason: "stale_brief_input" as const };
+      }
+      throw new LearnSessionContentInputError("Session-content verifier routing changed");
     }
   }
   const persistR4Snapshot = args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
@@ -4192,6 +4318,7 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
     verifierModel: v.optional(v.string()),
     verifierRouted: v.optional(v.boolean()),
     dispatchRouteSnapshotR4: v.optional(learnDispatchSlotRouteSnapshotValidator),
+    dispatchProtocolVersion: v.optional(v.literal(2)),
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
@@ -4208,16 +4335,22 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
       throw new LearnSessionContentInputError("Session-content lease unavailable");
     const routingEnabled = isLearnOpenWeightRoutingEnabled();
     if (
-      job.briefSnapshotId !== undefined
-      || isPhaseDTrackedJob(job)
+      job.teachingExecutionRef !== undefined
+      || routingEnabled
       || args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
       || args.verifierRouted === true
-      || Boolean(job.modelRoutingVersion)
-      || routingEnabled
+      || hasRoutedExecutionEvidence(job)
     ) {
       if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
-        await settleRevokedSessionContentJob(ctx, job);
-        return { status: "blocked" as const, reason: "access_revoked" as const };
+        if (args.dispatchProtocolVersion === 2) {
+          await settleRevokedSessionContentJob(ctx, job);
+          return { status: "blocked" as const, reason: "access_revoked" as const };
+        }
+        if (job.briefSnapshotId !== undefined) {
+          await settleRevokedSessionContentJob(ctx, job);
+          return { status: "stale" as const, reason: "stale_brief_input" as const };
+        }
+        throw new LearnSessionContentInputError("access_revoked");
       }
     }
     if (args.dispatchRouteSnapshotR4 !== undefined) {
@@ -4304,14 +4437,18 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
       const liveR4Route = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: "" });
       const liveR4Snapshot = snapshotLearnModelRouteForDispatch(liveR4Route);
       const submittedSnapshot = args.dispatchRouteSnapshotR4;
-      const submittedModel = args.verifierModel?.trim();
-      const routeMismatched = submittedSnapshot !== undefined
-        ? !sameDispatchRouteSnapshot(submittedSnapshot, liveR4Snapshot)
-        : (submittedModel !== undefined
-            ? submittedModel !== liveR4Snapshot.model
-            : job.briefSnapshotId !== undefined);
+      const routeMismatched =
+        submittedSnapshot === undefined
+        || submittedSnapshot.mode !== "open_weight_default"
+        || !sameDispatchRouteSnapshot(submittedSnapshot, liveR4Snapshot);
       if (routeMismatched) {
-        return { status: "route_changed" as const, r4RouteSnapshot: liveR4Snapshot };
+        if (args.dispatchProtocolVersion === 2) {
+          return { status: "route_changed" as const, r4RouteSnapshot: liveR4Snapshot };
+        }
+        if (job.briefSnapshotId !== undefined) {
+          return { status: "stale" as const, reason: "stale_brief_input" as const };
+        }
+        throw new LearnSessionContentInputError("Session-content verifier routing changed");
       }
     }
     const persistR4Snapshot = args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
@@ -4901,9 +5038,18 @@ async function commitPhaseDV2SessionContentAtomically(
     throw new LearnSessionContentInputError("Session-content lease unavailable");
   }
 
-  // 1b. Live owner entitlement recheck before publishing ready content.
-  if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
-    return await failAndTerminalize("access_revoked", "blocked");
+  // 1b. Live owner entitlement recheck before publishing ready content (treatment or routed jobs).
+  let entitlementChecked = false;
+  if (
+    guard !== undefined
+    || job.teachingExecutionRef !== undefined
+    || isLearnOpenWeightRoutingEnabled()
+    || hasRoutedExecutionEvidence(job)
+  ) {
+    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      return await failAndTerminalize("access_revoked", "blocked");
+    }
+    entitlementChecked = true;
   }
 
   // 2. Check no existing sessionContent revision was already published.
@@ -5038,7 +5184,7 @@ async function commitPhaseDV2SessionContentAtomically(
     }
   } else {
     const candidateModes: Array<"open_weight_default" | "legacy_passthrough"> = job.modelRoutingVersion
-      ? ["open_weight_default"]
+      ? ["open_weight_default", "legacy_passthrough"]
       : ["legacy_passthrough", "open_weight_default"];
     let hardFailure: Extract<ReturnType<typeof buildFrozenPublicationVerificationRequest>, { ok: false }> | null = null;
     for (const candidateMode of candidateModes) {
@@ -5077,6 +5223,12 @@ async function commitPhaseDV2SessionContentAtomically(
     || job.dispatchRouteSnapshot?.r2?.mode === "open_weight_default"
     || Boolean(job.modelRoutingVersion);
 
+  if (!entitlementChecked && jobWasRouted) {
+    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      return await failAndTerminalize("access_revoked", "blocked");
+    }
+  }
+
   // 7. Parse & strictly validate D9 publication verification response server-side!
   let verifierResponse: GenerateResponse;
   try {
@@ -5084,7 +5236,7 @@ async function commitPhaseDV2SessionContentAtomically(
       args.verifierDecisionsJson,
       args.verifierResponseEnvelopeJson,
       effectiveVerifierModel,
-      jobWasRouted,
+      isR4Routed,
     );
   } catch (error) {
     const reason = mapPhaseDCandidateFailureReason(error);
@@ -5105,7 +5257,7 @@ async function commitPhaseDV2SessionContentAtomically(
         }
       : {}),
     generatorExecutionPin: generatorPin,
-    enforceObservedModelIdentity: jobWasRouted,
+    enforceObservedModelIdentity: isR4Routed,
   });
   if (!verification.ok) {
     return await failAndTerminalize(
@@ -5538,9 +5690,11 @@ export async function commitTreatmentSessionContentCandidateInTx(
     await dispatchFollowUpSessionContentJobGuarded(ctx, job, guard);
     return { status: "generation_failed" as const };
   }
+  const historicalRoutedR4 = isHistoricalRoutedV1VerifierJob(job);
   const isRoutedTreatmentV1Job = job.dispatchRouteSnapshot?.r4?.mode === "open_weight_default"
     || job.dispatchRouteSnapshot?.r2?.mode === "open_weight_default"
-    || Boolean(job.modelRoutingVersion);
+    || Boolean(job.modelRoutingVersion)
+    || historicalRoutedR4;
   const routedV1VerifierModel = job.dispatchRouteSnapshot?.r4?.mode === "open_weight_default"
     ? job.dispatchRouteSnapshot.r4.model.trim()
     : (job.verifierModel?.trim() || "");
@@ -5874,9 +6028,11 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       await dispatchFollowUpSessionContentJob(ctx, job);
       return { status: "generation_failed" as const };
     }
+    const historicalRoutedR4 = isHistoricalRoutedV1VerifierJob(job);
     const isRoutedLegacyV1Job = job.dispatchRouteSnapshot?.r4?.mode === "open_weight_default"
       || job.dispatchRouteSnapshot?.r2?.mode === "open_weight_default"
-      || Boolean(job.modelRoutingVersion);
+      || Boolean(job.modelRoutingVersion)
+      || historicalRoutedR4;
     if ((isRoutedLegacyV1Job || isLearnOpenWeightRoutingEnabled()) && !inPilot) {
       if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
         await settleRevokedSessionContentJob(ctx, job);
@@ -6108,6 +6264,7 @@ export interface PhaseDSessionContentMutationBridge {
     providerPayloadPolicyVersion: string;
     providerModel?: string;
     dispatchRouteSnapshotR2?: LearnDispatchSlotRouteSnapshot;
+    dispatchProtocolVersion?: 2;
   }) => Promise<
     | { status: "ok" }
     | { status: "stale"; reason: "stale_brief_input" }
@@ -6127,6 +6284,7 @@ export interface PhaseDSessionContentMutationBridge {
     verifierModel: string;
     verifierRouted?: boolean;
     dispatchRouteSnapshotR4?: LearnDispatchSlotRouteSnapshot;
+    dispatchProtocolVersion?: 2;
   }) => Promise<
     | { status: "ok" }
     | { status: "stale"; reason: "stale_brief_input" }
@@ -6355,6 +6513,7 @@ export async function executePhaseDSessionContentPipeline(input: {
         providerMaxResponseBytes: frozenGenAttempt.frozen.requestedExecution.maxResponseBytes,
         providerTimeoutMs: frozenGenAttempt.frozen.requestedExecution.timeoutMs,
         providerPayloadPolicyVersion: frozenGenAttempt.frozen.policyVersion,
+        dispatchProtocolVersion: 2,
         ...(r2DispatchSnapshot !== undefined ? { dispatchRouteSnapshotR2: r2DispatchSnapshot } : {}),
         ...(sessionContentRoute.mode !== "legacy_passthrough" ? { providerModel } : {}),
       });
@@ -6613,6 +6772,7 @@ export async function executePhaseDSessionContentPipeline(input: {
         candidateDigest,
         verifierRequestDigest: frozenVerifierAttempt.frozen.verifierRequestDigest,
         verifierModel: frozenVerifierAttempt.frozen.requestedExecution.requestedModel,
+        dispatchProtocolVersion: 2,
         ...(r4DispatchSnapshot !== undefined ? { dispatchRouteSnapshotR4: r4DispatchSnapshot } : {}),
         ...(verifierRoute.mode !== "legacy_passthrough" ? { verifierRouted: true } : {}),
       });
@@ -6930,6 +7090,7 @@ export const executeSessionContentGeneration = internalAction({
             ...workArgs,
             leaseToken: lease.leaseToken,
             expectedRevision: begun.revision,
+            dispatchProtocolVersion: 2,
             ...(activeSessionContentRoute.mode !== "legacy_passthrough"
               ? {
                   providerModel: activeProviderModel,
@@ -7141,6 +7302,7 @@ export const executeSessionContentGeneration = internalAction({
           ...workArgs,
           leaseToken: lease.leaseToken,
           expectedRevision: begun.revision,
+          dispatchProtocolVersion: 2,
           ...(entailmentRoute.mode !== "legacy_passthrough"
             ? {
                 verifierModel: entailmentRoute.model,

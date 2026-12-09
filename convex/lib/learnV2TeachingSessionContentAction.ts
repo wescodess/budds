@@ -405,6 +405,7 @@ export async function runTreatmentSessionContentGeneration(
         ...workArgs,
         leaseToken: lease.leaseToken,
         expectedRevision: begun.revision,
+        dispatchProtocolVersion: 2,
         ...(activeSessionContentRoute.mode !== 'legacy_passthrough'
           ? {
               providerModel: activeProviderModel,
@@ -562,6 +563,7 @@ export async function runTreatmentSessionContentGeneration(
         ...workArgs,
         leaseToken: lease.leaseToken,
         expectedRevision: begun.revision,
+        dispatchProtocolVersion: 2,
         ...(entailmentRoute.mode !== 'legacy_passthrough'
           ? {
               verifierModel: entailmentRoute.model,

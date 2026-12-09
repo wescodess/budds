@@ -11,6 +11,7 @@ import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
 import { expectWorkerParity } from '../tests/support/ordinary-parity-case'
 import { captureOrdinaryState, expectOrdinaryEffects } from '../tests/support/ordinary-parity-effects'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS, learnV2SessionCandidateFailureReason, normalizeLearnV2SessionContentProviderOutput, validateLearnV2EntailmentDecisions, validateLearnV2SessionContentCandidate } from '../shared/learn-v2-session-content'
+import { resolveLearnModelRoute, snapshotLearnModelRouteForDispatch } from '../server/utils/learn-model-router'
 
 const sourceId = 'source-snapshot-1'
 const identity = { tokenIdentifier: 'https://auth.example.com|session-content-owner', name: 'Session Content Owner' }
@@ -972,5 +973,269 @@ describe('Learn V2 session-content publication contract', () => {
     finally {
       fetchMock.mockRestore()
     }
+  })
+
+  test('Stage A R2 regressions (v1): pre-upgrade v1 refusal throws (0 sends), routing-on R2/R4 mark requires routed snapshot with routed headers even on matching model name, and historical R4-only v1 job enforces verifier identity & entitlement after rollback (#836)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+
+    // 1. Finding 1: Pre-upgrade v1 caller (omitting dispatchProtocolVersion) THROWS on route mismatch and entitlement revocation (0 sends!)
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    const preUpV1 = await seedGenerationGraph()
+    await preUpV1.t.run(ctx => ctx.db.patch(preUpV1.graph.jobId, {
+      status: 'running',
+      revision: 2,
+      leaseToken: 'lease-preup-v1',
+      leaseExpiresAt: Date.now() + 60_000,
+    }))
+    // Omitted snapshot + omitted dispatchProtocolVersion -> throws instead of returning route_changed!
+    await expect(preUpV1.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: preUpV1.graph.jobId,
+      leaseToken: 'lease-preup-v1',
+      expectedRevision: 2,
+      providerModel: 'mistralai/mistral-small-2603',
+    })).rejects.toThrow(/Session-content provider routing changed/)
+    await expect(preUpV1.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: preUpV1.graph.jobId,
+      leaseToken: 'lease-preup-v1',
+      expectedRevision: 2,
+      verifierModel: 'mistralai/mistral-small-2603',
+    })).rejects.toThrow(/Session-content verifier routing changed/)
+    // Entitlement revoked + omitted dispatchProtocolVersion -> throws instead of returning blocked!
+    await preUpV1.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', identity.tokenIdentifier)).unique()
+      if (user) await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: false, updatedAt: Date.now() } })
+    })
+    await expect(preUpV1.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: preUpV1.graph.jobId,
+      leaseToken: 'lease-preup-v1',
+      expectedRevision: 2,
+    })).rejects.toThrow(/access_revoked/)
+    await expect(preUpV1.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: preUpV1.graph.jobId,
+      leaseToken: 'lease-preup-v1',
+      expectedRevision: 2,
+    })).rejects.toThrow(/access_revoked/)
+
+    // 2. Finding 2: Protocol v2 v1 caller gets route_changed when routing is ON and snapshot is omitted or legacy_passthrough,
+    //    and full v1 execution when routing turns ON between R2 and R4 (even with matching model name mistralai/mistral-small-2603)
+    //    rebuilds R4 with routed privacy controls (zdr, data_collection: deny, collectLogPayload: false) and enforces R4 identity!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    const v1RouteSnapSeed = await seedGenerationGraph()
+    await v1RouteSnapSeed.t.run(ctx => ctx.db.patch(v1RouteSnapSeed.graph.jobId, {
+      status: 'running',
+      revision: 2,
+      leaseToken: 'lease-v1-r2-snap',
+      leaseExpiresAt: Date.now() + 60_000,
+    }))
+    const v1R2MissingSnap = await v1RouteSnapSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: v1RouteSnapSeed.graph.jobId,
+      leaseToken: 'lease-v1-r2-snap',
+      expectedRevision: 2,
+      dispatchProtocolVersion: 2,
+    })
+    expect(v1R2MissingSnap).toMatchObject({
+      status: 'route_changed',
+      r2RouteSnapshot: {
+        mode: 'open_weight_default',
+        model: 'mistralai/mistral-small-2603',
+        denyProviderDataCollection: true,
+        collectLogPayload: false,
+      },
+    })
+    const legacyV1R2Snap = snapshotLearnModelRouteForDispatch(resolveLearnModelRoute('R2_session_content', {
+      legacyModel: 'mistralai/mistral-small-2603',
+      enabled: false,
+    }))
+    const v1R2LegacySnap = await v1RouteSnapSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: v1RouteSnapSeed.graph.jobId,
+      leaseToken: 'lease-v1-r2-snap',
+      expectedRevision: 2,
+      providerModel: 'mistralai/mistral-small-2603',
+      dispatchRouteSnapshotR2: legacyV1R2Snap,
+      dispatchProtocolVersion: 2,
+    })
+    expect(v1R2LegacySnap).toMatchObject({
+      status: 'route_changed',
+      r2RouteSnapshot: { mode: 'open_weight_default', model: 'mistralai/mistral-small-2603' },
+    })
+
+    // Full v1 action: start with routing OFF and legacy model matching routed R4 name (mistralai/mistral-small-2603),
+    // flip routing ON during R2 so R4 must attach routed privacy controls and persist dispatchRouteSnapshot.r4!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'mistralai/mistral-small-2603')
+    const sameNameV1Action = await seedGenerationGraph()
+    await sameNameV1Action.t.run(ctx => ctx.db.patch(sameNameV1Action.graph.jobId, {
+      providerEnabled: true,
+      providerModel: 'mistralai/mistral-small-2603',
+    }))
+    const candidatePayload = {
+      ...candidate(),
+      claims: [{ order: 0, claim: 'The source supports this fact.', supportSourceSnapshotIds: ['source-001'] }],
+    }
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(async () => {
+        vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+        return new Response(JSON.stringify({
+          id: 'v1-samename-gen',
+          model: 'mistralai/mistral-small-2603',
+          choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+        }), { status: 200 })
+      })
+      .mockImplementationOnce(async () => new Response(JSON.stringify({
+        id: 'v1-samename-ver',
+        model: 'mistralai/mistral-small-2603-20260317',
+        choices: [{ index: 0, message: { role: 'assistant', content: verifierDecisionsJson(sameNameV1Action.graph.snapshotId, sameNameV1Action.graph.excerptId) }, finish_reason: 'stop' }],
+      }), { status: 200 }))
+    try {
+      const sameNameRes = await sameNameV1Action.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: sameNameV1Action.graph.jobId,
+        expectedRevision: 1,
+      })
+      expect(sameNameRes).toMatchObject({ status: 'ready' })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const r4Headers = fetchMock.mock.calls[1]?.[1]?.headers as Record<string, string> | undefined
+      const r4Body = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as {
+        model: string
+        provider?: { zdr?: boolean, data_collection?: string }
+      }
+      expect(r4Body.model).toBe('mistralai/mistral-small-2603')
+      expect(r4Body.provider?.zdr).toBe(true)
+      expect(r4Body.provider?.data_collection).toBe('deny')
+      expect(r4Headers?.['cf-aig-collect-log-payload']).toBe('false')
+      const sameNameJob = await sameNameV1Action.t.run(ctx => ctx.db.get(sameNameV1Action.graph.jobId))
+      expect(sameNameJob?.dispatchRouteSnapshot?.r4).toMatchObject({
+        mode: 'open_weight_default',
+        model: 'mistralai/mistral-small-2603',
+      })
+      expect(sameNameJob?.verifierObservedModel).toBe('mistralai/mistral-small-2603-20260317')
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+
+    // 3. Finding 3: Historical R4-only v1 job (legacy R2, routed R4 stored in job.verifierModel, NO dispatchRouteSnapshot, NO modelRoutingVersion)
+    //    after rollback enforces verifierObservedModel AND live entitlement check!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    const seedHistoricalR4OnlyV1 = async () => {
+      const seeded = await seedGenerationGraph()
+      const leased = await seeded.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: seeded.graph.jobId,
+        expectedRevision: 1,
+      })
+      if (leased.kind !== 'leased') throw new Error('Expected lease')
+      const begun = await seeded.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: seeded.graph.jobId,
+        leaseToken: leased.leaseToken,
+        expectedRevision: leased.revision,
+      })
+      await seeded.t.run(ctx => ctx.db.patch(seeded.graph.jobId, {
+        providerModel: 'openai/gpt-4o',
+        providerResponseId: 'gen-hist-v1-r4only',
+        providerResponseModel: 'openai/gpt-4o',
+        verifierModel: 'mistralai/mistral-small-2603',
+        modelRoutingVersion: undefined,
+        dispatchRouteSnapshot: undefined,
+        checkpoint: 'verifier_dispatch_started',
+      }))
+      const resolvedCandidate = {
+        ...candidate(),
+        claims: [{ order: 0, claim: 'The source supports this fact.', supportSourceSnapshotIds: [String(seeded.graph.snapshotId)] }],
+      }
+      return {
+        ...seeded,
+        leaseToken: leased.leaseToken,
+        expectedRevision: begun.revision,
+        candidateJson: JSON.stringify(resolvedCandidate),
+        decisionsJson: verifierDecisionsJson(seeded.graph.snapshotId, seeded.graph.excerptId),
+      }
+    }
+
+    // 3A. Substituted model openai/gpt-4o-mini fails closed!
+    const histSubst = await seedHistoricalR4OnlyV1()
+    const histSubstRes = await histSubst.t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: histSubst.graph.jobId,
+      leaseToken: histSubst.leaseToken,
+      expectedRevision: histSubst.expectedRevision,
+      candidateJson: histSubst.candidateJson,
+      verifierDecisionsJson: histSubst.decisionsJson,
+      verifierObservedModel: 'openai/gpt-4o-mini',
+    })
+    expect(histSubstRes).toEqual({ status: 'generation_failed' })
+    expect(await histSubst.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+    expect(await histSubst.t.run(ctx => ctx.db.get(histSubst.graph.jobId))).toMatchObject({
+      status: 'failed',
+      terminalReason: 'entailment_verification_failed',
+    })
+
+    // 3B. Omitted verifierObservedModel (old pre-upgrade callback!) fails closed!
+    const histOmitted = await seedHistoricalR4OnlyV1()
+    const histOmittedRes = await histOmitted.t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: histOmitted.graph.jobId,
+      leaseToken: histOmitted.leaseToken,
+      expectedRevision: histOmitted.expectedRevision,
+      candidateJson: histOmitted.candidateJson,
+      verifierDecisionsJson: histOmitted.decisionsJson,
+    })
+    expect(histOmittedRes).toEqual({ status: 'generation_failed' })
+    expect(await histOmitted.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+
+    // 3C. Revoked entitlement during R4 settles job + session as blocked / access_revoked!
+    const histRevoked = await seedHistoricalR4OnlyV1()
+    await histRevoked.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', identity.tokenIdentifier)).unique()
+      if (user) await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: false, updatedAt: Date.now() } })
+    })
+    const histRevokedRes = await histRevoked.t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: histRevoked.graph.jobId,
+      leaseToken: histRevoked.leaseToken,
+      expectedRevision: histRevoked.expectedRevision,
+      candidateJson: histRevoked.candidateJson,
+      verifierDecisionsJson: histRevoked.decisionsJson,
+      verifierObservedModel: 'mistralai/mistral-small-2603-20260317',
+    })
+    expect(histRevokedRes).toEqual({ status: 'blocked' })
+    expect(await histRevoked.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+    expect(await histRevoked.t.run(ctx => ctx.db.get(histRevoked.graph.jobId))).toMatchObject({
+      status: 'blocked',
+      terminalReason: 'access_revoked',
+    })
+    expect(await histRevoked.t.run(ctx => ctx.db.get(histRevoked.graph.sessionId))).toMatchObject({
+      status: 'blocked',
+      auditReasonCode: 'access_revoked',
+    })
+
+    // 3D. Compatible verifierObservedModel with live entitlement publishes cleanly & stamps modelRoutingVersion!
+    const histOk = await seedHistoricalR4OnlyV1()
+    const histOkRes = await histOk.t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: histOk.graph.jobId,
+      leaseToken: histOk.leaseToken,
+      expectedRevision: histOk.expectedRevision,
+      candidateJson: histOk.candidateJson,
+      verifierDecisionsJson: histOk.decisionsJson,
+      verifierObservedModel: 'mistralai/mistral-small-2603-20260317',
+    })
+    expect(histOkRes).toMatchObject({ status: 'ready' })
+    const histOkJob = await histOk.t.run(ctx => ctx.db.get(histOk.graph.jobId))
+    expect(histOkJob?.modelRoutingVersion).toBe('learn-model-routing.v1')
+    expect(histOkJob?.verifierObservedModel).toBe('mistralai/mistral-small-2603-20260317')
+    const histOkContent = await histOk.t.run(ctx => ctx.db.query('sessionContent').first())
+    expect(histOkContent?.modelRoutingVersion).toBe('learn-model-routing.v1')
   })
 })

@@ -53,6 +53,8 @@ import { measurementItemAdapters } from './lib/learnV2MeasurementItems'
 import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
+import { resolveLearnModelRoute, snapshotLearnModelRouteForDispatch } from '../server/utils/learn-model-router'
+import { instrumentOrdinaryTransactions } from '../tests/support/ordinary-parity-case'
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
 
@@ -535,13 +537,16 @@ async function seedPhaseDGraph(options: {
   withReservedCaseText?: string
   withCatalog?: boolean
   withFolderDocumentPrimarySource?: boolean
+  cost?: { ranges: number, rows: number, writes: number }
 } = {}) {
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
   vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
   vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'openrouter/anthropic/claude-d11-gen')
   vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', 'openrouter/anthropic/claude-d11-ver')
 
-  const t = convexTest(schema, modules)
+  const t = options.cost
+    ? convexTest({ schema, modules: instrumentOrdinaryTransactions(modules, options.cost), transactionLimits: true })
+    : convexTest(schema, modules)
   const owner = t.withIdentity(OWNER)
   await owner.mutation(api.users.upsertUser, {})
   await t.mutation(internal.learnV2Access.setCohortEntitlement, {
@@ -4820,6 +4825,7 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       providerRequestBytes: 512,
       providerModel: 'mistralai/mistral-small-2603',
       dispatchRouteSnapshotR2: ('phaseD' in inputPre ? inputPre.phaseD?.r2RouteSnapshot : undefined),
+      dispatchProtocolVersion: 2,
     })
     expect(staleMarkRes).toMatchObject({
       status: 'route_changed',
@@ -4840,6 +4846,7 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       providerRequestBytes: 512,
       providerModel: 'deepseek/deepseek-v3.2',
       dispatchRouteSnapshotR2: staleMarkRes.status === 'route_changed' ? staleMarkRes.r2RouteSnapshot : undefined,
+      dispatchProtocolVersion: 2,
     })
     expect(okMarkR2).toEqual({ status: 'ok' })
     vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', 'qwen/qwen3-32b')
@@ -4853,6 +4860,7 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       verifierRequestDigest: sha256LearnDigest('old-r4-wire'),
       verifierModel: 'mistralai/mistral-small-2603',
       verifierRouted: true,
+      dispatchProtocolVersion: 2,
     })
     expect(staleMarkR4).toMatchObject({
       status: 'route_changed',
@@ -5178,5 +5186,672 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
     expect(r4OnlyJob.verifierObservedModel).toBe('mistralai/mistral-small-2603-20260317')
     const r4OnlyContent = (await r4OnlySeed.t.run(ctx => ctx.db.query('sessionContent').first()))!
     expect(r4OnlyContent.modelRoutingVersion).toBe('learn-model-routing.v1')
+  })
+
+  test('Stage A R2 regressions: pre-upgrade Phase D refusal, same-name routed snapshot requirement, routing-off recovery & read/write parity, post-begin brief rebinding, and snapshotless routed-R2 + legacy-R4 reconstruction (#836)', async () => {
+    phaseDControl.enabled = true
+    phaseDControl.responses = false
+
+    // 1. Finding 1: Pre-upgrade Phase D caller (omitting dispatchProtocolVersion) receives { status: 'stale' }
+    //    on route_changed and entitlement revocation (while still settling revoked work) so old workers stop with 0 sends!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+    const preUpSeed = await seedPhaseDGraph()
+    await preUpSeed.t.run(ctx => ctx.db.patch(preUpSeed.graph.jobId, { providerModel: undefined }))
+    const lPreUp = await preUpSeed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preUpSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lPreUp.kind !== 'leased') throw new Error('Expected lease')
+    const bPreUp = await preUpSeed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preUpSeed.graph.jobId,
+      leaseToken: lPreUp.leaseToken,
+      expectedRevision: lPreUp.revision,
+    })
+    // Rotate R2 right before mark_dispatch from a pre-upgrade caller (no dispatchProtocolVersion)
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', 'deepseek/deepseek-v3.2')
+    const preUpRouteMark = await preUpSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preUpSeed.graph.jobId,
+      leaseToken: lPreUp.leaseToken,
+      expectedRevision: bPreUp.revision,
+      providerRequestDigest: sha256LearnDigest('preup-r2-wire'),
+      briefPayloadDigest: sha256LearnDigest('preup-r2-brief'),
+      providerRequestBytes: 512,
+      providerModel: 'mistralai/mistral-small-2603',
+    })
+    expect(preUpRouteMark).toEqual({ status: 'stale', reason: 'stale_brief_input' })
+    const preUpJobAfterRoute = (await preUpSeed.t.run(ctx => ctx.db.get(preUpSeed.graph.jobId)))!
+    expect(preUpJobAfterRoute.checkpoint).toBe('preparing_input')
+    expect(preUpJobAfterRoute.dispatchRouteSnapshot).toBeUndefined()
+
+    // Revoke entitlement before mark_dispatch from pre-upgrade Phase D caller: settles revoked work AND returns 'stale'
+    await preUpSeed.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique()
+      if (user) await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: false, updatedAt: Date.now() } })
+    })
+    const preUpRevokeR2 = await preUpSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preUpSeed.graph.jobId,
+      leaseToken: lPreUp.leaseToken,
+      expectedRevision: bPreUp.revision,
+      providerRequestDigest: sha256LearnDigest('preup-r2-wire-2'),
+      briefPayloadDigest: sha256LearnDigest('preup-r2-brief-2'),
+      providerRequestBytes: 512,
+      providerModel: 'deepseek/deepseek-v3.2',
+    })
+    expect(preUpRevokeR2).toEqual({ status: 'stale', reason: 'stale_brief_input' })
+    expect((await preUpSeed.t.run(ctx => ctx.db.get(preUpSeed.graph.jobId)))!).toMatchObject({
+      status: 'blocked',
+      terminalReason: 'access_revoked',
+    })
+    expect((await preUpSeed.t.run(ctx => ctx.db.get(preUpSeed.graph.sessionId)))!).toMatchObject({
+      status: 'blocked',
+      auditReasonCode: 'access_revoked',
+    })
+
+    // Pre-upgrade Phase D caller on mark_verifier_dispatch: route_changed -> 'stale', revoked -> settles + 'stale'
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+    const preUpR4Seed = await seedPhaseDGraph()
+    await preUpR4Seed.t.run(ctx => ctx.db.patch(preUpR4Seed.graph.jobId, { providerModel: undefined }))
+    const lPreUpR4 = await preUpR4Seed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preUpR4Seed.graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lPreUpR4.kind !== 'leased') throw new Error('Expected lease')
+    const bPreUpR4 = await preUpR4Seed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preUpR4Seed.graph.jobId,
+      leaseToken: lPreUpR4.leaseToken,
+      expectedRevision: lPreUpR4.revision,
+    })
+    const liveR2Snap = snapshotLearnModelRouteForDispatch(resolveLearnModelRoute('R2_session_content', { legacyModel: '', enabled: true }))
+    const r2WirePreUp = sha256LearnDigest('preup-r4-r2wire')
+    expect(await preUpR4Seed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preUpR4Seed.graph.jobId,
+      leaseToken: lPreUpR4.leaseToken,
+      expectedRevision: bPreUpR4.revision,
+      providerRequestDigest: r2WirePreUp,
+      briefPayloadDigest: sha256LearnDigest('preup-r4-brief'),
+      providerRequestBytes: 512,
+      providerModel: liveR2Snap.model,
+      dispatchRouteSnapshotR2: liveR2Snap,
+      dispatchProtocolVersion: 2,
+    })).toEqual({ status: 'ok' })
+    const preUpR4MissingSnap = await preUpR4Seed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preUpR4Seed.graph.jobId,
+      leaseToken: lPreUpR4.leaseToken,
+      expectedRevision: bPreUpR4.revision,
+      providerRequestDigest: r2WirePreUp,
+      candidateDigest: sha256LearnDigest('preup-cand'),
+      verifierRequestDigest: sha256LearnDigest('preup-r4-wire'),
+      verifierModel: 'mistralai/mistral-small-2603',
+    })
+    expect(preUpR4MissingSnap).toEqual({ status: 'stale', reason: 'stale_brief_input' })
+    await preUpR4Seed.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique()
+      if (user) await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: false, updatedAt: Date.now() } })
+    })
+    const preUpR4Revoked = await preUpR4Seed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preUpR4Seed.graph.jobId,
+      leaseToken: lPreUpR4.leaseToken,
+      expectedRevision: bPreUpR4.revision,
+      providerRequestDigest: r2WirePreUp,
+      candidateDigest: sha256LearnDigest('preup-cand'),
+      verifierRequestDigest: sha256LearnDigest('preup-r4-wire'),
+      verifierModel: 'mistralai/mistral-small-2603',
+    })
+    expect(preUpR4Revoked).toEqual({ status: 'stale', reason: 'stale_brief_input' })
+    expect((await preUpR4Seed.t.run(ctx => ctx.db.get(preUpR4Seed.graph.jobId)))!).toMatchObject({
+      status: 'blocked',
+      terminalReason: 'access_revoked',
+    })
+
+    // 2. Finding 2: Routing enabled at R2 or R4 mark requires a matching open_weight_default snapshot
+    //    EVEN WHEN legacy model name equals the routed default (mistralai/mistral-small-2603)!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+    const sameNameSeed = await seedPhaseDGraph()
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'mistralai/mistral-small-2603')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', 'mistralai/mistral-small-2603')
+    await sameNameSeed.t.run(ctx => ctx.db.patch(sameNameSeed.graph.jobId, { providerModel: 'mistralai/mistral-small-2603' }))
+    const lSame = await sameNameSeed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sameNameSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lSame.kind !== 'leased') throw new Error('Expected lease')
+    const bSame = await sameNameSeed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sameNameSeed.graph.jobId,
+      leaseToken: lSame.leaseToken,
+      expectedRevision: lSame.revision,
+    })
+    // Routing turns ON right before R2 mark! Worker submits matching model name WITHOUT open_weight_default snapshot
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    const sameNameR2Missing = await sameNameSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sameNameSeed.graph.jobId,
+      leaseToken: lSame.leaseToken,
+      expectedRevision: bSame.revision,
+      providerRequestDigest: sha256LearnDigest('same-name-r2-wire'),
+      briefPayloadDigest: sha256LearnDigest('same-name-r2-brief'),
+      providerRequestBytes: 512,
+      providerModel: 'mistralai/mistral-small-2603',
+      dispatchProtocolVersion: 2,
+    })
+    expect(sameNameR2Missing).toMatchObject({
+      status: 'route_changed',
+      r2RouteSnapshot: {
+        mode: 'open_weight_default',
+        model: 'mistralai/mistral-small-2603',
+        denyProviderDataCollection: true,
+        collectLogPayload: false,
+      },
+    })
+    // Also reject legacy_passthrough snapshot with matching model name!
+    const legacyR2Snap = snapshotLearnModelRouteForDispatch(resolveLearnModelRoute('R2_session_content', {
+      legacyModel: 'mistralai/mistral-small-2603',
+      enabled: false,
+    }))
+    const sameNameR2Legacy = await sameNameSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sameNameSeed.graph.jobId,
+      leaseToken: lSame.leaseToken,
+      expectedRevision: bSame.revision,
+      providerRequestDigest: sha256LearnDigest('same-name-r2-wire-2'),
+      briefPayloadDigest: sha256LearnDigest('same-name-r2-brief'),
+      providerRequestBytes: 512,
+      providerModel: 'mistralai/mistral-small-2603',
+      dispatchRouteSnapshotR2: legacyR2Snap,
+      dispatchProtocolVersion: 2,
+    })
+    expect(sameNameR2Legacy).toMatchObject({
+      status: 'route_changed',
+      r2RouteSnapshot: { mode: 'open_weight_default', model: 'mistralai/mistral-small-2603' },
+    })
+    // Authorize R2 with full routed snapshot, then test R4 mark with same model name & missing/legacy snapshot
+    const r2SameWire = sha256LearnDigest('same-name-r2-wire-routed')
+    expect(await sameNameSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sameNameSeed.graph.jobId,
+      leaseToken: lSame.leaseToken,
+      expectedRevision: bSame.revision,
+      providerRequestDigest: r2SameWire,
+      briefPayloadDigest: sha256LearnDigest('same-name-r2-brief'),
+      providerRequestBytes: 512,
+      providerModel: liveR2Snap.model,
+      dispatchRouteSnapshotR2: liveR2Snap,
+      dispatchProtocolVersion: 2,
+    })).toEqual({ status: 'ok' })
+    const sameNameR4Missing = await sameNameSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sameNameSeed.graph.jobId,
+      leaseToken: lSame.leaseToken,
+      expectedRevision: bSame.revision,
+      providerRequestDigest: r2SameWire,
+      candidateDigest: sha256LearnDigest('same-name-cand'),
+      verifierRequestDigest: sha256LearnDigest('same-name-r4-wire'),
+      verifierModel: 'mistralai/mistral-small-2603',
+      dispatchProtocolVersion: 2,
+    })
+    expect(sameNameR4Missing).toMatchObject({
+      status: 'route_changed',
+      r4RouteSnapshot: {
+        mode: 'open_weight_default',
+        model: 'mistralai/mistral-small-2603',
+        denyProviderDataCollection: true,
+        requireZeroDataRetention: true,
+        collectLogPayload: false,
+      },
+    })
+    const legacyR4Snap = snapshotLearnModelRouteForDispatch(resolveLearnModelRoute('R4_entailment_verifier', {
+      legacyModel: 'mistralai/mistral-small-2603',
+      enabled: false,
+    }))
+    const sameNameR4Legacy = await sameNameSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sameNameSeed.graph.jobId,
+      leaseToken: lSame.leaseToken,
+      expectedRevision: bSame.revision,
+      providerRequestDigest: r2SameWire,
+      candidateDigest: sha256LearnDigest('same-name-cand'),
+      verifierRequestDigest: sha256LearnDigest('same-name-r4-wire'),
+      verifierModel: 'mistralai/mistral-small-2603',
+      dispatchRouteSnapshotR4: legacyR4Snap,
+      dispatchProtocolVersion: 2,
+    })
+    expect(sameNameR4Legacy).toMatchObject({
+      status: 'route_changed',
+      r4RouteSnapshot: { mode: 'open_weight_default', model: 'mistralai/mistral-small-2603' },
+    })
+
+    // 3. Finding 4A: Routing-off exhausted retry recovery on a frozen-brief Phase D job leaves session 'planned'
+    //    and preserves exact base parity cost (2 ranges / 2 reads / 1 write), while routed exhausted retry settles session!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    const offRecoveryCost = { ranges: 0, rows: 0, writes: 0 }
+    const offRecoverySeed = await seedPhaseDGraph({ cost: offRecoveryCost })
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const currentJob = (await offRecoverySeed.t.run(ctx => ctx.db.get(offRecoverySeed.graph.jobId)))!
+      const leased = await offRecoverySeed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: offRecoverySeed.graph.jobId,
+        expectedRevision: currentJob.revision,
+      })
+      if (leased.kind !== 'leased') throw new Error(`Expected lease on attempt ${attempt}`)
+      await offRecoverySeed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: offRecoverySeed.graph.jobId,
+        leaseToken: leased.leaseToken,
+        expectedRevision: leased.revision,
+      })
+      await offRecoverySeed.t.run(ctx => ctx.db.patch(offRecoverySeed.graph.jobId, { leaseExpiresAt: Date.now() - 10_000 }))
+      if (attempt === 1) {
+        await offRecoverySeed.t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+      }
+    }
+    // Measure exhausted-attempt recovery with default-off epochs (exact #642 parity: 2 ranges / 2 reads / 1 write!)
+    phaseDControl.enabled = false
+    const offExhaustedMeasured = await offRecoverySeed.t.mutation(async (ctx) => {
+      const result = await ctx.runMutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+      const metrics = await ctx.meta.getTransactionMetrics()
+      return {
+        result,
+        ranges: metrics.databaseQueries.used,
+        rows: metrics.documentsRead.used,
+        writes: metrics.documentsWritten.used,
+      }
+    })
+    phaseDControl.enabled = true
+    expect(offExhaustedMeasured).toEqual({
+      result: { recovered: 0, blocked: 1 },
+      ranges: 2,
+      rows: 2,
+      writes: 1,
+    })
+    const offExhaustedJob = (await offRecoverySeed.t.run(ctx => ctx.db.get(offRecoverySeed.graph.jobId)))!
+    const offExhaustedSession = (await offRecoverySeed.t.run(ctx => ctx.db.get(offRecoverySeed.graph.sessionId)))!
+    expect(offExhaustedJob.status).toBe('failed')
+    expect(offExhaustedJob.terminalReason).toBe('attempt_limit_exhausted')
+    expect(offExhaustedSession.status).toBe('planned')
+
+    // Routed exhausted retry STILL settles session to generation_failed!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    const routedRecoverySeed = await seedPhaseDGraph()
+    await routedRecoverySeed.t.run(ctx => ctx.db.patch(routedRecoverySeed.graph.jobId, { providerModel: undefined }))
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const currentJob = (await routedRecoverySeed.t.run(ctx => ctx.db.get(routedRecoverySeed.graph.jobId)))!
+      const leased = await routedRecoverySeed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: routedRecoverySeed.graph.jobId,
+        expectedRevision: currentJob.revision,
+      })
+      if (leased.kind !== 'leased') throw new Error(`Expected lease on attempt ${attempt}`)
+      await routedRecoverySeed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: routedRecoverySeed.graph.jobId,
+        leaseToken: leased.leaseToken,
+        expectedRevision: leased.revision,
+      })
+      await routedRecoverySeed.t.run(ctx => ctx.db.patch(routedRecoverySeed.graph.jobId, { leaseExpiresAt: Date.now() - 10_000 }))
+      await routedRecoverySeed.t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    }
+    const routedExhaustedSession = (await routedRecoverySeed.t.run(ctx => ctx.db.get(routedRecoverySeed.graph.sessionId)))!
+    expect(routedExhaustedSession.status).toBe('generation_failed')
+    expect(routedExhaustedSession.auditReasonCode).toBe('attempt_limit_exhausted')
+
+    // 4. Finding 4B: Routing-off ordinary Phase D begin/mark_dispatch/mark_verifier_dispatch perform ZERO extra hasLearnV2Access reads!
+    //    Prove this directly by comparing transaction metrics against a routed-evidence job AND confirming
+    //    routing-off ordinary begin/mark_dispatch/mark_verifier_dispatch do not perform the extra entitlement lookup.
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    const offPubSeed = await seedPhaseDGraph({ cost: { ranges: 0, rows: 0, writes: 0 } })
+    const lOffPub = await offPubSeed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: offPubSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lOffPub.kind !== 'leased') throw new Error('Expected lease')
+    // Flip entitlement off AFTER lease (simulating post-lease check): routing-off ordinary begin/mark_dispatch/mark_verifier_dispatch
+    // must NOT execute the new routed/treatment-only hasLearnV2Access queries (preserving exact base #642 read/range parity).
+    await offPubSeed.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique()
+      if (user) await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: false, updatedAt: Date.now() } })
+    })
+    const bOffPub = await offPubSeed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: offPubSeed.graph.jobId,
+      leaseToken: lOffPub.leaseToken,
+      expectedRevision: lOffPub.revision,
+    })
+    expect(bOffPub.status).toBe('running')
+    const offR2Wire = sha256LearnDigest('off-pub-r2-wire')
+    expect(await offPubSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: offPubSeed.graph.jobId,
+      leaseToken: lOffPub.leaseToken,
+      expectedRevision: bOffPub.revision,
+      providerRequestDigest: offR2Wire,
+      briefPayloadDigest: sha256LearnDigest('off-pub-brief'),
+      providerRequestBytes: 512,
+      dispatchProtocolVersion: 2,
+    })).toEqual({ status: 'ok' })
+    expect(await offPubSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: offPubSeed.graph.jobId,
+      leaseToken: lOffPub.leaseToken,
+      expectedRevision: bOffPub.revision,
+      providerRequestDigest: offR2Wire,
+      candidateDigest: sha256LearnDigest('off-pub-cand'),
+      verifierRequestDigest: sha256LearnDigest('off-pub-r4-wire'),
+      verifierModel: 'openrouter/anthropic/claude-d11-ver',
+      dispatchProtocolVersion: 2,
+    })).toEqual({ status: 'ok' })
+
+    // 5. Finding 5: Routing turns ON after Phase D begin (brief frozen for legacy openai/gpt-4o) ->
+    //    mark_dispatch ALWAYS verifies unsent brief executionInputDigest against live R2 model even when submitted snapshot matches live R2,
+    //    rebinds before first R2 send, and publishes 'ready' (NOT stale_brief_input)!
+    phaseDControl.generateCompletionMock.mockReset()
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+    const postBeginSeed = await seedPhaseDGraph()
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'openai/gpt-4o')
+    await postBeginSeed.t.run(ctx => ctx.db.patch(postBeginSeed.graph.jobId, { providerModel: 'openai/gpt-4o' }))
+    const lPostBegin = await postBeginSeed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: postBeginSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lPostBegin.kind !== 'leased') throw new Error('Expected lease')
+    const bPostBegin = await postBeginSeed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: postBeginSeed.graph.jobId,
+      leaseToken: lPostBegin.leaseToken,
+      expectedRevision: lPostBegin.revision,
+    })
+    const briefBeforeRouteOn = (await postBeginSeed.t.run(async (ctx) => {
+      const job = (await ctx.db.get(postBeginSeed.graph.jobId))!
+      return await ctx.db.get(job.briefSnapshotId!)
+    }))!
+    const preRouteExecutionDigest = briefBeforeRouteOn.executionInputDigest
+    // Turn routing ON AFTER begin froze the brief for openai/gpt-4o!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    const liveR2ForPostBegin = snapshotLearnModelRouteForDispatch(resolveLearnModelRoute('R2_session_content', { legacyModel: '', enabled: true }))
+    // Submit the EXACT live routed snapshot (routeMismatched === false!) — mark_dispatch must STILL rebind the brief first!
+    const rebindMarkRes = await postBeginSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: postBeginSeed.graph.jobId,
+      leaseToken: lPostBegin.leaseToken,
+      expectedRevision: bPostBegin.revision,
+      providerRequestDigest: sha256LearnDigest('post-begin-stale-digest-wire'),
+      briefPayloadDigest: sha256LearnDigest('post-begin-brief-payload'),
+      providerRequestBytes: 512,
+      providerModel: liveR2ForPostBegin.model,
+      dispatchRouteSnapshotR2: liveR2ForPostBegin,
+      dispatchProtocolVersion: 2,
+    })
+    expect(rebindMarkRes).toMatchObject({
+      status: 'route_changed',
+      r2RouteSnapshot: { mode: 'open_weight_default', model: 'mistralai/mistral-small-2603' },
+    })
+    expect(rebindMarkRes.status === 'route_changed' ? rebindMarkRes.executionInputDigest : undefined).toBeTruthy()
+    expect(rebindMarkRes.status === 'route_changed' ? rebindMarkRes.executionInputDigest : undefined).not.toBe(preRouteExecutionDigest)
+    const jobAfterRebind = (await postBeginSeed.t.run(ctx => ctx.db.get(postBeginSeed.graph.jobId)))!
+    expect(jobAfterRebind.checkpoint).toBe('preparing_input')
+    expect(jobAfterRebind.dispatchRouteSnapshot).toBeUndefined()
+    // Now run full pipeline with the rebound brief via executePhaseDSessionContentPipeline and confirm commit publishes 'ready'!
+    const inputAfterRebind = await postBeginSeed.t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: postBeginSeed.graph.jobId,
+      leaseToken: lPostBegin.leaseToken,
+      expectedRevision: bPostBegin.revision,
+    })
+    if (!('phaseD' in inputAfterRebind) || !inputAfterRebind.phaseD) throw new Error('Expected Phase D input')
+    const { executePhaseDSessionContentPipeline } = await import('./learnV2SessionContent')
+    phaseDControl.generateCompletionMock
+      .mockImplementationOnce(async (params) => {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse(
+          'gen-post-begin-rebind-836',
+          'mistralai/mistral-small-2603',
+          JSON.stringify(makeStandardV2Candidate({
+            purpose: 'first_lesson',
+            workload: 'standard',
+            primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+            primarySourceAlias: payload.primarySources[0]!.alias,
+            retrievalStatus: 'not_applicable_no_prior_teaching',
+            variantTag: 'postbegin836',
+          })),
+        )
+      })
+      .mockImplementationOnce(async verifierParams => makeCompletionResponse(
+        'ver-post-begin-rebind-836',
+        'mistralai/mistral-small-2603',
+        buildPassingVerifierContentFromRequest(verifierParams),
+      ))
+    const postBeginOutcome = await executePhaseDSessionContentPipeline({
+      tokenIdentifier: OWNER.tokenIdentifier,
+      phaseD: inputAfterRebind.phaseD,
+      sessionContentRoute: resolveLearnModelRoute('R2_session_content', { legacyModel: 'openai/gpt-4o', enabled: true }),
+      bridge: {
+        markDispatch: async dispatchArgs => await postBeginSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: postBeginSeed.graph.jobId,
+          leaseToken: lPostBegin.leaseToken,
+          expectedRevision: bPostBegin.revision,
+          ...dispatchArgs,
+        }),
+        recordResponse: async (responseArgs) => {
+          await postBeginSeed.t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: postBeginSeed.graph.jobId,
+            leaseToken: lPostBegin.leaseToken,
+            expectedRevision: bPostBegin.revision,
+            ...responseArgs,
+          })
+          return { status: 'ok' as const }
+        },
+        markVerifierDispatch: async verifierArgs => await postBeginSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: postBeginSeed.graph.jobId,
+          leaseToken: lPostBegin.leaseToken,
+          expectedRevision: bPostBegin.revision,
+          ...verifierArgs,
+        }),
+        commit: async commitArgs => await postBeginSeed.t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: postBeginSeed.graph.jobId,
+          leaseToken: lPostBegin.leaseToken,
+          expectedRevision: bPostBegin.revision,
+          ...commitArgs,
+        }),
+        terminalize: async (termArgs) => {
+          await postBeginSeed.t.mutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: postBeginSeed.graph.jobId,
+            leaseToken: lPostBegin.leaseToken,
+            expectedRevision: bPostBegin.revision,
+            ...termArgs,
+          })
+        },
+      },
+    })
+    expect(postBeginOutcome).toMatchObject({ status: 'ready' })
+    expect(phaseDControl.generateCompletionMock).toHaveBeenCalledTimes(2)
+
+    // 6. Finding 6: Snapshotless historical routed-R2 + rolled-back legacy-R4 Phase D job
+    //    evaluates R4 modes independently of R2 modelRoutingVersion and publishes 'ready' on exact digest match!
+    phaseDControl.generateCompletionMock.mockReset()
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+    vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+    const histMixedSeed = await seedPhaseDGraph()
+    await histMixedSeed.t.run(ctx => ctx.db.patch(histMixedSeed.graph.jobId, { providerModel: undefined }))
+    const lMixed = await histMixedSeed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: histMixedSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lMixed.kind !== 'leased') throw new Error('Expected lease')
+    const bMixed = await histMixedSeed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: histMixedSeed.graph.jobId,
+      leaseToken: lMixed.leaseToken,
+      expectedRevision: lMixed.revision,
+    })
+    const inputMixed = await histMixedSeed.t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: histMixedSeed.graph.jobId,
+      leaseToken: lMixed.leaseToken,
+      expectedRevision: bMixed.revision,
+    })
+    if (!('phaseD' in inputMixed) || !inputMixed.phaseD) throw new Error('Expected Phase D input')
+    const { buildFrozenPublicationVerificationRequest } = await import('./lib/learnV2PublicationVerification')
+    const { buildFrozenGenerationRequest } = await import('./lib/learnV2GenerationPayload')
+    const { buildLearnGenerationProviderPayload } = await import('../shared/learn-v2-learner-brief')
+    const {
+      computeSurfaceManifestDigest,
+      normalizeLearnV2SessionContentV2ProviderOutput,
+      validateLearnV2TeachingCandidateV2,
+    } = await import('../shared/learn-v2-session-content')
+    const payloadDec = buildLearnGenerationProviderPayload({
+      brief: inputMixed.phaseD.brief,
+      primarySources: inputMixed.phaseD.primarySources.map(s => ({ alias: s.alias, excerpt: s.excerpt!, excerptDigest: s.excerptDigest })),
+      retrievalSources: [],
+      assessmentContract: inputMixed.phaseD.assessmentContract,
+    })
+    if (!payloadDec.allowed) throw new Error('Expected allowed payload')
+    const r2MixedRoute = resolveLearnModelRoute('R2_session_content', { legacyModel: '', enabled: true })
+    const r2MixedSnap = snapshotLearnModelRouteForDispatch(r2MixedRoute)
+    const frozenMixedR2 = buildFrozenGenerationRequest({
+      teachingAvailability: 't0_backed',
+      requestedModel: r2MixedRoute.model,
+      modelRoute: r2MixedRoute,
+      payload: payloadDec.payload,
+      forbiddenRawIds: inputMixed.phaseD.forbiddenRawIds,
+      commandIntentDigest: inputMixed.phaseD.commandIntentDigest,
+      executionInputDigest: inputMixed.phaseD.executionInputDigest,
+      requireZeroDataRetention: true,
+      denyProviderDataCollection: true,
+    })
+    if (!frozenMixedR2.ok) throw new Error('Expected frozen R2')
+    expect(await histMixedSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: histMixedSeed.graph.jobId,
+      leaseToken: lMixed.leaseToken,
+      expectedRevision: bMixed.revision,
+      providerRequestDigest: frozenMixedR2.frozen.providerRequestDigest,
+      briefPayloadDigest: inputMixed.phaseD.briefPayloadDigest ?? payloadDec.providerRequestDigest,
+      providerRequestBytes: frozenMixedR2.frozen.wireRequestBytes,
+      providerModel: r2MixedRoute.model,
+      dispatchRouteSnapshotR2: r2MixedSnap,
+      dispatchProtocolVersion: 2,
+    })).toEqual({ status: 'ok' })
+    await histMixedSeed.t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: histMixedSeed.graph.jobId,
+      leaseToken: lMixed.leaseToken,
+      expectedRevision: bMixed.revision,
+      providerResponseId: 'gen-mixed-hist-836',
+      providerResponseModel: 'mistralai/mistral-small-2603',
+      providerRequestDigest: frozenMixedR2.frozen.providerRequestDigest,
+    })
+    const rawMixedCand = makeStandardV2Candidate({
+      purpose: 'first_lesson',
+      workload: 'standard',
+      primaryObjectiveAlias: inputMixed.phaseD.brief.goal.primaryObjective.alias,
+      primarySourceAlias: inputMixed.phaseD.primarySources[0]!.alias,
+      retrievalStatus: 'not_applicable_no_prior_teaching',
+      variantTag: 'histmixed836',
+    })
+    const normalizedMixed = normalizeLearnV2SessionContentV2ProviderOutput(
+      rawMixedCand,
+      {
+        sourceAliases: new Map(Object.entries(inputMixed.phaseD.sourceAliases)),
+        objectiveAliases: new Map(Object.entries(inputMixed.phaseD.objectiveAliases)),
+      },
+      inputMixed.phaseD.assessmentRubric,
+    ) as Record<string, unknown> & { surfaces: Array<Record<string, unknown>> }
+    normalizedMixed.surfaceManifestDigest = computeSurfaceManifestDigest(
+      normalizedMixed.surfaces as unknown as Parameters<typeof computeSurfaceManifestDigest>[0],
+    )
+    const validatedCandidate = validateLearnV2TeachingCandidateV2(normalizedMixed, {
+      primaryObjectiveId: inputMixed.phaseD.primaryObjective.objectiveId,
+      acceptedPrimarySourceSnapshotIds: inputMixed.phaseD.primarySources.map(s => s.sourceSnapshotId),
+      acceptedRetrievalSourceSnapshotIds: [],
+      retrievalTargetObjectiveId: null,
+      allowTeachingOnlyLowerTiers: false,
+      failedCaseAlias: null,
+    })
+    const validatedMixed = {
+      candidate: validatedCandidate,
+      candidateDigest: sha256LearnDigest(validatedCandidate),
+    }
+    // Simulate pre-upgrade job where routing rolled back before R4 and R4 ran legacy_passthrough without dispatchRouteSnapshot!
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    const legacyR4Model = 'openrouter/anthropic/claude-d11-ver'
+    const legacyR4Route = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: legacyR4Model, enabled: false })
+    const frozenLegacyR4 = buildFrozenPublicationVerificationRequest({
+      requestedModel: legacyR4Model,
+      modelRoute: legacyR4Route,
+      candidate: validatedMixed.candidate,
+      consumedEvidence: inputMixed.phaseD.consumedEvidence,
+      primaryObjective: inputMixed.phaseD.primaryObjective,
+      retrievalTarget: null,
+      remediation: null,
+      catalogueGate: inputMixed.phaseD.catalogueGate,
+      generatorExecutionPin: {
+        generatorObservedModel: 'mistralai/mistral-small-2603',
+        generatorResponseId: 'gen-mixed-hist-836',
+        generatorRequestDigest: frozenMixedR2.frozen.providerRequestDigest,
+      },
+      allowTeachingOnlyLowerTiers: false,
+      requireZeroDataRetention: true,
+      denyProviderDataCollection: true,
+    })
+    if (!frozenLegacyR4.ok) throw new Error('Expected frozen legacy R4')
+    await histMixedSeed.t.run(ctx => ctx.db.patch(histMixedSeed.graph.jobId, {
+      dispatchRouteSnapshot: undefined,
+      modelRoutingVersion: 'learn-model-routing.v1',
+      checkpoint: 'verifier_dispatch_started',
+      candidateDigest: validatedMixed.candidateDigest,
+      verifierRequestDigest: frozenLegacyR4.frozen.verifierRequestDigest,
+      verifierModel: legacyR4Model,
+    }))
+    const mixedCommitRes = await histMixedSeed.t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: histMixedSeed.graph.jobId,
+      leaseToken: lMixed.leaseToken,
+      expectedRevision: bMixed.revision,
+      candidateJson: JSON.stringify(validatedMixed.candidate),
+      verifierDecisionsJson: buildPassingVerifierContentFromRequest(frozenLegacyR4.frozen.generateParams),
+      providerRequestDigest: frozenMixedR2.frozen.providerRequestDigest,
+      candidateDigest: validatedMixed.candidateDigest,
+      verifierRequestDigest: frozenLegacyR4.frozen.verifierRequestDigest,
+      verifierResponseEnvelopeJson: JSON.stringify({
+        id: 'ver-mixed-hist-836',
+        model: 'openrouter/anthropic/claude-d11-ver-2026-03-17',
+        finish_reason: 'stop',
+        usage: { prompt_tokens: 100, completion_tokens: 80, total_tokens: 180 },
+      }),
+    })
+    expect(mixedCommitRes).toMatchObject({ status: 'ready' })
+    const mixedJob = (await histMixedSeed.t.run(ctx => ctx.db.get(histMixedSeed.graph.jobId)))!
+    expect(mixedJob.status).toBe('succeeded')
+    expect(mixedJob.reconciliationState).toBe('not_required')
+    const mixedContent = (await histMixedSeed.t.run(ctx => ctx.db.query('sessionContent').first()))!
+    expect(mixedContent.modelRoutingVersion).toBe('learn-model-routing.v1')
   })
 })

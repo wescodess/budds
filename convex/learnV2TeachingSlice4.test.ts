@@ -42,6 +42,7 @@ import {
 } from '../shared/learn-v2-session-content'
 import type { LearnTeachingSurfaceRole } from '../shared/learn-v2-formative'
 import { sha256LearnDigest } from '../shared/learn-v2-learner-brief'
+import { resolveLearnModelRoute, snapshotLearnModelRouteForDispatch } from '../server/utils/learn-model-router'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
@@ -2384,22 +2385,29 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
       expect(unmarkedInput).toMatchObject({ kind: 'provider', providerEnabled: true, model: null })
       expect(unmarkedInput && 'modelRoutingVersion' in unmarkedInput ? unmarkedInput.modelRoutingVersion : undefined).toBeUndefined()
 
-      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+      const liveR2Snap = snapshotLearnModelRouteForDispatch(resolveLearnModelRoute('R2_session_content', { legacyModel: '', enabled: true }))
+      const liveR4Snap = snapshotLearnModelRouteForDispatch(resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: '', enabled: true }))
+      expect(await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
         action: 'mark_dispatch',
         tokenIdentifier: LEARNER.tokenIdentifier,
         jobId: persistedJobId.jobId,
         leaseToken: 'real-tx-lease',
         expectedRevision: 2,
-        providerModel: 'mistralai/mistral-small-2603',
-      })
-      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        providerModel: liveR2Snap.model,
+        dispatchRouteSnapshotR2: liveR2Snap,
+        dispatchProtocolVersion: 2,
+      })).toEqual({ kind: 'ok' })
+      expect(await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
         action: 'mark_verifier_dispatch',
         tokenIdentifier: LEARNER.tokenIdentifier,
         jobId: persistedJobId.jobId,
         leaseToken: 'real-tx-lease',
         expectedRevision: 2,
-        verifierModel: 'mistralai/mistral-small-2603',
-      })
+        verifierModel: liveR4Snap.model,
+        verifierRouted: true,
+        dispatchRouteSnapshotR4: liveR4Snap,
+        dispatchProtocolVersion: 2,
+      })).toEqual({ kind: 'ok' })
       const persistedJob = await t.run(ctx => ctx.db.get(persistedJobId.jobId))
       expect(persistedJob?.providerModel).toBe('mistralai/mistral-small-2603')
       expect(persistedJob?.modelRoutingVersion).toBe('learn-model-routing.v1')
@@ -3307,6 +3315,255 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
       expect(v1RbJob.status).toBe('blocked')
       expect(v1RbJob.terminalReason).toBe('provider_unavailable')
       expect(await v1Rb.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+
+      // 8. Stage A R2 regressions (treatment): pre-upgrade v1/Phase D refusal, routing-on same-name snapshot requirement,
+      //    historical R4-only treatment v1 job after rollback & entitlement revocation, and post-begin Phase D brief rebinding!
+      vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+      vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+
+      // 8A. Finding 1 & 2 on treatment v1: pre-upgrade caller throws; protocol v2 gets route_changed even with matching model name!
+      useMockRegistry([treatmentEpochA])
+      registryControl.controls = { phaseDAdmission: false, phaseDCanvasAdmission: false }
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      const treatMarkSeed = await seedQueuedPhaseDTreatmentJob('r2-treat-mark-836')
+      const lTreatMark = await treatMarkSeed.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'lease',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: treatMarkSeed.ids.jobId,
+        expectedRevision: 1,
+      })
+      if (lTreatMark.kind !== 'leased') throw new Error('Expected lease')
+      const bTreatMark = await treatMarkSeed.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'begin',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: treatMarkSeed.ids.jobId,
+        leaseToken: lTreatMark.leaseToken,
+        expectedRevision: lTreatMark.revision,
+      })
+      if (bTreatMark.kind !== 'running') throw new Error('Expected running')
+      await expect(treatMarkSeed.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_dispatch',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: treatMarkSeed.ids.jobId,
+        leaseToken: lTreatMark.leaseToken,
+        expectedRevision: bTreatMark.revision,
+        providerModel: 'mistralai/mistral-small-2603',
+      })).rejects.toThrow(/Session-content provider routing changed/)
+      expect(await treatMarkSeed.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_dispatch',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: treatMarkSeed.ids.jobId,
+        leaseToken: lTreatMark.leaseToken,
+        expectedRevision: bTreatMark.revision,
+        providerModel: 'mistralai/mistral-small-2603',
+        dispatchProtocolVersion: 2,
+      })).toMatchObject({
+        kind: 'route_changed',
+        r2RouteSnapshot: { mode: 'open_weight_default', model: 'mistralai/mistral-small-2603' },
+      })
+      await expect(treatMarkSeed.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_verifier_dispatch',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: treatMarkSeed.ids.jobId,
+        leaseToken: lTreatMark.leaseToken,
+        expectedRevision: bTreatMark.revision,
+        verifierModel: 'mistralai/mistral-small-2603',
+      })).rejects.toThrow(/Session-content verifier routing changed/)
+      expect(await treatMarkSeed.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_verifier_dispatch',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: treatMarkSeed.ids.jobId,
+        leaseToken: lTreatMark.leaseToken,
+        expectedRevision: bTreatMark.revision,
+        verifierModel: 'mistralai/mistral-small-2603',
+        dispatchProtocolVersion: 2,
+      })).toMatchObject({
+        kind: 'route_changed',
+        r4RouteSnapshot: { mode: 'open_weight_default', model: 'mistralai/mistral-small-2603' },
+      })
+
+      // 8B. Finding 3 on treatment v1: Historical R4-only v1 job (no dispatchRouteSnapshot, no modelRoutingVersion,
+      //     verifierModel='mistralai/mistral-small-2603') after rollback rejects substitution, omitted observed model, and revoked entitlement!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      const seedHistoricalTreatV1 = async (tag: string) => {
+        const seeded = await seedQueuedPhaseDTreatmentJob(tag)
+        const leased = await seeded.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'lease',
+          tokenIdentifier: LEARNER.tokenIdentifier,
+          jobId: seeded.ids.jobId,
+          expectedRevision: 1,
+        })
+        if (leased.kind !== 'leased') throw new Error('Expected lease')
+        const begun = await seeded.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'begin',
+          tokenIdentifier: LEARNER.tokenIdentifier,
+          jobId: seeded.ids.jobId,
+          leaseToken: leased.leaseToken,
+          expectedRevision: leased.revision,
+        })
+        if (begun.kind !== 'running') throw new Error('Expected running')
+        await seeded.t.run(ctx => ctx.db.patch(seeded.ids.jobId, {
+          providerModel: 'openai/gpt-4o',
+          providerResponseId: `treat-hist-r2-${tag}`,
+          providerResponseModel: 'openai/gpt-4o',
+          verifierModel: 'mistralai/mistral-small-2603',
+          modelRoutingVersion: undefined,
+          dispatchRouteSnapshot: undefined,
+          checkpoint: 'verifier_dispatch_started',
+        }))
+        const v1Candidate = {
+          version: 'learn-v2.session-content.v1',
+          generatorVersion: `treat-hist-${tag}`,
+          assessmentRubric,
+          blocks: LEARN_V2_MASTERY_LOOP_BLOCKS.map((kind, order) => ({
+            order,
+            kind,
+            content: `${kind} content for ${tag}`,
+            claimOrders: [0],
+          })),
+          claims: [{
+            order: 0,
+            claim: 'Total linear momentum remains conserved in an isolated system.',
+            supportSourceSnapshotIds: [String(seeded.ids.snapshotId)],
+          }],
+        }
+        const excerptDoc = (await seeded.t.run(ctx => ctx.db.query('learnSourceExcerpts').first()))!
+        const v1Decisions = {
+          version: 'learn-v2.entailment.v2',
+          decisions: [{
+            claimOrder: 0,
+            sourceSnapshotId: String(seeded.ids.snapshotId),
+            sourceExcerptId: String(excerptDoc._id),
+            decision: 'entailed',
+            verifierVersion: 'learn-v2.entailment.v2',
+            confidence: 0.94,
+          }],
+        }
+        return {
+          ...seeded,
+          leaseToken: leased.leaseToken,
+          expectedRevision: begun.revision,
+          candidateJson: JSON.stringify(v1Candidate),
+          verifierDecisionsJson: JSON.stringify(v1Decisions),
+        }
+      }
+
+      const histTreatSubst = await seedHistoricalTreatV1('hist-treat-subst-836')
+      expect(await histTreatSubst.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'commit',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: histTreatSubst.ids.jobId,
+        leaseToken: histTreatSubst.leaseToken,
+        expectedRevision: histTreatSubst.expectedRevision,
+        candidateJson: histTreatSubst.candidateJson,
+        verifierDecisionsJson: histTreatSubst.verifierDecisionsJson,
+        verifierObservedModel: 'openai/gpt-4o-mini',
+      })).toEqual({ kind: 'generation_failed' })
+      expect(await histTreatSubst.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+
+      const histTreatOmitted = await seedHistoricalTreatV1('hist-treat-omit-836')
+      expect(await histTreatOmitted.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'commit',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: histTreatOmitted.ids.jobId,
+        leaseToken: histTreatOmitted.leaseToken,
+        expectedRevision: histTreatOmitted.expectedRevision,
+        candidateJson: histTreatOmitted.candidateJson,
+        verifierDecisionsJson: histTreatOmitted.verifierDecisionsJson,
+      })).toEqual({ kind: 'generation_failed' })
+      expect(await histTreatOmitted.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+
+      const histTreatRevoked = await seedHistoricalTreatV1('hist-treat-rev-836')
+      await histTreatRevoked.t.run(async (ctx) => {
+        const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', LEARNER.tokenIdentifier)).unique()
+        if (user) await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: false, updatedAt: Date.now() } })
+      })
+      expect(await histTreatRevoked.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'commit',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: histTreatRevoked.ids.jobId,
+        leaseToken: histTreatRevoked.leaseToken,
+        expectedRevision: histTreatRevoked.expectedRevision,
+        candidateJson: histTreatRevoked.candidateJson,
+        verifierDecisionsJson: histTreatRevoked.verifierDecisionsJson,
+        verifierObservedModel: 'mistralai/mistral-small-2603-20260317',
+      })).toEqual({ kind: 'blocked' })
+      expect(await histTreatRevoked.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+
+      const histTreatOk = await seedHistoricalTreatV1('hist-treat-ok-836')
+      expect(await histTreatOk.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'commit',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: histTreatOk.ids.jobId,
+        leaseToken: histTreatOk.leaseToken,
+        expectedRevision: histTreatOk.expectedRevision,
+        candidateJson: histTreatOk.candidateJson,
+        verifierDecisionsJson: histTreatOk.verifierDecisionsJson,
+        verifierObservedModel: 'mistralai/mistral-small-2603-20260317',
+      })).toMatchObject({ kind: 'ready' })
+      expect((await histTreatOk.t.run(ctx => ctx.db.query('sessionContent').first()))?.modelRoutingVersion).toBe('learn-model-routing.v1')
+
+      // 8C. Finding 5 on treatment Phase D: routing turns ON after begin froze brief for legacy openai/gpt-4o ->
+      //     mark_dispatch rebinds brief even when submitted snapshot matches live R2, BEFORE first R2 send!
+      useMockRegistry([treatmentEpochA])
+      registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'openai/gpt-4o')
+      const treatPostBegin = await seedQueuedPhaseDTreatmentJob('treat-post-begin-rebind-836')
+      await treatPostBegin.t.run(ctx => ctx.db.patch(treatPostBegin.ids.jobId, { providerModel: 'openai/gpt-4o' }))
+      const lTreatPb = await treatPostBegin.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'lease',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: treatPostBegin.ids.jobId,
+        expectedRevision: 1,
+      })
+      if (lTreatPb.kind !== 'leased') throw new Error('Expected lease')
+      const bTreatPb = await treatPostBegin.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'begin',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: treatPostBegin.ids.jobId,
+        leaseToken: lTreatPb.leaseToken,
+        expectedRevision: lTreatPb.revision,
+      })
+      if (bTreatPb.kind !== 'running') throw new Error('Expected running')
+      const treatBriefPre = (await treatPostBegin.t.run(async (ctx) => {
+        const job = (await ctx.db.get(treatPostBegin.ids.jobId))!
+        return await ctx.db.get(job.briefSnapshotId!)
+      }))!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      const liveR2TreatSnap = snapshotLearnModelRouteForDispatch(resolveLearnModelRoute('R2_session_content', { legacyModel: '', enabled: true }))
+      const treatRebindRes = await treatPostBegin.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_dispatch',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: treatPostBegin.ids.jobId,
+        leaseToken: lTreatPb.leaseToken,
+        expectedRevision: bTreatPb.revision,
+        providerRequestDigest: sha256LearnDigest('treat-post-begin-wire'),
+        briefPayloadDigest: sha256LearnDigest('treat-post-begin-brief'),
+        providerRequestBytes: 512,
+        providerModel: liveR2TreatSnap.model,
+        dispatchRouteSnapshotR2: liveR2TreatSnap,
+        dispatchProtocolVersion: 2,
+      })
+      expect(treatRebindRes).toMatchObject({
+        kind: 'route_changed',
+        r2RouteSnapshot: { mode: 'open_weight_default', model: 'mistralai/mistral-small-2603' },
+      })
+      expect(treatRebindRes.kind === 'route_changed' && 'executionInputDigest' in treatRebindRes ? treatRebindRes.executionInputDigest : undefined).not.toBe(treatBriefPre.executionInputDigest)
+      // Pre-upgrade Phase D caller on treatment mark_dispatch after route/brief mismatch returns 'stale'!
+      vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', 'deepseek/deepseek-v3.2')
+      expect(await treatPostBegin.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_dispatch',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: treatPostBegin.ids.jobId,
+        leaseToken: lTreatPb.leaseToken,
+        expectedRevision: bTreatPb.revision,
+        providerRequestDigest: sha256LearnDigest('treat-post-begin-wire-2'),
+        briefPayloadDigest: sha256LearnDigest('treat-post-begin-brief-2'),
+        providerRequestBytes: 512,
+        providerModel: liveR2TreatSnap.model,
+        dispatchRouteSnapshotR2: liveR2TreatSnap,
+      })).toEqual({ kind: 'stale', reason: 'stale_brief_input' })
     }
     finally {
       fetchMock.mockRestore()
