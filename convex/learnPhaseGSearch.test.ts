@@ -4983,4 +4983,824 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       revision: 4,
     })
   })
+
+  test('issue #839 P2 #1: prevents duplicate publicSourceId across intentRevision edits (Path A rights-withdrawal and Path B undoDiscoveredSourcePromotion) and allows in-place refresh at MAX_FOLDERLESS_SOURCES_PER_VOID', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 21, 12, 0, 0)
+    await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
+    const owner = t.withIdentity(OWNER_A)
+
+    // --- Path A: T0 -> updateFolderlessVoidIntent -> invalidateSharedPublicSourceRights -> rediscovery ---
+    const createdA = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Quantum harmonic oscillator',
+      familiarity: 'Heard the terms',
+      focus: 'Ladder operators',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const urlA = 'https://openstax.org/books/quantum-oscillator-path-a'
+    const hashA = 'sha256:path-a-same-content-hash-839'
+    const initialA = await owner.mutation(commitDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: createdA.voidId,
+        expectedVoidRevision: createdA.revision,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: '839-p1-path-a-initial',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: urlA,
+            publicLocator: urlA,
+            title: 'Quantum Oscillator Path A (v1)',
+            attribution: 'OpenStax v1',
+            publisher: 'OpenStax',
+            license: 'CC BY 4.0',
+            licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'html_license',
+            verifiedContentHash: hashA,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Initial verified excerpt for Path A.',
+          },
+        ],
+      },
+      nowMs: now,
+    }) as {
+      admitted: boolean
+      folderlessVoidRevision?: number
+      persistedFolderlessSources?: Array<{ sourceId: Id<'phaseGFolderlessSources'>, publicSourceId: string, revision: number }>
+    }
+    expect(initialA.admitted).toBe(true)
+    const sourceA = initialA.persistedFolderlessSources![0]!
+
+    const promotedA1 = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: createdA.voidId,
+      publicSourceId: sourceA.publicSourceId,
+      expectedSourceRevision: sourceA.revision,
+    }) as { promoted: boolean, voidRevision: number }
+    expect(promotedA1.promoted).toBe(true)
+
+    // Edit focus -> bumps intentRevision to 2 while retaining T0 source with intentRevision 1.
+    const editedA = await owner.mutation(api.learnPhaseGEmptyKb.updateFolderlessVoidIntent, {
+      folderlessVoidId: createdA.voidId,
+      expectedRevision: promotedA1.voidRevision,
+      title: 'Quantum harmonic oscillator',
+      familiarity: 'Heard the terms',
+      focus: 'Zero-point energy eigenvalues',
+    }) as { revision: number, intentRevision: number }
+    expect(editedA.intentRevision).toBe(2)
+
+    // Rights withdrawal demotes the retained T0 source to prohibited T1 (still intentRevision 1).
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [urlA],
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      folderlessVoidId: createdA.voidId,
+      nowMs: now + 100,
+    })
+    const voidAfterRevokeA = await t.run(ctx => ctx.db.get(createdA.voidId))
+    expect(voidAfterRevokeA?.revision).toBe(editedA.revision + 1)
+
+    // Rediscovery at intentRevision 2 refreshes the SAME row in place with zero duplicate publicSourceId!
+    const refreshedA = await owner.mutation(commitDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: createdA.voidId,
+        expectedVoidRevision: voidAfterRevokeA!.revision,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: '839-p1-path-a-rediscover',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: urlA,
+            publicLocator: `${urlA}?section=eigenvalues`,
+            title: 'Quantum Oscillator Path A (v2)',
+            attribution: 'OpenStax v2',
+            publisher: 'OpenStax Press',
+            license: 'CC BY-SA 4.0',
+            licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'link_license',
+            verifiedContentHash: hashA,
+            verifiedContentType: 'text/plain',
+            verifiedExcerpt: 'Reinstated verified excerpt for Path A at intentRevision 2.',
+          },
+        ],
+      },
+      nowMs: now + 200,
+    }) as {
+      admitted: boolean
+      folderlessVoidRevision?: number
+      persistedFolderlessSources?: Array<{ sourceId: Id<'phaseGFolderlessSources'>, publicSourceId: string, revision: number }>
+    }
+    expect(refreshedA.admitted).toBe(true)
+    expect(refreshedA.folderlessVoidRevision).toBe(voidAfterRevokeA!.revision + 1)
+    expect(refreshedA.persistedFolderlessSources).toHaveLength(1)
+    expect(refreshedA.persistedFolderlessSources![0]!.sourceId).toBe(sourceA.sourceId)
+    expect(refreshedA.persistedFolderlessSources![0]!.publicSourceId).toBe(sourceA.publicSourceId)
+
+    const allRowsA = await t.run(ctx =>
+      ctx.db.query('phaseGFolderlessSources')
+        .withIndex('by_userId_and_folderlessVoidId', q => q
+          .eq('userId', OWNER_A.tokenIdentifier)
+          .eq('folderlessVoidId', createdA.voidId))
+        .collect(),
+    )
+    expect(allRowsA).toHaveLength(1)
+    expect(allRowsA[0]).toMatchObject({
+      _id: sourceA.sourceId,
+      publicSourceId: sourceA.publicSourceId,
+      intentRevision: 2,
+      tier: 'T1',
+      title: 'Quantum Oscillator Path A (v2)',
+      publicLocator: `${urlA}?section=eigenvalues`,
+      attribution: 'OpenStax v2',
+      publisher: 'OpenStax Press',
+      license: 'CC BY-SA 4.0',
+      licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0',
+      rightsStatus: 'permitted',
+      rightsProvenance: 'link_license',
+      verifiedContentType: 'text/plain',
+      verifiedExcerpt: 'Reinstated verified excerpt for Path A at intentRevision 2.',
+      hasEntailmentVerifiedT0Block: false,
+    })
+    expect(allRowsA[0]?.promotedAt).toBeUndefined()
+
+    // Promote by publicSourceId MUST succeed cleanly via .unique()!
+    const promotedA2 = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: createdA.voidId,
+      publicSourceId: sourceA.publicSourceId,
+      expectedSourceRevision: refreshedA.persistedFolderlessSources![0]!.revision,
+    }) as { promoted: boolean }
+    expect(promotedA2.promoted).toBe(true)
+
+    // --- Path B: T0 -> updateFolderlessVoidIntent -> undoDiscoveredSourcePromotion -> rediscovery ---
+    const createdB = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Fourier series convergence',
+      familiarity: 'Heard the terms',
+      focus: 'Dirichlet kernel',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const urlB = 'https://openstax.org/books/fourier-series-path-b'
+    const hashB = 'sha256:path-b-same-content-hash-839'
+    const initialB = await owner.mutation(commitDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: createdB.voidId,
+        expectedVoidRevision: createdB.revision,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: '839-p1-path-b-initial',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: urlB,
+            publicLocator: urlB,
+            title: 'Fourier Series Path B (v1)',
+            attribution: 'OpenStax v1',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'html_license',
+            verifiedContentHash: hashB,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Initial verified excerpt for Path B.',
+          },
+        ],
+      },
+      nowMs: now + 300,
+    }) as {
+      admitted: boolean
+      persistedFolderlessSources?: Array<{ sourceId: Id<'phaseGFolderlessSources'>, publicSourceId: string, revision: number }>
+    }
+    const sourceB = initialB.persistedFolderlessSources![0]!
+
+    const promotedB1 = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: createdB.voidId,
+      publicSourceId: sourceB.publicSourceId,
+      expectedSourceRevision: sourceB.revision,
+    }) as { promoted: boolean, sourceRevision: number, voidRevision: number }
+    expect(promotedB1.promoted).toBe(true)
+
+    // Edit focus -> bumps intentRevision to 2 while retaining T0 source with intentRevision 1.
+    const editedB = await owner.mutation(api.learnPhaseGEmptyKb.updateFolderlessVoidIntent, {
+      folderlessVoidId: createdB.voidId,
+      expectedRevision: promotedB1.voidRevision,
+      title: 'Fourier series convergence',
+      familiarity: 'Heard the terms',
+      focus: 'Gibbs phenomenon',
+    }) as { revision: number, intentRevision: number }
+    expect(editedB.intentRevision).toBe(2)
+
+    // Learner undoes T0 promotion -> row becomes T1 with stale intentRevision 1 (still permitted).
+    const undoneB = await owner.mutation(api.learnPhaseGEmptyKb.undoDiscoveredSourcePromotion, {
+      folderlessVoidId: createdB.voidId,
+      publicSourceId: sourceB.publicSourceId,
+      expectedSourceRevision: promotedB1.sourceRevision,
+    }) as { undone: boolean, voidRevision: number, sourceRevision: number }
+    expect(undoneB.undone).toBe(true)
+
+    // Rediscovery at intentRevision 2 refreshes the SAME row in place with intentRevision 2!
+    const refreshedB = await owner.mutation(commitDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: createdB.voidId,
+        expectedVoidRevision: undoneB.voidRevision,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: '839-p1-path-b-rediscover',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: urlB,
+            publicLocator: `${urlB}?section=gibbs`,
+            title: 'Fourier Series Path B (v2)',
+            attribution: 'OpenStax v2',
+            publisher: 'OpenStax Math',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'link_license',
+            verifiedContentHash: hashB,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Refreshed verified excerpt for Path B at intentRevision 2.',
+          },
+        ],
+      },
+      nowMs: now + 400,
+    }) as {
+      admitted: boolean
+      folderlessVoidRevision?: number
+      persistedFolderlessSources?: Array<{ sourceId: Id<'phaseGFolderlessSources'>, publicSourceId: string, revision: number }>
+    }
+    expect(refreshedB.admitted).toBe(true)
+    expect(refreshedB.folderlessVoidRevision).toBe(undoneB.voidRevision + 1)
+    expect(refreshedB.persistedFolderlessSources).toHaveLength(1)
+    expect(refreshedB.persistedFolderlessSources![0]!.sourceId).toBe(sourceB.sourceId)
+    expect(refreshedB.persistedFolderlessSources![0]!.revision).toBe(undoneB.sourceRevision + 1)
+
+    const allRowsB = await t.run(ctx =>
+      ctx.db.query('phaseGFolderlessSources')
+        .withIndex('by_userId_and_folderlessVoidId', q => q
+          .eq('userId', OWNER_A.tokenIdentifier)
+          .eq('folderlessVoidId', createdB.voidId))
+        .collect(),
+    )
+    expect(allRowsB).toHaveLength(1)
+    expect(allRowsB[0]).toMatchObject({
+      _id: sourceB.sourceId,
+      intentRevision: 2,
+      tier: 'T1',
+      title: 'Fourier Series Path B (v2)',
+      publicLocator: `${urlB}?section=gibbs`,
+      publisher: 'OpenStax Math',
+      revision: undoneB.sourceRevision + 1,
+    })
+
+    // Promote by publicSourceId succeeds cleanly via .unique()!
+    const promotedB2 = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: createdB.voidId,
+      publicSourceId: sourceB.publicSourceId,
+      expectedSourceRevision: refreshedB.persistedFolderlessSources![0]!.revision,
+    }) as { promoted: boolean }
+    expect(promotedB2.promoted).toBe(true)
+
+    // --- Cap check: MAX_FOLDERLESS_SOURCES_PER_VOID (12) must NOT block in-place refresh ---
+    const { cappedVoidId, targetProhibitedSourceId, targetUrl, targetHash } = await t.run(async (ctx) => {
+      const vid = await ctx.db.insert('phaseGFolderlessVoids', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        title: 'Capped Void',
+        familiarity: 'Heard the terms',
+        focus: 'Capacity test',
+        stage: 'lesson',
+        intentRevision: 1,
+        lastDiscoveryIntentRevision: 1,
+        status: 'active',
+        revision: 2,
+        createdAt: now,
+        updatedAt: now,
+      })
+      for (let i = 0; i < 11; i++) {
+        await ctx.db.insert('phaseGFolderlessSources', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: OWNER_A.tokenIdentifier,
+          folderlessVoidId: vid,
+          sourceKey: `cand:${String(i).padStart(16, '0')}`,
+          publicSourceId: `cand:${String(i).padStart(16, '0')}`,
+          canonicalUrl: `https://example.org/cap-${i}`,
+          intentRevision: 1,
+          tier: 'T1',
+          originalTier: 'T1',
+          title: `Cap source ${i}`,
+          displayHost: 'example.org',
+          publicLocator: `https://example.org/cap-${i}`,
+          attribution: 'Example',
+          rightsStatus: 'permitted',
+          verifiedContentHash: `sha256:cap-hash-${i}`,
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: `Excerpt ${i}`,
+          hasEntailmentVerifiedT0Block: false,
+          revision: 1,
+          createdAt: now + i,
+          updatedAt: now + i,
+        })
+      }
+      const tUrl = 'https://example.org/cap-target'
+      const tHash = 'sha256:cap-target-hash'
+      const tSid = await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        folderlessVoidId: vid,
+        sourceKey: 'cand:aaaaaaaaaaaaaaaa',
+        publicSourceId: 'cand:aaaaaaaaaaaaaaaa',
+        canonicalUrl: tUrl,
+        intentRevision: 1,
+        tier: 'T1',
+        originalTier: 'T1',
+        title: 'Target Prohibited',
+        displayHost: 'example.org',
+        publicLocator: tUrl,
+        attribution: 'Example',
+        rightsStatus: 'prohibited',
+        verifiedContentHash: tHash,
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: '',
+        hasEntailmentVerifiedT0Block: false,
+        revision: 3,
+        createdAt: now + 20,
+        updatedAt: now + 20,
+      })
+      return { cappedVoidId: vid, targetProhibitedSourceId: tSid, targetUrl: tUrl, targetHash: tHash }
+    })
+
+    const cappedCommit = await owner.mutation(commitDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: cappedVoidId,
+        expectedVoidRevision: 2,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: '839-p1-capped-refresh',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          // Brand-new candidate placed FIRST must NOT short-circuit loop with break!
+          {
+            canonicalUrl: 'https://example.org/cap-brand-new-13',
+            publicLocator: 'https://example.org/cap-brand-new-13',
+            title: 'Brand New 13th',
+            attribution: 'Example',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'html_license',
+            verifiedContentHash: 'sha256:brand-new-13',
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Should be skipped at cap without blocking refresh.',
+          },
+          // Existing prohibited row placed SECOND must STILL refresh in place!
+          {
+            canonicalUrl: targetUrl,
+            publicLocator: targetUrl,
+            title: 'Target Reinstated At Cap',
+            attribution: 'Example',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'link_license',
+            verifiedContentHash: targetHash,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Reinstated even when void already holds 12 rows.',
+          },
+        ],
+      },
+      nowMs: now + 500,
+    }) as {
+      admitted: boolean
+      folderlessVoidRevision?: number
+      persistedFolderlessSources?: Array<{ sourceId: Id<'phaseGFolderlessSources'>, revision: number }>
+    }
+    expect(cappedCommit.admitted).toBe(true)
+    expect(cappedCommit.folderlessVoidRevision).toBe(3)
+    expect(cappedCommit.persistedFolderlessSources).toHaveLength(1)
+    expect(cappedCommit.persistedFolderlessSources![0]).toMatchObject({
+      sourceId: targetProhibitedSourceId,
+      revision: 4,
+    })
+    const cappedRows = await t.run(ctx =>
+      ctx.db.query('phaseGFolderlessSources')
+        .withIndex('by_userId_and_folderlessVoidId', q => q
+          .eq('userId', OWNER_A.tokenIdentifier)
+          .eq('folderlessVoidId', cappedVoidId))
+        .collect(),
+    )
+    expect(cappedRows).toHaveLength(12)
+    expect(await t.run(ctx => ctx.db.get(targetProhibitedSourceId))).toMatchObject({
+      rightsStatus: 'permitted',
+      title: 'Target Reinstated At Cap',
+      verifiedExcerpt: 'Reinstated even when void already holds 12 rows.',
+      revision: 4,
+    })
+  })
+
+  test('issue #839 P2 #2: invalidateSharedPublicSourceRights synchronously invalidates active Void 13+ without starving behind prohibited rows, drains >64 live Voids via continuation, and stays 0-read/0-write/0-scheduler when off', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 22, 12, 0, 0)
+    const sharedUrl = 'https://openstax.org/books/shared-starvation-url'
+
+    const { prohibitedVoidIds, liveVoidIds, activeVoidId, activeSourceId } = await t.run(async (ctx) => {
+      const pVoidIds: Id<'phaseGFolderlessVoids'>[] = []
+      const lVoidIds: Id<'phaseGFolderlessVoids'>[] = []
+
+      // 20 older Voids already prohibited for sharedUrl (would previously saturate .take(12) completely!)
+      for (let i = 0; i < 20; i++) {
+        const vid = await ctx.db.insert('phaseGFolderlessVoids', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: OWNER_A.tokenIdentifier,
+          title: `Historical Prohibited Void ${i}`,
+          familiarity: 'Heard the terms',
+          focus: 'History',
+          stage: 'lesson',
+          intentRevision: 1,
+          status: 'active',
+          revision: 5,
+          createdAt: now - 100_000 + i,
+          updatedAt: now - 100_000 + i,
+        })
+        pVoidIds.push(vid)
+        await ctx.db.insert('phaseGFolderlessSources', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: OWNER_A.tokenIdentifier,
+          folderlessVoidId: vid,
+          sourceKey: `cand:p${String(i).padStart(15, '0')}`,
+          publicSourceId: `cand:p${String(i).padStart(15, '0')}`,
+          canonicalUrl: sharedUrl,
+          intentRevision: 1,
+          tier: 'T1',
+          originalTier: 'T1',
+          title: `Prohibited ${i}`,
+          displayHost: 'openstax.org',
+          publicLocator: sharedUrl,
+          attribution: 'OpenStax',
+          rightsStatus: 'prohibited',
+          verifiedContentHash: `sha256:prohibited-${i}`,
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: '',
+          hasEntailmentVerifiedT0Block: false,
+          revision: 2,
+          createdAt: now - 100_000 + i,
+          updatedAt: now - 100_000 + i,
+        })
+      }
+
+      // 70 older Voids with live permitted (66) and unknown (4) rows for sharedUrl (> 64 batch limit!)
+      for (let i = 0; i < 70; i++) {
+        const vid = await ctx.db.insert('phaseGFolderlessVoids', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: OWNER_A.tokenIdentifier,
+          title: `Live Older Void ${i}`,
+          familiarity: 'Heard the terms',
+          focus: 'Live',
+          stage: 'lesson',
+          intentRevision: 1,
+          status: 'active',
+          revision: 3,
+          createdAt: now - 50_000 + i,
+          updatedAt: now - 50_000 + i,
+        })
+        lVoidIds.push(vid)
+        await ctx.db.insert('phaseGFolderlessSources', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: OWNER_A.tokenIdentifier,
+          folderlessVoidId: vid,
+          sourceKey: `cand:a${String(i).padStart(15, '0')}`,
+          publicSourceId: `cand:a${String(i).padStart(15, '0')}`,
+          canonicalUrl: sharedUrl,
+          intentRevision: 1,
+          tier: 'T0',
+          originalTier: 'T1',
+          title: `Live ${i}`,
+          displayHost: 'openstax.org',
+          publicLocator: sharedUrl,
+          attribution: 'OpenStax',
+          rightsStatus: i < 66 ? 'permitted' : 'unknown',
+          verifiedContentHash: `sha256:live-${i}`,
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: `Live excerpt ${i}`,
+          hasEntailmentVerifiedT0Block: true,
+          promotedAt: now - 50_000 + i,
+          revision: 2,
+          createdAt: now - 50_000 + i,
+          updatedAt: now - 50_000 + i,
+        })
+      }
+
+      // Active Void (Void 91, well past Void 13!)
+      const activeVid = await ctx.db.insert('phaseGFolderlessVoids', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        title: 'Active Void 91',
+        familiarity: 'Heard the terms',
+        focus: 'Current lesson',
+        stage: 'lesson',
+        intentRevision: 1,
+        status: 'active',
+        revision: 4,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const activeSid = await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        folderlessVoidId: activeVid,
+        sourceKey: 'cand:ffffffffffffffff',
+        publicSourceId: 'cand:ffffffffffffffff',
+        canonicalUrl: sharedUrl,
+        intentRevision: 1,
+        tier: 'T0',
+        originalTier: 'T1',
+        title: 'Active Void Source',
+        displayHost: 'openstax.org',
+        publicLocator: sharedUrl,
+        attribution: 'OpenStax',
+        rightsStatus: 'permitted',
+        verifiedContentHash: 'sha256:active-void-91',
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: 'Active Void 91 verified excerpt.',
+        hasEntailmentVerifiedT0Block: true,
+        promotedAt: now,
+        revision: 2,
+        createdAt: now,
+        updatedAt: now,
+      })
+      return {
+        prohibitedVoidIds: pVoidIds,
+        liveVoidIds: lVoidIds,
+        activeVoidId: activeVid,
+        activeSourceId: activeSid,
+      }
+    })
+
+    // 1. Disabled mode: 0 reads, 0 writes, 0 scheduled continuations!
+    phaseGFlags.enabled = false
+    const offRes = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [sharedUrl],
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      folderlessVoidId: activeVoidId,
+      nowMs: now + 50,
+    })
+    expect(offRes).toEqual({ kind: 'disabled', invalidatedShared: 0, invalidatedOwnerSources: 0 })
+    expect((await t.run(ctx => ctx.db.get(activeSourceId)))?.rightsStatus).toBe('permitted')
+    expect((await t.run(ctx => ctx.db.get(activeVoidId)))?.revision).toBe(4)
+    expect(await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())).toHaveLength(0)
+
+    // 2. Enabled mode: synchronously invalidates activeVoidId FIRST + bumps activeVoidId.revision,
+    //    drains 64 cross-Void live rows without touching prohibited rows, and schedules continuation!
+    phaseGFlags.enabled = true
+    const firstBatch = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [sharedUrl],
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      folderlessVoidId: activeVoidId,
+      nowMs: now + 100,
+    })
+    expect(firstBatch).toMatchObject({
+      kind: 'invalidated',
+      invalidatedOwnerSources: 65, // 1 active Void + 64 cross-Void batch
+      continuationScheduled: true,
+    })
+
+    // Active Void 91 MUST be invalidated synchronously on the first call with F6 revision bump!
+    const activeAfterFirst = await t.run(async ctx => ({
+      voidRow: await ctx.db.get(activeVoidId),
+      sourceRow: await ctx.db.get(activeSourceId),
+    }))
+    expect(activeAfterFirst.voidRow?.revision).toBe(5)
+    expect(activeAfterFirst.sourceRow).toMatchObject({
+      rightsStatus: 'prohibited',
+      tier: 'T1',
+      verifiedExcerpt: '',
+      hasEntailmentVerifiedT0Block: false,
+      revision: 3,
+    })
+    expect(activeAfterFirst.sourceRow?.promotedAt).toBeUndefined()
+
+    const scheduledAfterFirst = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+    expect(scheduledAfterFirst.length).toBeGreaterThanOrEqual(1)
+
+    // 3. Continuation depth 1 drains the remaining 6 live (2 permitted + 4 unknown) rows cleanly!
+    const secondBatch = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [sharedUrl],
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      continuationDepth: 1,
+      nowMs: now + 200,
+    })
+    expect(secondBatch).toMatchObject({
+      kind: 'invalidated',
+      invalidatedOwnerSources: 6,
+    })
+    expect('continuationScheduled' in secondBatch ? secondBatch.continuationScheduled : undefined).toBeUndefined()
+
+    // Every single live Void across all 91 Voids is now prohibited with empty excerpt & bumped revision,
+    // while none of the 20 pre-existing prohibited Voids had spurious revision bumps!
+    const remainingLive = await t.run(async (ctx) => {
+      const permitted = await ctx.db
+        .query('phaseGFolderlessSources')
+        .withIndex('by_userId_and_canonicalUrl_and_rightsStatus', q => q
+          .eq('userId', OWNER_A.tokenIdentifier)
+          .eq('canonicalUrl', sharedUrl)
+          .eq('rightsStatus', 'permitted'))
+        .collect()
+      const unknown = await ctx.db
+        .query('phaseGFolderlessSources')
+        .withIndex('by_userId_and_canonicalUrl_and_rightsStatus', q => q
+          .eq('userId', OWNER_A.tokenIdentifier)
+          .eq('canonicalUrl', sharedUrl)
+          .eq('rightsStatus', 'unknown'))
+        .collect()
+      return { permitted, unknown }
+    })
+    expect(remainingLive.permitted).toHaveLength(0)
+    expect(remainingLive.unknown).toHaveLength(0)
+
+    const sampleLiveVoid = await t.run(ctx => ctx.db.get(liveVoidIds[69]!))
+    expect(sampleLiveVoid?.revision).toBe(4)
+    const sampleProhibitedVoid = await t.run(ctx => ctx.db.get(prohibitedVoidIds[0]!))
+    expect(sampleProhibitedVoid?.revision).toBe(5)
+  })
+
+  test('issue #839 P3 #4: prepareDiscoveryContext retains relevant T0 sources across intentRevision edits and commitDiscoveryDeliveryAuthority admits mirror URL U2 with unchanged hash after U1 becomes prohibited', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 23, 12, 0, 0)
+    await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
+    const owner = t.withIdentity(OWNER_A)
+
+    const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Quantum harmonic oscillator',
+      familiarity: 'Heard the terms',
+      focus: 'Ladder operators',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const url1 = 'https://primary.openstax.org/quantum-harmonic-oscillator'
+    const sharedHash = 'sha256:mirror-content-hash-839'
+    const committed1 = await owner.mutation(commitDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: created.revision,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: '839-p4-initial',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: url1,
+            publicLocator: url1,
+            title: 'Quantum Harmonic Oscillator Eigenstates',
+            attribution: 'OpenStax',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'html_license',
+            verifiedContentHash: sharedHash,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: 'The quantum harmonic oscillator has discrete eigenstates and zero-point energy.',
+          },
+        ],
+      },
+      nowMs: now,
+    }) as {
+      admitted: boolean
+      persistedFolderlessSources?: Array<{ sourceId: Id<'phaseGFolderlessSources'>, publicSourceId: string, revision: number }>
+    }
+    expect(committed1.admitted).toBe(true)
+    const s1 = committed1.persistedFolderlessSources![0]!
+
+    // Promote S1 to T0 at intentRevision 1.
+    const promoted = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: created.voidId,
+      publicSourceId: s1.publicSourceId,
+      expectedSourceRevision: s1.revision,
+    }) as { promoted: boolean, voidRevision: number }
+    expect(promoted.promoted).toBe(true)
+
+    // Edit focus (still relevant to quantum harmonic oscillator eigenstates) -> intentRevision becomes 2.
+    const editedRelated = await owner.mutation(api.learnPhaseGEmptyKb.updateFolderlessVoidIntent, {
+      folderlessVoidId: created.voidId,
+      expectedRevision: promoted.voidRevision,
+      title: 'Quantum harmonic oscillator',
+      familiarity: 'Heard the terms',
+      focus: 'Zero-point energy and eigenstates',
+    }) as { revision: number, intentRevision: number }
+    expect(editedRelated.intentRevision).toBe(2)
+
+    // prepareDiscoveryContext MUST retain & exclude the accepted T0 source across intentRevision 1 -> 2!
+    const ctxRelated = await t.query(prepareDiscoveryContextRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: editedRelated.revision,
+      },
+      nowMs: now + 100,
+    }) as {
+      admitted: boolean
+      existingAcceptedCandidates: Array<{ url: string, provenanceTier: string }>
+      existingAcceptedExcludeUrls: string[]
+    }
+    expect(ctxRelated.admitted).toBe(true)
+    expect(ctxRelated.existingAcceptedCandidates).toHaveLength(1)
+    expect(ctxRelated.existingAcceptedCandidates[0]).toMatchObject({
+      url: url1,
+      provenanceTier: 'T0',
+    })
+    expect(ctxRelated.existingAcceptedExcludeUrls).toContain(url1)
+
+    // Unrelated topic pivot still filters out S1 via matchesObjectiveGapRelevance.
+    const editedUnrelated = await owner.mutation(api.learnPhaseGEmptyKb.updateFolderlessVoidIntent, {
+      folderlessVoidId: created.voidId,
+      expectedRevision: editedRelated.revision,
+      title: 'Renaissance Florentine architecture',
+      familiarity: 'First time seeing this',
+      focus: 'Brunelleschi dome masonry',
+    }) as { revision: number, intentRevision: number }
+    expect(editedUnrelated.intentRevision).toBe(3)
+    const ctxUnrelated = await t.query(prepareDiscoveryContextRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: editedUnrelated.revision,
+      },
+      nowMs: now + 200,
+    }) as {
+      admitted: boolean
+      existingAcceptedCandidates: Array<{ url: string }>
+      existingAcceptedExcludeUrls: string[]
+    }
+    expect(ctxUnrelated.admitted).toBe(true)
+    expect(ctxUnrelated.existingAcceptedCandidates).toHaveLength(0)
+    expect(ctxUnrelated.existingAcceptedExcludeUrls).toHaveLength(0)
+
+    // Now withdraw rights on U1 -> U1 becomes prohibited; mirror URL U2 with identical content hash H
+    // MUST be admitted as permitted (prohibited U1 excluded from seenHashes)!
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [url1],
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      folderlessVoidId: created.voidId,
+      nowMs: now + 300,
+    })
+    const voidAfterRevoke = await t.run(ctx => ctx.db.get(created.voidId))
+    const url2 = 'https://mirror.openstax.org/quantum-harmonic-oscillator'
+    const mirrorCommit = await owner.mutation(commitDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: voidAfterRevoke!.revision,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: '839-p4-mirror-url',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: url2,
+            publicLocator: url2,
+            title: 'Quantum Harmonic Oscillator Mirror',
+            attribution: 'OpenStax Mirror',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'link_license',
+            verifiedContentHash: sharedHash,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Mirror verified excerpt with same content hash.',
+          },
+        ],
+      },
+      nowMs: now + 400,
+    }) as {
+      admitted: boolean
+      persistedFolderlessSources?: Array<{ canonicalUrl: string, sourceId: Id<'phaseGFolderlessSources'> }>
+    }
+    expect(mirrorCommit.admitted).toBe(true)
+    expect(mirrorCommit.persistedFolderlessSources).toHaveLength(1)
+    expect(mirrorCommit.persistedFolderlessSources![0]!.canonicalUrl).toBe(url2)
+
+    const mirrorRow = await t.run(ctx => ctx.db.get(mirrorCommit.persistedFolderlessSources![0]!.sourceId))
+    expect(mirrorRow).toMatchObject({
+      canonicalUrl: url2,
+      rightsStatus: 'permitted',
+      verifiedContentHash: sharedHash,
+      verifiedExcerpt: 'Mirror verified excerpt with same content hash.',
+    })
+  })
 })

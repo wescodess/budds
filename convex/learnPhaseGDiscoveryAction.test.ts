@@ -10,7 +10,7 @@ import { orchestratePhaseGDiscovery, projectPhaseGDiscoveryResultForClient } fro
 import { PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD, PHASE_G_MONTHLY_BUDGET_MICRO_USD, utcMonthEndMs, utcMonthKeyFromTimestamp, utcMonthStartMs } from './learnPhaseGSearch'
 import type { FetchLike } from '../server/utils/learn-phase-g-adapters'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
-import { LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../shared/learn-phase-g-capabilities'
+import { LEARN_PHASE_G_STORAGE_VERSION, LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../shared/learn-phase-g-capabilities'
 import { LEARN_V2_FETCH_POLICY_VERSION, LEARN_V2_RIGHTS_POLICY_VERSION, SafeFetchError, type SafeFetchResult } from '../server/utils/learn-v2-safe-fetch'
 
 const phaseGFlags = vi.hoisted(() => ({
@@ -2313,5 +2313,272 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       tier: 'T0',
       rightsStatus: 'permitted',
     })
+  })
+
+  test('issue #839 P2 #2: orchestratePhaseGDiscovery passes folderlessVoidId so active Void 13+ is synchronously invalidated when live safeFetch observes rights withdrawal', async () => {
+    const t = convexTest(schema, modules)
+    const owner = t.withIdentity(OWNER)
+    const seeded = await seedEntitledScope(t)
+    const targetUrl = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+
+    // Seed 12 older folderless Voids sharing targetUrl (already prohibited, which previously
+    // saturated .take(12) and starved active Void 13!).
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 12; i++) {
+        const olderVid = await ctx.db.insert('phaseGFolderlessVoids', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: OWNER.tokenIdentifier,
+          title: `Older Void ${i}`,
+          familiarity: 'Heard the terms',
+          focus: 'History',
+          stage: 'lesson',
+          intentRevision: 1,
+          status: 'active',
+          revision: 3,
+          createdAt: seeded.now - 20_000 + i,
+          updatedAt: seeded.now - 20_000 + i,
+        })
+        await ctx.db.insert('phaseGFolderlessSources', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: OWNER.tokenIdentifier,
+          folderlessVoidId: olderVid,
+          sourceKey: `cand:00000000000000${String(i).padStart(2, '0')}`,
+          publicSourceId: `cand:00000000000000${String(i).padStart(2, '0')}`,
+          canonicalUrl: targetUrl,
+          intentRevision: 1,
+          tier: 'T1',
+          originalTier: 'T1',
+          title: `Older Source ${i}`,
+          displayHost: 'en.wikipedia.org',
+          publicLocator: targetUrl,
+          attribution: 'Wikipedia',
+          rightsStatus: 'prohibited',
+          verifiedContentHash: `sha256:older-starve-${i}`,
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: '',
+          hasEntailmentVerifiedT0Block: false,
+          revision: 2,
+          createdAt: seeded.now - 20_000 + i,
+          updatedAt: seeded.now - 20_000 + i,
+        })
+      }
+    })
+
+    // Create active Void 13 with a live T0 source on targetUrl.
+    const void13 = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Quantum harmonic oscillator',
+      familiarity: 'Heard the terms',
+      focus: 'Ladder operators',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+    const void13SourceId = await t.run(async ctx =>
+      ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER.tokenIdentifier,
+        folderlessVoidId: void13.voidId,
+        sourceKey: 'cand:1313131313131313',
+        publicSourceId: 'cand:1313131313131313',
+        canonicalUrl: targetUrl,
+        intentRevision: 1,
+        tier: 'T1',
+        originalTier: 'T1',
+        title: 'Quantum Harmonic Oscillator (Void 13)',
+        displayHost: 'en.wikipedia.org',
+        publicLocator: targetUrl,
+        attribution: 'Wikipedia',
+        rightsStatus: 'permitted',
+        verifiedContentHash: 'sha256:void-13-live-hash',
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: 'Live excerpt on Void 13.',
+        hasEntailmentVerifiedT0Block: false,
+        revision: 1,
+        createdAt: seeded.now,
+        updatedAt: seeded.now,
+      }),
+    )
+
+    const result = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: void13.voidId,
+          expectedVoidRevision: void13.revision,
+        },
+        idempotencyKey: '839-void-13-rights-withdrawal',
+      },
+      {
+        fetcher: async (input) => {
+          if (String(input).startsWith('https://en.wikipedia.org/')) {
+            return new Response(JSON.stringify({
+              pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }],
+            }), { status: 200 })
+          }
+          return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+        },
+        safeFetch: async url => ({
+          ...makeSafeFetchSuccess(url, 'prohibited', ''),
+          rights: {
+            status: 'prohibited',
+            provenance: 'none',
+            policyVersion: LEARN_V2_RIGHTS_POLICY_VERSION,
+          },
+        }),
+        nowMs: () => seeded.now + 5_000,
+      },
+    )
+
+    // Void 13's source MUST be synchronously invalidated and its revision bumped,
+    // causing in-flight delivery to fail closed with scope_changed_before_delivery!
+    expect(result.ok).toBe(false)
+    const afterVoid13 = await t.run(async ctx => ({
+      voidRow: await ctx.db.get(void13.voidId),
+      sourceRow: await ctx.db.get(void13SourceId),
+    }))
+    expect(afterVoid13.voidRow?.revision).toBe(void13.revision + 1)
+    expect(afterVoid13.sourceRow).toMatchObject({
+      rightsStatus: 'prohibited',
+      tier: 'T1',
+      verifiedExcerpt: '',
+      revision: 2,
+    })
+  })
+
+  test('issue #839 P3 #3: Blueprint delivery with open assessment commits ZERO phantom exposure or intervening-learning writes while preserving assistance_requested_denied journaling', async () => {
+    try {
+      phaseGFlags.measurementResponses = true
+      const now = Date.now()
+      const t = convexTest(schema, modules)
+      const owner = t.withIdentity(OWNER)
+      await seedEntitledScope(t)
+
+      // Seed Blueprint Void A (editable source_review) with a FUTURE unopened assessment check
+      // (which triggers recordInterveningLearning if admitScopedLearnHelp runs with delivery=true),
+      // PLUS an unrelated Void B with a LIVE open assessment check (which makes hasOpenAssessmentTest=true
+      // while admitScopedLearnHelp for Void A sees no open match on Void A!).
+      const { voidAId, blueprintRevAId, oppOnVoidAId } = await t.run(async (ctx) => {
+        const seededA = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
+        const activeRevA = await ctx.db.get(seededA.scope.blueprintRevisionId)
+        const editableRevAId = await ctx.db.insert('learnBlueprintRevisions', {
+          userId: OWNER.tokenIdentifier,
+          blueprintId: activeRevA!.blueprintId,
+          learningVoidId: seededA.scope.learningVoidId,
+          revision: 2,
+          recordRevision: 1,
+          status: 'source_review',
+          sourcePolicy: 'folder_plus_web',
+          createdAt: now,
+          updatedAt: now,
+        })
+        await ctx.db.patch(seededA.rows.learnAssessmentOpportunities, {
+          phase: 'ready',
+          submissionId: undefined,
+          openAt: now + 600_000,
+          closeAt: now + 3_600_000,
+        })
+
+        const seededB = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
+        await ctx.db.patch(seededB.rows.learnAssessmentOpportunities, {
+          phase: 'test_open',
+          submissionId: undefined,
+          openAt: now - 60_000,
+          closeAt: now + 3_600_000,
+        })
+
+        return {
+          voidAId: seededA.scope.learningVoidId,
+          blueprintRevAId: editableRevAId,
+          oppOnVoidAId: seededA.rows.learnAssessmentOpportunities,
+        }
+      })
+
+      const beforeExposures = await t.run(ctx => ctx.db.query('learnAssessmentExposures').collect())
+      const beforeCount = beforeExposures.length
+
+      // 1. Denied by openAssessment on unrelated Void B -> returns assessment_help_denied
+      //    and MUST NOT write any phantom intervening-learning / assistance exposure row!
+      const deniedByOpen = await owner.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        teachingScope: {
+          kind: 'blueprint',
+          learningVoidId: voidAId,
+          blueprintRevisionId: blueprintRevAId,
+          expectedVoidRevision: 1,
+          expectedBlueprintRecordRevision: 1,
+        },
+        acceptedSnapshotPins: [],
+        idempotencyKey: '839-p3-blueprint-no-phantom-exposure',
+        deliverHelp: true,
+        nowMs: now,
+      }) as { admitted: boolean, reason?: string }
+      expect(deniedByOpen).toEqual({
+        admitted: false,
+        reason: 'assessment_help_denied',
+      })
+
+      const afterDeniedExposures = await t.run(ctx => ctx.db.query('learnAssessmentExposures').collect())
+      expect(afterDeniedExposures).toHaveLength(beforeCount)
+
+      // 2. When a live test_open check IS on Void A itself, admitScopedLearnHelp(deliver=false)
+      //    STILL denies and journals assistance_requested_denied!
+      await t.run(ctx => ctx.db.patch(oppOnVoidAId, {
+        phase: 'test_open',
+        openAt: now - 60_000,
+        closeAt: now + 3_600_000,
+      }))
+      const deniedDirect = await owner.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        teachingScope: {
+          kind: 'blueprint',
+          learningVoidId: voidAId,
+          blueprintRevisionId: blueprintRevAId,
+          expectedVoidRevision: 1,
+          expectedBlueprintRecordRevision: 1,
+        },
+        acceptedSnapshotPins: [],
+        idempotencyKey: '839-p3-blueprint-direct-denial-journal',
+        deliverHelp: true,
+        nowMs: now,
+      }) as { admitted: boolean, reason?: string }
+      expect(deniedDirect.admitted).toBe(false)
+      expect(['test_open', 'unavailable']).toContain(deniedDirect.reason)
+
+      const exposuresAfterDirect = await t.run(ctx => ctx.db.query('learnAssessmentExposures').collect())
+      expect(
+        exposuresAfterDirect.some(
+          row => row.assessmentOpportunityId === oppOnVoidAId
+            && row.purpose === 'assistance_requested_denied'
+            && row.status === 'requested_denied',
+        ),
+      ).toBe(true)
+
+      // 3. Folderless delivery (scope: null) with open assessment still journals assistance_requested_denied
+      //    with reason disclosure_unknown even when deliver=false!
+      const folderlessVoid = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Linear algebra eigenvalues',
+        familiarity: 'Heard the terms',
+        focus: 'Characteristic polynomial',
+      }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+      const deniedFolderless = await owner.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: folderlessVoid.voidId,
+          expectedVoidRevision: folderlessVoid.revision,
+        },
+        acceptedSnapshotPins: [],
+        idempotencyKey: '839-p3-folderless-disclosure-unknown',
+        deliverHelp: true,
+        nowMs: now,
+      }) as { admitted: boolean, reason?: string }
+      expect(deniedFolderless).toEqual({
+        admitted: false,
+        reason: 'disclosure_unknown',
+      })
+      const exposuresAfterFolderless = await t.run(ctx => ctx.db.query('learnAssessmentExposures').collect())
+      expect(exposuresAfterFolderless.length).toBeGreaterThan(exposuresAfterDirect.length)
+    }
+    finally {
+      phaseGFlags.measurementResponses = false
+    }
   })
 })
