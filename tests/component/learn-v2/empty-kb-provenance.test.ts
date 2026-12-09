@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { flushPromises, mount } from '@vue/test-utils'
+import { getFunctionName, type FunctionReference } from 'convex/server'
 import { nextTick, reactive, ref } from 'vue'
 import EmptyKbProvenanceWorkspace from '~/components/learn/empty-kb-provenance/EmptyKbProvenanceWorkspace.vue'
+import EmptyKbCreateEntry from '~/components/learn/empty-kb-provenance/EmptyKbCreateEntry.vue'
 import {
   canAwardMasteryForWorkspace,
   canPromoteSourceToT0,
@@ -11,6 +13,7 @@ import {
   validateRenderableT2Block,
   type T2TeachingBlock,
 } from '~/utils/learn-empty-kb-provenance'
+import { ensureOpaqueCandidateId } from '~/utils/learn-empty-kb-live-adapter'
 import { HAS_PHASE_G_CAPABILITIES } from '~~/shared/learn-phase-g-capabilities'
 import { buildEmptyKbProvenanceDataset } from '../../fixtures/learn-empty-kb-provenance'
 
@@ -26,11 +29,72 @@ const FORBIDDEN_TEXT_PATTERNS = [
 
 const allowedCreate = ref(true)
 const checkingCreate = ref(false)
-const createFolders = ref([{ _id: 'folder_1', name: 'Biology' }])
+const createFolders = ref<Array<{ _id: string, name: string }>>([{ _id: 'folder_1', name: 'Biology' }])
 const createRoute = reactive({ path: '/app/learn/create', query: {} as Record<string, string | undefined> })
+
+const convexCallLog: Array<{ kind: 'query' | 'mutation' | 'action', name: string, args: unknown }> = []
+const workspaceQueryData = ref<unknown>(null)
+const convexHandlers: Record<string, ReturnType<typeof vi.fn>> = {
+  'learnPhaseGEmptyKb:createOrResumeFolderlessVoid': vi.fn(),
+  'learnPhaseGEmptyKb:updateFolderlessVoidIntent': vi.fn(),
+  'learnPhaseGEmptyKb:promoteDiscoveredSourceToT0': vi.fn(),
+  'learnPhaseGEmptyKb:undoDiscoveredSourcePromotion': vi.fn(),
+  'learnPhaseGEmptyKb:saveFolderlessReflection': vi.fn(),
+  'learnPhaseGDiscoveryAction:discoverSources': vi.fn(),
+  'folders:createFolder': vi.fn(),
+  'documents:generateUploadUrl': vi.fn(),
+  'documents:createDocument': vi.fn(),
+}
+
+function safeFnName(refObj: unknown): string {
+  try {
+    return getFunctionName(refObj as FunctionReference<'query' | 'mutation' | 'action'>)
+  }
+  catch {
+    return String(refObj)
+  }
+}
 
 mockNuxtImport('useFolders', () => () => ({ allFolders: createFolders }))
 mockNuxtImport('useRoute', () => () => createRoute)
+mockNuxtImport('useConvexQuery', () => (queryRef: unknown, args: unknown) => {
+  const name = safeFnName(queryRef)
+  convexCallLog.push({ kind: 'query', name, args })
+  if (name === 'learnPhaseGEmptyKb:getFolderlessVoidWorkspace') {
+    return { data: workspaceQueryData, pending: ref(false), error: ref(null) }
+  }
+  return { data: ref(null), pending: ref(false), error: ref(null) }
+})
+mockNuxtImport('useConvexMutation', () => (mutationRef: unknown) => {
+  const name = safeFnName(mutationRef)
+  const error = ref<Error | null>(null)
+  const isLoading = ref(false)
+  return {
+    error,
+    isLoading,
+    mutate: async (args: unknown) => {
+      convexCallLog.push({ kind: 'mutation', name, args })
+      const handler = convexHandlers[name]
+      if (!handler) return undefined
+      return await handler(args)
+    },
+  }
+})
+mockNuxtImport('useConvexAction', () => (actionRef: unknown) => {
+  const name = safeFnName(actionRef)
+  const error = ref<Error | null>(null)
+  const isLoading = ref(false)
+  return {
+    error,
+    isLoading,
+    mutate: async (args: unknown) => {
+      convexCallLog.push({ kind: 'action', name, args })
+      const handler = convexHandlers[name]
+      if (!handler) return undefined
+      return await handler(args)
+    },
+  }
+})
 mockNuxtImport('useLearnV2Journey', () => () => ({
   allowed: allowedCreate,
   checkingAccess: checkingCreate,
@@ -73,14 +137,26 @@ function mountWorkspace(
   })
 }
 
+beforeEach(() => {
+  convexCallLog.length = 0
+  workspaceQueryData.value = null
+  createFolders.value = [{ _id: 'folder_1', name: 'Biology' }]
+  createRoute.query = {}
+  for (const spy of Object.values(convexHandlers)) {
+    spy.mockReset()
+  }
+})
+
 afterEach(() => {
   vi.useRealTimers()
+  vi.unstubAllGlobals()
 })
 
 describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
   it('enforces #642 default-off capability parity on /app/learn/create when HAS_PHASE_G_CAPABILITIES is false', async () => {
     expect(HAS_PHASE_G_CAPABILITIES).toBe(false)
     expect(isEmptyKbProvenanceEnabled()).toBe(false)
+    createRoute.query.folderlessVoidId = 'void_should_be_ignored_when_off'
 
     const CreatePage = await import('~/pages/app/learn/create.vue')
     const wrapper = await mountSuspended(CreatePage.default, {
@@ -91,10 +167,17 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
         },
       },
     })
+    await flushPromises()
 
     expect(wrapper.find('[data-testid="learn-v2-folderless-empty-kb"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="empty-kb-provenance-workspace"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="learn-v2-create-folder"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="legacy-outcome-canvas"]').exists()).toBe(true)
+
+    const phaseGCalls = convexCallLog.filter(
+      call => call.name.startsWith('learnPhaseGEmptyKb:') || call.name.startsWith('learnPhaseGDiscoveryAction:'),
+    )
+    expect(phaseGCalls).toEqual([])
     wrapper.unmount()
   })
 
@@ -946,5 +1029,803 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     await flushPromises()
     expect((doiWrapper.vm as unknown as { acceptedSourceCount: number }).acceptedSourceCount).toBe(2)
     doiWrapper.unmount()
+  })
+
+  it('uses "toggle fetched excerpt" on promoted T1 blocks until authoritative verified T0 returns (#831 ProvenanceLessonView:616)', async () => {
+    const dataset = buildEmptyKbProvenanceDataset('lesson')
+    const wrapper = mountWorkspace('lesson')
+
+    // Authoritative T0 block uses "toggle verified passage"
+    expect(wrapper.get('[data-testid="cite-pill-block-t0-pam"]').attributes('aria-label')).toBe('[1] toggle verified passage')
+
+    // Locally promoted T1 block MUST say "toggle fetched excerpt", never "toggle verified passage"
+    await wrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="cite-pill-promoted-block-t1-repair"]').attributes('aria-label')).toBe(
+      '[2] toggle fetched excerpt',
+    )
+
+    // Server-promoted T0 source WITHOUT entailment-verified T0 block MUST STILL say "toggle fetched excerpt"
+    await wrapper.setProps({
+      sources: [
+        dataset.sources[0]!,
+        { ...dataset.sources[1]!, tier: 'T0', citationLabel: '[2]', hasEntailmentVerifiedT0Block: false },
+      ],
+    })
+    await nextTick()
+    expect(wrapper.get('[data-testid="cite-pill-promoted-block-t1-repair"]').attributes('aria-label')).toBe(
+      '[2] toggle fetched excerpt',
+    )
+
+    // Once server confirms authoritative entailment-verified T0 block, label upgrades to "toggle verified passage"
+    await wrapper.setProps({
+      sources: [
+        dataset.sources[0]!,
+        { ...dataset.sources[1]!, tier: 'T0', citationLabel: '[2]', hasEntailmentVerifiedT0Block: true },
+      ],
+    })
+    await nextTick()
+    expect(wrapper.get('[data-testid="cite-pill-promoted-block-t1-repair"]').attributes('aria-label')).toBe(
+      '[2] toggle verified passage',
+    )
+    wrapper.unmount()
+  })
+
+  it('preserves focus on reflection textarea during pending promotion and restores focus only when replacement drops focus (#831 NotMeasurableView:142)', async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+
+    // 1. Learner intentionally moves focus to reflection textarea while promotion is pending -> focus MUST stay on textarea
+    let releasePromote!: () => void
+    const preserveWrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...buildEmptyKbProvenanceDataset('not-measurable'),
+        reducedMotion: false,
+        promoteSourceHandler: () => new Promise<void>((resolve) => {
+          releasePromote = resolve
+        }),
+      },
+    })
+    const acceptBtn = preserveWrapper.get('[data-testid="not-measurable-accept-btn"]')
+    ;(acceptBtn.element as HTMLElement).focus()
+    await acceptBtn.trigger('click')
+
+    const reflectionTextarea = preserveWrapper.get('[data-testid="not-measurable-reflection-input"]').element as HTMLTextAreaElement
+    reflectionTextarea.focus()
+    expect(document.activeElement).toBe(reflectionTextarea)
+
+    releasePromote()
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(reflectionTextarea)
+    preserveWrapper.unmount()
+
+    // 2. Focus lost to document.body when replaced button disappears -> focus IS restored to Undo button
+    const restoreWrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...buildEmptyKbProvenanceDataset('not-measurable'),
+        reducedMotion: false,
+      },
+    })
+    const acceptBtn2 = restoreWrapper.get('[data-testid="not-measurable-accept-btn"]')
+    ;(acceptBtn2.element as HTMLElement).focus()
+    await acceptBtn2.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(restoreWrapper.get('[data-testid="not-measurable-undo-btn"]').element)
+    restoreWrapper.unmount()
+
+    host.remove()
+  })
+
+  it('wires EmptyKbCreateEntry end-to-end to #830 Convex contracts: create Void, live discovery, opaque cand IDs, intent update, T1->T0 promote/undo, and ADR-0009 T0 verification gating', async () => {
+    const opaqueId = 'cand:0123456789abcdef'
+    const baseWorkspace = (overrides: Record<string, unknown> = {}) => ({
+      voidId: 'void_live_1',
+      revision: 1,
+      intentRevision: 1,
+      lastDiscoveryIntentRevision: null,
+      stage: 'empty',
+      status: 'active',
+      intent: {
+        title: 'How CRISPR-Cas9 targets DNA',
+        familiarity: 'Applying in class',
+        focus: 'Compare NHEJ and HDR templates',
+      },
+      exploratoryReflection: '',
+      reflectionUpdatedAt: null,
+      sources: [],
+      provenance: {
+        policyVersion: 'learn-v2.phase-g-provenance.v1',
+        acceptedT0Count: 0,
+        candidateT1Count: 0,
+        authoritativeT0SourceIds: [],
+        authoritativeT0PublicSourceIds: [],
+        hasEntailmentVerifiedT0Block: false,
+        masteryMeasurementAllowed: false,
+        canAwardMastery: false,
+        t2Label: 'not source-checked',
+      },
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+      ...overrides,
+    })
+
+    const makeSource = (overrides: Record<string, unknown> = {}) => ({
+      id: 'fsrc_1',
+      publicSourceId: opaqueId,
+      tier: 'T1',
+      originalTier: 'T1',
+      canUndo: false,
+      title: 'OpenStax Biology 2e, Ch. 17.2',
+      displayHost: 'openstax.org',
+      publicLocator: 'https://openstax.org/details/books/biology-2e',
+      attribution: 'OpenStax Biology 2e (CC BY 4.0)',
+      license: 'CC BY 4.0',
+      rightsStatus: 'permitted',
+      verifiedContentType: 'text/html',
+      verifiedExcerpt: 'SpCas9 scans DNA for a 5\'-NGG-3\' PAM before unwinding the protospacer.',
+      hasEntailmentVerifiedT0Block: false,
+      promotedAt: null,
+      intentRevision: 1,
+      revision: 1,
+      ...overrides,
+    })
+
+    let resolveDiscovery!: (value: unknown) => void
+    convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']!.mockResolvedValueOnce({
+      enabled: true,
+      voidId: 'void_live_1',
+      created: true,
+      revision: 1,
+      workspace: baseWorkspace(),
+    })
+    convexHandlers['learnPhaseGDiscoveryAction:discoverSources']!.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveDiscovery = resolve
+      }),
+    )
+
+    const wrapper = await mountSuspended(EmptyKbCreateEntry)
+    const replaceSpy = vi.spyOn(wrapper.vm.$router, 'replace').mockImplementation(async (target) => {
+      if (target && typeof target === 'object' && 'query' in target && target.query) {
+        createRoute.query = { ...(target.query as Record<string, string | undefined>) }
+      }
+    })
+
+    // Fill cold-start scope and submit
+    await wrapper.get('[data-testid="empty-kb-topic-input"]').setValue('How CRISPR-Cas9 targets DNA')
+    await wrapper.get('[data-testid="empty-kb-fam-applying-in-class"]').trigger('click')
+    await wrapper.get('[data-testid="empty-kb-focus-input"]').setValue('Compare NHEJ and HDR templates')
+    await wrapper.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+    await flushPromises()
+
+    // Persisted Void + URL query ?folderlessVoidId=
+    expect(convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']).toHaveBeenCalledWith(
+      expect.objectContaining({
+        clientDraftKey: expect.stringMatching(/^folderless-draft:/),
+        title: 'How CRISPR-Cas9 targets DNA',
+        familiarity: 'Applying in class',
+        focus: 'Compare NHEJ and HDR templates',
+      }),
+    )
+    expect(replaceSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        query: expect.objectContaining({ folderlessVoidId: 'void_live_1' }),
+      }),
+    )
+    expect(createRoute.query.folderlessVoidId).toBe('void_live_1')
+
+    // Active discovery stage while discoverSources is in flight
+    expect(wrapper.find('[data-testid="empty-kb-stage-discovery"]').exists()).toBe(true)
+    expect(convexHandlers['learnPhaseGDiscoveryAction:discoverSources']).toHaveBeenCalledWith(
+      expect.objectContaining({
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: 'void_live_1',
+          expectedVoidRevision: 1,
+        },
+        idempotencyKey: expect.stringMatching(/^folderless-discovery:/),
+      }),
+    )
+
+    // Settle discovery with opaque candidate ID
+    resolveDiscovery({
+      ok: true,
+      enabled: true,
+      policyVersion: 'learn-v2.phase-g-waterfall.v1',
+      coverageMet: true,
+      coverageThreshold: 1,
+      verifiedCoverageCount: 1,
+      candidates: [
+        {
+          id: opaqueId,
+          title: 'OpenStax Biology 2e, Ch. 17.2',
+          url: 'https://openstax.org/details/books/biology-2e',
+          snippet: 'SpCas9 scans DNA for a 5\'-NGG-3\' PAM before unwinding the protospacer.',
+          provenanceTier: 'T1',
+          rightsStatus: 'permitted',
+          license: 'CC BY 4.0',
+          attribution: 'OpenStax Biology 2e (CC BY 4.0)',
+          publisherFetchVerified: true,
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: 'SpCas9 scans DNA for a 5\'-NGG-3\' PAM before unwinding the protospacer.',
+        },
+      ],
+      allowLabelledT2Teaching: true,
+      t2FallbackNotice: null,
+    })
+    await flushPromises()
+    await nextTick()
+
+    // Lesson opens with opaque cand:... handle and Not yet measurable (0 T0)
+    expect(wrapper.find('[data-testid="empty-kb-stage-lesson"]').exists()).toBe(true)
+    expect(wrapper.find(`[data-testid="inline-accept-source-${opaqueId}"]`).exists()).toBe(true)
+    expect(wrapper.find('[data-testid="provenance-strip-not-measurable"]').exists()).toBe(true)
+
+    // Verify client-side opaque projection never leaks raw provider reference IDs
+    const sanitizedId = ensureOpaqueCandidateId('exa:req_secret_42', 'https://example.org/a', 'Example')
+    expect(sanitizedId).toMatch(/^cand:[a-f0-9]{16}$/)
+    expect(sanitizedId).not.toContain('exa')
+    expect(sanitizedId).not.toContain('req_secret_42')
+
+    // Reactive workspace query delivers revision 2 with persisted source ID
+    workspaceQueryData.value = {
+      enabled: true,
+      workspace: baseWorkspace({
+        revision: 2,
+        stage: 'lesson',
+        sources: [makeSource()],
+        provenance: {
+          policyVersion: 'learn-v2.phase-g-provenance.v1',
+          acceptedT0Count: 0,
+          candidateT1Count: 1,
+          authoritativeT0SourceIds: [],
+          authoritativeT0PublicSourceIds: [],
+          hasEntailmentVerifiedT0Block: false,
+          masteryMeasurementAllowed: false,
+          canAwardMastery: false,
+          t2Label: 'not source-checked',
+        },
+      }),
+    }
+    await flushPromises()
+
+    // Edit Void Intent inline -> calls updateFolderlessVoidIntent with expectedRevision=2
+    convexHandlers['learnPhaseGEmptyKb:updateFolderlessVoidIntent']!.mockResolvedValueOnce({
+      enabled: true,
+      voidId: 'void_live_1',
+      revision: 3,
+      intentRevision: 2,
+      workspace: baseWorkspace({
+        revision: 3,
+        intentRevision: 2,
+        stage: 'empty',
+        intent: {
+          title: 'How CRISPR-Cas9 targets DNA',
+          familiarity: 'Heard the terms',
+          focus: 'Why Cas9 needs a PAM sequence',
+        },
+        sources: [makeSource({ intentRevision: 2 })],
+      }),
+    })
+    await wrapper.get('[data-testid="void-intent-edit-btn"]').trigger('click')
+    await wrapper.get('[data-testid="void-intent-fam-heard-the-terms"]').trigger('click')
+    await wrapper.get('[data-testid="void-intent-focus-input"]').setValue('Why Cas9 needs a PAM sequence')
+    await wrapper.get('[data-testid="void-intent-editor"]').trigger('submit')
+    await flushPromises()
+
+    expect(convexHandlers['learnPhaseGEmptyKb:updateFolderlessVoidIntent']).toHaveBeenCalledWith({
+      folderlessVoidId: 'void_live_1',
+      expectedRevision: 2,
+      title: 'How CRISPR-Cas9 targets DNA',
+      familiarity: 'Heard the terms',
+      focus: 'Why Cas9 needs a PAM sequence',
+    })
+    expect(wrapper.get('[data-testid="void-intent-saved"]').text()).toBe('Saved')
+
+    // Promote T1 -> T0 (server sets tier='T0', canUndo=true, hasEntailmentVerifiedT0Block=false)
+    // ADR-0009: mastery MUST remain false and aria-label MUST remain "toggle fetched excerpt" until server T0 verification!
+    convexHandlers['learnPhaseGEmptyKb:promoteDiscoveredSourceToT0']!.mockResolvedValueOnce({
+      enabled: true,
+      promoted: true,
+      sourceId: 'fsrc_1',
+      publicSourceId: opaqueId,
+      sourceRevision: 2,
+      voidRevision: 4,
+      workspace: baseWorkspace({
+        revision: 4,
+        intentRevision: 2,
+        stage: 'lesson',
+        intent: {
+          title: 'How CRISPR-Cas9 targets DNA',
+          familiarity: 'Heard the terms',
+          focus: 'Why Cas9 needs a PAM sequence',
+        },
+        sources: [makeSource({ tier: 'T0', canUndo: true, hasEntailmentVerifiedT0Block: false, revision: 2 })],
+        provenance: {
+          policyVersion: 'learn-v2.phase-g-provenance.v1',
+          acceptedT0Count: 1,
+          candidateT1Count: 0,
+          authoritativeT0SourceIds: ['fsrc_1'],
+          authoritativeT0PublicSourceIds: [opaqueId],
+          hasEntailmentVerifiedT0Block: false,
+          masteryMeasurementAllowed: false,
+          canAwardMastery: false,
+          t2Label: 'not source-checked',
+        },
+      }),
+    })
+
+    await wrapper.get(`[data-testid="inline-accept-source-${opaqueId}"]`).trigger('click')
+    await flushPromises()
+
+    expect(convexHandlers['learnPhaseGEmptyKb:promoteDiscoveredSourceToT0']).toHaveBeenCalledWith({
+      folderlessVoidId: 'void_live_1',
+      publicSourceId: opaqueId,
+      sourceId: 'fsrc_1',
+      expectedSourceRevision: 1,
+      declaredTier: 'T1',
+    })
+    expect(wrapper.find('[data-testid="provenance-strip-not-measurable"]').exists()).toBe(true)
+    expect(wrapper.get(`[data-testid="cite-pill-promoted-block-t1-${opaqueId}"]`).attributes('aria-label')).toBe(
+      '[1] toggle fetched excerpt',
+    )
+
+    // Server later delivers entailment-verified T0 block -> mastery unlocks and verified T0 block renders!
+    workspaceQueryData.value = {
+      enabled: true,
+      workspace: baseWorkspace({
+        revision: 5,
+        intentRevision: 2,
+        stage: 'lesson',
+        intent: {
+          title: 'How CRISPR-Cas9 targets DNA',
+          familiarity: 'Heard the terms',
+          focus: 'Why Cas9 needs a PAM sequence',
+        },
+        sources: [makeSource({ tier: 'T0', canUndo: true, hasEntailmentVerifiedT0Block: true, revision: 3 })],
+        provenance: {
+          policyVersion: 'learn-v2.phase-g-provenance.v1',
+          acceptedT0Count: 1,
+          candidateT1Count: 0,
+          authoritativeT0SourceIds: ['fsrc_1'],
+          authoritativeT0PublicSourceIds: [opaqueId],
+          hasEntailmentVerifiedT0Block: true,
+          masteryMeasurementAllowed: true,
+          canAwardMastery: true,
+          t2Label: 'not source-checked',
+        },
+      }),
+    }
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="provenance-strip-not-measurable"]').exists()).toBe(false)
+    expect(wrapper.find(`[data-testid="lesson-block-t0-block-t0-${opaqueId}"]`).exists()).toBe(true)
+    expect(wrapper.get(`[data-testid="cite-pill-block-t0-${opaqueId}"]`).attributes('aria-label')).toBe(
+      '[1] toggle verified passage',
+    )
+
+    // Open sources tray and Undo promotion -> calls undoDiscoveredSourcePromotion with expectedSourceRevision=3
+    convexHandlers['learnPhaseGEmptyKb:undoDiscoveredSourcePromotion']!.mockResolvedValueOnce({
+      enabled: true,
+      undone: true,
+      sourceId: 'fsrc_1',
+      publicSourceId: opaqueId,
+      sourceRevision: 4,
+      voidRevision: 6,
+      workspace: baseWorkspace({
+        revision: 6,
+        intentRevision: 2,
+        stage: 'lesson',
+        intent: {
+          title: 'How CRISPR-Cas9 targets DNA',
+          familiarity: 'Heard the terms',
+          focus: 'Why Cas9 needs a PAM sequence',
+        },
+        sources: [makeSource({ tier: 'T1', canUndo: false, hasEntailmentVerifiedT0Block: false, revision: 4 })],
+        provenance: {
+          policyVersion: 'learn-v2.phase-g-provenance.v1',
+          acceptedT0Count: 0,
+          candidateT1Count: 1,
+          authoritativeT0SourceIds: [],
+          authoritativeT0PublicSourceIds: [],
+          hasEntailmentVerifiedT0Block: false,
+          masteryMeasurementAllowed: false,
+          canAwardMastery: false,
+          t2Label: 'not source-checked',
+        },
+      }),
+    })
+
+    await wrapper.get('[data-testid="provenance-inspect-sources-btn"]').trigger('click')
+    await wrapper.get(`[data-testid="tray-undo-source-${opaqueId}"]`).trigger('click')
+    await flushPromises()
+
+    expect(convexHandlers['learnPhaseGEmptyKb:undoDiscoveredSourcePromotion']).toHaveBeenCalledWith({
+      folderlessVoidId: 'void_live_1',
+      publicSourceId: opaqueId,
+      sourceId: 'fsrc_1',
+      expectedSourceRevision: 3,
+    })
+    expect(wrapper.find('[data-testid="provenance-strip-not-measurable"]').exists()).toBe(true)
+    expect(wrapper.find(`[data-testid="inline-accept-source-${opaqueId}"]`).exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('resumes persisted Void via ?folderlessVoidId=, saves reflection, and truthfully handles open-assessment redaction', async () => {
+    const opaqueId = 'cand:fedcba9876543210'
+    createRoute.query.folderlessVoidId = 'void_reload_1'
+    workspaceQueryData.value = {
+      enabled: true,
+      workspace: {
+        voidId: 'void_reload_1',
+        revision: 4,
+        intentRevision: 1,
+        lastDiscoveryIntentRevision: 1,
+        stage: 'not-measurable',
+        status: 'active',
+        intent: {
+          title: 'Cellular respiration',
+          familiarity: 'Heard the terms',
+          focus: 'ATP yield per glucose',
+        },
+        exploratoryReflection: 'Persisted reflection note from previous visit.',
+        reflectionUpdatedAt: 1_700_000_005_000,
+        sources: [
+          {
+            id: 'fsrc_reload_1',
+            publicSourceId: opaqueId,
+            tier: 'T1',
+            originalTier: 'T1',
+            canUndo: false,
+            title: 'OpenStax Biology Ch. 7',
+            displayHost: 'openstax.org',
+            publicLocator: 'https://openstax.org/books/biology-2e/pages/7-1',
+            attribution: 'OpenStax',
+            rightsStatus: 'permitted',
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Glycolysis converts glucose into two pyruvate molecules.',
+            hasEntailmentVerifiedT0Block: false,
+            promotedAt: null,
+            intentRevision: 1,
+            revision: 1,
+          },
+        ],
+        provenance: {
+          policyVersion: 'learn-v2.phase-g-provenance.v1',
+          acceptedT0Count: 0,
+          candidateT1Count: 1,
+          authoritativeT0SourceIds: [],
+          authoritativeT0PublicSourceIds: [],
+          hasEntailmentVerifiedT0Block: false,
+          masteryMeasurementAllowed: false,
+          canAwardMastery: false,
+          t2Label: 'not source-checked',
+        },
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_005_000,
+      },
+    }
+
+    const wrapper = await mountSuspended(EmptyKbCreateEntry)
+    await flushPromises()
+    await nextTick()
+
+    // Resumed stage, intent, and saved reflection from getFolderlessVoidWorkspace
+    expect(wrapper.find('[data-testid="empty-kb-stage-not-measurable"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="empty-kb-void-title"]').text()).toBe('Cellular respiration')
+    expect((wrapper.get('[data-testid="not-measurable-reflection-input"]').element as HTMLTextAreaElement).value).toBe(
+      'Persisted reflection note from previous visit.',
+    )
+    expect(wrapper.find('[data-testid="not-measurable-reflection-saved"]').exists()).toBe(true)
+
+    // Save updated reflection -> calls saveFolderlessReflection with expectedRevision=4
+    convexHandlers['learnPhaseGEmptyKb:saveFolderlessReflection']!.mockResolvedValueOnce({
+      enabled: true,
+      saved: true,
+      voidId: 'void_reload_1',
+      revision: 5,
+      reflection: 'Updated reflection after review.',
+      reflectionUpdatedAt: 1_700_000_010_000,
+      workspace: {
+        ...(workspaceQueryData.value as { workspace: Record<string, unknown> }).workspace,
+        revision: 5,
+        exploratoryReflection: 'Updated reflection after review.',
+        reflectionUpdatedAt: 1_700_000_010_000,
+      },
+    })
+    await wrapper.get('[data-testid="not-measurable-reflection-input"]').setValue('Updated reflection after review.')
+    await wrapper.get('[data-testid="not-measurable-save-reflection-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(convexHandlers['learnPhaseGEmptyKb:saveFolderlessReflection']).toHaveBeenCalledWith({
+      folderlessVoidId: 'void_reload_1',
+      expectedRevision: 4,
+      reflection: 'Updated reflection after review.',
+    })
+    expect(wrapper.find('[data-testid="not-measurable-reflection-saved"]').exists()).toBe(true)
+
+    // Open-assessment redaction hides reflection & disables editing truthfully
+    workspaceQueryData.value = {
+      enabled: true,
+      workspace: {
+        ...(workspaceQueryData.value as { workspace: Record<string, unknown> }).workspace,
+        revision: 6,
+        exploratoryReflection: '',
+        reflectionRedactedForAssessment: true,
+        sources: [
+          {
+            id: 'fsrc_reload_1',
+            publicSourceId: opaqueId,
+            tier: 'T1',
+            originalTier: 'T1',
+            canUndo: false,
+            title: 'OpenStax Biology Ch. 7',
+            displayHost: 'openstax.org',
+            publicLocator: 'https://openstax.org/books/biology-2e/pages/7-1',
+            attribution: 'OpenStax',
+            rightsStatus: 'permitted',
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: '',
+            excerptRedactedForAssessment: true,
+            hasEntailmentVerifiedT0Block: false,
+            promotedAt: null,
+            intentRevision: 1,
+            revision: 1,
+          },
+        ],
+      },
+    }
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="not-measurable-reflection-redacted"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="not-measurable-reflection-input"]').element as HTMLTextAreaElement).value).toBe('')
+    expect(wrapper.get('[data-testid="not-measurable-reflection-input"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="not-measurable-save-reflection-btn"]').attributes('disabled')).toBeDefined()
+
+    // Excerpt redaction in lesson stage hides quote body truthfully
+    const lessonWorkspace = await mountSuspended(EmptyKbCreateEntry)
+    await flushPromises()
+    workspaceQueryData.value = {
+      enabled: true,
+      workspace: {
+        ...(workspaceQueryData.value as { workspace: Record<string, unknown> }).workspace,
+        revision: 7,
+        stage: 'lesson',
+      },
+    }
+    await flushPromises()
+    await nextTick()
+    // Explicitly test ProvenanceLessonView redaction banner when excerptsRedacted=true
+    const redactedLesson = mountWorkspace('lesson', { excerptsRedacted: true })
+    expect(redactedLesson.find('[data-testid="provenance-assessment-redacted-notice"]').exists()).toBe(true)
+    expect(redactedLesson.get('[data-testid="redacted-quote-block-t0-pam"]').text()).toContain('Excerpt hidden while an assessment is open')
+    expect(redactedLesson.text()).not.toContain('HNH cleaves the complementary strand')
+
+    redactedLesson.unmount()
+    lessonWorkspace.unmount()
+    wrapper.unmount()
+  })
+
+  it('handles discovery recovery states (budget/exhausted, timeout, rights), stale discovery cancellation, and live @upload-file', async () => {
+    const emptyWorkspace = (revision = 1, overrides: Record<string, unknown> = {}) => ({
+      voidId: 'void_rec_1',
+      revision,
+      intentRevision: 1,
+      lastDiscoveryIntentRevision: null,
+      stage: 'empty',
+      status: 'active',
+      intent: {
+        title: 'Quantum tunneling basics',
+        familiarity: 'First time seeing this',
+        focus: 'Barrier width effect',
+      },
+      exploratoryReflection: '',
+      reflectionUpdatedAt: null,
+      sources: [],
+      provenance: {
+        policyVersion: 'learn-v2.phase-g-provenance.v1',
+        acceptedT0Count: 0,
+        candidateT1Count: 0,
+        authoritativeT0SourceIds: [],
+        authoritativeT0PublicSourceIds: [],
+        hasEntailmentVerifiedT0Block: false,
+        masteryMeasurementAllowed: false,
+        canAwardMastery: false,
+        t2Label: 'not source-checked',
+      },
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+      ...overrides,
+    })
+
+    // 1. Exhausted / budget recovery
+    convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']!.mockResolvedValue({
+      enabled: true,
+      voidId: 'void_rec_1',
+      created: true,
+      revision: 1,
+      workspace: emptyWorkspace(1),
+    })
+    convexHandlers['learnPhaseGDiscoveryAction:discoverSources']!.mockResolvedValueOnce({
+      ok: true,
+      enabled: true,
+      policyVersion: 'learn-v2.phase-g-waterfall.v1',
+      coverageMet: false,
+      coverageThreshold: 3,
+      verifiedCoverageCount: 0,
+      candidates: [],
+      allowLabelledT2Teaching: true,
+      t2FallbackNotice: { tier: 'T2', label: 'not source-checked', reason: 'discovery_exhausted' },
+      reason: 'discovery_exhausted',
+    })
+
+    const wrapper = await mountSuspended(EmptyKbCreateEntry)
+    await wrapper.get('[data-testid="empty-kb-topic-input"]').setValue('Quantum tunneling basics')
+    await wrapper.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="recovery-panel-budget"]').exists()).toBe(true)
+
+    // 2. Retry -> timeout recovery + stale discovery cancellation check
+    let resolveStaleTimeout!: (value: unknown) => void
+    convexHandlers['learnPhaseGDiscoveryAction:discoverSources']!
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveStaleTimeout = resolve
+      }))
+      .mockRejectedValueOnce(new Error('Provider timeout req_internal_777'))
+
+    await wrapper.get('[data-testid="recovery-budget-retry-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="empty-kb-stage-discovery"]').exists()).toBe(true)
+
+    // Edit intent focus while discovery is pending -> cancels prior discovery generation token (A13)
+    convexHandlers['learnPhaseGEmptyKb:updateFolderlessVoidIntent']!.mockResolvedValueOnce({
+      enabled: true,
+      voidId: 'void_rec_1',
+      revision: 2,
+      intentRevision: 2,
+      workspace: emptyWorkspace(2, {
+        intentRevision: 2,
+        intent: {
+          title: 'Quantum tunneling basics',
+          familiarity: 'First time seeing this',
+          focus: 'WKB approximation',
+        },
+      }),
+    })
+    await wrapper.get('[data-testid="void-intent-edit-btn"]').trigger('click')
+    await wrapper.get('[data-testid="void-intent-focus-input"]').setValue('WKB approximation')
+    await wrapper.get('[data-testid="void-intent-editor"]').trigger('submit')
+    await flushPromises()
+
+    // Late resolution of superseded discovery MUST be ignored (must not hijack stage to lesson)
+    resolveStaleTimeout({
+      ok: true,
+      enabled: true,
+      policyVersion: 'learn-v2.phase-g-waterfall.v1',
+      coverageMet: true,
+      coverageThreshold: 1,
+      verifiedCoverageCount: 1,
+      candidates: [
+        {
+          id: 'cand:1111222233334444',
+          title: 'Stale candidate that must be dropped',
+          url: 'https://openstax.org/stale',
+          snippet: 'Stale excerpt',
+          provenanceTier: 'T1',
+          rightsStatus: 'permitted',
+          attribution: 'OpenStax',
+        },
+      ],
+      allowLabelledT2Teaching: true,
+      t2FallbackNotice: null,
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="empty-kb-stage-discovery"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('Stale candidate that must be dropped')
+
+    // 2b. Timeout / thrown error from discoverSources -> recovery-panel-timeout without leaking raw error metadata
+    delete createRoute.query.folderlessVoidId
+    const timeoutWrapper = await mountSuspended(EmptyKbCreateEntry)
+    vi.spyOn(timeoutWrapper.vm.$router, 'replace').mockResolvedValue(undefined)
+    convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']!.mockResolvedValueOnce({
+      enabled: true,
+      voidId: 'void_timeout_1',
+      created: true,
+      revision: 1,
+      workspace: emptyWorkspace(1, { voidId: 'void_timeout_1' }),
+    })
+    await timeoutWrapper.get('[data-testid="empty-kb-topic-input"]').setValue('Quantum tunneling basics')
+    await timeoutWrapper.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+    await flushPromises()
+    await nextTick()
+    expect(timeoutWrapper.find('[data-testid="recovery-panel-timeout"]').exists()).toBe(true)
+    expect(timeoutWrapper.text()).not.toContain('req_internal_777')
+    timeoutWrapper.unmount()
+    createRoute.query.folderlessVoidId = 'void_rec_1'
+
+    // 3. Rights-withdrawn source routes to recovery-panel-rights
+    workspaceQueryData.value = {
+      enabled: true,
+      workspace: emptyWorkspace(3, {
+        stage: 'lesson',
+        sources: [
+          {
+            id: 'fsrc_withdrawn',
+            publicSourceId: 'cand:aaaa1111bbbb2222',
+            tier: 'T1',
+            originalTier: 'T1',
+            canUndo: false,
+            title: 'Withdrawn Publisher Note',
+            displayHost: 'example.org',
+            publicLocator: 'https://example.org/withdrawn',
+            attribution: 'Example Publisher',
+            rightsStatus: 'prohibited',
+            rightsWithdrawn: true,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: '',
+            hasEntailmentVerifiedT0Block: false,
+            promotedAt: null,
+            intentRevision: 2,
+            revision: 2,
+          },
+        ],
+      }),
+    }
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="recovery-panel-rights"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="recovery-panel-rights"]').text()).toContain('Withdrawn Publisher Note')
+
+    // 4. Live @upload-file creates a folder when empty-KB has 0 folders and uploads via real Budds endpoints
+    createFolders.value = []
+    convexHandlers['folders:createFolder']!.mockResolvedValueOnce('folder_auto_1')
+    convexHandlers['documents:generateUploadUrl']!.mockResolvedValueOnce('https://storage.convex.local/upload-1')
+    convexHandlers['documents:createDocument']!.mockResolvedValueOnce('doc_uploaded_1')
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ storageId: 'storage_abc_123' }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const fileInput = wrapper.get('[data-testid="empty-kb-file-upload-input"]').element as HTMLInputElement
+    const clickSpy = vi.spyOn(fileInput, 'click').mockImplementation(() => {})
+    await wrapper.get('[data-testid="recovery-rights-upload-btn"]').trigger('click')
+    expect(clickSpy).toHaveBeenCalledTimes(1)
+
+    const studyPdf = new File(['%PDF-1.4 sample'], 'quantum-notes.pdf', { type: 'application/pdf' })
+    Object.defineProperty(fileInput, 'files', { value: [studyPdf], configurable: true })
+    await wrapper.get('[data-testid="empty-kb-file-upload-input"]').trigger('change')
+    await flushPromises()
+    await nextTick()
+
+    expect(convexHandlers['folders:createFolder']).toHaveBeenCalledWith({
+      name: 'Quantum tunneling basics',
+      description: 'Created from folderless study workspace',
+    })
+    expect(convexHandlers['documents:generateUploadUrl']).toHaveBeenCalledWith({})
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://storage.convex.local/upload-1',
+      expect.objectContaining({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/pdf' },
+        body: studyPdf,
+      }),
+    )
+    expect(convexHandlers['documents:createDocument']).toHaveBeenCalledWith({
+      folderId: 'folder_auto_1',
+      filename: 'quantum-notes.pdf',
+      fileId: 'storage_abc_123',
+      fileSize: studyPdf.size,
+    })
+    expect(wrapper.get('[data-testid="empty-kb-upload-status"]').text()).toContain('Uploaded quantum-notes.pdf')
+    wrapper.unmount()
   })
 })

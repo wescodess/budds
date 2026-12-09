@@ -70,6 +70,8 @@ export type LessonSourceItem = {
   statusNote: string
   promotedStatusNote?: string
   canUndo?: boolean
+  hasEntailmentVerifiedT0Block?: boolean
+  excerptRedacted?: boolean
 }
 
 export type T0TeachingBlock = {

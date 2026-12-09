@@ -26,6 +26,8 @@ export type EmptyKbProvenanceControllerOptions = {
   initialRecoveryScenario?: RecoveryScenario
   autoOpenDelayMs?: number
   reducedMotion?: boolean
+  hasLiveUndoHandler?: boolean
+  serverMasteryMeasurementAllowed?: MaybeRefOrGetter<boolean | undefined>
   onStartDiscovery?: (intent: VoidIntentState) => void | Promise<void>
   onSaveIntent?: (intent: VoidIntentState) => void | Promise<void>
   onPromoteSource?: (sourceId: string) => void | Promise<void>
@@ -122,7 +124,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       }
       return {
         ...source,
-        canUndo: false,
+        canUndo: Boolean(options.hasLiveUndoHandler && source.tier === 'T0' && source.canUndo === true),
       }
     })
   })
@@ -144,17 +146,22 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     // authority backing an entailment-verified T0 teaching block — never
     // unverified T1 prose or local-only acceptance feedback before re-verification.
     if (authoritativeT0SourceIds.value.size === 0) return false
-    return blocks.value.some(block =>
-      block.tier === 'T0' && authoritativeT0SourceIds.value.has(block.sourceId),
-    )
+    return blocks.value.some((block) => {
+      if (block.tier !== 'T0' || !authoritativeT0SourceIds.value.has(block.sourceId)) return false
+      const source = sources.value.find(item => item.id === block.sourceId)
+      if (!source) return false
+      return source.hasEntailmentVerifiedT0Block !== false
+    })
   })
 
-  const masteryMeasurementAllowed = computed(() =>
-    canAwardMasteryForWorkspace({
+  const masteryMeasurementAllowed = computed(() => {
+    const serverAllowed = toValue(options.serverMasteryMeasurementAllowed)
+    if (serverAllowed === false) return false
+    return canAwardMasteryForWorkspace({
       acceptedT0Count: authoritativeT0SourceIds.value.size,
       hasT0EvidenceBlock: hasT0EvidenceBlock.value,
-    }),
-  )
+    })
+  })
 
   function isSourcePromoted(sourceId: string): boolean {
     return promotedSourceIds.value.has(sourceId)
@@ -219,6 +226,32 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     autoOpenPaused.value = true
     discoveryPhase.value = 'searching'
     clearAutoOpenTimer()
+  }
+
+  function syncFromWorkspace(patch: {
+    stage?: EmptyKbWorkspaceStage
+    intent?: VoidIntentState
+    reflection?: string
+    reflectionSaved?: boolean
+    recoveryScenario?: RecoveryScenario
+    clearActionError?: boolean
+  }) {
+    if (patch.intent) {
+      voidIntent.value = { ...patch.intent }
+    }
+    if (patch.reflection !== undefined) {
+      exploratoryReflection.value = patch.reflection
+      savedReflectionSnapshot.value = patch.reflectionSaved ? patch.reflection : null
+    }
+    if (patch.recoveryScenario) {
+      recoveryScenario.value = patch.recoveryScenario
+    }
+    if (patch.clearActionError) {
+      actionError.value = null
+    }
+    if (patch.stage && patch.stage !== stage.value) {
+      applyStage(patch.stage)
+    }
   }
 
   function setIntentEditorOpen(open: boolean) {
@@ -314,7 +347,12 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
   }
 
   async function undoPromoteSource(sourceId: string) {
-    if (!promotedSourceIds.value.has(sourceId)) return false
+    const isLocalPromoted = promotedSourceIds.value.has(sourceId)
+    const isLiveUndoableT0 = Boolean(
+      options.hasLiveUndoHandler
+      && sources.value.some(item => item.id === sourceId && item.tier === 'T0' && item.canUndo === true),
+    )
+    if (!isLocalPromoted && !isLiveUndoableT0) return false
     const token = ++actionEpoch
     actionBusy.value = true
     actionError.value = null
@@ -322,9 +360,11 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
       await options.onUndoPromoteSource?.(sourceId)
       await nextTick()
       if (token !== actionEpoch) return false
-      const nextSet = new Set(promotedSourceIds.value)
-      nextSet.delete(sourceId)
-      promotedSourceIds.value = nextSet
+      if (promotedSourceIds.value.has(sourceId)) {
+        const nextSet = new Set(promotedSourceIds.value)
+        nextSet.delete(sourceId)
+        promotedSourceIds.value = nextSet
+      }
       return true
     }
     catch {
@@ -408,6 +448,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     actionBusy,
     actionError,
     isSourcePromoted,
+    syncFromWorkspace,
     setIntentEditorOpen,
     setStage,
     setDiscoveryPhase,

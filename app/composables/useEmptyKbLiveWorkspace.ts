@@ -1,0 +1,902 @@
+import { computed, nextTick, onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
+import { api } from '#convex/api'
+import type { Id } from '~~/convex/_generated/dataModel'
+import { useSkippableConvexQuery } from '~/composables/useSkippableConvexQuery'
+import { createSsrActionStub, createSsrMutationStub } from '~/utils/convexSsrMutation'
+import {
+  DEFAULT_EMPTY_KB_DISCOVERY_LANES,
+  createInitialEmptyKbIntent,
+} from '~/utils/learn-empty-kb-defaults'
+import {
+  buildLiveDiscoveryLanes,
+  classifyDiscoveryOutcome,
+  ensureOpaqueCandidateId,
+  normalizeFamiliarity,
+  projectDiscoveryCandidatesToLiveSources,
+  projectLiveWorkspaceToUi,
+  validateEmptyKbUploadFile,
+  type LiveClientDiscoveryResult,
+  type LiveFolderlessSourceProjection,
+  type LiveFolderlessWorkspaceProjection,
+} from '~/utils/learn-empty-kb-live-adapter'
+import type {
+  DiscoveryLaneState,
+  EmptyKbWorkspaceStage,
+  RecoveryScenario,
+  VoidIntentState,
+} from '~/utils/learn-empty-kb-provenance'
+
+export type EmptyKbWorkspaceHydrationPatch = {
+  stage?: EmptyKbWorkspaceStage
+  intent?: VoidIntentState
+  reflection?: string
+  reflectionSaved?: boolean
+  recoveryScenario?: RecoveryScenario
+  clearActionError?: boolean
+}
+
+export type EmptyKbFileUploadedEvent = {
+  folderId: string
+  folderName: string
+  documentId: string
+  filename: string
+}
+
+export type UseEmptyKbLiveWorkspaceOptions = {
+  initialOutcome?: MaybeRefOrGetter<string | undefined>
+  selectedFolderId?: MaybeRefOrGetter<string | undefined>
+  getCurrentStage?: () => EmptyKbWorkspaceStage
+  onWorkspaceHydrated?: (patch: EmptyKbWorkspaceHydrationPatch) => void
+  onStageTransition?: (stage: EmptyKbWorkspaceStage, recoveryScenario?: RecoveryScenario) => void
+  onFileUploaded?: (payload: EmptyKbFileUploadedEvent) => void
+}
+
+function makeClientKey(prefix: string): string {
+  const suffix = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+  return `${prefix}:${suffix}`.slice(0, 128)
+}
+
+function readQueryVoidId(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+async function invokeConvexCall<TArgs, TResult>(
+  callable: {
+    mutate: (args: TArgs) => Promise<TResult | undefined>
+    error: { value: Error | null | undefined }
+  },
+  args: TArgs,
+): Promise<TResult> {
+  callable.error.value = null
+  const result = await callable.mutate(args)
+  if (callable.error.value) {
+    const err = callable.error.value
+    callable.error.value = null
+    throw err
+  }
+  return result as TResult
+}
+
+export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions = {}) {
+  const route = useRoute()
+  const router = useRouter()
+  const { allFolders } = useFolders()
+
+  const clientDraftKey = ref(makeClientKey('folderless-draft'))
+  const folderlessVoidId = ref<string | null>(readQueryVoidId(route.query.folderlessVoidId))
+  const voidRevision = ref<number>(1)
+  const intentRevision = ref<number>(1)
+  const lastAppliedVoidId = ref<string | null>(null)
+  const lastAppliedRevision = ref<number>(0)
+  const hasHydratedWorkspace = ref(false)
+
+  const currentIntent = ref<VoidIntentState>(createInitialEmptyKbIntent(toValue(options.initialOutcome) ?? ''))
+  const liveSources = ref<LiveFolderlessSourceProjection[]>([])
+  const discoveryLanes = ref<DiscoveryLaneState[]>(DEFAULT_EMPTY_KB_DISCOVERY_LANES.map(lane => ({ ...lane })))
+  const allowLabelledT2Teaching = ref(true)
+  const assessmentPaused = ref(false)
+  const reflectionRedacted = ref(false)
+  const serverHasEntailmentVerifiedT0Block = ref(false)
+  const serverMasteryMeasurementAllowed = ref<boolean>(false)
+  const liveNotice = ref<string | null>(null)
+
+  const uploadBusy = ref(false)
+  const uploadNotice = ref<string | null>(null)
+  const uploadError = ref<string | null>(null)
+  const uploadedFolderId = ref<string | null>(null)
+  const uploadedFolderName = ref<string | null>(null)
+
+  // Monotonic generation tokens (Learn Standard #14)
+  let workspaceSyncEpoch = 0
+  let discoveryEpoch = 0
+  let mutationEpoch = 0
+  let uploadEpoch = 0
+  let disposed = false
+  const laneTimers = new Set<ReturnType<typeof setTimeout>>()
+
+  function clearLaneTimers() {
+    for (const timer of laneTimers) {
+      clearTimeout(timer)
+    }
+    laneTimers.clear()
+  }
+
+  onScopeDispose(() => {
+    disposed = true
+    workspaceSyncEpoch += 1
+    discoveryEpoch += 1
+    mutationEpoch += 1
+    uploadEpoch += 1
+    clearLaneTimers()
+  })
+
+  const createOrResumeMutation = import.meta.client
+    ? useConvexMutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid)
+    : createSsrMutationStub<typeof api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid>()
+
+  const updateIntentMutation = import.meta.client
+    ? useConvexMutation(api.learnPhaseGEmptyKb.updateFolderlessVoidIntent)
+    : createSsrMutationStub<typeof api.learnPhaseGEmptyKb.updateFolderlessVoidIntent>()
+
+  const promoteSourceMutation = import.meta.client
+    ? useConvexMutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0)
+    : createSsrMutationStub<typeof api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0>()
+
+  const undoPromoteMutation = import.meta.client
+    ? useConvexMutation(api.learnPhaseGEmptyKb.undoDiscoveredSourcePromotion)
+    : createSsrMutationStub<typeof api.learnPhaseGEmptyKb.undoDiscoveredSourcePromotion>()
+
+  const saveReflectionMutation = import.meta.client
+    ? useConvexMutation(api.learnPhaseGEmptyKb.saveFolderlessReflection)
+    : createSsrMutationStub<typeof api.learnPhaseGEmptyKb.saveFolderlessReflection>()
+
+  const discoverSourcesAction = import.meta.client
+    ? useConvexAction(api.learnPhaseGDiscoveryAction.discoverSources)
+    : createSsrActionStub<typeof api.learnPhaseGDiscoveryAction.discoverSources>()
+
+  const createFolderMutation = import.meta.client
+    ? useConvexMutation(api.folders.createFolder)
+    : createSsrMutationStub<typeof api.folders.createFolder>()
+
+  const generateUploadUrlMutation = import.meta.client
+    ? useConvexMutation(api.documents.generateUploadUrl)
+    : createSsrMutationStub<typeof api.documents.generateUploadUrl>()
+
+  const createDocumentMutation = import.meta.client
+    ? useConvexMutation(api.documents.createDocument)
+    : createSsrMutationStub<typeof api.documents.createDocument>()
+
+  const workspaceQueryArgs = computed(() => {
+    if (!import.meta.client || !folderlessVoidId.value) {
+      return 'skip' as const
+    }
+    return {
+      folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
+    }
+  })
+
+  const workspaceQuery = useSkippableConvexQuery(
+    api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace,
+    workspaceQueryArgs,
+  )
+
+  const projectedUi = computed(() => projectLiveWorkspaceToUi(
+    liveSources.value,
+    currentIntent.value,
+    {
+      allowLabelledT2Teaching: allowLabelledT2Teaching.value,
+      allowVerifiedT0Blocks: serverHasEntailmentVerifiedT0Block.value,
+      assessmentPaused: assessmentPaused.value,
+    },
+  ))
+
+  const uiSources = computed(() => projectedUi.value.uiSources)
+  const uiBlocks = computed(() => projectedUi.value.blocks)
+  const excerptsRedacted = computed(() => projectedUi.value.excerptsRedacted)
+  const exploratoryBridge = computed(() => projectedUi.value.exploratoryBridge)
+  const practice = computed(() => projectedUi.value.practice)
+  const recovery = computed(() => projectedUi.value.recovery)
+
+  function normalizeProjectedWorkspace(raw: unknown): LiveFolderlessWorkspaceProjection | null {
+    if (!raw || typeof raw !== 'object') return null
+    const record = raw as Record<string, unknown>
+    if (typeof record.voidId !== 'string' || typeof record.revision !== 'number') return null
+    const rawIntent = (record.intent ?? {}) as Record<string, unknown>
+    const rawSources = Array.isArray(record.sources) ? record.sources : []
+    const rawProvenance = (record.provenance ?? {}) as Record<string, unknown>
+
+    const sources: LiveFolderlessSourceProjection[] = rawSources.map((item) => {
+      const s = item as Record<string, unknown>
+      const publicLocator = typeof s.publicLocator === 'string' ? s.publicLocator : ''
+      const title = typeof s.title === 'string' ? s.title : ''
+      const publicSourceId = ensureOpaqueCandidateId(
+        typeof s.publicSourceId === 'string' ? s.publicSourceId : undefined,
+        publicLocator,
+        title,
+      )
+      return {
+        id: typeof s.id === 'string' ? s.id : undefined,
+        publicSourceId,
+        tier: s.tier === 'T0' ? 'T0' : 'T1',
+        originalTier: s.originalTier === 'T0' ? 'T0' : 'T1',
+        canUndo: s.canUndo === true,
+        title,
+        displayHost: typeof s.displayHost === 'string' ? s.displayHost : '',
+        publicLocator,
+        attribution: typeof s.attribution === 'string' ? s.attribution : '',
+        ...(typeof s.publisher === 'string' ? { publisher: s.publisher } : {}),
+        ...(typeof s.license === 'string' ? { license: s.license } : {}),
+        ...(typeof s.licenseUrl === 'string' ? { licenseUrl: s.licenseUrl } : {}),
+        rightsStatus: s.rightsStatus === 'permitted' || s.rightsStatus === 'prohibited' ? s.rightsStatus : 'unknown',
+        ...(s.rightsProvenance === 'link_license' || s.rightsProvenance === 'html_license' || s.rightsProvenance === 'none'
+          ? { rightsProvenance: s.rightsProvenance }
+          : {}),
+        verifiedContentType: s.verifiedContentType === 'application/pdf' || s.verifiedContentType === 'text/plain'
+          ? s.verifiedContentType
+          : 'text/html',
+        verifiedExcerpt: typeof s.verifiedExcerpt === 'string' ? s.verifiedExcerpt : '',
+        ...(s.rightsWithdrawn === true ? { rightsWithdrawn: true as const } : {}),
+        ...(s.excerptRedactedForAssessment === true ? { excerptRedactedForAssessment: true as const } : {}),
+        hasEntailmentVerifiedT0Block: s.hasEntailmentVerifiedT0Block === true,
+        promotedAt: typeof s.promotedAt === 'number' ? s.promotedAt : null,
+        intentRevision: typeof s.intentRevision === 'number' ? s.intentRevision : 1,
+        revision: typeof s.revision === 'number' ? s.revision : 1,
+      }
+    })
+
+    const stageValue = record.stage
+    const stage: EmptyKbWorkspaceStage = stageValue === 'empty'
+      || stageValue === 'discovery'
+      || stageValue === 'lesson'
+      || stageValue === 'not-measurable'
+      || stageValue === 'recovery'
+      ? stageValue
+      : 'empty'
+
+    return {
+      voidId: record.voidId,
+      revision: record.revision,
+      intentRevision: typeof record.intentRevision === 'number' ? record.intentRevision : 1,
+      lastDiscoveryIntentRevision: typeof record.lastDiscoveryIntentRevision === 'number' ? record.lastDiscoveryIntentRevision : null,
+      stage,
+      status: typeof record.status === 'string' ? record.status : 'active',
+      intent: {
+        title: typeof rawIntent.title === 'string' ? rawIntent.title : '',
+        familiarity: normalizeFamiliarity(typeof rawIntent.familiarity === 'string' ? rawIntent.familiarity : undefined),
+        focus: typeof rawIntent.focus === 'string' ? rawIntent.focus : '',
+      },
+      exploratoryReflection: typeof record.exploratoryReflection === 'string' ? record.exploratoryReflection : '',
+      ...(record.reflectionRedactedForAssessment === true ? { reflectionRedactedForAssessment: true as const } : {}),
+      reflectionUpdatedAt: typeof record.reflectionUpdatedAt === 'number' ? record.reflectionUpdatedAt : null,
+      sources,
+      provenance: {
+        policyVersion: typeof rawProvenance.policyVersion === 'string' ? rawProvenance.policyVersion : '',
+        acceptedT0Count: typeof rawProvenance.acceptedT0Count === 'number' ? rawProvenance.acceptedT0Count : 0,
+        candidateT1Count: typeof rawProvenance.candidateT1Count === 'number' ? rawProvenance.candidateT1Count : 0,
+        authoritativeT0SourceIds: Array.isArray(rawProvenance.authoritativeT0SourceIds)
+          ? rawProvenance.authoritativeT0SourceIds.map(String)
+          : [],
+        authoritativeT0PublicSourceIds: Array.isArray(rawProvenance.authoritativeT0PublicSourceIds)
+          ? rawProvenance.authoritativeT0PublicSourceIds.map(String)
+          : [],
+        hasEntailmentVerifiedT0Block: rawProvenance.hasEntailmentVerifiedT0Block === true,
+        masteryMeasurementAllowed: rawProvenance.masteryMeasurementAllowed === true,
+        canAwardMastery: rawProvenance.canAwardMastery === true,
+        t2Label: typeof rawProvenance.t2Label === 'string' ? rawProvenance.t2Label : 'not source-checked',
+      },
+      createdAt: typeof record.createdAt === 'number' ? record.createdAt : 0,
+      updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : 0,
+    }
+  }
+
+  function applyAuthoritativeWorkspace(
+    workspace: LiveFolderlessWorkspaceProjection,
+    opts: {
+      hydrateStage?: boolean
+      allowOlderRevision?: boolean
+    } = {},
+  ) {
+    if (
+      !opts.allowOlderRevision
+      && lastAppliedVoidId.value === workspace.voidId
+      && workspace.revision < lastAppliedRevision.value
+    ) {
+      return
+    }
+
+    lastAppliedVoidId.value = workspace.voidId
+    lastAppliedRevision.value = workspace.revision
+    folderlessVoidId.value = workspace.voidId
+    voidRevision.value = workspace.revision
+    intentRevision.value = workspace.intentRevision
+    currentIntent.value = { ...workspace.intent }
+    liveSources.value = workspace.sources
+
+    const isReflectionRedacted = workspace.reflectionRedactedForAssessment === true
+    reflectionRedacted.value = isReflectionRedacted
+    serverHasEntailmentVerifiedT0Block.value = workspace.provenance.hasEntailmentVerifiedT0Block === true
+    serverMasteryMeasurementAllowed.value = workspace.provenance.masteryMeasurementAllowed === true
+      && workspace.provenance.hasEntailmentVerifiedT0Block === true
+      && workspace.provenance.acceptedT0Count > 0
+
+    const hasWithdrawnSource = workspace.sources.some(
+      source => source.rightsWithdrawn === true || source.rightsStatus === 'prohibited',
+    )
+    const activeSourceCount = workspace.sources.filter(
+      source => source.rightsWithdrawn !== true && source.rightsStatus !== 'prohibited',
+    ).length
+    const activeT0Count = workspace.sources.filter(
+      source => source.tier === 'T0' && source.rightsWithdrawn !== true && source.rightsStatus !== 'prohibited',
+    ).length
+
+    const patch: EmptyKbWorkspaceHydrationPatch = {
+      intent: { ...workspace.intent },
+      reflection: isReflectionRedacted ? '' : workspace.exploratoryReflection,
+      reflectionSaved: !isReflectionRedacted && workspace.reflectionUpdatedAt !== null,
+    }
+
+    const activeStage = options.getCurrentStage?.() ?? 'empty'
+    if (hasWithdrawnSource && activeT0Count === 0 && activeStage !== 'not-measurable') {
+      patch.stage = 'recovery'
+      patch.recoveryScenario = 'rights'
+    }
+    else if (opts.hydrateStage) {
+      if (workspace.stage === 'lesson' && activeSourceCount === 0) {
+        patch.stage = 'not-measurable'
+      }
+      else {
+        patch.stage = workspace.stage
+      }
+    }
+
+    hasHydratedWorkspace.value = true
+    options.onWorkspaceHydrated?.(patch)
+  }
+
+  watch(
+    () => readQueryVoidId(route.query.folderlessVoidId),
+    (nextId) => {
+      if (nextId === folderlessVoidId.value) return
+      workspaceSyncEpoch += 1
+      discoveryEpoch += 1
+      clearLaneTimers()
+      folderlessVoidId.value = nextId
+      lastAppliedVoidId.value = null
+      lastAppliedRevision.value = 0
+      hasHydratedWorkspace.value = false
+      if (!nextId) {
+        liveSources.value = []
+        serverHasEntailmentVerifiedT0Block.value = false
+        serverMasteryMeasurementAllowed.value = false
+        reflectionRedacted.value = false
+        assessmentPaused.value = false
+        allowLabelledT2Teaching.value = true
+      }
+    },
+  )
+
+  watch(
+    () => workspaceQuery.data.value,
+    async (payload) => {
+      if (!payload || typeof payload !== 'object') return
+      const token = ++workspaceSyncEpoch
+      const record = payload as { enabled?: boolean, workspace?: unknown }
+      if (!record.enabled) return
+      const workspace = normalizeProjectedWorkspace(record.workspace)
+      await nextTick()
+      if (disposed || token !== workspaceSyncEpoch) return
+      if (!workspace) return
+      const activeStage = options.getCurrentStage?.() ?? 'empty'
+      const shouldHydrateStage = !hasHydratedWorkspace.value || activeStage === 'empty'
+      applyAuthoritativeWorkspace(workspace, { hydrateStage: shouldHydrateStage })
+    },
+    { immediate: true },
+  )
+
+  async function persistVoidIdInRoute(voidId: string) {
+    if (readQueryVoidId(route.query.folderlessVoidId) === voidId) return
+    await router.replace({
+      query: {
+        ...route.query,
+        folderlessVoidId: voidId,
+      },
+    })
+  }
+
+  function scheduleLaneProgression(runToken: number) {
+    clearLaneTimers()
+    discoveryLanes.value = buildLiveDiscoveryLanes('shared_packs')
+    const steps: Array<{ delayMs: number, step: 'open_oer' | 'citations' | 'web_search' }> = [
+      { delayMs: 450, step: 'open_oer' },
+      { delayMs: 1_200, step: 'citations' },
+      { delayMs: 2_100, step: 'web_search' },
+    ]
+    for (const { delayMs, step } of steps) {
+      const timer = setTimeout(() => {
+        laneTimers.delete(timer)
+        if (disposed || runToken !== discoveryEpoch) return
+        discoveryLanes.value = buildLiveDiscoveryLanes(step)
+      }, delayMs)
+      laneTimers.add(timer)
+    }
+  }
+
+  async function runLiveDiscoveryAction(
+    targetVoidId: string,
+    expectedRevision: number,
+    runToken: number,
+  ): Promise<void> {
+    scheduleLaneProgression(runToken)
+    liveNotice.value = null
+    assessmentPaused.value = false
+
+    try {
+      // Yield one tick so EmptyKbProvenanceWorkspace commits stage='discovery'
+      // before an immediately-resolved discovery action can settle.
+      await nextTick()
+      if (disposed || runToken !== discoveryEpoch) return
+
+      const rawResult = await invokeConvexCall(discoverSourcesAction, {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: targetVoidId as Id<'phaseGFolderlessVoids'>,
+          expectedVoidRevision: expectedRevision,
+        },
+        idempotencyKey: makeClientKey('folderless-discovery'),
+      })
+
+      await nextTick()
+      if (disposed || runToken !== discoveryEpoch) return
+
+      const result = rawResult as LiveClientDiscoveryResult | null
+      const outcome = classifyDiscoveryOutcome(result)
+      clearLaneTimers()
+      discoveryLanes.value = buildLiveDiscoveryLanes(
+        outcome.laneStep,
+        result?.verifiedCoverageCount ?? result?.candidates?.length ?? 0,
+      )
+      allowLabelledT2Teaching.value = outcome.allowLabelledT2Teaching
+      assessmentPaused.value = outcome.assessmentPaused
+      if (outcome.assessmentPaused) {
+        liveNotice.value = 'Source discovery is paused while an assessment is open. Finish your check and try again.'
+      }
+
+      if (result && Array.isArray(result.candidates) && result.candidates.length > 0) {
+        const projectedCandidates = projectDiscoveryCandidatesToLiveSources(
+          result.candidates,
+          intentRevision.value,
+        )
+        const existingByPublicId = new Map(
+          liveSources.value.map(source => [source.publicSourceId, source]),
+        )
+        const merged: LiveFolderlessSourceProjection[] = []
+        const seen = new Set<string>()
+        for (const candidate of projectedCandidates) {
+          const existing = existingByPublicId.get(candidate.publicSourceId)
+          merged.push(existing ?? candidate)
+          seen.add(candidate.publicSourceId)
+        }
+        for (const existing of liveSources.value) {
+          if (!seen.has(existing.publicSourceId) && existing.tier === 'T0') {
+            merged.push(existing)
+          }
+        }
+        liveSources.value = merged
+      }
+
+      const activeStage = options.getCurrentStage?.() ?? 'discovery'
+      if (activeStage === 'discovery') {
+        options.onStageTransition?.(outcome.nextStage, outcome.recoveryScenario ?? undefined)
+      }
+      else if (outcome.nextStage === 'recovery' && outcome.recoveryScenario === 'rights') {
+        options.onStageTransition?.('recovery', 'rights')
+      }
+    }
+    catch (error) {
+      await nextTick()
+      if (disposed || runToken !== discoveryEpoch) return
+      clearLaneTimers()
+      const outcome = classifyDiscoveryOutcome(null, error)
+      discoveryLanes.value = buildLiveDiscoveryLanes(outcome.laneStep)
+      allowLabelledT2Teaching.value = outcome.allowLabelledT2Teaching
+      assessmentPaused.value = outcome.assessmentPaused
+      if (outcome.assessmentPaused) {
+        liveNotice.value = 'Source discovery is paused while an assessment is open. Finish your check and try again.'
+      }
+      const activeStage = options.getCurrentStage?.() ?? 'discovery'
+      if (activeStage === 'discovery') {
+        options.onStageTransition?.(outcome.nextStage, outcome.recoveryScenario ?? undefined)
+      }
+    }
+    finally {
+      if (runToken === discoveryEpoch) {
+        clearLaneTimers()
+      }
+    }
+  }
+
+  async function ensureVoidForIntent(
+    intent: VoidIntentState,
+    token: number,
+  ): Promise<{ voidId: string, revision: number }> {
+    const title = intent.title.trim()
+    const focus = intent.focus.trim()
+    const familiarity = normalizeFamiliarity(intent.familiarity)
+
+    if (folderlessVoidId.value) {
+      const intentChanged = title !== currentIntent.value.title
+        || focus !== currentIntent.value.focus
+        || familiarity !== currentIntent.value.familiarity
+
+      if (intentChanged) {
+        const updated = await invokeConvexCall(updateIntentMutation, {
+          folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
+          expectedRevision: voidRevision.value,
+          title,
+          familiarity,
+          focus,
+        }) as { enabled?: boolean, voidId?: string | null, revision?: number | null, workspace?: unknown } | undefined
+
+        await nextTick()
+        if (disposed || token !== mutationEpoch) {
+          throw new Error('Stale folderless Void update cancelled')
+        }
+        if (!updated?.enabled || !updated.voidId || typeof updated.revision !== 'number') {
+          throw new Error('Folderless Void intent update unavailable')
+        }
+        const workspace = normalizeProjectedWorkspace(updated.workspace)
+        if (workspace) {
+          applyAuthoritativeWorkspace(workspace, { hydrateStage: false })
+        }
+        else {
+          voidRevision.value = updated.revision
+          currentIntent.value = { title, familiarity, focus }
+        }
+        return { voidId: updated.voidId, revision: updated.revision }
+      }
+
+      const resumed = await invokeConvexCall(createOrResumeMutation, {
+        folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
+        clientDraftKey: clientDraftKey.value,
+        title,
+        familiarity,
+        focus,
+      }) as { enabled?: boolean, voidId?: string | null, revision?: number | null, workspace?: unknown } | undefined
+
+      await nextTick()
+      if (disposed || token !== mutationEpoch) {
+        throw new Error('Stale folderless Void resume cancelled')
+      }
+      if (!resumed?.enabled || !resumed.voidId || typeof resumed.revision !== 'number') {
+        throw new Error('Folderless Void resume unavailable')
+      }
+      const workspace = normalizeProjectedWorkspace(resumed.workspace)
+      if (workspace) {
+        applyAuthoritativeWorkspace(workspace, { hydrateStage: false })
+      }
+      else {
+        voidRevision.value = resumed.revision
+      }
+      return { voidId: resumed.voidId, revision: resumed.revision }
+    }
+
+    const created = await invokeConvexCall(createOrResumeMutation, {
+      clientDraftKey: clientDraftKey.value,
+      title,
+      familiarity,
+      focus,
+    }) as { enabled?: boolean, voidId?: string | null, revision?: number | null, workspace?: unknown } | undefined
+
+    await nextTick()
+    if (disposed || token !== mutationEpoch) {
+      throw new Error('Stale folderless Void creation cancelled')
+    }
+    if (!created?.enabled || !created.voidId || typeof created.revision !== 'number') {
+      throw new Error('Folderless Void creation unavailable')
+    }
+
+    const workspace = normalizeProjectedWorkspace(created.workspace)
+    if (workspace) {
+      applyAuthoritativeWorkspace(workspace, { hydrateStage: false })
+    }
+    else {
+      folderlessVoidId.value = created.voidId
+      voidRevision.value = created.revision
+      currentIntent.value = { title, familiarity, focus }
+    }
+
+    await persistVoidIdInRoute(created.voidId)
+    return { voidId: created.voidId, revision: created.revision }
+  }
+
+  async function startDiscoveryHandler(intent: VoidIntentState): Promise<void> {
+    const token = ++mutationEpoch
+    const runToken = ++discoveryEpoch
+    clearLaneTimers()
+
+    const { voidId, revision } = await ensureVoidForIntent(intent, token)
+    if (disposed || token !== mutationEpoch || runToken !== discoveryEpoch) return
+
+    void runLiveDiscoveryAction(voidId, revision, runToken)
+  }
+
+  async function retryDiscoveryHandler(): Promise<void> {
+    const token = ++mutationEpoch
+    const runToken = ++discoveryEpoch
+    clearLaneTimers()
+
+    const { voidId, revision } = await ensureVoidForIntent(currentIntent.value, token)
+    if (disposed || token !== mutationEpoch || runToken !== discoveryEpoch) return
+
+    void runLiveDiscoveryAction(voidId, revision, runToken)
+  }
+
+  async function saveIntentHandler(intent: VoidIntentState): Promise<void> {
+    const token = ++mutationEpoch
+    const title = intent.title.trim()
+    const focus = intent.focus.trim()
+    const familiarity = normalizeFamiliarity(intent.familiarity)
+    const topicOrFocusChanged = title !== currentIntent.value.title || focus !== currentIntent.value.focus
+
+    if (!folderlessVoidId.value) {
+      await ensureVoidForIntent({ title, familiarity, focus }, token)
+      return
+    }
+
+    const updated = await invokeConvexCall(updateIntentMutation, {
+      folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
+      expectedRevision: voidRevision.value,
+      title,
+      familiarity,
+      focus,
+    }) as { enabled?: boolean, voidId?: string | null, revision?: number | null, intentRevision?: number | null, workspace?: unknown } | undefined
+
+    await nextTick()
+    if (disposed || token !== mutationEpoch) return
+
+    if (!updated?.enabled || !updated.voidId || typeof updated.revision !== 'number') {
+      throw new Error('Could not persist Void intent')
+    }
+
+    if (topicOrFocusChanged) {
+      // Cancel any in-flight prior-topic discovery run (backend A13 alignment).
+      discoveryEpoch += 1
+      clearLaneTimers()
+    }
+
+    const workspace = normalizeProjectedWorkspace(updated.workspace)
+    if (workspace) {
+      applyAuthoritativeWorkspace(workspace, { hydrateStage: false })
+    }
+    else {
+      voidRevision.value = updated.revision
+      if (typeof updated.intentRevision === 'number') {
+        intentRevision.value = updated.intentRevision
+      }
+      currentIntent.value = { title, familiarity, focus }
+    }
+  }
+
+  async function promoteSourceHandler(publicSourceId: string): Promise<void> {
+    if (!folderlessVoidId.value) {
+      throw new Error('Folderless Void is not ready')
+    }
+    const token = ++mutationEpoch
+    const source = liveSources.value.find(item => item.publicSourceId === publicSourceId)
+    const expectedSourceRevision = source?.revision ?? 1
+
+    const promoted = await invokeConvexCall(promoteSourceMutation, {
+      folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
+      publicSourceId,
+      ...(source?.id ? { sourceId: source.id as Id<'phaseGFolderlessSources'> } : {}),
+      expectedSourceRevision,
+      declaredTier: 'T1',
+    }) as { enabled?: boolean, promoted?: boolean, workspace?: unknown } | undefined
+
+    await nextTick()
+    if (disposed || token !== mutationEpoch) return
+
+    if (!promoted?.enabled || !promoted.promoted) {
+      throw new Error('Source promotion unavailable')
+    }
+
+    const workspace = normalizeProjectedWorkspace(promoted.workspace)
+    if (workspace) {
+      applyAuthoritativeWorkspace(workspace, { hydrateStage: false })
+    }
+  }
+
+  async function undoPromoteSourceHandler(publicSourceId: string): Promise<void> {
+    if (!folderlessVoidId.value) {
+      throw new Error('Folderless Void is not ready')
+    }
+    const token = ++mutationEpoch
+    const source = liveSources.value.find(item => item.publicSourceId === publicSourceId)
+    const expectedSourceRevision = source?.revision ?? 1
+
+    const undone = await invokeConvexCall(undoPromoteMutation, {
+      folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
+      publicSourceId,
+      ...(source?.id ? { sourceId: source.id as Id<'phaseGFolderlessSources'> } : {}),
+      expectedSourceRevision,
+    }) as { enabled?: boolean, undone?: boolean, workspace?: unknown } | undefined
+
+    await nextTick()
+    if (disposed || token !== mutationEpoch) return
+
+    if (!undone?.enabled || !undone.undone) {
+      throw new Error('Source undo unavailable')
+    }
+
+    const workspace = normalizeProjectedWorkspace(undone.workspace)
+    if (workspace) {
+      applyAuthoritativeWorkspace(workspace, { hydrateStage: false })
+    }
+  }
+
+  async function saveReflectionHandler(reflection: string): Promise<void> {
+    if (reflectionRedacted.value) {
+      throw new Error('Reflection editing is paused while an assessment is open')
+    }
+    const token = ++mutationEpoch
+    const targetVoidId = folderlessVoidId.value
+      ?? (await ensureVoidForIntent(currentIntent.value, token)).voidId
+    if (disposed || token !== mutationEpoch) return
+
+    const saved = await invokeConvexCall(saveReflectionMutation, {
+      folderlessVoidId: targetVoidId as Id<'phaseGFolderlessVoids'>,
+      expectedRevision: voidRevision.value,
+      reflection,
+    }) as { enabled?: boolean, saved?: boolean, workspace?: unknown } | undefined
+
+    await nextTick()
+    if (disposed || token !== mutationEpoch) return
+
+    if (!saved?.enabled || !saved.saved) {
+      throw new Error('Could not save exploratory reflection')
+    }
+
+    const workspace = normalizeProjectedWorkspace(saved.workspace)
+    if (workspace) {
+      applyAuthoritativeWorkspace(workspace, { hydrateStage: false })
+    }
+  }
+
+  async function uploadStudyFile(file: File): Promise<EmptyKbFileUploadedEvent | null> {
+    const validation = validateEmptyKbUploadFile(file)
+    if (!validation.ok) {
+      uploadError.value = validation.message
+      uploadNotice.value = null
+      return null
+    }
+
+    const token = ++uploadEpoch
+    uploadBusy.value = true
+    uploadError.value = null
+    uploadNotice.value = null
+
+    try {
+      const explicitFolderId = toValue(options.selectedFolderId)?.trim() || ''
+      const existingFolders = allFolders.value ?? []
+      let targetFolderId = explicitFolderId || uploadedFolderId.value || ''
+      let targetFolderName = uploadedFolderName.value || ''
+
+      if (targetFolderId) {
+        const matched = existingFolders.find(folder => String(folder._id) === targetFolderId)
+        targetFolderName = matched?.name ?? targetFolderName ?? 'Study sources'
+      }
+      else {
+        const derivedName = (currentIntent.value.title.trim() || 'Study sources').slice(0, 100)
+        const existingMatch = existingFolders.find(
+          folder => folder.name.trim().toLowerCase() === derivedName.toLowerCase(),
+        )
+        if (existingMatch) {
+          targetFolderId = String(existingMatch._id)
+          targetFolderName = existingMatch.name
+        }
+        else {
+          const createdId = await invokeConvexCall(createFolderMutation, {
+            name: derivedName,
+            description: 'Created from folderless study workspace',
+          }) as Id<'folders'> | undefined
+          await nextTick()
+          if (disposed || token !== uploadEpoch) return null
+          if (!createdId) {
+            throw new Error('Could not prepare study folder')
+          }
+          targetFolderId = String(createdId)
+          targetFolderName = derivedName
+        }
+      }
+
+      const uploadUrl = await invokeConvexCall(generateUploadUrlMutation, {}) as string | undefined
+      await nextTick()
+      if (disposed || token !== uploadEpoch) return null
+      if (!uploadUrl) {
+        throw new Error('Could not prepare file upload')
+      }
+
+      const response = await fetch(uploadUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': file.type || 'application/octet-stream' },
+        body: file,
+      })
+      if (!response.ok) {
+        throw new Error('File upload failed')
+      }
+      const uploadBody = await response.json() as { storageId?: string }
+      if (!uploadBody?.storageId) {
+        throw new Error('Upload response missing file reference')
+      }
+
+      const documentId = await invokeConvexCall(createDocumentMutation, {
+        folderId: targetFolderId as Id<'folders'>,
+        filename: file.name,
+        fileId: uploadBody.storageId as Id<'_storage'>,
+        fileSize: file.size,
+      }) as Id<'documents'> | undefined
+
+      await nextTick()
+      if (disposed || token !== uploadEpoch) return null
+      if (!documentId) {
+        throw new Error('Could not attach uploaded file')
+      }
+
+      uploadedFolderId.value = targetFolderId
+      uploadedFolderName.value = targetFolderName || 'Study sources'
+      uploadNotice.value = `Uploaded ${file.name} to ${uploadedFolderName.value}. Your file is being indexed for study.`
+
+      const payload: EmptyKbFileUploadedEvent = {
+        folderId: targetFolderId,
+        folderName: uploadedFolderName.value,
+        documentId: String(documentId),
+        filename: file.name,
+      }
+      options.onFileUploaded?.(payload)
+      return payload
+    }
+    catch {
+      await nextTick()
+      if (disposed || token !== uploadEpoch) return null
+      uploadError.value = 'Could not upload this file right now. Please try again.'
+      return null
+    }
+    finally {
+      if (!disposed && token === uploadEpoch) {
+        uploadBusy.value = false
+      }
+    }
+  }
+
+  return {
+    folderlessVoidId,
+    voidRevision,
+    intentRevision,
+    currentIntent,
+    discoveryLanes,
+    exploratoryBridge,
+    uiSources,
+    uiBlocks,
+    practice,
+    recovery,
+    excerptsRedacted,
+    reflectionRedacted,
+    serverMasteryMeasurementAllowed,
+    liveNotice,
+    uploadBusy,
+    uploadNotice,
+    uploadError,
+    uploadedFolderId,
+    startDiscoveryHandler,
+    retryDiscoveryHandler,
+    saveIntentHandler,
+    promoteSourceHandler,
+    undoPromoteSourceHandler,
+    saveReflectionHandler,
+    uploadStudyFile,
+  }
+}
