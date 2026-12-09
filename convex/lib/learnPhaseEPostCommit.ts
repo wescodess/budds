@@ -15,6 +15,7 @@ import {
   buildSelfRatedRecallEvidenceKey,
   normalizeReviewClockTimezone,
 } from './learnReviewClock'
+import { recordMasteryLadderEvent } from './learnV2MasteryLadder'
 
 export type PhaseEMasteryAttemptPostCommitEvent = Readonly<{
   kind: 'mastery_attempt_committed'
@@ -113,6 +114,11 @@ const NOOP_RESULT: PhaseEPostCommitResult = Object.freeze({
   dispatched: false,
 })
 
+const DISPATCHED_RESULT: PhaseEPostCommitResult = Object.freeze({
+  status: 'dispatched',
+  dispatched: true,
+})
+
 const MAX_RESPONSE_EVIDENCE_LINKS = 64
 
 function mapOpportunityPurposeToAssessmentKind(
@@ -133,7 +139,7 @@ function mapOpportunityPurposeToAssessmentKind(
 }
 
 async function verifySubmissionT0SourceBoundInTx(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db'>,
   userId: string,
   submissionId: Id<'learnResponses'>,
 ): Promise<boolean> {
@@ -190,7 +196,7 @@ function combineKnownClean(
  * `fail -> Again(1)`). Never grants mastery credit or alters Phase C windows.
  */
 async function applyConceptAssessmentReviewClockHookInTx(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db'>,
   event: PhaseEMasteryAttemptPostCommitEvent,
 ): Promise<PhaseEReviewClockPostCommitOutcome> {
   if (!event.submissionId) {
@@ -250,7 +256,7 @@ async function applyConceptAssessmentReviewClockHookInTx(
   )
 
   const subjectKey = event.subjectKey ?? `objective:${event.objectiveId}`
-  const resolved = await resolveApprovedConceptMappingInTx(ctx, event.userId, { subjectKey })
+  const resolved = await resolveApprovedConceptMappingInTx(ctx as MutationCtx, event.userId, { subjectKey })
   const approvedExactMapping = resolved.status === 'resolved'
     && resolved.mapping.subjectKind !== 'cross_feature_contribution'
 
@@ -327,14 +333,14 @@ async function applyConceptAssessmentReviewClockHookInTx(
 }
 
 /**
- * Phase E post-commit dispatcher seam.
+ * Guarded Phase E post-commit dispatcher seam.
  * Short-circuits before touching `ctx.db` or `ctx.scheduler` when
  * `HAS_PHASE_E_CAPABILITIES` is `false`, guaranteeing zero-read `#642` parity.
  * Downstream tickets (`E6`, `E7`, `E9`) attach guarded handlers behind their
  * respective `LEARN_PHASE_E_CAPABILITIES` flags.
  */
 export async function dispatchPhaseEPostCommit(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db' | 'scheduler'>,
   event: PhaseEPostCommitEvent,
 ): Promise<PhaseEPostCommitResult> {
   if (!HAS_PHASE_E_CAPABILITIES) return DISABLED_RESULT
@@ -346,14 +352,21 @@ export async function dispatchPhaseEPostCommit(
         && !LEARN_PHASE_E_CAPABILITIES.learnerModel) {
         return DISABLED_RESULT
       }
+      let dispatched = false
+      // E7 Mastery Ladder post-commit hook (#476)
+      if (LEARN_PHASE_E_CAPABILITIES.masteryLadder) {
+        const ladderResult = await recordMasteryLadderEvent(ctx, event)
+        if (ladderResult.updated) dispatched = true
+      }
 
+      // E6 FSRS-7 Review Clock post-commit hook (#475)
       let reviewClock: PhaseEReviewClockPostCommitOutcome | undefined
       if (LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock) {
         reviewClock = await applyConceptAssessmentReviewClockHookInTx(ctx, event)
+        dispatched = true
       }
 
-      // E7 Mastery Ladder hook attaches behind LEARN_PHASE_E_CAPABILITIES.masteryLadder.
-      // E9 Learner Model hook attaches behind LEARN_PHASE_E_CAPABILITIES.learnerModel.
+      // E9 Learner Model hook slot (#474) — reserved for E9
 
       if (reviewClock !== undefined) {
         return {
@@ -362,20 +375,49 @@ export async function dispatchPhaseEPostCommit(
           reviewClock,
         }
       }
-      return NOOP_RESULT
+      return dispatched ? DISPATCHED_RESULT : NOOP_RESULT
     }
-    case 'assessment_submission_accepted':
+    case 'assessment_submission_accepted': {
       if (!LEARN_PHASE_E_CAPABILITIES.masteryLadder
         && !LEARN_PHASE_E_CAPABILITIES.learnerModel) {
         return DISABLED_RESULT
       }
-      return NOOP_RESULT
-    case 'practice_activity_accepted':
+      let dispatched = false
+      // E7 Mastery Ladder post-commit hook (#476)
+      if (LEARN_PHASE_E_CAPABILITIES.masteryLadder) {
+        const ladderResult = await recordMasteryLadderEvent(ctx, event)
+        if (ladderResult.updated) dispatched = true
+      }
+      // E9 Learner Model hook slot (#474) — reserved for E9
+      return dispatched ? DISPATCHED_RESULT : NOOP_RESULT
+    }
+    case 'practice_activity_accepted': {
       if (!LEARN_PHASE_E_CAPABILITIES.masteryLadder
         && !LEARN_PHASE_E_CAPABILITIES.learnerModel) {
         return DISABLED_RESULT
       }
-      return NOOP_RESULT
+      let dispatched = false
+      // E7 Mastery Ladder post-commit hook (#476)
+      if (
+        LEARN_PHASE_E_CAPABILITIES.masteryLadder
+        && event.learningVoidId !== undefined
+        && event.blueprintRevisionId !== undefined
+        && event.objectiveId !== undefined
+      ) {
+        const ladderResult = await recordMasteryLadderEvent(ctx, {
+          kind: 'practice_activity_accepted',
+          userId: event.userId,
+          learningVoidId: event.learningVoidId,
+          blueprintRevisionId: event.blueprintRevisionId,
+          objectiveId: event.objectiveId,
+          submissionId: event.submissionId,
+          acceptedAtUtcMs: event.acceptedAtUtcMs,
+        })
+        if (ladderResult.updated) dispatched = true
+      }
+      // E9 Learner Model hook slot (#474) — reserved for E9
+      return dispatched ? DISPATCHED_RESULT : NOOP_RESULT
+    }
     case 'review_item_submitted': {
       if (!LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock) {
         return DISABLED_RESULT
@@ -428,7 +470,7 @@ export async function dispatchPhaseEPostCommit(
 }
 
 export async function dispatchPhaseEMasteryAttemptPostCommit(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db' | 'scheduler'>,
   input: Omit<PhaseEMasteryAttemptPostCommitEvent, 'kind'>,
 ): Promise<PhaseEPostCommitResult> {
   if (!HAS_PHASE_E_CAPABILITIES) return DISABLED_RESULT
@@ -436,7 +478,7 @@ export async function dispatchPhaseEMasteryAttemptPostCommit(
 }
 
 export async function dispatchPhaseEAssessmentAcceptancePostCommit(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db' | 'scheduler'>,
   input: Omit<PhaseEAssessmentAcceptancePostCommitEvent, 'kind'>,
 ): Promise<PhaseEPostCommitResult> {
   if (!HAS_PHASE_E_CAPABILITIES) return DISABLED_RESULT
@@ -444,7 +486,7 @@ export async function dispatchPhaseEAssessmentAcceptancePostCommit(
 }
 
 export async function dispatchPhaseEPracticeActivityPostCommit(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db' | 'scheduler'>,
   input: Omit<PhaseEPracticeActivityPostCommitEvent, 'kind'>,
 ): Promise<PhaseEPostCommitResult> {
   if (!HAS_PHASE_E_CAPABILITIES) return DISABLED_RESULT
@@ -452,7 +494,7 @@ export async function dispatchPhaseEPracticeActivityPostCommit(
 }
 
 export async function dispatchPhaseEReviewItemPostCommit(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db' | 'scheduler'>,
   input: Omit<PhaseEReviewItemPostCommitEvent, 'kind'>,
 ): Promise<PhaseEPostCommitResult> {
   if (!HAS_PHASE_E_CAPABILITIES) return DISABLED_RESULT

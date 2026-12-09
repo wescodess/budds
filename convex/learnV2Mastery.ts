@@ -98,6 +98,14 @@ import { findCurrentAdaptiveActivityForSessionContent, writeLearnActivityEvent, 
 import { ADAPTIVE_PROVIDER_OPERATIONAL_STORAGE_MANIFEST } from '../shared/adaptive-learn-storage-manifest'
 
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
+import {
+  HAS_PHASE_E_CAPABILITIES,
+  LEARN_PHASE_E_CAPABILITIES,
+  LEARN_V2_ASSESSMENT_V2_VERSION,
+} from '../shared/learn-phase-e-capabilities'
+import { evaluateLearnV2AssessmentV2Pass } from '../shared/learn-v2-blueprint'
+import { dispatchPhaseEMasteryAttemptPostCommit } from './lib/learnPhaseEPostCommit'
+import { isPhaseEMasteryLadderEpochRef } from './lib/learnV2MasteryLadder'
 import { disabledLearnV2Result, LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, learnTimezoneSchema } from '../shared/learn-v2-responses'
 import { isLearnRetainedPromotionTimeEligible } from '../shared/learn-v2-delayed-check'
@@ -114,8 +122,6 @@ import { appendLearnMeasurementFact, writeLearnResponseAcceptanceFact } from './
 import { stampPostSealTeachingAttempt } from './lib/learnV2PostSealStamp'
 import { requireSavedLearnScoringInput, reserveSavedLearnScoring, readSavedLearnScoringState, prepareSavedLearnModelScoring,
   deterministicLearnScoringReceipt, saveLearnScoringExecution, saveLearnModelScoringResult, receiptFields, getLearnMeasurementScorer } from './lib/learnV2MeasurementScoring'
-import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
-import { dispatchPhaseEMasteryAttemptPostCommit } from './lib/learnPhaseEPostCommit'
 import type { LearnScoringExecutionResult } from '../server/utils/learn-v2-mastery-scorer'
 
 const MAX_RESPONSE = 12_000
@@ -2150,7 +2156,29 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
     await settleAdaptiveProductReservation(ctx, job, false, now)
     await ctx.db.patch(execution._id, { authoritativeAttemptId: attemptId, committedAt: now })
     await ctx.db.patch(job._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: now })
-    await ctx.db.patch(opportunity._id, { authoritativeAttemptId: attemptId, phase: scorePercent >= 80 ? 'scored_pass' : 'scored_fail', revision: opportunity.revision + 1 })
+    let opportunityPassed = scorePercent >= 80
+    if (
+      HAS_PHASE_E_CAPABILITIES
+      && LEARN_PHASE_E_CAPABILITIES.masteryLadder
+      && isPhaseEMasteryLadderEpochRef(opportunity.teachingExecutionRef)
+      && response.assessmentPins.kind !== 'measurement'
+      && response.scoringBinding.kind !== 'deterministic'
+      && (response.assessmentPins.kind !== 'session_application' || response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
+    ) {
+      const ladderObjective = phaseDObjective ?? await ctx.db.get(response.objectiveId)
+      if (
+        ladderObjective?.assessmentContract
+        && typeof ladderObjective.assessmentContract !== 'string'
+        && ladderObjective.assessmentContract.version === LEARN_V2_ASSESSMENT_V2_VERSION
+      ) {
+        opportunityPassed = evaluateLearnV2AssessmentV2Pass({
+          contract: ladderObjective.assessmentContract,
+          criterionResults: receipt.verdict.criterionResults,
+          scorePercent,
+        }).passed
+      }
+    }
+    await ctx.db.patch(opportunity._id, { authoritativeAttemptId: attemptId, phase: opportunityPassed ? 'scored_pass' : 'scored_fail', revision: opportunity.revision + 1 })
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) await stampPostSealTeachingAttempt(ctx, opportunity, attemptId)
     let followUp: { sessionId: Id<'studySessions'>, scheduledStartAt: number } | null = null
     if (outcome && kind !== 'calibration' && pins.kind !== 'calibration') {
@@ -2245,7 +2273,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
         opportunity,
         submissionId: response._id,
         sessionContentId: pins.kind === 'session' ? pins.sessionContentId : undefined,
-        terminalDisposition: scorePercent >= 80 ? 'scored_pass' : 'scored_fail',
+        terminalDisposition: opportunityPassed ? 'scored_pass' : 'scored_fail',
         now,
       })
     }
@@ -2289,7 +2317,7 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
         metadata: { masteryState: outcome?.state ?? previousState, ...(response.assistanceSnapshot.state === 'unknown' ? {} : { assistanceLevel: response.assistanceSnapshot.answerRevealedAt !== null ? 'reveal' as const
           : response.assistanceSnapshot.state === 'assisted' ? 'hint' as const : 'none' as const }) } })
     }
-    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock) {
+    if (HAS_PHASE_E_CAPABILITIES && (LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock || LEARN_PHASE_E_CAPABILITIES.masteryLadder)) {
       await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
         userId: args.tokenIdentifier,
         learningVoidId: response.learningVoidId,
@@ -2298,12 +2326,14 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
         submissionId: response._id,
         attemptId,
         assessmentOpportunityId: opportunity._id,
-        caseId: response.assessmentPins.kind === 'measurement'
-          ? response.assessmentPins.itemPins.caseId
-          : response.assessmentPins.caseId,
+        ...(response.assessmentPins.kind === 'measurement'
+          ? { caseId: response.assessmentPins.itemPins.caseId }
+          : response.assessmentPins.kind === 'session_application'
+            ? { caseId: response.assessmentPins.caseId }
+            : {}),
         acceptedAtUtcMs: response.acceptedAt,
         scoreCommittedAtUtcMs: now,
-        passed: scorePercent >= LEARN_V2_MASTERY_THRESHOLD,
+        passed: opportunityPassed,
         timezone: attemptTimezone,
       })
     }
@@ -3589,7 +3619,29 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     await settleAdaptiveProductReservation(ctx, job, false, now)
     await ctx.db.patch(execution._id, { authoritativeAttemptId: attemptId, committedAt: now })
     await ctx.db.patch(job._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: now })
-    await ctx.db.patch(opportunity._id, { authoritativeAttemptId: attemptId, phase: scorePercent >= 80 ? 'scored_pass' : 'scored_fail', revision: opportunity.revision + 1 })
+    let txOpportunityPassed = scorePercent >= 80
+    if (
+      HAS_PHASE_E_CAPABILITIES
+      && LEARN_PHASE_E_CAPABILITIES.masteryLadder
+      && isPhaseEMasteryLadderEpochRef(opportunity.teachingExecutionRef)
+      && response.assessmentPins.kind !== 'measurement'
+      && response.scoringBinding.kind !== 'deterministic'
+      && (response.assessmentPins.kind !== 'session_application' || response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
+    ) {
+      const txLadderObjective = txPhaseDObjective ?? await ctx.db.get(response.objectiveId)
+      if (
+        txLadderObjective?.assessmentContract
+        && typeof txLadderObjective.assessmentContract !== 'string'
+        && txLadderObjective.assessmentContract.version === LEARN_V2_ASSESSMENT_V2_VERSION
+      ) {
+        txOpportunityPassed = evaluateLearnV2AssessmentV2Pass({
+          contract: txLadderObjective.assessmentContract,
+          criterionResults: receipt.verdict.criterionResults,
+          scorePercent,
+        }).passed
+      }
+    }
+    await ctx.db.patch(opportunity._id, { authoritativeAttemptId: attemptId, phase: txOpportunityPassed ? 'scored_pass' : 'scored_fail', revision: opportunity.revision + 1 })
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) await stampPostSealTeachingAttempt(ctx, opportunity, attemptId, teachingRef)
     let followUp: { sessionId: Id<'studySessions'>, scheduledStartAt: number } | null = null
     if (outcome && kind !== 'calibration' && pins.kind !== 'calibration') {
@@ -3709,11 +3761,11 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         opportunity,
         submissionId: response._id,
         sessionContentId: pins.kind === 'session' ? pins.sessionContentId : undefined,
-        terminalDisposition: scorePercent >= 80 ? 'scored_pass' : 'scored_fail',
+        terminalDisposition: txOpportunityPassed ? 'scored_pass' : 'scored_fail',
         now,
       })
     }
-    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock) {
+    if (HAS_PHASE_E_CAPABILITIES && (LEARN_PHASE_E_CAPABILITIES.fsrsReviewClock || LEARN_PHASE_E_CAPABILITIES.masteryLadder)) {
       await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
         userId: args.tokenIdentifier,
         learningVoidId: response.learningVoidId,
@@ -3722,12 +3774,14 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         submissionId: response._id,
         attemptId,
         assessmentOpportunityId: opportunity._id,
-        caseId: response.assessmentPins.kind === 'measurement'
-          ? response.assessmentPins.itemPins.caseId
-          : response.assessmentPins.caseId,
+        ...(response.assessmentPins.kind === 'measurement'
+          ? { caseId: response.assessmentPins.itemPins.caseId }
+          : response.assessmentPins.kind === 'session_application'
+            ? { caseId: response.assessmentPins.caseId }
+            : {}),
         acceptedAtUtcMs: response.acceptedAt,
         scoreCommittedAtUtcMs: now,
-        passed: scorePercent >= LEARN_V2_MASTERY_THRESHOLD,
+        passed: txOpportunityPassed,
         timezone: attemptTimezone,
       })
     }

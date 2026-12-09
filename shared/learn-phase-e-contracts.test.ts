@@ -502,8 +502,9 @@ describe('Mastery Ladder and assessment.v2 contract (#476)', () => {
     passingScorePercent: 80 as const,
     criteria: [
       { key: 'system-boundary', description: 'Identifies isolated system boundary.', weightPercent: 10 },
-      { key: 'equation-setup', description: 'Sets up momentum conservation equation.', weightPercent: 40 },
-      { key: 'numeric-result', description: 'Computes accurate numerical result with units.', weightPercent: 50 },
+      { key: 'equation-setup', description: 'Sets up momentum conservation equation.', weightPercent: 69 },
+      { key: 'units-precision', description: 'Reports consistent units and sign conventions.', weightPercent: 1 },
+      { key: 'numeric-result', description: 'Computes accurate numerical result.', weightPercent: 20 },
     ],
     essentialCriterionKeys: ['system-boundary', 'equation-setup'],
   }
@@ -518,11 +519,11 @@ describe('Mastery Ladder and assessment.v2 contract (#476)', () => {
     expect(learnV2AssessmentContractV2Schema.safeParse({ ...validContractV2, extra: true }).success).toBe(false)
   })
 
-  test('fails score 90 when an essential criterion is missed and fails score 79 even with all essential criteria', () => {
+  test('fails score 90 when an essential criterion is missed, fails score 79 even with all essential criteria, and rejects mismatched score sums', () => {
     expect(evaluateAssessmentV2CriterionPass({
       contract: validContractV2,
       scorePercent: 90,
-      awardedCriterionKeys: ['equation-setup', 'numeric-result'],
+      awardedCriterionKeys: ['equation-setup', 'units-precision', 'numeric-result'],
     })).toEqual({
       passed: false,
       meetsScoreThreshold: true,
@@ -544,8 +545,14 @@ describe('Mastery Ladder and assessment.v2 contract (#476)', () => {
     expect(evaluateAssessmentV2CriterionPass({
       contract: validContractV2,
       scorePercent: 80,
-      awardedCriterionKeys: ['system-boundary', 'equation-setup'],
+      awardedCriterionKeys: ['system-boundary', 'equation-setup', 'units-precision'],
     }).passed).toBe(true)
+
+    expect(() => evaluateAssessmentV2CriterionPass({
+      contract: validContractV2,
+      scorePercent: 80,
+      awardedCriterionKeys: ['system-boundary', 'equation-setup'],
+    })).toThrow(/does not match awarded/)
   })
 })
 

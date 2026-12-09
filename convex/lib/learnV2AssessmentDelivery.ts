@@ -28,6 +28,11 @@ import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import {
+  HAS_PHASE_E_CAPABILITIES,
+  LEARN_PHASE_E_CAPABILITIES,
+} from '../../shared/learn-phase-e-capabilities'
+import { evaluatePhaseEMasteryLadderDeliveryGate } from './learnV2MasteryLadder'
+import {
   doesLearnAssessmentPurposeMatchPins, isLearnAssessmentTestOnly, isLearnRetainedPromotionTimeEligible,
   learnAssessmentPurposeSchema, resolveLearnAssessmentCapabilities, LEARN_V2_DELAYED_CHECK_VERSION,
 } from '../../shared/learn-v2-delayed-check'
@@ -277,6 +282,14 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
       return deny(error instanceof MeasurementItemBoundsError ? error.code : 'evidence_unavailable')
     }
   }
+  let phaseEMasteryLadderActive = false
+  if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.masteryLadder && !row.submissionId) {
+    const phaseEGate = await evaluatePhaseEMasteryLadderDeliveryGate(ctx, userId, row, Date.now(), 'grant')
+    if (phaseEGate.active) {
+      phaseEMasteryLadderActive = true
+      if (!phaseEGate.allowed) return deny(phaseEGate.reasonCode)
+    }
+  }
   if (purpose.data.kind === 'retained_transfer' && !row.submissionId) {
     const basis = await ctx.db.get(purpose.data.basisAttemptId)
     if (basis) {
@@ -290,10 +303,14 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
         })
       }
     }
-    const { record } = await getScopedMasteryRecord(ctx, userId, row.blueprintRevisionId, row.objectiveId)
-    if (!basis || basis.userId !== userId || basis.objectiveId !== row.objectiveId || basis.blueprintRevisionId !== row.blueprintRevisionId
-      || !isLearnRetainedPromotionTimeEligible({ previousState: record?.state ?? 'unseen', acceptedAt: Date.now(),
+    if (!basis || basis.userId !== userId || basis.objectiveId !== row.objectiveId || basis.blueprintRevisionId !== row.blueprintRevisionId) {
+      return deny('retained_promotion_ineligible')
+    }
+    if (!phaseEMasteryLadderActive) {
+      const { record } = await getScopedMasteryRecord(ctx, userId, row.blueprintRevisionId, row.objectiveId)
+      if (!isLearnRetainedPromotionTimeEligible({ previousState: record?.state ?? 'unseen', acceptedAt: Date.now(),
         firstIndependentLocalDate: record?.firstIndependentLocalDate ?? null, firstIndependentTimezone: record?.firstIndependentTimezone ?? null })) return deny('retained_promotion_ineligible')
+    }
   }
   return { row, context, assignment, studyCase, reasonCode: null, teachingRef }
 }

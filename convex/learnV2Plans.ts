@@ -2,6 +2,14 @@ import { makeFunctionReference } from 'convex/server'
 import { getLiveFolder, isFolderAncestryLive } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession, promoteReadLearnLegacySessions } from './lib/learnV2SessionStates'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
+import {
+  HAS_PHASE_E_CAPABILITIES,
+  LEARN_PHASE_E_CAPABILITIES,
+} from '../shared/learn-phase-e-capabilities'
+import {
+  getMasteryLadderStateForScope,
+  isPhaseEMasteryLadderEpochRef,
+} from './lib/learnV2MasteryLadder'
 import { finalizeLearnDelayedCheckSession } from './lib/learnV2DelayedDelivery'
 import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, assertUnloadedPilotRoots, hasStoredPilotScope, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { finalizeExpiredPinnedCheck, finalizeExpiredTodayAdmission } from './lib/learnV2MeasurementDueWork'
@@ -764,13 +772,28 @@ async function buildSchedulingInput(ctx: MutationCtx, userId: string, blueprint:
   if (objectives.length === 0 || objectives.length > MAX_OBJECTIVES) throw new Error('Blueprint objectives are outside the bounded plan contract')
   const scheduledObjectives: StudyPlanSchedulingInput['objectives'] = []
   const retainedReviews: StudyPlanSchedulingInput['retainedReviews'] = []
+  const phaseELadderActive = HAS_PHASE_E_CAPABILITIES
+    && LEARN_PHASE_E_CAPABILITIES.masteryLadder
+    && isPhaseEMasteryLadderEpochRef(blueprint.teachingExecutionRef)
   for (const objective of objectives) {
     const prerequisites = await ctx.db.query('learnObjectivePrerequisites').withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('objectiveId', objective._id)).take(MAX_OBJECTIVES + 1)
     if (prerequisites.length > MAX_OBJECTIVES) throw new Error('Objective prerequisite set is outside the bounded plan contract')
-    const record = (await getScopedMasteryRecord(ctx, userId, blueprint._id, objective._id)).record
     // Older/provider-produced maps may predate the scheduler's 15-minute floor.
     // Preserve their reachability while all newly validated maps enforce the floor.
     const estimatedMinutes = Math.max(15, objective.estimatedMinutes ?? input.sessionMinutes)
+    if (phaseELadderActive) {
+      const ladderState = await getMasteryLadderStateForScope(ctx, userId, blueprint._id, objective._id)
+      const ladderRecord = ladderState.record
+      scheduledObjectives.push({
+        id: String(objective._id),
+        order: objective.order,
+        estimatedMinutes,
+        prerequisiteIds: prerequisites.map(row => String(row.prerequisiteObjectiveId)),
+        priority: ladderRecord?.rung === 'needs_review' ? 'prerequisite_remediation' : 'new_learning',
+      })
+      continue
+    }
+    const record = (await getScopedMasteryRecord(ctx, userId, blueprint._id, objective._id)).record
     scheduledObjectives.push({ id: String(objective._id), order: objective.order, estimatedMinutes, prerequisiteIds: prerequisites.map(row => String(row.prerequisiteObjectiveId)), priority: record?.schedulingPriority === 'remediation' ? 'prerequisite_remediation' : 'new_learning' })
     if (record?.state === 'independent' && record.firstIndependentPassAt !== undefined) {
       const parts = new Intl.DateTimeFormat('en-CA', { timeZone: input.timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(record.firstIndependentPassAt)

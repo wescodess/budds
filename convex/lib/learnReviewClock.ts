@@ -272,7 +272,7 @@ export function computeClockRetrievabilityAt(
 }
 
 async function markUserHasReviewClockRecordsInTx(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db'>,
   userId: string,
 ): Promise<void> {
   const user = await ctx.db
@@ -314,7 +314,7 @@ function assertPinnedPolicyDoc(policy: Doc<'learnReviewClockPolicies'>): void {
  * Zero personal parameter fitting is permitted in Phase E.
  */
 export async function ensureReviewClockPolicyInTx(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db'>,
   userId: string,
   now = Date.now(),
 ): Promise<Doc<'learnReviewClockPolicies'>> {
@@ -365,7 +365,7 @@ export async function ensureReviewClockPolicyInTx(
 }
 
 export async function initializeReviewItemClockInTx(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db'>,
   userId: string,
   input: {
     reviewItemId: Id<'reviewItems'>
@@ -558,7 +558,7 @@ function assertStreamAndTargetSeparation(
 }
 
 async function syncReviewItemDueInstantInTx(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db'>,
   clock: Doc<'learnReviewClocks'>,
 ): Promise<void> {
   if (clock.targetKind !== 'review_item' || !clock.reviewItemId) return
@@ -579,7 +579,7 @@ async function syncReviewItemDueInstantInTx(
  * presence flagging, and deterministic replay for out-of-order sealed arrivals.
  */
 export async function applyReviewClockEvidenceInTx(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db'>,
   userId: string,
   input: ApplyReviewClockEvidenceInput,
 ): Promise<ApplyReviewClockEvidenceResult> {
@@ -1035,7 +1035,7 @@ export type ReplayReviewClockLedgerResult = Readonly<{
  *   historical elapsed-time reconstruction per #475.
  */
 export async function replayClockFromLedgerInTx(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db'>,
   userId: string,
   input: {
     clockId: Id<'learnReviewClocks'>
@@ -1222,7 +1222,7 @@ export type RetractReviewClockEventResult = Readonly<{
  * deterministically replays the owning clock from its remaining valid ledger.
  */
 export async function retractReviewClockEventInTx(
-  ctx: MutationCtx,
+  ctx: Pick<MutationCtx, 'db'>,
   userId: string,
   input: {
     eventId: Id<'learnReviewClockEvents'>
