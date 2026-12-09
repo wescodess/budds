@@ -8,16 +8,32 @@ import {
   safeOpenCheckHref,
 } from '#shared/learn-open-check-destination'
 import type {
+  AdaptiveMisconceptionTag,
   ConceptProofDetailV1,
+  ConfidenceCalibrationLabelV1,
   FreshConceptCheckResultV1,
   HowYoureLearningIndexItemV1,
+  PreferenceControlEntryV1,
   ProofAssistanceLabelV1,
   ProofCheckKindV1,
   ProofCheckVerdictLabelV1,
   ProofOpenCheckNavigationV1,
   ProofUnavailableReasonV1,
   ProofWorkExcerptV1,
+  SupportSignalLevelV1,
+  SupportUnavailableReasonV1,
 } from '~~/shared/learn-v2-proof-of-learning'
+import {
+  LEARN_LEARNER_MODEL_LIMITS,
+  type LearnExplicitPace,
+  type LearnExplicitPreferenceKey,
+  type LearnSupportAvailability,
+} from '~~/shared/learn-v2-learner-model'
+import type {
+  LearnConceptMappingRelation,
+  LearnConceptMappingState,
+  LearnConceptSubjectKind,
+} from '~~/shared/learn-concept-identity'
 import type { LearnMasteryLadderRung } from '~~/shared/learn-v2-mastery-ladder'
 
 export type HowYoureLearningSection = 'knowledge' | 'support' | 'preferences'
@@ -46,6 +62,18 @@ export const HOW_YOURE_LEARNING_BUTTON_DANGER_OUTLINE
 
 export const HOW_YOURE_LEARNING_BUTTON_GHOST
   = `inline-flex min-h-11 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-[13px] font-medium leading-[1.3] text-foreground transition-colors hover:bg-secondary disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none ${HOW_YOURE_LEARNING_FOCUS_RING}`
+
+export const HOW_YOURE_LEARNING_CHOICE_CHIP_BASE
+  = `inline-flex min-h-11 items-center justify-center rounded-xl border px-3.5 py-2 text-[13px] leading-[1.3] transition-colors disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none ${HOW_YOURE_LEARNING_FOCUS_RING}`
+
+export const HOW_YOURE_LEARNING_CHOICE_CHIP_SELECTED
+  = 'border-primary bg-[var(--learn-evidence)] font-semibold text-foreground'
+
+export const HOW_YOURE_LEARNING_CHOICE_CHIP_UNSELECTED
+  = 'border-input bg-background font-medium text-foreground hover:bg-secondary'
+
+export const HOW_YOURE_LEARNING_TEXT_INPUT
+  = `min-h-11 w-full rounded-xl border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 ${HOW_YOURE_LEARNING_FOCUS_RING}`
 
 export function isHowYoureLearningEnabled(): boolean {
   return HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.proofOfLearningUi
@@ -675,4 +703,410 @@ export function formatHowYoureLearningActionError(error: unknown, fallback: stri
     return 'Budds could not verify access to this learning record. Please reload and try again.'
   }
   return message
+}
+
+// ============================================================================
+// Phase E15: Canonical Preference Catalogues, Support Formatters & Mappings
+// ============================================================================
+
+export type PreferenceCatalogueOption = Readonly<{
+  id: string
+  label: string
+}>
+
+export type PacePreferenceOption = Readonly<{
+  value: LearnExplicitPace
+  label: string
+}>
+
+export const REPRESENTATION_PREFERENCE_OPTIONS: readonly PreferenceCatalogueOption[] = Object.freeze([
+  { id: 'rep.worked_examples_first.v1', label: 'Worked examples before rules' },
+  { id: 'rep.diagrams_alongside_text.v1', label: 'Diagrams alongside text' },
+  { id: 'rep.plain_step_by_step.v1', label: 'Plain step-by-step text' },
+])
+
+export const PRACTICE_STYLE_PREFERENCE_OPTIONS: readonly PreferenceCatalogueOption[] = Object.freeze([
+  { id: 'practice.short_recall_bursts.v1', label: 'Short recall bursts' },
+  { id: 'practice.worked_then_solo.v1', label: 'Worked example then solo try' },
+  { id: 'practice.compare_cases.v1', label: 'Compare contrasting cases' },
+])
+
+export const PACE_PREFERENCE_OPTIONS: readonly PacePreferenceOption[] = Object.freeze([
+  { value: 'shorter_steps', label: 'Shorter steps' },
+  { value: 'standard', label: 'Standard' },
+  { value: 'more_detail', label: 'More detail' },
+])
+
+export function formatPreferenceKeyLabel(key: LearnExplicitPreferenceKey): string {
+  switch (key) {
+    case 'representation':
+      return 'Representation'
+    case 'practice_style':
+      return 'Practice style'
+    case 'pace':
+      return 'Instructional pace'
+    case 'example_interests':
+      return 'Example interests'
+  }
+}
+
+export function formatPaceLabel(pace: LearnExplicitPace | null | undefined): string {
+  if (!pace) return 'Not set'
+  const match = PACE_PREFERENCE_OPTIONS.find(option => option.value === pace)
+  return match?.label ?? pace
+}
+
+export function formatCataloguePreferenceLabel(
+  key: 'representation' | 'practice_style',
+  id: string | null | undefined,
+): string {
+  if (!id) return 'Not set'
+  const options = key === 'representation'
+    ? REPRESENTATION_PREFERENCE_OPTIONS
+    : PRACTICE_STYLE_PREFERENCE_OPTIONS
+  const direct = options.find(option => option.id === id)
+  if (direct) return direct.label
+  const cleaned = id
+    .replace(/^(?:rep|practice)\./u, '')
+    .replace(/\.v\d+$/u, '')
+    .replace(/[_.-]+/gu, ' ')
+    .trim()
+  if (!cleaned) return id
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
+}
+
+export function formatThreadOverrideValue(entry: PreferenceControlEntryV1): string {
+  const raw = entry.threadOverrideValue?.trim()
+  if (!raw) return 'Thread setting'
+  if (entry.key === 'pace') {
+    const paceMatch = PACE_PREFERENCE_OPTIONS.find(option => option.value === raw)
+    if (paceMatch) return paceMatch.label
+  }
+  if (entry.key === 'representation' || entry.key === 'practice_style') {
+    return formatCataloguePreferenceLabel(entry.key, raw)
+  }
+  return raw
+}
+
+export function formatMisconceptionTagLabel(tag: AdaptiveMisconceptionTag): string {
+  switch (tag) {
+    case 'missing_required_step':
+      return 'Missing required step'
+    case 'unsupported_claim':
+      return 'Unsupported claim'
+    case 'confused_concepts':
+      return 'Confused related concepts'
+    case 'incorrect_sequence':
+      return 'Incorrect sequence or order'
+    case 'scope_overgeneralization':
+      return 'Overgeneralized scope'
+    case 'incomplete_transfer':
+      return 'Incomplete transfer to a new case'
+    case 'calculation_or_unit_error':
+      return 'Calculation or unit error'
+    case 'evidence_mismatch':
+      return 'Evidence mismatch'
+  }
+}
+
+export function formatSupportAvailabilityBadge(
+  availability: LearnSupportAvailability,
+  unavailableReason: SupportUnavailableReasonV1 | null,
+): {
+  label: string
+  tone: HowYoureLearningTone
+  iconKind: HowYoureLearningStatusIcon
+} {
+  if (availability === 'unavailable') {
+    switch (unavailableReason) {
+      case 'open_check':
+        return { label: 'Check open', tone: 'attention', iconKind: 'circle-pause' }
+      case 'open_dispute':
+        return { label: 'Withheld · Disputed', tone: 'error', iconKind: 'flag' }
+      case 'model_paused':
+        return { label: 'Personalization paused', tone: 'attention', iconKind: 'circle-pause' }
+      case 'authority_fence':
+        return { label: 'Updating observations', tone: 'attention', iconKind: 'clock' }
+      case 'feature_disabled':
+      default:
+        return { label: 'Unavailable', tone: 'muted', iconKind: 'circle-alert' }
+    }
+  }
+  switch (availability) {
+    case 'ready':
+      return { label: 'Active observations', tone: 'primary', iconKind: 'check-circle' }
+    case 'sparse':
+      return { label: 'Sparse observations', tone: 'muted', iconKind: 'circle-dot' }
+    case 'unknown':
+    default:
+      return { label: 'Not enough steps yet', tone: 'muted', iconKind: 'circle-dot' }
+  }
+}
+
+export function buildSupportUnavailableNotice(
+  reason: SupportUnavailableReasonV1 | null,
+  availability: LearnSupportAvailability,
+): {
+  tone: 'attention' | 'error'
+  iconKind: HowYoureLearningStatusIcon
+  headline: string
+  body: string
+} | null {
+  if (availability === 'unavailable') {
+    switch (reason) {
+      case 'model_paused':
+        return {
+          tone: 'attention',
+          iconKind: 'circle-pause',
+          headline: 'Support observations paused while personalization is off',
+          body: 'Budds is withholding Layer 2 Support observations while Learner Model personalization is paused. Re-enabling starts a fresh epoch with no catch-up.',
+        }
+      case 'open_check':
+        return {
+          tone: 'attention',
+          iconKind: 'circle-pause',
+          headline: 'Support observations paused while a check is open',
+          body: 'Your unassisted check has not been sealed yet. Support observations stay hidden until you submit your answer.',
+        }
+      case 'open_dispute':
+        return {
+          tone: 'error',
+          iconKind: 'flag',
+          headline: 'Support observations withheld during open dispute',
+          body: 'Budds will not use Layer 2 Support observations for disputed concepts until the dispute is resolved or withdrawn.',
+        }
+      case 'authority_fence':
+        return {
+          tone: 'attention',
+          iconKind: 'clock',
+          headline: 'Updating Support observations after a recent control change',
+          body: 'Budds is rebuilding derived Support signals under your latest reset or preference epoch. Your sealed work and mastery ladder stay intact.',
+        }
+      case 'feature_disabled':
+      default:
+        return {
+          tone: 'attention',
+          iconKind: 'circle-alert',
+          headline: 'Support observations are currently unavailable',
+          body: 'Layer 2 Support observations are turned off for this workspace.',
+        }
+    }
+  }
+
+  if (availability === 'unknown') {
+    return {
+      tone: 'attention',
+      iconKind: 'circle-dot',
+      headline: 'No recent Support observations yet',
+      body: 'Factual observations from recent instructional steps appear here after you practise concepts within the 30-day window. Budds never infers a learning style.',
+    }
+  }
+
+  return null
+}
+
+export function formatSupportHelpSignal(
+  level: SupportSignalLevelV1,
+  observationCount: number,
+): { label: string, description: string } {
+  switch (level) {
+    case 'elevated':
+      return {
+        label: 'Frequently opened before sealing',
+        description: 'Pre-seal hints or worked examples were opened often on recent instructional steps. Reflects both what Budds offered and what you requested.',
+      }
+    case 'typical':
+      return {
+        label: 'Used occasionally before sealing',
+        description: 'Pre-seal hints or worked examples were used occasionally on recent instructional steps. Reflects both what Budds offered and what you requested.',
+      }
+    case 'withheld':
+      return {
+        label: 'Withheld',
+        description: 'Pre-seal help observations are currently withheld for this concept.',
+      }
+    case 'insufficient_evidence':
+    default:
+      return {
+        label: 'Not enough steps yet',
+        description: observationCount > 0
+          ? 'Too few recent instructional steps to summarize pre-seal help use yet.'
+          : 'No recent pre-seal help observations recorded in the current 30-day window.',
+      }
+  }
+}
+
+export function formatSupportErrorPatternSignal(
+  level: SupportSignalLevelV1,
+  tags: readonly AdaptiveMisconceptionTag[],
+): { label: string, description: string } {
+  if (level === 'withheld') {
+    return {
+      label: 'Withheld',
+      description: 'Recurring misconception signals are currently withheld for this concept.',
+    }
+  }
+  if (tags.length > 0) {
+    return {
+      label: level === 'elevated' ? 'Recurring patterns noticed' : 'Patterns noticed',
+      description: 'Observed across 2 or more verified checks to guide optional scaffolding only.',
+    }
+  }
+  switch (level) {
+    case 'elevated':
+      return {
+        label: 'Repeated difficulty noticed',
+        description: 'Recent verified checks showed repeated difficulty; Budds may offer optional scaffolding.',
+      }
+    case 'typical':
+      return {
+        label: 'No recurring pattern noticed',
+        description: 'Recent verified checks did not show a recurring error pattern.',
+      }
+    case 'insufficient_evidence':
+    default:
+      return {
+        label: 'Not enough checks yet',
+        description: 'At least 2 verified checks with a repeated pattern are needed before surfacing recurring error patterns.',
+      }
+  }
+}
+
+export function formatConfidenceCalibration(
+  label: ConfidenceCalibrationLabelV1,
+  checkCount: number,
+): { label: string, description: string } {
+  const checkWord = checkCount === 1 ? 'unassisted check' : 'unassisted checks'
+  switch (label) {
+    case 'tends_higher':
+      return {
+        label: 'Pre-check ratings tended higher than outcomes',
+        description: `Diagnostic only across ${checkCount} recent ${checkWord}. Used only for optional check-in prompts.`,
+      }
+    case 'tends_lower':
+      return {
+        label: 'Pre-check ratings tended lower than outcomes',
+        description: `Diagnostic only across ${checkCount} recent ${checkWord}. Used only for optional check-in prompts.`,
+      }
+    case 'broadly_aligned':
+      return {
+        label: 'Pre-check ratings broadly aligned with outcomes',
+        description: `Diagnostic only across ${checkCount} recent ${checkWord}. Used only for optional check-in prompts.`,
+      }
+    case 'withheld':
+      return {
+        label: 'Withheld',
+        description: 'Diagnostic confidence calibration is currently withheld for this concept.',
+      }
+    case 'insufficient_evidence':
+    default:
+      return {
+        label: 'Not enough rated checks yet',
+        description: 'Diagnostic only. Needs at least 3 unassisted checks with confidence ratings before summarizing calibration.',
+      }
+  }
+}
+
+const EXAMPLE_INTEREST_CONTROL_CHARS_RE = /[\p{Cc}\p{Cf}]/u
+
+export type ExampleInterestValidationResult =
+  | { readonly ok: true, readonly normalized: string }
+  | {
+    readonly ok: false
+    readonly reason: 'empty' | 'cap_reached' | 'too_long' | 'control_chars' | 'duplicate'
+    readonly message: string
+  }
+
+export function validateExampleInterestDraft(
+  rawDraft: string,
+  existing: readonly string[],
+): ExampleInterestValidationResult {
+  if (existing.length >= LEARN_LEARNER_MODEL_LIMITS.maxExampleInterests) {
+    return {
+      ok: false,
+      reason: 'cap_reached',
+      message: `Limit of ${LEARN_LEARNER_MODEL_LIMITS.maxExampleInterests} example interests reached. Remove one before adding another.`,
+    }
+  }
+  if (EXAMPLE_INTEREST_CONTROL_CHARS_RE.test(rawDraft)) {
+    return {
+      ok: false,
+      reason: 'control_chars',
+      message: 'Example interests must be plain text without control or line-break characters.',
+    }
+  }
+  const normalized = rawDraft.trim().replace(/\s+/gu, ' ')
+  if (normalized.length === 0) {
+    return {
+      ok: false,
+      reason: 'empty',
+      message: 'Enter a topic before adding an example interest.',
+    }
+  }
+  if (normalized.length > LEARN_LEARNER_MODEL_LIMITS.maxExampleInterestCodeUnits) {
+    return {
+      ok: false,
+      reason: 'too_long',
+      message: `Keep each example interest at or under ${LEARN_LEARNER_MODEL_LIMITS.maxExampleInterestCodeUnits} characters.`,
+    }
+  }
+  const lowered = normalized.toLowerCase()
+  const isDuplicate = existing.some(
+    item => item.trim().replace(/\s+/gu, ' ').toLowerCase() === lowered,
+  )
+  if (isDuplicate) {
+    return {
+      ok: false,
+      reason: 'duplicate',
+      message: 'That example interest is already in your list.',
+    }
+  }
+  return { ok: true, normalized }
+}
+
+export function formatMappingStatePill(
+  state: LearnConceptMappingState,
+  relation: LearnConceptMappingRelation,
+): {
+  label: string
+  tone: HowYoureLearningTone
+  iconKind: HowYoureLearningStatusIcon
+} {
+  switch (state) {
+    case 'approved':
+      return relation === 'exact'
+        ? { label: 'Approved exact', tone: 'success', iconKind: 'check-circle' }
+        : { label: `Approved (${relation})`, tone: 'primary', iconKind: 'shield-check' }
+    case 'suggested':
+      return { label: 'Suggested (unapproved)', tone: 'attention', iconKind: 'circle-alert' }
+    case 'disputed':
+      return { label: 'Disputed', tone: 'error', iconKind: 'flag' }
+    case 'revoked':
+      return { label: 'Revoked', tone: 'muted', iconKind: 'ban' }
+    case 'rejected':
+      return { label: 'Rejected', tone: 'muted', iconKind: 'ban' }
+  }
+}
+
+export function formatMappingSubjectKind(kind: LearnConceptSubjectKind): string {
+  switch (kind) {
+    case 'blueprint_objective':
+      return 'Learning objective'
+    case 'cross_feature_contribution':
+      return 'Thread contribution'
+    case 'assessed_response_component':
+      return 'Assessed check component'
+  }
+}
+
+export function getAllowedMappingActions(state: LearnConceptMappingState): {
+  canConfirm: boolean
+  canDispute: boolean
+  canRevoke: boolean
+} {
+  return {
+    canConfirm: state === 'suggested' || state === 'disputed',
+    canDispute: state === 'approved' || state === 'suggested',
+    canRevoke: state === 'approved' || state === 'disputed',
+  }
 }
