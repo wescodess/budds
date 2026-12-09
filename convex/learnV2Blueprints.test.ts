@@ -1093,13 +1093,24 @@ describe('Learn V2 evidence-bound Blueprint generation', () => {
       expect(map?.objectives).toHaveLength(6)
       expect(fetchMock).toHaveBeenCalledTimes(1)
 
+      const requestHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string> | undefined
       const requestBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as {
         model: string
         max_tokens: number
         reasoning?: { enabled: boolean }
         provider?: { data_collection?: string, order?: string[], allow_fallbacks?: boolean }
-        response_format?: { json_schema?: { schema?: { properties?: { milestones?: { items?: { properties?: { key?: { pattern?: string } } } } } } } }
+        response_format?: {
+          json_schema?: {
+            schema?: {
+              properties?: {
+                milestones?: { items?: { properties?: { key?: { pattern?: string } } } }
+                objectives?: { items?: { properties?: { assessmentContract?: { properties?: { passingScorePercent?: { enum?: number[] } } } } } }
+              }
+            }
+          }
+        }
       }
+      expect(requestHeaders?.['cf-aig-collect-log-payload']).toBe('false')
       expect(requestBody.model).toBe('mistralai/mistral-small-2603')
       expect(requestBody.max_tokens).toBe(6144)
       expect(requestBody.reasoning).toEqual({ enabled: false })
@@ -1107,6 +1118,7 @@ describe('Learn V2 evidence-bound Blueprint generation', () => {
       expect(requestBody.provider?.order).toEqual(['Mistral'])
       expect(requestBody.provider?.allow_fallbacks).toBe(false)
       expect(requestBody.response_format?.json_schema?.schema?.properties?.milestones?.items?.properties?.key?.pattern).toBeUndefined()
+      expect(requestBody.response_format?.json_schema?.schema?.properties?.objectives?.items?.properties?.assessmentContract?.properties?.passingScorePercent?.enum).toEqual([80])
     }
     finally {
       fetchMock.mockRestore()

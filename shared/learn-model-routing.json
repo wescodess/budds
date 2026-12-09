@@ -68,12 +68,15 @@
       "guardModel": "deepseek/deepseek-v3.2",
       "fallbackModel": "deepseek/deepseek-v3.2",
       "providerOrder": ["DeepInfra"],
+      "guardProviderOrder": [],
       "allowProviderFallbacks": false,
       "denyProviderDataCollection": true,
       "requireZeroDataRetention": true,
       "disableReasoning": true,
+      "guardDisableReasoning": true,
       "maxOutputTokens": 1200,
-      "maxPricePer1M": { "prompt": 0.35, "completion": 0.80 }
+      "maxPricePer1M": { "prompt": 0.35, "completion": 0.80 },
+      "guardMaxPricePer1M": { "prompt": 0.40, "completion": 1.00 }
     },
     "R6_interactive_lab": {
       "slot": "R6_interactive_lab",

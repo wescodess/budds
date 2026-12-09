@@ -41,12 +41,18 @@ export interface LearnModelSlotPolicy {
   readonly guardModel?: string
   readonly fallbackModel: string
   readonly providerOrder: readonly string[]
+  readonly guardProviderOrder?: readonly string[]
   readonly allowProviderFallbacks: boolean
   readonly denyProviderDataCollection: boolean
   readonly requireZeroDataRetention: boolean
   readonly disableReasoning: boolean
+  readonly guardDisableReasoning?: boolean
   readonly maxOutputTokens: number
   readonly maxPricePer1M: {
+    readonly prompt: number
+    readonly completion: number
+  }
+  readonly guardMaxPricePer1M?: {
     readonly prompt: number
     readonly completion: number
   }
@@ -73,7 +79,17 @@ export const LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS = Object.freeze([
   'meta-llama/llama-4-maverick',
 ] as const)
 
-export const LEARN_MODEL_ROUTING_TABLE = Object.freeze(routingConfigJson) as LearnModelRoutingTable
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value)
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key])
+    }
+  }
+  return value
+}
+
+export const LEARN_MODEL_ROUTING_TABLE = deepFreeze(structuredClone(routingConfigJson)) as LearnModelRoutingTable
 
 export const LEARN_SLOT_ENV_OVERRIDE_KEYS: Readonly<Record<LearnModelSlot, string>> = Object.freeze({
   R1_blueprint: 'LEARN_MODEL_SLOT_R1_BLUEPRINT',
@@ -86,6 +102,17 @@ export const LEARN_SLOT_ENV_OVERRIDE_KEYS: Readonly<Record<LearnModelSlot, strin
 
 export function isLearnModelSlot(value: string): value is LearnModelSlot {
   return (LEARN_MODEL_SLOTS as readonly string[]).includes(value)
+}
+
+export function isLearnInferenceLane(value: string): value is LearnInferenceLane {
+  return (LEARN_INFERENCE_LANES as readonly string[]).includes(value)
+}
+
+export function getLearnModelFamily(model: string): string | null {
+  const trimmed = model.trim()
+  const slashIndex = trimmed.indexOf('/')
+  if (slashIndex <= 0 || slashIndex === trimmed.length - 1) return null
+  return trimmed.slice(0, slashIndex).toLowerCase()
 }
 
 export function isServerLockedLearnSlot(slot: LearnModelSlot): boolean {
@@ -101,11 +128,31 @@ export function isLearnOpenWeightRoutingEnabled(
 }
 
 export function getLearnModelSlotPolicy(slot: LearnModelSlot): LearnModelSlotPolicy {
+  if (typeof slot !== 'string' || !isLearnModelSlot(slot)) {
+    throw new Error(`Unknown Learn model routing slot: ${String(slot)}`)
+  }
   const policy = LEARN_MODEL_ROUTING_TABLE.slots[slot]
   if (!policy) {
     throw new Error(`Unknown Learn model routing slot: ${String(slot)}`)
   }
   return policy
+}
+
+function assertPositiveFinitePricePair(
+  price: { readonly prompt: number, readonly completion: number } | undefined,
+  label: string,
+): void {
+  if (
+    !price
+    || typeof price.prompt !== 'number'
+    || typeof price.completion !== 'number'
+    || !Number.isFinite(price.prompt)
+    || !Number.isFinite(price.completion)
+    || price.prompt <= 0
+    || price.completion <= 0
+  ) {
+    throw new Error(`${label} must have finite positive prompt and completion caps`)
+  }
 }
 
 /**
@@ -125,6 +172,16 @@ export function validateLearnModelRoutingTable(table: LearnModelRoutingTable = L
     if (!policy.defaultModel.trim() || !policy.fallbackModel.trim()) {
       throw new Error(`Slot ${slot} must pin non-empty defaultModel and fallbackModel`)
     }
+    if (policy.guardModel !== undefined) {
+      if (typeof policy.guardModel !== 'string' || !policy.guardModel.trim()) {
+        throw new Error(`Slot ${slot} guardModel must be a non-empty string when provided`)
+      }
+      const defaultFamily = getLearnModelFamily(policy.defaultModel)
+      const guardFamily = getLearnModelFamily(policy.guardModel)
+      if (!defaultFamily || !guardFamily || defaultFamily === guardFamily) {
+        throw new Error(`Slot ${slot} guardModel must come from a distinct model family than defaultModel`)
+      }
+    }
     if (!policy.denyProviderDataCollection) {
       throw new Error(`Slot ${slot} must deny provider data collection`)
     }
@@ -139,8 +196,9 @@ export function validateLearnModelRoutingTable(table: LearnModelRoutingTable = L
     if (!Number.isSafeInteger(policy.maxOutputTokens) || policy.maxOutputTokens < 128 || policy.maxOutputTokens > 16_384) {
       throw new Error(`Slot ${slot} maxOutputTokens is out of bounds`)
     }
-    if (policy.maxPricePer1M.prompt <= 0 || policy.maxPricePer1M.completion <= 0) {
-      throw new Error(`Slot ${slot} maxPricePer1M must be positive`)
+    assertPositiveFinitePricePair(policy.maxPricePer1M, `Slot ${slot} maxPricePer1M`)
+    if (policy.guardMaxPricePer1M !== undefined) {
+      assertPositiveFinitePricePair(policy.guardMaxPricePer1M, `Slot ${slot} guardMaxPricePer1M`)
     }
   }
 }

@@ -2,14 +2,19 @@ import type { GenerateParams, GenerateResponse } from './ai-gateway'
 import { isAllowedModel } from './models'
 import {
   LEARN_MODEL_ROUTING_VERSION,
+  LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS,
   LEARN_SLOT_ENV_OVERRIDE_KEYS,
   getLearnModelSlotPolicy,
+  isLearnInferenceLane,
   isLearnOpenWeightRoutingEnabled,
   isServerLockedLearnSlot,
   type LearnInferenceLane,
   type LearnModelSlot,
   type LearnModelSlotPolicy,
 } from '../../shared/learn-model-routing'
+
+const STRICT_BYO_MODEL_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,95}$/
+const MAX_RETURNED_MODEL_LENGTH = 200
 
 export interface ResolveLearnModelRouteOptions {
   /** Legacy model string used verbatim when open-weight routing is off (#642 parity). */
@@ -30,6 +35,7 @@ export type LearnModelGatewayOverrides = Pick<
   | 'allowProviderFallbacks'
   | 'denyProviderDataCollection'
   | 'requireZeroDataRetention'
+  | 'collectLogPayload'
   | 'reasoning'
   | 'maxPrice'
 >
@@ -61,6 +67,15 @@ export interface LearnModelCostTelemetry {
   readonly costUsd: number | null
 }
 
+/**
+ * Learn-scoped model allowlist: accepts either the standard Budds server
+ * MODEL_ALLOWLIST or one of the M0.2-benchmarked open-weight models without
+ * expanding MODEL_ALLOWLIST for ordinary non-Learn HTTP routes (#642 parity).
+ */
+export function isAllowedLearnRouterModel(model: string): boolean {
+  return isAllowedModel(model) || (LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS as readonly string[]).includes(model)
+}
+
 function readValidSlotEnvOverride(
   slot: LearnModelSlot,
   env?: Readonly<Record<string, string | undefined>>,
@@ -70,15 +85,33 @@ function readValidSlotEnvOverride(
   const envKey = LEARN_SLOT_ENV_OVERRIDE_KEYS[slot]
   const candidate = source[envKey]?.trim()
   if (!candidate) return null
-  return isAllowedModel(candidate) ? candidate : null
+  return isAllowedLearnRouterModel(candidate) ? candidate : null
 }
 
+/**
+ * Accepts only strict `<vendor>/<model>` identifiers without OpenRouter
+ * modifier suffixes (`:online`, `:nitro`, etc.), whitespace, or control chars.
+ */
 function normalizeByoModel(byoModel?: string | null): string | null {
   if (typeof byoModel !== 'string') return null
   const trimmed = byoModel.trim()
   if (!trimmed || trimmed.length > 160) return null
-  if (/[\r\n\0]/.test(trimmed)) return null
+  if (!STRICT_BYO_MODEL_PATTERN.test(trimmed)) return null
   return trimmed
+}
+
+function sanitizeTelemetryModelLabel(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const cleaned = value.trim().replace(/[^\x20-\x7e]/g, '')
+  if (!cleaned) return null
+  return cleaned.slice(0, MAX_RETURNED_MODEL_LENGTH)
+}
+
+function toNonNegativeSafeTokenCount(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    return null
+  }
+  return value
 }
 
 /**
@@ -96,6 +129,9 @@ export function resolveLearnModelRoute(
   options: ResolveLearnModelRouteOptions,
 ): ResolvedLearnModelRoute {
   const lane = options.lane ?? 'lane1_open_default'
+  if (typeof lane !== 'string' || !isLearnInferenceLane(lane)) {
+    throw new Error(`Unknown Learn inference lane: ${String(lane)}`)
+  }
   const policy = getLearnModelSlotPolicy(slot)
   const enabled = options.enabled ?? isLearnOpenWeightRoutingEnabled(options.env)
 
@@ -115,11 +151,12 @@ export function resolveLearnModelRoute(
     }
   }
 
+  const hasRawByoInput = typeof options.byoModel === 'string' && options.byoModel.trim().length > 0
   const normalizedByo = normalizeByoModel(options.byoModel)
-  const wantsByo = lane !== 'lane1_open_default' && normalizedByo !== null
+  const wantsByo = lane !== 'lane1_open_default' && hasRawByoInput
   const serverLocked = isServerLockedLearnSlot(slot)
 
-  if (wantsByo && !serverLocked) {
+  if (wantsByo && !serverLocked && normalizedByo !== null) {
     return {
       routingVersion: LEARN_MODEL_ROUTING_VERSION,
       mode: 'byo_override',
@@ -132,30 +169,39 @@ export function resolveLearnModelRoute(
       maxOutputTokens: policy.maxOutputTokens,
       byoOverrideRejected: false,
       gatewayOverrides: {
+        allowProviderFallbacks: false,
         denyProviderDataCollection: true,
         requireZeroDataRetention: policy.requireZeroDataRetention,
+        collectLogPayload: false,
       },
     }
   }
 
   const envModel = readValidSlotEnvOverride(slot, options.env)
   const selectedModel = envModel ?? policy.defaultModel
-  const usesDefaultProviderPin = envModel === null
+  const usesDefaultProviderPin = envModel === null || envModel === policy.defaultModel
 
   const gatewayOverrides: LearnModelGatewayOverrides = {
-    allowProviderFallbacks: usesDefaultProviderPin ? policy.allowProviderFallbacks : true,
+    allowProviderFallbacks: policy.allowProviderFallbacks,
     denyProviderDataCollection: policy.denyProviderDataCollection,
     requireZeroDataRetention: policy.requireZeroDataRetention,
+    ...(policy.denyProviderDataCollection || policy.requireZeroDataRetention
+      ? { collectLogPayload: false }
+      : {}),
     ...(usesDefaultProviderPin && policy.providerOrder.length > 0
       ? { providerOrder: [...policy.providerOrder] }
       : {}),
-    ...(policy.disableReasoning && usesDefaultProviderPin
+    ...(policy.disableReasoning
       ? { reasoning: { enabled: false } }
       : {}),
-    maxPrice: {
-      prompt: policy.maxPricePer1M.prompt,
-      completion: policy.maxPricePer1M.completion,
-    },
+    ...(usesDefaultProviderPin
+      ? {
+          maxPrice: {
+            prompt: policy.maxPricePer1M.prompt,
+            completion: policy.maxPricePer1M.completion,
+          },
+        }
+      : {}),
   }
 
   return {
@@ -168,7 +214,7 @@ export function resolveLearnModelRoute(
     guardModel: policy.guardModel ?? null,
     fallbackModel: policy.fallbackModel,
     maxOutputTokens: policy.maxOutputTokens,
-    byoOverrideRejected: wantsByo && serverLocked,
+    byoOverrideRejected: wantsByo && (serverLocked || normalizedByo === null),
     gatewayOverrides,
   }
 }
@@ -176,6 +222,12 @@ export function resolveLearnModelRoute(
 /**
  * Merges a resolved route onto a `GenerateParams` payload while keeping
  * `legacy_passthrough` completely untouched (byte-for-byte #642 off-parity).
+ *
+ * Security invariants:
+ * - Refuses to dispatch `byo_override` routes onto Budds' server-billed gateway
+ *   (`NUXT_OPENROUTER_API_KEY`); BYO lanes must use a dedicated BYO transport.
+ * - Combines privacy, fallback, and payload-logging controls monotonically so
+ *   route overrides can only tighten caller safety guarantees, never weaken them.
  */
 export function applyLearnModelRouteToGenerateParams(
   baseParams: GenerateParams,
@@ -184,11 +236,30 @@ export function applyLearnModelRouteToGenerateParams(
   if (route.mode === 'legacy_passthrough') {
     return baseParams
   }
+  if (route.mode === 'byo_override') {
+    throw new Error(`BYO model override for slot ${route.slot} cannot dispatch through Budds server-billed gateway`)
+  }
+
+  const overrides = route.gatewayOverrides
+  const mergedAllowProviderFallbacks = baseParams.allowProviderFallbacks === false || overrides.allowProviderFallbacks === false
+    ? false
+    : overrides.allowProviderFallbacks ?? baseParams.allowProviderFallbacks
+  const mergedDenyDataCollection = Boolean(baseParams.denyProviderDataCollection || overrides.denyProviderDataCollection)
+  const mergedRequireZdr = Boolean(baseParams.requireZeroDataRetention || overrides.requireZeroDataRetention)
+  const mergedCollectLogPayload = baseParams.collectLogPayload === false || overrides.collectLogPayload === false
+    ? false
+    : overrides.collectLogPayload ?? baseParams.collectLogPayload
 
   return {
     ...baseParams,
     model: route.model,
-    ...route.gatewayOverrides,
+    ...(overrides.providerOrder ? { providerOrder: [...overrides.providerOrder] } : {}),
+    ...(overrides.reasoning ? { reasoning: overrides.reasoning } : {}),
+    ...(overrides.maxPrice ? { maxPrice: overrides.maxPrice } : {}),
+    ...(mergedAllowProviderFallbacks !== undefined ? { allowProviderFallbacks: mergedAllowProviderFallbacks } : {}),
+    ...(mergedDenyDataCollection ? { denyProviderDataCollection: true } : {}),
+    ...(mergedRequireZdr ? { requireZeroDataRetention: true } : {}),
+    ...(mergedCollectLogPayload !== undefined ? { collectLogPayload: mergedCollectLogPayload } : {}),
     ...(baseParams.max_tokens === undefined && route.maxOutputTokens !== null
       ? { max_tokens: route.maxOutputTokens }
       : {}),
@@ -203,11 +274,10 @@ export function buildLearnModelCostTelemetry(
   route: ResolvedLearnModelRoute,
   response: Pick<GenerateResponse, 'model' | 'usage'>,
 ): LearnModelCostTelemetry {
-  const promptTokens = Number.isFinite(response.usage?.prompt_tokens) ? response.usage.prompt_tokens : 0
-  const completionTokens = Number.isFinite(response.usage?.completion_tokens) ? response.usage.completion_tokens : 0
-  const totalTokens = Number.isFinite(response.usage?.total_tokens)
-    ? response.usage.total_tokens
-    : promptTokens + completionTokens
+  const promptTokens = toNonNegativeSafeTokenCount(response.usage?.prompt_tokens) ?? 0
+  const completionTokens = toNonNegativeSafeTokenCount(response.usage?.completion_tokens) ?? 0
+  const explicitTotal = toNonNegativeSafeTokenCount(response.usage?.total_tokens)
+  const totalTokens = explicitTotal !== null ? explicitTotal : promptTokens + completionTokens
   const rawCost = response.usage?.cost
   const costUsd = typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost >= 0
     ? Number(rawCost.toFixed(8))
@@ -219,7 +289,7 @@ export function buildLearnModelCostTelemetry(
     lane: route.lane,
     mode: route.mode,
     requestedModel: route.model,
-    returnedModel: typeof response.model === 'string' && response.model.trim() ? response.model.trim() : null,
+    returnedModel: sanitizeTelemetryModelLabel(response.model),
     promptTokens,
     completionTokens,
     totalTokens,

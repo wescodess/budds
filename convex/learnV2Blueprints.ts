@@ -164,7 +164,7 @@ const BLUEPRINT_PROVIDER_OPEN_WEIGHT_JSON_SCHEMA = {
                 kind: { type: 'string', enum: ['machine_checkable', 'bounded_rubric'] },
                 responseFormat: { type: 'string', enum: ['short_text', 'structured'] },
                 instructions: { type: 'string' },
-                passingScorePercent: { type: 'integer' },
+                passingScorePercent: { type: 'integer', enum: [80] },
                 criteria: {
                   type: 'array',
                   items: {
