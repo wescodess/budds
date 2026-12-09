@@ -95,6 +95,7 @@ import {
   ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
   projectControlledFeedback,
   renderControlledFeedbackTemplate,
+  type AdaptiveMisconceptionTag,
   type ControlledFeedbackProjection,
 } from '../shared/adaptive-controlled-feedback'
 import { findCurrentAdaptiveActivityForSessionContent, writeLearnActivityEvent, writeLearnMeasurementEvent } from './lib/learnAdaptiveEvents'
@@ -315,7 +316,19 @@ function storedFeedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProj
 function feedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
     const legacy = legacyFeedback(attempt)
-    return projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: legacy.misconceptionTags })
+    const allowed = new Set<string>(ADAPTIVE_MISCONCEPTION_TAGS)
+    const allowedTags = legacy.misconceptionTags.filter(
+      (tag): tag is AdaptiveMisconceptionTag => typeof tag === 'string' && allowed.has(tag),
+    )
+    return {
+      templateVersion: ADAPTIVE_FEEDBACK_TEMPLATE_VERSION,
+      taxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
+      criterionResults: [],
+      misconceptionTags: allowedTags,
+      misconceptionFeedback: allowedTags.map(
+        tag => projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: [tag] }).misconceptionFeedback[0]!,
+      ),
+    }
   }
   let tags: unknown = []
   try {
