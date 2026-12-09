@@ -168,24 +168,10 @@ export const getUserDataPage = pilotQuery({
       return { ...page, page: page.page.map(projectPhaseGReservationForOwnerExport) }
     }
     if (args.collection === 'phaseGFolderlessVoids') {
-      const userRow = await ctx.db
-        .query('users')
-        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
-        .unique()
-      if (userRow?.hasPhaseGFolderlessRecords !== true) {
-        return { page: [], isDone: true, continueCursor: '' }
-      }
       const page = await ordinaryPage('phaseGFolderlessVoids')
       return { ...page, page: page.page.map(projectFolderlessVoidForOwnerExport) }
     }
     if (args.collection === 'phaseGFolderlessSources') {
-      const userRow = await ctx.db
-        .query('users')
-        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
-        .unique()
-      if (userRow?.hasPhaseGFolderlessRecords !== true) {
-        return { page: [], isDone: true, continueCursor: '' }
-      }
       const page = await ordinaryPage('phaseGFolderlessSources')
       return { ...page, page: await Promise.all(page.page.map(projectFolderlessSourceForOwnerExport)) }
     }

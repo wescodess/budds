@@ -88,11 +88,15 @@ async function assertOrdinaryEmptyKbAccess(ctx: QueryCtx | MutationCtx, tokenIde
 }
 
 async function resolvePublicSourceId(source: Doc<'phaseGFolderlessSources'>): Promise<string> {
-  if (source.publicSourceId && PUBLIC_SOURCE_ID_PATTERN.test(source.publicSourceId)) {
+  if (typeof source.publicSourceId === 'string' && PUBLIC_SOURCE_ID_PATTERN.test(source.publicSourceId)) {
     return source.publicSourceId
   }
-  const canonical = canonicalizeDiscoveryUrl(source.canonicalUrl ?? source.publicLocator) ?? source.publicLocator
-  return await computeOpaquePublicSourceId(canonical, source.verifiedContentHash)
+  const rawLocator = typeof source.canonicalUrl === 'string'
+    ? source.canonicalUrl
+    : (typeof source.publicLocator === 'string' ? source.publicLocator : '')
+  const canonical = canonicalizeDiscoveryUrl(rawLocator) ?? rawLocator
+  const contentHash = typeof source.verifiedContentHash === 'string' ? source.verifiedContentHash : ''
+  return await computeOpaquePublicSourceId(canonical, contentHash)
 }
 
 /**
@@ -110,8 +114,12 @@ export function projectFolderlessVoidForOwnerExport(row: Doc<'phaseGFolderlessVo
     stage: row.stage,
     status: row.status,
     intentRevision: row.intentRevision ?? 1,
-    ...(row.exploratoryReflection !== undefined ? { exploratoryReflection: row.exploratoryReflection } : {}),
-    ...(row.reflectionUpdatedAt !== undefined ? { reflectionUpdatedAt: row.reflectionUpdatedAt } : {}),
+    ...(row.exploratoryReflection !== undefined && row.exploratoryReflection !== null
+      ? { exploratoryReflection: row.exploratoryReflection }
+      : {}),
+    ...(row.reflectionUpdatedAt !== undefined && row.reflectionUpdatedAt !== null
+      ? { reflectionUpdatedAt: row.reflectionUpdatedAt }
+      : {}),
     revision: row.revision,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -138,9 +146,13 @@ export async function projectFolderlessSourceForOwnerExport(row: Doc<'phaseGFold
     rightsStatus: row.rightsStatus,
     ...(row.rightsProvenance ? { rightsProvenance: row.rightsProvenance } : {}),
     verifiedContentType: row.verifiedContentType,
-    ...(withdrawn ? {} : { verifiedExcerpt: row.verifiedExcerpt }),
-    hasEntailmentVerifiedT0Block: withdrawn ? false : row.hasEntailmentVerifiedT0Block,
-    ...(row.promotedAt !== undefined && !withdrawn ? { promotedAt: row.promotedAt } : {}),
+    ...(withdrawn || row.verifiedExcerpt === undefined || row.verifiedExcerpt === null
+      ? {}
+      : { verifiedExcerpt: row.verifiedExcerpt }),
+    hasEntailmentVerifiedT0Block: withdrawn ? false : Boolean(row.hasEntailmentVerifiedT0Block),
+    ...(row.promotedAt !== undefined && row.promotedAt !== null && !withdrawn
+      ? { promotedAt: row.promotedAt }
+      : {}),
     revision: row.revision,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
