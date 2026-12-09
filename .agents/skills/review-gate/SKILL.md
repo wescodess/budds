@@ -1,6 +1,6 @@
 ---
 name: review-gate
-description: Run before an implementation PR is ready or merged. Require independent Gemini 4 Neon reviews to high confidence, then up to two Opus reviews, with verified fixes and a ledger tied to the final head.
+description: Run before an implementation PR is ready or merged. Require independent Astra 6.2 Stage A reviews to high confidence, then cross-family Stage B sign-off (Gemini 4 Neon, or Opus 5.5 when available), with verified fixes and a ledger tied to the final head.
 ---
 
 # Review gate
@@ -11,11 +11,13 @@ The orchestrator runs this gate on a committed merge unit or PR, verifies findin
 
 Use a new `delegate_task` with fresh context for every review and re-check; never resume a previous reviewer. Call `orchestrator_capabilities` once before the first delegation. If a required model is unavailable for any reason other than Gemini 4 Neon quota exhaustion, report the blocker instead of substituting.
 
-- Gemini 4 Neon: provider `antigravity`, model `gemini-4-neon`, `target.options.thought_level: high` for reviews. Choose the thought level the fix needs for Neon fixers.
-- Opus 5.5: provider `claudeAgent`, model `claude-opus-5-5`, `target.options.effort` chosen for risk or fix complexity.
-- Concurrency pacing and quota fallback: keep at most `5` active Gemini 4 Neon runs across all hosts (`<= 3` on the primary host, plus up to `2` light/review tasks or `1` RAM-heavy task such as `vue-tsc`, `nuxt build`, `pnpm install`, or `gate.mjs check` on a secondary 8 GB host). For **Neon quota exhaustion only**, step down the owner-approved 3-tier ladder — `antigravity` / `gemini-4-neon` -> `antigravity` / `claude-opus-5-5` (`target.options.thought_level: high` for reviews) -> `claudeAgent` / `claude-opus-5-5` (`target.options.effort: high` for reviews) — and switch back once Neon quota resets. Record every fallback run in the ledger. Stage B reviews and all UI/UX work stay on Opus 5.5 (`claudeAgent`, `claude-opus-5-5`); for Stage B step 3's re-check of Opus-authored fixes, wait for Neon quota to reset or escalate rather than having Opus re-check its own Stage B fixes.
+- **Stage A reviewer (primary deep review & remediation loops):** Astra 6.2 (`codex`, model `gpt-6.2-astra`, `target.options.reasoningEffort: "high"` for iterative fix checks and narrow delta re-checks; `"ultra"` for initial PR full audits and high-risk `#642` / security / schema PRs).
+- **Stage B reviewer (independent cross-family final sign-off):** Gemini 4 Neon (`antigravity`, model `gemini-4-neon`, `target.options.thought_level: "high"` standard; `"xhigh"` on release-blocking, UI-a11y, or schema gates), returning Stage B to Opus 5.5 (`claudeAgent`, model `claude-opus-5-5`, `target.options.effort` chosen for risk) once Claude billing is active.
+- **Fixers:** Non-UI fixes run on Gemini 4 Neon (`antigravity`, `gemini-4-neon`, thought level chosen for complexity). All UI/UX work, including UI fixes at either stage, runs on Opus 5.5 (`claudeAgent`, `claude-opus-5-5`) unless the owner explicitly authorizes a temporary override in the current directive.
+- **Retired / manual fallback reviewers:** `gpt-6.1-sol` is retired (dominated in the [2026-12-09 4-way benchmark](../../../docs/research/review-gate-4way-benchmark-2026-12-09.md)). Keep `gpt-6.2-sol` (`codex`) strictly as a manual fallback if `gpt-6.2-astra` is rate-limited (never primary automated Stage A due to OpenAI Daybreak filter aborts on security/privacy reviews).
+- **Concurrency pacing and quota fallback:** Keep at most `5` active Gemini 4 Neon runs across all hosts (`<= 3` on the primary host, plus up to `2` light/review tasks or `1` RAM-heavy task such as `vue-tsc`, `nuxt build`, `pnpm install`, or `gate.mjs check` on a secondary 8 GB host). For **Neon quota exhaustion only**, step down the owner-approved 3-tier ladder — `antigravity` / `gemini-4-neon` -> `antigravity` / `claude-opus-5-5` (`target.options.thought_level: high`) -> `claudeAgent` / `claude-opus-5-5` (`target.options.effort: high`) — and return to Neon once quota resets. Record every fallback run in the ledger. Never allow a fixer model family to hold sole uncorroborated sign-off on its own Stage B fix; verify Stage B fixes with a fresh cross-family re-check (`codex` / `gpt-6.2-astra` at `high`) whenever the Stage B reviewer shares a model family with the fixer or on Stage B step 3.
 
-All UI/UX work, including fixes in UI code at either stage, goes to Opus 5.5 under [ui-design-gate](../ui-design-gate/SKILL.md). Reviewers stay as specified below; only fixers change. UI fixers read the approved inputs in `docs/design/<slug>/`; material design changes return through that gate.
+All UI/UX work, including fixes in UI code at either stage, goes to Opus 5.5 under [ui-design-gate](../ui-design-gate/SKILL.md) unless the owner explicitly authorizes a temporary override in the current directive. Reviewers stay as specified below; only fixers change. UI fixers read the approved inputs in `docs/design/<slug>/`; material design changes return through that gate.
 
 Pin the comparison base and current head SHA. Give each reviewer the ticket or spec, the diff to that head, relevant standards and design records, an explicit threat model (for example, honest repo code versus adversarial untrusted input, so reviewers target real defects instead of contrived obfuscation), their lens, and already-dismissed findings with reasons. Review the pinned snapshot; discard a round if its head changes while it runs.
 
@@ -50,7 +52,7 @@ Classify every finding as **merge-blocking** if it breaches this bar or **activa
 
 Close every issue that blocks activation, satisfy the existing activation holds, and pass the full gate on the integrated feature at the activation commit. Run Stage A to two clean rounds under the full Stage A bar, then Stage B on the full change. For Learn measurement, the holds include reviewing the documented viewer residuals before granting report access outside the core team. Enabling flags in production remains a human owner decision.
 
-Record the activation ledger on the activation issue. Enable the gated activation commit or a candidate whose complete tree delta has been confirmed behaviour-preserving. For a candidate, require a fresh Gemini 4 Neon high re-check of `git diff <gated-activation-sha> <candidate-sha>`, including changes inherited from any new base. Use `git range-diff` as supporting evidence for the patch series. Require passing checks at the candidate and record the re-check and checks in the activation ledger. If the complete delta cannot be confirmed behaviour-preserving, run the full gate at the new activation commit.
+Record the activation ledger on the activation issue. Enable the gated activation commit or a candidate whose complete tree delta has been confirmed behaviour-preserving. For a candidate, require a fresh Stage A (`gpt-6.2-astra`, `high`) re-check of `git diff <gated-activation-sha> <candidate-sha>`, including changes inherited from any new base. Use `git range-diff` as supporting evidence for the patch series. Require passing checks at the candidate and record the re-check and checks in the activation ledger. If the complete delta cannot be confirmed behaviour-preserving, run the full gate at the new activation commit.
 
 ## Review mechanics for all work
 
@@ -65,9 +67,9 @@ Record the activation ledger on the activation issue. Enable the gated activatio
 - Apply the standing orchestration practice from 2026-12-02 alongside the review workflow. Agents stop only processes they started, by PID. Pattern-based kills are prohibited.
 - Write briefs in neutral product-correctness terms so reviewers can complete them. Use the [Stage A review brief template](../../../docs/agents/review-brief-template.md) and point Learn reviewers to the [numbered standards](../../../docs/agents/learn-standards.md).
 
-## Stage A: Neon loop
+## Stage A: Astra 6.2 loop
 
-Run sequential, independent Gemini 4 Neon high reviews against the current head, subject to the parallel and tiered delta rules above. Rotate a different lens each round, choosing the next by risk:
+Run independent Astra 6.2 (`codex`, `gpt-6.2-astra`) reviews against the current head (`reasoningEffort: "ultra"` for Round 1 full audits and high-risk `#642` / security / schema PRs; `"high"` for iterative fix checks and narrow delta re-checks), subject to the parallel and tiered delta rules above. Rotate a different lens each round, choosing the next by risk:
 
 - Operational wiring, ordinary repo PRs / fresh checkouts, and post-merge `dev` impact (required in Round 1b, or Round 1 when sequential).
 - Correctness and spec fit: use the **Standards** and **Spec** axes in [/code-review](../code-review/SKILL.md).
@@ -77,19 +79,19 @@ Run sequential, independent Gemini 4 Neon high reviews against the current head,
 - Integration and regressions.
 - For UI, accessibility and fidelity to the approved design in `docs/design/<slug>/`.
 
-Fix confirmed findings with Gemini 4 Neon (or the approved quota fallback ladder when Neon quota is exhausted), except UI fixes use Opus 5.5. Then review the new head with a fresh reviewer. Keep low-risk rounds small; do not require every lens when the stop rule is already met.
+Fix confirmed findings with Gemini 4 Neon (or the approved quota fallback ladder when Neon quota is exhausted), except UI fixes use Opus 5.5 unless an owner override applies. Then review the new head with a fresh reviewer. Keep low-risk rounds small; do not require every lens when the stop rule is already met.
 
 **For the full gate, high confidence requires two consecutive fresh rounds with no confirmed finding of medium severity or higher, at the same head SHA (or an eligible single focused delta re-check under the tiered delta rule above, which never bypasses two clean Stage A rounds), and passing repository checks at that head.** Require CI coverage of `pnpm verify` plus relevant feature gates such as `pnpm verify:learn-v2-beta`. A failed, blocked, or unrun required check cannot pass. Any new commit resets the clean-round count; never carry it to another SHA.
 
 After **8 Stage A rounds** without high confidence, stop and escalate to the human dev. Fixes and head changes do not reset that budget. If the same confirmed finding returns after **two fix attempts** at any stage, stop and escalate. Never quietly pass a non-converging loop.
 
-## Stage B: Opus reviews
+## Stage B: Independent cross-family sign-off
 
-Start only after Stage A passes. Run a fresh Opus 5.5 review of the full change, including what the Neon loop may have missed. Use effort appropriate to risk. Allow **at most two Opus review rounds**:
+Start only after Stage A passes. Run a fresh cross-family Stage B review of the full change — `antigravity` / `gemini-4-neon` (`thought_level: "high"` standard; `"xhigh"` on release-blocking, UI-a11y, or schema gates), returning to `claudeAgent` / `claude-opus-5-5` once Claude billing is active — covering what the Stage A loop may have missed. Allow **at most two Stage B review rounds**:
 
 1. If the first review has no confirmed issue, finish; do not run a second just to use it.
-2. If it finds a confirmed issue, fix with Gemini 4 Neon at the thought level the fix needs (Opus 5.5 for UI). Commit the fixes and confirm required checks pass at that head. Then run the second fresh Opus review against the full updated change.
-3. If the second review has no confirmed issue, finish. Otherwise, fix its confirmed issues with Opus 5.5 at appropriate effort, commit, and confirm required checks pass. Run **one fresh Gemini 4 Neon high re-check limited to those fixes**, using a reviewer separate from the fixer. If it confirms a real problem, stop and escalate to the human dev. There is no third Opus review.
+2. If it finds a confirmed issue, fix with Gemini 4 Neon at the thought level the fix needs (Opus 5.5 for UI unless an owner override applies). Commit the fixes and confirm required checks pass at that head. Then run the second fresh Stage B review against the full updated change (and when the Stage B reviewer shares a model family with the fixer, pair it with a fresh cross-family delta re-check on `codex` / `gpt-6.2-astra` at `high`).
+3. If the second review has no confirmed issue (and any required cross-family check is clean), finish. Otherwise, fix its confirmed issues, commit, and confirm required checks pass. Run **one fresh cross-family re-check limited to those fixes** (`codex` / `gpt-6.2-astra` at `high`), using a reviewer separate from the fixer. If it confirms a real problem, stop and escalate to the human dev. There is no third Stage B review.
 
 These Stage B fixes follow the sequence above. Unrelated head changes during either stage require restarting Stage A. Any unresolved high-severity issue blocks completion and goes to the human dev; never merge on that state.
 
@@ -97,4 +99,4 @@ These Stage B fixes follow the sequence above. Unrelated head changes during eit
 
 Before merging, record the ledger in the PR description or a comment. For **every round**, include provider and model (including any fallback tier used), effort or thought level, lens (or tiered delta re-check scope), reviewed head SHA, findings raised, dismissals with reasons, fixes with commit SHAs, and check results. Record the final required check status and head SHA, including after Stage B fixes and its final re-check when used.
 
-The gate passes only when its required reviews and checks have passed and the ledger's final head SHA equals the current PR head. Check that equality before merging. A later head change voids the pass. A `dev` sync merge, rebase, or conflict resolution that `git range-diff` shows changes no PR behaviour follows the single-reviewer delta re-check path (one fresh Gemini 4 Neon high re-check of the delta and passing checks at the new head, recorded in a new ledger segment) rather than restarting full Stage A. Any other change restarts Stage A at the new head against the original comparison base, then Stage B. Report blocked or escalated states explicitly.
+The gate passes only when its required reviews and checks have passed and the ledger's final head SHA equals the current PR head. Check that equality before merging. A later head change voids the pass. A `dev` sync merge, rebase, or conflict resolution that `git range-diff` shows changes no PR behaviour follows the single-reviewer delta re-check path (one fresh Astra 6.2 `high` re-check of the delta and passing checks at the new head, recorded in a new ledger segment) rather than restarting full Stage A. Any other change restarts Stage A at the new head against the original comparison base, then Stage B. Report blocked or escalated states explicitly.

@@ -29,7 +29,7 @@ Google OAuth redirect URI must point to `${CONVEX_SITE_URL}/api/auth/callback/go
 
 ## Agent skills
 
-Before an implementation PR is ready or merged, have the orchestrator run [review-gate](.agents/skills/review-gate/SKILL.md) and record its review ledger at the final PR head. Follow its model routing, stop rules, and escalation requirements.
+Before an implementation PR is ready or merged, have the orchestrator run [review-gate](.agents/skills/review-gate/SKILL.md) (Stage A on `codex`/`gpt-6.2-astra`, cross-family Stage B on `antigravity`/`gemini-4-neon` returning to `claudeAgent`/`claude-opus-5-5` when billing is active) and record its review ledger at the final PR head. Follow its model routing, stop rules, and escalation requirements.
 
 ### UI design and routing
 
