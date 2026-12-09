@@ -6315,6 +6315,9 @@ export const retrySessionContentGeneration = mutation({
                 verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
                 providerModel,
                 teachingEpochPin: priorBrief.teachingEpochPin,
+                skipModelContext: priorBrief.modelContextDigest === undefined,
+                pinnedModelContextOverflow: priorBrief.modelContextDigest === undefined
+                  && priorBrief.modelContextReasonCode === "byte_budget_overflow",
                 now: priorBrief.createdAt,
               })
             : null;
@@ -6322,6 +6325,7 @@ export const retrySessionContentGeneration = mutation({
             depFreshness.status === "current"
             && precheckAssembled?.status === "assembled"
             && canonicalLearnerBriefDigest(precheckAssembled.built.brief) === priorBrief.briefDigest
+            && precheckAssembled.snapshotInput.modelContextDigest === priorBrief.modelContextDigest
             && precheckAssembled.snapshotInput.catalogRevision === priorBrief.catalogRevision
             && precheckAssembled.snapshotInput.commandIntentDigest === priorBrief.commandIntentDigest,
           );
@@ -6427,11 +6431,15 @@ export const retrySessionContentGeneration = mutation({
           verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
           providerModel,
           teachingEpochPin: reuseBriefSnapshot.teachingEpochPin,
+          skipModelContext: reuseBriefSnapshot.modelContextDigest === undefined,
+          pinnedModelContextOverflow: reuseBriefSnapshot.modelContextDigest === undefined
+            && reuseBriefSnapshot.modelContextReasonCode === "byte_budget_overflow",
           now: reuseBriefSnapshot.createdAt,
         });
         if (
           postRetryAssembled.status !== "assembled"
           || canonicalLearnerBriefDigest(postRetryAssembled.built.brief) !== reuseBriefSnapshot.briefDigest
+          || postRetryAssembled.snapshotInput.modelContextDigest !== reuseBriefSnapshot.modelContextDigest
         ) {
           throw new LearnSessionContentInputError("stale_brief_input");
         }
@@ -7649,6 +7657,9 @@ export async function retrySessionContentGenerationInTx(
               verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
               providerModel,
               teachingEpochPin: priorBrief.teachingEpochPin,
+              skipModelContext: priorBrief.modelContextDigest === undefined,
+              pinnedModelContextOverflow: priorBrief.modelContextDigest === undefined
+                && priorBrief.modelContextReasonCode === "byte_budget_overflow",
               now: priorBrief.createdAt,
             })
           : null;
@@ -7656,6 +7667,7 @@ export async function retrySessionContentGenerationInTx(
           depFreshness.status === "current"
           && precheckAssembled?.status === "assembled"
           && canonicalLearnerBriefDigest(precheckAssembled.built.brief) === priorBrief.briefDigest
+          && precheckAssembled.snapshotInput.modelContextDigest === priorBrief.modelContextDigest
           && precheckAssembled.snapshotInput.catalogRevision === priorBrief.catalogRevision
           && precheckAssembled.snapshotInput.commandIntentDigest === priorBrief.commandIntentDigest,
         );
@@ -7756,11 +7768,15 @@ export async function retrySessionContentGenerationInTx(
         verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
         providerModel,
         teachingEpochPin: reuseBriefSnapshot.teachingEpochPin,
+        skipModelContext: reuseBriefSnapshot.modelContextDigest === undefined,
+        pinnedModelContextOverflow: reuseBriefSnapshot.modelContextDigest === undefined
+          && reuseBriefSnapshot.modelContextReasonCode === "byte_budget_overflow",
         now: reuseBriefSnapshot.createdAt,
       });
       if (
         postRetryAssembled.status !== "assembled"
         || canonicalLearnerBriefDigest(postRetryAssembled.built.brief) !== reuseBriefSnapshot.briefDigest
+        || postRetryAssembled.snapshotInput.modelContextDigest !== reuseBriefSnapshot.modelContextDigest
       ) {
         throw new LearnSessionContentInputError("stale_brief_input");
       }

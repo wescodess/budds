@@ -38,6 +38,8 @@ import {
   disputeConceptMappingInTx,
 } from './lib/learnConceptIdentity'
 import { buildFrozenGenerationRequest } from './lib/learnV2GenerationPayload'
+import { retrySessionContentGenerationInTx } from './learnV2SessionContent'
+import type { VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
 import {
   assembleLearnerBriefForOwner,
   assertLearnerBriefCurrent,
@@ -2159,5 +2161,139 @@ describe('Phase E11: Learner Brief Model Context (`learn-v2.learner-brief-model-
     if (staleAfterMappingOverflow.status === 'stale') {
       expect(staleAfterMappingOverflow.reasonCodes).toContain('concept_mapping_changed')
     }
+  })
+
+  test('[Round 2 P2 & P3] retry_same_frozen_input reconstructs overflow-shed priorBrief cleanly and guard matches punctuation-wrapped interests', async () => {
+    // 1. P3: Punctuation-bounded interests wrapped in quotes, backticks, parens, and slashes MUST match cleanly!
+    for (const leakedPrompt of [
+      'Implement this algorithm in `C++` for performance.',
+      'Explain how "C++" manages vectors.',
+      'Compare C++/Rust memory layouts.',
+      'Build a service using (.NET) libraries.',
+    ]) {
+      expect(() =>
+        assertNoModelContextOrInterestsInRestrictedPayload(
+          'assessment_scoring',
+          { challenge: leakedPrompt },
+          ['C++', '.NET'],
+        ),
+      ).toThrow(/forbidden/u)
+    }
+    // Non-matching unrelated text remains clean.
+    expect(() =>
+      assertNoModelContextOrInterestsInRestrictedPayload(
+        'assessment_scoring',
+        { challenge: 'Compute the orthogonal projection of vector u onto v.' },
+        ['C++', '.NET'],
+      ),
+    ).not.toThrow()
+
+    // 2. P2: `retry_same_frozen_input` through `retrySessionContentGenerationInTx` when `priorBrief`
+    //    was frozen with `modelContextDigest === undefined` and `modelContextReasonCode === 'byte_budget_overflow'`.
+    const t = convexTest(schema, modules)
+    const env = await t.run(ctx => seedPhaseEBriefEnvironment(ctx, { withReadyProjection: true, withSupportSignals: true }))
+
+    testFlags.learnerModel = true
+    testFlags.conceptIdentity = true
+    testFlags.learnerBriefModelContext = true
+    testFlags.phaseDAdmission = true
+    testFlags.phaseEAdmission = true
+
+    const providerModel = 'openai/gpt-4.1-mini'
+    const frozenOverflow = await t.run(ctx =>
+      freezeAssembledLearnerBriefForOwner(ctx, env.userId, {
+        learningVoidId: env.learningVoidId,
+        blueprintRevisionId: env.blueprintRevisionId,
+        studyPlanRevisionId: env.studyPlanRevisionId,
+        studySessionId: env.studySessionId,
+        purpose: 'continuing_lesson',
+        followUpReason: 'continuation',
+        asOfUtcMs: NOW,
+        generatorVersion: 'learn-v2.session-generator.v2',
+        schemaVersion: 'learn-v2.session-content.v2',
+        promptVersion: 'learn-v2.session-prompt.v2',
+        verifierVersion: 'learn-v2.prose-coverage.v1',
+        providerModel,
+        teachingEpochPin: env.epochRef,
+        maxModelContextUtf8Bytes: 80,
+        now: NOW,
+      }),
+    )
+    expect(frozenOverflow.status).toBe('frozen')
+    if (frozenOverflow.status !== 'frozen') return
+
+    const priorSnap = (await t.run(ctx => ctx.db.get(frozenOverflow.briefSnapshotId)))!
+    expect(priorSnap.modelContextDigest).toBeUndefined()
+    expect(priorSnap.modelContextReasonCode).toBe('byte_budget_overflow')
+
+    // Put the session into retryable `generation_failed` state with a pre-dispatch `failed` Phase D job
+    // linked to `frozenOverflow.briefSnapshotId` (triggers `policyDecision.action === 'retry_same_frozen_input'`).
+    const priorJobId = await t.run(async (ctx) => {
+      const jobId = await ctx.db.insert('learnJobs', {
+        userId: env.userId,
+        learningVoidId: env.learningVoidId,
+        blueprintRevisionId: env.blueprintRevisionId,
+        studyPlanRevisionId: env.studyPlanRevisionId,
+        studySessionId: env.studySessionId,
+        type: 'session_content_generation',
+        status: 'failed',
+        revision: 2,
+        attempts: 1,
+        idempotencyKey: 'retry-overflow-prior-job-1',
+        providerModel,
+        briefSnapshotId: frozenOverflow.briefSnapshotId,
+        commandIntentDigest: priorSnap.commandIntentDigest,
+        inputDigest: priorSnap.executionInputDigest,
+        requestFingerprint: priorSnap.executionInputDigest,
+        reconciliationState: 'not_required',
+        terminalReason: 'provider_unavailable',
+        dispatchSupportingSourceSnapshotIds: [env.sourceSnapshotId],
+        teachingExecutionRef: env.epochRef,
+        createdAt: NOW,
+        updatedAt: NOW + 100,
+      })
+      await ctx.db.patch(frozenOverflow.briefSnapshotId, { generationJobId: jobId })
+      await ctx.db.patch(env.studySessionId, {
+        status: 'generation_failed',
+        revision: 2,
+        activeBriefSnapshotId: frozenOverflow.briefSnapshotId,
+      })
+      return jobId
+    })
+
+    const versionedGuard: VersionedTeachingTxGuard = {
+      resolveContinue: () => ({ allowed: true, patch: { teachingExecutionRef: env.epochRef } }),
+      hasPilotScope: () => false,
+    }
+
+    const retryRes = await t.run(ctx =>
+      retrySessionContentGenerationInTx(
+        ctx,
+        {
+          studySessionId: env.studySessionId,
+          expectedSessionRevision: 2,
+          idempotencyKey: 'retry-same-frozen-overflow-1',
+        },
+        env.userId,
+        versionedGuard,
+      ),
+    )
+    expect(retryRes).not.toBeNull()
+    if (!retryRes) return
+    expect(retryRes.status).toBe('pending')
+
+    // Confirm the frozen overflow-shed Brief snapshot was REUSED cleanly (re-pointed to the new retry job)
+    // rather than rejected with `stale_brief_input`!
+    const afterRetry = await t.run(async (ctx) => ({
+      brief: (await ctx.db.get(frozenOverflow.briefSnapshotId))!,
+      newJob: (await ctx.db.get(retryRes.jobId))!,
+      priorJob: (await ctx.db.get(priorJobId))!,
+    }))
+    expect(afterRetry.brief.status).toBe('frozen')
+    expect(afterRetry.brief.generationJobId).toBe(retryRes.jobId)
+    expect(afterRetry.brief.modelContextDigest).toBeUndefined()
+    expect(afterRetry.brief.modelContextReasonCode).toBe('byte_budget_overflow')
+    expect(afterRetry.newJob.briefSnapshotId).toBe(frozenOverflow.briefSnapshotId)
+    expect(afterRetry.priorJob._id).toBe(priorJobId)
   })
 })

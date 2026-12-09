@@ -2490,8 +2490,12 @@ function buildBoundedInterestRegex(interest: string): RegExp | null {
   const normalized = interest.trim().replace(/\s+/gu, ' ')
   if (!normalized) return null
   const escaped = escapeRegexLiteral(normalized).replace(/\s+/gu, '\\s+')
-  const prefix = /^[\p{L}\p{N}_]/u.test(normalized) ? '(?:^|[^\\p{L}\\p{N}_])' : '(?:^|\\s)'
-  const suffix = /[\p{L}\p{N}_]$/u.test(normalized) ? '(?:$|[^\\p{L}\\p{N}_])' : '(?:$|\\s|[,.;:!?)\\]])'
+  const prefix = /^[\p{L}\p{N}_]/u.test(normalized)
+    ? '(?:^|[^\\p{L}\\p{N}_])'
+    : '(?:^|[\\s"\'`(\\[{/\\\\<,;:=])'
+  const suffix = /[\p{L}\p{N}_]$/u.test(normalized)
+    ? '(?:$|[^\\p{L}\\p{N}_])'
+    : '(?:$|[\\s"\'`)\\]}/\\\\>,.;:!?])'
   return new RegExp(`${prefix}${escaped}${suffix}`, 'iu')
 }
 
