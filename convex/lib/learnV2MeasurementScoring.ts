@@ -17,7 +17,18 @@ import { privacyDigest } from './learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { learnAssessmentPinsSchema, learnScoringExecutionReceiptSchema, type LearnScoringExecutionReceipt } from '../../shared/learn-v2-measurement'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
-import { createLearnMasteryScorerService, parseMasteryScoringResponseV2, scorerCanonicalJson, type LearnScoringExecutionResult } from '../../server/utils/learn-v2-mastery-scorer'
+import { createLearnMasteryScorerService, parseMasteryScoringResponseV2, scorerCanonicalJson, type LearnScoringExecutionResult, type PreparedLearnScoringExecution } from '../../server/utils/learn-v2-mastery-scorer'
+import {
+  OPEN_WEIGHT_R5_SCORER_EPOCH,
+  OPEN_WEIGHT_R5_SCORER_VERSION,
+  createOpenWeightR5SealedScorerService,
+  isOpenWeightR5ScorerEnabled,
+  resolveCertifiedOpenWeightR5Pair,
+  sealOpenWeightR5ScorerConfiguration,
+  type OpenWeightR5SealedExecutionResult,
+  type PreparedOpenWeightR5ScoringExecution,
+} from '../../server/utils/learn-open-weight-scorer'
+import { LEARN_MODEL_ROUTING_VERSION } from '../../shared/learn-model-routing'
 import { LEARN_V2_PUBLIC_API_VERSION, type LearnV2SubmissionScore } from './learnV2PublicContract'
 import type { requireOwnedSubmission } from './learnV2PublicAccess'
 import { resolveStoredMeasurementWork } from './learnV2StoredWork'
@@ -95,13 +106,28 @@ export async function requireSavedLearnScoringInput(
     const canvas = response.contextPins.canvas
     const thread = await ctx.db.get(canvas.threadId)
     const activity = await ctx.db.get(canvas.activityId)
+    const isR5SealedBinding = response.scoringBinding.kind === 'model'
+      && response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION
+    const r5Pair = isR5SealedBinding ? resolveCertifiedOpenWeightR5Pair() : null
+    const learnerHash = await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId])
+    const now = Date.now()
+    const modelsToAuthorize = isR5SealedBinding
+      ? (r5Pair
+          ? [r5Pair.primaryModel, r5Pair.guardModel, ...(r5Pair.tieBreakerModel ? [r5Pair.tieBreakerModel] : [])]
+          : null)
+      : [response.scoringBinding.kind === 'model' ? response.scoringBinding.requestedModel : '']
     if (!thread || !activity || thread.currentActivityId !== activity._id
       || !matchesLearnCanvasThreadRevision(thread, canvas) && !matchesEndedSealedCanvasThread(opportunity, thread, response)
       || activity.planRevision !== canvas.activityRevision || ['ended', 'replaced', 'blocked'].includes(activity.status)
       || process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST !== canvas.pilotConfigurationVersion
-      || !adaptiveV2PilotDecision(canvas.pilotConfigurationVersion, { model: response.scoringBinding.kind === 'model' ? response.scoringBinding.requestedModel : '',
-        now: Date.now(), activityContractVersion: activity.contractVersion, evaluationContractVersion: activity.evaluationContract.version,
-        learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]) }).allowed) throw new LearnScoringInputError('Adaptive scoring admission unavailable')
+      || !modelsToAuthorize
+      || modelsToAuthorize.some(model => !adaptiveV2PilotDecision(canvas.pilotConfigurationVersion, {
+        model,
+        now,
+        activityContractVersion: activity.contractVersion,
+        evaluationContractVersion: activity.evaluationContract.version,
+        learnerHash,
+      }).allowed)) throw new LearnScoringInputError('Adaptive scoring admission unavailable')
   }
   return { response, opportunity, job, payload: state.work.body.payload, scoringSpec, scoringInput, rubricSnapshot, calibrationSnapshot, teachingRef }
 }
@@ -127,30 +153,84 @@ export async function readSavedLearnScoringState(
         pilotAllows: !hasStoredPilotScope(attempt),
       })
     }
+    const passed = attempt.serverScorePercent! >= 80 && attempt.allEssentialCriteriaMet !== false
     return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'scored', submissionId,
       result: learnSafeAssessmentResultSchema.parse({ attemptId: attempt._id, scorePercent: attempt.serverScorePercent, thresholdPercent: 80,
         scoreCommittedAt: attempt.scoreCommittedAt, feedbackCodes: [response.validitySnapshot.status !== 'valid' || response.currentEligibility !== 'eligible' ? 'excluded_result'
-          : response.assistanceSnapshot.state === 'assisted' ? 'assisted_result' : attempt.serverScorePercent! >= 80 ? 'pass' : 'needs_review'] }) }
+          : response.assistanceSnapshot.state === 'assisted' ? 'assisted_result' : passed ? 'pass' : 'needs_review'] }) }
   }
   const status = ['retryable_failure', 'reconciliation_required', 'invalid'].includes(opportunity.phase)
     ? opportunity.phase as 'retryable_failure' | 'reconciliation_required' | 'invalid' : 'scoring_pending'
   return { version: LEARN_V2_PUBLIC_API_VERSION, status, submissionId, reasonCodes: opportunity.reasonCode ? [opportunity.reasonCode] : [] }
 }
 
-export async function prepareSavedLearnModelScoring(input: SavedLearnScoringInput, receipt: Pick<LearnScoringExecutionReceipt, 'dispatchedAt' | 'dispatchOrdinal' | 'leaseIdentityHash'>) {
+export type PreparedSavedLearnModelScoring = PreparedLearnScoringExecution | PreparedOpenWeightR5ScoringExecution
+
+export interface SavedLearnModelScorerService {
+  dispatch: (prepared: PreparedSavedLearnModelScoring) => Promise<LearnScoringExecutionResult>
+  isConsumable: (prepared: PreparedSavedLearnModelScoring, result: LearnScoringExecutionResult) => Promise<boolean>
+}
+
+export async function prepareSavedLearnModelScoring(
+  input: SavedLearnScoringInput,
+  receipt: Pick<LearnScoringExecutionReceipt, 'dispatchedAt' | 'dispatchOrdinal' | 'leaseIdentityHash'>,
+): Promise<{ service: SavedLearnModelScorerService, prepared: PreparedSavedLearnModelScoring }> {
   const binding = input.response.scoringBinding
   if (binding.kind !== 'model') throw new LearnScoringInputError('Learn model binding required')
+  const calibration = input.calibrationSnapshot ? JSON.parse(input.calibrationSnapshot) as { objective: { title: string, capability?: string, assessmentContract?: unknown }, evidence: Array<{ alias: string, excerpt?: string, locator: string }> } : null
+  if (binding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
+    if (!isOpenWeightR5ScorerEnabled()) throw new LearnScoringInputError('Learn bound scorer configuration unavailable')
+    if (calibration) throw new LearnScoringInputError('Calibration scorer configuration required')
+    const sealed = await sealOpenWeightR5ScorerConfiguration()
+    if (!sealed || scorerCanonicalJson(sealed.binding) !== scorerCanonicalJson(binding)) {
+      throw new LearnScoringInputError('Learn bound scorer configuration unavailable')
+    }
+    const payloadBuilder = input.scoringSpec?.kind === 'bounded_rubric'
+      ? (scoringInput: typeof input.scoringInput) => JSON.stringify({
+          rubric: scoringInput.rubric,
+          challenge: scoringInput.challenge,
+          declaredStimulus: scoringInput.declaredStimulus,
+          evidence: scoringInput.evidence.map(({ alias, claim, excerpt }) => ({ alias, claim, excerpt })),
+          learnerResponse: scoringInput.learnerResponse,
+        })
+      : undefined
+    const r5Service = createOpenWeightR5SealedScorerService(sealed, { payloadBuilder })
+    const prepared = await r5Service.prepare({
+      saved: sealed,
+      inputAdmission: 'sealed_response',
+      scoringInput: { ...input.scoringInput, rubric: JSON.parse(input.rubricSnapshot) },
+      leaseExpiresAt: input.job.leaseExpiresAt!,
+      context: {
+        assessmentOpportunityId: input.opportunity._id,
+        submissionId: input.response._id,
+        jobId: input.job._id,
+        dispatchedAt: receipt.dispatchedAt,
+        dispatchOrdinal: receipt.dispatchOrdinal,
+        leaseIdentityHash: receipt.leaseIdentityHash,
+        responseDigest: input.response.payloadDigest,
+        assessmentPins: learnAssessmentPinsSchema.parse(input.opportunity.assessmentPins),
+      },
+    })
+    const service: SavedLearnModelScorerService = {
+      dispatch: item => r5Service.dispatch(item as PreparedOpenWeightR5ScoringExecution),
+      isConsumable: (item, result) => r5Service.isConsumable(item as PreparedOpenWeightR5ScoringExecution, result),
+    }
+    return { service, prepared }
+  }
   const { registry, saved } = await getLearnMeasurementScorer(binding)
   if (!saved || scorerCanonicalJson(saved.binding) !== scorerCanonicalJson(binding)) throw new LearnScoringInputError('Learn bound scorer configuration unavailable')
-  const calibration = input.calibrationSnapshot ? JSON.parse(input.calibrationSnapshot) as { objective: { title: string, capability?: string, assessmentContract?: unknown }, evidence: Array<{ alias: string, excerpt?: string, locator: string }> } : null
   if (calibration && binding.scorerVersion !== 'learn-v2.calibration-scorer.v1') throw new LearnScoringInputError('Calibration scorer configuration required')
   if (!calibration && !input.scoringSpec && binding.scorerVersion !== 'learn-v2.mastery-scorer.v1') throw new LearnScoringInputError('Learn application scorer configuration required')
   const protocol = calibration ? learnCalibrationScoringProtocol(calibration.objective, calibration.evidence)
     : input.scoringSpec?.kind === 'bounded_rubric' ? { ...learnMeasurementRubricScoringProtocol, parse: parseMasteryScoringResponseV2 } : undefined
-  const service = createLearnMasteryScorerService(registry, undefined, Date.now, protocol)
-  const prepared = await service.prepare({ saved, inputAdmission: 'sealed_response', scoringInput: { ...input.scoringInput, rubric: JSON.parse(input.rubricSnapshot) }, leaseExpiresAt: input.job.leaseExpiresAt!,
+  const baselineService = createLearnMasteryScorerService(registry, undefined, Date.now, protocol)
+  const prepared = await baselineService.prepare({ saved, inputAdmission: 'sealed_response', scoringInput: { ...input.scoringInput, rubric: JSON.parse(input.rubricSnapshot) }, leaseExpiresAt: input.job.leaseExpiresAt!,
     context: { assessmentOpportunityId: input.opportunity._id, submissionId: input.response._id, jobId: input.job._id,
       dispatchedAt: receipt.dispatchedAt, dispatchOrdinal: receipt.dispatchOrdinal, leaseIdentityHash: receipt.leaseIdentityHash, responseDigest: input.response.payloadDigest, assessmentPins: learnAssessmentPinsSchema.parse(input.opportunity.assessmentPins) } })
+  const service: SavedLearnModelScorerService = {
+    dispatch: item => baselineService.dispatch(item as PreparedLearnScoringExecution),
+    isConsumable: (item, result) => baselineService.isConsumable(item as PreparedLearnScoringExecution, result),
+  }
   return { service, prepared }
 }
 
@@ -240,25 +320,59 @@ export async function saveLearnScoringExecution(ctx: MutationCtx, userId: string
     || receipt.responseDigest !== response.payloadDigest || scorerCanonicalJson(receipt.scoringBinding) !== scorerCanonicalJson(response.scoringBinding)
     || scorerCanonicalJson(receipt.assessmentPins) !== scorerCanonicalJson(response.assessmentPins)
     || receipt.authoritativeAttemptId) throw new LearnScoringInputError('Learn scoring execution conflicts')
+  const isR5SealedModel = response.scoringBinding.kind === 'model'
+    && response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION
+  const r5Pair = isR5SealedModel ? resolveCertifiedOpenWeightR5Pair() : null
+  const callCount = isR5SealedModel ? (r5Pair?.tieBreakerModel ? 3 : 2) : 1
   if (response.scoringBinding.kind === 'model') {
+    if (isR5SealedModel && !r5Pair) throw new LearnScoringInputError('Learn bound scorer configuration unavailable')
     const running = await ctx.db.query('learnJobs').withIndex('by_userId_and_status_and_leaseExpiresAt', q =>
       q.eq('userId', userId).eq('status', 'running').gt('leaseExpiresAt', Date.now())).take(limits.maxConcurrentPerLearner + 1)
     const recent = await ctx.db.query('learnMasteryScoringRateEvents').withIndex('by_userId_and_createdAt', q =>
       q.eq('userId', userId).gt('createdAt', Date.now() - limits.quotaWindowMs)).take(limits.maxProviderDispatchesPerWindow + 1)
-    if (running.length >= limits.maxConcurrentPerLearner || recent.length >= limits.maxProviderDispatchesPerWindow) throw new LearnScoringInputError('Learn scoring admission limit reached')
+    if (running.length >= limits.maxConcurrentPerLearner || recent.length + callCount > limits.maxProviderDispatchesPerWindow) throw new LearnScoringInputError('Learn scoring admission limit reached')
     const { prepared } = await prepareSavedLearnModelScoring(input, receipt)
     if (scorerCanonicalJson(prepared.receipt) !== scorerCanonicalJson(receipt)) throw new LearnScoringInputError('Learn scoring request conflicts')
   } else if (scorerCanonicalJson(await deterministicLearnScoringReceipt(input, receipt)) !== scorerCanonicalJson(receipt)) throw new LearnScoringInputError('Learn deterministic result conflicts')
   const { scopeKind: _kind, contextPins: _pins, ...capability } = response
   ctx = await withStoredPilotMembership(ctx, response)
+  const r5ExecutionFields = r5Pair
+    ? {
+        scorerEpoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+        scorerPrimaryModel: r5Pair.primaryModel,
+        scorerGuardModel: r5Pair.guardModel,
+        ...(r5Pair.tieBreakerModel ? { scorerTieBreakerModel: r5Pair.tieBreakerModel } : {}),
+      }
+    : {}
   const executionId = await ctx.db.insert('learnScoringExecutions', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: Date.now(),
     evidenceStatus: 'available', learningVoidId: capability.learningVoidId, blueprintRevisionId: capability.blueprintRevisionId,
     objectiveId: capability.objectiveId, blueprintRecordRevision: capability.blueprintRecordRevision,
     assessmentContractVersion: capability.assessmentContractVersion, assessmentContractDigest: capability.assessmentContractDigest, depth: capability.depth, ...receipt,
+    ...r5ExecutionFields,
     ...(input.teachingRef ? { teachingExecutionRef: input.teachingRef } : {}) })
-  if (response.scoringBinding.kind === 'model') await ctx.db.insert('learnMasteryScoringRateEvents', { userId, jobId: job._id,
-    createdAt: Date.now(), expiresAt: Date.now() + limits.dailyQuotaWindowMs })
-  await ctx.db.patch(job._id, { status: 'running', attempts: receipt.dispatchOrdinal, revision: job.revision + 1, updatedAt: Date.now() })
+  if (response.scoringBinding.kind === 'model') {
+    const rateNow = Date.now()
+    for (let index = 0; index < callCount; index += 1) {
+      await ctx.db.insert('learnMasteryScoringRateEvents', { userId, jobId: job._id,
+        createdAt: rateNow, expiresAt: rateNow + limits.dailyQuotaWindowMs })
+    }
+  }
+  await ctx.db.patch(job._id, {
+    status: 'running',
+    attempts: receipt.dispatchOrdinal,
+    revision: job.revision + 1,
+    updatedAt: Date.now(),
+    ...(r5Pair
+      ? {
+          providerModel: r5Pair.primaryModel,
+          providerGuardModel: r5Pair.guardModel,
+          ...(r5Pair.tieBreakerModel ? { providerTieBreakerModel: r5Pair.tieBreakerModel } : {}),
+          scorerEpoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+          scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+          modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION,
+        }
+      : {}),
+  })
   await ctx.db.patch(opportunity._id, { phase: 'scoring_pending', revision: opportunity.revision + 1 })
   return executionId
 }
@@ -292,11 +406,42 @@ export async function saveLearnModelScoringResult(
   const { observedIdentity: _identity, outcome: _outcome, verdict: _verdict, usage: _usage, integrityResult: _integrity, ...request } = receipt
   const { observedIdentity: _oldIdentity, outcome: _oldOutcome, verdict: _oldVerdict, usage: _oldUsage, integrityResult: _oldIntegrity, ...savedRequest } = prepared.receipt
   if (scorerCanonicalJson(request) !== scorerCanonicalJson(savedRequest)) throw new LearnScoringInputError('Learn scoring result pins mismatch')
-  await ctx.db.patch(executionId, { observedIdentity: receipt.observedIdentity, outcome: receipt.outcome, verdict: receipt.verdict, usage: receipt.usage, integrityResult: receipt.integrityResult })
+  const r5Provenance = (result as Partial<OpenWeightR5SealedExecutionResult>).r5Provenance
+  const r5Patch = r5Provenance && input.response.scoringBinding.kind === 'model' && input.response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION
+    ? {
+        scorerEpoch: r5Provenance.epoch,
+        scorerPrimaryModel: r5Provenance.primaryModel,
+        scorerGuardModel: r5Provenance.guardModel,
+        ...(r5Provenance.guardResponseId ? { guardResponseId: r5Provenance.guardResponseId } : {}),
+        ...(r5Provenance.tieBreakerModel ? { scorerTieBreakerModel: r5Provenance.tieBreakerModel } : {}),
+        ...(r5Provenance.tieBreakerResponseId ? { tieBreakerResponseId: r5Provenance.tieBreakerResponseId } : {}),
+        ...(r5Provenance.allEssentialCriteriaMet !== null ? { allEssentialCriteriaMet: r5Provenance.allEssentialCriteriaMet } : {}),
+      }
+    : {}
+  await ctx.db.patch(executionId, { observedIdentity: receipt.observedIdentity, outcome: receipt.outcome, verdict: receipt.verdict, usage: receipt.usage, integrityResult: receipt.integrityResult, ...r5Patch })
+  if (r5Provenance && input.response.scoringBinding.kind === 'model' && input.response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
+    const jobProvenancePatch = {
+      ...(r5Provenance.primaryResponseId ? { providerResponseId: r5Provenance.primaryResponseId } : {}),
+      ...(r5Provenance.guardResponseId ? { guardResponseId: r5Provenance.guardResponseId } : {}),
+      ...(r5Provenance.tieBreakerModel ? { providerTieBreakerModel: r5Provenance.tieBreakerModel } : {}),
+      ...(r5Provenance.tieBreakerResponseId ? { tieBreakerResponseId: r5Provenance.tieBreakerResponseId } : {}),
+    }
+    if (Object.keys(jobProvenancePatch).length > 0) {
+      await ctx.db.patch(job._id, jobProvenancePatch)
+    }
+  }
   if (receipt.outcome !== 'validated') {
-    const retryable = receipt.outcome === 'error' && ['not_dispatched', 'definitive_failure'].includes(result.terminal.failure ?? '')
+    const isR5RetryableCascadeOutcome = receipt.outcome === 'error'
+      && (receipt.integrityResult === 'r5_cascade_tie_break_required' || receipt.integrityResult === 'r5_cascade_invalid_verdict')
+    const retryable = isR5RetryableCascadeOutcome
+      || (receipt.outcome === 'error' && ['not_dispatched', 'definitive_failure'].includes(result.terminal.failure ?? ''))
+    const terminalReason = isR5RetryableCascadeOutcome
+      ? receipt.integrityResult
+      : retryable
+        ? 'provider_definitive_failure'
+        : 'provider_outcome_requires_reconciliation'
     await ctx.db.patch(job._id, { status: retryable ? 'queued' : 'blocked', leaseToken: undefined, leaseExpiresAt: undefined,
-      terminalReason: retryable ? 'provider_definitive_failure' : 'provider_outcome_requires_reconciliation', revision: job.revision + 1, updatedAt: Date.now() })
+      terminalReason, revision: job.revision + 1, updatedAt: Date.now() })
     await patchLearnCheckProgress(ctx, opportunity, { phase: retryable ? 'retryable_failure' : 'reconciliation_required', reasonCode: receipt.integrityResult, revision: opportunity.revision + 1 })
   }
   return receipt.outcome === 'validated'
@@ -306,6 +451,9 @@ export function receiptFields(row: Doc<'learnScoringExecutions'>) {
   const { _id: _id, _creationTime: _time, userId: _user, storageVersion: _version, createdAt: _created,
     evidenceStatus: _evidence, invalidatedAt: _invalidated, pilotScoped: _pilotScoped,
     teachingExecutionRef: _teachingExecutionRef,
+    scorerEpoch: _scorerEpoch, scorerPrimaryModel: _scorerPrimaryModel, scorerGuardModel: _scorerGuardModel,
+    guardResponseId: _guardResponseId, scorerTieBreakerModel: _scorerTieBreakerModel,
+    tieBreakerResponseId: _tieBreakerResponseId, allEssentialCriteriaMet: _allEssentialCriteriaMet,
     learningVoidId: _void, blueprintRevisionId: _blueprint, objectiveId: _objective, blueprintRecordRevision: _revision,
     assessmentContractVersion: _contract, assessmentContractDigest: _digest, depth: _depth, ...receipt } = row
   return learnScoringExecutionReceiptSchema.parse(receipt)

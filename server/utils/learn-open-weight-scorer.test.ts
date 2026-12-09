@@ -6,11 +6,15 @@ import {
   OPEN_WEIGHT_SCORER_RESPONSE_SCHEMA_VERSION,
   buildOpenWeightMasteryCascadeRequests,
   buildOpenWeightMasteryScoringRequest,
+  createOpenWeightR5SealedScorerService,
   evaluateEssentialMasteryPass,
   evaluateOpenWeightMasteryCascade,
   executeOpenWeightMasteryScoringCascade,
   isOpenWeightR5ScorerEnabled,
   parseOpenWeightMasteryScoringResponse,
+  resolveCertifiedOpenWeightR5Pair,
+  sealOpenWeightR5ScorerConfiguration,
+  toEssentialCriteriaSpecs,
 } from './learn-open-weight-scorer'
 import type { GenerateParams } from './ai-gateway'
 import type { LearnModelCostTelemetry } from './learn-model-router'
@@ -644,5 +648,282 @@ describe('server/utils/learn-open-weight-scorer', () => {
     })
     expect(overrideDisabled).toEqual({ status: 'disabled' })
     expect(zeroCallInfer).not.toHaveBeenCalled()
+  })
+
+  test('resolves certified R5 pair, enforces authorizedPair, and executes bounded 3rd-family tie-breaker consensus (#826)', async () => {
+    const criteria = toEssentialCriteriaSpecs({
+      criteria: [
+        { key: 'k1', weightPercent: 79 },
+        { key: 'k2', weightPercent: 1 },
+        { key: 'k3', weightPercent: 20 },
+      ],
+      essentialCriterionKeys: ['k1', 'k2'],
+    })
+    expect(criteria).toEqual([
+      { key: 'k1', weightPercent: 79, essential: true },
+      { key: 'k2', weightPercent: 1, essential: true },
+      { key: 'k3', weightPercent: 20 },
+    ])
+
+    // Default-off and invalid tie-breaker configs fail closed
+    expect(resolveCertifiedOpenWeightR5Pair({})).toBeNull()
+    expect(resolveCertifiedOpenWeightR5Pair({
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+    })).toEqual({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'deepseek/deepseek-v3.2',
+      tieBreakerModel: null,
+    })
+    expect(resolveCertifiedOpenWeightR5Pair({
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL: 'qwen/qwen3-235b-a22b-2507',
+    })).toBeNull()
+    expect(resolveCertifiedOpenWeightR5Pair({
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL: 'openai/gpt-4o-mini',
+    })).toEqual({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'deepseek/deepseek-v3.2',
+      tieBreakerModel: 'openai/gpt-4o-mini',
+    })
+
+    // Mismatched authorizedPair fails closed before any provider call
+    const mismatchInfer = vi.fn()
+    await expect(executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: '{}',
+      criteria,
+      authorizedPair: { primaryModel: 'openai/gpt-4o-mini', guardModel: 'deepseek/deepseek-v3.2' },
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      },
+      infer: mismatchInfer,
+    })).rejects.toMatchObject({ statusCode: 503, aiGatewayFailureKind: 'not_dispatched' })
+    expect(mismatchInfer).not.toHaveBeenCalled()
+
+    // Bounded 3rd-family tie-breaker resolves 2-of-3 consensus when primary and guard disagree
+    const primaryPassJson = JSON.stringify({
+      criterionResults: [{ key: 'k1', awarded: true }, { key: 'k2', awarded: true }, { key: 'k3', awarded: true }],
+      misconceptionTags: [],
+    })
+    const guardFailJson = JSON.stringify({
+      criterionResults: [{ key: 'k1', awarded: true }, { key: 'k2', awarded: false }, { key: 'k3', awarded: true }],
+      misconceptionTags: ['missing_required_step'],
+    })
+    const tieBreakAgreeInfer = vi.fn()
+      .mockResolvedValueOnce({
+        id: 'gen-p-1',
+        model: 'qwen/qwen3-32b',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: primaryPassJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.0001 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-g-1',
+        model: 'deepseek/deepseek-v3.2',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: guardFailJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.0001 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-tb-1',
+        model: 'openai/gpt-4o-mini',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: guardFailJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0.0002 },
+      })
+    const tieBroken = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: '{}',
+      criteria,
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+        LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL: 'openai/gpt-4o-mini',
+      },
+      infer: tieBreakAgreeInfer,
+      onTelemetry: () => {},
+    })
+    expect(tieBreakAgreeInfer).toHaveBeenCalledTimes(3)
+    expect(tieBroken.status).toBe('agreed')
+    if (tieBroken.status !== 'agreed') throw new Error('expected tie-breaker consensus')
+    expect(tieBroken.resolvedByTieBreaker).toBe(true)
+    expect(tieBroken.tieBreakReason).toBe('pass_disagreement')
+    expect(tieBroken.tieBreakerModel).toBe('openai/gpt-4o-mini')
+    expect(tieBroken.tieBreakerResponseId).toBe('gen-tb-1')
+    expect(tieBroken.evaluation).toMatchObject({ scorePercent: 99, allEssentialCriteriaMet: false, passed: false })
+    expect(tieBroken.telemetry).toHaveLength(3)
+
+    // 3-way split returns escalate_tie_break with tieBreakerAttempted: true (never silently guesses)
+    const thirdSplitJson = JSON.stringify({
+      criterionResults: [{ key: 'k1', awarded: false }, { key: 'k2', awarded: false }, { key: 'k3', awarded: false }],
+      misconceptionTags: ['response_incomplete'],
+    })
+    const splitInfer = vi.fn()
+      .mockResolvedValueOnce({
+        id: 'gen-p-2',
+        model: 'qwen/qwen3-32b',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: primaryPassJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-g-2',
+        model: 'deepseek/deepseek-v3.2',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: guardFailJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      })
+      .mockResolvedValueOnce({
+        id: 'gen-tb-2',
+        model: 'openai/gpt-4o-mini',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: thirdSplitJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      })
+    const splitResult = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: '{}',
+      criteria,
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+        LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL: 'openai/gpt-4o-mini',
+      },
+      infer: splitInfer,
+      onTelemetry: () => {},
+    })
+    expect(splitResult.status).toBe('escalate_tie_break')
+    if (splitResult.status !== 'escalate_tie_break') throw new Error('expected escalate_tie_break')
+    expect(splitResult.tieBreakerAttempted).toBe(true)
+    expect(splitResult.tieBreakerResponseId).toBe('gen-tb-2')
+  })
+
+  test('seals R5 dual-family scorer configuration and verifies consumable / retryable sealed receipts (#826)', async () => {
+    expect(await sealOpenWeightR5ScorerConfiguration({})).toBeNull()
+    const env = {
+      LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+      LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+    }
+    const sealed = await sealOpenWeightR5ScorerConfiguration(env)
+    expect(sealed).not.toBeNull()
+    expect(sealed!.binding.scorerVersion).toBe(OPEN_WEIGHT_R5_SCORER_VERSION)
+    expect(sealed!.binding.requestedModel).toBe('qwen/qwen3-32b')
+
+    const now = Date.UTC(2026, 11, 9, 12, 0, 0)
+    const digestHex = `sha256:${'a'.repeat(64)}`
+    const baseContext = {
+      assessmentOpportunityId: 'opp-1' as never,
+      submissionId: 'sub-1' as never,
+      jobId: 'job-1' as never,
+      dispatchOrdinal: 1,
+      leaseIdentityHash: digestHex,
+      dispatchedAt: now,
+      responseDigest: digestHex,
+      assessmentPins: {
+        kind: 'session_application' as const,
+        caseId: 'case-1' as never,
+        promptDigest: digestHex,
+        rubricVersion: 'learn-v2.assessment.v1',
+        rubricDigest: digestHex,
+        supportManifestDigest: digestHex,
+      },
+    }
+    const scoringInput = {
+      rubric: {
+        version: 'learn-v2.assessment.v1',
+        criteria: [
+          { key: 'core', description: 'Core concept', weightPercent: 79, essential: true },
+          { key: 'essential_step', description: 'Essential boundary', weightPercent: 1, essential: true },
+          { key: 'extra', description: 'Optional depth', weightPercent: 20, essential: false },
+        ],
+      },
+      challenge: 'Explain the mechanism.',
+      evidence: [{ alias: 'source-001', claim: 'Claim A', excerpt: 'Excerpt A' }],
+      learnerResponse: 'Learner explanation',
+    }
+
+    const missedEssentialJson = JSON.stringify({
+      criterionResults: [
+        { key: 'core', awarded: true },
+        { key: 'essential_step', awarded: false },
+        { key: 'extra', awarded: true },
+      ],
+      misconceptionTags: ['missing_required_step'],
+    })
+    const agreedService = createOpenWeightR5SealedScorerService(sealed!, {
+      env,
+      clock: () => now + 100,
+      infer: async params => ({
+        id: `sealed-${params.model}`,
+        model: params.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: missedEssentialJson } }],
+        usage: { prompt_tokens: 100, completion_tokens: 25, total_tokens: 125, cost: 0.0001 },
+      }),
+      onTelemetry: () => {},
+    })
+    const prepared = await agreedService.prepare({
+      saved: sealed!,
+      context: baseContext,
+      leaseExpiresAt: now + 60_000,
+      scoringInput,
+      inputAdmission: 'sealed_response',
+    })
+    const result = await agreedService.dispatch(prepared)
+    expect(result.receipt.outcome).toBe('validated')
+    expect(result.receipt.verdict?.scorePercent).toBe(99)
+    expect(result.r5Provenance).toMatchObject({
+      epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+      scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+      primaryModel: 'qwen/qwen3-32b',
+      guardModel: 'deepseek/deepseek-v3.2',
+      primaryResponseId: 'sealed-qwen/qwen3-32b',
+      guardResponseId: 'sealed-deepseek/deepseek-v3.2',
+      allEssentialCriteriaMet: false,
+      passed: false,
+    })
+    expect(await agreedService.isConsumable(prepared, result)).toBe(true)
+    // Tampering with r5Provenance fails isConsumable fail-closed
+    expect(await agreedService.isConsumable(prepared, {
+      ...result,
+      r5Provenance: { ...result.r5Provenance, allEssentialCriteriaMet: true, passed: true },
+    } as never)).toBe(false)
+
+    // Disagreement maps to clean retryable error receipt (NOT reconciliation_required)
+    const disagreeService = createOpenWeightR5SealedScorerService(sealed!, {
+      env,
+      clock: () => now + 100,
+      infer: async params => ({
+        id: `sealed-disagree-${params.model}`,
+        model: params.model,
+        choices: [{
+          index: 0,
+          finish_reason: 'stop',
+          message: {
+            role: 'assistant' as const,
+            content: JSON.stringify({
+              criterionResults: [
+                { key: 'core', awarded: true },
+                { key: 'essential_step', awarded: params.model === 'qwen/qwen3-32b' },
+                { key: 'extra', awarded: true },
+              ],
+              misconceptionTags: [],
+            }),
+          },
+        }],
+        usage: { prompt_tokens: 100, completion_tokens: 25, total_tokens: 125 },
+      }),
+      onTelemetry: () => {},
+    })
+    const preparedDisagree = await disagreeService.prepare({
+      saved: sealed!,
+      context: baseContext,
+      leaseExpiresAt: now + 60_000,
+      scoringInput,
+      inputAdmission: 'sealed_response',
+    })
+    const disagreeResult = await disagreeService.dispatch(preparedDisagree)
+    expect(disagreeResult.receipt.outcome).toBe('error')
+    expect(disagreeResult.receipt.integrityResult).toBe('r5_cascade_tie_break_required')
+    expect(disagreeResult.terminal.failure).toBe('definitive_failure')
   })
 })

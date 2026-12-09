@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import { convexTest, type TestConvex } from 'convex-test'
-import { makeFunctionReference } from 'convex/server'
+import { getFunctionName, makeFunctionReference, type FunctionReference } from 'convex/server'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
@@ -33,6 +33,9 @@ import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { deleteLearnPlanPin, readLearnPlanPinReleaseTarget, readLearnSessionPlanPin, releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import { patchLearnSession } from './lib/learnV2SessionStates'
 import { applyTodayDeliveryInterruption, readTodayAdmission } from './lib/learnV2TodayAdmission'
+import { runTreatmentMasteryAttempt } from './lib/learnV2TeachingSlice5Actions'
+import { OPEN_WEIGHT_R5_SCORER_EPOCH, OPEN_WEIGHT_R5_SCORER_VERSION } from '../shared/learn-model-routing'
+import { sealOpenWeightR5ScorerConfiguration } from '../server/utils/learn-open-weight-scorer'
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
 
@@ -3762,5 +3765,376 @@ describe('D1 Slice 5: Stage A Round 2 deep-review regressions (P1 #1–#3, P2 #4
     const legRetryAfter = (await t.run(ctx => ctx.db.get(legacyRetryId)))!
     expect(dRetryAfter.duringRollback).toBeUndefined()
     expect(legRetryAfter.duringRollback).toBe(true)
+  })
+})
+
+describe('Issue #826: treatment R5 dual-family scoring, essential criteria, mid-flight flag flips, and sealed scoring', () => {
+  const ESSENTIAL_CONTRACT = {
+    version: 'learn-v2.assessment.v1' as const,
+    kind: 'machine_checkable' as const,
+    responseFormat: 'short_text' as const,
+    instructions: 'Answer strictly from the source evidence.',
+    passingScorePercent: 80 as const,
+    criteria: [
+      { key: 'core', description: 'Essential core accuracy.', weightPercent: 10, essential: true },
+      { key: 'detail', description: 'Supporting detail.', weightPercent: 90, essential: false },
+    ],
+  }
+
+  function makeOpenRouterR5Response(id: string, model: string, criterionResults: Array<{ key: string, awarded: boolean }>, misconceptionTags: string[] = []) {
+    return new Response(JSON.stringify({
+      id,
+      model,
+      choices: [{
+        index: 0,
+        finish_reason: 'stop',
+        message: {
+          role: 'assistant',
+          content: JSON.stringify({ criterionResults, misconceptionTags }),
+        },
+      }],
+      openrouter_metadata: {
+        requested: model,
+        strategy: 'direct',
+        attempt: 1,
+        endpoints: { available: [{ provider: 'DeepInfra', model, selected: true }] },
+        pipeline: [],
+      },
+      usage: { prompt_tokens: 120, completion_tokens: 24, total_tokens: 144, cost: 0.00012 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+
+  test('treatment submitMasteryAttempt persists R5 provenance without content.providerModel and blocks mastery pass when essential criterion fails despite 90 >= 80', async () => {
+    enableEpochs([treatmentEpochA], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-slice5-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-slice5-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-slice5-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+
+    const t = convexTest(schema, modules)
+    const { owner, ids } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.objectiveId, { assessmentContract: ESSENTIAL_CONTRACT })
+      await ctx.db.patch(ids.sessionContentId, {
+        assessmentRubricSnapshot: JSON.stringify(ESSENTIAL_CONTRACT),
+        providerModel: 'google/gemini-2.5-flash',
+      })
+    })
+
+    const requestedModels: string[] = []
+    const fetchSpy = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      requestedModels.push(body.model)
+      return makeOpenRouterR5Response(
+        `treat-r5-${body.model}`,
+        body.model,
+        [{ key: 'core', awarded: false }, { key: 'detail', awarded: true }],
+        ['missing_required_step'],
+      )
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    const res = await owner.action(api.learnV2Teaching.submitMasteryAttempt, {
+      contract: CONTRACT,
+      studySessionId: ids.studySessionId,
+      expectedSessionRevision: 7,
+      expectedContentRevision: 11,
+      expectedPlanRecordRevision: 5,
+      expectedBlueprintRecordRevision: 3,
+      response: 'Detailed answer missing the essential core concept.',
+      confidence: 4,
+      idempotencyKey: 's5-r5-essential-block-01',
+    })
+    expect(res.status).toBe('ok')
+    if (res.status !== 'ok' || res.attempt.status !== 'completed') {
+      throw new Error(`Expected completed treatment R5 attempt, got ${JSON.stringify(res)}`)
+    }
+    expect(res.attempt.scorePercent).toBe(90)
+    expect(res.attempt.state).toBe('needs_review')
+    expect(requestedModels.sort()).toEqual(['deepseek/deepseek-v3.2', 'qwen/qwen3-32b'])
+    const attemptId = res.attempt.attemptId
+
+    const [attempt, jobs, rateEvents] = await t.run(async ctx => ([
+      await ctx.db.get(attemptId),
+      await ctx.db.query('learnJobs').withIndex('by_userId', q => q.eq('userId', LEARNER.tokenIdentifier)).collect(),
+      await ctx.db.query('learnMasteryScoringRateEvents').collect(),
+    ]))
+    expect(attempt?.scorerVersion).toBe(OPEN_WEIGHT_R5_SCORER_VERSION)
+    expect(attempt?.scorerEpoch).toBe(OPEN_WEIGHT_R5_SCORER_EPOCH)
+    expect(attempt?.scorerModel).toBe('qwen/qwen3-32b')
+    expect(attempt?.scorerModel).not.toBe('google/gemini-2.5-flash')
+    expect(attempt?.scorerGuardModel).toBe('deepseek/deepseek-v3.2')
+    expect(attempt?.guardResponseId).toBe('treat-r5-deepseek/deepseek-v3.2')
+    expect(attempt?.allEssentialCriteriaMet).toBe(false)
+    expect(attempt?.masteryStateAfter).toBe('needs_review')
+
+    const scoringJob = jobs.find(j => j.type === 'mastery_scoring')
+    expect(scoringJob?.scorerEpoch).toBe(OPEN_WEIGHT_R5_SCORER_EPOCH)
+    expect(scoringJob?.scorerVersion).toBe(OPEN_WEIGHT_R5_SCORER_VERSION)
+    expect(scoringJob?.providerModel).toBe('qwen/qwen3-32b')
+    expect(scoringJob?.providerGuardModel).toBe('deepseek/deepseek-v3.2')
+    expect(scoringJob?.guardResponseId).toBe('treat-r5-deepseek/deepseek-v3.2')
+    expect(rateEvents).toHaveLength(2)
+  })
+
+  test('treatment R5 disagreement routes to clean retryable queued state and completes on retry', async () => {
+    enableEpochs([treatmentEpochA], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-slice5-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-slice5-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-slice5-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+
+    const t = convexTest(schema, modules)
+    const { owner, ids } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+
+    let round = 0
+    const fetchSpy = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      round += 1
+      if (round <= 2) {
+        // Disagreement: primary passes, guard fails.
+        const awarded = body.model === 'qwen/qwen3-32b'
+        return makeOpenRouterR5Response(`disagree-${round}`, body.model, [{ key: 'core', awarded }, { key: 'detail', awarded }])
+      }
+      return makeOpenRouterR5Response(`agree-${round}`, body.model, [{ key: 'core', awarded: true }, { key: 'detail', awarded: true }])
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    const payload = {
+      contract: CONTRACT,
+      studySessionId: ids.studySessionId,
+      expectedSessionRevision: 7,
+      expectedContentRevision: 11,
+      expectedPlanRecordRevision: 5,
+      expectedBlueprintRecordRevision: 3,
+      response: 'Velocity increases linearly with constant acceleration.',
+      confidence: 4,
+      idempotencyKey: 's5-r5-disagree-retry-01',
+    }
+    const first = await owner.action(api.learnV2Teaching.submitMasteryAttempt, payload)
+    expect(first).toMatchObject({
+      status: 'ok',
+      attempt: {
+        status: 'blocked',
+        code: 'r5_cascade_tie_break_required',
+        retryable: true,
+      },
+    })
+    const jobsAfterDisagree = await t.run(ctx => ctx.db.query('learnJobs').withIndex('by_userId', q => q.eq('userId', LEARNER.tokenIdentifier)).collect())
+    const scoringJob = jobsAfterDisagree.find(j => j.type === 'mastery_scoring')
+    expect(scoringJob?.status).toBe('queued')
+    expect(scoringJob?.terminalReason).toBe('r5_cascade_tie_break_required')
+
+    const retry = await owner.action(api.learnV2Teaching.submitMasteryAttempt, payload)
+    expect(retry).toMatchObject({
+      status: 'ok',
+      attempt: { status: 'completed', scorePercent: 100, state: 'independent' },
+    })
+  })
+
+  test('treatment mastery scoring enforces both mid-flight flag-flip edge cases (#826 reqs 7 & 8)', async () => {
+    enableEpochs([treatmentEpochA], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-slice5-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-slice5-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-slice5-key')
+
+    // Edge case #1: LEARN_OPEN_WEIGHT_ROUTING_ENABLED flips false -> true AFTER mark_dispatched on unmarked legacy content.
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+    const t1 = convexTest(schema, modules)
+    const { ids: ids1 } = await seedMasteryGraph(t1, LEARNER, { epoch: treatmentEpochA })
+    await t1.run(async (ctx) => {
+      await ctx.db.patch(ids1.sessionContentId, { providerModel: 'meta-llama/llama-3.1-70b-instruct' })
+    })
+    const fetchSpy = vi.fn<typeof fetch>()
+    vi.stubGlobal('fetch', fetchSpy)
+    const flip1Ctx = {
+      runQuery: (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) =>
+        t1.query(ref, qArgs),
+      runMutation: async (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => {
+        const out = await t1.mutation(ref, mArgs)
+        if (
+          getFunctionName(ref) === getFunctionName(internal.learnV2Teaching.transitionTreatmentMasteryScoringJob)
+          && mArgs.action === 'mark_dispatched'
+        ) {
+          vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+        }
+        return out
+      },
+    } as unknown as Parameters<typeof runTreatmentMasteryAttempt>[0]
+    await expect(runTreatmentMasteryAttempt(flip1Ctx, CONTRACT, LEARNER.tokenIdentifier, {
+      studySessionId: ids1.studySessionId,
+      expectedSessionRevision: 7,
+      expectedContentRevision: 11,
+      expectedPlanRecordRevision: 5,
+      expectedBlueprintRecordRevision: 3,
+      response: 'Velocity increases linearly with constant acceleration.',
+      confidence: 4,
+      idempotencyKey: 's5-midflight-routing-flip-01',
+    })).rejects.toThrow(/Mastery scorer is unavailable/)
+    expect(fetchSpy).not.toHaveBeenCalled()
+    const flip1Jobs = await t1.run(ctx => ctx.db.query('learnJobs').withIndex('by_userId', q => q.eq('userId', LEARNER.tokenIdentifier)).collect())
+    expect(flip1Jobs.find(j => j.type === 'mastery_scoring')?.terminalReason).toBe('provider_not_dispatched')
+
+    // Edge case #2: LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED flips false -> true WHILE baseline openai/gpt-4o-mini call is in flight.
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+    vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
+    const t2 = convexTest(schema, modules)
+    const { owner: owner2, ids: ids2 } = await seedMasteryGraph(t2, LEARNER, { epoch: treatmentEpochA })
+    await t2.run(async (ctx) => {
+      await ctx.db.patch(ids2.sessionContentId, {
+        providerModel: 'mistralai/mistral-small-2603',
+        modelRoutingVersion: 'learn-model-routing.v1',
+      })
+    })
+    fetchSpy.mockImplementationOnce(async () => {
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+      return makeOpenRouterR5Response('treat-baseline-inflight-flip', 'openai/gpt-4o-mini', [
+        { key: 'core', awarded: true },
+        { key: 'detail', awarded: true },
+      ])
+    })
+    const flip2Res = await owner2.action(api.learnV2Teaching.submitMasteryAttempt, {
+      contract: CONTRACT,
+      studySessionId: ids2.studySessionId,
+      expectedSessionRevision: 7,
+      expectedContentRevision: 11,
+      expectedPlanRecordRevision: 5,
+      expectedBlueprintRecordRevision: 3,
+      response: 'Velocity increases linearly with constant acceleration.',
+      confidence: 4,
+      idempotencyKey: 's5-midflight-cert-flip-01',
+    })
+    expect(flip2Res.status).toBe('ok')
+    if (flip2Res.status !== 'ok' || flip2Res.attempt.status !== 'completed') {
+      throw new Error(`Expected completed treatment baseline attempt, got ${JSON.stringify(flip2Res)}`)
+    }
+    const flip2AttemptId = flip2Res.attempt.attemptId
+    const flip2Attempt = await t2.run(ctx => ctx.db.get(flip2AttemptId))
+    expect(flip2Attempt?.scorerModel).toBe('openai/gpt-4o-mini')
+    expect(flip2Attempt?.scorerModel).not.toBe('mistralai/mistral-small-2603')
+    expect(flip2Attempt).not.toHaveProperty('scorerEpoch')
+  })
+
+  test('treatment sealed Phase C/D scoreMasterySubmission executes certified R5 dual-family epoch with essential-criterion enforcement and R5 provenance', async () => {
+    enableEpochs([treatmentEpochA], { phaseDAdmission: true, phaseDCanvasAdmission: true })
+    setMeasurementCaps({ delivery: true, responses: true, enrollment: true, scoring: true, dueWork: true, todayAdmission: true })
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-slice5-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-slice5-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-slice5-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+
+    const sealedR5 = await sealOpenWeightR5ScorerConfiguration()
+    expect(sealedR5).not.toBeNull()
+
+    const t = convexTest(schema, modules)
+    const { owner, ids } = await seedMasteryGraph(t, LEARNER, { epoch: treatmentEpochA })
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.objectiveId, { assessmentContract: ESSENTIAL_CONTRACT })
+      await ctx.db.patch(ids.sessionContentId, { assessmentRubricSnapshot: JSON.stringify(ESSENTIAL_CONTRACT) })
+    })
+    const surface = await seedSlice5MeasurementSurface(t, LEARNER.tokenIdentifier, ids, { ref: refFor(treatmentEpochA), suffix: 's5-r5-sealed' })
+    const essentialDigest = await privacyDigest(ESSENTIAL_CONTRACT)
+    await t.run(async (ctx) => {
+      const opp = (await ctx.db.get(surface.opportunityId))!
+      await ctx.db.patch(surface.opportunityId, {
+        assessmentContractDigest: essentialDigest,
+        assessmentPins: opp.assessmentPins.kind === 'session_application'
+          ? { ...opp.assessmentPins, rubricDigest: essentialDigest }
+          : opp.assessmentPins,
+        scoringBinding: sealedR5!.binding,
+      })
+    })
+
+    const grant = await owner.mutation(api.learnV2Teaching.grantAssessmentDelivery, {
+      contract: CONTRACT,
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      assessmentOpportunityId: surface.opportunityId,
+      expectedRevision: 1,
+      idempotencyKey: 's5-r5-sealed-grant-01',
+      flow: 'today',
+    })
+    expect(grant.status).toBe('ok')
+    const opp = (await t.run(ctx => ctx.db.get(surface.opportunityId)))!
+    const sub = await owner.mutation(api.learnV2Teaching.acceptMasterySubmission, {
+      contract: CONTRACT,
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: 's5-r5-sealed-accept-01',
+        response: {
+          target: { assessmentOpportunityId: surface.opportunityId },
+          expectedRevision: opp.revision,
+          payload: { kind: 'text', text: 'Sealed response missing essential core criterion.' },
+          confidence: 4,
+        },
+      },
+    })
+    if (sub.status !== 'ok' || sub.receipt.kind !== 'accepted') {
+      throw new Error(`Expected accepted sealed submission, got ${JSON.stringify(sub)}`)
+    }
+    const submissionId = sub.receipt.submissionId
+
+    let round = 0
+    const fetchSpy = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      round += 1
+      if (round <= 2) {
+        // First call disagrees -> retryable queued state.
+        const awarded = body.model === 'qwen/qwen3-32b'
+        return makeOpenRouterR5Response(`treat-sealed-disagree-${round}`, body.model, [{ key: 'core', awarded }, { key: 'detail', awarded: true }])
+      }
+      // Second call agrees: core=false (essential), detail=true (weight 90) -> 90% numeric score, essential failed!
+      return makeOpenRouterR5Response(
+        `treat-sealed-${body.model}`,
+        body.model,
+        [{ key: 'core', awarded: false }, { key: 'detail', awarded: true }],
+        ['missing_required_step'],
+      )
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+
+    const first = await owner.action(api.learnV2Teaching.scoreMasterySubmission, {
+      contract: CONTRACT,
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      submissionId: sub.receipt.submissionId,
+      idempotencyKey: 's5-r5-sealed-score-01',
+    })
+    expect(first.status).toBe('ok')
+    const oppAfterDisagree = (await t.run(ctx => ctx.db.get(surface.opportunityId)))!
+    const jobAfterDisagree = await t.run(ctx => ctx.db.get(oppAfterDisagree.scoringJobId!))
+    expect(jobAfterDisagree?.status).toBe('queued')
+    expect(jobAfterDisagree?.terminalReason).toBe('r5_cascade_tie_break_required')
+
+    const second = await owner.action(api.learnV2Teaching.scoreMasterySubmission, {
+      contract: CONTRACT,
+      version: LEARN_V2_PUBLIC_API_VERSION,
+      submissionId: sub.receipt.submissionId,
+      idempotencyKey: 's5-r5-sealed-score-02',
+    })
+    expect(second.status).toBe('ok')
+    const [attempts, executions] = await t.run(async ctx => ([
+      (await ctx.db.query('masteryAttempts').collect()).filter(a => a.userId === LEARNER.tokenIdentifier && a.studySessionId === ids.studySessionId),
+      await ctx.db.query('learnScoringExecutions').collect(),
+    ]))
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0]?.serverScorePercent).toBe(90)
+    expect(attempts[0]?.masteryStateAfter).toBe('needs_review')
+    expect(attempts[0]?.scorerVersion).toBe(OPEN_WEIGHT_R5_SCORER_VERSION)
+    expect(attempts[0]?.scorerEpoch).toBe(OPEN_WEIGHT_R5_SCORER_EPOCH)
+    expect(attempts[0]?.scorerModel).toBe('qwen/qwen3-32b')
+    expect(attempts[0]?.scorerGuardModel).toBe('deepseek/deepseek-v3.2')
+    expect(attempts[0]?.guardResponseId).toBe('treat-sealed-deepseek/deepseek-v3.2')
+    expect(attempts[0]?.allEssentialCriteriaMet).toBe(false)
+
+    const committableExec = executions.find(e => e.submissionId === submissionId && e.outcome === 'validated')
+    expect(committableExec?.scorerEpoch).toBe(OPEN_WEIGHT_R5_SCORER_EPOCH)
+    expect(committableExec?.scorerPrimaryModel).toBe('qwen/qwen3-32b')
+    expect(committableExec?.scorerGuardModel).toBe('deepseek/deepseek-v3.2')
+    expect(committableExec?.guardResponseId).toBe('treat-sealed-deepseek/deepseek-v3.2')
+    expect(committableExec?.allEssentialCriteriaMet).toBe(false)
   })
 })

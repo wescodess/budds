@@ -13,6 +13,12 @@ export const LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY = 'LEARN_OPEN_WEIGHT_ROUTING_ENAB
 
 export const LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY = 'LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED' as const
 
+export const LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_ENV_KEY = 'LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL' as const
+
+export const OPEN_WEIGHT_R5_SCORER_EPOCH = 'learn-v2.open-weight-r5-cascade.v1' as const
+
+export const OPEN_WEIGHT_R5_SCORER_VERSION = 'learn-v2.open-weight-mastery-cascade.v1' as const
+
 export const LEARN_MODEL_SLOTS = [
   'R1_blueprint',
   'R2_session_content',
@@ -199,6 +205,14 @@ export function isLearnOpenWeightRoutingEnabled(
   return source[LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY]?.trim() === 'true'
 }
 
+export interface CertifiedOpenWeightR5Pair {
+  readonly epoch: typeof OPEN_WEIGHT_R5_SCORER_EPOCH
+  readonly scorerVersion: typeof OPEN_WEIGHT_R5_SCORER_VERSION
+  readonly primaryModel: string
+  readonly guardModel: string
+  readonly tieBreakerModel: string | null
+}
+
 /**
  * R5 open-weight dual-family mastery scoring stays default-off behind BOTH
  * LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true AND explicit dual-family certification,
@@ -218,6 +232,48 @@ export function isOpenWeightR5ScorerCertified(
     return false
   }
   return true
+}
+
+/**
+ * Resolves the reviewed R5 dual-family scorer pair (`primaryModel` + `guardModel`,
+ * plus optional distinct third-family `tieBreakerModel` when configured via
+ * `LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_MODEL`). Returns `null` whenever R5
+ * certification is off or any configured model fails family/allowlist checks.
+ */
+export function resolveCertifiedOpenWeightR5Pair(
+  env?: Readonly<Record<string, string | undefined>>,
+): CertifiedOpenWeightR5Pair | null {
+  if (!isOpenWeightR5ScorerCertified(env)) return null
+  const policy = LEARN_MODEL_ROUTING_TABLE.slots.R5_mastery_scorer
+  const primaryModel = policy.defaultModel.trim()
+  const guardModel = policy.guardModel?.trim() ?? ''
+  const primaryFamily = getLearnModelFamily(primaryModel)
+  const guardFamily = getLearnModelFamily(guardModel)
+  if (!primaryModel || !guardModel || !primaryFamily || !guardFamily || primaryFamily === guardFamily) {
+    return null
+  }
+  const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)
+  const rawTieBreaker = source?.[LEARN_OPEN_WEIGHT_R5_TIE_BREAKER_ENV_KEY]?.trim() ?? ''
+  let tieBreakerModel: string | null = null
+  if (rawTieBreaker) {
+    const tieBreakerFamily = getLearnModelFamily(rawTieBreaker)
+    if (
+      !isApprovedBaselineMasteryScorerModel(rawTieBreaker)
+      || !tieBreakerFamily
+      || tieBreakerFamily === primaryFamily
+      || tieBreakerFamily === guardFamily
+    ) {
+      return null
+    }
+    tieBreakerModel = rawTieBreaker
+  }
+  return {
+    epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+    scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+    primaryModel,
+    guardModel,
+    tieBreakerModel,
+  }
 }
 
 export function getLearnModelSlotPolicy(slot: LearnModelSlot): LearnModelSlotPolicy {
