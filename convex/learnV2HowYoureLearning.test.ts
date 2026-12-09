@@ -3852,7 +3852,7 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
     const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
     const ownerA = await t.run(async (ctx) => {
       const owner = await seedOwnerBase(ctx, OWNER_A, epoch)
-      await seedLadderRecord(ctx, owner, OWNER_A, { liveReadiness: false })
+      await seedLadderRecord(ctx, owner, OWNER_A, { rung: 'practising' })
       const seeded = await seedSealedInstructionalCheck(ctx, owner, OWNER_A, {
         key: 'r5-high-numeric-failed-essential',
         kind: 'session_application',
