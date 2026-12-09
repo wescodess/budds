@@ -370,6 +370,8 @@ export const treatmentMasteryScoringInputValidator = v.union(
   v.object({
     kind: v.literal('score'),
     model: v.string(),
+    openWeightR5Mode: v.optional(v.literal(true)),
+    requireApprovedBaseline: v.optional(v.literal(true)),
     rubric: v.object({
       version: v.string(),
       kind: v.optional(v.union(v.literal('machine_checkable'), v.literal('bounded_rubric'))),

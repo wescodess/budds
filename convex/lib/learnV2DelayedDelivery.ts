@@ -299,7 +299,7 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
   const purpose = cold ? 'measurement_cold' as const : 'measurement_delayed' as const
   const pilotConfigurationVersion = canvasConfigurationVersion(assignment, row, canvasPreparation)
   const providerModel = pilotCanvas && assignment.scoringBinding.kind === 'model' ? assignment.scoringBinding.requestedModel
-    : canvasPreparation?.providerModel ?? resolveLearnBaselineMasteryScorerModel(priorContent?.providerModel)
+    : canvasPreparation?.providerModel ?? resolveLearnBaselineMasteryScorerModel(priorContent?.providerModel, undefined, priorContent?.modelRoutingVersion)
   if (target && (target.userId !== userId || target.primaryObjectiveId !== row.objectiveId
     || target.placementKind !== 'retained_review' || !['planned', 'blocked'].includes(target.status))) return blocked('pins_mismatch')
   if (target && target.studyPlanRevisionId !== row.contextPins.studyPlanRevisionId) {

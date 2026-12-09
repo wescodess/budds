@@ -1498,8 +1498,8 @@ export async function openIndependentApplicationForOwner(
     return blocked('evidence_unavailable', ['content_pins_unavailable'], false)
   }
 
-  const resolvedBaselineScorerModel = resolveLearnBaselineMasteryScorerModel(content.providerModel)
-  if (requiresApprovedBaselineMasteryScorer(content.providerModel) && !resolvedBaselineScorerModel?.trim()) {
+  const resolvedBaselineScorerModel = resolveLearnBaselineMasteryScorerModel(content.providerModel, undefined, content.modelRoutingVersion)
+  if (requiresApprovedBaselineMasteryScorer(content.providerModel, undefined, content.modelRoutingVersion) && !resolvedBaselineScorerModel?.trim()) {
     return blocked('evidence_unavailable', ['baseline_scorer_unavailable'], false)
   }
   const providerModel = resolvedBaselineScorerModel?.trim() || 'openai/gpt-4o-mini'

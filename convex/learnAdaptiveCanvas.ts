@@ -250,7 +250,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   }
   const proofs = pilotTeaching && content.pilotSpaceId === learningVoid._id ? await readPilotSessionProofs(ctx, userId, content) : null
   if (proofs === 'incomplete') return canvasUnavailable(SEPARATION_VERIFICATION_INCOMPLETE)
-  const baselineCanvasModel = resolveLearnBaselineMasteryScorerModel(content.providerModel)
+  const baselineCanvasModel = resolveLearnBaselineMasteryScorerModel(content.providerModel, undefined, content.modelRoutingVersion)
   const teachingAdmitted = pilotTeaching
     ? !!proofs
     : adaptiveV2PilotDecision(process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST, { model: baselineCanvasModel ?? '', now,

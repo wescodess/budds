@@ -20,7 +20,6 @@ import {
   executeOpenWeightMasteryScoringCascade,
   isOpenWeightR5ScorerEnabled,
 } from '../../server/utils/learn-open-weight-scorer'
-import { requiresApprovedBaselineMasteryScorer } from '../../server/utils/learn-model-router'
 import { isApprovedBaselineMasteryScorerModel } from '../../shared/learn-model-routing'
 import {
   ADAPTIVE_V2_PILOT_MANIFEST,
@@ -252,8 +251,12 @@ export async function runTreatmentMasteryAttempt(
     },
   )
   if (payloadRecorded.kind === 'unavailable') return { status: 'unavailable' as const }
+  const admittedOpenWeightR5 = input.openWeightR5Mode === true
   const useOpenWeightR5AtDispatch = isOpenWeightR5ScorerEnabled()
-  if (!useOpenWeightR5AtDispatch && requiresApprovedBaselineMasteryScorer(input.model) && !isApprovedBaselineMasteryScorerModel(input.model)) {
+  if (
+    admittedOpenWeightR5 !== useOpenWeightR5AtDispatch
+    || (!useOpenWeightR5AtDispatch && input.requireApprovedBaseline === true && !isApprovedBaselineMasteryScorerModel(input.model))
+  ) {
     await failJob('not_dispatched')
     throw new Error('Mastery scorer is unavailable')
   }
@@ -286,7 +289,7 @@ export async function runTreatmentMasteryAttempt(
       result = { criterionResults: cascade.criterionResults, misconceptionTags: cascade.misconceptionTags }
     }
     else {
-      if (useOpenWeightR5AtDispatch || (requiresApprovedBaselineMasteryScorer(input.model) && !isApprovedBaselineMasteryScorerModel(input.model))) {
+      if (admittedOpenWeightR5 || useOpenWeightR5AtDispatch || (input.requireApprovedBaseline === true && !isApprovedBaselineMasteryScorerModel(input.model))) {
         throw Object.assign(new Error('Mastery scorer is unavailable'), { statusCode: 503, aiGatewayFailureKind: 'not_dispatched' as const })
       }
       const completion = await generateCompletion({

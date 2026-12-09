@@ -356,24 +356,34 @@ export async function runTreatmentSessionContentGeneration(
     }),
   )
 
-  const liveLegacyVerifierEnv = process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim()
-    || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
-    || ''
-  const rollbackSafeLegacyVerifierModel = sessionContentRoute.mode !== 'legacy_passthrough' && !isLearnOpenWeightRoutingEnabled()
-    ? liveLegacyVerifierEnv
-    : resolveLearnRollbackSafeLegacyModel(providerModel, liveLegacyVerifierEnv)
+  const rollbackSafeLegacyVerifierModel = sessionContentRoute.mode === 'legacy_passthrough'
+    ? providerModel
+    : (isLearnOpenWeightRoutingEnabled()
+        ? providerModel
+        : (process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim()
+          || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+          || ''))
   const entailmentRoute = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: rollbackSafeLegacyVerifierModel })
   if (!entailmentRoute.model.trim()) {
     await terminalize('provider_unavailable', 'blocked')
     return { status: 'blocked' }
   }
-  await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
-    action: 'mark_verifier_dispatch',
-    ...workArgs,
-    leaseToken: lease.leaseToken,
-    expectedRevision: begun.revision,
-    ...(entailmentRoute.mode !== 'legacy_passthrough' ? { verifierModel: entailmentRoute.model } : {}),
-  })
+  try {
+    await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+      action: 'mark_verifier_dispatch',
+      ...workArgs,
+      leaseToken: lease.leaseToken,
+      expectedRevision: begun.revision,
+      ...(entailmentRoute.mode !== 'legacy_passthrough' ? { verifierModel: entailmentRoute.model, verifierRouted: true } : {}),
+    })
+  }
+  catch (error) {
+    if (error instanceof Error && error.message.includes('Session-content verifier routing rolled back')) {
+      await terminalize('provider_unavailable', 'blocked')
+      return { status: 'blocked' }
+    }
+    throw error
+  }
 
   let verifier: Awaited<ReturnType<typeof generateCompletion>>
   try {

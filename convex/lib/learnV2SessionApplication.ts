@@ -96,7 +96,7 @@ export async function bindSessionApplication(
   const protocol = pilotSpaceId ? getFrozenLearnMeasurementProtocol() : null
   const providerModel = pilotSpaceId && protocol?.scoringBinding.kind === 'model'
     ? protocol.scoringBinding.requestedModel
-    : (resolveLearnBaselineMasteryScorerModel(content.providerModel) ?? '')
+    : (resolveLearnBaselineMasteryScorerModel(content.providerModel, undefined, content.modelRoutingVersion) ?? '')
   const { binding } = registry.resolveNew({ kind: 'legacy_published', publishedContent: { providerModel,
     requestSettingsDigest: (await baselineMasteryScoringArtifacts()).requestSettingsDigest } })
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(33)

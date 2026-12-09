@@ -1120,6 +1120,7 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
     leaseToken: v.optional(v.string()),
     providerModel: v.optional(v.string()),
     verifierModel: v.optional(v.string()),
+    verifierRouted: v.optional(v.boolean()),
     providerResponseId: v.optional(v.string()),
     providerResponseModel: v.optional(v.string()),
     candidateJson: v.optional(v.string()),
@@ -1172,6 +1173,7 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         leaseToken: args.leaseToken,
         expectedRevision: args.expectedRevision,
         ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
+        ...(args.verifierRouted !== undefined ? { verifierRouted: args.verifierRouted } : {}),
       }, guard)
       return { kind: 'ok' as const }
     }

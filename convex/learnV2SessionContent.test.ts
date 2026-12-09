@@ -759,5 +759,61 @@ describe('Learn V2 session-content publication contract', () => {
     const finishedJob = await onSeed.t.run(ctx => ctx.db.get(onSeed.graph.jobId))
     expect(finishedJob?.providerModel).toBe('mistralai/mistral-small-2603')
     expect(finishedJob?.verifierModel).toBe('mistralai/mistral-small-2603')
+    const publishedContent = await onSeed.t.run(ctx => ctx.db.query('sessionContent').collect())
+    expect(publishedContent[0]?.modelRoutingVersion).toBe('learn-model-routing.v1')
+
+    // 3. Ordinary off-mode v1 verification preserves generator model verbatim even when
+    // providerModel is open-weight (Llama) and LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL is set to GPT-4o mini,
+    // and omits modelRoutingVersion for exact off-mode write parity.
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'meta-llama/llama-3.1-70b-instruct')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', 'openai/gpt-4o-mini')
+    const legacySeed = await seedGenerationGraph()
+    await legacySeed.t.run(ctx => ctx.db.patch(legacySeed.graph.jobId, {
+      providerEnabled: true,
+      providerModel: 'meta-llama/llama-3.1-70b-instruct',
+    }))
+    fetchMock.mockClear()
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'legacy-llama-gen',
+        model: 'meta-llama/llama-3.1-70b-instruct',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'legacy-llama-ver',
+        model: 'meta-llama/llama-3.1-70b-instruct',
+        choices: [{ index: 0, message: { role: 'assistant', content: verifierDecisionsJson(legacySeed.graph.snapshotId, legacySeed.graph.excerptId) }, finish_reason: 'stop' }],
+      }), { status: 200 }))
+
+    const legacyRes = await legacySeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: legacySeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(legacyRes).toMatchObject({ status: 'ready' })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect((JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { model: string }).model).toBe('meta-llama/llama-3.1-70b-instruct')
+    expect((JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as { model: string }).model).toBe('meta-llama/llama-3.1-70b-instruct')
+    const legacyPublished = await legacySeed.t.run(ctx => ctx.db.query('sessionContent').collect())
+    expect(legacyPublished[0]?.modelRoutingVersion).toBeUndefined()
+
+    // 4. markSessionContentVerifierDispatchStarted rejects verifierRouted=true when routing rolled back
+    // even if verifierModel is a proprietary override like openai/gpt-4o-mini.
+    const rollbackSeed = await seedGenerationGraph()
+    await rollbackSeed.t.run(ctx => ctx.db.patch(rollbackSeed.graph.jobId, {
+      status: 'running',
+      revision: 2,
+      leaseToken: 'lease-rb-1',
+      leaseExpiresAt: Date.now() + 60_000,
+    }))
+    await expect(rollbackSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: rollbackSeed.graph.jobId,
+      leaseToken: 'lease-rb-1',
+      expectedRevision: 2,
+      verifierModel: 'openai/gpt-4o-mini',
+      verifierRouted: true,
+    })).rejects.toThrow(/Session-content verifier routing rolled back/)
   })
 })

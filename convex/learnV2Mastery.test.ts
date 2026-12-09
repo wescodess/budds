@@ -1606,14 +1606,18 @@ describe('LA2-12 server-scored mastery attempts', () => {
       const recordedAttempt = await setup.t.run(ctx => ctx.db.get(result.attemptId))
       expect(recordedAttempt?.scorerModel).toBe('openai/gpt-4o-mini')
 
-      // Emergency rollback (LEARN_OPEN_WEIGHT_ROUTING_ENABLED=false) on suffixed R2 content still fails closed without baseline scorer
+      // Emergency rollback (LEARN_OPEN_WEIGHT_ROUTING_ENABLED=false) on routed R2 content (stamped with modelRoutingVersion)
+      // still fails closed without an approved baseline scorer.
       vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
       vi.stubEnv('LEARN_V2_MASTERY_MODEL', '')
       const rollbackSetup = await fixture()
       await rollbackSetup.t.run(async (ctx) => {
         const contents = await ctx.db.query('sessionContent').collect()
         for (const content of contents) {
-          await ctx.db.patch(content._id, { providerModel: 'mistralai/mistral-small-2603:nitro' })
+          await ctx.db.patch(content._id, {
+            providerModel: 'mistralai/mistral-small-2603:nitro',
+            modelRoutingVersion: 'learn-model-routing.v1',
+          })
         }
       })
       const { scorerVerdict: _rv, ...rollbackReq } = rollbackSetup.args('r2-content-rollback-fail-closed', 80)
@@ -1621,6 +1625,50 @@ describe('LA2-12 server-scored mastery attempts', () => {
       await expect(rollbackSetup.owner.action(api.learnV2Mastery.submitMasteryAttempt, rollbackPublic))
         .rejects.toThrow(/Mastery scorer is unavailable/)
       expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      // Ordinary legacy content (no modelRoutingVersion) with an open-weight providerModel keeps exact dev
+      // scoring behavior with routing off even after LEARN_V2_SESSION_CONTENT_MODEL is cleared.
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+      vi.stubEnv('LEARN_V2_MASTERY_MODEL', '')
+      const legacyLlamaSetup = await fixture()
+      await legacyLlamaSetup.t.run(async (ctx) => {
+        const contents = await ctx.db.query('sessionContent').collect()
+        for (const content of contents) {
+          await ctx.db.patch(content._id, { providerModel: 'meta-llama/llama-3.1-70b-instruct' })
+        }
+      })
+      fetchMock.mockImplementationOnce(async () => new Response(JSON.stringify({
+        id: 'legacy-llama-gen-1',
+        model: 'meta-llama/llama-3.1-70b-instruct',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }], misconceptionTags: [] }) } }],
+        usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
+      }), { status: 200 }))
+      const { scorerVerdict: _lv, ...legacyLlamaReq } = legacyLlamaSetup.args('legacy-llama-off-parity', 80)
+      const { tokenIdentifier: _lt, ...legacyLlamaPublic } = legacyLlamaReq
+      const legacyLlamaRes = await legacyLlamaSetup.owner.action(api.learnV2Mastery.submitMasteryAttempt, legacyLlamaPublic)
+      expect(legacyLlamaRes).toMatchObject({ status: 'completed', scorePercent: 100 })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const legacyLlamaBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as { model: string }
+      expect(legacyLlamaBody.model).toBe('meta-llama/llama-3.1-70b-instruct')
+
+      // Mid-flight R5 certification revocation for a proprietary content model fails closed with zero provider calls.
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+      const revokeSetup = await fixture()
+      await revokeSetup.t.run(async (ctx) => {
+        const contents = await ctx.db.query('sessionContent').collect()
+        for (const content of contents) {
+          await ctx.db.patch(content._id, { providerModel: 'openai/gpt-4o-mini' })
+        }
+      })
+      const { scorerVerdict: _r5v, ...revokeReq } = revokeSetup.args('r5-midflight-revoke-proprietary', 80)
+      const { tokenIdentifier: _r5t, ...revokePublic } = revokeReq
+      const inputWithR5 = await revokeSetup.t.query(internal.learnV2Mastery.getMasteryScoringInput, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        ...revokePublic,
+      })
+      expect(inputWithR5).toMatchObject({ kind: 'score', model: 'openai/gpt-4o-mini', openWeightR5Mode: true })
     }
     finally {
       fetchMock.mockRestore()

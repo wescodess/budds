@@ -335,34 +335,33 @@ export function resolveLearnJobProviderModel(
  * approved proprietary scorer allowlist (`LEARN_BASELINE_PROPRIETARY_SCORER_MODELS`):
  * - Always when `LEARN_OPEN_WEIGHT_ROUTING_ENABLED` is enabled.
  * - After emergency rollback (`LEARN_OPEN_WEIGHT_ROUTING_ENABLED=false`) when
- *   `contentProviderModel` is an open-weight model that is NOT explicitly
- *   configured as the active legacy `LEARN_V2_MASTERY_MODEL` /
- *   `LEARN_V2_SESSION_CONTENT_MODEL` env value (preserving exact #642 off-parity
- *   for pre-existing legacy open-weight configurations).
+ *   the published `sessionContent` row carries explicit `modelRoutingVersion`
+ *   provenance (meaning it was produced under enabled open-weight routing),
+ *   preserving exact #642 off-parity for ordinary legacy content even when
+ *   legacy env vars are later modified or cleared.
  */
 export function requiresApprovedBaselineMasteryScorer(
   contentProviderModel: string | null | undefined,
   env?: Readonly<Record<string, string | undefined>>,
+  contentModelRoutingVersion?: string | null,
 ): boolean {
   if (isLearnOpenWeightRoutingEnabled(env)) {
     return true
   }
   const trimmedContent = contentProviderModel?.trim() || ''
-  if (!trimmedContent || !isOpenWeightLearnModel(trimmedContent)) {
+  if (!trimmedContent) {
     return false
   }
-  const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)
-  const legacyMastery = source?.LEARN_V2_MASTERY_MODEL?.trim() || ''
-  const legacySessionContent = source?.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || ''
-  return trimmedContent !== legacyMastery && trimmedContent !== legacySessionContent
+  return Boolean(contentModelRoutingVersion?.trim())
 }
 
 export function resolveLearnBaselineMasteryScorerModel(
   contentProviderModel: string | null | undefined,
   env?: Readonly<Record<string, string | undefined>>,
+  contentModelRoutingVersion?: string | null,
 ): string | undefined {
   const trimmedContent = contentProviderModel?.trim() || ''
-  if (!requiresApprovedBaselineMasteryScorer(contentProviderModel, env)) {
+  if (!requiresApprovedBaselineMasteryScorer(contentProviderModel, env, contentModelRoutingVersion)) {
     return trimmedContent ? (contentProviderModel ?? undefined) : undefined
   }
   if (trimmedContent && isApprovedBaselineMasteryScorerModel(trimmedContent)) {
