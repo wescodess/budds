@@ -2471,7 +2471,10 @@ export default defineSchema({
     .index('by_userId_and_submissionId_and_invalidatedAt', ['userId', 'submissionId', 'invalidatedAt'])
     .index('by_userId_and_sessionContentId_and_invalidatedAt', ['userId', 'sessionContentId', 'invalidatedAt'])
     .index('by_userId_and_threadId_and_invalidatedAt', ['userId', 'threadId', 'invalidatedAt'])
-    .index('by_userId_and_preferenceId_and_invalidatedAt', ['userId', 'preferenceId', 'invalidatedAt']),
+    .index('by_userId_and_preferenceId_and_invalidatedAt', ['userId', 'preferenceId', 'invalidatedAt'])
+    .index('by_userId_and_conceptMappingId_and_invalidatedAt', ['userId', 'conceptMappingId', 'invalidatedAt'])
+    .index('by_userId_and_modelProjectionId_and_invalidatedAt', ['userId', 'modelProjectionId', 'invalidatedAt'])
+    .index('by_userId_and_modelPreferenceId_and_invalidatedAt', ['userId', 'modelPreferenceId', 'invalidatedAt']),
   // Phase E Concept Identity, Capability Contracts & versioned mapping authority (#473).
   learnConcepts: defineTable(learnConceptFields)
     .index('by_userId', ['userId'])

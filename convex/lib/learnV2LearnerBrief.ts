@@ -1,4 +1,13 @@
 import {
+  HAS_PHASE_E_CAPABILITIES,
+  LEARN_PHASE_E_CAPABILITIES,
+  LEARN_V2_EXPLICIT_PREFERENCES_VERSION,
+  LEARN_V2_KNOWLEDGE_ESTIMATE_VERSION,
+  LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION,
+  LEARN_V2_LEARNER_MODEL_VERSION,
+  LEARN_V2_SUPPORT_ESTIMATE_VERSION,
+} from '../../shared/learn-phase-e-capabilities'
+import {
   LEARN_V2_GENERATION_FRESHNESS_VERSION,
   LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
   LEARN_V2_GENERATION_RECONCILIATION_VERSION,
@@ -7,6 +16,7 @@ import {
   buildLearnGenerationPromptEnvelope,
   buildLearnGenerationProviderPayload,
   buildLearnerBrief,
+  canonicalLearnBriefModelContextDigest,
   canonicalLearnerBriefDigest,
   computeFrozenGenerationInputDigest,
   computeGenerationCommandIntentDigest,
@@ -16,6 +26,8 @@ import {
   sha256LearnHex,
   type BriefPriorTeachingExposure,
   type BuildLearnerBriefInput,
+  type BuildLearnerBriefModelContextInput,
+  type BuildLearnerBriefModelContextTargetInput,
   type BuildLearnerBriefResult,
   type LearnGenerationPromptEnvelope,
   type LearnGenerationProviderPayload,
@@ -26,6 +38,11 @@ import {
   type LearnV2TeachingPurpose,
   type SelectBriefRetrievalTargetResult,
 } from '../../shared/learn-v2-learner-brief'
+import {
+  LEARN_EXPLICIT_PACE_VALUES,
+  type LearnBriefModelContextReasonCode,
+  type LearnExplicitPace,
+} from '../../shared/learn-v2-learner-model'
 import { ADAPTIVE_MISCONCEPTION_TAGS, ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION } from '../../shared/adaptive-controlled-feedback'
 import { LEARN_RICH_CONTENT_VERSION } from '../../shared/learn-rich-content'
 import {
@@ -53,7 +70,12 @@ import {
 import { LEARN_TEACHING_BRIEF_STORAGE_LIMITS } from '../../shared/learn-v2-teaching-storage-manifest'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
+import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { getLiveFolder } from './folderAncestry'
+import { buildConceptTargetKey } from './learnConceptIdentity'
+import { hasLearnV2Access } from './learnV2Access'
+import { resolveEffectivePreferencesInTx } from './learnV2LearnerModelPreferences'
+import { isAuthorityFenceActive } from './learnV2LearnerModelReplay'
 import { getScopedMasteryRecord, readScopedMasteryReadinessRecord } from './learnV2MasteryScope'
 import {
   legacySourceIds,
@@ -62,9 +84,9 @@ import {
   sourceBodyAvailable,
 } from './learnV2ResponsePrivacy'
 import { getLearnSession, patchLearnSession, readLearnSessionFromOriginal } from './learnV2SessionStates'
-import type { LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
+import { observeLearnTeachingMembership, type LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
-import { LEARN_TEACHING_ADMISSION_CONTROLS } from './learnV2TeachingEpochRegistry'
+import { getFrozenLearnTeachingEpoch, LEARN_TEACHING_ADMISSION_CONTROLS } from './learnV2TeachingEpochRegistry'
 import {
   invalidateLearnerBriefDependenciesBatch,
   type LearnerBriefInvalidationTarget,
@@ -96,6 +118,387 @@ export function isPhaseDTeachingEnabled(flow: 'today' | 'canvas' = 'today'): boo
 
 export function isAnyPhaseDTeachingEnabled(): boolean {
   return isPhaseDTeachingEnabled('today') || isPhaseDTeachingEnabled('canvas')
+}
+
+/**
+ * Module-load-pure gate for Phase E Learner Brief model context (`#474` §6).
+ * Guarantees zero extra DB reads/writes while `learnerBriefModelContext` is off (`#642`).
+ */
+export function isLearnerBriefModelContextEnabled(): boolean {
+  return HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.learnerBriefModelContext
+}
+
+export function computeLearnerBriefConceptMappingDigest(
+  mapping: Pick<Doc<'learnConceptMappings'>, '_id' | 'conceptId' | 'capabilityId' | 'relation' | 'state' | 'mappingRevision' | 'mappingEpoch'>,
+): string {
+  return sha256LearnDigest({
+    mappingId: mapping._id,
+    conceptId: mapping.conceptId,
+    capabilityId: mapping.capabilityId ?? null,
+    relation: mapping.relation,
+    state: mapping.state,
+    mappingRevision: mapping.mappingRevision,
+    mappingEpoch: mapping.mappingEpoch,
+  })
+}
+
+export type ResolvedBriefModelContext =
+  | { readonly active: false }
+  | {
+    readonly active: true
+    readonly included: false
+    readonly reasonCode: Exclude<LearnBriefModelContextReasonCode, 'included'>
+  }
+  | {
+    readonly active: true
+    readonly included: true
+    readonly reasonCode: 'included'
+    readonly briefModelContextInput: BuildLearnerBriefModelContextInput
+    readonly modelContextExpiryAt?: number
+    readonly modelContextPins: NonNullable<Doc<'learnLearnerBriefSnapshots'>['modelContextPins']>
+  }
+
+async function verifyOwnerBriefModelContextAdmissionInTx(
+  ctx: DatabaseCtx,
+  userId: string,
+  teachingEpochPin?: LearnTeachingExecutionRef,
+): Promise<boolean> {
+  if (!isLearnerBriefModelContextEnabled()) return false
+  if (LEARN_TEACHING_ADMISSION_CONTROLS.phaseEAdmission !== true) return false
+  if (await hasAccountDeletionTombstone(ctx, userId)) return false
+  if (!(await hasLearnV2Access(ctx, userId))) return false
+
+  const owner = await ctx.db
+    .query('users')
+    .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
+    .unique()
+  if (!owner) return false
+
+  const observed = observeLearnTeachingMembership(owner.learnTeachingMembership)
+  if (observed.kind !== 'valid' || observed.membership.arm !== 'treatment') return false
+
+  const approvedEpoch = getFrozenLearnTeachingEpoch(
+    observed.membership.ref.epochId,
+    observed.membership.ref.digest,
+  )
+  if (!approvedEpoch || approvedEpoch.arm !== 'treatment') return false
+
+  const phaseE = approvedEpoch.phaseEPolicies
+  if (
+    !phaseE
+    || phaseE.learnerModel !== LEARN_V2_LEARNER_MODEL_VERSION
+    || phaseE.knowledgeEstimate !== LEARN_V2_KNOWLEDGE_ESTIMATE_VERSION
+    || phaseE.supportEstimate !== LEARN_V2_SUPPORT_ESTIMATE_VERSION
+    || phaseE.explicitPreferences !== LEARN_V2_EXPLICIT_PREFERENCES_VERSION
+    || phaseE.learnerBriefModelContext !== LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION
+  ) {
+    return false
+  }
+
+  if (
+    teachingEpochPin !== undefined
+    && (teachingEpochPin.epochId !== approvedEpoch.epochId || teachingEpochPin.digest !== approvedEpoch.digest)
+  ) {
+    return false
+  }
+
+  return true
+}
+
+type TargetModelContextResolution =
+  | {
+    readonly ok: true
+    readonly targetInput: BuildLearnerBriefModelContextTargetInput
+    readonly targetPin: NonNullable<Doc<'learnLearnerBriefSnapshots'>['modelContextPins']>['targetPins'][number]
+    readonly nextAgeTransitionAtUtcMs?: number
+  }
+  | {
+    readonly ok: false
+    readonly reasonCode: Exclude<LearnBriefModelContextReasonCode, 'included'>
+  }
+
+async function resolveTargetModelContextInTx(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    role: 'primary' | 'retrieval'
+    objectiveId: Id<'learnObjectives'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    state: Doc<'learnLearnerModelState'> | null
+    asOfUtcMs: number
+  },
+): Promise<TargetModelContextResolution> {
+  const mappings = await ctx.db
+    .query('learnConceptMappings')
+    .withIndex('by_userId_and_objectiveId', q => q.eq('userId', userId).eq('objectiveId', args.objectiveId))
+    .take(8)
+
+  const scopedMappings = mappings.filter(
+    mapping => mapping.blueprintRevisionId === undefined || mapping.blueprintRevisionId === args.blueprintRevisionId,
+  )
+  if (scopedMappings.some(mapping => mapping.state === 'disputed')) {
+    return { ok: false, reasonCode: 'dispute_open' }
+  }
+
+  const approvedExact = scopedMappings.filter(
+    mapping => mapping.state === 'approved' && mapping.relation === 'exact' && mapping.capabilityId !== undefined,
+  )
+  if (approvedExact.length > 1) {
+    return { ok: false, reasonCode: 'ambiguous_mapping' }
+  }
+  if (approvedExact.length === 0) {
+    return { ok: false, reasonCode: 'unmapped_target' }
+  }
+
+  const mapping = approvedExact[0]!
+  const capabilityId = mapping.capabilityId!
+  const [concept, capability] = await Promise.all([
+    ctx.db.get(mapping.conceptId),
+    ctx.db.get(capabilityId),
+  ])
+  if (
+    !concept
+    || concept.userId !== userId
+    || concept.status !== 'active'
+    || !capability
+    || capability.userId !== userId
+    || capability.conceptId !== concept._id
+  ) {
+    return { ok: false, reasonCode: 'projection_unavailable' }
+  }
+
+  const targetKey = buildConceptTargetKey(mapping.conceptId, capabilityId)
+  const projection = await ctx.db
+    .query('learnLearnerModelProjections')
+    .withIndex('by_userId_and_targetKey', q => q.eq('userId', userId).eq('targetKey', targetKey))
+    .first()
+  if (!projection) {
+    return { ok: false, reasonCode: 'projection_unavailable' }
+  }
+  if (projection.openDisputeCount > 0) {
+    return { ok: false, reasonCode: 'dispute_open' }
+  }
+  if (projection.stale) {
+    return { ok: false, reasonCode: 'projection_stale' }
+  }
+  if (args.state) {
+    if (
+      projection.appliedInvalidationEpoch < args.state.invalidationEpoch
+      || projection.appliedUseEpoch !== args.state.useEpoch
+      || projection.appliedKnowledgeResetEpoch !== args.state.knowledgeResetEpoch
+      || projection.appliedSupportResetEpoch !== args.state.supportResetEpoch
+    ) {
+      return { ok: false, reasonCode: 'projection_stale' }
+    }
+  }
+  if (projection.nextAgeTransitionAtUtcMs !== undefined && projection.nextAgeTransitionAtUtcMs <= args.asOfUtcMs) {
+    return { ok: false, reasonCode: 'projection_stale' }
+  }
+  if (projection.knowledgeUncertainty === 'unavailable') {
+    return {
+      ok: false,
+      reasonCode: projection.knowledgeReasonCode === 'open_dispute' ? 'dispute_open' : 'projection_unavailable',
+    }
+  }
+
+  return {
+    ok: true,
+    targetInput: {
+      targetRole: args.role,
+      objectiveId: String(args.objectiveId),
+      conceptId: String(mapping.conceptId),
+      capabilityId: String(capabilityId),
+      availability: projection.knowledgeUncertainty,
+      ...(projection.knowledgeUncertainty === 'ready' && projection.knowledgeDirection !== 'none'
+        ? { direction: projection.knowledgeDirection }
+        : {}),
+      supportAvailability: projection.supportAvailability,
+      supportReasonCodes: projection.supportActionableReasonCodes,
+      recurringMisconceptionTags: projection.supportRecurringMisconceptionTags,
+    },
+    targetPin: {
+      role: args.role,
+      objectiveId: args.objectiveId,
+      conceptId: mapping.conceptId,
+      capabilityId,
+      mappingId: mapping._id,
+      mappingRevision: mapping.mappingRevision,
+      mappingEpoch: mapping.mappingEpoch,
+      projectionId: projection._id,
+      inputRevision: projection.inputRevision,
+      inputDigest: projection.inputDigest,
+    },
+    ...(projection.nextAgeTransitionAtUtcMs !== undefined
+      ? { nextAgeTransitionAtUtcMs: projection.nextAgeTransitionAtUtcMs }
+      : {}),
+  }
+}
+
+/**
+ * Resolves the optional Phase E Learner Brief model context (`learn-v2.learner-brief-model-context.v1`)
+ * for the ALREADY-selected primary and optional retrieval targets.
+ * Guarantees zero DB reads when `learnerBriefModelContext` is off (`#642`), and falls back
+ * cleanly to Phase D Brief without Model advice + typed reason code whenever paused, fenced,
+ * disputed, ambiguous, stale, or unmapped.
+ */
+export async function resolveBriefModelContextForOwnerInTx(
+  ctx: DatabaseCtx,
+  userId: string,
+  args: {
+    learningVoidId: Id<'learningVoids'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    primaryObjectiveId: Id<'learnObjectives'>
+    retrievalObjectiveId?: Id<'learnObjectives'>
+    originatingThreadId?: Id<'learningThreads'>
+    asOfUtcMs: number
+    teachingEpochPin?: LearnTeachingExecutionRef
+  },
+): Promise<ResolvedBriefModelContext> {
+  if (!isLearnerBriefModelContextEnabled()) {
+    return { active: false }
+  }
+  if (!(await verifyOwnerBriefModelContextAdmissionInTx(ctx, userId, args.teachingEpochPin))) {
+    return { active: false }
+  }
+
+  const state = await ctx.db
+    .query('learnLearnerModelState')
+    .withIndex('by_userId', q => q.eq('userId', userId))
+    .first()
+  if (state && !state.enabled) {
+    return { active: true, included: false, reasonCode: 'model_disabled' }
+  }
+  if (state && isAuthorityFenceActive(state)) {
+    return { active: true, included: false, reasonCode: 'projection_stale' }
+  }
+
+  const primaryRes = await resolveTargetModelContextInTx(ctx, userId, {
+    role: 'primary',
+    objectiveId: args.primaryObjectiveId,
+    blueprintRevisionId: args.blueprintRevisionId,
+    state,
+    asOfUtcMs: args.asOfUtcMs,
+  })
+  if (!primaryRes.ok) {
+    return { active: true, included: false, reasonCode: primaryRes.reasonCode }
+  }
+
+  const targetInputs: BuildLearnerBriefModelContextTargetInput[] = [primaryRes.targetInput]
+  const targetPins: NonNullable<Doc<'learnLearnerBriefSnapshots'>['modelContextPins']>['targetPins'] = [primaryRes.targetPin]
+  let modelContextExpiryAt: number | undefined = primaryRes.nextAgeTransitionAtUtcMs
+
+  if (args.retrievalObjectiveId !== undefined && args.retrievalObjectiveId !== args.primaryObjectiveId) {
+    const retrievalRes = await resolveTargetModelContextInTx(ctx, userId, {
+      role: 'retrieval',
+      objectiveId: args.retrievalObjectiveId,
+      blueprintRevisionId: args.blueprintRevisionId,
+      state,
+      asOfUtcMs: args.asOfUtcMs,
+    })
+    if (!retrievalRes.ok) {
+      if (retrievalRes.reasonCode !== 'unmapped_target') {
+        return { active: true, included: false, reasonCode: retrievalRes.reasonCode }
+      }
+    }
+    else {
+      targetInputs.push(retrievalRes.targetInput)
+      targetPins.push(retrievalRes.targetPin)
+      if (
+        retrievalRes.nextAgeTransitionAtUtcMs !== undefined
+        && (modelContextExpiryAt === undefined || retrievalRes.nextAgeTransitionAtUtcMs < modelContextExpiryAt)
+      ) {
+        modelContextExpiryAt = retrievalRes.nextAgeTransitionAtUtcMs
+      }
+    }
+  }
+
+  // Resolve explicit owner preferences with active Void/thread overrides via E10 resolver.
+  const effectivePrefs = await resolveEffectivePreferencesInTx(ctx, userId, {
+    learningVoidId: args.learningVoidId,
+    ...(args.originatingThreadId ? { threadId: args.originatingThreadId } : {}),
+  })
+
+  const modelPreferences: {
+    representation?: string
+    practiceStyle?: string
+    pace?: LearnExplicitPace
+    exampleInterests?: readonly string[]
+  } = {}
+  const ownerPreferencePins: NonNullable<Doc<'learnLearnerBriefSnapshots'>['modelContextPins']>['ownerPreferencePins'] = []
+  let preferenceRevisionsDigest = sha256LearnDigest({
+    policyVersion: LEARN_V2_EXPLICIT_PREFERENCES_VERSION,
+    entries: [],
+  })
+
+  if (effectivePrefs.status === 'ok') {
+    preferenceRevisionsDigest = effectivePrefs.preferenceRevisionsDigest
+    for (const entry of effectivePrefs.entries) {
+      if (entry.source === 'disabled_by_thread' || entry.source === 'none') {
+        continue
+      }
+      if (entry.source === 'thread_override') {
+        if (entry.key === 'representation' && entry.threadValue) {
+          modelPreferences.representation = entry.threadValue
+        }
+        else if (entry.key === 'practice_style' && entry.threadValue) {
+          modelPreferences.practiceStyle = entry.threadValue
+        }
+        else if (
+          entry.key === 'pace'
+          && entry.threadValue
+          && (LEARN_EXPLICIT_PACE_VALUES as readonly string[]).includes(entry.threadValue)
+        ) {
+          modelPreferences.pace = entry.threadValue as LearnExplicitPace
+        }
+        continue
+      }
+      if (entry.source === 'owner_profile') {
+        if (entry.key === 'representation' && entry.cataloguePreferenceId) {
+          modelPreferences.representation = entry.cataloguePreferenceId
+        }
+        else if (entry.key === 'practice_style' && entry.cataloguePreferenceId) {
+          modelPreferences.practiceStyle = entry.cataloguePreferenceId
+        }
+        else if (entry.key === 'pace' && entry.paceValue) {
+          modelPreferences.pace = entry.paceValue
+        }
+        else if (entry.key === 'example_interests' && entry.exampleInterests && entry.exampleInterests.length > 0) {
+          modelPreferences.exampleInterests = [...entry.exampleInterests]
+        }
+        if (entry.ownerPreferenceId) {
+          const prefRow = await ctx.db.get(entry.ownerPreferenceId)
+          if (prefRow && prefRow.userId === userId && prefRow.state === 'active') {
+            ownerPreferencePins.push({
+              preferenceId: prefRow._id,
+              key: prefRow.key,
+              revision: prefRow.revision,
+              valueDigest: prefRow.valueDigest,
+            })
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    active: true,
+    included: true,
+    reasonCode: 'included',
+    briefModelContextInput: {
+      targets: targetInputs,
+      preferences: modelPreferences,
+    },
+    ...(modelContextExpiryAt !== undefined ? { modelContextExpiryAt } : {}),
+    modelContextPins: {
+      useEpoch: state?.useEpoch ?? 1,
+      invalidationEpoch: state?.invalidationEpoch ?? 0,
+      knowledgeResetEpoch: state?.knowledgeResetEpoch ?? 0,
+      supportResetEpoch: state?.supportResetEpoch ?? 0,
+      preferenceRevisionsDigest,
+      targetPins,
+      ownerPreferencePins,
+    },
+  }
 }
 
 export function resolvePhaseDTeachingGate(flow: 'today' | 'canvas' = 'today'):
@@ -458,6 +861,11 @@ export type RecordLearnerBriefSnapshotInput = {
   executionInputDigest: string
   providerRequestDigest?: string
   teachingEpochPin?: LearnTeachingExecutionRef
+  modelContextVersion?: typeof LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION
+  modelContextDigest?: string
+  modelContextExpiryAt?: number
+  modelContextReasonCode?: LearnBriefModelContextReasonCode
+  modelContextPins?: Doc<'learnLearnerBriefSnapshots'>['modelContextPins']
   now: number
 }
 
@@ -659,6 +1067,45 @@ export async function recordLearnerBriefSnapshot(
     uniquePreferences.set(pref._id, { pin, pref })
   }
 
+  // Optional Phase E Model context reverse dependencies (zero reads/writes when off or omitted).
+  const uniqueConceptMappings = new Map<Id<'learnConceptMappings'>, { mapping: Doc<'learnConceptMappings'>, mappingRevision: number }>()
+  const uniqueModelProjections = new Map<Id<'learnLearnerModelProjections'>, { projection: Doc<'learnLearnerModelProjections'>, inputRevision: number, inputDigest: string }>()
+  const uniqueModelPreferences = new Map<Id<'learnLearnerModelPreferences'>, { pref: Doc<'learnLearnerModelPreferences'>, revision: number, valueDigest: string }>()
+  if (input.modelContextPins) {
+    for (const targetPin of input.modelContextPins.targetPins) {
+      if (!uniqueConceptMappings.has(targetPin.mappingId)) {
+        const mapping = await ctx.db.get(targetPin.mappingId)
+        if (!mapping || mapping.userId !== input.userId) {
+          throw new Error('Learner Brief concept mapping dependency is not owned by the authenticated user')
+        }
+        uniqueConceptMappings.set(mapping._id, { mapping, mappingRevision: targetPin.mappingRevision })
+      }
+      if (targetPin.projectionId && !uniqueModelProjections.has(targetPin.projectionId)) {
+        const projection = await ctx.db.get(targetPin.projectionId)
+        if (!projection || projection.userId !== input.userId) {
+          throw new Error('Learner Brief model projection dependency is not owned by the authenticated user')
+        }
+        uniqueModelProjections.set(projection._id, {
+          projection,
+          inputRevision: targetPin.inputRevision,
+          inputDigest: targetPin.inputDigest,
+        })
+      }
+    }
+    for (const prefPin of input.modelContextPins.ownerPreferencePins) {
+      if (uniqueModelPreferences.has(prefPin.preferenceId)) continue
+      const pref = await ctx.db.get(prefPin.preferenceId)
+      if (!pref || pref.userId !== input.userId) {
+        throw new Error('Learner Brief owner preference dependency is not owned by the authenticated user')
+      }
+      uniqueModelPreferences.set(pref._id, {
+        pref,
+        revision: prefPin.revision,
+        valueDigest: prefPin.valueDigest,
+      })
+    }
+  }
+
   // Verify deduplicated dependency cardinality fits ceiling before any writes.
   const totalDeps = uniqueSourceSnapshots.size
     + uniqueSourceExcerpts.size
@@ -666,6 +1113,9 @@ export async function recordLearnerBriefSnapshot(
     + uniqueContents.size
     + (originatingThread ? 1 : 0)
     + uniquePreferences.size
+    + uniqueConceptMappings.size
+    + uniqueModelProjections.size
+    + uniqueModelPreferences.size
   if (totalDeps > LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxDependenciesPerBrief) {
     throw new Error(`Learner Brief exceeds max dependency ceiling of ${LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxDependenciesPerBrief}`)
   }
@@ -718,6 +1168,11 @@ export async function recordLearnerBriefSnapshot(
     providerRequestDigest: input.providerRequestDigest,
     status: 'frozen',
     teachingEpochPin: input.teachingEpochPin,
+    ...(input.modelContextVersion !== undefined ? { modelContextVersion: input.modelContextVersion } : {}),
+    ...(input.modelContextDigest !== undefined ? { modelContextDigest: input.modelContextDigest } : {}),
+    ...(input.modelContextExpiryAt !== undefined ? { modelContextExpiryAt: input.modelContextExpiryAt } : {}),
+    ...(input.modelContextReasonCode !== undefined ? { modelContextReasonCode: input.modelContextReasonCode } : {}),
+    ...(input.modelContextPins !== undefined ? { modelContextPins: input.modelContextPins } : {}),
     createdAt: input.now,
     updatedAt: input.now,
   })
@@ -835,6 +1290,54 @@ export async function recordLearnerBriefSnapshot(
     if (!pref.hasLearnerBriefDependencies) {
       await ctx.db.patch(pref._id, { hasLearnerBriefDependencies: true })
     }
+  }
+
+  for (const { mapping, mappingRevision } of uniqueConceptMappings.values()) {
+    await ctx.db.insert('learnLearnerBriefDependencies', {
+      userId: input.userId,
+      learningVoidId: learningVoid._id,
+      briefSnapshotId,
+      studySessionId: studySession._id,
+      generationJobId: input.generationJobId,
+      dependencyKind: 'concept_mapping',
+      conceptMappingId: mapping._id,
+      pinnedRevision: mappingRevision,
+      pinnedDigest: computeLearnerBriefConceptMappingDigest(mapping),
+      createdAt: input.now,
+    })
+    dependencyCount++
+  }
+
+  for (const { projection, inputRevision, inputDigest } of uniqueModelProjections.values()) {
+    await ctx.db.insert('learnLearnerBriefDependencies', {
+      userId: input.userId,
+      learningVoidId: learningVoid._id,
+      briefSnapshotId,
+      studySessionId: studySession._id,
+      generationJobId: input.generationJobId,
+      dependencyKind: 'model_projection',
+      modelProjectionId: projection._id,
+      pinnedRevision: inputRevision,
+      pinnedDigest: inputDigest,
+      createdAt: input.now,
+    })
+    dependencyCount++
+  }
+
+  for (const { pref, revision, valueDigest } of uniqueModelPreferences.values()) {
+    await ctx.db.insert('learnLearnerBriefDependencies', {
+      userId: input.userId,
+      learningVoidId: learningVoid._id,
+      briefSnapshotId,
+      studySessionId: studySession._id,
+      generationJobId: input.generationJobId,
+      dependencyKind: 'model_preference',
+      modelPreferenceId: pref._id,
+      pinnedRevision: revision,
+      pinnedDigest: valueDigest,
+      createdAt: input.now,
+    })
+    dependencyCount++
   }
 
   // Mark owner and Void presence flags for zero-cost baseline parity
@@ -1192,6 +1695,50 @@ export async function assertLearnerBriefCurrent(
         }
         break
       }
+      case 'concept_mapping': {
+        const row = dep.conceptMappingId ? await ctx.db.get(dep.conceptMappingId) : null
+        if (
+          !row
+          || row.userId !== userId
+          || row.state !== 'approved'
+          || row.relation !== 'exact'
+          || row.capabilityId === undefined
+          || row.mappingRevision !== dep.pinnedRevision
+        ) {
+          revisionMatches = false
+        }
+        else if (dep.pinnedDigest && computeLearnerBriefConceptMappingDigest(row) !== dep.pinnedDigest) {
+          digestMatches = false
+        }
+        break
+      }
+      case 'model_projection': {
+        const row = dep.modelProjectionId ? await ctx.db.get(dep.modelProjectionId) : null
+        if (
+          !row
+          || row.userId !== userId
+          || row.stale
+          || row.openDisputeCount > 0
+          || row.knowledgeUncertainty === 'unavailable'
+          || row.inputRevision !== dep.pinnedRevision
+        ) {
+          revisionMatches = false
+        }
+        else if (dep.pinnedDigest && row.inputDigest !== dep.pinnedDigest) {
+          digestMatches = false
+        }
+        break
+      }
+      case 'model_preference': {
+        const row = dep.modelPreferenceId ? await ctx.db.get(dep.modelPreferenceId) : null
+        if (!row || row.userId !== userId || row.state !== 'active' || row.revision !== dep.pinnedRevision) {
+          revisionMatches = false
+        }
+        else if (dep.pinnedDigest && row.valueDigest !== dep.pinnedDigest) {
+          digestMatches = false
+        }
+        break
+      }
     }
     dependencies.push({
       dependencyKind: dep.dependencyKind,
@@ -1200,6 +1747,93 @@ export async function assertLearnerBriefCurrent(
       revisionMatches,
       digestMatches,
     })
+  }
+
+  // Phase E Model context freshness recheck (zero extra DB reads when Brief carries no frozen modelContext).
+  let modelContextFreshness: {
+    ageTransitionElapsed: boolean
+    personalizationPaused: boolean
+    invalidationEpochChanged: boolean
+    preferenceDigestChanged: boolean
+    mappingAmbiguousOrDisputed: boolean
+    capabilityDisabled: boolean
+  } | undefined
+  if (snapshot.modelContextDigest !== undefined || snapshot.modelContextPins !== undefined) {
+    const nowUtcMs = current.nowUtcMs ?? Date.now()
+    const capabilityDisabled = !isLearnerBriefModelContextEnabled()
+    const ageTransitionElapsed = snapshot.modelContextExpiryAt !== undefined && nowUtcMs >= snapshot.modelContextExpiryAt
+    let personalizationPaused = false
+    let invalidationEpochChanged = false
+    let preferenceDigestChanged = false
+    let mappingAmbiguousOrDisputed = false
+
+    const modelState = await ctx.db
+      .query('learnLearnerModelState')
+      .withIndex('by_userId', q => q.eq('userId', userId))
+      .first()
+    if (modelState && !modelState.enabled) {
+      personalizationPaused = true
+    }
+    if (snapshot.modelContextPins) {
+      if (modelState) {
+        if (
+          modelState.useEpoch !== snapshot.modelContextPins.useEpoch
+          || modelState.invalidationEpoch !== snapshot.modelContextPins.invalidationEpoch
+          || isAuthorityFenceActive(modelState)
+          || modelState.knowledgeResetEpoch !== snapshot.modelContextPins.knowledgeResetEpoch
+          || modelState.supportResetEpoch !== snapshot.modelContextPins.supportResetEpoch
+        ) {
+          invalidationEpochChanged = true
+        }
+      }
+      else if (snapshot.modelContextPins.invalidationEpoch > 0) {
+        invalidationEpochChanged = true
+      }
+
+      if (!capabilityDisabled) {
+        const effectivePrefs = await resolveEffectivePreferencesInTx(ctx, userId, {
+          learningVoidId: snapshot.learningVoidId,
+          ...(snapshot.originatingThreadId ? { threadId: snapshot.originatingThreadId } : {}),
+        })
+        if (effectivePrefs.status === 'ok') {
+          if (effectivePrefs.preferenceRevisionsDigest !== snapshot.modelContextPins.preferenceRevisionsDigest) {
+            preferenceDigestChanged = true
+          }
+        }
+      }
+
+      // Check each pinned target objective for newly introduced ambiguity or disputed mappings.
+      for (const targetPin of snapshot.modelContextPins.targetPins) {
+        const mappings = await ctx.db
+          .query('learnConceptMappings')
+          .withIndex('by_userId_and_objectiveId', q => q.eq('userId', userId).eq('objectiveId', targetPin.objectiveId))
+          .take(8)
+        const scoped = mappings.filter(
+          m => m.blueprintRevisionId === undefined || m.blueprintRevisionId === snapshot.blueprintRevisionId,
+        )
+        const hasDisputed = scoped.some(m => m.state === 'disputed')
+        const approvedExact = scoped.filter(m => m.state === 'approved' && m.relation === 'exact' && m.capabilityId !== undefined)
+        if (
+          hasDisputed
+          || approvedExact.length !== 1
+          || approvedExact[0]!._id !== targetPin.mappingId
+          || approvedExact[0]!.mappingRevision !== targetPin.mappingRevision
+          || approvedExact[0]!.mappingEpoch !== targetPin.mappingEpoch
+        ) {
+          mappingAmbiguousOrDisputed = true
+          break
+        }
+      }
+    }
+
+    modelContextFreshness = {
+      ageTransitionElapsed,
+      personalizationPaused,
+      invalidationEpochChanged,
+      preferenceDigestChanged,
+      mappingAmbiguousOrDisputed,
+      capabilityDisabled,
+    }
   }
 
   const mappedStatus = snapshot.status === 'consumed'
@@ -1232,6 +1866,7 @@ export async function assertLearnerBriefCurrent(
     dependencyCount: deps.length,
     maxDependencies: LEARN_TEACHING_BRIEF_STORAGE_LIMITS.maxDependenciesPerBrief,
     dependencies,
+    ...(modelContextFreshness ? { modelContextFreshness } : {}),
   })
 }
 
@@ -3661,6 +4296,8 @@ export type AssembleLearnerBriefArgs = {
   providerModel: string
   teachingEpochPin?: LearnTeachingExecutionRef
   maxBriefUtf8Bytes?: number
+  maxModelContextUtf8Bytes?: number
+  skipModelContext?: boolean
   now?: number
 }
 
@@ -3927,6 +4564,19 @@ export async function assembleLearnerBriefForOwner(
       ? { status: 'not_applicable_no_prior_teaching' }
       : { status: 'retrieval_target_unknown', reasonCode: retrievalResolution.selection.reasonCode }
 
+  // Optional Phase E Learner Brief model context (zero DB reads when capability is off).
+  const resolvedModelContext: ResolvedBriefModelContext = args.skipModelContext
+    ? { active: false }
+    : await resolveBriefModelContextForOwnerInTx(ctx, userId, {
+        learningVoidId: learningVoid._id,
+        blueprintRevisionId: blueprintRevision._id,
+        primaryObjectiveId: primaryObjective._id,
+        ...(retrievalObjectiveId !== undefined ? { retrievalObjectiveId } : {}),
+        ...(originatingThread ? { originatingThreadId: originatingThread._id } : {}),
+        asOfUtcMs: args.asOfUtcMs,
+        ...(args.teachingEpochPin ? { teachingEpochPin: args.teachingEpochPin } : {}),
+      })
+
   const briefInput: BuildLearnerBriefInput = {
     asOfUtcMs: args.asOfUtcMs,
     purpose: args.purpose,
@@ -3970,9 +4620,15 @@ export async function assembleLearnerBriefForOwner(
       : null,
     caseHistory,
     allSourceSnapshotIds,
+    ...(resolvedModelContext.active && resolvedModelContext.included
+      ? { modelContext: resolvedModelContext.briefModelContextInput }
+      : {}),
   }
 
-  const built = buildLearnerBrief(briefInput, { maxBriefUtf8Bytes: args.maxBriefUtf8Bytes })
+  const built = buildLearnerBrief(briefInput, {
+    maxBriefUtf8Bytes: args.maxBriefUtf8Bytes,
+    maxModelContextUtf8Bytes: args.maxModelContextUtf8Bytes,
+  })
   if (!built.ok) {
     return {
       status: 'failed',
@@ -3980,6 +4636,29 @@ export async function assembleLearnerBriefForOwner(
       message: built.message,
     }
   }
+
+  // Derive snapshot Model context metadata pins (omitted completely when Phase E brief context is inactive).
+  const modelContextSnapshotMeta: Pick<
+    RecordLearnerBriefSnapshotInput,
+    'modelContextVersion' | 'modelContextDigest' | 'modelContextExpiryAt' | 'modelContextReasonCode' | 'modelContextPins'
+  > = !resolvedModelContext.active
+    ? {}
+    : built.brief.modelContext !== undefined && resolvedModelContext.included
+      ? {
+          modelContextVersion: LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION,
+          modelContextDigest: canonicalLearnBriefModelContextDigest(built.brief.modelContext),
+          ...(resolvedModelContext.modelContextExpiryAt !== undefined
+            ? { modelContextExpiryAt: resolvedModelContext.modelContextExpiryAt }
+            : {}),
+          modelContextReasonCode: 'included',
+          modelContextPins: resolvedModelContext.modelContextPins,
+        }
+      : {
+          modelContextVersion: LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION,
+          modelContextReasonCode: resolvedModelContext.included
+            ? 'byte_budget_overflow'
+            : resolvedModelContext.reasonCode,
+        }
 
   // Compute scoped history watermark & execution digest pins.
   const watermarkRes = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
@@ -4095,6 +4774,7 @@ export async function assembleLearnerBriefForOwner(
       historyCoverageWatermark: watermarkRes.historyCoverageWatermark,
       selectedPins,
       teachingEpochPin: args.teachingEpochPin,
+      ...modelContextSnapshotMeta,
       now,
     },
     {
@@ -4424,6 +5104,7 @@ export async function reconstructFrozenLearnerBriefPayloadForOwner(
     providerModel: args.providerModel,
     teachingEpochPin: snapshot.teachingEpochPin,
     maxBriefUtf8Bytes: args.maxBriefUtf8Bytes,
+    skipModelContext: snapshot.modelContextDigest === undefined,
     now: snapshot.createdAt,
   })
   if (reconstructed.status !== 'assembled') {
@@ -4431,6 +5112,14 @@ export async function reconstructFrozenLearnerBriefPayloadForOwner(
       status: 'stale',
       reasonCodes: ['snapshot_invalidated'],
       message: `Unable to reconstruct frozen Brief: ${reconstructed.message}`,
+    }
+  }
+
+  if (reconstructed.snapshotInput.modelContextDigest !== snapshot.modelContextDigest) {
+    return {
+      status: 'stale',
+      reasonCodes: ['model_context_invalidated'],
+      message: 'Reconstructed modelContextDigest does not match frozen snapshot',
     }
   }
 

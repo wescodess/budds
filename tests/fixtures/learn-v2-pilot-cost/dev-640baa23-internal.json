@@ -1276,6 +1276,7 @@
   "learnV2LearnerModelControls:setPersonalizationEnabled": null,
   "learnV2LearnerModelControls:setPreference": null,
   "learnV2LearnerModelControls:withdrawEvidenceDispute": null,
+  "learnV2LearnerModelEval:runOfflineShadowEvaluation": null,
   "learnV2MapCalibration:acceptCalibrationSubmission": {
     "status": "error",
     "sha256": "f31f6c059462c43c8f01c68cfa80b3d3fa665491a3e3d7556dab71fee23f651d",

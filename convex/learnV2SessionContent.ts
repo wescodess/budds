@@ -25,6 +25,7 @@ import {
 import { isLearnAssessmentTestOnly } from '../shared/learn-v2-delayed-check'
 import {
   LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+  assertNoModelContextOrInterestsInRestrictedPayload,
   buildLearnGenerationProviderPayload,
   canonicalLearnerBriefDigest,
   evaluateGenerationReconciliationPolicy,
@@ -851,6 +852,9 @@ async function loadPhaseDGenerationContextForOwner(
   }
   | { ok: false; reason: LearnV2GenerationFailureReason | "calibration_credit_expired" | "calibration_credit_revoked_restored"; message: string }
 > {
+  if (isTestOnlyMeasurementSession(input.session)) {
+    return { ok: false, reason: "stale_brief_input", message: "Test-only measurement sessions cannot consume Learner Brief or modelContext" };
+  }
   if (!job.briefSnapshotId) {
     return { ok: false, reason: "stale_brief_input", message: "Phase D generation job is missing briefSnapshotId" };
   }
@@ -956,6 +960,7 @@ async function loadPhaseDGenerationContextForOwner(
     verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
     providerModel,
     teachingEpochPin: snapshot.teachingEpochPin,
+    skipModelContext: snapshot.modelContextDigest === undefined,
     now: snapshot.createdAt,
   });
   if (assembled.status !== "assembled") {
@@ -965,6 +970,7 @@ async function loadPhaseDGenerationContextForOwner(
   if (
     reconstructedBriefDigest !== snapshot.briefDigest
     || assembled.snapshotInput.executionInputDigest !== snapshot.executionInputDigest
+    || assembled.snapshotInput.modelContextDigest !== snapshot.modelContextDigest
   ) {
     return {
       ok: false,
@@ -1231,6 +1237,17 @@ async function loadPhaseDGenerationContextForOwner(
     ...assembled.retrievalSources.map(s => String(s.snapshot._id)),
     ...(snapshot.basisAttemptId ? [String(snapshot.basisAttemptId)] : []),
     ...(snapshot.basisSubmissionId ? [String(snapshot.basisSubmissionId)] : []),
+    ...(snapshot.modelContextPins
+      ? [
+          ...snapshot.modelContextPins.targetPins.flatMap(pin => [
+            String(pin.conceptId),
+            String(pin.capabilityId),
+            String(pin.mappingId),
+            ...(pin.projectionId ? [String(pin.projectionId)] : []),
+          ]),
+          ...snapshot.modelContextPins.ownerPreferencePins.map(pin => String(pin.preferenceId)),
+        ]
+      : []),
   ];
 
   // Invert D8 alias maps (alias -> real id) for deterministic candidate normalization.
@@ -3143,11 +3160,14 @@ export async function getSessionContentGenerationInputInTx(
   if (!(await hasLearnV2Access(ctx, args.tokenIdentifier)))
     throw new LearnSessionContentInputError("access_revoked");
   const input = await inputsGuarded(ctx, args.tokenIdentifier, job, guard);
-    if (input.assessment) return { ...input.assessment, providerEnabled: false, model: null,
-      objective: { title: "Measurement Item", capability: "", assessmentRubric: null }, sources: [] as Array<{
-        alias: string; sourceSnapshotId: Id<"learnSourceSnapshots">; sourceExcerptId: Id<"learnSourceExcerpts">;
-        excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
-      }> };
+    if (input.assessment) {
+      assertNoModelContextOrInterestsInRestrictedPayload("assessment_generation", input.assessment);
+      return { ...input.assessment, providerEnabled: false, model: null,
+        objective: { title: "Measurement Item", capability: "", assessmentRubric: null }, sources: [] as Array<{
+          alias: string; sourceSnapshotId: Id<"learnSourceSnapshots">; sourceExcerptId: Id<"learnSourceExcerpts">;
+          excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
+        }> };
+    }
     const learningVoid = await ctx.db.get(job.learningVoidId);
     if (
       !learningVoid ||
@@ -3275,11 +3295,14 @@ export const getSessionContentGenerationInput = internalQuery({
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier)))
       throw new LearnSessionContentInputError("access_revoked");
     const input = await inputs(ctx, args.tokenIdentifier, job);
-    if (input.assessment) return { ...input.assessment, providerEnabled: false, model: null,
-      objective: { title: "Measurement Item", capability: "", assessmentRubric: null }, sources: [] as Array<{
-        alias: string; sourceSnapshotId: Id<"learnSourceSnapshots">; sourceExcerptId: Id<"learnSourceExcerpts">;
-        excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
-      }> };
+    if (input.assessment) {
+      assertNoModelContextOrInterestsInRestrictedPayload("assessment_generation", input.assessment);
+      return { ...input.assessment, providerEnabled: false, model: null,
+        objective: { title: "Measurement Item", capability: "", assessmentRubric: null }, sources: [] as Array<{
+          alias: string; sourceSnapshotId: Id<"learnSourceSnapshots">; sourceExcerptId: Id<"learnSourceExcerpts">;
+          excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
+        }> };
+    }
     const learningVoid = await ctx.db.get(job.learningVoidId);
     if (
       !learningVoid ||
@@ -4442,9 +4465,19 @@ async function commitPhaseDV2SessionContentAtomically(
         excerpt: excerptBySnapshotId.get(sourceId) ?? "",
       })))
       .map((row, index) => ({ ...row, alias: `S${index + 1}` }));
+    const scoringContractInput = { rubric: candidate.assessmentRubric, challenge: appSurface.canonicalText, evidence, learnerResponse: "x" };
+    try {
+      assertNoModelContextOrInterestsInRestrictedPayload(
+        "assessment_scoring",
+        scoringContractInput,
+        initialCtx.serialized.brief.modelContext?.preferences.exampleInterests ?? [],
+      );
+    } catch {
+      return await failAndTerminalize("protected_payload_blocked", "blocked");
+    }
     try {
       assertMeasurementScoringContract(
-        { rubric: candidate.assessmentRubric, challenge: appSurface.canonicalText, evidence, learnerResponse: "x" },
+        scoringContractInput,
         { kind: "model", requestedModel: job.providerResponseModel ?? "", routingMode: "legacy_auto" },
       );
     } catch (error) {
