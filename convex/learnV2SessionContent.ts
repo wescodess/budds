@@ -7286,6 +7286,34 @@ export const recordMeaningfulActivityStarted = pilotMutation({
 
 const pilotDeliveryRefusals = new WeakMap<QueryCtx['meta'], string>();
 
+function projectPublicSessionContent(content: Doc<'sessionContent'>, pilot: boolean) {
+  return {
+    _id: content._id,
+    _creationTime: content._creationTime,
+    userId: content.userId,
+    studySessionId: content.studySessionId,
+    ...(content.studyPlanRevisionId !== undefined ? { studyPlanRevisionId: content.studyPlanRevisionId } : {}),
+    ...(content.blueprintRevisionId !== undefined ? { blueprintRevisionId: content.blueprintRevisionId } : {}),
+    ...(content.objectiveId !== undefined ? { objectiveId: content.objectiveId } : {}),
+    revision: content.revision,
+    status: content.status,
+    ...(content.contentVersion !== undefined ? { contentVersion: content.contentVersion } : {}),
+    ...(content.proseCoverageVersion !== undefined ? { proseCoverageVersion: content.proseCoverageVersion } : {}),
+    ...(content.richContentVersion !== undefined ? { richContentVersion: content.richContentVersion } : {}),
+    ...(content.teachingAvailability !== undefined ? { teachingAvailability: content.teachingAvailability } : {}),
+    ...(content.assessmentEligibility !== undefined ? { assessmentEligibility: content.assessmentEligibility } : {}),
+    ...(content.retrievalApplicability !== undefined ? { retrievalApplicability: content.retrievalApplicability } : {}),
+    ...(content.inputDigest !== undefined ? { inputDigest: content.inputDigest } : {}),
+    ...(content.candidateDigest !== undefined ? { candidateDigest: content.candidateDigest } : {}),
+    ...(content.generatorVersion !== undefined ? { generatorVersion: content.generatorVersion } : {}),
+    ...(content.assessmentOpportunityId !== undefined ? { assessmentOpportunityId: content.assessmentOpportunityId } : {}),
+    ...(content.assessmentPurpose !== undefined ? { assessmentPurpose: content.assessmentPurpose } : {}),
+    ...(!pilot && content.providerModel !== undefined ? { providerModel: content.providerModel } : {}),
+    createdAt: content.createdAt,
+    ...(content.publishedAt !== undefined ? { publishedAt: content.publishedAt } : {}),
+  };
+}
+
 const getSessionContentRead = defineTeachingRead({
   name: 'learnV2SessionContent.getSessionContent',
   scope: async (ctx, userId, args) => await lessonTeachingScope(ctx, userId, args.studySessionId),
@@ -7453,10 +7481,8 @@ const getSessionContentRead = defineTeachingRead({
           if (!teachingProjection) return null;
         }
       }
-      const { providerRequestId: _providerRequestId, providerModel, ...publicContent } = content;
       return {
-        ...publicContent,
-        ...(!pilot && providerModel !== undefined ? { providerModel } : {}),
+        ...projectPublicSessionContent(content, pilot),
         blocks: projected.blocks,
         claims: projected.claims,
         supports: projected.supports,
@@ -7505,7 +7531,6 @@ const getSessionContentRead = defineTeachingRead({
         ...rows.map(({ sourceExcerptId: _private, ...row }) => row),
       );
     }
-    const { providerRequestId: _providerRequestId, providerModel, ...publicContent } = content;
     const adaptive = !pilot && session.status === "in_progress" && await hasAdaptiveExperienceAccess(ctx, userId)
       ? await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["started", "submitted", "scoring", "feedback", "reconciling", "blocked"] as const))
       : null;
@@ -7527,7 +7552,7 @@ const getSessionContentRead = defineTeachingRead({
           },
         }
       : null;
-    return { ...publicContent, ...(!pilot && providerModel !== undefined ? { providerModel } : {}), blocks: visibleBlocks, claims, supports, ...(adaptivePresentation ? { adaptivePresentation } : {}) };
+    return { ...projectPublicSessionContent(content, pilot), blocks: visibleBlocks, claims, supports, ...(adaptivePresentation ? { adaptivePresentation } : {}) };
   },
 
 }, { hasContent: value => Boolean(value && value.status !== 'blocked' && value.blocks.length > 0) })

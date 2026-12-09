@@ -46,5 +46,33 @@
         "scheduled": 3
       }
     }
+  },
+  "lessonReads": {
+    "learnV2SessionContent:getSessionContent": {
+      "issue": "#828",
+      "decision": "Learn Standard #20 rubric redaction (2026-12-09)",
+      "reason": "Replaced object spread in getSessionContent with explicit learner-facing allowlist excluding assessmentRubricSnapshot and server-only scoring/routing/verification metadata; transaction cost (ranges, rows, writes) is unchanged.",
+      "sha256": "3daaa5f81ecd0e11817f9650c5e0ec0a764c31b2d9084cd41d21d7e389957d77"
+    },
+    "learnV2SessionContent:getSessionContentDelivery": {
+      "issue": "#828",
+      "decision": "Learn Standard #20 rubric redaction (2026-12-09)",
+      "reason": "Replaced object spread in getSessionContentDelivery with explicit learner-facing allowlist excluding assessmentRubricSnapshot and server-only scoring/routing/verification metadata; transaction cost (ranges, rows, writes) is unchanged.",
+      "sha256": "4be3cddf910b96a06145bff8b26c2a67488f0f402ff6b7d9d6f39b988c27607e"
+    }
+  },
+  "registrations": {
+    "learnV2SessionContent:getSessionContent": {
+      "issue": "#828",
+      "decision": "Learn Standard #20 rubric redaction (2026-12-09)",
+      "reason": "Replaced object spread in getSessionContent with explicit learner-facing allowlist excluding assessmentRubricSnapshot and server-only scoring/routing/verification metadata; transaction cost (ranges, rows, writes) is unchanged.",
+      "sha256": "3daaa5f81ecd0e11817f9650c5e0ec0a764c31b2d9084cd41d21d7e389957d77"
+    },
+    "learnV2SessionContent:getSessionContentDelivery": {
+      "issue": "#828",
+      "decision": "Learn Standard #20 rubric redaction (2026-12-09)",
+      "reason": "Replaced object spread in getSessionContentDelivery with explicit learner-facing allowlist excluding assessmentRubricSnapshot and server-only scoring/routing/verification metadata; transaction cost (ranges, rows, writes) is unchanged.",
+      "sha256": "4be3cddf910b96a06145bff8b26c2a67488f0f402ff6b7d9d6f39b988c27607e"
+    }
   }
 }

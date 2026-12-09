@@ -40,6 +40,7 @@ import ownerMarkerFallbacks from '../../tests/fixtures/learn-v2-pilot-cost/owner
 import ordinarySavings from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-parity-savings.json'
 import internalGoldens from '../../tests/fixtures/learn-v2-pilot-cost/dev-640baa23-internal.json'
 import lessonReadGoldens from '../../tests/fixtures/learn-v2-pilot-cost/dev-640baa23-lesson-reads.json'
+import reviewedChanges from '../../tests/fixtures/learn-v2-pilot-cost/ordinary-parity-reviewed-changes.json'
 
 const modules = import.meta.glob('../../convex/**/*.ts')
 const productionModules = import.meta.glob([
@@ -1147,7 +1148,13 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
         const value = { status: off.status, sha256, ...offCost }
         if (!recordingOrdinaryParity) {
           const dev = (lessonReadGoldens as Record<string, ExpectedResult>)[endpoint]
-          expect(value, `${endpoint} ${setup} capability off`).toEqual(dev)
+          const reviewed = (reviewedChanges.lessonReads as Record<string, { reason: string, sha256: string }>)[endpoint]
+          if (reviewed) {
+            expect(reviewed.reason.trim(), `${endpoint} reviewed lessonRead reason`).not.toBe('')
+            expect(JSON.stringify(convexToJson(off)), `${endpoint} off redacted rubric`).not.toContain('assessmentRubricSnapshot')
+            expect(value, `${endpoint} ${setup} capability off`).toEqual({ ...dev, sha256: reviewed.sha256 })
+          }
+          else expect(value, `${endpoint} ${setup} capability off`).toEqual(dev)
         }
         recordOrdinaryParityCase(`lesson-off:${endpoint}`, recordingOrdinaryParity ? value : true)
       } finally { capabilities.responses = true }
@@ -1176,7 +1183,13 @@ test.each(endpoints.map(registration => [registration.endpoint, registration] as
       continue
     }
     expect(result.status, setup).toBe(expected.status)
-    expect.soft(digest, setup).toBe(expected.sha256)
+    const reviewedRegistration = (reviewedChanges.registrations as Record<string, { reason: string, sha256: string }>)[endpoint]
+    if (reviewedRegistration) {
+      expect(reviewedRegistration.reason.trim(), `${endpoint} reviewed registration reason`).not.toBe('')
+      expect(JSON.stringify(convexToJson(result)), `${endpoint} redacted rubric`).not.toContain('assessmentRubricSnapshot')
+      expect.soft(digest, setup).toBe(reviewedRegistration.sha256)
+    }
+    else expect.soft(digest, setup).toBe(expected.sha256)
     if (setup === 'registered idle') expectIdlePilotParity(endpoint, ordinaryCost!, cost)
     if (setup === 'no pilot') ordinaryCost = cost
     if (setup === 'another owner') expect(cost, setup).toEqual(ordinaryCost)

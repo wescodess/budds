@@ -4350,5 +4350,32 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
     })
     expect(res).toMatchObject({ status: 'ready' })
     expect(phaseDControl.generateCompletionMock).toHaveBeenCalledTimes(2)
+
+    // #828 (Learn Standard #20): Learner-facing getSessionContent and getSessionContentDelivery
+    // on a ready Phase D lesson BEFORE starting MUST NOT expose assessmentRubricSnapshot or server-only metadata.
+    const storedContent = await seeded.t.run(ctx => ctx.db.query('sessionContent').first())
+    expect(storedContent?.assessmentRubricSnapshot).toBeTruthy()
+    const readyQuery = await seeded.owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: seeded.graph.sessionId,
+    })
+    const readyDelivery = await seeded.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+      studySessionId: seeded.graph.sessionId,
+      idempotencyKey: 'phase-d-ready-disclosure-828',
+    })
+    expect(readyQuery).not.toBeNull()
+    expect(readyDelivery.value).not.toBeNull()
+    for (const payload of [readyQuery, readyDelivery.value]) {
+      expect(payload).not.toHaveProperty('assessmentRubricSnapshot')
+      expect(payload).not.toHaveProperty('providerRequestId')
+      expect(payload).not.toHaveProperty('modelRoutingVersion')
+      expect(payload).not.toHaveProperty('briefSnapshotId')
+      expect(payload).not.toHaveProperty('surfaceManifestDigest')
+      expect(payload).not.toHaveProperty('verifierRequestDigest')
+      expect(payload).not.toHaveProperty('verificationReceipt')
+      expect(payload).not.toHaveProperty('hasLearnerBriefDependencies')
+      expect(payload).not.toHaveProperty('teachingExecutionRef')
+      expect(JSON.stringify(payload)).not.toContain('assessmentRubricSnapshot')
+      expect(JSON.stringify(payload)).not.toContain('passingScorePercent')
+    }
   })
 })
