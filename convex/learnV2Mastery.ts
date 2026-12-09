@@ -259,7 +259,30 @@ async function digest(value: unknown) {
 }
 function feedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection {
   let tags: unknown = []
-  if (attempt.feedbackTemplateVersion === ADAPTIVE_FEEDBACK_TEMPLATE_VERSION
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    try {
+      if (attempt.feedbackTemplateVersion === ADAPTIVE_FEEDBACK_TEMPLATE_VERSION
+        && attempt.misconceptionTaxonomyVersion === ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION
+        && attempt.feedbackProjectionJson) {
+        const persisted = JSON.parse(attempt.feedbackProjectionJson) as { misconceptionTags?: unknown } | null
+        tags = persisted?.misconceptionTags
+      }
+      else {
+        tags = JSON.parse(attempt.misconceptionTagsJson ?? '[]')
+      }
+    }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+      try {
+        tags = JSON.parse(attempt.misconceptionTagsJson ?? '[]')
+      }
+      catch (fallbackError) {
+        if (!(fallbackError instanceof SyntaxError)) throw fallbackError
+        /* legacy feedback may be unavailable */
+      }
+    }
+  }
+  else if (attempt.feedbackTemplateVersion === ADAPTIVE_FEEDBACK_TEMPLATE_VERSION
     && attempt.misconceptionTaxonomyVersion === ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION
     && attempt.feedbackProjectionJson) {
     const persisted = JSON.parse(attempt.feedbackProjectionJson) as Partial<ControlledFeedbackProjection>
@@ -273,8 +296,7 @@ function feedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection
     try {
       tags = JSON.parse(attempt.misconceptionTagsJson ?? '[]')
     }
-    catch (error) {
-      if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof SyntaxError)) throw error
+    catch {
       /* legacy feedback may be unavailable */
     }
   }
@@ -2433,11 +2455,14 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
     if (!rubric || rubric.version !== 'learn-v2.assessment.v1') throw new Error('Started session rubric is unavailable')
     if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is no longer pinned to the objective')
     const scorePercent = scoreCriteria(rubric.criteria, args.scorerVerdict.criterionResults)
-    const controlledFeedback = projectControlledFeedback({
-      criteria: [],
-      outcomes: [],
+    const storedControlledFeedback = projectControlledFeedback({
+      criteria: LEARN_MEASUREMENT_CAPABILITIES.responses ? [] : rubric.criteria.map(row => ({ key: row.key, label: row.description?.trim() || row.key })),
+      outcomes: LEARN_MEASUREMENT_CAPABILITIES.responses ? [] : args.scorerVerdict.criterionResults,
       misconceptionTags: args.scorerVerdict.misconceptionTags,
     })
+    const publicFeedback = LEARN_MEASUREMENT_CAPABILITIES.responses
+      ? storedControlledFeedback
+      : projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: args.scorerVerdict.misconceptionTags })
     const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
     if (canonicalJson([...args.scorerVerdict.verifierVersions].sort()) !== canonicalJson(evidence.verifierVersions)) throw new Error('Server scorer verifier pins do not match the published content')
     const scoredSourceSnapshotIds = scoringJob ? args.scoredSourceSnapshotIds! : evidence.sourceSnapshotIds
@@ -2456,7 +2481,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
     const recordedScorerModel = isOpenWeightR5ScorerEnabled()
       ? scope.content.providerModel
       : (scoringJob?.providerModel ?? resolveLearnBaselineMasteryScorerModel(scope.content.providerModel, undefined, scope.content.modelRoutingVersion))
-    const attemptId = await ctx.db.insert('masteryAttempts', { userId: args.tokenIdentifier, blueprintRevisionId: scope.blueprint._id, objectiveId: scope.objective._id, studySessionId: scope.session._id, sessionContentId: scope.content._id, studyPlanRevisionId: scope.plan._id, kind, activityContractVersion: 'learn-v2.mastery-attempt.v1', providerVersion: 'openrouter-via-cloudflare-ai-gateway.v1', attemptedAt: now, attemptLocalDate, attemptTimezone, idempotencyKey: args.idempotencyKey, requestFingerprint: requestFingerprintValue.digest, serverScorePercent: scorePercent, response: args.response, criterionResultsJson: JSON.stringify(args.scorerVerdict.criterionResults), misconceptionTagsJson: JSON.stringify(args.scorerVerdict.misconceptionTags), feedbackTemplateVersion: ADAPTIVE_FEEDBACK_TEMPLATE_VERSION, misconceptionTaxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION, feedbackProjectionJson: JSON.stringify(controlledFeedback), usedHint: scope.session.substantiveHintUsedAt !== undefined, usedReveal: scope.session.answerRevealedAt !== undefined, confidence: args.confidence, rubricVersion: rubric.version, rubricSnapshot: scope.content.assessmentRubricSnapshot, scorerVersion: args.scorerVerdict.scorerVersion, scorerModel: recordedScorerModel, verifierVersionsJson: JSON.stringify(evidence.verifierVersions), sourceSnapshotIdsJson: JSON.stringify(scoredSourceSnapshotIds.map(String).sort()), contentRevisionPinsJson: JSON.stringify(scoredContentRevisionPins), sessionRevision: scope.session.revision, contentRevision: scope.content.revision, planRevision: scope.plan.revision, planRecordRevision: scope.planRecordRevision, blueprintRecordRevision: scope.blueprint.recordRevision, masteryStateBefore: outcome.previousState, masteryStateAfter: outcome.state, masteryTransitionReason: outcome.reason, masteryTransitionVersion: outcome.transitionVersion, masteryRecordRevision, result: outcome.state })
+    const attemptId = await ctx.db.insert('masteryAttempts', { userId: args.tokenIdentifier, blueprintRevisionId: scope.blueprint._id, objectiveId: scope.objective._id, studySessionId: scope.session._id, sessionContentId: scope.content._id, studyPlanRevisionId: scope.plan._id, kind, activityContractVersion: 'learn-v2.mastery-attempt.v1', providerVersion: 'openrouter-via-cloudflare-ai-gateway.v1', attemptedAt: now, attemptLocalDate, attemptTimezone, idempotencyKey: args.idempotencyKey, requestFingerprint: requestFingerprintValue.digest, serverScorePercent: scorePercent, response: args.response, criterionResultsJson: JSON.stringify(args.scorerVerdict.criterionResults), misconceptionTagsJson: JSON.stringify(args.scorerVerdict.misconceptionTags), feedbackTemplateVersion: ADAPTIVE_FEEDBACK_TEMPLATE_VERSION, misconceptionTaxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION, feedbackProjectionJson: JSON.stringify(storedControlledFeedback), usedHint: scope.session.substantiveHintUsedAt !== undefined, usedReveal: scope.session.answerRevealedAt !== undefined, confidence: args.confidence, rubricVersion: rubric.version, rubricSnapshot: scope.content.assessmentRubricSnapshot, scorerVersion: args.scorerVerdict.scorerVersion, scorerModel: recordedScorerModel, verifierVersionsJson: JSON.stringify(evidence.verifierVersions), sourceSnapshotIdsJson: JSON.stringify(scoredSourceSnapshotIds.map(String).sort()), contentRevisionPinsJson: JSON.stringify(scoredContentRevisionPins), sessionRevision: scope.session.revision, contentRevision: scope.content.revision, planRevision: scope.plan.revision, planRecordRevision: scope.planRecordRevision, blueprintRecordRevision: scope.blueprint.recordRevision, masteryStateBefore: outcome.previousState, masteryStateAfter: outcome.state, masteryTransitionReason: outcome.reason, masteryTransitionVersion: outcome.transitionVersion, masteryRecordRevision, result: outcome.state })
     const followUp = await createFollowUp(ctx, { userId: args.tokenIdentifier, scope, work: scope.session, attemptId, outcome, now, timezone: attemptTimezone, firstIndependentLocalDate: outcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate, sourceIds: evidence.sourceSnapshotIds })
     const patch = { state: outcome.state, schedulingPriority: outcome.remediation ? 'remediation' as const : 'standard' as const, recordRevision: masteryRecordRevision, lastAttemptAt: now, lastAttemptId: attemptId, nextReviewAt: followUp?.scheduledStartAt, remediationAttemptId: outcome.remediation ? attemptId : undefined, ...(outcome.setFirstIndependent ? { firstIndependentPassAt: now, firstIndependentLocalDate: attemptLocalDate, firstIndependentTimezone: attemptTimezone } : {}), updatedAt: now }
     await observePilotTodayRouteLoss(ctx, args.tokenIdentifier)
@@ -2464,13 +2489,13 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
     if (scoringJob) {
       await settleAdaptiveProductReservation(ctx, scoringJob, false, now)
       await ctx.db.patch(scoringJob._id, { status: 'succeeded', providerResponseId: args.providerResponseId, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: `attempt:${String(attemptId)}`, terminalReason: undefined, revision: scoringJob.revision + 1, updatedAt: now })
-      await projectAdaptiveFeedback(ctx, scoringJob, attemptId, controlledFeedback)
+      await projectAdaptiveFeedback(ctx, scoringJob, attemptId, publicFeedback)
       await emitAdaptiveAttemptEvents(ctx, { job: scoringJob, attemptId, now, scorePercent, kind, assistanceLevel: scope.session.answerRevealedAt !== undefined ? 'reveal' : scope.session.substantiveHintUsedAt !== undefined ? 'hint' : 'none', outcome, scorerVersion: args.scorerVerdict.scorerVersion })
     }
     await patchLearnSession(ctx, scope.session, { status: 'completed', revision: scope.session.revision + 1, auditReasonCode: 'mastery_attempt_recorded' })
     await observePilotTodayRouteLoss(ctx, args.tokenIdentifier)
     await ctx.db.insert('learnPlanAuditEvents', { userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, reasonCode: 'mastery_attempt_recorded', details: JSON.stringify({ attemptId, kind, scorePercent, state: outcome.state, assisted }), createdAt: now })
-    return { attemptId, scorePercent, state: outcome.state, nextReviewAt: followUp?.scheduledStartAt ?? null, feedback: controlledFeedback, replayed: false }
+    return { attemptId, scorePercent, state: outcome.state, nextReviewAt: followUp?.scheduledStartAt ?? null, feedback: publicFeedback, replayed: false }
 }
 
 export const recordMasteryAttempt = internalMutation({
@@ -2906,11 +2931,14 @@ export async function recordTreatmentMasteryAttemptInTx(
     if (!rubric || rubric.version !== 'learn-v2.assessment.v1') throw new Error('Started session rubric is unavailable')
     if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is no longer pinned to the objective')
     const scorePercent = scoreCriteria(rubric.criteria, args.scorerVerdict.criterionResults)
-    const controlledFeedback = projectControlledFeedback({
-      criteria: [],
-      outcomes: [],
+    const storedControlledFeedback = projectControlledFeedback({
+      criteria: LEARN_MEASUREMENT_CAPABILITIES.responses ? [] : rubric.criteria.map(row => ({ key: row.key, label: row.description?.trim() || row.key })),
+      outcomes: LEARN_MEASUREMENT_CAPABILITIES.responses ? [] : args.scorerVerdict.criterionResults,
       misconceptionTags: args.scorerVerdict.misconceptionTags,
     })
+    const publicFeedback = LEARN_MEASUREMENT_CAPABILITIES.responses
+      ? storedControlledFeedback
+      : projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: args.scorerVerdict.misconceptionTags })
     const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
     if (canonicalJson([...args.scorerVerdict.verifierVersions].sort()) !== canonicalJson(evidence.verifierVersions)) throw new Error('Server scorer verifier pins do not match the published content')
     const scoredSourceSnapshotIds = args.scoredSourceSnapshotIds
@@ -2934,7 +2962,7 @@ export async function recordTreatmentMasteryAttemptInTx(
       requestFingerprint: requestFingerprintValue.digest, serverScorePercent: scorePercent, response: args.response,
       criterionResultsJson: JSON.stringify(args.scorerVerdict.criterionResults), misconceptionTagsJson: JSON.stringify(args.scorerVerdict.misconceptionTags),
       feedbackTemplateVersion: ADAPTIVE_FEEDBACK_TEMPLATE_VERSION, misconceptionTaxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
-      feedbackProjectionJson: JSON.stringify(controlledFeedback), usedHint: scope.session.substantiveHintUsedAt !== undefined,
+      feedbackProjectionJson: JSON.stringify(storedControlledFeedback), usedHint: scope.session.substantiveHintUsedAt !== undefined,
       usedReveal: scope.session.answerRevealedAt !== undefined, confidence: args.confidence, rubricVersion: rubric.version,
       rubricSnapshot: scope.content.assessmentRubricSnapshot, scorerVersion: args.scorerVerdict.scorerVersion,
       scorerModel: isOpenWeightR5ScorerEnabled() ? scope.content.providerModel : (scoringJob?.providerModel ?? resolveLearnBaselineMasteryScorerModel(scope.content.providerModel, undefined, scope.content.modelRoutingVersion)), verifierVersionsJson: JSON.stringify(evidence.verifierVersions),
@@ -2956,7 +2984,7 @@ export async function recordTreatmentMasteryAttemptInTx(
     await ctx.db.patch(scoringJob._id, { status: 'succeeded', providerResponseId: args.providerResponseId, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: `attempt:${String(attemptId)}`, terminalReason: undefined, revision: scoringJob.revision + 1, updatedAt: now })
     await patchLearnSession(ctx, scope.session, { status: 'completed', revision: scope.session.revision + 1, auditReasonCode: 'mastery_attempt_recorded' })
     await ctx.db.insert('learnPlanAuditEvents', { userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, reasonCode: 'mastery_attempt_recorded', details: JSON.stringify({ attemptId, kind, scorePercent, state: outcome.state, assisted }), createdAt: now })
-    return { kind: 'recorded' as const, attemptId, scorePercent, state: outcome.state, nextReviewAt: followUp?.scheduledStartAt ?? null, feedback: controlledFeedback, replayed: false }
+    return { kind: 'recorded' as const, attemptId, scorePercent, state: outcome.state, nextReviewAt: followUp?.scheduledStartAt ?? null, feedback: publicFeedback, replayed: false }
   }
   catch (error) {
     if (error instanceof LearnTeachingUnavailableError) return { kind: 'unavailable' as const }

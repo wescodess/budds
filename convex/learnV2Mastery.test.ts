@@ -6,12 +6,27 @@ import { getFunctionName, type FunctionArgs, type FunctionReference } from 'conv
 import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import { toAdaptiveSubmissionAdmission } from './learnAdaptive'
-import { LEARN_V2_MASTERY_SCORING_ADMISSION, submitMasteryAttemptForOwner } from './learnV2Mastery'
+import { LEARN_V2_MASTERY_SCORING_ADMISSION, recordTreatmentMasteryAttemptInTx, submitMasteryAttemptForOwner } from './learnV2Mastery'
+import { LEARN_TEACHING_EXECUTION_REF_VERSION } from './lib/learnV2TeachingEpochContract'
+import type { InternalTeachingContinuationGuard } from './lib/learnV2TeachingSlice5Guards'
+import { projectControlledFeedback } from '../shared/adaptive-controlled-feedback'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../shared/adaptive-v2-pilot-policy'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import schema from './schema'
 import { legacyBaselineRequest } from '../tests/fixtures/learn-v2-mastery-baseline'
 import { serializeCompletionRequest } from '../server/utils/ai-gateway'
+
+const capabilities = vi.hoisted(() => ({ responses: false }))
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...original,
+    LEARN_MEASUREMENT_CAPABILITIES: {
+      ...original.LEARN_MEASUREMENT_CAPABILITIES,
+      get responses() { return capabilities.responses },
+    },
+  }
+})
 
 let masteryTestSignal: AbortSignal
 beforeEach(({ signal }) => { masteryTestSignal = signal })
@@ -24,6 +39,7 @@ async function waitForMastery<T>(signal: AbortSignal, query: T): Promise<Awaited
 
 const originalManifest = structuredClone(ADAPTIVE_V2_PILOT_MANIFEST)
 afterEach(() => {
+  capabilities.responses = false
   Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, structuredClone(originalManifest))
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
@@ -1773,16 +1789,17 @@ describe('LA2-12 server-scored mastery attempts', () => {
       expect(freshSerialized).not.toContain(forbidden)
     }
 
-    // Internal audit/scoring storage preserves criterionResultsJson and rubricSnapshot unchanged,
-    // while persisted feedbackProjectionJson is criterion-free.
+    // Internal audit/scoring storage preserves pinned-dev feedbackProjectionJson, criterionResultsJson,
+    // and rubricSnapshot verbatim while capabilities are off, while the learner response strips criterionResults.
     const storedAttempt = await setup.t.run(ctx => ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('idempotencyKey', publicArgs.idempotencyKey)).unique())
     expect(storedAttempt).not.toBeNull()
     expect(JSON.parse(storedAttempt!.criterionResultsJson!)).toEqual(verdict(80).criterionResults)
     expect(storedAttempt!.rubricSnapshot).toBe(rubric)
-    expect(JSON.parse(storedAttempt!.feedbackProjectionJson!)).toMatchObject({
-      criterionResults: [],
+    expect(JSON.parse(storedAttempt!.feedbackProjectionJson!)).toEqual(projectControlledFeedback({
+      criteria: assessment.criteria.map(row => ({ key: row.key, label: row.description })),
+      outcomes: verdict(80).criterionResults,
       misconceptionTags: ['missing_required_step'],
-    })
+    }))
 
     // Idempotent replay of the fresh attempt remains criterion-free with zero provider I/O.
     const replay = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicArgs)
@@ -1829,6 +1846,238 @@ describe('LA2-12 server-scored mastery attempts', () => {
       expect(historicalSerialized).not.toContain(forbidden)
     }
     expect(provider).toHaveBeenCalledTimes(1)
+
+    // Treatment writer also stores pinned-dev feedbackProjectionJson internally while returning criterion-free feedback
+    // on both fresh write and replay.
+    const treatmentSetup = await fixture()
+    const treatmentCommand = treatmentSetup.args('strip-criteria-treatment-833', 80)
+    const { scorerVerdict: _treatmentVerdict, ...treatmentRequest } = treatmentCommand
+    const treatmentAcquired = await treatmentSetup.t.mutation(internal.learnV2Mastery.beginMasteryScoring, treatmentRequest)
+    if (treatmentAcquired.kind !== 'acquired') throw new Error('Expected treatment scoring lease')
+    const treatmentInput = await treatmentSetup.t.query(internal.learnV2Mastery.getMasteryScoringInput, treatmentRequest)
+    if (treatmentInput.kind !== 'score') throw new Error('Expected treatment scoring input')
+    await treatmentSetup.t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, { tokenIdentifier: OWNER.tokenIdentifier, jobId: treatmentAcquired.jobId, leaseToken: treatmentAcquired.leaseToken })
+    const treatmentRef = {
+      version: LEARN_TEACHING_EXECUTION_REF_VERSION,
+      kind: 'treatment' as const,
+      epochId: 'epoch-833-test',
+      digest: 'a'.repeat(64),
+    } as const
+    const treatmentGuard: InternalTeachingContinuationGuard = {
+      resolveInternal: () => ({ allowed: true, patch: { teachingExecutionRef: treatmentRef } }),
+      hasPilotScope: () => false,
+    }
+    await treatmentSetup.t.run(async (ctx) => {
+      await ctx.db.patch(treatmentSetup.ids.voidId, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentSetup.ids.blueprintIdRevision, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentSetup.ids.planId, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentSetup.ids.planRevisionId, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentSetup.ids.sessionId, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentSetup.ids.contentId, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentAcquired.jobId, { teachingExecutionRef: treatmentRef })
+    })
+    const treatmentWriteArgs = {
+      ...treatmentCommand,
+      scorerVerdict: { ...treatmentCommand.scorerVerdict, misconceptionTags: ['missing_required_step'] },
+      scoringJobId: treatmentAcquired.jobId,
+      scoringLeaseToken: treatmentAcquired.leaseToken,
+      scoredSourceSnapshotIds: treatmentInput.sourceSnapshotIds,
+      scoredContentRevisionPins: treatmentInput.contentRevisionPins,
+    }
+    const treatmentFresh = await treatmentSetup.t.run(ctx => recordTreatmentMasteryAttemptInTx(ctx, treatmentWriteArgs, treatmentGuard))
+    expect(treatmentFresh).toMatchObject({
+      kind: 'recorded',
+      scorePercent: 80,
+      state: 'independent',
+      replayed: false,
+      feedback: {
+        criterionResults: [],
+        misconceptionTags: ['missing_required_step'],
+        misconceptionFeedback: [{ tag: 'missing_required_step', message: expect.any(String) }],
+      },
+    })
+    for (const forbidden of ['Core correctness.', 'Boundary correctness.', 'Complete correctness.', '"core"', '"boundary"', '"edge"', 'criterion_met', 'criterion_not_met']) {
+      expect(JSON.stringify(treatmentFresh)).not.toContain(forbidden)
+    }
+    const treatmentStored = await treatmentSetup.t.run(ctx => ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('idempotencyKey', treatmentCommand.idempotencyKey)).unique())
+    expect(treatmentStored).not.toBeNull()
+    expect(JSON.parse(treatmentStored!.feedbackProjectionJson!)).toEqual(projectControlledFeedback({
+      criteria: assessment.criteria.map(row => ({ key: row.key, label: row.description })),
+      outcomes: verdict(80).criterionResults,
+      misconceptionTags: ['missing_required_step'],
+    }))
+    // Restore running lease state to exercise treatment idempotent replay path directly.
+    await treatmentSetup.t.run(ctx => ctx.db.patch(treatmentAcquired.jobId, { status: 'running', leaseToken: treatmentAcquired.leaseToken }))
+    const treatmentReplay = await treatmentSetup.t.run(ctx => recordTreatmentMasteryAttemptInTx(ctx, treatmentWriteArgs, treatmentGuard))
+    expect(treatmentReplay).toMatchObject({
+      kind: 'recorded',
+      scorePercent: 80,
+      state: 'independent',
+      replayed: true,
+      feedback: {
+        criterionResults: [],
+        misconceptionTags: ['missing_required_step'],
+        misconceptionFeedback: [{ tag: 'missing_required_step', message: expect.any(String) }],
+      },
+    })
+    for (const forbidden of ['Core correctness.', 'Boundary correctness.', 'Complete correctness.', '"core"', '"boundary"', '"edge"', 'criterion_met', 'criterion_not_met']) {
+      expect(JSON.stringify(treatmentReplay)).not.toContain(forbidden)
+    }
+  })
+
+  test('rejects a 161-character rubric criterion description before commit when capabilities are off (#833)', async () => {
+    const longDescription = 'A'.repeat(161)
+    const longAssessment = {
+      ...assessment,
+      criteria: [
+        { key: 'core', description: longDescription, weightPercent: 79 },
+        { key: 'boundary', description: 'Boundary correctness.', weightPercent: 1 },
+        { key: 'edge', description: 'Complete correctness.', weightPercent: 20 },
+      ],
+    }
+
+    // Legacy writer rejects before commit and writes no masteryAttempt row.
+    const legacySetup = await fixture()
+    await legacySetup.t.run(async (ctx) => {
+      await ctx.db.patch(legacySetup.ids.objectiveId, { assessmentContract: longAssessment })
+      await ctx.db.patch(legacySetup.ids.contentId, { assessmentRubricSnapshot: JSON.stringify(longAssessment) })
+    })
+    const legacyCommand = legacySetup.args('long-criterion-legacy-833', 80)
+    const { scorerVerdict: _legacyVerdict, ...legacyRequest } = legacyCommand
+    const legacyAcquired = await legacySetup.t.mutation(internal.learnV2Mastery.beginMasteryScoring, legacyRequest)
+    if (legacyAcquired.kind !== 'acquired') throw new Error('Expected legacy scoring lease')
+    const legacyInput = await legacySetup.t.query(internal.learnV2Mastery.getMasteryScoringInput, legacyRequest)
+    if (legacyInput.kind !== 'score') throw new Error('Expected legacy scoring input')
+    await legacySetup.t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, { tokenIdentifier: OWNER.tokenIdentifier, jobId: legacyAcquired.jobId, leaseToken: legacyAcquired.leaseToken })
+    await expect(legacySetup.t.mutation(legacyMasteryAttempt, {
+      ...legacyCommand,
+      scoringJobId: legacyAcquired.jobId,
+      scoringLeaseToken: legacyAcquired.leaseToken,
+      scoredSourceSnapshotIds: legacyInput.sourceSnapshotIds,
+      scoredContentRevisionPins: legacyInput.contentRevisionPins,
+    })).rejects.toThrow('Pinned criterion label is invalid')
+    expect(await legacySetup.t.run(ctx => ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('idempotencyKey', legacyCommand.idempotencyKey)).unique())).toBeNull()
+
+    // Treatment writer also rejects before commit and writes no masteryAttempt row.
+    const treatmentSetup = await fixture()
+    const treatmentRef = {
+      version: LEARN_TEACHING_EXECUTION_REF_VERSION,
+      kind: 'treatment' as const,
+      epochId: 'epoch-833-long-label',
+      digest: 'b'.repeat(64),
+    } as const
+    const treatmentGuard: InternalTeachingContinuationGuard = {
+      resolveInternal: () => ({ allowed: true, patch: { teachingExecutionRef: treatmentRef } }),
+      hasPilotScope: () => false,
+    }
+    await treatmentSetup.t.run(async (ctx) => {
+      await ctx.db.patch(treatmentSetup.ids.objectiveId, { assessmentContract: longAssessment })
+      await ctx.db.patch(treatmentSetup.ids.contentId, { assessmentRubricSnapshot: JSON.stringify(longAssessment) })
+    })
+    const treatmentCommand = treatmentSetup.args('long-criterion-treatment-833', 80)
+    const { scorerVerdict: _treatmentVerdict, ...treatmentRequest } = treatmentCommand
+    const treatmentAcquired = await treatmentSetup.t.mutation(internal.learnV2Mastery.beginMasteryScoring, treatmentRequest)
+    if (treatmentAcquired.kind !== 'acquired') throw new Error('Expected treatment scoring lease')
+    const treatmentInput = await treatmentSetup.t.query(internal.learnV2Mastery.getMasteryScoringInput, treatmentRequest)
+    if (treatmentInput.kind !== 'score') throw new Error('Expected treatment scoring input')
+    await treatmentSetup.t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, { tokenIdentifier: OWNER.tokenIdentifier, jobId: treatmentAcquired.jobId, leaseToken: treatmentAcquired.leaseToken })
+    await treatmentSetup.t.run(async (ctx) => {
+      await ctx.db.patch(treatmentSetup.ids.voidId, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentSetup.ids.blueprintIdRevision, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentSetup.ids.planId, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentSetup.ids.planRevisionId, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentSetup.ids.sessionId, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentSetup.ids.contentId, { teachingExecutionRef: treatmentRef })
+      await ctx.db.patch(treatmentAcquired.jobId, { teachingExecutionRef: treatmentRef })
+    })
+    await expect(treatmentSetup.t.run(ctx => recordTreatmentMasteryAttemptInTx(ctx, {
+      ...treatmentCommand,
+      scoringJobId: treatmentAcquired.jobId,
+      scoringLeaseToken: treatmentAcquired.leaseToken,
+      scoredSourceSnapshotIds: treatmentInput.sourceSnapshotIds,
+      scoredContentRevisionPins: treatmentInput.contentRevisionPins,
+    }, treatmentGuard))).rejects.toThrow('Pinned criterion label is invalid')
+    expect(await treatmentSetup.t.run(ctx => ctx.db.query('masteryAttempts').withIndex('by_userId_and_idempotencyKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('idempotencyKey', treatmentCommand.idempotencyKey)).unique())).toBeNull()
+  })
+
+  test('replays malformed feedbackProjectionJson safely when responses capability is enabled while keeping off-mode validation (#833)', async () => {
+    const setup = await fixture()
+    const command = setup.args('malformed-projection-replay-833', 80)
+    const { tokenIdentifier: _tokenIdentifier, scorerVerdict: _scorerVerdict, ...publicArgs } = command
+    const attemptId = await setup.t.run(ctx => ctx.db.insert('masteryAttempts', {
+      userId: OWNER.tokenIdentifier,
+      blueprintRevisionId: setup.ids.blueprintIdRevision,
+      objectiveId: setup.ids.objectiveId,
+      studySessionId: setup.ids.sessionId,
+      sessionContentId: setup.ids.contentId,
+      studyPlanRevisionId: setup.ids.planRevisionId,
+      kind: 'independent_application',
+      attemptedAt: Date.now(),
+      idempotencyKey: publicArgs.idempotencyKey,
+      requestFingerprint: legacyFingerprint(publicArgs),
+      serverScorePercent: 80,
+      result: 'independent',
+      criterionResultsJson: JSON.stringify(verdict(80).criterionResults),
+      misconceptionTagsJson: JSON.stringify(['evidence_mismatch']),
+      rubricSnapshot: rubric,
+      feedbackTemplateVersion: 'learn-adaptive.feedback-templates.v1',
+      misconceptionTaxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1',
+      feedbackProjectionJson: JSON.stringify({
+        templateVersion: 'learn-adaptive.feedback-templates.v1',
+        taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1',
+        criterionResults: null,
+        misconceptionTags: ['missing_required_step'],
+        misconceptionFeedback: [],
+      }),
+    }))
+
+    // Off-mode preserves exact feedback.invalid rejection.
+    capabilities.responses = false
+    await expect(setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicArgs))
+      .rejects.toThrow('Committed feedback projection is invalid')
+
+    // Responses enabled preserves base fallback: returns committed score/state, criterionResults: [],
+    // and controlled misconception feedback instead of throwing.
+    capabilities.responses = true
+    const replay = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicArgs)
+    expect(replay).toMatchObject({
+      status: 'completed',
+      attemptId,
+      scorePercent: 80,
+      state: 'independent',
+      replayed: true,
+      feedback: {
+        templateVersion: 'learn-adaptive.feedback-templates.v1',
+        taxonomyVersion: 'learn-adaptive.misconception-taxonomy.v1',
+        criterionResults: [],
+        misconceptionTags: ['missing_required_step'],
+        misconceptionFeedback: [{
+          tag: 'missing_required_step',
+          template: 'response_incomplete',
+          message: 'The response is incomplete. Add the missing required parts and try again.',
+        }],
+      },
+    })
+
+    // SyntaxError on feedbackProjectionJson under responses enabled falls back to misconceptionTagsJson.
+    await setup.t.run(ctx => ctx.db.patch(attemptId, { feedbackProjectionJson: '{malformed-json' }))
+    const syntaxFallbackReplay = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicArgs)
+    expect(syntaxFallbackReplay).toMatchObject({
+      status: 'completed',
+      attemptId,
+      scorePercent: 80,
+      state: 'independent',
+      replayed: true,
+      feedback: {
+        criterionResults: [],
+        misconceptionTags: ['evidence_mismatch'],
+        misconceptionFeedback: [{
+          tag: 'evidence_mismatch',
+          template: 'evidence_insufficient',
+          message: 'The available evidence is not sufficient to score this response.',
+        }],
+      },
+    })
   })
 })
 
