@@ -257,46 +257,85 @@ async function digest(value: unknown) {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value))))
   return `sha256:${[...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
 }
-function feedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection {
-  let tags: unknown = []
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    try {
-      if (attempt.feedbackTemplateVersion === ADAPTIVE_FEEDBACK_TEMPLATE_VERSION
-        && attempt.misconceptionTaxonomyVersion === ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION
-        && attempt.feedbackProjectionJson) {
-        const persisted = JSON.parse(attempt.feedbackProjectionJson) as { misconceptionTags?: unknown } | null
-        tags = persisted?.misconceptionTags
-      }
-      else {
-        tags = JSON.parse(attempt.misconceptionTagsJson ?? '[]')
-      }
-    }
-    catch (error) {
-      if (!(error instanceof SyntaxError)) throw error
-      try {
-        tags = JSON.parse(attempt.misconceptionTagsJson ?? '[]')
-      }
-      catch (fallbackError) {
-        if (!(fallbackError instanceof SyntaxError)) throw fallbackError
-        /* legacy feedback may be unavailable */
-      }
-    }
-  }
-  else if (attempt.feedbackTemplateVersion === ADAPTIVE_FEEDBACK_TEMPLATE_VERSION
+function legacyFeedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection {
+  if (attempt.feedbackTemplateVersion === ADAPTIVE_FEEDBACK_TEMPLATE_VERSION
     && attempt.misconceptionTaxonomyVersion === ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION
     && attempt.feedbackProjectionJson) {
-    const persisted = JSON.parse(attempt.feedbackProjectionJson) as Partial<ControlledFeedbackProjection>
+    const persisted = JSON.parse(attempt.feedbackProjectionJson) as ControlledFeedbackProjection
     if (persisted?.templateVersion !== attempt.feedbackTemplateVersion || persisted?.taxonomyVersion !== attempt.misconceptionTaxonomyVersion
-      || !Array.isArray(persisted.criterionResults) || !Array.isArray(persisted.misconceptionTags) || !Array.isArray(persisted.misconceptionFeedback)) {
-      throw new Error('Committed feedback projection is invalid')
-    }
-    tags = persisted.misconceptionTags
+      || !Array.isArray(persisted.criterionResults) || !Array.isArray(persisted.misconceptionTags) || !Array.isArray(persisted.misconceptionFeedback)) throw new Error('Committed feedback projection is invalid')
+    return persisted
   }
-  else {
+  let criterionResults: Array<{ key: string, awarded: boolean }> = []
+  let misconceptionTags: string[] = []
+  let criteria: Array<{ key: string, description?: string }> = []
+  try {
+    const parsed = JSON.parse(attempt.criterionResultsJson ?? '[]') as unknown
+    if (Array.isArray(parsed)) criterionResults = parsed.flatMap((row) => {
+      if (!row || typeof row !== 'object' || Array.isArray(row)) return []
+      const item = row as Record<string, unknown>
+      return typeof item.key === 'string' && typeof item.awarded === 'boolean' ? [{ key: item.key, awarded: item.awarded }] : []
+    })
+  }
+  catch (error) {
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof SyntaxError)) throw error
+    /* persisted rows before feedback */
+  }
+  try { misconceptionTags = JSON.parse(attempt.misconceptionTagsJson ?? '[]') } catch (error) {
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof SyntaxError)) throw error
+    /* persisted rows before feedback */
+  }
+  try {
+    const rubric = JSON.parse(attempt.rubricSnapshot ?? 'null') as { criteria?: Array<{ key?: unknown, description?: unknown }> } | null
+    if (rubric?.criteria && Array.isArray(rubric.criteria)) criteria = rubric.criteria.flatMap(row => typeof row.key === 'string' ? [{ key: row.key, ...(typeof row.description === 'string' ? { description: row.description } : {}) }] : [])
+  }
+  catch (error) {
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof SyntaxError)) throw error
+    /* persisted rows before feedback */
+  }
+  const allowed = new Set<string>(ADAPTIVE_MISCONCEPTION_TAGS)
+  const safeTags = [...new Set(misconceptionTags.filter(tag => typeof tag === 'string' && allowed.has(tag)))].slice(0, MAX_MISCONCEPTIONS)
+  try {
+    return projectControlledFeedback({
+      criteria: criteria.map(row => ({ key: row.key, label: row.description?.trim() || row.key })),
+      outcomes: criterionResults,
+      misconceptionTags: safeTags,
+    })
+  }
+  catch (error) {
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnInputValidationError)) throw error
+    return { templateVersion: ADAPTIVE_FEEDBACK_TEMPLATE_VERSION, taxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION, criterionResults: [], misconceptionTags: [], misconceptionFeedback: [] }
+  }
+}
+
+function storedFeedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection {
+  return LEARN_MEASUREMENT_CAPABILITIES.responses ? feedback(attempt) : legacyFeedback(attempt)
+}
+
+function feedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection {
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    const legacy = legacyFeedback(attempt)
+    return projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: legacy.misconceptionTags })
+  }
+  let tags: unknown = []
+  try {
+    if (attempt.feedbackTemplateVersion === ADAPTIVE_FEEDBACK_TEMPLATE_VERSION
+      && attempt.misconceptionTaxonomyVersion === ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION
+      && attempt.feedbackProjectionJson) {
+      const persisted = JSON.parse(attempt.feedbackProjectionJson) as { misconceptionTags?: unknown } | null
+      tags = persisted?.misconceptionTags
+    }
+    else {
+      tags = JSON.parse(attempt.misconceptionTagsJson ?? '[]')
+    }
+  }
+  catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
     try {
       tags = JSON.parse(attempt.misconceptionTagsJson ?? '[]')
     }
-    catch {
+    catch (fallbackError) {
+      if (!(fallbackError instanceof SyntaxError)) throw fallbackError
       /* legacy feedback may be unavailable */
     }
   }
@@ -992,7 +1031,7 @@ export const beginMasteryScoring = internalMutation({
           || (activity.masteryAttemptId && activity.masteryAttemptId !== attempt._id)) {
           return { kind: 'denied' as const, code: 'adaptive_activity_authority_unavailable' as const, message: 'Adaptive scoring is unavailable.', retryable: false }
         }
-        await projectAdaptiveFeedback(ctx, existing, attempt._id, feedback(attempt))
+        await projectAdaptiveFeedback(ctx, existing, attempt._id, storedFeedback(attempt))
       }
       const record = attempt.blueprintRevisionId ? (await getScopedMasteryRecord(ctx, args.tokenIdentifier, attempt.blueprintRevisionId, attempt.objectiveId)).record : null
       return { kind: 'replay' as const, attemptId: attempt._id, scorePercent: attempt.serverScorePercent, state: attempt.result, nextReviewAt: record?.lastAttemptId === attempt._id ? record.nextReviewAt ?? null : null, feedback: feedback(attempt) }
@@ -2489,7 +2528,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
     if (scoringJob) {
       await settleAdaptiveProductReservation(ctx, scoringJob, false, now)
       await ctx.db.patch(scoringJob._id, { status: 'succeeded', providerResponseId: args.providerResponseId, leaseToken: undefined, leaseExpiresAt: undefined, checkpoint: `attempt:${String(attemptId)}`, terminalReason: undefined, revision: scoringJob.revision + 1, updatedAt: now })
-      await projectAdaptiveFeedback(ctx, scoringJob, attemptId, publicFeedback)
+      await projectAdaptiveFeedback(ctx, scoringJob, attemptId, storedControlledFeedback)
       await emitAdaptiveAttemptEvents(ctx, { job: scoringJob, attemptId, now, scorePercent, kind, assistanceLevel: scope.session.answerRevealedAt !== undefined ? 'reveal' : scope.session.substantiveHintUsedAt !== undefined ? 'hint' : 'none', outcome, scorerVersion: args.scorerVerdict.scorerVersion })
     }
     await patchLearnSession(ctx, scope.session, { status: 'completed', revision: scope.session.revision + 1, auditReasonCode: 'mastery_attempt_recorded' })
