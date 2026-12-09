@@ -11,7 +11,6 @@ import { ORDINARY_PARITY_TEST } from '../tests/support/ordinary-parity-contract'
 import { expectWorkerParity } from '../tests/support/ordinary-parity-case'
 import { captureOrdinaryState, expectOrdinaryEffects } from '../tests/support/ordinary-parity-effects'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS, learnV2SessionCandidateFailureReason, normalizeLearnV2SessionContentProviderOutput, validateLearnV2EntailmentDecisions, validateLearnV2SessionContentCandidate } from '../shared/learn-v2-session-content'
-import { resolveLearnModelRoute, snapshotLearnModelRouteForDispatch } from '../server/utils/learn-model-router'
 
 const sourceId = 'source-snapshot-1'
 const identity = { tokenIdentifier: 'https://auth.example.com|session-content-owner', name: 'Session Content Owner' }
@@ -837,6 +836,8 @@ describe('Learn V2 session-content publication contract', () => {
     expect((JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as { model: string }).model).toBe('meta-llama/llama-3.1-70b-instruct')
     const legacyPublished = await legacySeed.t.run(ctx => ctx.db.query('sessionContent').collect())
     expect(legacyPublished[0]?.modelRoutingVersion).toBeUndefined()
+    const legacyJob = await legacySeed.t.run(ctx => ctx.db.get(legacySeed.graph.jobId))
+    expect(legacyJob?.verifierModel).toBeUndefined()
 
     // 4. markSessionContentVerifierDispatchStarted rejects verifierRouted=true when routing rolled back
     // even if verifierModel is a proprietary override like openai/gpt-4o-mini.
@@ -1051,6 +1052,7 @@ describe('Learn V2 session-content publication contract', () => {
         collectLogPayload: false,
       },
     })
+    const { resolveLearnModelRoute, snapshotLearnModelRouteForDispatch } = await import('../server/utils/learn-model-router')
     const legacyV1R2Snap = snapshotLearnModelRouteForDispatch(resolveLearnModelRoute('R2_session_content', {
       legacyModel: 'mistralai/mistral-small-2603',
       enabled: false,
@@ -1237,5 +1239,61 @@ describe('Learn V2 session-content publication contract', () => {
     expect(histOkJob?.verifierObservedModel).toBe('mistralai/mistral-small-2603-20260317')
     const histOkContent = await histOk.t.run(ctx => ctx.db.query('sessionContent').first())
     expect(histOkContent?.modelRoutingVersion).toBe('learn-model-routing.v1')
+
+    // 3E. Requeued historical R4-only v1 job fails closed in both verifier dispatch mark paths
+    //     BEFORE dispatching R4 after rollback (zero wasted spend).
+    const histMarkOrdinary = await seedHistoricalR4OnlyV1()
+    await histMarkOrdinary.t.run(ctx => ctx.db.patch(histMarkOrdinary.graph.jobId, {
+      checkpoint: 'provider_response_received',
+    }))
+    await expect(histMarkOrdinary.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: histMarkOrdinary.graph.jobId,
+      leaseToken: histMarkOrdinary.leaseToken,
+      expectedRevision: histMarkOrdinary.expectedRevision,
+      dispatchProtocolVersion: 2,
+    })).rejects.toThrow(/Session-content verifier routing rolled back/)
+    const histMarkOrdinaryJob = await histMarkOrdinary.t.run(ctx => ctx.db.get(histMarkOrdinary.graph.jobId))
+    expect(histMarkOrdinaryJob?.checkpoint).toBe('provider_response_received')
+
+    const histMarkInTx = await seedHistoricalR4OnlyV1()
+    await histMarkInTx.t.run(ctx => ctx.db.patch(histMarkInTx.graph.jobId, {
+      checkpoint: 'provider_response_received',
+    }))
+    const { markSessionContentVerifierDispatchStartedInTx } = await import('./learnV2SessionContent')
+    await expect(histMarkInTx.t.run(ctx => markSessionContentVerifierDispatchStartedInTx(ctx, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: histMarkInTx.graph.jobId,
+      leaseToken: histMarkInTx.leaseToken,
+      expectedRevision: histMarkInTx.expectedRevision,
+      dispatchProtocolVersion: 2,
+    }))).rejects.toThrow(/Session-content verifier routing rolled back/)
+    const histMarkInTxJob = await histMarkInTx.t.run(ctx => ctx.db.get(histMarkInTx.graph.jobId))
+    expect(histMarkInTxJob?.checkpoint).toBe('provider_response_received')
+
+    // 3F. Legacy v1 R4 mark with routing off never persists job.verifierModel.
+    const legacyV1R4MarkSeed = await seedGenerationGraph()
+    const legacyV1Lease = await legacyV1R4MarkSeed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: legacyV1R4MarkSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    if (legacyV1Lease.kind !== 'leased') throw new Error('Expected lease')
+    const legacyV1Begin = await legacyV1R4MarkSeed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: legacyV1R4MarkSeed.graph.jobId,
+      leaseToken: legacyV1Lease.leaseToken,
+      expectedRevision: legacyV1Lease.revision,
+    })
+    expect(await legacyV1R4MarkSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: legacyV1R4MarkSeed.graph.jobId,
+      leaseToken: legacyV1Lease.leaseToken,
+      expectedRevision: legacyV1Begin.revision,
+      dispatchProtocolVersion: 2,
+    })).toEqual({ status: 'ok' })
+    const legacyV1MarkedJob = await legacyV1R4MarkSeed.t.run(ctx => ctx.db.get(legacyV1R4MarkSeed.graph.jobId))
+    expect(legacyV1MarkedJob?.checkpoint).toBe('verifier_dispatch_started')
+    expect(legacyV1MarkedJob?.verifierModel).toBeUndefined()
   })
 })

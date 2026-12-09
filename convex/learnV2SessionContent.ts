@@ -692,7 +692,8 @@ async function preparePhaseDBeginForJob(
         : {});
 
   // Definite pre-dispatch retry / requeue: verify and reuse the exact same frozen Brief,
-  // re-binding its executionInputDigest to the current live R2 route when still unsent!
+  // re-binding its executionInputDigest to the current live R2 route only when routing is active
+  // or the job carries routed execution evidence (e.g. rollback retry).
   if (existingSnap) {
     if (
       existingSnap.status !== "frozen"
@@ -708,24 +709,50 @@ async function preparePhaseDBeginForJob(
     ) {
       return { ok: false, reason: "stale_brief_input" };
     }
-    const rebound = await rebindUnsentPhaseDBriefToProviderModel(
-      ctx,
-      userId,
-      job,
-      existingSnap,
-      r2Resolution.providerModel,
-      now,
-    );
-    if (!rebound.ok) {
-      return { ok: false, reason: rebound.reason };
+    if (isLearnOpenWeightRoutingEnabled() || hasRoutedExecutionEvidence(job)) {
+      const rebound = await rebindUnsentPhaseDBriefToProviderModel(
+        ctx,
+        userId,
+        job,
+        existingSnap,
+        r2Resolution.providerModel,
+        now,
+      );
+      if (!rebound.ok) {
+        return { ok: false, reason: rebound.reason };
+      }
+      return {
+        ok: true,
+        briefSnapshotId: existingSnap._id,
+        commandIntentDigest: existingSnap.commandIntentDigest,
+        executionInputDigest: rebound.executionInputDigest,
+        combinedSourceIds: job.dispatchSupportingSourceSnapshotIds ?? existingSnap.selectedPins.sourceSnapshotPins.map(p => p.sourceSnapshotId),
+        ...routingPatch,
+      };
+    }
+    const watermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
+      learningVoidId: existingSnap.learningVoidId,
+      blueprintRevisionId: existingSnap.blueprintRevisionId,
+      studyPlanRevisionId: existingSnap.studyPlanRevisionId,
+      studySessionId: existingSnap.studySessionId,
+      primaryObjectiveId: existingSnap.primaryObjectiveId,
+      retrievalObjectiveId: existingSnap.retrievalObjectiveId,
+      originatingThreadId: existingSnap.originatingThreadId,
+    });
+    const freshness = await assertLearnerBriefCurrent(ctx, userId, existingSnap._id, {
+      catalogRevision: watermark.catalogRevision,
+      historyCoverageWatermark: watermark.historyCoverageWatermark,
+      nowUtcMs: now,
+    });
+    if (freshness.status !== "current") {
+      return { ok: false, reason: "stale_brief_input" };
     }
     return {
       ok: true,
       briefSnapshotId: existingSnap._id,
       commandIntentDigest: existingSnap.commandIntentDigest,
-      executionInputDigest: rebound.executionInputDigest,
+      executionInputDigest: existingSnap.executionInputDigest,
       combinedSourceIds: job.dispatchSupportingSourceSnapshotIds ?? existingSnap.selectedPins.sourceSnapshotPins.map(p => p.sourceSnapshotId),
-      ...routingPatch,
     };
   }
 
@@ -4204,7 +4231,8 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     && (args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
       || args.verifierRouted === true
       || job.dispatchRouteSnapshot?.r2?.mode === "open_weight_default"
-      || Boolean(job.modelRoutingVersion))
+      || Boolean(job.modelRoutingVersion)
+      || isHistoricalRoutedV1VerifierJob(job))
   ) {
     throw new LearnSessionContentInputError("Session-content verifier routing rolled back");
   }
@@ -4367,7 +4395,8 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
       && (args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
         || args.verifierRouted === true
         || job.dispatchRouteSnapshot?.r2?.mode === "open_weight_default"
-        || Boolean(job.modelRoutingVersion))
+        || Boolean(job.modelRoutingVersion)
+        || isHistoricalRoutedV1VerifierJob(job))
     ) {
       throw new LearnSessionContentInputError("Session-content verifier routing rolled back");
     }

@@ -5854,4 +5854,63 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
     const mixedContent = (await histMixedSeed.t.run(ctx => ctx.db.query('sessionContent').first()))!
     expect(mixedContent.modelRoutingVersion).toBe('learn-model-routing.v1')
   })
+
+  test('retried Phase D begin with routing off preserves exact dev transaction read/range parity without reassembling brief (#829)', async () => {
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    phaseDControl.enabled = true
+    phaseDControl.responses = false
+    const retryCost = { ranges: 0, rows: 0, writes: 0 }
+    const { t, graph } = await seedPhaseDGraph({ cost: retryCost })
+
+    const lease1 = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lease1.kind !== 'leased') throw new Error('Expected first lease')
+    const begin1 = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      leaseToken: lease1.leaseToken,
+      expectedRevision: lease1.revision,
+    })
+    expect(begin1.status).toBe('running')
+    const jobAfterBegin1 = (await t.run(ctx => ctx.db.get(graph.jobId)))!
+    expect(jobAfterBegin1.briefSnapshotId).toBeTruthy()
+    const snapAfterBegin1 = (await t.run(ctx => ctx.db.get(jobAfterBegin1.briefSnapshotId!)))!
+
+    await t.run(ctx => ctx.db.patch(graph.jobId, { leaseExpiresAt: Date.now() - 10_000 }))
+    const recovered = await t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    expect(recovered).toEqual({ recovered: 1, blocked: 0 })
+
+    const jobAfterRecover = (await t.run(ctx => ctx.db.get(graph.jobId)))!
+    const lease2 = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      expectedRevision: jobAfterRecover.revision,
+    })
+    if (lease2.kind !== 'leased') throw new Error('Expected second lease')
+
+    retryCost.ranges = 0
+    retryCost.rows = 0
+    retryCost.writes = 0
+    const begin2 = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: graph.jobId,
+      leaseToken: lease2.leaseToken,
+      expectedRevision: lease2.revision,
+    })
+
+    expect(begin2.status).toBe('running')
+    expect(retryCost).toEqual({
+      ranges: 70,
+      rows: 52,
+      writes: 1,
+    })
+
+    const jobAfterBegin2 = (await t.run(ctx => ctx.db.get(graph.jobId)))!
+    expect(jobAfterBegin2.briefSnapshotId).toBe(jobAfterBegin1.briefSnapshotId)
+    expect(jobAfterBegin2.inputDigest).toBe(snapAfterBegin1.executionInputDigest)
+    expect(jobAfterBegin2.modelRoutingVersion).toBeUndefined()
+  })
 })
