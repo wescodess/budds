@@ -1,0 +1,308 @@
+import { describe, expect, test, vi } from 'vitest'
+import {
+  ALLOWED_T2_TEACHING_USES,
+  assertMasteryProvenance,
+  assertPromotableToT0,
+  canCountAsEvidence,
+  canPromoteToT0,
+  canSatisfyMasteryOrAssessment,
+  createLabelledT2FallbackNotice,
+  CURATED_OER_CATALOG,
+  DISCOVERY_WATERFALL_STAGES,
+  isProvenanceTier,
+  matchCuratedOerCatalog,
+  ProvenanceTierViolationError,
+  runDiscoveryWaterfall,
+  T0_ONLY_CONTENT_KINDS,
+  T2_REQUIRED_LABEL,
+  validateT2TeachingBlock,
+  type DiscoveryCandidate,
+} from './learn-phase-g-discovery'
+
+function makeCandidate(
+  id: string,
+  url: string,
+  lane: DiscoveryCandidate['lane'],
+  overrides: Partial<DiscoveryCandidate> = {},
+): DiscoveryCandidate {
+  return {
+    id,
+    title: `Title ${id}`,
+    url,
+    snippet: `Summary for ${id}`,
+    lane,
+    provenanceTier: lane === 'existing_accepted' ? 'T0' : 'T1',
+    rightsStatus: 'permitted',
+    attribution: 'Open Publisher',
+    costMicroUsd: lane === 'web_exa_lite' ? 4_000 : 0,
+    ...overrides,
+  }
+}
+
+describe('ADR-0009 tiered provenance guards', () => {
+  test('only T0 can satisfy mastery, assessment, rubrics, and evidence', () => {
+    expect(isProvenanceTier('T0')).toBe(true)
+    expect(isProvenanceTier('T1')).toBe(true)
+    expect(isProvenanceTier('T2')).toBe(true)
+    expect(isProvenanceTier('T3')).toBe(false)
+
+    expect(canSatisfyMasteryOrAssessment('T0')).toBe(true)
+    expect(canSatisfyMasteryOrAssessment('T1')).toBe(false)
+    expect(canSatisfyMasteryOrAssessment('T2')).toBe(false)
+
+    expect(canCountAsEvidence('T0')).toBe(true)
+    expect(canCountAsEvidence('T1')).toBe(false)
+    expect(canCountAsEvidence('T2')).toBe(false)
+
+    expect(() => assertMasteryProvenance('T0', 'mastery_decision')).not.toThrow()
+    for (const kind of T0_ONLY_CONTENT_KINDS) {
+      expect(() => assertMasteryProvenance('T1', kind)).toThrow(ProvenanceTierViolationError)
+      expect(() => assertMasteryProvenance('T2', kind)).toThrow(ProvenanceTierViolationError)
+    }
+  })
+
+  test('T1 is promotable to T0 once accepted, while T2 can never become T0 evidence', () => {
+    expect(canPromoteToT0('T1')).toBe(true)
+    expect(canPromoteToT0('T2')).toBe(false)
+    expect(canPromoteToT0('T0')).toBe(false)
+
+    expect(() => assertPromotableToT0('T1')).not.toThrow()
+    expect(() => assertPromotableToT0('T2')).toThrow(/can never be promoted/u)
+  })
+
+  test('enforces T2 teaching label, allowed uses, no mastery, and no unlabelled tier blending', () => {
+    for (const useKind of ALLOWED_T2_TEACHING_USES) {
+      expect(validateT2TeachingBlock({
+        tier: 'T2',
+        useKind,
+        label: T2_REQUIRED_LABEL,
+      })).toMatchObject({ ok: true })
+    }
+
+    // Missing or wrong label
+    expect(validateT2TeachingBlock({
+      tier: 'T2',
+      useKind: 'analogy',
+      label: 'verified fact',
+    })).toMatchObject({ ok: false, code: 't2_missing_required_label' })
+
+    // Disallowed T2 use (mastery / rubric / answer key)
+    expect(validateT2TeachingBlock({
+      tier: 'T2',
+      useKind: 'answer_key',
+      label: T2_REQUIRED_LABEL,
+    })).toMatchObject({ ok: false, code: 't0_required_for_mastery' })
+
+    expect(validateT2TeachingBlock({
+      tier: 'T2',
+      useKind: 'example',
+      label: T2_REQUIRED_LABEL,
+      awardsMastery: true,
+    })).toMatchObject({ ok: false, code: 't0_required_for_mastery' })
+
+    // Blending tiers without separate labels is forbidden
+    expect(validateT2TeachingBlock({
+      tier: 'T0',
+      useKind: 'example',
+      blendedTiers: ['T2'],
+      separateTierLabels: false,
+    })).toMatchObject({ ok: false, code: 'unlabelled_tier_blend' })
+
+    // Explicit separate labels permit presentation of distinct tier blocks
+    expect(validateT2TeachingBlock({
+      tier: 'T0',
+      useKind: 'example',
+      blendedTiers: ['T2'],
+      separateTierLabels: true,
+    })).toMatchObject({ ok: true })
+
+    const fallback = createLabelledT2FallbackNotice('monthly_budget_exhausted')
+    expect(fallback).toMatchObject({
+      tier: 'T2',
+      label: 'not source-checked',
+      allowLabelledT2Teaching: true,
+      canAwardMastery: false,
+    })
+  })
+})
+
+describe('Curated open-licensed OER starter catalog (ADR-0011)', () => {
+  test('every catalog entry has explicit open license, rightsStatus permitted, and https URL', () => {
+    expect(CURATED_OER_CATALOG.length).toBeGreaterThanOrEqual(15)
+    const subjectAreas = new Set(CURATED_OER_CATALOG.map(entry => entry.subjectArea))
+    expect(subjectAreas).toEqual(new Set([
+      'cs_js_sql_git',
+      'math_linear_algebra_stats',
+      'economics',
+      'technical_writing',
+      'biology_systems',
+    ]))
+    for (const entry of CURATED_OER_CATALOG) {
+      expect(entry.rightsStatus).toBe('permitted')
+      expect(entry.license).toMatch(/^CC-/u)
+      expect(entry.licenseUrl).toMatch(/^https:\/\//u)
+      expect(entry.url).toMatch(/^https:\/\//u)
+      expect(entry.attribution.length).toBeGreaterThan(5)
+    }
+  })
+
+  test('deterministically matches foundational topics at zero dollar cost', () => {
+    const jsMatches = matchCuratedOerCatalog('javascript closures and promises')
+    expect(jsMatches[0]?.id).toBe('oer-mdn-javascript-guide')
+    expect(jsMatches[0]?.costMicroUsd).toBe(0)
+    expect(jsMatches[0]?.rightsStatus).toBe('permitted')
+
+    const gitMatches = matchCuratedOerCatalog('git rebasing and branching')
+    expect(gitMatches[0]?.id).toBe('oer-pro-git-book')
+
+    const sqlMatches = matchCuratedOerCatalog('sql relational databases and transactions')
+    expect(sqlMatches.some(item => item.id === 'oer-mit-ocw-6-830-databases-sql')).toBe(true)
+
+    const linalgMatches = matchCuratedOerCatalog('linear algebra eigenvalues and svd')
+    expect(linalgMatches[0]?.id).toBe('oer-mit-ocw-18-06-linear-algebra')
+
+    const econMatches = matchCuratedOerCatalog('supply and demand elasticity macroeconomics')
+    expect(econMatches.some(item => item.id === 'oer-openstax-principles-economics-3e')).toBe(true)
+
+    const writingMatches = matchCuratedOerCatalog('technical writing active voice api documentation')
+    expect(writingMatches.some(item => item.id === 'oer-google-technical-writing')).toBe(true)
+
+    const bioMatches = matchCuratedOerCatalog('cellular respiration photosynthesis homeostasis feedback loops')
+    expect(bioMatches.some(item => item.id === 'oer-openstax-biology-2e')).toBe(true)
+
+    // Exact determinism across repeated invocations
+    expect(matchCuratedOerCatalog('statistics hypothesis testing confidence intervals')).toEqual(
+      matchCuratedOerCatalog('statistics hypothesis testing confidence intervals'),
+    )
+  })
+})
+
+describe('ADR-0011 ordered discovery waterfall', () => {
+  test('declares the exact ordered waterfall stages', () => {
+    expect(DISCOVERY_WATERFALL_STAGES).toEqual([
+      'existing_accepted',
+      'curated_oer_catalog',
+      'open_database_wikimedia',
+      'open_database_crossref',
+      'web_exa_lite',
+      'exhausted_t2_fallback',
+    ])
+  })
+
+  test('stops immediately when coverage threshold is met and never invokes paid Exa Lite', async () => {
+    const callOrder: string[] = []
+    const exaSpy = vi.fn(async () => ({
+      status: 'ok' as const,
+      candidates: [makeCandidate('exa-1', 'https://example.org/exa', 'web_exa_lite')],
+      costMicroUsd: 4_000,
+    }))
+
+    const result = await runDiscoveryWaterfall(
+      { query: 'linear algebra eigenvalues and probability', coverageThreshold: 2 },
+      {
+        existing_accepted: () => {
+          callOrder.push('existing_accepted')
+          return { status: 'ok', candidates: [], costMicroUsd: 0 }
+        },
+        open_database_wikimedia: () => {
+          callOrder.push('open_database_wikimedia')
+          return {
+            status: 'ok',
+            candidates: [makeCandidate('wiki-1', 'https://en.wikipedia.org/wiki/Eigenvalues', 'open_database_wikimedia')],
+            costMicroUsd: 0,
+          }
+        },
+        web_exa_lite: exaSpy,
+      },
+    )
+
+    expect(result.coverageMet).toBe(true)
+    expect(result.stoppedAtStage).toBe('curated_oer_catalog')
+    expect(result.candidates.length).toBeGreaterThanOrEqual(2)
+    expect(result.totalCostMicroUsd).toBe(0)
+    expect(result.allowLabelledT2Teaching).toBe(false)
+    expect(callOrder).toEqual(['existing_accepted'])
+    expect(exaSpy).not.toHaveBeenCalled()
+  })
+
+  test('escalates through open databases before paid overflow and deduplicates URLs', async () => {
+    const order: string[] = []
+    const result = await runDiscoveryWaterfall(
+      { query: 'obscure topic quantum topology braiding', coverageThreshold: 3 },
+      {
+        existing_accepted: () => {
+          order.push('existing_accepted')
+          return {
+            status: 'ok',
+            candidates: [makeCandidate('a1', 'https://example.org/shared/', 'existing_accepted')],
+            costMicroUsd: 0,
+          }
+        },
+        curated_oer_catalog: () => {
+          order.push('curated_oer_catalog')
+          return { status: 'ok', candidates: [], costMicroUsd: 0 }
+        },
+        open_database_wikimedia: () => {
+          order.push('open_database_wikimedia')
+          return {
+            status: 'ok',
+            candidates: [
+              // Duplicate URL (without trailing slash) must be deduped!
+              makeCandidate('dup', 'https://example.org/shared', 'open_database_wikimedia'),
+              makeCandidate('w1', 'https://en.wikipedia.org/wiki/Braid_group', 'open_database_wikimedia'),
+            ],
+            costMicroUsd: 0,
+          }
+        },
+        open_database_crossref: () => {
+          order.push('open_database_crossref')
+          return {
+            status: 'ok',
+            candidates: [makeCandidate('c1', 'https://doi.org/10.1000/braid-topology', 'open_database_crossref')],
+            costMicroUsd: 0,
+          }
+        },
+        web_exa_lite: () => {
+          order.push('web_exa_lite')
+          return { status: 'ok', candidates: [], costMicroUsd: 4_000 }
+        },
+      },
+    )
+
+    expect(result.coverageMet).toBe(true)
+    expect(result.stoppedAtStage).toBe('open_database_crossref')
+    expect(result.candidates).toHaveLength(3)
+    expect(result.totalCostMicroUsd).toBe(0)
+    expect(order).toEqual([
+      'existing_accepted',
+      'curated_oer_catalog',
+      'open_database_wikimedia',
+      'open_database_crossref',
+    ])
+  })
+
+  test('transitions to labelled T2 fallback when all lanes are exhausted or denied', async () => {
+    const result = await runDiscoveryWaterfall(
+      { query: 'niche unindexed topic xyz987', coverageThreshold: 2 },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({ status: 'unavailable', candidates: [], costMicroUsd: 0, reasonCode: 'provider_timeout' }),
+        open_database_crossref: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        web_exa_lite: () => ({ status: 'denied', candidates: [], costMicroUsd: 0, reasonCode: 'monthly_budget_exhausted' }),
+      },
+    )
+
+    expect(result.coverageMet).toBe(false)
+    expect(result.stoppedAtStage).toBe('exhausted_t2_fallback')
+    expect(result.allowLabelledT2Teaching).toBe(true)
+    expect(result.t2FallbackNotice).toMatchObject({
+      tier: 'T2',
+      label: 'not source-checked',
+      allowLabelledT2Teaching: true,
+      canAwardMastery: false,
+    })
+    // Payload-free traces must never leak the raw query string
+    expect(JSON.stringify(result.traces)).not.toContain('niche unindexed topic xyz987')
+  })
+})

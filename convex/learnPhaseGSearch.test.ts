@@ -1,0 +1,822 @@
+/// <reference types="vite/client" />
+import { convexTest } from 'convex-test'
+import { makeFunctionReference } from 'convex/server'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import type { Id } from './_generated/dataModel'
+import schema from './schema'
+import { LEARN_PHASE_G_COLLECTIONS } from '../shared/learn-phase-g-capabilities'
+import {
+  drainPhaseGReservationsForAccountDeletion,
+  PHASE_G_DELETED_OWNER,
+  PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+  PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+  PHASE_G_RESERVATION_TTL_MS,
+  projectPhaseGReservationForOwnerExport,
+} from './learnPhaseGSearch'
+
+const phaseGFlags = vi.hoisted(() => ({
+  enabled: true,
+  actualHasPhaseG: false,
+}))
+
+vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  phaseGFlags.actualHasPhaseG = actual.HAS_PHASE_G_CAPABILITIES
+  return {
+    ...actual,
+    get HAS_PHASE_G_CAPABILITIES() {
+      return phaseGFlags.enabled
+    },
+    get LEARN_PHASE_G_CAPABILITIES() {
+      return {
+        discoveryWaterfall: phaseGFlags.enabled,
+        curatedOerCatalog: phaseGFlags.enabled,
+        openDatabaseWikimedia: phaseGFlags.enabled,
+        openDatabaseCrossref: phaseGFlags.enabled,
+        paidOverflowExaLite: phaseGFlags.enabled,
+        sharedReservationLedger: phaseGFlags.enabled,
+      }
+    },
+  }
+})
+
+const modules = import.meta.glob('./**/*.ts')
+
+const reserveAndSealDispatchPermitRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:reserveAndSealDispatchPermit')
+const markPermitDispatchedRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:markPermitDispatched')
+const settleReservationRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:settleReservation')
+const reconcileAmbiguousHoldRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:reconcileAmbiguousHold')
+const cancelUndispatchedReservationRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:cancelUndispatchedReservation')
+const expireUndispatchedReservationsRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:expireUndispatchedReservations')
+const setBudgetPeriodStatusRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:setBudgetPeriodStatus')
+const getBudgetLedgerStatusRef = makeFunctionReference<'query'>('learnPhaseGSearch:getBudgetLedgerStatus')
+const getOwnerDiscoveryStatusRef = makeFunctionReference<'query'>('learnPhaseGSearch:getOwnerDiscoveryStatus')
+
+const OWNER_A = { tokenIdentifier: 'https://auth.example.com|phase-g-owner-a', name: 'Owner A' }
+const OWNER_B = { tokenIdentifier: 'https://auth.example.com|phase-g-owner-b', name: 'Owner B' }
+
+function hexHash(seed: string): string {
+  const repeated = seed.replace(/[^a-f0-9]/gu, 'a').padEnd(64, '0').slice(0, 64)
+  return `sha256:${repeated}`
+}
+
+beforeEach(() => {
+  phaseGFlags.enabled = true
+})
+
+afterEach(() => {
+  phaseGFlags.enabled = true
+})
+
+describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0014)', () => {
+  test('ships default-off and incurs ZERO reads/writes when HAS_PHASE_G_CAPABILITIES === false (#642 parity)', async () => {
+    expect(phaseGFlags.actualHasPhaseG).toBe(false)
+    phaseGFlags.enabled = false
+
+    const t = convexTest(schema, modules)
+    const owner = t.withIdentity(OWNER_A)
+
+    const reserved = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('1111'),
+      requestFingerprint: hexHash('2222'),
+      queryDigest: hexHash('3333'),
+    })
+    expect(reserved).toMatchObject({
+      kind: 'denied',
+      reason: 'phase_g_disabled',
+      allowLabelledT2Teaching: true,
+      fallbackTier: 'T2',
+      fallbackLabel: 'not source-checked',
+      canAwardMastery: false,
+    })
+
+    const status = await t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-12' })
+    expect(status).toMatchObject({
+      enabled: false,
+      allowLabelledT2Teaching: true,
+      fallbackTier: 'T2',
+    })
+
+    const ownerStatus = await owner.query(getOwnerDiscoveryStatusRef, {})
+    expect(ownerStatus).toMatchObject({
+      enabled: false,
+      recentReservations: [],
+      allowLabelledT2Teaching: true,
+    })
+
+    const expiry = await t.mutation(expireUndispatchedReservationsRef, {})
+    expect(expiry).toEqual({ released: 0, hasMore: false })
+
+    // Zero documents inserted across all 4 Phase G tables!
+    const counts = await t.run(async ctx => ({
+      periods: (await ctx.db.query('phaseGSearchBudgetPeriods').collect()).length,
+      windows: (await ctx.db.query('phaseGSearchProviderWindows').collect()).length,
+      reservations: (await ctx.db.query('phaseGSearchReservations').collect()).length,
+      counters: (await ctx.db.query('phaseGSearchLaneCounters').collect()).length,
+    }))
+    expect(counts).toEqual({ periods: 0, windows: 0, reservations: 0, counters: 0 })
+  })
+
+  test('concurrent requests competing for the last 4,000 micro-USD admit at most ONE and preserve T2 fallback', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 5, 12, 0, 0)
+
+    // Pre-fill 2026-12 so exactly 4,000 micro-USD remains under the $25.00 ceiling.
+    await t.run(async (ctx) => {
+      await ctx.db.insert('phaseGSearchBudgetPeriods', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        productMonthKey: '2026-12',
+        ceilingMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD - PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+        unresolvedHoldCount: 0,
+        ledgerStatus: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+    })
+
+    const [first, second] = await Promise.all([
+      t.mutation(reserveAndSealDispatchPermitRef, {
+        tokenIdentifier: OWNER_A.tokenIdentifier,
+        provider: 'web_exa_lite',
+        idempotencyKeyHash: hexHash('aaaa1'),
+        requestFingerprint: hexHash('bbbb1'),
+        queryDigest: hexHash('cccc1'),
+        nowMs: now,
+      }),
+      t.mutation(reserveAndSealDispatchPermitRef, {
+        tokenIdentifier: OWNER_B.tokenIdentifier,
+        provider: 'web_exa_lite',
+        idempotencyKeyHash: hexHash('aaaa2'),
+        requestFingerprint: hexHash('bbbb2'),
+        queryDigest: hexHash('cccc2'),
+        nowMs: now,
+      }),
+    ]) as Array<Record<string, unknown>>
+
+    const outcomes = [first, second]
+    const admitted = outcomes.filter(item => item.kind === 'admitted')
+    const denied = outcomes.filter(item => item.kind === 'denied')
+    expect(admitted).toHaveLength(1)
+    expect(denied).toHaveLength(1)
+    expect(denied[0]).toMatchObject({
+      kind: 'denied',
+      reason: 'monthly_budget_exhausted',
+      allowLabelledT2Teaching: true,
+      fallbackTier: 'T2',
+      fallbackLabel: 'not source-checked',
+      canAwardMastery: false,
+    })
+
+    const period = await t.run(async ctx => await ctx.db
+      .query('phaseGSearchBudgetPeriods')
+      .withIndex('by_productMonthKey', q => q.eq('productMonthKey', '2026-12'))
+      .unique())
+    expect(period?.reservedMicroUsd).toBe(PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD)
+    expect((period?.reservedMicroUsd ?? 0) + (period?.consumedMicroUsd ?? 0)).toBe(PHASE_G_MONTHLY_BUDGET_MICRO_USD)
+  })
+
+  test('seals single-use dispatch permits, handles lost dispatch ack, and keeps duplicate settlement strictly idempotent', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 6, 10, 0, 0)
+
+    const admitted = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('d001'),
+      requestFingerprint: hexHash('f001'),
+      queryDigest: hexHash('e001'),
+      nowMs: now,
+    }) as { kind: string, reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    expect(admitted.kind).toBe('admitted')
+
+    // Raw permit token is NEVER persisted in the database.
+    const storedBefore = await t.run(async ctx => await ctx.db.get(admitted.reservationId))
+    expect(JSON.stringify(storedBefore)).not.toContain(admitted.permitToken)
+
+    // First permit consumption authorizes dispatch.
+    const dispatched = await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: admitted.reservationId,
+      permitToken: admitted.permitToken,
+      expectedRevision: admitted.revision,
+      nowMs: now + 100,
+    }) as Record<string, unknown>
+    expect(dispatched).toMatchObject({ kind: 'dispatched', heldMicroUsd: 4_000 })
+
+    // Replaying the single-use permit cannot authorize a second egress!
+    const replayDispatch = await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: admitted.reservationId,
+      permitToken: admitted.permitToken,
+      expectedRevision: admitted.revision,
+      nowMs: now + 200,
+    }) as Record<string, unknown>
+    expect(replayDispatch).toMatchObject({ kind: 'already_dispatched' })
+
+    // First settlement charges 3,200 micro-USD and refunds 800 micro-USD back to budget.
+    const settled = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: admitted.reservationId,
+      permitToken: admitted.permitToken,
+      settlementIdempotencyKey: 'settle-req-1',
+      outcome: 'charged',
+      actualChargeMicroUsd: 3_200,
+      providerRequestId: 'exa-req-secret-id',
+      resultCount: 4,
+      nowMs: now + 500,
+    }) as Record<string, unknown>
+    expect(settled).toMatchObject({
+      kind: 'settled',
+      status: 'settled_charged',
+      heldMicroUsd: 0,
+      settledMicroUsd: 3_200,
+    })
+
+    // Duplicate settlement (same key AND different key) is strictly idempotent with zero double-charge.
+    const dupSameKey = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: admitted.reservationId,
+      permitToken: admitted.permitToken,
+      settlementIdempotencyKey: 'settle-req-1',
+      outcome: 'charged',
+      actualChargeMicroUsd: 3_200,
+      nowMs: now + 600,
+    }) as Record<string, unknown>
+    expect(dupSameKey).toMatchObject({ kind: 'replayed', settledMicroUsd: 3_200 })
+
+    const dupNewKey = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: admitted.reservationId,
+      permitToken: admitted.permitToken,
+      settlementIdempotencyKey: 'settle-req-1-retry',
+      outcome: 'charged',
+      actualChargeMicroUsd: 3_200,
+      nowMs: now + 700,
+    }) as Record<string, unknown>
+    expect(dupNewKey).toMatchObject({ kind: 'already_settled', settledMicroUsd: 3_200 })
+
+    // Conflicting payload on same settlement idempotency key is rejected.
+    await expect(t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: admitted.reservationId,
+      permitToken: admitted.permitToken,
+      settlementIdempotencyKey: 'settle-req-1',
+      outcome: 'definitive_no_charge',
+      nowMs: now + 800,
+    })).rejects.toThrow(/different outcome/u)
+
+    const status = await t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-12' }) as Record<string, unknown>
+    expect(status).toMatchObject({
+      reservedMicroUsd: 0,
+      consumedMicroUsd: 3_200,
+      availableMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD - 3_200,
+    })
+
+    // Also test lost dispatch ack: settle directly from `permit_sealed` using valid permitToken.
+    const lostAck = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('d002'),
+      requestFingerprint: hexHash('f002'),
+      queryDigest: hexHash('e002'),
+      nowMs: now + 1_000,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string }
+
+    const settledLostAck = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: lostAck.reservationId,
+      permitToken: lostAck.permitToken,
+      settlementIdempotencyKey: 'settle-lost-ack',
+      outcome: 'charged',
+      actualChargeMicroUsd: 4_000,
+      resultCount: 2,
+      nowMs: now + 1_200,
+    }) as Record<string, unknown>
+    expect(settledLostAck).toMatchObject({ kind: 'settled', settledMicroUsd: 4_000 })
+  })
+
+  test('definitive_no_charge releases hold while ambiguous_timeout and malformed_reply retain full 4,000 micro-USD hold', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 7, 10, 0, 0)
+
+    // 1. Definitive no-charge releases hold back to 0.
+    const noCharge = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('1001'),
+      requestFingerprint: hexHash('2001'),
+      queryDigest: hexHash('3001'),
+      nowMs: now,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: noCharge.reservationId,
+      permitToken: noCharge.permitToken,
+      expectedRevision: noCharge.revision,
+      nowMs: now + 10,
+    })
+    const noChargeSettled = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: noCharge.reservationId,
+      permitToken: noCharge.permitToken,
+      settlementIdempotencyKey: 'settle-no-charge',
+      outcome: 'definitive_no_charge',
+      outcomeCode: 'provider_rate_limited',
+      nowMs: now + 20,
+    }) as Record<string, unknown>
+    expect(noChargeSettled).toMatchObject({ status: 'settled_no_charge', heldMicroUsd: 0, settledMicroUsd: 0 })
+
+    // 2. Ambiguous timeout retains full 4,000 micro-USD hold.
+    const timeoutRes = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('1002'),
+      requestFingerprint: hexHash('2002'),
+      queryDigest: hexHash('3002'),
+      nowMs: now + 30,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: timeoutRes.reservationId,
+      permitToken: timeoutRes.permitToken,
+      expectedRevision: timeoutRes.revision,
+      nowMs: now + 40,
+    })
+    const timeoutSettled = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: timeoutRes.reservationId,
+      permitToken: timeoutRes.permitToken,
+      settlementIdempotencyKey: 'settle-timeout',
+      outcome: 'ambiguous_timeout',
+      outcomeCode: 'provider_timeout',
+      nowMs: now + 50,
+    }) as Record<string, unknown>
+    expect(timeoutSettled).toMatchObject({
+      kind: 'held_for_reconciliation',
+      status: 'ambiguous_hold',
+      heldMicroUsd: 4_000,
+      reconciliationRequired: true,
+      allowLabelledT2Teaching: true,
+    })
+
+    // 3. Empty/malformed reply also retains full 4,000 micro-USD hold.
+    const malformedRes = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('1003'),
+      requestFingerprint: hexHash('2003'),
+      queryDigest: hexHash('3003'),
+      nowMs: now + 60,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: malformedRes.reservationId,
+      permitToken: malformedRes.permitToken,
+      expectedRevision: malformedRes.revision,
+      nowMs: now + 70,
+    })
+    const malformedSettled = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: malformedRes.reservationId,
+      permitToken: malformedRes.permitToken,
+      settlementIdempotencyKey: 'settle-malformed',
+      outcome: 'malformed_reply',
+      outcomeCode: 'provider_response_empty',
+      nowMs: now + 80,
+    }) as Record<string, unknown>
+    expect(malformedSettled).toMatchObject({
+      kind: 'held_for_reconciliation',
+      status: 'ambiguous_hold',
+      heldMicroUsd: 4_000,
+      reconciliationRequired: true,
+      allowLabelledT2Teaching: true,
+    })
+
+    // Expiry & cancellation MUST NOT release ambiguous holds!
+    await expect(t.mutation(cancelUndispatchedReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: timeoutRes.reservationId,
+      permitToken: timeoutRes.permitToken,
+      nowMs: now + PHASE_G_RESERVATION_TTL_MS + 10_000,
+    })).rejects.toThrow(/cannot be cancelled/u)
+
+    const sweep = await t.mutation(expireUndispatchedReservationsRef, {
+      nowMs: now + PHASE_G_RESERVATION_TTL_MS + 10_000,
+    }) as { released: number }
+    expect(sweep.released).toBe(0)
+
+    const status = await t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-12' }) as Record<string, unknown>
+    expect(status).toMatchObject({
+      reservedMicroUsd: 8_000,
+      consumedMicroUsd: 0,
+      unresolvedHoldCount: 2,
+      availableMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD - 8_000,
+    })
+  })
+
+  test('expiry and cancellation release ONLY undispatched reservations', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 8, 10, 0, 0)
+
+    const cancelledRes = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('5001'),
+      requestFingerprint: hexHash('6001'),
+      queryDigest: hexHash('7001'),
+      nowMs: now,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string }
+
+    const expiredRes = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('5002'),
+      requestFingerprint: hexHash('6002'),
+      queryDigest: hexHash('7002'),
+      nowMs: now,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string }
+
+    const dispatchedRes = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('5003'),
+      requestFingerprint: hexHash('6003'),
+      queryDigest: hexHash('7003'),
+      nowMs: now,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: dispatchedRes.reservationId,
+      permitToken: dispatchedRes.permitToken,
+      expectedRevision: dispatchedRes.revision,
+      nowMs: now + 100,
+    })
+
+    // Cancel first undispatched reservation.
+    const cancelResult = await t.mutation(cancelUndispatchedReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: cancelledRes.reservationId,
+      permitToken: cancelledRes.permitToken,
+      nowMs: now + 200,
+    }) as Record<string, unknown>
+    expect(cancelResult).toMatchObject({ kind: 'released', status: 'released_undispatched', heldMicroUsd: 0 })
+
+    // Sweep after TTL: releases expiredRes, leaves dispatchedRes untouched!
+    const sweep = await t.mutation(expireUndispatchedReservationsRef, {
+      nowMs: now + PHASE_G_RESERVATION_TTL_MS + 1,
+    }) as { released: number }
+    expect(sweep.released).toBe(1)
+
+    const [expiredDoc, dispatchedDoc, status] = await Promise.all([
+      t.run(async ctx => await ctx.db.get(expiredRes.reservationId)),
+      t.run(async ctx => await ctx.db.get(dispatchedRes.reservationId)),
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-12' }),
+    ])
+    expect(expiredDoc?.status).toBe('released_undispatched')
+    expect(dispatchedDoc?.status).toBe('dispatched')
+    expect(dispatchedDoc?.heldMicroUsd).toBe(4_000)
+    expect(status).toMatchObject({ reservedMicroUsd: 4_000 })
+  })
+
+  test('prior-month rollover preserves unresolved exposure across both UTC months and spanning provider window until reconciled', async () => {
+    const t = convexTest(schema, modules)
+    const novTime = Date.UTC(2026, 10, 30, 23, 55, 0) // 2026-11-30
+    const decTime = Date.UTC(2026, 11, 2, 12, 0, 0) // 2026-12-02
+    const windowStartsAt = Date.UTC(2026, 10, 15, 0, 0, 0) // 2026-11-15
+    const windowEndsAt = Date.UTC(2026, 11, 15, 0, 0, 0) // 2026-12-15
+    const windowKey = '2026-11-15_2026-12-15'
+
+    // Create an ambiguous hold in November on a provider window spanning into December.
+    const novRes = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      providerWindowKey: windowKey,
+      providerWindowStartsAt: windowStartsAt,
+      providerWindowEndsAt: windowEndsAt,
+      idempotencyKeyHash: hexHash('8001'),
+      requestFingerprint: hexHash('8002'),
+      queryDigest: hexHash('8003'),
+      nowMs: novTime,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: novRes.reservationId,
+      permitToken: novRes.permitToken,
+      expectedRevision: novRes.revision,
+      nowMs: novTime + 100,
+    })
+    await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: novRes.reservationId,
+      permitToken: novRes.permitToken,
+      settlementIdempotencyKey: 'nov-timeout',
+      outcome: 'ambiguous_timeout',
+      nowMs: novTime + 500,
+    })
+
+    // December now has $24.996 already consumed; the $0.004 carryover hold from November
+    // MUST block an extra $0.004 admission in December because the spanning window can still charge!
+    await t.run(async (ctx) => {
+      await ctx.db.insert('phaseGSearchBudgetPeriods', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        productMonthKey: '2026-12',
+        ceilingMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD - PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+        unresolvedHoldCount: 0,
+        ledgerStatus: 'active',
+        revision: 1,
+        createdAt: decTime,
+        updatedAt: decTime,
+      })
+    })
+
+    const decBlocked = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_B.tokenIdentifier,
+      provider: 'web_exa_lite',
+      providerWindowKey: windowKey,
+      providerWindowStartsAt: windowStartsAt,
+      providerWindowEndsAt: windowEndsAt,
+      idempotencyKeyHash: hexHash('9001'),
+      requestFingerprint: hexHash('9002'),
+      queryDigest: hexHash('9003'),
+      nowMs: decTime,
+    }) as Record<string, unknown>
+    expect(decBlocked).toMatchObject({
+      kind: 'denied',
+      reason: 'monthly_budget_exhausted',
+      allowLabelledT2Teaching: true,
+    })
+
+    const [novStatus, decStatus] = await Promise.all([
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-11' }),
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-12' }),
+    ])
+    expect(novStatus).toMatchObject({ reservedMicroUsd: 4_000, unresolvedHoldCount: 1 })
+    expect(decStatus).toMatchObject({ carryoverMicroUsd: 4_000, carryoverCount: 1, availableMicroUsd: 0 })
+
+    // Reconciling with mismatched month/window MUST fail closed!
+    await expect(t.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: novRes.reservationId,
+      reconciliationIdempotencyKey: 'bad-reconcile',
+      provider: 'web_exa_lite',
+      providerWindowKey: windowKey,
+      productMonthKey: '2026-12', // wrong original UTC month!
+      confirmedChargeMicroUsd: 0,
+      evidenceSource: 'provider_invoice',
+      nowMs: decTime + 1_000,
+    })).rejects.toThrow(/does not match/u)
+
+    // Reconciling against the ORIGINAL provider, window, and UTC month succeeds and releases carryover!
+    const reconciled = await t.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: novRes.reservationId,
+      reconciliationIdempotencyKey: 'good-reconcile',
+      provider: 'web_exa_lite',
+      providerWindowKey: windowKey,
+      productMonthKey: '2026-11',
+      confirmedChargeMicroUsd: 0,
+      evidenceSource: 'provider_billing_api',
+      nowMs: decTime + 2_000,
+    }) as Record<string, unknown>
+    expect(reconciled).toMatchObject({ kind: 'reconciled', status: 'settled_no_charge', heldMicroUsd: 0 })
+
+    const decAfter = await t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-12' })
+    expect(decAfter).toMatchObject({ carryoverMicroUsd: 0, availableMicroUsd: 4_000 })
+  })
+
+  test('zero-dollar routes record payload-free counters without charging $25 ceiling and fail closed when ledger is paused', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 8, 12, 0, 0)
+
+    const wikiAdmitted = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'open_database_wikimedia',
+      idempotencyKeyHash: hexHash('a101'),
+      requestFingerprint: hexHash('a102'),
+      queryDigest: hexHash('a103'),
+      nowMs: now,
+    }) as { kind: string, reservationId: Id<'phaseGSearchReservations'>, permitToken: string, maxChargeMicroUsd: number }
+    expect(wikiAdmitted.kind).toBe('admitted')
+    expect(wikiAdmitted.maxChargeMicroUsd).toBe(0)
+
+    await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: wikiAdmitted.reservationId,
+      permitToken: wikiAdmitted.permitToken,
+      settlementIdempotencyKey: 'wiki-settle-1',
+      outcome: 'charged',
+      actualChargeMicroUsd: 0,
+      resultCount: 3,
+      nowMs: now + 50,
+    })
+
+    const budgetBeforePause = await t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-12' })
+    expect(budgetBeforePause).toMatchObject({
+      reservedMicroUsd: 0,
+      consumedMicroUsd: 0,
+      availableMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+    })
+
+    const counter = await t.run(async ctx => await ctx.db
+      .query('phaseGSearchLaneCounters')
+      .withIndex('by_productMonthKey_and_lane', q => q
+        .eq('productMonthKey', '2026-12')
+        .eq('lane', 'open_database_wikimedia'))
+      .unique())
+    expect(counter).toMatchObject({ attemptCount: 1, hitCount: 1, totalChargedMicroUsd: 0 })
+
+    // Pause ledger: even $0 routes (OER, Wikimedia, Crossref) MUST fail closed while allowing T2!
+    await t.mutation(setBudgetPeriodStatusRef, {
+      productMonthKey: '2026-12',
+      ledgerStatus: 'paused',
+      pauseReason: 'operator_maintenance',
+      nowMs: now + 100,
+    })
+
+    for (const provider of ['curated_oer_catalog', 'open_database_wikimedia', 'open_database_crossref', 'web_exa_lite'] as const) {
+      const denied = await t.mutation(reserveAndSealDispatchPermitRef, {
+        tokenIdentifier: OWNER_A.tokenIdentifier,
+        provider,
+        idempotencyKeyHash: hexHash(`b${provider.length}`),
+        requestFingerprint: hexHash(`c${provider.length}`),
+        queryDigest: hexHash(`d${provider.length}`),
+        nowMs: now + 200,
+      })
+      expect(denied).toMatchObject({
+        kind: 'denied',
+        reason: 'ledger_paused',
+        allowLabelledT2Teaching: true,
+        fallbackTier: 'T2',
+      })
+    }
+  })
+
+  test('account deletion releases unused holds, strips owner link & fingerprints from unresolved holds, preserves aggregate hold, and owner export excludes provider/account details', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 9, 10, 0, 0)
+
+    // Unused reservation (should be released + deleted on account deletion)
+    const unused = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      voidScopeKey: hexHash('abcd'),
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('e101'),
+      requestFingerprint: hexHash('e102'),
+      queryDigest: hexHash('e103'),
+      nowMs: now,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string }
+
+    // Unresolved ambiguous billing hold (must survive anonymized with aggregate dollar hold intact!)
+    const unresolved = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      voidScopeKey: hexHash('dcba'),
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-prod-acct-7',
+      idempotencyKeyHash: hexHash('f101'),
+      requestFingerprint: hexHash('f102'),
+      queryDigest: hexHash('f103'),
+      nowMs: now + 10,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: unresolved.reservationId,
+      permitToken: unresolved.permitToken,
+      expectedRevision: unresolved.revision,
+      nowMs: now + 20,
+    })
+    await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: unresolved.reservationId,
+      permitToken: unresolved.permitToken,
+      settlementIdempotencyKey: 'del-ambiguous',
+      outcome: 'ambiguous_timeout',
+      nowMs: now + 30,
+    })
+
+    // Verify owner-facing query & export projection exclude provider/account/billing details!
+    const owner = t.withIdentity(OWNER_A)
+    const ownerView = await owner.query(getOwnerDiscoveryStatusRef, {}) as {
+      recentReservations: Array<Record<string, unknown>>
+    }
+    expect(ownerView.recentReservations).toHaveLength(2)
+    const serializedOwnerView = JSON.stringify(ownerView)
+    expect(serializedOwnerView).not.toContain('web_exa_lite')
+    expect(serializedOwnerView).not.toContain('exa-prod-acct-7')
+    expect(serializedOwnerView).not.toContain('permitNonceHash')
+    expect(serializedOwnerView).not.toContain('requestFingerprint')
+    expect(serializedOwnerView).not.toContain('queryDigest')
+    expect(serializedOwnerView).not.toContain('ceilingMicroUsd')
+
+    const rawUnresolved = await t.run(async ctx => await ctx.db.get(unresolved.reservationId))
+    const projected = projectPhaseGReservationForOwnerExport(rawUnresolved!)
+    expect(Object.keys(projected).sort()).toEqual([
+      '_creationTime',
+      '_id',
+      'createdAt',
+      'dispatchedAt',
+      'reconciliationRequired',
+      'status',
+      'updatedAt',
+    ])
+
+    // Run account deletion drain for OWNER_A.
+    const drained = await t.run(async ctx => await drainPhaseGReservationsForAccountDeletion(
+      ctx,
+      OWNER_A.tokenIdentifier,
+      now + 100,
+    ))
+    expect(drained).toBe(2)
+
+    const [unusedAfter, unresolvedAfter, statusAfter] = await Promise.all([
+      t.run(async ctx => await ctx.db.get(unused.reservationId)),
+      t.run(async ctx => await ctx.db.get(unresolved.reservationId)),
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-12' }),
+    ])
+
+    // Unused reservation was released and deleted.
+    expect(unusedAfter).toBeNull()
+
+    // Unresolved hold survives anonymized with ZERO owner links or request fingerprints!
+    expect(unresolvedAfter).not.toBeNull()
+    expect(unresolvedAfter?.userId).toBe(PHASE_G_DELETED_OWNER)
+    expect(unresolvedAfter?.voidScopeKey).toBeUndefined()
+    expect(unresolvedAfter?.idempotencyKeyHash).toBeUndefined()
+    expect(unresolvedAfter?.requestFingerprint).toBeUndefined()
+    expect(unresolvedAfter?.queryDigest).toBeUndefined()
+    expect(unresolvedAfter?.ownerDeletedAt).toBe(now + 100)
+    expect(unresolvedAfter?.heldMicroUsd).toBe(4_000)
+
+    // Aggregate dollar hold is preserved at exactly 4,000 micro-USD (the unused 4,000 was released!).
+    expect(statusAfter).toMatchObject({
+      reservedMicroUsd: 4_000,
+      unresolvedHoldCount: 1,
+      availableMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD - 4_000,
+    })
+
+    // Anonymized hold can still be reconciled cleanly after account deletion!
+    const reconciled = await t.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: unresolved.reservationId,
+      reconciliationIdempotencyKey: 'post-deletion-reconcile',
+      provider: 'web_exa_lite',
+      providerWindowKey: '2026-12',
+      productMonthKey: '2026-12',
+      confirmedChargeMicroUsd: 4_000,
+      evidenceSource: 'exa_monthly_statement',
+      nowMs: now + 200,
+    }) as Record<string, unknown>
+    expect(reconciled).toMatchObject({ kind: 'reconciled', status: 'settled_charged', settledMicroUsd: 4_000 })
+  })
+
+  test('fails closed with labelled T2 fallback when ledger integrity is corrupted and verifies Phase G schema tables', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 9, 14, 0, 0)
+
+    // Verify every table in LEARN_PHASE_G_COLLECTIONS exists in schema with zero v.any().
+    for (const table of LEARN_PHASE_G_COLLECTIONS) {
+      const def = schema.tables[table]
+      expect(def, table).toBeDefined()
+      expect(JSON.stringify(def.validator)).not.toContain('"kind":"any"')
+    }
+
+    // Seed a corrupted budget period where reserved + consumed > ceiling.
+    await t.run(async (ctx) => {
+      await ctx.db.insert('phaseGSearchBudgetPeriods', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        productMonthKey: '2026-12',
+        ceilingMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        reservedMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        consumedMicroUsd: 4_000,
+        unresolvedHoldCount: 0,
+        ledgerStatus: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+    })
+
+    const denied = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('cc01'),
+      requestFingerprint: hexHash('cc02'),
+      queryDigest: hexHash('cc03'),
+      nowMs: now,
+    })
+    expect(denied).toMatchObject({
+      kind: 'denied',
+      reason: 'ledger_integrity_error',
+      allowLabelledT2Teaching: true,
+      fallbackTier: 'T2',
+      fallbackLabel: 'not source-checked',
+      canAwardMastery: false,
+    })
+  })
+})

@@ -14,6 +14,8 @@ import type { Doc, Id, TableNames } from './_generated/dataModel'
 import { scheduleAudioOverviewDeletion } from './audioOverviews'
 import { isAccountDeletionActive } from './lib/accountDeletionTombstone'
 import { prepareSearchReservationForAccountDeletion } from './learnV2Search'
+import { drainPhaseGReservationsForAccountDeletion } from './learnPhaseGSearch'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { preserveAdaptiveProductReservationOnDeletion } from './learnV2Mastery'
 import { LEARN_MEASUREMENT_COLLECTIONS } from '../shared/learn-v2-measurement-storage-manifest'
 import { deleteLearnCheckBatch } from './lib/learnV2DelayedDelivery'
@@ -618,6 +620,10 @@ async function deleteLearnV2Batch(ctx: MutationCtx, job: AccountDeletionJob) {
     await ctx.db.patch(job._id, { updatedAt: Date.now() })
     await scheduleDeletionBatch(ctx, job.userId, awaitingRemote ? 60_000 : 0)
     return
+  }
+  if (HAS_PHASE_G_CAPABILITIES) {
+    const drainedPhaseG = await drainPhaseGReservationsForAccountDeletion(ctx, job.userId, Date.now(), DELETE_BATCH_SIZE)
+    if (drainedPhaseG > 0) { await continuePhase(ctx, job); return }
   }
   for (const table of LEARN_V2_DELETE_ORDER) {
     if (await deleteLearnV2Table(ctx, table, job.userId)) { await continuePhase(ctx, job); return }

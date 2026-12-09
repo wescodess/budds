@@ -1,0 +1,1378 @@
+import { v } from 'convex/values'
+import type { Doc } from './_generated/dataModel'
+import {
+  internalMutation,
+  internalQuery,
+  query,
+  type MutationCtx,
+  type QueryCtx,
+} from './lib/pilotSpaceFunctions'
+import {
+  HAS_PHASE_G_CAPABILITIES,
+  LEARN_PHASE_G_CAPABILITIES,
+  LEARN_PHASE_G_CLEANUP_BATCH_SIZE,
+  LEARN_PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+  LEARN_PHASE_G_LEDGER_POLICY_VERSION,
+  LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+  LEARN_PHASE_G_STORAGE_VERSION,
+} from '../shared/learn-phase-g-capabilities'
+import {
+  ALLOWED_T2_TEACHING_USES,
+  T2_REQUIRED_LABEL,
+} from '../shared/learn-phase-g-discovery'
+
+export const PHASE_G_MONTHLY_BUDGET_MICRO_USD = LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD
+export const PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD = LEARN_PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD
+export const PHASE_G_DELETED_OWNER = '__learn_phase_g_deleted_owner__'
+export const PHASE_G_RESERVATION_TTL_MS = 5 * 60 * 1000
+export const PHASE_G_DEFAULT_PROVIDER_MAX_REQUESTS = 10_000
+export const PHASE_G_DEFAULT_PROVIDER_MAX_SPEND_MICRO_USD = PHASE_G_MONTHLY_BUDGET_MICRO_USD
+
+const EXPIRY_CLEANUP_BATCH = 32
+const MAX_CARRYOVER_SCAN = 256
+const HASH_PATTERN = /^sha256:[a-f0-9]{64}$/u
+const UTC_MONTH_PATTERN = /^\d{4}-(?:0[1-9]|1[0-2])$/u
+const WINDOW_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,80}$/u
+const ACCOUNT_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/u
+const OUTCOME_CODE_PATTERN = /^[a-z0-9_]{1,64}$/u
+
+export const phaseGProviderValidator = v.union(
+  v.literal('curated_oer_catalog'),
+  v.literal('open_database_wikimedia'),
+  v.literal('open_database_crossref'),
+  v.literal('web_exa_lite'),
+)
+
+export const phaseGLaneCounterValidator = v.union(
+  v.literal('existing_accepted'),
+  v.literal('curated_oer_catalog'),
+  v.literal('open_database_wikimedia'),
+  v.literal('open_database_crossref'),
+  v.literal('web_exa_lite'),
+  v.literal('exhausted_t2_fallback'),
+)
+
+export type PhaseGProvider =
+  | 'curated_oer_catalog'
+  | 'open_database_wikimedia'
+  | 'open_database_crossref'
+  | 'web_exa_lite'
+
+export type PhaseGLaneCounterKind =
+  | 'existing_accepted'
+  | PhaseGProvider
+  | 'exhausted_t2_fallback'
+
+export const PHASE_G_PROVIDER_MAX_CHARGE_MICRO_USD: Readonly<Record<PhaseGProvider, number>> = Object.freeze({
+  curated_oer_catalog: 0,
+  open_database_wikimedia: 0,
+  open_database_crossref: 0,
+  web_exa_lite: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+})
+
+function isLedgerEnabled(): boolean {
+  return HAS_PHASE_G_CAPABILITIES && LEARN_PHASE_G_CAPABILITIES.sharedReservationLedger
+}
+
+function t2FallbackEnvelope(reason: string) {
+  return {
+    policyVersion: LEARN_PHASE_G_LEDGER_POLICY_VERSION,
+    allowLabelledT2Teaching: true as const,
+    fallbackTier: 'T2' as const,
+    fallbackLabel: T2_REQUIRED_LABEL,
+    canAwardMastery: false as const,
+    allowedT2Uses: [...ALLOWED_T2_TEACHING_USES],
+    reason,
+  }
+}
+
+async function sha256(value: string): Promise<string> {
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))
+  return `sha256:${[...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
+}
+
+function assertHash(value: string, label: string): void {
+  if (!HASH_PATTERN.test(value)) throw new Error(`Invalid ${label}`)
+}
+
+function assertSafeNonNegativeInt(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid ${label}`)
+}
+
+function assertPositiveRevision(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < 1) throw new Error(`Invalid ${label}`)
+}
+
+function assertUtcMonthKey(monthKey: string): void {
+  if (!UTC_MONTH_PATTERN.test(monthKey)) throw new Error('Invalid UTC product month key')
+}
+
+export function utcMonthKeyFromTimestamp(timestampMs: number): string {
+  return new Date(timestampMs).toISOString().slice(0, 7)
+}
+
+export function utcMonthStartMs(monthKey: string): number {
+  assertUtcMonthKey(monthKey)
+  const [year, month] = monthKey.split('-').map(Number)
+  return Date.UTC(year!, month! - 1, 1, 0, 0, 0, 0)
+}
+
+export function utcMonthEndMs(monthKey: string): number {
+  assertUtcMonthKey(monthKey)
+  const [year, month] = monthKey.split('-').map(Number)
+  return Date.UTC(year!, month!, 1, 0, 0, 0, 0)
+}
+
+function isBudgetPeriodCorrupt(period: Doc<'phaseGSearchBudgetPeriods'>): boolean {
+  return (
+    period.storageVersion !== LEARN_PHASE_G_STORAGE_VERSION
+    || !UTC_MONTH_PATTERN.test(period.productMonthKey)
+    || !Number.isSafeInteger(period.ceilingMicroUsd)
+    || period.ceilingMicroUsd <= 0
+    || !Number.isSafeInteger(period.reservedMicroUsd)
+    || period.reservedMicroUsd < 0
+    || !Number.isSafeInteger(period.consumedMicroUsd)
+    || period.consumedMicroUsd < 0
+    || !Number.isSafeInteger(period.unresolvedHoldCount)
+    || period.unresolvedHoldCount < 0
+    || period.reservedMicroUsd + period.consumedMicroUsd > period.ceilingMicroUsd
+    || !Number.isSafeInteger(period.revision)
+    || period.revision < 1
+  )
+}
+
+function isProviderWindowCorrupt(windowDoc: Doc<'phaseGSearchProviderWindows'>): boolean {
+  return (
+    windowDoc.storageVersion !== LEARN_PHASE_G_STORAGE_VERSION
+    || !WINDOW_KEY_PATTERN.test(windowDoc.providerWindowKey)
+    || !ACCOUNT_KEY_PATTERN.test(windowDoc.providerAccountKey)
+    || !Number.isSafeInteger(windowDoc.maxRequests)
+    || windowDoc.maxRequests <= 0
+    || !Number.isSafeInteger(windowDoc.maxSpendMicroUsd)
+    || windowDoc.maxSpendMicroUsd < 0
+    || !Number.isSafeInteger(windowDoc.reservedRequests)
+    || windowDoc.reservedRequests < 0
+    || !Number.isSafeInteger(windowDoc.consumedRequests)
+    || windowDoc.consumedRequests < 0
+    || windowDoc.reservedRequests + windowDoc.consumedRequests > windowDoc.maxRequests
+    || !Number.isSafeInteger(windowDoc.reservedMicroUsd)
+    || windowDoc.reservedMicroUsd < 0
+    || !Number.isSafeInteger(windowDoc.consumedMicroUsd)
+    || windowDoc.consumedMicroUsd < 0
+    || windowDoc.reservedMicroUsd + windowDoc.consumedMicroUsd > windowDoc.maxSpendMicroUsd
+    || !Number.isSafeInteger(windowDoc.unresolvedHoldCount)
+    || windowDoc.unresolvedHoldCount < 0
+    || !Number.isSafeInteger(windowDoc.revision)
+    || windowDoc.revision < 1
+  )
+}
+
+async function getOrCreateBudgetPeriod(
+  ctx: MutationCtx,
+  productMonthKey: string,
+  now: number,
+): Promise<Doc<'phaseGSearchBudgetPeriods'>> {
+  assertUtcMonthKey(productMonthKey)
+  const existing = await ctx.db
+    .query('phaseGSearchBudgetPeriods')
+    .withIndex('by_productMonthKey', q => q.eq('productMonthKey', productMonthKey))
+    .unique()
+  if (existing) return existing
+
+  const id = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+    storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+    productMonthKey,
+    ceilingMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+    reservedMicroUsd: 0,
+    consumedMicroUsd: 0,
+    unresolvedHoldCount: 0,
+    ledgerStatus: 'active',
+    revision: 1,
+    createdAt: now,
+    updatedAt: now,
+  })
+  const created = await ctx.db.get(id)
+  if (!created) throw new Error('Phase G budget period unavailable')
+  return created
+}
+
+async function getOrCreateProviderWindow(
+  ctx: MutationCtx,
+  args: {
+    provider: PhaseGProvider
+    providerAccountKey: string
+    providerWindowKey: string
+    windowStartsAt: number
+    windowEndsAt: number
+    maxRequests: number
+    maxSpendMicroUsd: number
+  },
+  now: number,
+): Promise<Doc<'phaseGSearchProviderWindows'>> {
+  const existing = await ctx.db
+    .query('phaseGSearchProviderWindows')
+    .withIndex('by_provider_and_providerAccountKey_and_providerWindowKey', q => q
+      .eq('provider', args.provider)
+      .eq('providerAccountKey', args.providerAccountKey)
+      .eq('providerWindowKey', args.providerWindowKey))
+    .unique()
+  if (existing) return existing
+
+  const id = await ctx.db.insert('phaseGSearchProviderWindows', {
+    storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+    provider: args.provider,
+    providerAccountKey: args.providerAccountKey,
+    providerWindowKey: args.providerWindowKey,
+    windowStartsAt: args.windowStartsAt,
+    windowEndsAt: args.windowEndsAt,
+    maxRequests: args.maxRequests,
+    maxSpendMicroUsd: args.maxSpendMicroUsd,
+    reservedRequests: 0,
+    consumedRequests: 0,
+    reservedMicroUsd: 0,
+    consumedMicroUsd: 0,
+    unresolvedHoldCount: 0,
+    status: 'active',
+    revision: 1,
+    createdAt: now,
+    updatedAt: now,
+  })
+  const created = await ctx.db.get(id)
+  if (!created) throw new Error('Phase G provider window unavailable')
+  return created
+}
+
+async function incrementLaneCounter(
+  ctx: MutationCtx,
+  productMonthKey: string,
+  lane: PhaseGLaneCounterKind,
+  delta: {
+    attemptCount?: number
+    hitCount?: number
+    zeroResultCount?: number
+    errorCount?: number
+    deniedCount?: number
+    totalChargedMicroUsd?: number
+  },
+  now: number,
+): Promise<void> {
+  const existing = await ctx.db
+    .query('phaseGSearchLaneCounters')
+    .withIndex('by_productMonthKey_and_lane', q => q
+      .eq('productMonthKey', productMonthKey)
+      .eq('lane', lane))
+    .unique()
+
+  if (existing) {
+    await ctx.db.patch(existing._id, {
+      attemptCount: existing.attemptCount + (delta.attemptCount ?? 0),
+      hitCount: existing.hitCount + (delta.hitCount ?? 0),
+      zeroResultCount: existing.zeroResultCount + (delta.zeroResultCount ?? 0),
+      errorCount: existing.errorCount + (delta.errorCount ?? 0),
+      deniedCount: existing.deniedCount + (delta.deniedCount ?? 0),
+      totalChargedMicroUsd: existing.totalChargedMicroUsd + (delta.totalChargedMicroUsd ?? 0),
+      updatedAt: now,
+    })
+    return
+  }
+
+  await ctx.db.insert('phaseGSearchLaneCounters', {
+    storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+    productMonthKey,
+    lane,
+    attemptCount: delta.attemptCount ?? 0,
+    hitCount: delta.hitCount ?? 0,
+    zeroResultCount: delta.zeroResultCount ?? 0,
+    errorCount: delta.errorCount ?? 0,
+    deniedCount: delta.deniedCount ?? 0,
+    totalChargedMicroUsd: delta.totalChargedMicroUsd ?? 0,
+    updatedAt: now,
+  })
+}
+
+/**
+ * Computes unresolved carryover exposure (in micro-USD) from prior UTC spend
+ * months whose pinned provider accounting window still overlaps `productMonthKey`
+ * (ADR-0014: period rollover preserves unresolved exposure in each period that
+ * can still be charged).
+ * Fails closed (`saturated: true`) if the open carryover list reaches the scan cap.
+ */
+async function computePriorMonthCarryoverExposure(
+  ctx: QueryCtx | MutationCtx,
+  productMonthKey: string,
+): Promise<{ carryoverMicroUsd: number, carryoverCount: number, saturated: boolean }> {
+  const monthStart = utcMonthStartMs(productMonthKey)
+  const openHolds = await ctx.db
+    .query('phaseGSearchReservations')
+    .withIndex('by_reconciliationRequired_and_providerWindowEndsAt', q => q
+      .eq('reconciliationRequired', true)
+      .gt('providerWindowEndsAt', monthStart))
+    .take(MAX_CARRYOVER_SCAN)
+
+  if (openHolds.length >= MAX_CARRYOVER_SCAN) {
+    return { carryoverMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD, carryoverCount: openHolds.length, saturated: true }
+  }
+
+  let carryoverMicroUsd = 0
+  let carryoverCount = 0
+  for (const row of openHolds) {
+    if (row.productMonthKey !== productMonthKey && row.heldMicroUsd > 0) {
+      carryoverMicroUsd += row.heldMicroUsd
+      carryoverCount++
+    }
+  }
+  return { carryoverMicroUsd, carryoverCount, saturated: false }
+}
+
+function reservationSummary(row: Doc<'phaseGSearchReservations'>) {
+  return {
+    reservationId: row._id,
+    status: row.status,
+    dispatchState: row.dispatchState,
+    reconciliationRequired: row.reconciliationRequired,
+    productMonthKey: row.productMonthKey,
+    providerWindowKey: row.providerWindowKey,
+    maxChargeMicroUsd: row.maxChargeMicroUsd,
+    heldMicroUsd: row.heldMicroUsd,
+    settledMicroUsd: row.settledMicroUsd,
+    revision: row.revision,
+    outcomeCode: row.outcomeCode,
+    createdAt: row.createdAt,
+    dispatchedAt: row.dispatchedAt,
+    settledAt: row.settledAt,
+  }
+}
+
+function ownsSettlementRight(row: Doc<'phaseGSearchReservations'>, tokenIdentifier: string): boolean {
+  return row.userId === tokenIdentifier
+    || (row.userId === PHASE_G_DELETED_OWNER && row.ownerDeletedAt !== undefined)
+}
+
+/**
+ * Redacted owner-export projection (#482): strictly excludes provider names,
+ * provider account keys, provider windows, provider request IDs, budget period
+ * IDs, dollar ceilings/balances, permit hashes, idempotency keys, request
+ * fingerprints, and query digests.
+ */
+export function projectPhaseGReservationForOwnerExport(row: Doc<'phaseGSearchReservations'>) {
+  return {
+    _id: row._id,
+    _creationTime: row._creationTime,
+    status: row.status,
+    reconciliationRequired: row.reconciliationRequired,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    ...(row.dispatchedAt !== undefined ? { dispatchedAt: row.dispatchedAt } : {}),
+    ...(row.settledAt !== undefined ? { settledAt: row.settledAt } : {}),
+  }
+}
+
+async function releaseUndispatchedHold(
+  ctx: MutationCtx,
+  reservation: Doc<'phaseGSearchReservations'>,
+  now: number,
+): Promise<void> {
+  const [budgetPeriod, providerWindow] = await Promise.all([
+    ctx.db.get(reservation.budgetPeriodId),
+    ctx.db.get(reservation.providerWindowId),
+  ])
+  if (!budgetPeriod || !providerWindow) throw new Error('Phase G ledger unavailable')
+  if (budgetPeriod.reservedMicroUsd < reservation.heldMicroUsd
+    || providerWindow.reservedMicroUsd < reservation.heldMicroUsd
+    || providerWindow.reservedRequests < 1) {
+    throw new Error('Phase G ledger integrity error')
+  }
+  await ctx.db.patch(budgetPeriod._id, {
+    reservedMicroUsd: budgetPeriod.reservedMicroUsd - reservation.heldMicroUsd,
+    revision: budgetPeriod.revision + 1,
+    updatedAt: now,
+  })
+  await ctx.db.patch(providerWindow._id, {
+    reservedRequests: providerWindow.reservedRequests - 1,
+    reservedMicroUsd: providerWindow.reservedMicroUsd - reservation.heldMicroUsd,
+    revision: providerWindow.revision + 1,
+    updatedAt: now,
+  })
+}
+
+/**
+ * Account deletion handler (#482):
+ * - Releases unused/undispatched reservations and deletes them.
+ * - Deletes terminal settled reservations (product aggregate spend stays intact).
+ * - Preserves unresolved billing holds (`dispatched` / `ambiguous_hold`) while
+ *   stripping owner links, void scope keys, idempotency hashes, request
+ *   fingerprints, and query digests.
+ */
+export async function preparePhaseGReservationForAccountDeletion(
+  ctx: MutationCtx,
+  reservation: Doc<'phaseGSearchReservations'>,
+  now: number,
+): Promise<'deleted_released' | 'deleted_terminal' | 'anonymized_hold'> {
+  if (reservation.status === 'reserved' && reservation.dispatchState !== 'dispatched' && reservation.permitUsedAt === undefined) {
+    await releaseUndispatchedHold(ctx, reservation, now)
+    await ctx.db.delete(reservation._id)
+    return 'deleted_released'
+  }
+
+  if (
+    reservation.status === 'settled_charged'
+    || reservation.status === 'settled_no_charge'
+    || reservation.status === 'released_undispatched'
+  ) {
+    await ctx.db.delete(reservation._id)
+    return 'deleted_terminal'
+  }
+
+  // Unresolved billing hold (dispatched or ambiguous_hold): strip all owner
+  // links & request identifiers while preserving the aggregate dollar hold on
+  // both `phaseGSearchBudgetPeriods` and `phaseGSearchProviderWindows`.
+  await ctx.db.patch(reservation._id, {
+    userId: PHASE_G_DELETED_OWNER,
+    voidScopeKey: undefined,
+    idempotencyKeyHash: undefined,
+    requestFingerprint: undefined,
+    queryDigest: undefined,
+    ownerDeletedAt: now,
+    updatedAt: now,
+    revision: reservation.revision + 1,
+  })
+  return 'anonymized_hold'
+}
+
+export async function drainPhaseGReservationsForAccountDeletion(
+  ctx: MutationCtx,
+  userId: string,
+  now: number,
+  batchSize = LEARN_PHASE_G_CLEANUP_BATCH_SIZE,
+): Promise<number> {
+  const rows = await ctx.db
+    .query('phaseGSearchReservations')
+    .withIndex('by_userId', q => q.eq('userId', userId))
+    .take(Math.max(1, Math.min(32, Math.floor(batchSize))))
+  for (const row of rows) {
+    await preparePhaseGReservationForAccountDeletion(ctx, row, now)
+  }
+  return rows.length
+}
+
+/**
+ * Single-transaction reservation & sealed single-use dispatch permit (ADR-0014):
+ * Commits both the provider accounting window allowance AND the shared USD 25/mo
+ * UTC spend month ceiling before emitting a single-use permit for egress.
+ */
+export const reserveAndSealDispatchPermit = internalMutation({
+  args: {
+    tokenIdentifier: v.string(),
+    voidScopeKey: v.optional(v.string()),
+    provider: phaseGProviderValidator,
+    providerAccountKey: v.optional(v.string()),
+    providerWindowKey: v.optional(v.string()),
+    providerWindowStartsAt: v.optional(v.number()),
+    providerWindowEndsAt: v.optional(v.number()),
+    providerMaxRequests: v.optional(v.number()),
+    providerMaxSpendMicroUsd: v.optional(v.number()),
+    idempotencyKeyHash: v.string(),
+    requestFingerprint: v.string(),
+    queryDigest: v.string(),
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!isLedgerEnabled()) {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('phase_g_disabled'),
+      }
+    }
+
+    assertHash(args.idempotencyKeyHash, 'idempotency key hash')
+    assertHash(args.requestFingerprint, 'request fingerprint')
+    assertHash(args.queryDigest, 'query digest')
+    if (args.voidScopeKey !== undefined) assertHash(args.voidScopeKey, 'void scope key')
+
+    const existing = await ctx.db
+      .query('phaseGSearchReservations')
+      .withIndex('by_userId_and_idempotencyKeyHash', q => q
+        .eq('userId', args.tokenIdentifier)
+        .eq('idempotencyKeyHash', args.idempotencyKeyHash))
+      .unique()
+    if (existing) {
+      if (existing.requestFingerprint !== args.requestFingerprint) {
+        throw new Error('Idempotency key was used for a different discovery request')
+      }
+      return {
+        kind: 'replayed' as const,
+        ...reservationSummary(existing),
+        allowLabelledT2Teaching: existing.status === 'ambiguous_hold' || existing.status === 'released_undispatched',
+      }
+    }
+
+    const now = args.nowMs ?? Date.now()
+    const productMonthKey = utcMonthKeyFromTimestamp(now)
+    const defaultWindowStart = utcMonthStartMs(productMonthKey)
+    const defaultWindowEnd = utcMonthEndMs(productMonthKey)
+    const providerAccountKey = (args.providerAccountKey ?? (args.provider === 'web_exa_lite' ? 'default' : 'keyless')).trim()
+    const providerWindowKey = (args.providerWindowKey ?? productMonthKey).trim()
+    const windowStartsAt = args.providerWindowStartsAt ?? defaultWindowStart
+    const windowEndsAt = args.providerWindowEndsAt ?? defaultWindowEnd
+
+    if (!ACCOUNT_KEY_PATTERN.test(providerAccountKey) || !WINDOW_KEY_PATTERN.test(providerWindowKey)) {
+      throw new Error('Invalid provider window coordinates')
+    }
+    if (!Number.isSafeInteger(windowStartsAt) || !Number.isSafeInteger(windowEndsAt) || windowEndsAt <= windowStartsAt) {
+      throw new Error('Invalid provider window bounds')
+    }
+
+    const maxChargeMicroUsd = PHASE_G_PROVIDER_MAX_CHARGE_MICRO_USD[args.provider]
+    const providerMaxRequests = args.providerMaxRequests ?? PHASE_G_DEFAULT_PROVIDER_MAX_REQUESTS
+    const providerMaxSpendMicroUsd = args.providerMaxSpendMicroUsd
+      ?? (maxChargeMicroUsd === 0 ? 0 : PHASE_G_DEFAULT_PROVIDER_MAX_SPEND_MICRO_USD)
+    assertSafeNonNegativeInt(providerMaxRequests, 'provider max requests')
+    assertSafeNonNegativeInt(providerMaxSpendMicroUsd, 'provider max spend')
+    if (providerMaxRequests < 1) throw new Error('Invalid provider max requests')
+
+    // Fail closed if any global kill-switch / pause is active for this UTC month.
+    const budgetPeriod = await getOrCreateBudgetPeriod(ctx, productMonthKey, now)
+    if (isBudgetPeriodCorrupt(budgetPeriod)) {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('ledger_integrity_error'),
+      }
+    }
+    if (budgetPeriod.ledgerStatus !== 'active') {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope(budgetPeriod.ledgerStatus === 'kill_switched' ? 'kill_switch_active' : 'ledger_paused'),
+      }
+    }
+
+    const providerWindow = await getOrCreateProviderWindow(ctx, {
+      provider: args.provider,
+      providerAccountKey,
+      providerWindowKey,
+      windowStartsAt,
+      windowEndsAt,
+      maxRequests: providerMaxRequests,
+      maxSpendMicroUsd: providerMaxSpendMicroUsd,
+    }, now)
+    if (isProviderWindowCorrupt(providerWindow)) {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('provider_window_integrity_error'),
+      }
+    }
+    if (providerWindow.status !== 'active') {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope(providerWindow.status === 'review_required' ? 'provider_review_required' : 'provider_window_paused'),
+      }
+    }
+
+    // Check provider accounting window request & spend ceilings.
+    if (
+      providerWindow.reservedRequests + providerWindow.consumedRequests + 1 > providerWindow.maxRequests
+      || providerWindow.reservedMicroUsd + providerWindow.consumedMicroUsd + maxChargeMicroUsd > providerWindow.maxSpendMicroUsd
+    ) {
+      await incrementLaneCounter(ctx, productMonthKey, args.provider, { deniedCount: 1 }, now)
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('provider_window_exhausted'),
+      }
+    }
+
+    // For paid/possibly-paid lanes, enforce the shared USD 25/mo UTC ceiling
+    // including any unresolved carryover exposure from prior months whose
+    // provider accounting window still overlaps this UTC month.
+    if (maxChargeMicroUsd > 0) {
+      const carryover = await computePriorMonthCarryoverExposure(ctx, productMonthKey)
+      if (carryover.saturated) {
+        return {
+          kind: 'denied' as const,
+          ...t2FallbackEnvelope('ledger_carryover_limit_reached'),
+        }
+      }
+      const projectedMonthExposure = budgetPeriod.reservedMicroUsd
+        + budgetPeriod.consumedMicroUsd
+        + carryover.carryoverMicroUsd
+        + maxChargeMicroUsd
+      if (projectedMonthExposure > budgetPeriod.ceilingMicroUsd) {
+        await incrementLaneCounter(ctx, productMonthKey, args.provider, { deniedCount: 1 }, now)
+        return {
+          kind: 'denied' as const,
+          ...t2FallbackEnvelope('monthly_budget_exhausted'),
+        }
+      }
+    }
+
+    // Atomically commit both the product UTC spend month hold and the provider
+    // accounting window allowance, then seal a single-use dispatch permit.
+    await ctx.db.patch(budgetPeriod._id, {
+      reservedMicroUsd: budgetPeriod.reservedMicroUsd + maxChargeMicroUsd,
+      revision: budgetPeriod.revision + 1,
+      updatedAt: now,
+    })
+    await ctx.db.patch(providerWindow._id, {
+      reservedRequests: providerWindow.reservedRequests + 1,
+      reservedMicroUsd: providerWindow.reservedMicroUsd + maxChargeMicroUsd,
+      revision: providerWindow.revision + 1,
+      updatedAt: now,
+    })
+
+    const permitToken = crypto.randomUUID()
+    const permitNonceHash = await sha256(permitToken)
+    const reservationId = await ctx.db.insert('phaseGSearchReservations', {
+      storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+      userId: args.tokenIdentifier,
+      ...(args.voidScopeKey ? { voidScopeKey: args.voidScopeKey } : {}),
+      lane: args.provider,
+      provider: args.provider,
+      providerAccountKey,
+      budgetPeriodId: budgetPeriod._id,
+      providerWindowId: providerWindow._id,
+      productMonthKey,
+      providerWindowKey,
+      providerWindowEndsAt: providerWindow.windowEndsAt,
+      maxChargeMicroUsd,
+      heldMicroUsd: maxChargeMicroUsd,
+      settledMicroUsd: 0,
+      status: 'reserved',
+      dispatchState: 'permit_sealed',
+      reconciliationRequired: false,
+      permitNonceHash,
+      idempotencyKeyHash: args.idempotencyKeyHash,
+      requestFingerprint: args.requestFingerprint,
+      queryDigest: args.queryDigest,
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: now + PHASE_G_RESERVATION_TTL_MS,
+    })
+
+    await incrementLaneCounter(ctx, productMonthKey, args.provider, { attemptCount: 1 }, now)
+
+    return {
+      kind: 'admitted' as const,
+      policyVersion: LEARN_PHASE_G_LEDGER_POLICY_VERSION,
+      reservationId,
+      permitToken,
+      revision: 1,
+      productMonthKey,
+      providerWindowKey,
+      maxChargeMicroUsd,
+      heldMicroUsd: maxChargeMicroUsd,
+      expiresAt: now + PHASE_G_RESERVATION_TTL_MS,
+    }
+  },
+})
+
+/**
+ * Consumes a single-use sealed dispatch permit immediately before external
+ * provider egress. Replay of an already-used permit is rejected so one
+ * reservation can never authorize two outbound provider calls.
+ */
+export const markPermitDispatched = internalMutation({
+  args: {
+    tokenIdentifier: v.string(),
+    reservationId: v.id('phaseGSearchReservations'),
+    permitToken: v.string(),
+    expectedRevision: v.number(),
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!isLedgerEnabled()) {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('phase_g_disabled'),
+      }
+    }
+
+    assertPositiveRevision(args.expectedRevision, 'expected revision')
+    const reservation = await ctx.db.get(args.reservationId)
+    if (!reservation || reservation.userId !== args.tokenIdentifier) {
+      throw new Error('Phase G reservation not found')
+    }
+    if (await sha256(args.permitToken) !== reservation.permitNonceHash) {
+      throw new Error('Invalid dispatch permit token')
+    }
+
+    if (reservation.dispatchState === 'dispatched' || reservation.permitUsedAt !== undefined) {
+      return {
+        kind: 'already_dispatched' as const,
+        ...reservationSummary(reservation),
+      }
+    }
+    if (reservation.status !== 'reserved') {
+      return {
+        kind: 'terminal' as const,
+        ...reservationSummary(reservation),
+      }
+    }
+    if (reservation.revision !== args.expectedRevision) {
+      throw new Error('Phase G reservation revision conflict')
+    }
+
+    const now = args.nowMs ?? Date.now()
+    if (now >= reservation.expiresAt) {
+      await releaseUndispatchedHold(ctx, reservation, now)
+      await ctx.db.patch(reservation._id, {
+        status: 'released_undispatched',
+        heldMicroUsd: 0,
+        reconciliationRequired: false,
+        outcomeCode: 'permit_expired_before_dispatch',
+        settledAt: now,
+        updatedAt: now,
+        revision: reservation.revision + 1,
+      })
+      return {
+        kind: 'expired' as const,
+        ...t2FallbackEnvelope('permit_expired_before_dispatch'),
+        reservationId: reservation._id,
+        revision: reservation.revision + 1,
+      }
+    }
+
+    const [budgetPeriod, providerWindow] = await Promise.all([
+      ctx.db.get(reservation.budgetPeriodId),
+      ctx.db.get(reservation.providerWindowId),
+    ])
+    if (!budgetPeriod || !providerWindow || budgetPeriod.ledgerStatus !== 'active' || providerWindow.status !== 'active') {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('ledger_paused'),
+      }
+    }
+
+    await ctx.db.patch(reservation._id, {
+      status: 'dispatched',
+      dispatchState: 'dispatched',
+      reconciliationRequired: reservation.maxChargeMicroUsd > 0,
+      permitUsedAt: now,
+      dispatchedAt: now,
+      updatedAt: now,
+      revision: reservation.revision + 1,
+    })
+
+    return {
+      kind: 'dispatched' as const,
+      reservationId: reservation._id,
+      revision: reservation.revision + 1,
+      dispatchedAt: now,
+      heldMicroUsd: reservation.heldMicroUsd,
+    }
+  },
+})
+
+/**
+ * Strictly idempotent settlement after provider dispatch (or lost dispatch ack).
+ * - `charged`: moves heldMicroUsd -> actualChargeMicroUsd consumed, refunds surplus.
+ * - `definitive_no_charge`: releases heldMicroUsd back to both periods without charging.
+ * - `ambiguous_timeout` / `malformed_reply`: RETAINS FULL maxChargeMicroUsd hold until reconciled!
+ */
+export const settleReservation = internalMutation({
+  args: {
+    tokenIdentifier: v.string(),
+    reservationId: v.id('phaseGSearchReservations'),
+    permitToken: v.string(),
+    settlementIdempotencyKey: v.string(),
+    outcome: v.union(
+      v.literal('charged'),
+      v.literal('definitive_no_charge'),
+      v.literal('ambiguous_timeout'),
+      v.literal('malformed_reply'),
+    ),
+    actualChargeMicroUsd: v.optional(v.number()),
+    providerRequestId: v.optional(v.string()),
+    resultCount: v.optional(v.number()),
+    outcomeCode: v.optional(v.string()),
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!isLedgerEnabled()) {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('phase_g_disabled'),
+      }
+    }
+
+    if (!args.settlementIdempotencyKey.trim() || args.settlementIdempotencyKey.length > 128) {
+      throw new Error('Invalid settlement idempotency key')
+    }
+    if (args.outcomeCode !== undefined && !OUTCOME_CODE_PATTERN.test(args.outcomeCode)) {
+      throw new Error('Invalid outcome code')
+    }
+    if (args.providerRequestId !== undefined && args.providerRequestId.length > 256) {
+      throw new Error('Invalid provider request ID')
+    }
+
+    const reservation = await ctx.db.get(args.reservationId)
+    if (!reservation || !ownsSettlementRight(reservation, args.tokenIdentifier)) {
+      throw new Error('Phase G reservation not found')
+    }
+    if (await sha256(args.permitToken) !== reservation.permitNonceHash) {
+      throw new Error('Invalid dispatch permit token')
+    }
+
+    const settlementKeyHash = await sha256(`settle:${args.settlementIdempotencyKey}`)
+    const outcomeDigest = await sha256(JSON.stringify({
+      outcome: args.outcome,
+      actualChargeMicroUsd: args.actualChargeMicroUsd ?? null,
+      outcomeCode: args.outcomeCode ?? null,
+    }))
+
+    // Exact idempotency replay check.
+    if (reservation.settlementIdempotencyKeyHash === settlementKeyHash) {
+      if (reservation.settlementOutcomeDigest !== outcomeDigest) {
+        throw new Error('Settlement idempotency key was used for a different outcome')
+      }
+      return {
+        kind: 'replayed' as const,
+        ...reservationSummary(reservation),
+        ...(reservation.status === 'ambiguous_hold' ? t2FallbackEnvelope(reservation.outcomeCode ?? 'ambiguous_hold') : {}),
+      }
+    }
+
+    // Already settled in a terminal state: idempotently return current state
+    // with zero double-charging or double-release.
+    if (
+      reservation.status === 'settled_charged'
+      || reservation.status === 'settled_no_charge'
+      || reservation.status === 'released_undispatched'
+    ) {
+      return {
+        kind: 'already_settled' as const,
+        ...reservationSummary(reservation),
+      }
+    }
+
+    const now = args.nowMs ?? Date.now()
+    const [budgetPeriod, providerWindow] = await Promise.all([
+      ctx.db.get(reservation.budgetPeriodId),
+      ctx.db.get(reservation.providerWindowId),
+    ])
+    if (!budgetPeriod || !providerWindow) throw new Error('Phase G ledger unavailable')
+
+    // Handle ambiguous_timeout / malformed_reply: retain FULL heldMicroUsd!
+    if (args.outcome === 'ambiguous_timeout' || args.outcome === 'malformed_reply') {
+      const wasAlreadyAmbiguous = reservation.status === 'ambiguous_hold'
+      const code = args.outcomeCode ?? args.outcome
+      if (!wasAlreadyAmbiguous) {
+        await ctx.db.patch(budgetPeriod._id, {
+          unresolvedHoldCount: budgetPeriod.unresolvedHoldCount + 1,
+          revision: budgetPeriod.revision + 1,
+          updatedAt: now,
+        })
+        await ctx.db.patch(providerWindow._id, {
+          unresolvedHoldCount: providerWindow.unresolvedHoldCount + 1,
+          revision: providerWindow.revision + 1,
+          updatedAt: now,
+        })
+        await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, { errorCount: 1 }, now)
+      }
+
+      // Note: if `markPermitDispatched` ack was lost before timeout, seal
+      // `dispatchState: 'dispatched'` and `permitUsedAt` so expiry can never
+      // release this ambiguous hold.
+      await ctx.db.patch(reservation._id, {
+        status: 'ambiguous_hold',
+        dispatchState: 'dispatched',
+        permitUsedAt: reservation.permitUsedAt ?? now,
+        dispatchedAt: reservation.dispatchedAt ?? now,
+        reconciliationRequired: true,
+        heldMicroUsd: reservation.maxChargeMicroUsd,
+        settlementIdempotencyKeyHash: settlementKeyHash,
+        settlementOutcomeDigest: outcomeDigest,
+        outcomeCode: code,
+        updatedAt: now,
+        revision: reservation.revision + 1,
+      })
+
+      return {
+        kind: 'held_for_reconciliation' as const,
+        ...t2FallbackEnvelope(code),
+        reservationId: reservation._id,
+        status: 'ambiguous_hold' as const,
+        heldMicroUsd: reservation.maxChargeMicroUsd,
+        reconciliationRequired: true,
+        revision: reservation.revision + 1,
+      }
+    }
+
+    if (args.outcome === 'definitive_no_charge') {
+      const wasAmbiguous = reservation.status === 'ambiguous_hold'
+      if (
+        budgetPeriod.reservedMicroUsd < reservation.heldMicroUsd
+        || providerWindow.reservedMicroUsd < reservation.heldMicroUsd
+        || providerWindow.reservedRequests < 1
+      ) {
+        throw new Error('Phase G ledger integrity error')
+      }
+      await ctx.db.patch(budgetPeriod._id, {
+        reservedMicroUsd: budgetPeriod.reservedMicroUsd - reservation.heldMicroUsd,
+        unresolvedHoldCount: wasAmbiguous ? Math.max(0, budgetPeriod.unresolvedHoldCount - 1) : budgetPeriod.unresolvedHoldCount,
+        revision: budgetPeriod.revision + 1,
+        updatedAt: now,
+      })
+      await ctx.db.patch(providerWindow._id, {
+        reservedRequests: providerWindow.reservedRequests - 1,
+        reservedMicroUsd: providerWindow.reservedMicroUsd - reservation.heldMicroUsd,
+        unresolvedHoldCount: wasAmbiguous ? Math.max(0, providerWindow.unresolvedHoldCount - 1) : providerWindow.unresolvedHoldCount,
+        revision: providerWindow.revision + 1,
+        updatedAt: now,
+      })
+      await ctx.db.patch(reservation._id, {
+        status: 'settled_no_charge',
+        dispatchState: 'dispatched',
+        permitUsedAt: reservation.permitUsedAt ?? now,
+        dispatchedAt: reservation.dispatchedAt ?? now,
+        heldMicroUsd: 0,
+        settledMicroUsd: 0,
+        reconciliationRequired: false,
+        settlementIdempotencyKeyHash: settlementKeyHash,
+        settlementOutcomeDigest: outcomeDigest,
+        outcomeCode: args.outcomeCode ?? 'definitive_no_charge',
+        settledAt: now,
+        updatedAt: now,
+        revision: reservation.revision + 1,
+      })
+      await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, { errorCount: 1 }, now)
+      return {
+        kind: 'settled' as const,
+        reservationId: reservation._id,
+        status: 'settled_no_charge' as const,
+        heldMicroUsd: 0,
+        settledMicroUsd: 0,
+        reconciliationRequired: false,
+        revision: reservation.revision + 1,
+        settledAt: now,
+      }
+    }
+
+    // Outcome === 'charged' (includes $0 successful open-database calls with actualChargeMicroUsd = 0).
+    const actualCharge = args.actualChargeMicroUsd ?? reservation.maxChargeMicroUsd
+    assertSafeNonNegativeInt(actualCharge, 'actual charge micro-USD')
+    if (actualCharge > reservation.maxChargeMicroUsd) {
+      throw new Error('Actual charge exceeds reserved maximum charge')
+    }
+    if (
+      budgetPeriod.reservedMicroUsd < reservation.heldMicroUsd
+      || providerWindow.reservedMicroUsd < reservation.heldMicroUsd
+      || providerWindow.reservedRequests < 1
+    ) {
+      throw new Error('Phase G ledger integrity error')
+    }
+
+    const wasAmbiguous = reservation.status === 'ambiguous_hold'
+    await ctx.db.patch(budgetPeriod._id, {
+      reservedMicroUsd: budgetPeriod.reservedMicroUsd - reservation.heldMicroUsd,
+      consumedMicroUsd: budgetPeriod.consumedMicroUsd + actualCharge,
+      unresolvedHoldCount: wasAmbiguous ? Math.max(0, budgetPeriod.unresolvedHoldCount - 1) : budgetPeriod.unresolvedHoldCount,
+      revision: budgetPeriod.revision + 1,
+      updatedAt: now,
+    })
+    await ctx.db.patch(providerWindow._id, {
+      reservedRequests: providerWindow.reservedRequests - 1,
+      consumedRequests: providerWindow.consumedRequests + 1,
+      reservedMicroUsd: providerWindow.reservedMicroUsd - reservation.heldMicroUsd,
+      consumedMicroUsd: providerWindow.consumedMicroUsd + actualCharge,
+      unresolvedHoldCount: wasAmbiguous ? Math.max(0, providerWindow.unresolvedHoldCount - 1) : providerWindow.unresolvedHoldCount,
+      revision: providerWindow.revision + 1,
+      updatedAt: now,
+    })
+
+    const finalStatus = actualCharge > 0 ? 'settled_charged' as const : 'settled_no_charge' as const
+    const providerRequestIdHash = args.providerRequestId ? await sha256(args.providerRequestId) : undefined
+    await ctx.db.patch(reservation._id, {
+      status: finalStatus,
+      dispatchState: 'dispatched',
+      permitUsedAt: reservation.permitUsedAt ?? now,
+      dispatchedAt: reservation.dispatchedAt ?? now,
+      heldMicroUsd: 0,
+      settledMicroUsd: actualCharge,
+      reconciliationRequired: false,
+      ...(providerRequestIdHash ? { providerRequestIdHash } : {}),
+      settlementIdempotencyKeyHash: settlementKeyHash,
+      settlementOutcomeDigest: outcomeDigest,
+      outcomeCode: args.outcomeCode ?? (actualCharge > 0 ? 'settled_charged' : 'settled_zero_cost'),
+      settledAt: now,
+      updatedAt: now,
+      revision: reservation.revision + 1,
+    })
+
+    const results = args.resultCount ?? 0
+    await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, {
+      hitCount: results > 0 ? 1 : 0,
+      zeroResultCount: results === 0 ? 1 : 0,
+      totalChargedMicroUsd: actualCharge,
+    }, now)
+
+    return {
+      kind: 'settled' as const,
+      reservationId: reservation._id,
+      status: finalStatus,
+      heldMicroUsd: 0,
+      settledMicroUsd: actualCharge,
+      reconciliationRequired: false,
+      revision: reservation.revision + 1,
+      settledAt: now,
+    }
+  },
+})
+
+/**
+ * Reconciles an open `ambiguous_hold` or `dispatched` reservation against
+ * reliable billing evidence strictly tied to the original dispatch, provider,
+ * provider accounting window, and product UTC spend month (ADR-0014).
+ * Works across month rollovers and after owner account deletion.
+ */
+export const reconcileAmbiguousHold = internalMutation({
+  args: {
+    reservationId: v.id('phaseGSearchReservations'),
+    reconciliationIdempotencyKey: v.string(),
+    provider: phaseGProviderValidator,
+    providerWindowKey: v.string(),
+    productMonthKey: v.string(),
+    confirmedChargeMicroUsd: v.number(),
+    evidenceSource: v.string(),
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!isLedgerEnabled()) {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('phase_g_disabled'),
+      }
+    }
+
+    if (!args.reconciliationIdempotencyKey.trim() || args.reconciliationIdempotencyKey.length > 128) {
+      throw new Error('Invalid reconciliation idempotency key')
+    }
+    if (!args.evidenceSource.trim() || args.evidenceSource.length > 128) {
+      throw new Error('Invalid reconciliation evidence source')
+    }
+    assertSafeNonNegativeInt(args.confirmedChargeMicroUsd, 'confirmed charge micro-USD')
+
+    const reservation = await ctx.db.get(args.reservationId)
+    if (!reservation) throw new Error('Phase G reservation not found')
+
+    const reconciliationKeyHash = await sha256(`reconcile:${args.reconciliationIdempotencyKey}`)
+    const evidenceDigest = await sha256(JSON.stringify({
+      provider: args.provider,
+      providerWindowKey: args.providerWindowKey,
+      productMonthKey: args.productMonthKey,
+      confirmedChargeMicroUsd: args.confirmedChargeMicroUsd,
+      evidenceSource: args.evidenceSource,
+    }))
+
+    if (reservation.reconciliationKeyHash === reconciliationKeyHash) {
+      if (reservation.reconciliationEvidenceDigest !== evidenceDigest) {
+        throw new Error('Reconciliation idempotency key was used for different evidence')
+      }
+      return { kind: 'replayed' as const, ...reservationSummary(reservation) }
+    }
+
+    if (
+      reservation.status === 'settled_charged'
+      || reservation.status === 'settled_no_charge'
+      || reservation.status === 'released_undispatched'
+    ) {
+      return { kind: 'already_settled' as const, ...reservationSummary(reservation) }
+    }
+
+    if (reservation.status !== 'ambiguous_hold' && reservation.status !== 'dispatched') {
+      throw new Error('Only dispatched or ambiguous reservations can be reconciled')
+    }
+
+    // ADR-0014: evidence MUST match original dispatch's provider, accounting
+    // window, and product UTC spend month. Mismatched evidence fails closed
+    // and retains the full hold.
+    if (
+      args.provider !== reservation.provider
+      || args.providerWindowKey !== reservation.providerWindowKey
+      || args.productMonthKey !== reservation.productMonthKey
+    ) {
+      throw new Error('Reconciliation evidence does not match original provider or accounting window')
+    }
+    if (args.confirmedChargeMicroUsd > reservation.maxChargeMicroUsd) {
+      throw new Error('Confirmed charge exceeds reserved maximum charge')
+    }
+
+    const now = args.nowMs ?? Date.now()
+    const [budgetPeriod, providerWindow] = await Promise.all([
+      ctx.db.get(reservation.budgetPeriodId),
+      ctx.db.get(reservation.providerWindowId),
+    ])
+    if (!budgetPeriod || !providerWindow) throw new Error('Phase G ledger unavailable')
+    if (
+      budgetPeriod.reservedMicroUsd < reservation.heldMicroUsd
+      || providerWindow.reservedMicroUsd < reservation.heldMicroUsd
+      || providerWindow.reservedRequests < 1
+    ) {
+      throw new Error('Phase G ledger integrity error')
+    }
+
+    const wasAmbiguous = reservation.status === 'ambiguous_hold'
+    const charged = args.confirmedChargeMicroUsd > 0
+
+    await ctx.db.patch(budgetPeriod._id, {
+      reservedMicroUsd: budgetPeriod.reservedMicroUsd - reservation.heldMicroUsd,
+      consumedMicroUsd: budgetPeriod.consumedMicroUsd + args.confirmedChargeMicroUsd,
+      unresolvedHoldCount: wasAmbiguous ? Math.max(0, budgetPeriod.unresolvedHoldCount - 1) : budgetPeriod.unresolvedHoldCount,
+      revision: budgetPeriod.revision + 1,
+      updatedAt: now,
+    })
+    await ctx.db.patch(providerWindow._id, {
+      reservedRequests: providerWindow.reservedRequests - 1,
+      consumedRequests: providerWindow.consumedRequests + (charged ? 1 : 0),
+      reservedMicroUsd: providerWindow.reservedMicroUsd - reservation.heldMicroUsd,
+      consumedMicroUsd: providerWindow.consumedMicroUsd + args.confirmedChargeMicroUsd,
+      unresolvedHoldCount: wasAmbiguous ? Math.max(0, providerWindow.unresolvedHoldCount - 1) : providerWindow.unresolvedHoldCount,
+      revision: providerWindow.revision + 1,
+      updatedAt: now,
+    })
+
+    const finalStatus = charged ? 'settled_charged' as const : 'settled_no_charge' as const
+    await ctx.db.patch(reservation._id, {
+      status: finalStatus,
+      heldMicroUsd: 0,
+      settledMicroUsd: args.confirmedChargeMicroUsd,
+      reconciliationRequired: false,
+      reconciliationKeyHash,
+      reconciliationEvidenceDigest: evidenceDigest,
+      outcomeCode: charged ? 'reconciled_charged' : 'reconciled_no_charge',
+      settledAt: now,
+      updatedAt: now,
+      revision: reservation.revision + 1,
+    })
+
+    if (charged) {
+      await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, {
+        totalChargedMicroUsd: args.confirmedChargeMicroUsd,
+      }, now)
+    }
+
+    return {
+      kind: 'reconciled' as const,
+      reservationId: reservation._id,
+      status: finalStatus,
+      heldMicroUsd: 0,
+      settledMicroUsd: args.confirmedChargeMicroUsd,
+      reconciliationRequired: false,
+      revision: reservation.revision + 1,
+      settledAt: now,
+    }
+  },
+})
+
+/**
+ * Cancels an UNDISPATCHED reservation and releases its hold.
+ * Strictly refuses to release any dispatched or ambiguous reservation (ADR-0014).
+ */
+export const cancelUndispatchedReservation = internalMutation({
+  args: {
+    tokenIdentifier: v.string(),
+    reservationId: v.id('phaseGSearchReservations'),
+    permitToken: v.string(),
+    reasonCode: v.optional(v.string()),
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!isLedgerEnabled()) {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('phase_g_disabled'),
+      }
+    }
+
+    const reservation = await ctx.db.get(args.reservationId)
+    if (!reservation || reservation.userId !== args.tokenIdentifier) {
+      throw new Error('Phase G reservation not found')
+    }
+    if (await sha256(args.permitToken) !== reservation.permitNonceHash) {
+      throw new Error('Invalid dispatch permit token')
+    }
+    if (reservation.status === 'released_undispatched') {
+      return { kind: 'already_released' as const, ...reservationSummary(reservation) }
+    }
+    if (
+      reservation.status !== 'reserved'
+      || reservation.dispatchState === 'dispatched'
+      || reservation.permitUsedAt !== undefined
+    ) {
+      throw new Error('Dispatched or ambiguous reservation cannot be cancelled')
+    }
+
+    const reasonCode = args.reasonCode ?? 'cancelled_before_dispatch'
+    if (!OUTCOME_CODE_PATTERN.test(reasonCode)) throw new Error('Invalid reason code')
+
+    const now = args.nowMs ?? Date.now()
+    await releaseUndispatchedHold(ctx, reservation, now)
+    await ctx.db.patch(reservation._id, {
+      status: 'released_undispatched',
+      heldMicroUsd: 0,
+      reconciliationRequired: false,
+      outcomeCode: reasonCode,
+      settledAt: now,
+      updatedAt: now,
+      revision: reservation.revision + 1,
+    })
+
+    return {
+      kind: 'released' as const,
+      reservationId: reservation._id,
+      status: 'released_undispatched' as const,
+      heldMicroUsd: 0,
+      revision: reservation.revision + 1,
+      settledAt: now,
+    }
+  },
+})
+
+/**
+ * Bounded sweep releasing ONLY expired UNDISPATCHED reservations (`status === 'reserved'`
+ * and `dispatchState === 'permit_sealed'`). Never touches `dispatched` or `ambiguous_hold` rows.
+ */
+export const expireUndispatchedReservations = internalMutation({
+  args: {
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!isLedgerEnabled()) {
+      return { released: 0, hasMore: false }
+    }
+    const now = args.nowMs ?? Date.now()
+    const expired = await ctx.db
+      .query('phaseGSearchReservations')
+      .withIndex('by_status_and_dispatchState_and_expiresAt', q => q
+        .eq('status', 'reserved')
+        .eq('dispatchState', 'permit_sealed')
+        .lt('expiresAt', now))
+      .take(EXPIRY_CLEANUP_BATCH)
+
+    let released = 0
+    for (const row of expired) {
+      if (row.permitUsedAt !== undefined) continue
+      await releaseUndispatchedHold(ctx, row, now)
+      await ctx.db.patch(row._id, {
+        status: 'released_undispatched',
+        heldMicroUsd: 0,
+        reconciliationRequired: false,
+        outcomeCode: 'expired_before_dispatch',
+        settledAt: now,
+        updatedAt: now,
+        revision: row.revision + 1,
+      })
+      released++
+    }
+    return { released, hasMore: expired.length === EXPIRY_CLEANUP_BATCH }
+  },
+})
+
+/**
+ * Operator / kill-switch control for a product UTC spend month budget period.
+ * Pausing or kill-switching fails closed for ALL lanes including $0 routes.
+ */
+export const setBudgetPeriodStatus = internalMutation({
+  args: {
+    productMonthKey: v.string(),
+    ledgerStatus: v.union(v.literal('active'), v.literal('paused'), v.literal('kill_switched')),
+    pauseReason: v.optional(v.string()),
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!isLedgerEnabled()) {
+      return { kind: 'disabled' as const }
+    }
+    assertUtcMonthKey(args.productMonthKey)
+    const now = args.nowMs ?? Date.now()
+    const period = await getOrCreateBudgetPeriod(ctx, args.productMonthKey, now)
+    await ctx.db.patch(period._id, {
+      ledgerStatus: args.ledgerStatus,
+      pauseReason: args.ledgerStatus === 'active' ? undefined : (args.pauseReason ?? args.ledgerStatus),
+      revision: period.revision + 1,
+      updatedAt: now,
+    })
+    return {
+      kind: 'updated' as const,
+      productMonthKey: args.productMonthKey,
+      ledgerStatus: args.ledgerStatus,
+      revision: period.revision + 1,
+    }
+  },
+})
+
+/**
+ * Internal operator/diagnostic read of a product UTC spend month & carryover exposure.
+ */
+export const getBudgetLedgerStatus = internalQuery({
+  args: {
+    productMonthKey: v.string(),
+  },
+  handler: async (ctx, args) => {
+    if (!isLedgerEnabled()) {
+      return {
+        enabled: false as const,
+        ...t2FallbackEnvelope('phase_g_disabled'),
+      }
+    }
+    assertUtcMonthKey(args.productMonthKey)
+    const period = await ctx.db
+      .query('phaseGSearchBudgetPeriods')
+      .withIndex('by_productMonthKey', q => q.eq('productMonthKey', args.productMonthKey))
+      .unique()
+    const carryover = await computePriorMonthCarryoverExposure(ctx, args.productMonthKey)
+    const ceilingMicroUsd = period?.ceilingMicroUsd ?? PHASE_G_MONTHLY_BUDGET_MICRO_USD
+    const reservedMicroUsd = period?.reservedMicroUsd ?? 0
+    const consumedMicroUsd = period?.consumedMicroUsd ?? 0
+    const effectiveExposureMicroUsd = reservedMicroUsd + consumedMicroUsd + carryover.carryoverMicroUsd
+    const availableMicroUsd = Math.max(0, ceilingMicroUsd - effectiveExposureMicroUsd)
+
+    return {
+      enabled: true as const,
+      productMonthKey: args.productMonthKey,
+      ledgerStatus: period?.ledgerStatus ?? 'active',
+      ceilingMicroUsd,
+      reservedMicroUsd,
+      consumedMicroUsd,
+      unresolvedHoldCount: period?.unresolvedHoldCount ?? 0,
+      carryoverMicroUsd: carryover.carryoverMicroUsd,
+      carryoverCount: carryover.carryoverCount,
+      availableMicroUsd,
+      allowLabelledT2Teaching: true as const,
+    }
+  },
+})
+
+/**
+ * Public owner-scoped discovery status query.
+ * Short-circuits with ZERO DB reads when `HAS_PHASE_G_CAPABILITIES === false`.
+ * Strictly excludes provider names, provider accounts, windows, ceilings, and
+ * billing internals from owner-visible output (#482).
+ */
+export const getOwnerDiscoveryStatus = query({
+  args: {},
+  handler: async (ctx) => {
+    if (!isLedgerEnabled()) {
+      return {
+        enabled: false as const,
+        recentReservations: [],
+        ...t2FallbackEnvelope('phase_g_disabled'),
+      }
+    }
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) throw new Error('Unauthorized')
+
+    const rows = await ctx.db
+      .query('phaseGSearchReservations')
+      .withIndex('by_userId', q => q.eq('userId', identity.tokenIdentifier))
+      .order('desc')
+      .take(16)
+
+    return {
+      enabled: true as const,
+      policyVersion: LEARN_PHASE_G_LEDGER_POLICY_VERSION,
+      allowLabelledT2Teaching: true as const,
+      fallbackTier: 'T2' as const,
+      fallbackLabel: T2_REQUIRED_LABEL,
+      recentReservations: rows.map(projectPhaseGReservationForOwnerExport),
+    }
+  },
+})
