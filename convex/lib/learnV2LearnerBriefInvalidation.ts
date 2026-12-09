@@ -10,6 +10,9 @@ export type LearnerBriefInvalidationTarget =
   | { kind: 'session_content', id: Id<'sessionContent'> }
   | { kind: 'thread', id: Id<'learningThreads'> }
   | { kind: 'preference', id: Id<'learningThreadPreferences'> }
+  | { kind: 'concept_mapping', id: Id<'learnConceptMappings'> }
+  | { kind: 'model_projection', id: Id<'learnLearnerModelProjections'> }
+  | { kind: 'model_preference', id: Id<'learnLearnerModelPreferences'> }
 
 /**
  * Bounded batch (8 rows) reverse invalidation of Learner Brief dependencies,
@@ -70,6 +73,30 @@ export async function invalidateLearnerBriefDependenciesBatch(
         .withIndex('by_userId_and_preferenceId_and_invalidatedAt', q => q
           .eq('userId', userId)
           .eq('preferenceId', target.id)
+          .eq('invalidatedAt', undefined))
+        .take(batchSize)
+      break
+    case 'concept_mapping':
+      deps = await ctx.db.query('learnLearnerBriefDependencies')
+        .withIndex('by_userId_and_conceptMappingId_and_invalidatedAt', q => q
+          .eq('userId', userId)
+          .eq('conceptMappingId', target.id)
+          .eq('invalidatedAt', undefined))
+        .take(batchSize)
+      break
+    case 'model_projection':
+      deps = await ctx.db.query('learnLearnerBriefDependencies')
+        .withIndex('by_userId_and_modelProjectionId_and_invalidatedAt', q => q
+          .eq('userId', userId)
+          .eq('modelProjectionId', target.id)
+          .eq('invalidatedAt', undefined))
+        .take(batchSize)
+      break
+    case 'model_preference':
+      deps = await ctx.db.query('learnLearnerBriefDependencies')
+        .withIndex('by_userId_and_modelPreferenceId_and_invalidatedAt', q => q
+          .eq('userId', userId)
+          .eq('modelPreferenceId', target.id)
           .eq('invalidatedAt', undefined))
         .take(batchSize)
       break

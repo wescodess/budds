@@ -5,6 +5,7 @@ import type { Id } from './_generated/dataModel'
 import { internal } from './_generated/api'
 import { action, internalAction, type ActionCtx } from './_generated/server'
 import { admitLearnV2PublicQuery } from '../server/utils/learn-v2-public-query'
+import { assertNoModelContextOrInterestsInRestrictedPayload } from '../shared/learn-v2-learner-brief'
 import { admitActionHelp } from './lib/learnV2HelpActions'
 import {
   readTavilyFreeConfig,
@@ -75,6 +76,7 @@ export async function orchestratePublicSearch(
   if (!identity) throw new Error('Learn V2 access denied')
 
   const query = admitLearnV2PublicQuery(args.query)
+  assertNoModelContextOrInterestsInRestrictedPayload('public_search', { query })
   validateIdempotencyKey(args.idempotencyKey)
   const authorizeHelp = (delivery = false) => admitActionHelp(ctx, { kind: 'search', scope: { references: [{ kind: 'learning_void', id: args.learningVoidId }] } }, args.idempotencyKey, delivery)
   const help = await authorizeHelp()

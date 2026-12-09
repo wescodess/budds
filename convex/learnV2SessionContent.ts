@@ -25,6 +25,7 @@ import {
 import { isLearnAssessmentTestOnly } from '../shared/learn-v2-delayed-check'
 import {
   LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+  assertNoModelContextOrInterestsInRestrictedPayload,
   buildLearnGenerationProviderPayload,
   canonicalLearnerBriefDigest,
   evaluateGenerationReconciliationPolicy,
@@ -851,6 +852,9 @@ async function loadPhaseDGenerationContextForOwner(
   }
   | { ok: false; reason: LearnV2GenerationFailureReason | "calibration_credit_expired" | "calibration_credit_revoked_restored"; message: string }
 > {
+  if (isTestOnlyMeasurementSession(input.session)) {
+    return { ok: false, reason: "stale_brief_input", message: "Test-only measurement sessions cannot consume Learner Brief or modelContext" };
+  }
   if (!job.briefSnapshotId) {
     return { ok: false, reason: "stale_brief_input", message: "Phase D generation job is missing briefSnapshotId" };
   }
@@ -956,6 +960,9 @@ async function loadPhaseDGenerationContextForOwner(
     verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
     providerModel,
     teachingEpochPin: snapshot.teachingEpochPin,
+    skipModelContext: snapshot.modelContextDigest === undefined,
+    pinnedModelContextOverflow: snapshot.modelContextDigest === undefined
+      && snapshot.modelContextReasonCode === "byte_budget_overflow",
     now: snapshot.createdAt,
   });
   if (assembled.status !== "assembled") {
@@ -965,6 +972,7 @@ async function loadPhaseDGenerationContextForOwner(
   if (
     reconstructedBriefDigest !== snapshot.briefDigest
     || assembled.snapshotInput.executionInputDigest !== snapshot.executionInputDigest
+    || assembled.snapshotInput.modelContextDigest !== snapshot.modelContextDigest
   ) {
     return {
       ok: false,
@@ -1231,6 +1239,17 @@ async function loadPhaseDGenerationContextForOwner(
     ...assembled.retrievalSources.map(s => String(s.snapshot._id)),
     ...(snapshot.basisAttemptId ? [String(snapshot.basisAttemptId)] : []),
     ...(snapshot.basisSubmissionId ? [String(snapshot.basisSubmissionId)] : []),
+    ...(snapshot.modelContextPins
+      ? [
+          ...snapshot.modelContextPins.targetPins.flatMap(pin => [
+            String(pin.conceptId),
+            String(pin.capabilityId),
+            String(pin.mappingId),
+            ...(pin.projectionId ? [String(pin.projectionId)] : []),
+          ]),
+          ...snapshot.modelContextPins.ownerPreferencePins.map(pin => String(pin.preferenceId)),
+        ]
+      : []),
   ];
 
   // Invert D8 alias maps (alias -> real id) for deterministic candidate normalization.
@@ -3143,11 +3162,14 @@ export async function getSessionContentGenerationInputInTx(
   if (!(await hasLearnV2Access(ctx, args.tokenIdentifier)))
     throw new LearnSessionContentInputError("access_revoked");
   const input = await inputsGuarded(ctx, args.tokenIdentifier, job, guard);
-    if (input.assessment) return { ...input.assessment, providerEnabled: false, model: null,
-      objective: { title: "Measurement Item", capability: "", assessmentRubric: null }, sources: [] as Array<{
-        alias: string; sourceSnapshotId: Id<"learnSourceSnapshots">; sourceExcerptId: Id<"learnSourceExcerpts">;
-        excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
-      }> };
+    if (input.assessment) {
+      assertNoModelContextOrInterestsInRestrictedPayload("assessment_generation", input.assessment);
+      return { ...input.assessment, providerEnabled: false, model: null,
+        objective: { title: "Measurement Item", capability: "", assessmentRubric: null }, sources: [] as Array<{
+          alias: string; sourceSnapshotId: Id<"learnSourceSnapshots">; sourceExcerptId: Id<"learnSourceExcerpts">;
+          excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
+        }> };
+    }
     const learningVoid = await ctx.db.get(job.learningVoidId);
     if (
       !learningVoid ||
@@ -3275,11 +3297,14 @@ export const getSessionContentGenerationInput = internalQuery({
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier)))
       throw new LearnSessionContentInputError("access_revoked");
     const input = await inputs(ctx, args.tokenIdentifier, job);
-    if (input.assessment) return { ...input.assessment, providerEnabled: false, model: null,
-      objective: { title: "Measurement Item", capability: "", assessmentRubric: null }, sources: [] as Array<{
-        alias: string; sourceSnapshotId: Id<"learnSourceSnapshots">; sourceExcerptId: Id<"learnSourceExcerpts">;
-        excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
-      }> };
+    if (input.assessment) {
+      assertNoModelContextOrInterestsInRestrictedPayload("assessment_generation", input.assessment);
+      return { ...input.assessment, providerEnabled: false, model: null,
+        objective: { title: "Measurement Item", capability: "", assessmentRubric: null }, sources: [] as Array<{
+          alias: string; sourceSnapshotId: Id<"learnSourceSnapshots">; sourceExcerptId: Id<"learnSourceExcerpts">;
+          excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
+        }> };
+    }
     const learningVoid = await ctx.db.get(job.learningVoidId);
     if (
       !learningVoid ||
@@ -4442,9 +4467,32 @@ async function commitPhaseDV2SessionContentAtomically(
         excerpt: excerptBySnapshotId.get(sourceId) ?? "",
       })))
       .map((row, index) => ({ ...row, alias: `S${index + 1}` }));
+    const scoringContractInput = { rubric: candidate.assessmentRubric, challenge: appSurface.canonicalText, evidence, learnerResponse: "x" };
+    const objectiveCriteriaDescriptions = initialCtx.serialized.assessmentRubric.criteria.map(c => c.description);
+    const allowedReferenceTexts = [
+      ...initialCtx.serialized.consumedEvidence.map(entry => entry.excerptText),
+      initialCtx.serialized.brief.goal.primaryObjective.title,
+      initialCtx.serialized.brief.goal.primaryObjective.capability,
+      initialCtx.serialized.assessmentContract.instructions,
+      ...initialCtx.serialized.assessmentContract.criteriaKeys,
+      ...objectiveCriteriaDescriptions,
+    ];
+    try {
+      assertNoModelContextOrInterestsInRestrictedPayload(
+        "assessment_scoring",
+        scoringContractInput,
+        initialCtx.serialized.brief.modelContext?.preferences.exampleInterests ?? [],
+        {
+          allowedReferenceTexts,
+          excludeKeysFromInterestTextCheck: ["excerpt"],
+        },
+      );
+    } catch {
+      return await failAndTerminalize("protected_payload_blocked", "blocked");
+    }
     try {
       assertMeasurementScoringContract(
-        { rubric: candidate.assessmentRubric, challenge: appSurface.canonicalText, evidence, learnerResponse: "x" },
+        scoringContractInput,
         { kind: "model", requestedModel: job.providerResponseModel ?? "", routingMode: "legacy_auto" },
       );
     } catch (error) {
@@ -6267,6 +6315,9 @@ export const retrySessionContentGeneration = mutation({
                 verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
                 providerModel,
                 teachingEpochPin: priorBrief.teachingEpochPin,
+                skipModelContext: priorBrief.modelContextDigest === undefined,
+                pinnedModelContextOverflow: priorBrief.modelContextDigest === undefined
+                  && priorBrief.modelContextReasonCode === "byte_budget_overflow",
                 now: priorBrief.createdAt,
               })
             : null;
@@ -6274,6 +6325,7 @@ export const retrySessionContentGeneration = mutation({
             depFreshness.status === "current"
             && precheckAssembled?.status === "assembled"
             && canonicalLearnerBriefDigest(precheckAssembled.built.brief) === priorBrief.briefDigest
+            && precheckAssembled.snapshotInput.modelContextDigest === priorBrief.modelContextDigest
             && precheckAssembled.snapshotInput.catalogRevision === priorBrief.catalogRevision
             && precheckAssembled.snapshotInput.commandIntentDigest === priorBrief.commandIntentDigest,
           );
@@ -6379,11 +6431,15 @@ export const retrySessionContentGeneration = mutation({
           verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
           providerModel,
           teachingEpochPin: reuseBriefSnapshot.teachingEpochPin,
+          skipModelContext: reuseBriefSnapshot.modelContextDigest === undefined,
+          pinnedModelContextOverflow: reuseBriefSnapshot.modelContextDigest === undefined
+            && reuseBriefSnapshot.modelContextReasonCode === "byte_budget_overflow",
           now: reuseBriefSnapshot.createdAt,
         });
         if (
           postRetryAssembled.status !== "assembled"
           || canonicalLearnerBriefDigest(postRetryAssembled.built.brief) !== reuseBriefSnapshot.briefDigest
+          || postRetryAssembled.snapshotInput.modelContextDigest !== reuseBriefSnapshot.modelContextDigest
         ) {
           throw new LearnSessionContentInputError("stale_brief_input");
         }
@@ -7601,6 +7657,9 @@ export async function retrySessionContentGenerationInTx(
               verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
               providerModel,
               teachingEpochPin: priorBrief.teachingEpochPin,
+              skipModelContext: priorBrief.modelContextDigest === undefined,
+              pinnedModelContextOverflow: priorBrief.modelContextDigest === undefined
+                && priorBrief.modelContextReasonCode === "byte_budget_overflow",
               now: priorBrief.createdAt,
             })
           : null;
@@ -7608,6 +7667,7 @@ export async function retrySessionContentGenerationInTx(
           depFreshness.status === "current"
           && precheckAssembled?.status === "assembled"
           && canonicalLearnerBriefDigest(precheckAssembled.built.brief) === priorBrief.briefDigest
+          && precheckAssembled.snapshotInput.modelContextDigest === priorBrief.modelContextDigest
           && precheckAssembled.snapshotInput.catalogRevision === priorBrief.catalogRevision
           && precheckAssembled.snapshotInput.commandIntentDigest === priorBrief.commandIntentDigest,
         );
@@ -7708,11 +7768,15 @@ export async function retrySessionContentGenerationInTx(
         verifierVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
         providerModel,
         teachingEpochPin: reuseBriefSnapshot.teachingEpochPin,
+        skipModelContext: reuseBriefSnapshot.modelContextDigest === undefined,
+        pinnedModelContextOverflow: reuseBriefSnapshot.modelContextDigest === undefined
+          && reuseBriefSnapshot.modelContextReasonCode === "byte_budget_overflow",
         now: reuseBriefSnapshot.createdAt,
       });
       if (
         postRetryAssembled.status !== "assembled"
         || canonicalLearnerBriefDigest(postRetryAssembled.built.brief) !== reuseBriefSnapshot.briefDigest
+        || postRetryAssembled.snapshotInput.modelContextDigest !== reuseBriefSnapshot.modelContextDigest
       ) {
         throw new LearnSessionContentInputError("stale_brief_input");
       }
