@@ -33,7 +33,7 @@ describe('Phase G discovery adapters — query privacy screen before egress', ()
       await expect(searchCrossrefOpenDatabase(badQuery, { fetcher })).rejects.toThrow(PublicQueryAdmissionError)
       await expect(searchExaLite(badQuery, {
         fetcher,
-        config: { apiKey: 'exa-test-key-1234567890', endpoint: 'https://api.exa.ai/search' },
+        config: { apiKey: 'exa-test-key-1234567890' },
       })).rejects.toThrow(PublicQueryAdmissionError)
     }
 
@@ -41,13 +41,13 @@ describe('Phase G discovery adapters — query privacy screen before egress', ()
   })
 })
 
-describe('Keyless Wikimedia REST search adapter ($0, CC-BY-SA-4.0)', () => {
-  test('returns bounded T1 candidates with CC-BY-SA-4.0 attribution and strips HTML tags', async () => {
+describe('Keyless Wikimedia REST search adapter ($0)', () => {
+  test('returns bounded T1 locator candidates without provider excerpts, keeps rights unknown until safe-fetch, and blocks path traversal', async () => {
     const fetcher = vi.fn<FetchLike>(async (input, init) => {
       const url = new URL(String(input))
       expect(url.hostname).toBe('en.wikipedia.org')
       expect(url.searchParams.get('q')).toBe('eigenvalues and eigenvectors')
-      expect(url.searchParams.get('limit')).toBe('2')
+      expect(url.searchParams.get('limit')).toBe('3')
       expect((init?.headers as Record<string, string>)['User-Agent']).toContain('BuddsLearnDiscovery/1.0')
       return makeJsonResponse({
         pages: [
@@ -58,23 +58,23 @@ describe('Keyless Wikimedia REST search adapter ($0, CC-BY-SA-4.0)', () => {
             excerpt: 'In <span class="searchmatch">linear algebra</span>, an eigenvector &amp; eigenvalue...',
           },
           {
+            id: 99,
+            key: '../w/index.php',
+            title: 'Path traversal attempt',
+            description: 'Must be dropped',
+          },
+          {
             id: 43,
             key: 'Singular_value_decomposition',
             title: 'Singular value decomposition',
             description: 'Factorization of a real or complex matrix',
-          },
-          {
-            id: 44,
-            key: 'Matrix_(mathematics)',
-            title: 'Should be truncated by limit',
-            description: 'Extra item beyond requested limit',
           },
         ],
       })
     })
 
     const result = await searchWikimediaOpenDatabase('eigenvalues and eigenvectors', {
-      limit: 2,
+      limit: 3,
       fetcher,
     })
 
@@ -84,15 +84,13 @@ describe('Keyless Wikimedia REST search adapter ($0, CC-BY-SA-4.0)', () => {
       id: 'wikimedia:42',
       title: 'Eigenvalues and eigenvectors',
       url: 'https://en.wikipedia.org/wiki/Eigenvalues_and_eigenvectors',
-      snippet: 'In linear algebra , an eigenvector & eigenvalue...',
+      snippet: 'Eigenvalues and eigenvectors',
       lane: 'open_database_wikimedia',
       provenanceTier: 'T1',
-      rightsStatus: 'permitted',
-      license: 'CC-BY-SA-4.0',
-      licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
-      attribution: 'Wikipedia contributors (CC BY-SA 4.0)',
+      rightsStatus: 'unknown',
       costMicroUsd: 0,
     })
+    expect(result.candidates.some(c => c.url.includes('/w/index.php'))).toBe(false)
   })
 
   test('enforces byte limits, timeouts, and malformed reply classification', async () => {
@@ -124,12 +122,13 @@ describe('Keyless Wikimedia REST search adapter ($0, CC-BY-SA-4.0)', () => {
 })
 
 describe('Keyless Crossref Works API adapter ($0, polite mailto)', () => {
-  test('sends polite mailto User-Agent and parses bounded DOI/abstract/license metadata', async () => {
+  test('sends polite mailto User-Agent, omits abstracts, rejects spoofed license hosts, and keeps rights unknown until safe-fetch', async () => {
     const fetcher = vi.fn<FetchLike>(async (input, init) => {
       const url = new URL(String(input))
       expect(url.hostname).toBe('api.crossref.org')
       expect(url.searchParams.get('query')).toBe('spaced repetition memory retention')
       expect(url.searchParams.get('rows')).toBe('3')
+      expect(url.searchParams.get('select')).not.toContain('abstract')
       expect((init?.headers as Record<string, string>)['User-Agent']).toContain('mailto:ops@budds.app')
       return makeJsonResponse({
         message: {
@@ -137,7 +136,7 @@ describe('Keyless Crossref Works API adapter ($0, polite mailto)', () => {
             {
               DOI: '10.1037/0033-2909.132.3.354',
               title: ['Distributed practice in verbal recall tasks'],
-              abstract: '<jats:p>A quantitative review of <jats:italic>spacing effects</jats:italic>.</jats:p>',
+              abstract: '<jats:p>Third-party publisher abstract that must be discarded.</jats:p>',
               URL: 'http://dx.doi.org/10.1037/0033-2909.132.3.354',
               author: [{ given: 'Nicholas', family: 'Cepeda' }, { given: 'Harold', family: 'Pashler' }],
               published: { 'date-parts': [[2006]] },
@@ -149,6 +148,7 @@ describe('Keyless Crossref Works API adapter ($0, polite mailto)', () => {
               title: ['Test-enhanced learning'],
               author: [{ given: 'Henry', family: 'Roediger' }],
               published: { 'date-parts': [[2006]] },
+              license: [{ URL: 'https://evil.example/creativecommons.org/licenses/by/' }],
             },
           ],
         },
@@ -168,16 +168,17 @@ describe('Keyless Crossref Works API adapter ($0, polite mailto)', () => {
       provenanceTier: 'T1',
       url: 'https://dx.doi.org/10.1037/0033-2909.132.3.354',
       doi: '10.1037/0033-2909.132.3.354',
-      snippet: 'A quantitative review of spacing effects .',
-      rightsStatus: 'permitted',
+      rightsStatus: 'unknown',
       license: 'CC-BY',
       attribution: 'Nicholas Cepeda et al. (2006) DOI: 10.1037/0033-2909.132.3.354',
       costMicroUsd: 0,
     })
+    expect(result.candidates[0]?.snippet).not.toContain('Third-party publisher abstract')
     expect(result.candidates[1]).toMatchObject({
       url: 'https://doi.org/10.1111/j.1467-9280.2006.01693.x',
       rightsStatus: 'unknown',
     })
+    expect(result.candidates[1]?.license).toBeUndefined()
   })
 })
 
@@ -208,17 +209,19 @@ describe('Exa Lite paid overflow adapter (4,000 micro-USD cap & typed error clas
     expect(fetcher).not.toHaveBeenCalled()
   })
 
-  test('returns bounded candidates, caps charge at 4,000 micro-USD, and does not cache payloads across calls', async () => {
+  test('pins Exa lite + moderation, conservatively holds 4,000 micro-USD against costDollars estimate, discards snippets, and never caches', async () => {
     let callCount = 0
-    const fetcher = vi.fn<FetchLike>(async (_input, init) => {
+    const fetcher = vi.fn<FetchLike>(async (input, init) => {
       callCount++
+      expect(String(input)).toBe('https://api.exa.ai/search')
       expect((init?.headers as Record<string, string>)['x-api-key']).toBe('exa-valid-key-123456')
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>
       expect(body).toEqual({
         query: 'postgresql mvcc isolation levels',
-        type: 'fast',
+        type: 'lite',
         numResults: 4,
         contents: false,
+        moderation: true,
       })
       return makeJsonResponse({
         requestId: `exa-req-${callCount}`,
@@ -227,7 +230,7 @@ describe('Exa Lite paid overflow adapter (4,000 micro-USD cap & typed error clas
           {
             title: 'PostgreSQL MVCC Documentation',
             url: 'https://www.postgresql.org/docs/current/mvcc.html',
-            summary: 'Multi-Version Concurrency Control overview.',
+            summary: 'Provider summary text that must not persist.',
             score: 0.94,
           },
         ],
@@ -249,24 +252,26 @@ describe('Exa Lite paid overflow adapter (4,000 micro-USD cap & typed error clas
     expect(first.requestId).toBe('exa-req-1')
     expect(second.requestId).toBe('exa-req-2')
     expect(first.maxChargeMicroUsd).toBe(EXA_LITE_MAX_CHARGE_MICRO_USD)
-    expect(first.actualChargeMicroUsd).toBe(3_500)
+    expect(first.actualChargeMicroUsd).toBe(EXA_LITE_MAX_CHARGE_MICRO_USD)
+    expect(first.estimatedChargeMicroUsd).toBe(3_500)
     expect(first.candidates[0]).toMatchObject({
       lane: 'web_exa_lite',
       provenanceTier: 'T1',
       url: 'https://www.postgresql.org/docs/current/mvcc.html',
-      costMicroUsd: 3_500,
+      snippet: 'PostgreSQL MVCC Documentation (www.postgresql.org)',
+      costMicroUsd: EXA_LITE_MAX_CHARGE_MICRO_USD,
     })
   })
 
-  test('classifies definitive_no_charge vs ambiguous_timeout vs malformed_reply accurately', async () => {
-    const config = { apiKey: 'exa-valid-key-123456', endpoint: 'https://api.exa.ai/search' }
+  test('classifies definitive_no_charge vs ambiguous_timeout (including 429) vs malformed_reply accurately', async () => {
+    const config = { apiKey: 'exa-valid-key-123456' }
 
-    // 401 / 429 -> definitive_no_charge
+    // #482 Item 3: 429 on paid provider stays ambiguous_timeout (retains 4,000 micro-USD hold!)
     await expect(searchExaLite('distributed consensus raft', {
       config,
       fetcher: async () => new Response('{"error":"rate limited"}', { status: 429 }),
     })).rejects.toMatchObject({
-      outcomeKind: 'definitive_no_charge',
+      outcomeKind: 'ambiguous_timeout',
       code: 'provider_rate_limited',
       httpStatus: 429,
     })

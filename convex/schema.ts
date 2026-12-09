@@ -104,6 +104,7 @@ export default defineSchema({
     hasReviewClockRecords: v.optional(v.boolean()),
     hasMasteryLadderRecords: v.optional(v.boolean()),
     hasLearnerModelRecords: v.optional(v.boolean()),
+    hasPhaseGSearchRecords: v.optional(v.boolean()),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
       opportunityId: v.id('learnAssessmentOpportunities'), studySessionId: v.id('studySessions'),

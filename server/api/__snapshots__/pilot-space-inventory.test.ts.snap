@@ -462,6 +462,17 @@ learnConcepts
   renameConcept [shared guard]
   revokeConceptMapping [shared guard]: idempotencyKey -> identifier or key, mappingId -> learnConceptMappings
 
+learnPhaseGSearch
+  cancelUndispatchedReservation [shared guard]: permitToken -> identifier or key
+  expireUndispatchedReservations [shared guard]
+  getBudgetLedgerStatus [shared guard]: productMonthKey -> identifier or key
+  getOwnerDiscoveryStatus [shared guard]
+  markPermitDispatched [shared guard]: permitToken -> identifier or key
+  reconcileAmbiguousHold [shared guard]: billedProductMonthKey -> identifier or key, productMonthKey -> identifier or key, providerWindowKey -> identifier or key, reconciliationIdempotencyKey -> identifier or key
+  reserveAndSealDispatchPermit [shared guard]: providerAccountKey -> identifier or key, providerWindowKey -> identifier or key, voidScopeKey -> identifier or key
+  setBudgetPeriodStatus [shared guard]: productMonthKey -> identifier or key
+  settleReservation [shared guard]: permitToken -> identifier or key, providerRequestId -> identifier or key, settlementIdempotencyKey -> identifier or key
+
 learnProfile
   getProfile [shared guard]
   setTimezone [shared guard]

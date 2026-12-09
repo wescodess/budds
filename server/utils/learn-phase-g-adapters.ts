@@ -79,7 +79,6 @@ export type FetchLike = (input: string | URL | Request, init?: RequestInit) => P
 
 export type ExaLiteConfig = {
   apiKey: string
-  endpoint: string
 }
 
 export type ExaLiteSearchResult = {
@@ -87,6 +86,7 @@ export type ExaLiteSearchResult = {
   requestId: string
   maxChargeMicroUsd: typeof EXA_LITE_MAX_CHARGE_MICRO_USD
   actualChargeMicroUsd: number
+  estimatedChargeMicroUsd: number
   candidates: DiscoveryCandidate[]
 }
 
@@ -305,14 +305,15 @@ function classifyHttpFailure(
     })
   }
 
-  // For paid providers (Exa Lite), only clear pre-execution client/auth/quota
-  // rejections classify as definitive_no_charge. 5xx, 408, and unknown codes
-  // stay ambiguous_timeout so the ledger retains the full 4,000 micro-USD hold.
-  if (status === 400 || status === 401 || status === 402 || status === 403 || status === 429) {
+  // For paid providers (Exa Lite), only clear pre-execution client/auth/payment
+  // rejections classify as definitive_no_charge. 429, 5xx, 408, and unknown
+  // codes stay ambiguous_timeout so the ledger retains the full 4,000 micro-USD
+  // hold until reconciled (#482 Item 3).
+  if (status === 400 || status === 401 || status === 402 || status === 403) {
     return new PhaseGAdapterError({
       provider,
       outcomeKind: 'definitive_no_charge',
-      code: status === 429 ? 'provider_rate_limited' : 'provider_rejected_unbilled',
+      code: 'provider_rejected_unbilled',
       dispatched: true,
       httpStatus: status,
     })
@@ -321,7 +322,7 @@ function classifyHttpFailure(
   return new PhaseGAdapterError({
     provider,
     outcomeKind: 'ambiguous_timeout',
-    code: status === 408 || status === 504 ? 'provider_timeout' : 'provider_server_error',
+    code: status === 429 ? 'provider_rate_limited' : status === 408 || status === 504 ? 'provider_timeout' : 'provider_server_error',
     dispatched: true,
     httpStatus: status,
   })
@@ -427,17 +428,18 @@ export async function searchWikimediaOpenDatabase(
   const candidates: DiscoveryCandidate[] = []
   for (const page of payload.pages.slice(0, limit)) {
     if (!isRecord(page) || typeof page.key !== 'string' || typeof page.title !== 'string') continue
-    const encodedKey = page.key.split('/').map(segment => encodeURIComponent(segment)).join('/')
+    const segments = page.key.split('/')
+    if (segments.length === 0 || segments.some(segment => segment.length === 0 || segment === '.' || segment === '..')) {
+      continue
+    }
+    const encodedKey = segments.map(segment => encodeURIComponent(segment)).join('/')
     const candidateUrl = validateCandidateUrl(`https://en.wikipedia.org/wiki/${encodedKey}`)
-    if (!candidateUrl) continue
+    if (!candidateUrl || !new URL(candidateUrl).pathname.startsWith('/wiki/')) continue
     const title = clampText(page.title, MAX_TITLE_CHARS)
     if (!title) continue
-    const rawExcerpt = typeof page.excerpt === 'string' && page.excerpt.trim()
-      ? stripMarkup(page.excerpt)
-      : typeof page.description === 'string'
-        ? stripMarkup(page.description)
-        : title
-    const snippet = clampText(rawExcerpt || title, MAX_SNIPPET_CHARS)
+    // #482 Result contract: discard provider snippets/excerpts; keep only locator & title metadata
+    // until Budds' safe-fetch verifies the publisher revision and license.
+    const snippet = clampText(title, MAX_SNIPPET_CHARS)
     const idSuffix = typeof page.id === 'number' && Number.isSafeInteger(page.id)
       ? String(page.id)
       : encodedKey.slice(0, 64)
@@ -449,10 +451,8 @@ export async function searchWikimediaOpenDatabase(
       snippet,
       lane: 'open_database_wikimedia',
       provenanceTier: 'T1',
-      rightsStatus: 'permitted',
-      license: 'CC-BY-SA-4.0',
-      licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
-      attribution: 'Wikipedia contributors (CC BY-SA 4.0)',
+      rightsStatus: 'unknown',
+      attribution: 'Wikipedia contributors (pending publisher revision verification)',
       publisher: 'Wikipedia',
       costMicroUsd: 0,
     })
@@ -475,17 +475,17 @@ function classifyCrossrefLicense(licenses: unknown): {
     if (!isRecord(item) || typeof item.URL !== 'string') continue
     const canonical = validateCandidateUrl(item.URL.replace(/^http:\/\//iu, 'https://'))
     if (!canonical) continue
-    const lower = canonical.toLowerCase()
-    if (lower.includes('creativecommons.org/licenses/by/') || lower.includes('creativecommons.org/licenses/by-sa/') || lower.includes('creativecommons.org/publicdomain/zero/')) {
-      return {
-        rightsStatus: 'permitted',
-        license: lower.includes('publicdomain/zero')
-          ? 'CC0-1.0'
-          : lower.includes('licenses/by-sa')
-            ? 'CC-BY-SA'
-            : 'CC-BY',
-        licenseUrl: canonical,
-      }
+    const parsed = new URL(canonical)
+    if (parsed.hostname.toLowerCase() !== 'creativecommons.org') continue
+    const pathname = parsed.pathname.toLowerCase()
+    if (pathname.startsWith('/publicdomain/zero/')) {
+      return { rightsStatus: 'unknown', license: 'CC0-1.0', licenseUrl: canonical }
+    }
+    if (pathname.startsWith('/licenses/by-sa/')) {
+      return { rightsStatus: 'unknown', license: 'CC-BY-SA', licenseUrl: canonical }
+    }
+    if (pathname.startsWith('/licenses/by/')) {
+      return { rightsStatus: 'unknown', license: 'CC-BY', licenseUrl: canonical }
     }
   }
   return { rightsStatus: 'unknown' }
@@ -534,7 +534,8 @@ export async function searchCrossrefOpenDatabase(
   const url = new URL(CROSSREF_WORKS_ENDPOINT)
   url.searchParams.set('query', query)
   url.searchParams.set('rows', String(limit))
-  url.searchParams.set('select', 'DOI,title,abstract,URL,author,published,license,publisher')
+  // #482 Crossref contract: request limited bibliographic fields only and omit/discard abstracts.
+  url.searchParams.set('select', 'DOI,title,URL,author,published,license,publisher')
 
   const payload = await boundedJsonFetch({
     fetcher: options.fetcher ?? fetch,
@@ -580,8 +581,8 @@ export async function searchCrossrefOpenDatabase(
     if (!title) continue
 
     const attribution = formatCrossrefAttribution(item, doi)
-    const rawAbstract = typeof item.abstract === 'string' ? stripMarkup(item.abstract) : ''
-    const snippet = clampText(rawAbstract || `${title} — ${attribution}`, MAX_SNIPPET_CHARS)
+    // #482 Result contract: discard third-party abstracts; emit bibliographic locator metadata only.
+    const snippet = clampText(`${title} — ${attribution}`, MAX_SNIPPET_CHARS)
     const licenseInfo = classifyCrossrefLicense(item.license)
     const publisher = typeof item.publisher === 'string' && item.publisher.trim()
       ? clampText(item.publisher, 160)
@@ -630,7 +631,6 @@ export function readExaLiteConfig(
   }
   return {
     apiKey,
-    endpoint: EXA_LITE_SEARCH_ENDPOINT,
   }
 }
 
@@ -693,7 +693,7 @@ export async function searchExaLite(
 
   const payload = await boundedJsonFetch({
     fetcher: options.fetcher ?? fetch,
-    endpoint: config.endpoint,
+    endpoint: EXA_LITE_SEARCH_ENDPOINT,
     init: {
       method: 'POST',
       headers: {
@@ -703,9 +703,10 @@ export async function searchExaLite(
       },
       body: JSON.stringify({
         query,
-        type: 'fast',
+        type: 'lite',
         numResults: limit,
         contents: false,
+        moderation: true,
       }),
     },
     timeoutMs: options.timeoutMs ?? EXA_LITE_TIMEOUT_MS,
@@ -730,7 +731,11 @@ export async function searchExaLite(
     })
   }
 
-  const actualChargeMicroUsd = parseExaChargeMicroUsd(payload)
+  // #482 Item 3: Exa costDollars is an estimate only. Validate it for drift/ceiling
+  // detection, expose it as estimatedChargeMicroUsd, and keep conservative worst-case
+  // actualChargeMicroUsd at EXA_LITE_MAX_CHARGE_MICRO_USD until billing reconciliation.
+  const estimatedChargeMicroUsd = parseExaChargeMicroUsd(payload)
+  const actualChargeMicroUsd = EXA_LITE_MAX_CHARGE_MICRO_USD
   const candidates: DiscoveryCandidate[] = []
 
   for (let index = 0; index < payload.results.length; index++) {
@@ -763,17 +768,14 @@ export async function searchExaLite(
     }
 
     const originHost = new URL(candidateUrl).hostname
-    const snippetSource = typeof item.summary === 'string' && item.summary.trim()
-      ? item.summary
-      : typeof item.text === 'string' && item.text.trim()
-        ? item.text
-        : `${title} (${originHost})`
+    // #482 Result contract: discard provider summaries/text; emit locator + title metadata only.
+    const snippet = clampText(`${title} (${originHost})`, MAX_SNIPPET_CHARS)
 
     candidates.push({
       id: `exa:${payload.requestId.slice(0, 48)}:${index}`,
       title,
       url: candidateUrl,
-      snippet: clampText(stripMarkup(snippetSource), MAX_SNIPPET_CHARS),
+      snippet,
       lane: 'web_exa_lite',
       provenanceTier: 'T1',
       rightsStatus: 'unknown',
@@ -789,6 +791,7 @@ export async function searchExaLite(
     requestId: payload.requestId.trim(),
     maxChargeMicroUsd: EXA_LITE_MAX_CHARGE_MICRO_USD,
     actualChargeMicroUsd,
+    estimatedChargeMicroUsd,
     candidates,
   }
 }

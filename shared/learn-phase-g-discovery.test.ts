@@ -100,6 +100,22 @@ describe('ADR-0009 tiered provenance guards', () => {
       awardsMastery: true,
     })).toMatchObject({ ok: false, code: 't0_required_for_mastery' })
 
+    // Non-T0 (including T1) cannot satisfy answer keys, mastery, or evidence
+    expect(validateT2TeachingBlock({
+      tier: 'T1',
+      useKind: 'answer_key',
+      awardsMastery: true,
+      countsAsEvidence: true,
+    })).toMatchObject({ ok: false, code: 't0_required_for_mastery' })
+
+    // Invalid blended tiers must fail closed
+    expect(validateT2TeachingBlock({
+      tier: 'T0',
+      useKind: 'example',
+      blendedTiers: ['T9' as never],
+      separateTierLabels: true,
+    })).toMatchObject({ ok: false, code: 'invalid_tier' })
+
     // Blending tiers without separate labels is forbidden
     expect(validateT2TeachingBlock({
       tier: 'T0',
@@ -140,26 +156,30 @@ describe('Curated open-licensed OER starter catalog (ADR-0011)', () => {
     for (const entry of CURATED_OER_CATALOG) {
       expect(entry.rightsStatus).toBe('permitted')
       expect(entry.license).toMatch(/^CC-/u)
+      // #483 Section 1: NC/ND licenses must never be marked rightsStatus: 'permitted'
+      expect(entry.license).not.toMatch(/-(?:NC|ND)(?:-|$)/u)
+      expect(entry.licenseUrl).not.toContain('by-nc')
+      expect(entry.licenseUrl).not.toContain('by-nd')
       expect(entry.licenseUrl).toMatch(/^https:\/\//u)
       expect(entry.url).toMatch(/^https:\/\//u)
       expect(entry.attribution.length).toBeGreaterThan(5)
     }
   })
 
-  test('deterministically matches foundational topics at zero dollar cost', () => {
+  test('deterministically matches foundational topics at zero dollar cost without substring false positives', () => {
     const jsMatches = matchCuratedOerCatalog('javascript closures and promises')
     expect(jsMatches[0]?.id).toBe('oer-mdn-javascript-guide')
     expect(jsMatches[0]?.costMicroUsd).toBe(0)
     expect(jsMatches[0]?.rightsStatus).toBe('permitted')
 
     const gitMatches = matchCuratedOerCatalog('git rebasing and branching')
-    expect(gitMatches[0]?.id).toBe('oer-pro-git-book')
+    expect(gitMatches[0]?.id).toBe('oer-wikibooks-git')
 
     const sqlMatches = matchCuratedOerCatalog('sql relational databases and transactions')
-    expect(sqlMatches.some(item => item.id === 'oer-mit-ocw-6-830-databases-sql')).toBe(true)
+    expect(sqlMatches.some(item => item.id === 'oer-wikibooks-sql')).toBe(true)
 
     const linalgMatches = matchCuratedOerCatalog('linear algebra eigenvalues and svd')
-    expect(linalgMatches[0]?.id).toBe('oer-mit-ocw-18-06-linear-algebra')
+    expect(linalgMatches[0]?.id).toBe('oer-wikibooks-linear-algebra')
 
     const econMatches = matchCuratedOerCatalog('supply and demand elasticity macroeconomics')
     expect(econMatches.some(item => item.id === 'oer-openstax-principles-economics-3e')).toBe(true)
@@ -169,6 +189,12 @@ describe('Curated open-licensed OER starter catalog (ADR-0011)', () => {
 
     const bioMatches = matchCuratedOerCatalog('cellular respiration photosynthesis homeostasis feedback loops')
     expect(bioMatches.some(item => item.id === 'oer-openstax-biology-2e')).toBe(true)
+
+    // Whole-token matching prevents substring false positives ('digital' !~ 'git', 'international' !~ 'rna')
+    const digitalMatches = matchCuratedOerCatalog('digital circuits and cognitive psychology')
+    expect(digitalMatches.some(item => item.id === 'oer-wikibooks-git')).toBe(false)
+    const tradeMatches = matchCuratedOerCatalog('international trade policy')
+    expect(tradeMatches.some(item => item.id === 'oer-openstax-biology-2e')).toBe(false)
 
     // Exact determinism across repeated invocations
     expect(matchCuratedOerCatalog('statistics hypothesis testing confidence intervals')).toEqual(
@@ -281,21 +307,48 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     ])
   })
 
-  test('transitions to labelled T2 fallback when all lanes are exhausted or denied', async () => {
+  test('blocks paid Exa Lite after transient free-route errors, halts immediately on denial, rejects private URLs, and falls back to labelled T2', async () => {
+    const exaSpy = vi.fn(async () => ({
+      status: 'ok' as const,
+      candidates: [makeCandidate('exa-1', 'https://example.org/exa', 'web_exa_lite')],
+      costMicroUsd: 4_000,
+    }))
+    const crossrefSpy = vi.fn(async () => ({
+      status: 'ok' as const,
+      candidates: [
+        // Private / loopback / metadata / oversized URLs must be rejected
+        makeCandidate('bad-loopback', 'https://127.0.0.1/admin', 'open_database_crossref'),
+        makeCandidate('bad-meta', 'https://169.254.169.254/latest/meta-data/', 'open_database_crossref'),
+        makeCandidate('bad-v6', 'https://[::1]/secret', 'open_database_crossref'),
+        makeCandidate('bad-local', 'https://localhost/internal', 'open_database_crossref'),
+        makeCandidate('bad-long', `https://example.org/${'a'.repeat(2_050)}`, 'open_database_crossref'),
+      ],
+      costMicroUsd: 0,
+    }))
+
     const result = await runDiscoveryWaterfall(
       { query: 'niche unindexed topic xyz987', coverageThreshold: 2 },
       {
         existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
         curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
         open_database_wikimedia: () => ({ status: 'unavailable', candidates: [], costMicroUsd: 0, reasonCode: 'provider_timeout' }),
-        open_database_crossref: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
-        web_exa_lite: () => ({ status: 'denied', candidates: [], costMicroUsd: 0, reasonCode: 'monthly_budget_exhausted' }),
+        open_database_crossref: crossrefSpy,
+        web_exa_lite: exaSpy,
       },
     )
 
+    // Transient free-route error tries next free route (Crossref) but NEVER escalates to paid Exa Lite
+    expect(crossrefSpy).toHaveBeenCalledTimes(1)
+    expect(exaSpy).not.toHaveBeenCalled()
+    expect(result.candidates).toHaveLength(0)
     expect(result.coverageMet).toBe(false)
     expect(result.stoppedAtStage).toBe('exhausted_t2_fallback')
     expect(result.allowLabelledT2Teaching).toBe(true)
+    expect(result.traces.find(t => t.stage === 'web_exa_lite')).toMatchObject({
+      attempted: false,
+      status: 'skipped',
+      reasonCode: 'free_route_transient_error',
+    })
     expect(result.t2FallbackNotice).toMatchObject({
       tier: 'T2',
       label: 'not source-checked',
@@ -304,5 +357,22 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     })
     // Payload-free traces must never leak the raw query string
     expect(JSON.stringify(result.traces)).not.toContain('niche unindexed topic xyz987')
+
+    // Hard denial at any stage halts immediately without invoking subsequent stages
+    const laterStageSpy = vi.fn(async () => ({ status: 'ok' as const, candidates: [], costMicroUsd: 0 }))
+    const deniedResult = await runDiscoveryWaterfall(
+      { query: 'niche unindexed topic xyz987', coverageThreshold: 2 },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({ status: 'denied', candidates: [], costMicroUsd: 0, reasonCode: 'ledger_paused' }),
+        open_database_crossref: laterStageSpy,
+        web_exa_lite: laterStageSpy,
+      },
+    )
+    expect(laterStageSpy).not.toHaveBeenCalled()
+    expect(deniedResult.stoppedAtStage).toBe('exhausted_t2_fallback')
+    expect(deniedResult.allowLabelledT2Teaching).toBe(true)
+    expect(deniedResult.t2FallbackNotice?.reason).toBe('ledger_paused')
   })
 })

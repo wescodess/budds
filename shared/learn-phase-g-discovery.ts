@@ -139,6 +139,14 @@ export function validateT2TeachingBlock(input: T2TeachingBlockInput): T2Validati
     }
   }
   if (input.blendedTiers && input.blendedTiers.length > 0) {
+    if (!input.blendedTiers.every(isProvenanceTier)) {
+      return {
+        ok: false,
+        code: 'invalid_tier',
+        reason: 'All blended provenance tiers must be T0, T1, or T2',
+        policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+      }
+    }
     const distinct = new Set<ProvenanceTier>([input.tier, ...input.blendedTiers])
     if (distinct.size > 1 && input.separateTierLabels !== true) {
       return {
@@ -149,15 +157,17 @@ export function validateT2TeachingBlock(input: T2TeachingBlockInput): T2Validati
       }
     }
   }
-  if (input.tier === 'T2') {
+  if (input.tier !== 'T0') {
     if (input.awardsMastery === true || input.countsAsEvidence === true || t0OnlyKindSet.has(input.useKind)) {
       return {
         ok: false,
         code: 't0_required_for_mastery',
-        reason: 'T2 model knowledge cannot satisfy assessments, answer keys, rubrics, or mastery decisions',
+        reason: `${input.tier} content cannot satisfy assessments, answer keys, rubrics, or mastery decisions`,
         policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
       }
     }
+  }
+  if (input.tier === 'T2') {
     if (!allowedT2UseSet.has(input.useKind)) {
       return {
         ok: false,
@@ -277,60 +287,60 @@ export const CURATED_OER_CATALOG: readonly CuratedOerEntry[] = Object.freeze([
     summary: 'Open-licensed JavaScript language guide covering grammar, closures, prototypes, promises, async functions, and modules.',
   },
   {
-    id: 'oer-pro-git-book',
-    title: 'Pro Git (2nd Edition)',
-    publisher: 'Pro Git',
-    url: 'https://git-scm.com/book/en/v2',
-    license: 'CC-BY-NC-SA-3.0',
-    licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/3.0/',
-    attribution: 'Scott Chacon and Ben Straub, Pro Git (CC BY-NC-SA 3.0)',
+    id: 'oer-wikibooks-git',
+    title: 'Wikibooks: Git Version Control',
+    publisher: 'Wikibooks',
+    url: 'https://en.wikibooks.org/wiki/Git',
+    license: 'CC-BY-SA-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+    attribution: 'Wikibooks Contributors (CC BY-SA 4.0)',
     rightsStatus: 'permitted',
     subjectArea: 'cs_js_sql_git',
     topics: ['git', 'version control', 'branching', 'merging', 'rebasing', 'git internals', 'distributed vcs'],
     keywords: ['commit', 'branch', 'rebase', 'merge', 'cherry-pick', 'worktree', 'reflog', 'stash', 'repository'],
-    summary: 'Comprehensive open book on Git version control, branching models, rebasing, conflict resolution, and Git internals.',
+    summary: 'Open-licensed Wikibooks guide to Git version control, branching models, rebasing, conflict resolution, and repository history.',
   },
   {
-    id: 'oer-cs50-intro-cs',
-    title: 'CS50x: Introduction to Computer Science',
-    publisher: 'CS50 (Harvard OpenCourseWare)',
-    url: 'https://cs50.harvard.edu/x/',
-    license: 'CC-BY-NC-SA-4.0',
-    licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
-    attribution: 'David J. Malan and CS50 Staff, Harvard University (CC BY-NC-SA 4.0)',
+    id: 'oer-mdn-http-web-apis',
+    title: 'MDN HTTP & Web Fundamentals',
+    publisher: 'MDN Web Docs',
+    url: 'https://developer.mozilla.org/en-US/docs/Web/HTTP',
+    license: 'CC-BY-SA-2.5',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/2.5/',
+    attribution: 'MDN Contributors (CC BY-SA 2.5)',
     rightsStatus: 'permitted',
     subjectArea: 'cs_js_sql_git',
-    topics: ['computer science', 'algorithms', 'data structures', 'sql', 'python', 'c programming', 'memory'],
-    keywords: ['pointers', 'hash table', 'linked list', 'sorting', 'searching', 'recursion', 'sqlite', 'relational database'],
-    summary: 'Foundational open CS course covering algorithms, memory, data structures, Python, SQL, and web fundamentals.',
+    topics: ['http', 'computer networks', 'web architecture', 'rest apis', 'caching', 'authentication', 'cors'],
+    keywords: ['headers', 'status codes', 'tls', 'cookies', 'requests', 'responses', 'web security', 'protocols'],
+    summary: 'Open-licensed MDN reference on HTTP semantics, status codes, caching, security headers, and web protocol architecture.',
   },
   {
-    id: 'oer-mit-ocw-6-006-algorithms',
-    title: 'MIT 6.006 Introduction to Algorithms',
-    publisher: 'MIT OpenCourseWare',
-    url: 'https://ocw.mit.edu/courses/6-006-introduction-to-algorithms-spring-2020/',
-    license: 'CC-BY-NC-SA-4.0',
-    licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
-    attribution: 'MIT OpenCourseWare 6.006 (CC BY-NC-SA 4.0)',
+    id: 'oer-wikibooks-data-structures',
+    title: 'Wikibooks: Data Structures and Algorithms',
+    publisher: 'Wikibooks',
+    url: 'https://en.wikibooks.org/wiki/Data_Structures',
+    license: 'CC-BY-SA-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+    attribution: 'Wikibooks Contributors (CC BY-SA 4.0)',
     rightsStatus: 'permitted',
     subjectArea: 'cs_js_sql_git',
     topics: ['algorithms', 'data structures', 'dynamic programming', 'graph algorithms', 'shortest paths', 'asymptotic complexity'],
     keywords: ['big o', 'bfs', 'dfs', 'dijkstra', 'binary search tree', 'heap', 'hashing', 'memoization', 'complexity'],
-    summary: 'MIT OpenCourseWare notes and problem sets covering data structures, hashing, trees, graphs, shortest paths, and dynamic programming.',
+    summary: 'Open-licensed text covering arrays, linked lists, hash tables, trees, heaps, graph traversal, and algorithmic complexity.',
   },
   {
-    id: 'oer-mit-ocw-6-830-databases-sql',
-    title: 'MIT 6.830 Database Systems (SQL & Relational Model)',
-    publisher: 'MIT OpenCourseWare',
-    url: 'https://ocw.mit.edu/courses/6-830-database-systems-fall-2010/',
-    license: 'CC-BY-NC-SA-4.0',
-    licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
-    attribution: 'Sam Madden, MIT OpenCourseWare 6.830 (CC BY-NC-SA 4.0)',
+    id: 'oer-wikibooks-sql',
+    title: 'Wikibooks: Structured Query Language (SQL)',
+    publisher: 'Wikibooks',
+    url: 'https://en.wikibooks.org/wiki/Structured_Query_Language',
+    license: 'CC-BY-SA-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+    attribution: 'Wikibooks Contributors (CC BY-SA 4.0)',
     rightsStatus: 'permitted',
     subjectArea: 'cs_js_sql_git',
     topics: ['sql', 'relational databases', 'database indexing', 'query optimization', 'transactions', 'acid', 'joins'],
     keywords: ['select', 'join', 'group by', 'b-tree', 'normalization', 'isolation', 'mvcc', 'concurrency', 'schema'],
-    summary: 'Open database systems lectures covering relational algebra, SQL queries, B-tree indexes, query plans, and ACID transactions.',
+    summary: 'Open-licensed SQL and relational database guide covering joins, grouping, indexes, normalization, and ACID transactions.',
   },
   {
     id: 'oer-openstax-python',
@@ -349,18 +359,18 @@ export const CURATED_OER_CATALOG: readonly CuratedOerEntry[] = Object.freeze([
 
   // Math / Linear Algebra / Statistics
   {
-    id: 'oer-mit-ocw-18-06-linear-algebra',
-    title: 'MIT 18.06 Linear Algebra',
-    publisher: 'MIT OpenCourseWare',
-    url: 'https://ocw.mit.edu/courses/18-06-linear-algebra-spring-2010/',
-    license: 'CC-BY-NC-SA-4.0',
-    licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
-    attribution: 'Gilbert Strang, MIT OpenCourseWare 18.06 (CC BY-NC-SA 4.0)',
+    id: 'oer-wikibooks-linear-algebra',
+    title: 'Wikibooks: Linear Algebra',
+    publisher: 'Wikibooks',
+    url: 'https://en.wikibooks.org/wiki/Linear_Algebra',
+    license: 'CC-BY-SA-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+    attribution: 'Wikibooks Contributors (CC BY-SA 4.0)',
     rightsStatus: 'permitted',
     subjectArea: 'math_linear_algebra_stats',
     topics: ['linear algebra', 'eigenvalues', 'eigenvectors', 'matrix factorization', 'singular value decomposition', 'vector spaces'],
     keywords: ['matrices', 'orthogonality', 'determinant', 'svd', 'nullspace', 'column space', 'least squares', 'gaussian elimination', 'rank'],
-    summary: 'Gilbert Strang linear algebra course covering systems of linear equations, vector spaces, orthogonality, determinants, eigenvalues, and SVD.',
+    summary: 'Open-licensed linear algebra book covering linear systems, vector spaces, orthogonality, determinants, eigenvalues, and matrix decompositions.',
   },
   {
     id: 'oer-openstax-intro-statistics',
@@ -377,32 +387,32 @@ export const CURATED_OER_CATALOG: readonly CuratedOerEntry[] = Object.freeze([
     summary: 'Open CC-BY statistics textbook covering descriptive statistics, probability, distributions, sampling, confidence intervals, and hypothesis tests.',
   },
   {
-    id: 'oer-openstax-calculus-1',
-    title: 'OpenStax Calculus Volume 1',
+    id: 'oer-openstax-precalculus-2e',
+    title: 'OpenStax Precalculus 2e',
     publisher: 'OpenStax',
-    url: 'https://openstax.org/details/books/calculus-volume-1',
-    license: 'CC-BY-NC-SA-4.0',
-    licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
-    attribution: 'Gilbert Strang and Edwin Herman, OpenStax (CC BY-NC-SA 4.0)',
+    url: 'https://openstax.org/details/books/precalculus-2e',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'Jay Abramson, OpenStax (CC BY 4.0)',
     rightsStatus: 'permitted',
     subjectArea: 'math_linear_algebra_stats',
-    topics: ['calculus', 'limits', 'derivatives', 'integrals', 'optimization', 'fundamental theorem of calculus'],
-    keywords: ['differentiation', 'chain rule', 'integration', 'continuity', 'rates of change', 'antiderivative', 'riemann sum'],
-    summary: 'Open calculus textbook covering limits, continuity, differentiation rules, optimization, and definite and indefinite integration.',
+    topics: ['calculus', 'precalculus', 'limits', 'functions', 'trigonometry', 'vectors', 'sequences'],
+    keywords: ['derivatives', 'continuity', 'rates of change', 'polynomials', 'exponential', 'logarithms', 'matrices'],
+    summary: 'Peer-reviewed CC-BY mathematics textbook covering functions, trigonometry, vectors, systems, sequences, and an introduction to limits and calculus.',
   },
   {
-    id: 'oer-mit-ocw-6-041-probability',
-    title: 'MIT 6.041 Probabilistic Systems Analysis and Applied Probability',
-    publisher: 'MIT OpenCourseWare',
-    url: 'https://ocw.mit.edu/courses/6-041-probabilistic-systems-analysis-and-applied-probability-fall-2010/',
-    license: 'CC-BY-NC-SA-4.0',
-    licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
-    attribution: 'John Tsitsiklis, MIT OpenCourseWare 6.041 (CC BY-NC-SA 4.0)',
+    id: 'oer-openstax-contemporary-math',
+    title: 'OpenStax Contemporary Mathematics',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/contemporary-mathematics',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'Donna Kirk, OpenStax (CC BY 4.0)',
     rightsStatus: 'permitted',
     subjectArea: 'math_linear_algebra_stats',
-    topics: ['probability', 'bayesian inference', 'random variables', 'markov chains', 'expectation', 'limit theorems'],
-    keywords: ['conditional probability', 'bayes rule', 'poisson', 'gaussian', 'law of large numbers', 'stochastic'],
-    summary: 'Open MIT course on probability axioms, conditional probability, random variables, Bayesian inference, limit theorems, and Markov chains.',
+    topics: ['probability', 'bayesian inference', 'logic', 'graph theory', 'combinatorics', 'quantitative reasoning'],
+    keywords: ['conditional probability', 'bayes rule', 'sets', 'counting', 'permutations', 'combinations', 'expectation'],
+    summary: 'Peer-reviewed CC-BY textbook covering sets, logic, combinatorics, probability, graph theory, and quantitative modeling.',
   },
 
   // Economics
@@ -421,18 +431,18 @@ export const CURATED_OER_CATALOG: readonly CuratedOerEntry[] = Object.freeze([
     summary: 'CC-BY introductory economics textbook covering scarcity, supply and demand, elasticity, market competition, GDP, inflation, and monetary policy.',
   },
   {
-    id: 'oer-mit-ocw-14-01-microeconomics',
-    title: 'MIT 14.01 Principles of Microeconomics',
-    publisher: 'MIT OpenCourseWare',
-    url: 'https://ocw.mit.edu/courses/14-01-principles-of-microeconomics-fall-2018/',
-    license: 'CC-BY-NC-SA-4.0',
-    licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
-    attribution: 'Jonathan Gruber, MIT OpenCourseWare 14.01 (CC BY-NC-SA 4.0)',
+    id: 'oer-openstax-microeconomics-3e',
+    title: 'OpenStax Principles of Microeconomics 3e',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/principles-microeconomics-3e',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'David Shapiro, Daniel MacDonald, and Steven A. Greenlaw, OpenStax (CC BY 4.0)',
     rightsStatus: 'permitted',
     subjectArea: 'economics',
     topics: ['microeconomics', 'consumer choice', 'producer theory', 'monopoly', 'game theory', 'welfare economics'],
     keywords: ['utility', 'indifference curves', 'marginal cost', 'nash equilibrium', 'deadweight loss', 'market failure', 'public goods'],
-    summary: 'MIT OpenCourseWare microeconomics covering consumer utility, firm production, competitive equilibrium, monopoly, externalities, and game theory.',
+    summary: 'Peer-reviewed CC-BY microeconomics textbook covering consumer utility, firm production, competitive equilibrium, monopoly, externalities, and public goods.',
   },
   {
     id: 'oer-openstax-macroeconomics-3e',
@@ -479,18 +489,18 @@ export const CURATED_OER_CATALOG: readonly CuratedOerEntry[] = Object.freeze([
     summary: 'Open CC-BY-4.0 engineering writing curriculum covering terminology, active voice, clear sentences, structured lists, and audience scoping.',
   },
   {
-    id: 'oer-openlearn-writing-reports',
-    title: 'OpenLearn: Technical and Scientific Report Writing',
-    publisher: 'OpenLearn (The Open University)',
-    url: 'https://www.open.edu/openlearn/science-maths-technology/computing-ict/technical-report-writing',
-    license: 'CC-BY-NC-SA-4.0',
-    licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
-    attribution: 'The Open University, OpenLearn (CC BY-NC-SA 4.0)',
+    id: 'oer-wikibooks-technical-writing',
+    title: 'Wikibooks: Professional and Technical Writing',
+    publisher: 'Wikibooks',
+    url: 'https://en.wikibooks.org/wiki/Professional_and_Technical_Writing',
+    license: 'CC-BY-SA-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+    attribution: 'Wikibooks Contributors (CC BY-SA 4.0)',
     rightsStatus: 'permitted',
     subjectArea: 'technical_writing',
     topics: ['technical writing', 'report writing', 'executive summary', 'structured communication', 'scientific writing'],
     keywords: ['abstract', 'methodology', 'diagrams', 'tables', 'reader comprehension', 'documentation'],
-    summary: 'OpenLearn module on structuring technical reports, abstracts, evidence presentation, and clear engineering communication.',
+    summary: 'Open-licensed guide on structuring technical reports, abstracts, evidence presentation, and clear engineering communication.',
   },
 
   // Biology / Systems
@@ -509,32 +519,32 @@ export const CURATED_OER_CATALOG: readonly CuratedOerEntry[] = Object.freeze([
     summary: 'Peer-reviewed CC-BY biology textbook covering cell structure, metabolism, genetics, molecular biology, evolution, and ecosystems.',
   },
   {
-    id: 'oer-mit-ocw-7-016-biology',
-    title: 'MIT 7.016 Introductory Biology',
-    publisher: 'MIT OpenCourseWare',
-    url: 'https://ocw.mit.edu/courses/7-016-introductory-biology-fall-2018/',
-    license: 'CC-BY-NC-SA-4.0',
-    licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
-    attribution: 'Barbara Imperiali and Adam Martin, MIT OpenCourseWare 7.016 (CC BY-NC-SA 4.0)',
+    id: 'oer-openstax-microbiology',
+    title: 'OpenStax Microbiology',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/microbiology',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'Nina Parker, Mark Schneegurt, Anh-Hue Thi Tu, Philip Lister, and Brian M. Forster, OpenStax (CC BY 4.0)',
     rightsStatus: 'permitted',
     subjectArea: 'biology_systems',
-    topics: ['molecular biology', 'biochemistry', 'gene regulation', 'cell signaling', 'immunology', 'neurobiology'],
-    keywords: ['transcription', 'translation', 'crispr', 'mutations', 'proteins', 'pathways', 'feedback loops'],
-    summary: 'MIT OpenCourseWare introductory biology covering biochemistry, genetics, molecular mechanisms, cell signaling, and systems regulation.',
+    topics: ['molecular biology', 'microbiology', 'biochemistry', 'gene regulation', 'cell signaling', 'immunology'],
+    keywords: ['transcription', 'translation', 'mutations', 'proteins', 'pathways', 'microbial genetics', 'immune response'],
+    summary: 'Peer-reviewed CC-BY textbook covering microbial biochemistry, genetics, molecular mechanisms, gene regulation, and host immunity.',
   },
   {
-    id: 'oer-openlearn-systems-thinking',
-    title: 'OpenLearn: Mastering Systems Thinking in Practice',
-    publisher: 'OpenLearn (The Open University)',
-    url: 'https://www.open.edu/openlearn/science-maths-technology/mastering-systems-thinking-practice',
-    license: 'CC-BY-NC-SA-4.0',
-    licenseUrl: 'https://creativecommons.org/licenses/by-nc-sa/4.0/',
-    attribution: 'The Open University, OpenLearn (CC BY-NC-SA 4.0)',
+    id: 'oer-openstax-anatomy-physiology-2e',
+    title: 'OpenStax Anatomy and Physiology 2e',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/anatomy-and-physiology-2e',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'J. Gordon Betts et al., OpenStax (CC BY 4.0)',
     rightsStatus: 'permitted',
     subjectArea: 'biology_systems',
-    topics: ['systems thinking', 'feedback loops', 'complex systems', 'emergence', 'homeostasis', 'system dynamics'],
-    keywords: ['stocks', 'flows', 'reinforcing loop', 'balancing loop', 'boundaries', 'resilience', 'adaptation', 'causal loop'],
-    summary: 'OpenLearn course on systems boundaries, reinforcing and balancing feedback loops, emergence, and complex adaptive systems.',
+    topics: ['systems thinking', 'feedback loops', 'homeostasis', 'physiological systems', 'complex systems', 'regulation'],
+    keywords: ['negative feedback', 'positive feedback', 'endocrine', 'nervous system', 'adaptation', 'equilibrium', 'organ systems'],
+    summary: 'Peer-reviewed CC-BY textbook detailing physiological feedback loops, homeostasis, regulatory pathways, and integrated biological systems.',
   },
 ])
 
@@ -555,21 +565,65 @@ function tokenizeQuery(value: string): string[] {
   return [...new Set(tokens)]
 }
 
+const MAX_DISCOVERY_URL_CHARS = 2_048
+
+function isBlockedPrivateOrInternalHost(rawHostname: string): boolean {
+  const host = rawHostname.toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.$/u, '')
+  if (!host) return true
+  if (
+    host === 'localhost'
+    || host.endsWith('.localhost')
+    || host.endsWith('.local')
+    || host.endsWith('.internal')
+    || host.endsWith('.home.arpa')
+  ) {
+    return true
+  }
+  // Reject IPv6 literals (loopback ::1, ULA fc00::/7, link-local fe80::/10, IPv4-mapped, etc.)
+  if (host.includes(':')) return true
+  // Reject bare numeric/hex/octal IPv4 encodings
+  if (/^(?:0x[0-9a-f]+|\d+)$/u.test(host)) return true
+  // Check dotted IPv4 literals
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(host)
+  if (ipv4Match) {
+    const [a, b, c, d] = [Number(ipv4Match[1]), Number(ipv4Match[2]), Number(ipv4Match[3]), Number(ipv4Match[4])]
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true
+    if (a === 0 || a === 10 || a === 127) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+    if (a >= 224) return true
+  }
+  return !host.includes('.')
+}
+
 export function canonicalizeDiscoveryUrl(rawUrl: string): string | null {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > MAX_DISCOVERY_URL_CHARS) {
+    return null
+  }
   try {
     const parsed = new URL(rawUrl)
     if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !parsed.hostname) {
+      return null
+    }
+    if (isBlockedPrivateOrInternalHost(parsed.hostname)) {
       return null
     }
     parsed.hash = ''
     if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
       parsed.pathname = parsed.pathname.replace(/\/+$/u, '')
     }
-    return parsed.toString()
+    const serialized = parsed.toString()
+    return serialized.length <= MAX_DISCOVERY_URL_CHARS ? serialized : null
   }
   catch {
     return null
   }
+}
+
+function containsWholePhrase(paddedHaystack: string, needle: string): boolean {
+  return needle.length > 0 && paddedHaystack.includes(` ${needle} `)
 }
 
 export function matchCuratedOerCatalog(
@@ -583,6 +637,7 @@ export function matchCuratedOerCatalog(
   const normalizedQuery = normalizeText(query)
   const queryTokens = tokenizeQuery(query)
   if (!normalizedQuery || queryTokens.length === 0) return []
+  const paddedQuery = ` ${normalizedQuery} `
 
   const maxResults = Math.max(1, Math.min(12, Math.floor(options.maxResults ?? 5)))
   const excluded = new Set<string>()
@@ -600,13 +655,13 @@ export function matchCuratedOerCatalog(
     if (!canonical || excluded.has(canonical)) continue
 
     let score = 0
-    const normalizedTitle = normalizeText(entry.title)
-    const normalizedSummary = normalizeText(entry.summary)
+    const paddedTitle = ` ${normalizeText(entry.title)} `
+    const paddedSummary = ` ${normalizeText(entry.summary)} `
     const normalizedTopics = entry.topics.map(normalizeText)
     const normalizedKeywords = entry.keywords.map(normalizeText)
 
     for (const topic of normalizedTopics) {
-      if (normalizedQuery.includes(topic)) {
+      if (containsWholePhrase(paddedQuery, topic)) {
         score += topic.includes(' ') ? 8 : 5
       }
       else {
@@ -617,14 +672,14 @@ export function matchCuratedOerCatalog(
     }
 
     for (const keyword of normalizedKeywords) {
-      if (normalizedQuery.includes(keyword)) {
+      if (containsWholePhrase(paddedQuery, keyword)) {
         score += keyword.includes(' ') ? 4 : 2.5
       }
     }
 
     for (const token of queryTokens) {
-      if (normalizedTitle.includes(token)) score += 2
-      else if (normalizedSummary.includes(token)) score += 1
+      if (containsWholePhrase(paddedTitle, token)) score += 2
+      else if (containsWholePhrase(paddedSummary, token)) score += 1
     }
 
     if (score > 0) {
@@ -707,6 +762,7 @@ export async function runDiscoveryWaterfall(
   const collected: DiscoveryCandidate[] = []
   const traces: WaterfallStageTrace[] = []
   let totalCostMicroUsd = 0
+  let sawTransientFreeError = false
 
   const defaultOerExecutor: WaterfallStageExecutor = ({ query, remainingNeeded, existingUrls }) => ({
     status: 'ok',
@@ -740,6 +796,20 @@ export async function runDiscoveryWaterfall(
         allowLabelledT2Teaching: true,
         t2FallbackNotice: notice,
       }
+    }
+
+    // #482: A transient provider error on a free route may move to another
+    // eligible free route, but must NEVER trigger paid overflow spend.
+    if (stage === 'web_exa_lite' && sawTransientFreeError) {
+      traces.push({
+        stage,
+        attempted: false,
+        status: 'skipped',
+        addedCandidates: 0,
+        costMicroUsd: 0,
+        reasonCode: 'free_route_transient_error',
+      })
+      continue
     }
 
     const executor = executors[stage] ?? (stage === 'curated_oer_catalog' ? defaultOerExecutor : undefined)
@@ -780,6 +850,7 @@ export async function runDiscoveryWaterfall(
 
     let added = 0
     for (const candidate of stageResult.candidates) {
+      if (collected.length >= coverageThreshold) break
       if (candidate.rightsStatus === 'prohibited') continue
       const canonical = canonicalizeDiscoveryUrl(candidate.url)
       if (!canonical || seenUrls.has(canonical)) continue
@@ -796,6 +867,35 @@ export async function runDiscoveryWaterfall(
       costMicroUsd: stageCost,
       ...(stageResult.reasonCode ? { reasonCode: stageResult.reasonCode } : {}),
     })
+
+    // #482: Privacy, assessment, ledger, or unresolved accounting denials
+    // halt escalation immediately and return labelled T2 fallback.
+    if (stageResult.status === 'denied') {
+      const notice = createLabelledT2FallbackNotice(stageResult.reasonCode ?? 'discovery_denied')
+      traces.push({
+        stage: 'exhausted_t2_fallback',
+        attempted: true,
+        status: 'fallback_activated',
+        addedCandidates: 0,
+        costMicroUsd: 0,
+        reasonCode: notice.reason,
+      })
+      return {
+        policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+        coverageMet: false,
+        coverageThreshold,
+        stoppedAtStage: 'exhausted_t2_fallback',
+        candidates: collected,
+        totalCostMicroUsd,
+        traces,
+        allowLabelledT2Teaching: true,
+        t2FallbackNotice: notice,
+      }
+    }
+
+    if (stage !== 'web_exa_lite' && (stageResult.status === 'error' || stageResult.status === 'unavailable')) {
+      sawTransientFreeError = true
+    }
 
     if (collected.length >= coverageThreshold) {
       return {

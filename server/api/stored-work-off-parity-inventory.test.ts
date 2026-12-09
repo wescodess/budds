@@ -9,6 +9,8 @@ import { LEARN_CONCEPT_MAPPING_POLICY_VERSION } from '../../shared/learn-concept
 import { LEARN_V2_LEARNER_MODEL_VERSION } from '../../shared/learn-phase-e-capabilities'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../../shared/learn-v2-measurement-report'
 import { LEARN_V2_PROOF_OF_LEARNING_VERSION } from '../../shared/learn-v2-proof-of-learning'
+import { LEARN_PHASE_G_LEDGER_POLICY_VERSION } from '../../shared/learn-phase-g-capabilities'
+import { ALLOWED_T2_TEACHING_USES, T2_REQUIRED_LABEL } from '../../shared/learn-phase-g-discovery'
 import schema from '../../convex/schema'
 import {
   assertExactParity, invokeRegistration, measuredModules, observeParityCase, requireRegistrationEvidence,
@@ -104,6 +106,21 @@ const proofOfLearningDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const phaseGDiscoveryDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    enabled: false,
+    recentReservations: [],
+    policyVersion: LEARN_PHASE_G_LEDGER_POLICY_VERSION,
+    allowLabelledT2Teaching: true,
+    fallbackTier: 'T2',
+    fallbackLabel: T2_REQUIRED_LABEL,
+    canAwardMastery: false,
+    allowedT2Uses: [...ALLOWED_T2_TEACHING_USES],
+    reason: 'phase_g_disabled',
+  },
+}
+
 const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnConcepts:approveConceptMapping': conceptIdentityDisabledOutcome,
   'learnConcepts:correctConceptMapping': conceptIdentityDisabledOutcome,
@@ -115,6 +132,7 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnConcepts:rejectConceptMapping': conceptIdentityDisabledOutcome,
   'learnConcepts:renameConcept': conceptIdentityDisabledOutcome,
   'learnConcepts:revokeConceptMapping': conceptIdentityDisabledOutcome,
+  'learnPhaseGSearch:getOwnerDiscoveryStatus': phaseGDiscoveryDisabledOutcome,
   'learnV2Assistance:authorizeFileChat': { status: 'error', value: 'Teaching input is unavailable' },
   'learnV2HowYoureLearning:getConceptProofDetail': proofOfLearningDisabledOutcome,
   'learnV2HowYoureLearning:getHowYoureLearningIndex': proofOfLearningDisabledOutcome,

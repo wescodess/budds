@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { makeFunctionReference } from 'convex/server'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
 import { LEARN_PHASE_G_COLLECTIONS } from '../shared/learn-phase-g-capabilities'
@@ -42,15 +42,15 @@ vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
 
 const modules = import.meta.glob('./**/*.ts')
 
-const reserveAndSealDispatchPermitRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:reserveAndSealDispatchPermit')
-const markPermitDispatchedRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:markPermitDispatched')
-const settleReservationRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:settleReservation')
-const reconcileAmbiguousHoldRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:reconcileAmbiguousHold')
-const cancelUndispatchedReservationRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:cancelUndispatchedReservation')
-const expireUndispatchedReservationsRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:expireUndispatchedReservations')
-const setBudgetPeriodStatusRef = makeFunctionReference<'mutation'>('learnPhaseGSearch:setBudgetPeriodStatus')
-const getBudgetLedgerStatusRef = makeFunctionReference<'query'>('learnPhaseGSearch:getBudgetLedgerStatus')
-const getOwnerDiscoveryStatusRef = makeFunctionReference<'query'>('learnPhaseGSearch:getOwnerDiscoveryStatus')
+const reserveAndSealDispatchPermitRef = internal.learnPhaseGSearch.reserveAndSealDispatchPermit
+const markPermitDispatchedRef = internal.learnPhaseGSearch.markPermitDispatched
+const settleReservationRef = internal.learnPhaseGSearch.settleReservation
+const reconcileAmbiguousHoldRef = internal.learnPhaseGSearch.reconcileAmbiguousHold
+const cancelUndispatchedReservationRef = internal.learnPhaseGSearch.cancelUndispatchedReservation
+const expireUndispatchedReservationsRef = internal.learnPhaseGSearch.expireUndispatchedReservations
+const setBudgetPeriodStatusRef = internal.learnPhaseGSearch.setBudgetPeriodStatus
+const getBudgetLedgerStatusRef = internal.learnPhaseGSearch.getBudgetLedgerStatus
+const getOwnerDiscoveryStatusRef = api.learnPhaseGSearch.getOwnerDiscoveryStatus
 
 const OWNER_A = { tokenIdentifier: 'https://auth.example.com|phase-g-owner-a', name: 'Owner A' }
 const OWNER_B = { tokenIdentifier: 'https://auth.example.com|phase-g-owner-b', name: 'Owner B' }
@@ -218,7 +218,8 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     }) as Record<string, unknown>
     expect(replayDispatch).toMatchObject({ kind: 'already_dispatched' })
 
-    // First settlement charges 3,200 micro-USD and refunds 800 micro-USD back to budget.
+    // First settlement conservatively debits the full 4,000 micro-USD hold against
+    // the $25 ceiling even when Exa reports a 3,200 micro-USD estimate (#482 Item 3).
     const settled = await t.mutation(settleReservationRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
       reservationId: admitted.reservationId,
@@ -234,7 +235,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       kind: 'settled',
       status: 'settled_charged',
       heldMicroUsd: 0,
-      settledMicroUsd: 3_200,
+      settledMicroUsd: 4_000,
     })
 
     // Duplicate settlement (same key AND different key) is strictly idempotent with zero double-charge.
@@ -247,7 +248,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       actualChargeMicroUsd: 3_200,
       nowMs: now + 600,
     }) as Record<string, unknown>
-    expect(dupSameKey).toMatchObject({ kind: 'replayed', settledMicroUsd: 3_200 })
+    expect(dupSameKey).toMatchObject({ kind: 'replayed', settledMicroUsd: 4_000 })
 
     const dupNewKey = await t.mutation(settleReservationRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
@@ -258,7 +259,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       actualChargeMicroUsd: 3_200,
       nowMs: now + 700,
     }) as Record<string, unknown>
-    expect(dupNewKey).toMatchObject({ kind: 'already_settled', settledMicroUsd: 3_200 })
+    expect(dupNewKey).toMatchObject({ kind: 'already_settled', settledMicroUsd: 4_000 })
 
     // Conflicting payload on same settlement idempotency key is rejected.
     await expect(t.mutation(settleReservationRef, {
@@ -273,8 +274,8 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     const status = await t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-12' }) as Record<string, unknown>
     expect(status).toMatchObject({
       reservedMicroUsd: 0,
-      consumedMicroUsd: 3_200,
-      availableMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD - 3_200,
+      consumedMicroUsd: 4_000,
+      availableMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD - 4_000,
     })
 
     // Also test lost dispatch ack: settle directly from `permit_sealed` using valid permitToken.
@@ -397,7 +398,33 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       allowLabelledT2Teaching: true,
     })
 
-    // Expiry & cancellation MUST NOT release ambiguous holds!
+    // Expiry, cancellation, AND subsequent settleReservation calls with a new key
+    // MUST NOT release ambiguous holds! Only reconcileAmbiguousHold may resolve them.
+    const bypassAttempt = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: timeoutRes.reservationId,
+      permitToken: timeoutRes.permitToken,
+      settlementIdempotencyKey: 'bypass-ambiguous-hold',
+      outcome: 'definitive_no_charge',
+      nowMs: now + 90,
+    }) as Record<string, unknown>
+    expect(bypassAttempt).toMatchObject({
+      kind: 'already_held_for_reconciliation',
+      status: 'ambiguous_hold',
+      heldMicroUsd: 4_000,
+      reconciliationRequired: true,
+    })
+
+    // Dispatched definitive_no_charge must still consume 1 request in providerWindow (#482 Item 5).
+    const exaWindow = await t.run(async ctx => await ctx.db
+      .query('phaseGSearchProviderWindows')
+      .withIndex('by_provider_and_providerAccountKey_and_providerWindowKey', q => q
+        .eq('provider', 'web_exa_lite')
+        .eq('providerAccountKey', 'default')
+        .eq('providerWindowKey', '2026-12'))
+      .unique())
+    expect(exaWindow?.consumedRequests).toBe(1)
+
     await expect(t.mutation(cancelUndispatchedReservationRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
       reservationId: timeoutRes.reservationId,
@@ -817,6 +844,126 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       fallbackTier: 'T2',
       fallbackLabel: 'not source-checked',
       canAwardMastery: false,
+    })
+  })
+
+  test('enforces cross-boundary permit staleness, persistent cross-month kill switch, $0 timeout non-saturation, provider_charge_exceeded pause, and rollback-safe settlement', async () => {
+    const t = convexTest(schema, modules)
+    const novEnd = Date.UTC(2026, 10, 30, 23, 59, 50) // 2026-11-30T23:59:50Z
+    const decStart = Date.UTC(2026, 11, 1, 0, 0, 10) // 2026-12-01T00:00:10Z
+
+    // 1. Undispatched permit sealed in November cannot dispatch after UTC month rollover into December.
+    const lateNovPermit = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('dd01'),
+      requestFingerprint: hexHash('dd02'),
+      queryDigest: hexHash('dd03'),
+      nowMs: novEnd,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+
+    const staleDispatch = await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: lateNovPermit.reservationId,
+      permitToken: lateNovPermit.permitToken,
+      expectedRevision: lateNovPermit.revision,
+      nowMs: decStart,
+    }) as Record<string, unknown>
+    expect(staleDispatch).toMatchObject({
+      kind: 'period_stale',
+      reason: 'period_rolled_over',
+      allowLabelledT2Teaching: true,
+    })
+
+    // 2. Zero-dollar Wikimedia timeout closes without setting reconciliationRequired (cannot saturate paid carryover).
+    const wikiRes = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'open_database_wikimedia',
+      idempotencyKeyHash: hexHash('ee01'),
+      requestFingerprint: hexHash('ee02'),
+      queryDigest: hexHash('ee03'),
+      nowMs: decStart,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string }
+
+    const wikiTimeout = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: wikiRes.reservationId,
+      permitToken: wikiRes.permitToken,
+      settlementIdempotencyKey: 'wiki-timeout-1',
+      outcome: 'ambiguous_timeout',
+      nowMs: decStart + 50,
+    }) as Record<string, unknown>
+    expect(wikiTimeout).toMatchObject({
+      kind: 'settled',
+      status: 'settled_no_charge',
+      reconciliationRequired: false,
+      allowLabelledT2Teaching: true,
+    })
+
+    // 3. provider_charge_exceeded pauses providerWindow to review_required AND remains settleable/reconcilable during rollback.
+    const driftRes = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('ff01'),
+      requestFingerprint: hexHash('ff02'),
+      queryDigest: hexHash('ff03'),
+      nowMs: decStart + 100,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string }
+
+    // Simulate rollback before in-flight settlement arrives: settlement & reconciliation still succeed!
+    phaseGFlags.enabled = false
+    const driftSettled = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: driftRes.reservationId,
+      permitToken: driftRes.permitToken,
+      settlementIdempotencyKey: 'drift-settle',
+      outcome: 'malformed_reply',
+      outcomeCode: 'provider_charge_exceeded',
+      nowMs: decStart + 150,
+    }) as Record<string, unknown>
+    expect(driftSettled).toMatchObject({ kind: 'held_for_reconciliation', status: 'ambiguous_hold' })
+
+    const exaWindow = await t.run(async ctx => await ctx.db
+      .query('phaseGSearchProviderWindows')
+      .withIndex('by_provider_and_providerAccountKey_and_providerWindowKey', q => q
+        .eq('provider', 'web_exa_lite')
+        .eq('providerAccountKey', 'default')
+        .eq('providerWindowKey', '2026-12'))
+      .unique())
+    expect(exaWindow?.status).toBe('review_required')
+
+    const reconciledDuringRollback = await t.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: driftRes.reservationId,
+      reconciliationIdempotencyKey: 'rollback-reconcile',
+      provider: 'web_exa_lite',
+      providerWindowKey: '2026-12',
+      productMonthKey: '2026-12',
+      confirmedChargeMicroUsd: 4_000,
+      evidenceSource: 'exa_invoice',
+      nowMs: decStart + 200,
+    }) as Record<string, unknown>
+    expect(reconciledDuringRollback).toMatchObject({ kind: 'reconciled', status: 'settled_charged' })
+
+    // 4. Global kill_switched in 2026-12 persists across UTC month rollover into 2027-01!
+    phaseGFlags.enabled = true
+    await t.mutation(setBudgetPeriodStatusRef, {
+      productMonthKey: '2026-12',
+      ledgerStatus: 'kill_switched',
+      pauseReason: 'billing_anomaly',
+      nowMs: decStart + 300,
+    })
+    const janAttempt = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_B.tokenIdentifier,
+      provider: 'open_database_wikimedia',
+      idempotencyKeyHash: hexHash('1a01'),
+      requestFingerprint: hexHash('1a02'),
+      queryDigest: hexHash('1a03'),
+      nowMs: Date.UTC(2027, 0, 2, 12, 0, 0),
+    }) as Record<string, unknown>
+    expect(janAttempt).toMatchObject({
+      kind: 'denied',
+      reason: 'kill_switch_active',
+      allowLabelledT2Teaching: true,
     })
   })
 })
