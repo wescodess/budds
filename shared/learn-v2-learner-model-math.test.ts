@@ -280,20 +280,23 @@ describe('Knowledge Estimator v1 (learn-v2.knowledge-estimate.v1)', () => {
     expect(exactThreshold.estimate.direction).toBe('more_passes')
   })
 
-  test('enforces 1 observation group per (target, caseId) and caps active window at newest 32 groups', () => {
-    // Duplicate/grouped submissions sharing the same caseId never double-count into 'ready'.
+  test('enforces 1 observation group per (target, caseId) picking earliest novel attempt and caps active window at newest 32 groups', () => {
+    // Duplicate/grouped submissions sharing the same caseId collapse to the EARLIEST acceptedAtUtcMs
+    // (original novel attempt per #474 §1), never double-counting into 'ready'.
     const duplicateCase = computeKnowledgeEstimateV1({
       asOfUtcMs: AS_OF,
       view: 'live_teaching',
       activeKnowledgeResetEpoch: 0,
       observations: [
-        makeKnowledgeObs(1, { submissionId: 'sub_a', caseId: 'same_case', passed: true }),
-        makeKnowledgeObs(2, { submissionId: 'sub_b', caseId: 'same_case', passed: true }),
+        makeKnowledgeObs(1, { submissionId: 'sub_later', caseId: 'same_case', passed: true, acceptedAtUtcMs: AS_OF - 1 * DAY }),
+        makeKnowledgeObs(2, { submissionId: 'sub_earliest', caseId: 'same_case', passed: false, acceptedAtUtcMs: AS_OF - 5 * DAY }),
       ],
     })
     expect(duplicateCase.estimate.groupCount).toBe(1)
     expect(duplicateCase.estimate.distinctCaseCount).toBe(1)
-    expect(duplicateCase.estimate.positiveWeightUnits).toBe(3360)
+    expect(duplicateCase.estimate.positiveWeightUnits).toBe(0)
+    expect(duplicateCase.estimate.negativeWeightUnits).toBe(3360)
+    expect(duplicateCase.estimate.latestAcceptedAtUtcMs).toBe(AS_OF - 5 * DAY)
     expect(duplicateCase.estimate.uncertainty).toBe('sparse')
 
     // 40 distinct fresh cases -> selects strictly newest 32.
@@ -400,19 +403,22 @@ describe('Knowledge Estimator v1 (learn-v2.knowledge-estimate.v1)', () => {
     }
 
     // Open dispute on 1 in-window failing observation withholds the entire target ('unavailable')
-    // instead of removing the failure and strengthening the 2 remaining passes!
+    // instead of removing the failure and strengthening the 2 remaining passes, AND populates
+    // nextAgeTransitionAtUtcMs with the disputed observation's 90-day expiry (#7).
+    const disputedAcceptedAt = AS_OF - 10 * DAY
     const disputedFailure = computeKnowledgeEstimateV1({
       asOfUtcMs: AS_OF,
       view: 'live_teaching',
       activeKnowledgeResetEpoch: 0,
       observations: [
         ...baseTwoPasses,
-        makeKnowledgeObs(3, { passed: false, status: 'disputed' }),
+        makeKnowledgeObs(3, { passed: false, status: 'disputed', acceptedAtUtcMs: disputedAcceptedAt }),
       ],
     })
     expect(disputedFailure.estimate.uncertainty).toBe('unavailable')
     expect(disputedFailure.estimate.direction).toBe('none')
     expect(disputedFailure.estimate.reasonCode).toBe('open_dispute')
+    expect(disputedFailure.estimate.nextAgeTransitionAtUtcMs).toBe(disputedAcceptedAt + 90 * DAY)
   })
 
   test('strictly excludes held-out measurements in live_teaching and gates offline_eval by availableAtUtcMs', () => {
@@ -698,25 +704,25 @@ describe('Support Estimator v1 (learn-v2.support-estimate.v1)', () => {
     expect(capped.nextAgeTransitionAtUtcMs).toBe(AS_OF - 8 * DAY + 30 * DAY)
   })
 
-  test('selects up to 2 recurring verified scorer misconception tags ordered by frequency then catalogue order and emits zero learning styles', () => {
+  test('selects up to 2 recurring verified scorer misconception tags ordered by frequency then ADAPTIVE_MISCONCEPTION_TAGS catalogue order and emits zero learning styles', () => {
     const result = computeSupportEstimateV1({
       asOfUtcMs: AS_OF,
       view: 'live_teaching',
       activeSupportResetEpoch: 0,
       observations: [
-        // Same submission with two component links tagging 'single-sub-only' counts as ONLY 1 distinct result!
-        makeSupportObs(1, { submissionId: 'sub_1', misconceptionTags: ['single-sub-only', 'sign-error'], acceptedAtUtcMs: AS_OF - 1 * DAY }),
-        makeSupportObs(2, { submissionId: 'sub_1', misconceptionTags: ['single-sub-only'], acceptedAtUtcMs: AS_OF - 1 * DAY }),
-        makeSupportObs(3, { submissionId: 'sub_2', misconceptionTags: ['sign-error', 'unit-mismatch'], acceptedAtUtcMs: AS_OF - 2 * DAY }),
-        makeSupportObs(4, { submissionId: 'sub_3', misconceptionTags: ['sign-error', 'boundary-skip'], acceptedAtUtcMs: AS_OF - 3 * DAY }),
-        makeSupportObs(5, { submissionId: 'sub_4', misconceptionTags: ['unit-mismatch', 'boundary-skip'], acceptedAtUtcMs: AS_OF - 4 * DAY }),
+        // Same submission with two component links tagging 'evidence_mismatch' counts as ONLY 1 distinct result!
+        makeSupportObs(1, { submissionId: 'sub_1', misconceptionTags: ['evidence_mismatch', 'calculation_or_unit_error'], acceptedAtUtcMs: AS_OF - 1 * DAY }),
+        makeSupportObs(2, { submissionId: 'sub_1', misconceptionTags: ['evidence_mismatch'], acceptedAtUtcMs: AS_OF - 1 * DAY }),
+        makeSupportObs(3, { submissionId: 'sub_2', misconceptionTags: ['calculation_or_unit_error', 'unsupported_claim'], acceptedAtUtcMs: AS_OF - 2 * DAY }),
+        makeSupportObs(4, { submissionId: 'sub_3', misconceptionTags: ['missing_required_step', 'unsupported_claim'], acceptedAtUtcMs: AS_OF - 3 * DAY }),
+        makeSupportObs(5, { submissionId: 'sub_4', misconceptionTags: ['missing_required_step'], acceptedAtUtcMs: AS_OF - 4 * DAY }),
       ],
     })
-    // 'sign-error' appears in 3 distinct responses.
-    // Regression (#9): equal-frequency tags tie-break strictly by catalogue lexicographical order
-    // ('boundary-skip' < 'unit-mismatch'), regardless of recency.
-    // 'single-sub-only' only appeared in 1 distinct response -> excluded.
-    expect(result.estimate.recurringMisconceptionTags).toEqual(['sign-error', 'boundary-skip'])
+    // All 3 tags ('missing_required_step', 'unsupported_claim', 'calculation_or_unit_error') appear in 2 distinct responses.
+    // Stage B (#4): tied tags tie-break by ADAPTIVE_MISCONCEPTION_TAGS catalogue order:
+    // index 0 ('missing_required_step') and index 1 ('unsupported_claim') beat index 6 ('calculation_or_unit_error'),
+    // even though 'calculation_or_unit_error' is alphabetically earlier!
+    expect(result.estimate.recurringMisconceptionTags).toEqual(['missing_required_step', 'unsupported_claim'])
     expect(result.estimate.actionableReasonCodes).toContain('recurring_misconception')
 
     // Strictly zero learning-style labels or fields in output or canonical JSON.
@@ -749,15 +755,18 @@ describe('Support Estimator v1 (learn-v2.support-estimate.v1)', () => {
       authorityFenceActive: true,
     }).estimate.availability).toBe('unavailable')
 
-    expect(computeSupportEstimateV1({
+    const disputedSupportAcceptedAt = AS_OF - 5 * DAY
+    const disputedSupport = computeSupportEstimateV1({
       asOfUtcMs: AS_OF,
       view: 'live_teaching',
       activeSupportResetEpoch: 0,
       observations: [
         ...base,
-        makeSupportObs(4, { status: 'disputed', usedSubstantiveHelp: true }),
+        makeSupportObs(4, { status: 'disputed', usedSubstantiveHelp: true, acceptedAtUtcMs: disputedSupportAcceptedAt }),
       ],
-    }).estimate.availability).toBe('unavailable')
+    })
+    expect(disputedSupport.estimate.availability).toBe('unavailable')
+    expect(disputedSupport.nextAgeTransitionAtUtcMs).toBe(disputedSupportAcceptedAt + 30 * DAY)
 
     // Held-out Support observation is excluded in live_teaching, admitted in offline_eval once available.
     const heldOut = [

@@ -1,3 +1,4 @@
+import { ADAPTIVE_MISCONCEPTION_TAGS } from '../../shared/adaptive-controlled-feedback'
 import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
@@ -31,10 +32,12 @@ import {
   LEARN_TEACHING_ADMISSION_CONTROLS,
 } from './learnV2TeachingEpochRegistry'
 
-const CODE_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/u
 const MAX_RESET_EPOCH_SCAN = 64
 const MAX_CASE_LINK_CHECK = 16
 const PRIOR_DISPERSION = roundLearnerModelDecimal(1 / 12)
+const ALLOWED_MISCONCEPTION_TAG_INDEX: ReadonlyMap<string, number> = new Map(
+  ADAPTIVE_MISCONCEPTION_TAGS.map((tag, index) => [tag, index]),
+)
 
 export const KNOWLEDGE_EXCLUDED_SIGNAL_KINDS = Object.freeze([
   'pending_score',
@@ -220,6 +223,7 @@ async function resolveAcceptancePinnedEpochsInTx(
   readonly supportResetEpoch: number
   readonly acceptedWhilePaused: boolean
   readonly crossedPauseBoundary: boolean
+  readonly scanCapExceeded: boolean
 }> {
   if (!state) {
     return {
@@ -227,12 +231,13 @@ async function resolveAcceptancePinnedEpochsInTx(
       supportResetEpoch: explicitPin?.supportResetEpoch ?? 0,
       acceptedWhilePaused: explicitPin?.personalizationEnabledAtAcceptance === false,
       crossedPauseBoundary: false,
+      scanCapExceeded: false,
     }
   }
 
   const [
-    knowledgeResetsAfter,
-    supportResetsAfter,
+    knowledgeResetsAfterRaw,
+    supportResetsAfterRaw,
     disabledBefore,
     reenabledBefore,
     disabledAfter,
@@ -242,13 +247,13 @@ async function resolveAcceptancePinnedEpochsInTx(
       .withIndex('by_userId_and_eventKind_and_createdAt', q =>
         q.eq('userId', userId).eq('eventKind', 'knowledge_reset').gt('createdAt', acceptedAtUtcMs),
       )
-      .take(MAX_RESET_EPOCH_SCAN),
+      .take(MAX_RESET_EPOCH_SCAN + 1),
     ctx.db
       .query('learnLearnerModelEvents')
       .withIndex('by_userId_and_eventKind_and_createdAt', q =>
         q.eq('userId', userId).eq('eventKind', 'support_reset').gt('createdAt', acceptedAtUtcMs),
       )
-      .take(MAX_RESET_EPOCH_SCAN),
+      .take(MAX_RESET_EPOCH_SCAN + 1),
     ctx.db
       .query('learnLearnerModelEvents')
       .withIndex('by_userId_and_eventKind_and_createdAt', q =>
@@ -270,6 +275,21 @@ async function resolveAcceptancePinnedEpochsInTx(
       )
       .take(1),
   ])
+
+  const scanOverflow = knowledgeResetsAfterRaw.length > MAX_RESET_EPOCH_SCAN
+    || supportResetsAfterRaw.length > MAX_RESET_EPOCH_SCAN
+  if (explicitPin === undefined && scanOverflow) {
+    return {
+      knowledgeResetEpoch: 0,
+      supportResetEpoch: 0,
+      acceptedWhilePaused: false,
+      crossedPauseBoundary: false,
+      scanCapExceeded: true,
+    }
+  }
+
+  const knowledgeResetsAfter = knowledgeResetsAfterRaw.slice(0, MAX_RESET_EPOCH_SCAN)
+  const supportResetsAfter = supportResetsAfterRaw.slice(0, MAX_RESET_EPOCH_SCAN)
 
   const derivedKnowledgeResetEpoch = Math.max(0, state.knowledgeResetEpoch - knowledgeResetsAfter.length)
   const derivedSupportResetEpoch = Math.max(0, state.supportResetEpoch - supportResetsAfter.length)
@@ -309,6 +329,7 @@ async function resolveAcceptancePinnedEpochsInTx(
     supportResetEpoch,
     acceptedWhilePaused,
     crossedPauseBoundary,
+    scanCapExceeded: false,
   }
 }
 
@@ -586,24 +607,33 @@ function deriveVerifiedAssistance(submission: Doc<'learnResponses'>): boolean | 
   return 'unknown'
 }
 
-function sanitizeMisconceptionTags(tags: readonly string[] | undefined): string[] | undefined {
-  if (tags === undefined) return undefined
-  if (tags.length > 8) {
-    throw new LearnInputValidationError('misconceptionTags exceeds maximum of 8 tags')
-  }
-  const normalized: string[] = []
-  const seen = new Set<string>()
-  for (const raw of tags) {
-    const tag = raw.trim().toLowerCase()
-    if (!CODE_RE.test(tag)) {
-      throw new LearnInputValidationError(`Invalid misconception tag "${raw}"`)
+/**
+ * Restricts persisted misconception tags strictly to canonical `ADAPTIVE_MISCONCEPTION_TAGS`
+ * that were actually emitted in `scoringExecution.verdict.misconceptionTags`, stripping any
+ * arbitrary or unverified caller-supplied strings.
+ */
+function resolveVerifiedScorerMisconceptionTags(
+  verdict: NonNullable<Doc<'learnScoringExecutions'>['verdict']>,
+  requestedTags: readonly string[] | undefined,
+): string[] | undefined {
+  const verdictTagSet = new Set<string>()
+  for (const raw of verdict.misconceptionTags) {
+    const normalized = raw.trim().toLowerCase()
+    if (ALLOWED_MISCONCEPTION_TAG_INDEX.has(normalized)) {
+      verdictTagSet.add(normalized)
     }
-    if (!seen.has(tag)) {
-      seen.add(tag)
-      normalized.push(tag)
-    }
   }
-  return normalized.sort()
+  if (verdictTagSet.size === 0) return undefined
+
+  const candidates = requestedTags !== undefined
+    ? requestedTags.map(raw => raw.trim().toLowerCase()).filter(tag => verdictTagSet.has(tag))
+    : [...verdictTagSet]
+
+  const unique = [...new Set(candidates)].sort(
+    (left, right) => (ALLOWED_MISCONCEPTION_TAG_INDEX.get(left) ?? Number.MAX_SAFE_INTEGER)
+      - (ALLOWED_MISCONCEPTION_TAG_INDEX.get(right) ?? Number.MAX_SAFE_INTEGER),
+  )
+  return unique.length > 0 ? unique : undefined
 }
 
 /**
@@ -701,6 +731,15 @@ export async function recordKnowledgeObservationInTx(
     input.pinnedEpochsAtAcceptance,
   )
 
+  if (pinned.scanCapExceeded) {
+    return {
+      status: 'excluded',
+      reasonCode: 'reset_epoch_scan_cap_exceeded',
+      observationLinkId: null,
+      targetKey: null,
+      rebuildQueued: false,
+    }
+  }
   if (pinned.acceptedWhilePaused) {
     return {
       status: 'excluded',
@@ -779,6 +818,7 @@ export async function recordKnowledgeObservationInTx(
     || scoringExecution.outcome !== 'validated'
     || scoringExecution.evidenceStatus !== 'available'
     || scoringExecution.invalidatedAt !== undefined
+    || scoringExecution.verdict === undefined
   ) {
     return {
       status: 'excluded',
@@ -858,16 +898,36 @@ export async function recordKnowledgeObservationInTx(
   }
 
   const targetKey = buildConceptTargetKey(mapping.conceptId, mapping.capabilityId)
+  const normalizedComponentKey = input.componentKey.trim().replace(/\s+/gu, ' ')
 
-  // Enforce 1 observation group per `(targetKey, caseId)` and frozen `1/m` component roster
-  // with fail-closed scan overflow protection.
-  const existingCaseLinksRaw = await ctx.db
-    .query('learnConceptObservationLinks')
-    .withIndex('by_userId_and_targetKey_and_caseId', q =>
-      q.eq('userId', userId).eq('targetKey', targetKey).eq('caseId', effectiveCaseId),
-    )
-    .take(MAX_CASE_LINK_CHECK + 1)
-  if (existingCaseLinksRaw.length > MAX_CASE_LINK_CHECK) {
+  // Enforce cross-target component exclusivity (`by_userId_and_submissionId_and_componentKey`)
+  // and canonical assessment `1/m` budget across all targets (`by_userId_and_caseId`) with
+  // fail-closed overflow protection.
+  const [componentLinksRaw, allCaseLinksRaw] = await Promise.all([
+    ctx.db
+      .query('learnConceptObservationLinks')
+      .withIndex('by_userId_and_submissionId_and_componentKey', q =>
+        q.eq('userId', userId).eq('submissionId', submission._id).eq('componentKey', normalizedComponentKey),
+      )
+      .take(MAX_CASE_LINK_CHECK + 1),
+    ctx.db
+      .query('learnConceptObservationLinks')
+      .withIndex('by_userId_and_caseId', q =>
+        q.eq('userId', userId).eq('caseId', effectiveCaseId),
+      )
+      .take(MAX_CASE_LINK_CHECK + 1),
+  ])
+
+  if (componentLinksRaw.length > MAX_CASE_LINK_CHECK) {
+    return {
+      status: 'excluded',
+      reasonCode: 'component_link_scan_cap_exceeded',
+      observationLinkId: null,
+      targetKey: null,
+      rebuildQueued: false,
+    }
+  }
+  if (allCaseLinksRaw.length > MAX_CASE_LINK_CHECK) {
     return {
       status: 'excluded',
       reasonCode: 'case_link_scan_cap_exceeded',
@@ -877,13 +937,33 @@ export async function recordKnowledgeObservationInTx(
     }
   }
 
-  const sameEpochKnowledgeLinks = existingCaseLinksRaw.filter(link =>
+  // Same `(submissionId, componentKey)` cannot be mapped to multiple Knowledge targets in the same epoch.
+  const crossTargetComponentConflict = componentLinksRaw.find(link =>
+    link.useKind === 'knowledge'
+    && link.knowledgeResetEpoch === pinned.knowledgeResetEpoch
+    && link.targetKey !== targetKey
+    && (link.status === 'admitted' || link.status === 'disputed'),
+  )
+  if (crossTargetComponentConflict) {
+    return {
+      status: 'excluded',
+      reasonCode: 'component_mapped_to_other_target',
+      observationLinkId: null,
+      targetKey: null,
+      rebuildQueued: false,
+    }
+  }
+
+  const allSameEpochKnowledgeLinks = allCaseLinksRaw.filter(link =>
     link.useKind === 'knowledge'
     && link.knowledgeResetEpoch === pinned.knowledgeResetEpoch,
   )
 
-  const normalizedComponentKey = input.componentKey.trim().replace(/\s+/gu, ' ')
-  const foreignSubmissionLink = sameEpochKnowledgeLinks.find(link =>
+  const currentKnowledgeResetEpoch = existingState?.knowledgeResetEpoch ?? 0
+
+  // Per-target `(targetKey, caseId)` uniqueness and same-target component dedup/withdrawal guard.
+  const sameTargetLinks = allSameEpochKnowledgeLinks.filter(link => link.targetKey === targetKey)
+  const foreignSubmissionLink = sameTargetLinks.find(link =>
     link.submissionId !== submission._id
     && (link.status === 'admitted' || link.status === 'disputed'),
   )
@@ -897,12 +977,9 @@ export async function recordKnowledgeObservationInTx(
     }
   }
 
-  const currentKnowledgeResetEpoch = existingState?.knowledgeResetEpoch ?? 0
-  // Inspect all same-epoch links for this canonical submission (including withdrawn/disputed)
-  // so withdrawn `1/m` roster slots can never be refilled.
-  const sameSubmissionLinks = sameEpochKnowledgeLinks.filter(link => link.submissionId === submission._id)
-  if (sameSubmissionLinks.length > 0) {
-    const existingAdmittedComponent = sameSubmissionLinks.find(link =>
+  const sameTargetSameSubLinks = sameTargetLinks.filter(link => link.submissionId === submission._id)
+  if (sameTargetSameSubLinks.length > 0) {
+    const existingAdmittedComponent = sameTargetSameSubLinks.find(link =>
       link.componentKey === normalizedComponentKey && link.status === 'admitted',
     )
     if (existingAdmittedComponent) {
@@ -916,7 +993,7 @@ export async function recordKnowledgeObservationInTx(
         rebuildQueued: false,
       }
     }
-    const existingNonAdmittedComponent = sameSubmissionLinks.find(link =>
+    const existingNonAdmittedComponent = sameTargetSameSubLinks.find(link =>
       link.componentKey === normalizedComponentKey && link.status !== 'admitted',
     )
     if (existingNonAdmittedComponent) {
@@ -928,14 +1005,23 @@ export async function recordKnowledgeObservationInTx(
         rebuildQueued: false,
       }
     }
-    const frozenRoster = sameSubmissionLinks[0]!.componentRosterSize
+  }
+
+  // Canonical assessment `1/m` budget across ALL targets for `submission._id` (including withdrawn/disputed slots).
+  const allTargetsSameSubLinks = allSameEpochKnowledgeLinks.filter(link => link.submissionId === submission._id)
+  if (allTargetsSameSubLinks.length > 0) {
+    const frozenRoster = allTargetsSameSubLinks[0]!.componentRosterSize
     if (input.componentRosterSize !== frozenRoster) {
-      throw new LearnInputValidationError(
-        `Frozen componentRosterSize mismatch for canonical assessment: expected ${frozenRoster}, received ${input.componentRosterSize}`,
-      )
+      return {
+        status: 'excluded',
+        reasonCode: 'component_roster_mismatch',
+        observationLinkId: null,
+        targetKey: null,
+        rebuildQueued: false,
+      }
     }
-    const occupiedComponentKeys = new Set(sameSubmissionLinks.map(link => link.componentKey))
-    if (occupiedComponentKeys.size >= frozenRoster) {
+    const occupiedComponentKeys = new Set(allTargetsSameSubLinks.map(link => link.componentKey))
+    if (!occupiedComponentKeys.has(normalizedComponentKey) && occupiedComponentKeys.size >= frozenRoster) {
       return {
         status: 'excluded',
         reasonCode: 'component_roster_exhausted',
@@ -946,7 +1032,10 @@ export async function recordKnowledgeObservationInTx(
     }
   }
 
-  const sanitizedTags = sanitizeMisconceptionTags(input.misconceptionTags)
+  const sanitizedTags = resolveVerifiedScorerMisconceptionTags(
+    scoringExecution.verdict,
+    input.misconceptionTags,
+  )
 
   // Multi-component assessments (`m > 1`) must supply target-specific confidence rather than submission-level fallback.
   const effectiveConfidenceRating = input.confidenceRating !== undefined
@@ -1169,6 +1258,15 @@ export async function recordSupportObservationInTx(
     input.pinnedEpochsAtAcceptance,
   )
 
+  if (pinned.scanCapExceeded) {
+    return {
+      status: 'excluded',
+      reasonCode: 'reset_epoch_scan_cap_exceeded',
+      observationLinkId: null,
+      targetKey: null,
+      rebuildQueued: false,
+    }
+  }
   if (pinned.acceptedWhilePaused) {
     return {
       status: 'excluded',
@@ -1217,13 +1315,15 @@ export async function recordSupportObservationInTx(
     )
   }
 
-  const sanitizedTags = sanitizeMisconceptionTags(input.misconceptionTags)
+  // Derive substantive help authoritatively from canonical `submission.assistanceSnapshot`.
+  // Caller `input.usedSubstantiveHelp: false` can never override canonical `'assisted'` or `'unknown'`.
   const verifiedAssistance = deriveVerifiedAssistance(submission)
-  const usedSubstantiveHelp: boolean | 'unknown' = input.usedSubstantiveHelp !== undefined
-    ? input.usedSubstantiveHelp
-    : verifiedAssistance === 'unknown'
-      ? 'unknown'
-      : !verifiedAssistance
+  const canonicalHelp: boolean | 'unknown' = verifiedAssistance === 'unknown' ? 'unknown' : !verifiedAssistance
+  const usedSubstantiveHelp: boolean | 'unknown' = canonicalHelp === true
+    ? true
+    : canonicalHelp === 'unknown'
+      ? (input.usedSubstantiveHelp === true ? true : 'unknown')
+      : (input.usedSubstantiveHelp === true ? true : false)
 
   // Multi-component assessments (`m > 1`) omit submission-level confidence fallback.
   const effectiveConfidenceRating = input.confidenceRating !== undefined
@@ -1232,12 +1332,12 @@ export async function recordSupportObservationInTx(
       ? submission.confidence
       : undefined
 
-  // Validate scoringExecution & submission validity whenever score-derived fields are supplied.
+  // Validate scoringExecution, canonical verdict, & submission validity whenever score-derived fields are supplied.
   let effectivePassed = input.passed
-  let effectiveMisconceptionTags = sanitizedTags
+  let effectiveMisconceptionTags: string[] | undefined
   let effectiveScoringExecutionId = input.scoringExecutionId
 
-  const hasScoreDerivedFields = input.passed !== undefined || (sanitizedTags?.length ?? 0) > 0
+  const hasScoreDerivedFields = input.passed !== undefined || (input.misconceptionTags?.length ?? 0) > 0
   if (hasScoreDerivedFields || input.scoringExecutionId !== undefined) {
     let scoringExecution: Doc<'learnScoringExecutions'> | null
     if (input.scoringExecutionId) {
@@ -1260,10 +1360,30 @@ export async function recordSupportObservationInTx(
       && scoringExecution.outcome === 'validated'
       && scoringExecution.evidenceStatus === 'available'
       && scoringExecution.invalidatedAt === undefined
+      && scoringExecution.verdict !== undefined
       && submission.validitySnapshot.status === 'valid'
 
     if (scoreVerified) {
       effectiveScoringExecutionId = scoringExecution._id
+      effectiveMisconceptionTags = resolveVerifiedScorerMisconceptionTags(
+        scoringExecution.verdict!,
+        input.misconceptionTags,
+      )
+      if (
+        hasScoreDerivedFields
+        && effectivePassed === undefined
+        && effectiveMisconceptionTags === undefined
+        && usedSubstantiveHelp === 'unknown'
+        && effectiveConfidenceRating === undefined
+      ) {
+        return {
+          status: 'excluded',
+          reasonCode: 'unverified_support_score_excluded',
+          observationLinkId: null,
+          targetKey: null,
+          rebuildQueued: false,
+        }
+      }
     } else {
       effectiveScoringExecutionId = undefined
       if (hasScoreDerivedFields) {

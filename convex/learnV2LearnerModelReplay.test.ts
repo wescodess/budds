@@ -309,12 +309,15 @@ async function createAssessmentSubmissionInTx(
     caseSeed?: string
     acceptedAt: number
     assisted?: boolean
+    assistanceState?: 'unassisted' | 'assisted' | 'unknown'
     priorExposure?: 'prospectively_unexposed' | 'known' | 'unknown'
     confidence?: number
     scoringOutcome?: 'validated' | 'reconciliation_required'
     masteryEligible?: boolean
     measurementEligible?: boolean
     exclusionReasons?: string[]
+    verdictMisconceptionTags?: readonly string[]
+    omitVerdict?: boolean
   },
 ): Promise<{
   caseId: Id<'learnAssessmentCases'>
@@ -334,7 +337,8 @@ async function createAssessmentSubmissionInTx(
     reservedAt: options.acceptedAt,
   })
 
-  const assisted = options.assisted === true
+  const assistanceState = options.assistanceState ?? (options.assisted === true ? 'assisted' : 'unassisted')
+  const assisted = assistanceState === 'assisted'
   const assessmentPins = {
     kind: 'measurement' as const,
     itemPins: {
@@ -360,17 +364,17 @@ async function createAssessmentSubmissionInTx(
     ...(options.confidence !== undefined ? { confidence: options.confidence } : {}),
     assistanceSnapshot: {
       ...m.assistanceSnapshot,
-      state: assisted ? 'assisted' : 'unassisted',
+      state: assistanceState,
       substantiveHintUsedAt: assisted ? options.acceptedAt - 500 : null,
       answerRevealedAt: null,
-      outsideHelp: 'not_reported',
+      outsideHelp: assistanceState === 'unknown' ? 'unknown' : 'not_reported',
       priorExposure: options.priorExposure ?? 'prospectively_unexposed',
     },
     validitySnapshot: {
       ...m.validitySnapshot,
       status: 'valid',
       measurementEligible: options.measurementEligible ?? true,
-      masteryEligible: options.masteryEligible ?? !assisted,
+      masteryEligible: options.masteryEligible ?? (assistanceState === 'unassisted'),
       exclusionReasons: options.exclusionReasons ?? (assisted ? ['assisted'] : []),
     },
     currentEligibility: assisted ? 'excluded' : 'eligible',
@@ -388,6 +392,7 @@ async function createAssessmentSubmissionInTx(
     idempotencyKey: `job-${seed}-${options.acceptedAt}`,
   })
 
+  const outcome = options.scoringOutcome ?? 'validated'
   const scoringExecutionId = await ctx.db.insert('learnScoringExecutions', {
     ...m.base,
     learningVoidId: fixture.learningVoidId,
@@ -425,7 +430,18 @@ async function createAssessmentSubmissionInTx(
       observationVersion: 'observation.v1',
       observedAt: options.acceptedAt + 100,
     },
-    outcome: options.scoringOutcome ?? 'validated',
+    outcome,
+    ...(outcome === 'validated' && !options.omitVerdict
+      ? {
+          verdict: {
+            criterionResults: [{ key: 'c1', awarded: true }],
+            misconceptionTags: [...(options.verdictMisconceptionTags ?? [])],
+            scorePercent: 100,
+            verdictDigest: DIGEST_A,
+            responseDigest: DIGEST_B,
+          },
+        }
+      : {}),
     usage: null,
     integrityResult: 'verified',
   })
@@ -1297,9 +1313,9 @@ describe('Learner Model Engine & Replay (Phase E Ticket E9)', () => {
     await fixture.t.run(async (ctx) => {
       const mctx = ctx as MutationCtx
       const supportCases = [
-        { acceptedAt: NOW - 5 * DAY, assisted: true, passed: false, confidence: 5, tags: ['sign-error', 'unit-mismatch'] },
-        { acceptedAt: NOW - 4 * DAY, assisted: true, passed: false, confidence: 5, tags: ['sign-error', 'frame-error'] },
-        { acceptedAt: NOW - 3 * DAY, assisted: false, passed: false, confidence: 5, tags: ['unit-mismatch'] },
+        { acceptedAt: NOW - 5 * DAY, assisted: true, passed: false, confidence: 5, tags: ['calculation_or_unit_error', 'unsupported_claim'] },
+        { acceptedAt: NOW - 4 * DAY, assisted: true, passed: false, confidence: 5, tags: ['calculation_or_unit_error', 'missing_required_step'] },
+        { acceptedAt: NOW - 3 * DAY, assisted: false, passed: false, confidence: 5, tags: ['unsupported_claim', 'missing_required_step'] },
         { acceptedAt: NOW - 2 * DAY, assisted: false, passed: false, confidence: 5, tags: [] },
         { acceptedAt: NOW - 1 * DAY, assisted: false, passed: true, confidence: 4, tags: [] },
       ] as const
@@ -1310,6 +1326,7 @@ describe('Learner Model Engine & Replay (Phase E Ticket E9)', () => {
           acceptedAt: entry.acceptedAt,
           assisted: entry.assisted,
           confidence: entry.confidence,
+          verdictMisconceptionTags: entry.tags,
           caseSeed: `s${i}`,
         })
         const rec = await recordSupportObservationInTx(mctx, fixture.userId, {
@@ -1342,7 +1359,8 @@ describe('Learner Model Engine & Replay (Phase E Ticket E9)', () => {
 
       // Support reflects exact Laplace rates (error: (1+4)/(2+5)=5/7=0.714286 actionable),
       // unassisted-only confidence calibration (3 unassisted pairs only, excluding the 2 assisted responses!),
-      // and catalogue-ordered equal-frequency misconceptions ('sign-error' < 'unit-mismatch').
+      // and ADAPTIVE_MISCONCEPTION_TAGS catalogue ordering (missing_required_step [0], unsupported_claim [1]
+      // beat calculation_or_unit_error [6] despite alphabetical order!).
       expect(pub.support.availability).toBe('ready')
       expect(pub.support.observationCount).toBe(5)
       expect(pub.support.helpObservationCount).toBe(5)
@@ -1352,7 +1370,7 @@ describe('Learner Model Engine & Replay (Phase E Ticket E9)', () => {
       expect(pub.support.errorSignalActionable).toBe(true)
       expect(pub.support.confidencePairCount).toBe(3)
       expect(pub.support.confidenceMeanError).toBe(0.583333)
-      expect(pub.support.recurringMisconceptionTags).toEqual(['sign-error', 'unit-mismatch'])
+      expect(pub.support.recurringMisconceptionTags).toEqual(['missing_required_step', 'unsupported_claim'])
       expect(pub.support.actionableReasonCodes).toEqual(['high_error_rate', 'recurring_misconception'])
 
       // Regression (#7): Support-only projection persists 30-day expiry in nextAgeTransitionAtUtcMs
@@ -1637,10 +1655,11 @@ describe('Learner Model Engine & Replay (Phase E Ticket E9)', () => {
         expect(storedLink?.misconceptionTags).toBeUndefined()
       }
 
-      // When no non-score signal remains and score is unverified, Support excludes completely.
+      // When no non-score signal remains (canonical assistance unknown, no confidence) and score is unverified, Support excludes completely.
       const unscoredOnlyScore = await createAssessmentSubmissionInTx(mctx, fixture, {
         acceptedAt: NOW - 2 * DAY,
         caseSeed: 'unscored-sup-only',
+        assistanceState: 'unknown',
       })
       await ctx.db.delete(unscoredOnlyScore.scoringExecutionId)
       const excludedSupport = await recordSupportObservationInTx(mctx, fixture.userId, {
@@ -1937,6 +1956,583 @@ describe('Learner Model Engine & Replay (Phase E Ticket E9)', () => {
         expect(storedLink?.confidenceRating).toBe(4)
         expect(storedLink?.scoringExecutionId).toBeUndefined()
       }
+    })
+  })
+
+  test('14. enforces cross-target component exclusivity and canonical assessment 1/m roster budget across targets (Stage B #1)', async () => {
+    const fixture = await seedFixture()
+
+    await fixture.t.run(async (ctx) => {
+      const mctx = ctx as MutationCtx
+
+      // Create a second approved exact target (`targetB`) on a second capability.
+      const capB = await ensureCapabilityContractInTx(mctx, fixture.userId, {
+        conceptId: fixture.conceptId,
+        contract: {
+          operation: 'Compute impulse vector during collision',
+          depth: 'working',
+          transferDemand: 'near',
+          permittedSupport: 'unassisted',
+          criterionKeys: ['c1', 'c2'],
+        },
+        learningVoidId: fixture.learningVoidId,
+        now: NOW,
+      })
+      const propB = await proposeConceptMappingInTx(mctx, fixture.userId, {
+        subjectKind: 'blueprint_objective',
+        subjectKey: `objective:${fixture.objectiveId}`,
+        subjectRevision: 1,
+        subjectDigest: DIGEST_A,
+        learningVoidId: fixture.learningVoidId,
+        blueprintRevisionId: fixture.blueprintRevisionId,
+        objectiveId: fixture.objectiveId,
+        conceptId: fixture.conceptId,
+        capabilityId: capB.capabilityId,
+        relation: 'exact',
+        coveredCriterionKeys: ['c1', 'c2'],
+        modelSuggestion: {
+          modelVersion: 'model.v1',
+          policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+          inputDigest: DIGEST_A,
+          definitionDigest: (await ctx.db.get(fixture.conceptId))!.definitionDigest,
+          demandDigest: capB.demandDigest,
+          confidence: 0.91,
+        },
+        idempotencyKey: 'propose-target-b',
+        now: NOW,
+      })
+      await approveConceptMappingInTx(mctx, fixture.userId, {
+        mode: 'existing',
+        mappingId: propB.mappingId,
+        expectedMappingRevision: propB.mappingRevision,
+        equivalenceBasis: 'Verified second target capability.',
+        idempotencyKey: 'approve-target-b',
+        now: NOW,
+      })
+
+      const sub1 = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 2 * DAY,
+        caseSeed: 'cross-target-1',
+      })
+
+      // (a) Link `(sub1, c1)` to targetA (`roster=2`).
+      const linkA = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: sub1.submissionId,
+        scoringExecutionId: sub1.scoringExecutionId,
+        caseId: sub1.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(linkA.status).toBe('admitted')
+
+      // Mapping the SAME `(sub1, c1)` to targetB MUST be excluded!
+      const duplicateComponentOtherTarget = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: propB.mappingId,
+        submissionId: sub1.submissionId,
+        scoringExecutionId: sub1.scoringExecutionId,
+        caseId: sub1.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(duplicateComponentOtherTarget.status).toBe('excluded')
+      expect(duplicateComponentOtherTarget.reasonCode).toBe('component_mapped_to_other_target')
+
+      // (b) Linking `c2` to targetB with a mismatched roster (`roster=1` instead of frozen `roster=2`) MUST be excluded!
+      const mismatchedRosterOtherTarget = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: propB.mappingId,
+        submissionId: sub1.submissionId,
+        scoringExecutionId: sub1.scoringExecutionId,
+        caseId: sub1.caseId,
+        componentKey: 'c2',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(mismatchedRosterOtherTarget.status).toBe('excluded')
+      expect(mismatchedRosterOtherTarget.reasonCode).toBe('component_roster_mismatch')
+
+      // Linking `c2` to targetB with matching frozen `roster=2` succeeds (total across targets = 2/2 = 1 evidence unit).
+      const validCrossTargetC2 = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: propB.mappingId,
+        submissionId: sub1.submissionId,
+        scoringExecutionId: sub1.scoringExecutionId,
+        caseId: sub1.caseId,
+        componentKey: 'c2',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(validCrossTargetC2.status).toBe('admitted')
+
+      // Adding a 3rd component `c3` on targetB exceeds frozen `roster=2` across targets -> excluded!
+      const exhaustedCrossTarget = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: propB.mappingId,
+        submissionId: sub1.submissionId,
+        scoringExecutionId: sub1.scoringExecutionId,
+        caseId: sub1.caseId,
+        componentKey: 'c3',
+        componentRosterSize: 2,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(exhaustedCrossTarget.status).toBe('excluded')
+      expect(exhaustedCrossTarget.reasonCode).toBe('component_roster_exhausted')
+    })
+  })
+
+  test('15. keeps healthy >64-link Support and >256-link Knowledge replays ready while failing closed on boundary ties or crowded-out scans (Stage B #2)', async () => {
+    const fixture = await seedFixture()
+
+    await fixture.t.run(async (ctx) => {
+      const mctx = ctx as MutationCtx
+      await ensureLearnerModelStateInTx(mctx, fixture.userId, { now: NOW })
+      const concept = (await ctx.db.get(fixture.conceptId))!
+      const capability = (await ctx.db.get(fixture.capabilityId))!
+      const mapping = (await ctx.db.get(fixture.mappingId))!
+
+      // (a) Seed 33 normal 8-component assessments in [0, 30)d (264 > 256 Knowledge links & > 64 Support links)
+      // with distinct timestamps so top 32 Knowledge groups (256 rows) & top 8 Support submissions (64 rows)
+      // are strictly newer than their respective overflow sentinels.
+      for (let g = 0; g < 33; g++) {
+        const acceptedAt = NOW - (g + 1) * 3_600_000 // 1h apart, all within 33h (< 30d)
+        const sub = await createAssessmentSubmissionInTx(mctx, fixture, {
+          acceptedAt,
+          caseSeed: `dense-${g}`,
+        })
+        for (let c = 0; c < 8; c++) {
+          await ctx.db.insert('learnConceptObservationLinks', {
+            userId: fixture.userId,
+            policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+            targetKey: fixture.targetKey,
+            conceptId: concept._id,
+            conceptRevision: concept.currentRevision,
+            capabilityId: capability._id,
+            capabilityDemandDigest: capability.demandDigest,
+            mappingId: mapping._id,
+            mappingRevision: mapping.mappingRevision,
+            mappingEpoch: mapping.mappingEpoch,
+            useKind: 'knowledge',
+            status: 'admitted',
+            learningVoidId: fixture.learningVoidId,
+            blueprintRevisionId: fixture.blueprintRevisionId,
+            objectiveId: fixture.objectiveId,
+            submissionId: sub.submissionId,
+            scoringExecutionId: sub.scoringExecutionId,
+            caseId: sub.caseId,
+            componentKey: `c${c + 1}`,
+            componentRosterSize: 8,
+            passed: true,
+            usedSubstantiveHelp: false,
+            heldOutMeasurement: false,
+            knowledgeResetEpoch: 0,
+            supportResetEpoch: 0,
+            acceptedAt,
+            availableAt: acceptedAt,
+            createdAt: acceptedAt,
+          })
+        }
+      }
+
+      const healthyRebuild = await rebuildLearnerModelProjectionInTx(mctx, fixture.userId, {
+        conceptId: fixture.conceptId,
+        capabilityId: fixture.capabilityId,
+        asOfUtcMs: NOW,
+        now: NOW,
+      })
+      expect(healthyRebuild.status).toBe('published')
+      if (healthyRebuild.status !== 'published') return
+      expect(healthyRebuild.knowledge.uncertainty).toBe('ready')
+      expect(healthyRebuild.knowledge.groupCount).toBe(32)
+      expect(healthyRebuild.support.availability).toBe('ready')
+      expect(healthyRebuild.support.observationCount).toBe(8)
+
+      // (b) Now add a held-out link at NOW - 1_000 (crowding the newest rows so assessment #32 splits across row 256/257
+      // AND assessment #8 splits across row 64/65 -> boundary timestamp equals sentinel!).
+      const crowdSub = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 1_000,
+        caseSeed: 'crowd-held-out',
+      })
+      await ctx.db.insert('learnConceptObservationLinks', {
+        userId: fixture.userId,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        targetKey: fixture.targetKey,
+        conceptId: concept._id,
+        conceptRevision: concept.currentRevision,
+        capabilityId: capability._id,
+        capabilityDemandDigest: capability.demandDigest,
+        mappingId: mapping._id,
+        mappingRevision: mapping.mappingRevision,
+        mappingEpoch: mapping.mappingEpoch,
+        useKind: 'knowledge',
+        status: 'admitted',
+        learningVoidId: fixture.learningVoidId,
+        blueprintRevisionId: fixture.blueprintRevisionId,
+        objectiveId: fixture.objectiveId,
+        submissionId: crowdSub.submissionId,
+        scoringExecutionId: crowdSub.scoringExecutionId,
+        caseId: crowdSub.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: true,
+        usedSubstantiveHelp: false,
+        heldOutMeasurement: true,
+        knowledgeResetEpoch: 0,
+        supportResetEpoch: 0,
+        acceptedAt: NOW - 1_000,
+        availableAt: NOW - 1_000,
+        createdAt: NOW - 1_000,
+      })
+
+      const crowdedRebuild = await rebuildLearnerModelProjectionInTx(mctx, fixture.userId, {
+        conceptId: fixture.conceptId,
+        capabilityId: fixture.capabilityId,
+        asOfUtcMs: NOW,
+        now: NOW,
+      })
+      expect(crowdedRebuild.status).toBe('published')
+      if (crowdedRebuild.status !== 'published') return
+      expect(crowdedRebuild.knowledge.uncertainty).toBe('unavailable')
+      expect(crowdedRebuild.knowledge.reasonCode).toBe('replay_scan_cap_exceeded')
+      expect(crowdedRebuild.support.availability).toBe('unavailable')
+    })
+  })
+
+  test('16. handles Void-deleted disputed links, excludes pre-reset/held-out submission disputes, catches submission-keyed disputes without targetKey, and sets dispute expiry transition (Stage B #3 & #7)', async () => {
+    const fixture = await seedFixture()
+
+    await fixture.t.run(async (ctx) => {
+      const mctx = ctx as MutationCtx
+      const sub1 = await createAssessmentSubmissionInTx(mctx, fixture, { acceptedAt: NOW - 3 * DAY, caseSeed: 'd1' })
+      const sub2 = await createAssessmentSubmissionInTx(mctx, fixture, { acceptedAt: NOW - 2 * DAY, caseSeed: 'd2' })
+      const sub3 = await createAssessmentSubmissionInTx(mctx, fixture, { acceptedAt: NOW - 1 * DAY, caseSeed: 'd3' })
+
+      const r1 = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: sub1.submissionId,
+        scoringExecutionId: sub1.scoringExecutionId,
+        caseId: sub1.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      const r2 = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: sub2.submissionId,
+        scoringExecutionId: sub2.scoringExecutionId,
+        caseId: sub2.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      const r3HeldOut = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: sub3.submissionId,
+        scoringExecutionId: sub3.scoringExecutionId,
+        caseId: sub3.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: false,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: true,
+        availableAtUtcMs: NOW,
+        now: NOW,
+      })
+      expect(r1.status).toBe('admitted')
+      expect(r2.status).toBe('admitted')
+      expect(r3HeldOut.status).toBe('admitted')
+
+      const state = (await mctx.db
+        .query('learnLearnerModelState')
+        .withIndex('by_userId', q => q.eq('userId', fixture.userId))
+        .first())!
+
+      // (a) Void-deleted disputed link MUST NOT permanently brick the target!
+      const deletedLinkSub = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 4 * DAY,
+        caseSeed: 'd-void-del',
+      })
+      const deletedLinkRes = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: deletedLinkSub.submissionId,
+        scoringExecutionId: deletedLinkSub.scoringExecutionId,
+        caseId: deletedLinkSub.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: false,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(deletedLinkRes.status).toBe('admitted')
+      const deletedLinkId = deletedLinkRes.status === 'admitted' ? deletedLinkRes.observationLinkId : null
+      await ctx.db.insert('learnLearnerModelEvents', {
+        userId: fixture.userId,
+        policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+        sequence: state.lastEventSequence + 1,
+        eventKind: 'evidence_disputed',
+        actor: 'owner',
+        reasonCode: 'void_deleted_link_dispute',
+        targetKey: fixture.targetKey,
+        disputeLayer: 'both',
+        disputeStatus: 'open',
+        disputedSubmissionId: deletedLinkSub.submissionId,
+        disputedObservationLinkId: deletedLinkId!,
+        createdAt: NOW,
+      })
+      // Simulate Void deletion removing the observation link.
+      await ctx.db.delete(deletedLinkId!)
+
+      // (b) Submission-only open dispute on a held-out submission MUST NOT leak into live_teaching!
+      await ctx.db.insert('learnLearnerModelEvents', {
+        userId: fixture.userId,
+        policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+        sequence: state.lastEventSequence + 2,
+        eventKind: 'evidence_disputed',
+        actor: 'owner',
+        reasonCode: 'held_out_submission_dispute',
+        targetKey: fixture.targetKey,
+        disputeLayer: 'both',
+        disputeStatus: 'open',
+        disputedSubmissionId: sub3.submissionId,
+        createdAt: NOW,
+      })
+
+      // Neither the Void-deleted link nor the held-out submission dispute withholds live_teaching -> still 'ready'!
+      const unbricked = await rebuildLearnerModelProjectionInTx(mctx, fixture.userId, {
+        conceptId: fixture.conceptId,
+        capabilityId: fixture.capabilityId,
+        asOfUtcMs: NOW,
+        now: NOW,
+      })
+      expect(unbricked.status).toBe('published')
+      if (unbricked.status !== 'published') return
+      expect(unbricked.knowledge.uncertainty).toBe('ready')
+      expect(unbricked.openDisputeCount).toBe(0)
+
+      // (c) Open dispute filed against `disputedSubmissionId` WITHOUT `targetKey` MUST withhold this target
+      // AND persist dispute expiry (`acceptedAt + 30d` for Support / `+ 90d` for Knowledge) in `nextAgeTransitionAtUtcMs`!
+      await ctx.db.insert('learnLearnerModelEvents', {
+        userId: fixture.userId,
+        policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+        sequence: state.lastEventSequence + 3,
+        eventKind: 'evidence_disputed',
+        actor: 'owner',
+        reasonCode: 'submission_keyed_dispute_no_target',
+        disputeLayer: 'knowledge',
+        disputeStatus: 'open',
+        disputedSubmissionId: sub2.submissionId,
+        createdAt: NOW,
+      })
+
+      const withheld = await rebuildLearnerModelProjectionInTx(mctx, fixture.userId, {
+        conceptId: fixture.conceptId,
+        capabilityId: fixture.capabilityId,
+        asOfUtcMs: NOW,
+        now: NOW,
+      })
+      expect(withheld.status).toBe('published')
+      if (withheld.status !== 'published') return
+      expect(withheld.knowledge.uncertainty).toBe('unavailable')
+      expect(withheld.knowledge.reasonCode).toBe('open_dispute')
+      expect(withheld.knowledge.nextAgeTransitionAtUtcMs).toBe((NOW - 2 * DAY) + 90 * DAY)
+      expect(withheld.openDisputeCount).toBe(1)
+
+      // Once the disputed observation ages past 90d, `readFencedLearnerModelProjectionInTx` flags `age_transition_elapsed`!
+      const afterDisputeExpiry = await readFencedLearnerModelProjectionInTx(mctx, fixture.userId, {
+        targetKey: fixture.targetKey,
+        now: (NOW - 2 * DAY) + 90 * DAY,
+      })
+      expect(afterDisputeExpiry.status).toBe('unavailable')
+      expect(afterDisputeExpiry.reasonCode).toBe('age_transition_elapsed')
+    })
+  })
+
+  test('17. requires canonical verdict & ADAPTIVE_MISCONCEPTION_TAGS, locks authoritative usedSubstantiveHelp, and fails closed on reset scan overflow (Stage B #4, #5, #6)', async () => {
+    const fixture = await seedFixture()
+
+    await fixture.t.run(async (ctx) => {
+      const mctx = ctx as MutationCtx
+
+      // Stage B #4a: Missing `verdict` on validated scoringExecution is rejected by Knowledge ingestion.
+      const noVerdictSub = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 4 * DAY,
+        caseSeed: 'no-verdict',
+        omitVerdict: true,
+      })
+      const rejectedNoVerdict = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: noVerdictSub.submissionId,
+        scoringExecutionId: noVerdictSub.scoringExecutionId,
+        caseId: noVerdictSub.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(rejectedNoVerdict.status).toBe('excluded')
+      expect(rejectedNoVerdict.reasonCode).toBe('pending_score_excluded')
+
+      // Stage B #4b: Arbitrary or unverified caller misconceptionTags are stripped; ONLY tags present in
+      // BOTH `ADAPTIVE_MISCONCEPTION_TAGS` AND `scoringExecution.verdict.misconceptionTags` are persisted!
+      const verifiedTagSub = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 3 * DAY,
+        caseSeed: 'verified-tags',
+        verdictMisconceptionTags: ['missing_required_step'],
+      })
+      const admittedWithStrippedTags = await recordSupportObservationInTx(mctx, fixture.userId, {
+        mappingId: fixture.mappingId,
+        submissionId: verifiedTagSub.submissionId,
+        scoringExecutionId: verifiedTagSub.scoringExecutionId,
+        caseId: verifiedTagSub.caseId,
+        componentKey: 'c1',
+        passed: false,
+        misconceptionTags: ['missing_required_step', 'unsupported_claim', 'arbitrary-fake-tag'],
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(admittedWithStrippedTags.status).toBe('admitted')
+      if (admittedWithStrippedTags.status === 'admitted') {
+        const stored = await ctx.db.get(admittedWithStrippedTags.observationLinkId)
+        expect(stored?.misconceptionTags).toEqual(['missing_required_step'])
+      }
+
+      // Stage B #5: Caller `usedSubstantiveHelp: false` CANNOT override canonical `'assisted'` or `'unknown'`!
+      const assistedSub = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 2 * DAY,
+        caseSeed: 'auth-help-assisted',
+        assistanceState: 'assisted',
+      })
+      const assistedRec = await recordSupportObservationInTx(mctx, fixture.userId, {
+        mappingId: fixture.mappingId,
+        submissionId: assistedSub.submissionId,
+        caseId: assistedSub.caseId,
+        componentKey: 'c1',
+        usedSubstantiveHelp: false,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(assistedRec.status).toBe('admitted')
+      if (assistedRec.status === 'admitted') {
+        const stored = await ctx.db.get(assistedRec.observationLinkId)
+        expect(stored?.usedSubstantiveHelp).toBe(true)
+      }
+
+      const unknownHelpSub = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 1 * DAY,
+        caseSeed: 'auth-help-unknown',
+        assistanceState: 'unknown',
+      })
+      const unknownHelpRec = await recordSupportObservationInTx(mctx, fixture.userId, {
+        mappingId: fixture.mappingId,
+        submissionId: unknownHelpSub.submissionId,
+        caseId: unknownHelpSub.caseId,
+        componentKey: 'c1',
+        usedSubstantiveHelp: false,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(unknownHelpRec.status).toBe('admitted')
+      if (unknownHelpRec.status === 'admitted') {
+        const stored = await ctx.db.get(unknownHelpRec.observationLinkId)
+        expect(stored?.usedSubstantiveHelp).toBe('unknown')
+      }
+
+      // Stage B #6: > 64 reset events after `acceptedAt` without `explicitPin` fails closed (`reset_epoch_scan_cap_exceeded`).
+      const state = (await mctx.db
+        .query('learnLearnerModelState')
+        .withIndex('by_userId', q => q.eq('userId', fixture.userId))
+        .first())!
+      for (let i = 0; i < 65; i++) {
+        await ctx.db.insert('learnLearnerModelEvents', {
+          userId: fixture.userId,
+          policyVersion: LEARN_V2_LEARNER_MODEL_VERSION,
+          sequence: state.lastEventSequence + 1 + i,
+          eventKind: 'knowledge_reset',
+          actor: 'owner',
+          reasonCode: `reset_${i}`,
+          createdAt: NOW + 1_000 + i,
+        })
+      }
+      await ctx.db.patch(state._id, {
+        knowledgeResetEpoch: 65,
+        lastEventSequence: state.lastEventSequence + 65,
+        updatedAt: NOW + 2_000,
+      })
+
+      const oldSub = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW,
+        caseSeed: 'reset-overflow',
+      })
+      const resetOverflowResult = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: oldSub.submissionId,
+        scoringExecutionId: oldSub.scoringExecutionId,
+        caseId: oldSub.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW + 3_000,
+      })
+      expect(resetOverflowResult.status).toBe('excluded')
+      expect(resetOverflowResult.reasonCode).toBe('reset_epoch_scan_cap_exceeded')
     })
   })
 })

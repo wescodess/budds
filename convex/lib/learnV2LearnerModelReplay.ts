@@ -420,13 +420,10 @@ async function loadBoundedReplayInputsInTx(
       .take(1),
   ])
 
-  const inWindowKnowledgeOverflow = inWindowKnowledgeLinksRaw.length > KNOWLEDGE_REPLAY_LINK_CAP
   const historicalKnowledgeOverflow = historicalKnowledgeLinksRaw.length > HISTORICAL_KNOWLEDGE_LOOKUP_CAP
-  const inWindowSupportOnlyOverflow = inWindowSupportOnlyLinksRaw.length > SUPPORT_REPLAY_LINK_CAP
-  const inWindowKnowledgeForSupportOverflow = inWindowKnowledgeForSupportLinksRaw.length > SUPPORT_REPLAY_LINK_CAP
   const disputedKnowledgeOverflow = disputedKnowledgeLinksRaw.length > DISPUTED_LINK_SCAN_CAP
   const disputedSupportOnlyOverflow = disputedSupportOnlyLinksRaw.length > DISPUTED_LINK_SCAN_CAP
-  const openDisputeEventsOverflow = openTargetDisputeEventsRaw.length > DISPUTE_EVENT_SCAN_CAP
+  let openDisputeEventsOverflow = openTargetDisputeEventsRaw.length > DISPUTE_EVENT_SCAN_CAP
 
   const inWindowKnowledgeLinks = inWindowKnowledgeLinksRaw.slice(0, KNOWLEDGE_REPLAY_LINK_CAP)
   const historicalKnowledgeLinks = historicalKnowledgeLinksRaw.slice(0, HISTORICAL_KNOWLEDGE_LOOKUP_CAP)
@@ -436,18 +433,167 @@ async function loadBoundedReplayInputsInTx(
   const disputedSupportOnlyLinks = disputedSupportOnlyLinksRaw.slice(0, DISPUTED_LINK_SCAN_CAP)
   const openTargetDisputeEvents = openTargetDisputeEventsRaw.slice(0, DISPUTE_EVENT_SCAN_CAP)
 
-  // Determine open disputes touching Knowledge and/or Support without strengthening remaining evidence.
+  // Boundary-aware completeness check for Knowledge in-window overflow:
+  // Only fails closed if `< 32` eligible canonical groups were found OR the 32nd
+  // group's acceptedAt is `<=` the 257th overflow sentinel's acceptedAt.
+  const eligibleKnowledgeGroupAcceptedAt = new Map<string, { acceptedAt: number, submissionId: Id<'learnResponses'> }>()
+  for (const link of inWindowKnowledgeLinks) {
+    if (reenabledFloorUtcMs !== undefined && link.acceptedAt < reenabledFloorUtcMs) continue
+    if (link.knowledgeResetEpoch !== state.knowledgeResetEpoch) continue
+    if (typeof link.passed !== 'boolean') continue
+    if (!linkVisibleInView(link, view, asOfUtcMs)) continue
+    const groupKey = link.caseId ? `case:${link.caseId}` : `submission:${link.submissionId}`
+    const existing = eligibleKnowledgeGroupAcceptedAt.get(groupKey)
+    if (!existing || link.acceptedAt < existing.acceptedAt) {
+      eligibleKnowledgeGroupAcceptedAt.set(groupKey, { acceptedAt: link.acceptedAt, submissionId: link.submissionId })
+    }
+  }
+  const sortedKnowledgeGroupsDesc = [...eligibleKnowledgeGroupAcceptedAt.values()]
+    .sort((left, right) => right.acceptedAt - left.acceptedAt)
+
+  let inWindowKnowledgeCompletenessHazard = false
+  if (inWindowKnowledgeLinksRaw.length > KNOWLEDGE_REPLAY_LINK_CAP) {
+    const sentinelAcceptedAt = inWindowKnowledgeLinksRaw[KNOWLEDGE_REPLAY_LINK_CAP]!.acceptedAt
+    const maxGroups = LEARN_LEARNER_MODEL_LIMITS.maxKnowledgeGroups
+    if (
+      sortedKnowledgeGroupsDesc.length < maxGroups
+      || sortedKnowledgeGroupsDesc[maxGroups - 1]!.acceptedAt <= sentinelAcceptedAt
+    ) {
+      inWindowKnowledgeCompletenessHazard = true
+    }
+  }
+
+  // Boundary-aware completeness check per Support stream (`support_only` and `knowledge`):
+  // Only fails closed if `< 8` distinct eligible submissions were found OR the 8th
+  // submission's acceptedAt is `<=` the 65th overflow sentinel's acceptedAt.
+  const evaluateSupportStream = (rawLinks: readonly Doc<'learnConceptObservationLinks'>[]) => {
+    const scanned = rawLinks.slice(0, SUPPORT_REPLAY_LINK_CAP)
+    const eligibleBySubmission = new Map<string, { submissionId: Id<'learnResponses'>, acceptedAt: number }>()
+    for (const link of scanned) {
+      if (reenabledFloorUtcMs !== undefined && link.acceptedAt < reenabledFloorUtcMs) continue
+      if (link.supportResetEpoch !== state.supportResetEpoch) continue
+      if (!linkVisibleInView(link, view, asOfUtcMs)) continue
+      const key = String(link.submissionId)
+      const existing = eligibleBySubmission.get(key)
+      if (!existing || link.acceptedAt > existing.acceptedAt) {
+        eligibleBySubmission.set(key, { submissionId: link.submissionId, acceptedAt: link.acceptedAt })
+      }
+    }
+    const sortedDesc = [...eligibleBySubmission.values()]
+      .sort((left, right) => right.acceptedAt - left.acceptedAt)
+
+    let completenessHazard = false
+    if (rawLinks.length > SUPPORT_REPLAY_LINK_CAP) {
+      const sentinelAcceptedAt = rawLinks[SUPPORT_REPLAY_LINK_CAP]!.acceptedAt
+      const maxObs = LEARN_LEARNER_MODEL_LIMITS.maxSupportObservations
+      if (
+        sortedDesc.length < maxObs
+        || sortedDesc[maxObs - 1]!.acceptedAt <= sentinelAcceptedAt
+      ) {
+        completenessHazard = true
+      }
+    }
+    return { sortedDesc, completenessHazard }
+  }
+
+  const supportOnlyStream = evaluateSupportStream(inWindowSupportOnlyLinksRaw)
+  const knowledgeForSupportStream = evaluateSupportStream(inWindowKnowledgeForSupportLinksRaw)
+
+  // Also check `by_userId_and_disputedSubmissionId` for active candidate submissions in-window
+  // so submission-keyed disputes filed without `targetKey` are never silently missed.
+  const candidateSubmissionIds = new Map<string, Id<'learnResponses'>>()
+  for (const entry of sortedKnowledgeGroupsDesc.slice(0, LEARN_LEARNER_MODEL_LIMITS.maxKnowledgeGroups)) {
+    candidateSubmissionIds.set(String(entry.submissionId), entry.submissionId)
+  }
+  for (const entry of supportOnlyStream.sortedDesc.slice(0, LEARN_LEARNER_MODEL_LIMITS.maxSupportObservations)) {
+    candidateSubmissionIds.set(String(entry.submissionId), entry.submissionId)
+  }
+  for (const entry of knowledgeForSupportStream.sortedDesc.slice(0, LEARN_LEARNER_MODEL_LIMITS.maxSupportObservations)) {
+    candidateSubmissionIds.set(String(entry.submissionId), entry.submissionId)
+  }
+
+  const submissionDisputeResults = await Promise.all(
+    [...candidateSubmissionIds.values()].map(submissionId =>
+      ctx.db
+        .query('learnLearnerModelEvents')
+        .withIndex('by_userId_and_disputedSubmissionId', q =>
+          q.eq('userId', userId).eq('disputedSubmissionId', submissionId),
+        )
+        .order('desc')
+        .take(DISPUTE_EVENT_SCAN_CAP + 1),
+    ),
+  )
+
+  const mergedOpenDisputeEvents = new Map<string, Doc<'learnLearnerModelEvents'>>()
+  for (const event of openTargetDisputeEvents) {
+    mergedOpenDisputeEvents.set(String(event._id), event)
+  }
+  for (const batch of submissionDisputeResults) {
+    if (batch.length > DISPUTE_EVENT_SCAN_CAP) {
+      openDisputeEventsOverflow = true
+    }
+    for (const event of batch.slice(0, DISPUTE_EVENT_SCAN_CAP)) {
+      if (event.disputeStatus !== 'open') continue
+      if (event.targetKey !== undefined && event.targetKey !== targetKey) continue
+      mergedOpenDisputeEvents.set(String(event._id), event)
+    }
+  }
+
+  // Index already-loaded active target links by submissionId for fast dispute resolution.
+  const loadedLinksBySubmissionId = new Map<string, Doc<'learnConceptObservationLinks'>[]>()
+  const indexLoadedLink = (link: Doc<'learnConceptObservationLinks'>) => {
+    const key = String(link.submissionId)
+    let list = loadedLinksBySubmissionId.get(key)
+    if (!list) {
+      list = []
+      loadedLinksBySubmissionId.set(key, list)
+    }
+    if (!list.some(existing => existing._id === link._id)) {
+      list.push(link)
+    }
+  }
+  for (const link of [
+    ...inWindowKnowledgeLinks,
+    ...inWindowSupportOnlyLinks,
+    ...inWindowKnowledgeForSupportLinks,
+    ...disputedKnowledgeLinks,
+    ...disputedSupportOnlyLinks,
+  ]) {
+    indexLoadedLink(link)
+  }
+
+  // Determine open disputes touching Knowledge and/or Support without strengthening remaining evidence,
+  // and track earliest finite dispute expiry for `nextAgeTransitionAtUtcMs`.
   let knowledgeDisputeCount = disputedMappings.length
   let supportDisputeCount = disputedMappings.length
+  let hasNonExpiringKnowledgeDispute = disputedMappings.length > 0
+  let hasNonExpiringSupportDispute = disputedMappings.length > 0
+  let earliestKnowledgeDisputeExpiryUtcMs: number | null = null
+  let earliestSupportDisputeExpiryUtcMs: number | null = null
+
+  const recordKnowledgeDisputeExpiry = (acceptedAt: number) => {
+    const expiry = acceptedAt + LEARNER_MODEL_KNOWLEDGE_WINDOW_MS
+    if (expiry > asOfUtcMs && (earliestKnowledgeDisputeExpiryUtcMs === null || expiry < earliestKnowledgeDisputeExpiryUtcMs)) {
+      earliestKnowledgeDisputeExpiryUtcMs = expiry
+    }
+  }
+  const recordSupportDisputeExpiry = (acceptedAt: number) => {
+    const expiry = acceptedAt + LEARNER_MODEL_SUPPORT_WINDOW_MS
+    if (expiry > asOfUtcMs && (earliestSupportDisputeExpiryUtcMs === null || expiry < earliestSupportDisputeExpiryUtcMs)) {
+      earliestSupportDisputeExpiryUtcMs = expiry
+    }
+  }
 
   for (const link of disputedKnowledgeLinks) {
     if (reenabledFloorUtcMs !== undefined && link.acceptedAt < reenabledFloorUtcMs) continue
     if (!linkVisibleInView(link, view, asOfUtcMs)) continue
     if (link.knowledgeResetEpoch === state.knowledgeResetEpoch) {
       knowledgeDisputeCount++
+      recordKnowledgeDisputeExpiry(link.acceptedAt)
     }
     if (link.supportResetEpoch === state.supportResetEpoch && link.acceptedAt > supportLowerExclusive) {
       supportDisputeCount++
+      recordSupportDisputeExpiry(link.acceptedAt)
     }
   }
   for (const link of disputedSupportOnlyLinks) {
@@ -455,58 +601,113 @@ async function loadBoundedReplayInputsInTx(
     if (!linkVisibleInView(link, view, asOfUtcMs)) continue
     if (link.supportResetEpoch === state.supportResetEpoch) {
       supportDisputeCount++
+      recordSupportDisputeExpiry(link.acceptedAt)
     }
   }
 
-  for (const event of openTargetDisputeEvents) {
+  for (const event of mergedOpenDisputeEvents.values()) {
     const layer = event.disputeLayer ?? 'both'
     let touchesKnowledge = layer === 'knowledge' || layer === 'both'
     let touchesSupport = layer === 'support' || layer === 'both'
 
     if (event.disputedObservationLinkId) {
       const disputedLink = await ctx.db.get(event.disputedObservationLinkId)
-      if (disputedLink && disputedLink.userId === userId) {
+      if (
+        !disputedLink
+        || disputedLink.userId !== userId
+        || disputedLink.targetKey !== targetKey
+        || disputedLink.status === 'invalidated'
+        || disputedLink.status === 'withdrawn'
+      ) {
+        touchesKnowledge = false
+        touchesSupport = false
+      } else if (
+        (reenabledFloorUtcMs !== undefined && disputedLink.acceptedAt < reenabledFloorUtcMs)
+        || !linkVisibleInView(disputedLink, view, asOfUtcMs)
+      ) {
+        touchesKnowledge = false
+        touchesSupport = false
+      } else {
         if (
-          (reenabledFloorUtcMs !== undefined && disputedLink.acceptedAt < reenabledFloorUtcMs)
-          || !linkVisibleInView(disputedLink, view, asOfUtcMs)
+          disputedLink.useKind !== 'knowledge'
+          || disputedLink.knowledgeResetEpoch !== state.knowledgeResetEpoch
+          || disputedLink.acceptedAt <= knowledgeLowerExclusive
+          || disputedLink.acceptedAt > asOfUtcMs
         ) {
           touchesKnowledge = false
-          touchesSupport = false
-        } else {
-          if (
-            disputedLink.knowledgeResetEpoch !== state.knowledgeResetEpoch
-            || disputedLink.acceptedAt <= knowledgeLowerExclusive
-            || disputedLink.acceptedAt > asOfUtcMs
-          ) {
-            touchesKnowledge = false
-          }
-          if (
-            disputedLink.supportResetEpoch !== state.supportResetEpoch
-            || disputedLink.acceptedAt <= supportLowerExclusive
-            || disputedLink.acceptedAt > asOfUtcMs
-          ) {
-            touchesSupport = false
-          }
         }
+        if (
+          disputedLink.supportResetEpoch !== state.supportResetEpoch
+          || disputedLink.acceptedAt <= supportLowerExclusive
+          || disputedLink.acceptedAt > asOfUtcMs
+        ) {
+          touchesSupport = false
+        }
+        if (touchesKnowledge) recordKnowledgeDisputeExpiry(disputedLink.acceptedAt)
+        if (touchesSupport) recordSupportDisputeExpiry(disputedLink.acceptedAt)
       }
     } else if (event.disputedSubmissionId) {
       const disputedSub = await ctx.db.get(event.disputedSubmissionId)
-      if (disputedSub && disputedSub.userId === userId) {
-        if (reenabledFloorUtcMs !== undefined && disputedSub.acceptedAt < reenabledFloorUtcMs) {
-          touchesKnowledge = false
-          touchesSupport = false
-        } else {
-          if (disputedSub.acceptedAt <= knowledgeLowerExclusive || disputedSub.acceptedAt > asOfUtcMs) {
-            touchesKnowledge = false
-          }
-          if (disputedSub.acceptedAt <= supportLowerExclusive || disputedSub.acceptedAt > asOfUtcMs) {
-            touchesSupport = false
+      if (!disputedSub || disputedSub.userId !== userId) {
+        touchesKnowledge = false
+        touchesSupport = false
+      } else {
+        // Resolve active eligible links for `(targetKey, disputedSub._id)` before withholding.
+        const matchingByAcceptedAtRaw = await ctx.db
+          .query('learnConceptObservationLinks')
+          .withIndex('by_userId_and_targetKey_and_acceptedAt', q =>
+            q.eq('userId', userId).eq('targetKey', targetKey).eq('acceptedAt', disputedSub.acceptedAt),
+          )
+          .take(DISPUTED_LINK_SCAN_CAP * 2 + 1)
+        if (matchingByAcceptedAtRaw.length > DISPUTED_LINK_SCAN_CAP * 2) {
+          openDisputeEventsOverflow = true
+        }
+        const activeSubLinksById = new Map<string, Doc<'learnConceptObservationLinks'>>()
+        for (const link of [
+          ...(loadedLinksBySubmissionId.get(String(disputedSub._id)) ?? []),
+          ...matchingByAcceptedAtRaw.slice(0, DISPUTED_LINK_SCAN_CAP * 2),
+        ]) {
+          if (
+            link.submissionId === disputedSub._id
+            && link.targetKey === targetKey
+            && (link.status === 'admitted' || link.status === 'disputed')
+          ) {
+            activeSubLinksById.set(String(link._id), link)
           }
         }
+
+        let eligibleKnowledgeMatch = false
+        let eligibleSupportMatch = false
+        for (const link of activeSubLinksById.values()) {
+          if (reenabledFloorUtcMs !== undefined && link.acceptedAt < reenabledFloorUtcMs) continue
+          if (!linkVisibleInView(link, view, asOfUtcMs)) continue
+          if (
+            link.useKind === 'knowledge'
+            && link.knowledgeResetEpoch === state.knowledgeResetEpoch
+            && link.acceptedAt > knowledgeLowerExclusive
+            && link.acceptedAt <= asOfUtcMs
+          ) {
+            eligibleKnowledgeMatch = true
+            recordKnowledgeDisputeExpiry(link.acceptedAt)
+          }
+          if (
+            link.supportResetEpoch === state.supportResetEpoch
+            && link.acceptedAt > supportLowerExclusive
+            && link.acceptedAt <= asOfUtcMs
+          ) {
+            eligibleSupportMatch = true
+            recordSupportDisputeExpiry(link.acceptedAt)
+          }
+        }
+        touchesKnowledge = touchesKnowledge && eligibleKnowledgeMatch
+        touchesSupport = touchesSupport && eligibleSupportMatch
       }
     } else if (reenabledFloorUtcMs !== undefined && event.createdAt < reenabledFloorUtcMs) {
       touchesKnowledge = false
       touchesSupport = false
+    } else {
+      if (touchesKnowledge) hasNonExpiringKnowledgeDispute = true
+      if (touchesSupport) hasNonExpiringSupportDispute = true
     }
 
     if (touchesKnowledge) knowledgeDisputeCount++
@@ -524,17 +725,11 @@ async function loadBoundedReplayInputsInTx(
   }
 
   const knowledgeObservations: KnowledgeObservationInput[] = []
-  let hasEligibleInWindowKnowledge = false
+  const hasEligibleInWindowKnowledge = sortedKnowledgeGroupsDesc.length > 0
   for (const link of inWindowKnowledgeLinks) {
     if (reenabledFloorUtcMs !== undefined && link.acceptedAt < reenabledFloorUtcMs) continue
     const converted = toKnowledgeObservationInput(link)
     if (!converted) continue
-    if (
-      link.knowledgeResetEpoch === state.knowledgeResetEpoch
-      && linkVisibleInView(link, view, asOfUtcMs)
-    ) {
-      hasEligibleInWindowKnowledge = true
-    }
     knowledgeObservations.push(converted)
   }
 
@@ -547,12 +742,12 @@ async function loadBoundedReplayInputsInTx(
   const historicalCompletenessUncertain = historicalKnowledgeOverflow
     && historicalLatestEligibleAcceptedAtUtcMs === null
     && !hasEligibleInWindowKnowledge
-  const knowledgeScanCapExceeded = inWindowKnowledgeOverflow
+  const knowledgeScanCapExceeded = inWindowKnowledgeCompletenessHazard
     || historicalCompletenessUncertain
     || disputedKnowledgeOverflow
     || openDisputeEventsOverflow
-  const supportScanCapExceeded = inWindowSupportOnlyOverflow
-    || inWindowKnowledgeForSupportOverflow
+  const supportScanCapExceeded = supportOnlyStream.completenessHazard
+    || knowledgeForSupportStream.completenessHazard
     || disputedKnowledgeOverflow
     || disputedSupportOnlyOverflow
     || openDisputeEventsOverflow
@@ -567,6 +762,7 @@ async function loadBoundedReplayInputsInTx(
     ...(knowledgeScanCapExceeded ? { unavailableReasonCode: 'replay_scan_cap_exceeded' } : {}),
     personalizationEnabled: state.enabled,
     openDisputeCount: knowledgeDisputeCount,
+    openDisputeNextExpiryAtUtcMs: hasNonExpiringKnowledgeDispute ? null : earliestKnowledgeDisputeExpiryUtcMs,
   })
 
   const supportResult = computeSupportEstimateV1({
@@ -577,6 +773,7 @@ async function loadBoundedReplayInputsInTx(
     authorityFenceActive: supportScanCapExceeded,
     personalizationEnabled: state.enabled,
     openDisputeCount: supportDisputeCount,
+    openDisputeNextExpiryAtUtcMs: hasNonExpiringSupportDispute ? null : earliestSupportDisputeExpiryUtcMs,
   })
 
   return {

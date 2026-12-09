@@ -1,3 +1,4 @@
+import { ADAPTIVE_MISCONCEPTION_TAGS } from './adaptive-controlled-feedback'
 import {
   LEARN_V2_KNOWLEDGE_ESTIMATE_VERSION,
   LEARN_V2_SUPPORT_ESTIMATE_VERSION,
@@ -41,6 +42,9 @@ export const LEARNER_MODEL_AGE_WEIGHT_UNITS_OLD = LEARNER_MODEL_WEIGHT_DENOMINAT
 const CODE_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/u
 const PRIOR_DISPERSION = roundLearnerModelDecimal(1 / 12)
 const CONFIDENCE_CALIBRATION_DIAGNOSTIC_THRESHOLD = 0.25
+const DEFAULT_MISCONCEPTION_CATALOGUE_INDEX: ReadonlyMap<string, number> = new Map(
+  ADAPTIVE_MISCONCEPTION_TAGS.map((tag, index) => [tag, index]),
+)
 
 export type LearnerModelEvaluationView = 'live_teaching' | 'offline_eval'
 
@@ -75,6 +79,7 @@ export type KnowledgeEstimateInput = Readonly<{
   personalizationEnabled?: boolean
   sourceUnavailable?: boolean
   openDisputeCount?: number
+  openDisputeNextExpiryAtUtcMs?: number | null
   unavailableReasonCode?: string
 }>
 
@@ -111,10 +116,12 @@ export type SupportEstimateInput = Readonly<{
   view: LearnerModelEvaluationView
   activeSupportResetEpoch: number
   observations: readonly SupportObservationInput[]
+  misconceptionCatalogueOrder?: readonly string[]
   authorityFenceActive?: boolean
   personalizationEnabled?: boolean
   sourceUnavailable?: boolean
   openDisputeCount?: number
+  openDisputeNextExpiryAtUtcMs?: number | null
 }>
 
 export type SupportEstimateResult = Readonly<{
@@ -254,6 +261,7 @@ function isObservationVisibleInView(
 function buildUnavailableKnowledgeEstimate(
   asOfUtcMs: number,
   reasonCode: string,
+  nextAgeTransitionAtUtcMs: number | null = null,
 ): KnowledgeEstimateResult {
   const estimate = learnKnowledgeEstimateSchema.parse({
     policyVersion: LEARN_V2_KNOWLEDGE_ESTIMATE_VERSION,
@@ -270,7 +278,7 @@ function buildUnavailableKnowledgeEstimate(
     freshDistinctCaseCount: 0,
     latestAcceptedAtUtcMs: null,
     asOfUtcMs,
-    nextAgeTransitionAtUtcMs: null,
+    nextAgeTransitionAtUtcMs,
     reasonCode,
   })
   const { canonicalJson, replayDigest } = computeLearnerModelReplayDigest(estimate)
@@ -348,14 +356,41 @@ export function computeKnowledgeEstimateV1(input: KnowledgeEstimateInput): Knowl
     )
   }
   if ((input.openDisputeCount ?? 0) > 0) {
+    let disputeExpiryAtUtcMs: number | null = (
+      input.openDisputeNextExpiryAtUtcMs !== undefined
+      && input.openDisputeNextExpiryAtUtcMs !== null
+      && Number.isSafeInteger(input.openDisputeNextExpiryAtUtcMs)
+      && input.openDisputeNextExpiryAtUtcMs > asOfUtcMs
+    )
+      ? input.openDisputeNextExpiryAtUtcMs
+      : null
+    for (const obs of input.observations) {
+      assertTimestamp(obs.acceptedAtUtcMs, 'acceptedAtUtcMs')
+      assertTimestamp(obs.availableAtUtcMs, 'availableAtUtcMs')
+      assertNonNegativeInt(obs.knowledgeResetEpoch, 'knowledgeResetEpoch')
+      assertValidComponentRosterSize(obs.componentRosterSize)
+      if (obs.knowledgeResetEpoch !== activeKnowledgeResetEpoch) continue
+      if (!isObservationVisibleInView(view, obs.heldOutMeasurement, obs.availableAtUtcMs, asOfUtcMs)) continue
+      const ageMs = asOfUtcMs - obs.acceptedAtUtcMs
+      if (ageMs < 0 || ageMs >= LEARNER_MODEL_KNOWLEDGE_WINDOW_MS) continue
+      if (obs.status === 'disputed') {
+        const expiry = obs.acceptedAtUtcMs + LEARNER_MODEL_KNOWLEDGE_WINDOW_MS
+        if (expiry > asOfUtcMs && (disputeExpiryAtUtcMs === null || expiry < disputeExpiryAtUtcMs)) {
+          disputeExpiryAtUtcMs = expiry
+        }
+      }
+    }
     return buildUnavailableKnowledgeEstimate(
       asOfUtcMs,
       normalizeReasonCode(input.unavailableReasonCode, 'open_dispute'),
+      disputeExpiryAtUtcMs,
     )
   }
 
   // Validate observations and scan for any in-window open dispute touching this target.
   const admittedByGroup = new Map<string, Map<string, KnowledgeObservationInput[]>>()
+  let hasInWindowDispute = false
+  let earliestDisputeExpiryAtUtcMs: number | null = null
   for (const obs of input.observations) {
     assertTimestamp(obs.acceptedAtUtcMs, 'acceptedAtUtcMs')
     assertTimestamp(obs.availableAtUtcMs, 'availableAtUtcMs')
@@ -369,10 +404,12 @@ export function computeKnowledgeEstimateV1(input: KnowledgeEstimateInput): Knowl
     if (ageMs < 0) continue
 
     if (obs.status === 'disputed' && ageMs < LEARNER_MODEL_KNOWLEDGE_WINDOW_MS) {
-      return buildUnavailableKnowledgeEstimate(
-        asOfUtcMs,
-        normalizeReasonCode(input.unavailableReasonCode, 'open_dispute'),
-      )
+      hasInWindowDispute = true
+      const expiry = obs.acceptedAtUtcMs + LEARNER_MODEL_KNOWLEDGE_WINDOW_MS
+      if (expiry > asOfUtcMs && (earliestDisputeExpiryAtUtcMs === null || expiry < earliestDisputeExpiryAtUtcMs)) {
+        earliestDisputeExpiryAtUtcMs = expiry
+      }
+      continue
     }
 
     if (obs.status !== 'admitted') continue
@@ -391,6 +428,14 @@ export function computeKnowledgeEstimateV1(input: KnowledgeEstimateInput): Knowl
     list.push(obs)
   }
 
+  if (hasInWindowDispute) {
+    return buildUnavailableKnowledgeEstimate(
+      asOfUtcMs,
+      normalizeReasonCode(input.unavailableReasonCode, 'open_dispute'),
+      earliestDisputeExpiryAtUtcMs,
+    )
+  }
+
   // Collapse each `(target, caseId)` to at most one canonical assessment group (`<= 1` evidence unit).
   const inWindowGroups: CanonicalKnowledgeGroup[] = []
   let latestAcceptedAtUtcMs: number | null = null
@@ -406,17 +451,18 @@ export function computeKnowledgeEstimateV1(input: KnowledgeEstimateInput): Knowl
   }
 
   for (const [groupKey, bySubmission] of admittedByGroup.entries()) {
-    // Pick one canonical submission for this case group: newest acceptedAtUtcMs, tie-break submissionId ASC.
+    // Pick one canonical submission for this case group: earliest acceptedAtUtcMs (original novel attempt per #474 §1),
+    // tie-breaking deterministically by submissionId ASC.
     const submissionEntries = [...bySubmission.entries()].map(([submissionId, rows]) => {
       let acceptedAtUtcMs = rows[0]!.acceptedAtUtcMs
       for (const row of rows) {
-        if (row.acceptedAtUtcMs > acceptedAtUtcMs) acceptedAtUtcMs = row.acceptedAtUtcMs
+        if (row.acceptedAtUtcMs < acceptedAtUtcMs) acceptedAtUtcMs = row.acceptedAtUtcMs
       }
       return { submissionId, rows, acceptedAtUtcMs }
     })
     submissionEntries.sort((left, right) => {
-      if (right.acceptedAtUtcMs !== left.acceptedAtUtcMs) {
-        return right.acceptedAtUtcMs - left.acceptedAtUtcMs
+      if (left.acceptedAtUtcMs !== right.acceptedAtUtcMs) {
+        return left.acceptedAtUtcMs - right.acceptedAtUtcMs
       }
       return binaryCompare(left.submissionId, right.submissionId)
     })
@@ -587,7 +633,10 @@ export function computeKnowledgeEstimateV1(input: KnowledgeEstimateInput): Knowl
   })
 }
 
-function buildUnavailableSupportEstimate(asOfUtcMs: number): SupportEstimateResult {
+function buildUnavailableSupportEstimate(
+  asOfUtcMs: number,
+  nextAgeTransitionAtUtcMs: number | null = null,
+): SupportEstimateResult {
   const estimate = learnSupportEstimateSchema.parse({
     policyVersion: LEARN_V2_SUPPORT_ESTIMATE_VERSION,
     availability: 'unavailable',
@@ -611,7 +660,7 @@ function buildUnavailableSupportEstimate(asOfUtcMs: number): SupportEstimateResu
   return Object.freeze({
     estimate,
     confidenceCalibrationDiagnostic: 'unavailable',
-    nextAgeTransitionAtUtcMs: null,
+    nextAgeTransitionAtUtcMs,
     replayDigest,
     canonicalJson,
     selectedSubmissionIds: Object.freeze([]),
@@ -650,12 +699,40 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
     input.authorityFenceActive === true
     || input.personalizationEnabled === false
     || input.sourceUnavailable === true
-    || (input.openDisputeCount ?? 0) > 0
   ) {
     return buildUnavailableSupportEstimate(asOfUtcMs)
   }
 
+  if ((input.openDisputeCount ?? 0) > 0) {
+    let disputeExpiryAtUtcMs: number | null = (
+      input.openDisputeNextExpiryAtUtcMs !== undefined
+      && input.openDisputeNextExpiryAtUtcMs !== null
+      && Number.isSafeInteger(input.openDisputeNextExpiryAtUtcMs)
+      && input.openDisputeNextExpiryAtUtcMs > asOfUtcMs
+    )
+      ? input.openDisputeNextExpiryAtUtcMs
+      : null
+    for (const obs of input.observations) {
+      assertTimestamp(obs.acceptedAtUtcMs, 'acceptedAtUtcMs')
+      assertTimestamp(obs.availableAtUtcMs, 'availableAtUtcMs')
+      assertNonNegativeInt(obs.supportResetEpoch, 'supportResetEpoch')
+      if (obs.supportResetEpoch !== activeSupportResetEpoch) continue
+      if (!isObservationVisibleInView(view, obs.heldOutMeasurement, obs.availableAtUtcMs, asOfUtcMs)) continue
+      const ageMs = asOfUtcMs - obs.acceptedAtUtcMs
+      if (ageMs < 0 || ageMs >= LEARNER_MODEL_SUPPORT_WINDOW_MS) continue
+      if (obs.status === 'disputed') {
+        const expiry = obs.acceptedAtUtcMs + LEARNER_MODEL_SUPPORT_WINDOW_MS
+        if (expiry > asOfUtcMs && (disputeExpiryAtUtcMs === null || expiry < disputeExpiryAtUtcMs)) {
+          disputeExpiryAtUtcMs = expiry
+        }
+      }
+    }
+    return buildUnavailableSupportEstimate(asOfUtcMs, disputeExpiryAtUtcMs)
+  }
+
   const bySubmission = new Map<string, AggregatedSupportSubmission>()
+  let hasInWindowDispute = false
+  let earliestDisputeExpiryAtUtcMs: number | null = null
 
   for (const obs of input.observations) {
     assertTimestamp(obs.acceptedAtUtcMs, 'acceptedAtUtcMs')
@@ -669,7 +746,12 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
     if (ageMs < 0 || ageMs >= LEARNER_MODEL_SUPPORT_WINDOW_MS) continue
 
     if (obs.status === 'disputed') {
-      return buildUnavailableSupportEstimate(asOfUtcMs)
+      hasInWindowDispute = true
+      const expiry = obs.acceptedAtUtcMs + LEARNER_MODEL_SUPPORT_WINDOW_MS
+      if (expiry > asOfUtcMs && (earliestDisputeExpiryAtUtcMs === null || expiry < earliestDisputeExpiryAtUtcMs)) {
+        earliestDisputeExpiryAtUtcMs = expiry
+      }
+      continue
     }
     if (obs.status !== 'admitted') continue
 
@@ -720,6 +802,10 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
         }
       }
     }
+  }
+
+  if (hasInWindowDispute) {
+    return buildUnavailableSupportEstimate(asOfUtcMs, earliestDisputeExpiryAtUtcMs)
   }
 
   // Sort newest first, tie-break by submissionId ASC; cap at 8 distinct responses.
@@ -806,10 +892,17 @@ export function computeSupportEstimateV1(input: SupportEstimateInput): SupportEs
         ? 'underconfident'
         : 'calibrated'
 
+  const catalogueIndex = input.misconceptionCatalogueOrder
+    ? new Map(input.misconceptionCatalogueOrder.map((tag, index) => [tag.trim().toLowerCase(), index]))
+    : DEFAULT_MISCONCEPTION_CATALOGUE_INDEX
+
   const recurringMisconceptionTags = [...tagCounts.entries()]
     .filter(([, count]) => count >= LEARN_LEARNER_MODEL_LIMITS.minMisconceptionOccurrences)
     .sort(([leftTag, leftCount], [rightTag, rightCount]) => {
       if (rightCount !== leftCount) return rightCount - leftCount
+      const leftRank = catalogueIndex.get(leftTag) ?? Number.MAX_SAFE_INTEGER
+      const rightRank = catalogueIndex.get(rightTag) ?? Number.MAX_SAFE_INTEGER
+      if (leftRank !== rightRank) return leftRank - rightRank
       return binaryCompare(leftTag, rightTag)
     })
     .slice(0, LEARN_LEARNER_MODEL_LIMITS.maxRecurringMisconceptions)
