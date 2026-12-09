@@ -109,6 +109,7 @@ test.describe('Phase E16 — How you\'re learning rendered E2E, WCAG 2.1 AA & ze
     const observedPhaseECalls: string[] = []
     const observedWireFrames: string[] = []
     const observedJsonPayloads: string[] = []
+    const pendingResponseReads: Promise<void>[] = []
 
     page.on('websocket', (socket) => {
       socket.on('framesent', ({ payload }) => {
@@ -135,11 +136,16 @@ test.describe('Phase E16 — How you\'re learning rendered E2E, WCAG 2.1 AA & ze
       })
     })
 
-    page.on('response', async (response) => {
+    page.on('response', (response) => {
       const contentType = response.headers()['content-type'] ?? ''
       if (contentType.includes('application/json')) {
-        const body = await response.text().catch(() => '')
-        if (body) observedJsonPayloads.push(body)
+        pendingResponseReads.push(
+          response.text()
+            .then((body) => {
+              if (body) observedJsonPayloads.push(body)
+            })
+            .catch(() => {}),
+        )
       }
     })
 
@@ -167,21 +173,28 @@ test.describe('Phase E16 — How you\'re learning rendered E2E, WCAG 2.1 AA & ze
       }])
     }
 
-    // Visit /app/learn — sidebar must NOT render the dark-gated How you're learning nav link.
+    // Visit /app/learn — assert the authenticated shell & sidebar actually mounted (not redirected to /login)
+    // before verifying the dark-gated How you're learning nav link is absent.
     await page.goto('/app/learn', { waitUntil: 'domcontentloaded' })
     await expect(page).not.toHaveTitle(/500 - Internal Server Error/)
+    await expect(page).toHaveURL(/\/app\/learn/)
+    await expect(page.getByTestId('app-sidebar')).toBeVisible({ timeout: 20_000 })
+    await expect(page.getByTestId('main-content')).toBeVisible()
+    await expect(page.getByTestId('sidebar-user-name')).toContainText(identity.name)
     await expect(page.getByTestId('sidebar-how-youre-learning-group')).toHaveCount(0)
     await expect(page.getByTestId('sidebar-how-youre-learning')).toHaveCount(0)
 
     // Visit /app/learn/how-youre-learning directly — must show clean default-off fallback with zero Phase E RPCs.
     await page.goto('/app/learn/how-youre-learning', { waitUntil: 'domcontentloaded' })
+    await expect(page).toHaveURL(/\/app\/learn\/how-youre-learning/)
     await expect(page.getByTestId('how-youre-learning-disabled')).toBeVisible({ timeout: 20_000 })
     await expect(page.getByTestId('how-youre-learning-disabled')).toContainText('This view is not available yet.')
     await expect(page.getByTestId('split-notebook-shell')).toHaveCount(0)
     await expect(page.getByTestId('sidebar-how-youre-learning')).toHaveCount(0)
 
-    // Allow client effects to settle, then confirm zero Phase E Convex queries or mutations fired.
+    // Allow client effects and in-flight response body reads to settle before scanning wire/JSON payloads.
     await page.waitForTimeout(500)
+    await Promise.all(pendingResponseReads)
     expect(observedPhaseECalls).toEqual([])
 
     for (const payload of [...observedWireFrames, ...observedJsonPayloads]) {
@@ -203,13 +216,19 @@ test.describe('Phase E16 — How you\'re learning rendered E2E, WCAG 2.1 AA & ze
     await page.setViewportSize({ width: 1280, height: 800 })
 
     const networkBodies: string[] = []
-    page.on('response', async (response) => {
+    const pendingResponseReads: Promise<void>[] = []
+    page.on('response', (response) => {
       const url = response.url()
       if (!url.startsWith(e2eBaseUrl)) return
       const contentType = response.headers()['content-type'] ?? ''
       if (contentType.includes('application/json') || contentType.includes('text/html')) {
-        const text = await response.text().catch(() => '')
-        if (text) networkBodies.push(text)
+        pendingResponseReads.push(
+          response.text()
+            .then((text) => {
+              if (text) networkBodies.push(text)
+            })
+            .catch(() => {}),
+        )
       }
     })
 
@@ -298,7 +317,9 @@ test.describe('Phase E16 — How you\'re learning rendered E2E, WCAG 2.1 AA & ze
     await expect(page.getByTestId('concept-detail-empty')).toBeVisible()
     await assertDomZeroLeak(page, 'empty')
 
-    // Network canary: zero forbidden keys/rubrics/scores in any response body
+    // Network canary: drain all pending response body reads and verify non-empty capture with zero forbidden tokens
+    await Promise.all(pendingResponseReads)
+    expect(networkBodies.length).toBeGreaterThan(0)
     for (const body of networkBodies) {
       for (const { label, pattern } of FORBIDDEN_WIRE_PAYLOAD_PATTERNS) {
         expect(body, `Forbidden ${label} leaked in HTTP response`).not.toMatch(pattern)
@@ -458,18 +479,21 @@ test.describe('Phase E16 — How you\'re learning rendered E2E, WCAG 2.1 AA & ze
           await expect(page.getByTestId('concept-index-list')).toBeVisible()
           await assertZeroHorizontalOverflow(page, `break-ui-mobile-index-open/${theme}`)
           await assertWcag21AA(page, `break-ui-mobile-index-open/${theme}`)
+          await assertDomZeroLeak(page, `break-ui-mobile-index-open/${theme}`)
 
           // Switch to Support & Preferences on break-ui stress dataset at 390px
           await page.getByTestId('index-section-support').click()
           await expect(page.getByTestId('support-observations-pane')).toBeVisible()
           await assertZeroHorizontalOverflow(page, `break-ui-support/${theme}/phone`)
           await assertWcag21AA(page, `break-ui-support/${theme}/phone`)
+          await assertDomZeroLeak(page, `break-ui-support/${theme}/phone`)
 
           await page.getByTestId('split-notebook-mobile-index-toggle').click()
           await page.getByTestId('index-section-preferences').click()
           await expect(page.getByTestId('preferences-controls-pane')).toBeVisible()
           await assertZeroHorizontalOverflow(page, `break-ui-preferences/${theme}/phone`)
           await assertWcag21AA(page, `break-ui-preferences/${theme}/phone`)
+          await assertDomZeroLeak(page, `break-ui-preferences/${theme}/phone`)
         }
       })
     }

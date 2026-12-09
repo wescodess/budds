@@ -62,7 +62,10 @@ import {
   recordKnowledgeObservationInTx,
   recordSupportObservationInTx,
 } from './lib/learnV2LearnerModelIngestion'
-import { rebuildLearnerModelProjectionInTx } from './lib/learnV2LearnerModelReplay'
+import {
+  completeAuthorityFenceInTx,
+  rebuildLearnerModelProjectionInTx,
+} from './lib/learnV2LearnerModelReplay'
 import {
   getMasteryLadderStateForScope,
   recordMasteryLadderEvent,
@@ -105,6 +108,7 @@ const PRIVATE_CANARIES = {
   rubricCriterion: 'CANARY_PHASE_E16_PRIVATE_RUBRIC_9901',
   rubricSnapshot: 'CANARY_PHASE_E16_RUBRIC_SNAPSHOT_9902',
   siblingPrompt: 'CANARY_PHASE_E16_SIBLING_FORM_9903',
+  undeliveredPrompt: 'CANARY_PHASE_E16_UNDELIVERED_PROMPT_9905',
   referenceSolution: 'CANARY_PHASE_E16_REFERENCE_SOLUTION_9904',
 } as const
 
@@ -395,7 +399,7 @@ async function seedPhaseECrossSliceGraph(
   await ctx.db.patch(objectiveId, {
     title: 'Predict Km and Vmax shifts under competitive and non-competitive inhibition',
     assessmentContract: {
-      version: 'learn-v2.assessment.v1',
+      version: LEARN_V2_ASSESSMENT_V2_VERSION,
       kind: 'bounded_rubric',
       responseFormat: 'short_text',
       instructions: 'Solve without external hints.',
@@ -412,6 +416,7 @@ async function seedPhaseECrossSliceGraph(
           weightPercent: 50,
         },
       ],
+      essentialCriterionKeys: ['boundary', 'conservation'],
     },
   })
 
@@ -423,6 +428,10 @@ async function seedPhaseECrossSliceGraph(
     }),
   })
 
+  await ctx.db.patch(measurement.rows.learnAssessmentOpportunities, {
+    phase: 'scored_pass',
+  })
+
   await ctx.db.insert('learnObjectiveSources', {
     userId,
     objectiveId,
@@ -432,8 +441,9 @@ async function seedPhaseECrossSliceGraph(
 
   const objective = (await ctx.db.get(objectiveId))!
 
-  // Seed 3 separated sealed checks across distinct days (1 calibration cold + 2 independent passes)
-  const attemptDates = [NOW - 7 * DAY, NOW - 5 * DAY, NOW - 3 * DAY]
+  // Seed 4 separated sealed checks across distinct days (1 calibration cold + 3 independent passes)
+  // so E7 attains `independent`, E9 Knowledge reaches `ready`, and E12 has cold vs later proof.
+  const attemptDates = [NOW - 10 * DAY, NOW - 7 * DAY, NOW - 5 * DAY, NOW - 3 * DAY]
   const sealedChecks: Array<{
     caseId: Id<'learnAssessmentCases'>
     opportunityId: Id<'learnAssessmentOpportunities'>
@@ -444,11 +454,35 @@ async function seedPhaseECrossSliceGraph(
     passed: boolean
   }> = []
 
+  // Seed a separately delivered test-only session for the 3rd independent pass
+  // (E7 requires the 3rd independent pass to be separately delivered test-only).
+  const testOnlySessionId = await ctx.db.insert('studySessions', {
+    userId,
+    studyPlanRevisionId: measurement.scope.contextPins.studyPlanRevisionId,
+    primaryObjectiveId: objectiveId,
+    scheduledStartAt: NOW - 3 * DAY - HOUR,
+    scheduledEndAt: NOW - 3 * DAY,
+    status: 'completed',
+    revision: 1,
+    placementKind: 'retained_review',
+    timezone: 'UTC',
+    teachingExecutionRef,
+  })
+
   for (let idx = 0; idx < attemptDates.length; idx++) {
     const acceptedAt = attemptDates[idx]!
     const isCold = idx === 0
+    const isThirdIndependentPass = idx === 3
     const passed = !isCold
     const key = `e16-check-${idx}`
+    const checkStudySessionId = isThirdIndependentPass ? testOnlySessionId : measurement.studySessionId
+    const checkScope = {
+      ...measurement.scope,
+      contextPins: {
+        ...measurement.scope.contextPins,
+        studySessionId: checkStudySessionId,
+      },
+    }
     const responseText = isCold
       ? 'Cold sealed explanation: both inhibitors slow the enzyme.'
       : `Verified independent response #${idx + 1}: competitive raises apparent Km while preserving Vmax; non-competitive lowers Vmax.`
@@ -461,9 +495,37 @@ async function seedPhaseECrossSliceGraph(
       scenarioFingerprint: `sha256:${key.padEnd(64, '1').slice(0, 64)}`,
       solutionFingerprint: `sha256:${key.padEnd(64, '2').slice(0, 64)}`,
       identityPolicyVersion: 'identity.v1',
-      identityValidationId: measurement.rows.learnMeasurementValidations,
-      usageClass: 'instructional',
+      usageClass: 'unknown',
       pilotSpaceId: learningVoidId,
+    })
+    const caseValidationId = await ctx.db.insert('learnMeasurementValidations', {
+      ...measurement.base,
+      learningVoidId,
+      blueprintRevisionId,
+      objectiveId,
+      blueprintRecordRevision: 1,
+      assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+      assessmentContractDigest: DIGEST_A,
+      depth: 'working',
+      evidenceStatus: 'available',
+      subject: { kind: 'case', caseId },
+      subjectRevision: 1,
+      subjectDigest: DIGEST_A,
+      check: 'same_case_novelty',
+      decision: 'pass',
+      reasonCode: 'novel',
+      validatorVersion: 'val.v1',
+      validatorModel: null,
+      promptVersion: 'prompt.v1',
+      harnessArtifactDigest: DIGEST_A,
+      comparedCatalogRevision: 1,
+      corpusDigest: DIGEST_A,
+      coverageWatermark: `wm-${key}`,
+      createdAt: acceptedAt - HOUR,
+    })
+    await ctx.db.patch(caseId, {
+      usageClass: 'instructional',
+      identityValidationId: caseValidationId,
     })
 
     const assessmentPins = isCold
@@ -471,7 +533,7 @@ async function seedPhaseECrossSliceGraph(
           kind: 'calibration' as const,
           caseId,
           promptDigest: `digest-${key}`,
-          assessmentContractVersion: 'assessment.v1',
+          assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
           assessmentContractDigest: 'assessment-digest',
           supportManifestDigest: 'support-hash',
         }
@@ -479,14 +541,15 @@ async function seedPhaseECrossSliceGraph(
           kind: 'session_application' as const,
           caseId,
           promptDigest: `digest-${key}`,
-          rubricVersion: 'rubric.v1',
+          rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
           rubricDigest: 'rubric-digest',
           supportManifestDigest: 'support-hash',
         }
 
     const opportunityId = await ctx.db.insert('learnAssessmentOpportunities', {
       ...measurement.base,
-      ...measurement.scope,
+      ...checkScope,
+      teachingExecutionRef,
       evidenceStatus: 'available',
       delayedCheckId: `opp-${key}`,
       purpose: isCold ? { kind: 'calibration' as const } : { kind: 'independent_application' as const },
@@ -510,8 +573,9 @@ async function seedPhaseECrossSliceGraph(
       learningVoidId,
       blueprintRevisionId,
       objectiveId,
-      studySessionId: measurement.studySessionId,
+      studySessionId: checkStudySessionId,
       assessmentOpportunityId: opportunityId,
+      teachingExecutionRef,
       purpose: isCold ? 'calibration' : 'retained_check',
       status: 'granted',
       projectionDigest: `proj-${key}`,
@@ -538,7 +602,8 @@ async function seedPhaseECrossSliceGraph(
 
     const submissionId = await ctx.db.insert('learnResponses', {
       ...measurement.base,
-      ...measurement.scope,
+      ...checkScope,
+      teachingExecutionRef,
       evidenceStatus: 'available',
       acceptedAt,
       payloadDigest,
@@ -582,17 +647,23 @@ async function seedPhaseECrossSliceGraph(
       expiresAt: undefined,
     })
 
+    const criterionResults = [
+      { key: 'boundary', awarded: passed },
+      { key: 'conservation', awarded: passed },
+    ]
     const attemptId = await ctx.db.insert('masteryAttempts', {
       userId,
       blueprintRevisionId,
       objectiveId,
-      studySessionId: measurement.studySessionId,
+      studySessionId: checkStudySessionId,
       kind: isCold ? 'calibration' : 'independent_application',
       attemptedAt: acceptedAt,
+      scoreCommittedAt: acceptedAt + 5_000,
       idempotencyKey: `attempt-${key}-${acceptedAt}`,
       submissionId,
       assessmentOpportunityId: opportunityId,
-      serverScorePercent: passed ? 95 : 45,
+      serverScorePercent: passed ? 100 : 0,
+      criterionResultsJson: JSON.stringify(criterionResults),
       usedHint: false,
       usedReveal: false,
     })
@@ -645,9 +716,9 @@ async function seedPhaseECrossSliceGraph(
       },
       outcome: 'validated',
       verdict: {
-        criterionResults: [{ key: 'boundary', awarded: passed }],
+        criterionResults,
         misconceptionTags: isCold ? ['confused_concepts'] : [],
-        scorePercent: passed ? 95 : 45,
+        scorePercent: passed ? 100 : 0,
         verdictDigest: DIGEST_A,
         responseDigest: DIGEST_B,
       },
@@ -656,7 +727,26 @@ async function seedPhaseECrossSliceGraph(
     })
 
     await ctx.db.patch(opportunityId, {
+      phase: passed ? 'scored_pass' : 'scored_fail',
+      deliveryGrantId: exposureId,
       submissionId,
+      authoritativeAttemptId: attemptId,
+    })
+
+    await ctx.db.insert('learnResponseEvidenceLinks', {
+      ...measurement.base,
+      evidenceStatus: 'available',
+      submissionId,
+      learningVoidId,
+      aggregate: { learningVoidId },
+      dependency: {
+        kind: 'snapshot',
+        sourceSnapshotId: measurement.sourceSnapshotId,
+        sourceSnapshotRevision: 1,
+        sourceRecordRevision: 1,
+        supportManifestDigest: 'support-hash',
+      },
+      createdAt: acceptedAt,
     })
 
     sealedChecks.push({
@@ -669,6 +759,105 @@ async function seedPhaseECrossSliceGraph(
       passed,
     })
   }
+
+  // Seed an undelivered sibling reserve form containing PRIVATE_CANARIES.siblingPrompt
+  // and PRIVATE_CANARIES.undeliveredPrompt so zero-leak canary scans are non-tautological.
+  const siblingCaseId = await ctx.db.insert('learnAssessmentCases', {
+    userId,
+    storageVersion: 'learn-v2.measurement-storage.v1',
+    createdAt: NOW - 20 * DAY,
+    caseKey: 'case-e16-sibling-reserve-canary',
+    scenarioFingerprint: `sha256:${'sibling'.padEnd(64, '3').slice(0, 64)}`,
+    solutionFingerprint: `sha256:${'sibling'.padEnd(64, '4').slice(0, 64)}`,
+    identityPolicyVersion: 'identity.v1',
+    identityValidationId: measurement.rows.learnMeasurementValidations,
+    usageClass: 'measurement_reserved',
+    pilotSpaceId: learningVoidId,
+    reservedAt: NOW - 20 * DAY,
+  })
+  const siblingGenJobId = await ctx.db.insert('learnJobs', {
+    userId,
+    learningVoidId,
+    type: 'generate_blueprint',
+    status: 'succeeded',
+    revision: 1,
+    idempotencyKey: 'e16-sibling-item-gen-job',
+  })
+  await ctx.db.insert('learnMeasurementItems', {
+    ...measurement.base,
+    learningVoidId,
+    blueprintRevisionId,
+    objectiveId,
+    blueprintRecordRevision: 1,
+    assessmentContractVersion: 'assessment.v1',
+    assessmentContractDigest: 'assessment-digest',
+    depth: 'working',
+    evidenceStatus: 'available',
+    familyId: measurement.rows.learnMeasurementFamilies,
+    familyRevision: 1,
+    itemKey: 'item-e16-sibling-canary',
+    revision: 1,
+    caseId: siblingCaseId,
+    formLabel: 'D',
+    reserve: true,
+    prompt: PRIVATE_CANARIES.undeliveredPrompt,
+    declaredStimulus: PRIVATE_CANARIES.siblingPrompt,
+    promptDigest: DIGEST_A,
+    responseSpec: { kind: 'bounded_rubric', version: 'response.v1', maxCodeUnits: 12000 },
+    scoringSpecId: measurement.rows.learnMeasurementScoringSpecs,
+    scoringSpecRevision: 1,
+    scoringSpecDigest: DIGEST_B,
+    publicationValidationId: measurement.rows.learnMeasurementValidations,
+    generatorVersion: 'generator.v1',
+    generationJobId: siblingGenJobId,
+    inputDigest: 'input-e16-d',
+    catalogRevision: 1,
+    supportManifestDigest: 'support-e16-d',
+    status: 'published',
+    createdAt: NOW - 20 * DAY,
+  })
+
+  // Seed one unseen validated instructional case so requestFreshConceptCheck evaluates `eligible`.
+  const unseenCaseId = await ctx.db.insert('learnAssessmentCases', {
+    userId,
+    storageVersion: 'learn-v2.measurement-storage.v1',
+    createdAt: NOW - 2 * DAY,
+    caseKey: 'case-e16-unseen-fresh-check',
+    scenarioFingerprint: `sha256:${'unseen'.padEnd(64, '5').slice(0, 64)}`,
+    solutionFingerprint: `sha256:${'unseen'.padEnd(64, '6').slice(0, 64)}`,
+    identityPolicyVersion: 'identity.v1',
+    usageClass: 'unknown',
+    pilotSpaceId: learningVoidId,
+  })
+  const unseenValidationId = await ctx.db.insert('learnMeasurementValidations', {
+    ...measurement.base,
+    learningVoidId,
+    blueprintRevisionId,
+    objectiveId,
+    blueprintRecordRevision: 1,
+    assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+    assessmentContractDigest: DIGEST_A,
+    depth: 'working',
+    evidenceStatus: 'available',
+    subject: { kind: 'case', caseId: unseenCaseId },
+    subjectRevision: 1,
+    subjectDigest: DIGEST_A,
+    check: 'same_case_novelty',
+    decision: 'pass',
+    reasonCode: 'novel',
+    validatorVersion: 'val.v1',
+    validatorModel: null,
+    promptVersion: 'prompt.v1',
+    harnessArtifactDigest: DIGEST_A,
+    comparedCatalogRevision: 1,
+    corpusDigest: DIGEST_A,
+    coverageWatermark: 'wm-unseen-fresh-check',
+    createdAt: NOW - 2 * DAY,
+  })
+  await ctx.db.patch(unseenCaseId, {
+    usageClass: 'instructional',
+    identityValidationId: unseenValidationId,
+  })
 
   return {
     measurement,
@@ -714,7 +903,9 @@ describe('Phase E16 Exit Invariant 1 — Production flags remain strictly false'
       phaseDCanvasAdmission: false,
       phaseEAdmission: false,
     })
-    for (const [key, value] of Object.entries(runtimeFlags.actualMeasurementCapabilities)) {
+    const measurementEntries = Object.entries(runtimeFlags.actualMeasurementCapabilities)
+    expect(measurementEntries.length).toBeGreaterThan(0)
+    for (const [key, value] of measurementEntries) {
       expect(value, `Expected LEARN_MEASUREMENT_CAPABILITIES.${key} to ship false`).toBe(false)
     }
     expect(LEARN_PHASE_E_COLLECTIONS).toHaveLength(18)
@@ -759,6 +950,39 @@ describe('Phase E16 Exit Invariant 2 — #642 capability-off parity with zero Ph
       idempotencyKey: 'e16-off-pref-1',
     })
     expect(setPrefOff).toMatchObject({ status: 'disabled' })
+
+    const disablePrefOff = await owner.mutation(api.learnV2LearnerModelControls.disablePreference, {
+      key: 'pace',
+      expectedRevision: 0,
+      idempotencyKey: 'e16-off-disable-pref-1',
+    })
+    expect(disablePrefOff).toMatchObject({ status: 'disabled' })
+
+    const clearPrefOff = await owner.mutation(api.learnV2LearnerModelControls.clearPreference, {
+      key: 'pace',
+      expectedRevision: 0,
+      idempotencyKey: 'e16-off-clear-pref-1',
+    })
+    expect(clearPrefOff).toMatchObject({ status: 'disabled' })
+
+    const openDisputeOff = await owner.mutation(api.learnV2LearnerModelControls.openEvidenceDispute, {
+      disputeKind: 'result',
+      disputeLayer: 'both',
+      expectedStateRevision: 0,
+      reasonCode: 'owner_dispute_result',
+      idempotencyKey: 'e16-off-open-dispute-1',
+    })
+    expect(openDisputeOff).toMatchObject({ status: 'disabled' })
+
+    const createConceptOff = await owner.mutation(api.learnConcepts.createConcept, {
+      label: 'Off-state concept should not persist',
+      canonicalDefinition: 'Disabled Phase E must never write concept rows.',
+    })
+    expect(createConceptOff).toEqual({
+      version: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+      status: 'disabled',
+      reasonCodes: ['disabled'],
+    })
 
     const clearKnowledgeOff = await owner.mutation(api.learnV2LearnerModelControls.clearKnowledgeEstimates, {
       expectedStateRevision: 0,
@@ -1070,6 +1294,7 @@ describe('Phase E16 Integrated Cross-Slice Exit Pipeline (E3 -> E4 -> E5/E6 -> E
     })
     expect(ladderOutcome.lastRes?.status).toBe('recorded')
     expect(ladderOutcome.state.status).toBe('ok')
+    expect(ladderOutcome.state.record?.rung).toBe('independent')
 
     const viewerGrantId = await t.run(async ctx =>
       await ctx.db.insert('learnMeasurementReportViewerGrants', {
@@ -1110,66 +1335,48 @@ describe('Phase E16 Integrated Cross-Slice Exit Pipeline (E3 -> E4 -> E5/E6 -> E
 
     // --- E9: Knowledge & Support Estimators + Deterministic Replay ---
     const replaySummary = await t.run(async (ctx) => {
-      const check1 = graph.sealedChecks[1]!
-      const check2 = graph.sealedChecks[2]!
-      await recordKnowledgeObservationInTx(ctx, OWNER_IDENTITY.tokenIdentifier, {
-        signalKind: 'canonical_scored_assessment',
-        mappingId,
-        submissionId: check1.submissionId,
-        scoringExecutionId: check1.scoringExecutionId,
-        attemptId: check1.attemptId,
-        caseId: check1.caseId,
-        learningVoidId: graph.learningVoidId,
-        blueprintRevisionId: graph.blueprintRevisionId,
-        objectiveId: graph.objectiveId,
-        componentKey: 'main',
-        componentRosterSize: 1,
-        passed: true,
-        t0Backed: true,
-        assessedCapability: true,
-        completePins: true,
-        heldOutMeasurement: false,
-        availableAtUtcMs: check1.acceptedAt + 5_000,
-        now: check1.acceptedAt + 5_000,
-      })
-      await recordKnowledgeObservationInTx(ctx, OWNER_IDENTITY.tokenIdentifier, {
-        signalKind: 'canonical_scored_assessment',
-        mappingId,
-        submissionId: check2.submissionId,
-        scoringExecutionId: check2.scoringExecutionId,
-        attemptId: check2.attemptId,
-        caseId: check2.caseId,
-        learningVoidId: graph.learningVoidId,
-        blueprintRevisionId: graph.blueprintRevisionId,
-        objectiveId: graph.objectiveId,
-        componentKey: 'main',
-        componentRosterSize: 1,
-        passed: true,
-        t0Backed: true,
-        assessedCapability: true,
-        completePins: true,
-        heldOutMeasurement: false,
-        availableAtUtcMs: check2.acceptedAt + 5_000,
-        now: check2.acceptedAt + 5_000,
-      })
-      await recordSupportObservationInTx(ctx, OWNER_IDENTITY.tokenIdentifier, {
-        mappingId,
-        submissionId: graph.sealedChecks[0]!.submissionId,
-        scoringExecutionId: graph.sealedChecks[0]!.scoringExecutionId,
-        attemptId: graph.sealedChecks[0]!.attemptId,
-        caseId: graph.sealedChecks[0]!.caseId,
-        learningVoidId: graph.learningVoidId,
-        blueprintRevisionId: graph.blueprintRevisionId,
-        objectiveId: graph.objectiveId,
-        componentKey: 'main',
-        usedSubstantiveHelp: true,
-        passed: false,
-        confidenceRating: 4,
-        misconceptionTags: ['confused_concepts'],
-        heldOutMeasurement: false,
-        availableAtUtcMs: graph.sealedChecks[0]!.acceptedAt + 5_000,
-        now: graph.sealedChecks[0]!.acceptedAt + 5_000,
-      })
+      for (const check of graph.sealedChecks) {
+        await recordKnowledgeObservationInTx(ctx, OWNER_IDENTITY.tokenIdentifier, {
+          signalKind: 'canonical_scored_assessment',
+          mappingId,
+          submissionId: check.submissionId,
+          scoringExecutionId: check.scoringExecutionId,
+          attemptId: check.attemptId,
+          caseId: check.caseId,
+          learningVoidId: graph.learningVoidId,
+          blueprintRevisionId: graph.blueprintRevisionId,
+          objectiveId: graph.objectiveId,
+          componentKey: 'main',
+          componentRosterSize: 1,
+          passed: check.passed,
+          t0Backed: true,
+          assessedCapability: true,
+          completePins: true,
+          heldOutMeasurement: false,
+          availableAtUtcMs: check.acceptedAt + 5_000,
+          now: check.acceptedAt + 5_000,
+        })
+      }
+      for (const check of graph.sealedChecks) {
+        await recordSupportObservationInTx(ctx, OWNER_IDENTITY.tokenIdentifier, {
+          mappingId,
+          submissionId: check.submissionId,
+          scoringExecutionId: check.scoringExecutionId,
+          attemptId: check.attemptId,
+          caseId: check.caseId,
+          learningVoidId: graph.learningVoidId,
+          blueprintRevisionId: graph.blueprintRevisionId,
+          objectiveId: graph.objectiveId,
+          componentKey: 'main',
+          usedSubstantiveHelp: true,
+          passed: check.passed,
+          confidenceRating: 4,
+          misconceptionTags: check.passed ? [] : ['confused_concepts'],
+          heldOutMeasurement: false,
+          availableAtUtcMs: check.acceptedAt + 5_000,
+          now: check.acceptedAt + 5_000,
+        })
+      }
       const first = await rebuildLearnerModelProjectionInTx(ctx, OWNER_IDENTITY.tokenIdentifier, {
         conceptId,
         capabilityId,
@@ -1220,7 +1427,29 @@ describe('Phase E16 Integrated Cross-Slice Exit Pipeline (E3 -> E4 -> E5/E6 -> E
     ).rejects.toThrow()
     expect(LEARN_LEARNER_MODEL_LIMITS.maxExampleInterests).toBe(3)
 
-    // --- E11: Learner Brief Model Context Extension ---
+    // Drain scheduled E10 preference-invalidation batches and complete the authority fence
+    // so E9 projections are live, current, and unfenced for E11 Brief & E12 Proof reads.
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    await t.run(async (ctx) => {
+      const state = await ctx.db
+        .query('learnLearnerModelState')
+        .withIndex('by_userId', q => q.eq('userId', OWNER_IDENTITY.tokenIdentifier))
+        .first()
+      if (!state) throw new Error('Expected materialized learner model state')
+      await rebuildLearnerModelProjectionInTx(ctx, OWNER_IDENTITY.tokenIdentifier, {
+        conceptId,
+        capabilityId,
+        expectedInvalidationEpoch: state.invalidationEpoch,
+        asOfUtcMs: NOW,
+        now: NOW,
+      })
+      await completeAuthorityFenceInTx(ctx, OWNER_IDENTITY.tokenIdentifier, {
+        expectedInvalidationEpoch: state.invalidationEpoch,
+        now: NOW,
+      })
+    })
+
+    // --- E11: Learner Brief Model Context Extension (unconditional live unfenced verification) ---
     const teachingEpochPin = {
       kind: 'treatment',
       version: LEARN_TEACHING_EXECUTION_REF_VERSION,
@@ -1238,14 +1467,86 @@ describe('Phase E16 Integrated Cross-Slice Exit Pipeline (E3 -> E4 -> E5/E6 -> E
       }),
     )
     expect(briefContextActive.active).toBe(true)
-    if (briefContextActive.active && briefContextActive.included) {
-      const briefJson = JSON.stringify(briefContextActive.briefModelContextInput)
-      for (const canary of [...Object.values(PRIVATE_CANARIES), ...Object.values(STORAGE_CANARIES)]) {
-        expect(briefJson).not.toContain(canary)
-      }
+    if (!briefContextActive.active) throw new Error('Expected active Brief model context')
+    expect(briefContextActive.included).toBe(true)
+    if (!briefContextActive.included) throw new Error('Expected included Brief model context')
+    expect(briefContextActive.briefModelContextInput.targets).toHaveLength(1)
+    expect(briefContextActive.briefModelContextInput.targets[0]?.availability).toBe('ready')
+    expect(briefContextActive.briefModelContextInput.targets[0]?.supportAvailability).toBe('ready')
+    expect(briefContextActive.briefModelContextInput.preferences?.representation).toBe('rep.worked_examples_first.v1')
+    expect(briefContextActive.briefModelContextInput.preferences?.exampleInterests).toEqual([
+      'Clinical pharmacology',
+      'Urban transit',
+      'Renewable microgrids',
+    ])
+    const briefJson = JSON.stringify(briefContextActive.briefModelContextInput)
+    for (const canary of [...Object.values(PRIVATE_CANARIES), ...Object.values(STORAGE_CANARIES)]) {
+      expect(briefJson).not.toContain(canary)
     }
 
-    // Pause personalization -> E11 falls back cleanly with model_disabled, then re-enable.
+    // --- E12: Payload-Safe Proof of Learning & "How you're learning" Projections (while live & unfenced) ---
+    const indexRes = await owner.query(api.learnV2HowYoureLearning.getHowYoureLearningIndex, {})
+    expect(indexRes.status).toBe('ok')
+    const parsedIndex = howYoureLearningIndexResponsePayloadSchema.parse(indexRes)
+    expect(parsedIndex.version).toBe(LEARN_V2_PROOF_OF_LEARNING_VERSION)
+    expect(parsedIndex.items.some(item => item.targetKey === targetKey)).toBe(true)
+
+    const detailRes = await owner.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+      conceptId,
+      capabilityId,
+    })
+    expect(detailRes.status).toBe('ok')
+    const parsedDetail = conceptProofDetailPayloadSchema.parse(detailRes)
+    expect(parsedDetail.targetKey).toBe(targetKey)
+    expect(parsedDetail.mapping.primaryMappingId).toBe(mappingId)
+    expect(parsedDetail.knowledgeEstimate.uncertainty).toBe('ready')
+    expect(parsedDetail.proofComparison).toMatchObject({
+      availability: 'available',
+      unavailableReason: null,
+    })
+    expect(parsedDetail.proofComparison.coldWork).not.toBeNull()
+    expect(parsedDetail.proofComparison.laterWork).not.toBeNull()
+    expect(parsedDetail.masteryLadder.rung).toBe('independent')
+
+    const supportRes = await owner.query(api.learnV2HowYoureLearning.getSupportObservationsView, {})
+    expect(supportRes.status).toBe('ok')
+    const parsedSupport = supportObservationsViewPayloadSchema.parse(supportRes)
+    expect(parsedSupport.modelEnabled).toBe(true)
+    expect(parsedSupport.availability).toBe('ready')
+    expect(parsedSupport.items.length).toBeGreaterThan(0)
+
+    const prefsRes = await owner.query(api.learnV2HowYoureLearning.getPreferencesAndControlsView, {
+      learningVoidId: graph.learningVoidId,
+    })
+    expect(prefsRes.status).toBe('ok')
+    const parsedPrefs = preferencesAndControlsViewPayloadSchema.parse(prefsRes)
+    expect(parsedPrefs.preferences).toHaveLength(4)
+
+    const freshCheckRes = await owner.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
+      conceptId,
+      capabilityId,
+      learningVoidId: graph.learningVoidId,
+    })
+    expect(freshCheckRes.status).toBe('eligible')
+    if (freshCheckRes.status !== 'disabled') {
+      freshConceptCheckResultPayloadSchema.parse(freshCheckRes)
+    }
+
+    // Zero private canaries, rubrics, sibling forms, undelivered prompts, percentages, or foreign answers in ANY E12 projection!
+    const allE12Payloads = JSON.stringify({
+      index: parsedIndex,
+      detail: parsedDetail,
+      support: parsedSupport,
+      preferences: parsedPrefs,
+      freshCheck: freshCheckRes,
+    })
+    for (const canary of [...Object.values(PRIVATE_CANARIES), ...Object.values(STORAGE_CANARIES)]) {
+      expect(allE12Payloads).not.toContain(canary)
+    }
+    expect(allE12Payloads).not.toContain('referenceSolution')
+    expect(allE12Payloads).not.toContain('scoringSpecPayload')
+
+    // --- E10 Pause -> E11 model_disabled fallback -> Re-enable ---
     const modelStateBeforePause = await owner.query(api.learnV2LearnerModelControls.getLearnerModelState, {})
     if (modelStateBeforePause.status !== 'ok') throw new Error('Expected ok learner model state')
     const pausedRes = await owner.mutation(api.learnV2LearnerModelControls.setPersonalizationEnabled, {
@@ -1272,58 +1573,6 @@ describe('Phase E16 Integrated Cross-Slice Exit Pipeline (E3 -> E4 -> E5/E6 -> E
       idempotencyKey: 'e16-resume-personalization',
     })
     expect(resumedRes.status).toBe('ok')
-
-    // --- E12: Payload-Safe Proof of Learning & "How you're learning" Projections ---
-    const indexRes = await owner.query(api.learnV2HowYoureLearning.getHowYoureLearningIndex, {})
-    expect(indexRes.status).toBe('ok')
-    const parsedIndex = howYoureLearningIndexResponsePayloadSchema.parse(indexRes)
-    expect(parsedIndex.version).toBe(LEARN_V2_PROOF_OF_LEARNING_VERSION)
-    expect(parsedIndex.items.some(item => item.targetKey === targetKey)).toBe(true)
-
-    const detailRes = await owner.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
-      conceptId,
-      capabilityId,
-    })
-    expect(detailRes.status).toBe('ok')
-    const parsedDetail = conceptProofDetailPayloadSchema.parse(detailRes)
-    expect(parsedDetail.targetKey).toBe(targetKey)
-    expect(parsedDetail.mapping.primaryMappingId).toBe(mappingId)
-
-    const supportRes = await owner.query(api.learnV2HowYoureLearning.getSupportObservationsView, {})
-    expect(supportRes.status).toBe('ok')
-    const parsedSupport = supportObservationsViewPayloadSchema.parse(supportRes)
-    expect(parsedSupport.modelEnabled).toBe(true)
-
-    const prefsRes = await owner.query(api.learnV2HowYoureLearning.getPreferencesAndControlsView, {
-      learningVoidId: graph.learningVoidId,
-    })
-    expect(prefsRes.status).toBe('ok')
-    const parsedPrefs = preferencesAndControlsViewPayloadSchema.parse(prefsRes)
-    expect(parsedPrefs.preferences).toHaveLength(4)
-
-    const freshCheckRes = await owner.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
-      conceptId,
-      capabilityId,
-      learningVoidId: graph.learningVoidId,
-    })
-    expect(freshCheckRes.status).not.toBe('disabled')
-    if (freshCheckRes.status !== 'disabled') {
-      freshConceptCheckResultPayloadSchema.parse(freshCheckRes)
-    }
-
-    // Zero private canaries, rubrics, sibling forms, percentages, or foreign answers in ANY E12 projection!
-    const allE12Payloads = JSON.stringify({
-      index: parsedIndex,
-      detail: parsedDetail,
-      support: parsedSupport,
-      preferences: parsedPrefs,
-      freshCheck: freshCheckRes,
-    })
-    for (const canary of [...Object.values(PRIVATE_CANARIES), ...Object.values(STORAGE_CANARIES)]) {
-      expect(allE12Payloads).not.toContain(canary)
-    }
-    expect(allE12Payloads).not.toContain('referenceSolution')
-    expect(allE12Payloads).not.toContain('scoringSpecPayload')
 
     // --- E2: Personal Export Projection Safety + Void-Scoped Deletion Drain ---
     const projectedConcept = await t.run(async (ctx) => {
