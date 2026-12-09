@@ -394,6 +394,7 @@ function buildSuppressedCell(): MasteryLadderFalseReadinessCell {
 
 function computeFalseReadinessCell(
   resolvedSlots: readonly ResolvedSlot[],
+  options?: { forceSuppressSubBuckets?: boolean },
 ): MasteryLadderFalseReadinessCell {
   if (resolvedSlots.length === 0) {
     return Object.freeze({
@@ -445,7 +446,8 @@ function computeFalseReadinessCell(
     return buildSuppressedCell()
   }
 
-  const subBucketsSafe = isLearnerSetPublishable(distinctLearnerCount(missingInventoryRows.map(row => row.slot)))
+  const subBucketsSafe = !options?.forceSuppressSubBuckets
+    && isLearnerSetPublishable(distinctLearnerCount(missingInventoryRows.map(row => row.slot)))
     && isLearnerSetPublishable(distinctLearnerCount(expiredUncheckedRows.map(row => row.slot)))
     && isLearnerSetPublishable(distinctLearnerCount(invalidatedRows.map(row => row.slot)))
 
@@ -546,13 +548,26 @@ function buildStratificationPartition(
   }))
 
   // Complementary small-cell disclosure protection:
-  // If any non-empty stratum in this partition is suppressed, omit the entire partition
-  // so neither counts nor small-cell key presence can be recovered or differenced from overall.
+  // 1) If any non-empty stratum in this partition is suppressed, omit the entire partition
+  //    so neither counts nor small-cell key presence can be recovered or differenced from overall.
   if (rawEntries.some(entry => entry.cell.suppressed)) {
     return Object.freeze([])
   }
 
-  return Object.freeze(rawEntries.map(entry => Object.freeze({
+  // 2) If any stratum has suppressed sub-buckets (missingInventoryCount === null), suppress
+  //    sub-buckets across ALL strata in this partition so a suppressed 1-4 learner sub-bucket
+  //    cannot be reconstructed by subtracting sibling strata from overall.
+  const anySubBucketsSuppressed = rawEntries.some(entry => entry.cell.missingInventoryCount === null)
+  const finalEntries = anySubBucketsSuppressed
+    ? rawEntries.map(entry => ({
+        key: entry.key,
+        cell: entry.cell.missingInventoryCount === null
+          ? entry.cell
+          : computeFalseReadinessCell(grouped.get(entry.key)!, { forceSuppressSubBuckets: true }),
+      }))
+    : rawEntries
+
+  return Object.freeze(finalEntries.map(entry => Object.freeze({
     dimension,
     key: entry.key,
     causalComparisonSupported: false as const,

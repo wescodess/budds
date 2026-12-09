@@ -246,7 +246,8 @@ async function resolveSlotAtCutoff(
 
   if ((responseKind === 'unknown' || scorerKind === 'unknown') && slot.firstCheckOpportunityId) {
     const opportunity = await ctx.db.get(slot.firstCheckOpportunityId)
-    if (opportunity && opportunity.userId === slot.userId && opportunity.createdAt <= cutoffUtcMs) {
+    const opportunityCutoff = outcomeOccurredAfterCutoff ? slot.createdAt : cutoffUtcMs
+    if (opportunity && opportunity.userId === slot.userId && opportunity.createdAt <= opportunityCutoff) {
       if (responseKind === 'unknown' && opportunity.assessmentPins.kind === 'measurement') {
         const item = await ctx.db.get(opportunity.assessmentPins.itemPins.itemId)
         if (item && item.userId === slot.userId) {
@@ -413,10 +414,17 @@ export const getMasteryLadderReport = query({
         const expiredAfterCutoff = slot.status === 'expired_unchecked'
           && slot.plannedWindowCloseAtUtcMs > args.cutoffUtcMs
         const maskOutcome = resolved.outcomeOccurredAfterCutoff || expiredAfterCutoff
-        const outcomeStatus = maskOutcome
+        const rawOutcomeStatus = maskOutcome
           ? 'pending'
           : toMasteryLadderAuditOutcomeStatus(slot.status)
-        const outcomeReasonCode = maskOutcome ? null : (slot.outcomeReasonCode ?? null)
+        const canonicalizedExpired = rawOutcomeStatus === 'pending'
+          && slot.plannedWindowCloseAtUtcMs <= args.cutoffUtcMs
+        const outcomeStatus = canonicalizedExpired ? 'unchecked_expired' : rawOutcomeStatus
+        const outcomeReasonCode = canonicalizedExpired
+          ? 'window_expired_unchecked'
+          : maskOutcome
+            ? null
+            : (slot.outcomeReasonCode ?? null)
         const scorerVersion = resolved.scorerVersion
 
         auditSlots.push({
@@ -554,7 +562,9 @@ export const getMasteryLadderReport = query({
           attemptsToAward,
           attainedIndependent: firstAttainedAt !== null,
           inventoryExhausted: slot?.status === 'missing_inventory'
-            || (record.evidenceAvailability === 'inventory_unavailable' && record.updatedAt <= args.cutoffUtcMs),
+            || decisionsAtCutoff.some(
+              decision => decision.reasonCode === 'inventory_unavailable' || decision.reasonCode === 'missing_inventory',
+            ),
           revocationCount,
           reattainmentCount,
         })

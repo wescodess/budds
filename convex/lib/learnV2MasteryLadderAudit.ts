@@ -524,6 +524,18 @@ function extractAttemptCaseId(
   return undefined
 }
 
+function isStoredOutcomeSubmissionEligible(
+  responseDoc: Doc<'learnResponses'> | null,
+  userId: string,
+): boolean {
+  return responseDoc !== null
+    && responseDoc.userId === userId
+    && responseDoc.evidenceStatus === 'available'
+    && responseDoc.invalidatedAt === undefined
+    && responseDoc.currentEligibility === 'eligible'
+    && (responseDoc.scopeKind !== 'v2' || responseDoc.validitySnapshot.status === 'valid')
+}
+
 async function reconcileExistingAuditSlot(
   ctx: WriteDbCtx,
   existing: Doc<'learnMasteryLadderAuditSlots'>,
@@ -601,28 +613,24 @@ async function reconcileExistingAuditSlot(
           || !event.verdictValid
           || excludedEventSet.has(event.eventId)
       }
-      else if (existing.outcomeSubmissionId !== undefined || existing.outcomeAttemptId !== undefined) {
-        if (existing.outcomeSubmissionId !== undefined) {
-          const storedSubmission = await ctx.db.get(existing.outcomeSubmissionId)
-          if (
-            !storedSubmission
-            || storedSubmission.userId !== params.userId
-            || storedSubmission.evidenceStatus !== 'available'
-            || storedSubmission.invalidatedAt !== undefined
-            || storedSubmission.currentEligibility !== 'eligible'
-          ) {
-            outcomeInvalidated = true
+      if (!outcomeInvalidated) {
+        if (existing.outcomeSubmissionId !== undefined || existing.outcomeAttemptId !== undefined) {
+          if (existing.outcomeSubmissionId !== undefined) {
+            const storedSubmission = await ctx.db.get(existing.outcomeSubmissionId)
+            if (!isStoredOutcomeSubmissionEligible(storedSubmission, params.userId)) {
+              outcomeInvalidated = true
+            }
+          }
+          if (!outcomeInvalidated && existing.outcomeAttemptId !== undefined) {
+            const storedAttempt = await ctx.db.get(existing.outcomeAttemptId)
+            if (!storedAttempt || storedAttempt.userId !== params.userId) {
+              outcomeInvalidated = true
+            }
           }
         }
-        if (!outcomeInvalidated && existing.outcomeAttemptId !== undefined) {
-          const storedAttempt = await ctx.db.get(existing.outcomeAttemptId)
-          if (!storedAttempt || storedAttempt.userId !== params.userId) {
-            outcomeInvalidated = true
-          }
+        else {
+          outcomeInvalidated = true
         }
-      }
-      else {
-        outcomeInvalidated = true
       }
     }
 
@@ -776,11 +784,31 @@ async function reconcileExistingAuditSlot(
       }
     }
 
-    const verdict = evaluateDelayedAuditEventOutcome(matchingEvent, params.contractV2)
     const [responseDoc, attemptDoc] = await Promise.all([
       ctx.db.get(outcomeSubmissionId),
       outcomeAttemptId ? ctx.db.get(outcomeAttemptId) : Promise.resolve(null),
     ])
+    const storedOutcomeValid = isStoredOutcomeSubmissionEligible(responseDoc, params.userId)
+      && (!outcomeAttemptId || (attemptDoc !== null && attemptDoc.userId === params.userId))
+
+    if (!storedOutcomeValid) {
+      await ctx.db.patch(existing._id, {
+        status: 'invalidated',
+        outcomeSubmissionId,
+        ...(outcomeAttemptId ? { outcomeAttemptId } : {}),
+        ...(linkedOpportunityId ? { firstCheckOpportunityId: linkedOpportunityId } : {}),
+        outcomeReasonCode: 'delayed_check_invalidated',
+        updatedAt: params.now,
+      })
+      return {
+        status: 'updated',
+        auditSlotId: existing._id,
+        outcomeStatus: 'invalidated',
+        claimKind: 'first_independent',
+      }
+    }
+
+    const verdict = evaluateDelayedAuditEventOutcome(matchingEvent, params.contractV2)
     const scorerVersion = extractScorerVersionFromResponse(responseDoc, attemptDoc) ?? existing.scorerVersion
 
     if (!verdict.ok) {
