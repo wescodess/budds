@@ -1833,4 +1833,110 @@ describe('Learner Model Engine & Replay (Phase E Ticket E9)', () => {
       expect(refillNewKey.reasonCode).toBe('component_roster_exhausted')
     })
   })
+
+  test('13. does not materialize state or hasLearnerModelRecords when linkConceptObservationForOwnerInTx excludes (mapping_revision_changed / inactive concept), and clears unverified scoringExecutionId on non-score Support links (Round 2 Regressions)', async () => {
+    const fixture = await seedFixture()
+
+    await fixture.t.run(async (ctx) => {
+      const mctx = ctx as MutationCtx
+      const sub1 = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 2 * DAY,
+        caseSeed: 'r2-rev-mismatch',
+      })
+
+      // Round 2 #1a: Knowledge observation rejected by linkConceptObservationForOwnerInTx (mapping_revision_changed)
+      // MUST NOT create learnLearnerModelState or set users.hasLearnerModelRecords.
+      const knowledgeRevMismatch = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        expectedMappingRevision: 999,
+        submissionId: sub1.submissionId,
+        scoringExecutionId: sub1.scoringExecutionId,
+        caseId: sub1.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(knowledgeRevMismatch.status).toBe('excluded')
+      expect(knowledgeRevMismatch.reasonCode).toBe('mapping_revision_changed')
+
+      // Round 2 #1b: Support observation rejected by linkConceptObservationForOwnerInTx (mapping_revision_changed)
+      // MUST NOT create learnLearnerModelState or set users.hasLearnerModelRecords.
+      const supportRevMismatch = await recordSupportObservationInTx(mctx, fixture.userId, {
+        mappingId: fixture.mappingId,
+        expectedMappingRevision: 999,
+        submissionId: sub1.submissionId,
+        caseId: sub1.caseId,
+        componentKey: 'c1',
+        usedSubstantiveHelp: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(supportRevMismatch.status).toBe('excluded')
+      expect(supportRevMismatch.reasonCode).toBe('mapping_revision_changed')
+
+      // Round 2 #1c: Inactive concept exclusion ALSO leaves state null & hasLearnerModelRecords unset.
+      await ctx.db.patch(fixture.conceptId, { status: 'archived', updatedAt: NOW })
+      const inactiveConcept = await recordKnowledgeObservationInTx(mctx, fixture.userId, {
+        signalKind: 'canonical_scored_assessment',
+        mappingId: fixture.mappingId,
+        submissionId: sub1.submissionId,
+        scoringExecutionId: sub1.scoringExecutionId,
+        caseId: sub1.caseId,
+        componentKey: 'c1',
+        componentRosterSize: 1,
+        passed: true,
+        t0Backed: true,
+        assessedCapability: true,
+        completePins: true,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(inactiveConcept.status).toBe('excluded')
+      expect(inactiveConcept.reasonCode).toBe('concept_not_active')
+
+      const stateAfterExclusions = await mctx.db
+        .query('learnLearnerModelState')
+        .withIndex('by_userId', q => q.eq('userId', fixture.userId))
+        .first()
+      const userAfterExclusions = await ctx.db.get(fixture.userDocId)
+      expect(stateAfterExclusions).toBeNull()
+      expect(userAfterExclusions?.hasLearnerModelRecords).toBeUndefined()
+
+      // Restore concept to active for Round 2 #2 check.
+      await ctx.db.patch(fixture.conceptId, { status: 'active', updatedAt: NOW })
+
+      // Round 2 #2: Support observation passed with an unverified scoringExecutionId and NO score-derived fields
+      // (help/confidence only) MUST clear scoringExecutionId before persisting the observation link.
+      const unverifiedExecSub = await createAssessmentSubmissionInTx(mctx, fixture, {
+        acceptedAt: NOW - 1 * DAY,
+        caseSeed: 'r2-unverified-exec',
+        scoringOutcome: 'reconciliation_required',
+        confidence: 4,
+      })
+      const supportHelpOnly = await recordSupportObservationInTx(mctx, fixture.userId, {
+        mappingId: fixture.mappingId,
+        submissionId: unverifiedExecSub.submissionId,
+        scoringExecutionId: unverifiedExecSub.scoringExecutionId,
+        caseId: unverifiedExecSub.caseId,
+        componentKey: 'c1',
+        usedSubstantiveHelp: true,
+        confidenceRating: 4,
+        heldOutMeasurement: false,
+        now: NOW,
+      })
+      expect(supportHelpOnly.status).toBe('admitted')
+      if (supportHelpOnly.status === 'admitted') {
+        const storedLink = await ctx.db.get(supportHelpOnly.observationLinkId)
+        expect(storedLink?.usedSubstantiveHelp).toBe(true)
+        expect(storedLink?.confidenceRating).toBe(4)
+        expect(storedLink?.scoringExecutionId).toBeUndefined()
+      }
+    })
+  })
 })

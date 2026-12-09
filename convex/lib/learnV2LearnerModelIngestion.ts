@@ -948,19 +948,6 @@ export async function recordKnowledgeObservationInTx(
 
   const sanitizedTags = sanitizeMisconceptionTags(input.misconceptionTags)
 
-  // All eligibility checks passed: now materialize state and stamp presence flags.
-  const ensured = await ensureLearnerModelStateInTx(ctx, userId, { now })
-  if (ensured.status !== 'ready') {
-    return {
-      status: 'excluded',
-      reasonCode: ensured.reasonCode,
-      observationLinkId: null,
-      targetKey: null,
-      rebuildQueued: false,
-    }
-  }
-  const state = ensured.state
-
   // Multi-component assessments (`m > 1`) must supply target-specific confidence rather than submission-level fallback.
   const effectiveConfidenceRating = input.confidenceRating !== undefined
     ? input.confidenceRating
@@ -1008,6 +995,19 @@ export async function recordKnowledgeObservationInTx(
       rebuildQueued: false,
     }
   }
+
+  // Materialize state & owner presence only after observation link admission succeeds.
+  const ensured = await ensureLearnerModelStateInTx(ctx, userId, { now })
+  if (ensured.status !== 'ready') {
+    return {
+      status: 'excluded',
+      reasonCode: ensured.reasonCode,
+      observationLinkId: null,
+      targetKey: null,
+      rebuildQueued: false,
+    }
+  }
+  const state = ensured.state
 
   // Pin acceptance-time reset epochs atomically on the observation link so late
   // scores stay on the original side of any reset.
@@ -1264,34 +1264,23 @@ export async function recordSupportObservationInTx(
 
     if (scoreVerified) {
       effectiveScoringExecutionId = scoringExecution._id
-    } else if (hasScoreDerivedFields) {
-      effectivePassed = undefined
-      effectiveMisconceptionTags = undefined
+    } else {
       effectiveScoringExecutionId = undefined
-      if (usedSubstantiveHelp === 'unknown' && effectiveConfidenceRating === undefined) {
-        return {
-          status: 'excluded',
-          reasonCode: 'unverified_support_score_excluded',
-          observationLinkId: null,
-          targetKey: null,
-          rebuildQueued: false,
+      if (hasScoreDerivedFields) {
+        effectivePassed = undefined
+        effectiveMisconceptionTags = undefined
+        if (usedSubstantiveHelp === 'unknown' && effectiveConfidenceRating === undefined) {
+          return {
+            status: 'excluded',
+            reasonCode: 'unverified_support_score_excluded',
+            observationLinkId: null,
+            targetKey: null,
+            rebuildQueued: false,
+          }
         }
       }
     }
   }
-
-  // All eligibility checks passed: materialize state and record link.
-  const ensured = await ensureLearnerModelStateInTx(ctx, userId, { now })
-  if (ensured.status !== 'ready') {
-    return {
-      status: 'excluded',
-      reasonCode: ensured.reasonCode,
-      observationLinkId: null,
-      targetKey: null,
-      rebuildQueued: false,
-    }
-  }
-  const state = ensured.state
 
   const linkResult = await linkConceptObservationForOwnerInTx(ctx, userId, {
     mappingId: mapping._id,
@@ -1332,6 +1321,19 @@ export async function recordSupportObservationInTx(
       rebuildQueued: false,
     }
   }
+
+  // Materialize state & owner presence only after observation link admission succeeds.
+  const ensured = await ensureLearnerModelStateInTx(ctx, userId, { now })
+  if (ensured.status !== 'ready') {
+    return {
+      status: 'excluded',
+      reasonCode: ensured.reasonCode,
+      observationLinkId: null,
+      targetKey: null,
+      rebuildQueued: false,
+    }
+  }
+  const state = ensured.state
 
   const createdLink = await ctx.db.get(linkResult.observationLinkId)
   if (
