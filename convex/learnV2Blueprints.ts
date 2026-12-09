@@ -36,6 +36,7 @@ import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/
 import { bindCommittedBlueprintConceptLineageInTx } from './lib/learnConceptLineage'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 import { classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
+import { applyLearnModelRouteToGenerateParams, resolveLearnModelRoute } from '../server/utils/learn-model-router'
 import { retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 
 const BLUEPRINT_JOB_TYPE = 'blueprint_generation'
@@ -106,6 +107,85 @@ const blueprintCandidateValidator = v.object({
     assessmentContract: assessmentContractValidator,
   })),
 })
+
+/**
+ * Provider-friendly Blueprint schema used only when LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true.
+ * Omits nested regex `pattern` constraints (4.7x-8.8x faster in M0.2 benchmarks); strict
+ * regex, alias, weight-sum, and Kahn DAG enforcement remain mandatory in
+ * `parseLearnV2BlueprintAliasCandidate`.
+ */
+const BLUEPRINT_PROVIDER_OPEN_WEIGHT_JSON_SCHEMA = {
+  name: 'learn_v2_blueprint_candidate_v1',
+  strict: true,
+  schema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['version', 'milestones', 'objectives'],
+    properties: {
+      version: { type: 'string', enum: ['learn-v2.blueprint-candidate.v1'] },
+      milestones: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['key', 'order', 'title', 'description'],
+          properties: {
+            key: { type: 'string' },
+            order: { type: 'integer' },
+            title: { type: 'string' },
+            description: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+          },
+        },
+      },
+      objectives: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['key', 'milestoneKey', 'order', 'title', 'capability', 'estimatedMinutes', 'coverage', 'gapReason', 'sourceAliases', 'gapSourceAliases', 'prerequisiteObjectiveKeys', 'assessmentContract'],
+          properties: {
+            key: { type: 'string' },
+            milestoneKey: { type: 'string' },
+            order: { type: 'integer' },
+            title: { type: 'string' },
+            capability: { type: 'string' },
+            estimatedMinutes: { type: 'integer' },
+            coverage: { type: 'string', enum: ['strong', 'partial', 'gap'] },
+            gapReason: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+            sourceAliases: { type: 'array', items: { type: 'string' } },
+            gapSourceAliases: { type: 'array', items: { type: 'string' } },
+            prerequisiteObjectiveKeys: { type: 'array', items: { type: 'string' } },
+            assessmentContract: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['version', 'kind', 'responseFormat', 'instructions', 'passingScorePercent', 'criteria'],
+              properties: {
+                version: { type: 'string', enum: ['learn-v2.assessment.v1'] },
+                kind: { type: 'string', enum: ['machine_checkable', 'bounded_rubric'] },
+                responseFormat: { type: 'string', enum: ['short_text', 'structured'] },
+                instructions: { type: 'string' },
+                passingScorePercent: { type: 'integer', enum: [80] },
+                criteria: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    required: ['key', 'description', 'weightPercent'],
+                    properties: {
+                      key: { type: 'string' },
+                      description: { type: 'string' },
+                      weightPercent: { type: 'integer' },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+}
 
 const BLUEPRINT_PROVIDER_JSON_SCHEMA = {
   name: 'learn_v2_blueprint_candidate_v1',
@@ -1301,13 +1381,15 @@ export const executeBlueprintGeneration = internalAction({
     const providerAbort = new AbortController()
     const providerDeadline = setTimeout(() => providerAbort.abort(), BLUEPRINT_PROVIDER_TIMEOUT_MS)
     try {
-      const response = await generateCompletion({
+      const blueprintRoute = resolveLearnModelRoute('R1_blueprint', { legacyModel: model })
+      const useOpenWeightBlueprint = blueprintRoute.mode !== 'legacy_passthrough'
+      const response = await generateCompletion(applyLearnModelRouteToGenerateParams({
         model,
         temperature: 0,
-        max_tokens: 8_000,
+        max_tokens: useOpenWeightBlueprint ? (blueprintRoute.maxOutputTokens ?? 6_144) : 8_000,
         maxAttempts: 1,
         allowProviderFallbacks: false,
-        jsonSchema: BLUEPRINT_PROVIDER_JSON_SCHEMA,
+        jsonSchema: useOpenWeightBlueprint ? BLUEPRINT_PROVIDER_OPEN_WEIGHT_JSON_SCHEMA : BLUEPRINT_PROVIDER_JSON_SCHEMA,
         signal: providerAbort.signal,
         messages: [
           {
@@ -1325,7 +1407,7 @@ export const executeBlueprintGeneration = internalAction({
             }),
           },
         ],
-      })
+      }, blueprintRoute))
       responseText = response.choices[0]?.message.content ?? ''
       providerResponseId = response.id
       providerResponseModel = response.model

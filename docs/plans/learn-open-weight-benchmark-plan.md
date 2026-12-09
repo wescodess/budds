@@ -1,7 +1,7 @@
 # M0.2 Plan: Open-Weight Default Model Routing & Cost/Quality Benchmark
 
 **Date:** 2026-12-08  
-**Status:** Executable evaluation plan (no live spend or production routing changes until benchmark gate passes)  
+**Status:** Executed on 2026-12-08 (`$0.118 USD` total spend; see [`learn-open-weight-benchmark-results.md`](../research/learn-open-weight-benchmark-results.md)) — ready to drive M1 implementation post-Phase E  
 **Milestone:** M0.2 → rolled out in M1 ([`education-harness-roadmap.md`](../research/education-harness-roadmap.md))  
 **Reuses Existing Infrastructure:** [`server/utils/ai-gateway.ts`](../../server/utils/ai-gateway.ts), [`scripts/learn-v2-scorer-harness.mjs`](../../scripts/learn-v2-scorer-harness.mjs), [`shared/quiz-structured-llm-policy.json`](../../shared/quiz-structured-llm-policy.json), [`docs/research/laya-jev-product-strategy.md`](../research/laya-jev-product-strategy.md)
 

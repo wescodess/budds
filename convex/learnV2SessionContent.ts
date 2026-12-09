@@ -6,6 +6,10 @@ import { isKnownAiGatewayFailure,
   generateCompletion,
   type GenerateResponse } from '../server/utils/ai-gateway'
 import {
+  applyLearnModelRouteToGenerateParams,
+  resolveLearnModelRoute,
+} from '../server/utils/learn-model-router'
+import {
   LearnFolderEvidenceError,
   retrieveLearnV2FolderEvidence,
   retrieveLearnV2TargetedFolderEvidence,
@@ -5969,8 +5973,9 @@ export const executeSessionContentGeneration = internalAction({
       },
     );
     let response: Awaited<ReturnType<typeof generateCompletion>>;
+    const sessionContentRoute = resolveLearnModelRoute("R2_session_content", { legacyModel: providerModel });
     try {
-      response = await generateCompletion({
+      response = await generateCompletion(applyLearnModelRouteToGenerateParams({
         strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
         model: providerModel,
         temperature: 0,
@@ -6004,7 +6009,7 @@ export const executeSessionContentGeneration = internalAction({
             }),
           },
         ],
-      });
+      }, sessionContentRoute));
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !isKnownAiGatewayFailure(error)) throw error
       const kind = classifyAiGatewayFailure(error);
@@ -6092,8 +6097,9 @@ export const executeSessionContentGeneration = internalAction({
       expectedRevision: begun.revision,
     });
     let verifier: Awaited<ReturnType<typeof generateCompletion>>;
+    const entailmentRoute = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: providerModel });
     try {
-      verifier = await generateCompletion({
+      verifier = await generateCompletion(applyLearnModelRouteToGenerateParams({
         strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
         model: providerModel,
         temperature: 0,
@@ -6112,7 +6118,7 @@ export const executeSessionContentGeneration = internalAction({
           },
           { role: "user", content: JSON.stringify({ pairs }) },
         ],
-      });
+      }, entailmentRoute));
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !isKnownAiGatewayFailure(error)) throw error
       const kind = classifyAiGatewayFailure(error);

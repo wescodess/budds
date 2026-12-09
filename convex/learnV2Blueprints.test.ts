@@ -1060,4 +1060,74 @@ describe('Learn V2 evidence-bound Blueprint generation', () => {
       idempotencyKey: 'large-unavailable-inventory',
     })).resolves.toMatchObject({ status: 'queued' })
   })
+
+  test('routes Blueprint generation to M0.2 open-weight slot and provider-friendly schema when LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true', async () => {
+    const setupResult = await setup()
+    process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED = 'true'
+    process.env.LEARN_V2_BLUEPRINT_MODEL = 'openai/test-blueprint'
+    process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED = 'true'
+    process.env.NUXT_CLOUDFLARE_ACCOUNT_ID = 'test-account'
+    process.env.NUXT_CLOUDFLARE_AI_GATEWAY_ID = 'test-gateway'
+    process.env.NUXT_OPENROUTER_API_KEY = 'test-key'
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
+      id: 'open-weight-blueprint-response',
+      model: 'mistralai/mistral-small-2603',
+      choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(providerCandidate()) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 400, completion_tokens: 900, total_tokens: 1300, cost: 0.0006 },
+    }), { status: 200 }))
+
+    try {
+      await setupResult.owner.mutation(api.learnV2Blueprints.startBlueprintGeneration, {
+        learningVoidId: setupResult.learningVoidId,
+        blueprintRevisionId: setupResult.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        idempotencyKey: 'open-weight-routing-live-test',
+      })
+      await setupResult.t.finishAllScheduledFunctions(() => {})
+
+      const map = await setupResult.owner.query(api.learnV2Blueprints.getBlueprintMap, {
+        blueprintRevisionId: setupResult.blueprintRevisionId,
+      })
+      expect(map?.objectives).toHaveLength(6)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      const requestHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string> | undefined
+      const requestBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as {
+        model: string
+        max_tokens: number
+        reasoning?: { enabled: boolean }
+        provider?: { data_collection?: string, order?: string[], allow_fallbacks?: boolean }
+        response_format?: {
+          json_schema?: {
+            schema?: {
+              properties?: {
+                milestones?: { items?: { properties?: { key?: { pattern?: string } } } }
+                objectives?: { items?: { properties?: { assessmentContract?: { properties?: { passingScorePercent?: { enum?: number[] } } } } } }
+              }
+            }
+          }
+        }
+      }
+      expect(requestHeaders?.['cf-aig-collect-log-payload']).toBe('false')
+      expect(requestBody.model).toBe('mistralai/mistral-small-2603')
+      expect(requestBody.max_tokens).toBe(6144)
+      expect(requestBody.reasoning).toEqual({ enabled: false })
+      expect(requestBody.provider?.data_collection).toBe('deny')
+      expect(requestBody.provider?.order).toEqual(['Mistral'])
+      expect(requestBody.provider?.allow_fallbacks).toBe(false)
+      expect(requestBody.response_format?.json_schema?.schema?.properties?.milestones?.items?.properties?.key?.pattern).toBeUndefined()
+      expect(requestBody.response_format?.json_schema?.schema?.properties?.objectives?.items?.properties?.assessmentContract?.properties?.passingScorePercent?.enum).toEqual([80])
+    }
+    finally {
+      fetchMock.mockRestore()
+      delete process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED
+      delete process.env.LEARN_V2_BLUEPRINT_MODEL
+      delete process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED
+      delete process.env.NUXT_CLOUDFLARE_ACCOUNT_ID
+      delete process.env.NUXT_CLOUDFLARE_AI_GATEWAY_ID
+      delete process.env.NUXT_OPENROUTER_API_KEY
+    }
+  })
 })
