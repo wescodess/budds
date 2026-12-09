@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { nextTick, ref, watch } from 'vue'
 import { ArrowRight, Folder, Library, Upload, X } from '@lucide/vue'
 import {
   EMPTY_KB_FAMILIARITY_OPTIONS,
@@ -38,6 +39,23 @@ const emit = defineEmits<{
   'link-folder': []
 }>()
 
+const addFileToggleRef = ref<HTMLButtonElement | null>(null)
+const uploadDrawerRef = ref<HTMLElement | null>(null)
+
+watch(
+  () => props.uploadDrawerOpen,
+  (open, prevOpen) => {
+    if (prevOpen === true && !open) {
+      const active = typeof document !== 'undefined' ? document.activeElement : null
+      if (active && uploadDrawerRef.value?.contains(active)) {
+        void nextTick(() => {
+          addFileToggleRef.value?.focus()
+        })
+      }
+    }
+  },
+)
+
 function updateTitle(value: string) {
   emit('update:intent', { ...props.intent, title: value })
 }
@@ -48,6 +66,11 @@ function updateFamiliarity(familiarity: EmptyKbFamiliarity) {
 
 function updateFocus(value: string) {
   emit('update:intent', { ...props.intent, focus: value })
+}
+
+function submitDiscovery() {
+  if (props.busy || !props.intent.title.trim()) return
+  emit('start-discovery')
 }
 </script>
 
@@ -73,6 +96,7 @@ function updateFocus(value: string) {
       </div>
 
       <button
+        ref="addFileToggleRef"
         type="button"
         :class="EVIDENCE_STRIP_BTN_GHOST"
         :aria-expanded="uploadDrawerOpen ? 'true' : 'false'"
@@ -88,6 +112,7 @@ function updateFocus(value: string) {
     <div
       v-if="uploadDrawerOpen"
       id="empty-kb-upload-drawer"
+      ref="uploadDrawerRef"
       class="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4"
       data-testid="empty-kb-upload-drawer"
     >
@@ -170,7 +195,7 @@ function updateFocus(value: string) {
 
     <form
       class="rounded-xl border border-border bg-card p-[18px]"
-      @submit.prevent="emit('start-discovery')"
+      @submit.prevent="submitDiscovery"
     >
       <div class="flex min-w-0 flex-col gap-4">
         <label class="flex min-w-0 flex-col gap-1.5">

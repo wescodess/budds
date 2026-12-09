@@ -299,7 +299,9 @@ function laneDetail(lane: DiscoveryLaneState): string {
           data-testid="discovery-auto-opened-footer"
         >
           <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]">
-            Discovery stays active above while you read. You can pause auto-open anytime to wait for sources only.
+            {{ reducedMotion
+              ? 'Discovery stays active above while you read. You can hide this overview anytime to wait for sources only.'
+              : 'Discovery stays active above while you read. You can pause auto-open anytime to wait for sources only.' }}
           </span>
           <div class="flex min-w-0 flex-wrap items-center gap-2">
             <button

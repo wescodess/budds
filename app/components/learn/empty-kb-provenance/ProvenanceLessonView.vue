@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import {
   CheckCircle2,
   ChevronDown,
@@ -19,6 +19,7 @@ import {
   EVIDENCE_STRIP_BTN_PRIMARY,
   EVIDENCE_STRIP_CITE_PILL_T0,
   EVIDENCE_STRIP_CITE_PILL_T1,
+  EVIDENCE_STRIP_FOCUS_RING,
   EVIDENCE_STRIP_SOURCE_LINK,
   canPromoteSourceToT0,
   formatCountLabel,
@@ -60,6 +61,10 @@ const emit = defineEmits<{
 }>()
 
 const collapsedQuoteIds = ref<Set<string>>(new Set())
+const rootSectionRef = ref<HTMLElement | null>(null)
+const inspectSourcesBtnRef = ref<HTMLButtonElement | null>(null)
+const sourceTrayRef = ref<HTMLElement | null>(null)
+const pendingFocusRestore = ref<{ sourceId: string, origin: 'inline' | 'tray', action: 'promote' | 'undo' } | null>(null)
 
 const voidTitle = computed(() => formatVoidTitle(props.intent.title))
 
@@ -107,7 +112,72 @@ function toggleQuote(blockId: string) {
 }
 
 function isBlockPromoted(sourceId: string): boolean {
-  return props.promotedSourceIds.has(sourceId)
+  return props.promotedSourceIds.has(sourceId) || sourcesById.value.get(sourceId)?.tier === 'T0'
+}
+
+watch(
+  () => props.sourceTrayOpen,
+  (open, prevOpen) => {
+    if (prevOpen === true && !open) {
+      const active = typeof document !== 'undefined' ? document.activeElement : null
+      if (active && sourceTrayRef.value?.contains(active)) {
+        void nextTick(() => {
+          inspectSourcesBtnRef.value?.focus()
+        })
+      }
+    }
+  },
+)
+
+watch(
+  () => [props.sources, props.promotedSourceIds] as const,
+  () => {
+    const pending = pendingFocusRestore.value
+    if (!pending) return
+    const promotedNow = isBlockPromoted(pending.sourceId)
+    if (pending.action === 'promote' && !promotedNow) return
+    if (pending.action === 'undo' && promotedNow) return
+
+    pendingFocusRestore.value = null
+    void nextTick(() => {
+      const root = rootSectionRef.value
+      const selectors = pending.origin === 'inline'
+        ? (pending.action === 'promote'
+            ? [`[data-testid="inline-undo-source-${pending.sourceId}"]`, `[data-testid^="cite-pill-promoted-"]`]
+            : [`[data-testid="inline-accept-source-${pending.sourceId}"]`])
+        : (pending.action === 'promote'
+            ? [`[data-testid="tray-undo-source-${pending.sourceId}"]`, `[data-testid="tray-source-link-${pending.sourceId}"]`]
+            : [`[data-testid="tray-accept-source-${pending.sourceId}"]`])
+
+      for (const selector of selectors) {
+        const el = root?.querySelector<HTMLElement>(selector)
+        if (el) {
+          el.focus()
+          return
+        }
+      }
+      inspectSourcesBtnRef.value?.focus()
+    })
+  },
+)
+
+watch(
+  () => props.busy,
+  (busy, prevBusy) => {
+    if (prevBusy === true && !busy) {
+      pendingFocusRestore.value = null
+    }
+  },
+)
+
+function requestPromoteSource(sourceId: string, origin: 'inline' | 'tray') {
+  pendingFocusRestore.value = { sourceId, origin, action: 'promote' }
+  emit('promote-source', sourceId)
+}
+
+function requestUndoPromoteSource(sourceId: string, origin: 'inline' | 'tray') {
+  pendingFocusRestore.value = { sourceId, origin, action: 'undo' }
+  emit('undo-promote-source', sourceId)
 }
 
 function safeHref(source: LessonSourceItem | undefined): string | null {
@@ -122,6 +192,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
 
 <template>
   <section
+    ref="rootSectionRef"
     class="flex min-w-0 flex-col gap-6"
     aria-label="Tiered provenance lesson"
     data-testid="empty-kb-stage-lesson"
@@ -182,6 +253,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
         </div>
 
         <button
+          ref="inspectSourcesBtnRef"
           type="button"
           :class="EVIDENCE_STRIP_BTN_OUTLINE"
           :aria-expanded="sourceTrayOpen ? 'true' : 'false'"
@@ -199,6 +271,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
       <div
         v-if="sourceTrayOpen"
         id="c3-source-panel"
+        ref="sourceTrayRef"
         class="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4"
         data-testid="provenance-source-tray"
       >
@@ -237,7 +310,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
                   :href="safeHref(source)!"
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="inline-flex min-h-[26px] min-w-0 flex-1 items-center gap-1 rounded-sm text-foreground underline decoration-input underline-offset-[3px] hover:decoration-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)]"
+                  :class="['inline-flex min-h-[26px] min-w-0 flex-1 items-center gap-1 rounded-sm text-foreground underline decoration-input underline-offset-[3px] hover:decoration-primary', EVIDENCE_STRIP_FOCUS_RING]"
                   :data-testid="`tray-source-link-${source.id}`"
                 >
                   <span class="min-w-0 [overflow-wrap:anywhere]">{{ source.title }}</span>
@@ -261,7 +334,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
                 :disabled="busy"
                 :class="EVIDENCE_STRIP_BTN_GHOST"
                 :data-testid="`tray-undo-source-${source.id}`"
-                @click="emit('undo-promote-source', source.id)"
+                @click="requestUndoPromoteSource(source.id, 'tray')"
               >
                 Undo
               </button>
@@ -273,7 +346,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
               :disabled="busy"
               :class="EVIDENCE_STRIP_BTN_OUTLINE"
               :data-testid="`tray-accept-source-${source.id}`"
-              @click="emit('promote-source', source.id)"
+              @click="requestPromoteSource(source.id, 'tray')"
             >
               <Plus class="size-4 shrink-0" aria-hidden="true" />
               <span>Accept into study sources</span>
@@ -446,7 +519,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
             :disabled="busy"
             :class="block.id === firstUnacceptedT1BlockId ? EVIDENCE_STRIP_BTN_PRIMARY : EVIDENCE_STRIP_BTN_OUTLINE"
             :data-testid="`inline-accept-source-${block.sourceId}`"
-            @click="emit('promote-source', block.sourceId)"
+            @click="requestPromoteSource(block.sourceId, 'inline')"
           >
             <Plus class="size-4 shrink-0" aria-hidden="true" />
             <span>Accept into study sources</span>
@@ -466,12 +539,12 @@ function isValidT2(block: T2TeachingBlock): boolean {
             <span class="min-w-0 [overflow-wrap:anywhere]">Accepted study source · {{ sourcesById.get(block.sourceId)?.title }}</span>
           </span>
           <button
-            v-if="allowUndoPreview"
+            v-if="allowUndoPreview && sourcesById.get(block.sourceId)?.canUndo"
             type="button"
             :disabled="busy"
             :class="EVIDENCE_STRIP_BTN_GHOST"
             :data-testid="`inline-undo-source-${block.sourceId}`"
-            @click="emit('undo-promote-source', block.sourceId)"
+            @click="requestUndoPromoteSource(block.sourceId, 'inline')"
           >
             Undo preview
           </button>

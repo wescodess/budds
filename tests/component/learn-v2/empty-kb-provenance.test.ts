@@ -363,6 +363,116 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     await nextTick()
     expect((wrapper.vm as unknown as { acceptedSourceCount: number }).acceptedSourceCount).toBe(1)
     wrapper.unmount()
+
+    // Reactive backend T1 -> T0 persistence keeps inline block promoted, hides dead Undo, and preserves masteryMeasurementAllowed
+    const t1Block = dataset.blocks.find(block => block.tier === 'T1')!
+    const persistedWrapper = mountWorkspace('lesson-tray-open', {
+      sources: [t1Source],
+      blocks: [t1Block, t2OnlyBlock],
+    })
+    expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+    await persistedWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
+    await flushPromises()
+    expect(persistedWrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(true)
+    expect(persistedWrapper.find('[data-testid="inline-undo-source-src-nih-crispr"]').exists()).toBe(true)
+    expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(true)
+
+    // Backend persists source as T0 (without canUndo) -> promotedSourceIds is pruned, but block stays T0 and mastery stays true
+    await persistedWrapper.setProps({
+      sources: [{ ...t1Source, tier: 'T0', citationLabel: '[1]', canUndo: false }],
+    })
+    await nextTick()
+    expect(persistedWrapper.find('[data-testid="lesson-block-promoted-block-t1-repair"]').exists()).toBe(true)
+    expect(persistedWrapper.find('[data-testid="lesson-block-t1-block-t1-repair"]').exists()).toBe(false)
+    expect(persistedWrapper.find('[data-testid="inline-undo-source-src-nih-crispr"]').exists()).toBe(false)
+    expect((persistedWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(true)
+    persistedWrapper.unmount()
+  })
+
+  it('hands focus deterministically on drawer/tray close and T1 promote/undo, guards cold-start submit, and matches reduced-motion copy', async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+
+    // 1. EmptyColdStartView upload drawer close restores focus + empty title submit is blocked
+    const startDiscoveryHandler = vi.fn()
+    const coldWrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...buildEmptyKbProvenanceDataset('empty'),
+        initialIntent: { title: '   ', familiarity: 'Heard the terms', focus: '' },
+        reducedMotion: false,
+        startDiscoveryHandler,
+      },
+    })
+    await coldWrapper.get('[data-testid="empty-kb-stage-empty"] form').trigger('submit')
+    await flushPromises()
+    expect(startDiscoveryHandler).not.toHaveBeenCalled()
+
+    await coldWrapper.get('[data-testid="empty-kb-add-file-toggle"]').trigger('click')
+    await nextTick()
+    const closeUploadBtn = coldWrapper.get('[data-testid="empty-kb-upload-drawer-close"]')
+    ;(closeUploadBtn.element as HTMLElement).focus()
+    await closeUploadBtn.trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(coldWrapper.get('[data-testid="empty-kb-add-file-toggle"]').element)
+    coldWrapper.unmount()
+
+    // 2. ProvenanceLessonView tray close + inline promote/undo focus handoff
+    const lessonWrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...buildEmptyKbProvenanceDataset('lesson-tray-open'),
+        reducedMotion: false,
+      },
+    })
+    const closeTrayBtn = lessonWrapper.get('[data-testid="provenance-source-tray-close"]')
+    ;(closeTrayBtn.element as HTMLElement).focus()
+    await closeTrayBtn.trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(lessonWrapper.get('[data-testid="provenance-inspect-sources-btn"]').element)
+
+    const inlineAcceptBtn = lessonWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]')
+    ;(inlineAcceptBtn.element as HTMLElement).focus()
+    await inlineAcceptBtn.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(lessonWrapper.get('[data-testid="inline-undo-source-src-nih-crispr"]').element)
+
+    await lessonWrapper.get('[data-testid="inline-undo-source-src-nih-crispr"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(lessonWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').element)
+    lessonWrapper.unmount()
+
+    // 3. NotMeasurableView tray close + strip promote focus handoff
+    const notMeasurableWrapper = mount(EmptyKbProvenanceWorkspace, {
+      attachTo: host,
+      props: {
+        ...buildEmptyKbProvenanceDataset('not-measurable'),
+        initialSourceTrayOpen: true,
+        reducedMotion: false,
+      },
+    })
+    const nmCloseBtn = notMeasurableWrapper.get('[data-testid="not-measurable-tray-close"]')
+    ;(nmCloseBtn.element as HTMLElement).focus()
+    await nmCloseBtn.trigger('click')
+    await nextTick()
+    expect(document.activeElement).toBe(notMeasurableWrapper.get('[data-testid="not-measurable-inspect-sources-btn"]').element)
+
+    const nmAcceptBtn = notMeasurableWrapper.get('[data-testid="not-measurable-accept-btn"]')
+    ;(nmAcceptBtn.element as HTMLElement).focus()
+    await nmAcceptBtn.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(notMeasurableWrapper.get('[data-testid="not-measurable-undo-btn"]').element)
+    notMeasurableWrapper.unmount()
+
+    // 4. Reduced-motion auto-opened footer uses honest hide-overview wording
+    const reducedAutoWrapper = mountWorkspace('discovery-auto-opened', { reducedMotion: true })
+    expect(reducedAutoWrapper.get('[data-testid="discovery-auto-opened-footer"]').text()).toContain('hide this overview anytime')
+    reducedAutoWrapper.unmount()
+
+    host.remove()
   })
 
   it('invalidates in-flight retryDiscovery on stage switch, emits stage-change on retry, and restores VoidIntentRow focus after async save', async () => {

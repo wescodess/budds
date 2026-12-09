@@ -124,7 +124,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     )
     if (effectiveT0Ids.size === 0) return false
     return blocks.value.some(block =>
-      (block.tier === 'T0' || (block.tier === 'T1' && promotedSourceIds.value.has(block.sourceId)))
+      (block.tier === 'T0' || block.tier === 'T1')
       && effectiveT0Ids.has(block.sourceId),
     )
   })

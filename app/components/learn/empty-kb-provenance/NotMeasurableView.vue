@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import {
   CheckCircle2,
   ChevronDown,
@@ -63,10 +63,80 @@ const voidTitle = computed(() => formatVoidTitle(props.intent.title))
 const canAcceptCandidate = computed(() =>
   Boolean(props.candidateSource && !props.candidatePromoted && canPromoteSourceToT0(props.candidateSource.tier)),
 )
+
+const rootSectionRef = ref<HTMLElement | null>(null)
+const inspectSourcesBtnRef = ref<HTMLButtonElement | null>(null)
+const sourceTrayRef = ref<HTMLElement | null>(null)
+const pendingFocusRestore = ref<'strip-promote' | 'strip-undo' | 'tray-promote' | 'tray-undo' | null>(null)
+
+watch(
+  () => props.sourceTrayOpen,
+  (open, prevOpen) => {
+    if (prevOpen === true && !open) {
+      const active = typeof document !== 'undefined' ? document.activeElement : null
+      if (active && sourceTrayRef.value?.contains(active)) {
+        void nextTick(() => {
+          inspectSourcesBtnRef.value?.focus()
+        })
+      }
+    }
+  },
+)
+
+watch(
+  () => [props.candidatePromoted, props.acceptedSourceCount] as const,
+  ([promoted]) => {
+    const pending = pendingFocusRestore.value
+    if (!pending) return
+    if ((pending === 'strip-promote' || pending === 'tray-promote') && !promoted) return
+    if ((pending === 'strip-undo' || pending === 'tray-undo') && promoted) return
+
+    pendingFocusRestore.value = null
+    void nextTick(() => {
+      const root = rootSectionRef.value
+      const selectors = pending === 'strip-promote'
+        ? ['[data-testid="not-measurable-undo-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
+        : pending === 'strip-undo'
+          ? ['[data-testid="not-measurable-accept-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
+          : pending === 'tray-promote'
+            ? ['[data-testid="not-measurable-tray-undo-btn"]', '[data-testid="not-measurable-tray-close"]', '[data-testid="not-measurable-inspect-sources-btn"]']
+            : ['[data-testid="not-measurable-tray-accept-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
+
+      for (const selector of selectors) {
+        const el = root?.querySelector<HTMLElement>(selector)
+        if (el) {
+          el.focus()
+          return
+        }
+      }
+      inspectSourcesBtnRef.value?.focus()
+    })
+  },
+)
+
+watch(
+  () => props.busy,
+  (busy, prevBusy) => {
+    if (prevBusy === true && !busy) {
+      pendingFocusRestore.value = null
+    }
+  },
+)
+
+function requestPromoteCandidate(sourceId: string, origin: 'strip' | 'tray') {
+  pendingFocusRestore.value = origin === 'strip' ? 'strip-promote' : 'tray-promote'
+  emit('promote-source', sourceId)
+}
+
+function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
+  pendingFocusRestore.value = origin === 'strip' ? 'strip-undo' : 'tray-undo'
+  emit('undo-promote-source', sourceId)
+}
 </script>
 
 <template>
   <section
+    ref="rootSectionRef"
     class="flex min-w-0 flex-col gap-4"
     aria-label="Not yet measurable exploratory practice"
     data-testid="empty-kb-stage-not-measurable"
@@ -109,6 +179,7 @@ const canAcceptCandidate = computed(() =>
       <div class="flex min-w-0 flex-wrap items-center gap-2">
         <button
           v-if="candidateSource"
+          ref="inspectSourcesBtnRef"
           type="button"
           :class="EVIDENCE_STRIP_BTN_OUTLINE"
           :aria-expanded="sourceTrayOpen ? 'true' : 'false'"
@@ -127,7 +198,7 @@ const canAcceptCandidate = computed(() =>
           :disabled="busy"
           :class="EVIDENCE_STRIP_BTN_PRIMARY"
           data-testid="not-measurable-accept-btn"
-          @click="emit('promote-source', candidateSource.id)"
+          @click="requestPromoteCandidate(candidateSource.id, 'strip')"
         >
           Accept into study sources
         </button>
@@ -163,6 +234,7 @@ const canAcceptCandidate = computed(() =>
       <div class="flex min-w-0 flex-wrap items-center gap-2">
         <button
           v-if="candidateSource"
+          ref="inspectSourcesBtnRef"
           type="button"
           :class="EVIDENCE_STRIP_BTN_OUTLINE"
           :aria-expanded="sourceTrayOpen ? 'true' : 'false'"
@@ -181,7 +253,7 @@ const canAcceptCandidate = computed(() =>
           :disabled="busy"
           :class="EVIDENCE_STRIP_BTN_GHOST"
           data-testid="not-measurable-undo-btn"
-          @click="emit('undo-promote-source', candidateSource.id)"
+          @click="requestUndoCandidate(candidateSource.id, 'strip')"
         >
           Undo preview
         </button>
@@ -192,6 +264,7 @@ const canAcceptCandidate = computed(() =>
     <div
       v-if="sourceTrayOpen && candidateSource"
       id="not-measurable-source-panel"
+      ref="sourceTrayRef"
       class="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4"
       data-testid="not-measurable-source-tray"
     >
@@ -233,7 +306,7 @@ const canAcceptCandidate = computed(() =>
           :disabled="busy"
           :class="EVIDENCE_STRIP_BTN_OUTLINE"
           data-testid="not-measurable-tray-accept-btn"
-          @click="emit('promote-source', candidateSource.id)"
+          @click="requestPromoteCandidate(candidateSource.id, 'tray')"
         >
           <Plus class="size-4 shrink-0" aria-hidden="true" />
           <span>Accept into study sources</span>
@@ -266,7 +339,7 @@ const canAcceptCandidate = computed(() =>
           :disabled="busy"
           :class="EVIDENCE_STRIP_BTN_GHOST"
           data-testid="not-measurable-tray-undo-btn"
-          @click="emit('undo-promote-source', candidateSource.id)"
+          @click="requestUndoCandidate(candidateSource.id, 'tray')"
         >
           Undo
         </button>

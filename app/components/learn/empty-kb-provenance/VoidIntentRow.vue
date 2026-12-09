@@ -161,6 +161,7 @@ function submitEditor() {
           <span class="min-w-0 flex-1 text-sm font-medium leading-[1.6] text-foreground [overflow-wrap:anywhere]">Edit Void intent</span>
           <button
             type="button"
+            :disabled="busy"
             :class="['shrink-0', EVIDENCE_STRIP_BTN_ICON]"
             aria-label="Close intent editor"
             data-testid="void-intent-close-btn"
