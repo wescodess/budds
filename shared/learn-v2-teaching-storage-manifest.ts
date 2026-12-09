@@ -1,6 +1,9 @@
 import { v } from 'convex/values'
 import { LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION } from './learn-phase-e-capabilities'
-import { learnBriefModelContextReasonCodeValidator } from './learn-v2-learner-model'
+import {
+  learnBriefModelContextReasonCodeValidator,
+  learnExplicitPreferenceKeyValidator,
+} from './learn-v2-learner-model'
 import { learnMeasurementIndexName } from './learn-v2-measurement-storage-manifest'
 import { learnWorkloadTreatmentValidator } from './learn-v2-scheduling'
 
@@ -89,6 +92,9 @@ export const learnBriefDependencyKindValidator = v.union(
   v.literal('session_content'),
   v.literal('thread'),
   v.literal('preference'),
+  v.literal('concept_mapping'),
+  v.literal('model_projection'),
+  v.literal('model_preference'),
 )
 
 export const learnBriefExcerptRangePinValidator = v.object({
@@ -100,6 +106,7 @@ export const learnBriefExcerptRangePinValidator = v.object({
 
 export const learnBriefOmissionPinValidator = v.object({
   field: v.union(
+    v.literal('model_context'),
     v.literal('prior_lesson_excerpts'),
     v.literal('preference_text'),
     v.literal('goal_excerpt'),
@@ -127,6 +134,11 @@ export const learnBriefInvalReasonValidator = v.union(
   v.literal('catalog_revision_changed'),
   v.literal('remediation_obsolete'),
   v.literal('dependency_limit_exceeded'),
+  v.literal('age_transition_elapsed'),
+  v.literal('model_context_invalidated'),
+  v.literal('model_personalization_paused'),
+  v.literal('concept_mapping_changed'),
+  v.literal('model_projection_changed'),
 )
 
 // Strictly non-prose snapshot of a frozen Learner Brief: IDs, revisions, digests,
@@ -212,6 +224,31 @@ export const learnLearnerBriefSnapshotFields = {
   modelContextDigest: v.optional(v.string()),
   modelContextExpiryAt: v.optional(v.number()),
   modelContextReasonCode: v.optional(learnBriefModelContextReasonCodeValidator),
+  modelContextPins: v.optional(v.object({
+    useEpoch: v.number(),
+    invalidationEpoch: v.number(),
+    knowledgeResetEpoch: v.number(),
+    supportResetEpoch: v.number(),
+    preferenceRevisionsDigest: v.string(),
+    targetPins: v.array(v.object({
+      role: v.union(v.literal('primary'), v.literal('retrieval')),
+      objectiveId: v.id('learnObjectives'),
+      conceptId: v.id('learnConcepts'),
+      capabilityId: v.id('learnConceptCapabilities'),
+      mappingId: v.id('learnConceptMappings'),
+      mappingRevision: v.number(),
+      mappingEpoch: v.number(),
+      projectionId: v.optional(v.id('learnLearnerModelProjections')),
+      inputRevision: v.number(),
+      inputDigest: v.string(),
+    })),
+    ownerPreferencePins: v.array(v.object({
+      preferenceId: v.id('learnLearnerModelPreferences'),
+      key: learnExplicitPreferenceKeyValidator,
+      revision: v.number(),
+      valueDigest: v.string(),
+    })),
+  })),
   createdAt: v.number(),
   updatedAt: v.number(),
 }
@@ -231,6 +268,9 @@ export const learnLearnerBriefDependencyFields = {
   sessionContentId: v.optional(v.id('sessionContent')),
   threadId: v.optional(v.id('learningThreads')),
   preferenceId: v.optional(v.id('learningThreadPreferences')),
+  conceptMappingId: v.optional(v.id('learnConceptMappings')),
+  modelProjectionId: v.optional(v.id('learnLearnerModelProjections')),
+  modelPreferenceId: v.optional(v.id('learnLearnerModelPreferences')),
   pinnedRevision: v.number(),
   pinnedDigest: v.optional(v.string()),
   invalidatedAt: v.optional(v.number()),
@@ -376,7 +416,7 @@ export const LEARN_TEACHING_BRIEF_STORAGE_MANIFEST = [
     parentIndex: 'by_userId_and_briefSnapshotId',
     retention: 'evidence_identity',
     export: 'metadata_only',
-    withheldFields: ['sourceSnapshotId', 'sourceExcerptId', 'pinnedDigest'],
+    withheldFields: ['sourceSnapshotId', 'sourceExcerptId', 'pinnedDigest', 'conceptMappingId', 'modelProjectionId', 'modelPreferenceId'],
     voidDeletion: 'delete',
     accountDeletion: 'delete',
     sourcePurge: 'invalidate_snapshot',
@@ -389,6 +429,9 @@ export const LEARN_TEACHING_BRIEF_STORAGE_MANIFEST = [
       ['userId', 'sessionContentId', 'invalidatedAt'],
       ['userId', 'threadId', 'invalidatedAt'],
       ['userId', 'preferenceId', 'invalidatedAt'],
+      ['userId', 'conceptMappingId', 'invalidatedAt'],
+      ['userId', 'modelProjectionId', 'invalidatedAt'],
+      ['userId', 'modelPreferenceId', 'invalidatedAt'],
     ],
   },
   {
@@ -406,6 +449,7 @@ export const LEARN_TEACHING_BRIEF_STORAGE_MANIFEST = [
       'providerRequestDigest',
       'historyCoverageWatermark',
       'modelContextDigest',
+      'modelContextPins',
     ],
     voidDeletion: 'delete',
     accountDeletion: 'delete',

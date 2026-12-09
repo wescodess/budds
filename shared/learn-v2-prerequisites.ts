@@ -103,6 +103,11 @@ export const LEARN_V2_STALE_BRIEF_BLOCK_REASONS = [
   'catalog_revision_changed',
   'remediation_obsolete',
   'dependency_limit_exceeded',
+  'age_transition_elapsed',
+  'model_context_invalidated',
+  'model_personalization_paused',
+  'concept_mapping_changed',
+  'model_projection_changed',
 ] as const
 
 export const LEARN_V2_ADMISSION_AUTHORITY_BLOCK_REASONS = [
@@ -168,6 +173,11 @@ export const learnStaleBriefBlockReasonValidator = v.union(
   v.literal('catalog_revision_changed'),
   v.literal('remediation_obsolete'),
   v.literal('dependency_limit_exceeded'),
+  v.literal('age_transition_elapsed'),
+  v.literal('model_context_invalidated'),
+  v.literal('model_personalization_paused'),
+  v.literal('concept_mapping_changed'),
+  v.literal('model_projection_changed'),
 )
 
 export const learnAdmissionAuthorityBlockReasonValidator = v.union(
