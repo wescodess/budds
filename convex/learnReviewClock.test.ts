@@ -9,6 +9,7 @@ import {
   LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
   LEARN_REVIEW_CLOCK_LIBRARY_PIN,
 } from '../shared/learn-review-clock'
+import { LEARN_V2_RESPONSE_CONTEXT_VERSION } from '../shared/learn-v2-responses'
 import { withOrdinaryTeachingSources } from '../tests/fixtures/ordinary-teaching-source'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import {
@@ -42,7 +43,21 @@ const phaseEFlags = vi.hoisted(() => ({
   enabled: false,
   fsrsReviewClock: false,
   conceptIdentity: false,
+  measurementResponses: false,
 }))
+
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...original,
+    LEARN_MEASUREMENT_CAPABILITIES: Object.freeze({
+      ...original.LEARN_MEASUREMENT_CAPABILITIES,
+      get responses() {
+        return phaseEFlags.measurementResponses
+      },
+    }),
+  }
+})
 
 vi.mock('../shared/learn-phase-e-capabilities', async (importOriginal) => {
   const original = await importOriginal<typeof import('../shared/learn-phase-e-capabilities')>()
@@ -89,6 +104,7 @@ function enableFsrsClockFlags(enabled: boolean): void {
 
 afterEach(() => {
   enableFsrsClockFlags(false)
+  phaseEFlags.measurementResponses = false
   vi.unstubAllEnvs()
   vi.useRealTimers()
 })
@@ -2084,6 +2100,414 @@ describe('Phase E6: FSRS-7 review clock ledger, dual-stream admission & coexiste
         canonicalEvidenceKey: 'pol:3',
         submissionId: s3.submissionId,
       })).rejects.toMatchObject({ code: 'POLICY_MISMATCH' })
+    })
+  })
+
+  test('regression: independent_application derives case novelty and repeated-case exclusion from assistanceSnapshot.priorExposure', async () => {
+    const t = convexTest(schema, modules)
+    enableFsrsClockFlags(true)
+
+    await t.run(async (ctx) => {
+      const fixture = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier)
+
+      // 1. priorExposure: 'known' -> repeated_case_excluded
+      const knownSub = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS,
+        passed: true,
+        purposeKind: 'independent_application',
+        suffix: 'prior-known',
+      })
+      const knownResp = (await ctx.db.get(knownSub.submissionId))!
+      if (!('assistanceSnapshot' in knownResp)) throw new Error('Expected assessment response')
+      await ctx.db.patch(knownSub.submissionId, {
+        assistanceSnapshot: { ...knownResp.assistanceSnapshot, priorExposure: 'known' },
+      })
+      const knownRes = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: knownSub.submissionId,
+        attemptId: knownSub.attemptId,
+        assessmentOpportunityId: knownSub.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 500,
+        passed: true,
+      })
+      expect(knownRes).toEqual({
+        status: 'dispatched',
+        dispatched: true,
+        reviewClock: { status: 'excluded', reasonCode: 'repeated_case_excluded' },
+      })
+
+      // 2. priorExposure: 'unknown' -> case_novelty_unknown
+      const unknownSub = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + 1_000,
+        passed: true,
+        purposeKind: 'independent_application',
+        suffix: 'prior-unknown',
+      })
+      const unknownResp = (await ctx.db.get(unknownSub.submissionId))!
+      if (!('assistanceSnapshot' in unknownResp)) throw new Error('Expected assessment response')
+      await ctx.db.patch(unknownSub.submissionId, {
+        assistanceSnapshot: { ...unknownResp.assistanceSnapshot, priorExposure: 'unknown' },
+      })
+      const unknownRes = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: unknownSub.submissionId,
+        attemptId: unknownSub.attemptId,
+        assessmentOpportunityId: unknownSub.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS + 1_000,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 1_500,
+        passed: true,
+      })
+      expect(unknownRes).toEqual({
+        status: 'dispatched',
+        dispatched: true,
+        reviewClock: { status: 'excluded', reasonCode: 'case_novelty_unknown' },
+      })
+
+      // 3. priorExposure: 'prospectively_unexposed' -> admitted cleanly
+      const cleanSub = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS + 2_000,
+        passed: true,
+        purposeKind: 'independent_application',
+        suffix: 'prior-clean',
+      })
+      const cleanRes = await dispatchPhaseEMasteryAttemptPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: fixture.objective._id,
+        submissionId: cleanSub.submissionId,
+        attemptId: cleanSub.attemptId,
+        assessmentOpportunityId: cleanSub.opportunityId,
+        acceptedAtUtcMs: BASE_UTC_MS + 2_000,
+        scoreCommittedAtUtcMs: BASE_UTC_MS + 2_500,
+        passed: true,
+      })
+      expect(cleanRes).toMatchObject({
+        status: 'dispatched',
+        dispatched: true,
+        reviewClock: { status: 'applied', mappedGrade: 3 },
+      })
+    })
+  })
+
+  test('regression: review_item_submitted shares canonical evidence key and isolates CLOCK_SUSPENDED', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    enableFsrsClockFlags(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_UTC_MS)
+
+    const { asUser, courseId, sectionId } = await seedCourseSectionWithCards(t, [
+      { term: 'Shared Key Card', definition: 'Post-commit dedup and suspend check' },
+    ])
+    await t.mutation(internal.reviewItems.extractFromSection, {
+      userId: USER_A.tokenIdentifier,
+      courseId,
+      sectionId,
+    })
+
+    const [item] = await asUser.query(api.reviewItems.listBySection, { sectionId })
+    vi.setSystemTime(BASE_UTC_MS + FSRS7_MS_PER_DAY)
+    await asUser.mutation(api.reviewItems.submitReview, {
+      reviewItemId: item!._id,
+      quality: 4,
+      idempotencyKey: 'shared-idem-1',
+    })
+
+    await t.run(async (ctx) => {
+      const updated = (await ctx.db.get(item!._id))!
+      // Dispatching review_item_submitted with the same idempotencyKey deduplicates cleanly (no second event)
+      const dedupRes = await dispatchPhaseEReviewItemPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        reviewItemId: item!._id,
+        quality: 4,
+        reviewedAtUtcMs: BASE_UTC_MS + FSRS7_MS_PER_DAY,
+        idempotencyKey: 'shared-idem-1',
+      })
+      expect(dedupRes).toEqual({ status: 'dispatched', dispatched: true })
+
+      const eventsAfterDedup = await ctx.db
+        .query('learnReviewClockEvents')
+        .withIndex('by_userId_and_clockId_and_sequence', q =>
+          q.eq('userId', USER_A.tokenIdentifier).eq('clockId', updated.reviewClockId!),
+        )
+        .collect()
+      expect(eventsAfterDedup).toHaveLength(1)
+
+      // Suspend clock: review_item_submitted must isolate CLOCK_SUSPENDED cleanly instead of throwing
+      await ctx.db.patch(updated.reviewClockId!, { scheduleStatus: 'suspended' })
+      const suspendedRes = await dispatchPhaseEReviewItemPostCommit(ctx, {
+        userId: USER_A.tokenIdentifier,
+        reviewItemId: item!._id,
+        quality: 5,
+        reviewedAtUtcMs: BASE_UTC_MS + 2 * FSRS7_MS_PER_DAY,
+        idempotencyKey: 'shared-idem-2',
+      })
+      expect(suspendedRes).toEqual({
+        status: 'dispatched',
+        dispatched: true,
+        reviewClock: { status: 'excluded', reasonCode: 'clock_suspended' },
+      })
+    })
+  })
+
+  test('regression: forward applyReviewClockEvidenceInTx detects external retention retraction and replays without retracted event', async () => {
+    const t = convexTest(schema, modules)
+
+    await t.run(async (ctx) => {
+      const fixtureA = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier, {
+        conceptLabel: 'Externally Retracted Clock',
+        capabilityOperation: 'External retraction op',
+      })
+      const fixtureRef = await seedConceptAssessmentFixture(ctx, USER_B.tokenIdentifier, {
+        conceptLabel: 'Clean Reference Clock',
+        capabilityOperation: 'Clean reference op',
+      })
+
+      const t1 = BASE_UTC_MS
+      const t2 = BASE_UTC_MS + 4 * FSRS7_MS_PER_DAY
+
+      const a1 = await fixtureA.createSealedSubmission({ acceptedAt: t1, passed: false, suffix: 'ext-a1' })
+      const a2 = await fixtureA.createSealedSubmission({ acceptedAt: t2, passed: true, suffix: 'ext-a2' })
+      const b2 = await fixtureRef.createSealedSubmission({ acceptedAt: t2, passed: true, suffix: 'ext-b2' })
+
+      // Apply event 1 (fail at t1) on clock A
+      const appliedA1 = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixtureA.concept._id,
+          capabilityId: fixtureA.capability._id,
+        },
+        grade: 1,
+        performedAtUtcMs: t1,
+        committedAtUtcMs: t1 + 500,
+        canonicalEvidenceKey: 'ext:1',
+        submissionId: a1.submissionId,
+      })
+
+      // Simulate external retention retraction (like learnPhaseERetention.ts): patches ONLY the event doc,
+      // leaving learnReviewClocks projection stale!
+      await ctx.db.patch(appliedA1.event._id, {
+        status: 'retracted',
+        retractedAtUtcMs: t1 + 1_000,
+        retractionReason: 'external_response_purge',
+      })
+
+      // Now a subsequent in-order event arrives at t2 > t1 on clock A -> MUST detect the external retraction,
+      // replay deterministically without a1, and match a fresh single-event clock B with ONLY (t2: pass)!
+      const appliedA2 = await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixtureA.concept._id,
+          capabilityId: fixtureA.capability._id,
+        },
+        grade: 3,
+        performedAtUtcMs: t2,
+        committedAtUtcMs: t2 + 500,
+        canonicalEvidenceKey: 'ext:2',
+        submissionId: a2.submissionId,
+      })
+
+      const refB2 = await applyReviewClockEvidenceInTx(ctx, USER_B.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: fixtureRef.concept._id,
+          capabilityId: fixtureRef.capability._id,
+        },
+        grade: 3,
+        performedAtUtcMs: t2,
+        committedAtUtcMs: t2 + 500,
+        canonicalEvidenceKey: 'ref:2',
+        submissionId: b2.submissionId,
+      })
+
+      expect(appliedA2.replayed).toBe(true)
+      expect(appliedA2.clock.reps).toBe(1)
+      expect(appliedA2.clock.lapses).toBe(0)
+      expect(appliedA2.clock.stability).toBe(refB2.clock.stability)
+      expect(appliedA2.clock.stabilityFast).toBe(refB2.clock.stabilityFast)
+      expect(appliedA2.clock.difficulty).toBe(refB2.clock.difficulty)
+      expect(appliedA2.clock.dueAtUtcMs).toBe(refB2.clock.dueAtUtcMs)
+    })
+  })
+
+  test('regression: getToday runs checkPointers before advisory lane and subordinates advisory reviews when checkPointers is non-empty or incomplete', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    enableFsrsClockFlags(true)
+    vi.useFakeTimers()
+    vi.setSystemTime(BASE_UTC_MS)
+
+    await t.run(async (ctx) => {
+      const fixture = await seedConceptAssessmentFixture(ctx, USER_A.tokenIdentifier, {
+        conceptLabel: 'Subordinated By CheckPointers Concept',
+        capabilityOperation: 'CheckPointers subordination op',
+        keepPhaseCAssignment: true,
+      })
+      // Keep the study session completed so primaryToday has no ready session.
+      await ctx.db.patch(fixture.seeded.studySessionId, { status: 'completed' })
+
+      // Create an un-enrolled second objective & concept so subordination must come from checkPointers,
+      // not from enrolled Phase C assignment suppression.
+      const separateObjectiveId = await ctx.db.insert('learnObjectives', {
+        userId: USER_A.tokenIdentifier,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        order: 1,
+        title: 'Separate concept objective without assignment',
+      })
+      const createdSeparate = await createOrUpdateConceptInTx(ctx, USER_A.tokenIdentifier, {
+        mode: 'create',
+        label: 'CheckPointers Unenrolled Concept',
+        canonicalDefinition: 'Concept due for review with no enrolled Phase C assignment.',
+        disambiguators: ['Unenrolled checkPointers test concept'],
+        inclusions: ['Direct subordination checks'],
+        exclusions: ['Enrolled assignment suppression'],
+        initialCapability: {
+          operation: 'Unenrolled op',
+          coverageSummary: 'Exercises checkPointers subordination.',
+          depth: 'foundational',
+          assumptionsContext: 'No enrolled Phase C assignment on this objective',
+          transferDemand: 'near',
+          permittedSupport: 'unassisted',
+          responseRequirement: 'short_text',
+          assessmentContractVersion: 'learn-v2.assessment.v2',
+          criterionKeys: ['boundary', 'equation'],
+        },
+        now: BASE_UTC_MS - 12 * FSRS7_MS_PER_DAY,
+      })
+      await approveConceptMappingInTx(ctx, USER_A.tokenIdentifier, {
+        mode: 'direct',
+        subjectKind: 'blueprint_objective',
+        subjectKey: `objective:${separateObjectiveId}`,
+        subjectRevision: 1,
+        subjectDigest: SUBJECT_DIGEST,
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+        blueprintRevisionId: fixture.seeded.scope.blueprintRevisionId,
+        objectiveId: separateObjectiveId,
+        conceptId: createdSeparate.conceptId,
+        capabilityId: createdSeparate.capabilityId!,
+        relation: 'exact',
+        coveredCriterionKeys: ['boundary', 'equation'],
+        equivalenceBasis: 'exact_rubric_match',
+        idempotencyKey: `approve-separate-${separateObjectiveId}`,
+        now: BASE_UTC_MS - 11 * FSRS7_MS_PER_DAY,
+      })
+
+      const sub = await fixture.createSealedSubmission({
+        acceptedAt: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        passed: false,
+        suffix: 'chk-ptr-sub',
+      })
+      await applyReviewClockEvidenceInTx(ctx, USER_A.tokenIdentifier, {
+        evidenceKind: 'concept_assessment',
+        target: {
+          targetKind: 'concept_capability',
+          conceptId: createdSeparate.conceptId,
+          capabilityId: createdSeparate.capabilityId!,
+        },
+        grade: 1,
+        performedAtUtcMs: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        committedAtUtcMs: BASE_UTC_MS - 10 * FSRS7_MS_PER_DAY,
+        canonicalEvidenceKey: 'chk-ptr:1',
+        submissionId: sub.submissionId,
+      })
+
+      // Enable saved check pointer surface on the owner and attach a saved canvas check pointer
+      const user = (await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', USER_A.tokenIdentifier))
+        .unique())!
+      await ctx.db.patch(user._id, {
+        learnTodayCheckSurfaceVersion: 'learn-v2.today-check-surface.v1',
+      })
+      await ctx.db.patch(fixture.seeded.rows.learnMeasurementAssignments, {
+        flow: 'v2_canvas',
+        entryPoint: 'today',
+      })
+
+      const canvasContextPins = {
+        ...fixture.seeded.scope.contextPins,
+        canvas: {
+          threadId: fixture.seeded.threadId,
+          threadRevision: 1,
+          activityId: fixture.seeded.activityId,
+          activityRevision: 1,
+          planVersion: 'learn-adaptive.activity-plan.v1',
+          replayVersion: 'learn-adaptive.replay.v1',
+          rendererVersion: 'learn-adaptive.renderer.v1',
+          evaluationVersion: 'learn-adaptive.evaluation.v1',
+          pilotConfigurationVersion: 'pilot.v1',
+        },
+      }
+      const existingResponse = (await ctx.db.get(fixture.seeded.rows.learnResponses))!
+      if (!('assessmentOpportunityId' in existingResponse)) {
+        throw new Error('Expected assessment response in fixture')
+      }
+      const {
+        _id: _respId,
+        _creationTime: _respCreationTime,
+        baselineEpoch: _legacyBaselineEpoch,
+        ...restResponse
+      } = existingResponse as typeof existingResponse & { baselineEpoch?: string }
+      await ctx.db.replace(fixture.seeded.rows.learnResponses, {
+        ...restResponse,
+        responseContextVersion: LEARN_V2_RESPONSE_CONTEXT_VERSION,
+        measurementContext: {
+          status: 'admitted',
+          assignmentId: fixture.seeded.rows.learnMeasurementAssignments,
+          baselineEpoch: 'fixture-epoch',
+        },
+        flow: 'canvas',
+        acceptedAt: BASE_UTC_MS - 1_000,
+        contextPins: canvasContextPins,
+      })
+      const savedOpp = (await ctx.db.get(fixture.seeded.rows.learnAssessmentOpportunities))!
+      await ctx.db.patch(savedOpp._id, {
+        phase: 'scored_pass',
+        contextPins: canvasContextPins,
+      })
+      await ctx.db.patch(fixture.seeded.threadId, {
+        authorityKind: 'v2_mission',
+        learningVoidId: fixture.seeded.scope.learningVoidId,
+      })
+    })
+
+    const asUser = t.withIdentity(USER_A)
+    // 1. Saved check pointers branch (LEARN_MEASUREMENT_CAPABILITIES.responses === false)
+    const savedBranchToday = await asUser.query(api.learnV2Today.getToday, {})
+    expect(savedBranchToday).toHaveProperty('checkPointers')
+    const savedCheckPointers = 'checkPointers' in savedBranchToday ? savedBranchToday.checkPointers : undefined
+    expect(savedCheckPointers).toBeDefined()
+    expect(savedCheckPointers!.checks.length > 0 || !savedCheckPointers!.isDone).toBe(true)
+    expect(savedBranchToday.advisoryConceptReviews).toEqual({
+      status: 'subordinated',
+      subordinatedTo: 'phase_c_admitted_check',
+      suppressedPhaseCAssignmentCount: 0,
+      items: [],
+    })
+
+    // 2. Active measurement responses branch (LEARN_MEASUREMENT_CAPABILITIES.responses === true):
+    // checkPointers runs BEFORE readTodayAdvisoryConceptReviewLane so advisory reads never starve checkPointers.
+    phaseEFlags.measurementResponses = true
+    const activeBranchToday = await asUser.query(api.learnV2Today.getToday, {})
+    expect(activeBranchToday).toHaveProperty('checkPointers')
+    const activeCheckPointers = 'checkPointers' in activeBranchToday ? activeBranchToday.checkPointers : undefined
+    expect(activeCheckPointers).toBeDefined()
+    expect(activeCheckPointers!.checks.length > 0 || !activeCheckPointers!.isDone).toBe(true)
+    expect(activeBranchToday.advisoryConceptReviews).toEqual({
+      status: 'subordinated',
+      subordinatedTo: 'phase_c_admitted_check',
+      suppressedPhaseCAssignmentCount: 0,
+      items: [],
     })
   })
 })

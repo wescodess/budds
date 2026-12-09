@@ -12,6 +12,7 @@ import { resolveApprovedConceptMappingInTx } from './learnConceptIdentity'
 import {
   LearnReviewClockError,
   applyReviewClockEvidenceInTx,
+  buildSelfRatedRecallEvidenceKey,
   normalizeReviewClockTimezone,
 } from './learnReviewClock'
 
@@ -171,11 +172,11 @@ async function verifySubmissionT0SourceBoundInTx(
 }
 
 function combineKnownClean(
-  fromResponse: boolean,
+  fromResponse: boolean | 'unknown',
   override?: boolean | 'unknown',
 ): boolean | 'unknown' {
-  if (!fromResponse || override === false) return false
-  if (override === 'unknown') return 'unknown'
+  if (fromResponse === false || override === false) return false
+  if (fromResponse === 'unknown' || override === 'unknown') return 'unknown'
   return true
 }
 
@@ -232,8 +233,16 @@ async function applyConceptAssessmentReviewClockHookInTx(
         ? false
         : 'unknown'
 
+  const baseClean = responseClean && response.validitySnapshot.exclusionReasons.length === 0
+  const priorExposure = response.assistanceSnapshot.priorExposure
+  const repeatedCasePractice = (event.repeatedCasePractice ?? false) || priorExposure === 'known'
+  const responseNoveltyClean: boolean | 'unknown' = !baseClean || priorExposure === 'known'
+    ? false
+    : priorExposure === 'prospectively_unexposed'
+      ? true
+      : 'unknown'
   const caseNoveltyKnownClean = combineKnownClean(
-    responseClean && response.validitySnapshot.exclusionReasons.length === 0,
+    responseNoveltyClean,
     event.caseNoveltyKnownClean,
   )
 
@@ -261,7 +270,7 @@ async function applyConceptAssessmentReviewClockHookInTx(
     serverScored: true,
     unassisted,
     caseNoveltyKnownClean,
-    repeatedCasePractice: event.repeatedCasePractice ?? false,
+    repeatedCasePractice,
     approvedExactMapping,
     sealedAcceptedAtUtcMs,
     timezone,
@@ -372,23 +381,38 @@ export async function dispatchPhaseEPostCommit(
       if (!item || item.userId !== event.userId || item.reviewEngine !== 'fsrs7') {
         return NOOP_RESULT
       }
-      const canonicalEvidenceKey = event.idempotencyKey
-        ? `self_rated_recall:${event.reviewItemId}:idem:${event.idempotencyKey}`
-        : `self_rated_recall:${event.reviewItemId}:at:${event.reviewedAtUtcMs}`
-      await applyReviewClockEvidenceInTx(ctx, event.userId, {
-        evidenceKind: 'self_rated_recall',
-        target: {
-          targetKind: 'review_item',
-          reviewItemId: event.reviewItemId,
-        },
-        existingClockId: item.reviewClockId,
-        originalQuality: event.quality,
-        timeBasis: 'server_received_self_rating',
+      const canonicalEvidenceKey = buildSelfRatedRecallEvidenceKey({
+        reviewItemId: event.reviewItemId,
+        idempotencyKey: event.idempotencyKey,
         performedAtUtcMs: event.reviewedAtUtcMs,
-        committedAtUtcMs: event.reviewedAtUtcMs,
-        canonicalEvidenceKey,
-        timezone: event.timezone,
+        repetitions: item.repetitions,
+        lastReviewedAt: item.lastReviewedAt,
       })
+      try {
+        await applyReviewClockEvidenceInTx(ctx, event.userId, {
+          evidenceKind: 'self_rated_recall',
+          target: {
+            targetKind: 'review_item',
+            reviewItemId: event.reviewItemId,
+          },
+          existingClockId: item.reviewClockId,
+          originalQuality: event.quality,
+          timeBasis: 'server_received_self_rating',
+          performedAtUtcMs: event.reviewedAtUtcMs,
+          committedAtUtcMs: event.reviewedAtUtcMs,
+          canonicalEvidenceKey,
+          timezone: event.timezone,
+        })
+      } catch (error) {
+        if (error instanceof LearnReviewClockError && error.code === 'CLOCK_SUSPENDED') {
+          return {
+            status: 'dispatched',
+            dispatched: true,
+            reviewClock: { status: 'excluded', reasonCode: 'clock_suspended' },
+          }
+        }
+        throw error
+      }
       return {
         status: 'dispatched',
         dispatched: true,

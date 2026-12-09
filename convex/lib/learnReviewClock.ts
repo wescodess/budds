@@ -100,6 +100,19 @@ export function buildReviewItemTargetKey(reviewItemId: Id<'reviewItems'>): strin
   return `review_item:${reviewItemId}`
 }
 
+export function buildSelfRatedRecallEvidenceKey(input: {
+  reviewItemId: Id<'reviewItems'>
+  idempotencyKey?: string
+  performedAtUtcMs: number
+  repetitions?: number
+  lastReviewedAt?: number
+}): string {
+  if (input.idempotencyKey) {
+    return `self_rated_recall:${input.reviewItemId}:idem:${input.idempotencyKey}`
+  }
+  return `self_rated_recall:${input.reviewItemId}:at:${input.performedAtUtcMs}:reps:${input.repetitions ?? 0}:last:${input.lastReviewedAt ?? 0}`
+}
+
 export function buildConceptCapabilityTargetKey(
   conceptId: Id<'learnConcepts'>,
   capabilityId: Id<'learnConceptCapabilities'>,
@@ -726,11 +739,14 @@ export async function applyReviewClockEvidenceInTx(
     }
   }
 
+  const clockId = clock._id
+  const clockUpdatedAt = clock.updatedAt
+
   // Canonical evidence deduplication: return existing safe receipt without double-applying.
   const duplicateEvent = await ctx.db
     .query('learnReviewClockEvents')
     .withIndex('by_userId_and_clockId_and_canonicalEvidenceKey', q =>
-      q.eq('userId', userId).eq('clockId', clock._id).eq('canonicalEvidenceKey', canonicalEvidenceKey),
+      q.eq('userId', userId).eq('clockId', clockId).eq('canonicalEvidenceKey', canonicalEvidenceKey),
     )
     .first()
   if (duplicateEvent) {
@@ -754,17 +770,37 @@ export async function applyReviewClockEvidenceInTx(
   const nextSequence = clock.lastEventSequence + 1
   const effectiveTimezone = input.timezone ? timezone : clock.pinnedTimezone
 
-  // Out-of-order sealed arrival (performedAtUtcMs < clock.lastReviewAtUtcMs):
+  // Detect any external event retractions (e.g., from retention purges) that
+  // occurred at or after this clock's last projection update so we never advance
+  // forward from a stale clock snapshot containing retracted evidence.
+  const hasUnreconciledRetraction = clock.lastEventSequence > 0
+    && (await ctx.db
+      .query('learnReviewClockEvents')
+      .withIndex('by_userId_and_clockId_and_sequence', q =>
+        q.eq('userId', userId).eq('clockId', clockId),
+      )
+      .filter(q =>
+        q.and(
+          q.eq(q.field('status'), 'retracted'),
+          q.gte(q.field('retractedAtUtcMs'), clockUpdatedAt),
+        ),
+      )
+      .first()) !== null
+
+  // Out-of-order sealed arrival (performedAtUtcMs < clock.lastReviewAtUtcMs)
+  // or unreconciled external retraction on a sealed clock:
   // run bounded deterministic replay over all active sealed ledger events.
   if (
     expectedTimeBasis === 'sealed_server_accepted_at'
-    && clock.lastReviewAtUtcMs !== null
-    && rawPerformedAtUtcMs < clock.lastReviewAtUtcMs
+    && (
+      (clock.lastReviewAtUtcMs !== null && rawPerformedAtUtcMs < clock.lastReviewAtUtcMs)
+      || hasUnreconciledRetraction
+    )
   ) {
     const existingEvents = await ctx.db
       .query('learnReviewClockEvents')
       .withIndex('by_userId_and_clockId_and_sequence', q =>
-        q.eq('userId', userId).eq('clockId', clock._id),
+        q.eq('userId', userId).eq('clockId', clockId),
       )
       .take(LEARN_REVIEW_CLOCK_STORAGE_LIMITS.maxReplayEventsPerBatch)
 
@@ -888,6 +924,18 @@ export async function applyReviewClockEvidenceInTx(
   }
 
   // Forward in-order application.
+  // If an external retraction occurred on a self_rated_recall clock, establish a
+  // clean reset_boundary before applying the new self-rating so retracted events
+  // are never carried forward.
+  if (expectedTimeBasis === 'server_received_self_rating' && hasUnreconciledRetraction) {
+    const reconciled = await replayClockFromLedgerInTx(ctx, userId, {
+      clockId: clock._id,
+      now: committedAtUtcMs,
+      markUnsealedSuperseded: true,
+    })
+    clock = reconciled.clock
+  }
+
   // For offline-capable server_received_self_rating, never backdate elapsed time
   // before the clock's last server-received review instant.
   const effectivePerformedAtUtcMs = expectedTimeBasis === 'server_received_self_rating'

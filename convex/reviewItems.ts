@@ -14,6 +14,7 @@ import { getOptionalAuthUserId, requireAuth } from './lib/auth'
 import { FSRS7_MS_PER_DAY } from './lib/fsrs'
 import {
   applyReviewClockEvidenceInTx,
+  buildSelfRatedRecallEvidenceKey,
   initializeReviewItemClockInTx,
   normalizeReviewClockTimezone,
 } from './lib/learnReviewClock'
@@ -386,9 +387,13 @@ export const submitReview = mutation({
       const mapped = mapLegacyReviewQuality(quality)
       const serverNowUtcMs = Date.now()
       const timezone = normalizeReviewClockTimezone(profile?.timezone)
-      const canonicalEvidenceKey = args.idempotencyKey
-        ? `self_rated_recall:${reviewItemId}:idem:${args.idempotencyKey}`
-        : `self_rated_recall:${reviewItemId}:at:${serverNowUtcMs}:reps:${item.repetitions}:last:${item.lastReviewedAt ?? 0}`
+      const canonicalEvidenceKey = buildSelfRatedRecallEvidenceKey({
+        reviewItemId,
+        idempotencyKey: args.idempotencyKey,
+        performedAtUtcMs: serverNowUtcMs,
+        repetitions: item.repetitions,
+        lastReviewedAt: item.lastReviewedAt,
+      })
 
       const applied = await applyReviewClockEvidenceInTx(ctx, userId, {
         evidenceKind: 'self_rated_recall',

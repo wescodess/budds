@@ -1893,38 +1893,50 @@ export const getToday = query({
         if (!isLearnReadIncomplete(error)) throw error
         return { status: 'incomplete' as const }
       }) : null
-      const advisoryConceptReviews = isFsrsTodayAdvisoryEnabled()
-        ? await readTodayAdvisoryConceptReviewLane(ctx, userId, {
-          primaryToday: today,
-          hasAdmittedChecks: admittedChecks.length > 0 || canvas.length > 0 || live.length > 0 || limited,
-        }).catch(error => {
-          if (!isLearnReadIncomplete(error)) throw error
-          return undefined
-        })
-        : undefined
       const projection: TodayProjection = plan?.status === 'capacity'
-        ? { ...(today.status === 'ready' ? today : { status: 'blocked' as const }), reason: 'today_plan_capacity', planRoute: CURRENT_V2_FALLBACK_ROUTE.href, ...(advisoryConceptReviews ? { advisoryConceptReviews } : {}) }
+        ? { ...(today.status === 'ready' ? today : { status: 'blocked' as const }), reason: 'today_plan_capacity', planRoute: CURRENT_V2_FALLBACK_ROUTE.href }
         : plan?.status === 'incomplete'
-          ? { ...today, planIncomplete: true, ...(advisoryConceptReviews ? { advisoryConceptReviews } : {}) }
-          : { ...today, ...(advisoryConceptReviews ? { advisoryConceptReviews } : {}) }
+          ? { ...today, planIncomplete: true }
+          : today
       const rows = { ...(admittedChecks.length ? { admittedChecks } : {}), ...(limited ? { admittedChecksContinuation: lastRevision } : {}) }
       const scope = await todayCanvasScope(ctx, userId).catch(error => {
         if (!isLearnReadIncomplete(error)) throw error
         return limited ? 'all' as const : null
       })
-      if (!canvas.length && !scope) return { ...projection, ...rows }
+      const withAdvisory = async (
+        baseResult: TodayResult,
+        checkPointers?: Awaited<ReturnType<typeof readTodayCheckPointers>>,
+      ): Promise<TodayResult> => {
+        if (!isFsrsTodayAdvisoryEnabled()) return baseResult
+        const advisoryConceptReviews = await readTodayAdvisoryConceptReviewLane(ctx, userId, {
+          primaryToday: today,
+          hasAdmittedChecks: admittedChecks.length > 0
+            || canvas.length > 0
+            || live.length > 0
+            || limited
+            || (checkPointers !== undefined && (checkPointers.checks.length > 0 || !checkPointers.isDone)),
+        }).catch(error => {
+          if (!isLearnReadIncomplete(error)) throw error
+          return undefined
+        })
+        return advisoryConceptReviews ? { ...baseResult, advisoryConceptReviews } : baseResult
+      }
+      if (!canvas.length && !scope) return await withAdvisory({ ...projection, ...rows })
       if (scope === 'pilot' && !canvas.length) {
         const checkPointers = await readTodayCheckPointers(ctx, userId, null, args.pointerVersion, { pilotOnly: true })
-        return { ...projection, ...rows, checkPointers }
+        return await withAdvisory({ ...projection, ...rows, checkPointers }, checkPointers)
       }
-      if (limited) return { ...projection, ...rows, checkPointers: await pendingAdmissionPointers(userId, canvas, inventory) }
+      if (limited) {
+        const checkPointers = await pendingAdmissionPointers(userId, canvas, inventory)
+        return await withAdvisory({ ...projection, ...rows, checkPointers }, checkPointers)
+      }
       const checkPointers = remainingPrivacyReadBudget(ctx) >= POINTER_READ_RESERVE + POINTER_VERSION_PAGE * POINTER_PHASES.length * POINTER_PURPOSES.length + POINTER_DISCOVERY_RESERVE + 6
         ? await readTodayCheckPointers(ctx, userId, null, args.pointerVersion, { active: canvas })
         : canvas.length ? await pointerPage(userId, canvas, rememberAdmissions({
           position: null, mainDone: false, savedCursor: null, savedDone: false, pending: [], startedAt: Date.now(), versions: null, versionAfter: null, versionsDone: false,
         }, canvas))
           : { ...pointerReadLimit, checks: [] }
-      return { ...projection, ...rows, checkPointers }
+      return await withAdvisory({ ...projection, ...rows, checkPointers }, checkPointers)
     }, todayReadLimit)
   },
 })
