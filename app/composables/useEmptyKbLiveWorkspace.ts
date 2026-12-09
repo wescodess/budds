@@ -1,8 +1,9 @@
 import { computed, nextTick, onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import { api } from '#convex/api'
 import type { Id } from '~~/convex/_generated/dataModel'
-import { useSkippableConvexQuery } from '~/composables/useSkippableConvexQuery'
+import { useLearnDeepLinkQuery } from '~/composables/useLearnDeepLinkQuery'
 import { createSsrActionStub, createSsrMutationStub } from '~/utils/convexSsrMutation'
+import { isConvexIdValidationError } from '~/utils/learn-deep-link-recovery'
 import {
   DEFAULT_EMPTY_KB_DISCOVERY_LANES,
   createInitialEmptyKbIntent,
@@ -34,6 +35,7 @@ export type EmptyKbWorkspaceHydrationPatch = {
   forceReflection?: boolean
   recoveryScenario?: RecoveryScenario
   clearActionError?: boolean
+  resetActionEpoch?: boolean
 }
 
 export type EmptyKbFileUploadedEvent = {
@@ -66,6 +68,7 @@ function readQueryVoidId(value: unknown): string | null {
 }
 
 function isDeadOrInvalidVoidIdError(error: unknown): boolean {
+  if (isConvexIdValidationError(error)) return true
   if (!(error instanceof Error)) return false
   const lower = error.message.toLowerCase()
   return lower.includes('folderless void not found')
@@ -77,6 +80,10 @@ function isDeadOrInvalidVoidIdError(error: unknown): boolean {
     ))
     || lower.includes('v.id("phasegfolderlessvoids")')
     || lower.includes("v.id('phasegfolderlessvoids')")
+}
+
+function isTerminalWorkspaceStage(stage: EmptyKbWorkspaceStage): boolean {
+  return stage === 'lesson' || stage === 'not-measurable' || stage === 'recovery'
 }
 
 async function invokeConvexCall<TArgs, TResult>(
@@ -129,7 +136,10 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
   let workspaceSyncEpoch = 0
   let discoveryEpoch = 0
   let discoveryInFlight = false
+  let discoveryExpectedRevision: number | null = null
   let mutationEpoch = 0
+  let intentSaveEpoch = 0
+  let intentSaveInFlight = false
   let uploadEpoch = 0
   let disposed = false
   const laneTimers = new Set<ReturnType<typeof setTimeout>>()
@@ -146,7 +156,10 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     workspaceSyncEpoch += 1
     discoveryEpoch += 1
     discoveryInFlight = false
+    discoveryExpectedRevision = null
     mutationEpoch += 1
+    intentSaveEpoch += 1
+    intentSaveInFlight = false
     uploadEpoch += 1
     clearLaneTimers()
   })
@@ -187,18 +200,15 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     ? useConvexMutation(api.documents.createDocument)
     : createSsrMutationStub<typeof api.documents.createDocument>()
 
-  const workspaceQueryArgs = computed(() => {
-    if (!import.meta.client || !folderlessVoidId.value) {
-      return 'skip' as const
-    }
-    return {
-      folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
-    }
-  })
+  const workspaceQueryEnabled = computed(() => Boolean(import.meta.client && folderlessVoidId.value))
+  const workspaceQueryArgs = computed(() => ({
+    folderlessVoidId: (folderlessVoidId.value ?? '') as Id<'phaseGFolderlessVoids'>,
+  }))
 
-  const workspaceQuery = useSkippableConvexQuery(
+  const workspaceQuery = useLearnDeepLinkQuery(
     api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace,
     workspaceQueryArgs,
+    { enabled: workspaceQueryEnabled },
   )
 
   const projectedUi = computed(() => projectLiveWorkspaceToUi(
@@ -384,9 +394,9 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     options.onWorkspaceHydrated?.(patch)
   }
 
-  function resetEmptyWorkspaceState(opts: { emitHydration?: boolean } = {}) {
+  function resetEmptyWorkspaceState(opts: { emitHydration?: boolean, nextVoidId?: string | null } = {}) {
     clientDraftKey.value = makeClientKey('folderless-draft')
-    folderlessVoidId.value = null
+    folderlessVoidId.value = opts.nextVoidId ?? null
     lastAppliedVoidId.value = null
     lastAppliedRevision.value = 0
     voidRevision.value = 1
@@ -400,6 +410,12 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     reflectionRedacted.value = false
     assessmentPaused.value = false
     allowLabelledT2Teaching.value = true
+    uploadEpoch += 1
+    uploadBusy.value = false
+    uploadNotice.value = null
+    uploadError.value = null
+    uploadedFolderId.value = null
+    uploadedFolderName.value = null
     if (opts.emitHydration) {
       currentIntent.value = createInitialEmptyKbIntent(toValue(options.initialOutcome) ?? '')
       options.onWorkspaceHydrated?.({
@@ -409,6 +425,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
         reflectionSaved: false,
         forceReflection: true,
         clearActionError: true,
+        resetActionEpoch: true,
       })
     }
   }
@@ -427,22 +444,46 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       workspaceSyncEpoch += 1
       discoveryEpoch += 1
       discoveryInFlight = false
+      discoveryExpectedRevision = null
       mutationEpoch += 1
+      intentSaveEpoch += 1
+      intentSaveInFlight = false
       clearLaneTimers()
-      if (!nextId) {
-        resetEmptyWorkspaceState({ emitHydration: true })
-        return
-      }
-      folderlessVoidId.value = nextId
-      lastAppliedVoidId.value = null
-      lastAppliedRevision.value = 0
-      hasHydratedWorkspace.value = false
+      resetEmptyWorkspaceState({
+        emitHydration: true,
+        nextVoidId: nextId,
+      })
     },
+  )
+
+  watch(
+    () => workspaceQuery.error.value,
+    async (err) => {
+      if (!err || !folderlessVoidId.value) return
+      if (!isDeadOrInvalidVoidIdError(err)) return
+      const token = ++workspaceSyncEpoch
+      await nextTick()
+      if (disposed || token !== workspaceSyncEpoch) return
+      if (!folderlessVoidId.value) return
+      const activeStage = options.getCurrentStage?.() ?? 'empty'
+      const shouldEmitHydration = hasHydratedWorkspace.value || activeStage !== 'empty'
+      discoveryEpoch += 1
+      discoveryInFlight = false
+      discoveryExpectedRevision = null
+      mutationEpoch += 1
+      intentSaveEpoch += 1
+      intentSaveInFlight = false
+      clearLaneTimers()
+      resetEmptyWorkspaceState({ emitHydration: shouldEmitHydration })
+      await clearVoidIdFromRoute()
+    },
+    { immediate: true },
   )
 
   watch(
     () => workspaceQuery.data.value,
     async (payload) => {
+      if (!folderlessVoidId.value) return
       if (!payload || typeof payload !== 'object') return
       const token = ++workspaceSyncEpoch
       const record = payload as { enabled?: boolean, workspace?: unknown }
@@ -450,20 +491,42 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       const workspace = normalizeProjectedWorkspace(record.workspace)
       await nextTick()
       if (disposed || token !== workspaceSyncEpoch) return
+      if (!folderlessVoidId.value) return
       if (!workspace) {
-        if (folderlessVoidId.value) {
-          const activeStage = options.getCurrentStage?.() ?? 'empty'
-          const shouldEmitHydration = hasHydratedWorkspace.value || activeStage !== 'empty'
-          discoveryEpoch += 1
-          discoveryInFlight = false
-          clearLaneTimers()
-          resetEmptyWorkspaceState({ emitHydration: shouldEmitHydration })
-          await clearVoidIdFromRoute()
-        }
+        const activeStage = options.getCurrentStage?.() ?? 'empty'
+        const shouldEmitHydration = hasHydratedWorkspace.value || activeStage !== 'empty'
+        discoveryEpoch += 1
+        discoveryInFlight = false
+        discoveryExpectedRevision = null
+        mutationEpoch += 1
+        intentSaveEpoch += 1
+        intentSaveInFlight = false
+        clearLaneTimers()
+        resetEmptyWorkspaceState({ emitHydration: shouldEmitHydration })
+        await clearVoidIdFromRoute()
         return
       }
+      if (workspace.voidId !== folderlessVoidId.value) return
       const activeStage = options.getCurrentStage?.() ?? 'empty'
-      const shouldHydrateStage = !hasHydratedWorkspace.value || activeStage === 'empty'
+      const supersededDiscoveryByNewerTerminal = activeStage === 'discovery'
+        && discoveryInFlight
+        && discoveryExpectedRevision !== null
+        && workspace.revision > discoveryExpectedRevision
+        && isTerminalWorkspaceStage(workspace.stage)
+      if (supersededDiscoveryByNewerTerminal && !intentSaveInFlight) {
+        discoveryEpoch += 1
+        discoveryInFlight = false
+        discoveryExpectedRevision = null
+        clearLaneTimers()
+      }
+      const shouldHydrateStage = !hasHydratedWorkspace.value
+        || activeStage === 'empty'
+        || (
+          activeStage === 'discovery'
+          && !discoveryInFlight
+          && !intentSaveInFlight
+          && isTerminalWorkspaceStage(workspace.stage)
+        )
       applyAuthoritativeWorkspace(workspace, { hydrateStage: shouldHydrateStage })
     },
     { immediate: true },
@@ -503,6 +566,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     runToken: number,
   ): Promise<void> {
     discoveryInFlight = true
+    discoveryExpectedRevision = expectedRevision
     scheduleLaneProgression(runToken)
     liveNotice.value = null
     assessmentPaused.value = false
@@ -588,6 +652,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     finally {
       if (runToken === discoveryEpoch) {
         discoveryInFlight = false
+        discoveryExpectedRevision = null
         clearLaneTimers()
       }
     }
@@ -699,32 +764,66 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     return { voidId: created.voidId, revision: created.revision }
   }
 
+  function reconcileInterruptedDiscovery() {
+    if (!folderlessVoidId.value) return
+    const latestPayload = workspaceQuery.data.value as { enabled?: boolean, workspace?: unknown } | null
+    const latestWorkspace = latestPayload?.enabled
+      ? normalizeProjectedWorkspace(latestPayload.workspace)
+      : null
+    if (
+      latestWorkspace
+      && latestWorkspace.voidId === folderlessVoidId.value
+      && isTerminalWorkspaceStage(latestWorkspace.stage)
+    ) {
+      applyAuthoritativeWorkspace(latestWorkspace, { hydrateStage: true, allowOlderRevision: true })
+      return
+    }
+    const nextRunToken = ++discoveryEpoch
+    void runLiveDiscoveryAction(folderlessVoidId.value, voidRevision.value, nextRunToken)
+  }
+
   async function startDiscoveryHandler(intent: VoidIntentState): Promise<void> {
     const token = ++mutationEpoch
     const runToken = ++discoveryEpoch
     discoveryInFlight = false
+    discoveryExpectedRevision = null
     clearLaneTimers()
 
-    const { voidId, revision } = await ensureVoidForIntent(intent, token)
-    if (disposed || token !== mutationEpoch || runToken !== discoveryEpoch) return
+    try {
+      const { voidId, revision } = await ensureVoidForIntent(intent, token)
+      if (disposed || token !== mutationEpoch || runToken !== discoveryEpoch) return
 
-    void runLiveDiscoveryAction(voidId, revision, runToken)
+      void runLiveDiscoveryAction(voidId, revision, runToken)
+    }
+    catch (error) {
+      if (disposed || token !== mutationEpoch) return
+      throw error
+    }
   }
 
   async function retryDiscoveryHandler(): Promise<void> {
     const token = ++mutationEpoch
     const runToken = ++discoveryEpoch
     discoveryInFlight = false
+    discoveryExpectedRevision = null
     clearLaneTimers()
 
-    const { voidId, revision } = await ensureVoidForIntent(currentIntent.value, token)
-    if (disposed || token !== mutationEpoch || runToken !== discoveryEpoch) return
+    try {
+      const { voidId, revision } = await ensureVoidForIntent(currentIntent.value, token)
+      if (disposed || token !== mutationEpoch || runToken !== discoveryEpoch) return
 
-    void runLiveDiscoveryAction(voidId, revision, runToken)
+      void runLiveDiscoveryAction(voidId, revision, runToken)
+    }
+    catch (error) {
+      if (disposed || token !== mutationEpoch) return
+      throw error
+    }
   }
 
   async function saveIntentHandler(intent: VoidIntentState): Promise<void> {
     const token = ++mutationEpoch
+    const saveToken = ++intentSaveEpoch
+    intentSaveInFlight = true
     const title = intent.title.trim()
     const focus = intent.focus.trim()
     const familiarity = normalizeFamiliarity(intent.familiarity)
@@ -732,102 +831,130 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     const activeStage = options.getCurrentStage?.() ?? 'empty'
     const shouldRestartDiscovery = discoveryInFlight || activeStage === 'discovery'
 
-    if (shouldRestartDiscovery) {
-      // Cancel any in-flight discovery BEFORE awaiting the intent mutation so a settling
-      // run cannot hijack stage or wipe out the open intent editor / "Saved" notice.
-      discoveryEpoch += 1
-      discoveryInFlight = false
-      clearLaneTimers()
-    }
-
-    if (!folderlessVoidId.value) {
-      const created = await ensureVoidForIntent({ title, familiarity, focus }, token)
-      if (disposed || token !== mutationEpoch) return
-      if (shouldRestartDiscovery) {
-        const nextRunToken = ++discoveryEpoch
-        void runLiveDiscoveryAction(created.voidId, created.revision, nextRunToken)
-      }
-      return
-    }
-
-    let updated: { enabled?: boolean, voidId?: string | null, revision?: number | null, intentRevision?: number | null, workspace?: unknown } | undefined
     try {
-      updated = await invokeConvexCall(updateIntentMutation, {
-        folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
-        expectedRevision: voidRevision.value,
-        title,
-        familiarity,
-        focus,
-      }) as typeof updated
-    }
-    catch (error) {
-      if (!isDeadOrInvalidVoidIdError(error) || disposed || token !== mutationEpoch) {
-        throw error
+      if (shouldRestartDiscovery) {
+        // Cancel any in-flight discovery BEFORE awaiting the intent mutation so a settling
+        // run cannot hijack stage or wipe out the open intent editor / "Saved" notice.
+        discoveryEpoch += 1
+        discoveryInFlight = false
+        discoveryExpectedRevision = null
+        clearLaneTimers()
       }
-      resetEmptyWorkspaceState({ emitHydration: false })
-      await clearVoidIdFromRoute()
+
+      if (!folderlessVoidId.value) {
+        try {
+          const created = await ensureVoidForIntent({ title, familiarity, focus }, token)
+          if (disposed || token !== mutationEpoch) return
+          if (shouldRestartDiscovery) {
+            const nextRunToken = ++discoveryEpoch
+            void runLiveDiscoveryAction(created.voidId, created.revision, nextRunToken)
+          }
+          return
+        }
+        catch (error) {
+          if (disposed || token !== mutationEpoch) return
+          throw error
+        }
+      }
+
+      let updated: { enabled?: boolean, voidId?: string | null, revision?: number | null, intentRevision?: number | null, workspace?: unknown } | undefined
+      try {
+        updated = await invokeConvexCall(updateIntentMutation, {
+          folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
+          expectedRevision: voidRevision.value,
+          title,
+          familiarity,
+          focus,
+        }) as typeof updated
+      }
+      catch (error) {
+        if (disposed || token !== mutationEpoch) return
+        if (!isDeadOrInvalidVoidIdError(error)) {
+          if (shouldRestartDiscovery) {
+            reconcileInterruptedDiscovery()
+          }
+          throw error
+        }
+        resetEmptyWorkspaceState({ emitHydration: false })
+        await clearVoidIdFromRoute()
+        if (disposed || token !== mutationEpoch) return
+        try {
+          const created = await ensureVoidForIntent({ title, familiarity, focus }, token)
+          if (disposed || token !== mutationEpoch) return
+          if (shouldRestartDiscovery) {
+            const nextRunToken = ++discoveryEpoch
+            void runLiveDiscoveryAction(created.voidId, created.revision, nextRunToken)
+          }
+          else if (topicOrFocusChanged && activeStage !== 'empty') {
+            const nextRunToken = ++discoveryEpoch
+            options.onStageTransition?.('discovery')
+            void runLiveDiscoveryAction(created.voidId, created.revision, nextRunToken)
+          }
+          return
+        }
+        catch (recoveryError) {
+          if (disposed || token !== mutationEpoch) return
+          throw recoveryError
+        }
+      }
+
+      await nextTick()
       if (disposed || token !== mutationEpoch) return
-      const created = await ensureVoidForIntent({ title, familiarity, focus }, token)
-      if (disposed || token !== mutationEpoch) return
+
+      if (!updated?.enabled || !updated.voidId || typeof updated.revision !== 'number') {
+        if (shouldRestartDiscovery) {
+          reconcileInterruptedDiscovery()
+        }
+        throw new Error('Could not persist Void intent')
+      }
+
+      if (topicOrFocusChanged) {
+        // Cancel any in-flight prior-topic discovery run (backend A13 alignment).
+        discoveryEpoch += 1
+        discoveryInFlight = false
+        discoveryExpectedRevision = null
+        clearLaneTimers()
+      }
+
+      const workspace = normalizeProjectedWorkspace(updated.workspace)
+      if (workspace) {
+        applyAuthoritativeWorkspace(workspace, { hydrateStage: false })
+      }
+      else {
+        voidRevision.value = updated.revision
+        if (typeof updated.intentRevision === 'number') {
+          intentRevision.value = updated.intentRevision
+        }
+        currentIntent.value = { title, familiarity, focus }
+        if (topicOrFocusChanged) {
+          liveSources.value = liveSources.value.filter(source => source.tier === 'T0')
+        }
+      }
+
       if (shouldRestartDiscovery) {
         const nextRunToken = ++discoveryEpoch
-        void runLiveDiscoveryAction(created.voidId, created.revision, nextRunToken)
+        void runLiveDiscoveryAction(updated.voidId, updated.revision, nextRunToken)
+        return
       }
-      else if (topicOrFocusChanged && activeStage !== 'empty') {
+
+      const resultingSources = workspace?.sources ?? liveSources.value
+      const hasWithdrawnSource = resultingSources.some(
+        source => source.rightsWithdrawn === true || source.rightsStatus === 'prohibited',
+      )
+      const activeSourceCount = resultingSources.filter(
+        source => source.rightsWithdrawn !== true && source.rightsStatus !== 'prohibited',
+      ).length
+
+      if (topicOrFocusChanged && activeSourceCount === 0 && !hasWithdrawnSource && activeStage !== 'empty') {
         const nextRunToken = ++discoveryEpoch
         options.onStageTransition?.('discovery')
-        void runLiveDiscoveryAction(created.voidId, created.revision, nextRunToken)
-      }
-      return
-    }
-
-    await nextTick()
-    if (disposed || token !== mutationEpoch) return
-
-    if (!updated?.enabled || !updated.voidId || typeof updated.revision !== 'number') {
-      throw new Error('Could not persist Void intent')
-    }
-
-    if (topicOrFocusChanged) {
-      // Cancel any in-flight prior-topic discovery run (backend A13 alignment).
-      discoveryEpoch += 1
-      discoveryInFlight = false
-      clearLaneTimers()
-    }
-
-    const workspace = normalizeProjectedWorkspace(updated.workspace)
-    if (workspace) {
-      applyAuthoritativeWorkspace(workspace, { hydrateStage: false })
-    }
-    else {
-      voidRevision.value = updated.revision
-      if (typeof updated.intentRevision === 'number') {
-        intentRevision.value = updated.intentRevision
-      }
-      currentIntent.value = { title, familiarity, focus }
-      if (topicOrFocusChanged) {
-        liveSources.value = liveSources.value.filter(source => source.tier === 'T0')
+        void runLiveDiscoveryAction(updated.voidId, updated.revision, nextRunToken)
       }
     }
-
-    if (shouldRestartDiscovery) {
-      const nextRunToken = ++discoveryEpoch
-      void runLiveDiscoveryAction(updated.voidId, updated.revision, nextRunToken)
-      return
-    }
-
-    const resultingSources = workspace?.sources ?? liveSources.value
-    const hasWithdrawnSource = resultingSources.some(
-      source => source.rightsWithdrawn === true || source.rightsStatus === 'prohibited',
-    )
-    const activeSourceCount = resultingSources.filter(
-      source => source.rightsWithdrawn !== true && source.rightsStatus !== 'prohibited',
-    ).length
-
-    if (topicOrFocusChanged && activeSourceCount === 0 && !hasWithdrawnSource && activeStage !== 'empty') {
-      const nextRunToken = ++discoveryEpoch
-      options.onStageTransition?.('discovery')
-      void runLiveDiscoveryAction(updated.voidId, updated.revision, nextRunToken)
+    finally {
+      if (saveToken === intentSaveEpoch) {
+        intentSaveInFlight = false
+      }
     }
   }
 
@@ -839,13 +966,20 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     const source = liveSources.value.find(item => item.publicSourceId === publicSourceId)
     const expectedSourceRevision = source?.revision ?? 1
 
-    const promoted = await invokeConvexCall(promoteSourceMutation, {
-      folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
-      publicSourceId,
-      ...(source?.id ? { sourceId: source.id as Id<'phaseGFolderlessSources'> } : {}),
-      expectedSourceRevision,
-      declaredTier: 'T1',
-    }) as { enabled?: boolean, promoted?: boolean, workspace?: unknown } | undefined
+    let promoted: { enabled?: boolean, promoted?: boolean, workspace?: unknown } | undefined
+    try {
+      promoted = await invokeConvexCall(promoteSourceMutation, {
+        folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
+        publicSourceId,
+        ...(source?.id ? { sourceId: source.id as Id<'phaseGFolderlessSources'> } : {}),
+        expectedSourceRevision,
+        declaredTier: 'T1',
+      }) as typeof promoted
+    }
+    catch (error) {
+      if (disposed || token !== mutationEpoch) return
+      throw error
+    }
 
     await nextTick()
     if (disposed || token !== mutationEpoch) return
@@ -868,12 +1002,19 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     const source = liveSources.value.find(item => item.publicSourceId === publicSourceId)
     const expectedSourceRevision = source?.revision ?? 1
 
-    const undone = await invokeConvexCall(undoPromoteMutation, {
-      folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
-      publicSourceId,
-      ...(source?.id ? { sourceId: source.id as Id<'phaseGFolderlessSources'> } : {}),
-      expectedSourceRevision,
-    }) as { enabled?: boolean, undone?: boolean, workspace?: unknown } | undefined
+    let undone: { enabled?: boolean, undone?: boolean, workspace?: unknown } | undefined
+    try {
+      undone = await invokeConvexCall(undoPromoteMutation, {
+        folderlessVoidId: folderlessVoidId.value as Id<'phaseGFolderlessVoids'>,
+        publicSourceId,
+        ...(source?.id ? { sourceId: source.id as Id<'phaseGFolderlessSources'> } : {}),
+        expectedSourceRevision,
+      }) as typeof undone
+    }
+    catch (error) {
+      if (disposed || token !== mutationEpoch) return
+      throw error
+    }
 
     await nextTick()
     if (disposed || token !== mutationEpoch) return
@@ -893,15 +1034,22 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       throw new Error('Reflection editing is paused while an assessment is open')
     }
     const token = ++mutationEpoch
-    const targetVoidId = folderlessVoidId.value
-      ?? (await ensureVoidForIntent(currentIntent.value, token)).voidId
-    if (disposed || token !== mutationEpoch) return
+    let saved: { enabled?: boolean, saved?: boolean, workspace?: unknown } | undefined
+    try {
+      const targetVoidId = folderlessVoidId.value
+        ?? (await ensureVoidForIntent(currentIntent.value, token)).voidId
+      if (disposed || token !== mutationEpoch) return
 
-    const saved = await invokeConvexCall(saveReflectionMutation, {
-      folderlessVoidId: targetVoidId as Id<'phaseGFolderlessVoids'>,
-      expectedRevision: voidRevision.value,
-      reflection,
-    }) as { enabled?: boolean, saved?: boolean, workspace?: unknown } | undefined
+      saved = await invokeConvexCall(saveReflectionMutation, {
+        folderlessVoidId: targetVoidId as Id<'phaseGFolderlessVoids'>,
+        expectedRevision: voidRevision.value,
+        reflection,
+      }) as typeof saved
+    }
+    catch (error) {
+      if (disposed || token !== mutationEpoch) return
+      throw error
+    }
 
     await nextTick()
     if (disposed || token !== mutationEpoch) return

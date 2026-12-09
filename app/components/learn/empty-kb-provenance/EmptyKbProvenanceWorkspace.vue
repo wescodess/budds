@@ -146,7 +146,9 @@ const isPendingCandidatePromoted = computed(() =>
 )
 
 function focusStageHeadingIfOrphaned() {
+  const capturedResetEpoch = controller.workspaceResetEpoch.value
   void nextTick(() => {
+    if (controller.workspaceResetEpoch.value !== capturedResetEpoch) return
     if (typeof document === 'undefined') return
     const active = document.activeElement
     if (active && active !== document.body && workspaceRootRef.value?.contains(active)) {
@@ -271,6 +273,7 @@ defineExpose({
       :excerpts-redacted="excerptsRedacted"
       :allow-undo-preview="allowUndoPreview"
       :busy="controller.actionBusy.value"
+      :reset-epoch="controller.workspaceResetEpoch.value"
       @update:intent-editor-open="controller.setIntentEditorOpen($event)"
       @update:source-tray-open="controller.sourceTrayOpen.value = $event"
       @save-intent="controller.saveIntent($event)"
@@ -295,6 +298,7 @@ defineExpose({
       :reflection-redacted="reflectionRedacted"
       :allow-undo-preview="allowUndoPreview"
       :busy="controller.actionBusy.value"
+      :reset-epoch="controller.workspaceResetEpoch.value"
       @update:intent-editor-open="controller.setIntentEditorOpen($event)"
       @update:source-tray-open="controller.sourceTrayOpen.value = $event"
       @update:reflection="controller.exploratoryReflection.value = $event"

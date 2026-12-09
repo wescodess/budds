@@ -40,6 +40,9 @@ function readCurrentStage(): EmptyKbWorkspaceStage {
 
 function applyHydration(patch: EmptyKbWorkspaceHydrationPatch) {
   const handle = workspaceRef.value
+  if (patch.resetActionEpoch) {
+    pendingStageTransition.value = null
+  }
   if (!handle) {
     pendingHydration.value = patch
     return

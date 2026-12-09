@@ -1,8 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { EmptyKbCreateEntry, phaseGEmptyKbEnabled } from '#learn-empty-kb-create-entry'
+import { computed, defineAsyncComponent, ref, watch, type Component } from 'vue'
+import { HAS_PHASE_G_CAPABILITIES, LEARN_PHASE_G_CAPABILITIES } from '~~/shared/learn-phase-g-capabilities'
 import { useLearnV2Journey } from '~/composables/useLearnV2Journey'
 import type { LearnOutcomeDraft } from '~/types/learn-v2-journey'
+
+const isPhaseGEmptyKbEnabled = HAS_PHASE_G_CAPABILITIES && LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall
+const EmptyKbCreateEntry: Component | null = isPhaseGEmptyKbEnabled
+  ? defineAsyncComponent(() => import('~/components/learn/empty-kb-provenance/EmptyKbCreateEntry.vue'))
+  : null
 
 const route = useRoute(); const router = useRouter(); const { allFolders } = useFolders()
 const draftId = computed(() => typeof route.query.draftId === 'string' ? route.query.draftId : null)
@@ -15,13 +20,13 @@ async function continueToSources(intent: LearnOutcomeDraft) { if (!selectedFolde
 async function saveDraft(intent: LearnOutcomeDraft) { if (!selectedFolderId.value) return; const id = await saveOutcomeDraft(selectedFolderId.value, intent); await router.replace({ query: { draftId: id } }) }
 
 const folderlessVoidId = computed(() => (
-  phaseGEmptyKbEnabled && typeof route.query.folderlessVoidId === 'string' && route.query.folderlessVoidId.trim().length > 0
+  isPhaseGEmptyKbEnabled && typeof route.query.folderlessVoidId === 'string' && route.query.folderlessVoidId.trim().length > 0
     ? route.query.folderlessVoidId.trim()
     : null
 ))
 const preferFolderMode = ref(false)
 const showFolderlessEmptyKb = computed(() => {
-  if (!phaseGEmptyKbEnabled || !EmptyKbCreateEntry) return false
+  if (!isPhaseGEmptyKbEnabled || !EmptyKbCreateEntry) return false
   if (preferFolderMode.value) return false
   if (folderlessVoidId.value) return true
   if (draftId.value || selectedFolderId.value) return false
@@ -40,9 +45,10 @@ async function handleLinkFolder() {
   <main>
     <section v-if="checkingAccess" class="p-6" aria-live="polite">Checking access…</section>
     <section v-else-if="!allowed" class="p-6">This learning experience is not available for this account.</section>
-    <section v-else-if="showFolderlessEmptyKb">
+    <section v-else-if="HAS_PHASE_G_CAPABILITIES && LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall && showFolderlessEmptyKb">
       <component
         :is="EmptyKbCreateEntry"
+        v-if="EmptyKbCreateEntry"
         :initial-outcome="draft.outcome"
         :selected-folder-id="selectedFolderId || undefined"
         @link-folder="handleLinkFolder"

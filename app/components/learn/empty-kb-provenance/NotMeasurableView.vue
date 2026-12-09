@@ -40,6 +40,7 @@ const props = withDefaults(defineProps<{
   reflectionRedacted?: boolean
   allowUndoPreview?: boolean
   busy?: boolean
+  resetEpoch?: number
 }>(), {
   intentEditorOpen: false,
   intentSavedNotice: false,
@@ -51,6 +52,7 @@ const props = withDefaults(defineProps<{
   reflectionRedacted: false,
   allowUndoPreview: true,
   busy: false,
+  resetEpoch: 0,
 })
 
 const emit = defineEmits<{
@@ -135,7 +137,9 @@ watch(
 
     pendingFocusRestore.value = null
     if (!shouldRestoreFocusAfterReplacement(pending.triggerEl)) return
+    const capturedResetEpoch = props.resetEpoch
     void nextTick(() => {
+      if (props.resetEpoch !== capturedResetEpoch) return
       if (!shouldRestoreFocusAfterReplacement(pending.triggerEl)) return
       const root = rootSectionRef.value
       const selectors = targetDisappeared && acceptedCount <= pending.baselineAcceptedCount
@@ -158,6 +162,14 @@ watch(
       ;(inspectSourcesBtnRef.value ?? statusStripRef.value)?.focus()
     })
   },
+)
+
+watch(
+  () => props.resetEpoch,
+  () => {
+    pendingFocusRestore.value = null
+  },
+  { flush: 'sync' },
 )
 
 watch(

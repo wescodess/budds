@@ -47,6 +47,7 @@ const props = withDefaults(defineProps<{
   excerptsRedacted?: boolean
   allowUndoPreview?: boolean
   busy?: boolean
+  resetEpoch?: number
 }>(), {
   intentEditorOpen: false,
   intentSavedNotice: false,
@@ -55,6 +56,7 @@ const props = withDefaults(defineProps<{
   excerptsRedacted: false,
   allowUndoPreview: true,
   busy: false,
+  resetEpoch: 0,
 })
 
 const emit = defineEmits<{
@@ -189,7 +191,9 @@ watch(
 
     pendingFocusRestore.value = null
     if (isFocusInsideIntentEditor()) return
+    const capturedResetEpoch = props.resetEpoch
     void nextTick(() => {
+      if (props.resetEpoch !== capturedResetEpoch) return
       if (isFocusInsideIntentEditor()) return
       const root = rootSectionRef.value
       const testIds = !sourceStillPresent
@@ -215,6 +219,14 @@ watch(
       inspectSourcesBtnRef.value?.focus()
     })
   },
+)
+
+watch(
+  () => props.resetEpoch,
+  () => {
+    pendingFocusRestore.value = null
+  },
+  { flush: 'sync' },
 )
 
 watch(

@@ -90,6 +90,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
   // Monotonic generation tokens for async actions & auto-open timers (Learn Standard #14)
   let timerEpoch = 0
   let actionEpoch = 0
+  const workspaceResetEpoch = ref<number>(0)
   let autoOpenTimer: ReturnType<typeof setTimeout> | null = null
 
   function clearAutoOpenTimer() {
@@ -240,7 +241,20 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     forceReflection?: boolean
     recoveryScenario?: RecoveryScenario
     clearActionError?: boolean
+    resetActionEpoch?: boolean
   }) {
+    if (patch.resetActionEpoch) {
+      actionEpoch += 1
+      workspaceResetEpoch.value += 1
+      actionBusy.value = false
+      actionError.value = null
+      intentEditorOpen.value = false
+      intentSavedNotice.value = false
+      sourceTrayOpen.value = false
+      uploadDrawerOpen.value = false
+      promotedSourceIds.value = new Set()
+      clearAutoOpenTimer()
+    }
     if (patch.intent) {
       voidIntent.value = { ...patch.intent }
     }
@@ -459,6 +473,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     reflectionSaved,
     actionBusy,
     actionError,
+    workspaceResetEpoch,
     isSourcePromoted,
     syncFromWorkspace,
     setIntentEditorOpen,
