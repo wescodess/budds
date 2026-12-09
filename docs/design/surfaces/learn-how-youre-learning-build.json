@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "kind": "routes",
+  "notes": "Build capture of the \"How you're learning\" Split Notebook surface (#477, #789, #790, #791), compared in fidelity mode with the approved TARGET surface learn-how-youre-learning (Concept 2 — Split Notebook). Each case mounts the shipped SplitNotebookShell, ConceptDetailPane, SupportObservationsPane, and PreferencesControlsPane components on an E2E-only fixture route inside the real default app layout. Schema-validated synthetic DTOs (tests/fixtures/learn-v2-how-youre-learning.ts) cover populated rungs (Retained, Independent, Needs review / revoked, Practising / sparse unpaired, Stale / purged excerpts with verdict intact), all unavailable states (Open check pause, Open dispute, Source removed, No T0 source, Empty index), Layer 2 Support observations, Layer 3 Preferences & Model controls (active and personalization paused), and worst-case break-ui stress inputs across dark and light themes at desktop (1280x832) and phone (390x844) viewports. Synthetic copy only, with zero learner data, held-out answer keys, private rubrics, sibling forms, undelivered prompts, percentages, per-learner gain scores, or learning-style labels.",
+  "themes": [
+    "dark",
+    "light"
+  ],
+  "viewports": [
+    {
+      "width": 1280,
+      "height": 832
+    },
+    {
+      "width": 390,
+      "height": 844
+    }
+  ],
+  "contentSelector": "[data-testid=how-youre-learning-frame]",
+  "readySelector": "[data-testid=how-youre-learning-harness][data-ready=true] [data-testid=how-youre-learning-frame]",
+  "requiredFonts": [
+    "DM Sans",
+    "Inter"
+  ],
+  "cases": [
+    {
+      "kind": "knowledge",
+      "state": "populated",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=populated"
+    },
+    {
+      "kind": "knowledge",
+      "state": "needs-review",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=needs-review"
+    },
+    {
+      "kind": "knowledge",
+      "state": "independent",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=independent"
+    },
+    {
+      "kind": "knowledge",
+      "state": "practising",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=practising"
+    },
+    {
+      "kind": "knowledge",
+      "state": "stale-purged",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=stale-purged"
+    },
+    {
+      "kind": "knowledge",
+      "state": "open-check",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=open-check"
+    },
+    {
+      "kind": "knowledge",
+      "state": "open-dispute",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=open-dispute"
+    },
+    {
+      "kind": "knowledge",
+      "state": "source-removed",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=source-removed"
+    },
+    {
+      "kind": "knowledge",
+      "state": "no-t0-source",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=no-t0-source"
+    },
+    {
+      "kind": "knowledge",
+      "state": "empty",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=empty"
+    },
+    {
+      "kind": "support",
+      "state": "populated",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=support"
+    },
+    {
+      "kind": "preferences",
+      "state": "populated",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=preferences"
+    },
+    {
+      "kind": "preferences",
+      "state": "paused",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=preferences-paused"
+    },
+    {
+      "kind": "stress",
+      "state": "break-ui",
+      "path": "/__e2e/learn/how-youre-learning-harness?state=break-ui"
+    }
+  ]
+}

@@ -37,6 +37,11 @@ export default defineNuxtConfig({
         file: fileURLToPath(new URL('../baseline-report-harness.vue', import.meta.url)),
       })
       pages.push({
+        name: 'how-youre-learning-harness',
+        path: '/__e2e/learn/how-youre-learning-harness',
+        file: fileURLToPath(new URL('../how-youre-learning-harness.vue', import.meta.url)),
+      })
+      pages.push({
         name: 'map-editor-harness',
         path: '/__e2e/map-editor-harness',
         file: fileURLToPath(new URL('../map-editor-harness.vue', import.meta.url)),
