@@ -332,7 +332,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
         <div
           v-if="isQuoteExpanded(block.id)"
           :id="`quote-${block.id}`"
-          class="flex flex-col gap-1.5 rounded-r-lg border-l-2 border-l-primary bg-[var(--source-highlight)] px-3.5 py-3"
+          class="flex min-w-0 flex-col gap-1.5 rounded-r-lg border-l-2 border-l-primary bg-[var(--source-highlight)] px-3.5 py-3"
           :data-testid="`source-quote-${block.id}`"
         >
           <p class="font-mono text-[13px] font-normal leading-[1.54] text-foreground [overflow-wrap:anywhere]">
@@ -348,7 +348,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
               :data-testid="`source-link-${block.id}`"
               @click.prevent="openSourcesTray"
             >
-              <span>{{ sourcesById.get(block.sourceId)?.citationLabel ?? '[1]' }} {{ sourcesById.get(block.sourceId)?.title }}</span>
+              <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.citationLabel ?? '[1]' }} {{ sourcesById.get(block.sourceId)?.title }}</span>
               <ExternalLink class="size-[13px] shrink-0" aria-hidden="true" />
             </a>
             <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground">
@@ -393,7 +393,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
         <div
           v-if="isQuoteExpanded(block.id)"
           :id="`web-quote-${block.id}`"
-          class="flex flex-col gap-1.5 rounded-r-lg border border-border border-l-2 border-l-input bg-card px-3.5 py-3"
+          class="flex min-w-0 flex-col gap-1.5 rounded-r-lg border border-border border-l-2 border-l-input bg-card px-3.5 py-3"
           :data-testid="`web-quote-${block.id}`"
         >
           <p class="font-mono text-[13px] font-normal leading-[1.54] text-foreground [overflow-wrap:anywhere]">
@@ -409,7 +409,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
               :data-testid="`source-link-${block.id}`"
               @click.prevent="openSourcesTray"
             >
-              <span>{{ sourcesById.get(block.sourceId)?.displayHost }}</span>
+              <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.displayHost }}</span>
               <ExternalLink class="size-[13px] shrink-0" aria-hidden="true" />
             </a>
             <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground">
@@ -484,7 +484,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
         <div
           v-if="isQuoteExpanded(block.id)"
           :id="`promoted-quote-${block.id}`"
-          class="flex flex-col gap-1.5 rounded-r-lg border-l-2 border-l-primary bg-[var(--source-highlight)] px-3.5 py-3"
+          class="flex min-w-0 flex-col gap-1.5 rounded-r-lg border-l-2 border-l-primary bg-[var(--source-highlight)] px-3.5 py-3"
           :data-testid="`promoted-quote-${block.id}`"
         >
           <p class="font-mono text-[13px] font-normal leading-[1.54] text-foreground [overflow-wrap:anywhere]">
@@ -499,7 +499,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
               :class="EVIDENCE_STRIP_SOURCE_LINK"
               @click.prevent="openSourcesTray"
             >
-              <span>{{ sourcesById.get(block.sourceId)?.citationLabel ?? '[2]' }} {{ sourcesById.get(block.sourceId)?.title }}</span>
+              <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.citationLabel ?? '[2]' }} {{ sourcesById.get(block.sourceId)?.title }}</span>
               <ExternalLink class="size-[13px] shrink-0" aria-hidden="true" />
             </a>
             <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground">

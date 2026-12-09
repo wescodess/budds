@@ -254,4 +254,4 @@ export const EVIDENCE_STRIP_CITE_PILL_T1
   = `ml-1 inline-flex min-h-[26px] min-w-[28px] items-center justify-center rounded-lg border border-input bg-background px-2 align-baseline font-inter text-xs font-medium leading-none text-foreground transition-colors hover:bg-secondary motion-reduce:transition-none ${EVIDENCE_STRIP_FOCUS_RING}`
 
 export const EVIDENCE_STRIP_SOURCE_LINK
-  = `inline-flex min-h-[26px] items-center gap-[5px] break-words font-inter text-xs font-medium leading-normal text-foreground underline decoration-input underline-offset-[3px] transition-colors hover:decoration-primary motion-reduce:transition-none ${EVIDENCE_STRIP_FOCUS_RING}`
+  = `inline-flex min-h-[26px] min-w-0 max-w-full items-center gap-[5px] [overflow-wrap:anywhere] font-inter text-xs font-medium leading-normal text-foreground underline decoration-input underline-offset-[3px] transition-colors hover:decoration-primary motion-reduce:transition-none ${EVIDENCE_STRIP_FOCUS_RING}`
