@@ -25,7 +25,12 @@ import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access
 import { documentMatchesSnapshot } from './lib/learnV2BackingSource'
 import { isLiveLearnPlanWork } from './lib/learnV2PlanPins'
 import { admitScopedLearnHelp } from './lib/learnV2HelpAdmission'
-import { helpAdmissionKey, LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_OPEN_PHASES } from './lib/learnV2HelpContract'
+import {
+  helpAdmissionKey,
+  LEARN_HELP_ADMISSION_VERSION,
+  LEARN_HELP_LIMITS,
+  LEARN_HELP_OPEN_PHASES,
+} from './lib/learnV2HelpContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { admitLearnV2PublicQuery } from '../server/utils/learn-v2-public-query'
 import {
@@ -80,6 +85,8 @@ const MAX_CARRYOVER_SCAN = 256
 const FAIR_USE_SCAN_CAP = 32
 const EXISTING_ACCEPTED_SCAN_LIMIT = 12
 const OPEN_ASSESSMENT_SCAN_CAP = 16
+const OPEN_ASSESSMENT_FUTURE_PHASE_SCAN_CAP = LEARN_HELP_LIMITS.openOpportunities + 64 + 1
+const MAX_VALID_UTC_TIMESTAMP_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999)
 const OBJECTIVES_SCAN_LIMIT = 24
 const SHARED_SOURCE_SCAN_LIMIT = 32
 const MAX_FOLDERLESS_SOURCES_PER_VOID = 12
@@ -888,7 +895,7 @@ function effectiveRateCap(
   return { requests: safeRequests, windowMs: safeWindowMs }
 }
 
-function isProfileCorrupt(profile: Doc<'phaseGProviderProfiles'>): boolean {
+export function isProfileCorrupt(profile: Doc<'phaseGProviderProfiles'>): boolean {
   const paidProvider = profile.provider === 'web_exa_lite'
   if (
     profile.storageVersion !== LEARN_PHASE_G_STORAGE_VERSION
@@ -899,7 +906,8 @@ function isProfileCorrupt(profile: Doc<'phaseGProviderProfiles'>): boolean {
     || !Number.isSafeInteger(profile.windowEndsAt)
     || profile.windowStartsAt <= 0
     || profile.windowEndsAt <= profile.windowStartsAt
-    || countSpannedUtcMonths(profile.windowStartsAt, profile.windowEndsAt, PHASE_G_MAX_PROVIDER_WINDOW_MONTHS) > PHASE_G_MAX_PROVIDER_WINDOW_MONTHS
+    || profile.windowStartsAt > MAX_VALID_UTC_TIMESTAMP_MS
+    || profile.windowEndsAt > MAX_VALID_UTC_TIMESTAMP_MS
     || !Number.isSafeInteger(profile.maxRequestsPerWindow)
     || profile.maxRequestsPerWindow < 1
     || !Number.isSafeInteger(profile.maxSpendMicroUsdPerWindow)
@@ -916,6 +924,14 @@ function isProfileCorrupt(profile: Doc<'phaseGProviderProfiles'>): boolean {
     || !Number.isSafeInteger(profile.rateLimitWindowMs)
     || profile.rateLimitWindowMs < 1_000
   ) {
+    return true
+  }
+  try {
+    if (countSpannedUtcMonths(profile.windowStartsAt, profile.windowEndsAt, PHASE_G_MAX_PROVIDER_WINDOW_MONTHS) > PHASE_G_MAX_PROVIDER_WINDOW_MONTHS) {
+      return true
+    }
+  }
+  catch {
     return true
   }
   if (paidProvider) {
@@ -1091,16 +1107,20 @@ export async function hasOpenAssessmentTest(
 ): Promise<boolean> {
   const [phaseBatches, todayOpenRows] = await Promise.all([
     Promise.all(
-      LEARN_HELP_OPEN_PHASES.map(phase =>
-        ctx.db
+      LEARN_HELP_OPEN_PHASES.map(async (phase) => {
+        const scanCap = phase === 'test_open'
+          ? OPEN_ASSESSMENT_SCAN_CAP
+          : OPEN_ASSESSMENT_FUTURE_PHASE_SCAN_CAP
+        const rows = await ctx.db
           .query('learnAssessmentOpportunities')
           .withIndex('by_userId_phase_pilotLearnerCancelledAt_closeAt', q => q
             .eq('userId', tokenIdentifier)
             .eq('phase', phase)
             .eq('pilotLearnerCancelledAt', undefined)
             .gt('closeAt', now))
-          .take(OPEN_ASSESSMENT_SCAN_CAP),
-      ),
+          .take(scanCap)
+        return { rows, scanCap }
+      }),
     ),
     ctx.db
       .query('learnAssessmentOpportunities')
@@ -1112,8 +1132,8 @@ export async function hasOpenAssessmentTest(
   ])
   if (todayOpenRows.length >= OPEN_ASSESSMENT_SCAN_CAP) return true
   if (todayOpenRows.some(row => isLiveOpenAssessmentTest(row, now))) return true
-  for (const rows of phaseBatches) {
-    if (rows.length >= OPEN_ASSESSMENT_SCAN_CAP) return true
+  for (const { rows, scanCap } of phaseBatches) {
+    if (rows.length >= scanCap) return true
     if (rows.some(row => isLiveOpenAssessmentTest(row, now))) return true
   }
   return false

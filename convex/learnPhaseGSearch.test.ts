@@ -2,13 +2,15 @@
 import { convexTest } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
-import type { Id } from './_generated/dataModel'
+import type { Doc, Id } from './_generated/dataModel'
 import schema from './schema'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { LEARN_PHASE_G_COLLECTIONS, LEARN_PHASE_G_STORAGE_VERSION } from '../shared/learn-phase-g-capabilities'
 import {
   computeKeyedQueryFingerprint,
   drainPhaseGReservationsForAccountDeletion,
+  hasOpenAssessmentTest,
+  isProfileCorrupt,
   PHASE_G_DELETED_OWNER,
   PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
   PHASE_G_MONTHLY_BUDGET_MICRO_USD,
@@ -4625,5 +4627,166 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     const oldSeventeenth = await tF8.run(ctx => ctx.db.get(seventeenthId))
     expect(oldSeventeenth?.enabled).toBe(false)
     expect(oldSeventeenth?.supersededByProfileId).toBe(activated.profileId)
+  })
+
+  test('P2 #2: hasOpenAssessmentTest does not saturate on 20 future preparing checks and flips true when a 21st live ready or test_open check is added', async () => {
+    const now = Date.UTC(2026, 11, 15, 12, 0, 0)
+    const t = convexTest(schema, modules)
+    await seedEntitledOwnerAndVoid(t, OWNER_A, { now, title: 'Statistical mechanics' })
+
+    const seeded = await t.run(async (ctx) => {
+      const f = await seedMeasurementStorage(ctx, OWNER_A.tokenIdentifier)
+      for (let i = 0; i < 20; i++) {
+        await ctx.db.insert('learnAssessmentOpportunities', {
+          ...f.base,
+          ...f.scope,
+          evidenceStatus: 'available',
+          delayedCheckId: `future-preparing-${i}`,
+          purpose: { kind: 'measurement_cold', assignmentId: f.rows.learnMeasurementAssignments, protocolVersion: 'protocol.fixture' },
+          assessmentPins: { kind: 'measurement', itemPins: f.itemPins },
+          scoringBinding: f.scoringBinding,
+          assignmentId: f.rows.learnMeasurementAssignments,
+          phase: 'preparing',
+          revision: 1,
+          eligibilityPolicyVersion: 'eligibility.v1',
+          operationalEligibility: 'eligible',
+          dueAt: now + 60_000 + i * 1_000,
+          openAt: now + 60_000 + i * 1_000,
+          closeAt: now + 120_000 + i * 1_000,
+          checkSequence: i + 1,
+          originalSlot: true,
+        })
+      }
+      return {
+        base: f.base,
+        scope: f.scope,
+        itemPins: f.itemPins,
+        scoringBinding: f.scoringBinding,
+        assignmentId: f.rows.learnMeasurementAssignments,
+      }
+    })
+
+    // 20 future unopened preparing checks with 0 live open assessments MUST return false!
+    expect(await t.run(ctx => hasOpenAssessmentTest(ctx, OWNER_A.tokenIdentifier, now))).toBe(false)
+
+    // Adding a 21st live 'ready' check (openAt <= now < closeAt) MUST flip to true!
+    const liveOppId = await t.run(async (ctx) => {
+      return await ctx.db.insert('learnAssessmentOpportunities', {
+        ...seeded.base,
+        ...seeded.scope,
+        evidenceStatus: 'available',
+        delayedCheckId: 'live-21st-check',
+        purpose: { kind: 'measurement_cold', assignmentId: seeded.assignmentId, protocolVersion: 'protocol.fixture' },
+        assessmentPins: { kind: 'measurement', itemPins: seeded.itemPins },
+        scoringBinding: seeded.scoringBinding,
+        assignmentId: seeded.assignmentId,
+        phase: 'ready',
+        revision: 1,
+        eligibilityPolicyVersion: 'eligibility.v1',
+        operationalEligibility: 'eligible',
+        dueAt: now - 1_000,
+        openAt: now - 1_000,
+        closeAt: now + 300_000,
+        checkSequence: 21,
+        originalSlot: true,
+      })
+    })
+    expect(await t.run(ctx => hasOpenAssessmentTest(ctx, OWNER_A.tokenIdentifier, now))).toBe(true)
+
+    // Switching the 21st check to 'test_open' MUST also return true!
+    await t.run(ctx => ctx.db.patch(liveOppId, { phase: 'test_open' }))
+    expect(await t.run(ctx => hasOpenAssessmentTest(ctx, OWNER_A.tokenIdentifier, now))).toBe(true)
+  })
+
+  test('P3 #3: isProfileCorrupt guards out-of-range JS Date and year-9999+ timestamps without throwing', async () => {
+    const now = Date.UTC(2026, 11, 15, 12, 0, 0)
+    const decStart = utcMonthStartMs('2026-12')
+    const decEnd = utcMonthEndMs('2026-12')
+
+    const validProfile = {
+      _id: 'phaseGProviderProfiles:unit' as Id<'phaseGProviderProfiles'>,
+      _creationTime: now,
+      storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-unit',
+      profileVersion: 'v1',
+      approvalStatus: 'approved',
+      approvedBy: 'ops',
+      approvedAt: decStart,
+      billingMode: 'paid',
+      windowKind: 'utc_month',
+      windowStartsAt: decStart,
+      windowEndsAt: decEnd,
+      providerWindowKey: '2026-12',
+      maxRequestsPerWindow: 100,
+      maxSpendMicroUsdPerWindow: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+      maxChargeMicroUsdPerRequest: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+      costHeadroomMicroUsd: 0,
+      maxConcurrentDispatches: 1,
+      rateLimitRequests: 10,
+      rateLimitWindowMs: 60_000,
+      requireDispatchLease: true,
+      credentialRef: 'env:EXA_API_KEY',
+      endpointOrigin: 'https://api.exa.ai',
+      enabled: true,
+      revision: 1,
+      createdAt: decStart,
+      updatedAt: decStart,
+    } satisfies Doc<'phaseGProviderProfiles'>
+
+    expect(isProfileCorrupt(validProfile)).toBe(false)
+
+    // Exceeds valid JS Date range (+/-8.64e15 ms) -> returns true instead of throwing RangeError
+    expect(isProfileCorrupt({
+      ...validProfile,
+      windowStartsAt: Number.MAX_SAFE_INTEGER - 1_000,
+      windowEndsAt: Number.MAX_SAFE_INTEGER,
+    })).toBe(true)
+
+    // Exceeds year-9999 bounds (valid JS Date, invalid 4-digit UTC month key) -> returns true instead of throwing
+    expect(isProfileCorrupt({
+      ...validProfile,
+      windowStartsAt: Date.UTC(10_000, 0, 1),
+      windowEndsAt: Date.UTC(10_000, 0, 2),
+    })).toBe(true)
+
+    // Valid windowStartsAt with out-of-range windowEndsAt -> returns true instead of throwing
+    expect(isProfileCorrupt({
+      ...validProfile,
+      windowStartsAt: decStart,
+      windowEndsAt: Number.MAX_SAFE_INTEGER,
+    })).toBe(true)
+
+    // Year 9999 December rollover (nextUtcMonthKey('9999-12') crosses year 10000) -> returns true instead of throwing
+    expect(isProfileCorrupt({
+      ...validProfile,
+      windowStartsAt: Date.UTC(9999, 11, 1),
+      windowEndsAt: Date.UTC(9999, 11, 31, 23, 59, 59, 999),
+    })).toBe(true)
+
+    // End-to-end check: a corrupt stored profile with out-of-range timestamps fails closed at reserve time!
+    const t = convexTest(schema, modules)
+    const { scope } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
+    await t.run(async (ctx) => {
+      const profiles = await ctx.db.query('phaseGProviderProfiles').collect()
+      for (const p of profiles) {
+        if (p.provider === 'web_exa_lite') {
+          await ctx.db.patch(p._id, {
+            windowStartsAt: Number.MAX_SAFE_INTEGER - 1_000,
+            windowEndsAt: Number.MAX_SAFE_INTEGER,
+          })
+        }
+      }
+    })
+    const denied = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('p301'),
+      requestFingerprint: hexHash('p302'),
+      queryFingerprint: keyedFingerprint('p303'),
+      nowMs: now,
+    })
+    expect(denied).toMatchObject({ kind: 'denied', reason: 'provider_profile_corrupt' })
   })
 })

@@ -840,4 +840,197 @@ describe('Phase G Folderless Empty-KB Convex Contracts (#830 / #831, ADR-0009)',
     expect(sourceExportClosed.page[0]!.verifiedExcerpt).toBe('SECRET_STUDY_EXCERPT_CARNOT_EFFICIENCY')
     expect(sourceExportClosed.page[0]!.excerptRedactedForAssessment).toBeUndefined()
   })
+
+  test('P2 #1: redacts exploratoryReflection across all workspace endpoints during an open assessment for both source-bearing and 0-source Voids, and restores it once closed', async () => {
+    const t = convexTest(schema, modules)
+    await seedOwner(t, OWNER_A, true)
+    const ownerA = t.withIdentity(OWNER_A)
+
+    // 1. Source-bearing Void with saved exploratoryReflection
+    const withSource = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      clientDraftKey: 'p2-1-source-bearing',
+      title: 'Electrostatics',
+      familiarity: 'Heard the terms',
+      focus: 'Gauss law symmetry',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const recorded = await t.mutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      folderlessVoidId: withSource.voidId,
+      expectedVoidRevision: withSource.revision,
+      stage: 'lesson',
+      candidates: [
+        {
+          canonicalUrl: 'https://openstax.org/books/gauss-law',
+          title: 'Gauss Law',
+          publicLocator: 'https://openstax.org/books/gauss-law',
+          attribution: 'OpenStax',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          verifiedContentHash: 'sha256:gauss-hash-1',
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: 'SECRET_GAUSS_EXCERPT',
+        },
+      ],
+    }) as { voidRevision: number }
+
+    const withSourceReflected = await ownerA.mutation(api.learnPhaseGEmptyKb.saveFolderlessReflection, {
+      folderlessVoidId: withSource.voidId,
+      expectedRevision: recorded.voidRevision,
+      reflection: 'SECRET_SOURCE_BEARING_REFLECTION',
+    }) as { revision: number }
+
+    // 2. 0-source Void with saved exploratoryReflection
+    const zeroSource = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      clientDraftKey: 'p2-1-zero-source',
+      title: 'Maxwell Equations',
+      familiarity: 'First time seeing this',
+      focus: 'Displacement current',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const zeroSourceReflected = await ownerA.mutation(api.learnPhaseGEmptyKb.saveFolderlessReflection, {
+      folderlessVoidId: zeroSource.voidId,
+      expectedRevision: zeroSource.revision,
+      reflection: 'SECRET_ZERO_SOURCE_REFLECTION',
+    }) as { revision: number }
+
+    // Open a live assessment
+    const now = Date.now()
+    const oppId = await t.run(async (ctx) => {
+      const seeded = await seedMeasurementStorage(ctx, OWNER_A.tokenIdentifier)
+      await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, {
+        phase: 'test_open',
+        submissionId: undefined,
+        openAt: now - 5_000,
+        closeAt: now + 60_000,
+      })
+      return seeded.rows.learnAssessmentOpportunities
+    })
+
+    type ProjectedWorkspace = {
+      exploratoryReflection: string
+      reflectionRedactedForAssessment?: boolean
+      sources: Array<{ verifiedExcerpt: string, excerptRedactedForAssessment?: boolean }>
+    }
+
+    const assertReflectionRedacted = (ws: ProjectedWorkspace, secret: string) => {
+      expect(ws.exploratoryReflection).toBe('')
+      expect(ws.reflectionRedactedForAssessment).toBe(true)
+      expect(JSON.stringify(ws)).not.toContain(secret)
+    }
+
+    // Verify source-bearing Void redacts exploratoryReflection across all workspace endpoints
+    const srcGet = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: withSource.voidId,
+    }) as { workspace: ProjectedWorkspace }
+    assertReflectionRedacted(srcGet.workspace, 'SECRET_SOURCE_BEARING_REFLECTION')
+    expect(srcGet.workspace.sources[0]!.verifiedExcerpt).toBe('')
+    expect(srcGet.workspace.sources[0]!.excerptRedactedForAssessment).toBe(true)
+
+    const srcResumeId = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      folderlessVoidId: withSource.voidId,
+      title: 'Electrostatics',
+      familiarity: 'Heard the terms',
+      focus: 'Gauss law symmetry',
+    }) as { workspace: ProjectedWorkspace }
+    assertReflectionRedacted(srcResumeId.workspace, 'SECRET_SOURCE_BEARING_REFLECTION')
+
+    const srcResumeKey = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      clientDraftKey: 'p2-1-source-bearing',
+      title: 'Electrostatics',
+      familiarity: 'Heard the terms',
+      focus: 'Gauss law symmetry',
+    }) as { workspace: ProjectedWorkspace }
+    assertReflectionRedacted(srcResumeKey.workspace, 'SECRET_SOURCE_BEARING_REFLECTION')
+
+    const srcUpdated = await ownerA.mutation(api.learnPhaseGEmptyKb.updateFolderlessVoidIntent, {
+      folderlessVoidId: withSource.voidId,
+      expectedRevision: withSourceReflected.revision,
+      title: 'Electrostatics',
+      familiarity: 'Applying in class',
+      focus: 'Gauss law symmetry',
+    }) as { revision: number, workspace: ProjectedWorkspace }
+    assertReflectionRedacted(srcUpdated.workspace, 'SECRET_SOURCE_BEARING_REFLECTION')
+
+    const srcSaved = await ownerA.mutation(api.learnPhaseGEmptyKb.saveFolderlessReflection, {
+      folderlessVoidId: withSource.voidId,
+      expectedRevision: srcUpdated.revision,
+      reflection: 'SECRET_SOURCE_BEARING_REFLECTION_V2',
+    }) as { workspace: ProjectedWorkspace }
+    assertReflectionRedacted(srcSaved.workspace, 'SECRET_SOURCE_BEARING_REFLECTION_V2')
+
+    // Verify 0-source Void ALSO redacts exploratoryReflection across all workspace endpoints
+    const zeroGet = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: zeroSource.voidId,
+    }) as { workspace: ProjectedWorkspace }
+    expect(zeroGet.workspace.sources).toHaveLength(0)
+    assertReflectionRedacted(zeroGet.workspace, 'SECRET_ZERO_SOURCE_REFLECTION')
+
+    const zeroResumeId = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      folderlessVoidId: zeroSource.voidId,
+      title: 'Maxwell Equations',
+      familiarity: 'First time seeing this',
+      focus: 'Displacement current',
+    }) as { workspace: ProjectedWorkspace }
+    assertReflectionRedacted(zeroResumeId.workspace, 'SECRET_ZERO_SOURCE_REFLECTION')
+
+    const zeroResumeKey = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      clientDraftKey: 'p2-1-zero-source',
+      title: 'Maxwell Equations',
+      familiarity: 'First time seeing this',
+      focus: 'Displacement current',
+    }) as { workspace: ProjectedWorkspace }
+    assertReflectionRedacted(zeroResumeKey.workspace, 'SECRET_ZERO_SOURCE_REFLECTION')
+
+    const zeroUpdated = await ownerA.mutation(api.learnPhaseGEmptyKb.updateFolderlessVoidIntent, {
+      folderlessVoidId: zeroSource.voidId,
+      expectedRevision: zeroSourceReflected.revision,
+      title: 'Maxwell Equations',
+      familiarity: 'Heard the terms',
+      focus: 'Displacement current',
+    }) as { revision: number, workspace: ProjectedWorkspace }
+    assertReflectionRedacted(zeroUpdated.workspace, 'SECRET_ZERO_SOURCE_REFLECTION')
+
+    const zeroSaved = await ownerA.mutation(api.learnPhaseGEmptyKb.saveFolderlessReflection, {
+      folderlessVoidId: zeroSource.voidId,
+      expectedRevision: zeroUpdated.revision,
+      reflection: 'SECRET_ZERO_SOURCE_REFLECTION_V2',
+    }) as { workspace: ProjectedWorkspace }
+    assertReflectionRedacted(zeroSaved.workspace, 'SECRET_ZERO_SOURCE_REFLECTION_V2')
+
+    // Close the assessment -> full reflection returns on BOTH source-bearing and 0-source Voids!
+    await t.run(ctx => ctx.db.patch(oppId, { closeAt: Date.now() - 1_000 }))
+
+    const srcAfterClose = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: withSource.voidId,
+    }) as { workspace: ProjectedWorkspace }
+    expect(srcAfterClose.workspace.exploratoryReflection).toBe('SECRET_SOURCE_BEARING_REFLECTION_V2')
+    expect(srcAfterClose.workspace.reflectionRedactedForAssessment).toBeUndefined()
+    expect(srcAfterClose.workspace.sources[0]!.verifiedExcerpt).toBe('SECRET_GAUSS_EXCERPT')
+    expect(srcAfterClose.workspace.sources[0]!.excerptRedactedForAssessment).toBeUndefined()
+
+    const srcResumeAfterClose = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      folderlessVoidId: withSource.voidId,
+      title: 'Electrostatics',
+      familiarity: 'Applying in class',
+      focus: 'Gauss law symmetry',
+    }) as { workspace: ProjectedWorkspace }
+    expect(srcResumeAfterClose.workspace.exploratoryReflection).toBe('SECRET_SOURCE_BEARING_REFLECTION_V2')
+    expect(srcResumeAfterClose.workspace.reflectionRedactedForAssessment).toBeUndefined()
+
+    const zeroAfterClose = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: zeroSource.voidId,
+    }) as { workspace: ProjectedWorkspace }
+    expect(zeroAfterClose.workspace.exploratoryReflection).toBe('SECRET_ZERO_SOURCE_REFLECTION_V2')
+    expect(zeroAfterClose.workspace.reflectionRedactedForAssessment).toBeUndefined()
+
+    const zeroResumeAfterClose = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      folderlessVoidId: zeroSource.voidId,
+      title: 'Maxwell Equations',
+      familiarity: 'Heard the terms',
+      focus: 'Displacement current',
+    }) as { workspace: ProjectedWorkspace }
+    expect(zeroResumeAfterClose.workspace.exploratoryReflection).toBe('SECRET_ZERO_SOURCE_REFLECTION_V2')
+    expect(zeroResumeAfterClose.workspace.reflectionRedactedForAssessment).toBeUndefined()
+  })
 })

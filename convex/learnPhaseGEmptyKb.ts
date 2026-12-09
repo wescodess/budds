@@ -241,6 +241,8 @@ async function projectFolderlessWorkspace(
     }),
   )
 
+  const hasReflection = Boolean(voidRow.exploratoryReflection)
+
   return {
     voidId: voidRow._id,
     revision: voidRow.revision,
@@ -253,7 +255,8 @@ async function projectFolderlessWorkspace(
       familiarity: voidRow.familiarity,
       focus: voidRow.focus,
     },
-    exploratoryReflection: voidRow.exploratoryReflection ?? '',
+    exploratoryReflection: openAssessmentActive ? '' : (voidRow.exploratoryReflection ?? ''),
+    ...(openAssessmentActive && hasReflection ? { reflectionRedactedForAssessment: true as const } : {}),
     reflectionUpdatedAt: voidRow.reflectionUpdatedAt ?? null,
     sources: projectedSources,
     provenance: {
@@ -285,7 +288,8 @@ async function loadWorkspace(
       .eq('folderlessVoidId', voidRow._id))
     .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
   const openAssessmentActive = options.openAssessmentActive
-    ?? (sources.length > 0 && await hasOpenAssessmentTest(ctx, tokenIdentifier, Date.now()))
+    ?? ((sources.length > 0 || Boolean(voidRow.exploratoryReflection))
+      && await hasOpenAssessmentTest(ctx, tokenIdentifier, Date.now()))
   return await projectFolderlessWorkspace(voidRow, sources, { openAssessmentActive })
 }
 
