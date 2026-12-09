@@ -1,0 +1,927 @@
+import {
+  LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+  LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+} from './learn-phase-g-capabilities'
+
+/**
+ * ADR-0009 provenance tiers:
+ * - T0: Accepted source with entailment verified (sole tier allowed for mastery/assessment).
+ * - T1: Fetched public web or open-licensed content, attributed, promotable to T0 once accepted.
+ * - T2: Labelled model knowledge ("not source-checked"), limited to teaching scaffolds, NEVER awards mastery.
+ */
+export const PROVENANCE_TIERS = Object.freeze(['T0', 'T1', 'T2'] as const)
+export type ProvenanceTier = typeof PROVENANCE_TIERS[number]
+
+export const T2_REQUIRED_LABEL = 'not source-checked' as const
+
+export const PROVENANCE_TIER_LABELS = Object.freeze({
+  T0: 'accepted_source',
+  T1: 'fetched_public_attributed',
+  T2: T2_REQUIRED_LABEL,
+} as const satisfies Record<ProvenanceTier, string>)
+
+export const ALLOWED_T2_TEACHING_USES = Object.freeze([
+  'analogy',
+  'example',
+  'prerequisite_bridge',
+  'practice_prompt',
+  'simulation',
+] as const)
+export type AllowedT2TeachingUse = typeof ALLOWED_T2_TEACHING_USES[number]
+
+export const T0_ONLY_CONTENT_KINDS = Object.freeze([
+  'answer_key',
+  'rubric',
+  'measurement_item',
+  'mastery_decision',
+  'high_stakes_fact',
+] as const)
+export type T0OnlyContentKind = typeof T0_ONLY_CONTENT_KINDS[number]
+
+const provenanceTierSet = new Set<string>(PROVENANCE_TIERS)
+const allowedT2UseSet = new Set<string>(ALLOWED_T2_TEACHING_USES)
+const t0OnlyKindSet = new Set<string>(T0_ONLY_CONTENT_KINDS)
+
+export class ProvenanceTierViolationError extends Error {
+  readonly code:
+    | 'invalid_tier'
+    | 't0_required_for_mastery'
+    | 't2_cannot_promote_to_t0'
+    | 't2_missing_required_label'
+    | 't2_disallowed_use'
+    | 'unlabelled_tier_blend'
+
+  constructor(
+    code: ProvenanceTierViolationError['code'],
+    message: string,
+  ) {
+    super(message)
+    this.name = 'ProvenanceTierViolationError'
+    this.code = code
+  }
+}
+
+export function isProvenanceTier(value: unknown): value is ProvenanceTier {
+  return typeof value === 'string' && provenanceTierSet.has(value)
+}
+
+export function canSatisfyMasteryOrAssessment(tier: ProvenanceTier): boolean {
+  return tier === 'T0'
+}
+
+export function canCountAsEvidence(tier: ProvenanceTier): boolean {
+  return tier === 'T0'
+}
+
+export function canPromoteToT0(tier: ProvenanceTier): boolean {
+  return tier === 'T1'
+}
+
+export function assertMasteryProvenance(
+  tier: ProvenanceTier,
+  contentKind: T0OnlyContentKind = 'mastery_decision',
+): void {
+  if (!isProvenanceTier(tier)) {
+    throw new ProvenanceTierViolationError('invalid_tier', 'Unknown provenance tier')
+  }
+  if (!canSatisfyMasteryOrAssessment(tier)) {
+    throw new ProvenanceTierViolationError(
+      't0_required_for_mastery',
+      `Provenance tier ${tier} cannot satisfy ${contentKind}; T0 accepted source is required`,
+    )
+  }
+}
+
+export function assertPromotableToT0(tier: ProvenanceTier): void {
+  if (!isProvenanceTier(tier)) {
+    throw new ProvenanceTierViolationError('invalid_tier', 'Unknown provenance tier')
+  }
+  if (tier === 'T2') {
+    throw new ProvenanceTierViolationError(
+      't2_cannot_promote_to_t0',
+      'Model knowledge (T2) can never be promoted to accepted T0 evidence',
+    )
+  }
+  if (tier !== 'T1') {
+    throw new ProvenanceTierViolationError(
+      'invalid_tier',
+      `Only fetched T1 content can be promoted to T0 (received ${tier})`,
+    )
+  }
+}
+
+export type T2TeachingBlockInput = {
+  tier: ProvenanceTier
+  useKind: string
+  label?: string
+  awardsMastery?: boolean
+  countsAsEvidence?: boolean
+  blendedTiers?: readonly ProvenanceTier[]
+  separateTierLabels?: boolean
+}
+
+export type T2ValidationResult =
+  | { ok: true, policyVersion: typeof LEARN_PHASE_G_PROVENANCE_POLICY_VERSION }
+  | {
+      ok: false
+      code: ProvenanceTierViolationError['code']
+      reason: string
+      policyVersion: typeof LEARN_PHASE_G_PROVENANCE_POLICY_VERSION
+    }
+
+export function validateT2TeachingBlock(input: T2TeachingBlockInput): T2ValidationResult {
+  if (!isProvenanceTier(input.tier)) {
+    return {
+      ok: false,
+      code: 'invalid_tier',
+      reason: 'Provenance tier must be T0, T1, or T2',
+      policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+    }
+  }
+  if (input.blendedTiers && input.blendedTiers.length > 0) {
+    if (!input.blendedTiers.every(isProvenanceTier)) {
+      return {
+        ok: false,
+        code: 'invalid_tier',
+        reason: 'All blended provenance tiers must be T0, T1, or T2',
+        policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+      }
+    }
+    const distinct = new Set<ProvenanceTier>([input.tier, ...input.blendedTiers])
+    if (distinct.size > 1 && input.separateTierLabels !== true) {
+      return {
+        ok: false,
+        code: 'unlabelled_tier_blend',
+        reason: 'Blending provenance tiers without explicit separate labels is forbidden by ADR-0009',
+        policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+      }
+    }
+  }
+  if (input.tier !== 'T0') {
+    if (input.awardsMastery === true || input.countsAsEvidence === true || t0OnlyKindSet.has(input.useKind)) {
+      return {
+        ok: false,
+        code: 't0_required_for_mastery',
+        reason: `${input.tier} content cannot satisfy assessments, answer keys, rubrics, or mastery decisions`,
+        policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+      }
+    }
+  }
+  if (input.tier === 'T2') {
+    if (!allowedT2UseSet.has(input.useKind)) {
+      return {
+        ok: false,
+        code: 't2_disallowed_use',
+        reason: `T2 model knowledge is limited to ${ALLOWED_T2_TEACHING_USES.join(', ')}`,
+        policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+      }
+    }
+    if (input.label?.trim().toLowerCase() !== T2_REQUIRED_LABEL) {
+      return {
+        ok: false,
+        code: 't2_missing_required_label',
+        reason: `T2 model knowledge must carry the visible label "${T2_REQUIRED_LABEL}"`,
+        policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+      }
+    }
+  }
+  return { ok: true, policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION }
+}
+
+export type LabelledT2FallbackNotice = {
+  tier: 'T2'
+  label: typeof T2_REQUIRED_LABEL
+  allowLabelledT2Teaching: true
+  canAwardMastery: false
+  allowedUses: readonly AllowedT2TeachingUse[]
+  reason: string
+  policyVersion: typeof LEARN_PHASE_G_PROVENANCE_POLICY_VERSION
+}
+
+export function createLabelledT2FallbackNotice(reason: string): LabelledT2FallbackNotice {
+  return {
+    tier: 'T2',
+    label: T2_REQUIRED_LABEL,
+    allowLabelledT2Teaching: true,
+    canAwardMastery: false,
+    allowedUses: ALLOWED_T2_TEACHING_USES,
+    reason,
+    policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
+  }
+}
+
+/**
+ * ADR-0011 deterministic ordered discovery waterfall stages.
+ * Execution stops as soon as the coverage threshold is met.
+ */
+export const DISCOVERY_WATERFALL_STAGES = Object.freeze([
+  'existing_accepted',
+  'curated_oer_catalog',
+  'open_database_wikimedia',
+  'open_database_crossref',
+  'web_exa_lite',
+  'exhausted_t2_fallback',
+] as const)
+
+export type DiscoveryWaterfallStage = typeof DISCOVERY_WATERFALL_STAGES[number]
+
+export type DiscoveryRightsStatus = 'permitted' | 'unknown' | 'prohibited'
+
+export type DiscoveryCandidate = {
+  id: string
+  title: string
+  url: string
+  snippet: string
+  lane: Exclude<DiscoveryWaterfallStage, 'exhausted_t2_fallback'>
+  provenanceTier: 'T0' | 'T1'
+  rightsStatus: DiscoveryRightsStatus
+  license?: string
+  licenseUrl?: string
+  attribution: string
+  publisher?: string
+  doi?: string
+  score?: number
+  costMicroUsd: number
+}
+
+export type CuratedOerSubjectArea =
+  | 'cs_js_sql_git'
+  | 'math_linear_algebra_stats'
+  | 'economics'
+  | 'technical_writing'
+  | 'biology_systems'
+
+export type CuratedOerEntry = {
+  readonly id: string
+  readonly title: string
+  readonly publisher: string
+  readonly url: string
+  readonly license: string
+  readonly licenseUrl: string
+  readonly attribution: string
+  readonly rightsStatus: 'permitted'
+  readonly subjectArea: CuratedOerSubjectArea
+  readonly topics: readonly string[]
+  readonly keywords: readonly string[]
+  readonly summary: string
+}
+
+/**
+ * Curated, rights-permitted open-licensed (CC / OER) starter catalog supporting
+ * zero-dollar deterministic topic matching for foundational subjects.
+ */
+export const CURATED_OER_CATALOG: readonly CuratedOerEntry[] = Object.freeze([
+  // CS / JavaScript / SQL / Git
+  {
+    id: 'oer-mdn-javascript-guide',
+    title: 'MDN JavaScript Guide',
+    publisher: 'MDN Web Docs',
+    url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide',
+    license: 'CC-BY-SA-2.5',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/2.5/',
+    attribution: 'MDN Contributors (CC BY-SA 2.5)',
+    rightsStatus: 'permitted',
+    subjectArea: 'cs_js_sql_git',
+    topics: ['javascript', 'closures', 'promises', 'async await', 'prototypes', 'event loop', 'web development'],
+    keywords: ['js', 'ecmascript', 'functions', 'scope', 'asynchronous', 'modules', 'objects', 'arrays', 'types'],
+    summary: 'Open-licensed JavaScript language guide covering grammar, closures, prototypes, promises, async functions, and modules.',
+  },
+  {
+    id: 'oer-wikibooks-git',
+    title: 'Wikibooks: Git Version Control',
+    publisher: 'Wikibooks',
+    url: 'https://en.wikibooks.org/wiki/Git',
+    license: 'CC-BY-SA-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+    attribution: 'Wikibooks Contributors (CC BY-SA 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'cs_js_sql_git',
+    topics: ['git', 'version control', 'branching', 'merging', 'rebasing', 'git internals', 'distributed vcs'],
+    keywords: ['commit', 'branch', 'rebase', 'merge', 'cherry-pick', 'worktree', 'reflog', 'stash', 'repository'],
+    summary: 'Open-licensed Wikibooks guide to Git version control, branching models, rebasing, conflict resolution, and repository history.',
+  },
+  {
+    id: 'oer-mdn-http-web-apis',
+    title: 'MDN HTTP & Web Fundamentals',
+    publisher: 'MDN Web Docs',
+    url: 'https://developer.mozilla.org/en-US/docs/Web/HTTP',
+    license: 'CC-BY-SA-2.5',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/2.5/',
+    attribution: 'MDN Contributors (CC BY-SA 2.5)',
+    rightsStatus: 'permitted',
+    subjectArea: 'cs_js_sql_git',
+    topics: ['http', 'computer networks', 'web architecture', 'rest apis', 'caching', 'authentication', 'cors'],
+    keywords: ['headers', 'status codes', 'tls', 'cookies', 'requests', 'responses', 'web security', 'protocols'],
+    summary: 'Open-licensed MDN reference on HTTP semantics, status codes, caching, security headers, and web protocol architecture.',
+  },
+  {
+    id: 'oer-wikibooks-data-structures',
+    title: 'Wikibooks: Data Structures and Algorithms',
+    publisher: 'Wikibooks',
+    url: 'https://en.wikibooks.org/wiki/Data_Structures',
+    license: 'CC-BY-SA-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+    attribution: 'Wikibooks Contributors (CC BY-SA 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'cs_js_sql_git',
+    topics: ['algorithms', 'data structures', 'dynamic programming', 'graph algorithms', 'shortest paths', 'asymptotic complexity'],
+    keywords: ['big o', 'bfs', 'dfs', 'dijkstra', 'binary search tree', 'heap', 'hashing', 'memoization', 'complexity'],
+    summary: 'Open-licensed text covering arrays, linked lists, hash tables, trees, heaps, graph traversal, and algorithmic complexity.',
+  },
+  {
+    id: 'oer-wikibooks-sql',
+    title: 'Wikibooks: Structured Query Language (SQL)',
+    publisher: 'Wikibooks',
+    url: 'https://en.wikibooks.org/wiki/Structured_Query_Language',
+    license: 'CC-BY-SA-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+    attribution: 'Wikibooks Contributors (CC BY-SA 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'cs_js_sql_git',
+    topics: ['sql', 'relational databases', 'database indexing', 'query optimization', 'transactions', 'acid', 'joins'],
+    keywords: ['select', 'join', 'group by', 'b-tree', 'normalization', 'isolation', 'mvcc', 'concurrency', 'schema'],
+    summary: 'Open-licensed SQL and relational database guide covering joins, grouping, indexes, normalization, and ACID transactions.',
+  },
+  {
+    id: 'oer-openstax-python',
+    title: 'OpenStax Introduction to Python Programming',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/introduction-python-programming',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'OpenStax, Rice University (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'cs_js_sql_git',
+    topics: ['python', 'programming fundamentals', 'control flow', 'functions', 'classes', 'recursion'],
+    keywords: ['loops', 'lists', 'dictionaries', 'object oriented', 'debugging', 'modules', 'files'],
+    summary: 'Peer-reviewed CC-BY textbook introducing Python programming, functions, data structures, classes, and problem decomposition.',
+  },
+
+  // Math / Linear Algebra / Statistics
+  {
+    id: 'oer-wikibooks-linear-algebra',
+    title: 'Wikibooks: Linear Algebra',
+    publisher: 'Wikibooks',
+    url: 'https://en.wikibooks.org/wiki/Linear_Algebra',
+    license: 'CC-BY-SA-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+    attribution: 'Wikibooks Contributors (CC BY-SA 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'math_linear_algebra_stats',
+    topics: ['linear algebra', 'eigenvalues', 'eigenvectors', 'matrix factorization', 'singular value decomposition', 'vector spaces'],
+    keywords: ['matrices', 'orthogonality', 'determinant', 'svd', 'nullspace', 'column space', 'least squares', 'gaussian elimination', 'rank'],
+    summary: 'Open-licensed linear algebra book covering linear systems, vector spaces, orthogonality, determinants, eigenvalues, and matrix decompositions.',
+  },
+  {
+    id: 'oer-openstax-intro-statistics',
+    title: 'OpenStax Introductory Statistics 2e',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/introductory-statistics-2e',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'Barbara Illowsky and Susan Dean, OpenStax (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'math_linear_algebra_stats',
+    topics: ['statistics', 'probability', 'hypothesis testing', 'confidence intervals', 'linear regression', 'central limit theorem'],
+    keywords: ['p-value', 'normal distribution', 'variance', 'standard deviation', 'bayes', 'sampling', 'chi-square', 'anova', 'correlation'],
+    summary: 'Open CC-BY statistics textbook covering descriptive statistics, probability, distributions, sampling, confidence intervals, and hypothesis tests.',
+  },
+  {
+    id: 'oer-openstax-precalculus-2e',
+    title: 'OpenStax Precalculus 2e',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/precalculus-2e',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'Jay Abramson, OpenStax (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'math_linear_algebra_stats',
+    topics: ['calculus', 'precalculus', 'limits', 'functions', 'trigonometry', 'vectors', 'sequences'],
+    keywords: ['derivatives', 'continuity', 'rates of change', 'polynomials', 'exponential', 'logarithms', 'matrices'],
+    summary: 'Peer-reviewed CC-BY mathematics textbook covering functions, trigonometry, vectors, systems, sequences, and an introduction to limits and calculus.',
+  },
+  {
+    id: 'oer-openstax-contemporary-math',
+    title: 'OpenStax Contemporary Mathematics',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/contemporary-mathematics',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'Donna Kirk, OpenStax (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'math_linear_algebra_stats',
+    topics: ['probability', 'bayesian inference', 'logic', 'graph theory', 'combinatorics', 'quantitative reasoning'],
+    keywords: ['conditional probability', 'bayes rule', 'sets', 'counting', 'permutations', 'combinations', 'expectation'],
+    summary: 'Peer-reviewed CC-BY textbook covering sets, logic, combinatorics, probability, graph theory, and quantitative modeling.',
+  },
+
+  // Economics
+  {
+    id: 'oer-openstax-principles-economics-3e',
+    title: 'OpenStax Principles of Economics 3e',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/principles-economics-3e',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'David Shapiro, Daniel MacDonald, and Steven A. Greenlaw, OpenStax (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'economics',
+    topics: ['economics', 'supply and demand', 'elasticity', 'market structures', 'gdp', 'inflation', 'monetary policy'],
+    keywords: ['microeconomics', 'macroeconomics', 'opportunity cost', 'equilibrium', 'fiscal policy', 'externalities', 'trade', 'comparative advantage'],
+    summary: 'CC-BY introductory economics textbook covering scarcity, supply and demand, elasticity, market competition, GDP, inflation, and monetary policy.',
+  },
+  {
+    id: 'oer-openstax-microeconomics-3e',
+    title: 'OpenStax Principles of Microeconomics 3e',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/principles-microeconomics-3e',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'David Shapiro, Daniel MacDonald, and Steven A. Greenlaw, OpenStax (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'economics',
+    topics: ['microeconomics', 'consumer choice', 'producer theory', 'monopoly', 'game theory', 'welfare economics'],
+    keywords: ['utility', 'indifference curves', 'marginal cost', 'nash equilibrium', 'deadweight loss', 'market failure', 'public goods'],
+    summary: 'Peer-reviewed CC-BY microeconomics textbook covering consumer utility, firm production, competitive equilibrium, monopoly, externalities, and public goods.',
+  },
+  {
+    id: 'oer-openstax-macroeconomics-3e',
+    title: 'OpenStax Principles of Macroeconomics 3e',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/principles-macroeconomics-3e',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'OpenStax, Rice University (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'economics',
+    topics: ['macroeconomics', 'unemployment', 'inflation', 'central banking', 'fiscal policy', 'economic growth'],
+    keywords: ['interest rates', 'aggregate demand', 'aggregate supply', 'exchange rates', 'federal reserve', 'business cycle', 'cpi'],
+    summary: 'Open CC-BY macroeconomics textbook covering national income accounting, economic growth, unemployment, inflation, and monetary and fiscal policy.',
+  },
+
+  // Technical Writing
+  {
+    id: 'oer-openstax-writing-guide',
+    title: 'OpenStax Writing Guide with Handbook',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/writing-guide',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'Michelle Bachelor Robinson, Maria Jerskey, and Toby Fulwiler, OpenStax (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'technical_writing',
+    topics: ['technical writing', 'clear writing', 'rhetorical analysis', 'editing', 'documentation', 'argument structure'],
+    keywords: ['clarity', 'audience', 'conciseness', 'revision', 'citations', 'structure', 'prose', 'active voice', 'report writing'],
+    summary: 'CC-BY handbook on audience-aware composition, clear structure, evidence integration, editing, and concise prose.',
+  },
+  {
+    id: 'oer-google-technical-writing',
+    title: 'Technical Writing Courses (Foundations & API Documentation)',
+    publisher: 'Google Developers Technical Writing (CC BY 4.0)',
+    url: 'https://developers.google.com/tech-writing',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'Google Technical Writing Team (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'technical_writing',
+    topics: ['technical writing', 'engineering documentation', 'api documentation', 'active voice', 'short sentences', 'lists and tables'],
+    keywords: ['docs', 'readme', 'rfc', 'design doc', 'specification', 'style guide', 'jargon', 'terminology', 'clarity'],
+    summary: 'Open CC-BY-4.0 engineering writing curriculum covering terminology, active voice, clear sentences, structured lists, and audience scoping.',
+  },
+  {
+    id: 'oer-wikibooks-technical-writing',
+    title: 'Wikibooks: Professional and Technical Writing',
+    publisher: 'Wikibooks',
+    url: 'https://en.wikibooks.org/wiki/Professional_and_Technical_Writing',
+    license: 'CC-BY-SA-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+    attribution: 'Wikibooks Contributors (CC BY-SA 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'technical_writing',
+    topics: ['technical writing', 'report writing', 'executive summary', 'structured communication', 'scientific writing'],
+    keywords: ['abstract', 'methodology', 'diagrams', 'tables', 'reader comprehension', 'documentation'],
+    summary: 'Open-licensed guide on structuring technical reports, abstracts, evidence presentation, and clear engineering communication.',
+  },
+
+  // Biology / Systems
+  {
+    id: 'oer-openstax-biology-2e',
+    title: 'OpenStax Biology 2e',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/biology-2e',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'Mary Ann Clark, Matthew Douglas, and Jung Choi, OpenStax (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'biology_systems',
+    topics: ['biology', 'cell biology', 'genetics', 'evolution', 'photosynthesis', 'cellular respiration', 'ecology'],
+    keywords: ['dna', 'rna', 'mitosis', 'meiosis', 'atp', 'enzymes', 'metabolism', 'proteins', 'homeostasis', 'membrane'],
+    summary: 'Peer-reviewed CC-BY biology textbook covering cell structure, metabolism, genetics, molecular biology, evolution, and ecosystems.',
+  },
+  {
+    id: 'oer-openstax-microbiology',
+    title: 'OpenStax Microbiology',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/microbiology',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'Nina Parker, Mark Schneegurt, Anh-Hue Thi Tu, Philip Lister, and Brian M. Forster, OpenStax (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'biology_systems',
+    topics: ['molecular biology', 'microbiology', 'biochemistry', 'gene regulation', 'cell signaling', 'immunology'],
+    keywords: ['transcription', 'translation', 'mutations', 'proteins', 'pathways', 'microbial genetics', 'immune response'],
+    summary: 'Peer-reviewed CC-BY textbook covering microbial biochemistry, genetics, molecular mechanisms, gene regulation, and host immunity.',
+  },
+  {
+    id: 'oer-openstax-anatomy-physiology-2e',
+    title: 'OpenStax Anatomy and Physiology 2e',
+    publisher: 'OpenStax',
+    url: 'https://openstax.org/details/books/anatomy-and-physiology-2e',
+    license: 'CC-BY-4.0',
+    licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    attribution: 'J. Gordon Betts et al., OpenStax (CC BY 4.0)',
+    rightsStatus: 'permitted',
+    subjectArea: 'biology_systems',
+    topics: ['systems thinking', 'feedback loops', 'homeostasis', 'physiological systems', 'complex systems', 'regulation'],
+    keywords: ['negative feedback', 'positive feedback', 'endocrine', 'nervous system', 'adaptation', 'equilibrium', 'organ systems'],
+    summary: 'Peer-reviewed CC-BY textbook detailing physiological feedback loops, homeostasis, regulatory pathways, and integrated biological systems.',
+  },
+])
+
+const STOP_WORDS = new Set([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'for', 'from', 'how',
+  'in', 'into', 'is', 'it', 'of', 'on', 'or', 'that', 'the', 'to', 'what',
+  'when', 'where', 'which', 'why', 'with', 'about', 'learn', 'basics', 'intro',
+])
+
+function normalizeText(value: string): string {
+  return value.normalize('NFKC').toLowerCase().replace(/[^a-z0-9]+/gu, ' ').trim()
+}
+
+function tokenizeQuery(value: string): string[] {
+  const normalized = normalizeText(value)
+  if (!normalized) return []
+  const tokens = normalized.split(' ').filter(token => token.length >= 2 && !STOP_WORDS.has(token))
+  return [...new Set(tokens)]
+}
+
+const MAX_DISCOVERY_URL_CHARS = 2_048
+
+function isBlockedPrivateOrInternalHost(rawHostname: string): boolean {
+  const host = rawHostname.toLowerCase().replace(/^\[|\]$/gu, '').replace(/\.$/u, '')
+  if (!host) return true
+  if (
+    host === 'localhost'
+    || host.endsWith('.localhost')
+    || host.endsWith('.local')
+    || host.endsWith('.internal')
+    || host.endsWith('.home.arpa')
+  ) {
+    return true
+  }
+  // Reject IPv6 literals (loopback ::1, ULA fc00::/7, link-local fe80::/10, IPv4-mapped, etc.)
+  if (host.includes(':')) return true
+  // Reject bare numeric/hex/octal IPv4 encodings
+  if (/^(?:0x[0-9a-f]+|\d+)$/u.test(host)) return true
+  // Check dotted IPv4 literals
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(host)
+  if (ipv4Match) {
+    const [a, b, c, d] = [Number(ipv4Match[1]), Number(ipv4Match[2]), Number(ipv4Match[3]), Number(ipv4Match[4])]
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true
+    if (a === 0 || a === 10 || a === 127) return true
+    if (a === 169 && b === 254) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 100 && b >= 64 && b <= 127) return true
+    if (a >= 224) return true
+  }
+  return !host.includes('.')
+}
+
+export function canonicalizeDiscoveryUrl(rawUrl: string): string | null {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > MAX_DISCOVERY_URL_CHARS) {
+    return null
+  }
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !parsed.hostname) {
+      return null
+    }
+    if (isBlockedPrivateOrInternalHost(parsed.hostname)) {
+      return null
+    }
+    parsed.hash = ''
+    if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/u, '')
+    }
+    const serialized = parsed.toString()
+    return serialized.length <= MAX_DISCOVERY_URL_CHARS ? serialized : null
+  }
+  catch {
+    return null
+  }
+}
+
+function containsWholePhrase(paddedHaystack: string, needle: string): boolean {
+  return needle.length > 0 && paddedHaystack.includes(` ${needle} `)
+}
+
+export function matchCuratedOerCatalog(
+  query: string,
+  options: {
+    maxResults?: number
+    subjectArea?: CuratedOerSubjectArea
+    excludeUrls?: ReadonlySet<string>
+  } = {},
+): DiscoveryCandidate[] {
+  const normalizedQuery = normalizeText(query)
+  const queryTokens = tokenizeQuery(query)
+  if (!normalizedQuery || queryTokens.length === 0) return []
+  const paddedQuery = ` ${normalizedQuery} `
+
+  const maxResults = Math.max(1, Math.min(12, Math.floor(options.maxResults ?? 5)))
+  const excluded = new Set<string>()
+  if (options.excludeUrls) {
+    for (const url of options.excludeUrls) {
+      const canonical = canonicalizeDiscoveryUrl(url)
+      if (canonical) excluded.add(canonical)
+    }
+  }
+
+  const scored: Array<{ entry: CuratedOerEntry, score: number }> = []
+  for (const entry of CURATED_OER_CATALOG) {
+    if (options.subjectArea && entry.subjectArea !== options.subjectArea) continue
+    const canonical = canonicalizeDiscoveryUrl(entry.url)
+    if (!canonical || excluded.has(canonical)) continue
+
+    let score = 0
+    const paddedTitle = ` ${normalizeText(entry.title)} `
+    const paddedSummary = ` ${normalizeText(entry.summary)} `
+    const normalizedTopics = entry.topics.map(normalizeText)
+    const normalizedKeywords = entry.keywords.map(normalizeText)
+
+    for (const topic of normalizedTopics) {
+      if (containsWholePhrase(paddedQuery, topic)) {
+        score += topic.includes(' ') ? 8 : 5
+      }
+      else {
+        const topicTokens = topic.split(' ')
+        const overlap = topicTokens.filter(token => queryTokens.includes(token)).length
+        if (overlap > 0) score += overlap * 3
+      }
+    }
+
+    for (const keyword of normalizedKeywords) {
+      if (containsWholePhrase(paddedQuery, keyword)) {
+        score += keyword.includes(' ') ? 4 : 2.5
+      }
+    }
+
+    for (const token of queryTokens) {
+      if (containsWholePhrase(paddedTitle, token)) score += 2
+      else if (containsWholePhrase(paddedSummary, token)) score += 1
+    }
+
+    if (score > 0) {
+      scored.push({ entry, score })
+    }
+  }
+
+  scored.sort((a, b) => (b.score - a.score) || a.entry.id.localeCompare(b.entry.id))
+
+  return scored.slice(0, maxResults).map(({ entry, score }) => ({
+    id: entry.id,
+    title: entry.title,
+    url: entry.url,
+    snippet: entry.summary,
+    lane: 'curated_oer_catalog',
+    provenanceTier: 'T1',
+    rightsStatus: entry.rightsStatus,
+    license: entry.license,
+    licenseUrl: entry.licenseUrl,
+    attribution: entry.attribution,
+    publisher: entry.publisher,
+    score,
+    costMicroUsd: 0,
+  }))
+}
+
+export type WaterfallStageExecutionResult = {
+  status: 'ok' | 'skipped' | 'denied' | 'unavailable' | 'error'
+  candidates: DiscoveryCandidate[]
+  costMicroUsd?: number
+  reasonCode?: string
+}
+
+export type WaterfallStageExecutor = (context: {
+  query: string
+  remainingNeeded: number
+  existingUrls: ReadonlySet<string>
+}) => Promise<WaterfallStageExecutionResult> | WaterfallStageExecutionResult
+
+export type DiscoveryWaterfallExecutors = Partial<
+  Record<Exclude<DiscoveryWaterfallStage, 'exhausted_t2_fallback'>, WaterfallStageExecutor>
+>
+
+export type WaterfallStageTrace = {
+  stage: DiscoveryWaterfallStage
+  attempted: boolean
+  status: 'ok' | 'skipped' | 'denied' | 'unavailable' | 'error' | 'fallback_activated'
+  addedCandidates: number
+  costMicroUsd: number
+  reasonCode?: string
+}
+
+export type DiscoveryWaterfallResult = {
+  policyVersion: typeof LEARN_PHASE_G_WATERFALL_POLICY_VERSION
+  coverageMet: boolean
+  coverageThreshold: number
+  stoppedAtStage: DiscoveryWaterfallStage
+  candidates: DiscoveryCandidate[]
+  totalCostMicroUsd: number
+  traces: WaterfallStageTrace[]
+  allowLabelledT2Teaching: boolean
+  t2FallbackNotice: LabelledT2FallbackNotice | null
+}
+
+/**
+ * Runs the ADR-0011 ordered discovery waterfall deterministically and stops as
+ * soon as `coverageThreshold` distinct valid candidates are collected.
+ * Never logs or persists raw query strings in traces.
+ */
+export async function runDiscoveryWaterfall(
+  input: {
+    query: string
+    coverageThreshold?: number
+    subjectArea?: CuratedOerSubjectArea
+  },
+  executors: DiscoveryWaterfallExecutors = {},
+): Promise<DiscoveryWaterfallResult> {
+  const coverageThreshold = Math.max(1, Math.min(12, Math.floor(input.coverageThreshold ?? 3)))
+  const seenUrls = new Set<string>()
+  const collected: DiscoveryCandidate[] = []
+  const traces: WaterfallStageTrace[] = []
+  let totalCostMicroUsd = 0
+  let sawTransientFreeError = false
+
+  const defaultOerExecutor: WaterfallStageExecutor = ({ query, remainingNeeded, existingUrls }) => ({
+    status: 'ok',
+    candidates: matchCuratedOerCatalog(query, {
+      maxResults: remainingNeeded,
+      subjectArea: input.subjectArea,
+      excludeUrls: existingUrls,
+    }),
+    costMicroUsd: 0,
+  })
+
+  for (const stage of DISCOVERY_WATERFALL_STAGES) {
+    if (stage === 'exhausted_t2_fallback') {
+      const notice = createLabelledT2FallbackNotice('discovery_waterfall_exhausted')
+      traces.push({
+        stage,
+        attempted: true,
+        status: 'fallback_activated',
+        addedCandidates: 0,
+        costMicroUsd: 0,
+        reasonCode: notice.reason,
+      })
+      return {
+        policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+        coverageMet: false,
+        coverageThreshold,
+        stoppedAtStage: stage,
+        candidates: collected,
+        totalCostMicroUsd,
+        traces,
+        allowLabelledT2Teaching: true,
+        t2FallbackNotice: notice,
+      }
+    }
+
+    // #482: A transient provider error on a free route may move to another
+    // eligible free route, but must NEVER trigger paid overflow spend.
+    if (stage === 'web_exa_lite' && sawTransientFreeError) {
+      traces.push({
+        stage,
+        attempted: false,
+        status: 'skipped',
+        addedCandidates: 0,
+        costMicroUsd: 0,
+        reasonCode: 'free_route_transient_error',
+      })
+      continue
+    }
+
+    const executor = executors[stage] ?? (stage === 'curated_oer_catalog' ? defaultOerExecutor : undefined)
+    if (!executor) {
+      traces.push({
+        stage,
+        attempted: false,
+        status: 'skipped',
+        addedCandidates: 0,
+        costMicroUsd: 0,
+        reasonCode: 'stage_not_configured',
+      })
+      continue
+    }
+
+    const remainingNeeded = coverageThreshold - collected.length
+    let stageResult: WaterfallStageExecutionResult
+    try {
+      stageResult = await executor({
+        query: input.query,
+        remainingNeeded,
+        existingUrls: seenUrls,
+      })
+    }
+    catch {
+      stageResult = {
+        status: 'error',
+        candidates: [],
+        costMicroUsd: 0,
+        reasonCode: 'stage_execution_error',
+      }
+    }
+
+    const stageCost = Number.isSafeInteger(stageResult.costMicroUsd) && (stageResult.costMicroUsd ?? 0) >= 0
+      ? (stageResult.costMicroUsd ?? 0)
+      : 0
+    totalCostMicroUsd += stageCost
+
+    let added = 0
+    for (const candidate of stageResult.candidates) {
+      if (collected.length >= coverageThreshold) break
+      if (candidate.rightsStatus === 'prohibited') continue
+      const canonical = canonicalizeDiscoveryUrl(candidate.url)
+      if (!canonical || seenUrls.has(canonical)) continue
+      seenUrls.add(canonical)
+      collected.push({ ...candidate, url: canonical })
+      added++
+    }
+
+    traces.push({
+      stage,
+      attempted: true,
+      status: stageResult.status,
+      addedCandidates: added,
+      costMicroUsd: stageCost,
+      ...(stageResult.reasonCode ? { reasonCode: stageResult.reasonCode } : {}),
+    })
+
+    // #482: Privacy, assessment, ledger, or unresolved accounting denials
+    // halt escalation immediately and return labelled T2 fallback.
+    if (stageResult.status === 'denied') {
+      const notice = createLabelledT2FallbackNotice(stageResult.reasonCode ?? 'discovery_denied')
+      traces.push({
+        stage: 'exhausted_t2_fallback',
+        attempted: true,
+        status: 'fallback_activated',
+        addedCandidates: 0,
+        costMicroUsd: 0,
+        reasonCode: notice.reason,
+      })
+      return {
+        policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+        coverageMet: false,
+        coverageThreshold,
+        stoppedAtStage: 'exhausted_t2_fallback',
+        candidates: collected,
+        totalCostMicroUsd,
+        traces,
+        allowLabelledT2Teaching: true,
+        t2FallbackNotice: notice,
+      }
+    }
+
+    if (stage !== 'web_exa_lite' && (stageResult.status === 'error' || stageResult.status === 'unavailable')) {
+      sawTransientFreeError = true
+    }
+
+    if (collected.length >= coverageThreshold) {
+      return {
+        policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+        coverageMet: true,
+        coverageThreshold,
+        stoppedAtStage: stage,
+        candidates: collected,
+        totalCostMicroUsd,
+        traces,
+        allowLabelledT2Teaching: false,
+        t2FallbackNotice: null,
+      }
+    }
+  }
+
+  const notice = createLabelledT2FallbackNotice('discovery_waterfall_exhausted')
+  return {
+    policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+    coverageMet: false,
+    coverageThreshold,
+    stoppedAtStage: 'exhausted_t2_fallback',
+    candidates: collected,
+    totalCostMicroUsd,
+    traces,
+    allowLabelledT2Teaching: true,
+    t2FallbackNotice: notice,
+  }
+}

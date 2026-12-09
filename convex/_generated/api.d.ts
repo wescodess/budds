@@ -53,6 +53,7 @@ import type * as learnAdaptiveExperiment from "../learnAdaptiveExperiment.js";
 import type * as learnAdaptiveRecovery from "../learnAdaptiveRecovery.js";
 import type * as learnAdaptiveRouting from "../learnAdaptiveRouting.js";
 import type * as learnConcepts from "../learnConcepts.js";
+import type * as learnPhaseGSearch from "../learnPhaseGSearch.js";
 import type * as learnProfile from "../learnProfile.js";
 import type * as learnV2Assessments from "../learnV2Assessments.js";
 import type * as learnV2ArtifactLineage from "../learnV2ArtifactLineage.js";
@@ -172,6 +173,7 @@ declare const fullApi: ApiFromModules<{
   learnAdaptiveRecovery: typeof learnAdaptiveRecovery;
   learnAdaptiveRouting: typeof learnAdaptiveRouting;
   learnConcepts: typeof learnConcepts;
+  learnPhaseGSearch: typeof learnPhaseGSearch;
   learnProfile: typeof learnProfile;
   learnV2Assessments: typeof learnV2Assessments;
   learnV2ArtifactLineage: typeof learnV2ArtifactLineage;

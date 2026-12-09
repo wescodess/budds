@@ -104,6 +104,7 @@ export default defineSchema({
     hasReviewClockRecords: v.optional(v.boolean()),
     hasMasteryLadderRecords: v.optional(v.boolean()),
     hasLearnerModelRecords: v.optional(v.boolean()),
+    hasPhaseGSearchRecords: v.optional(v.boolean()),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
       opportunityId: v.id('learnAssessmentOpportunities'), studySessionId: v.id('studySessions'),
@@ -2593,4 +2594,128 @@ export default defineSchema({
     .index('by_userId_and_eventKind_and_createdAt', ['userId', 'eventKind', 'createdAt'])
     .index('by_userId_and_disputeStatus_and_targetKey', ['userId', 'disputeStatus', 'targetKey'])
     .index('by_userId_and_disputedSubmissionId', ['userId', 'disputedSubmissionId']),
+
+  // Phase G budgeted discovery waterfall & USD 25/mo shared reservation ledger (#482, ADR-0011, ADR-0014).
+  phaseGSearchBudgetPeriods: defineTable({
+    storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
+    productMonthKey: v.string(),
+    ceilingMicroUsd: v.number(),
+    reservedMicroUsd: v.number(),
+    consumedMicroUsd: v.number(),
+    unresolvedHoldCount: v.number(),
+    ledgerStatus: v.union(v.literal('active'), v.literal('paused'), v.literal('kill_switched')),
+    pauseReason: v.optional(v.string()),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_productMonthKey', ['productMonthKey'])
+    .index('by_ledgerStatus_and_productMonthKey', ['ledgerStatus', 'productMonthKey']),
+  phaseGSearchProviderWindows: defineTable({
+    storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
+    provider: v.union(
+      v.literal('curated_oer_catalog'),
+      v.literal('open_database_wikimedia'),
+      v.literal('open_database_crossref'),
+      v.literal('web_exa_lite'),
+    ),
+    providerAccountKey: v.string(),
+    providerWindowKey: v.string(),
+    windowStartsAt: v.number(),
+    windowEndsAt: v.number(),
+    maxRequests: v.number(),
+    maxSpendMicroUsd: v.number(),
+    reservedRequests: v.number(),
+    consumedRequests: v.number(),
+    reservedMicroUsd: v.number(),
+    consumedMicroUsd: v.number(),
+    unresolvedHoldCount: v.number(),
+    status: v.union(v.literal('active'), v.literal('paused'), v.literal('review_required')),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_provider_and_providerAccountKey_and_providerWindowKey', ['provider', 'providerAccountKey', 'providerWindowKey'])
+    .index('by_provider_and_status', ['provider', 'status']),
+  phaseGSearchReservations: defineTable({
+    storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
+    userId: v.string(),
+    ownerDeletedAt: v.optional(v.number()),
+    voidScopeKey: v.optional(v.string()),
+    lane: v.union(
+      v.literal('curated_oer_catalog'),
+      v.literal('open_database_wikimedia'),
+      v.literal('open_database_crossref'),
+      v.literal('web_exa_lite'),
+    ),
+    provider: v.union(
+      v.literal('curated_oer_catalog'),
+      v.literal('open_database_wikimedia'),
+      v.literal('open_database_crossref'),
+      v.literal('web_exa_lite'),
+    ),
+    providerAccountKey: v.string(),
+    budgetPeriodId: v.id('phaseGSearchBudgetPeriods'),
+    providerWindowId: v.id('phaseGSearchProviderWindows'),
+    productMonthKey: v.string(),
+    providerWindowKey: v.string(),
+    providerWindowEndsAt: v.number(),
+    maxChargeMicroUsd: v.number(),
+    heldMicroUsd: v.number(),
+    settledMicroUsd: v.number(),
+    status: v.union(
+      v.literal('reserved'),
+      v.literal('dispatched'),
+      v.literal('settled_charged'),
+      v.literal('settled_no_charge'),
+      v.literal('ambiguous_hold'),
+      v.literal('released_undispatched'),
+    ),
+    dispatchState: v.union(v.literal('not_started'), v.literal('permit_sealed'), v.literal('dispatched')),
+    reconciliationRequired: v.boolean(),
+    permitNonceHash: v.string(),
+    permitUsedAt: v.optional(v.number()),
+    idempotencyKeyHash: v.optional(v.string()),
+    requestFingerprint: v.optional(v.string()),
+    queryDigest: v.optional(v.string()),
+    providerRequestIdHash: v.optional(v.string()),
+    settlementIdempotencyKeyHash: v.optional(v.string()),
+    settlementOutcomeDigest: v.optional(v.string()),
+    reconciliationKeyHash: v.optional(v.string()),
+    reconciliationEvidenceDigest: v.optional(v.string()),
+    outcomeCode: v.optional(v.string()),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    expiresAt: v.number(),
+    dispatchedAt: v.optional(v.number()),
+    settledAt: v.optional(v.number()),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_idempotencyKeyHash', ['userId', 'idempotencyKeyHash'])
+    .index('by_userId_and_status', ['userId', 'status'])
+    .index('by_status_and_dispatchState_and_expiresAt', ['status', 'dispatchState', 'expiresAt'])
+    .index('by_productMonthKey_and_status', ['productMonthKey', 'status'])
+    .index('by_provider_and_reconciliationRequired_and_updatedAt', ['provider', 'reconciliationRequired', 'updatedAt'])
+    .index('by_reconciliationRequired_and_providerWindowEndsAt', ['reconciliationRequired', 'providerWindowEndsAt']),
+  phaseGSearchLaneCounters: defineTable({
+    storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
+    productMonthKey: v.string(),
+    lane: v.union(
+      v.literal('existing_accepted'),
+      v.literal('curated_oer_catalog'),
+      v.literal('open_database_wikimedia'),
+      v.literal('open_database_crossref'),
+      v.literal('web_exa_lite'),
+      v.literal('exhausted_t2_fallback'),
+    ),
+    attemptCount: v.number(),
+    hitCount: v.number(),
+    zeroResultCount: v.number(),
+    errorCount: v.number(),
+    deniedCount: v.number(),
+    totalChargedMicroUsd: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_productMonthKey_and_lane', ['productMonthKey', 'lane']),
 })

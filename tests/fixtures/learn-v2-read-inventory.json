@@ -333,6 +333,10 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnPhaseGSearch.getOwnerDiscoveryStatus",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnProfile.getProfile",
     "handling": "summary_or_own_work"
   },

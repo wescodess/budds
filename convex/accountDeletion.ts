@@ -14,6 +14,7 @@ import type { Doc, Id, TableNames } from './_generated/dataModel'
 import { scheduleAudioOverviewDeletion } from './audioOverviews'
 import { isAccountDeletionActive } from './lib/accountDeletionTombstone'
 import { prepareSearchReservationForAccountDeletion } from './learnV2Search'
+import { drainPhaseGReservationsForAccountDeletion } from './learnPhaseGSearch'
 import { preserveAdaptiveProductReservationOnDeletion } from './learnV2Mastery'
 import { LEARN_MEASUREMENT_COLLECTIONS } from '../shared/learn-v2-measurement-storage-manifest'
 import { deleteLearnCheckBatch } from './lib/learnV2DelayedDelivery'
@@ -893,6 +894,13 @@ async function deleteUserRow(ctx: MutationCtx, job: AccountDeletionJob) {
   if (userRow?.hasProgressionRecords || userRow?.learnTeachingMembership !== undefined) {
     const drained = await deleteProgressionOwnerBatch(ctx, job.userId)
     if (drained > 0) {
+      await continuePhase(ctx, job)
+      return
+    }
+  }
+  if (userRow?.hasPhaseGSearchRecords === true) {
+    const drainedPhaseG = await drainPhaseGReservationsForAccountDeletion(ctx, job.userId, Date.now(), DELETE_BATCH_SIZE)
+    if (drainedPhaseG > 0) {
       await continuePhase(ctx, job)
       return
     }
