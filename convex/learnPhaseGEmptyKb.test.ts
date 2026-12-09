@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
-import { drainPhaseGReservationsForAccountDeletion } from './learnPhaseGSearch'
+import { drainPhaseGFolderlessForAccountDeletion, drainPhaseGReservationsForAccountDeletion } from './learnPhaseGSearch'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 
 const phaseGFlags = vi.hoisted(() => ({
@@ -147,9 +147,25 @@ describe('Phase G Folderless Empty-KB Convex Contracts (#830 / #831, ADR-0009)',
         expectedRevision: 1,
         reflection: 'My note',
       })
+      const r7 = await ctx.runMutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+        tokenIdentifier: OWNER_A.tokenIdentifier,
+        folderlessVoidId: fakeVoidId,
+        expectedVoidRevision: 1,
+        stage: 'lesson',
+        candidates: [],
+      })
+      const r8 = await ctx.runMutation(internal.learnPhaseGEmptyKb.markFolderlessSourceBlockVerified, {
+        tokenIdentifier: OWNER_A.tokenIdentifier,
+        folderlessVoidId: fakeVoidId,
+        sourceId: fakeSourceId,
+        expectedSourceRevision: 1,
+        verifiedTeachingBlockId: 'tb-off-1',
+        entailmentReceiptHash: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+      })
       const tx = await ctx.meta.getTransactionMetrics()
       return {
         results: [r1, r2, r3, r4, r5, r6],
+        internalResults: [r7, r8],
         queries: tx.databaseQueries.used,
         reads: tx.documentsRead.used,
         writes: tx.documentsWritten.used,
@@ -162,6 +178,8 @@ describe('Phase G Folderless Empty-KB Convex Contracts (#830 / #831, ADR-0009)',
     for (const res of metrics.results) {
       expect(res).toMatchObject({ enabled: false, reason: 'phase_g_disabled', workspace: null })
     }
+    expect(metrics.internalResults[0]).toEqual({ recorded: 0, voidRevision: 1 })
+    expect(metrics.internalResults[1]).toEqual({ enabled: false, reason: 'phase_g_disabled', verified: false, workspace: null })
   })
 
   test('persists create/resume intent, editable intent updates, T1->T0 promotion & undo, ADR-0009 non-promotable T2, reflection notes, and server-verified provenance across reload', async () => {
@@ -459,12 +477,175 @@ describe('Phase G Folderless Empty-KB Convex Contracts (#830 / #831, ADR-0009)',
       folderlessVoidId: created.voidId,
     })).rejects.toThrow('Learn V2 access denied')
 
-    const drained = await t.run(ctx => drainPhaseGReservationsForAccountDeletion(ctx, OWNER_A.tokenIdentifier, now + 100))
-    expect(drained).toBe(2) // 1 source + 1 folderless Void
+    // M3: drainPhaseGReservationsForAccountDeletion only touches search reservations (0 folderless rows);
+    // drainPhaseGFolderlessForAccountDeletion drains folderless Voids & sources (surviving rollback)!
+    const drainedSearch = await t.run(ctx => drainPhaseGReservationsForAccountDeletion(ctx, OWNER_A.tokenIdentifier, now + 100))
+    expect(drainedSearch).toBe(0)
+    phaseGFlags.enabled = false
+    const drainedFolderless = await t.run(ctx => drainPhaseGFolderlessForAccountDeletion(ctx, OWNER_A.tokenIdentifier))
+    expect(drainedFolderless).toBe(2) // 1 source + 1 folderless Void
     const remaining = await t.run(async ctx => ({
       voids: await ctx.db.query('phaseGFolderlessVoids').collect(),
       sources: await ctx.db.query('phaseGFolderlessSources').collect(),
     }))
     expect(remaining).toEqual({ voids: [], sources: [] })
+  })
+
+  test('enforces A9 opaque publicSourceId handle, A4 open-assessment excerpt redaction, A5 rights withdrawal, and A13 intentRevision + canonical dedup + verified T0 block linkage', async () => {
+    const t = convexTest(schema, modules)
+    await seedOwner(t, OWNER_A, true)
+    const ownerA = t.withIdentity(OWNER_A)
+
+    const created = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Thermodynamics entropy fundamentals',
+      familiarity: 'First time seeing this',
+      focus: 'Second law and Carnot cycles',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number, workspace: { intentRevision: number } }
+    expect(created.workspace.intentRevision).toBe(1)
+
+    // Stamps sticky hasPhaseGFolderlessRecords === true (M3/A8) WITHOUT touching hasPhaseGSearchRecords
+    const userFlags = await t.run(async (ctx) => {
+      const u = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER_A.tokenIdentifier)).unique()
+      return { hasFolderless: u?.hasPhaseGFolderlessRecords, hasSearch: u?.hasPhaseGSearchRecords }
+    })
+    expect(userFlags).toEqual({ hasFolderless: true, hasSearch: undefined })
+
+    // Record candidate with raw provider sourceKey ("crossref:10.1000/entropy")
+    await t.mutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      folderlessVoidId: created.voidId,
+      expectedVoidRevision: 1,
+      stage: 'lesson',
+      candidates: [
+        {
+          sourceKey: 'crossref:10.1000/entropy',
+          title: 'OpenStax University Physics Vol 2',
+          publicLocator: 'https://openstax.org/books/university-physics-volume-2/pages/4-1-reversible-and-irreversible-processes',
+          canonicalUrl: 'https://openstax.org/books/university-physics-volume-2/pages/4-1-reversible-and-irreversible-processes',
+          attribution: 'OpenStax (CC-BY 4.0)',
+          rightsStatus: 'permitted',
+          verifiedContentHash: 'sha256-entropy-v1',
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: 'Entropy measures disorder in an isolated thermodynamic system.',
+        },
+        // Duplicate by canonicalUrl + verifiedContentHash under a DIFFERENT sourceKey -> deduplicated (A13)
+        {
+          sourceKey: 'wikimedia:99999',
+          title: 'OpenStax University Physics Vol 2 Duplicate',
+          publicLocator: 'https://openstax.org/books/university-physics-volume-2/pages/4-1-reversible-and-irreversible-processes',
+          canonicalUrl: 'https://openstax.org/books/university-physics-volume-2/pages/4-1-reversible-and-irreversible-processes',
+          attribution: 'OpenStax (CC-BY 4.0)',
+          rightsStatus: 'permitted',
+          verifiedContentHash: 'sha256-entropy-v1',
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: 'Entropy measures disorder in an isolated thermodynamic system.',
+        },
+      ],
+    })
+
+    const ws1 = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: created.voidId,
+    }) as {
+      workspace: {
+        sources: Array<{
+          id: Id<'phaseGFolderlessSources'>
+          publicSourceId: string
+          tier: string
+          verifiedExcerpt: string
+          excerptRedactedForAssessment?: boolean
+          hasEntailmentVerifiedT0Block: boolean
+          revision: number
+        }>
+        provenance: {
+          acceptedT0Count: number
+          hasEntailmentVerifiedT0Block: boolean
+          masteryMeasurementAllowed: boolean
+          authoritativeT0PublicSourceIds: string[]
+        }
+      }
+    }
+    expect(ws1.workspace.sources).toHaveLength(1)
+    const src = ws1.workspace.sources[0]!
+    // A9: opaque publicSourceId, raw provider sourceKey NEVER exposed in workspace payload
+    expect(src.publicSourceId).toMatch(/^cand:[0-9a-f]{16}$/u)
+    expect(JSON.stringify(ws1.workspace)).not.toContain('crossref:')
+    expect(JSON.stringify(ws1.workspace)).not.toContain('wikimedia:')
+
+    // A4: open assessment redacts verifiedExcerpt in workspace read
+    const oppId = await t.run(async (ctx) => {
+      const seeded = await seedMeasurementStorage(ctx, OWNER_A.tokenIdentifier)
+      await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, {
+        phase: 'test_open',
+        submissionId: undefined,
+        closeAt: Date.now() + 60_000,
+      })
+      return seeded.rows.learnAssessmentOpportunities
+    })
+    const wsOpenAssessment = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: created.voidId,
+    }) as typeof ws1
+    expect(wsOpenAssessment.workspace.sources[0]!.verifiedExcerpt).toBe('')
+    expect(wsOpenAssessment.workspace.sources[0]!.excerptRedactedForAssessment).toBe(true)
+    await t.run(ctx => ctx.db.patch(oppId, { pilotLearnerCancelledAt: Date.now() }))
+
+    // A9: promote & undo using opaque publicSourceId (without raw sourceId)
+    const promoted = await ownerA.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: created.voidId,
+      publicSourceId: src.publicSourceId,
+      expectedSourceRevision: 1,
+    }) as { promoted: boolean, publicSourceId: string, workspace: typeof ws1.workspace }
+    expect(promoted.promoted).toBe(true)
+    expect(promoted.publicSourceId).toBe(src.publicSourceId)
+    expect(promoted.workspace.provenance.authoritativeT0PublicSourceIds).toEqual([src.publicSourceId])
+    expect(promoted.workspace.provenance.masteryMeasurementAllowed).toBe(false)
+
+    // A13: markFolderlessSourceBlockVerified links entailment-verified T0 teaching block -> masteryMeasurementAllowed = true
+    const verifiedBlock = await t.mutation(internal.learnPhaseGEmptyKb.markFolderlessSourceBlockVerified, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      folderlessVoidId: created.voidId,
+      publicSourceId: src.publicSourceId,
+      expectedSourceRevision: 2,
+      verifiedTeachingBlockId: 't0-entailed-block-42',
+      entailmentReceiptHash: 'sha256:1111111111111111111111111111111111111111111111111111111111111111',
+    })
+    expect(verifiedBlock).toMatchObject({ verified: true, publicSourceId: src.publicSourceId, verifiedTeachingBlockId: 't0-entailed-block-42' })
+
+    const wsVerified = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: created.voidId,
+    }) as typeof ws1
+    expect(wsVerified.workspace.provenance.hasEntailmentVerifiedT0Block).toBe(true)
+    expect(wsVerified.workspace.provenance.masteryMeasurementAllowed).toBe(true)
+
+    // A5: observed rights withdrawal ("prohibited") immediately revokes T0, clears excerpt, and blocks re-promotion
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: ['https://openstax.org/books/university-physics-volume-2/pages/4-1-reversible-and-irreversible-processes'],
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+    })
+    const wsWithdrawn = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: created.voidId,
+    }) as typeof ws1
+    expect(wsWithdrawn.workspace.sources[0]!.verifiedExcerpt).toBe('')
+    expect(wsWithdrawn.workspace.sources[0]!.tier).toBe('T1')
+    expect(wsWithdrawn.workspace.provenance.acceptedT0Count).toBe(0)
+    await expect(ownerA.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: created.voidId,
+      publicSourceId: src.publicSourceId,
+      expectedSourceRevision: wsWithdrawn.workspace.sources[0]!.revision,
+    })).rejects.toThrow(/prohibited/u)
+
+    // A13: editing topic/focus increments intentRevision, resets stage to 'empty', and clears stale prior-topic T1 candidates
+    const currentRev = (await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: created.voidId,
+    }) as { workspace: { revision: number } }).workspace.revision
+    const updated = await ownerA.mutation(api.learnPhaseGEmptyKb.updateFolderlessVoidIntent, {
+      folderlessVoidId: created.voidId,
+      expectedRevision: currentRev,
+      title: 'Organic chemistry stereoisomers',
+      familiarity: 'First time seeing this',
+      focus: 'Enantiomers and chirality',
+    }) as { workspace: { intentRevision: number, stage: string, sources: unknown[] } }
+    expect(updated.workspace.intentRevision).toBe(2)
+    expect(updated.workspace.stage).toBe('empty')
+    expect(updated.workspace.sources).toHaveLength(0)
   })
 })

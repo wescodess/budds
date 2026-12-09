@@ -105,6 +105,7 @@ export default defineSchema({
     hasMasteryLadderRecords: v.optional(v.boolean()),
     hasLearnerModelRecords: v.optional(v.boolean()),
     hasPhaseGSearchRecords: v.optional(v.boolean()),
+    hasPhaseGFolderlessRecords: v.optional(v.boolean()),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
       opportunityId: v.id('learnAssessmentOpportunities'), studySessionId: v.id('studySessions'),
@@ -2628,13 +2629,63 @@ export default defineSchema({
     rateLimitWindowMs: v.number(),
     requireDispatchLease: v.boolean(),
     verifiedNoChargeHttpStatuses: v.optional(v.array(v.number())),
+    credentialRef: v.optional(v.string()),
+    endpointOrigin: v.optional(v.string()),
+    supersededByProfileId: v.optional(v.id('phaseGProviderProfiles')),
     enabled: v.boolean(),
     revision: v.number(),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
     .index('by_provider_and_approvalStatus_and_enabled', ['provider', 'approvalStatus', 'enabled'])
+    .index('by_provider_and_approvalStatus_and_enabled_and_windowEndsAt', ['provider', 'approvalStatus', 'enabled', 'windowEndsAt'])
     .index('by_provider_and_providerAccountKey_and_profileVersion', ['provider', 'providerAccountKey', 'profileVersion']),
+  phaseGProviderAccountStates: defineTable({
+    storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
+    provider: v.union(
+      v.literal('curated_oer_catalog'),
+      v.literal('shared_public_source'),
+      v.literal('nominated_url'),
+      v.literal('citation_hop'),
+      v.literal('open_database_wikimedia'),
+      v.literal('open_database_crossref'),
+      v.literal('free_web_search'),
+      v.literal('web_exa_lite'),
+      v.literal('publisher_safe_fetch'),
+    ),
+    providerAccountKey: v.string(),
+    activeDispatchReservationId: v.optional(v.string()),
+    activeDispatchLeaseExpiresAt: v.optional(v.number()),
+    cooldownUntil: v.optional(v.number()),
+    cooldownReason: v.optional(v.string()),
+    status: v.union(v.literal('active'), v.literal('review_required')),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_provider_and_providerAccountKey', ['provider', 'providerAccountKey'])
+    .index('by_provider_and_status', ['provider', 'status']),
+  phaseGProviderDispatchLeases: defineTable({
+    storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
+    provider: v.union(
+      v.literal('curated_oer_catalog'),
+      v.literal('shared_public_source'),
+      v.literal('nominated_url'),
+      v.literal('citation_hop'),
+      v.literal('open_database_wikimedia'),
+      v.literal('open_database_crossref'),
+      v.literal('free_web_search'),
+      v.literal('web_exa_lite'),
+      v.literal('publisher_safe_fetch'),
+    ),
+    providerAccountKey: v.string(),
+    reservationId: v.string(),
+    acquiredAt: v.number(),
+    expiresAt: v.number(),
+  })
+    .index('by_provider_and_providerAccountKey_and_expiresAt', ['provider', 'providerAccountKey', 'expiresAt'])
+    .index('by_reservationId', ['reservationId'])
+    .index('by_expiresAt', ['expiresAt']),
   phaseGSearchBudgetPeriods: defineTable({
     storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
     productMonthKey: v.string(),
@@ -2644,6 +2695,9 @@ export default defineSchema({
     unresolvedHoldCount: v.number(),
     ledgerStatus: v.union(v.literal('active'), v.literal('paused'), v.literal('kill_switched')),
     pauseReason: v.optional(v.string()),
+    earlyAlertThresholdRatio: v.optional(v.number()),
+    nearCapAlertThresholdRatio: v.optional(v.number()),
+    alertRecipients: v.optional(v.array(v.string())),
     revision: v.number(),
     createdAt: v.number(),
     updatedAt: v.number(),
@@ -2709,6 +2763,10 @@ export default defineSchema({
     productMonthKey: v.string(),
     billedProductMonthKey: v.string(),
     confirmedChargeMicroUsd: v.number(),
+    bindingKind: v.optional(v.union(v.literal('provider_request_id'), v.literal('exclusive_interval'))),
+    providerRequestIdHash: v.optional(v.string()),
+    observedIntervalStartAt: v.optional(v.number()),
+    observedIntervalEndAt: v.optional(v.number()),
     consumedAt: v.number(),
   })
     .index('by_evidenceIdHash', ['evidenceIdHash'])
@@ -2754,6 +2812,7 @@ export default defineSchema({
     alertCode: v.string(),
     exposureMicroUsd: v.optional(v.number()),
     ceilingMicroUsd: v.optional(v.number()),
+    recipients: v.optional(v.array(v.string())),
     occurrenceCount: v.number(),
     firstEmittedAt: v.number(),
     lastEmittedAt: v.number(),
@@ -2775,13 +2834,18 @@ export default defineSchema({
     contentType: v.union(v.literal('text/html'), v.literal('text/plain'), v.literal('application/pdf')),
     verifiedExcerpt: v.string(),
     topicTokens: v.array(v.string()),
+    searchText: v.optional(v.string()),
     doi: v.optional(v.string()),
     citationUrls: v.optional(v.array(v.string())),
     verifiedAt: v.number(),
     expiresAt: v.number(),
   })
     .index('by_canonicalUrl', ['canonicalUrl'])
-    .index('by_expiresAt', ['expiresAt']),
+    .index('by_expiresAt', ['expiresAt'])
+    .searchIndex('search_shared_public_sources', {
+      searchField: 'searchText',
+      filterFields: ['rightsStatus'],
+    }),
   phaseGFolderlessVoids: defineTable({
     storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
     userId: v.string(),
@@ -2800,6 +2864,8 @@ export default defineSchema({
       v.literal('not-measurable'),
       v.literal('recovery'),
     ),
+    intentRevision: v.optional(v.number()),
+    lastDiscoveryIntentRevision: v.optional(v.number()),
     exploratoryReflection: v.optional(v.string()),
     reflectionUpdatedAt: v.optional(v.number()),
     status: v.union(v.literal('active'), v.literal('archived')),
@@ -2807,6 +2873,7 @@ export default defineSchema({
     createdAt: v.number(),
     updatedAt: v.number(),
   })
+    .index('by_userId', ['userId'])
     .index('by_userId_and_status', ['userId', 'status'])
     .index('by_userId_and_clientDraftKey', ['userId', 'clientDraftKey']),
   phaseGFolderlessSources: defineTable({
@@ -2814,6 +2881,9 @@ export default defineSchema({
     userId: v.string(),
     folderlessVoidId: v.id('phaseGFolderlessVoids'),
     sourceKey: v.string(),
+    publicSourceId: v.optional(v.string()),
+    canonicalUrl: v.optional(v.string()),
+    intentRevision: v.optional(v.number()),
     tier: v.union(v.literal('T0'), v.literal('T1')),
     originalTier: v.union(v.literal('T0'), v.literal('T1')),
     title: v.string(),
@@ -2823,19 +2893,25 @@ export default defineSchema({
     publisher: v.optional(v.string()),
     license: v.optional(v.string()),
     licenseUrl: v.optional(v.string()),
-    rightsStatus: v.union(v.literal('permitted'), v.literal('unknown')),
+    rightsStatus: v.union(v.literal('permitted'), v.literal('unknown'), v.literal('prohibited')),
     rightsProvenance: v.optional(v.union(v.literal('link_license'), v.literal('html_license'), v.literal('none'))),
     verifiedContentHash: v.string(),
     verifiedContentType: v.union(v.literal('text/html'), v.literal('text/plain'), v.literal('application/pdf')),
     verifiedExcerpt: v.string(),
     hasEntailmentVerifiedT0Block: v.boolean(),
+    verifiedTeachingBlockId: v.optional(v.string()),
+    verifiedBlockAt: v.optional(v.number()),
     promotedAt: v.optional(v.number()),
     revision: v.number(),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
+    .index('by_userId', ['userId'])
     .index('by_userId_and_folderlessVoidId', ['userId', 'folderlessVoidId'])
-    .index('by_userId_and_folderlessVoidId_and_sourceKey', ['userId', 'folderlessVoidId', 'sourceKey']),
+    .index('by_userId_and_folderlessVoidId_and_sourceKey', ['userId', 'folderlessVoidId', 'sourceKey'])
+    .index('by_userId_and_folderlessVoidId_and_publicSourceId', ['userId', 'folderlessVoidId', 'publicSourceId'])
+    .index('by_userId_and_folderlessVoidId_and_canonicalUrl', ['userId', 'folderlessVoidId', 'canonicalUrl'])
+    .index('by_userId_and_canonicalUrl', ['userId', 'canonicalUrl']),
   phaseGSearchReservations: defineTable({
     storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
     userId: v.string(),
@@ -2874,11 +2950,16 @@ export default defineSchema({
     providerAccountKey: v.string(),
     providerProfileId: v.optional(v.id('phaseGProviderProfiles')),
     providerProfileVersion: v.optional(v.string()),
+    providerProfileRevision: v.optional(v.number()),
+    providerCredentialRef: v.optional(v.string()),
+    providerEndpointOrigin: v.optional(v.string()),
     budgetPeriodId: v.id('phaseGSearchBudgetPeriods'),
     providerWindowId: v.id('phaseGSearchProviderWindows'),
     productMonthKey: v.string(),
     providerWindowKey: v.string(),
     providerWindowEndsAt: v.number(),
+    plausibleChargeMonthKeys: v.optional(v.array(v.string())),
+    rolloverCarryoverUntilMonthKey: v.optional(v.string()),
     maxChargeMicroUsd: v.number(),
     estimatedChargeMicroUsd: v.optional(v.number()),
     heldMicroUsd: v.number(),
@@ -2912,8 +2993,10 @@ export default defineSchema({
     providerRequestIdHash: v.optional(v.string()),
     settlementIdempotencyKeyHash: v.optional(v.string()),
     settlementOutcomeDigest: v.optional(v.string()),
+    settlementReceiptVersion: v.optional(v.number()),
     reconciliationKeyHash: v.optional(v.string()),
     reconciliationEvidenceDigest: v.optional(v.string()),
+    reconciliationReceiptVersion: v.optional(v.number()),
     outcomeCode: v.optional(v.string()),
     revision: v.number(),
     createdAt: v.number(),
@@ -2932,8 +3015,11 @@ export default defineSchema({
     .index('by_productMonthKey_and_status', ['productMonthKey', 'status'])
     .index('by_provider_and_reconciliationRequired_and_updatedAt', ['provider', 'reconciliationRequired', 'updatedAt'])
     .index('by_reconciliationRequired_and_providerWindowEndsAt', ['reconciliationRequired', 'providerWindowEndsAt'])
+    .index('by_reconciliationRequired_and_rolloverCarryoverUntilMonthKey', ['reconciliationRequired', 'rolloverCarryoverUntilMonthKey'])
     .index('by_providerWindowId_and_status', ['providerWindowId', 'status'])
+    .index('by_provider_and_providerAccountKey_and_dispatchedAt', ['provider', 'providerAccountKey', 'dispatchedAt'])
     .index('by_billingAttributionStatus_and_providerWindowEndsAt', ['billingAttributionStatus', 'providerWindowEndsAt'])
+    .index('by_billingAttributionStatus_and_rolloverCarryoverUntilMonthKey', ['billingAttributionStatus', 'rolloverCarryoverUntilMonthKey'])
     .index('by_queryFingerprintExpiresAt', ['queryFingerprintExpiresAt']),
   phaseGSearchLaneCounters: defineTable({
     storageVersion: v.literal('learn-v2.phase-g-storage.v1'),

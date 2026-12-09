@@ -11,7 +11,9 @@ import {
 } from '../shared/learn-phase-g-capabilities'
 import {
   canonicalizeDiscoveryUrl,
+  canonicalizeSharedPublicSourceUrl,
   createLabelledT2FallbackNotice,
+  extractObjectiveGapTerms,
   matchCuratedOerCatalog,
   PHASE_G_DISCOVERY_RUN_DEADLINE_MS,
   PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
@@ -21,6 +23,7 @@ import {
   type DiscoveryCandidate,
   type DiscoveryWaterfallExecutors,
   type LabelledT2FallbackNotice,
+  type ObjectiveGapSpec,
   type VerifiedPublisherCoverage,
   type WaterfallStageExecutionResult,
   type WaterfallStageTrace,
@@ -29,6 +32,8 @@ import { assertNoModelContextOrInterestsInRestrictedPayload } from '../shared/le
 import { admitLearnV2PublicQuery } from '../server/utils/learn-v2-public-query'
 import {
   CROSSREF_TIMEOUT_MS,
+  CROSSREF_WORKS_ENDPOINT,
+  EXA_LITE_SEARCH_ENDPOINT,
   EXA_LITE_TIMEOUT_MS,
   FREE_WEB_SEARCH_TIMEOUT_MS,
   PhaseGAdapterError,
@@ -39,6 +44,7 @@ import {
   searchExaLite,
   searchFreeWebTier,
   searchWikimediaOpenDatabase,
+  WIKIMEDIA_SEARCH_ENDPOINT,
   WIKIMEDIA_TIMEOUT_MS,
   type ExaLiteConfig,
   type FetchLike,
@@ -53,16 +59,24 @@ import {
 import { admitActionHelp } from './lib/learnV2HelpActions'
 import {
   computeKeyedQueryFingerprint,
+  computeOpaquePublicSourceId,
   phaseGTeachingScopeValidator,
   type AcceptedSnapshotPin,
   type PhaseGTeachingScope,
 } from './learnPhaseGSearch'
 
 export type PhaseGDiscoveryArgs = {
-  teachingScope: PhaseGTeachingScope
+  teachingScope?: PhaseGTeachingScope
+  // M1: Optional legacy pinned-base fields for wire compatibility in off-mode & callers.
+  learningVoidId?: Id<'learningVoids'>
+  blueprintRevisionId?: Id<'learnBlueprintRevisions'>
+  expectedVoidRevision?: number
+  expectedBlueprintRecordRevision?: number
+  objectiveId?: Id<'learnObjectives'>
+  query?: string
+  coverageThreshold?: number
   idempotencyKey: string
   subjectArea?: CuratedOerSubjectArea
-  nominatedUrls?: readonly string[]
 }
 
 export type PhaseGDiscoveryAdapters = {
@@ -154,21 +168,27 @@ function toSafePublicLocator(candidate: DiscoveryCandidate): string {
 }
 
 /**
- * Learner-facing allowlisted projection (#642 Condition 3, #482 Item 7, Learn Standard #12):
+ * Learner-facing allowlisted projection (#642 Condition 3, #482 Item 7, Learn Standard #12, A9):
  * Strictly strips provider lanes, provider request references, billing amounts,
  * diagnostic traces, scores, and global/cross-learner ledger reason codes.
+ * Emits ONE stable opaque `cand:...` handle consistent across discovery and
+ * folderless workspace reloads.
  */
 export async function projectPhaseGDiscoveryResultForClient(
   result: PhaseGDiscoveryActionResult,
 ): Promise<PhaseGClientDiscoveryResult> {
   const candidates: PhaseGClientDiscoveryCandidate[] = await Promise.all(
-    result.candidates.map(async (candidate, index) => {
-      const idHash = (await sha256Json({ id: candidate.id, url: candidate.url, index })).slice(7, 23)
+    result.candidates.map(async (candidate) => {
+      const canonical = canonicalizeDiscoveryUrl(candidate.url) ?? candidate.url
+      const opaqueId = candidate.publicSourceId
+        ?? (candidate.verifiedContentHash?.trim()
+          ? await computeOpaquePublicSourceId(canonical, candidate.verifiedContentHash)
+          : `cand:${(await sha256Json({ url: canonical, title: candidate.title })).slice(7, 23)}`)
       return {
-        id: `cand:${idHash}`,
-        title: candidate.title,
+        id: opaqueId,
+        title: candidate.verifiedTitle ?? candidate.title,
         url: toSafePublicLocator(candidate),
-        snippet: candidate.snippet,
+        snippet: candidate.verifiedExcerpt ?? candidate.snippet,
         provenanceTier: candidate.provenanceTier,
         rightsStatus: candidate.rightsStatus,
         ...(candidate.license ? { license: candidate.license } : {}),
@@ -209,6 +229,7 @@ const NO_T2_FALLBACK_REASONS = new Set([
   'assessment_help_denied',
   'account_deletion_active',
   'learn_v2_access_denied',
+  'privacy_screen_rejected',
   'scope_changed_before_dispatch',
   'scope_changed_before_delivery',
   'accepted_source_revoked_before_delivery',
@@ -224,8 +245,132 @@ const FATAL_PUBLISHER_DENIAL_REASONS = new Set([
   'ledger_paused',
   'ledger_integrity_error',
   'provider_profile_revoked',
+  'provider_profile_unapproved',
+  'provider_profile_binding_mismatch',
   'publisher_fetch_budget_exhausted',
 ])
+
+type ServerNominatedDirectoryEntry = {
+  readonly url: string
+  readonly subjectAreas: readonly CuratedOerSubjectArea[]
+  readonly topics: readonly string[]
+}
+
+/**
+ * A10: Bounded deterministic server-side nominated publisher directory
+ * (distinct from CURATED_OER_CATALOG). Candidates emitted here start at
+ * `rightsStatus: 'unknown'` and MUST pass a $0 single-use `publisher_safe_fetch`
+ * permit + live publisher fetch before counting toward coverage.
+ */
+const SERVER_NOMINATED_DIRECTORY: readonly ServerNominatedDirectoryEntry[] = Object.freeze([
+  {
+    url: 'https://www.postgresql.org/docs/current/tutorial-sql.html',
+    subjectAreas: ['cs_js_sql_git'],
+    topics: ['sql', 'relational', 'database', 'joins', 'indexing', 'transactions', 'acid', 'postgresql'],
+  },
+  {
+    url: 'https://git-scm.com/book/en/v2',
+    subjectAreas: ['cs_js_sql_git'],
+    topics: ['git', 'branching', 'merging', 'rebasing', 'commit', 'version', 'control', 'worktree'],
+  },
+  {
+    url: 'https://developer.mozilla.org/en-US/docs/Web/JavaScript/Closures',
+    subjectAreas: ['cs_js_sql_git'],
+    topics: ['javascript', 'closures', 'scope', 'lexical', 'functions', 'async', 'promises'],
+  },
+  {
+    url: 'https://dlmf.nist.gov/1',
+    subjectAreas: ['math_linear_algebra_stats'],
+    topics: ['linear', 'algebra', 'eigenvalues', 'eigenvectors', 'matrix', 'matrices', 'calculus', 'probability', 'statistics'],
+  },
+  {
+    url: 'https://math.libretexts.org/Bookshelves/Linear_Algebra',
+    subjectAreas: ['math_linear_algebra_stats'],
+    topics: ['linear', 'algebra', 'eigenvalues', 'eigenvectors', 'orthogonality', 'determinant', 'svd', 'vector'],
+  },
+  {
+    url: 'https://www.openintro.org/book/os',
+    subjectAreas: ['math_linear_algebra_stats'],
+    topics: ['statistics', 'probability', 'hypothesis', 'confidence', 'regression', 'bayesian', 'variance'],
+  },
+  {
+    url: 'https://www.core-econ.org/the-economy',
+    subjectAreas: ['economics'],
+    topics: ['economics', 'supply', 'demand', 'elasticity', 'microeconomics', 'macroeconomics', 'inflation', 'monetary', 'gdp'],
+  },
+  {
+    url: 'https://developers.google.com/style',
+    subjectAreas: ['technical_writing'],
+    topics: ['technical', 'writing', 'documentation', 'clarity', 'prose', 'editing', 'api', 'specification'],
+  },
+  {
+    url: 'https://bio.libretexts.org/Bookshelves/Introductory_and_General_Biology',
+    subjectAreas: ['biology_systems'],
+    topics: ['biology', 'photosynthesis', 'cellular', 'respiration', 'genetics', 'enzymes', 'atp', 'homeostasis', 'feedback'],
+  },
+])
+
+export function nominateServerDiscoveryUrls(input: {
+  query: string
+  gapTerms: readonly string[]
+  subjectArea?: CuratedOerSubjectArea
+  limit: number
+}): Array<{ url: string, title?: string }> {
+  const maxItems = Math.max(1, Math.min(4, Math.floor(input.limit)))
+  const tokens = new Set(extractObjectiveGapTerms([input.query, ...input.gapTerms]))
+  if (tokens.size === 0) return []
+
+  const scored: Array<{ url: string, score: number }> = []
+  for (const entry of SERVER_NOMINATED_DIRECTORY) {
+    if (input.subjectArea && !entry.subjectAreas.includes(input.subjectArea)) continue
+    let overlap = 0
+    for (const topic of entry.topics) {
+      if (tokens.has(topic)) overlap++
+    }
+    if (overlap > 0) {
+      scored.push({ url: entry.url, score: overlap })
+    }
+  }
+  scored.sort((a, b) => (b.score - a.score) || a.url.localeCompare(b.url))
+  return scored.slice(0, maxItems).map(entry => ({ url: entry.url }))
+}
+
+function clampCoverageThreshold(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 3
+  return Math.max(1, Math.min(8, Math.floor(value)))
+}
+
+function normalizeActionTeachingScope(args: PhaseGDiscoveryArgs): PhaseGTeachingScope {
+  if (args.teachingScope) return args.teachingScope
+  if (
+    args.learningVoidId
+    && args.blueprintRevisionId
+    && args.expectedVoidRevision !== undefined
+    && args.expectedBlueprintRecordRevision !== undefined
+  ) {
+    return {
+      kind: 'blueprint',
+      learningVoidId: args.learningVoidId,
+      blueprintRevisionId: args.blueprintRevisionId,
+      expectedVoidRevision: args.expectedVoidRevision,
+      expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
+      ...(args.objectiveId ? { objectiveId: args.objectiveId } : {}),
+    }
+  }
+  throw new Error('Learning Void and Blueprint scope pins are required')
+}
+
+function deriveNeutralPublisherTitleFromUrl(canonicalUrl: string): string {
+  const parsed = new URL(canonicalUrl)
+  const slug = decodeURIComponent(parsed.pathname)
+    .split('/')
+    .filter(Boolean)
+    .slice(-1)[0]
+    ?.replace(/[-_]+/gu, ' ')
+    .replace(/\.[a-z0-9]{1,8}$/iu, '')
+    .trim()
+  return slug && slug.length >= 2 ? `${slug} (${parsed.hostname})`.slice(0, 300) : parsed.hostname
+}
 
 function classifyReservationAuthorityError(error: unknown): string {
   const message = error instanceof Error ? error.message : ''
@@ -345,13 +490,15 @@ export async function orchestratePhaseGDiscovery(
   args: PhaseGDiscoveryArgs,
   adapters: PhaseGDiscoveryAdapters = {},
 ): Promise<PhaseGDiscoveryActionResult> {
+  // M1: Preserve exact pinned-base disabled envelope (including caller's coverageThreshold!)
+  // with ZERO DB reads/writes/egress when Phase G is off.
   if (!HAS_PHASE_G_CAPABILITIES || !LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall) {
     return {
       ok: false,
       enabled: false,
       policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
       coverageMet: false,
-      coverageThreshold: 3,
+      coverageThreshold: clampCoverageThreshold(args.coverageThreshold),
       verifiedCoverageCount: 0,
       stoppedAtStage: 'exhausted_t2_fallback',
       candidates: [],
@@ -372,7 +519,7 @@ export async function orchestratePhaseGDiscovery(
   const getNowMs = () => adapters.nowMs?.() ?? Date.now()
   const runDeadlineAt = getNowMs() + PHASE_G_DISCOVERY_RUN_DEADLINE_MS
   const remainingRunMs = () => Math.max(0, runDeadlineAt - getNowMs())
-  const scope = args.teachingScope
+  const scope = normalizeActionTeachingScope(args)
 
   const authorizePreFlightHelp = async () => {
     if (scope.kind !== 'blueprint') {
@@ -414,9 +561,10 @@ export async function orchestratePhaseGDiscovery(
     admitted: boolean
     reason?: string
     ledgerUnavailableReason?: string
-    derivedSearchQuery: string
-    gapTerms: string[]
-    coverageThreshold: number
+    derivedSearchQuery?: string
+    gapTerms?: string[]
+    gapSpecs?: ObjectiveGapSpec[]
+    coverageThreshold?: number
     existingAcceptedCandidates: DiscoveryCandidate[]
     existingAcceptedExcludeUrls?: string[]
     acceptedSnapshotPins?: AcceptedSnapshotPin[]
@@ -429,7 +577,7 @@ export async function orchestratePhaseGDiscovery(
       enabled: false,
       policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
       coverageMet: false,
-      coverageThreshold: 3,
+      coverageThreshold: clampCoverageThreshold(args.coverageThreshold),
       verifiedCoverageCount: 0,
       stoppedAtStage: 'exhausted_t2_fallback',
       candidates: [],
@@ -441,7 +589,9 @@ export async function orchestratePhaseGDiscovery(
     }
   }
 
-  const coverageThreshold = Math.max(1, Math.min(8, Math.floor(context.coverageThreshold || 3)))
+  const coverageThreshold = context.coverageThreshold === 0
+    ? 0
+    : Math.max(1, Math.min(8, Math.floor(context.coverageThreshold ?? 3)))
 
   if (!context.admitted) {
     return {
@@ -461,10 +611,30 @@ export async function orchestratePhaseGDiscovery(
     }
   }
 
-  // Defense-in-depth screen on server-derived search terms (#830 Req 4).
-  const query = admitLearnV2PublicQuery(context.derivedSearchQuery)
+  // A6: When no material uncovered gaps exist (`coverageThreshold === 0`),
+  // stop immediately with zero outbound search / publisher fetches.
+  if (coverageThreshold === 0) {
+    return {
+      ok: true,
+      enabled: true,
+      policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+      coverageMet: true,
+      coverageThreshold: 0,
+      verifiedCoverageCount: 0,
+      stoppedAtStage: 'existing_accepted',
+      candidates: [],
+      totalCostMicroUsd: 0,
+      traces: [],
+      allowLabelledT2Teaching: false,
+      t2FallbackNotice: null,
+    }
+  }
+
+  // Defense-in-depth screen on server-derived search terms (#830 Req 4, M8).
+  const query = admitLearnV2PublicQuery(context.derivedSearchQuery ?? '')
   assertNoModelContextOrInterestsInRestrictedPayload('public_search', { query })
-  const gapTerms = context.gapTerms
+  const gapTerms = context.gapTerms ?? []
+  const gapSpecs = context.gapSpecs && context.gapSpecs.length > 0 ? context.gapSpecs : undefined
   const scopeKey = scopeKeyForTeachingScope(scope)
   const discoveryRunKey = await sha256Json({ idempotencyKey: args.idempotencyKey, scopeKey })
 
@@ -503,11 +673,13 @@ export async function orchestratePhaseGDiscovery(
       provider: 'publisher_safe_fetch',
       normalizedQuery: query,
     })
+    // A11: Durable requestFingerprint is decoupled from expiring queryFingerprint
+    // so idempotency equality does not depend on expired fingerprint retention.
     const requestFingerprint = await sha256Json({
       scope,
       provider: 'publisher_safe_fetch',
+      discoveryRunKey,
       url: candidate.url,
-      queryFingerprint,
     })
 
     let admission: Record<string, unknown>
@@ -627,34 +799,58 @@ export async function orchestratePhaseGDiscovery(
       })
 
       if (fetched.rights.status === 'prohibited') {
+        // A5: Immediately invalidate matching cached shared public sources AND
+        // owner folderless excerpts when live fetch observes rights withdrawal.
+        try {
+          await ctx.runMutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+            urls: [candidate.url, fetched.finalUrl],
+            tokenIdentifier: identity.tokenIdentifier,
+            ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
+          })
+        }
+        catch {
+          // Best-effort invalidation; live candidate is still rejected below.
+        }
         return { verified: false, reasonCode: 'rights_prohibited' }
       }
 
       const citationUrls = extractInlineCitationUrlsFromExcerpt(fetched.excerpt)
 
-      // ADR-0011: Optionally store Budds' own verified `permitted` public publisher
-      // fetch in the shared public source cache when explicitly enabled.
+      // M4 / ADR-0011: Store ONLY independently verified publisher material into
+      // `phaseGSharedPublicSources` — NEVER query-derived titles, discovery-candidate
+      // attribution/licence overrides, or query-bearing capability URLs.
+      const sharedCanonicalUrl = canonicalizeSharedPublicSourceUrl(fetched.finalUrl)
+      const sharedPublicLocator = canonicalizeSharedPublicSourceUrl(fetched.publicLocator)
       if (
         LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache
+        && sharedCanonicalUrl
+        && sharedPublicLocator
         && fetched.rights.status === 'permitted'
         && (fetched.rights.provenance === 'link_license' || fetched.rights.provenance === 'html_license')
         && fetched.excerpt?.trim()
       ) {
+        const publisherHost = new URL(sharedCanonicalUrl).hostname
+        const publisherVerifiedTitle = fetched.title?.trim() || deriveNeutralPublisherTitleFromUrl(sharedCanonicalUrl)
+        const publisherAttribution = fetched.license
+          ? `${publisherHost} (${fetched.license})`
+          : publisherHost
+        const sharedCitationUrls = citationUrls
+          .map(url => canonicalizeSharedPublicSourceUrl(url))
+          .filter((url): url is string => url !== null)
         try {
           await ctx.runMutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
-            canonicalUrl: fetched.finalUrl,
-            publicLocator: fetched.publicLocator,
-            title: candidate.title,
-            ...(candidate.publisher ? { publisher: candidate.publisher } : {}),
-            attribution: candidate.attribution,
-            ...(candidate.license ? { license: candidate.license } : {}),
-            ...(candidate.licenseUrl ? { licenseUrl: candidate.licenseUrl } : {}),
+            canonicalUrl: sharedCanonicalUrl,
+            publicLocator: sharedPublicLocator,
+            title: publisherVerifiedTitle,
+            publisher: publisherHost,
+            attribution: publisherAttribution,
+            ...(fetched.license ? { license: fetched.license } : {}),
+            ...(fetched.licenseUrl ? { licenseUrl: fetched.licenseUrl } : {}),
             rightsProvenance: fetched.rights.provenance,
             contentHash: fetched.contentHash,
             contentType: fetched.contentType,
             verifiedExcerpt: fetched.excerpt,
-            ...(candidate.doi ? { doi: candidate.doi } : {}),
-            ...(citationUrls.length > 0 ? { citationUrls } : {}),
+            ...(sharedCitationUrls.length > 0 ? { citationUrls: sharedCitationUrls } : {}),
             ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
           })
         }
@@ -667,6 +863,9 @@ export async function orchestratePhaseGDiscovery(
         verified: true,
         finalUrl: fetched.finalUrl,
         publicLocator: fetched.publicLocator,
+        ...(fetched.title ? { title: fetched.title } : {}),
+        ...(fetched.license ? { license: fetched.license } : {}),
+        ...(fetched.licenseUrl ? { licenseUrl: fetched.licenseUrl } : {}),
         rightsStatus: fetched.rights.status,
         contentHash: fetched.contentHash,
         contentType: fetched.contentType,
@@ -728,11 +927,16 @@ export async function orchestratePhaseGDiscovery(
         freeWebConfig = getFreeWebConfig()
       }
       catch (error) {
+        // A2: Unconfigured optional free adapter is classified as `skipped`
+        // (`free_web_search_not_configured`) so eligible paid overflow is not
+        // wrongly suppressed, unlike transient runtime throttles/errors.
         return {
-          status: 'unavailable',
+          status: 'skipped',
           candidates: [],
           costMicroUsd: 0,
-          reasonCode: error instanceof PhaseGAdapterError ? error.code : 'config_invalid',
+          reasonCode: error instanceof PhaseGAdapterError && error.code === 'config_invalid'
+            ? 'free_web_search_not_configured'
+            : (error instanceof PhaseGAdapterError ? error.code : 'config_invalid'),
         }
       }
     }
@@ -744,10 +948,11 @@ export async function orchestratePhaseGDiscovery(
       provider,
       normalizedQuery: query,
     })
+    // A11: Separate durable idempotency requestFingerprint from expiring queryFingerprint.
     const requestFingerprint = await sha256Json({
       scope,
       provider,
-      queryFingerprint,
+      discoveryRunKey,
     })
 
     let admission: Record<string, unknown>
@@ -778,20 +983,34 @@ export async function orchestratePhaseGDiscovery(
         : admission.kind === 'replayed'
           ? 'idempotency_replayed'
           : 'reservation_denied'
-      if (
-        !paidProvider
-        && (reasonCode === 'provider_window_exhausted'
-          || reasonCode === 'provider_window_paused'
-          || reasonCode === 'provider_cooldown_active'
+      if (!paidProvider) {
+        // A2: Transient free-provider throttles (cooldown / rate / concurrency / lease)
+        // MUST suppress paid Exa overflow!
+        if (
+          reasonCode === 'provider_cooldown_active'
           || reasonCode === 'provider_rate_limited'
           || reasonCode === 'provider_concurrency_limit_reached'
-          || reasonCode === 'provider_profile_unapproved')
-      ) {
-        return {
-          status: 'skipped',
-          candidates: [],
-          costMicroUsd: 0,
-          reasonCode,
+          || reasonCode === 'dispatch_lease_busy'
+        ) {
+          return {
+            status: 'throttled',
+            candidates: [],
+            costMicroUsd: 0,
+            reasonCode,
+          }
+        }
+        // Normal window exhaustion or unconfigured profile allows waterfall to move on.
+        if (
+          reasonCode === 'provider_window_exhausted'
+          || reasonCode === 'provider_window_paused'
+          || reasonCode === 'provider_profile_unapproved'
+        ) {
+          return {
+            status: 'skipped',
+            candidates: [],
+            costMicroUsd: 0,
+            reasonCode,
+          }
         }
       }
       return {
@@ -806,9 +1025,49 @@ export async function orchestratePhaseGDiscovery(
     const permitToken = String(admission.permitToken)
     const reservationRevision = Number(admission.revision)
     const maxChargeMicroUsd = Number(admission.maxChargeMicroUsd ?? 0)
+    const permitEndpointOrigin = typeof admission.providerEndpointOrigin === 'string'
+      ? admission.providerEndpointOrigin
+      : undefined
+    const permitCredentialRef = typeof admission.providerCredentialRef === 'string'
+      ? admission.providerCredentialRef
+      : undefined
     const admittedNoChargeStatuses = Array.isArray(admission.verifiedNoChargeHttpStatuses)
       ? admission.verifiedNoChargeHttpStatuses.filter((value): value is number => typeof value === 'number')
       : []
+
+    // M9: Verify adapter runtime endpoint origin & credential reference match the sealed permit!
+    const runtimeEndpointOrigin = provider === 'web_exa_lite'
+      ? (exaConfig?.endpointOrigin ?? new URL(EXA_LITE_SEARCH_ENDPOINT).origin)
+      : provider === 'free_web_search'
+        ? (freeWebConfig?.endpointOrigin ?? (freeWebConfig?.endpoint ? new URL(freeWebConfig.endpoint).origin : undefined))
+        : provider === 'open_database_wikimedia'
+          ? new URL(WIKIMEDIA_SEARCH_ENDPOINT).origin
+          : new URL(CROSSREF_WORKS_ENDPOINT).origin
+    const runtimeCredentialRef = provider === 'web_exa_lite'
+      ? (exaConfig?.credentialRef ?? 'env:EXA_API_KEY')
+      : provider === 'free_web_search'
+        ? (freeWebConfig?.credentialRef ?? (freeWebConfig?.apiKey ? 'env:PHASE_G_FREE_WEB_SEARCH_API_KEY' : 'keyless'))
+        : 'keyless'
+
+    const endpointMatches = permitEndpointOrigin === undefined
+      || (provider === 'free_web_search' && permitEndpointOrigin === 'https://public-search')
+      || permitEndpointOrigin === runtimeEndpointOrigin
+    const credentialMatches = permitCredentialRef === undefined || permitCredentialRef === runtimeCredentialRef
+    if (!endpointMatches || !credentialMatches) {
+      await bestEffortCancelUndispatched(ctx, {
+        tokenIdentifier: identity.tokenIdentifier,
+        reservationId,
+        permitToken,
+        reasonCode: 'provider_profile_binding_mismatch',
+        ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
+      })
+      return {
+        status: 'denied',
+        candidates: [],
+        costMicroUsd: 0,
+        reasonCode: 'provider_profile_binding_mismatch',
+      }
+    }
 
     const preDispatchHelp = await authorizePreFlightHelp()
     if (preDispatchHelp.status === 'denied') {
@@ -871,19 +1130,27 @@ export async function orchestratePhaseGDiscovery(
 
     if (dispatch.kind !== 'dispatched') {
       const reasonCode = typeof dispatch.reason === 'string' ? dispatch.reason : String(dispatch.kind)
-      if (
-        !paidProvider
-        && (reasonCode === 'provider_window_exhausted'
-          || reasonCode === 'provider_window_paused'
-          || reasonCode === 'provider_cooldown_active'
+      if (!paidProvider) {
+        if (
+          reasonCode === 'provider_cooldown_active'
           || reasonCode === 'provider_rate_limited'
-          || reasonCode === 'provider_concurrency_limit_reached')
-      ) {
-        return {
-          status: 'skipped',
-          candidates: [],
-          costMicroUsd: 0,
-          reasonCode,
+          || reasonCode === 'provider_concurrency_limit_reached'
+          || reasonCode === 'dispatch_lease_busy'
+        ) {
+          return {
+            status: 'throttled',
+            candidates: [],
+            costMicroUsd: 0,
+            reasonCode,
+          }
+        }
+        if (reasonCode === 'provider_window_exhausted' || reasonCode === 'provider_window_paused') {
+          return {
+            status: 'skipped',
+            candidates: [],
+            costMicroUsd: 0,
+            reasonCode,
+          }
         }
       }
       return {
@@ -893,6 +1160,10 @@ export async function orchestratePhaseGDiscovery(
         reasonCode,
       }
     }
+
+    const dispatchedMaxChargeMicroUsd = typeof dispatch.maxChargeMicroUsd === 'number'
+      ? dispatch.maxChargeMicroUsd
+      : maxChargeMicroUsd
 
     const verifiedNoChargeHttpStatuses = Array.isArray(dispatch.verifiedNoChargeHttpStatuses)
       ? dispatch.verifiedNoChargeHttpStatuses.filter((value): value is number => typeof value === 'number')
@@ -961,6 +1232,7 @@ export async function orchestratePhaseGDiscovery(
           config: exaConfig,
           limit: fetchLimit,
           timeoutMs: Math.min(EXA_LITE_TIMEOUT_MS, remainingBeforeFetch),
+          maxChargeMicroUsd: dispatchedMaxChargeMicroUsd,
           verifiedNoChargeHttpStatuses,
           nowMs: getNowMs(),
           ...(adapters.fetcher ? { fetcher: adapters.fetcher } : {}),
@@ -1082,23 +1354,31 @@ export async function orchestratePhaseGDiscovery(
         : () => ({ status: 'skipped', candidates: [], costMicroUsd: 0, reasonCode: 'curated_oer_disabled' }),
     ...(LEARN_PHASE_G_CAPABILITIES.nominatedUrlDiscovery
       ? {
+          // A10 & M4: Strictly server-side deterministic URL nomination (never trusts raw
+          // client URLs) with neutral host-based placeholder titles (never query-derived text!).
+          // Every nominated candidate MUST pass the $0 single-use `publisher_safe_fetch` permit.
           nominated_url: async ({ query: stageQuery, gapTerms: stageGapTerms, remainingNeeded, existingUrls }) => {
-            const rawNominations: Array<{ url: string, title?: string }> = [
-              ...(args.nominatedUrls ?? []).map(url => ({ url })),
-              ...(adapters.nominateUrls ? await adapters.nominateUrls({ query: stageQuery, gapTerms: stageGapTerms, limit: Math.min(6, Math.max(remainingNeeded * 2, 3)) }) : []),
-            ]
+            const limit = Math.min(4, Math.max(remainingNeeded * 2, 2))
+            const rawNominations = adapters.nominateUrls
+              ? await adapters.nominateUrls({ query: stageQuery, gapTerms: stageGapTerms, limit })
+              : nominateServerDiscoveryUrls({
+                  query: stageQuery,
+                  gapTerms: stageGapTerms,
+                  subjectArea: args.subjectArea,
+                  limit,
+                })
             const candidates: DiscoveryCandidate[] = []
             for (let index = 0; index < rawNominations.length; index++) {
               const entry = rawNominations[index]!
               const canonical = canonicalizeDiscoveryUrl(entry.url)
               if (!canonical || existingUrls.has(canonical)) continue
               const host = new URL(canonical).hostname
-              const title = entry.title?.trim() || `${stageQuery} (${host})`
+              const neutralTitle = entry.title?.trim() || deriveNeutralPublisherTitleFromUrl(canonical)
               candidates.push({
                 id: `nominated:${index}:${host}`,
-                title,
+                title: neutralTitle,
                 url: canonical,
-                snippet: title,
+                snippet: neutralTitle,
                 lane: 'nominated_url',
                 provenanceTier: 'T1',
                 rightsStatus: 'unknown',
@@ -1117,7 +1397,7 @@ export async function orchestratePhaseGDiscovery(
       : {}),
     ...(LEARN_PHASE_G_CAPABILITIES.citationHopDiscovery
       ? {
-          citation_hop: ({ verifiedCandidates, existingUrls, query: stageQuery }) => {
+          citation_hop: ({ verifiedCandidates, existingUrls }) => {
             const hopUrls: string[] = []
             const seen = new Set<string>(existingUrls)
             for (const verified of verifiedCandidates) {
@@ -1136,11 +1416,13 @@ export async function orchestratePhaseGDiscovery(
             }
             const candidates: DiscoveryCandidate[] = hopUrls.map((canonical, index) => {
               const host = new URL(canonical).hostname
+              // M4: Never synthesize query-derived titles for citation-hop candidates.
+              const neutralTitle = deriveNeutralPublisherTitleFromUrl(canonical)
               return {
                 id: `citation:${index}:${host}`,
-                title: `${stageQuery} reference (${host})`,
+                title: neutralTitle,
                 url: canonical,
-                snippet: `${stageQuery} reference (${host})`,
+                snippet: neutralTitle,
                 lane: 'citation_hop',
                 provenanceTier: 'T1',
                 rightsStatus: 'unknown',
@@ -1175,6 +1457,7 @@ export async function orchestratePhaseGDiscovery(
     {
       query,
       gapTerms,
+      ...(gapSpecs ? { gapSpecs } : {}),
       requireObjectiveGapRelevance: true,
       coverageThreshold,
       subjectArea: args.subjectArea,
@@ -1207,18 +1490,57 @@ export async function orchestratePhaseGDiscovery(
     }
   }
 
-  // #830 Req 5: Atomic delivery revalidation & `deliverHelp` commitment in ONE mutation
-  // transaction with server-only accepted-snapshot revision pins.
+  // #830 Req 5 & A4: Atomic delivery revalidation, `deliverHelp`, AND folderless T1
+  // candidate persistence in ONE Convex mutation transaction!
   const deadlineExceededBeforeCommit = remainingRunMs() <= 0
+  const persistableFolderlessT1 = scope.kind === 'folderless_first_lesson' && !deadlineExceededBeforeCommit
+    ? waterfall.candidates
+        .filter(candidate =>
+          candidate.provenanceTier === 'T1'
+          && candidate.publisherFetchVerified === true
+          && candidate.rightsStatus !== 'prohibited'
+          && Boolean(candidate.verifiedContentHash?.trim())
+          && Boolean(candidate.verifiedExcerpt?.trim())
+          && candidate.verifiedContentType !== undefined)
+        .map(candidate => ({
+          canonicalUrl: candidate.url,
+          publicLocator: candidate.publicLocator ?? candidate.url,
+          title: candidate.verifiedTitle ?? candidate.title,
+          attribution: candidate.attribution,
+          ...(candidate.publisher ? { publisher: candidate.publisher } : {}),
+          ...(candidate.license ? { license: candidate.license } : {}),
+          ...(candidate.licenseUrl ? { licenseUrl: candidate.licenseUrl } : {}),
+          rightsStatus: candidate.rightsStatus as 'permitted' | 'unknown',
+          ...(candidate.verifiedRightsProvenance && candidate.verifiedRightsProvenance !== 'noarchive'
+            ? { rightsProvenance: candidate.verifiedRightsProvenance }
+            : {}),
+          verifiedContentHash: candidate.verifiedContentHash!,
+          verifiedContentType: candidate.verifiedContentType!,
+          verifiedExcerpt: candidate.verifiedExcerpt!,
+        }))
+    : undefined
+
   const deliveryAuthority = await ctx.runMutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
     tokenIdentifier: identity.tokenIdentifier,
     teachingScope: scope,
     idempotencyKey: args.idempotencyKey,
     acceptedSnapshotPins: context.acceptedSnapshotPins ?? [],
     deliverHelp: !deadlineExceededBeforeCommit && waterfall.candidates.length > 0,
+    ...(scope.kind === 'folderless_first_lesson' && !deadlineExceededBeforeCommit
+      ? {
+          folderlessDelivery: {
+            stage: waterfall.verifiedCoverageCount > 0 ? 'lesson' as const : 'not-measurable' as const,
+            candidates: persistableFolderlessT1 ?? [],
+          },
+        }
+      : {}),
     deadlineAt: runDeadlineAt,
     ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
-  }) as { admitted: boolean, reason?: string }
+  }) as {
+    admitted: boolean
+    reason?: string
+    persistedFolderlessSources?: Array<{ canonicalUrl: string, publicSourceId: string }>
+  }
 
   if (!deliveryAuthority.admitted && deliveryAuthority.reason !== 'run_deadline_exceeded') {
     return {
@@ -1258,57 +1580,38 @@ export async function orchestratePhaseGDiscovery(
     }
   }
 
-  // For folderless first-lesson Voids, persist verified T1 candidates so #831 UI
-  // can inspect, promote to T0, and reload them reliably.
-  if (scope.kind === 'folderless_first_lesson') {
-    const persistableT1 = waterfall.candidates
-      .filter(candidate =>
-        candidate.provenanceTier === 'T1'
-        && candidate.publisherFetchVerified === true
-        && candidate.rightsStatus !== 'prohibited'
-        && Boolean(candidate.verifiedContentHash?.trim())
-        && Boolean(candidate.verifiedExcerpt?.trim())
-        && candidate.verifiedContentType !== undefined)
-      .map(candidate => ({
-        sourceKey: candidate.id,
-        title: candidate.title,
-        publicLocator: candidate.publicLocator ?? candidate.url,
-        attribution: candidate.attribution,
-        ...(candidate.publisher ? { publisher: candidate.publisher } : {}),
-        ...(candidate.license ? { license: candidate.license } : {}),
-        ...(candidate.licenseUrl ? { licenseUrl: candidate.licenseUrl } : {}),
-        rightsStatus: candidate.rightsStatus as 'permitted' | 'unknown',
-        ...(candidate.verifiedRightsProvenance && candidate.verifiedRightsProvenance !== 'noarchive'
-          ? { rightsProvenance: candidate.verifiedRightsProvenance }
-          : {}),
-        verifiedContentHash: candidate.verifiedContentHash!,
-        verifiedContentType: candidate.verifiedContentType!,
-        verifiedExcerpt: candidate.verifiedExcerpt!,
+  // Attach persisted opaque publicSourceId handles onto candidates for exact A9 parity.
+  const persistedPublicIdByUrl = new Map(
+    (deliveryAuthority.persistedFolderlessSources ?? []).map(row => [row.canonicalUrl, row.publicSourceId]),
+  )
+  const finalCandidates = persistedPublicIdByUrl.size > 0
+    ? waterfall.candidates.map(candidate => ({
+        ...candidate,
+        ...(persistedPublicIdByUrl.get(candidate.url) ? { publicSourceId: persistedPublicIdByUrl.get(candidate.url) } : {}),
       }))
-
-    await ctx.runMutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
-      tokenIdentifier: identity.tokenIdentifier,
-      folderlessVoidId: scope.folderlessVoidId,
-      expectedVoidRevision: scope.expectedVoidRevision,
-      stage: waterfall.verifiedCoverageCount > 0 ? 'lesson' : 'not-measurable',
-      candidates: persistableT1,
-      ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
-    })
-  }
+    : waterfall.candidates
 
   return {
     ok: true,
     enabled: true,
     ...waterfall,
+    candidates: finalCandidates,
   }
 }
 
 export const discoverSources = action({
   args: {
-    teachingScope: phaseGTeachingScopeValidator,
+    teachingScope: v.optional(phaseGTeachingScopeValidator),
+    // M1: Retained optional pinned-base legacy args for exact off-mode compatibility.
+    learningVoidId: v.optional(v.id('learningVoids')),
+    blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')),
+    expectedVoidRevision: v.optional(v.number()),
+    expectedBlueprintRecordRevision: v.optional(v.number()),
+    objectiveId: v.optional(v.id('learnObjectives')),
+    query: v.optional(v.string()),
+    coverageThreshold: v.optional(v.number()),
     idempotencyKey: v.string(),
     subjectArea: subjectAreaValidator,
-    nominatedUrls: v.optional(v.array(v.string())),
   },
   handler: async (ctx, args) => await projectPhaseGDiscoveryResultForClient(await orchestratePhaseGDiscovery(ctx, args)),
 })

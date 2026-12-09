@@ -14,7 +14,7 @@ import { ADAPTIVE_LEARN_EXPORT_COLLECTIONS } from '../../../shared/adaptive-lear
 import { LEARN_MEASUREMENT_STORAGE_MANIFEST, LEARN_MEASUREMENT_COLLECTIONS, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, LEARN_V2_RESPONSE_TERMINALIZATION_VERSION } from '../../../shared/learn-v2-responses'
 import { deriveLearnAssessmentResponseContext } from '../../../shared/learn-v2-measurement'
-import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PERSONAL_EXPORT_CONTENT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { recordLearnerBriefSnapshot } from '../../../convex/lib/learnV2LearnerBrief'
 import { LEARN_TEACHING_BRIEF_STORAGE_VERSION } from '../../../shared/learn-v2-teaching-storage-manifest'
 import { LEARN_CONCEPT_MAPPING_POLICY_VERSION, LEARN_PHASE_E_STORAGE_VERSION, LEARN_V2_EXPLICIT_PREFERENCES_VERSION } from '../../../shared/learn-phase-e-capabilities'
@@ -489,7 +489,8 @@ describe('GET /api/export/me', () => {
           && !Object.hasOwn(PROGRESSION_EXPORT_FLAGS, collection)
           && !Object.hasOwn(TEACHING_BRIEF_EXPORT_FLAGS, collection)
           && !Object.hasOwn(PHASE_E_EXPORT_FLAGS, collection)
-          && !Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection))))
+          && !Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection)
+          && !Object.hasOwn(PHASE_G_FOLDERLESS_EXPORT_FLAGS, collection))))
       expect(getResponseReceiptPageMock).toHaveBeenCalled()
     }
     finally { vi.restoreAllMocks() }
@@ -642,7 +643,7 @@ describe('GET /api/export/me', () => {
 
   test('ZIP and Convex share the classified collection inventory and preserve permitted work and withhold copies without source authority', async () => {
     expect(EXPORT_COLLECTIONS).toBe(PERSONAL_EXPORT_COLLECTIONS)
-    expect(EXPORT_COLLECTIONS).toHaveLength(163)
+    expect(EXPORT_COLLECTIONS).toHaveLength(165)
     expect(EXPORT_COLLECTIONS).toEqual(expect.arrayContaining(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents']))
     expect(EXPORT_COLLECTIONS).not.toContain('learnMeasurementTodayAvailability')
     expect(PERSONAL_EXPORT_CONTENT_COLLECTIONS).toHaveLength(39)
@@ -1660,13 +1661,89 @@ describe('GET /api/export/me', () => {
     expect(Object.keys(exportedRows[0]!).sort()).toEqual([
       '_creationTime',
       '_id',
+      'activityState',
       'createdAt',
-      'reconciliationRequired',
-      'status',
       'updatedAt',
     ])
+    expect(exportedRows[0]?.activityState).toBe('completed')
+    expect(exportedJson).not.toContain('settled_charged')
+    expect(exportedJson).not.toContain('reconciliationRequired')
     expect(exportedJson).not.toContain('exa-billing-secret-zip')
     expect(exportedJson).not.toContain('web_exa_lite')
     expect(exportedJson).not.toContain(secretCanary)
+  })
+
+  test('A8 & A9: exports owner folderless Voids & sources via hasPhaseGFolderlessRecords even after rollback (off-mode) with opaque publicSourceId and zero reads for ordinary owners', async () => {
+    capabilities.phaseG = false
+    vi.resetModules()
+    const freshDataExport = await import('../../../convex/dataExport')
+    const freshModules = {
+      ...import.meta.glob('../../../convex/**/*.ts'),
+      '../../../convex/dataExport.ts': async () => freshDataExport,
+    }
+    const fFolderless = await folderBackedExportFixture(convexTest(schema, freshModules), 'https://owner.example|zip-folderless-rollback')
+    await fFolderless.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', fFolderless.userId)).unique()
+      if (user) await ctx.db.patch(user._id, { hasPhaseGFolderlessRecords: true })
+      else await ctx.db.insert('users', { tokenIdentifier: fFolderless.userId, name: 'Folderless Owner', hasPhaseGFolderlessRecords: true })
+      const fvId = await ctx.db.insert('phaseGFolderlessVoids', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: fFolderless.userId,
+        title: 'Bayesian posterior inference',
+        familiarity: 'First time seeing this',
+        focus: 'Conjugate priors',
+        exploratoryReflection: 'Prior times likelihood.',
+        stage: 'lesson',
+        status: 'active',
+        revision: 2,
+        intentRevision: 1,
+        createdAt: fFolderless.base.createdAt,
+        updatedAt: fFolderless.base.createdAt,
+      })
+      await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: fFolderless.userId,
+        folderlessVoidId: fvId,
+        sourceKey: 'crossref:10.1000/secret-provider-key',
+        publicSourceId: 'cand:abcdef0123456789',
+        tier: 'T1',
+        originalTier: 'T1',
+        title: 'OpenStax Bayesian Guide',
+        displayHost: 'openstax.org',
+        publicLocator: 'https://openstax.org/books/bayes',
+        canonicalUrl: 'https://openstax.org/books/bayes',
+        attribution: 'OpenStax',
+        rightsStatus: 'permitted',
+        verifiedContentHash: 'hash-bayes-export',
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: 'Posterior is proportional to prior times likelihood.',
+        hasEntailmentVerifiedT0Block: false,
+        revision: 1,
+        createdAt: fFolderless.base.createdAt,
+        updatedAt: fFolderless.base.createdAt,
+      })
+    })
+    authorizeExportMock.mockImplementation(args => fFolderless.owner.mutation(api.dataExport.authorizePersonalExport, args))
+    getExportMetadataMock.mockImplementation(() => fFolderless.owner.query(api.dataExport.getExportMetadata, {}))
+    getUserDataPageMock.mockImplementation(args => fFolderless.owner.query(api.dataExport.getUserDataPage, args))
+    getResponseReceiptPageMock.mockImplementation(args => fFolderless.owner.mutation(api.dataExport.getResponseReceiptPage, args))
+    getAttemptAnswersPageMock.mockImplementation(args => fFolderless.owner.query(api.dataExport.getAttemptAnswersPage, args))
+    getCourseSourceDocsPageMock.mockImplementation(args => fFolderless.owner.query(api.dataExport.getCourseSourceDocsPage, args))
+    getDocumentDownloadUrlMock.mockResolvedValue(null)
+
+    const entries = unzipSync(await handler(makeEvent('fixture-jwt')))
+    expect(entries['phaseGFolderlessVoids.json']).toBeDefined()
+    expect(entries['phaseGFolderlessSources.json']).toBeDefined()
+    expect(entries['phaseGSearchReservations.json']).toBeUndefined()
+    const voidsRows = JSON.parse(strFromU8(entries['phaseGFolderlessVoids.json']!)) as Array<Record<string, unknown>>
+    const sourceText = strFromU8(entries['phaseGFolderlessSources.json']!)
+    const sourceRows = JSON.parse(sourceText) as Array<Record<string, unknown>>
+    expect(voidsRows).toHaveLength(1)
+    expect(voidsRows[0]).toMatchObject({ title: 'Bayesian posterior inference', exploratoryReflection: 'Prior times likelihood.' })
+    expect(sourceRows).toHaveLength(1)
+    expect(sourceRows[0]).toMatchObject({ publicSourceId: 'cand:abcdef0123456789', title: 'OpenStax Bayesian Guide', tier: 'T1' })
+    // Never leaks raw provider sourceKey!
+    expect(sourceText).not.toContain('crossref:')
+    expect(sourceText).not.toContain('secret-provider-key')
   })
 })

@@ -13,6 +13,8 @@ import {
   assertInternalPilotGenerationAllowed,
   assertStoredOrdinaryScope,
   assertUnloadedPilotRoots,
+  hasObservedPilotAuthority,
+  observePilotAuthority,
   pilotMarker,
 } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
@@ -26,6 +28,7 @@ import { helpAdmissionKey, LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2Hel
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { admitLearnV2PublicQuery } from '../server/utils/learn-v2-public-query'
 import {
+  EXA_QUALIFIED_WORST_CASE_MICRO_USD,
   HAS_PHASE_G_CAPABILITIES,
   LEARN_PHASE_G_CAPABILITIES,
   LEARN_PHASE_G_CLEANUP_BATCH_SIZE,
@@ -37,20 +40,28 @@ import {
 import {
   ALLOWED_T2_TEACHING_USES,
   canonicalizeDiscoveryUrl,
+  canonicalizeSharedPublicSourceUrl,
   extractObjectiveGapTerms,
   matchesObjectiveGapRelevance,
   PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
   T2_REQUIRED_LABEL,
   type DiscoveryCandidate,
+  type ObjectiveGapSpec,
 } from '../shared/learn-phase-g-discovery'
 
 export const PHASE_G_MONTHLY_BUDGET_MICRO_USD = LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD
 export const PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD = LEARN_PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD
+export { EXA_QUALIFIED_WORST_CASE_MICRO_USD }
 export const PHASE_G_DELETED_OWNER = '__learn_phase_g_deleted_owner__'
 export const PHASE_G_RESERVATION_TTL_MS = 5 * 60 * 1000
 export const PHASE_G_DISPATCH_LEASE_MS = 30 * 1000
 export const PHASE_G_QUERY_FINGERPRINT_TTL_MS = 24 * 60 * 60 * 1000
 export const PHASE_G_SHARED_SOURCE_TTL_MS = 7 * 24 * 60 * 60 * 1000
+export const PHASE_G_COOLDOWN_REVIEW_CEILING_MS = 60 * 60 * 1000
+export const PHASE_G_ROLLOVER_BOUNDARY_WINDOW_MS = 15 * 60 * 1000
+export const PHASE_G_DEFAULT_EARLY_ALERT_RATIO = 0.5
+export const PHASE_G_DEFAULT_NEAR_CAP_ALERT_RATIO = 0.8
+export const PHASE_G_MAX_EXCLUSIVE_INTERVAL_MS = 24 * 60 * 60 * 1000
 export const PHASE_G_DEFAULT_PROVIDER_MAX_REQUESTS = 10_000
 export const PHASE_G_DEFAULT_PROVIDER_MAX_SPEND_MICRO_USD = PHASE_G_MONTHLY_BUDGET_MICRO_USD
 export const PHASE_G_PAID_OWNER_DAILY_LIMIT = 4
@@ -68,6 +79,8 @@ const EXISTING_ACCEPTED_SCAN_LIMIT = 12
 const OPEN_ASSESSMENT_SCAN_CAP = 16
 const OBJECTIVES_SCAN_LIMIT = 24
 const SHARED_SOURCE_SCAN_LIMIT = 32
+const MAX_FOLDERLESS_SOURCES_PER_VOID = 12
+const EXCLUSIVE_INTERVAL_SCAN_CAP = 16
 const EDITABLE_BLUEPRINT_STATUSES = new Set(['draft', 'source_review', 'map_review'])
 const HASH_PATTERN = /^sha256:[a-f0-9]{64}$/u
 const HMAC_FINGERPRINT_PATTERN = /^hmac-sha256:[a-f0-9]{64}$/u
@@ -75,9 +88,35 @@ const UTC_MONTH_PATTERN = /^\d{4}-(?:0[1-9]|1[0-2])$/u
 const WINDOW_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,80}$/u
 const ACCOUNT_KEY_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/u
 const PROFILE_VERSION_PATTERN = /^[A-Za-z0-9._:-]{1,64}$/u
+const CREDENTIAL_REF_PATTERN = /^[A-Za-z0-9._:-]{1,96}$/u
+const RECIPIENT_PATTERN = /^[A-Za-z0-9._@:/+-]{2,128}$/u
 const OUTCOME_CODE_PATTERN = /^[a-z0-9_]{1,64}$/u
 const LEGACY_SEARCH_PROVIDER = 'tavily_free'
 const VERIFIED_NO_CHARGE_HTTP_STATUSES = new Set([400, 401, 402, 403])
+
+const DEFAULT_PROVIDER_CREDENTIAL_REF: Readonly<Record<PhaseGProvider, string>> = Object.freeze({
+  curated_oer_catalog: 'keyless',
+  shared_public_source: 'keyless',
+  nominated_url: 'keyless',
+  citation_hop: 'keyless',
+  open_database_wikimedia: 'keyless',
+  open_database_crossref: 'keyless',
+  free_web_search: 'keyless',
+  web_exa_lite: 'env:EXA_API_KEY',
+  publisher_safe_fetch: 'keyless',
+})
+
+const DEFAULT_PROVIDER_ENDPOINT_ORIGIN: Readonly<Record<PhaseGProvider, string>> = Object.freeze({
+  curated_oer_catalog: 'https://budds.internal',
+  shared_public_source: 'https://budds.internal',
+  nominated_url: 'https://public-publisher',
+  citation_hop: 'https://public-publisher',
+  open_database_wikimedia: 'https://en.wikipedia.org',
+  open_database_crossref: 'https://api.crossref.org',
+  free_web_search: 'https://public-search',
+  web_exa_lite: 'https://api.exa.ai',
+  publisher_safe_fetch: 'https://public-publisher',
+})
 
 export const phaseGProviderValidator = v.union(
   v.literal('curated_oer_catalog'),
@@ -211,6 +250,47 @@ async function sha256(value: string): Promise<string> {
   return `sha256:${[...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
 }
 
+/**
+ * A9: Deterministic opaque learner source handle (`cand:...`) derived solely
+ * from canonical publisher URL and verified content hash — zero provider names
+ * or internal ordinals.
+ */
+export async function computeOpaquePublicSourceId(
+  canonicalUrl: string,
+  verifiedContentHash: string,
+): Promise<string> {
+  const digest = await sha256(`phase-g-source.v1|${canonicalUrl}|${verifiedContentHash.trim().toLowerCase()}`)
+  return `cand:${digest.slice(7, 23)}`
+}
+
+/**
+ * A4: Consistent live owner-pilot scope guard shared across ALL folderless
+ * Void paths (`learnPhaseGEmptyKb`, `prepareDiscoveryContext`, reservation,
+ * dispatch, and atomic delivery).
+ */
+export async function assertOrdinaryOwnerScope(
+  ctx: QueryCtx | MutationCtx,
+  tokenIdentifier: string,
+): Promise<void> {
+  if (hasObservedPilotAuthority(ctx, tokenIdentifier)) {
+    throw new ConvexError({ code: PILOT_GENERATION_OFF })
+  }
+  const ownerRow = await ctx.db
+    .query('users')
+    .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier))
+    .unique()
+  if (ownerRow) {
+    observePilotAuthority(ctx, ownerRow)
+    if (
+      ownerRow.hasPilotAuthority === true
+      || ownerRow.hasRetiringPilot === true
+      || ownerRow.pilotLearningVoidId !== undefined
+    ) {
+      throw new ConvexError({ code: PILOT_GENERATION_OFF })
+    }
+  }
+}
+
 function readPhaseGFingerprintKey(): string {
   const key = (
     process.env.PHASE_G_FINGERPRINT_KEY
@@ -263,23 +343,15 @@ function derivePublicSearchQueryFromTopicParts(parts: readonly (string | undefin
   if (!rawCombined) {
     throw new Error('Authorized objective or Void topic is empty')
   }
-  let screened: string
-  try {
-    screened = admitLearnV2PublicQuery(rawCombined)
-  }
-  catch (error) {
-    const looksLikePersonContext = /\b(?:named|person|contact|employee|student|patient|client)\b/iu.test(rawCombined)
-    const isTitleCaseTopicOnly = !looksLikePersonContext && /^\p{Lu}[\p{L}'-]+(?:\s+\p{Lu}[\p{L}'-]+){1,3}$/u.test(rawCombined)
-    if (!isTitleCaseTopicOnly) {
-      throw error
-    }
-    screened = admitLearnV2PublicQuery(rawCombined.toLowerCase())
-  }
+  // M8 / ADR-0011: Strictly fail closed when the privacy screen rejects a
+  // learner-editable folderless title/focus or Void fallback — NEVER lowercase
+  // and retry to bypass person-name or restricted-payload screening.
+  const screened = admitLearnV2PublicQuery(rawCombined)
   const gapTerms = extractObjectiveGapTerms([screened])
-  const candidateQuery = gapTerms.length > 0 ? gapTerms.slice(0, 12).join(' ') : screened.toLowerCase()
+  const candidateQuery = gapTerms.length > 0 ? gapTerms.slice(0, 12).join(' ') : screened
   const finalQuery = candidateQuery.length >= 3
     ? admitLearnV2PublicQuery(candidateQuery)
-    : admitLearnV2PublicQuery(screened.toLowerCase())
+    : admitLearnV2PublicQuery(screened)
   return {
     query: finalQuery,
     gapTerms: gapTerms.length > 0 ? gapTerms : extractObjectiveGapTerms([finalQuery]),
@@ -330,6 +402,54 @@ export function utcMonthEndMs(monthKey: string): number {
   assertUtcMonthKey(monthKey)
   const [year, month] = monthKey.split('-').map(Number)
   return Date.UTC(year!, month!, 1, 0, 0, 0, 0)
+}
+
+export function nextUtcMonthKey(monthKey: string): string {
+  return utcMonthKeyFromTimestamp(utcMonthEndMs(monthKey))
+}
+
+/**
+ * M6 / ADR-0014: Computes every UTC product spend month that could plausibly
+ * receive the provider charge for a reservation, independent of whether
+ * `providerWindowEndsAt` aligns with or crosses the UTC month boundary.
+ */
+function computePlausibleChargeMonthKeys(args: {
+  productMonthKey: string
+  providerWindowEndsAt: number
+  dispatchedAt?: number
+  settledAt?: number
+  existing?: readonly string[]
+}): { plausibleChargeMonthKeys: string[], rolloverCarryoverUntilMonthKey: string } {
+  const months = new Set<string>([args.productMonthKey])
+  for (const existingMonth of args.existing ?? []) {
+    if (UTC_MONTH_PATTERN.test(existingMonth) && existingMonth >= args.productMonthKey) {
+      months.add(existingMonth)
+    }
+  }
+  const monthEnd = utcMonthEndMs(args.productMonthKey)
+  const nextMonth = nextUtcMonthKey(args.productMonthKey)
+  if (args.providerWindowEndsAt > monthEnd) {
+    months.add(nextMonth)
+  }
+  if (args.dispatchedAt !== undefined) {
+    const dispatchMonth = utcMonthKeyFromTimestamp(args.dispatchedAt)
+    if (dispatchMonth >= args.productMonthKey) months.add(dispatchMonth)
+    if (args.dispatchedAt >= monthEnd - PHASE_G_ROLLOVER_BOUNDARY_WINDOW_MS) {
+      months.add(nextMonth)
+    }
+  }
+  if (args.settledAt !== undefined) {
+    const settleMonth = utcMonthKeyFromTimestamp(args.settledAt)
+    if (settleMonth >= args.productMonthKey) months.add(settleMonth)
+    if (args.settledAt >= monthEnd - PHASE_G_ROLLOVER_BOUNDARY_WINDOW_MS) {
+      months.add(nextMonth)
+    }
+  }
+  const sorted = [...months].sort()
+  return {
+    plausibleChargeMonthKeys: sorted,
+    rolloverCarryoverUntilMonthKey: sorted[sorted.length - 1]!,
+  }
 }
 
 function isBudgetPeriodCorrupt(period: Doc<'phaseGSearchBudgetPeriods'>): boolean {
@@ -457,6 +577,64 @@ async function getOrCreateProviderWindow(
   return created
 }
 
+async function getProviderAccountState(
+  ctx: QueryCtx | MutationCtx,
+  provider: PhaseGProvider,
+  providerAccountKey: string,
+): Promise<Doc<'phaseGProviderAccountStates'> | null> {
+  return await ctx.db
+    .query('phaseGProviderAccountStates')
+    .withIndex('by_provider_and_providerAccountKey', q => q
+      .eq('provider', provider)
+      .eq('providerAccountKey', providerAccountKey))
+    .unique()
+}
+
+async function getOrCreateProviderAccountState(
+  ctx: MutationCtx,
+  provider: PhaseGProvider,
+  providerAccountKey: string,
+  now: number,
+): Promise<Doc<'phaseGProviderAccountStates'>> {
+  const existing = await getProviderAccountState(ctx, provider, providerAccountKey)
+  if (existing) return existing
+  const id = await ctx.db.insert('phaseGProviderAccountStates', {
+    storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+    provider,
+    providerAccountKey,
+    status: 'active',
+    revision: 1,
+    createdAt: now,
+    updatedAt: now,
+  })
+  const created = await ctx.db.get(id)
+  if (!created) throw new Error('Phase G provider account state unavailable')
+  return created
+}
+
+async function releaseAccountDispatchLease(
+  ctx: MutationCtx,
+  reservation: Doc<'phaseGSearchReservations'>,
+  now: number,
+): Promise<void> {
+  const lease = await ctx.db
+    .query('phaseGProviderDispatchLeases')
+    .withIndex('by_reservationId', q => q.eq('reservationId', String(reservation._id)))
+    .unique()
+  if (lease) {
+    await ctx.db.delete(lease._id)
+  }
+  const accountState = await getProviderAccountState(ctx, reservation.provider, reservation.providerAccountKey)
+  if (accountState && accountState.activeDispatchReservationId === String(reservation._id)) {
+    await ctx.db.patch(accountState._id, {
+      activeDispatchReservationId: undefined,
+      activeDispatchLeaseExpiresAt: undefined,
+      revision: accountState.revision + 1,
+      updatedAt: now,
+    })
+  }
+}
+
 async function incrementLaneCounter(
   ctx: MutationCtx,
   productMonthKey: string,
@@ -480,12 +658,12 @@ async function incrementLaneCounter(
 
   if (existing) {
     await ctx.db.patch(existing._id, {
-      attemptCount: existing.attemptCount + (delta.attemptCount ?? 0),
-      hitCount: existing.hitCount + (delta.hitCount ?? 0),
-      zeroResultCount: existing.zeroResultCount + (delta.zeroResultCount ?? 0),
-      errorCount: existing.errorCount + (delta.errorCount ?? 0),
-      deniedCount: existing.deniedCount + (delta.deniedCount ?? 0),
-      totalChargedMicroUsd: existing.totalChargedMicroUsd + (delta.totalChargedMicroUsd ?? 0),
+      attemptCount: Math.max(0, existing.attemptCount + (delta.attemptCount ?? 0)),
+      hitCount: Math.max(0, existing.hitCount + (delta.hitCount ?? 0)),
+      zeroResultCount: Math.max(0, existing.zeroResultCount + (delta.zeroResultCount ?? 0)),
+      errorCount: Math.max(0, existing.errorCount + (delta.errorCount ?? 0)),
+      deniedCount: Math.max(0, existing.deniedCount + (delta.deniedCount ?? 0)),
+      totalChargedMicroUsd: Math.max(0, existing.totalChargedMicroUsd + (delta.totalChargedMicroUsd ?? 0)),
       updatedAt: now,
     })
     return
@@ -495,12 +673,12 @@ async function incrementLaneCounter(
     storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
     productMonthKey,
     lane,
-    attemptCount: delta.attemptCount ?? 0,
-    hitCount: delta.hitCount ?? 0,
-    zeroResultCount: delta.zeroResultCount ?? 0,
-    errorCount: delta.errorCount ?? 0,
-    deniedCount: delta.deniedCount ?? 0,
-    totalChargedMicroUsd: delta.totalChargedMicroUsd ?? 0,
+    attemptCount: Math.max(0, delta.attemptCount ?? 0),
+    hitCount: Math.max(0, delta.hitCount ?? 0),
+    zeroResultCount: Math.max(0, delta.zeroResultCount ?? 0),
+    errorCount: Math.max(0, delta.errorCount ?? 0),
+    deniedCount: Math.max(0, delta.deniedCount ?? 0),
+    totalChargedMicroUsd: Math.max(0, delta.totalChargedMicroUsd ?? 0),
     updatedAt: now,
   })
 }
@@ -516,9 +694,11 @@ async function emitDeduplicatedAlert(
     alertCode: string
     exposureMicroUsd?: number
     ceilingMicroUsd?: number
+    recipients?: readonly string[]
     now: number
   },
 ): Promise<void> {
+  const recipients = args.recipients && args.recipients.length > 0 ? [...args.recipients] : undefined
   const existing = await ctx.db
     .query('phaseGSearchAlerts')
     .withIndex('by_dedupeKey', q => q.eq('dedupeKey', args.dedupeKey))
@@ -529,6 +709,7 @@ async function emitDeduplicatedAlert(
       lastEmittedAt: args.now,
       ...(args.exposureMicroUsd !== undefined ? { exposureMicroUsd: args.exposureMicroUsd } : {}),
       ...(args.ceilingMicroUsd !== undefined ? { ceilingMicroUsd: args.ceilingMicroUsd } : {}),
+      ...(recipients ? { recipients } : {}),
     })
     return
   }
@@ -542,6 +723,7 @@ async function emitDeduplicatedAlert(
     alertCode: args.alertCode,
     ...(args.exposureMicroUsd !== undefined ? { exposureMicroUsd: args.exposureMicroUsd } : {}),
     ...(args.ceilingMicroUsd !== undefined ? { ceilingMicroUsd: args.ceilingMicroUsd } : {}),
+    ...(recipients ? { recipients } : {}),
     occurrenceCount: 1,
     firstEmittedAt: args.now,
     lastEmittedAt: args.now,
@@ -556,10 +738,15 @@ async function emitBudgetThresholdAlerts(
     providerAccountKey: string
     exposureMicroUsd: number
     ceilingMicroUsd: number
+    earlyAlertThresholdRatio?: number
+    nearCapAlertThresholdRatio?: number
+    alertRecipients?: readonly string[]
     now: number
   },
 ): Promise<void> {
   if (args.ceilingMicroUsd <= 0) return
+  const earlyThreshold = args.earlyAlertThresholdRatio ?? PHASE_G_DEFAULT_EARLY_ALERT_RATIO
+  const nearCapThreshold = args.nearCapAlertThresholdRatio ?? PHASE_G_DEFAULT_NEAR_CAP_ALERT_RATIO
   const ratio = args.exposureMicroUsd / args.ceilingMicroUsd
   if (ratio >= 1) {
     await emitDeduplicatedAlert(ctx, {
@@ -571,10 +758,11 @@ async function emitBudgetThresholdAlerts(
       alertCode: 'monthly_budget_hard_stop',
       exposureMicroUsd: args.exposureMicroUsd,
       ceilingMicroUsd: args.ceilingMicroUsd,
+      recipients: args.alertRecipients,
       now: args.now,
     })
   }
-  else if (ratio >= 0.8) {
+  else if (ratio >= nearCapThreshold) {
     await emitDeduplicatedAlert(ctx, {
       dedupeKey: `${args.productMonthKey}:budget:near_cap`,
       productMonthKey: args.productMonthKey,
@@ -584,10 +772,11 @@ async function emitBudgetThresholdAlerts(
       alertCode: 'monthly_budget_near_cap',
       exposureMicroUsd: args.exposureMicroUsd,
       ceilingMicroUsd: args.ceilingMicroUsd,
+      recipients: args.alertRecipients,
       now: args.now,
     })
   }
-  else if (ratio >= 0.5) {
+  else if (ratio >= earlyThreshold) {
     await emitDeduplicatedAlert(ctx, {
       dedupeKey: `${args.productMonthKey}:budget:early`,
       productMonthKey: args.productMonthKey,
@@ -597,16 +786,20 @@ async function emitBudgetThresholdAlerts(
       alertCode: 'monthly_budget_early_threshold',
       exposureMicroUsd: args.exposureMicroUsd,
       ceilingMicroUsd: args.ceilingMicroUsd,
+      recipients: args.alertRecipients,
       now: args.now,
     })
   }
 }
 
 type ResolvedProviderProfile = {
-  profileId?: Id<'phaseGProviderProfiles'>
+  profileId: Id<'phaseGProviderProfiles'>
+  profileRevision: number
   provider: PhaseGProvider
   providerAccountKey: string
   profileVersion: string
+  credentialRef: string
+  endpointOrigin: string
   billingMode: 'free' | 'paid'
   windowStartsAt: number
   windowEndsAt: number
@@ -620,6 +813,30 @@ type ResolvedProviderProfile = {
   rateLimitWindowMs: number
   requireDispatchLease: boolean
   verifiedNoChargeHttpStatuses: number[]
+}
+
+function normalizeEndpointOrigin(provider: PhaseGProvider, rawOrigin: string | undefined): string {
+  const value = rawOrigin?.trim() || DEFAULT_PROVIDER_ENDPOINT_ORIGIN[provider]
+  if (
+    value === 'https://public-publisher'
+    || value === 'https://public-search'
+    || value === 'https://budds.internal'
+  ) {
+    return value
+  }
+  const canonical = canonicalizeDiscoveryUrl(value)
+  if (!canonical) {
+    throw new Error('Invalid provider endpoint origin')
+  }
+  return new URL(canonical).origin
+}
+
+function normalizeCredentialRef(provider: PhaseGProvider, rawRef: string | undefined): string {
+  const value = rawRef?.trim() || DEFAULT_PROVIDER_CREDENTIAL_REF[provider]
+  if (!CREDENTIAL_REF_PATTERN.test(value)) {
+    throw new Error('Invalid provider credential reference')
+  }
+  return value
 }
 
 function effectiveConcurrencyCap(provider: PhaseGProvider, requested: number): number {
@@ -679,8 +896,8 @@ function isProfileCorrupt(profile: Doc<'phaseGProviderProfiles'>): boolean {
   if (paidProvider) {
     if (
       profile.billingMode !== 'paid'
+      || profile.maxChargeMicroUsdPerRequest < EXA_QUALIFIED_WORST_CASE_MICRO_USD
       || profile.maxChargeMicroUsdPerRequest > PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD
-      || profile.maxChargeMicroUsdPerRequest < 1
       || !profile.requireDispatchLease
     ) {
       return true
@@ -695,12 +912,49 @@ function isProfileCorrupt(profile: Doc<'phaseGProviderProfiles'>): boolean {
       return true
     }
   }
+  if (profile.credentialRef !== undefined && !CREDENTIAL_REF_PATTERN.test(profile.credentialRef)) {
+    return true
+  }
+  if (profile.endpointOrigin !== undefined) {
+    try {
+      normalizeEndpointOrigin(profile.provider, profile.endpointOrigin)
+    }
+    catch {
+      return true
+    }
+  }
   if (profile.verifiedNoChargeHttpStatuses) {
     if (!profile.verifiedNoChargeHttpStatuses.every(code => Number.isSafeInteger(code) && VERIFIED_NO_CHARGE_HTTP_STATUSES.has(code))) {
       return true
     }
   }
   return false
+}
+
+function toResolvedProviderProfile(selected: Doc<'phaseGProviderProfiles'>): ResolvedProviderProfile {
+  const rate = effectiveRateCap(selected.provider, selected.rateLimitRequests, selected.rateLimitWindowMs)
+  return {
+    profileId: selected._id,
+    profileRevision: selected.revision,
+    provider: selected.provider,
+    providerAccountKey: selected.providerAccountKey,
+    profileVersion: selected.profileVersion,
+    credentialRef: selected.credentialRef ?? DEFAULT_PROVIDER_CREDENTIAL_REF[selected.provider],
+    endpointOrigin: selected.endpointOrigin ?? DEFAULT_PROVIDER_ENDPOINT_ORIGIN[selected.provider],
+    billingMode: selected.billingMode,
+    windowStartsAt: selected.windowStartsAt,
+    windowEndsAt: selected.windowEndsAt,
+    providerWindowKey: selected.providerWindowKey,
+    maxRequestsPerWindow: selected.maxRequestsPerWindow,
+    maxSpendMicroUsdPerWindow: selected.maxSpendMicroUsdPerWindow,
+    maxChargeMicroUsdPerRequest: selected.maxChargeMicroUsdPerRequest,
+    costHeadroomMicroUsd: selected.costHeadroomMicroUsd,
+    maxConcurrentDispatches: effectiveConcurrencyCap(selected.provider, selected.maxConcurrentDispatches),
+    rateLimitRequests: rate.requests,
+    rateLimitWindowMs: rate.windowMs,
+    requireDispatchLease: selected.provider === 'web_exa_lite' ? true : selected.requireDispatchLease,
+    verifiedNoChargeHttpStatuses: [...(selected.verifiedNoChargeHttpStatuses ?? [])],
+  }
 }
 
 async function resolveApprovedProviderProfile(
@@ -713,12 +967,17 @@ async function resolveApprovedProviderProfile(
     productMonthKey: string
   },
 ): Promise<{ ok: true, profile: ResolvedProviderProfile } | { ok: false, reason: string }> {
+  // A12: Use indexed windowEndsAt > now predicate BEFORE .take(16) so expired historical
+  // profiles can never hide the active approved profile.
+  // M9: No implicit fallback for publisher_safe_fetch — every provider requires an explicit
+  // owner-approved profile row.
   const candidates = await ctx.db
     .query('phaseGProviderProfiles')
-    .withIndex('by_provider_and_approvalStatus_and_enabled', q => q
+    .withIndex('by_provider_and_approvalStatus_and_enabled_and_windowEndsAt', q => q
       .eq('provider', args.provider)
       .eq('approvalStatus', 'approved')
-      .eq('enabled', true))
+      .eq('enabled', true)
+      .gt('windowEndsAt', args.now))
     .take(16)
 
   const filtered = candidates.filter(profile =>
@@ -726,52 +985,9 @@ async function resolveApprovedProviderProfile(
     && (args.profileVersion === undefined || profile.profileVersion === args.profileVersion))
 
   if (filtered.length === 0) {
-    // Publisher safe-fetch is Budds' own direct $0 HTTPS verifier; allow a safe
-    // built-in $0 policy unless a stored publisher_safe_fetch profile was explicitly
-    // revoked or disabled.
-    if (args.provider === 'publisher_safe_fetch' && args.providerAccountKey === undefined && args.profileVersion === undefined) {
-      const revokedOrDisabled = await ctx.db
-        .query('phaseGProviderProfiles')
-        .withIndex('by_provider_and_approvalStatus_and_enabled', q => q
-          .eq('provider', 'publisher_safe_fetch')
-          .eq('approvalStatus', 'revoked'))
-        .first()
-      const approvedDisabled = await ctx.db
-        .query('phaseGProviderProfiles')
-        .withIndex('by_provider_and_approvalStatus_and_enabled', q => q
-          .eq('provider', 'publisher_safe_fetch')
-          .eq('approvalStatus', 'approved')
-          .eq('enabled', false))
-        .first()
-      if (revokedOrDisabled || approvedDisabled) {
-        return { ok: false, reason: 'provider_profile_revoked' }
-      }
-      return {
-        ok: true,
-        profile: {
-          provider: 'publisher_safe_fetch',
-          providerAccountKey: 'budds_safe_fetch',
-          profileVersion: 'builtin-safe-fetch.v1',
-          billingMode: 'free',
-          windowStartsAt: utcMonthStartMs(args.productMonthKey),
-          windowEndsAt: utcMonthEndMs(args.productMonthKey),
-          providerWindowKey: args.productMonthKey,
-          maxRequestsPerWindow: 100_000,
-          maxSpendMicroUsdPerWindow: 0,
-          maxChargeMicroUsdPerRequest: 0,
-          costHeadroomMicroUsd: 0,
-          maxConcurrentDispatches: 3,
-          rateLimitRequests: 60,
-          rateLimitWindowMs: 60_000,
-          requireDispatchLease: false,
-          verifiedNoChargeHttpStatuses: [],
-        },
-      }
-    }
     return { ok: false, reason: 'provider_profile_unapproved' }
   }
 
-  // Prefer the newest active profile matching `now` within [windowStartsAt, windowEndsAt).
   const active = filtered
     .filter(profile => !isProfileCorrupt(profile) && args.now >= profile.windowStartsAt && args.now < profile.windowEndsAt)
     .sort((a, b) => (b.updatedAt - a.updatedAt) || (b.revision - a.revision))
@@ -782,28 +998,9 @@ async function resolveApprovedProviderProfile(
     return { ok: false, reason: anyCorrupt ? 'provider_profile_corrupt' : 'provider_profile_window_inactive' }
   }
 
-  const rate = effectiveRateCap(selected.provider, selected.rateLimitRequests, selected.rateLimitWindowMs)
   return {
     ok: true,
-    profile: {
-      profileId: selected._id,
-      provider: selected.provider,
-      providerAccountKey: selected.providerAccountKey,
-      profileVersion: selected.profileVersion,
-      billingMode: selected.billingMode,
-      windowStartsAt: selected.windowStartsAt,
-      windowEndsAt: selected.windowEndsAt,
-      providerWindowKey: selected.providerWindowKey,
-      maxRequestsPerWindow: selected.maxRequestsPerWindow,
-      maxSpendMicroUsdPerWindow: selected.maxSpendMicroUsdPerWindow,
-      maxChargeMicroUsdPerRequest: selected.maxChargeMicroUsdPerRequest,
-      costHeadroomMicroUsd: selected.costHeadroomMicroUsd,
-      maxConcurrentDispatches: effectiveConcurrencyCap(selected.provider, selected.maxConcurrentDispatches),
-      rateLimitRequests: rate.requests,
-      rateLimitWindowMs: rate.windowMs,
-      requireDispatchLease: selected.provider === 'web_exa_lite' ? true : selected.requireDispatchLease,
-      verifiedNoChargeHttpStatuses: [...(selected.verifiedNoChargeHttpStatuses ?? [])],
-    },
+    profile: toResolvedProviderProfile(selected),
   }
 }
 
@@ -819,20 +1016,28 @@ async function hasProviderReviewRequiredWindow(
   ctx: QueryCtx | MutationCtx,
   provider: PhaseGProvider,
 ): Promise<boolean> {
-  const flagged = await ctx.db
-    .query('phaseGSearchProviderWindows')
-    .withIndex('by_provider_and_status', q => q
-      .eq('provider', provider)
-      .eq('status', 'review_required'))
-    .first()
-  return flagged !== null
+  const [flaggedWindow, flaggedAccount] = await Promise.all([
+    ctx.db
+      .query('phaseGSearchProviderWindows')
+      .withIndex('by_provider_and_status', q => q
+        .eq('provider', provider)
+        .eq('status', 'review_required'))
+      .first(),
+    ctx.db
+      .query('phaseGProviderAccountStates')
+      .withIndex('by_provider_and_status', q => q
+        .eq('provider', provider)
+        .eq('status', 'review_required'))
+      .first(),
+  ])
+  return flaggedWindow !== null || flaggedAccount !== null
 }
 
 /**
- * Bounded live-assessment predicate (#830 / ADR-0007):
- * Reuses `isLiveLearnPlanWork` plus close-time and cancellation checks so
- * elapsed or cancelled `test_open` rows do not block discovery after authority
- * closes, while failing closed if the bounded scan saturates.
+ * Bounded live-assessment predicate (#830 / ADR-0007 / A12):
+ * Queries `by_userId_phase_pilotLearnerCancelledAt_closeAt` with
+ * `pilotLearnerCancelledAt === undefined` and `closeAt > now` BEFORE `.take(...)`
+ * so 16 closed or cancelled assessments can never hide a live open assessment.
  */
 export function isLiveOpenAssessmentTest(
   row: Doc<'learnAssessmentOpportunities'>,
@@ -855,7 +1060,11 @@ export async function hasOpenAssessmentTest(
 ): Promise<boolean> {
   const rows = await ctx.db
     .query('learnAssessmentOpportunities')
-    .withIndex('by_userId_and_phase', q => q.eq('userId', tokenIdentifier).eq('phase', 'test_open'))
+    .withIndex('by_userId_phase_pilotLearnerCancelledAt_closeAt', q => q
+      .eq('userId', tokenIdentifier)
+      .eq('phase', 'test_open')
+      .eq('pilotLearnerCancelledAt', undefined)
+      .gt('closeAt', now))
     .take(OPEN_ASSESSMENT_SCAN_CAP)
   if (rows.length >= OPEN_ASSESSMENT_SCAN_CAP) return true
   return rows.some(row => isLiveOpenAssessmentTest(row, now))
@@ -1074,7 +1283,9 @@ async function computePriorMonthCarryoverExposure(
   priorPeriodPaused: boolean
 }> {
   const monthStart = utcMonthStartMs(productMonthKey)
-  const [openHolds, pendingRolloverSettlements] = await Promise.all([
+  // M6: Query BOTH plausibleChargeMonthKeys-indexed rollover bounds (independent of
+  // providerWindowEndsAt!) AND legacy providerWindowEndsAt bounds for pre-M6 rows.
+  const [openHoldsByWindow, openHoldsByMonth, pendingRolloverByWindow, pendingRolloverByMonth] = await Promise.all([
     ctx.db
       .query('phaseGSearchReservations')
       .withIndex('by_reconciliationRequired_and_providerWindowEndsAt', q => q
@@ -1083,20 +1294,48 @@ async function computePriorMonthCarryoverExposure(
       .take(MAX_CARRYOVER_SCAN),
     ctx.db
       .query('phaseGSearchReservations')
+      .withIndex('by_reconciliationRequired_and_rolloverCarryoverUntilMonthKey', q => q
+        .eq('reconciliationRequired', true)
+        .gte('rolloverCarryoverUntilMonthKey', productMonthKey))
+      .take(MAX_CARRYOVER_SCAN),
+    ctx.db
+      .query('phaseGSearchReservations')
       .withIndex('by_billingAttributionStatus_and_providerWindowEndsAt', q => q
         .eq('billingAttributionStatus', 'estimated_pending_rollover_reconciliation')
         .gte('providerWindowEndsAt', monthStart))
       .take(MAX_CARRYOVER_SCAN),
+    ctx.db
+      .query('phaseGSearchReservations')
+      .withIndex('by_billingAttributionStatus_and_rolloverCarryoverUntilMonthKey', q => q
+        .eq('billingAttributionStatus', 'estimated_pending_rollover_reconciliation')
+        .gte('rolloverCarryoverUntilMonthKey', productMonthKey))
+      .take(MAX_CARRYOVER_SCAN),
   ])
 
-  if (openHolds.length >= MAX_CARRYOVER_SCAN || pendingRolloverSettlements.length >= MAX_CARRYOVER_SCAN) {
+  if (
+    openHoldsByWindow.length >= MAX_CARRYOVER_SCAN
+    || openHoldsByMonth.length >= MAX_CARRYOVER_SCAN
+    || pendingRolloverByWindow.length >= MAX_CARRYOVER_SCAN
+    || pendingRolloverByMonth.length >= MAX_CARRYOVER_SCAN
+  ) {
     return {
       carryoverMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
-      carryoverCount: openHolds.length + pendingRolloverSettlements.length,
-      rolloverSettlementCount: pendingRolloverSettlements.length,
+      carryoverCount: openHoldsByWindow.length + openHoldsByMonth.length + pendingRolloverByWindow.length + pendingRolloverByMonth.length,
+      rolloverSettlementCount: pendingRolloverByWindow.length + pendingRolloverByMonth.length,
       saturated: true,
       priorPeriodPaused: false,
     }
+  }
+
+  const openHolds = [...openHoldsByMonth, ...openHoldsByWindow]
+  const pendingRolloverSettlements = [...pendingRolloverByMonth, ...pendingRolloverByWindow]
+
+  const isPlausibleForMonth = (row: Doc<'phaseGSearchReservations'>): boolean => {
+    if (row.productMonthKey >= productMonthKey) return false
+    if (row.plausibleChargeMonthKeys && row.plausibleChargeMonthKeys.length > 0) {
+      return row.plausibleChargeMonthKeys.includes(productMonthKey)
+    }
+    return row.providerWindowEndsAt >= monthStart
   }
 
   let carryoverMicroUsd = 0
@@ -1106,7 +1345,8 @@ async function computePriorMonthCarryoverExposure(
   const priorPeriodIds = new Set<Id<'phaseGSearchBudgetPeriods'>>()
 
   for (const row of openHolds) {
-    if (row.productMonthKey < productMonthKey && row.maxChargeMicroUsd > 0 && row.heldMicroUsd > 0) {
+    if (seenIds.has(String(row._id))) continue
+    if (isPlausibleForMonth(row) && row.maxChargeMicroUsd > 0 && row.heldMicroUsd > 0) {
       seenIds.add(String(row._id))
       carryoverMicroUsd += row.heldMicroUsd
       carryoverCount++
@@ -1117,7 +1357,7 @@ async function computePriorMonthCarryoverExposure(
   for (const row of pendingRolloverSettlements) {
     if (seenIds.has(String(row._id))) continue
     const carryoverAmount = row.rolloverCarryoverMicroUsd ?? row.settledMicroUsd
-    if (row.productMonthKey < productMonthKey && row.maxChargeMicroUsd > 0 && carryoverAmount > 0) {
+    if (isPlausibleForMonth(row) && row.maxChargeMicroUsd > 0 && carryoverAmount > 0) {
       seenIds.add(String(row._id))
       carryoverMicroUsd += carryoverAmount
       carryoverCount++
@@ -1145,10 +1385,14 @@ function reservationSummary(row: Doc<'phaseGSearchReservations'>) {
     reconciliationRequired: row.reconciliationRequired,
     billingAttributionStatus: row.billingAttributionStatus,
     rolloverCarryoverMicroUsd: row.rolloverCarryoverMicroUsd,
+    plausibleChargeMonthKeys: row.plausibleChargeMonthKeys,
     productMonthKey: row.productMonthKey,
     providerWindowKey: row.providerWindowKey,
     providerAccountKey: row.providerAccountKey,
     providerProfileVersion: row.providerProfileVersion,
+    providerProfileRevision: row.providerProfileRevision,
+    providerCredentialRef: row.providerCredentialRef,
+    providerEndpointOrigin: row.providerEndpointOrigin,
     maxChargeMicroUsd: row.maxChargeMicroUsd,
     heldMicroUsd: row.heldMicroUsd,
     settledMicroUsd: row.settledMicroUsd,
@@ -1165,18 +1409,28 @@ function ownsSettlementRight(row: Doc<'phaseGSearchReservations'>, tokenIdentifi
     || (row.userId === PHASE_G_DELETED_OWNER && row.ownerDeletedAt !== undefined)
 }
 
+function toNeutralLearnerActivityState(
+  status: Doc<'phaseGSearchReservations'>['status'],
+): 'in_progress' | 'completed' | 'cancelled' | 'unavailable' {
+  if (status === 'reserved' || status === 'dispatched') return 'in_progress'
+  if (status === 'settled_charged' || status === 'settled_no_charge') return 'completed'
+  if (status === 'released_undispatched') return 'cancelled'
+  return 'unavailable'
+}
+
 /**
- * Redacted owner-export projection (#482): strictly excludes provider names,
- * provider account keys, provider windows, provider request IDs, budget period
- * IDs, dollar ceilings/balances, permit hashes, idempotency keys, request
- * fingerprints, query fingerprints, and query digests.
+ * Redacted owner-export & owner-status projection (#482 / A9):
+ * Strictly excludes provider names, provider account keys, provider windows,
+ * provider request IDs, budget period IDs, dollar ceilings/balances, permit
+ * hashes, idempotency keys, request fingerprints, query fingerprints, query
+ * digests, AND internal billing/reconciliation dispositions (`settled_charged`,
+ * `ambiguous_hold`, `reconciliationRequired`).
  */
 export function projectPhaseGReservationForOwnerExport(row: Doc<'phaseGSearchReservations'>) {
   return {
     _id: row._id,
     _creationTime: row._creationTime,
-    status: row.status,
-    reconciliationRequired: row.reconciliationRequired,
+    activityState: toNeutralLearnerActivityState(row.status),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     ...(row.dispatchedAt !== undefined ? { dispatchedAt: row.dispatchedAt } : {}),
@@ -1213,6 +1467,7 @@ async function releaseUndispatchedHold(
     revision: providerWindow.revision + 1,
     updatedAt: now,
   })
+  await releaseAccountDispatchLease(ctx, reservation, now)
 }
 
 /**
@@ -1270,6 +1525,10 @@ export async function preparePhaseGReservationForAccountDeletion(
   return 'anonymized_hold'
 }
 
+/**
+ * M3: Account deletion drain for `phaseGSearchReservations` ONLY (exact 1 compact
+ * index range matching base when `owner.hasPhaseGSearchRecords === true`).
+ */
 export async function drainPhaseGReservationsForAccountDeletion(
   ctx: MutationCtx,
   userId: string,
@@ -1284,34 +1543,39 @@ export async function drainPhaseGReservationsForAccountDeletion(
   for (const row of rows) {
     await preparePhaseGReservationForAccountDeletion(ctx, row, now)
   }
-  if (rows.length > 0) {
-    return rows.length
-  }
+  return rows.length
+}
 
-  // After all reservations are drained/anonymized, delete any owner-scoped folderless
-  // first-lesson Void sources and Voids (#830/#831).
+/**
+ * M3: Separate account deletion drain for owner-scoped folderless Voids & sources.
+ * Called ONLY when `owner.hasPhaseGFolderlessRecords === true` (survives rollback
+ * when `HAS_PHASE_G_CAPABILITIES === false` without adding any index ranges for
+ * owners who only have search reservations).
+ */
+export async function drainPhaseGFolderlessForAccountDeletion(
+  ctx: MutationCtx,
+  userId: string,
+  batchSize = LEARN_PHASE_G_CLEANUP_BATCH_SIZE,
+): Promise<number> {
+  const limit = Math.max(1, Math.min(32, Math.floor(batchSize)))
   let deleted = 0
-  for (const status of ['active', 'archived'] as const) {
-    const folderlessVoids = await ctx.db
-      .query('phaseGFolderlessVoids')
-      .withIndex('by_userId_and_status', q => q.eq('userId', userId).eq('status', status))
-      .take(limit)
-    for (const voidRow of folderlessVoids) {
-      const sources = await ctx.db
-        .query('phaseGFolderlessSources')
-        .withIndex('by_userId_and_folderlessVoidId', q => q
-          .eq('userId', userId)
-          .eq('folderlessVoidId', voidRow._id))
-        .take(limit - deleted)
-      for (const source of sources) {
-        await ctx.db.delete(source._id)
-        deleted += 1
-        if (deleted >= limit) return deleted
-      }
-      await ctx.db.delete(voidRow._id)
-      deleted += 1
-      if (deleted >= limit) return deleted
-    }
+  const sources = await ctx.db
+    .query('phaseGFolderlessSources')
+    .withIndex('by_userId', q => q.eq('userId', userId))
+    .take(limit)
+  for (const source of sources) {
+    await ctx.db.delete(source._id)
+    deleted += 1
+    if (deleted >= limit) return deleted
+  }
+  const voids = await ctx.db
+    .query('phaseGFolderlessVoids')
+    .withIndex('by_userId', q => q.eq('userId', userId))
+    .take(limit - deleted)
+  for (const voidRow of voids) {
+    await ctx.db.delete(voidRow._id)
+    deleted += 1
+    if (deleted >= limit) return deleted
   }
   return deleted
 }
@@ -1386,6 +1650,9 @@ export const upsertApprovedProviderProfile = internalMutation({
     rateLimitWindowMs: v.number(),
     requireDispatchLease: v.boolean(),
     verifiedNoChargeHttpStatuses: v.optional(v.array(v.number())),
+    credentialRef: v.optional(v.string()),
+    endpointOrigin: v.optional(v.string()),
+    supersedeActive: v.optional(v.boolean()),
     enabled: v.boolean(),
     nowMs: v.optional(v.number()),
   },
@@ -1403,6 +1670,8 @@ export const upsertApprovedProviderProfile = internalMutation({
     ) {
       throw new Error('Invalid provider profile coordinates')
     }
+    const credentialRef = normalizeCredentialRef(args.provider, args.credentialRef)
+    const endpointOrigin = normalizeEndpointOrigin(args.provider, args.endpointOrigin)
     if (
       !Number.isSafeInteger(args.windowStartsAt)
       || !Number.isSafeInteger(args.windowEndsAt)
@@ -1426,8 +1695,13 @@ export const upsertApprovedProviderProfile = internalMutation({
 
     const paidProvider = args.provider === 'web_exa_lite'
     if (paidProvider) {
-      if (args.billingMode !== 'paid' || args.maxChargeMicroUsdPerRequest < 1 || args.maxChargeMicroUsdPerRequest > PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD) {
-        throw new Error('Paid provider profile must declare paid billing mode within Exa Lite max charge ceiling')
+      // M5: Reject any paid Exa profile below adapter worst-case (EXA_QUALIFIED_WORST_CASE_MICRO_USD = 4000).
+      if (
+        args.billingMode !== 'paid'
+        || args.maxChargeMicroUsdPerRequest < EXA_QUALIFIED_WORST_CASE_MICRO_USD
+        || args.maxChargeMicroUsdPerRequest > PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD
+      ) {
+        throw new Error(`Paid Exa provider profile must declare paid billing mode with maxChargeMicroUsdPerRequest >= ${EXA_QUALIFIED_WORST_CASE_MICRO_USD} and <= ${PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD}`)
       }
       if (!args.requireDispatchLease) {
         throw new Error('Paid provider profile must require exclusive dispatch lease serialization')
@@ -1454,8 +1728,11 @@ export const upsertApprovedProviderProfile = internalMutation({
         throw new Error('Crossref rate limit exceeds 3 requests per second')
       }
     }
-    if (args.verifiedNoChargeHttpStatuses) {
-      for (const code of args.verifiedNoChargeHttpStatuses) {
+    const normalizedNoChargeStatuses = args.verifiedNoChargeHttpStatuses
+      ? [...new Set(args.verifiedNoChargeHttpStatuses)].sort((a, b) => a - b)
+      : undefined
+    if (normalizedNoChargeStatuses) {
+      for (const code of normalizedNoChargeStatuses) {
         if (!Number.isSafeInteger(code) || !VERIFIED_NO_CHARGE_HTTP_STATUSES.has(code)) {
           throw new Error('Invalid verified no-charge HTTP status')
         }
@@ -1470,6 +1747,37 @@ export const upsertApprovedProviderProfile = internalMutation({
         .eq('providerAccountKey', providerAccountKey)
         .eq('profileVersion', profileVersion))
       .unique()
+
+    // M9: Approved provider profile revisions are IMMUTABLE. Pricing, limits,
+    // window, endpoint, or credential changes MUST increment profileVersion.
+    if (existing && existing.approvalStatus === 'approved') {
+      const existingCredentialRef = existing.credentialRef ?? DEFAULT_PROVIDER_CREDENTIAL_REF[existing.provider]
+      const existingEndpointOrigin = existing.endpointOrigin ?? DEFAULT_PROVIDER_ENDPOINT_ORIGIN[existing.provider]
+      const existingStatuses = [...(existing.verifiedNoChargeHttpStatuses ?? [])].sort((a, b) => a - b)
+      const incomingStatuses = normalizedNoChargeStatuses ?? []
+      const termsChanged = existing.billingMode !== args.billingMode
+        || existing.windowKind !== args.windowKind
+        || existing.windowStartsAt !== args.windowStartsAt
+        || existing.windowEndsAt !== args.windowEndsAt
+        || existing.providerWindowKey !== providerWindowKey
+        || existing.maxRequestsPerWindow !== args.maxRequestsPerWindow
+        || existing.maxSpendMicroUsdPerWindow !== args.maxSpendMicroUsdPerWindow
+        || existing.maxChargeMicroUsdPerRequest !== args.maxChargeMicroUsdPerRequest
+        || existing.costHeadroomMicroUsd !== args.costHeadroomMicroUsd
+        || existing.maxConcurrentDispatches !== args.maxConcurrentDispatches
+        || existing.rateLimitRequests !== args.rateLimitRequests
+        || existing.rateLimitWindowMs !== args.rateLimitWindowMs
+        || existing.requireDispatchLease !== args.requireDispatchLease
+        || existingCredentialRef !== credentialRef
+        || existingEndpointOrigin !== endpointOrigin
+        || JSON.stringify(existingStatuses) !== JSON.stringify(incomingStatuses)
+      if (termsChanged) {
+        throw new Error('Approved provider profile version is immutable; create a new profileVersion to change terms')
+      }
+      if (args.approvalStatus === 'pending') {
+        throw new Error('Approved provider profile cannot be reverted to pending')
+      }
+    }
 
     const payload = {
       storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
@@ -1492,40 +1800,84 @@ export const upsertApprovedProviderProfile = internalMutation({
       rateLimitRequests: args.rateLimitRequests,
       rateLimitWindowMs: args.rateLimitWindowMs,
       requireDispatchLease: args.requireDispatchLease,
-      ...(args.verifiedNoChargeHttpStatuses ? { verifiedNoChargeHttpStatuses: [...new Set(args.verifiedNoChargeHttpStatuses)].sort((a, b) => a - b) } : {}),
+      ...(normalizedNoChargeStatuses ? { verifiedNoChargeHttpStatuses: normalizedNoChargeStatuses } : {}),
+      credentialRef,
+      endpointOrigin,
       enabled: args.enabled,
       updatedAt: now,
     }
 
-    if (existing) {
-      await ctx.db.patch(existing._id, {
-        ...payload,
-        revision: existing.revision + 1,
-      })
-      return {
-        kind: 'updated' as const,
-        profileId: existing._id,
-        revision: existing.revision + 1,
+    const activatingApproved = args.approvalStatus === 'approved' && args.enabled
+    let activeOthers: Doc<'phaseGProviderProfiles'>[] = []
+    if (activatingApproved) {
+      const existingActives = await ctx.db
+        .query('phaseGProviderProfiles')
+        .withIndex('by_provider_and_approvalStatus_and_enabled', q => q
+          .eq('provider', args.provider)
+          .eq('approvalStatus', 'approved')
+          .eq('enabled', true))
+        .take(16)
+      // M9: Enforce at most one active approved profile per (provider, lane) for any
+      // overlapping window [windowStartsAt, windowEndsAt), while allowing pre-approved
+      // non-overlapping future windows to coexist cleanly.
+      activeOthers = existingActives.filter(row =>
+        (!existing || row._id !== existing._id)
+        && row.windowStartsAt < args.windowEndsAt
+        && args.windowStartsAt < row.windowEndsAt)
+      if (activeOthers.length > 0 && args.supersedeActive === false) {
+        throw new Error('Another active approved profile already exists for this provider lane')
       }
     }
 
-    const profileId = await ctx.db.insert('phaseGProviderProfiles', {
-      ...payload,
-      revision: 1,
-      createdAt: now,
-    })
+    let profileId: Id<'phaseGProviderProfiles'>
+    let revision: number
+    let kind: 'created' | 'updated'
+
+    if (existing) {
+      revision = existing.revision + 1
+      await ctx.db.patch(existing._id, {
+        ...payload,
+        revision,
+      })
+      profileId = existing._id
+      kind = 'updated'
+    }
+    else {
+      revision = 1
+      profileId = await ctx.db.insert('phaseGProviderProfiles', {
+        ...payload,
+        revision: 1,
+        createdAt: now,
+      })
+      kind = 'created'
+    }
+
+    // M9: Enforce at most one active approved profile per (provider, lane) by
+    // superseding any prior active approved profile when activating a new one.
+    for (const prior of activeOthers) {
+      await ctx.db.patch(prior._id, {
+        enabled: false,
+        supersededByProfileId: profileId,
+        revision: prior.revision + 1,
+        updatedAt: now,
+      })
+    }
+
     return {
-      kind: 'created' as const,
+      kind,
       profileId,
-      revision: 1,
+      revision,
+      supersededCount: activeOthers.length,
     }
   },
 })
 
 /**
  * Stores Budds' own verified public publisher fetch in the shared public source
- * cache (ADR-0011). Never caches raw provider payloads, learner queries, private
- * material, or rights-unknown/prohibited pages.
+ * cache (ADR-0011, M4, A5, A12).
+ * - Rejects query-bearing, auth-bearing, or non-HTTPS URLs.
+ * - Accepts ONLY independently verified publisher metadata/excerpts (never query-derived text).
+ * - Replaces existing rows cleanly so stale optional fields never survive updates.
  */
 export const storeVerifiedSharedPublicSource = internalMutation({
   args: {
@@ -1548,19 +1900,22 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     if (!HAS_PHASE_G_CAPABILITIES || !LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache) {
       return { kind: 'disabled' as const }
     }
-    const canonicalUrl = canonicalizeDiscoveryUrl(args.canonicalUrl)
-    const publicLocator = canonicalizeDiscoveryUrl(args.publicLocator)
-    const title = args.title.trim().slice(0, 300)
+    // M4: Strictly reject capability-bearing query/fragment URLs in the shared cache.
+    const canonicalUrl = canonicalizeSharedPublicSourceUrl(args.canonicalUrl)
+    const publicLocator = canonicalizeSharedPublicSourceUrl(args.publicLocator)
+    const title = args.title.normalize('NFKC').replace(/\s+/gu, ' ').trim().slice(0, 300)
     const verifiedExcerpt = args.verifiedExcerpt.trim().slice(0, 2_000)
     if (!canonicalUrl || !publicLocator || !title || !verifiedExcerpt || !args.contentHash.trim()) {
       return { kind: 'rejected' as const }
     }
     const now = resolveNowMs(args.nowMs)
     const topicTokens = extractObjectiveGapTerms([title, verifiedExcerpt]).slice(0, 32)
+    const searchText = [title, ...topicTokens].join(' ').slice(0, 1_500)
     const sanitizedCitations = (args.citationUrls ?? [])
-      .map(url => canonicalizeDiscoveryUrl(url))
+      .map(url => canonicalizeSharedPublicSourceUrl(url))
       .filter((url): url is string => url !== null)
       .slice(0, 8)
+    const sanitizedLicenseUrl = args.licenseUrl ? canonicalizeSharedPublicSourceUrl(args.licenseUrl) : null
     const existing = await ctx.db
       .query('phaseGSharedPublicSources')
       .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', canonicalUrl))
@@ -1574,13 +1929,14 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       ...(args.publisher?.trim() ? { publisher: args.publisher.trim().slice(0, 160) } : {}),
       attribution: args.attribution.trim().slice(0, 240) || new URL(canonicalUrl).hostname,
       ...(args.license?.trim() ? { license: args.license.trim().slice(0, 80) } : {}),
-      ...(args.licenseUrl && canonicalizeDiscoveryUrl(args.licenseUrl) ? { licenseUrl: canonicalizeDiscoveryUrl(args.licenseUrl)! } : {}),
+      ...(sanitizedLicenseUrl ? { licenseUrl: sanitizedLicenseUrl } : {}),
       rightsStatus: 'permitted' as const,
       rightsProvenance: args.rightsProvenance,
       contentHash: args.contentHash.trim().slice(0, 128),
       contentType: args.contentType,
       verifiedExcerpt,
       topicTokens,
+      searchText,
       ...(args.doi?.trim() ? { doi: args.doi.trim().slice(0, 128) } : {}),
       ...(sanitizedCitations.length > 0 ? { citationUrls: sanitizedCitations } : {}),
       verifiedAt: now,
@@ -1588,11 +1944,96 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     }
 
     if (existing) {
-      await ctx.db.patch(existing._id, doc)
+      // A5: Full replace clears obsolete optional licence/citation/publisher/doi fields.
+      await ctx.db.replace(existing._id, doc)
       return { kind: 'updated' as const, sourceId: existing._id }
     }
     const sourceId = await ctx.db.insert('phaseGSharedPublicSources', doc)
     return { kind: 'stored' as const, sourceId }
+  },
+})
+
+/**
+ * A5: Immediately invalidates cached shared public source rows AND owner
+ * folderless source excerpts when a live fetch observes `rightsStatus: 'prohibited'`.
+ * Short-circuits with ZERO DB reads when Phase G is disabled.
+ */
+export const invalidateSharedPublicSourceRights = internalMutation({
+  args: {
+    urls: v.array(v.string()),
+    tokenIdentifier: v.optional(v.string()),
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!HAS_PHASE_G_CAPABILITIES) {
+      return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
+    }
+    const now = resolveNowMs(args.nowMs)
+    const canonicalSharedUrls = new Set<string>()
+    const canonicalOwnerUrls = new Set<string>()
+    for (const rawUrl of args.urls.slice(0, 8)) {
+      const sharedUrl = canonicalizeSharedPublicSourceUrl(rawUrl)
+      if (sharedUrl) canonicalSharedUrls.add(sharedUrl)
+      const fullUrl = canonicalizeDiscoveryUrl(rawUrl)
+      if (fullUrl) {
+        canonicalOwnerUrls.add(fullUrl)
+        // Also derive query-stripped form for shared cache match even if input had query params.
+        try {
+          const parsed = new URL(fullUrl)
+          parsed.search = ''
+          parsed.hash = ''
+          const stripped = canonicalizeSharedPublicSourceUrl(parsed.toString())
+          if (stripped) canonicalSharedUrls.add(stripped)
+        }
+        catch {
+          // Ignore malformed URLs.
+        }
+      }
+    }
+
+    let invalidatedShared = 0
+    for (const url of canonicalSharedUrls) {
+      const existing = await ctx.db
+        .query('phaseGSharedPublicSources')
+        .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', url))
+        .unique()
+      if (existing) {
+        await ctx.db.delete(existing._id)
+        invalidatedShared++
+      }
+    }
+
+    let invalidatedOwnerSources = 0
+    if (args.tokenIdentifier) {
+      for (const url of new Set([...canonicalOwnerUrls, ...canonicalSharedUrls])) {
+        const ownerSources = await ctx.db
+          .query('phaseGFolderlessSources')
+          .withIndex('by_userId_and_canonicalUrl', q => q
+            .eq('userId', args.tokenIdentifier!)
+            .eq('canonicalUrl', url))
+          .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
+        for (const source of ownerSources) {
+          await ctx.db.patch(source._id, {
+            rightsStatus: 'prohibited',
+            verifiedExcerpt: '',
+            tier: 'T1',
+            promotedAt: undefined,
+            hasEntailmentVerifiedT0Block: false,
+            verifiedTeachingBlockId: undefined,
+            verifiedBlockAt: undefined,
+            revision: source.revision + 1,
+            updatedAt: now,
+          })
+          invalidatedOwnerSources++
+        }
+      }
+    }
+
+    return {
+      kind: 'invalidated' as const,
+      invalidatedShared,
+      invalidatedOwnerSources,
+    }
   },
 })
 
@@ -1613,18 +2054,14 @@ export const prepareDiscoveryContext = pilotInternalQuery({
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
+    // M1: Exact 5-key pinned-base disabled envelope (matching d57f7910) with 0 DB reads.
     if (!isLedgerEnabled() || !LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall) {
       return {
         enabled: false as const,
         admitted: false as const,
         reason: 'phase_g_disabled' as const,
-        derivedSearchQuery: '',
-        gapTerms: [] as string[],
-        coverageThreshold: 3,
         existingAcceptedCandidates: [] as DiscoveryCandidate[],
         existingAcceptedExcludeUrls: [] as string[],
-        acceptedSnapshotPins: [] as AcceptedSnapshotPin[],
-        sharedPublicCandidates: [] as DiscoveryCandidate[],
       }
     }
 
@@ -1649,6 +2086,10 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         args.tokenIdentifier,
       )
     }
+    else {
+      // A4: Consistent live owner-pilot scope guard across all folderless paths.
+      await assertOrdinaryOwnerScope(ctx, args.tokenIdentifier)
+    }
 
     if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
       throw new Error('Account deletion is in progress')
@@ -1666,6 +2107,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         reason: 'assessment_help_denied' as const,
         derivedSearchQuery: '',
         gapTerms: [] as string[],
+        gapSpecs: [] as ObjectiveGapSpec[],
         coverageThreshold: 3,
         existingAcceptedCandidates: [] as DiscoveryCandidate[],
         existingAcceptedExcludeUrls: [] as string[],
@@ -1702,6 +2144,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
 
     let derivedSearchQuery: string
     let gapTerms: string[]
+    let gapSpecs: ObjectiveGapSpec[] = []
     let coverageThreshold: number
     const existingAcceptedCandidates: DiscoveryCandidate[] = []
     const existingAcceptedExcludeUrls: string[] = []
@@ -1714,10 +2157,13 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         scope.folderlessVoidId,
         scope.expectedVoidRevision,
       )
+      // M8: Fail closed directly when learner-editable folderless title/focus fails
+      // the privacy screen (never lowercase and retry).
       const derived = derivePublicSearchQueryFromTopicParts([folderlessVoid.title, folderlessVoid.focus])
       derivedSearchQuery = derived.query
       gapTerms = derived.gapTerms
       coverageThreshold = 3
+      const currentIntentRevision = folderlessVoid.intentRevision ?? 1
 
       const folderlessSources = await ctx.db
         .query('phaseGFolderlessSources')
@@ -1727,14 +2173,17 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         .take(EXISTING_ACCEPTED_SCAN_LIMIT)
 
       for (const source of folderlessSources) {
-        if (source.tier !== 'T0') continue
-        const canonical = canonicalizeDiscoveryUrl(source.publicLocator)
+        if (source.tier !== 'T0' || source.rightsStatus === 'prohibited' || !source.verifiedExcerpt.trim()) continue
+        if (source.intentRevision !== undefined && source.intentRevision !== currentIntentRevision) continue
+        const canonical = canonicalizeDiscoveryUrl(source.canonicalUrl ?? source.publicLocator)
         if (!canonical) continue
         const candidate: DiscoveryCandidate = {
           id: `accepted:folderless:${String(source._id)}`,
+          ...(source.publicSourceId ? { publicSourceId: source.publicSourceId } : {}),
           title: source.title,
+          verifiedTitle: source.title,
           url: canonical,
-          publicLocator: canonical,
+          publicLocator: source.publicLocator,
           sourceKind: 'web',
           snippet: source.verifiedExcerpt,
           lane: 'existing_accepted',
@@ -1782,18 +2231,48 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         targetObjectives = [matched]
       }
       const gapObjectives = targetObjectives.filter(obj => obj.coverage !== 'strong')
+
+      // A6: When target objectives exist and ALL are already strongly covered,
+      // return coverageThreshold: 0 so discovery stops immediately with zero egress!
+      if (targetObjectives.length > 0 && gapObjectives.length === 0) {
+        return {
+          enabled: true as const,
+          admitted: true as const,
+          ...(ledgerUnavailableReason ? { ledgerUnavailableReason } : {}),
+          derivedSearchQuery: '',
+          gapTerms: [] as string[],
+          gapSpecs: [] as ObjectiveGapSpec[],
+          coverageThreshold: 0,
+          existingAcceptedCandidates: [] as DiscoveryCandidate[],
+          existingAcceptedExcludeUrls: [] as string[],
+          acceptedSnapshotPins: [] as AcceptedSnapshotPin[],
+          sharedPublicCandidates: [] as DiscoveryCandidate[],
+        }
+      }
+
       const activeObjectives = gapObjectives.length > 0 ? gapObjectives : targetObjectives
 
       const topicParts: Array<string | undefined> = activeObjectives.length > 0
         ? activeObjectives.slice(0, 3).flatMap(obj => [obj.title, obj.capability, obj.gapReason])
         : [learningVoid.title, revision.desiredOutcome]
 
+      // M8: Fail closed directly when objective or Void fallback fails privacy screening.
       const derived = derivePublicSearchQueryFromTopicParts(topicParts)
       derivedSearchQuery = derived.query
       gapTerms = derived.gapTerms
-      coverageThreshold = gapObjectives.length > 0
-        ? Math.max(1, Math.min(4, gapObjectives.length))
-        : 3
+
+      // A6: Track uncovered objective/version gap IDs so coverage is gap-specific.
+      if (gapObjectives.length > 0) {
+        gapSpecs = gapObjectives.slice(0, 8).map(obj => ({
+          gapId: `${String(obj._id)}:bp${revision.revision}:r${revision.recordRevision}`,
+          objectiveId: String(obj._id),
+          terms: extractObjectiveGapTerms([obj.title, obj.capability, obj.gapReason]),
+        }))
+        coverageThreshold = Math.max(1, Math.min(8, gapSpecs.length))
+      }
+      else {
+        coverageThreshold = 3
+      }
 
       // Load objective-to-source coverage links for the active gap objectives.
       const relevantSnapshotObjectives = new Map<string, string[]>()
@@ -1975,17 +2454,38 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       }
     }
 
-    // ADR-0011 shared public source cache (ONLY Budds' own verified permitted public fetches).
+    // ADR-0011 / A12: Shared public source cache lookup using search index BEFORE .take(...)
+    // so 32 unrelated cached rows can never hide a relevant cached source.
     const sharedPublicCandidates: DiscoveryCandidate[] = []
-    if (LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache && !ledgerUnavailableReason) {
-      const cachedRows = await ctx.db
+    if (LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache && !ledgerUnavailableReason && gapTerms.length > 0) {
+      const searchQueryText = gapTerms.slice(0, 12).join(' ')
+      const indexedRows = await ctx.db
         .query('phaseGSharedPublicSources')
-        .withIndex('by_expiresAt', q => q.gt('expiresAt', now))
+        .withSearchIndex('search_shared_public_sources', q => q
+          .search('searchText', searchQueryText)
+          .eq('rightsStatus', 'permitted'))
         .take(SHARED_SOURCE_SCAN_LIMIT)
+      // Fallback for legacy pre-A12 rows without searchText (only if search returned < SHARED_SOURCE_SCAN_LIMIT).
+      const cachedRows = [...indexedRows]
+      if (cachedRows.length < SHARED_SOURCE_SCAN_LIMIT) {
+        const seenSharedIds = new Set(cachedRows.map(row => String(row._id)))
+        const recentRows = await ctx.db
+          .query('phaseGSharedPublicSources')
+          .withIndex('by_expiresAt', q => q.gt('expiresAt', now))
+          .take(SHARED_SOURCE_SCAN_LIMIT - cachedRows.length)
+        for (const row of recentRows) {
+          if (!seenSharedIds.has(String(row._id))) {
+            seenSharedIds.add(String(row._id))
+            cachedRows.push(row)
+          }
+        }
+      }
       for (const row of cachedRows) {
+        if (row.expiresAt <= now) continue
         const candidate: DiscoveryCandidate = {
           id: `shared:${String(row._id)}`,
           title: row.title,
+          verifiedTitle: row.title,
           url: row.canonicalUrl,
           publicLocator: row.publicLocator,
           sourceKind: 'web',
@@ -2018,6 +2518,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       ...(ledgerUnavailableReason ? { ledgerUnavailableReason } : {}),
       derivedSearchQuery,
       gapTerms,
+      gapSpecs,
       coverageThreshold,
       existingAcceptedCandidates,
       existingAcceptedExcludeUrls,
@@ -2064,6 +2565,9 @@ export const verifyDiscoveryDeliveryAuthority = pilotInternalQuery({
         ],
         args.tokenIdentifier,
       )
+    }
+    else {
+      await assertOrdinaryOwnerScope(ctx, args.tokenIdentifier)
     }
     if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
       return { admitted: false as const, reason: 'account_deletion_active' as const }
@@ -2132,6 +2636,29 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
     idempotencyKey: v.string(),
     acceptedSnapshotPins: v.array(acceptedSnapshotPinValidator),
     deliverHelp: v.boolean(),
+    folderlessDelivery: v.optional(v.object({
+      stage: v.union(
+        v.literal('empty'),
+        v.literal('discovery'),
+        v.literal('lesson'),
+        v.literal('not-measurable'),
+        v.literal('recovery'),
+      ),
+      candidates: v.array(v.object({
+        canonicalUrl: v.string(),
+        publicLocator: v.string(),
+        title: v.string(),
+        attribution: v.string(),
+        publisher: v.optional(v.string()),
+        license: v.optional(v.string()),
+        licenseUrl: v.optional(v.string()),
+        rightsStatus: v.union(v.literal('permitted'), v.literal('unknown')),
+        rightsProvenance: v.optional(v.union(v.literal('link_license'), v.literal('html_license'), v.literal('none'))),
+        verifiedContentHash: v.string(),
+        verifiedContentType: v.union(v.literal('text/html'), v.literal('text/plain'), v.literal('application/pdf')),
+        verifiedExcerpt: v.string(),
+      })),
+    })),
     deadlineAt: v.optional(v.number()),
     nowMs: v.optional(v.number()),
   },
@@ -2158,12 +2685,17 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         args.tokenIdentifier,
       )
     }
+    else {
+      // A4: Enforce consistent live owner-pilot guard on atomic folderless delivery.
+      await assertOrdinaryOwnerScope(ctx, args.tokenIdentifier)
+    }
     if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
       return { admitted: false as const, reason: 'account_deletion_active' as const }
     }
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
       return { admitted: false as const, reason: 'learn_v2_access_denied' as const }
     }
+    let folderlessVoid: Doc<'phaseGFolderlessVoids'> | null = null
     try {
       if (scope.kind === 'blueprint') {
         await requireCurrentPhaseGBlueprint(
@@ -2176,7 +2708,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         )
       }
       else {
-        await requireCurrentFolderlessVoid(
+        folderlessVoid = await requireCurrentFolderlessVoid(
           ctx,
           args.tokenIdentifier,
           scope.folderlessVoidId,
@@ -2224,7 +2756,138 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       }
     }
 
-    return { admitted: true as const }
+    // A4 + A9 + A13: Atomically persist verified T1 folderless candidates inside
+    // the SAME delivery authority transaction, deduplicated by canonical URL +
+    // verified content hash, bound to intentRevision, with stable opaque `cand:...` IDs.
+    const persistedFolderlessSources: Array<{
+      canonicalUrl: string
+      publicSourceId: string
+      sourceId: Id<'phaseGFolderlessSources'>
+      revision: number
+    }> = []
+    let folderlessVoidRevision: number | undefined
+
+    if (scope.kind === 'folderless_first_lesson' && folderlessVoid && args.folderlessDelivery) {
+      const currentIntentRevision = folderlessVoid.intentRevision ?? 1
+      const existingSources = await ctx.db
+        .query('phaseGFolderlessSources')
+        .withIndex('by_userId_and_folderlessVoidId', q => q
+          .eq('userId', args.tokenIdentifier)
+          .eq('folderlessVoidId', folderlessVoid!._id))
+        .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
+
+      const existingByDedupKey = new Map<string, Doc<'phaseGFolderlessSources'>>()
+      const seenHashes = new Set<string>()
+      for (const row of existingSources) {
+        if (row.intentRevision !== undefined && row.intentRevision !== currentIntentRevision && row.tier !== 'T0') {
+          continue
+        }
+        const rowUrl = canonicalizeDiscoveryUrl(row.canonicalUrl ?? row.publicLocator)
+        const rowHash = row.verifiedContentHash.trim().toLowerCase()
+        if (rowUrl && rowHash) {
+          existingByDedupKey.set(`${rowUrl}|${rowHash}`, row)
+        }
+        if (rowHash) seenHashes.add(rowHash)
+      }
+
+      let recorded = 0
+      for (const candidate of args.folderlessDelivery.candidates) {
+        const canonical = canonicalizeDiscoveryUrl(candidate.canonicalUrl)
+        const publicLoc = canonicalizeDiscoveryUrl(candidate.publicLocator) ?? canonical
+        const contentHash = candidate.verifiedContentHash.trim()
+        const excerpt = candidate.verifiedExcerpt.trim()
+        if (!canonical || !publicLoc || !contentHash || !excerpt) continue
+
+        const dedupKey = `${canonical}|${contentHash.toLowerCase()}`
+        const existingMatch = existingByDedupKey.get(dedupKey)
+        if (existingMatch) {
+          const publicSourceId = existingMatch.publicSourceId ?? await computeOpaquePublicSourceId(canonical, contentHash)
+          if (!existingMatch.publicSourceId) {
+            await ctx.db.patch(existingMatch._id, { publicSourceId, updatedAt: now })
+          }
+          persistedFolderlessSources.push({
+            canonicalUrl: canonical,
+            publicSourceId,
+            sourceId: existingMatch._id,
+            revision: existingMatch.revision,
+          })
+          continue
+        }
+        if (existingSources.length + recorded >= MAX_FOLDERLESS_SOURCES_PER_VOID) break
+        if (seenHashes.has(contentHash.toLowerCase())) continue
+
+        const publicSourceId = await computeOpaquePublicSourceId(canonical, contentHash)
+        const displayHost = new URL(canonical).hostname
+        const sourceId = await ctx.db.insert('phaseGFolderlessSources', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: args.tokenIdentifier,
+          folderlessVoidId: folderlessVoid._id,
+          sourceKey: publicSourceId,
+          publicSourceId,
+          canonicalUrl: canonical,
+          intentRevision: currentIntentRevision,
+          tier: 'T1',
+          originalTier: 'T1',
+          title: candidate.title.trim().slice(0, 300) || displayHost,
+          displayHost,
+          publicLocator: publicLoc,
+          attribution: candidate.attribution.trim().slice(0, 240) || displayHost,
+          ...(candidate.publisher?.trim() ? { publisher: candidate.publisher.trim().slice(0, 160) } : {}),
+          ...(candidate.license?.trim() ? { license: candidate.license.trim().slice(0, 80) } : {}),
+          ...(candidate.licenseUrl && canonicalizeDiscoveryUrl(candidate.licenseUrl)
+            ? { licenseUrl: canonicalizeDiscoveryUrl(candidate.licenseUrl)! }
+            : {}),
+          rightsStatus: candidate.rightsStatus,
+          ...(candidate.rightsProvenance ? { rightsProvenance: candidate.rightsProvenance } : {}),
+          verifiedContentHash: contentHash.slice(0, 128),
+          verifiedContentType: candidate.verifiedContentType,
+          verifiedExcerpt: excerpt.slice(0, 2_000),
+          hasEntailmentVerifiedT0Block: false,
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        })
+        seenHashes.add(contentHash.toLowerCase())
+        recorded++
+        persistedFolderlessSources.push({
+          canonicalUrl: canonical,
+          publicSourceId,
+          sourceId,
+          revision: 1,
+        })
+      }
+
+      if (recorded > 0) {
+        const ownerRow = await ctx.db
+          .query('users')
+          .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', args.tokenIdentifier))
+          .unique()
+        if (ownerRow && ownerRow.hasPhaseGFolderlessRecords !== true) {
+          await ctx.db.patch(ownerRow._id, { hasPhaseGFolderlessRecords: true })
+        }
+      }
+
+      folderlessVoidRevision = folderlessVoid.revision
+      if (
+        recorded > 0
+        || folderlessVoid.stage !== args.folderlessDelivery.stage
+        || folderlessVoid.lastDiscoveryIntentRevision !== currentIntentRevision
+      ) {
+        folderlessVoidRevision = folderlessVoid.revision + 1
+        await ctx.db.patch(folderlessVoid._id, {
+          stage: args.folderlessDelivery.stage,
+          lastDiscoveryIntentRevision: currentIntentRevision,
+          revision: folderlessVoidRevision,
+          updatedAt: now,
+        })
+      }
+    }
+
+    return {
+      admitted: true as const,
+      ...(folderlessVoidRevision !== undefined ? { folderlessVoidRevision } : {}),
+      ...(persistedFolderlessSources.length > 0 ? { persistedFolderlessSources } : {}),
+    }
   },
 })
 
@@ -2248,9 +2911,16 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
     provider: phaseGProviderValidator,
     providerAccountKey: v.optional(v.string()),
     providerProfileVersion: v.optional(v.string()),
+    // M1: Retained optional legacy base args for exact off-mode wire compatibility.
+    providerWindowKey: v.optional(v.string()),
+    providerWindowStartsAt: v.optional(v.number()),
+    providerWindowEndsAt: v.optional(v.number()),
+    providerMaxRequests: v.optional(v.number()),
+    providerMaxSpendMicroUsd: v.optional(v.number()),
     idempotencyKeyHash: v.string(),
     requestFingerprint: v.string(),
-    queryFingerprint: v.string(),
+    queryFingerprint: v.optional(v.string()),
+    queryDigest: v.optional(v.string()),
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
@@ -2280,10 +2950,22 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
         args.tokenIdentifier,
       )
     }
+    else {
+      // A4: Consistent live owner-pilot guard on folderless reservations.
+      await assertOrdinaryOwnerScope(ctx, args.tokenIdentifier)
+    }
 
     assertHash(args.idempotencyKeyHash, 'idempotency key hash')
     assertHash(args.requestFingerprint, 'request fingerprint')
-    assertKeyedQueryFingerprint(args.queryFingerprint)
+    if (args.queryFingerprint !== undefined) {
+      assertKeyedQueryFingerprint(args.queryFingerprint)
+    }
+    else if (args.queryDigest !== undefined) {
+      assertHash(args.queryDigest, 'query digest')
+    }
+    else {
+      throw new Error('Invalid keyed query fingerprint')
+    }
     if (args.discoveryRunKey !== undefined) {
       assertHash(args.discoveryRunKey, 'discovery run key')
     }
@@ -2392,6 +3074,14 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
     }
 
     const maxChargeMicroUsd = profile.maxChargeMicroUsdPerRequest
+    // M5: Reject any paid Exa profile below adapter worst-case at reserve time too.
+    if (args.provider === 'web_exa_lite' && maxChargeMicroUsd < EXA_QUALIFIED_WORST_CASE_MICRO_USD) {
+      await incrementLaneCounter(ctx, productMonthKey, args.provider, { deniedCount: 1 }, now)
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('provider_profile_underfunded'),
+      }
+    }
 
     // #482 Item 4 & 5: global kill switch and provider anomaly review circuits
     // persist across UTC month rollovers until explicitly cleared by an operator.
@@ -2405,6 +3095,22 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
       return {
         kind: 'denied' as const,
         ...t2FallbackEnvelope('provider_review_required'),
+      }
+    }
+
+    // A1: Account-scoped cooldown & status checks survive window transitions.
+    const accountState = await getProviderAccountState(ctx, args.provider, profile.providerAccountKey)
+    if (accountState && accountState.status !== 'active') {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('provider_review_required'),
+      }
+    }
+    if (accountState?.cooldownUntil !== undefined && now < accountState.cooldownUntil) {
+      await incrementLaneCounter(ctx, productMonthKey, args.provider, { deniedCount: 1 }, now)
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('provider_cooldown_active'),
       }
     }
 
@@ -2574,6 +3280,9 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
           providerAccountKey: profile.providerAccountKey,
           exposureMicroUsd: projectedMonthExposure,
           ceilingMicroUsd: effectiveMonthlyCeiling,
+          earlyAlertThresholdRatio: budgetPeriod.earlyAlertThresholdRatio,
+          nearCapAlertThresholdRatio: budgetPeriod.nearCapAlertThresholdRatio,
+          alertRecipients: budgetPeriod.alertRecipients,
           now,
         })
         await incrementLaneCounter(ctx, productMonthKey, args.provider, { deniedCount: 1 }, now)
@@ -2588,6 +3297,9 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
         providerAccountKey: profile.providerAccountKey,
         exposureMicroUsd: projectedMonthExposure,
         ceilingMicroUsd: effectiveMonthlyCeiling,
+        earlyAlertThresholdRatio: budgetPeriod.earlyAlertThresholdRatio,
+        nearCapAlertThresholdRatio: budgetPeriod.nearCapAlertThresholdRatio,
+        alertRecipients: budgetPeriod.alertRecipients,
         now,
       })
     }
@@ -2602,13 +3314,17 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
     await ctx.db.patch(providerWindow._id, {
       reservedRequests: providerWindow.reservedRequests + 1,
       reservedMicroUsd: providerWindow.reservedMicroUsd + maxChargeMicroUsd,
-      ...(profile.profileId ? { profileId: profile.profileId } : {}),
+      profileId: profile.profileId,
       profileVersion: profile.profileVersion,
       costHeadroomMicroUsd: profile.costHeadroomMicroUsd,
       revision: providerWindow.revision + 1,
       updatedAt: now,
     })
 
+    const initialPlausibleMonths = computePlausibleChargeMonthKeys({
+      productMonthKey,
+      providerWindowEndsAt: providerWindow.windowEndsAt,
+    })
     const permitToken = crypto.randomUUID()
     const permitNonceHash = await sha256(permitToken)
     const reservationId = await ctx.db.insert('phaseGSearchReservations', {
@@ -2632,13 +3348,18 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
       lane: args.provider,
       provider: args.provider,
       providerAccountKey: profile.providerAccountKey,
-      ...(profile.profileId ? { providerProfileId: profile.profileId } : {}),
+      providerProfileId: profile.profileId,
       providerProfileVersion: profile.profileVersion,
+      providerProfileRevision: profile.profileRevision,
+      providerCredentialRef: profile.credentialRef,
+      providerEndpointOrigin: profile.endpointOrigin,
       budgetPeriodId: budgetPeriod._id,
       providerWindowId: providerWindow._id,
       productMonthKey,
       providerWindowKey: profile.providerWindowKey,
       providerWindowEndsAt: providerWindow.windowEndsAt,
+      plausibleChargeMonthKeys: initialPlausibleMonths.plausibleChargeMonthKeys,
+      rolloverCarryoverUntilMonthKey: initialPlausibleMonths.rolloverCarryoverUntilMonthKey,
       maxChargeMicroUsd,
       heldMicroUsd: maxChargeMicroUsd,
       settledMicroUsd: 0,
@@ -2650,8 +3371,13 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
       permitNonceHash,
       idempotencyKeyHash: args.idempotencyKeyHash,
       requestFingerprint: args.requestFingerprint,
-      queryFingerprint: args.queryFingerprint,
-      queryFingerprintExpiresAt: now + PHASE_G_QUERY_FINGERPRINT_TTL_MS,
+      ...(args.queryDigest ? { queryDigest: args.queryDigest } : {}),
+      ...(args.queryFingerprint
+        ? {
+            queryFingerprint: args.queryFingerprint,
+            queryFingerprintExpiresAt: now + PHASE_G_QUERY_FINGERPRINT_TTL_MS,
+          }
+        : {}),
       revision: 1,
       createdAt: now,
       updatedAt: now,
@@ -2678,6 +3404,9 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
       providerAccountKey: profile.providerAccountKey,
       providerWindowKey: profile.providerWindowKey,
       providerProfileVersion: profile.profileVersion,
+      providerProfileRevision: profile.profileRevision,
+      providerCredentialRef: profile.credentialRef,
+      providerEndpointOrigin: profile.endpointOrigin,
       verifiedNoChargeHttpStatuses: profile.verifiedNoChargeHttpStatuses,
       requireDispatchLease: profile.requireDispatchLease,
       maxChargeMicroUsd,
@@ -2785,6 +3514,8 @@ export const markPermitDispatched = pilotInternalMutation({
 
     const scopeKind = reservation.teachingScopeKind ?? 'blueprint'
     if (scopeKind === 'folderless_first_lesson') {
+      // A4: Enforce consistent live owner-pilot guard right before dispatch.
+      await assertOrdinaryOwnerScope(ctx, args.tokenIdentifier)
       if (!reservation.folderlessVoidId || reservation.expectedVoidRevision === undefined) {
         return await releaseBeforeDispatch('scope_changed_before_dispatch')
       }
@@ -2873,60 +3604,41 @@ export const markPermitDispatched = pilotInternalMutation({
       }
     }
 
-    // #830 Req 2: Re-verify the pinned approved provider profile is still active at dispatch.
-    let profile: ResolvedProviderProfile
-    if (reservation.providerProfileId) {
-      const storedProfile = await ctx.db.get(reservation.providerProfileId)
-      if (
-        !storedProfile
-        || storedProfile.approvalStatus !== 'approved'
-        || !storedProfile.enabled
-        || isProfileCorrupt(storedProfile)
-        || now < storedProfile.windowStartsAt
-        || now >= storedProfile.windowEndsAt
-      ) {
-        return await releaseBeforeDispatch('provider_profile_revoked', true)
-      }
-      const rate = effectiveRateCap(storedProfile.provider, storedProfile.rateLimitRequests, storedProfile.rateLimitWindowMs)
-      profile = {
-        profileId: storedProfile._id,
-        provider: storedProfile.provider,
-        providerAccountKey: storedProfile.providerAccountKey,
-        profileVersion: storedProfile.profileVersion,
-        billingMode: storedProfile.billingMode,
-        windowStartsAt: storedProfile.windowStartsAt,
-        windowEndsAt: storedProfile.windowEndsAt,
-        providerWindowKey: storedProfile.providerWindowKey,
-        maxRequestsPerWindow: storedProfile.maxRequestsPerWindow,
-        maxSpendMicroUsdPerWindow: storedProfile.maxSpendMicroUsdPerWindow,
-        maxChargeMicroUsdPerRequest: storedProfile.maxChargeMicroUsdPerRequest,
-        costHeadroomMicroUsd: storedProfile.costHeadroomMicroUsd,
-        maxConcurrentDispatches: effectiveConcurrencyCap(storedProfile.provider, storedProfile.maxConcurrentDispatches),
-        rateLimitRequests: rate.requests,
-        rateLimitWindowMs: rate.windowMs,
-        requireDispatchLease: storedProfile.provider === 'web_exa_lite' ? true : storedProfile.requireDispatchLease,
-        verifiedNoChargeHttpStatuses: [...(storedProfile.verifiedNoChargeHttpStatuses ?? [])],
-      }
+    // #830 Req 2 & M9: Re-verify the EXACT pinned approved provider profile revision,
+    // account, credentialRef, endpointOrigin, and price are still active at dispatch.
+    if (!reservation.providerProfileId) {
+      return await releaseBeforeDispatch('provider_profile_unapproved', true)
     }
-    else {
-      const resolved = await resolveApprovedProviderProfile(ctx, {
-        provider: reservation.provider,
-        providerAccountKey: reservation.provider === 'publisher_safe_fetch' ? undefined : reservation.providerAccountKey,
-        profileVersion: reservation.provider === 'publisher_safe_fetch' ? undefined : reservation.providerProfileVersion,
-        now,
-        productMonthKey: reservation.productMonthKey,
-      })
-      if (!resolved.ok) {
-        return await releaseBeforeDispatch(resolved.reason, true)
-      }
-      profile = resolved.profile
+    const storedProfile = await ctx.db.get(reservation.providerProfileId)
+    if (
+      !storedProfile
+      || storedProfile.approvalStatus !== 'approved'
+      || !storedProfile.enabled
+      || isProfileCorrupt(storedProfile)
+      || now < storedProfile.windowStartsAt
+      || now >= storedProfile.windowEndsAt
+      || storedProfile.provider !== reservation.provider
+      || storedProfile.providerAccountKey !== reservation.providerAccountKey
+      || (reservation.providerProfileVersion !== undefined && storedProfile.profileVersion !== reservation.providerProfileVersion)
+      || (reservation.providerProfileRevision !== undefined && storedProfile.revision !== reservation.providerProfileRevision)
+      || storedProfile.maxChargeMicroUsdPerRequest !== reservation.maxChargeMicroUsd
+    ) {
+      return await releaseBeforeDispatch('provider_profile_revoked', true)
+    }
+    const profile = toResolvedProviderProfile(storedProfile)
+    if (
+      (reservation.providerCredentialRef !== undefined && profile.credentialRef !== reservation.providerCredentialRef)
+      || (reservation.providerEndpointOrigin !== undefined && profile.endpointOrigin !== reservation.providerEndpointOrigin)
+    ) {
+      return await releaseBeforeDispatch('provider_profile_revoked', true)
     }
 
-    const [budgetPeriod, providerWindow, killSwitched, providerReviewRequired] = await Promise.all([
+    const [budgetPeriod, providerWindow, killSwitched, providerReviewRequired, accountState] = await Promise.all([
       ctx.db.get(reservation.budgetPeriodId),
       ctx.db.get(reservation.providerWindowId),
       hasActiveKillSwitch(ctx),
       hasProviderReviewRequiredWindow(ctx, reservation.provider),
+      getOrCreateProviderAccountState(ctx, reservation.provider, reservation.providerAccountKey, now),
     ])
     if (
       !budgetPeriod
@@ -2939,7 +3651,7 @@ export const markPermitDispatched = pilotInternalMutation({
         ...t2FallbackEnvelope('ledger_integrity_error'),
       }
     }
-    if (killSwitched || providerReviewRequired) {
+    if (killSwitched || providerReviewRequired || accountState.status !== 'active') {
       const reason = killSwitched ? 'kill_switch_active' : 'provider_review_required'
       return await releaseBeforeDispatch(reason, true)
     }
@@ -2980,7 +3692,10 @@ export const markPermitDispatched = pilotInternalMutation({
             : 'provider_window_paused'
       return await releaseBeforeDispatch(reason, true)
     }
-    if (providerWindow.cooldownUntil !== undefined && now < providerWindow.cooldownUntil) {
+    if (
+      (accountState.cooldownUntil !== undefined && now < accountState.cooldownUntil)
+      || (providerWindow.cooldownUntil !== undefined && now < providerWindow.cooldownUntil)
+    ) {
       return await releaseBeforeDispatch('provider_cooldown_active', true)
     }
 
@@ -3007,52 +3722,68 @@ export const markPermitDispatched = pilotInternalMutation({
       }
     }
 
-    // #830 Req 2: Exclusive dispatch lease serialization for paid Exa Lite.
+    // A1: Account-scoped exclusive dispatch lease serialization (survives window transitions).
     if (
       profile.requireDispatchLease
-      && providerWindow.activeDispatchReservationId
-      && providerWindow.activeDispatchReservationId !== String(reservation._id)
-      && (providerWindow.activeDispatchLeaseExpiresAt ?? 0) > now
+      && accountState.activeDispatchReservationId
+      && accountState.activeDispatchReservationId !== String(reservation._id)
+      && (accountState.activeDispatchLeaseExpiresAt ?? 0) > now
     ) {
       return await releaseBeforeDispatch('dispatch_lease_busy', true)
     }
 
-    // #830 Req 2: Per-provider short-window concurrency & rate limit enforcement.
-    const inFlightRows = await ctx.db
-      .query('phaseGSearchReservations')
-      .withIndex('by_providerWindowId_and_status', q => q
-        .eq('providerWindowId', providerWindow._id)
-        .eq('status', 'dispatched'))
+    // A1: Indexed live concurrency leases scoped to (provider, providerAccountKey) with
+    // expiresAt > now so expired rows never hide active leases and window changes never drop them.
+    const liveLeases = await ctx.db
+      .query('phaseGProviderDispatchLeases')
+      .withIndex('by_provider_and_providerAccountKey_and_expiresAt', q => q
+        .eq('provider', reservation.provider)
+        .eq('providerAccountKey', reservation.providerAccountKey)
+        .gt('expiresAt', now))
       .take(profile.maxConcurrentDispatches + 1)
-    const activeConcurrentCount = inFlightRows.filter(row =>
-      row._id !== reservation._id && ((row.dispatchedAt ?? row.createdAt) + PHASE_G_DISPATCH_LEASE_MS) > now).length
+    const activeConcurrentCount = liveLeases.filter(lease => lease.reservationId !== String(reservation._id)).length
     if (activeConcurrentCount >= profile.maxConcurrentDispatches) {
       await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.provider, { deniedCount: 1 }, now)
       return await releaseBeforeDispatch('provider_concurrency_limit_reached', true)
     }
 
-    const recentRateEvents = await ctx.db
-      .query('phaseGSearchRateEvents')
-      .withIndex('by_provider_and_providerAccountKey_and_dispatchedAt', q => q
-        .eq('provider', reservation.provider)
-        .eq('providerAccountKey', reservation.providerAccountKey)
-        .gte('dispatchedAt', now - profile.rateLimitWindowMs))
-      .take(profile.rateLimitRequests)
-    if (recentRateEvents.length >= profile.rateLimitRequests) {
-      await emitDeduplicatedAlert(ctx, {
-        dedupeKey: `${reservation.productMonthKey}:rate_limit:${reservation.provider}:${reservation.providerAccountKey}`,
-        productMonthKey: reservation.productMonthKey,
-        provider: reservation.provider,
-        providerAccountKey: reservation.providerAccountKey,
-        severity: 'anomaly',
-        alertCode: 'provider_rate_limited',
-        now,
-      })
-      await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.provider, { deniedCount: 1 }, now)
-      return await releaseBeforeDispatch('provider_rate_limited', true)
+    // A1: Enforce BOTH profile rate limit AND fixed native short-window caps
+    // (e.g. Crossref <= 3 req/sec rolling ceiling even when profile uses a 60s window).
+    const rateChecks: Array<{ windowMs: number, maxRequests: number }> = [
+      { windowMs: profile.rateLimitWindowMs, maxRequests: profile.rateLimitRequests },
+    ]
+    if (reservation.provider === 'open_database_crossref') {
+      rateChecks.push({ windowMs: 1_000, maxRequests: PHASE_G_CROSSREF_MAX_RPS })
+    }
+    else if (reservation.provider === 'open_database_wikimedia') {
+      rateChecks.push({ windowMs: 60_000, maxRequests: PHASE_G_WIKIMEDIA_MAX_RPM })
     }
 
-    // Record short-window rate event + acquire dispatch lease / active count.
+    for (const check of rateChecks) {
+      const recentRateEvents = await ctx.db
+        .query('phaseGSearchRateEvents')
+        .withIndex('by_provider_and_providerAccountKey_and_dispatchedAt', q => q
+          .eq('provider', reservation.provider)
+          .eq('providerAccountKey', reservation.providerAccountKey)
+          .gte('dispatchedAt', now - check.windowMs))
+        .take(check.maxRequests)
+      if (recentRateEvents.length >= check.maxRequests) {
+        await emitDeduplicatedAlert(ctx, {
+          dedupeKey: `${reservation.productMonthKey}:rate_limit:${reservation.provider}:${reservation.providerAccountKey}`,
+          productMonthKey: reservation.productMonthKey,
+          provider: reservation.provider,
+          providerAccountKey: reservation.providerAccountKey,
+          severity: 'anomaly',
+          alertCode: 'provider_rate_limited',
+          recipients: budgetPeriod.alertRecipients,
+          now,
+        })
+        await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.provider, { deniedCount: 1 }, now)
+        return await releaseBeforeDispatch('provider_rate_limited', true)
+      }
+    }
+
+    // Record short-window rate event + account-scoped live lease.
     await ctx.db.insert('phaseGSearchRateEvents', {
       storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
       provider: reservation.provider,
@@ -3060,6 +3791,26 @@ export const markPermitDispatched = pilotInternalMutation({
       reservationId: String(reservation._id),
       dispatchedAt: now,
       expiresAt: now + Math.max(profile.rateLimitWindowMs, 60_000),
+    })
+
+    await ctx.db.insert('phaseGProviderDispatchLeases', {
+      storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+      provider: reservation.provider,
+      providerAccountKey: reservation.providerAccountKey,
+      reservationId: String(reservation._id),
+      acquiredAt: now,
+      expiresAt: now + PHASE_G_DISPATCH_LEASE_MS,
+    })
+
+    await ctx.db.patch(accountState._id, {
+      ...(profile.requireDispatchLease
+        ? {
+            activeDispatchReservationId: String(reservation._id),
+            activeDispatchLeaseExpiresAt: now + PHASE_G_DISPATCH_LEASE_MS,
+          }
+        : {}),
+      revision: accountState.revision + 1,
+      updatedAt: now,
     })
 
     await ctx.db.patch(providerWindow._id, {
@@ -3074,10 +3825,20 @@ export const markPermitDispatched = pilotInternalMutation({
       updatedAt: now,
     })
 
+    // M6: Persist plausibleChargeMonthKeys at dispatch (independent of providerWindowEndsAt).
+    const dispatchPlausibleMonths = computePlausibleChargeMonthKeys({
+      productMonthKey: reservation.productMonthKey,
+      providerWindowEndsAt: reservation.providerWindowEndsAt,
+      dispatchedAt: now,
+      existing: reservation.plausibleChargeMonthKeys,
+    })
+
     await ctx.db.patch(reservation._id, {
       status: 'dispatched',
       dispatchState: 'dispatched',
       reconciliationRequired: reservation.maxChargeMicroUsd > 0,
+      plausibleChargeMonthKeys: dispatchPlausibleMonths.plausibleChargeMonthKeys,
+      rolloverCarryoverUntilMonthKey: dispatchPlausibleMonths.rolloverCarryoverUntilMonthKey,
       permitUsedAt: now,
       dispatchedAt: now,
       updatedAt: now,
@@ -3090,6 +3851,12 @@ export const markPermitDispatched = pilotInternalMutation({
       revision: reservation.revision + 1,
       dispatchedAt: now,
       heldMicroUsd: reservation.heldMicroUsd,
+      maxChargeMicroUsd: reservation.maxChargeMicroUsd,
+      providerAccountKey: profile.providerAccountKey,
+      providerProfileVersion: profile.profileVersion,
+      providerProfileRevision: profile.profileRevision,
+      providerCredentialRef: profile.credentialRef,
+      providerEndpointOrigin: profile.endpointOrigin,
       verifiedNoChargeHttpStatuses: profile.verifiedNoChargeHttpStatuses,
     }
   },
@@ -3154,16 +3921,28 @@ export const settleReservation = pilotInternalMutation({
     }
 
     const settlementKeyHash = await sha256(`settle:${args.settlementIdempotencyKey}`)
-    const outcomeDigest = await sha256(JSON.stringify({
+    // M2: Versioned settlement receipt digest; recognize exact pinned-base (v1)
+    // legacy replays cleanly during rollback while storing v2 for all new receipts.
+    const legacyOutcomeDigest = await sha256(JSON.stringify({
+      outcome: args.outcome,
+      actualChargeMicroUsd: args.actualChargeMicroUsd ?? null,
+      outcomeCode: args.outcomeCode ?? null,
+    }))
+    const v2OutcomeDigest = await sha256(JSON.stringify({
+      v: 2,
       outcome: args.outcome,
       actualChargeMicroUsd: args.actualChargeMicroUsd ?? null,
       estimatedChargeMicroUsd: args.estimatedChargeMicroUsd ?? null,
       outcomeCode: args.outcomeCode ?? null,
     }))
 
-    // Exact idempotency replay check.
+    // Exact idempotency replay check (v2 or pinned-base v1 rollback replay).
     if (reservation.settlementIdempotencyKeyHash === settlementKeyHash) {
-      if (reservation.settlementOutcomeDigest !== outcomeDigest) {
+      const matchesReplay = reservation.settlementReceiptVersion === 2
+        ? reservation.settlementOutcomeDigest === v2OutcomeDigest
+        : (args.estimatedChargeMicroUsd === undefined && reservation.settlementOutcomeDigest === legacyOutcomeDigest)
+          || reservation.settlementOutcomeDigest === v2OutcomeDigest
+      if (!matchesReplay) {
         throw new Error('Settlement idempotency key was used for a different outcome')
       }
       return {
@@ -3204,13 +3983,20 @@ export const settleReservation = pilotInternalMutation({
     ])
     if (!budgetPeriod || !providerWindow) throw new Error('Phase G ledger unavailable')
 
-    const clampedRetryAfterMs = typeof args.retryAfterMs === 'number' && Number.isFinite(args.retryAfterMs) && args.retryAfterMs > 0
-      ? Math.min(3_600_000, Math.max(1_000, Math.floor(args.retryAfterMs)))
+    // A1: Release account-scoped live concurrency & exclusive dispatch lease.
+    await releaseAccountDispatchLease(ctx, reservation, now)
+
+    // A1: Honor FULL Retry-After duration on account scope (survives window rollover)
+    // AND pause lane for operator review if Retry-After exceeds safety ceiling (1h).
+    const fullRetryAfterMs = typeof args.retryAfterMs === 'number' && Number.isFinite(args.retryAfterMs) && args.retryAfterMs > 0
+      ? Math.max(1_000, Math.floor(args.retryAfterMs))
       : undefined
-    const cooldownPatch = clampedRetryAfterMs !== undefined
+    const exceedsCooldownSafetyCeiling = fullRetryAfterMs !== undefined && fullRetryAfterMs > PHASE_G_COOLDOWN_REVIEW_CEILING_MS
+    const cooldownPatch = fullRetryAfterMs !== undefined
       ? {
-          cooldownUntil: Math.max(providerWindow.cooldownUntil ?? 0, now + clampedRetryAfterMs),
+          cooldownUntil: Math.max(providerWindow.cooldownUntil ?? 0, now + fullRetryAfterMs),
           cooldownReason: args.outcomeCode ?? 'provider_rate_limited',
+          ...(exceedsCooldownSafetyCeiling ? { status: 'review_required' as const } : {}),
         }
       : {}
     const releaseDispatchLeasePatch = {
@@ -3222,17 +4008,35 @@ export const settleReservation = pilotInternalMutation({
         : {}),
     }
 
-    if (clampedRetryAfterMs !== undefined) {
+    if (fullRetryAfterMs !== undefined) {
+      const accountState = await getOrCreateProviderAccountState(ctx, reservation.provider, reservation.providerAccountKey, now)
+      await ctx.db.patch(accountState._id, {
+        cooldownUntil: Math.max(accountState.cooldownUntil ?? 0, now + fullRetryAfterMs),
+        cooldownReason: args.outcomeCode ?? 'provider_rate_limited',
+        ...(exceedsCooldownSafetyCeiling ? { status: 'review_required' as const } : {}),
+        revision: accountState.revision + 1,
+        updatedAt: now,
+      })
       await emitDeduplicatedAlert(ctx, {
-        dedupeKey: `${reservation.productMonthKey}:cooldown:${reservation.provider}:${reservation.providerAccountKey}`,
+        dedupeKey: `${reservation.productMonthKey}:cooldown:${reservation.provider}:${reservation.providerAccountKey}${exceedsCooldownSafetyCeiling ? ':review' : ''}`,
         productMonthKey: reservation.productMonthKey,
         provider: reservation.provider,
         providerAccountKey: reservation.providerAccountKey,
         severity: 'anomaly',
-        alertCode: 'provider_cooldown_triggered',
+        alertCode: exceedsCooldownSafetyCeiling ? 'provider_cooldown_review_required' : 'provider_cooldown_triggered',
+        recipients: budgetPeriod.alertRecipients,
         now,
       })
     }
+
+    // M6: Compute plausibleChargeMonthKeys across dispatch/settlement & UTC boundary.
+    const settlementPlausibleMonths = computePlausibleChargeMonthKeys({
+      productMonthKey: reservation.productMonthKey,
+      providerWindowEndsAt: reservation.providerWindowEndsAt,
+      dispatchedAt: reservation.dispatchedAt ?? now,
+      settledAt: now,
+      existing: reservation.plausibleChargeMonthKeys,
+    })
 
     // Handle ambiguous_timeout / malformed_reply:
     // - Paid lanes (maxChargeMicroUsd > 0): retain FULL heldMicroUsd until reconciled
@@ -3264,8 +4068,11 @@ export const settleReservation = pilotInternalMutation({
           reconciliationRequired: false,
           billingAttributionStatus: 'not_applicable',
           rolloverCarryoverMicroUsd: 0,
+          plausibleChargeMonthKeys: settlementPlausibleMonths.plausibleChargeMonthKeys,
+          rolloverCarryoverUntilMonthKey: settlementPlausibleMonths.rolloverCarryoverUntilMonthKey,
           settlementIdempotencyKeyHash: settlementKeyHash,
-          settlementOutcomeDigest: outcomeDigest,
+          settlementOutcomeDigest: v2OutcomeDigest,
+          settlementReceiptVersion: 2,
           outcomeCode: code,
           settledAt: now,
           updatedAt: now,
@@ -3298,6 +4105,14 @@ export const settleReservation = pilotInternalMutation({
         revision: providerWindow.revision + 1,
         updatedAt: now,
       })
+      if (code === 'provider_charge_exceeded') {
+        const accountState = await getOrCreateProviderAccountState(ctx, reservation.provider, reservation.providerAccountKey, now)
+        await ctx.db.patch(accountState._id, {
+          status: 'review_required',
+          revision: accountState.revision + 1,
+          updatedAt: now,
+        })
+      }
       await emitDeduplicatedAlert(ctx, {
         dedupeKey: `${reservation.productMonthKey}:anomaly:${reservation.provider}:${code}`,
         productMonthKey: reservation.productMonthKey,
@@ -3307,6 +4122,7 @@ export const settleReservation = pilotInternalMutation({
         alertCode: code,
         exposureMicroUsd: budgetPeriod.reservedMicroUsd + budgetPeriod.consumedMicroUsd,
         ceilingMicroUsd: budgetPeriod.ceilingMicroUsd,
+        recipients: budgetPeriod.alertRecipients,
         now,
       })
       await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, { errorCount: 1 }, now)
@@ -3321,8 +4137,11 @@ export const settleReservation = pilotInternalMutation({
         dispatchedAt: reservation.dispatchedAt ?? now,
         reconciliationRequired: true,
         heldMicroUsd: reservation.maxChargeMicroUsd,
+        plausibleChargeMonthKeys: settlementPlausibleMonths.plausibleChargeMonthKeys,
+        rolloverCarryoverUntilMonthKey: settlementPlausibleMonths.rolloverCarryoverUntilMonthKey,
         settlementIdempotencyKeyHash: settlementKeyHash,
-        settlementOutcomeDigest: outcomeDigest,
+        settlementOutcomeDigest: v2OutcomeDigest,
+        settlementReceiptVersion: 2,
         outcomeCode: code,
         updatedAt: now,
         revision: reservation.revision + 1,
@@ -3373,8 +4192,11 @@ export const settleReservation = pilotInternalMutation({
         reconciliationRequired: false,
         billingAttributionStatus: 'not_applicable',
         rolloverCarryoverMicroUsd: 0,
+        plausibleChargeMonthKeys: settlementPlausibleMonths.plausibleChargeMonthKeys,
+        rolloverCarryoverUntilMonthKey: settlementPlausibleMonths.rolloverCarryoverUntilMonthKey,
         settlementIdempotencyKeyHash: settlementKeyHash,
-        settlementOutcomeDigest: outcomeDigest,
+        settlementOutcomeDigest: v2OutcomeDigest,
+        settlementReceiptVersion: 2,
         outcomeCode: args.outcomeCode ?? 'definitive_no_charge',
         settledAt: now,
         updatedAt: now,
@@ -3394,12 +4216,10 @@ export const settleReservation = pilotInternalMutation({
     }
 
     // Outcome === 'charged' (includes $0 successful open-database calls with maxChargeMicroUsd = 0).
-    // #482 Item 3 & #830 Req 1: For paid lanes (Exa Lite), response `costDollars` is an
-    // estimate only; conservatively debit the full `maxChargeMicroUsd` AND if the
-    // provider accounting window or settlement timestamp spans a UTC month rollover,
-    // keep the settlement distinguishable (`estimated_pending_rollover_reconciliation`)
-    // with full `rolloverCarryoverMicroUsd` until verified billing attribution confirms
-    // the charged month.
+    // #482 Item 3 & M6: Conservatively debit the full `maxChargeMicroUsd` AND if
+    // dispatch/settlement spans or approaches a UTC month boundary (independent of
+    // providerWindowEndsAt!), mark `estimated_pending_rollover_reconciliation` with
+    // explicit `plausibleChargeMonthKeys` so carryover exposure never disappears!
     const reportedCharge = args.actualChargeMicroUsd ?? reservation.maxChargeMicroUsd
     assertSafeNonNegativeInt(reportedCharge, 'actual charge micro-USD')
     if (reportedCharge > reservation.maxChargeMicroUsd) {
@@ -3417,10 +4237,8 @@ export const settleReservation = pilotInternalMutation({
       throw new Error('Phase G ledger integrity error')
     }
 
-    const spansUtcMonthRollover = debitedCharge > 0 && (
-      reservation.providerWindowEndsAt > utcMonthEndMs(reservation.productMonthKey)
-      || utcMonthKeyFromTimestamp(now) !== reservation.productMonthKey
-    )
+    const spansUtcMonthRollover = debitedCharge > 0
+      && settlementPlausibleMonths.plausibleChargeMonthKeys.length > 1
     const billingAttributionStatus = spansUtcMonthRollover
       ? 'estimated_pending_rollover_reconciliation' as const
       : 'not_applicable' as const
@@ -3444,7 +4262,7 @@ export const settleReservation = pilotInternalMutation({
     })
 
     const finalStatus = debitedCharge > 0 ? 'settled_charged' as const : 'settled_no_charge' as const
-    const providerRequestIdHash = args.providerRequestId ? await sha256(args.providerRequestId) : undefined
+    const providerRequestIdHash = args.providerRequestId ? await sha256(args.providerRequestId.trim()) : undefined
     await ctx.db.patch(reservation._id, {
       status: finalStatus,
       dispatchState: 'dispatched',
@@ -3455,10 +4273,13 @@ export const settleReservation = pilotInternalMutation({
       estimatedChargeMicroUsd,
       billingAttributionStatus,
       rolloverCarryoverMicroUsd,
+      plausibleChargeMonthKeys: settlementPlausibleMonths.plausibleChargeMonthKeys,
+      rolloverCarryoverUntilMonthKey: settlementPlausibleMonths.rolloverCarryoverUntilMonthKey,
       reconciliationRequired: spansUtcMonthRollover,
       ...(providerRequestIdHash ? { providerRequestIdHash } : {}),
       settlementIdempotencyKeyHash: settlementKeyHash,
-      settlementOutcomeDigest: outcomeDigest,
+      settlementOutcomeDigest: v2OutcomeDigest,
+      settlementReceiptVersion: 2,
       outcomeCode: args.outcomeCode ?? (debitedCharge > 0 ? 'settled_charged' : 'settled_zero_cost'),
       settledAt: now,
       updatedAt: now,
@@ -3478,6 +4299,7 @@ export const settleReservation = pilotInternalMutation({
       status: finalStatus,
       billingAttributionStatus,
       rolloverCarryoverMicroUsd,
+      plausibleChargeMonthKeys: settlementPlausibleMonths.plausibleChargeMonthKeys,
       heldMicroUsd: 0,
       settledMicroUsd: debitedCharge,
       reconciliationRequired: spansUtcMonthRollover,
@@ -3491,14 +4313,17 @@ export const settleReservation = pilotInternalMutation({
  * Reconciles an open `ambiguous_hold`, `dispatched`, or month-boundary
  * `estimated_pending_rollover_reconciliation` reservation against unique,
  * single-use verified billing evidence (`phaseGSearchBillingEvidenceReceipts`)
- * strictly tied to the original dispatch, provider, account key, accounting
- * window, and product UTC spend month (ADR-0014, #830 Req 1).
+ * strictly bound to the target reservation via `providerRequestId` OR an
+ * exclusive account interval `[observedIntervalStartAt, observedIntervalEndAt]`
+ * with zero overlapping unattributed dispatches (ADR-0014, M2, M6, M7, A14).
  */
 export const reconcileAmbiguousHold = pilotInternalMutation({
   args: {
     reservationId: v.id('phaseGSearchReservations'),
     reconciliationIdempotencyKey: v.string(),
-    billingEvidenceId: v.string(),
+    // M2: Optional in validator ONLY for exact pinned-base legacy receipt replay;
+    // strictly required for all brand-new reconciliations (M7).
+    billingEvidenceId: v.optional(v.string()),
     provider: phaseGProviderValidator,
     providerAccountKey: v.optional(v.string()),
     providerWindowKey: v.string(),
@@ -3506,6 +4331,10 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
     billedProductMonthKey: v.optional(v.string()),
     confirmedChargeMicroUsd: v.number(),
     evidenceSource: v.string(),
+    // M7: Explicit reservation binding (providerRequestId OR exclusive account interval).
+    providerRequestId: v.optional(v.string()),
+    observedIntervalStartAt: v.optional(v.number()),
+    observedIntervalEndAt: v.optional(v.number()),
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
@@ -3521,10 +4350,6 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
     if (!args.reconciliationIdempotencyKey.trim() || args.reconciliationIdempotencyKey.length > 128) {
       throw new Error('Invalid reconciliation idempotency key')
     }
-    const normalizedBillingEvidenceId = args.billingEvidenceId.trim()
-    if (!normalizedBillingEvidenceId || normalizedBillingEvidenceId.length > 128) {
-      throw new Error('Invalid verified billing evidence ID')
-    }
     if (!args.evidenceSource.trim() || args.evidenceSource.length > 128) {
       throw new Error('Invalid reconciliation evidence source')
     }
@@ -3537,23 +4362,58 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
     if (!reservation) throw new Error('Phase G reservation not found')
 
     const reconciliationKeyHash = await sha256(`reconcile:${args.reconciliationIdempotencyKey}`)
-    const evidenceIdHash = await sha256(`billing-evidence:${normalizedBillingEvidenceId}`)
-    const evidenceDigest = await sha256(JSON.stringify({
-      billingEvidenceId: normalizedBillingEvidenceId,
+    const normalizedBillingEvidenceId = args.billingEvidenceId?.trim() ?? ''
+    const normalizedProviderAccountKey = args.providerAccountKey?.trim() ?? ''
+    const normalizedProviderRequestId = args.providerRequestId?.trim() || undefined
+
+    // M2: Versioned reconciliation receipt digests (v1 pinned-base + v2).
+    const legacyEvidenceDigest = await sha256(JSON.stringify({
       provider: args.provider,
-      providerAccountKey: args.providerAccountKey ?? reservation.providerAccountKey,
       providerWindowKey: args.providerWindowKey,
       productMonthKey: args.productMonthKey,
       billedProductMonthKey: args.billedProductMonthKey ?? args.productMonthKey,
       confirmedChargeMicroUsd: args.confirmedChargeMicroUsd,
       evidenceSource: args.evidenceSource,
     }))
+    const v2EvidenceDigest = await sha256(JSON.stringify({
+      v: 2,
+      billingEvidenceId: normalizedBillingEvidenceId,
+      provider: args.provider,
+      providerAccountKey: normalizedProviderAccountKey,
+      providerWindowKey: args.providerWindowKey,
+      productMonthKey: args.productMonthKey,
+      billedProductMonthKey: args.billedProductMonthKey ?? args.productMonthKey,
+      confirmedChargeMicroUsd: args.confirmedChargeMicroUsd,
+      evidenceSource: args.evidenceSource,
+      providerRequestId: normalizedProviderRequestId ?? null,
+      observedIntervalStartAt: args.observedIntervalStartAt ?? null,
+      observedIntervalEndAt: args.observedIntervalEndAt ?? null,
+    }))
 
     if (reservation.reconciliationKeyHash === reconciliationKeyHash) {
-      if (reservation.reconciliationEvidenceDigest !== evidenceDigest) {
+      const matchesReplay = reservation.reconciliationReceiptVersion === 2
+        ? reservation.reconciliationEvidenceDigest === v2EvidenceDigest
+        : (
+            args.billingEvidenceId === undefined
+            && args.providerAccountKey === undefined
+            && args.providerRequestId === undefined
+            && args.observedIntervalStartAt === undefined
+            && args.observedIntervalEndAt === undefined
+            && reservation.reconciliationEvidenceDigest === legacyEvidenceDigest
+          )
+          || reservation.reconciliationEvidenceDigest === v2EvidenceDigest
+      if (!matchesReplay) {
         throw new Error('Reconciliation idempotency key was used for different evidence')
       }
       return { kind: 'replayed' as const, ...reservationSummary(reservation) }
+    }
+
+    // M7: Brand-new reconciliations STRICTLY require billingEvidenceId & explicit providerAccountKey.
+    if (!normalizedBillingEvidenceId || normalizedBillingEvidenceId.length > 128) {
+      throw new Error('Invalid verified billing evidence ID')
+    }
+    if (!normalizedProviderAccountKey || !ACCOUNT_KEY_PATTERN.test(normalizedProviderAccountKey)) {
+      throw new Error('Reconciliation requires explicit providerAccountKey')
     }
 
     const isPendingRolloverSettlement = reservation.status === 'settled_charged'
@@ -3572,12 +4432,11 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       throw new Error('Only dispatched, ambiguous, or rollover-pending reservations can be reconciled')
     }
 
-    // ADR-0014: evidence MUST match original dispatch's provider, account key,
-    // accounting window, and product UTC spend month. Mismatched evidence fails
-    // closed and retains the full hold/carryover.
+    // ADR-0014 & M7: evidence MUST match original dispatch's provider, explicit
+    // providerAccountKey (never defaulted!), accounting window, and product UTC spend month.
     if (
       args.provider !== reservation.provider
-      || (args.providerAccountKey !== undefined && args.providerAccountKey.trim() !== reservation.providerAccountKey)
+      || normalizedProviderAccountKey !== reservation.providerAccountKey
       || args.providerWindowKey !== reservation.providerWindowKey
       || args.productMonthKey !== reservation.productMonthKey
     ) {
@@ -3587,8 +4446,76 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       throw new Error('Confirmed charge exceeds reserved maximum charge')
     }
 
-    // #830 Req 1: Single-use verified billing evidence enforcement.
-    // One billing evidence ID can NEVER settle two receipts or cross account keys.
+    const wasDispatched = reservation.dispatchState === 'dispatched'
+      || reservation.dispatchedAt !== undefined
+      || reservation.permitUsedAt !== undefined
+    const wasExpiryQuarantined = reservation.status === 'ambiguous_hold'
+      && reservation.quarantinedByExpiry === true
+
+    // M7: Require binding of first-use billing evidence to the target reservation via
+    // EITHER matching providerRequestId OR an independently verified exclusive account
+    // interval [observedIntervalStartAt, observedIntervalEndAt] enclosing dispatchedAt
+    // with zero overlapping unattributed dispatches on (provider, providerAccountKey).
+    let bindingKind: 'provider_request_id' | 'exclusive_interval'
+    let boundProviderRequestIdHash: string | undefined
+    if (normalizedProviderRequestId !== undefined) {
+      if (normalizedProviderRequestId.length > 256) {
+        throw new Error('Invalid provider request ID')
+      }
+      if (!reservation.providerRequestIdHash) {
+        throw new Error('Target reservation has no recorded providerRequestId; exclusive account interval binding is required')
+      }
+      const candidateHash = await sha256(normalizedProviderRequestId)
+      if (candidateHash !== reservation.providerRequestIdHash) {
+        throw new Error('Billing evidence providerRequestId does not match target reservation')
+      }
+      bindingKind = 'provider_request_id'
+      boundProviderRequestIdHash = candidateHash
+    }
+    else {
+      if (
+        args.observedIntervalStartAt === undefined
+        || args.observedIntervalEndAt === undefined
+        || !Number.isSafeInteger(args.observedIntervalStartAt)
+        || !Number.isSafeInteger(args.observedIntervalEndAt)
+        || args.observedIntervalStartAt <= 0
+        || args.observedIntervalEndAt < args.observedIntervalStartAt
+        || args.observedIntervalEndAt - args.observedIntervalStartAt > PHASE_G_MAX_EXCLUSIVE_INTERVAL_MS
+      ) {
+        throw new Error('Reconciliation requires binding to reservation providerRequestId or a valid exclusive account interval')
+      }
+      const targetTimestamp = reservation.dispatchedAt
+        ?? reservation.permitUsedAt
+        ?? (wasExpiryQuarantined && !wasDispatched && args.confirmedChargeMicroUsd === 0 ? reservation.createdAt : undefined)
+      if (targetTimestamp === undefined) {
+        throw new Error('Target reservation lacks dispatch timestamp for interval binding')
+      }
+      if (targetTimestamp < args.observedIntervalStartAt || targetTimestamp > args.observedIntervalEndAt) {
+        throw new Error('Observed billing interval does not enclose target reservation dispatch timestamp')
+      }
+      const overlappingDispatches = await ctx.db
+        .query('phaseGSearchReservations')
+        .withIndex('by_provider_and_providerAccountKey_and_dispatchedAt', q => q
+          .eq('provider', reservation.provider)
+          .eq('providerAccountKey', reservation.providerAccountKey)
+          .gte('dispatchedAt', args.observedIntervalStartAt!)
+          .lte('dispatchedAt', args.observedIntervalEndAt!))
+        .take(EXCLUSIVE_INTERVAL_SCAN_CAP)
+      if (overlappingDispatches.length >= EXCLUSIVE_INTERVAL_SCAN_CAP) {
+        throw new Error('Observed billing interval contains too many overlapping dispatches for exclusive attribution')
+      }
+      const conflictingOther = overlappingDispatches.find(other =>
+        other._id !== reservation._id
+        && other.billingAttributionStatus !== 'verified'
+        && other.status !== 'released_undispatched')
+      if (conflictingOther) {
+        throw new Error('Observed billing interval overlaps another unattributed dispatch on this provider account')
+      }
+      bindingKind = 'exclusive_interval'
+    }
+
+    // #830 Req 1 & M7: Single-use verified billing evidence enforcement.
+    const evidenceIdHash = await sha256(`billing-evidence:${normalizedBillingEvidenceId}`)
     const existingEvidenceReceipt = await ctx.db
       .query('phaseGSearchBillingEvidenceReceipts')
       .withIndex('by_evidenceIdHash', q => q.eq('evidenceIdHash', evidenceIdHash))
@@ -3612,6 +4539,8 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
     ])
     if (!budgetPeriod || !providerWindow) throw new Error('Phase G ledger unavailable')
 
+    // M6: Allow billedProductMonthKey to attribute to any plausible month persisted on
+    // the reservation OR overlapping the pinned provider accounting window.
     const billedMonthKey = args.billedProductMonthKey ?? reservation.productMonthKey
     if (billedMonthKey < reservation.productMonthKey) {
       throw new Error('Billed product month cannot precede reservation product month')
@@ -3621,10 +4550,14 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       const billedMonthEnd = utcMonthEndMs(billedMonthKey)
       const overlapsWindow = providerWindow.windowStartsAt < billedMonthEnd
         && providerWindow.windowEndsAt >= billedMonthStart
-      if (!overlapsWindow) {
-        throw new Error('Billed product month does not overlap pinned provider accounting window')
+      const inPlausibleMonths = reservation.plausibleChargeMonthKeys?.includes(billedMonthKey) === true
+      if (!overlapsWindow && !inPlausibleMonths) {
+        throw new Error('Billed product month does not match plausible charge months or pinned provider accounting window')
       }
     }
+
+    // A1: Release account-scoped dispatch lease on reconciliation too.
+    await releaseAccountDispatchLease(ctx, reservation, now)
 
     const releaseDispatchLeasePatch = {
       ...(providerWindow.activeDispatchReservationId === String(reservation._id)
@@ -3646,6 +4579,10 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       productMonthKey: reservation.productMonthKey,
       billedProductMonthKey: billedMonthKey,
       confirmedChargeMicroUsd: args.confirmedChargeMicroUsd,
+      bindingKind,
+      ...(boundProviderRequestIdHash ? { providerRequestIdHash: boundProviderRequestIdHash } : {}),
+      ...(args.observedIntervalStartAt !== undefined ? { observedIntervalStartAt: args.observedIntervalStartAt } : {}),
+      ...(args.observedIntervalEndAt !== undefined ? { observedIntervalEndAt: args.observedIntervalEndAt } : {}),
       consumedAt: now,
     })
 
@@ -3660,6 +4597,12 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
           revision: budgetPeriod.revision + 1,
           updatedAt: now,
         })
+        // A14: Atomically reconcile provisional lane spend total when confirmed charge differs.
+        if (args.confirmedChargeMicroUsd !== priorDebited) {
+          await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, {
+            totalChargedMicroUsd: args.confirmedChargeMicroUsd - priorDebited,
+          }, now)
+        }
       }
       else {
         await ctx.db.patch(budgetPeriod._id, {
@@ -3667,6 +4610,12 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
           revision: budgetPeriod.revision + 1,
           updatedAt: now,
         })
+        // A14: Atomically move lane spend from provisional month to confirmed billed month.
+        if (priorDebited > 0) {
+          await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, {
+            totalChargedMicroUsd: -priorDebited,
+          }, now)
+        }
         if (args.confirmedChargeMicroUsd > 0) {
           const billedPeriod = await getOrCreateBudgetPeriod(ctx, billedMonthKey, now)
           await ctx.db.patch(billedPeriod._id, {
@@ -3674,6 +4623,9 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
             revision: billedPeriod.revision + 1,
             updatedAt: now,
           })
+          await incrementLaneCounter(ctx, billedMonthKey, reservation.lane, {
+            totalChargedMicroUsd: args.confirmedChargeMicroUsd,
+          }, now)
         }
       }
       await ctx.db.patch(providerWindow._id, {
@@ -3694,7 +4646,8 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
         billingEvidenceReceiptId,
         reconciliationRequired: false,
         reconciliationKeyHash,
-        reconciliationEvidenceDigest: evidenceDigest,
+        reconciliationEvidenceDigest: v2EvidenceDigest,
+        reconciliationReceiptVersion: 2,
         outcomeCode: args.confirmedChargeMicroUsd > 0 ? 'reconciled_rollover_charged' : 'reconciled_rollover_no_charge',
         settledAt: now,
         updatedAt: now,
@@ -3724,11 +4677,6 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       throw new Error('Phase G ledger integrity error')
     }
 
-    const wasDispatched = reservation.dispatchState === 'dispatched'
-      || reservation.dispatchedAt !== undefined
-      || reservation.permitUsedAt !== undefined
-    const wasExpiryQuarantined = reservation.status === 'ambiguous_hold'
-      && reservation.quarantinedByExpiry === true
     const decrementsUnresolved = reservation.status === 'ambiguous_hold' && !wasExpiryQuarantined
     const charged = args.confirmedChargeMicroUsd > 0
     const releaseUndispatched = wasExpiryQuarantined && !wasDispatched && !charged
@@ -3787,7 +4735,8 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       billingEvidenceReceiptId,
       reconciliationRequired: false,
       reconciliationKeyHash,
-      reconciliationEvidenceDigest: evidenceDigest,
+      reconciliationEvidenceDigest: v2EvidenceDigest,
+      reconciliationReceiptVersion: 2,
       ...(releaseUndispatched && reservation.productDayKey !== undefined ? { productDayKey: undefined, voidScopeKey: undefined } : {}),
       outcomeCode: releaseUndispatched
         ? 'reconciled_released_undispatched'
@@ -3964,37 +4913,68 @@ async function runExpireUndispatchedReservations(
     released++
   }
 
+  // A11: Rollback-safe bounded retention sweep — drains expired fingerprints,
+  // rate events, live dispatch leases, and expired shared public source excerpts
+  // even after capability rollback when invoked via `expireUndispatchedReservations`,
+  // while `expireUndispatchedReservationsCron` short-circuits with 0 DB reads when off!
   let purgedFingerprints = 0
   let purgedRateEvents = 0
-  if (isLedgerEnabled()) {
-    // Bounded retention expiry for keyed replay query fingerprints (#830 Req 4).
-    const expiredFingerprints = await ctx.db
-      .query('phaseGSearchReservations')
-      .withIndex('by_queryFingerprintExpiresAt', q => q.gt('queryFingerprintExpiresAt', 0).lte('queryFingerprintExpiresAt', now))
-      .take(EXPIRY_CLEANUP_BATCH)
-    for (const row of expiredFingerprints) {
-      await ctx.db.patch(row._id, {
-        queryFingerprint: undefined,
-        queryFingerprintExpiresAt: undefined,
-        updatedAt: now,
-      })
-      purgedFingerprints++
-    }
-    // Bounded expiry for short-window rate events (#830 Req 2).
-    const expiredRateEvents = await ctx.db
-      .query('phaseGSearchRateEvents')
-      .withIndex('by_expiresAt', q => q.lte('expiresAt', now))
-      .take(EXPIRY_CLEANUP_BATCH)
-    for (const event of expiredRateEvents) {
-      await ctx.db.delete(event._id)
-      purgedRateEvents++
-    }
+  let purgedSharedSources = 0
+  let purgedDispatchLeases = 0
+
+  const expiredFingerprints = await ctx.db
+    .query('phaseGSearchReservations')
+    .withIndex('by_queryFingerprintExpiresAt', q => q.gt('queryFingerprintExpiresAt', 0).lte('queryFingerprintExpiresAt', now))
+    .take(EXPIRY_CLEANUP_BATCH)
+  for (const row of expiredFingerprints) {
+    await ctx.db.patch(row._id, {
+      queryFingerprint: undefined,
+      queryFingerprintExpiresAt: undefined,
+      updatedAt: now,
+    })
+    purgedFingerprints++
   }
 
+  const expiredRateEvents = await ctx.db
+    .query('phaseGSearchRateEvents')
+    .withIndex('by_expiresAt', q => q.lte('expiresAt', now))
+    .take(EXPIRY_CLEANUP_BATCH)
+  for (const event of expiredRateEvents) {
+    await ctx.db.delete(event._id)
+    purgedRateEvents++
+  }
+
+  const expiredSharedSources = await ctx.db
+    .query('phaseGSharedPublicSources')
+    .withIndex('by_expiresAt', q => q.lte('expiresAt', now))
+    .take(EXPIRY_CLEANUP_BATCH)
+  for (const source of expiredSharedSources) {
+    await ctx.db.delete(source._id)
+    purgedSharedSources++
+  }
+
+  const expiredDispatchLeases = await ctx.db
+    .query('phaseGProviderDispatchLeases')
+    .withIndex('by_expiresAt', q => q.lte('expiresAt', now))
+    .take(EXPIRY_CLEANUP_BATCH)
+  for (const lease of expiredDispatchLeases) {
+    await ctx.db.delete(lease._id)
+    purgedDispatchLeases++
+  }
+
+  const hasMore = expired.length === EXPIRY_CLEANUP_BATCH
+    || expiredFingerprints.length === EXPIRY_CLEANUP_BATCH
+    || expiredRateEvents.length === EXPIRY_CLEANUP_BATCH
+    || expiredSharedSources.length === EXPIRY_CLEANUP_BATCH
+    || expiredDispatchLeases.length === EXPIRY_CLEANUP_BATCH
+
+  const hasExtraRetention = purgedFingerprints > 0 || purgedRateEvents > 0 || purgedSharedSources > 0 || purgedDispatchLeases > 0
   return {
     released,
-    ...(isLedgerEnabled() ? { purgedFingerprints, purgedRateEvents } : {}),
-    hasMore: expired.length === EXPIRY_CLEANUP_BATCH,
+    ...(isLedgerEnabled() || hasExtraRetention
+      ? { purgedFingerprints, purgedRateEvents, purgedSharedSources, purgedDispatchLeases }
+      : {}),
+    hasMore,
   }
 }
 
@@ -4035,6 +5015,10 @@ export const setBudgetPeriodStatus = internalMutation({
     productMonthKey: v.string(),
     ledgerStatus: v.union(v.literal('active'), v.literal('paused'), v.literal('kill_switched')),
     pauseReason: v.optional(v.string()),
+    // A14: Configurable operating alert thresholds & recipients (instead of hardcoded 50%/80%).
+    earlyAlertThresholdRatio: v.optional(v.number()),
+    nearCapAlertThresholdRatio: v.optional(v.number()),
+    alertRecipients: v.optional(v.array(v.string())),
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
@@ -4044,12 +5028,48 @@ export const setBudgetPeriodStatus = internalMutation({
     assertUtcMonthKey(args.productMonthKey)
     const now = resolveNowMs(args.nowMs)
     const period = await getOrCreateBudgetPeriod(ctx, args.productMonthKey, now)
+
+    const nextEarly = args.earlyAlertThresholdRatio ?? period.earlyAlertThresholdRatio ?? PHASE_G_DEFAULT_EARLY_ALERT_RATIO
+    const nextNearCap = args.nearCapAlertThresholdRatio ?? period.nearCapAlertThresholdRatio ?? PHASE_G_DEFAULT_NEAR_CAP_ALERT_RATIO
+    if (
+      !Number.isFinite(nextEarly)
+      || !Number.isFinite(nextNearCap)
+      || nextEarly <= 0
+      || nextNearCap >= 1
+      || nextEarly >= nextNearCap
+    ) {
+      throw new Error('Invalid alert threshold ratios: require 0 < early < nearCap < 1')
+    }
+
+    let normalizedRecipients: string[] | undefined
+    if (args.alertRecipients !== undefined) {
+      if (args.alertRecipients.length > 16) {
+        throw new Error('Too many alert recipients')
+      }
+      normalizedRecipients = []
+      const seen = new Set<string>()
+      for (const raw of args.alertRecipients) {
+        const cleaned = raw.trim()
+        if (!RECIPIENT_PATTERN.test(cleaned)) {
+          throw new Error('Invalid alert recipient identifier')
+        }
+        if (!seen.has(cleaned)) {
+          seen.add(cleaned)
+          normalizedRecipients.push(cleaned)
+        }
+      }
+    }
+
     await ctx.db.patch(period._id, {
       ledgerStatus: args.ledgerStatus,
       pauseReason: args.ledgerStatus === 'active' ? undefined : (args.pauseReason ?? args.ledgerStatus),
+      ...(args.earlyAlertThresholdRatio !== undefined ? { earlyAlertThresholdRatio: nextEarly } : {}),
+      ...(args.nearCapAlertThresholdRatio !== undefined ? { nearCapAlertThresholdRatio: nextNearCap } : {}),
+      ...(normalizedRecipients !== undefined ? { alertRecipients: normalizedRecipients } : {}),
       revision: period.revision + 1,
       updatedAt: now,
     })
+    const effectiveRecipients = normalizedRecipients ?? period.alertRecipients
     if (args.ledgerStatus !== 'active') {
       await emitDeduplicatedAlert(ctx, {
         dedupeKey: `${args.productMonthKey}:operator:${args.ledgerStatus}`,
@@ -4058,6 +5078,7 @@ export const setBudgetPeriodStatus = internalMutation({
         alertCode: args.ledgerStatus === 'kill_switched' ? 'kill_switch_activated' : 'ledger_paused',
         exposureMicroUsd: period.reservedMicroUsd + period.consumedMicroUsd,
         ceilingMicroUsd: period.ceilingMicroUsd,
+        recipients: effectiveRecipients,
         now,
       })
     }
@@ -4065,6 +5086,9 @@ export const setBudgetPeriodStatus = internalMutation({
       kind: 'updated' as const,
       productMonthKey: args.productMonthKey,
       ledgerStatus: args.ledgerStatus,
+      earlyAlertThresholdRatio: nextEarly,
+      nearCapAlertThresholdRatio: nextNearCap,
+      ...(effectiveRecipients ? { alertRecipients: effectiveRecipients } : {}),
       revision: period.revision + 1,
     }
   },
@@ -4117,11 +5141,15 @@ export const getBudgetLedgerStatus = internalQuery({
       carryoverCount: carryover.carryoverCount,
       rolloverSettlementCount: carryover.rolloverSettlementCount,
       availableMicroUsd,
+      earlyAlertThresholdRatio: period?.earlyAlertThresholdRatio ?? PHASE_G_DEFAULT_EARLY_ALERT_RATIO,
+      nearCapAlertThresholdRatio: period?.nearCapAlertThresholdRatio ?? PHASE_G_DEFAULT_NEAR_CAP_ALERT_RATIO,
+      alertRecipients: period?.alertRecipients ?? [],
       alerts: alerts.map(alert => ({
         dedupeKey: alert.dedupeKey,
         severity: alert.severity,
         alertCode: alert.alertCode,
         provider: alert.provider,
+        ...(alert.recipients ? { recipients: alert.recipients } : {}),
         occurrenceCount: alert.occurrenceCount,
         firstEmittedAt: alert.firstEmittedAt,
         lastEmittedAt: alert.lastEmittedAt,

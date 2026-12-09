@@ -58,6 +58,7 @@ function makeSafeFetchSuccess(
   url: string,
   rightsStatus: 'permitted' | 'unknown' | 'prohibited' = 'permitted',
   excerptText?: string,
+  extra: { title?: string, license?: string, licenseUrl?: string } = {},
 ): SafeFetchResult {
   return {
     finalUrl: url,
@@ -66,6 +67,9 @@ function makeSafeFetchSuccess(
     contentType: 'text/html',
     wireBytes: 256,
     decodedBytes: 256,
+    title: extra.title,
+    license: extra.license,
+    licenseUrl: extra.licenseUrl,
     excerpt: rightsStatus === 'permitted'
       ? (excerptText ?? `Verified publisher excerpt for ${url}`)
       : excerptText,
@@ -117,7 +121,7 @@ async function seedApprovedActionProfiles(
   })
 
   const freeSpecs: Array<{
-    provider: 'curated_oer_catalog' | 'shared_public_source' | 'nominated_url' | 'citation_hop' | 'open_database_wikimedia' | 'open_database_crossref' | 'free_web_search'
+    provider: 'curated_oer_catalog' | 'shared_public_source' | 'nominated_url' | 'citation_hop' | 'open_database_wikimedia' | 'open_database_crossref' | 'free_web_search' | 'publisher_safe_fetch'
     maxConcurrent: number
     rateReqs: number
     rateWindowMs: number
@@ -129,6 +133,7 @@ async function seedApprovedActionProfiles(
     { provider: 'open_database_wikimedia', maxConcurrent: 3, rateReqs: 200, rateWindowMs: 60_000 },
     { provider: 'open_database_crossref', maxConcurrent: 3, rateReqs: 3, rateWindowMs: 1_000 },
     { provider: 'free_web_search', maxConcurrent: 2, rateReqs: 30, rateWindowMs: 60_000 },
+    { provider: 'publisher_safe_fetch', maxConcurrent: 3, rateReqs: 60, rateWindowMs: 60_000 },
   ]
   for (const spec of freeSpecs) {
     await t.mutation(internal.learnPhaseGSearch.upsertApprovedProviderProfile, {
@@ -192,7 +197,7 @@ async function seedEntitledScope(
     const learningVoidId = await ctx.db.insert('learningVoids', {
       userId: OWNER.tokenIdentifier,
       folderId,
-      title: options.title ?? 'Quantum Braiding Nonabelian Anyons',
+      title: options.title ?? 'Quantum braiding of nonabelian anyons',
       status: 'sourcing',
       revision: 1,
       createdAt: now,
@@ -670,7 +675,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
     // 3. When approved profile explicitly declares verifiedNoChargeHttpStatuses: [401], HTTP 401 releases hold cleanly!
     const tVerified401 = convexTest(schema, modules)
     const verified401Scope = await seedEntitledScope(tVerified401, {
-      title: 'Obscure Photonic Quasicrystals',
+      title: 'Obscure photonic quasicrystals diffraction',
       exaVerifiedNoChargeHttpStatuses: [401],
     })
     await orchestratePhaseGDiscovery(
@@ -698,7 +703,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
     // 4. Transient Wikimedia error (429 with Retry-After) persists cooldown AND never escalates to paid Exa Lite!
     const tRateLimited = convexTest(schema, modules)
     const rateScope = await seedEntitledScope(tRateLimited, {
-      title: 'Obscure Photonic Quasicrystals',
+      title: 'Obscure photonic quasicrystals diffraction',
     })
     const exaCalledOnFreeError = vi.fn()
     const freeErrorFetcher: FetchLike = async (input) => {
@@ -788,7 +793,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
 
     // 2. Excerpt-less rightsStatus:'unknown' page does NOT count toward verified coverage (#830 Req 5)!
     const tUnknown = convexTest(schema, modules)
-    const unknownScope = await seedEntitledScope(tUnknown, { title: 'Nonabelian Anyon Braiding' })
+    const unknownScope = await seedEntitledScope(tUnknown, { title: 'Nonabelian anyon braiding topology' })
     const wikiOneFetcher: FetchLike = async (input) => {
       const url = String(input)
       if (url.startsWith('https://en.wikipedia.org/')) {
@@ -824,7 +829,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
     // 3. Mid-flight revocation (switching Blueprint to folder_only during publisher safeFetch)
     // fails commitDiscoveryDeliveryAuthority atomically and discards all candidates!
     const tRevoke = convexTest(schema, modules)
-    const revokeScope = await seedEntitledScope(tRevoke, { title: 'Nonabelian Anyon Braiding' })
+    const revokeScope = await seedEntitledScope(tRevoke, { title: 'Nonabelian anyon braiding topology' })
     const midFlightResult = await orchestratePhaseGDiscovery(
       makeActionCtx(tRevoke),
       {
@@ -853,7 +858,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
 
     // 4. Mid-flight open assessment before publisher safeFetch blocks egress BEFORE safeFetch runs!
     const tMidTest = convexTest(schema, modules)
-    const midTestScope = await seedEntitledScope(tMidTest, { title: 'Nonabelian Anyon Braiding' })
+    const midTestScope = await seedEntitledScope(tMidTest, { title: 'Nonabelian anyon braiding topology' })
     const blockedSafeFetch = vi.fn(async (url: string) => makeSafeFetchSuccess(url, 'permitted', 'Nonabelian anyon braiding'))
     const midTestFetcher: FetchLike = async (input) => {
       const url = String(input)
@@ -1025,10 +1030,10 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
           folderlessVoidId: created.voidId as never,
           expectedVoidRevision: created.revision,
         },
-        nominatedUrls: ['https://university.example.edu/entropy-tutorial'],
         idempotencyKey: 'folderless-stages-1',
       },
       {
+        nominateUrls: () => [{ url: 'https://university.example.edu/entropy-tutorial', title: 'University Entropy Reference' }],
         fetcher: async (input) => {
           const url = String(input)
           if (url === 'https://api.exa.ai/search') {
@@ -1272,7 +1277,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
 
     // Advancing clock past 45s during atomic delivery commit suppresses candidates with run_deadline_exceeded.
     const tLate = convexTest(schema, modules)
-    const scopeLate = await seedEntitledScope(tLate, { title: 'Calculus Derivatives Fundamentals' })
+    const scopeLate = await seedEntitledScope(tLate, { title: 'Calculus derivatives and integration fundamentals' })
     let clockNow = scopeLate.now
     const lateBaseCtx = makeActionCtx(tLate)
     const lateCtx = {
@@ -1303,5 +1308,332 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       allowLabelledT2Teaching: true,
       reason: 'run_deadline_exceeded',
     })
+  })
+
+  test('M1: off-mode discoverSources accepts exact pinned-base legacy args and returns exact base disabled envelope with 0 DB work', async () => {
+    phaseGFlags.enabled = false
+    const t = convexTest(schema, modules)
+    const scope = await seedEntitledScope(t, { seedProfiles: false })
+    const owner = t.withIdentity(OWNER)
+
+    const legacyOff = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      learningVoidId: scope.learningVoidId,
+      blueprintRevisionId: scope.blueprintRevisionId,
+      expectedVoidRevision: 1,
+      expectedBlueprintRecordRevision: 1,
+      coverageThreshold: 1,
+      idempotencyKey: 'legacy-base-replay-1',
+    })
+    expect(legacyOff).toEqual({
+      ok: false,
+      enabled: false,
+      policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+      coverageMet: false,
+      coverageThreshold: 1,
+      verifiedCoverageCount: 0,
+      candidates: [],
+      allowLabelledT2Teaching: true,
+      t2FallbackNotice: {
+        policyVersion: 'learn-v2.phase-g-provenance.v1',
+        tier: 'T2',
+        label: 'not source-checked',
+        allowLabelledT2Teaching: true,
+        canAwardMastery: false,
+        allowedUses: ['analogy', 'example', 'prerequisite_bridge', 'practice_prompt', 'simulation'],
+        reason: 'phase_g_disabled',
+      },
+      reason: 'phase_g_disabled',
+    })
+  })
+
+  test('M4: 2-owner shared-cache isolation prevents Learner A query text, candidate overrides, or query-bearing URLs from leaking to Learner B', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 9, 12, 0, 0)
+    await seedApprovedActionProfiles(t, now)
+    phaseGFlags.sharedPublicSourceCache = true
+    phaseGFlags.nominatedUrlDiscovery = true
+
+    const OWNER_B = { tokenIdentifier: 'https://auth.example.com|phase-g-owner-b', name: 'Learner B' }
+    await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: OWNER.tokenIdentifier, name: OWNER.name, learnV2Entitlement: { enabled: true, updatedAt: now } })
+      await ctx.db.insert('users', { tokenIdentifier: OWNER_B.tokenIdentifier, name: OWNER_B.name, learnV2Entitlement: { enabled: true, updatedAt: now } })
+    })
+
+    const ownerA = t.withIdentity(OWNER)
+    const ownerB = t.withIdentity(OWNER_B)
+    const learnerASecretPhrase = 'canarythermophrasealpha99'
+
+    const voidA = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: `Thermodynamics entropy ${learnerASecretPhrase}`,
+      familiarity: 'First time seeing this',
+      focus: 'Carnot reversible cycles',
+    }) as { voidId: string, revision: number }
+
+    const voidB = await ownerB.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Thermodynamics entropy Carnot engines',
+      familiarity: 'First time seeing this',
+      focus: 'Reversible thermodynamic cycles',
+    }) as { voidId: string, revision: number }
+
+    // Learner A runs discovery: nominated URL has capability query param + query-derived title,
+    // and Wikimedia returns a candidate with a spoofed attribution/license override.
+    // Publisher HTML returns ONLY clean publisher title/license/excerpt.
+    const cleanUrl = 'https://openstax.org/books/physics/carnot-entropy-cycle'
+    const resA = await orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: voidA.voidId as never,
+          expectedVoidRevision: voidA.revision,
+        },
+        idempotencyKey: 'm4-owner-a-run-1',
+      },
+      {
+        nominateUrls: () => [
+          // Query-bearing URL MUST NOT be written into shared cache
+          { url: 'https://openstax.org/books/physics/private-cap?secret_token=leak123', title: `Secret ${learnerASecretPhrase}` },
+          { url: cleanUrl, title: `Spoofed ${learnerASecretPhrase}` },
+        ],
+        fetcher: async (input) => {
+          const u = String(input)
+          if (u.startsWith('https://en.wikipedia.org/')) return new Response(JSON.stringify({ pages: [] }), { status: 200 })
+          if (u.startsWith('https://api.crossref.org/')) return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+          throw new Error(`Unexpected URL: ${u}`)
+        },
+        safeFetch: async (url) => {
+          if (url.includes('private-cap')) {
+            return makeSafeFetchSuccess(url, 'permitted', `Carnot entropy cycle ${learnerASecretPhrase}`, {
+              title: 'Private Cap Page',
+              license: 'CC-BY-4.0',
+            })
+          }
+          return makeSafeFetchSuccess(cleanUrl, 'permitted', 'Carnot cycle thermodynamics entropy reversible engines.', {
+            title: 'OpenStax Carnot Reversible Entropy Cycle',
+            license: 'CC-BY-4.0',
+            licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+          })
+        },
+        nowMs: () => now + 100,
+      },
+    )
+    expect(resA.ok).toBe(true)
+
+    // Inspect phaseGSharedPublicSources directly: ZERO Learner A topic phrase, ZERO query-bearing URL!
+    const sharedRows = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(sharedRows).toHaveLength(1)
+    expect(sharedRows[0]!.canonicalUrl).toBe(cleanUrl)
+    expect(sharedRows[0]!.title).toBe('OpenStax Carnot Reversible Entropy Cycle')
+    expect(JSON.stringify(sharedRows)).not.toContain(learnerASecretPhrase)
+    expect(JSON.stringify(sharedRows)).not.toContain('secret_token=leak123')
+
+    // Learner B runs discovery and hits shared_public_source cache -> receives ONLY publisher-verified content, NEVER Learner A's phrase!
+    const ctxB: Pick<ActionCtx, 'auth' | 'runQuery' | 'runMutation'> = {
+      auth: { getUserIdentity: async () => ({ ...OWNER_B, subject: 'phase-g-owner-b', issuer: 'https://auth.example.com' }) },
+      runQuery: ((ref: Parameters<ActionCtx['runQuery']>[0], ...args: unknown[]) =>
+        (ownerB.query as (...params: unknown[]) => Promise<unknown>)(ref, ...args)) as ActionCtx['runQuery'],
+      runMutation: ((ref: Parameters<ActionCtx['runMutation']>[0], ...args: unknown[]) =>
+        (ownerB.mutation as (...params: unknown[]) => Promise<unknown>)(ref, ...args)) as ActionCtx['runMutation'],
+    }
+    const resB = await orchestratePhaseGDiscovery(
+      ctxB,
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: voidB.voidId as never,
+          expectedVoidRevision: voidB.revision,
+        },
+        idempotencyKey: 'm4-owner-b-run-1',
+      },
+      {
+        fetcher: async (input) => {
+          const u = String(input)
+          if (u.startsWith('https://en.wikipedia.org/')) return new Response(JSON.stringify({ pages: [] }), { status: 200 })
+          if (u.startsWith('https://api.crossref.org/')) return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+          throw new Error(`Unexpected URL: ${u}`)
+        },
+        safeFetch: async url => makeSafeFetchSuccess(url, 'permitted', 'Carnot cycle thermodynamics entropy reversible engines.', {
+          title: 'OpenStax Carnot Reversible Entropy Cycle',
+          license: 'CC-BY-4.0',
+        }),
+        nowMs: () => now + 200,
+      },
+    )
+    expect(resB.candidates.some(c => c.url === cleanUrl)).toBe(true)
+    expect(JSON.stringify(resB)).not.toContain(learnerASecretPhrase)
+    expect(JSON.stringify(resB)).not.toContain('secret_token=leak123')
+
+    // A9: projected discovery candidate id IS the opaque publicSourceId and matches folderless workspace identically!
+    const projectedB = await projectPhaseGDiscoveryResultForClient(resB)
+    const wsB = await ownerB.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: voidB.voidId as never,
+    }) as { workspace: { sources: Array<{ publicSourceId: string }> } }
+    expect(projectedB.candidates[0]?.id).toMatch(/^cand:[0-9a-f]{16}$/u)
+    expect(projectedB.candidates[0]?.id).toBe(wsB.workspace.sources[0]?.publicSourceId)
+  })
+
+  test('M8, M9, A2, A5, A6, A10: privacy screen fails closed without lowercase retry, requires approved publisher_safe_fetch & endpoint binding, throttled free lane blocks paid Exa, observed prohibited invalidates cache, strong objectives stop with 0 egress, and server nominator wires without client URLs', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 9, 12, 0, 0)
+    await seedApprovedActionProfiles(t, now)
+    await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: OWNER.tokenIdentifier, name: OWNER.name, learnV2Entitlement: { enabled: true, updatedAt: now } })
+    })
+    const owner = t.withIdentity(OWNER)
+
+    // M8: 2-word Title Case person name on folderless Void title MUST fail closed (NO lowercase retry!)
+    const personVoid = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Jane Smith',
+      familiarity: 'First time seeing this',
+      focus: '',
+    }) as { voidId: string, revision: number }
+    const m8Fetcher = vi.fn<FetchLike>()
+    await expect(orchestratePhaseGDiscovery(
+      makeActionCtx(t),
+      {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: personVoid.voidId as never,
+          expectedVoidRevision: personVoid.revision,
+        },
+        idempotencyKey: 'm8-person-name-fail-closed',
+      },
+      { fetcher: m8Fetcher, nowMs: () => now },
+    )).rejects.toThrow('Public search query denied')
+    expect(m8Fetcher).not.toHaveBeenCalled()
+
+    // A6: Blueprint where ALL objectives are already 'strong' -> coverageThreshold === 0, stops immediately with 0 egress!
+    const tStrong = convexTest(schema, modules)
+    const strongScope = await seedEntitledScope(tStrong, { title: 'Linear algebra eigenvalues overview', gapObjectiveCount: 0 })
+    await tStrong.run(async (ctx) => {
+      await ctx.db.insert('learnObjectives', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: strongScope.blueprintRevisionId,
+        order: 0,
+        title: 'Eigenvalues and eigenvectors',
+        coverage: 'strong',
+      })
+    })
+    const strongFetcher = vi.fn<FetchLike>()
+    const strongSafeFetch = vi.fn<(url: string) => Promise<SafeFetchResult>>()
+    const strongResult = await orchestratePhaseGDiscovery(
+      makeActionCtx(tStrong),
+      { teachingScope: strongScope.teachingScope, idempotencyKey: 'a6-all-strong-1' },
+      { fetcher: strongFetcher, safeFetch: strongSafeFetch, nowMs: () => strongScope.now },
+    )
+    expect(strongResult).toMatchObject({ ok: true, coverageMet: true, coverageThreshold: 0, traces: [] })
+    expect(strongFetcher).not.toHaveBeenCalled()
+    expect(strongSafeFetch).not.toHaveBeenCalled()
+
+    // M9: Missing approved publisher_safe_fetch profile denies publisher safeFetch cleanly (no implicit fallback!)
+    const tNoPub = convexTest(schema, modules)
+    const noPubScope = await seedEntitledScope(tNoPub, { title: 'JavaScript closures and promises', seedProfiles: true })
+    await tNoPub.run(async (ctx) => {
+      const profiles = await ctx.db.query('phaseGProviderProfiles').collect()
+      for (const p of profiles) {
+        if (p.provider === 'publisher_safe_fetch') await ctx.db.patch(p._id, { enabled: false })
+      }
+    })
+    const blockedSafeFetch = vi.fn<(url: string) => Promise<SafeFetchResult>>()
+    const noPubResult = await orchestratePhaseGDiscovery(
+      makeActionCtx(tNoPub),
+      { teachingScope: noPubScope.teachingScope, idempotencyKey: 'm9-no-pub-profile-1' },
+      { safeFetch: blockedSafeFetch, nowMs: () => noPubScope.now },
+    )
+    expect(blockedSafeFetch).not.toHaveBeenCalled()
+    expect(noPubResult.coverageMet).toBe(false)
+
+    // A2: Persisted Wikimedia cooldown (account-scoped) classifies Wikimedia as 'throttled' and suppresses paid Exa overflow!
+    const tCooldown = convexTest(schema, modules)
+    const cooldownScope = await seedEntitledScope(tCooldown, { title: 'Obscure photonic quasicrystals diffraction' })
+    await tCooldown.run(async (ctx) => {
+      await ctx.db.insert('phaseGProviderAccountStates', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        provider: 'open_database_wikimedia',
+        providerAccountKey: 'keyless-approved',
+        status: 'active',
+        cooldownUntil: cooldownScope.now + 60_000,
+        revision: 1,
+        createdAt: cooldownScope.now,
+        updatedAt: cooldownScope.now,
+      })
+    })
+    const exaBlockedByCooldown = vi.fn<FetchLike>()
+    const cooldownResult = await orchestratePhaseGDiscovery(
+      makeActionCtx(tCooldown),
+      { teachingScope: cooldownScope.teachingScope, idempotencyKey: 'a2-persisted-cooldown-1' },
+      {
+        fetcher: async (input) => {
+          const u = String(input)
+          if (u.startsWith('https://api.crossref.org/')) return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+          if (u === 'https://api.exa.ai/search') {
+            exaBlockedByCooldown(input)
+            return new Response(JSON.stringify({ requestId: 'bad', results: [] }), { status: 200 })
+          }
+          throw new Error(`Unexpected URL: ${u}`)
+        },
+        env: { EXA_API_KEY: 'exa_test_secret_key_123456' },
+        nowMs: () => cooldownScope.now + 1_000,
+      },
+    )
+    expect(exaBlockedByCooldown).not.toHaveBeenCalled()
+    expect(cooldownResult.traces.find(tr => tr.stage === 'open_database_wikimedia')?.status).toBe('throttled')
+    expect(cooldownResult.traces.find(tr => tr.stage === 'web_exa_lite')).toMatchObject({
+      attempted: false,
+      status: 'skipped',
+      reasonCode: 'free_route_transient_error',
+    })
+
+    // A5: Observed rightsStatus:'prohibited' during live safeFetch immediately deletes stale phaseGSharedPublicSources row!
+    const tProhibited = convexTest(schema, modules)
+    const prohibitedScope = await seedEntitledScope(tProhibited, { title: 'Linear algebra eigenvalues and eigenvectors' })
+    const cachedUrl = 'https://en.wikibooks.org/wiki/Linear_Algebra'
+    await tProhibited.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: cachedUrl,
+      publicLocator: cachedUrl,
+      title: 'Wikibooks Linear Algebra',
+      attribution: 'Wikibooks',
+      license: 'CC-BY-SA-4.0',
+      rightsProvenance: 'html_license',
+      contentHash: 'old-hash',
+      contentType: 'text/html',
+      verifiedExcerpt: 'Eigenvalues and eigenvectors of linear transformations.',
+      nowMs: prohibitedScope.now,
+    })
+    phaseGFlags.sharedPublicSourceCache = false
+    await orchestratePhaseGDiscovery(
+      makeActionCtx(tProhibited),
+      { teachingScope: prohibitedScope.teachingScope, idempotencyKey: 'a5-prohibited-invalidation-1' },
+      {
+        safeFetch: async url => makeSafeFetchSuccess(url, 'prohibited', undefined),
+        fetcher: async () => new Response(JSON.stringify({ pages: [], message: { items: [] } }), { status: 200 }),
+        nowMs: () => prohibitedScope.now + 1_000,
+      },
+    )
+    const remainingShared = await tProhibited.run(ctx => ctx.db
+      .query('phaseGSharedPublicSources')
+      .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', cachedUrl))
+      .unique())
+    expect(remainingShared).toBeNull()
+
+    // A10: Production server-side nominator runs inside nominated_url WITHOUT client-supplied URLs and gates via $0 publisher_safe_fetch permit!
+    const tNom = convexTest(schema, modules)
+    const nomScope = await seedEntitledScope(tNom, { title: 'Linear algebra eigenvalues and matrices', gapObjectiveCount: 1 })
+    phaseGFlags.sharedPublicSourceCache = false
+    phaseGFlags.nominatedUrlDiscovery = true
+    const nomResult = await orchestratePhaseGDiscovery(
+      makeActionCtx(tNom),
+      { teachingScope: nomScope.teachingScope, idempotencyKey: 'a10-server-nominator-1' },
+      {
+        safeFetch: async url => makeSafeFetchSuccess(url, 'permitted', 'Linear algebra eigenvalues matrices guide.', {
+          title: 'OpenStax Linear Algebra',
+          license: 'CC-BY-4.0',
+        }),
+        nowMs: () => nomScope.now + 2_000,
+      },
+    )
+    expect(nomResult.coverageMet).toBe(true)
+    const nomPermits = await tNom.run(ctx => ctx.db.query('phaseGSearchReservations').collect())
+    expect(nomPermits.some(r => r.provider === 'publisher_safe_fetch' && r.maxChargeMicroUsd === 0)).toBe(true)
   })
 })

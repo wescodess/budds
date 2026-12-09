@@ -1,4 +1,5 @@
 import {
+  EXA_QUALIFIED_WORST_CASE_MICRO_USD,
   LEARN_PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
 } from '../../shared/learn-phase-g-capabilities'
 import {
@@ -24,6 +25,7 @@ export const EXA_LITE_MAX_BODY_BYTES = 128 * 1024
 
 export const PHASE_G_ADAPTER_MAX_RESULTS = 8
 export const EXA_LITE_MAX_CHARGE_MICRO_USD = LEARN_PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD
+export { EXA_QUALIFIED_WORST_CASE_MICRO_USD }
 
 const DEFAULT_POLITE_MAILTO = 'discovery@budds.app'
 const MAX_TITLE_CHARS = 300
@@ -86,12 +88,14 @@ export type FetchLike = (input: string | URL | Request, init?: RequestInit) => P
 
 export type ExaLiteConfig = {
   apiKey: string
+  endpointOrigin?: string
+  credentialRef?: string
 }
 
 export type ExaLiteSearchResult = {
   provider: 'web_exa_lite'
   requestId: string
-  maxChargeMicroUsd: typeof EXA_LITE_MAX_CHARGE_MICRO_USD
+  maxChargeMicroUsd: number
   actualChargeMicroUsd: number
   estimatedChargeMicroUsd: number
   candidates: DiscoveryCandidate[]
@@ -104,7 +108,9 @@ export type OpenDatabaseSearchResult = {
 }
 
 const MIN_RETRY_AFTER_MS = 1_000
-const MAX_RETRY_AFTER_MS = 60 * 60 * 1_000
+// A1: Preserve full provider Retry-After durations (never silently truncate 2h to 1h);
+// only guard against multi-month timestamp overflow so the ledger can pause for review.
+const MAX_RETRY_AFTER_PARSE_MS = 30 * 24 * 60 * 60 * 1_000
 
 export function parseRetryAfterMs(headerValue: string | null, nowMs = Date.now()): number | undefined {
   if (!headerValue) return undefined
@@ -113,13 +119,13 @@ export function parseRetryAfterMs(headerValue: string | null, nowMs = Date.now()
   if (/^\d+$/u.test(trimmed)) {
     const seconds = Number(trimmed)
     if (!Number.isFinite(seconds) || seconds <= 0) return undefined
-    return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, seconds * 1_000))
+    return Math.min(MAX_RETRY_AFTER_PARSE_MS, Math.max(MIN_RETRY_AFTER_MS, seconds * 1_000))
   }
   const parsedDate = Date.parse(trimmed)
   if (!Number.isFinite(parsedDate)) return undefined
   const delta = parsedDate - nowMs
   if (delta <= 0) return undefined
-  return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, delta))
+  return Math.min(MAX_RETRY_AFTER_PARSE_MS, Math.max(MIN_RETRY_AFTER_MS, delta))
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -685,12 +691,17 @@ export function readExaLiteConfig(
   }
   return {
     apiKey,
+    endpointOrigin: new URL(EXA_LITE_SEARCH_ENDPOINT).origin,
+    credentialRef: 'env:EXA_API_KEY',
   }
 }
 
-function parseExaChargeMicroUsd(payload: Record<string, unknown>): number {
+function parseExaChargeMicroUsd(
+  payload: Record<string, unknown>,
+  profileMaxChargeMicroUsd: number,
+): number {
   if (payload.costDollars === undefined) {
-    return EXA_LITE_MAX_CHARGE_MICRO_USD
+    return profileMaxChargeMicroUsd
   }
   if (!isRecord(payload.costDollars) || typeof payload.costDollars.total !== 'number' || !Number.isFinite(payload.costDollars.total)) {
     throw new PhaseGAdapterError({
@@ -709,23 +720,24 @@ function parseExaChargeMicroUsd(payload: Record<string, unknown>): number {
       dispatched: true,
     })
   }
-  if (microUsd > EXA_LITE_MAX_CHARGE_MICRO_USD) {
+  if (microUsd > profileMaxChargeMicroUsd) {
     throw new PhaseGAdapterError({
       provider: 'web_exa_lite',
       outcomeKind: 'malformed_reply',
       code: 'provider_charge_exceeded',
       dispatched: true,
-      message: 'Exa Lite reported charge exceeds 4,000 micro-USD ceiling',
+      message: `Exa Lite reported charge exceeds ${profileMaxChargeMicroUsd} micro-USD profile ceiling`,
     })
   }
   return microUsd
 }
 
 /**
- * Paid overflow Exa Lite web discovery adapter ($0.004 / 4,000 micro-USD max
- * possible charge per call).
+ * Paid overflow Exa Lite web discovery adapter ($0.004 / 4,000 micro-USD qualified
+ * worst-case charge per call, or higher versioned approved profile ceiling).
  * - Screens every query with `admitLearnV2PublicQuery` before config/network.
- * - Fails closed when `EXA_API_KEY` is unconfigured (`definitive_no_charge`).
+ * - Fails closed when `EXA_API_KEY` is unconfigured (`definitive_no_charge`) or when
+ *   `maxChargeMicroUsd` is below `EXA_QUALIFIED_WORST_CASE_MICRO_USD`.
  * - Classifies every failure into `definitive_no_charge`, `ambiguous_timeout`,
  *   or `malformed_reply` so the reservation ledger holds or settles safely.
  * - Caches zero raw provider payloads or private queries.
@@ -738,12 +750,23 @@ export async function searchExaLite(
     limit?: number
     timeoutMs?: number
     maxBytes?: number
+    maxChargeMicroUsd?: number
     verifiedNoChargeHttpStatuses?: readonly number[]
     nowMs?: number
     fetcher?: FetchLike
   } = {},
 ): Promise<ExaLiteSearchResult> {
   const query = admitLearnV2PublicQuery(rawQuery)
+  const profileMaxChargeMicroUsd = options.maxChargeMicroUsd ?? EXA_QUALIFIED_WORST_CASE_MICRO_USD
+  if (!Number.isSafeInteger(profileMaxChargeMicroUsd) || profileMaxChargeMicroUsd < EXA_QUALIFIED_WORST_CASE_MICRO_USD) {
+    throw new PhaseGAdapterError({
+      provider: 'web_exa_lite',
+      outcomeKind: 'definitive_no_charge',
+      code: 'config_invalid',
+      dispatched: false,
+      message: `Paid Exa profile maxChargeMicroUsd (${profileMaxChargeMicroUsd}) is below qualified worst-case (${EXA_QUALIFIED_WORST_CASE_MICRO_USD})`,
+    })
+  }
   const config = options.config ?? readExaLiteConfig(options.env)
   const limit = clampLimit(options.limit, 5)
 
@@ -789,11 +812,11 @@ export async function searchExaLite(
     })
   }
 
-  // #482 Item 3: Exa costDollars is an estimate only. Validate it for drift/ceiling
-  // detection, expose it as estimatedChargeMicroUsd, and keep conservative worst-case
-  // actualChargeMicroUsd at EXA_LITE_MAX_CHARGE_MICRO_USD until billing reconciliation.
-  const estimatedChargeMicroUsd = parseExaChargeMicroUsd(payload)
-  const actualChargeMicroUsd = EXA_LITE_MAX_CHARGE_MICRO_USD
+  // #482 Item 3 & M5: Exa costDollars is an estimate only. Validate it against the
+  // exact versioned profile ceiling, expose it as estimatedChargeMicroUsd, and keep
+  // conservative worst-case actualChargeMicroUsd at profileMaxChargeMicroUsd until reconciled.
+  const estimatedChargeMicroUsd = parseExaChargeMicroUsd(payload, profileMaxChargeMicroUsd)
+  const actualChargeMicroUsd = profileMaxChargeMicroUsd
   const candidates: DiscoveryCandidate[] = []
 
   for (let index = 0; index < payload.results.length; index++) {
@@ -852,7 +875,7 @@ export async function searchExaLite(
   return {
     provider: 'web_exa_lite',
     requestId: payload.requestId.trim(),
-    maxChargeMicroUsd: EXA_LITE_MAX_CHARGE_MICRO_USD,
+    maxChargeMicroUsd: profileMaxChargeMicroUsd,
     actualChargeMicroUsd,
     estimatedChargeMicroUsd,
     candidates,
@@ -861,7 +884,9 @@ export async function searchExaLite(
 
 export type FreeWebSearchConfig = {
   endpoint: string
+  endpointOrigin?: string
   apiKey?: string
+  credentialRef?: string
 }
 
 /**
@@ -895,7 +920,8 @@ export function readFreeWebSearchConfig(
   }
   return {
     endpoint: canonical,
-    ...(apiKey ? { apiKey } : {}),
+    endpointOrigin: new URL(canonical).origin,
+    ...(apiKey ? { apiKey, credentialRef: 'env:PHASE_G_FREE_WEB_SEARCH_API_KEY' } : { credentialRef: 'keyless' }),
   }
 }
 

@@ -7,13 +7,14 @@ import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
 import { exportPhaseEPage } from './lib/learnPhaseEExport'
 import { projectPhaseGReservationForOwnerExport } from './learnPhaseGSearch'
+import { projectFolderlessSourceForOwnerExport, projectFolderlessVoidForOwnerExport } from './learnPhaseGEmptyKb'
 import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
 import { createLiveFolderChecker, filterLiveFolders, getLiveFolder } from './lib/folderAncestry'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
-import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
 import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
@@ -78,10 +79,14 @@ export const getExportMetadata = pilotQuery({
       .filter(collection => userRow?.[TEACHING_BRIEF_EXPORT_FLAGS[collection]] === true)
     const phaseECollections = (Object.keys(PHASE_E_EXPORT_FLAGS) as (keyof typeof PHASE_E_EXPORT_FLAGS)[])
       .filter(collection => userRow?.[PHASE_E_EXPORT_FLAGS[collection]] === true)
-    const phaseGCollections = HAS_PHASE_G_CAPABILITIES
-      ? (Object.keys(PHASE_G_EXPORT_FLAGS) as (keyof typeof PHASE_G_EXPORT_FLAGS)[])
-          .filter(collection => userRow?.[PHASE_G_EXPORT_FLAGS[collection]] === true)
-      : []
+    const phaseGCollections = [
+      ...(HAS_PHASE_G_CAPABILITIES
+        ? (Object.keys(PHASE_G_EXPORT_FLAGS) as (keyof typeof PHASE_G_EXPORT_FLAGS)[])
+            .filter(collection => userRow?.[PHASE_G_EXPORT_FLAGS[collection]] === true)
+        : []),
+      ...(Object.keys(PHASE_G_FOLDERLESS_EXPORT_FLAGS) as (keyof typeof PHASE_G_FOLDERLESS_EXPORT_FLAGS)[])
+        .filter(collection => userRow?.[PHASE_G_FOLDERLESS_EXPORT_FLAGS[collection]] === true),
+    ]
 
     return {
       userId,
@@ -161,6 +166,28 @@ export const getUserDataPage = pilotQuery({
       }
       const page = await ordinaryPage('phaseGSearchReservations')
       return { ...page, page: page.page.map(projectPhaseGReservationForOwnerExport) }
+    }
+    if (args.collection === 'phaseGFolderlessVoids') {
+      const userRow = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
+        .unique()
+      if (userRow?.hasPhaseGFolderlessRecords !== true) {
+        return { page: [], isDone: true, continueCursor: '' }
+      }
+      const page = await ordinaryPage('phaseGFolderlessVoids')
+      return { ...page, page: page.page.map(projectFolderlessVoidForOwnerExport) }
+    }
+    if (args.collection === 'phaseGFolderlessSources') {
+      const userRow = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
+        .unique()
+      if (userRow?.hasPhaseGFolderlessRecords !== true) {
+        return { page: [], isDone: true, continueCursor: '' }
+      }
+      const page = await ordinaryPage('phaseGFolderlessSources')
+      return { ...page, page: await Promise.all(page.page.map(projectFolderlessSourceForOwnerExport)) }
     }
     if (args.collection === 'messages') {
       const page = await ordinaryPage('messages')

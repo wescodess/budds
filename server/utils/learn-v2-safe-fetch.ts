@@ -589,17 +589,54 @@ function linkParameters(value: string) {
   return parameters
 }
 
-function isPublicDomainLicense(value: string) {
+function parsePublicDomainLicense(value: string): { license: string, licenseUrl: string } | null {
   try {
     const url = new URL(value)
     const host = url.hostname.toLowerCase()
     const path = url.pathname.replace(/\/+$/, '').toLowerCase()
-    return url.protocol === 'https:' && host === 'creativecommons.org'
-      && (path === '/publicdomain/zero/1.0' || path === '/publicdomain/mark/1.0')
+    if (url.protocol !== 'https:' || host !== 'creativecommons.org') return null
+    if (path === '/publicdomain/zero/1.0') {
+      return { license: 'CC0-1.0', licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/' }
+    }
+    if (path === '/publicdomain/mark/1.0') {
+      return { license: 'PDM-1.0', licenseUrl: 'https://creativecommons.org/publicdomain/mark/1.0/' }
+    }
+    return null
   }
   catch {
-    return false
+    return null
   }
+}
+
+function isPublicDomainLicense(value: string) {
+  return parsePublicDomainLicense(value) !== null
+}
+
+function extractVerifiedLicense(headers: IncomingHttpHeaders, headElements: Element[]): { license: string, licenseUrl: string } | null {
+  const link = header(headers, 'link') ?? ''
+  for (const item of splitLinkHeader(link)) {
+    const target = item.match(/^\s*<([^>]+)>/)?.[1]
+    const relations = (linkParameters(item).get('rel') ?? '').toLowerCase().split(/\s+/)
+    if (target && relations.includes('license')) {
+      const parsed = parsePublicDomainLicense(target)
+      if (parsed) return parsed
+    }
+  }
+  const licenseHeader = header(headers, 'license')
+  if (licenseHeader) {
+    const parsed = parsePublicDomainLicense(licenseHeader.trim())
+    if (parsed) return parsed
+  }
+  for (const element of headElements) {
+    if (element.tagName.toLowerCase() !== 'link') continue
+    const rel = (element.getAttribute('rel') ?? '').toLowerCase().split(/\s+/).filter(Boolean)
+    const href = element.getAttribute('href') ?? undefined
+    if (href && rel.includes('license')) {
+      const parsed = parsePublicDomainLicense(href)
+      if (parsed) return parsed
+    }
+  }
+  return null
 }
 
 export type RightsDecision = {
@@ -726,6 +763,9 @@ function redirectStatus(status: number) {
 export type SafeFetchResult = {
   finalUrl: string
   publicLocator: string
+  title?: string
+  license?: string
+  licenseUrl?: string
   contentHash: string
   contentType: 'text/html' | 'text/plain' | 'application/pdf'
   wireBytes: number
@@ -739,9 +779,17 @@ export type SafeFetchResult = {
 function parseHtmlOnce(html: string) {
   const { document } = parseHTML(html)
   const headElements = Array.from(document.head?.children ?? [])
+  const rawTitle = document.head?.querySelector('title')?.textContent
+    ?? headElements.find(el =>
+      el.tagName.toLowerCase() === 'meta'
+      && (el.getAttribute('property')?.toLowerCase() === 'og:title' || el.getAttribute('name')?.toLowerCase() === 'title'))
+      ?.getAttribute('content')
+    ?? document.body?.querySelector('h1')?.textContent
+    ?? ''
+  const title = rawTitle.replace(/\s+/g, ' ').trim().slice(0, 300) || undefined
   for (const element of Array.from(document.querySelectorAll('script, style, template, noscript'))) element.remove()
   const visibleText = (document.body?.innerText ?? '').replace(/\s+/g, ' ').trim()
-  return { headElements, visibleText }
+  return { headElements, visibleText, title }
 }
 
 function truncateCodePoints(value: string, limit: number) {
@@ -797,6 +845,8 @@ export async function safeFetchSource(value: string, options: {
       }
       let rights: RightsDecision
       let excerptText = text
+      let verifiedTitle: string | undefined
+      let verifiedLicense: { license: string, licenseUrl: string } | null = null
       if (result.mediaType === 'text/html') {
         if (result.body.length > MAX_HTML_PARSE_BYTES) throw new SafeFetchError('decoded_size_overflow')
         let parsed: ReturnType<typeof parseHtmlOnce> | undefined
@@ -809,10 +859,17 @@ export async function safeFetchSource(value: string, options: {
         rights = parsed
           ? classifyRetentionRightsFromHead(response.headers, parsed.headElements)
           : classifyRetentionRights(response.headers)
+        if (rights.status === 'permitted') {
+          verifiedLicense = extractVerifiedLicense(response.headers, parsed?.headElements ?? [])
+        }
+        verifiedTitle = parsed?.title
         excerptText = parsed?.visibleText
       }
       else {
         rights = classifyRetentionRights(response.headers)
+        if (rights.status === 'permitted') {
+          verifiedLicense = extractVerifiedLicense(response.headers, [])
+        }
       }
       assertDeadline(deadlineAt, now)
       const contentHash = createHash('sha256').update(result.body).digest('hex')
@@ -824,6 +881,8 @@ export async function safeFetchSource(value: string, options: {
       return {
         finalUrl: canonicalSourceUrl(current.toString()),
         publicLocator: publicLocator(current.toString()),
+        ...(verifiedTitle ? { title: verifiedTitle } : {}),
+        ...(verifiedLicense ? { license: verifiedLicense.license, licenseUrl: verifiedLicense.licenseUrl } : {}),
         contentHash,
         contentType: result.mediaType as SafeFetchResult['contentType'],
         wireBytes: result.wireBytes,

@@ -1,4 +1,4 @@
-import { ConvexError, v } from 'convex/values'
+import { v } from 'convex/values'
 import type { Doc, Id } from './_generated/dataModel'
 import {
   internalMutation,
@@ -9,8 +9,6 @@ import {
 } from './lib/pilotSpaceFunctions'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
-import { hasObservedPilotAuthority } from './lib/learnV2PilotBoundary'
-import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import {
   HAS_PHASE_G_CAPABILITIES,
   LEARN_PHASE_G_CAPABILITIES,
@@ -22,13 +20,20 @@ import {
   canonicalizeDiscoveryUrl,
   T2_REQUIRED_LABEL,
 } from '../shared/learn-phase-g-discovery'
-import { hasOpenAssessmentTest } from './learnPhaseGSearch'
+import {
+  assertOrdinaryOwnerScope,
+  computeOpaquePublicSourceId,
+  hasOpenAssessmentTest,
+} from './learnPhaseGSearch'
 
 const MAX_TITLE_CHARS = 200
 const MAX_FOCUS_CHARS = 400
 const MAX_REFLECTION_CHARS = 4_000
 const MAX_CLIENT_DRAFT_KEY_CHARS = 128
 const MAX_FOLDERLESS_SOURCES_PER_VOID = 12
+const PUBLIC_SOURCE_ID_PATTERN = /^cand:[a-f0-9]{16}$/u
+const VERIFIED_BLOCK_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/u
+const SHA256_PATTERN = /^sha256:[a-f0-9]{64}$/u
 
 export const folderlessFamiliarityValidator = v.union(
   v.literal('First time seeing this'),
@@ -78,35 +83,139 @@ function assertPositiveRevision(value: number, label: string): void {
   }
 }
 
-function assertOrdinaryEmptyKbAccess(ctx: QueryCtx | MutationCtx, tokenIdentifier: string): void {
-  if (hasObservedPilotAuthority(ctx, tokenIdentifier)) {
-    throw new ConvexError({ code: PILOT_GENERATION_OFF })
+async function assertOrdinaryEmptyKbAccess(ctx: QueryCtx | MutationCtx, tokenIdentifier: string): Promise<void> {
+  await assertOrdinaryOwnerScope(ctx, tokenIdentifier)
+}
+
+async function resolvePublicSourceId(source: Doc<'phaseGFolderlessSources'>): Promise<string> {
+  if (source.publicSourceId && PUBLIC_SOURCE_ID_PATTERN.test(source.publicSourceId)) {
+    return source.publicSourceId
+  }
+  const canonical = canonicalizeDiscoveryUrl(source.canonicalUrl ?? source.publicLocator) ?? source.publicLocator
+  return await computeOpaquePublicSourceId(canonical, source.verifiedContentHash)
+}
+
+/**
+ * A8: Owner personal-export allowlist projections for folderless Void tables.
+ * Survives capability rollback; strictly omits raw internal `sourceKey` and
+ * omits excerpts withdrawn due to `rightsStatus === 'prohibited'`.
+ */
+export function projectFolderlessVoidForOwnerExport(row: Doc<'phaseGFolderlessVoids'>) {
+  return {
+    _id: row._id,
+    _creationTime: row._creationTime,
+    title: row.title,
+    familiarity: row.familiarity,
+    focus: row.focus,
+    stage: row.stage,
+    status: row.status,
+    intentRevision: row.intentRevision ?? 1,
+    ...(row.exploratoryReflection !== undefined ? { exploratoryReflection: row.exploratoryReflection } : {}),
+    ...(row.reflectionUpdatedAt !== undefined ? { reflectionUpdatedAt: row.reflectionUpdatedAt } : {}),
+    revision: row.revision,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
   }
 }
 
-function projectFolderlessWorkspace(
+export async function projectFolderlessSourceForOwnerExport(row: Doc<'phaseGFolderlessSources'>) {
+  const publicSourceId = await resolvePublicSourceId(row)
+  const withdrawn = row.rightsStatus === 'prohibited'
+  return {
+    _id: row._id,
+    _creationTime: row._creationTime,
+    folderlessVoidId: row.folderlessVoidId,
+    publicSourceId,
+    tier: withdrawn ? 'T1' : row.tier,
+    originalTier: row.originalTier,
+    title: row.title,
+    displayHost: row.displayHost,
+    publicLocator: row.publicLocator,
+    attribution: row.attribution,
+    ...(row.publisher ? { publisher: row.publisher } : {}),
+    ...(row.license ? { license: row.license } : {}),
+    ...(row.licenseUrl ? { licenseUrl: row.licenseUrl } : {}),
+    rightsStatus: row.rightsStatus,
+    ...(row.rightsProvenance ? { rightsProvenance: row.rightsProvenance } : {}),
+    verifiedContentType: row.verifiedContentType,
+    ...(withdrawn ? {} : { verifiedExcerpt: row.verifiedExcerpt }),
+    hasEntailmentVerifiedT0Block: withdrawn ? false : row.hasEntailmentVerifiedT0Block,
+    ...(row.promotedAt !== undefined && !withdrawn ? { promotedAt: row.promotedAt } : {}),
+    revision: row.revision,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  }
+}
+
+async function projectFolderlessWorkspace(
   voidRow: Doc<'phaseGFolderlessVoids'>,
   sources: Doc<'phaseGFolderlessSources'>[],
+  options: { openAssessmentActive?: boolean } = {},
 ) {
-  const sortedSources = [...sources].sort((a, b) => {
+  const openAssessmentActive = options.openAssessmentActive === true
+  const currentIntentRevision = voidRow.intentRevision ?? 1
+  // A13: Only project sources bound to the current intentRevision (or already-accepted T0).
+  const activeSources = sources.filter(source =>
+    source.intentRevision === undefined
+    || source.intentRevision === currentIntentRevision
+    || source.tier === 'T0')
+
+  const sortedSources = [...activeSources].sort((a, b) => {
     if (a.tier !== b.tier) return a.tier === 'T0' ? -1 : 1
     return a.createdAt - b.createdAt
   })
 
-  const authoritativeT0SourceIds = sortedSources
-    .filter(source => source.tier === 'T0')
-    .map(source => source._id)
-  const candidateT1Count = sortedSources.filter(source => source.tier === 'T1').length
-  const hasEntailmentVerifiedT0Block = sortedSources.some(
-    source => source.tier === 'T0' && source.hasEntailmentVerifiedT0Block === true,
+  // A5: Prohibited/withdrawn sources NEVER count as authoritative T0 or entailment-verified.
+  const validT0Sources = sortedSources.filter(source => source.tier === 'T0' && source.rightsStatus !== 'prohibited')
+  const authoritativeT0SourceIds = validT0Sources.map(source => source._id)
+  const authoritativeT0PublicSourceIds = await Promise.all(validT0Sources.map(resolvePublicSourceId))
+  const candidateT1Count = sortedSources.filter(source => source.tier === 'T1' && source.rightsStatus !== 'prohibited').length
+  const hasEntailmentVerifiedT0Block = validT0Sources.some(
+    source => source.hasEntailmentVerifiedT0Block === true,
   )
   // ADR-0009: mastery measurement strictly requires at least one server-verified
   // accepted T0 source backing an entailment-verified T0 teaching block.
   const masteryMeasurementAllowed = authoritativeT0SourceIds.length > 0 && hasEntailmentVerifiedT0Block
 
+  const projectedSources = await Promise.all(
+    sortedSources.map(async (source) => {
+      const publicSourceId = await resolvePublicSourceId(source)
+      const withdrawn = source.rightsStatus === 'prohibited'
+      const redactExcerpt = withdrawn || openAssessmentActive
+      return {
+        id: source._id,
+        // A9: Stable opaque learner handle (`cand:...`) — NEVER raw provider `sourceKey`!
+        publicSourceId,
+        tier: withdrawn ? ('T1' as const) : source.tier,
+        originalTier: source.originalTier,
+        canUndo: !withdrawn && source.tier === 'T0' && source.originalTier === 'T1',
+        title: source.title,
+        displayHost: source.displayHost,
+        publicLocator: source.publicLocator,
+        attribution: source.attribution,
+        ...(source.publisher ? { publisher: source.publisher } : {}),
+        ...(source.license ? { license: source.license } : {}),
+        ...(source.licenseUrl ? { licenseUrl: source.licenseUrl } : {}),
+        rightsStatus: source.rightsStatus,
+        ...(source.rightsProvenance ? { rightsProvenance: source.rightsProvenance } : {}),
+        verifiedContentType: source.verifiedContentType,
+        // A4 & A5: Omit/redact excerpt during an open assessment OR after rights withdrawal.
+        verifiedExcerpt: redactExcerpt ? '' : source.verifiedExcerpt,
+        ...(withdrawn ? { rightsWithdrawn: true as const } : {}),
+        ...(openAssessmentActive ? { excerptRedactedForAssessment: true as const } : {}),
+        hasEntailmentVerifiedT0Block: withdrawn ? false : source.hasEntailmentVerifiedT0Block,
+        promotedAt: withdrawn ? null : (source.promotedAt ?? null),
+        intentRevision: source.intentRevision ?? currentIntentRevision,
+        revision: source.revision,
+      }
+    }),
+  )
+
   return {
     voidId: voidRow._id,
     revision: voidRow.revision,
+    intentRevision: currentIntentRevision,
+    lastDiscoveryIntentRevision: voidRow.lastDiscoveryIntentRevision ?? null,
     stage: voidRow.stage,
     status: voidRow.status,
     intent: {
@@ -116,32 +225,13 @@ function projectFolderlessWorkspace(
     },
     exploratoryReflection: voidRow.exploratoryReflection ?? '',
     reflectionUpdatedAt: voidRow.reflectionUpdatedAt ?? null,
-    sources: sortedSources.map(source => ({
-      id: source._id,
-      sourceKey: source.sourceKey,
-      tier: source.tier,
-      originalTier: source.originalTier,
-      canUndo: source.tier === 'T0' && source.originalTier === 'T1',
-      title: source.title,
-      displayHost: source.displayHost,
-      publicLocator: source.publicLocator,
-      attribution: source.attribution,
-      ...(source.publisher ? { publisher: source.publisher } : {}),
-      ...(source.license ? { license: source.license } : {}),
-      ...(source.licenseUrl ? { licenseUrl: source.licenseUrl } : {}),
-      rightsStatus: source.rightsStatus,
-      ...(source.rightsProvenance ? { rightsProvenance: source.rightsProvenance } : {}),
-      verifiedContentType: source.verifiedContentType,
-      verifiedExcerpt: source.verifiedExcerpt,
-      hasEntailmentVerifiedT0Block: source.hasEntailmentVerifiedT0Block,
-      promotedAt: source.promotedAt ?? null,
-      revision: source.revision,
-    })),
+    sources: projectedSources,
     provenance: {
       policyVersion: LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
       acceptedT0Count: authoritativeT0SourceIds.length,
       candidateT1Count,
       authoritativeT0SourceIds,
+      authoritativeT0PublicSourceIds,
       hasEntailmentVerifiedT0Block,
       masteryMeasurementAllowed,
       canAwardMastery: masteryMeasurementAllowed,
@@ -156,6 +246,7 @@ async function loadWorkspace(
   ctx: QueryCtx | MutationCtx,
   tokenIdentifier: string,
   voidRow: Doc<'phaseGFolderlessVoids'>,
+  options: { openAssessmentActive?: boolean } = {},
 ) {
   const sources = await ctx.db
     .query('phaseGFolderlessSources')
@@ -163,7 +254,51 @@ async function loadWorkspace(
       .eq('userId', tokenIdentifier)
       .eq('folderlessVoidId', voidRow._id))
     .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
-  return projectFolderlessWorkspace(voidRow, sources)
+  return await projectFolderlessWorkspace(voidRow, sources, options)
+}
+
+async function resolveOwnedFolderlessSource(
+  ctx: QueryCtx | MutationCtx,
+  args: {
+    tokenIdentifier: string
+    folderlessVoidId: Id<'phaseGFolderlessVoids'>
+    sourceId?: Id<'phaseGFolderlessSources'>
+    publicSourceId?: string
+  },
+): Promise<Doc<'phaseGFolderlessSources'> | null> {
+  if (args.sourceId) {
+    const byId = await ctx.db.get(args.sourceId)
+    if (!byId || byId.userId !== args.tokenIdentifier || byId.folderlessVoidId !== args.folderlessVoidId) {
+      return null
+    }
+    if (args.publicSourceId !== undefined) {
+      const resolvedPublicId = await resolvePublicSourceId(byId)
+      if (resolvedPublicId !== args.publicSourceId.trim()) return null
+    }
+    return byId
+  }
+  if (args.publicSourceId) {
+    const cleaned = args.publicSourceId.trim()
+    if (!PUBLIC_SOURCE_ID_PATTERN.test(cleaned)) return null
+    const indexed = await ctx.db
+      .query('phaseGFolderlessSources')
+      .withIndex('by_userId_and_folderlessVoidId_and_publicSourceId', q => q
+        .eq('userId', args.tokenIdentifier)
+        .eq('folderlessVoidId', args.folderlessVoidId)
+        .eq('publicSourceId', cleaned))
+      .unique()
+    if (indexed) return indexed
+    const candidates = await ctx.db
+      .query('phaseGFolderlessSources')
+      .withIndex('by_userId_and_folderlessVoidId', q => q
+        .eq('userId', args.tokenIdentifier)
+        .eq('folderlessVoidId', args.folderlessVoidId))
+      .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
+    for (const candidate of candidates) {
+      if (await resolvePublicSourceId(candidate) === cleaned) return candidate
+    }
+  }
+  return null
 }
 
 /**
@@ -192,7 +327,7 @@ export const createOrResumeFolderlessVoid = mutation({
     }
 
     const tokenIdentifier = await requireLearnV2MutationAccess(ctx)
-    assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
+    await assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
     if (await hasAccountDeletionTombstone(ctx, tokenIdentifier)) {
       throw new Error('Account deletion is in progress')
     }
@@ -246,17 +381,20 @@ export const createOrResumeFolderlessVoid = mutation({
       familiarity: args.familiarity,
       focus,
       stage: 'empty',
+      intentRevision: 1,
       status: 'active',
       revision: 1,
       createdAt: now,
       updatedAt: now,
     })
+    // M3 & A8: Stamp distinct sticky `hasPhaseGFolderlessRecords` marker on users
+    // (NOT `hasPhaseGSearchRecords`), surviving rollback cleanly.
     const ownerRow = await ctx.db
       .query('users')
       .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', tokenIdentifier))
       .unique()
-    if (ownerRow && ownerRow.hasPhaseGSearchRecords !== true) {
-      await ctx.db.patch(ownerRow._id, { hasPhaseGSearchRecords: true })
+    if (ownerRow && ownerRow.hasPhaseGFolderlessRecords !== true) {
+      await ctx.db.patch(ownerRow._id, { hasPhaseGFolderlessRecords: true })
     }
     const created = await ctx.db.get(voidId)
     if (!created) throw new Error('Folderless Void unavailable')
@@ -296,7 +434,7 @@ export const updateFolderlessVoidIntent = mutation({
     }
 
     const tokenIdentifier = await requireLearnV2MutationAccess(ctx)
-    assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
+    await assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
     if (await hasAccountDeletionTombstone(ctx, tokenIdentifier)) {
       throw new Error('Account deletion is in progress')
     }
@@ -315,10 +453,32 @@ export const updateFolderlessVoidIntent = mutation({
 
     const now = Date.now()
     const nextRevision = existing.revision + 1
+    const currentIntentRevision = existing.intentRevision ?? 1
+    const topicOrFocusChanged = title !== existing.title || focus !== existing.focus
+    const nextIntentRevision = topicOrFocusChanged ? currentIntentRevision + 1 : currentIntentRevision
+
+    // A13: When topic or focus changes, invalidate prior-topic discovery state
+    // (reset stage to 'empty' and purge stale unpromoted T1 discovery candidates).
+    if (topicOrFocusChanged) {
+      const priorSources = await ctx.db
+        .query('phaseGFolderlessSources')
+        .withIndex('by_userId_and_folderlessVoidId', q => q
+          .eq('userId', tokenIdentifier)
+          .eq('folderlessVoidId', existing._id))
+        .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
+      for (const prior of priorSources) {
+        if (prior.tier === 'T1') {
+          await ctx.db.delete(prior._id)
+        }
+      }
+    }
+
     await ctx.db.patch(existing._id, {
       title,
       familiarity: args.familiarity,
       focus,
+      intentRevision: nextIntentRevision,
+      ...(topicOrFocusChanged ? { stage: 'empty' as const, lastDiscoveryIntentRevision: undefined } : {}),
       revision: nextRevision,
       updatedAt: now,
     })
@@ -330,6 +490,7 @@ export const updateFolderlessVoidIntent = mutation({
       enabled: true as const,
       voidId: updated._id,
       revision: nextRevision,
+      intentRevision: nextIntentRevision,
       workspace,
     }
   },
@@ -355,7 +516,7 @@ export const getFolderlessVoidWorkspace = query({
     }
 
     const tokenIdentifier = await requireLearnV2QueryAccess(ctx)
-    assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
+    await assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
     if (await hasAccountDeletionTombstone(ctx, tokenIdentifier)) {
       throw new Error('Account deletion is in progress')
     }
@@ -396,7 +557,9 @@ export const getFolderlessVoidWorkspace = query({
       }
     }
 
-    const workspace = await loadWorkspace(ctx, tokenIdentifier, voidRow)
+    // A4: Guard excerpt projection during a live open assessment!
+    const openAssessmentActive = await hasOpenAssessmentTest(ctx, tokenIdentifier, Date.now())
+    const workspace = await loadWorkspace(ctx, tokenIdentifier, voidRow, { openAssessmentActive })
     return {
       enabled: true as const,
       workspace,
@@ -413,7 +576,8 @@ export const getFolderlessVoidWorkspace = query({
 export const promoteDiscoveredSourceToT0 = mutation({
   args: {
     folderlessVoidId: v.id('phaseGFolderlessVoids'),
-    sourceId: v.id('phaseGFolderlessSources'),
+    sourceId: v.optional(v.id('phaseGFolderlessSources')),
+    publicSourceId: v.optional(v.string()),
     expectedSourceRevision: v.number(),
     declaredTier: v.optional(v.union(v.literal('T0'), v.literal('T1'), v.literal('T2'))),
   },
@@ -428,11 +592,14 @@ export const promoteDiscoveredSourceToT0 = mutation({
     }
 
     const tokenIdentifier = await requireLearnV2MutationAccess(ctx)
-    assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
+    await assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
     if (await hasAccountDeletionTombstone(ctx, tokenIdentifier)) {
       throw new Error('Account deletion is in progress')
     }
     assertPositiveRevision(args.expectedSourceRevision, 'Source revision')
+    if (!args.sourceId && !args.publicSourceId) {
+      throw new Error('Either sourceId or publicSourceId is required')
+    }
 
     if (args.declaredTier !== undefined) {
       assertPromotableToT0(args.declaredTier)
@@ -445,16 +612,25 @@ export const promoteDiscoveredSourceToT0 = mutation({
 
     const [voidRow, sourceRow] = await Promise.all([
       ctx.db.get(args.folderlessVoidId),
-      ctx.db.get(args.sourceId),
+      resolveOwnedFolderlessSource(ctx, {
+        tokenIdentifier,
+        folderlessVoidId: args.folderlessVoidId,
+        sourceId: args.sourceId,
+        publicSourceId: args.publicSourceId,
+      }),
     ])
     if (!voidRow || voidRow.userId !== tokenIdentifier || voidRow.status !== 'active') {
       throw new Error('Folderless Void not found')
     }
-    if (!sourceRow || sourceRow.userId !== tokenIdentifier || sourceRow.folderlessVoidId !== voidRow._id) {
+    if (!sourceRow) {
       throw new Error('Discovered source not found')
     }
     if (sourceRow.revision !== args.expectedSourceRevision) {
       throw new Error('Discovered source revision conflict')
+    }
+    // A5: Prohibited/withdrawn sources can never be promoted to T0.
+    if (sourceRow.rightsStatus === 'prohibited') {
+      throw new Error('Source rights are prohibited and cannot be promoted to T0')
     }
 
     assertPromotableToT0(sourceRow.tier)
@@ -462,10 +638,12 @@ export const promoteDiscoveredSourceToT0 = mutation({
       throw new Error('Source lacks verified publisher evidence required for T0 promotion')
     }
 
+    const publicSourceId = await resolvePublicSourceId(sourceRow)
     const nextSourceRevision = sourceRow.revision + 1
     const nextVoidRevision = voidRow.revision + 1
     await ctx.db.patch(sourceRow._id, {
       tier: 'T0',
+      publicSourceId,
       promotedAt: now,
       revision: nextSourceRevision,
       updatedAt: now,
@@ -482,6 +660,7 @@ export const promoteDiscoveredSourceToT0 = mutation({
       enabled: true as const,
       promoted: true as const,
       sourceId: sourceRow._id,
+      publicSourceId,
       sourceRevision: nextSourceRevision,
       voidRevision: nextVoidRevision,
       workspace,
@@ -497,7 +676,8 @@ export const promoteDiscoveredSourceToT0 = mutation({
 export const undoDiscoveredSourcePromotion = mutation({
   args: {
     folderlessVoidId: v.id('phaseGFolderlessVoids'),
-    sourceId: v.id('phaseGFolderlessSources'),
+    sourceId: v.optional(v.id('phaseGFolderlessSources')),
+    publicSourceId: v.optional(v.string()),
     expectedSourceRevision: v.number(),
   },
   handler: async (ctx, args) => {
@@ -511,20 +691,28 @@ export const undoDiscoveredSourcePromotion = mutation({
     }
 
     const tokenIdentifier = await requireLearnV2MutationAccess(ctx)
-    assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
+    await assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
     if (await hasAccountDeletionTombstone(ctx, tokenIdentifier)) {
       throw new Error('Account deletion is in progress')
     }
     assertPositiveRevision(args.expectedSourceRevision, 'Source revision')
+    if (!args.sourceId && !args.publicSourceId) {
+      throw new Error('Either sourceId or publicSourceId is required')
+    }
 
     const [voidRow, sourceRow] = await Promise.all([
       ctx.db.get(args.folderlessVoidId),
-      ctx.db.get(args.sourceId),
+      resolveOwnedFolderlessSource(ctx, {
+        tokenIdentifier,
+        folderlessVoidId: args.folderlessVoidId,
+        sourceId: args.sourceId,
+        publicSourceId: args.publicSourceId,
+      }),
     ])
     if (!voidRow || voidRow.userId !== tokenIdentifier || voidRow.status !== 'active') {
       throw new Error('Folderless Void not found')
     }
-    if (!sourceRow || sourceRow.userId !== tokenIdentifier || sourceRow.folderlessVoidId !== voidRow._id) {
+    if (!sourceRow) {
       throw new Error('Discovered source not found')
     }
     if (sourceRow.revision !== args.expectedSourceRevision) {
@@ -534,13 +722,17 @@ export const undoDiscoveredSourcePromotion = mutation({
       throw new Error('Only promoted T1 sources can undo T0 acceptance')
     }
 
+    const publicSourceId = await resolvePublicSourceId(sourceRow)
     const now = Date.now()
     const nextSourceRevision = sourceRow.revision + 1
     const nextVoidRevision = voidRow.revision + 1
     await ctx.db.patch(sourceRow._id, {
       tier: 'T1',
+      publicSourceId,
       promotedAt: undefined,
       hasEntailmentVerifiedT0Block: false,
+      verifiedTeachingBlockId: undefined,
+      verifiedBlockAt: undefined,
       revision: nextSourceRevision,
       updatedAt: now,
     })
@@ -556,6 +748,7 @@ export const undoDiscoveredSourcePromotion = mutation({
       enabled: true as const,
       undone: true as const,
       sourceId: sourceRow._id,
+      publicSourceId,
       sourceRevision: nextSourceRevision,
       voidRevision: nextVoidRevision,
       workspace,
@@ -585,7 +778,7 @@ export const saveFolderlessReflection = mutation({
     }
 
     const tokenIdentifier = await requireLearnV2MutationAccess(ctx)
-    assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
+    await assertOrdinaryEmptyKbAccess(ctx, tokenIdentifier)
     if (await hasAccountDeletionTombstone(ctx, tokenIdentifier)) {
       throw new Error('Account deletion is in progress')
     }
@@ -625,10 +818,12 @@ export const saveFolderlessReflection = mutation({
 })
 
 /**
- * Internal persistence hook called by `orchestratePhaseGDiscovery` after atomic
- * delivery authority succeeds for a `folderless_first_lesson` scope. Persists
- * verified T1 publisher candidates into `phaseGFolderlessSources` so #831 UI
- * can read, inspect, and promote them across reloads.
+ * Internal persistence helper for folderless discovered T1 candidates.
+ * Production discovery persists candidates ATOMICALLY inside
+ * `learnPhaseGSearch.commitDiscoveryDeliveryAuthority` (A4). This helper
+ * enforces the same live pilot, entitlement, tombstone, open-assessment,
+ * canonical-URL+hash deduplication, opaque `publicSourceId`, and
+ * `intentRevision` binding guarantees.
  */
 export const recordFolderlessDiscoveredCandidates = internalMutation({
   args: {
@@ -637,7 +832,8 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
     expectedVoidRevision: v.number(),
     stage: folderlessStageValidator,
     candidates: v.array(v.object({
-      sourceKey: v.string(),
+      sourceKey: v.optional(v.string()),
+      canonicalUrl: v.optional(v.string()),
       title: v.string(),
       publicLocator: v.string(),
       attribution: v.string(),
@@ -656,10 +852,15 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
     if (!isEmptyKbEnabled()) {
       return { recorded: 0, voidRevision: args.expectedVoidRevision }
     }
+    await assertOrdinaryEmptyKbAccess(ctx, args.tokenIdentifier)
     if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
       return { recorded: 0, voidRevision: args.expectedVoidRevision }
     }
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      return { recorded: 0, voidRevision: args.expectedVoidRevision }
+    }
+    const now = args.nowMs ?? Date.now()
+    if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)) {
       return { recorded: 0, voidRevision: args.expectedVoidRevision }
     }
     const voidRow = await ctx.db.get(args.folderlessVoidId)
@@ -672,6 +873,7 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
       return { recorded: 0, voidRevision: args.expectedVoidRevision }
     }
 
+    const currentIntentRevision = voidRow.intentRevision ?? 1
     const existingSources = await ctx.db
       .query('phaseGFolderlessSources')
       .withIndex('by_userId_and_folderlessVoidId', q => q
@@ -679,30 +881,43 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
         .eq('folderlessVoidId', voidRow._id))
       .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
 
-    const seenKeys = new Set(existingSources.map(row => row.sourceKey))
-    const seenHashes = new Set(existingSources.map(row => row.verifiedContentHash.toLowerCase()))
-    const now = args.nowMs ?? Date.now()
-    let recorded = 0
+    // A13: Deduplicate strictly by stable canonicalUrl + contentHash (never host + ordinal!).
+    const seenDedupKeys = new Set<string>()
+    const seenHashes = new Set<string>()
+    for (const row of existingSources) {
+      const url = canonicalizeDiscoveryUrl(row.canonicalUrl ?? row.publicLocator)
+      const hash = row.verifiedContentHash.trim().toLowerCase()
+      if (url && hash) seenDedupKeys.add(`${url}|${hash}`)
+      if (hash) seenHashes.add(hash)
+    }
 
+    let recorded = 0
     for (const candidate of args.candidates) {
       if (existingSources.length + recorded >= MAX_FOLDERLESS_SOURCES_PER_VOID) break
-      const canonical = canonicalizeDiscoveryUrl(candidate.publicLocator)
+      const canonical = canonicalizeDiscoveryUrl(candidate.canonicalUrl ?? candidate.publicLocator)
+      const publicLoc = canonicalizeDiscoveryUrl(candidate.publicLocator) ?? canonical
       const contentHash = candidate.verifiedContentHash.trim()
       const excerpt = candidate.verifiedExcerpt.trim()
-      if (!canonical || !contentHash || !excerpt) continue
-      if (seenKeys.has(candidate.sourceKey) || seenHashes.has(contentHash.toLowerCase())) continue
+      if (!canonical || !publicLoc || !contentHash || !excerpt) continue
 
+      const dedupKey = `${canonical}|${contentHash.toLowerCase()}`
+      if (seenDedupKeys.has(dedupKey) || seenHashes.has(contentHash.toLowerCase())) continue
+
+      const publicSourceId = await computeOpaquePublicSourceId(canonical, contentHash)
       const displayHost = new URL(canonical).hostname
       await ctx.db.insert('phaseGFolderlessSources', {
         storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
         userId: args.tokenIdentifier,
         folderlessVoidId: voidRow._id,
-        sourceKey: candidate.sourceKey.slice(0, 128),
+        sourceKey: publicSourceId,
+        publicSourceId,
+        canonicalUrl: canonical,
+        intentRevision: currentIntentRevision,
         tier: 'T1',
         originalTier: 'T1',
         title: candidate.title.trim().slice(0, 300) || displayHost,
         displayHost,
-        publicLocator: canonical,
+        publicLocator: publicLoc,
         attribution: candidate.attribution.trim().slice(0, 240) || displayHost,
         ...(candidate.publisher?.trim() ? { publisher: candidate.publisher.trim().slice(0, 160) } : {}),
         ...(candidate.license?.trim() ? { license: candidate.license.trim().slice(0, 80) } : {}),
@@ -717,16 +932,27 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
         createdAt: now,
         updatedAt: now,
       })
-      seenKeys.add(candidate.sourceKey)
+      seenDedupKeys.add(dedupKey)
       seenHashes.add(contentHash.toLowerCase())
       recorded++
     }
 
+    if (recorded > 0) {
+      const ownerRow = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', args.tokenIdentifier))
+        .unique()
+      if (ownerRow && ownerRow.hasPhaseGFolderlessRecords !== true) {
+        await ctx.db.patch(ownerRow._id, { hasPhaseGFolderlessRecords: true })
+      }
+    }
+
     let nextVoidRevision = voidRow.revision
-    if (recorded > 0 || voidRow.stage !== args.stage) {
+    if (recorded > 0 || voidRow.stage !== args.stage || voidRow.lastDiscoveryIntentRevision !== currentIntentRevision) {
       nextVoidRevision = voidRow.revision + 1
       await ctx.db.patch(voidRow._id, {
         stage: args.stage,
+        lastDiscoveryIntentRevision: currentIntentRevision,
         revision: nextVoidRevision,
         updatedAt: now,
       })
@@ -735,6 +961,107 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
     return {
       recorded,
       voidRevision: nextVoidRevision,
+    }
+  },
+})
+
+/**
+ * A13: Server-side verified-block linkage for #831.
+ * Transitions an accepted, non-prohibited T0 folderless source to
+ * `hasEntailmentVerifiedT0Block: true` ONLY once a server-verified T0 teaching
+ * block + entailment receipt hash exist (ADR-0009).
+ * Short-circuits with ZERO DB reads when `HAS_PHASE_G_CAPABILITIES === false`.
+ */
+export const markFolderlessSourceBlockVerified = internalMutation({
+  args: {
+    tokenIdentifier: v.string(),
+    folderlessVoidId: v.id('phaseGFolderlessVoids'),
+    sourceId: v.optional(v.id('phaseGFolderlessSources')),
+    publicSourceId: v.optional(v.string()),
+    expectedSourceRevision: v.number(),
+    verifiedTeachingBlockId: v.string(),
+    entailmentReceiptHash: v.string(),
+    nowMs: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    if (!isEmptyKbEnabled()) {
+      return {
+        enabled: false as const,
+        reason: 'phase_g_disabled' as const,
+        verified: false as const,
+        workspace: null,
+      }
+    }
+    await assertOrdinaryEmptyKbAccess(ctx, args.tokenIdentifier)
+    if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
+      throw new Error('Account deletion is in progress')
+    }
+    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+      throw new Error('Learn V2 access denied')
+    }
+    assertPositiveRevision(args.expectedSourceRevision, 'Source revision')
+    if (!args.sourceId && !args.publicSourceId) {
+      throw new Error('Either sourceId or publicSourceId is required')
+    }
+    const blockId = args.verifiedTeachingBlockId.trim()
+    if (!VERIFIED_BLOCK_ID_PATTERN.test(blockId)) {
+      throw new Error('Invalid verified teaching block ID')
+    }
+    if (!SHA256_PATTERN.test(args.entailmentReceiptHash)) {
+      throw new Error('Invalid entailment receipt hash')
+    }
+    const now = args.nowMs ?? Date.now()
+    if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)) {
+      throw new Error('Cannot verify study blocks while an assessment is open')
+    }
+
+    const [voidRow, sourceRow] = await Promise.all([
+      ctx.db.get(args.folderlessVoidId),
+      resolveOwnedFolderlessSource(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        folderlessVoidId: args.folderlessVoidId,
+        sourceId: args.sourceId,
+        publicSourceId: args.publicSourceId,
+      }),
+    ])
+    if (!voidRow || voidRow.userId !== args.tokenIdentifier || voidRow.status !== 'active') {
+      throw new Error('Folderless Void not found')
+    }
+    if (!sourceRow) {
+      throw new Error('Discovered source not found')
+    }
+    if (sourceRow.revision !== args.expectedSourceRevision) {
+      throw new Error('Discovered source revision conflict')
+    }
+    if (sourceRow.tier !== 'T0') {
+      throw new Error('Only accepted T0 sources can back an entailment-verified T0 teaching block')
+    }
+    if (sourceRow.rightsStatus === 'prohibited' || !sourceRow.verifiedExcerpt.trim()) {
+      throw new Error('Source lacks active verified evidence required for T0 block linkage')
+    }
+
+    const publicSourceId = await resolvePublicSourceId(sourceRow)
+    const nextSourceRevision = sourceRow.revision + 1
+    await ctx.db.patch(sourceRow._id, {
+      publicSourceId,
+      hasEntailmentVerifiedT0Block: true,
+      verifiedTeachingBlockId: blockId,
+      verifiedBlockAt: now,
+      revision: nextSourceRevision,
+      updatedAt: now,
+    })
+
+    const updatedVoid = await ctx.db.get(voidRow._id)
+    if (!updatedVoid) throw new Error('Folderless Void unavailable')
+    const workspace = await loadWorkspace(ctx, args.tokenIdentifier, updatedVoid)
+    return {
+      enabled: true as const,
+      verified: true as const,
+      sourceId: sourceRow._id,
+      publicSourceId,
+      sourceRevision: nextSourceRevision,
+      verifiedTeachingBlockId: blockId,
+      workspace,
     }
   },
 })

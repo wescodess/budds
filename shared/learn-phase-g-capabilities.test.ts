@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest'
 import {
+  EXA_QUALIFIED_WORST_CASE_MICRO_USD,
   HAS_PHASE_G_CAPABILITIES,
   isLearnPhaseGCollection,
   LEARN_PHASE_G_CAPABILITIES,
@@ -24,6 +25,7 @@ describe('Phase G default-off capability boundary (#642 dark-merge bar)', () => 
     expect(LEARN_PHASE_G_STORAGE_VERSION).toBe('learn-v2.phase-g-storage.v1')
     expect(LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD).toBe(25_000_000)
     expect(LEARN_PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD).toBe(4_000)
+    expect(EXA_QUALIFIED_WORST_CASE_MICRO_USD).toBe(4_000)
     expect(LEARN_PHASE_G_CLEANUP_BATCH_SIZE).toBe(8)
   })
 
@@ -35,6 +37,8 @@ describe('Phase G default-off capability boundary (#642 dark-merge bar)', () => 
       'phaseGSearchBudgetPeriods',
       'phaseGSearchLaneCounters',
       'phaseGProviderProfiles',
+      'phaseGProviderAccountStates',
+      'phaseGProviderDispatchLeases',
       'phaseGSearchBillingEvidenceReceipts',
       'phaseGSearchRateEvents',
       'phaseGSearchAlerts',

@@ -50,6 +50,13 @@ export const LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD = 25_000_000 as const
  */
 export const LEARN_PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD = 4_000 as const
 
+/**
+ * Shared worst-case qualified charge floor per Exa Lite web discovery call
+ * (ADR-0014 / M5). Paid Exa profiles below this floor are rejected at approval
+ * and reservation time so reserve, dispatch, adapter, and settlement agree.
+ */
+export const EXA_QUALIFIED_WORST_CASE_MICRO_USD = LEARN_PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD
+
 export const LEARN_PHASE_G_CLEANUP_BATCH_SIZE = 8 as const
 
 /**
@@ -64,6 +71,8 @@ export const LEARN_PHASE_G_COLLECTIONS = Object.freeze([
   'phaseGSearchBudgetPeriods',
   'phaseGSearchLaneCounters',
   'phaseGProviderProfiles',
+  'phaseGProviderAccountStates',
+  'phaseGProviderDispatchLeases',
   'phaseGSearchBillingEvidenceReceipts',
   'phaseGSearchRateEvents',
   'phaseGSearchAlerts',

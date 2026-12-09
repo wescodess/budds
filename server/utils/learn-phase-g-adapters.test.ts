@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from 'vitest'
 import { PublicQueryAdmissionError } from './learn-v2-public-query'
 import {
   EXA_LITE_MAX_CHARGE_MICRO_USD,
+  EXA_QUALIFIED_WORST_CASE_MICRO_USD,
   parseRetryAfterMs,
   PhaseGAdapterError,
   readExaLiteConfig,
@@ -390,7 +391,23 @@ describe('Exa Lite paid overflow adapter (4,000 micro-USD cap & typed error clas
     const now = Date.UTC(2026, 11, 9, 12, 0, 0)
     expect(parseRetryAfterMs('30', now)).toBe(30_000)
     expect(parseRetryAfterMs(new Date(now + 120_000).toUTCString(), now)).toBe(120_000)
+    // A1: preserves full Retry-After duration above 1h without silently truncating to 3,600,000ms
+    expect(parseRetryAfterMs('7200', now)).toBe(7_200_000)
     expect(parseRetryAfterMs('invalid', now)).toBeUndefined()
+
+    // M5: adapter rejects underfunded paid profile below EXA_QUALIFIED_WORST_CASE_MICRO_USD before egress
+    expect(EXA_QUALIFIED_WORST_CASE_MICRO_USD).toBe(4_000)
+    const underfundedFetcher = vi.fn<FetchLike>()
+    await expect(searchExaLite('postgresql mvcc isolation levels', {
+      config: { apiKey: 'exa-valid-key-123456' },
+      maxChargeMicroUsd: 2_500,
+      fetcher: underfundedFetcher,
+    })).rejects.toMatchObject({
+      outcomeKind: 'definitive_no_charge',
+      code: 'config_invalid',
+      dispatched: false,
+    })
+    expect(underfundedFetcher).not.toHaveBeenCalled()
 
     const freeFetcher = vi.fn<FetchLike>(async (input) => {
       const url = new URL(String(input))

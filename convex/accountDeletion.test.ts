@@ -1861,12 +1861,125 @@ describe('accountDeletion.drainPendingCleanup', () => {
       reconciliationIdempotencyKey: 'e2e-post-delete-reconcile',
       billingEvidenceId: 'exa-stmt-e2e-post-delete-1',
       provider: 'web_exa_lite',
+      providerAccountKey: 'default',
       providerWindowKey: '2026-12',
       productMonthKey: '2026-12',
       confirmedChargeMicroUsd: 4_000,
       evidenceSource: 'exa_monthly_statement',
+      observedIntervalStartAt: now + 11,
+      observedIntervalEndAt: now + 11,
       nowMs: now + 50_000,
     }) as Record<string, unknown>
     expect(reconciled).toMatchObject({ kind: 'reconciled', status: 'settled_charged', settledMicroUsd: 4_000 })
+  })
+
+  test('M3: account deletion off-mode cost is strictly <= 1 compact index range for owners with only hasPhaseGSearchRecords, and drains folderless work only when hasPhaseGFolderlessRecords === true', async () => {
+    const t = withOrdinaryTeachingSources(convexTest(schema, modules))
+    const now = Date.UTC(2026, 11, 9, 12, 0, 0)
+    const searchOnlyUser = 'https://auth.example.com|m3-search-only-owner'
+    const folderlessUser = 'https://auth.example.com|m3-folderless-owner'
+
+    await t.run(async (ctx) => {
+      // 1. Search-only owner (hasPhaseGSearchRecords: true, hasPhaseGFolderlessRecords unset)
+      await ctx.db.insert('users', {
+        tokenIdentifier: searchOnlyUser,
+        name: 'Search Only Owner',
+        hasPhaseGSearchRecords: true,
+      })
+      await ctx.db.insert('accountDeletionJobs', {
+        userId: searchOnlyUser,
+        status: 'active',
+        phase: 'user',
+        startedAt: now,
+        updatedAt: now,
+      })
+
+      // 2. Folderless owner (hasPhaseGFolderlessRecords: true, hasPhaseGSearchRecords unset)
+      await ctx.db.insert('users', {
+        tokenIdentifier: folderlessUser,
+        name: 'Folderless Owner',
+        hasPhaseGFolderlessRecords: true,
+      })
+      const fvId = await ctx.db.insert('phaseGFolderlessVoids', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        userId: folderlessUser,
+        title: 'Folderless Delete Topic',
+        familiarity: 'First time seeing this',
+        focus: 'Cleanup check',
+        stage: 'empty',
+        status: 'active',
+        revision: 1,
+        intentRevision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        userId: folderlessUser,
+        folderlessVoidId: fvId,
+        sourceKey: 'src-m3',
+        publicSourceId: 'cand:0011223344556677',
+        tier: 'T1',
+        originalTier: 'T1',
+        title: 'Folderless Source',
+        displayHost: 'example.org',
+        publicLocator: 'https://example.org/m3',
+        canonicalUrl: 'https://example.org/m3',
+        attribution: 'Example',
+        rightsStatus: 'permitted',
+        verifiedContentHash: 'h-m3',
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: 'Excerpt',
+        hasEntailmentVerifiedT0Block: false,
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      await ctx.db.insert('accountDeletionJobs', {
+        userId: folderlessUser,
+        status: 'active',
+        phase: 'user',
+        startedAt: now,
+        updatedAt: now,
+      })
+    })
+
+    // Measure exact transaction metrics of user-phase batch for searchOnlyUser vs ordinary owner without flags!
+    const ordinaryUser = 'https://auth.example.com|m3-ordinary-owner'
+    await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: ordinaryUser, name: 'Ordinary Owner' })
+      await ctx.db.insert('accountDeletionJobs', {
+        userId: ordinaryUser,
+        status: 'active',
+        phase: 'user',
+        startedAt: now,
+        updatedAt: now,
+      })
+    })
+
+    const [ordinaryMetrics, searchOnlyMetrics] = await Promise.all([
+      t.mutation(async (ctx) => {
+        await ctx.runMutation(internal.accountDeletion.runDeletionBatch, { userId: ordinaryUser })
+        return (await ctx.meta.getTransactionMetrics()).databaseQueries.used
+      }),
+      t.mutation(async (ctx) => {
+        await ctx.runMutation(internal.accountDeletion.runDeletionBatch, { userId: searchOnlyUser })
+        return (await ctx.meta.getTransactionMetrics()).databaseQueries.used
+      }),
+    ])
+    // Search-only owner adds AT MOST 1 index range over ordinary owner (never queries phaseGFolderlessVoids/Sources)!
+    expect(searchOnlyMetrics - ordinaryMetrics).toBeLessThanOrEqual(1)
+
+    // Folderless owner drains both phaseGFolderlessSources & phaseGFolderlessVoids even in default-off mode (rollback safety)!
+    for (let i = 0; i < 6; i++) {
+      const state = await t.query(internal.accountDeletion.getDeletionTombstone, { userId: folderlessUser })
+      if (!state || state.phase === 'waitingExternal' || state.phase === 'complete') break
+      await t.mutation(internal.accountDeletion.runDeletionBatch, { userId: folderlessUser })
+    }
+    const remainingFolderless = await t.run(async ctx => ({
+      voids: await ctx.db.query('phaseGFolderlessVoids').withIndex('by_userId', q => q.eq('userId', folderlessUser)).collect(),
+      sources: await ctx.db.query('phaseGFolderlessSources').withIndex('by_userId', q => q.eq('userId', folderlessUser)).collect(),
+    }))
+    expect(remainingFolderless).toEqual({ voids: [], sources: [] })
   })
 })
