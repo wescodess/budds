@@ -6,6 +6,7 @@ import {
   canCountAsEvidence,
   canPromoteToT0,
   canSatisfyMasteryOrAssessment,
+  canonicalizeSharedPublicSourceUrl,
   createLabelledT2FallbackNotice,
   CURATED_OER_CATALOG,
   DISCOVERY_WATERFALL_STAGES,
@@ -273,9 +274,13 @@ describe('ADR-0011 ordered discovery waterfall', () => {
   test('declares the exact ordered waterfall stages', () => {
     expect(DISCOVERY_WATERFALL_STAGES).toEqual([
       'existing_accepted',
+      'shared_public_source',
       'curated_oer_catalog',
+      'nominated_url',
+      'citation_hop',
       'open_database_wikimedia',
       'open_database_crossref',
+      'free_web_search',
       'web_exa_lite',
       'exhausted_t2_fallback',
     ])
@@ -730,5 +735,289 @@ describe('ADR-0011 ordered discovery waterfall', () => {
     expect(fetchBudgetExhaustedResult.stoppedAtStage).toBe('exhausted_t2_fallback')
     expect(fetchBudgetExhaustedResult.allowLabelledT2Teaching).toBe(true)
     expect(fetchBudgetExhaustedResult.t2FallbackNotice?.reason).toBe('publisher_fetch_budget_exhausted')
+  })
+
+  test('enforces objective-gap relevance, rejects excerpt-less rights-unknown pages, counts relevant folder docs, and halts on fatal publisher denial (#830)', async () => {
+    // 1. Excerpt-less rightsStatus === 'unknown' page NEVER satisfies verified coverage.
+    const unknownNoExcerpt = await runDiscoveryWaterfall(
+      {
+        query: 'eigenvalues linear algebra',
+        gapTerms: ['eigenvalues', 'linear', 'algebra'],
+        requireObjectiveGapRelevance: true,
+        coverageThreshold: 1,
+        verifyPublisherCandidate: candidate => ({
+          verified: true,
+          finalUrl: candidate.url,
+          rightsStatus: 'unknown',
+          contentHash: `hash-${candidate.id}`,
+          contentType: 'text/html',
+          rightsProvenance: 'none',
+        }),
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [makeCandidate('w-no-excerpt', 'https://en.wikipedia.org/wiki/Eigenvalues', 'open_database_wikimedia', { title: 'Eigenvalues in linear algebra' })],
+          costMicroUsd: 0,
+        }),
+      },
+    )
+    expect(unknownNoExcerpt.coverageMet).toBe(false)
+    expect(unknownNoExcerpt.verifiedCoverageCount).toBe(0)
+
+    // 2. Irrelevant accepted Void source & irrelevant publisher candidate are rejected,
+    // while relevant folder_document accepted T0 source satisfies coverage without URL canonicalization failure.
+    const relevanceResult = await runDiscoveryWaterfall(
+      {
+        query: 'eigenvalues eigenvectors',
+        gapTerms: ['eigenvalues', 'eigenvectors'],
+        requireObjectiveGapRelevance: true,
+        coverageThreshold: 2,
+        verifyPublisherCandidate: candidate => ({
+          verified: true,
+          finalUrl: candidate.url,
+          rightsStatus: 'permitted',
+          contentHash: `hash-${candidate.id}`,
+          contentType: 'text/html',
+          excerpt: candidate.id === 'w-relevant' ? 'Eigenvalues and eigenvectors characterize linear maps.' : 'Sourdough bread fermentation steps.',
+          rightsProvenance: 'html_license',
+        }),
+      },
+      {
+        existing_accepted: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('accepted:unrelated', 'https://example.org/cooking', 'existing_accepted', {
+              title: 'Baking Sourdough',
+              snippet: 'Flour and water starter guide',
+            }),
+            makeCandidate('accepted:folder:1', 'folder-doc:doc_123', 'existing_accepted', {
+              sourceKind: 'folder_document',
+              title: 'Lecture 4 Eigenvalues Notes.pdf',
+              snippet: 'Eigenvalues and characteristic polynomials',
+            }),
+          ],
+          costMicroUsd: 0,
+        }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('w-irrelevant', 'https://en.wikipedia.org/wiki/Sourdough', 'open_database_wikimedia', {
+              title: 'Sourdough Bread',
+              snippet: 'Fermented dough',
+            }),
+            makeCandidate('w-relevant', 'https://en.wikipedia.org/wiki/Eigenvalues', 'open_database_wikimedia', {
+              title: 'Eigenvalues',
+              snippet: 'Eigenvalues overview',
+            }),
+          ],
+          costMicroUsd: 0,
+        }),
+      },
+    )
+    expect(relevanceResult.coverageMet).toBe(true)
+    expect(relevanceResult.verifiedCoverageCount).toBe(2)
+    expect(relevanceResult.candidates.map(c => c.id)).toEqual(['accepted:folder:1', 'w-relevant'])
+
+    // 3. Fatal publisher authorization denial halts waterfall immediately before subsequent stages.
+    const crossrefAfterFatal = vi.fn(() => ({ status: 'ok' as const, candidates: [], costMicroUsd: 0 }))
+    const fatalResult = await runDiscoveryWaterfall(
+      {
+        query: 'eigenvalues',
+        coverageThreshold: 2,
+        verifyPublisherCandidate: () => ({
+          verified: false,
+          reasonCode: 'assessment_help_denied',
+          fatalDenial: true,
+        }),
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [makeCandidate('w-1', 'https://en.wikipedia.org/wiki/Eigenvalues', 'open_database_wikimedia')],
+          costMicroUsd: 0,
+        }),
+        open_database_crossref: crossrefAfterFatal,
+      },
+    )
+    expect(crossrefAfterFatal).not.toHaveBeenCalled()
+    expect(fatalResult.stoppedAtStage).toBe('exhausted_t2_fallback')
+    expect(fatalResult.t2FallbackNotice?.reason).toBe('assessment_help_denied')
+  })
+
+  test('enforces M4 canonical URL hygiene, A2 throttled-vs-skipped overflow rules, A6 gap-specific coverage & publisher-only relevance, and A7 unknown-rights ordering', async () => {
+    // M4: canonicalizeSharedPublicSourceUrl strips fragment and rejects capability-bearing query/auth URLs
+    expect(canonicalizeSharedPublicSourceUrl('https://openstax.org/books/calculus#sec-1')).toBe('https://openstax.org/books/calculus')
+    expect(canonicalizeSharedPublicSourceUrl('https://openstax.org/books/calculus?token=secret-cap')).toBeNull()
+    expect(canonicalizeSharedPublicSourceUrl('https://user:pass@openstax.org/books/calculus')).toBeNull()
+
+    // A2: free-provider 'throttled' suppresses paid Exa overflow, while 'skipped' (unconfigured) does NOT suppress Exa overflow
+    const exaBlockedOnThrottle = vi.fn(async () => ({
+      status: 'ok' as const,
+      candidates: [makeCandidate('exa-1', 'https://example.org/exa-1', 'web_exa_lite')],
+      costMicroUsd: 4_000,
+    }))
+    const throttledResult = await runDiscoveryWaterfall(
+      {
+        query: 'obscure topic throttled test',
+        coverageThreshold: 1,
+        verifyPublisherCandidate: verifyAnyPermittedPublisher,
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({ status: 'throttled', candidates: [], costMicroUsd: 0, reasonCode: 'provider_cooldown_active' }),
+        open_database_crossref: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        free_web_search: () => ({ status: 'skipped', candidates: [], costMicroUsd: 0, reasonCode: 'adapter_unconfigured' }),
+        web_exa_lite: exaBlockedOnThrottle,
+      },
+    )
+    expect(exaBlockedOnThrottle).not.toHaveBeenCalled()
+    expect(throttledResult.traces.find(t => t.stage === 'web_exa_lite')).toMatchObject({
+      attempted: false,
+      status: 'skipped',
+      reasonCode: 'free_route_transient_error',
+    })
+
+    const exaAllowedOnSkipped = vi.fn(async () => ({
+      status: 'ok' as const,
+      candidates: [makeCandidate('exa-ok', 'https://example.org/exa-ok', 'web_exa_lite')],
+      costMicroUsd: 4_000,
+    }))
+    const skippedFreeResult = await runDiscoveryWaterfall(
+      {
+        query: 'obscure topic unconfigured free search',
+        coverageThreshold: 1,
+        verifyPublisherCandidate: verifyAnyPermittedPublisher,
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_crossref: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        free_web_search: () => ({ status: 'skipped', candidates: [], costMicroUsd: 0, reasonCode: 'adapter_unconfigured' }),
+        web_exa_lite: exaAllowedOnSkipped,
+      },
+    )
+    expect(exaAllowedOnSkipped).toHaveBeenCalledTimes(1)
+    expect(skippedFreeResult.coverageMet).toBe(true)
+
+    // A6: coverageThreshold === 0 stops immediately with 0 stages attempted
+    const neverCalledStage = vi.fn(() => ({ status: 'ok' as const, candidates: [], costMicroUsd: 0 }))
+    const zeroThreshold = await runDiscoveryWaterfall(
+      { query: 'already mastered topic', coverageThreshold: 0 },
+      { existing_accepted: neverCalledStage, open_database_wikimedia: neverCalledStage },
+    )
+    expect(zeroThreshold.coverageMet).toBe(true)
+    expect(zeroThreshold.traces).toHaveLength(0)
+    expect(neverCalledStage).not.toHaveBeenCalled()
+
+    // A6: gap-specific coverage requires distinct gaps to be covered (2 sources for gap-1 do NOT satisfy gap-2!),
+    // AND publisher relevance uses ONLY publisher-derived verified title/excerpt (never query-derived candidate title!).
+    const gapResult = await runDiscoveryWaterfall(
+      {
+        query: 'eigenvalues and fourier transform',
+        coverageThreshold: 2,
+        requireObjectiveGapRelevance: true,
+        gapSpecs: [
+          { gapId: 'gap-eigen', terms: ['eigenvalues', 'eigenvectors'] },
+          { gapId: 'gap-fourier', terms: ['fourier', 'transform'] },
+        ],
+        verifyPublisherCandidate: (candidate) => {
+          if (candidate.id === 'spoofed-title') {
+            return {
+              verified: true,
+              finalUrl: candidate.url,
+              rightsStatus: 'permitted',
+              contentHash: 'hash-spoof',
+              contentType: 'text/html',
+              title: 'Baking Sourdough Bread',
+              excerpt: 'Flour water yeast fermentation steps.',
+              rightsProvenance: 'html_license',
+            }
+          }
+          if (candidate.id === 'w-eigen-1' || candidate.id === 'w-eigen-2') {
+            return {
+              verified: true,
+              finalUrl: candidate.url,
+              rightsStatus: 'permitted',
+              contentHash: `hash-${candidate.id}`,
+              contentType: 'text/html',
+              title: 'Linear Eigenvalues Guide',
+              excerpt: 'Eigenvalues and eigenvectors of linear operators.',
+              rightsProvenance: 'html_license',
+            }
+          }
+          return {
+            verified: true,
+            finalUrl: candidate.url,
+            rightsStatus: 'permitted',
+            contentHash: `hash-${candidate.id}`,
+            contentType: 'text/html',
+            title: 'Fourier Transform Lecture',
+            excerpt: 'Continuous Fourier transform decomposes signals into frequencies.',
+            rightsProvenance: 'html_license',
+          }
+        },
+      },
+      {
+        existing_accepted: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+        open_database_wikimedia: () => ({
+          status: 'ok',
+          candidates: [
+            // Query-derived title mentions Fourier, but publisher HTML is sourdough bread -> MUST be rejected!
+            makeCandidate('spoofed-title', 'https://en.wikipedia.org/wiki/Spoofed', 'open_database_wikimedia', {
+              title: 'Fourier transform eigenvalues',
+              snippet: 'Fourier transform',
+            }),
+            makeCandidate('w-eigen-1', 'https://en.wikipedia.org/wiki/Eigen_1', 'open_database_wikimedia'),
+            makeCandidate('w-eigen-2', 'https://en.wikipedia.org/wiki/Eigen_2', 'open_database_wikimedia'),
+          ],
+          costMicroUsd: 0,
+        }),
+        open_database_crossref: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('c-fourier', 'https://doi.org/10.1000/fourier-guide', 'open_database_crossref'),
+          ],
+          costMicroUsd: 0,
+        }),
+      },
+    )
+    expect(gapResult.coverageMet).toBe(true)
+    expect(gapResult.stoppedAtStage).toBe('open_database_crossref')
+    expect(gapResult.candidates.some(c => c.id === 'spoofed-title')).toBe(false)
+    expect(gapResult.candidates.flatMap(c => c.coveredGapIds ?? [])).toEqual(expect.arrayContaining(['gap-eigen', 'gap-fourier']))
+
+    // A7: excerpt-less rightsStatus === 'unknown' is rejected BEFORE existing_accepted T0 shortcut!
+    const existingUnknownNoExcerpt = await runDiscoveryWaterfall(
+      {
+        query: 'eigenvalues',
+        coverageThreshold: 1,
+        verifyPublisherCandidate: verifyAnyPermittedPublisher,
+      },
+      {
+        existing_accepted: () => ({
+          status: 'ok',
+          candidates: [
+            makeCandidate('accepted:unknown-empty', 'https://example.org/unknown', 'existing_accepted', {
+              rightsStatus: 'unknown',
+              verifiedExcerpt: '',
+              snippet: '',
+            }),
+          ],
+          costMicroUsd: 0,
+        }),
+        curated_oer_catalog: () => ({ status: 'ok', candidates: [], costMicroUsd: 0 }),
+      },
+    )
+    expect(existingUnknownNoExcerpt.coverageMet).toBe(false)
+    expect(existingUnknownNoExcerpt.verifiedCoverageCount).toBe(0)
   })
 })

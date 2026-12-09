@@ -220,9 +220,13 @@ export function createLabelledT2FallbackNotice(reason: string): LabelledT2Fallba
  */
 export const DISCOVERY_WATERFALL_STAGES = Object.freeze([
   'existing_accepted',
+  'shared_public_source',
   'curated_oer_catalog',
+  'nominated_url',
+  'citation_hop',
   'open_database_wikimedia',
   'open_database_crossref',
+  'free_web_search',
   'web_exa_lite',
   'exhausted_t2_fallback',
 ] as const)
@@ -233,9 +237,16 @@ export type DiscoveryRightsStatus = 'permitted' | 'unknown' | 'prohibited'
 
 export type DiscoveryCandidate = {
   id: string
+  publicSourceId?: string
   title: string
+  verifiedTitle?: string
   url: string
   publicLocator?: string
+  sourceKind?: 'web' | 'folder_document'
+  sourceSnapshotId?: string
+  objectiveIds?: readonly string[]
+  coveredGapIds?: readonly string[]
+  citationUrls?: readonly string[]
   snippet: string
   lane: Exclude<DiscoveryWaterfallStage, 'exhausted_t2_fallback'>
   provenanceTier: 'T0' | 'T1'
@@ -259,16 +270,21 @@ export type VerifiedPublisherCoverage =
       verified: true
       finalUrl: string
       publicLocator?: string
+      title?: string
+      license?: string
+      licenseUrl?: string
       rightsStatus: DiscoveryRightsStatus
       contentHash: string
       contentType: 'text/html' | 'text/plain' | 'application/pdf'
       excerpt?: string
       rightsProvenance?: 'noarchive' | 'link_license' | 'html_license' | 'none'
+      citationUrls?: readonly string[]
     }
   | {
       verified: false
       reasonCode: string
       retryable?: boolean
+      fatalDenial?: boolean
     }
 
 export type PublisherCoverageVerifier = (
@@ -596,6 +612,90 @@ function tokenizeQuery(value: string): string[] {
   return [...new Set(tokens)]
 }
 
+export function extractObjectiveGapTerms(inputs: readonly (string | undefined)[]): string[] {
+  const tokens = new Set<string>()
+  for (const input of inputs) {
+    if (!input) continue
+    for (const token of tokenizeQuery(input)) {
+      tokens.add(token)
+    }
+  }
+  return [...tokens]
+}
+
+export type ObjectiveGapSpec = {
+  gapId: string
+  objectiveId?: string
+  terms: readonly string[]
+}
+
+export function matchesObjectiveGapRelevance(
+  candidate: Pick<DiscoveryCandidate, 'lane' | 'title' | 'verifiedTitle' | 'snippet' | 'verifiedExcerpt' | 'url' | 'objectiveIds' | 'doi' | 'publisherFetchVerified'>,
+  gapTerms: readonly string[],
+): boolean {
+  if (candidate.lane === 'existing_accepted' && candidate.objectiveIds && candidate.objectiveIds.length > 0) {
+    return true
+  }
+  const normalizedGapTerms = extractObjectiveGapTerms(gapTerms)
+  if (normalizedGapTerms.length === 0) return false
+
+  let urlPathText: string
+  try {
+    urlPathText = decodeURIComponent(new URL(candidate.url).pathname)
+  }
+  catch {
+    urlPathText = ''
+  }
+
+  // A6: For verified external candidates, judge relevance ONLY on publisher-derived
+  // verified evidence (never unverified discovery snippets or query-generated titles).
+  const isVerifiedExternal = candidate.publisherFetchVerified === true && candidate.lane !== 'existing_accepted'
+  const textParts = isVerifiedExternal
+    ? [
+        candidate.verifiedTitle
+          ?? (candidate.lane === 'shared_public_source' || candidate.lane === 'curated_oer_catalog' ? candidate.title : ''),
+        candidate.verifiedExcerpt ?? '',
+        urlPathText,
+        candidate.doi ?? '',
+      ]
+    : [
+        candidate.title,
+        candidate.verifiedExcerpt ?? '',
+        candidate.snippet,
+        urlPathText,
+        candidate.doi ?? '',
+      ]
+
+  const candidateTokens = new Set(tokenizeQuery(textParts.join(' ')))
+  if (candidateTokens.size === 0) return false
+
+  for (const term of normalizedGapTerms) {
+    if (candidateTokens.has(term)) return true
+  }
+  return false
+}
+
+export function matchCoveredGapIds(
+  candidate: Pick<DiscoveryCandidate, 'lane' | 'title' | 'verifiedTitle' | 'snippet' | 'verifiedExcerpt' | 'url' | 'objectiveIds' | 'doi' | 'publisherFetchVerified'>,
+  gapSpecs: readonly ObjectiveGapSpec[],
+): string[] {
+  const matched: string[] = []
+  for (const spec of gapSpecs) {
+    if (
+      candidate.lane === 'existing_accepted'
+      && spec.objectiveId
+      && candidate.objectiveIds?.includes(spec.objectiveId)
+    ) {
+      matched.push(spec.gapId)
+      continue
+    }
+    if (spec.terms.length > 0 && matchesObjectiveGapRelevance(candidate, spec.terms)) {
+      matched.push(spec.gapId)
+    }
+  }
+  return matched
+}
+
 const MAX_DISCOVERY_URL_CHARS = 2_048
 
 function isBlockedPrivateOrInternalHost(rawHostname: string): boolean {
@@ -642,6 +742,32 @@ export function canonicalizeDiscoveryUrl(rawUrl: string): string | null {
       return null
     }
     parsed.hash = ''
+    if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/u, '')
+    }
+    const serialized = parsed.toString()
+    return serialized.length <= MAX_DISCOVERY_URL_CHARS ? serialized : null
+  }
+  catch {
+    return null
+  }
+}
+
+/**
+ * M4 / ADR-0011: Strict canonicalizer for shared cross-learner public cache rows.
+ * Rejects any URL containing query strings (potential bearer/capability tokens),
+ * auth info, fragments, or private/internal hosts.
+ */
+export function canonicalizeSharedPublicSourceUrl(rawUrl: string): string | null {
+  const canonical = canonicalizeDiscoveryUrl(rawUrl)
+  if (!canonical) return null
+  try {
+    const parsed = new URL(canonical)
+    if (parsed.search !== '' || parsed.username || parsed.password) {
+      return null
+    }
+    parsed.hash = ''
+    parsed.search = ''
     if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
       parsed.pathname = parsed.pathname.replace(/\/+$/u, '')
     }
@@ -738,7 +864,7 @@ export function matchCuratedOerCatalog(
 }
 
 export type WaterfallStageExecutionResult = {
-  status: 'ok' | 'skipped' | 'denied' | 'unavailable' | 'error'
+  status: 'ok' | 'skipped' | 'throttled' | 'denied' | 'unavailable' | 'error'
   candidates: DiscoveryCandidate[]
   costMicroUsd?: number
   reasonCode?: string
@@ -746,8 +872,10 @@ export type WaterfallStageExecutionResult = {
 
 export type WaterfallStageExecutor = (context: {
   query: string
+  gapTerms: readonly string[]
   remainingNeeded: number
   existingUrls: ReadonlySet<string>
+  verifiedCandidates: readonly DiscoveryCandidate[]
 }) => Promise<WaterfallStageExecutionResult> | WaterfallStageExecutionResult
 
 export type DiscoveryWaterfallExecutors = Partial<
@@ -757,7 +885,7 @@ export type DiscoveryWaterfallExecutors = Partial<
 export type WaterfallStageTrace = {
   stage: DiscoveryWaterfallStage
   attempted: boolean
-  status: 'ok' | 'skipped' | 'denied' | 'unavailable' | 'error' | 'fallback_activated'
+  status: 'ok' | 'skipped' | 'throttled' | 'denied' | 'unavailable' | 'error' | 'fallback_activated'
   addedCandidates: number
   verifiedCandidates: number
   rejectedUnverifiedCandidates: number
@@ -770,6 +898,7 @@ export type DiscoveryWaterfallResult = {
   coverageMet: boolean
   coverageThreshold: number
   verifiedCoverageCount: number
+  coveredGapIds?: string[]
   stoppedAtStage: DiscoveryWaterfallStage
   candidates: DiscoveryCandidate[]
   totalCostMicroUsd: number
@@ -783,24 +912,31 @@ export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE = 2 as const
 export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN = 12 as const
 
 function isCandidateVerifiedForCoverage(candidate: DiscoveryCandidate): boolean {
-  return (candidate.lane === 'existing_accepted' && candidate.provenanceTier === 'T0' && candidate.rightsStatus !== 'prohibited')
-    || (candidate.publisherFetchVerified === true && candidate.rightsStatus !== 'prohibited')
+  if (candidate.rightsStatus === 'prohibited') return false
+  // A7 / ADR-0009: excerpt-less rights-unknown pages never satisfy verified coverage,
+  // enforced BEFORE the existing-T0 shortcut.
+  if (candidate.rightsStatus === 'unknown' && !candidate.verifiedExcerpt?.trim()) {
+    return false
+  }
+  if (candidate.lane === 'existing_accepted' && candidate.provenanceTier === 'T0') {
+    return true
+  }
+  if (candidate.publisherFetchVerified !== true) return false
+  return true
 }
 
-/**
- * Runs the ADR-0011 ordered discovery waterfall deterministically and stops as
- * soon as `coverageThreshold` distinct publisher-verified candidates are collected.
- * Raw discovery candidates alone never satisfy `coverageMet`: external T1
- * candidates must pass publisher safe-fetch verification (or carry prior
- * `publisherFetchVerified: true` attestation) while `existing_accepted` T0
- * sources already satisfy coverage.
- * Enforces bounded publisher safe-fetch attempts (default 4 per stage, 12 total)
- * and optional overall run deadline (`runDeadlineAt`).
- * Never logs or persists raw query strings in traces.
- */
+function isFolderDocumentCandidate(candidate: DiscoveryCandidate): boolean {
+  return candidate.lane === 'existing_accepted'
+    && candidate.provenanceTier === 'T0'
+    && candidate.sourceKind === 'folder_document'
+}
+
 export async function runDiscoveryWaterfall(
   input: {
     query: string
+    gapTerms?: readonly string[]
+    gapSpecs?: readonly ObjectiveGapSpec[]
+    requireObjectiveGapRelevance?: boolean
     coverageThreshold?: number
     subjectArea?: CuratedOerSubjectArea
     verifyPublisherCandidate?: PublisherCoverageVerifier
@@ -812,7 +948,32 @@ export async function runDiscoveryWaterfall(
   },
   executors: DiscoveryWaterfallExecutors = {},
 ): Promise<DiscoveryWaterfallResult> {
-  const coverageThreshold = Math.max(1, Math.min(12, Math.floor(input.coverageThreshold ?? 3)))
+  // A6: When no material uncovered gaps exist (`coverageThreshold === 0`), stop immediately
+  // without running external discovery stages or paid overflow.
+  if (input.coverageThreshold === 0) {
+    return {
+      policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+      coverageMet: true,
+      coverageThreshold: 0,
+      verifiedCoverageCount: 0,
+      coveredGapIds: [],
+      stoppedAtStage: 'existing_accepted',
+      candidates: [],
+      totalCostMicroUsd: 0,
+      traces: [],
+      allowLabelledT2Teaching: false,
+      t2FallbackNotice: null,
+    }
+  }
+
+  const gapSpecs = input.gapSpecs && input.gapSpecs.length > 0 ? input.gapSpecs : undefined
+  const coverageThreshold = gapSpecs
+    ? Math.max(1, Math.min(12, gapSpecs.length))
+    : Math.max(1, Math.min(12, Math.floor(input.coverageThreshold ?? 3)))
+  const gapTerms = extractObjectiveGapTerms(
+    input.gapTerms && input.gapTerms.length > 0 ? input.gapTerms : [input.query],
+  )
+  const enforceRelevance = input.requireObjectiveGapRelevance === true
   const maxStageFetches = input.maxPublisherFetchesPerStage !== undefined
     ? Math.max(1, Math.min(12, Math.floor(input.maxPublisherFetchesPerStage)))
     : PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE
@@ -829,12 +990,58 @@ export async function runDiscoveryWaterfall(
   const seenAcceptedIds = new Set<string>()
   const seenContentHashes = new Set<string>()
   const seenDois = new Set<string>()
+  const coveredGapIds = new Set<string>()
   const collected: DiscoveryCandidate[] = []
   const traces: WaterfallStageTrace[] = []
   let verifiedCoverageCount = 0
   let totalCostMicroUsd = 0
   let totalPublisherFetchAttempts = 0
   let sawTransientFreeError = false
+
+  const activeGapTerms = (): readonly string[] => {
+    if (!gapSpecs) return gapTerms
+    const remaining = gapSpecs.filter(spec => !coveredGapIds.has(spec.gapId))
+    if (remaining.length === 0) return gapTerms
+    return extractObjectiveGapTerms(remaining.flatMap(spec => spec.terms))
+  }
+
+  const evaluateCandidateGapCoverage = (candidate: DiscoveryCandidate): { relevant: boolean, newlyCovered: string[] } => {
+    if (gapSpecs) {
+      const matchedGaps = matchCoveredGapIds(candidate, gapSpecs)
+      const newlyCovered = matchedGaps.filter(gapId => !coveredGapIds.has(gapId))
+      if (coveredGapIds.size < gapSpecs.length) {
+        return {
+          relevant: newlyCovered.length > 0,
+          newlyCovered,
+        }
+      }
+      // All distinct gaps are already covered, but additional verified sources are still
+      // needed to reach coverageThreshold: require relevance to at least one gap or gapTerms.
+      return {
+        relevant: matchedGaps.length > 0 || !enforceRelevance || matchesObjectiveGapRelevance(candidate, gapTerms),
+        newlyCovered: matchedGaps,
+      }
+    }
+    if (enforceRelevance && !matchesObjectiveGapRelevance(candidate, gapTerms)) {
+      return { relevant: false, newlyCovered: [] }
+    }
+    return { relevant: true, newlyCovered: [] }
+  }
+
+  const recordCandidateCoverage = (candidate: DiscoveryCandidate, newlyCovered: string[]): DiscoveryCandidate => {
+    verifiedCoverageCount++
+    if (gapSpecs) {
+      for (const gapId of newlyCovered) {
+        coveredGapIds.add(gapId)
+      }
+      return { ...candidate, coveredGapIds: newlyCovered }
+    }
+    return candidate
+  }
+
+  const isCoverageSatisfied = (): boolean =>
+    verifiedCoverageCount >= coverageThreshold
+    && (!gapSpecs || coveredGapIds.size >= Math.min(gapSpecs.length, coverageThreshold))
 
   const defaultOerExecutor: WaterfallStageExecutor = ({ query, remainingNeeded, existingUrls }) => ({
     status: 'ok',
@@ -864,6 +1071,7 @@ export async function runDiscoveryWaterfall(
         coverageMet: false,
         coverageThreshold,
         verifiedCoverageCount,
+        ...(gapSpecs ? { coveredGapIds: [...coveredGapIds] } : {}),
         stoppedAtStage: stage,
         candidates: collected,
         totalCostMicroUsd,
@@ -890,6 +1098,7 @@ export async function runDiscoveryWaterfall(
         coverageMet: false,
         coverageThreshold,
         verifiedCoverageCount,
+        ...(gapSpecs ? { coveredGapIds: [...coveredGapIds] } : {}),
         stoppedAtStage: 'exhausted_t2_fallback',
         candidates: collected,
         totalCostMicroUsd,
@@ -899,7 +1108,7 @@ export async function runDiscoveryWaterfall(
       }
     }
 
-    if (stage !== 'existing_accepted' && totalPublisherFetchAttempts >= maxRunFetches) {
+    if (stage !== 'existing_accepted' && stage !== 'shared_public_source' && totalPublisherFetchAttempts >= maxRunFetches) {
       const notice = createLabelledT2FallbackNotice('publisher_fetch_budget_exhausted')
       traces.push({
         stage: 'exhausted_t2_fallback',
@@ -916,6 +1125,7 @@ export async function runDiscoveryWaterfall(
         coverageMet: false,
         coverageThreshold,
         verifiedCoverageCount,
+        ...(gapSpecs ? { coveredGapIds: [...coveredGapIds] } : {}),
         stoppedAtStage: 'exhausted_t2_fallback',
         candidates: collected,
         totalCostMicroUsd,
@@ -925,8 +1135,8 @@ export async function runDiscoveryWaterfall(
       }
     }
 
-    // #482: A transient provider error on a free route may move to another
-    // eligible free route, but must NEVER trigger paid overflow spend.
+    // #482 / A2: A transient provider error or throttle on a free route may move
+    // to another eligible free route, but must NEVER trigger paid overflow spend.
     if (stage === 'web_exa_lite' && sawTransientFreeError) {
       traces.push({
         stage,
@@ -961,8 +1171,10 @@ export async function runDiscoveryWaterfall(
     try {
       stageResult = await executor({
         query: input.query,
+        gapTerms: activeGapTerms(),
         remainingNeeded,
         existingUrls: seenUrls,
+        verifiedCandidates: collected,
       })
     }
     catch {
@@ -984,21 +1196,29 @@ export async function runDiscoveryWaterfall(
     let rejectedUnverified = 0
     let stagePublisherFetchAttempts = 0
     let deadlineExceededDuringStage = false
+    let fatalDenialReason: string | undefined
     for (const candidate of stageResult.candidates) {
-      if (verifiedCoverageCount >= coverageThreshold) break
+      if (isCoverageSatisfied()) break
       if (candidate.rightsStatus === 'prohibited') {
         rejectedUnverified++
         continue
       }
-      const canonical = canonicalizeDiscoveryUrl(candidate.url)
+
+      const folderDoc = isFolderDocumentCandidate(candidate)
+      const canonical = folderDoc ? candidate.url : canonicalizeDiscoveryUrl(candidate.url)
       if (!canonical) continue
 
-      const isExistingAcceptedT0 = candidate.lane === 'existing_accepted'
-        && candidate.provenanceTier === 'T0'
-        && isCandidateVerifiedForCoverage(candidate)
-
-      if (isExistingAcceptedT0) {
+      if (candidate.lane === 'existing_accepted') {
+        if (candidate.provenanceTier !== 'T0' || !isCandidateVerifiedForCoverage(candidate)) {
+          rejectedUnverified++
+          continue
+        }
         if (seenAcceptedIds.has(candidate.id)) continue
+        const coverageEval = evaluateCandidateGapCoverage(candidate)
+        if (!coverageEval.relevant) {
+          rejectedUnverified++
+          continue
+        }
         const normalizedHash = candidate.verifiedContentHash?.trim().toLowerCase()
         const normalizedDoi = candidate.doi?.trim().toLowerCase()
         if ((normalizedHash && seenContentHashes.has(normalizedHash)) || (normalizedDoi && seenDois.has(normalizedDoi))) {
@@ -1008,16 +1228,15 @@ export async function runDiscoveryWaterfall(
         seenAcceptedIds.add(candidate.id)
         if (normalizedHash) seenContentHashes.add(normalizedHash)
         if (normalizedDoi) seenDois.add(normalizedDoi)
-        // Preserve full-path deduplication against later external stages without
-        // collapsing distinct accepted snapshots that share an origin-only locator.
-        const parsed = new URL(canonical)
-        if (parsed.pathname !== '/' || parsed.search !== '') {
-          seenUrls.add(canonical)
+        if (!folderDoc) {
+          const parsed = new URL(canonical)
+          if (parsed.pathname !== '/' || parsed.search !== '') {
+            seenUrls.add(canonical)
+          }
         }
-        collected.push({ ...candidate, url: canonical })
+        collected.push(recordCandidateCoverage({ ...candidate, url: canonical }, coverageEval.newlyCovered))
         added++
         verifiedAdded++
-        verifiedCoverageCount++
         continue
       }
 
@@ -1029,6 +1248,7 @@ export async function runDiscoveryWaterfall(
       }
 
       let resolvedCandidate: DiscoveryCandidate = { ...candidate, url: canonical }
+      let newlyCoveredForCandidate: string[]
       if (!isCandidateVerifiedForCoverage(resolvedCandidate)) {
         if (!input.verifyPublisherCandidate) {
           rejectedUnverified++
@@ -1052,6 +1272,10 @@ export async function runDiscoveryWaterfall(
         }
         if (!verification.verified || verification.rightsStatus === 'prohibited') {
           rejectedUnverified++
+          if (!verification.verified && verification.fatalDenial === true) {
+            fatalDenialReason = verification.reasonCode
+            break
+          }
           if (!verification.verified && verification.reasonCode === 'run_deadline_exceeded') {
             deadlineExceededDuringStage = true
             break
@@ -1064,10 +1288,17 @@ export async function runDiscoveryWaterfall(
               || verification.reasonCode === 'network_failure'
               || verification.reasonCode === 'dns_resolution_failed'
               || verification.reasonCode === 'robots_unavailable'
-              || verification.reasonCode === 'safe_fetch_error')
+              || verification.reasonCode === 'safe_fetch_error'
+              || verification.reasonCode === 'provider_cooldown_active'
+              || verification.reasonCode === 'provider_rate_limited'
+              || verification.reasonCode === 'provider_concurrency_limit_reached')
           ) {
             sawTransientFreeError = true
           }
+          continue
+        }
+        if (verification.rightsStatus === 'unknown' && !verification.excerpt?.trim()) {
+          rejectedUnverified++
           continue
         }
         const verifiedUrl = canonicalizeDiscoveryUrl(verification.finalUrl)
@@ -1081,23 +1312,41 @@ export async function runDiscoveryWaterfall(
           rejectedUnverified++
           continue
         }
-        seenUrls.add(canonical)
-        seenUrls.add(verifiedUrl)
-        seenContentHashes.add(normalizedContentHash)
-        if (candidateDoi) seenDois.add(candidateDoi)
-        resolvedCandidate = {
+        const publisherTitle = verification.title?.trim()
+        const candidateWithVerification: DiscoveryCandidate = {
           ...resolvedCandidate,
           url: verifiedUrl,
+          ...(publisherTitle ? { title: publisherTitle, verifiedTitle: publisherTitle } : {}),
           ...(verification.publicLocator ? { publicLocator: verification.publicLocator } : {}),
+          ...(verification.license ? { license: verification.license } : {}),
+          ...(verification.licenseUrl ? { licenseUrl: verification.licenseUrl } : {}),
           rightsStatus: verification.rightsStatus,
           publisherFetchVerified: true,
           verifiedContentHash: verification.contentHash,
           verifiedContentType: verification.contentType,
           ...(verification.excerpt ? { verifiedExcerpt: verification.excerpt } : {}),
           ...(verification.rightsProvenance ? { verifiedRightsProvenance: verification.rightsProvenance } : {}),
+          ...(verification.citationUrls && verification.citationUrls.length > 0 ? { citationUrls: verification.citationUrls } : {}),
         }
+        const coverageEval = evaluateCandidateGapCoverage(candidateWithVerification)
+        if (!coverageEval.relevant) {
+          rejectedUnverified++
+          continue
+        }
+        newlyCoveredForCandidate = coverageEval.newlyCovered
+        seenUrls.add(canonical)
+        seenUrls.add(verifiedUrl)
+        seenContentHashes.add(normalizedContentHash)
+        if (candidateDoi) seenDois.add(candidateDoi)
+        resolvedCandidate = candidateWithVerification
       }
       else {
+        const coverageEval = evaluateCandidateGapCoverage(resolvedCandidate)
+        if (!coverageEval.relevant) {
+          rejectedUnverified++
+          continue
+        }
+        newlyCoveredForCandidate = coverageEval.newlyCovered
         const preVerifiedHash = resolvedCandidate.verifiedContentHash?.trim().toLowerCase()
         if (preVerifiedHash && seenContentHashes.has(preVerifiedHash)) {
           rejectedUnverified++
@@ -1108,22 +1357,48 @@ export async function runDiscoveryWaterfall(
         if (candidateDoi) seenDois.add(candidateDoi)
       }
 
-      collected.push(resolvedCandidate)
+      collected.push(recordCandidateCoverage(resolvedCandidate, newlyCoveredForCandidate))
       added++
       verifiedAdded++
-      verifiedCoverageCount++
     }
 
     traces.push({
       stage,
       attempted: true,
-      status: stageResult.status,
+      status: fatalDenialReason ? 'denied' : stageResult.status,
       addedCandidates: added,
       verifiedCandidates: verifiedAdded,
       rejectedUnverifiedCandidates: rejectedUnverified,
       costMicroUsd: stageCost,
-      ...(stageResult.reasonCode ? { reasonCode: stageResult.reasonCode } : {}),
+      ...((fatalDenialReason ?? stageResult.reasonCode) ? { reasonCode: fatalDenialReason ?? stageResult.reasonCode } : {}),
     })
+
+    if (fatalDenialReason) {
+      const notice = createLabelledT2FallbackNotice(fatalDenialReason)
+      traces.push({
+        stage: 'exhausted_t2_fallback',
+        attempted: true,
+        status: 'fallback_activated',
+        addedCandidates: 0,
+        verifiedCandidates: 0,
+        rejectedUnverifiedCandidates: 0,
+        costMicroUsd: 0,
+        reasonCode: notice.reason,
+      })
+      return {
+        policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+        coverageMet: false,
+        coverageThreshold,
+        verifiedCoverageCount,
+        ...(gapSpecs ? { coveredGapIds: [...coveredGapIds] } : {}),
+        stoppedAtStage: 'exhausted_t2_fallback',
+        candidates: collected,
+        totalCostMicroUsd,
+        traces,
+        allowLabelledT2Teaching: true,
+        t2FallbackNotice: notice,
+      }
+    }
 
     if (deadlineExceededDuringStage && verifiedCoverageCount < coverageThreshold) {
       const notice = createLabelledT2FallbackNotice('run_deadline_exceeded')
@@ -1142,6 +1417,7 @@ export async function runDiscoveryWaterfall(
         coverageMet: false,
         coverageThreshold,
         verifiedCoverageCount,
+        ...(gapSpecs ? { coveredGapIds: [...coveredGapIds] } : {}),
         stoppedAtStage: 'exhausted_t2_fallback',
         candidates: collected,
         totalCostMicroUsd,
@@ -1170,6 +1446,7 @@ export async function runDiscoveryWaterfall(
         coverageMet: false,
         coverageThreshold,
         verifiedCoverageCount,
+        ...(gapSpecs ? { coveredGapIds: [...coveredGapIds] } : {}),
         stoppedAtStage: 'exhausted_t2_fallback',
         candidates: collected,
         totalCostMicroUsd,
@@ -1179,16 +1456,22 @@ export async function runDiscoveryWaterfall(
       }
     }
 
-    if (stage !== 'web_exa_lite' && (stageResult.status === 'error' || stageResult.status === 'unavailable')) {
+    // A2: Transient free-provider errors, unavailability, OR rate/cooldown/concurrency
+    // throttles suppress paid Exa overflow; unconfigured optional stages (`skipped`) do not.
+    if (
+      stage !== 'web_exa_lite'
+      && (stageResult.status === 'error' || stageResult.status === 'unavailable' || stageResult.status === 'throttled')
+    ) {
       sawTransientFreeError = true
     }
 
-    if (verifiedCoverageCount >= coverageThreshold) {
+    if (isCoverageSatisfied()) {
       return {
         policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
         coverageMet: true,
         coverageThreshold,
         verifiedCoverageCount,
+        ...(gapSpecs ? { coveredGapIds: [...coveredGapIds] } : {}),
         stoppedAtStage: stage,
         candidates: collected,
         totalCostMicroUsd,
@@ -1205,6 +1488,7 @@ export async function runDiscoveryWaterfall(
     coverageMet: false,
     coverageThreshold,
     verifiedCoverageCount,
+    ...(gapSpecs ? { coveredGapIds: [...coveredGapIds] } : {}),
     stoppedAtStage: 'exhausted_t2_fallback',
     candidates: collected,
     totalCostMicroUsd,

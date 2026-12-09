@@ -2,10 +2,13 @@ import { describe, expect, test, vi } from 'vitest'
 import { PublicQueryAdmissionError } from './learn-v2-public-query'
 import {
   EXA_LITE_MAX_CHARGE_MICRO_USD,
+  EXA_QUALIFIED_WORST_CASE_MICRO_USD,
+  parseRetryAfterMs,
   PhaseGAdapterError,
   readExaLiteConfig,
   searchCrossrefOpenDatabase,
   searchExaLite,
+  searchFreeWebTier,
   searchWikimediaOpenDatabase,
   type FetchLike,
 } from './learn-phase-g-adapters'
@@ -268,23 +271,53 @@ describe('Exa Lite paid overflow adapter (4,000 micro-USD cap & typed error clas
   test('classifies definitive_no_charge vs ambiguous_timeout (including 429) vs malformed_reply accurately', async () => {
     const config = { apiKey: 'exa-valid-key-123456' }
 
-    // #482 Item 3: 429 on paid provider stays ambiguous_timeout (retains 4,000 micro-USD hold!)
+    // #482 Item 3 & #830 Req 2: 429 on paid provider stays ambiguous_timeout AND extracts Retry-After cooldown!
     await expect(searchExaLite('distributed consensus raft', {
       config,
-      fetcher: async () => new Response('{"error":"rate limited"}', { status: 429 }),
+      fetcher: async () => new Response('{"error":"rate limited"}', {
+        status: 429,
+        headers: { 'Retry-After': '45' },
+      }),
     })).rejects.toMatchObject({
       outcomeKind: 'ambiguous_timeout',
       code: 'provider_rate_limited',
       httpStatus: 429,
+      retryAfterMs: 45_000,
     })
 
+    // #830 Req 2: Post-dispatch bare HTTP 400/401/402/403 errors stay ambiguous_timeout
+    // UNLESS the active approved provider profile defines a verified no-charge contract.
+    for (const status of [400, 401, 402, 403]) {
+      await expect(searchExaLite('distributed consensus raft', {
+        config,
+        fetcher: async () => new Response('{"error":"rejected"}', { status }),
+      }), `bare HTTP ${status}`).rejects.toMatchObject({
+        outcomeKind: 'ambiguous_timeout',
+        code: 'provider_rejected_ambiguous',
+        httpStatus: status,
+      })
+    }
+
+    // With an approved provider profile verified no-charge contract for 401, 401 becomes definitive_no_charge
+    // while 403 (not in the contract) remains ambiguous_timeout.
     await expect(searchExaLite('distributed consensus raft', {
       config,
+      verifiedNoChargeHttpStatuses: [401],
       fetcher: async () => new Response('{"error":"unauthorized"}', { status: 401 }),
     })).rejects.toMatchObject({
       outcomeKind: 'definitive_no_charge',
       code: 'provider_rejected_unbilled',
       httpStatus: 401,
+    })
+
+    await expect(searchExaLite('distributed consensus raft', {
+      config,
+      verifiedNoChargeHttpStatuses: [401],
+      fetcher: async () => new Response('{"error":"forbidden"}', { status: 403 }),
+    })).rejects.toMatchObject({
+      outcomeKind: 'ambiguous_timeout',
+      code: 'provider_rejected_ambiguous',
+      httpStatus: 403,
     })
 
     // 503 / timeout / network error -> ambiguous_timeout (retains full 4,000 micro-USD hold!)
@@ -351,6 +384,54 @@ describe('Exa Lite paid overflow adapter (4,000 micro-USD cap & typed error clas
       outcomeKind: 'malformed_reply',
       code: 'provider_response_invalid',
       dispatched: true,
+    })
+  })
+
+  test('parses Retry-After headers (seconds & HTTP-date) and runs free_web_search adapter at $0 (#830)', async () => {
+    const now = Date.UTC(2026, 11, 9, 12, 0, 0)
+    expect(parseRetryAfterMs('30', now)).toBe(30_000)
+    expect(parseRetryAfterMs(new Date(now + 120_000).toUTCString(), now)).toBe(120_000)
+    // A1: preserves full Retry-After duration above 1h without silently truncating to 3,600,000ms
+    expect(parseRetryAfterMs('7200', now)).toBe(7_200_000)
+    expect(parseRetryAfterMs('invalid', now)).toBeUndefined()
+
+    // M5: adapter rejects underfunded paid profile below EXA_QUALIFIED_WORST_CASE_MICRO_USD before egress
+    expect(EXA_QUALIFIED_WORST_CASE_MICRO_USD).toBe(4_000)
+    const underfundedFetcher = vi.fn<FetchLike>()
+    await expect(searchExaLite('postgresql mvcc isolation levels', {
+      config: { apiKey: 'exa-valid-key-123456' },
+      maxChargeMicroUsd: 2_500,
+      fetcher: underfundedFetcher,
+    })).rejects.toMatchObject({
+      outcomeKind: 'definitive_no_charge',
+      code: 'config_invalid',
+      dispatched: false,
+    })
+    expect(underfundedFetcher).not.toHaveBeenCalled()
+
+    const freeFetcher = vi.fn<FetchLike>(async (input) => {
+      const url = new URL(String(input))
+      expect(url.searchParams.get('q')).toBe('linear algebra eigenvalues')
+      return makeJsonResponse({
+        results: [
+          { title: 'Eigenvalues Overview', url: 'https://math.libretexts.org/eigenvalues' },
+          { title: 'Blocked Private Host', url: 'https://127.0.0.1/secret' },
+        ],
+      })
+    })
+    const res = await searchFreeWebTier('linear algebra eigenvalues', {
+      config: { endpoint: 'https://search.example.org/api/v1/search' },
+      fetcher: freeFetcher,
+    })
+    expect(res.provider).toBe('free_web_search')
+    expect(res.costMicroUsd).toBe(0)
+    expect(res.candidates).toHaveLength(1)
+    expect(res.candidates[0]).toMatchObject({
+      lane: 'free_web_search',
+      provenanceTier: 'T1',
+      rightsStatus: 'unknown',
+      url: 'https://math.libretexts.org/eigenvalues',
+      costMicroUsd: 0,
     })
   })
 })

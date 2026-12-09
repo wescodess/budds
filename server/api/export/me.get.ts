@@ -2,7 +2,7 @@ import { definePilotRoute } from '../../utils/pilot-space-route'
 import { ConvexHttpClient } from 'convex/browser'
 import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
-import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
 import { LEARN_PHASE_E_STORAGE_VERSION } from '../../../shared/learn-phase-e-capabilities'
 import { LEARN_PHASE_G_STORAGE_VERSION } from '../../../shared/learn-phase-g-capabilities'
 import { LEARN_CONCEPT_STORAGE_MANIFEST } from '../../../shared/learn-concept-identity'
@@ -326,6 +326,7 @@ export default definePilotRoute(async (event) => {
         const teachingBriefCollection = Object.hasOwn(TEACHING_BRIEF_EXPORT_FLAGS, collection)
         const phaseECollection = Object.hasOwn(PHASE_E_EXPORT_FLAGS, collection)
         const phaseGCollection = Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection)
+          || Object.hasOwn(PHASE_G_FOLDERLESS_EXPORT_FLAGS, collection)
         if (collection === 'learnSeparationProofs' && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
         if (pilotCollection && !metadata.pilotCollections?.some(table => table === collection)) continue
         if (progressionCollection && !metadata.progressionCollections?.some(table => table === collection)) continue
@@ -388,10 +389,22 @@ export default definePilotRoute(async (event) => {
             }
           : {}),
         ...(Object.hasOwn(counts, 'phaseGSearchReservations')
+          || Object.hasOwn(counts, 'phaseGFolderlessVoids')
+          || Object.hasOwn(counts, 'phaseGFolderlessSources')
           ? {
               phaseGStorage: {
                 version: LEARN_PHASE_G_STORAGE_VERSION,
-                policies: [{ collection: 'phaseGSearchReservations', projection: 'redacted_metadata' }],
+                policies: [
+                  ...(Object.hasOwn(counts, 'phaseGSearchReservations')
+                    ? [{ collection: 'phaseGSearchReservations', projection: 'redacted_metadata' }]
+                    : []),
+                  ...(Object.hasOwn(counts, 'phaseGFolderlessVoids')
+                    ? [{ collection: 'phaseGFolderlessVoids', projection: 'owner_content' }]
+                    : []),
+                  ...(Object.hasOwn(counts, 'phaseGFolderlessSources')
+                    ? [{ collection: 'phaseGFolderlessSources', projection: 'owner_content' }]
+                    : []),
+                ],
                 omitted: ['provider_names', 'provider_accounts', 'provider_windows', 'provider_request_ids', 'budget_periods', 'dollar_balances', 'permit_hashes', 'idempotency_key_hashes', 'request_fingerprints', 'query_digests'],
               },
             }

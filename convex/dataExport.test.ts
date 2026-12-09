@@ -11,7 +11,8 @@ import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-p
 import { unwrapTeachingMutationResult } from '../shared/learn-v2-teaching-mutation'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { PERSONAL_EXPORT_COLLECTIONS, PHASE_G_EXPORT_FLAGS } from './lib/learnV2PersonalExportCollections'
-import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
+import { HAS_PHASE_G_CAPABILITIES, LEARN_PHASE_G_STORAGE_VERSION } from '../shared/learn-phase-g-capabilities'
+import { projectFolderlessSourceForOwnerExport, projectFolderlessVoidForOwnerExport } from './learnPhaseGEmptyKb'
 import { withholdsMeasurementExport } from './lib/learnV2MeasurementExport'
 import { PERSONAL_RESPONSE_COLLECTIONS, personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
@@ -1209,4 +1210,204 @@ describe('dataExport.getUserDataPage protected response-content continuations', 
       }
     },
   )
+})
+
+describe('dataExport Phase G folderless rollback-safe pages', () => {
+  test('exports owned folderless voids and sources in off-mode with strict allowlist projection even when hasPhaseGFolderlessRecords is unset, while getExportMetadata keeps ordinary users at zero listings', async () => {
+    expect(HAS_PHASE_G_CAPABILITIES).toBe(false)
+    const t = convexTest(schema, modules)
+    const owner = t.withIdentity(USER_A)
+    const ownerIds = await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: USER_A.tokenIdentifier, name: USER_A.name, email: USER_A.email })
+      await ctx.db.insert('users', { tokenIdentifier: USER_B.tokenIdentifier, name: USER_B.name, email: USER_B.email })
+      const ownerVoidId = await ctx.db.insert('phaseGFolderlessVoids', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: USER_A.tokenIdentifier,
+        clientDraftKey: 'secret-draft-key-a',
+        title: 'Eigenvalues & Eigenvectors',
+        familiarity: 'Heard the terms',
+        focus: 'Characteristic polynomials',
+        stage: 'lesson',
+        intentRevision: 2,
+        lastDiscoveryIntentRevision: 2,
+        exploratoryReflection: 'det(A - lambda I) = 0',
+        reflectionUpdatedAt: 100,
+        status: 'active',
+        revision: 3,
+        createdAt: 10,
+        updatedAt: 20,
+      })
+      const permittedSourceId = await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: USER_A.tokenIdentifier,
+        folderlessVoidId: ownerVoidId,
+        sourceKey: 'crossref:10.1000/internal-provider-key',
+        publicSourceId: 'cand:0123456789abcdef',
+        canonicalUrl: 'https://openstax.org/books/linear-algebra/eigenvalues?internal=1',
+        intentRevision: 2,
+        tier: 'T0',
+        originalTier: 'T1',
+        title: 'OpenStax Linear Algebra',
+        displayHost: 'openstax.org',
+        publicLocator: 'https://openstax.org/books/linear-algebra/eigenvalues',
+        attribution: 'OpenStax',
+        rightsStatus: 'permitted',
+        verifiedContentHash: 'sha256:internal-hash-a',
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: 'An eigenvector is scaled by its eigenvalue.',
+        hasEntailmentVerifiedT0Block: true,
+        verifiedTeachingBlockId: 'internal-block-id-1',
+        verifiedBlockAt: 15,
+        promotedAt: 12,
+        revision: 2,
+        createdAt: 11,
+        updatedAt: 15,
+      })
+      const withdrawnSourceId = await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: USER_A.tokenIdentifier,
+        folderlessVoidId: ownerVoidId,
+        sourceKey: 'wikimedia:internal-withdrawn-key',
+        tier: 'T0',
+        originalTier: 'T1',
+        title: 'Withdrawn Source',
+        displayHost: 'example.org',
+        publicLocator: 'https://example.org/withdrawn',
+        attribution: 'Example',
+        rightsStatus: 'prohibited',
+        verifiedContentHash: 'sha256:internal-hash-withdrawn',
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: 'MUST NOT APPEAR AFTER WITHDRAWAL',
+        hasEntailmentVerifiedT0Block: true,
+        promotedAt: 12,
+        revision: 3,
+        createdAt: 11,
+        updatedAt: 16,
+      })
+      const foreignVoidId = await ctx.db.insert('phaseGFolderlessVoids', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: USER_B.tokenIdentifier,
+        title: 'Foreign Private Void',
+        familiarity: 'First time seeing this',
+        focus: 'Foreign Focus',
+        stage: 'empty',
+        status: 'active',
+        revision: 1,
+        createdAt: 10,
+        updatedAt: 10,
+      })
+      await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: USER_B.tokenIdentifier,
+        folderlessVoidId: foreignVoidId,
+        sourceKey: 'foreign-source-key',
+        tier: 'T1',
+        originalTier: 'T1',
+        title: 'Foreign Private Source',
+        displayHost: 'foreign.example.org',
+        publicLocator: 'https://foreign.example.org/doc',
+        attribution: 'Foreign',
+        rightsStatus: 'permitted',
+        verifiedContentHash: 'sha256:foreign',
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: 'Foreign excerpt',
+        hasEntailmentVerifiedT0Block: false,
+        revision: 1,
+        createdAt: 10,
+        updatedAt: 10,
+      })
+      return { ownerVoidId, permittedSourceId, withdrawnSourceId }
+    })
+
+    // Ordinary metadata gate stays closed when hasPhaseGFolderlessRecords is unset.
+    const metadata = await owner.query(api.dataExport.getExportMetadata, {})
+    expect(metadata).not.toHaveProperty('phaseGCollections')
+
+    const authorizationId = await authorizeExport(owner)
+    const voidsPage = await owner.query(api.dataExport.getUserDataPage, {
+      authorizationId,
+      collection: 'phaseGFolderlessVoids',
+      paginationOpts: { cursor: null, numItems: 8 },
+    }) as ExportPage
+    expect(voidsPage.isDone).toBe(true)
+    expect(voidsPage.page).toHaveLength(1)
+    expect(voidsPage.page[0]).toMatchObject({
+      _id: ownerIds.ownerVoidId,
+      title: 'Eigenvalues & Eigenvectors',
+      exploratoryReflection: 'det(A - lambda I) = 0',
+      intentRevision: 2,
+    })
+    const voidsSerialized = JSON.stringify(voidsPage.page)
+    for (const internalField of ['clientDraftKey', 'secret-draft-key-a', 'lastDiscoveryIntentRevision', 'storageVersion', 'Foreign Private Void']) {
+      expect(voidsSerialized).not.toContain(internalField)
+    }
+
+    const sourcesPage = await owner.query(api.dataExport.getUserDataPage, {
+      authorizationId,
+      collection: 'phaseGFolderlessSources',
+      paginationOpts: { cursor: null, numItems: 8 },
+    }) as ExportPage
+    expect(sourcesPage.isDone).toBe(true)
+    expect(sourcesPage.page).toHaveLength(2)
+    const permitted = sourcesPage.page.find(row => row._id === ownerIds.permittedSourceId)!
+    const withdrawn = sourcesPage.page.find(row => row._id === ownerIds.withdrawnSourceId)!
+    expect(permitted).toMatchObject({
+      publicSourceId: 'cand:0123456789abcdef',
+      tier: 'T0',
+      verifiedExcerpt: 'An eigenvector is scaled by its eigenvalue.',
+      hasEntailmentVerifiedT0Block: true,
+      promotedAt: 12,
+    })
+    expect(withdrawn).toMatchObject({
+      tier: 'T1',
+      hasEntailmentVerifiedT0Block: false,
+    })
+    expect(withdrawn.publicSourceId).toMatch(/^cand:[0-9a-f]{16}$/u)
+    expect(withdrawn).not.toHaveProperty('verifiedExcerpt')
+    expect(withdrawn).not.toHaveProperty('promotedAt')
+    const sourcesSerialized = JSON.stringify(sourcesPage.page)
+    for (const secret of [
+      'sourceKey',
+      'crossref:',
+      'internal-provider-key',
+      'wikimedia:',
+      'verifiedContentHash',
+      'verifiedTeachingBlockId',
+      'internal-block-id-1',
+      'verifiedBlockAt',
+      'canonicalUrl',
+      'MUST NOT APPEAR AFTER WITHDRAWAL',
+      'Foreign Private Source',
+    ]) {
+      expect(sourcesSerialized).not.toContain(secret)
+    }
+
+    // Null/optional-field safety for synthetic archive rows.
+    const syntheticVoid = projectFolderlessVoidForOwnerExport({
+      _id: ownerIds.ownerVoidId,
+      _creationTime: 0,
+      exploratoryReflection: null,
+      reflectionUpdatedAt: null,
+      intentRevision: null,
+    } as never)
+    expect(syntheticVoid).not.toHaveProperty('exploratoryReflection')
+    expect(syntheticVoid).not.toHaveProperty('reflectionUpdatedAt')
+    expect(syntheticVoid.intentRevision).toBe(1)
+
+    const syntheticSource = await projectFolderlessSourceForOwnerExport({
+      _id: ownerIds.permittedSourceId,
+      _creationTime: 0,
+      publicSourceId: null,
+      canonicalUrl: null,
+      publicLocator: null,
+      verifiedContentHash: null,
+      verifiedExcerpt: null,
+      promotedAt: null,
+      hasEntailmentVerifiedT0Block: null,
+    } as never)
+    expect(syntheticSource.publicSourceId).toMatch(/^cand:[0-9a-f]{16}$/u)
+    expect(syntheticSource).not.toHaveProperty('verifiedExcerpt')
+    expect(syntheticSource).not.toHaveProperty('promotedAt')
+    expect(syntheticSource.hasEntailmentVerifiedT0Block).toBe(false)
+  })
 })

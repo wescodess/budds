@@ -8,6 +8,10 @@ import {
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
 import { requireLearnV2QueryAccess, hasLearnV2Access } from './lib/learnV2Access'
+import {
+  HAS_PHASE_G_CAPABILITIES,
+  LEARN_PHASE_G_CAPABILITIES,
+} from '../shared/learn-phase-g-capabilities'
 
 export const SEARCH_PROVIDER = 'tavily_free' as const
 export const PRODUCT_QUOTA_OWNER = '__learn_v2_search_product__'
@@ -411,7 +415,41 @@ export const replayOrReserve = internalMutation({
     const buckets = []
     for (const definition of definitions) buckets.push(await getOrCreateBucket(ctx, definition, now))
     if (buckets.some(bucket => bucket.reconciliationStatus !== 'matched')) throw new Error('Public search unavailable')
-    if (buckets.some(bucket => bucket.reservedCredits + bucket.consumedCredits >= bucket.limit)) {
+
+    // A3: When Phase G is enabled, atomically include active Phase G paid usage
+    // in owner/Void fair-use limits (leaving disabled legacy path 100% untouched).
+    let phaseGOwnerDayActive = 0
+    let phaseGVoidLifetimeActive = 0
+    if (HAS_PHASE_G_CAPABILITIES && LEARN_PHASE_G_CAPABILITIES.sharedReservationLedger) {
+      const [ownerPhaseGRows, voidPhaseGRows] = await Promise.all([
+        ctx.db
+          .query('phaseGSearchReservations')
+          .withIndex('by_userId_and_provider_and_productDayKey', q => q
+            .eq('userId', args.tokenIdentifier)
+            .eq('provider', 'web_exa_lite')
+            .eq('productDayKey', day))
+          .take(32),
+        ctx.db
+          .query('phaseGSearchReservations')
+          .withIndex('by_userId_and_voidScopeKey_and_provider', q => q
+            .eq('userId', args.tokenIdentifier)
+            .eq('voidScopeKey', voidScope)
+            .eq('provider', 'web_exa_lite'))
+          .take(32),
+      ])
+      phaseGOwnerDayActive = ownerPhaseGRows.length >= 32
+        ? SEARCH_LIMITS.userDay
+        : ownerPhaseGRows.filter(row => row.status !== 'released_undispatched').length
+      phaseGVoidLifetimeActive = voidPhaseGRows.length >= 32
+        ? SEARCH_LIMITS.learningVoidLifetime
+        : voidPhaseGRows.filter(row => row.status !== 'released_undispatched').length
+    }
+
+    if (
+      buckets.some(bucket => bucket.reservedCredits + bucket.consumedCredits >= bucket.limit)
+      || buckets[2]!.reservedCredits + buckets[2]!.consumedCredits + phaseGOwnerDayActive >= buckets[2]!.limit
+      || buckets[3]!.reservedCredits + buckets[3]!.consumedCredits + phaseGVoidLifetimeActive >= buckets[3]!.limit
+    ) {
       throw new Error('Public search quota exhausted')
     }
     for (const bucket of buckets) {

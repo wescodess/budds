@@ -39,7 +39,7 @@ import { readLearnReportInventory } from './lib/learnV2MeasurementReportSource'
 import { buildLearningMeasurementReport, fingerprintLearnReportInput, LEARN_V2_MEASUREMENT_REPORT_QUERY_VERSION,
   LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_MEASUREMENT_REPORT_VERSION, type LearnReportInputSnapshot } from '../shared/learn-v2-measurement-report'
 import { pilotMutation } from './lib/pilotSpaceFunctions'
-import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
 import { LEARN_MEASUREMENT_STORAGE_MANIFEST } from '../shared/learn-v2-measurement-storage-manifest'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import devGolden from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
@@ -3274,7 +3274,10 @@ test('owner export pages preserve ordinary data and read costs with a published 
         })))
     return new Map(pages.map(page => [page.collection, page]))
   }
-  const phaseGCollections = new Set<string>(Object.keys(PHASE_G_EXPORT_FLAGS))
+  const phaseGCollections = new Set<string>([
+    ...Object.keys(PHASE_G_EXPORT_FLAGS),
+    ...Object.keys(PHASE_G_FOLDERLESS_EXPORT_FLAGS),
+  ])
   const activeExportCollections = PERSONAL_EXPORT_COLLECTIONS.filter(collection => !phaseGCollections.has(collection))
   const baseline = await read(activeExportCollections)
   const pinned = devGolden.ordinaryArchivePages
