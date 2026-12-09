@@ -237,11 +237,11 @@ function isValidT2(block: T2TeachingBlock): boolean {
                   :href="safeHref(source)!"
                   target="_blank"
                   rel="noopener noreferrer"
-                  class="inline-flex min-w-0 flex-1 items-start gap-1 rounded-sm text-foreground underline decoration-input underline-offset-[3px] hover:decoration-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)]"
+                  class="inline-flex min-h-[26px] min-w-0 flex-1 items-center gap-1 rounded-sm text-foreground underline decoration-input underline-offset-[3px] hover:decoration-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--learn-focus-ring)]"
                   :data-testid="`tray-source-link-${source.id}`"
                 >
                   <span class="min-w-0 [overflow-wrap:anywhere]">{{ source.title }}</span>
-                  <ExternalLink class="mt-1 size-[13px] shrink-0" aria-hidden="true" />
+                  <ExternalLink class="size-[13px] shrink-0" aria-hidden="true" />
                 </a>
                 <span v-else class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ source.title }}</span>
               </div>
