@@ -76,7 +76,8 @@ const MAX_CONCEPTS_SCAN = 32
 const MAX_CAPABILITIES_PER_CONCEPT = 8
 const MAX_MAPPINGS_PER_TARGET = 16
 const MAX_VOID_MAPPINGS_SCAN = 64
-const MAX_OPPORTUNITIES_PER_VOID = 64
+const MAX_OPEN_PHASE_OPPORTUNITIES_SCAN = 64
+const MAX_OBJECTIVE_OPPORTUNITIES_SCAN = 32
 const MAX_OBSERVATION_LINKS_SCAN = 32
 const MAX_LADDER_DECISIONS_SCAN = 64
 const MAX_LADDER_DEPS_SCAN = 64
@@ -256,6 +257,7 @@ async function loadTargetMappingsInTx(
   filterLearningVoidId?: Id<'learningVoids'>,
 ): Promise<{
   readonly approvedTargets: MappedObjectiveTarget[]
+  readonly disputedTargets: MappedObjectiveTarget[]
   readonly shieldTargets: MappedObjectiveTarget[]
   readonly mappingsOverflow: boolean
   readonly primaryTarget: MappedObjectiveTarget | null
@@ -367,9 +369,10 @@ async function loadTargetMappingsInTx(
   ])
 
   const approvedTargets = await resolveObjectiveTargets(approved)
-  let primaryTarget: MappedObjectiveTarget | null = approvedTargets[0] ?? null
+  const disputedTargets = await resolveObjectiveTargets(disputed)
+  let primaryTarget: MappedObjectiveTarget | null = approvedTargets[0] ?? disputedTargets[0] ?? null
   if (!primaryTarget) {
-    const fallbackTargets = await resolveObjectiveTargets([...disputed, ...suggested, ...revoked])
+    const fallbackTargets = await resolveObjectiveTargets([...suggested, ...revoked])
     primaryTarget = fallbackTargets[0] ?? null
   }
 
@@ -385,6 +388,7 @@ async function loadTargetMappingsInTx(
 
   return {
     approvedTargets,
+    disputedTargets,
     shieldTargets,
     mappingsOverflow,
     primaryTarget,
@@ -392,6 +396,56 @@ async function loadTargetMappingsInTx(
     approvedMappingCount: approved.length,
     disputedMappingCount: disputed.length,
     allMappings: [...approved, ...disputed, ...suggested, ...revoked],
+  }
+}
+
+type OpenPhaseOpportunitiesScan = Readonly<{
+  readonly opportunities: Doc<'learnAssessmentOpportunities'>[]
+  readonly overflow: boolean
+}>
+
+/**
+ * Loads ONLY the 3 open/unsealed opportunity phases (`preparing`, `ready`, `test_open`)
+ * via `by_userId_and_phase` so terminal historical opportunities (`scored_pass`,
+ * `scored_fail`, `cancelled`, `abandoned`, `invalid`) never consume scan budget or
+ * falsely trip the Open-Check Shield on mature Learning Voids.
+ */
+async function loadOpenPhaseOpportunitiesInTx(
+  ctx: ReadCtx,
+  userId: string,
+): Promise<OpenPhaseOpportunitiesScan> {
+  const [testOpen, ready, preparing] = await Promise.all([
+    ctx.db
+      .query('learnAssessmentOpportunities')
+      .withIndex('by_userId_and_phase', q =>
+        q.eq('userId', userId).eq('phase', 'test_open'),
+      )
+      .take(MAX_OPEN_PHASE_OPPORTUNITIES_SCAN + 1),
+    ctx.db
+      .query('learnAssessmentOpportunities')
+      .withIndex('by_userId_and_phase', q =>
+        q.eq('userId', userId).eq('phase', 'ready'),
+      )
+      .take(MAX_OPEN_PHASE_OPPORTUNITIES_SCAN + 1),
+    ctx.db
+      .query('learnAssessmentOpportunities')
+      .withIndex('by_userId_and_phase', q =>
+        q.eq('userId', userId).eq('phase', 'preparing'),
+      )
+      .take(MAX_OPEN_PHASE_OPPORTUNITIES_SCAN + 1),
+  ])
+
+  const overflow = testOpen.length > MAX_OPEN_PHASE_OPPORTUNITIES_SCAN
+    || ready.length > MAX_OPEN_PHASE_OPPORTUNITIES_SCAN
+    || preparing.length > MAX_OPEN_PHASE_OPPORTUNITIES_SCAN
+
+  return {
+    opportunities: [
+      ...testOpen.slice(0, MAX_OPEN_PHASE_OPPORTUNITIES_SCAN),
+      ...ready.slice(0, MAX_OPEN_PHASE_OPPORTUNITIES_SCAN),
+      ...preparing.slice(0, MAX_OPEN_PHASE_OPPORTUNITIES_SCAN),
+    ],
+    overflow,
   }
 }
 
@@ -404,9 +458,9 @@ async function evaluateOpenCheckShieldInTx(
     readonly mappingsOverflow: boolean
   },
   now: number,
+  preloadedOpenPhaseScan?: OpenPhaseOpportunitiesScan,
 ): Promise<{
   readonly openCheck: ProofOpenCheckNavigationV1
-  readonly scannedOpportunities: Doc<'learnAssessmentOpportunities'>[]
   readonly overflow: boolean
 }> {
   if (mappingInfo.mappingsOverflow) {
@@ -424,11 +478,16 @@ async function evaluateOpenCheckShieldInTx(
         dueAtUtcMs: null,
         closeAtUtcMs: null,
       },
-      scannedOpportunities: [],
       overflow: true,
     }
   }
-  return await detectOpenCheckForObjectivesInTx(ctx, userId, mappingInfo.shieldTargets, now)
+  return await detectOpenCheckForObjectivesInTx(
+    ctx,
+    userId,
+    mappingInfo.shieldTargets,
+    now,
+    preloadedOpenPhaseScan,
+  )
 }
 
 async function detectOpenCheckForObjectivesInTx(
@@ -436,67 +495,52 @@ async function detectOpenCheckForObjectivesInTx(
   userId: string,
   targets: readonly MappedObjectiveTarget[],
   now: number,
+  preloadedOpenPhaseScan?: OpenPhaseOpportunitiesScan,
 ): Promise<{
   readonly openCheck: ProofOpenCheckNavigationV1
-  readonly scannedOpportunities: Doc<'learnAssessmentOpportunities'>[]
   readonly overflow: boolean
 }> {
   if (targets.length === 0) {
     return {
       openCheck: emptyOpenCheckNavigation(),
-      scannedOpportunities: [],
       overflow: false,
     }
   }
 
   const objectiveIdSet = new Set(targets.map(target => String(target.objectiveId)))
-  const voidIds = [...new Set(targets.map(target => target.learningVoidId))]
-  const scannedOpportunities: Doc<'learnAssessmentOpportunities'>[] = []
+  const openScan = preloadedOpenPhaseScan ?? await loadOpenPhaseOpportunitiesInTx(ctx, userId)
 
-  for (const learningVoidId of voidIds) {
-    const rows = await ctx.db
-      .query('learnAssessmentOpportunities')
-      .withIndex('by_userId_and_learningVoidId', q =>
-        q.eq('userId', userId).eq('learningVoidId', learningVoidId),
-      )
-      .take(MAX_OPPORTUNITIES_PER_VOID + 1)
-
-    if (rows.length > MAX_OPPORTUNITIES_PER_VOID) {
-      // Fail-closed (#373): cannot prove no open check exists when scan bound overflows.
-      const fallback = targets[0]!
+  for (const opportunity of openScan.opportunities) {
+    if (!objectiveIdSet.has(String(opportunity.objectiveId))) continue
+    if (isOpportunityOpenUnsealed(opportunity, now)) {
       return {
-        openCheck: {
-          isOpen: true,
-          assessmentOpportunityId: null,
-          learningVoidId: fallback.learningVoidId,
-          objectiveId: fallback.objectiveId,
-          studySessionId: null,
-          threadId: null,
-          checkKind: null,
-          dueAtUtcMs: null,
-          closeAtUtcMs: null,
-        },
-        scannedOpportunities,
-        overflow: true,
+        openCheck: buildSafeOpenCheckNavigation(opportunity),
+        overflow: openScan.overflow,
       }
     }
+  }
 
-    for (const opportunity of rows) {
-      if (!objectiveIdSet.has(String(opportunity.objectiveId))) continue
-      scannedOpportunities.push(opportunity)
-      if (isOpportunityOpenUnsealed(opportunity, now)) {
-        return {
-          openCheck: buildSafeOpenCheckNavigation(opportunity),
-          scannedOpportunities,
-          overflow: false,
-        }
-      }
+  if (openScan.overflow) {
+    // Fail-closed (#373): cannot prove no open check exists when an open phase overflows scan bound.
+    const fallback = targets[0]!
+    return {
+      openCheck: {
+        isOpen: true,
+        assessmentOpportunityId: null,
+        learningVoidId: fallback.learningVoidId,
+        objectiveId: fallback.objectiveId,
+        studySessionId: null,
+        threadId: null,
+        checkKind: null,
+        dueAtUtcMs: null,
+        closeAtUtcMs: null,
+      },
+      overflow: true,
     }
   }
 
   return {
     openCheck: emptyOpenCheckNavigation(),
-    scannedOpportunities,
     overflow: false,
   }
 }
@@ -809,13 +853,18 @@ async function collectVerifiedSealedMetadataInTx(
   ctx: ReadCtx,
   userId: string,
   targetKey: string,
-  approvedOpportunityTargetKeys: ReadonlySet<string>,
+  approvedTargets: readonly MappedObjectiveTarget[],
   ladderRecord: Doc<'learnMasteryLadderRecords'> | null,
-  scannedOpportunities: readonly Doc<'learnAssessmentOpportunities'>[],
 ): Promise<VerifiedSealedSubmissionMeta[]> {
-  if (approvedOpportunityTargetKeys.size === 0) {
+  if (approvedTargets.length === 0) {
     return []
   }
+
+  const approvedOpportunityTargetKeys = new Set(
+    approvedTargets.map(
+      target => `${String(target.learningVoidId)}:${String(target.blueprintRevisionId)}:${String(target.objectiveId)}`,
+    ),
+  )
 
   const candidateSubmissionIds = new Set<Id<'learnResponses'>>()
   const heldOutSubmissionIds = new Set<string>()
@@ -870,17 +919,49 @@ async function collectVerifiedSealedMetadataInTx(
     if (link.passed === true) passingSubmissionIds.add(String(link.submissionId))
   }
 
-  for (const opp of scannedOpportunities) {
-    if (!opp.submissionId) continue
-    if (
-      opp.assessmentPins.kind === 'measurement'
-      || opp.purpose.kind === 'measurement_cold'
-      || opp.purpose.kind === 'measurement_delayed'
-    ) {
-      heldOutSubmissionIds.add(String(opp.submissionId))
-      continue
+  // Query bounded per-objective opportunities newest-first via
+  // `by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt` (never Void-wide scans).
+  const uniqueApprovedObjectiveIds = [...new Set(approvedTargets.map(target => target.objectiveId))]
+  const objectiveOpportunityBatches = await Promise.all(
+    uniqueApprovedObjectiveIds.map(async (objectiveId) => {
+      const newest = await ctx.db
+        .query('learnAssessmentOpportunities')
+        .withIndex('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', q =>
+          q.eq('userId', userId).eq('objectiveId', objectiveId),
+        )
+        .order('desc')
+        .take(MAX_OBJECTIVE_OPPORTUNITIES_SCAN)
+      if (newest.length < MAX_OBJECTIVE_OPPORTUNITIES_SCAN) {
+        return newest
+      }
+      // If an objective has more than MAX_OBJECTIVE_OPPORTUNITIES_SCAN opportunities, also
+      // read a tiny oldest slice so the earliest cold check remains discoverable.
+      const oldest = await ctx.db
+        .query('learnAssessmentOpportunities')
+        .withIndex('by_userId_and_objectiveId_and_firstSlotEpoch_and_openAt', q =>
+          q.eq('userId', userId).eq('objectiveId', objectiveId),
+        )
+        .order('asc')
+        .take(8)
+      return [...newest, ...oldest]
+    }),
+  )
+
+  for (const batch of objectiveOpportunityBatches) {
+    for (const opp of batch) {
+      if (!opp.submissionId) continue
+      if (
+        opp.assessmentPins.kind === 'measurement'
+        || opp.purpose.kind === 'measurement_cold'
+        || opp.purpose.kind === 'measurement_delayed'
+      ) {
+        heldOutSubmissionIds.add(String(opp.submissionId))
+        continue
+      }
+      const oppTargetKey = `${String(opp.learningVoidId)}:${String(opp.blueprintRevisionId)}:${String(opp.objectiveId)}`
+      if (!approvedOpportunityTargetKeys.has(oppTargetKey)) continue
+      candidateSubmissionIds.add(opp.submissionId)
     }
-    candidateSubmissionIds.add(opp.submissionId)
   }
 
   const verified: VerifiedSealedSubmissionMeta[] = []
@@ -1169,6 +1250,7 @@ type ConceptProofComputationOptions = Readonly<{
   includeExcerpts: boolean
   skipOwnerAndScopeChecks?: boolean
   preloadedModelState?: Doc<'learnLearnerModelState'> | null
+  preloadedOpenPhaseScan?: OpenPhaseOpportunitiesScan
 }>
 
 async function computeConceptProofDetailCoreInTx(
@@ -1213,24 +1295,32 @@ async function computeConceptProofDetailCoreInTx(
     readFencedLearnerModelProjectionInTx(ctx, userId, { targetKey, now }),
   ])
 
-  const activeTargets = mappingInfo.approvedTargets.length > 0
+  // Authoritative mastery ladder rung & evidence dates MUST come strictly from
+  // approved mappings (never `suggested` or `revoked` mappings).
+  // Source lineage inspects approved targets (or disputed targets so `source_removed`
+  // remains visible on disputed mappings), never `suggested` or `revoked` mappings.
+  const lineageTargets = mappingInfo.approvedTargets.length > 0
     ? mappingInfo.approvedTargets
-    : mappingInfo.primaryTarget
-      ? [mappingInfo.primaryTarget]
-      : []
+    : mappingInfo.disputedTargets
 
   // Open-check shield (#373) runs across ALL non-rejected, non-revoked mappings
   // (`approved`, `disputed`, `suggested`) across ALL Voids, failing closed on overflow.
   const [ladderRecord, openCheckScan] = await Promise.all([
-    resolveLadderRecordForTargetsInTx(ctx, userId, activeTargets),
-    evaluateOpenCheckShieldInTx(ctx, userId, mappingInfo, now),
+    resolveLadderRecordForTargetsInTx(ctx, userId, mappingInfo.approvedTargets),
+    evaluateOpenCheckShieldInTx(
+      ctx,
+      userId,
+      mappingInfo,
+      now,
+      options.preloadedOpenPhaseScan,
+    ),
   ])
 
   const sourceLineage = await inspectSourceLineageInTx(
     ctx,
     userId,
     concept._id,
-    activeTargets,
+    lineageTargets,
     ladderRecord,
   )
 
@@ -1300,26 +1390,13 @@ async function computeConceptProofDetailCoreInTx(
     laterWork = null
     verdictIntactSummary = null
   } else {
-    // Stage 1: metadata-only verification across candidate submissions (zero body reads).
-    // Filter `openCheckScan.scannedOpportunities` strictly to `mappingInfo.approvedTargets` so
-    // sealed work from `suggested`, `disputed`, or cross-void shield targets never leaks into Proof.
-    const approvedOpportunityTargetKeys = new Set(
-      mappingInfo.approvedTargets.map(
-        target => `${String(target.learningVoidId)}:${String(target.blueprintRevisionId)}:${String(target.objectiveId)}`,
-      ),
-    )
-    const approvedScannedOpportunities = openCheckScan.scannedOpportunities.filter(opp =>
-      approvedOpportunityTargetKeys.has(
-        `${String(opp.learningVoidId)}:${String(opp.blueprintRevisionId)}:${String(opp.objectiveId)}`,
-      ),
-    )
+    // Stage 1: metadata-only verification across approved-target candidate submissions (zero body reads).
     const sealedMeta = await collectVerifiedSealedMetadataInTx(
       ctx,
       userId,
       targetKey,
-      approvedOpportunityTargetKeys,
+      mappingInfo.approvedTargets,
       ladderRecord,
-      approvedScannedOpportunities,
     )
     const selectedMeta = selectColdAndLaterEntries(sealedMeta)
 
@@ -1329,7 +1406,7 @@ async function computeConceptProofDetailCoreInTx(
     let later: VerifiedSealedSubmissionEntry | null = null
     if (options.includeExcerpts) {
       const objectiveTitleById = new Map<string, string>(
-        activeTargets.map(target => [String(target.objectiveId), target.objective.title]),
+        mappingInfo.approvedTargets.map(target => [String(target.objectiveId), target.objective.title]),
       )
       const [hydratedCold, hydratedLater] = await Promise.all([
         selectedMeta.cold
@@ -1444,6 +1521,8 @@ async function computeConceptProofDetailCoreInTx(
       status: mappingInfo.mappingStatus,
       approvedMappingCount: mappingInfo.approvedMappingCount,
       disputedMappingCount: mappingInfo.disputedMappingCount,
+      primaryMappingId: primary?.mapping._id ?? null,
+      primaryMappingRevision: primary?.mapping.mappingRevision ?? null,
       learningVoidId: primary?.learningVoidId ?? null,
       voidTitle: primary ? sanitizeRequiredText(primary.learningVoid.title, 'Learning Void', 300) : null,
       objectiveId: primary?.objectiveId ?? null,
@@ -1511,6 +1590,7 @@ async function computeConceptProofDetailCoreInTx(
       verdictIntactSummary,
     },
     openDisputes: disputeInfo.items,
+    modelStateRevision: modelState?.stateRevision ?? 0,
     asOfUtcMs: now,
   }
 
@@ -1568,7 +1648,7 @@ export async function getHowYoureLearningIndexInTx(
     }
   }
 
-  const [modelState, openDisputeProbe] = await Promise.all([
+  const [modelState, openDisputeProbe, openPhaseScan] = await Promise.all([
     ctx.db
       .query('learnLearnerModelState')
       .withIndex('by_userId', q => q.eq('userId', userId))
@@ -1579,6 +1659,7 @@ export async function getHowYoureLearningIndexInTx(
         q.eq('userId', userId).eq('disputeStatus', 'open'),
       )
       .take(1),
+    loadOpenPhaseOpportunitiesInTx(ctx, userId),
   ])
 
   const targetPairs: Array<{
@@ -1671,6 +1752,7 @@ export async function getHowYoureLearningIndexInTx(
         includeExcerpts: false,
         skipOwnerAndScopeChecks: true,
         preloadedModelState: modelState,
+        preloadedOpenPhaseScan: openPhaseScan,
       },
     )
     const isStale = detail.proofComparison.unavailableReason === 'stale'
@@ -1769,7 +1851,7 @@ export async function getSupportObservationsViewInTx(
     }
   }
 
-  const [modelState, openDisputesRaw] = await Promise.all([
+  const [modelState, openDisputesRaw, openPhaseScan] = await Promise.all([
     ctx.db
       .query('learnLearnerModelState')
       .withIndex('by_userId', q => q.eq('userId', userId))
@@ -1780,6 +1862,7 @@ export async function getSupportObservationsViewInTx(
         q.eq('userId', userId).eq('disputeStatus', 'open'),
       )
       .take(MAX_DISPUTES_SCAN + 1),
+    loadOpenPhaseOpportunitiesInTx(ctx, userId),
   ])
 
   let rawProjections: Doc<'learnLearnerModelProjections'>[]
@@ -1861,7 +1944,7 @@ export async function getSupportObservationsViewInTx(
       readFencedLearnerModelProjectionInTx(ctx, userId, { targetKey: target.targetKey, now }),
     ])
 
-    const openCheckScan = await evaluateOpenCheckShieldInTx(ctx, userId, mappingInfo, now)
+    const openCheckScan = await evaluateOpenCheckShieldInTx(ctx, userId, mappingInfo, now, openPhaseScan)
 
     const hasSupportDispute = disputeInfo.hasSupportDispute || mappingInfo.disputedMappingCount > 0
     const voidTitle = mappingInfo.primaryTarget
@@ -2306,63 +2389,143 @@ export type RequestFreshConceptCheckInput = Readonly<{
   now?: number
 }>
 
+async function isCaseValidationPassingForTargetInTx(
+  ctx: ReadCtx,
+  userId: string,
+  caseRow: Doc<'learnAssessmentCases'>,
+  learningVoidId: Id<'learningVoids'>,
+  objectiveId: Id<'learnObjectives'>,
+): Promise<boolean> {
+  if (caseRow.identityValidationId !== undefined) {
+    const val = await ctx.db.get(caseRow.identityValidationId)
+    if (
+      val
+      && val.userId === userId
+      && val.decision === 'pass'
+      && val.evidenceStatus === 'available'
+      && val.invalidatedAt === undefined
+      && val.learningVoidId === learningVoidId
+      && val.objectiveId === objectiveId
+    ) {
+      return true
+    }
+  }
+  if (caseRow.artifactIdentityValidationId !== undefined) {
+    const val = await ctx.db.get(caseRow.artifactIdentityValidationId)
+    if (
+      val
+      && val.userId === userId
+      && val.decision === 'pass'
+      && val.evidenceStatus === 'available'
+      && val.invalidatedAt === undefined
+    ) {
+      const lineage = await ctx.db.get(val.lineageId)
+      if (
+        lineage
+        && lineage.userId === userId
+        && lineage.evidenceStatus === 'available'
+        && lineage.invalidatedAt === undefined
+        && (lineage.pilotSpaceId === undefined || lineage.pilotSpaceId === learningVoidId)
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 async function hasUnseenValidatedInstructionalCaseInTx(
   ctx: ReadCtx,
   userId: string,
   learningVoidId: Id<'learningVoids'>,
+  objectiveId: Id<'learnObjectives'>,
 ): Promise<boolean> {
-  // Strictly scan instructional cases only — NEVER touch `measurement_reserved` cases
-  // so Phase C measurement reserves and assignments are never bypassed or leaked.
-  const casesRaw = await ctx.db
+  // Strictly scan instructional cases newest-first (never touch `measurement_reserved` cases
+  // so Phase C measurement reserves and assignments are never bypassed or leaked).
+  // Prefer void-scoped `by_userId_and_pilotSpaceId_and_usageClass`, falling back to global
+  // `by_userId_and_usageClass` (newest-first) for unscoped instructional cases.
+  const voidScopedCases = await ctx.db
+    .query('learnAssessmentCases')
+    .withIndex('by_userId_and_pilotSpaceId_and_usageClass', q =>
+      q.eq('userId', userId).eq('pilotSpaceId', learningVoidId).eq('usageClass', 'instructional'),
+    )
+    .order('desc')
+    .take(MAX_INSTRUCTIONAL_CASES_SCAN)
+
+  const seenCaseIds = new Set<string>()
+  const inspectCandidateBatch = async (
+    batch: readonly Doc<'learnAssessmentCases'>[],
+  ): Promise<boolean> => {
+    for (const caseRow of batch) {
+      const key = String(caseRow._id)
+      if (seenCaseIds.has(key)) continue
+      seenCaseIds.add(key)
+
+      if (caseRow.userId !== userId) continue
+      if (caseRow.reservedAt !== undefined) continue
+      if (caseRow.identityValidationId === undefined && caseRow.artifactIdentityValidationId === undefined) continue
+      if (caseRow.pilotSpaceId !== undefined && caseRow.pilotSpaceId !== learningVoidId) continue
+
+      const validationPassed = await isCaseValidationPassingForTargetInTx(
+        ctx,
+        userId,
+        caseRow,
+        learningVoidId,
+        objectiveId,
+      )
+      if (!validationPassed) continue
+
+      const [exposures, decisions, invalidatedDeps, measurementItems] = await Promise.all([
+        ctx.db
+          .query('learnAssessmentExposures')
+          .withIndex('by_userId_and_caseId_and_serverTime', q =>
+            q.eq('userId', userId).eq('caseId', caseRow._id),
+          )
+          .take(MAX_CASE_EXPOSURES_SCAN + 1),
+        ctx.db
+          .query('learnMasteryLadderDecisions')
+          .withIndex('by_userId_and_caseId', q =>
+            q.eq('userId', userId).eq('caseId', caseRow._id),
+          )
+          .take(1),
+        ctx.db
+          .query('learnMasteryLadderDependencies')
+          .withIndex('by_userId_and_caseId_and_invalidatedAt', q =>
+            q.eq('userId', userId).eq('caseId', caseRow._id).gt('invalidatedAt', 0),
+          )
+          .take(1),
+        ctx.db
+          .query('learnMeasurementItems')
+          .withIndex('by_userId_and_caseId', q =>
+            q.eq('userId', userId).eq('caseId', caseRow._id),
+          )
+          .take(1),
+      ])
+
+      if (exposures.length > MAX_CASE_EXPOSURES_SCAN) continue
+      if (exposures.some(exp => exp.status !== 'requested_denied')) continue
+      if (decisions.length > 0) continue
+      if (invalidatedDeps.length > 0) continue
+      if (measurementItems.length > 0) continue
+
+      return true
+    }
+    return false
+  }
+
+  if (await inspectCandidateBatch(voidScopedCases)) {
+    return true
+  }
+
+  const globalInstructionalCases = await ctx.db
     .query('learnAssessmentCases')
     .withIndex('by_userId_and_usageClass', q =>
       q.eq('userId', userId).eq('usageClass', 'instructional'),
     )
-    .take(MAX_INSTRUCTIONAL_CASES_SCAN + 1)
+    .order('desc')
+    .take(MAX_INSTRUCTIONAL_CASES_SCAN)
 
-  for (const caseRow of casesRaw.slice(0, MAX_INSTRUCTIONAL_CASES_SCAN)) {
-    if (caseRow.userId !== userId) continue
-    if (caseRow.reservedAt !== undefined) continue
-    if (caseRow.identityValidationId === undefined && caseRow.artifactIdentityValidationId === undefined) continue
-    if (caseRow.pilotSpaceId !== undefined && caseRow.pilotSpaceId !== learningVoidId) continue
-
-    const [exposures, decisions, invalidatedDeps, measurementItems] = await Promise.all([
-      ctx.db
-        .query('learnAssessmentExposures')
-        .withIndex('by_userId_and_caseId_and_serverTime', q =>
-          q.eq('userId', userId).eq('caseId', caseRow._id),
-        )
-        .take(MAX_CASE_EXPOSURES_SCAN + 1),
-      ctx.db
-        .query('learnMasteryLadderDecisions')
-        .withIndex('by_userId_and_caseId', q =>
-          q.eq('userId', userId).eq('caseId', caseRow._id),
-        )
-        .take(1),
-      ctx.db
-        .query('learnMasteryLadderDependencies')
-        .withIndex('by_userId_and_caseId_and_invalidatedAt', q =>
-          q.eq('userId', userId).eq('caseId', caseRow._id).gt('invalidatedAt', 0),
-        )
-        .take(1),
-      ctx.db
-        .query('learnMeasurementItems')
-        .withIndex('by_userId_and_caseId', q =>
-          q.eq('userId', userId).eq('caseId', caseRow._id),
-        )
-        .take(1),
-    ])
-
-    if (exposures.length > MAX_CASE_EXPOSURES_SCAN) continue
-    if (exposures.some(exp => exp.status !== 'requested_denied')) continue
-    if (decisions.length > 0) continue
-    if (invalidatedDeps.length > 0) continue
-    if (measurementItems.length > 0) continue
-
-    return true
-  }
-
-  return false
+  return await inspectCandidateBatch(globalInstructionalCases)
 }
 
 /**
@@ -2528,21 +2691,33 @@ export async function requestFreshConceptCheckInTx(
     ctx,
     userId,
     primaryTarget.learningVoidId,
+    primaryTarget.objectiveId,
   )
   if (!hasUnseenCase) {
     return unavailable('no_unseen_inventory')
   }
 
   const ladderRung: LearnMasteryLadderRung = ladderRecord?.rung ?? 'unseen'
-  // Only emit `retained_transfer` when E7's retained spacing window (7d/7d/30d) is satisfied;
-  // otherwise hand off an `independent_application` check so E7's gate never rejects the handoff.
+  // Only emit `retained_transfer` when E7's retained spacing window (7d/7d/30d) AND
+  // E7's `learnAssessmentCatalogs` prospective completeness gate are both satisfied.
   const nextRetainedWindowAtUtcMs = computeNextRetainedWindowUtcMs(ladderRecord)
   const retainedWindowSatisfied = isRetainedStage
     && ladderRecord.independentAttainedAtUtcMs !== undefined
     && (nextRetainedWindowAtUtcMs === null || now >= nextRetainedWindowAtUtcMs)
-  const nextCheckKind = retainedWindowSatisfied
-    ? 'retained_transfer' as const
-    : 'independent_application' as const
+  let nextCheckKind: 'independent_application' | 'retained_transfer' = 'independent_application'
+  if (retainedWindowSatisfied) {
+    const catalog = await ctx.db
+      .query('learnAssessmentCatalogs')
+      .withIndex('by_userId', q => q.eq('userId', userId))
+      .unique()
+    const catalogHistoryComplete = catalog !== null
+      && catalog.historyCompleteness === 'prospective_complete'
+      && Boolean(catalog.historyCoverageWatermark)
+    if (!catalogHistoryComplete) {
+      return unavailable('no_unseen_inventory')
+    }
+    nextCheckKind = 'retained_transfer'
+  }
 
   const eligible: FreshConceptCheckResultV1 = {
     version: LEARN_V2_PROOF_OF_LEARNING_VERSION,

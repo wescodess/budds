@@ -745,6 +745,7 @@ export const PROOF_OF_LEARNING_ALLOWED_FIELDS = Object.freeze({
     'openCheck',
     'proofComparison',
     'openDisputes',
+    'modelStateRevision',
     'asOfUtcMs',
   ] as const),
   proofWorkExcerpt: Object.freeze([

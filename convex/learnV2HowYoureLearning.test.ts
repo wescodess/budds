@@ -3303,4 +3303,546 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
     expect(suggestedDetail.proofComparison.verdictIntactSummary).toBeNull()
     expect(JSON.stringify(suggestedDetail)).not.toContain('SUGGESTED_ONLY_LADDER_SHOULD_NOT_LEAK')
   })
+
+  // ==========================================================================
+  // 17. [Stage B P1-1] Open-Check Shield ignores >64 terminal historical opportunities
+  // ==========================================================================
+  test('[Stage B P1-1] Open-Check Shield stays open-free with >64 terminal historical opportunities in a mature Void while still catching live open checks', async () => {
+    enableAllPhaseEFlags()
+    const t = convexTest(schema, modules)
+
+    const { ownerA } = await t.run(async (ctx) => {
+      const a = await seedOwnerBase(ctx, OWNER_A, epoch)
+      await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'mature-cold',
+        kind: 'calibration',
+        acceptedAt: NOW - 10 * DAY,
+        phase: 'scored_fail',
+        responseText: 'Mature void earliest cold work.',
+      })
+      await seedSealedInstructionalCheck(ctx, a, OWNER_A, {
+        key: 'mature-later',
+        kind: 'session_application',
+        acceptedAt: NOW - 2 * DAY,
+        phase: 'scored_pass',
+        responseText: 'Mature void latest independent work.',
+      })
+      await seedInstructionalCase(ctx, a, OWNER_A, { caseKey: 'mature-unseen-case' })
+
+      // Seed 70 (> 64) terminal historical opportunities across terminal phases in the same Void!
+      const terminalPhases = ['scored_pass', 'scored_fail', 'cancelled', 'abandoned', 'invalid'] as const
+      const histCase = await seedInstructionalCase(ctx, a, OWNER_A, { caseKey: 'mature-hist-case' })
+      // Mark histCase as seen so only mature-unseen-case is unseen.
+      await ctx.db.insert('learnAssessmentExposures', {
+        ...a.measurement.base,
+        caseId: histCase,
+        learningVoidId: a.learningVoidId,
+        blueprintRevisionId: a.blueprintRevisionId,
+        objectiveId: a.objectiveId,
+        purpose: 'practice',
+        status: 'granted',
+        projectionDigest: 'hist-proj',
+        deliveryReceiptHash: 'hist-rcpt',
+        serverTime: NOW - 20 * DAY,
+        policyVersion: 'disclosure.v1',
+        provenanceVersion: 'grant.v1',
+        createdAt: NOW - 20 * DAY,
+      })
+
+      for (let i = 0; i < 70; i++) {
+        await ctx.db.insert('learnAssessmentOpportunities', {
+          ...a.measurement.base,
+          ...a.measurement.scope,
+          evidenceStatus: 'available',
+          delayedCheckId: `mature-hist-opp-${i}`,
+          purpose: { kind: 'independent_application' },
+          assessmentPins: {
+            kind: 'session_application',
+            caseId: histCase,
+            promptDigest: `hist-digest-${i}`,
+            rubricVersion: 'rubric.v1',
+            rubricDigest: 'rubric-digest',
+            supportManifestDigest: 'support-hash',
+          },
+          scoringBinding: a.measurement.scoringBinding,
+          phase: terminalPhases[i % terminalPhases.length]!,
+          revision: 1,
+          eligibilityPolicyVersion: 'eligibility.v1',
+          operationalEligibility: 'eligible',
+          dueAt: NOW - (30 + i) * HOUR,
+          openAt: NOW - (31 + i) * HOUR,
+          closeAt: NOW - (29 + i) * HOUR,
+          checkSequence: i,
+          originalSlot: true,
+          createdAt: NOW - (31 + i) * HOUR,
+        })
+      }
+
+      return { ownerA: a }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    // With 70+ terminal historical opportunities and 0 open checks, Proof & index & fresh check MUST stay healthy!
+    const detail = conceptProofDetailPayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(detail.openCheck.isOpen).toBe(false)
+    expect(detail.proofComparison.availability).toBe('available')
+    expect(detail.proofComparison.coldWork?.responseExcerpt).toContain('Mature void earliest cold work.')
+    expect(detail.proofComparison.laterWork?.responseExcerpt).toContain('Mature void latest independent work.')
+
+    const index = howYoureLearningIndexResponsePayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getHowYoureLearningIndex, {}),
+    )
+    expect(index.items).toHaveLength(1)
+    expect(index.items[0]!.badges.hasOpenCheck).toBe(false)
+    expect(index.items[0]!.badges.proofUnavailableReason).toBeNull()
+
+    const freshRes = freshConceptCheckResultPayloadSchema.parse(
+      await asA.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(freshRes.status).toBe('eligible')
+
+    // Adding a single active `test_open` opportunity alongside the 70 terminal rows MUST trip the shield!
+    const openOppId = await t.run(async (ctx) => {
+      const openCase = await seedInstructionalCase(ctx, ownerA, OWNER_A, { caseKey: 'mature-live-open-case' })
+      return await ctx.db.insert('learnAssessmentOpportunities', {
+        ...ownerA.measurement.base,
+        ...ownerA.measurement.scope,
+        evidenceStatus: 'available',
+        delayedCheckId: 'mature-live-open-opp',
+        purpose: { kind: 'independent_application' },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: openCase,
+          promptDigest: 'live-open-digest',
+          rubricVersion: 'rubric.v1',
+          rubricDigest: 'rubric-digest',
+          supportManifestDigest: 'support-hash',
+        },
+        scoringBinding: ownerA.measurement.scoringBinding,
+        phase: 'test_open',
+        revision: 1,
+        eligibilityPolicyVersion: 'eligibility.v1',
+        operationalEligibility: 'eligible',
+        dueAt: NOW - 5 * 60_000,
+        openAt: NOW - 5 * 60_000,
+        closeAt: NOW + 60 * 60_000,
+        checkSequence: 99,
+        originalSlot: true,
+        createdAt: NOW - 5 * 60_000,
+      })
+    })
+
+    const shieldedDetail = conceptProofDetailPayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(shieldedDetail.openCheck.isOpen).toBe(true)
+    expect(shieldedDetail.openCheck.assessmentOpportunityId).toBe(openOppId)
+    expect(shieldedDetail.proofComparison.unavailableReason).toBe('open_check')
+    expect(shieldedDetail.proofComparison.coldWork).toBeNull()
+    expect(shieldedDetail.proofComparison.laterWork).toBeNull()
+  })
+
+  // ==========================================================================
+  // 18. [Stage B P1-2 & P2-1] Unapproved (`suggested`) / `revoked` mappings never project ladder/T0 lineage; primaryMappingId/Revision & modelStateRevision contract
+  // ==========================================================================
+  test('[Stage B P1-2 & P2-1] suggested-only and revoked-only mappings project unseen ladder and no T0 lineage while exposing primaryMappingId/Revision and modelStateRevision', async () => {
+    enableAllPhaseEFlags()
+
+    // 18a. `suggested`-only mapping with a populated underlying ladder record & T0 source link
+    const tSuggested = convexTest(schema, modules)
+    const suggestedOwner = await tSuggested.run(async (ctx) => {
+      const s = await seedOwnerBase(ctx, OWNER_A, epoch, { approveMapping: false })
+      const p1 = await seedSealedInstructionalCheck(ctx, s, OWNER_A, {
+        key: 'p12-sug-p1',
+        kind: 'session_application',
+        acceptedAt: NOW - 9 * DAY,
+        phase: 'scored_pass',
+        responseText: 'Suggested pass 1.',
+      })
+      const p2 = await seedSealedInstructionalCheck(ctx, s, OWNER_A, {
+        key: 'p12-sug-p2',
+        kind: 'session_application',
+        acceptedAt: NOW - 6 * DAY,
+        phase: 'scored_pass',
+        responseText: 'Suggested pass 2.',
+      })
+      const p3 = await seedSealedInstructionalCheck(ctx, s, OWNER_A, {
+        key: 'p12-sug-p3',
+        kind: 'session_application',
+        acceptedAt: NOW - 3 * DAY,
+        phase: 'scored_pass',
+        responseText: 'Suggested pass 3.',
+      })
+      await seedLadderRecord(ctx, s, OWNER_A, {
+        rung: 'independent',
+        practisingEvidenceSubmissionId: p1.submissionId,
+        practisingAtUtcMs: NOW - 9 * DAY,
+        independentBasis: [
+          { submissionId: p1.submissionId, attemptId: p1.attemptId, caseId: p1.caseId, acceptedAtUtcMs: NOW - 9 * DAY, scoreCommittedAtUtcMs: NOW - 9 * DAY, sequence: 1 },
+          { submissionId: p2.submissionId, attemptId: p2.attemptId, caseId: p2.caseId, acceptedAtUtcMs: NOW - 6 * DAY, scoreCommittedAtUtcMs: NOW - 6 * DAY, sequence: 2 },
+          { submissionId: p3.submissionId, attemptId: p3.attemptId, caseId: p3.caseId, acceptedAtUtcMs: NOW - 3 * DAY, scoreCommittedAtUtcMs: NOW - 3 * DAY, sequence: 3 },
+        ],
+        independentAttainedAtUtcMs: NOW - 3 * DAY,
+        lastVerifiedResultAtUtcMs: NOW - 3 * DAY,
+      })
+      return s
+    })
+
+    const asSuggested = tSuggested.withIdentity({ tokenIdentifier: OWNER_A })
+    const suggestedDetail = conceptProofDetailPayloadSchema.parse(
+      await asSuggested.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: suggestedOwner.conceptId,
+        capabilityId: suggestedOwner.capabilityId,
+      }),
+    )
+    expect(suggestedDetail.mapping.status).toBe('suggested')
+    expect(suggestedDetail.mapping.primaryMappingId).toBe(suggestedOwner.mappingId)
+    expect(suggestedDetail.mapping.primaryMappingRevision).toBe(1)
+    expect(suggestedDetail.modelStateRevision).toBe(0)
+    expect(suggestedDetail.masteryLadder.rung).toBe('unseen')
+    expect(suggestedDetail.masteryLadder.liveReadiness).toBe(false)
+    expect(suggestedDetail.masteryLadder.practisingAtUtcMs).toBeNull()
+    expect(suggestedDetail.masteryLadder.independentPassDatesUtcMs).toEqual([])
+    expect(suggestedDetail.masteryLadder.retainedPassDatesUtcMs).toEqual([])
+    expect(suggestedDetail.masteryLadder.lastVerifiedResultAtUtcMs).toBeNull()
+    expect(suggestedDetail.sourceLineage.hasT0Source).toBe(false)
+    expect(suggestedDetail.sourceLineage.t2Only).toBe(true)
+
+    const suggestedIndex = howYoureLearningIndexResponsePayloadSchema.parse(
+      await asSuggested.query(api.learnV2HowYoureLearning.getHowYoureLearningIndex, {}),
+    )
+    expect(suggestedIndex.items[0]!.ladderRung).toBe('unseen')
+    expect(suggestedIndex.items[0]!.lastEvidenceAtUtcMs).toBeNull()
+
+    // 18b. `revoked`-only mapping with populated underlying ladder record & T0 source link
+    const tRevoked = convexTest(schema, modules)
+    const revokedOwner = await tRevoked.run(async (ctx) => {
+      const r = await seedOwnerBase(ctx, OWNER_A, epoch, { approveMapping: true })
+      const p1 = await seedSealedInstructionalCheck(ctx, r, OWNER_A, {
+        key: 'p12-rev-p1',
+        kind: 'session_application',
+        acceptedAt: NOW - 5 * DAY,
+        phase: 'scored_pass',
+        responseText: 'Revoked pass 1.',
+      })
+      await seedLadderRecord(ctx, r, OWNER_A, {
+        rung: 'independent',
+        practisingEvidenceSubmissionId: p1.submissionId,
+        practisingAtUtcMs: NOW - 5 * DAY,
+        independentBasis: [
+          { submissionId: p1.submissionId, attemptId: p1.attemptId, caseId: p1.caseId, acceptedAtUtcMs: NOW - 5 * DAY, scoreCommittedAtUtcMs: NOW - 5 * DAY, sequence: 1 },
+        ],
+        independentAttainedAtUtcMs: NOW - 5 * DAY,
+        lastVerifiedResultAtUtcMs: NOW - 5 * DAY,
+      })
+      await ctx.db.patch(r.mappingId, {
+        state: 'revoked',
+        mappingRevision: 2,
+        updatedAt: NOW - DAY,
+      })
+      return r
+    })
+
+    const revokedDetail = conceptProofDetailPayloadSchema.parse(
+      await tRevoked.withIdentity({ tokenIdentifier: OWNER_A }).query(
+        api.learnV2HowYoureLearning.getConceptProofDetail,
+        {
+          conceptId: revokedOwner.conceptId,
+          capabilityId: revokedOwner.capabilityId,
+        },
+      ),
+    )
+    expect(revokedDetail.mapping.status).toBe('revoked')
+    expect(revokedDetail.mapping.primaryMappingId).toBe(revokedOwner.mappingId)
+    expect(revokedDetail.mapping.primaryMappingRevision).toBe(2)
+    expect(revokedDetail.masteryLadder.rung).toBe('unseen')
+    expect(revokedDetail.masteryLadder.liveReadiness).toBe(false)
+    expect(revokedDetail.masteryLadder.independentPassDatesUtcMs).toEqual([])
+    expect(revokedDetail.masteryLadder.retainedPassDatesUtcMs).toEqual([])
+    expect(revokedDetail.masteryLadder.lastVerifiedResultAtUtcMs).toBeNull()
+    expect(revokedDetail.sourceLineage.hasT0Source).toBe(false)
+
+    // 18c. Approved mapping + materialized model state verifies `modelStateRevision` tracks live stateRevision
+    const tApproved = convexTest(schema, modules)
+    const approvedOwner = await tApproved.run(async (ctx) => {
+      const a = await seedOwnerBase(ctx, OWNER_A, epoch, { approveMapping: true })
+      await setPersonalizationEnabledInTx(ctx, OWNER_A, {
+        enabled: false,
+        expectedStateRevision: 0,
+        idempotencyKey: 'p21-pause-rev',
+        now: NOW - 2 * DAY,
+      })
+      await setPersonalizationEnabledInTx(ctx, OWNER_A, {
+        enabled: true,
+        expectedStateRevision: 1,
+        idempotencyKey: 'p21-resume-rev',
+        now: NOW - DAY,
+      })
+      return a
+    })
+    const approvedDetail = conceptProofDetailPayloadSchema.parse(
+      await tApproved.withIdentity({ tokenIdentifier: OWNER_A }).query(
+        api.learnV2HowYoureLearning.getConceptProofDetail,
+        {
+          conceptId: approvedOwner.conceptId,
+          capabilityId: approvedOwner.capabilityId,
+        },
+      ),
+    )
+    expect(approvedDetail.mapping.primaryMappingId).toBe(approvedOwner.mappingId)
+    expect(approvedDetail.mapping.primaryMappingRevision).toBe(1)
+    expect(approvedDetail.modelStateRevision).toBe(2)
+  })
+
+  // ==========================================================================
+  // 19. [Stage B P1-3] Validation verification/scoping, newest-first case scan past 64 older cases, and catalog gate on retained_transfer
+  // ==========================================================================
+  test('[Stage B P1-3] requestFreshConceptCheck verifies case validations & objective scope, scans newest-first past 64 older cases, and enforces catalog gate for retained_transfer', async () => {
+    enableAllPhaseEFlags()
+    const t = convexTest(schema, modules)
+
+    const { ownerA, ladderId } = await t.run(async (ctx) => {
+      const a = await seedOwnerBase(ctx, OWNER_A, epoch)
+      const lid = await seedLadderRecord(ctx, a, OWNER_A, {
+        rung: 'practising',
+        lastTeachingOrHelpAtUtcMs: NOW - 48 * HOUR,
+      })
+
+      // 1) Case with REJECTED measurement validation -> MUST NOT satisfy unseen inventory!
+      const rejectedValId = await ctx.db.insert('learnMeasurementValidations', {
+        ...a.measurement.base,
+        learningVoidId: a.learningVoidId,
+        blueprintRevisionId: a.blueprintRevisionId,
+        objectiveId: a.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: 'assessment.v1',
+        assessmentContractDigest: 'assessment-digest',
+        depth: 'working',
+        evidenceStatus: 'available',
+        subject: { kind: 'item', itemId: a.measurement.rows.learnMeasurementItems },
+        subjectRevision: 1,
+        subjectDigest: 'item-hash',
+        check: 'same_case_novelty',
+        decision: 'reject',
+        reasonCode: 'duplicate_case',
+        validatorVersion: 'validator.v1',
+        validatorModel: null,
+        promptVersion: 'validation.v1',
+        harnessArtifactDigest: 'harness-hash',
+        comparedCatalogRevision: 1,
+        corpusDigest: 'corpus-hash',
+        coverageWatermark: 'coverage',
+      })
+      await ctx.db.insert('learnAssessmentCases', {
+        ...a.measurement.base,
+        pilotSpaceId: a.learningVoidId,
+        caseKey: 'p13-rejected-val-case',
+        scenarioFingerprint: 'sha256:' + 'a'.repeat(64),
+        solutionFingerprint: 'sha256:' + 'b'.repeat(64),
+        identityPolicyVersion: 'identity.v1',
+        identityValidationId: rejectedValId,
+        usageClass: 'instructional',
+      })
+
+      // 2) Case with PASSING validation scoped to a DIFFERENT objectiveId -> MUST NOT satisfy unseen inventory!
+      const otherObjId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: a.blueprintRevisionId,
+        order: 9,
+        title: 'Different objective in same Void',
+      })
+      const wrongObjValId = await ctx.db.insert('learnMeasurementValidations', {
+        ...a.measurement.base,
+        learningVoidId: a.learningVoidId,
+        blueprintRevisionId: a.blueprintRevisionId,
+        objectiveId: otherObjId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: 'assessment.v1',
+        assessmentContractDigest: 'assessment-digest',
+        depth: 'working',
+        evidenceStatus: 'available',
+        subject: { kind: 'item', itemId: a.measurement.rows.learnMeasurementItems },
+        subjectRevision: 1,
+        subjectDigest: 'item-hash',
+        check: 'same_case_novelty',
+        decision: 'pass',
+        reasonCode: 'ok',
+        validatorVersion: 'validator.v1',
+        validatorModel: null,
+        promptVersion: 'validation.v1',
+        harnessArtifactDigest: 'harness-hash',
+        comparedCatalogRevision: 1,
+        corpusDigest: 'corpus-hash',
+        coverageWatermark: 'coverage',
+      })
+      await ctx.db.insert('learnAssessmentCases', {
+        ...a.measurement.base,
+        pilotSpaceId: a.learningVoidId,
+        caseKey: 'p13-wrong-obj-case',
+        scenarioFingerprint: 'sha256:' + 'c'.repeat(64),
+        solutionFingerprint: 'sha256:' + 'd'.repeat(64),
+        identityPolicyVersion: 'identity.v1',
+        identityValidationId: wrongObjValId,
+        usageClass: 'instructional',
+      })
+
+      // 3) Case with artifactIdentityValidationId whose lineage is evidence_unavailable -> MUST NOT qualify!
+      const badLineageId = await ctx.db.insert('learnArtifactLineages', {
+        ...a.measurement.base,
+        pilotSpaceId: a.learningVoidId,
+        evidenceStatus: 'evidence_unavailable',
+        lineageVersion: 'learn-v2.artifact-lineage.v1',
+        classification: 'teaching',
+        authority: 'server_producer',
+        authorityVersion: 'producer.v1',
+        key: 'bad-lineage',
+        revision: '1',
+        payloadDigest: 'a'.repeat(64),
+        manifestDigest: 'b'.repeat(64),
+        artifact: { kind: 'measurement_item', id: a.measurement.rows.learnMeasurementItems },
+        derivation: 'original',
+        originCount: 0,
+        caseCount: 1,
+        sourceCount: 1,
+      })
+      const badArtifactValId = await ctx.db.insert('learnArtifactValidations', {
+        ...a.measurement.base,
+        evidenceStatus: 'available',
+        lineageId: badLineageId,
+        payloadDigest: 'a'.repeat(64),
+        manifestDigest: 'b'.repeat(64),
+        decision: 'pass',
+        comparedCatalogRevision: 1,
+        coverage: 'complete',
+        coverageWatermark: 'coverage',
+        corpusDigest: 'c'.repeat(64),
+        identityPolicyVersion: 'identity.v1',
+        noveltyPolicyVersion: 'novelty.v1',
+        validatorVersion: 'validator.v1',
+        validatorModel: null,
+        harnessArtifactDigest: 'd'.repeat(64),
+      })
+      await ctx.db.insert('learnAssessmentCases', {
+        ...a.measurement.base,
+        pilotSpaceId: a.learningVoidId,
+        caseKey: 'p13-bad-artifact-lineage-case',
+        scenarioFingerprint: 'sha256:' + 'e'.repeat(64),
+        solutionFingerprint: 'sha256:' + 'f'.repeat(64),
+        identityPolicyVersion: 'identity.v1',
+        artifactIdentityValidationId: badArtifactValId,
+        usageClass: 'instructional',
+      })
+
+      return { ownerA: a, ladderId: lid }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    // None of the 3 invalid/wrong-objective cases may qualify!
+    const invalidInventoryRes = freshConceptCheckResultPayloadSchema.parse(
+      await asA.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(invalidInventoryRes.status).toBe('unavailable')
+    if (invalidInventoryRes.status === 'unavailable') {
+      expect(invalidInventoryRes.reasonCode).toBe('no_unseen_inventory')
+    }
+
+    // Seed 66 older already-exposed valid cases, then 1 newest unseen valid case (#67) -> newest-first scan MUST find it!
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 66; i++) {
+        const oldCaseId = await seedInstructionalCase(ctx, ownerA, OWNER_A, {
+          caseKey: `p13-older-seen-${i}`,
+        })
+        await ctx.db.insert('learnAssessmentExposures', {
+          ...ownerA.measurement.base,
+          caseId: oldCaseId,
+          learningVoidId: ownerA.learningVoidId,
+          blueprintRevisionId: ownerA.blueprintRevisionId,
+          objectiveId: ownerA.objectiveId,
+          purpose: 'retained_check',
+          status: 'granted',
+          projectionDigest: `old-proj-${i}`,
+          deliveryReceiptHash: `old-rcpt-${i}`,
+          serverTime: NOW - (70 + i) * HOUR,
+          policyVersion: 'disclosure.v1',
+          provenanceVersion: 'grant.v1',
+          createdAt: NOW - (70 + i) * HOUR,
+        })
+      }
+      // Insert the 67th case (newest, unseen, valid!)
+      await seedInstructionalCase(ctx, ownerA, OWNER_A, {
+        caseKey: 'p13-newest-unseen-67',
+      })
+    })
+
+    const foundNewestRes = freshConceptCheckResultPayloadSchema.parse(
+      await asA.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(foundNewestRes.status).toBe('eligible')
+    if (foundNewestRes.status === 'eligible') {
+      expect(foundNewestRes.handoff.nextCheckKind).toBe('independent_application')
+    }
+
+    // Now test E7 `learnAssessmentCatalogs` gate on `retained_transfer` handoff:
+    // Advance ladder to `independent` attained 8 days ago (retained window satisfied),
+    // and mark catalog `historyCompleteness: 'unknown'` -> MUST block `retained_transfer` handoff!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ladderId, {
+        rung: 'independent',
+        liveReadiness: true,
+        independentAttainedAtUtcMs: NOW - 8 * DAY,
+      })
+      await ctx.db.patch(ownerA.measurement.rows.learnAssessmentCatalogs, {
+        historyCompleteness: 'unknown',
+      })
+    })
+
+    const blockedRetainedRes = freshConceptCheckResultPayloadSchema.parse(
+      await asA.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(blockedRetainedRes.status).toBe('unavailable')
+    if (blockedRetainedRes.status === 'unavailable') {
+      expect(blockedRetainedRes.reasonCode).toBe('no_unseen_inventory')
+    }
+
+    // Restore `prospective_complete` catalog with watermark -> NOW emits `retained_transfer`!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ownerA.measurement.rows.learnAssessmentCatalogs, {
+        historyCompleteness: 'prospective_complete',
+        historyCoverageWatermark: 'history-watermark',
+      })
+    })
+
+    const allowedRetainedRes = freshConceptCheckResultPayloadSchema.parse(
+      await asA.mutation(api.learnV2HowYoureLearning.requestFreshConceptCheck, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(allowedRetainedRes.status).toBe('eligible')
+    if (allowedRetainedRes.status === 'eligible') {
+      expect(allowedRetainedRes.handoff.nextCheckKind).toBe('retained_transfer')
+    }
+  })
 })

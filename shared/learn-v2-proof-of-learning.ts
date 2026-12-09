@@ -428,6 +428,8 @@ export const conceptProofDetailPayloadValidator = v.object({
     status: mappingSummaryStatusValidator,
     approvedMappingCount: v.number(),
     disputedMappingCount: v.number(),
+    primaryMappingId: v.union(v.id('learnConceptMappings'), v.null()),
+    primaryMappingRevision: v.union(v.number(), v.null()),
     learningVoidId: v.union(v.id('learningVoids'), v.null()),
     voidTitle: v.union(v.string(), v.null()),
     objectiveId: v.union(v.id('learnObjectives'), v.null()),
@@ -481,6 +483,7 @@ export const conceptProofDetailPayloadValidator = v.object({
     verdictIntactSummary: v.union(proofVerdictIntactSummaryValidator, v.null()),
   }),
   openDisputes: v.array(proofOpenDisputeItemValidator),
+  modelStateRevision: v.number(),
   asOfUtcMs: v.number(),
 })
 
@@ -795,6 +798,8 @@ export const conceptProofDetailPayloadSchema = z.strictObject({
     status: mappingSummaryStatusSchema,
     approvedMappingCount: z.number().int().nonnegative(),
     disputedMappingCount: z.number().int().nonnegative(),
+    primaryMappingId: learnIdSchema<'learnConceptMappings'>().nullable(),
+    primaryMappingRevision: z.number().int().min(1).nullable(),
     learningVoidId: learnIdSchema<'learningVoids'>().nullable(),
     voidTitle: safeTextSchema(300).nullable(),
     objectiveId: learnIdSchema<'learnObjectives'>().nullable(),
@@ -848,6 +853,7 @@ export const conceptProofDetailPayloadSchema = z.strictObject({
     verdictIntactSummary: proofVerdictIntactSummarySchema.nullable(),
   }),
   openDisputes: z.array(proofOpenDisputeItemSchema).max(LEARN_PROOF_OF_LEARNING_LIMITS.maxOpenDisputes),
+  modelStateRevision: z.number().int().nonnegative(),
   asOfUtcMs: learnTimestampSchema,
 }).superRefine((value, ctx) => {
   // Only `ready` and unwithheld Knowledge estimates may emit a directional hint (#474).
