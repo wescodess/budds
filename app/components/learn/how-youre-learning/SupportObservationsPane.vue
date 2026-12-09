@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import {
   Ban,
   CheckCircle2,
@@ -91,6 +91,18 @@ const isActiveStripPending = computed(() => {
   if (activeStrip.value === 'support-withdraw-dispute') return props.withdrawDisputeState.pending
   return false
 })
+
+watch(
+  isWithdrawStripOpen,
+  (open) => {
+    if (!open && activeStrip.value === 'support-withdraw-dispute' && !props.withdrawDisputeState.pending) {
+      activeStrip.value = null
+      pendingWithdrawDisputeId.value = null
+      pendingWithdrawDisputeSnapshot.value = null
+      lastStripTriggerRef.value = null
+    }
+  },
+)
 
 const globalUnavailableNotice = computed(() => {
   const view = props.view
@@ -213,7 +225,7 @@ function confirmWithdrawDispute() {
 }
 
 function onPaneEscape(event: KeyboardEvent) {
-  if (activeStrip.value !== null && !isActiveStripPending.value) {
+  if ((isClearStripOpen.value || isWithdrawStripOpen.value) && !isActiveStripPending.value) {
     event.stopPropagation()
     dismissStrip({ restoreFocus: true })
   }

@@ -148,6 +148,14 @@ watch(
   },
 )
 
+function isFocusableControl(el: HTMLElement | null): el is HTMLElement {
+  if (!el || !el.isConnected) return false
+  if ('disabled' in el && Boolean((el as HTMLButtonElement | HTMLInputElement).disabled)) {
+    return false
+  }
+  return true
+}
+
 function dismissStrip(options: { restoreFocus?: boolean } = { restoreFocus: true }) {
   if (props.actionState.pending) return
   const triggerToRestore = lastStripTriggerRef.value
@@ -156,9 +164,9 @@ function dismissStrip(options: { restoreFocus?: boolean } = { restoreFocus: true
   lastStripTriggerRef.value = null
   if (options.restoreFocus !== false) {
     void nextTick(() => {
-      if (triggerToRestore?.isConnected) {
+      if (isFocusableControl(triggerToRestore)) {
         triggerToRestore.focus()
-      } else if (inputRef.value?.isConnected && !inputRef.value.disabled) {
+      } else if (isFocusableControl(inputRef.value)) {
         inputRef.value.focus()
       } else {
         headingRef.value?.focus()

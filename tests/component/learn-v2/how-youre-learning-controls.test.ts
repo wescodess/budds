@@ -1516,5 +1516,127 @@ describe('Phase E15 — Support observations, Preferences / Model controls, Exam
         wrapper.unmount()
       }
     })
+
+    it('[Stage B P2/P3] restores focus to non-disabled heading after hitting 3-topic cap, disables concurrent controls while pending, wraps disabled notes, and ignores Escape after vanished dispute', async () => {
+      // 1. ExampleInterestsEditor: hitting 3-topic cap disables Add + input while connected -> dismiss focuses heading (never document.body)
+      const editor = await mountSuspended(ExampleInterestsEditor, {
+        attachTo: document.body,
+        props: {
+          entry: makePreferenceEntry('example_interests', {
+            ownerState: 'disabled',
+            canDisable: false,
+            canClear: true,
+            exampleInterests: ['Coffee roasting', 'Endurance running'],
+          }),
+          actionState: emptyActionState<PreferenceActionResult>(),
+        },
+      })
+      try {
+        await editor.get('[data-testid="example-interest-input"]').setValue('Jazz harmony')
+        await editor.get('[data-testid="example-interests-form"]').trigger('submit')
+        await editor.get('[data-testid="consequence-example-interests-confirm"]').trigger('click')
+
+        // Reactive server update brings count to 3 (cap reached) -> Add button & input are disabled while still connected
+        await editor.setProps({
+          entry: makePreferenceEntry('example_interests', {
+            ownerState: 'active',
+            canDisable: true,
+            canClear: true,
+            exampleInterests: ['Coffee roasting', 'Endurance running', 'Jazz harmony'],
+          }),
+          actionState: {
+            pending: false,
+            error: null,
+            result: {
+              key: 'example_interests',
+              operation: 'set',
+              state: 'active',
+              preferenceRevision: 5,
+            },
+          },
+        })
+        expect(editor.get('[data-testid="example-interest-add-btn"]').attributes('disabled')).toBeDefined()
+        expect(editor.get('[data-testid="example-interest-input"]').attributes('disabled')).toBeDefined()
+
+        await editor.get('[data-testid="consequence-example-interests-close"]').trigger('click')
+        await flushPromises()
+        expect(document.activeElement).toBe(editor.get('h3').element)
+        expect(document.activeElement).not.toBe(document.body)
+      }
+      finally {
+        editor.unmount()
+      }
+
+      // 2. PreferencesControlsPane: pending strip disables concurrent controls and disabled note wraps unbreakable strings
+      const prefs = await mountSuspended(PreferencesControlsPane, {
+        props: {
+          view: makePreferencesView({
+            preferences: [
+              makePreferenceEntry('representation', {
+                ownerState: 'disabled',
+                canDisable: false,
+                canClear: true,
+                cataloguePreferenceId: `rep.${'a'.repeat(80)}.v1`,
+              }),
+              makePreferenceEntry('practice_style'),
+              makePreferenceEntry('pace'),
+              makePreferenceEntry('example_interests'),
+            ],
+          }),
+          clearKnowledgeState: emptyActionState(),
+          personalizationState: emptyActionState(),
+          preferenceStates: emptyPreferenceStates(),
+          mappingControlState: emptyActionState(),
+        },
+      })
+      expect(prefs.get('[data-testid="pref-saved-disabled-note-representation"]').classes()).toContain('break-words')
+
+      await prefs.get('[data-testid="action-clear-knowledge"]').trigger('click')
+      await prefs.setProps({
+        clearKnowledgeState: { pending: true, error: null, result: null },
+      })
+      expect(prefs.get('[data-testid="action-toggle-personalization"]').attributes('disabled')).toBeDefined()
+      expect(prefs.get('[data-testid="action-clear-knowledge"]').attributes('disabled')).toBeDefined()
+      expect(prefs.get('[data-testid="pref-disable-practice_style"]').attributes('disabled')).toBeDefined()
+      expect(prefs.get('[data-testid="pref-clear-practice_style"]').attributes('disabled')).toBeDefined()
+      expect(prefs.get('[data-testid="pref-reenable-representation"]').attributes('disabled')).toBeDefined()
+
+      // 3. SupportObservationsPane: Escape does not steal focus after targeted dispute vanishes while idle
+      const dispute1 = {
+        disputeEventId: disputeEventId1,
+        targetKey: `${conceptId1}:${capabilityId1}`,
+        conceptTitle: 'Michaelis-Menten curve interpretation',
+        disputeLayer: 'support' as const,
+        reasonCode: 'owner_dispute_support',
+        disputedSubmissionId: null,
+        createdAtUtcMs: Date.UTC(2026, 10, 19),
+        utcDate: '2026-11-19',
+      }
+      const support = await mountSuspended(SupportObservationsPane, {
+        attachTo: document.body,
+        props: {
+          view: makeSupportView({ openDisputes: [dispute1] }),
+          clearSupportState: emptyActionState(),
+          withdrawDisputeState: emptyActionState(),
+        },
+      })
+      try {
+        await support.get(`[data-testid="support-withdraw-dispute-btn-${disputeEventId1}"]`).trigger('click')
+        await support.setProps({
+          view: makeSupportView({ openDisputes: [] }),
+        })
+        await flushPromises()
+        const clearBtn = support.get('[data-testid="action-clear-support"]').element as HTMLButtonElement
+        clearBtn.focus()
+        expect(document.activeElement).toBe(clearBtn)
+
+        await support.get('[data-testid="support-observations-pane"]').trigger('keydown', { key: 'Escape' })
+        await flushPromises()
+        expect(document.activeElement).toBe(clearBtn)
+      }
+      finally {
+        support.unmount()
+      }
+    })
   })
 })

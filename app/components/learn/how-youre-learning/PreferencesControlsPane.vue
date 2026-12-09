@@ -313,6 +313,7 @@ function onPaneEscape(event: KeyboardEvent) {
         v-if="view && !loading"
         type="button"
         data-testid="action-toggle-personalization"
+        :disabled="isActiveStripPending"
         :aria-expanded="isPersonalizationStripOpen && personalizationStripTarget === !modelEnabled ? 'true' : 'false'"
         :aria-controls="isPersonalizationStripOpen && personalizationStripTarget === !modelEnabled ? 'consequence-personalization' : undefined"
         :class="modelEnabled ? HOW_YOURE_LEARNING_BUTTON_DANGER_OUTLINE : HOW_YOURE_LEARNING_BUTTON_PRIMARY"
@@ -415,7 +416,7 @@ function onPaneEscape(event: KeyboardEvent) {
                 v-if="group.entry.canDisable"
                 type="button"
                 :data-testid="`pref-disable-${group.key}`"
-                :disabled="preferenceStates[group.key].pending"
+                :disabled="preferenceStates[group.key].pending || isActiveStripPending"
                 :aria-expanded="isPrefStripOpen(group.key, 'disable') ? 'true' : 'false'"
                 :aria-controls="isPrefStripOpen(group.key, 'disable') ? `consequence-pref-${group.key}` : undefined"
                 :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
@@ -428,7 +429,7 @@ function onPaneEscape(event: KeyboardEvent) {
                 v-else-if="group.entry.ownerState === 'disabled' && savedValueLabel(group.entry)"
                 type="button"
                 :data-testid="`pref-reenable-${group.key}`"
-                :disabled="preferenceStates[group.key].pending"
+                :disabled="preferenceStates[group.key].pending || isActiveStripPending"
                 :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
                 @click="onReenableChipPreference(group.entry)"
               >
@@ -439,7 +440,7 @@ function onPaneEscape(event: KeyboardEvent) {
                 v-if="group.entry.canClear"
                 type="button"
                 :data-testid="`pref-clear-${group.key}`"
-                :disabled="preferenceStates[group.key].pending"
+                :disabled="preferenceStates[group.key].pending || isActiveStripPending"
                 :aria-expanded="isPrefStripOpen(group.key, 'clear') ? 'true' : 'false'"
                 :aria-controls="isPrefStripOpen(group.key, 'clear') ? `consequence-pref-${group.key}` : undefined"
                 :class="HOW_YOURE_LEARNING_BUTTON_GHOST"
@@ -453,7 +454,7 @@ function onPaneEscape(event: KeyboardEvent) {
           <p
             v-if="group.entry.ownerState === 'disabled' && savedValueLabel(group.entry)"
             :data-testid="`pref-saved-disabled-note-${group.key}`"
-            class="font-inter text-xs font-medium leading-normal text-muted-foreground"
+            class="font-inter text-xs font-medium leading-normal text-muted-foreground break-words [overflow-wrap:anywhere]"
           >
             Saved for later: {{ savedValueLabel(group.entry) }} — currently paused from future lessons.
           </p>
@@ -580,6 +581,7 @@ function onPaneEscape(event: KeyboardEvent) {
             <button
               type="button"
               data-testid="action-clear-knowledge"
+              :disabled="isActiveStripPending"
               :aria-expanded="isClearKnowledgeStripOpen ? 'true' : 'false'"
               :aria-controls="isClearKnowledgeStripOpen ? 'consequence-clear-knowledge' : undefined"
               :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
