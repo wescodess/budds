@@ -423,4 +423,84 @@ describe('registered assessment disclosure inventory', () => {
     expect(JSON.stringify(result)).not.toContain(canaries.nested)
     assertNoPrivateFields(result)
   })
+
+  test('getSessionContent and getSessionContentDelivery allowlist fields and strip assessmentRubricSnapshot, server metadata, and futurePrivate (#828)', async () => {
+    const extended = defineSchema({
+      ...schema.tables,
+      sessionContent: defineTable({ ...schema.tables.sessionContent.validator.fields, futurePrivate: v.optional(v.string()) })
+        .index('by_userId', ['userId'])
+        .index('by_userId_and_pilotSpaceId', ['userId', 'pilotSpaceId'])
+        .index('by_userId_and_pilotSpaceId_and_assessmentPurpose', ['userId', 'pilotSpaceId', 'assessmentPurpose'])
+        .index('by_userId_and_studySessionId_and_revision', ['userId', 'studySessionId', 'revision'])
+        .index('by_userId_and_status', ['userId', 'status'])
+        .index('by_userId_and_assessmentOpportunityId', ['userId', 'assessmentOpportunityId']),
+    })
+    policy.responses = false
+    const t = convexTest(extended, modules)
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    const now = 1_800_000_000_000
+    const ids = await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: owner.tokenIdentifier, name: 'Owner', learnV2Entitlement: { enabled: true, updatedAt: now } })
+      const folderId = await ctx.db.insert('folders', { userId: owner.tokenIdentifier, name: 'Sources', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', { userId: owner.tokenIdentifier, folderId, title: 'Void', status: 'active', revision: 1, createdAt: now, updatedAt: now })
+      const blueprintId = await ctx.db.insert('learnBlueprints', { userId: owner.tokenIdentifier, learningVoidId, revision: 1, createdAt: now })
+      const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', { userId: owner.tokenIdentifier, blueprintId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted', createdAt: now, updatedAt: now })
+      await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+      const contract = {
+        version: 'learn-v2.assessment.v1' as const,
+        kind: 'bounded_rubric' as const,
+        responseFormat: 'short_text' as const,
+        instructions: 'Explain the mechanism.',
+        passingScorePercent: 80 as const,
+        criteria: [{ key: canaries.key, description: canaries.rubric, weightPercent: 100 }],
+      }
+      const objectiveId = await ctx.db.insert('learnObjectives', { userId: owner.tokenIdentifier, blueprintRevisionId, order: 0, title: 'Objective', depth: 'working', assessmentContract: contract })
+      const studyPlanId = await ctx.db.insert('studyPlans', { userId: owner.tokenIdentifier, learningVoidId, revision: 1, createdAt: now })
+      const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId: owner.tokenIdentifier, studyPlanId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted', blueprintRevisionId, blueprintRecordRevision: 1, timezone: 'UTC', createdAt: now })
+      await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+      const studySessionId = await ctx.db.insert('studySessions', { userId: owner.tokenIdentifier, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'ready', revision: 1, scheduledStartAt: now, timezone: 'UTC', placementKind: 'learning' })
+      const sessionContentId = await ctx.db.insert('sessionContent', {
+        userId: owner.tokenIdentifier,
+        studySessionId,
+        studyPlanRevisionId,
+        blueprintRevisionId,
+        objectiveId,
+        revision: 1,
+        status: 'published',
+        assessmentRubricSnapshot: JSON.stringify(contract),
+        providerRequestId: 'req-secret-828',
+        modelRoutingVersion: 'learn-model-routing.v1',
+        surfaceManifestDigest: digest,
+        verifierRequestDigest: digest,
+        hasLearnerBriefDependencies: true,
+        futurePrivate: canaries.nested,
+        createdAt: now,
+        publishedAt: now,
+      })
+      await ctx.db.insert('sessionContentBlocks', { userId: owner.tokenIdentifier, sessionContentId, order: 0, kind: 'transfer_challenge', content: 'Apply the concept.' })
+      return { studySessionId }
+    })
+
+    const asOwner = t.withIdentity(owner)
+    const queried = await asOwner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.studySessionId })
+    const delivered = await asOwner.mutation(api.learnV2SessionContent.getSessionContentDelivery, { studySessionId: ids.studySessionId, idempotencyKey: 'disclosure-828-legacy' })
+    expect(queried).not.toBeNull()
+    expect(delivered.value).not.toBeNull()
+    for (const payload of [queried, delivered.value]) {
+      assertNoPrivateFields(payload)
+      const serialized = JSON.stringify(payload)
+      expect(serialized).not.toContain(canaries.rubric)
+      expect(serialized).not.toContain(canaries.key)
+      expect(serialized).not.toContain(canaries.nested)
+      expect(serialized).not.toContain('req-secret-828')
+      expect(serialized).not.toContain('learn-model-routing.v1')
+      expect(payload).not.toHaveProperty('assessmentRubricSnapshot')
+      expect(payload).not.toHaveProperty('modelRoutingVersion')
+      expect(payload).not.toHaveProperty('providerRequestId')
+      expect(payload).not.toHaveProperty('surfaceManifestDigest')
+      expect(payload).not.toHaveProperty('verifierRequestDigest')
+      expect(payload).not.toHaveProperty('hasLearnerBriefDependencies')
+      expect(payload).not.toHaveProperty('futurePrivate')
+    }
+  })
 })

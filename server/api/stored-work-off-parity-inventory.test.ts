@@ -363,6 +363,30 @@ function withReviewed656ReflowChainingDelta(name: string, expected: Sample): Sam
   }
 }
 
+// Exact reviewed #828 delta (Learn Standard #20): `getSessionContent` and
+// `getSessionContentDelivery` replace the raw `sessionContent` object spread
+// with an explicit learner-facing allowlist so `assessmentRubricSnapshot` is
+// never returned to learners. Every other returned field, document write,
+// scheduled job, and transaction cost remains identical to pinned 89c4fee7.
+function withReviewed828RubricRedactionDelta(name: string, expected: Sample): Sample {
+  if (name === 'learnV2SessionContent:getSessionContent' && expected.outcome.status === 'ok'
+    && expected.outcome.value && typeof expected.outcome.value === 'object') {
+    const { assessmentRubricSnapshot, ...rest } = expected.outcome.value as Record<string, unknown>
+    expect(assessmentRubricSnapshot, `${name} pinned baseline should have contained leaked rubric`).toBeDefined()
+    return { ...expected, outcome: { ...expected.outcome, value: rest } }
+  }
+  if (name === 'learnV2SessionContent:getSessionContentDelivery' && expected.outcome.status === 'ok'
+    && expected.outcome.value && typeof expected.outcome.value === 'object') {
+    const outer = expected.outcome.value as Record<string, unknown>
+    if (outer.value && typeof outer.value === 'object') {
+      const { assessmentRubricSnapshot, ...rest } = outer.value as Record<string, unknown>
+      expect(assessmentRubricSnapshot, `${name} pinned baseline should have contained leaked rubric`).toBeDefined()
+      return { ...expected, outcome: { ...expected.outcome, value: { ...outer, value: rest } } }
+    }
+  }
+  return expected
+}
+
 function loadGolden() {
   return JSON.parse(readFileSync(new URL('../../tests/fixtures/c4-off-parity/c5-registration-dev-89c4fee7.json', import.meta.url), 'utf8')) as Golden
 }
@@ -439,7 +463,7 @@ test('every affected registration replays pinned capability-off evidence', { tim
     } else {
       if (!hasDevPeer) assertDisabled(name, sample)
       const expectedSample = hasDevPeer
-        ? withReviewed656ReflowChainingDelta(name, withFolderLivenessDelta(name, expected!))
+        ? withReviewed828RubricRedactionDelta(name, withReviewed656ReflowChainingDelta(name, withFolderLivenessDelta(name, expected!)))
         : expected!
       assertExactParity(name, sample, expectedSample, hasDevPeer ? parityAllowance(name) : undefined)
     }

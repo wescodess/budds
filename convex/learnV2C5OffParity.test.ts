@@ -39,12 +39,45 @@ const contract = { version: 'learn-v2.assessment.v1' as const, kind: 'machine_ch
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1_800_000_000_001); vi.stubEnv('LEARN_V2_ENABLED', 'true') })
 afterEach(() => { Object.assign(rollout, { responses: false, delivery: false, enrollment: false }); vi.useRealTimers(); vi.unstubAllEnvs() })
 
+// Reviewed #828 keys (Learn Standard #20): pinned dev baseline 427bd0fa included
+// `assessmentRubricSnapshot` via object spread on learner-facing sessionContent
+// projections. Stripping only that field verifies every remaining field matches dev verbatim.
+const reviewed828PinnedKeys = new Set([
+  'retained.delivery.false',
+  'retained.delivery.true',
+  'retained.read.false',
+  'retained.read.true',
+  'today.delivery.false',
+  'today.delivery.true',
+  'today.read.false',
+  'today.read.ready.false',
+  'today.read.ready.true',
+  'today.read.true',
+])
+
+function stripReviewed828PinnedRubric(key: string, expected: unknown): unknown {
+  if (!reviewed828PinnedKeys.has(key) || !expected || typeof expected !== 'object') return expected
+  const record = expected as Record<string, unknown>
+  if ('assessmentRubricSnapshot' in record) {
+    const { assessmentRubricSnapshot: _stripped, ...rest } = record
+    return rest
+  }
+  if (record.value && typeof record.value === 'object' && 'assessmentRubricSnapshot' in (record.value as Record<string, unknown>)) {
+    const { assessmentRubricSnapshot: _stripped, ...rest } = record.value as Record<string, unknown>
+    return { ...record, value: rest }
+  }
+  throw new Error(`Expected pinned baseline ${key} to include assessmentRubricSnapshot`)
+}
+
 function expectPinned(key: string, value: unknown) {
   const serialized: unknown = JSON.parse(JSON.stringify(value))
   if (import.meta.env.C5_RECORD_DEV === pin) console.log(`C5_DEV_FIXTURE ${JSON.stringify({ key, value: serialized })}`)
   else {
     expect(Object.hasOwn(baseline, key), `Missing pinned dev fixture: ${key}`).toBe(true)
-    expect(serialized).toEqual((baseline as Record<string, unknown>)[key])
+    if (reviewed828PinnedKeys.has(key)) {
+      expect(JSON.stringify(serialized), `${key} must not disclose assessmentRubricSnapshot`).not.toContain('assessmentRubricSnapshot')
+    }
+    expect(serialized).toEqual(stripReviewed828PinnedRubric(key, (baseline as Record<string, unknown>)[key]))
   }
 }
 
@@ -862,6 +895,13 @@ test.each(['capability off', 'Learn shutdown', 'historical marker', 'released pi
   const compared = [...Object.keys(queries), ...Object.keys(mutations).filter(name => name !== 'learnV2Today:recordCheckPresentation')]
   expect(compared.sort()).toEqual(Object.keys(storedWorkDev.off).sort())
 
+  // Reviewed #828 digests (Learn Standard #20): `getSessionContent` and
+  // `getSessionContentDelivery` redact `assessmentRubricSnapshot` with identical
+  // transaction usage (`docs`, `ranges`, `writes`, `jobs`) to pinned 24532072.
+  const reviewed828StoredWorkDigests: Readonly<Record<string, string>> = {
+    'learnV2SessionContent:getSessionContent': 'sha256:512960fa5c316cde5ffba174a53553624e5ff24e8678dff2834da1ca77e734ce',
+    'learnV2SessionContent:getSessionContentDelivery': 'sha256:cc0238e8d6136b2750e31d1112e3ad9995227d511594ed0b17f969d07e632edb',
+  }
   if (condition === 'Learn shutdown') vi.stubEnv('LEARN_V2_ENABLED', 'false')
   const check = async (name: string, run: () => Promise<Awaited<ReturnType<typeof measureDeniedMutation>>>) => {
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -877,7 +917,13 @@ test.each(['capability off', 'Learn shutdown', 'historical marker', 'released pi
         'learnV2SessionContent:retrySessionContentGeneration',
         'learnV2Journey:getMissionDelivery',
       ].includes(name) ? 1 : 0
-      expect.soft(digest, name).toEqual(baseline.digest)
+      const expectedDigest = condition !== 'Learn shutdown' && reviewed828StoredWorkDigests[name]
+        ? reviewed828StoredWorkDigests[name]!
+        : baseline.digest
+      if (condition !== 'Learn shutdown' && reviewed828StoredWorkDigests[name]) {
+        expect(JSON.stringify(outcome), `${name} must not disclose assessmentRubricSnapshot`).not.toContain('assessmentRubricSnapshot')
+      }
+      expect.soft(digest, name).toEqual(expectedDigest)
       expect.soft(usage.slice(1), name).toEqual([docs, ranges! + savedHistoryRange + pilotBoundaryRange, writes, jobs])
     }
   }

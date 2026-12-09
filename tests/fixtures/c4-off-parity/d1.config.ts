@@ -59,7 +59,9 @@ export default defineConfig({
           const namespacedKey = `'${helper.group}.' + key`
           const comparison = [
             'expect(Object.hasOwn(d1ExpectedValues, key)).toBe(true)',
-            'expect(serialized).toEqual(d1ExpectedValues[key])',
+            helper.group === 'C5'
+              ? 'expect(serialized).toEqual(stripReviewed828PinnedRubric(key, d1ExpectedValues[key]))'
+              : 'expect(serialized).toEqual(d1ExpectedValues[key])',
             `console.log(${JSON.stringify(D1_COMPARISON_MARKER)} + ${namespacedKey})`,
           ].join('\n  ')
           return header + source.replace(serialization, (_line, declaration) => `${declaration}\n  ${comparison}`)
