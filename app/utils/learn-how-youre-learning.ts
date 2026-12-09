@@ -348,6 +348,26 @@ export function formatExcerptHeader(work: ProofWorkExcerptV1): string {
   return parts.join(' · ')
 }
 
+export function formatDisputeReasonLabel(reasonCode: string): string {
+  switch (reasonCode) {
+    case 'owner_dispute_result':
+      return 'Result disputed'
+    case 'owner_dispute_assistance':
+      return 'Assistance record disputed'
+    case 'owner_dispute_support':
+      return 'Support observation disputed'
+    case 'owner_dispute_observation_link':
+      return 'Evidence link disputed'
+    case 'owner_dispute_concept_target':
+      return 'Concept record disputed'
+    default: {
+      const normalized = reasonCode.replace(/[_-]+/g, ' ').trim()
+      if (!normalized) return 'Record disputed'
+      return normalized.charAt(0).toUpperCase() + normalized.slice(1)
+    }
+  }
+}
+
 export function buildWhatChangedSummary(
   cold: ProofWorkExcerptV1,
   later: ProofWorkExcerptV1,
@@ -356,6 +376,12 @@ export function buildWhatChangedSummary(
   const laterDate = formatUtcShortDate(later.utcDate) ?? later.utcDate
   const daySpan = Math.max(0, Math.round((later.acceptedAtUtcMs - cold.acceptedAtUtcMs) / 86_400_000))
   const spanSuffix = daySpan > 0 ? ` (${daySpan} day${daySpan === 1 ? '' : 's'} later)` : ''
+
+  if (cold.bodyStatus === 'purged' && later.bodyStatus === 'purged') {
+    const coldVerdict = formatVerdictLabel(cold.verdict).toLowerCase()
+    const laterVerdict = formatVerdictLabel(later.verdict).toLowerCase()
+    return `Written response text was purged under retention settings; verified sealed outcomes remain from ${coldDate} UTC (${coldVerdict}) and ${laterDate} UTC (${laterVerdict})${spanSuffix}.`
+  }
 
   if (later.verdict === 'passed' && later.assistanceLabel === 'unassisted') {
     return `Compared your initial sealed cold response (${coldDate} UTC) with a passed unassisted check on ${laterDate} UTC${spanSuffix}.`

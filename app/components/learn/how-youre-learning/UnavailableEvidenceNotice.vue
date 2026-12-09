@@ -20,14 +20,17 @@ import {
   resolveProofOpenCheckHref,
 } from '~/utils/learn-how-youre-learning'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   reason: ProofUnavailableReasonV1
   secondaryReasons?: readonly ProofUnavailableReasonV1[]
   detail: ConceptProofDetailV1
-}>()
+  withdrawStripOpen?: boolean
+}>(), {
+  withdrawStripOpen: false,
+})
 
 const emit = defineEmits<{
-  'request-withdraw-dispute': [disputeEventId: Id<'learnLearnerModelEvents'>]
+  'request-withdraw-dispute': [disputeEventId: Id<'learnLearnerModelEvents'>, triggerEl: HTMLElement | null]
 }>()
 
 const primaryModel = computed(() => buildUnavailableNoticeModel(props.reason, props.detail))
@@ -59,6 +62,13 @@ function iconFor(reason: ProofUnavailableReasonV1) {
     default:
       return CircleAlert
   }
+}
+function onWithdrawClick(disputeEventId: Id<'learnLearnerModelEvents'>, event: Event) {
+  emit(
+    'request-withdraw-dispute',
+    disputeEventId,
+    event.currentTarget instanceof HTMLElement ? event.currentTarget : null,
+  )
 }
 </script>
 
@@ -113,9 +123,10 @@ function iconFor(reason: ProofUnavailableReasonV1) {
         <button
           type="button"
           data-testid="unavailable-withdraw-dispute-trigger"
-          aria-controls="consequence-withdraw-dispute"
+          :aria-expanded="withdrawStripOpen ? 'true' : 'false'"
+          :aria-controls="withdrawStripOpen ? 'consequence-withdraw-dispute' : undefined"
           :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
-          @click="emit('request-withdraw-dispute', primaryDispute.disputeEventId)"
+          @click="onWithdrawClick(primaryDispute.disputeEventId, $event)"
         >
           Withdraw dispute
         </button>

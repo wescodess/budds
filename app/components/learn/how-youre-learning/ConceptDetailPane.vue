@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import {
   ArrowRight,
   Ban,
@@ -24,6 +24,7 @@ import type {
 } from '~/composables/useHowYoureLearning'
 import {
   formatDetailStatusPill,
+  formatDisputeReasonLabel,
   formatEvidenceBasisHeading,
   formatEvidenceBasisSummary,
   formatFreshCheckUnavailableMessage,
@@ -59,12 +60,14 @@ const emit = defineEmits<{
 
 const activeStrip = ref<HowYoureLearningActionKind | null>(null)
 const pendingWithdrawDisputeId = ref<Id<'learnLearnerModelEvents'> | null>(null)
+const lastStripTriggerRef = ref<HTMLElement | null>(null)
 
 watch(
   () => props.detail.targetKey,
   () => {
     activeStrip.value = null
     pendingWithdrawDisputeId.value = null
+    lastStripTriggerRef.value = null
   },
 )
 
@@ -109,6 +112,54 @@ const canFlagMapping = computed(() =>
   && props.detail.mapping.primaryMappingRevision !== null
   && (props.detail.mapping.approvedMappingCount > 0 || props.detail.mapping.status === 'suggested'),
 )
+
+const selectedDisputeForWithdraw = computed(() => {
+  if (!pendingWithdrawDisputeId.value) return props.detail.openDisputes[0] ?? null
+  return props.detail.openDisputes.find(d => d.disputeEventId === pendingWithdrawDisputeId.value)
+    ?? props.detail.openDisputes[0]
+    ?? null
+})
+
+const isFreshCheckStripOpen = computed(() =>
+  activeStrip.value === 'fresh-check'
+  && (!isOpenCheckShieldActive.value
+    || props.freshCheckState.pending
+    || Boolean(props.freshCheckState.result)
+    || Boolean(props.freshCheckState.error)),
+)
+
+const isDisputeStripOpen = computed(() => activeStrip.value === 'dispute')
+
+const isWithdrawStripOpen = computed(() =>
+  activeStrip.value === 'withdraw-dispute'
+  && (selectedDisputeForWithdraw.value !== null
+    || props.withdrawDisputeState.pending
+    || Boolean(props.withdrawDisputeState.result)
+    || Boolean(props.withdrawDisputeState.error)),
+)
+
+const isFlagMappingStripOpen = computed(() =>
+  activeStrip.value === 'flag-mapping'
+  && (canFlagMapping.value
+    || props.flagMappingState.pending
+    || Boolean(props.flagMappingState.result)
+    || Boolean(props.flagMappingState.error)),
+)
+
+const isActiveStripPending = computed(() => {
+  switch (activeStrip.value) {
+    case 'fresh-check':
+      return props.freshCheckState.pending
+    case 'dispute':
+      return props.disputeState.pending
+    case 'withdraw-dispute':
+      return props.withdrawDisputeState.pending
+    case 'flag-mapping':
+      return props.flagMappingState.pending
+    default:
+      return false
+  }
+})
 
 const freshCheckButtonLabel = computed(() =>
   props.detail.masteryLadder.rung === 'needs_review'
@@ -158,13 +209,6 @@ const freshCheckOutcome = computed(() => {
   }
 })
 
-const selectedDisputeForWithdraw = computed(() => {
-  if (!pendingWithdrawDisputeId.value) return props.detail.openDisputes[0] ?? null
-  return props.detail.openDisputes.find(d => d.disputeEventId === pendingWithdrawDisputeId.value)
-    ?? props.detail.openDisputes[0]
-    ?? null
-})
-
 function toneClass(tone: HowYoureLearningTone): string {
   switch (tone) {
     case 'success':
@@ -201,37 +245,76 @@ function pillIconComponent(iconKind: HowYoureLearningStatusIcon) {
   }
 }
 
-function toggleStrip(strip: HowYoureLearningActionKind) {
+function dismissStrip(options: { restoreFocus?: boolean } = { restoreFocus: true }) {
+  if (isActiveStripPending.value) return
+  const current = activeStrip.value
+  const triggerToRestore = lastStripTriggerRef.value
+  if (current) {
+    emit('clear-action-state', current)
+  }
+  activeStrip.value = null
+  pendingWithdrawDisputeId.value = null
+  lastStripTriggerRef.value = null
+  if (options.restoreFocus !== false && triggerToRestore) {
+    void nextTick(() => {
+      if (triggerToRestore.isConnected) {
+        triggerToRestore.focus()
+      }
+    })
+  }
+}
+
+function toggleStrip(strip: HowYoureLearningActionKind, event?: Event) {
   const previous = activeStrip.value
   if (previous === strip) {
-    emit('clear-action-state', strip)
-    activeStrip.value = null
+    dismissStrip({ restoreFocus: false })
     return
   }
   if (previous) {
     emit('clear-action-state', previous)
   }
   emit('clear-action-state', strip)
+  lastStripTriggerRef.value = event?.currentTarget instanceof HTMLElement
+    ? event.currentTarget
+    : null
   activeStrip.value = strip
 }
 
-function openWithdrawStrip(disputeEventId: Id<'learnLearnerModelEvents'>) {
+function openWithdrawStrip(
+  disputeEventId: Id<'learnLearnerModelEvents'>,
+  options: { toggle?: boolean, triggerEl?: HTMLElement | null } = {},
+) {
+  const toggle = options.toggle ?? true
+  if (
+    toggle
+    && activeStrip.value === 'withdraw-dispute'
+    && pendingWithdrawDisputeId.value === disputeEventId
+  ) {
+    dismissStrip({ restoreFocus: false })
+    return
+  }
   const previous = activeStrip.value
   if (previous && previous !== 'withdraw-dispute') {
     emit('clear-action-state', previous)
   }
   emit('clear-action-state', 'withdraw-dispute')
+  lastStripTriggerRef.value = options.triggerEl ?? null
   pendingWithdrawDisputeId.value = disputeEventId
   activeStrip.value = 'withdraw-dispute'
 }
 
-function dismissStrip() {
-  const current = activeStrip.value
-  if (current) {
-    emit('clear-action-state', current)
+function onWithdrawRowClick(disputeEventId: Id<'learnLearnerModelEvents'>, event: Event) {
+  openWithdrawStrip(disputeEventId, {
+    toggle: true,
+    triggerEl: event.currentTarget instanceof HTMLElement ? event.currentTarget : null,
+  })
+}
+
+function onPaneEscape(event: KeyboardEvent) {
+  if (activeStrip.value !== null && !isActiveStripPending.value) {
+    event.stopPropagation()
+    dismissStrip({ restoreFocus: true })
   }
-  activeStrip.value = null
-  pendingWithdrawDisputeId.value = null
 }
 
 function confirmDispute() {
@@ -256,6 +339,7 @@ function confirmWithdrawDispute() {
     data-testid="concept-detail-pane"
     :data-concept-target-key="detail.targetKey"
     class="flex min-w-0 flex-col gap-5"
+    @keydown.esc="onPaneEscape"
   >
     <header class="flex min-w-0 flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
       <div class="flex min-w-0 flex-1 flex-col gap-1">
@@ -348,7 +432,8 @@ function confirmWithdrawDispute() {
         :reason="detail.proofComparison.unavailableReason"
         :secondary-reasons="detail.proofComparison.secondaryReasons"
         :detail="detail"
-        @request-withdraw-dispute="openWithdrawStrip"
+        :withdraw-strip-open="isWithdrawStripOpen"
+        @request-withdraw-dispute="(id, triggerEl) => openWithdrawStrip(id, { toggle: false, triggerEl })"
       />
 
       <ProofOfLearningComparison
@@ -379,16 +464,16 @@ function confirmWithdrawDispute() {
             Opened {{ formatUtcDateLabel(dispute.utcDate) ?? dispute.utcDate }} (UTC)
           </p>
           <p class="font-inter text-xs font-medium text-muted-foreground break-words [overflow-wrap:anywhere]">
-            Layer withheld: {{ dispute.disputeLayer }} · {{ dispute.reasonCode }}
+            Layer withheld: {{ dispute.disputeLayer }} · {{ formatDisputeReasonLabel(dispute.reasonCode) }}
           </p>
         </div>
         <button
           type="button"
           :data-testid="`withdraw-dispute-btn-${dispute.disputeEventId}`"
-          :aria-expanded="activeStrip === 'withdraw-dispute' && selectedDisputeForWithdraw?.disputeEventId === dispute.disputeEventId ? 'true' : 'false'"
-          aria-controls="consequence-withdraw-dispute"
+          :aria-expanded="isWithdrawStripOpen && selectedDisputeForWithdraw?.disputeEventId === dispute.disputeEventId ? 'true' : 'false'"
+          :aria-controls="isWithdrawStripOpen && selectedDisputeForWithdraw?.disputeEventId === dispute.disputeEventId ? 'consequence-withdraw-dispute' : undefined"
           :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
-          @click="openWithdrawStrip(dispute.disputeEventId)"
+          @click="onWithdrawRowClick(dispute.disputeEventId, $event)"
         >
           Withdraw dispute
         </button>
@@ -405,10 +490,10 @@ function confirmWithdrawDispute() {
           v-if="!isOpenCheckShieldActive"
           type="button"
           data-testid="action-request-fresh-check"
-          :aria-expanded="activeStrip === 'fresh-check' ? 'true' : 'false'"
-          aria-controls="consequence-fresh-check"
+          :aria-expanded="isFreshCheckStripOpen ? 'true' : 'false'"
+          :aria-controls="isFreshCheckStripOpen ? 'consequence-fresh-check' : undefined"
           :class="HOW_YOURE_LEARNING_BUTTON_PRIMARY"
-          @click="toggleStrip('fresh-check')"
+          @click="toggleStrip('fresh-check', $event)"
         >
           <RotateCcw class="size-4 shrink-0" aria-hidden="true" />
           <span>{{ freshCheckButtonLabel }}</span>
@@ -417,10 +502,10 @@ function confirmWithdrawDispute() {
         <button
           type="button"
           data-testid="action-dispute-record"
-          :aria-expanded="activeStrip === 'dispute' ? 'true' : 'false'"
-          aria-controls="consequence-dispute"
+          :aria-expanded="isDisputeStripOpen ? 'true' : 'false'"
+          :aria-controls="isDisputeStripOpen ? 'consequence-dispute' : undefined"
           :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
-          @click="toggleStrip('dispute')"
+          @click="toggleStrip('dispute', $event)"
         >
           <Flag class="size-4 shrink-0" aria-hidden="true" />
           <span>{{ disputeButtonLabel }}</span>
@@ -430,17 +515,17 @@ function confirmWithdrawDispute() {
           v-if="canFlagMapping"
           type="button"
           data-testid="action-check-mapping"
-          :aria-expanded="activeStrip === 'flag-mapping' ? 'true' : 'false'"
-          aria-controls="consequence-flag-mapping"
+          :aria-expanded="isFlagMappingStripOpen ? 'true' : 'false'"
+          :aria-controls="isFlagMappingStripOpen ? 'consequence-flag-mapping' : undefined"
           :class="HOW_YOURE_LEARNING_BUTTON_OUTLINE"
-          @click="toggleStrip('flag-mapping')"
+          @click="toggleStrip('flag-mapping', $event)"
         >
           Check concept mapping
         </button>
       </div>
 
       <InlineConsequenceStrip
-        :open="activeStrip === 'fresh-check'"
+        :open="isFreshCheckStripOpen"
         strip-id="consequence-fresh-check"
         tone="attention"
         headline="Queue an optional unassisted check on a new case?"
@@ -452,7 +537,7 @@ function confirmWithdrawDispute() {
         :success-headline="freshCheckOutcome?.headline ?? null"
         :success-body="freshCheckOutcome?.body ?? null"
         @confirm="emit('request-fresh-check')"
-        @dismiss="dismissStrip"
+        @dismiss="dismissStrip({ restoreFocus: true })"
       >
         <template v-if="freshCheckOutcome?.href && freshCheckOutcome?.linkLabel" #outcome>
           <div class="pt-1">
@@ -469,7 +554,7 @@ function confirmWithdrawDispute() {
       </InlineConsequenceStrip>
 
       <InlineConsequenceStrip
-        :open="activeStrip === 'dispute'"
+        :open="isDisputeStripOpen"
         strip-id="consequence-dispute"
         tone="error"
         headline="Dispute this result or assistance record?"
@@ -482,11 +567,11 @@ function confirmWithdrawDispute() {
         :success-headline="disputeState.result ? 'Dispute recorded — Model context withheld for this concept' : null"
         :success-body="disputeState.result ? 'While this dispute is open, Budds withholds Knowledge and Support estimates for this concept. You can withdraw this dispute anytime.' : null"
         @confirm="confirmDispute"
-        @dismiss="dismissStrip"
+        @dismiss="dismissStrip({ restoreFocus: true })"
       />
 
       <InlineConsequenceStrip
-        :open="activeStrip === 'withdraw-dispute' && (selectedDisputeForWithdraw !== null || Boolean(withdrawDisputeState.result) || Boolean(withdrawDisputeState.error))"
+        :open="isWithdrawStripOpen"
         strip-id="consequence-withdraw-dispute"
         tone="attention"
         headline="Withdraw this open dispute?"
@@ -498,11 +583,11 @@ function confirmWithdrawDispute() {
         :success-headline="withdrawDisputeState.result ? 'Dispute withdrawn' : null"
         :success-body="withdrawDisputeState.result ? 'This record returns to normal replay on the next projection. Authoritative mastery remains governed by unassisted checks.' : null"
         @confirm="confirmWithdrawDispute"
-        @dismiss="dismissStrip"
+        @dismiss="dismissStrip({ restoreFocus: true })"
       />
 
       <InlineConsequenceStrip
-        :open="activeStrip === 'flag-mapping' && (canFlagMapping || Boolean(flagMappingState.result) || Boolean(flagMappingState.error))"
+        :open="isFlagMappingStripOpen"
         strip-id="consequence-flag-mapping"
         tone="attention"
         headline="Review exact concept association?"
@@ -514,7 +599,7 @@ function confirmWithdrawDispute() {
         :success-headline="flagMappingState.result ? 'Concept association flagged for review' : null"
         :success-body="flagMappingState.result ? 'The previous association was invalidated immediately and eligible evidence will replay without creating new results.' : null"
         @confirm="emit('flag-mapping')"
-        @dismiss="dismissStrip"
+        @dismiss="dismissStrip({ restoreFocus: true })"
       />
     </section>
   </article>

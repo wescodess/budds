@@ -352,6 +352,8 @@ describe('Phase E14 — Split Notebook shell, Concept Knowledge pane & Proof of 
       expect(wrapper.find('[data-testid="proof-work-excerpt-later"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="proof-work-purged-cold"]').text()).toContain('Written response text purged')
       expect(wrapper.get('[data-testid="proof-work-purged-later"]').text()).toContain('Verified verdict intact: Passed on Nov 11, 2026 (UTC)')
+      expect(wrapper.get('[data-testid="proof-what-changed"]').text()).toContain('Written response text was purged under retention settings; verified sealed outcomes remain')
+      expect(wrapper.get('[data-testid="proof-what-changed"]').text()).not.toContain('Compared your initial sealed cold response')
       assertNoForbiddenCopy(wrapper.text())
     })
   })
@@ -512,9 +514,14 @@ describe('Phase E14 — Split Notebook shell, Concept Knowledge pane & Proof of 
       if (reason === 'open_dispute') {
         const withdrawBtn = wrapper.get('[data-testid="unavailable-withdraw-dispute-trigger"]')
         expect(withdrawBtn.classes()).toContain('min-h-11')
+        // Closed by default: no dangling aria-controls
+        expect(withdrawBtn.attributes('aria-expanded')).toBe('false')
+        expect(withdrawBtn.attributes('aria-controls')).toBeUndefined()
+        await wrapper.setProps({ withdrawStripOpen: true })
+        expect(withdrawBtn.attributes('aria-expanded')).toBe('true')
         expect(withdrawBtn.attributes('aria-controls')).toBe('consequence-withdraw-dispute')
         await withdrawBtn.trigger('click')
-        expect(wrapper.emitted('request-withdraw-dispute')).toEqual([[disputeEventId1]])
+        expect(wrapper.emitted('request-withdraw-dispute')?.[0]?.[0]).toBe(disputeEventId1)
       }
 
       if (reason === 'body_purged_verdict_intact') {
@@ -1105,6 +1112,188 @@ describe('Phase E14 — Split Notebook shell, Concept Knowledge pane & Proof of 
       const pill = wrapper.get('[data-testid="concept-status-pill"]')
       expect(pill.text()).toBe('Source removed')
       expect(pill.attributes('data-status-icon')).toBe('ban')
+    })
+
+    it('manages disclosure ARIA, Escape from trigger, toggle on withdraw row, focus restoration, and human-readable dispute reason', async () => {
+      const base = makeDetail({
+        openDisputes: [{
+          disputeEventId: disputeEventId1,
+          targetKey: `${conceptId1}:${capabilityId1}`,
+          conceptTitle: 'Enzyme kinetics',
+          disputeLayer: 'both',
+          reasonCode: 'owner_dispute_result',
+          disputedSubmissionId: laterSubmissionId,
+          createdAtUtcMs: Date.UTC(2026, 10, 29),
+          utcDate: '2026-11-29',
+        }],
+      })
+      const wrapper = await mountSuspended(ConceptDetailPane, {
+        attachTo: document.body,
+        props: {
+          detail: base,
+          freshCheckState: emptyActionState<FreshConceptCheckResultV1>(),
+          disputeState: emptyActionState<{ disputeEventId: Id<'learnLearnerModelEvents'> }>(),
+          withdrawDisputeState: emptyActionState<{ withdrawnDisputeEventId: Id<'learnLearnerModelEvents'> }>(),
+          flagMappingState: emptyActionState<{ mappingId: Id<'learnConceptMappings'> }>(),
+        },
+      })
+
+      try {
+        // Human-readable dispute reason instead of raw snake_case
+        expect(wrapper.get(`[data-testid="open-dispute-row-${disputeEventId1}"]`).text()).toContain('Result disputed')
+        expect(wrapper.get(`[data-testid="open-dispute-row-${disputeEventId1}"]`).text()).not.toContain('owner_dispute_result')
+
+        // Closed triggers have no dangling aria-controls
+        const freshBtn = wrapper.get('[data-testid="action-request-fresh-check"]')
+        const disputeBtn = wrapper.get('[data-testid="action-dispute-record"]')
+        const mappingBtn = wrapper.get('[data-testid="action-check-mapping"]')
+        const withdrawRowBtn = wrapper.get(`[data-testid="withdraw-dispute-btn-${disputeEventId1}"]`)
+        expect(freshBtn.attributes('aria-controls')).toBeUndefined()
+        expect(disputeBtn.attributes('aria-controls')).toBeUndefined()
+        expect(mappingBtn.attributes('aria-controls')).toBeUndefined()
+        expect(withdrawRowBtn.attributes('aria-controls')).toBeUndefined()
+
+        // Open fresh check strip -> aria-controls binds; pressing Escape on trigger dismisses and restores focus
+        await freshBtn.trigger('click')
+        expect(freshBtn.attributes('aria-expanded')).toBe('true')
+        expect(freshBtn.attributes('aria-controls')).toBe('consequence-fresh-check')
+        await freshBtn.trigger('keydown', { key: 'Escape' })
+        await flushPromises()
+        expect(wrapper.find('[data-testid="consequence-fresh-check"]').exists()).toBe(false)
+        expect(freshBtn.attributes('aria-controls')).toBeUndefined()
+        expect(document.activeElement).toBe(freshBtn.element)
+
+        // Open dispute strip and click Cancel -> focus returns to trigger button (WCAG 2.4.3)
+        await disputeBtn.trigger('click')
+        await wrapper.get('[data-testid="consequence-dispute-cancel"]').trigger('click')
+        await flushPromises()
+        expect(document.activeElement).toBe(disputeBtn.element)
+
+        // Withdraw row button toggles cleanly on second click
+        await withdrawRowBtn.trigger('click')
+        expect(withdrawRowBtn.attributes('aria-expanded')).toBe('true')
+        expect(withdrawRowBtn.attributes('aria-controls')).toBe('consequence-withdraw-dispute')
+        await withdrawRowBtn.trigger('click')
+        expect(withdrawRowBtn.attributes('aria-expanded')).toBe('false')
+        expect(withdrawRowBtn.attributes('aria-controls')).toBeUndefined()
+        expect(wrapper.find('[data-testid="consequence-withdraw-dispute"]').exists()).toBe(false)
+      }
+      finally {
+        wrapper.unmount()
+      }
+    })
+
+    it('keeps strips mounted while pending during reactive updates and guards learningVoidId switches + flagMapping fingerprint keys', async () => {
+      // 1. Mid-flight pending strips do not flicker/unmount when reactive props change
+      const base = makeDetail({
+        openDisputes: [{
+          disputeEventId: disputeEventId1,
+          targetKey: `${conceptId1}:${capabilityId1}`,
+          conceptTitle: 'Enzyme kinetics',
+          disputeLayer: 'both',
+          reasonCode: 'owner_dispute_result',
+          disputedSubmissionId: laterSubmissionId,
+          createdAtUtcMs: Date.UTC(2026, 10, 29),
+          utcDate: '2026-11-29',
+        }],
+      })
+      const pane = await mountSuspended(ConceptDetailPane, {
+        props: {
+          detail: base,
+          freshCheckState: emptyActionState<FreshConceptCheckResultV1>(),
+          disputeState: emptyActionState<{ disputeEventId: Id<'learnLearnerModelEvents'> }>(),
+          withdrawDisputeState: emptyActionState<{ withdrawnDisputeEventId: Id<'learnLearnerModelEvents'> }>(),
+          flagMappingState: emptyActionState<{ mappingId: Id<'learnConceptMappings'> }>(),
+        },
+      })
+
+      // Withdraw strip stays mounted while pending even if openDisputes empties
+      await pane.get(`[data-testid="withdraw-dispute-btn-${disputeEventId1}"]`).trigger('click')
+      await pane.setProps({
+        detail: { ...base, openDisputes: [] },
+        withdrawDisputeState: { pending: true, error: null, result: null },
+      })
+      expect(pane.find('[data-testid="consequence-withdraw-dispute"]').exists()).toBe(true)
+
+      // Flag mapping strip stays mounted while pending even if mapping flips to disputed
+      await pane.setProps({
+        detail: base,
+        withdrawDisputeState: emptyActionState<{ withdrawnDisputeEventId: Id<'learnLearnerModelEvents'> }>(),
+      })
+      await pane.get('[data-testid="action-check-mapping"]').trigger('click')
+      await pane.setProps({
+        detail: {
+          ...base,
+          mapping: { ...base.mapping, status: 'disputed', approvedMappingCount: 0, disputedMappingCount: 1 },
+        },
+        flagMappingState: { pending: true, error: null, result: null },
+      })
+      expect(pane.find('[data-testid="consequence-flag-mapping"]').exists()).toBe(true)
+
+      // Fresh check strip stays mounted while pending even if openCheck becomes active
+      await pane.setProps({
+        detail: base,
+        flagMappingState: emptyActionState<{ mappingId: Id<'learnConceptMappings'> }>(),
+      })
+      await pane.get('[data-testid="action-request-fresh-check"]').trigger('click')
+      await pane.setProps({
+        detail: {
+          ...base,
+          openCheck: { ...base.openCheck, isOpen: true, assessmentOpportunityId: openOpportunityId },
+          proofComparison: { ...base.proofComparison, availability: 'unavailable', unavailableReason: 'open_check', coldWork: null, laterWork: null },
+        },
+        freshCheckState: { pending: true, error: null, result: null },
+      })
+      expect(pane.find('[data-testid="consequence-fresh-check"]').exists()).toBe(true)
+
+      // 2. Composable: switching learningVoidId drops stale in-flight settlements & distinct flagMapping reasonCodes get distinct idempotency keys
+      phaseEFlag.hasPhaseE = true
+      phaseEFlag.proofOfLearningUi = true
+      indexData.value = {
+        version: LEARN_V2_PROOF_OF_LEARNING_VERSION,
+        status: 'ok',
+        modelEnabled: true,
+        hasOpenDisputes: false,
+        items: [makeIndexItem()],
+        hasMore: false,
+        asOfUtcMs: Date.UTC(2026, 10, 20),
+      }
+      detailData.value = makeDetail()
+
+      const scopedVoid = ref<Id<'learningVoids'> | undefined>(voidId1)
+      let resolveFlag!: (value: unknown) => void
+      disputeMappingMock
+        .mockImplementationOnce(() => new Promise((resolve) => {
+          resolveFlag = resolve
+        }))
+        .mockRejectedValueOnce(new Error('Temporary'))
+        .mockResolvedValueOnce({ status: 'ok', receipt: { mappingId: mappingId1 } })
+
+      const { useHowYoureLearning } = await import('~/composables/useHowYoureLearning')
+      const { defineComponent } = await import('vue')
+      let handle!: ReturnType<typeof useHowYoureLearning>
+      await mountSuspended(defineComponent({
+        setup() {
+          handle = useHowYoureLearning({ learningVoidId: scopedVoid })
+          return () => null
+        },
+      }))
+      await flushPromises()
+
+      // Start flagConceptMapping in voidId1, switch to voidId2 mid-flight, then settle stale call
+      const pendingCall = handle.flagConceptMapping('reason_one')
+      scopedVoid.value = 'void_macro_102' as Id<'learningVoids'>
+      await flushPromises()
+      resolveFlag({ status: 'ok', receipt: { mappingId: mappingId1 } })
+      expect(await pendingCall).toBe(false)
+      expect(handle.flagMappingState.value.result).toBeNull()
+
+      // Retrying flagConceptMapping with different reasonCode uses distinct idempotency keys
+      await handle.flagConceptMapping('reason_alpha')
+      await handle.flagConceptMapping('reason_beta')
+      const keyA = (disputeMappingMock.mock.calls[1]![0] as { idempotencyKey: string }).idempotencyKey
+      const keyB = (disputeMappingMock.mock.calls[2]![0] as { idempotencyKey: string }).idempotencyKey
+      expect(keyA).not.toBe(keyB)
     })
   })
 

@@ -286,17 +286,26 @@ export function useHowYoureLearning(
     ),
   )
 
-  // Clear per-concept inline feedback & pending idempotency keys when switching concepts.
+  // Clear per-concept inline feedback & pending idempotency keys when switching concepts or Void scope.
   const openDisputeKeys = new Map<string, string>()
   const withdrawDisputeKeys = new Map<string, string>()
-  const flagMappingKey = ref<string | null>(null)
+  const flagMappingKeys = new Map<string, string>()
 
   watch(selectedTargetKey, (next, previous) => {
     if (next !== previous) {
       resetActionStates()
       openDisputeKeys.clear()
       withdrawDisputeKeys.clear()
-      flagMappingKey.value = null
+      flagMappingKeys.clear()
+    }
+  })
+
+  watch(learningVoidId, (next, previous) => {
+    if (next !== previous) {
+      resetActionStates()
+      openDisputeKeys.clear()
+      withdrawDisputeKeys.clear()
+      flagMappingKeys.clear()
     }
   })
 
@@ -314,7 +323,7 @@ export function useHowYoureLearning(
     () => `${conceptDetail.value?.mapping.primaryMappingId ?? ''}:${conceptDetail.value?.mapping.primaryMappingRevision ?? ''}`,
     (next, previous) => {
       if (next !== previous) {
-        flagMappingKey.value = null
+        flagMappingKeys.clear()
       }
     },
   )
@@ -522,8 +531,10 @@ export function useHowYoureLearning(
     const epoch = actionEpoch
     const isCurrent = () => selectedTargetKey.value === requestTargetKey && actionEpoch === epoch
 
-    const idempotencyKey = flagMappingKey.value ?? makeIdempotencyKey(`hyl-flag-mapping-${mappingId}`)
-    flagMappingKey.value = idempotencyKey
+    const payloadFingerprint = JSON.stringify([mappingId, expectedMappingRevision, reasonCode])
+    const idempotencyKey = flagMappingKeys.get(payloadFingerprint)
+      ?? makeIdempotencyKey(`hyl-flag-mapping-${mappingId}`)
+    flagMappingKeys.set(payloadFingerprint, idempotencyKey)
 
     flagMappingState.value = { pending: true, error: null, result: null }
     try {
@@ -533,8 +544,8 @@ export function useHowYoureLearning(
         reasonCode,
         idempotencyKey,
       })
-      if (response && response.status === 'ok' && flagMappingKey.value === idempotencyKey) {
-        flagMappingKey.value = null
+      if (response && response.status === 'ok' && flagMappingKeys.get(payloadFingerprint) === idempotencyKey) {
+        flagMappingKeys.delete(payloadFingerprint)
       }
       if (!isCurrent()) return false
       if (!response || response.status !== 'ok') {
