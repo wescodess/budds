@@ -6,7 +6,7 @@ import { isLearnPhaseECollection } from '../shared/learn-phase-e-capabilities'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
 import { exportPhaseEPage } from './lib/learnPhaseEExport'
-import { projectPhaseGReservationForOwnerExport } from './learnPhaseGSearch'
+import { hasOpenAssessmentTest, projectPhaseGReservationForOwnerExport } from './learnPhaseGSearch'
 import { projectFolderlessSourceForOwnerExport, projectFolderlessVoidForOwnerExport } from './learnPhaseGEmptyKb'
 import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
@@ -169,11 +169,18 @@ export const getUserDataPage = pilotQuery({
     }
     if (args.collection === 'phaseGFolderlessVoids') {
       const page = await ordinaryPage('phaseGFolderlessVoids')
-      return { ...page, page: page.page.map(projectFolderlessVoidForOwnerExport) }
+      if (page.page.length === 0) return { ...page, page: [] }
+      const openAssessmentActive = await hasOpenAssessmentTest(ctx, userId, Date.now())
+      return { ...page, page: page.page.map(row => projectFolderlessVoidForOwnerExport(row, { openAssessmentActive })) }
     }
     if (args.collection === 'phaseGFolderlessSources') {
       const page = await ordinaryPage('phaseGFolderlessSources')
-      return { ...page, page: await Promise.all(page.page.map(projectFolderlessSourceForOwnerExport)) }
+      if (page.page.length === 0) return { ...page, page: [] }
+      const openAssessmentActive = await hasOpenAssessmentTest(ctx, userId, Date.now())
+      return {
+        ...page,
+        page: await Promise.all(page.page.map(row => projectFolderlessSourceForOwnerExport(row, { openAssessmentActive }))),
+      }
     }
     if (args.collection === 'messages') {
       const page = await ordinaryPage('messages')

@@ -1372,10 +1372,13 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     expect(novStatus).toMatchObject({ reservedMicroUsd: 0, consumedMicroUsd: 0, unresolvedHoldCount: 0 })
     expect(decStatus).toMatchObject({ reservedMicroUsd: 0, consumedMicroUsd: 4_000 })
 
-    // 2. Exact boundary equality: providerWindowEndsAt === utcMonthStartMs('2026-12') MUST be accepted for 2026-12!
+    // 2. Exact UTC month boundary: when providerWindowEndsAt === utcMonthStartMs('2026-12') and the call
+    //    dispatches within the 15-minute UTC boundary window (2026-11-30T23:55Z), 2026-12 is in plausibleChargeMonthKeys
+    //    and MUST be accepted for 2026-12!
     const exactBoundaryEnd = utcMonthStartMs('2026-12')
+    const novBoundaryTime = exactBoundaryEnd - 5 * 60 * 1000
     await seedApprovedProfiles(t, {
-      now: novTime + 550,
+      now: novBoundaryTime,
       exaAccountKey: 'exa-boundary-acct',
       exaWindowKey: 'exact-nov-boundary',
       exaWindowStartsAt: utcMonthStartMs('2026-11'),
@@ -1389,7 +1392,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       idempotencyKeyHash: hexHash('b201'),
       requestFingerprint: hexHash('b202'),
       queryFingerprint: keyedFingerprint('b203'),
-      nowMs: novTime + 600,
+      nowMs: novBoundaryTime,
     }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
 
     await t.mutation(markPermitDispatchedRef, {
@@ -1397,7 +1400,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       reservationId: boundaryRes.reservationId,
       permitToken: boundaryRes.permitToken,
       expectedRevision: boundaryRes.revision,
-      nowMs: novTime + 700,
+      nowMs: novBoundaryTime + 100,
     })
     await t.mutation(settleReservationRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
@@ -1405,7 +1408,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       permitToken: boundaryRes.permitToken,
       settlementIdempotencyKey: 'boundary-timeout',
       outcome: 'ambiguous_timeout',
-      nowMs: novTime + 800,
+      nowMs: novBoundaryTime + 200,
     })
 
     const boundaryReconciled = await t.mutation(reconcileAmbiguousHoldRef, {
@@ -1419,9 +1422,9 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       billedProductMonthKey: '2026-12',
       confirmedChargeMicroUsd: 4_000,
       evidenceSource: 'exa_boundary_invoice',
-      observedIntervalStartAt: novTime + 600,
-      observedIntervalEndAt: novTime + 800,
-      nowMs: novTime + 900,
+      observedIntervalStartAt: novBoundaryTime,
+      observedIntervalEndAt: novBoundaryTime + 200,
+      nowMs: novBoundaryTime + 300,
     }) as Record<string, unknown>
     expect(boundaryReconciled).toMatchObject({
       kind: 'reconciled',
@@ -3992,5 +3995,635 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     })
     const alerts = await tAlert.run(ctx => ctx.db.query('phaseGSearchAlerts').collect())
     expect(alerts.some(a => a.severity === 'early' && JSON.stringify(a.recipients) === JSON.stringify(['billing-ops@example.org', 'oncall@example.org']))).toBe(true)
+  })
+
+  test('F1: multi-month plausibleChargeMonthKeys carryover, strict reconciliation bounds, 13-month profile cap, and billedPeriod ceiling fail-closed', async () => {
+    const t = convexTest(schema, modules)
+    const janMid = Date.UTC(2026, 0, 16, 12, 0, 0)
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now: janMid })
+
+    // 1. Profile spanning > 13 UTC months is rejected by upsertApprovedProviderProfile
+    await expect(t.mutation(upsertApprovedProviderProfileRef, {
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-too-long',
+      profileVersion: 'v1',
+      approvalStatus: 'approved',
+      approvedBy: 'ops',
+      billingMode: 'paid',
+      windowKind: 'billing_cycle',
+      windowStartsAt: Date.UTC(2026, 0, 15, 0, 0, 0),
+      windowEndsAt: Date.UTC(2027, 1, 15, 0, 0, 0), // 14 UTC months: 2026-01 .. 2027-02
+      providerWindowKey: 'cycle-14m',
+      maxRequestsPerWindow: 100,
+      maxSpendMicroUsdPerWindow: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+      maxChargeMicroUsdPerRequest: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+      costHeadroomMicroUsd: 0,
+      maxConcurrentDispatches: 1,
+      rateLimitRequests: 10,
+      rateLimitWindowMs: 60_000,
+      requireDispatchLease: true,
+      enabled: true,
+      nowMs: janMid,
+    })).rejects.toThrow(/13 UTC months/u)
+
+    // 2. 4-month window (2026-01-15 .. 2026-04-15) produces plausibleChargeMonthKeys for ALL 4 months
+    await seedApprovedProfiles(t, {
+      now: janMid,
+      exaAccountKey: 'exa-multi-month',
+      exaWindowKey: 'cycle-2026-01-15_2026-04-15',
+      exaWindowStartsAt: Date.UTC(2026, 0, 15, 0, 0, 0),
+      exaWindowEndsAt: Date.UTC(2026, 3, 15, 0, 0, 0),
+    })
+
+    const permit = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-multi-month',
+      idempotencyKeyHash: hexHash('f101'),
+      requestFingerprint: hexHash('f102'),
+      queryFingerprint: keyedFingerprint('f103'),
+      nowMs: janMid,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: permit.reservationId,
+      permitToken: permit.permitToken,
+      expectedRevision: permit.revision,
+      nowMs: janMid + 1_000,
+    })
+    await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: permit.reservationId,
+      permitToken: permit.permitToken,
+      settlementIdempotencyKey: 'f1-ambiguous',
+      outcome: 'ambiguous_timeout',
+      nowMs: janMid + 2_000,
+    })
+
+    const heldDoc = await t.run(ctx => ctx.db.get(permit.reservationId))
+    expect(heldDoc?.plausibleChargeMonthKeys).toEqual(['2026-01', '2026-02', '2026-03', '2026-04'])
+    expect(heldDoc?.rolloverCarryoverUntilMonthKey).toBe('2026-04')
+
+    // Carryover exposure is preserved in 2026-02, 2026-03, AND 2026-04, but NOT 2026-05
+    const [febStatus, marStatus, aprStatus, mayStatus] = await Promise.all([
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-02' }),
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-03' }),
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-04' }),
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-05' }),
+    ])
+    expect(febStatus).toMatchObject({ carryoverMicroUsd: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD })
+    expect(marStatus).toMatchObject({ carryoverMicroUsd: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD })
+    expect(aprStatus).toMatchObject({ carryoverMicroUsd: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD })
+    expect(mayStatus).toMatchObject({ carryoverMicroUsd: 0 })
+
+    // 3. Ceiling fail-closed: if 2026-04 already sits at ceiling, reconciling into 2026-04 MUST throw
+    //    without mutating 2026-04 into a corrupt consumedMicroUsd > ceilingMicroUsd state!
+    const aprId = await t.run(async ctx => await ctx.db.insert('phaseGSearchBudgetPeriods', {
+      storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+      productMonthKey: '2026-04',
+      ceilingMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+      reservedMicroUsd: 0,
+      consumedMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD - 1_000,
+      unresolvedHoldCount: 0,
+      ledgerStatus: 'active',
+      revision: 1,
+      createdAt: janMid,
+      updatedAt: janMid,
+    }))
+    await expect(t.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: permit.reservationId,
+      reconciliationIdempotencyKey: 'f1-ceiling-exceeded',
+      billingEvidenceId: 'f1-ev-ceiling-1',
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-multi-month',
+      providerWindowKey: 'cycle-2026-01-15_2026-04-15',
+      productMonthKey: '2026-01',
+      billedProductMonthKey: '2026-04',
+      confirmedChargeMicroUsd: 4_000,
+      evidenceSource: 'exa_invoice',
+      observedIntervalStartAt: janMid,
+      observedIntervalEndAt: janMid + 2_000,
+      nowMs: janMid + 3_000,
+    })).rejects.toThrow(/ceiling exceeded/u)
+
+    const [aprAfterFail, resAfterFail] = await Promise.all([
+      t.run(ctx => ctx.db.get(aprId)),
+      t.run(ctx => ctx.db.get(permit.reservationId)),
+    ])
+    expect(aprAfterFail?.consumedMicroUsd).toBe(PHASE_G_MONTHLY_BUDGET_MICRO_USD - 1_000)
+    expect(resAfterFail?.status).toBe('ambiguous_hold')
+
+    // 4. Standard utc_month profile (windowEndsAt === utcMonthEndMs('2026-01') === utcMonthStartMs('2026-02')):
+    //    mid-month reservation has plausibleChargeMonthKeys: ['2026-01'] ONLY, and even a legacy row lacking
+    //    plausibleChargeMonthKeys MUST reject 2026-02 (strict windowEndsAt > billedMonthStart, NOT >=)!
+    const tUtc = convexTest(schema, modules)
+    const { scope: utcScope } = await seedEntitledOwnerAndVoid(tUtc, OWNER_A, { now: janMid })
+    const utcPermit = await tUtc.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...utcScope,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('f111'),
+      requestFingerprint: hexHash('f112'),
+      queryFingerprint: keyedFingerprint('f113'),
+      nowMs: janMid,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    await tUtc.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: utcPermit.reservationId,
+      permitToken: utcPermit.permitToken,
+      expectedRevision: utcPermit.revision,
+      nowMs: janMid + 1_000,
+    })
+    await tUtc.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: utcPermit.reservationId,
+      permitToken: utcPermit.permitToken,
+      settlementIdempotencyKey: 'f1-utc-ambig',
+      outcome: 'ambiguous_timeout',
+      nowMs: janMid + 2_000,
+    })
+    const utcDoc = await tUtc.run(ctx => ctx.db.get(utcPermit.reservationId))
+    expect(utcDoc?.plausibleChargeMonthKeys).toEqual(['2026-01'])
+
+    // Strictly rejects 2026-02 when plausibleChargeMonthKeys is populated (no overlapsWindow fallback!)
+    await expect(tUtc.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: utcPermit.reservationId,
+      reconciliationIdempotencyKey: 'f1-utc-bad-feb',
+      billingEvidenceId: 'f1-ev-utc-feb',
+      provider: 'web_exa_lite',
+      providerAccountKey: utcDoc!.providerAccountKey,
+      providerWindowKey: utcDoc!.providerWindowKey,
+      productMonthKey: '2026-01',
+      billedProductMonthKey: '2026-02',
+      confirmedChargeMicroUsd: 2_000,
+      evidenceSource: 'exa_invoice',
+      observedIntervalStartAt: janMid,
+      observedIntervalEndAt: janMid + 2_000,
+      nowMs: janMid + 3_000,
+    })).rejects.toThrow(/does not match plausible charge months/u)
+
+    // Also verify legacy row lacking plausibleChargeMonthKeys rejects exclusive upper bound 2026-02!
+    await tUtc.run(ctx => ctx.db.patch(utcPermit.reservationId, { plausibleChargeMonthKeys: undefined }))
+    await expect(tUtc.mutation(reconcileAmbiguousHoldRef, {
+      reservationId: utcPermit.reservationId,
+      reconciliationIdempotencyKey: 'f1-legacy-bad-feb',
+      billingEvidenceId: 'f1-ev-legacy-feb',
+      provider: 'web_exa_lite',
+      providerAccountKey: utcDoc!.providerAccountKey,
+      providerWindowKey: utcDoc!.providerWindowKey,
+      productMonthKey: '2026-01',
+      billedProductMonthKey: '2026-02',
+      confirmedChargeMicroUsd: 2_000,
+      evidenceSource: 'exa_invoice',
+      observedIntervalStartAt: janMid,
+      observedIntervalEndAt: janMid + 2_000,
+      nowMs: janMid + 3_000,
+    })).rejects.toThrow(/does not match plausible charge months or pinned provider accounting window/u)
+  })
+
+  test('F4: 300+ mid-month billing_cycle settled calls do not saturate carryover, while boundary/ambiguous calls still carry exposure', async () => {
+    const t = convexTest(schema, modules)
+    const octMid = Date.UTC(2026, 9, 20, 12, 0, 0)
+    const novMid = Date.UTC(2026, 10, 5, 12, 0, 0)
+    const octBoundary = Date.UTC(2026, 9, 31, 23, 55, 0)
+    const { scope: scopeA } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now: octMid })
+
+    await seedApprovedProfiles(t, {
+      now: octMid,
+      exaAccountKey: 'exa-cycle-f4',
+      exaWindowKey: 'cycle-2026-10-15_2026-11-15',
+      exaWindowStartsAt: Date.UTC(2026, 9, 15, 0, 0, 0),
+      exaWindowEndsAt: Date.UTC(2026, 10, 15, 0, 0, 0),
+    })
+
+    // 1. Normal mid-month charged settlement on billing_cycle profile does NOT set reconciliationRequired or rollover carryover
+    const midPermit = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-cycle-f4',
+      idempotencyKeyHash: hexHash('f401'),
+      requestFingerprint: hexHash('f402'),
+      queryFingerprint: keyedFingerprint('f403'),
+      nowMs: octMid,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: midPermit.reservationId,
+      permitToken: midPermit.permitToken,
+      expectedRevision: midPermit.revision,
+      nowMs: octMid + 1_000,
+    })
+    const midSettled = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: midPermit.reservationId,
+      permitToken: midPermit.permitToken,
+      settlementIdempotencyKey: 'f4-mid-settle',
+      outcome: 'charged',
+      actualChargeMicroUsd: 4_000,
+      resultCount: 2,
+      nowMs: octMid + 2_000,
+    }) as Record<string, unknown>
+    expect(midSettled).toMatchObject({
+      kind: 'settled',
+      status: 'settled_charged',
+      billingAttributionStatus: 'not_applicable',
+      reconciliationRequired: false,
+      rolloverCarryoverMicroUsd: 0,
+    })
+
+    // 2. Seed 300 settled mid-month billing_cycle calls (> MAX_CARRYOVER_SCAN = 256!) and verify zero saturation
+    const baseRow = await t.run(ctx => ctx.db.get(midPermit.reservationId))
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 300; i++) {
+        await ctx.db.insert('phaseGSearchReservations', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: `https://auth.example.com|f4-user-${i}`,
+          lane: 'web_exa_lite',
+          provider: 'web_exa_lite',
+          providerAccountKey: 'exa-cycle-f4',
+          budgetPeriodId: baseRow!.budgetPeriodId,
+          providerWindowId: baseRow!.providerWindowId,
+          productMonthKey: '2026-10',
+          providerWindowKey: 'cycle-2026-10-15_2026-11-15',
+          providerWindowEndsAt: Date.UTC(2026, 10, 15, 0, 0, 0),
+          plausibleChargeMonthKeys: ['2026-10', '2026-11'],
+          rolloverCarryoverUntilMonthKey: '2026-11',
+          maxChargeMicroUsd: 4_000,
+          heldMicroUsd: 0,
+          settledMicroUsd: 4_000,
+          billingAttributionStatus: 'not_applicable',
+          rolloverCarryoverMicroUsd: 0,
+          status: 'settled_charged',
+          dispatchState: 'dispatched',
+          reconciliationRequired: false,
+          permitNonceHash: hexHash(`f4p${i}`),
+          idempotencyKeyHash: hexHash(`f4k${i}`),
+          requestFingerprint: hexHash(`f4r${i}`),
+          expiresAt: octMid + 300_000,
+          dispatchedAt: octMid + 1_000 + i,
+          settledAt: octMid + 2_000 + i,
+          revision: 3,
+          createdAt: octMid,
+          updatedAt: octMid + 2_000 + i,
+        })
+      }
+    })
+
+    const [octStatus, novStatus] = await Promise.all([
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-10' }),
+      t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-11' }),
+    ])
+    expect(octStatus).toMatchObject({ carryoverMicroUsd: 0, carryoverCount: 0 })
+    expect(novStatus).toMatchObject({ carryoverMicroUsd: 0, carryoverCount: 0 })
+
+    // 3. Genuine boundary-window call on the SAME billing_cycle profile STILL flags rollover carryover into 2026-11!
+    const { scope: scopeB } = await seedEntitledOwnerAndVoid(t, OWNER_B, { now: octBoundary, seedProfiles: false })
+    const boundaryPermit = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_B.tokenIdentifier,
+      ...scopeB,
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-cycle-f4',
+      idempotencyKeyHash: hexHash('f451'),
+      requestFingerprint: hexHash('f452'),
+      queryFingerprint: keyedFingerprint('f453'),
+      nowMs: octBoundary,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    await t.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_B.tokenIdentifier,
+      reservationId: boundaryPermit.reservationId,
+      permitToken: boundaryPermit.permitToken,
+      expectedRevision: boundaryPermit.revision,
+      nowMs: octBoundary + 1_000,
+    })
+    const boundarySettled = await t.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_B.tokenIdentifier,
+      reservationId: boundaryPermit.reservationId,
+      permitToken: boundaryPermit.permitToken,
+      settlementIdempotencyKey: 'f4-boundary-settle',
+      outcome: 'charged',
+      actualChargeMicroUsd: 4_000,
+      resultCount: 1,
+      nowMs: octBoundary + 2_000,
+    }) as Record<string, unknown>
+    expect(boundarySettled).toMatchObject({
+      billingAttributionStatus: 'estimated_pending_rollover_reconciliation',
+      reconciliationRequired: true,
+      rolloverCarryoverMicroUsd: 4_000,
+    })
+
+    const novStatusAfterBoundary = await t.query(getBudgetLedgerStatusRef, { productMonthKey: '2026-11' })
+    expect(novStatusAfterBoundary).toMatchObject({ carryoverMicroUsd: 4_000, carryoverCount: 1 })
+    // And a fresh November reservation still succeeds (not saturated!)
+    const novPermit = await t.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeA,
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-cycle-f4',
+      idempotencyKeyHash: hexHash('f461'),
+      requestFingerprint: hexHash('f462'),
+      queryFingerprint: keyedFingerprint('f463'),
+      nowMs: novMid,
+    }) as Record<string, unknown>
+    expect(novPermit).toMatchObject({ kind: 'admitted' })
+  })
+
+  test('F5, F6, F7, F8: live ready/preparing/todayAdmission open checks, folderless revision bump on rights revocation, cron continuation inside enabled branch, and 17th profile supersession', async () => {
+    const now = Date.UTC(2026, 11, 15, 12, 0, 0)
+
+    // F5: hasOpenAssessmentTest detects live preparing, ready (openAt <= now < closeAt), and todayAdmission === 'open',
+    // while NOT falsely blocking on future ready checks (openAt > now)!
+    const tF5 = convexTest(schema, modules)
+    const { scope: f5Scope } = await seedEntitledOwnerAndVoid(tF5, OWNER_A, { now, title: 'Differential geometry manifolds' })
+    const oppId = await tF5.run(async (ctx) => {
+      const seeded = await seedMeasurementStorage(ctx, OWNER_A.tokenIdentifier)
+      await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, {
+        phase: 'ready',
+        submissionId: undefined,
+        openAt: now + 60_000, // future!
+        closeAt: now + 120_000,
+        todayAdmission: undefined,
+      })
+      return seeded.rows.learnAssessmentOpportunities
+    })
+    const prepFuture = await tF5.query(prepareDiscoveryContextRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...f5Scope,
+      nowMs: now,
+    }) as Record<string, unknown>
+    expect(prepFuture).toMatchObject({ admitted: true })
+
+    // Live 'ready' (openAt <= now < closeAt) MUST block!
+    await tF5.run(ctx => ctx.db.patch(oppId, { phase: 'ready', openAt: now - 1_000, closeAt: now + 60_000 }))
+    expect(await tF5.query(prepareDiscoveryContextRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...f5Scope,
+      nowMs: now,
+    })).toMatchObject({ admitted: false, reason: 'assessment_help_denied' })
+
+    // Live 'preparing' (openAt <= now < closeAt) MUST block!
+    await tF5.run(ctx => ctx.db.patch(oppId, { phase: 'preparing', openAt: now - 1_000, closeAt: now + 60_000 }))
+    expect(await tF5.query(prepareDiscoveryContextRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...f5Scope,
+      nowMs: now,
+    })).toMatchObject({ admitted: false, reason: 'assessment_help_denied' })
+
+    // Live todayAdmission === 'open' MUST block even if openAt is future!
+    await tF5.run(ctx => ctx.db.patch(oppId, { phase: 'ready', todayAdmission: 'open', openAt: now + 30_000, closeAt: now + 60_000 }))
+    expect(await tF5.query(prepareDiscoveryContextRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...f5Scope,
+      nowMs: now,
+    })).toMatchObject({ admitted: false, reason: 'assessment_help_denied' })
+
+    // F6: invalidateSharedPublicSourceRights bumps parent phaseGFolderlessVoids.revision so in-flight
+    // commitDiscoveryDeliveryAuthority fails closed with scope_changed_before_delivery!
+    const tF6 = convexTest(schema, modules)
+    await seedEntitledOwnerAndVoid(tF6, OWNER_A, { now })
+    const { folderlessVoidId, initialRevision } = await tF6.run(async (ctx) => {
+      const vid = await ctx.db.insert('phaseGFolderlessVoids', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        title: 'Quantum harmonic oscillator',
+        familiarity: 'Heard the terms',
+        focus: 'Ladder operators',
+        stage: 'lesson',
+        intentRevision: 1,
+        status: 'active',
+        revision: 3,
+        createdAt: now,
+        updatedAt: now,
+      })
+      await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        folderlessVoidId: vid,
+        sourceKey: 'cand:1234567890abcdef',
+        publicSourceId: 'cand:1234567890abcdef',
+        canonicalUrl: 'https://openstax.org/books/quantum-oscillator',
+        intentRevision: 1,
+        tier: 'T0',
+        originalTier: 'T1',
+        title: 'Quantum Oscillator',
+        displayHost: 'openstax.org',
+        publicLocator: 'https://openstax.org/books/quantum-oscillator',
+        attribution: 'OpenStax',
+        rightsStatus: 'permitted',
+        verifiedContentHash: 'sha256:abc',
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: 'Zero point energy is half h-bar omega.',
+        hasEntailmentVerifiedT0Block: true,
+        promotedAt: now,
+        revision: 2,
+        createdAt: now,
+        updatedAt: now,
+      })
+      return { folderlessVoidId: vid, initialRevision: 3 }
+    })
+    await tF6.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: ['https://openstax.org/books/quantum-oscillator'],
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      nowMs: now + 500,
+    })
+    const voidAfterRevoke = await tF6.run(ctx => ctx.db.get(folderlessVoidId))
+    expect(voidAfterRevoke?.revision).toBe(initialRevision + 1)
+
+    const ownerF6 = tF6.withIdentity(OWNER_A)
+    const commitAfterRevoke = await ownerF6.mutation(commitDiscoveryDeliveryAuthorityRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId,
+        expectedVoidRevision: initialRevision,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: 'f6-inflight-delivery',
+      deliverHelp: true,
+      nowMs: now + 600,
+    }) as Record<string, unknown>
+    expect(commitAfterRevoke).toEqual({
+      admitted: false,
+      reason: 'scope_changed_before_delivery',
+    })
+
+    // F7: expireUndispatchedReservationsCron schedules continuation inside isLedgerEnabled() when hasMore === true
+    // and stays 0-read / 0-write / 0-scheduler when off!
+    const tF7 = convexTest(schema, modules)
+    await tF7.run(async (ctx) => {
+      for (let i = 0; i < 40; i++) {
+        await ctx.db.insert('phaseGSearchRateEvents', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          provider: 'open_database_wikimedia',
+          providerAccountKey: 'keyless-approved',
+          reservationId: `f7-res-${i}`,
+          dispatchedAt: now - 10_000 - i,
+          expiresAt: now - 1_000 - i,
+        })
+      }
+    })
+    // Off-mode: 0 reads, 0 writes, 0 scheduled jobs!
+    phaseGFlags.enabled = false
+    const cronOff = await tF7.mutation(expireUndispatchedReservationsCronRef, { nowMs: now })
+    expect(cronOff).toEqual({ released: 0, hasMore: false })
+    expect(await tF7.run(ctx => ctx.db.query('phaseGSearchRateEvents').collect())).toHaveLength(40)
+    expect(await tF7.run(ctx => ctx.db.system.query('_scheduled_functions').collect())).toHaveLength(0)
+
+    // Enabled mode: drains 32 rows, returns hasMore: true & continuationScheduled: true, schedules depth 1!
+    phaseGFlags.enabled = true
+    const cronOn = await tF7.mutation(expireUndispatchedReservationsCronRef, { nowMs: now }) as Record<string, unknown>
+    expect(cronOn).toMatchObject({
+      purgedRateEvents: 32,
+      hasMore: true,
+      continuationScheduled: true,
+    })
+    const scheduled = await tF7.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+    expect(scheduled.length).toBeGreaterThanOrEqual(1)
+
+    // Depth cap (depth === 10): does NOT schedule another continuation!
+    await tF7.run(async (ctx) => {
+      for (let i = 0; i < 32; i++) {
+        await ctx.db.insert('phaseGSearchRateEvents', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          provider: 'open_database_wikimedia',
+          providerAccountKey: 'keyless-approved',
+          reservationId: `f7-cap-res-${i}`,
+          dispatchedAt: now - 20_000 - i,
+          expiresAt: now - 5_000 - i,
+        })
+      }
+    })
+    const scheduledBeforeCap = (await tF7.run(ctx => ctx.db.system.query('_scheduled_functions').collect())).length
+    const cronAtCap = await tF7.mutation(expireUndispatchedReservationsCronRef, {
+      nowMs: now,
+      continuationDepth: 10,
+    }) as Record<string, unknown>
+    expect(cronAtCap.hasMore).toBe(true)
+    expect(cronAtCap.continuationScheduled).toBeUndefined()
+    expect((await tF7.run(ctx => ctx.db.system.query('_scheduled_functions').collect())).length).toBe(scheduledBeforeCap)
+
+    // F8: 16 historical approved+enabled profiles CANNOT hide the 17th overlapping active profile!
+    const tF8 = convexTest(schema, modules)
+    const decStart = utcMonthStartMs('2026-12')
+    const decEnd = utcMonthEndMs('2026-12')
+    const seventeenthId = await tF8.run(async (ctx) => {
+      // Insert 16 historical approved+enabled profiles ending BEFORE decStart
+      for (let i = 0; i < 16; i++) {
+        const wStart = Date.UTC(2024, i, 1, 0, 0, 0)
+        const wEnd = Date.UTC(2024, i + 1, 1, 0, 0, 0)
+        await ctx.db.insert('phaseGProviderProfiles', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          provider: 'web_exa_lite',
+          providerAccountKey: `exa-hist-${i}`,
+          profileVersion: `v-hist-${i}`,
+          approvalStatus: 'approved',
+          approvedBy: 'ops',
+          approvedAt: wStart,
+          billingMode: 'paid',
+          windowKind: 'utc_month',
+          windowStartsAt: wStart,
+          windowEndsAt: wEnd,
+          providerWindowKey: `hist-${i}`,
+          maxRequestsPerWindow: 100,
+          maxSpendMicroUsdPerWindow: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+          maxChargeMicroUsdPerRequest: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+          costHeadroomMicroUsd: 0,
+          maxConcurrentDispatches: 1,
+          rateLimitRequests: 10,
+          rateLimitWindowMs: 60_000,
+          requireDispatchLease: true,
+          credentialRef: 'env:EXA_API_KEY',
+          endpointOrigin: 'https://api.exa.ai',
+          enabled: true,
+          revision: 1,
+          createdAt: wStart,
+          updatedAt: wStart,
+        })
+      }
+      // 17th profile overlaps 2026-12!
+      return await ctx.db.insert('phaseGProviderProfiles', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        provider: 'web_exa_lite',
+        providerAccountKey: 'exa-dec-active',
+        profileVersion: 'v-dec-1',
+        approvalStatus: 'approved',
+        approvedBy: 'ops',
+        approvedAt: decStart,
+        billingMode: 'paid',
+        windowKind: 'utc_month',
+        windowStartsAt: decStart,
+        windowEndsAt: decEnd,
+        providerWindowKey: '2026-12',
+        maxRequestsPerWindow: 100,
+        maxSpendMicroUsdPerWindow: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        maxChargeMicroUsdPerRequest: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+        costHeadroomMicroUsd: 0,
+        maxConcurrentDispatches: 1,
+        rateLimitRequests: 10,
+        rateLimitWindowMs: 60_000,
+        requireDispatchLease: true,
+        credentialRef: 'env:EXA_API_KEY',
+        endpointOrigin: 'https://api.exa.ai',
+        enabled: true,
+        revision: 1,
+        createdAt: decStart,
+        updatedAt: decStart,
+      })
+    })
+
+    // With supersedeActive: false, MUST detect the 17th overlapping active profile and throw!
+    await expect(tF8.mutation(upsertApprovedProviderProfileRef, {
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-dec-new',
+      profileVersion: 'v-dec-2',
+      approvalStatus: 'approved',
+      approvedBy: 'ops',
+      billingMode: 'paid',
+      windowKind: 'utc_month',
+      windowStartsAt: decStart,
+      windowEndsAt: decEnd,
+      providerWindowKey: '2026-12',
+      maxRequestsPerWindow: 100,
+      maxSpendMicroUsdPerWindow: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+      maxChargeMicroUsdPerRequest: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+      costHeadroomMicroUsd: 0,
+      maxConcurrentDispatches: 1,
+      rateLimitRequests: 10,
+      rateLimitWindowMs: 60_000,
+      requireDispatchLease: true,
+      enabled: true,
+      supersedeActive: false,
+      nowMs: now,
+    })).rejects.toThrow(/Another active approved profile already exists/u)
+
+    // With supersedeActive: true (default), supersedes the 17th profile!
+    const activated = await tF8.mutation(upsertApprovedProviderProfileRef, {
+      provider: 'web_exa_lite',
+      providerAccountKey: 'exa-dec-new',
+      profileVersion: 'v-dec-2',
+      approvalStatus: 'approved',
+      approvedBy: 'ops',
+      billingMode: 'paid',
+      windowKind: 'utc_month',
+      windowStartsAt: decStart,
+      windowEndsAt: decEnd,
+      providerWindowKey: '2026-12',
+      maxRequestsPerWindow: 100,
+      maxSpendMicroUsdPerWindow: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+      maxChargeMicroUsdPerRequest: PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD,
+      costHeadroomMicroUsd: 0,
+      maxConcurrentDispatches: 1,
+      rateLimitRequests: 10,
+      rateLimitWindowMs: 60_000,
+      requireDispatchLease: true,
+      enabled: true,
+      nowMs: now,
+    }) as { profileId: Id<'phaseGProviderProfiles'>, supersededCount: number }
+    expect(activated.supersededCount).toBe(1)
+    const oldSeventeenth = await tF8.run(ctx => ctx.db.get(seventeenthId))
+    expect(oldSeventeenth?.enabled).toBe(false)
+    expect(oldSeventeenth?.supersededByProfileId).toBe(activated.profileId)
   })
 })

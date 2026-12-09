@@ -522,12 +522,14 @@ export async function orchestratePhaseGDiscovery(
   const scope = normalizeActionTeachingScope(args)
 
   const authorizePreFlightHelp = async () => {
-    if (scope.kind !== 'blueprint') {
-      return { status: 'ordinary' as const }
-    }
     return await admitActionHelp(
       ctx,
-      { kind: 'search', scope: { references: [{ kind: 'learning_void', id: scope.learningVoidId }] } },
+      {
+        kind: 'search',
+        scope: scope.kind === 'blueprint'
+          ? { references: [{ kind: 'learning_void', id: scope.learningVoidId }] }
+          : null,
+      },
       args.idempotencyKey,
       false,
     )

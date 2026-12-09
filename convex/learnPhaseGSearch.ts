@@ -1,4 +1,5 @@
 import { ConvexError, v } from 'convex/values'
+import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import {
   internalMutation,
@@ -24,7 +25,7 @@ import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access
 import { documentMatchesSnapshot } from './lib/learnV2BackingSource'
 import { isLiveLearnPlanWork } from './lib/learnV2PlanPins'
 import { admitScopedLearnHelp } from './lib/learnV2HelpAdmission'
-import { helpAdmissionKey, LEARN_HELP_ADMISSION_VERSION } from './lib/learnV2HelpContract'
+import { helpAdmissionKey, LEARN_HELP_ADMISSION_VERSION, LEARN_HELP_OPEN_PHASES } from './lib/learnV2HelpContract'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { admitLearnV2PublicQuery } from '../server/utils/learn-v2-public-query'
 import {
@@ -73,6 +74,8 @@ export const PHASE_G_CROSSREF_MAX_CONCURRENT = 3
 export const PHASE_G_CROSSREF_MAX_RPS = 3
 
 const EXPIRY_CLEANUP_BATCH = 32
+const MAX_EXPIRY_CRON_CONTINUATION_DEPTH = 10
+const PHASE_G_MAX_PROVIDER_WINDOW_MONTHS = 13
 const MAX_CARRYOVER_SCAN = 256
 const FAIR_USE_SCAN_CAP = 32
 const EXISTING_ACCEPTED_SCAN_LIMIT = 12
@@ -408,6 +411,18 @@ export function nextUtcMonthKey(monthKey: string): string {
   return utcMonthKeyFromTimestamp(utcMonthEndMs(monthKey))
 }
 
+function countSpannedUtcMonths(windowStartsAt: number, windowEndsAt: number, cap: number): number {
+  let monthKey = utcMonthKeyFromTimestamp(windowStartsAt)
+  let count = 1
+  while (count <= cap) {
+    const next = nextUtcMonthKey(monthKey)
+    if (utcMonthStartMs(next) >= windowEndsAt) break
+    count++
+    monthKey = next
+  }
+  return count
+}
+
 /**
  * M6 / ADR-0014: Computes every UTC product spend month that could plausibly
  * receive the provider charge for a reservation, independent of whether
@@ -426,11 +441,19 @@ function computePlausibleChargeMonthKeys(args: {
       months.add(existingMonth)
     }
   }
+  let cursorMonth = args.productMonthKey
+  for (let step = 1; step < PHASE_G_MAX_PROVIDER_WINDOW_MONTHS; step++) {
+    const next = nextUtcMonthKey(cursorMonth)
+    if (utcMonthStartMs(next) < args.providerWindowEndsAt) {
+      months.add(next)
+      cursorMonth = next
+    }
+    else {
+      break
+    }
+  }
   const monthEnd = utcMonthEndMs(args.productMonthKey)
   const nextMonth = nextUtcMonthKey(args.productMonthKey)
-  if (args.providerWindowEndsAt > monthEnd) {
-    months.add(nextMonth)
-  }
   if (args.dispatchedAt !== undefined) {
     const dispatchMonth = utcMonthKeyFromTimestamp(args.dispatchedAt)
     if (dispatchMonth >= args.productMonthKey) months.add(dispatchMonth)
@@ -874,7 +897,9 @@ function isProfileCorrupt(profile: Doc<'phaseGProviderProfiles'>): boolean {
     || !WINDOW_KEY_PATTERN.test(profile.providerWindowKey)
     || !Number.isSafeInteger(profile.windowStartsAt)
     || !Number.isSafeInteger(profile.windowEndsAt)
+    || profile.windowStartsAt <= 0
     || profile.windowEndsAt <= profile.windowStartsAt
+    || countSpannedUtcMonths(profile.windowStartsAt, profile.windowEndsAt, PHASE_G_MAX_PROVIDER_WINDOW_MONTHS) > PHASE_G_MAX_PROVIDER_WINDOW_MONTHS
     || !Number.isSafeInteger(profile.maxRequestsPerWindow)
     || profile.maxRequestsPerWindow < 1
     || !Number.isSafeInteger(profile.maxSpendMicroUsdPerWindow)
@@ -1034,23 +1059,29 @@ async function hasProviderReviewRequiredWindow(
 }
 
 /**
- * Bounded live-assessment predicate (#830 / ADR-0007 / A12):
- * Queries `by_userId_phase_pilotLearnerCancelledAt_closeAt` with
- * `pilotLearnerCancelledAt === undefined` and `closeAt > now` BEFORE `.take(...)`
- * so 16 closed or cancelled assessments can never hide a live open assessment.
+ * Bounded live-assessment predicate (#830 / ADR-0007 / A12 / F5):
+ * Checks live `test_open`, `preparing`/`ready` opportunities with `openAt <= now < closeAt`,
+ * and active `todayAdmission === 'open'` opportunities using indexed predicates
+ * BEFORE `.take(...)` so 16 closed or cancelled assessments can never hide a live open assessment.
  */
 export function isLiveOpenAssessmentTest(
   row: Doc<'learnAssessmentOpportunities'>,
   now: number,
 ): boolean {
-  if (row.phase !== 'test_open') return false
   if (!isLiveLearnPlanWork(row)) return false
   if (row.submissionId !== undefined) return false
   if (row.pilotLearnerCancelledAt !== undefined || row.pilotDeliveryDeniedAt !== undefined) return false
   if (row.todayWindowOutcome !== undefined) return false
   if (row.todayAdmission === 'closed') return false
   if (Number.isFinite(row.closeAt) && now >= row.closeAt) return false
-  return true
+  if (row.phase === 'test_open') return true
+  if (row.todayAdmission === 'open') {
+    return row.phase === 'preparing' || row.phase === 'ready'
+  }
+  if (row.phase === 'preparing' || row.phase === 'ready') {
+    return !Number.isFinite(row.openAt) || row.openAt <= now
+  }
+  return false
 }
 
 export async function hasOpenAssessmentTest(
@@ -1058,16 +1089,34 @@ export async function hasOpenAssessmentTest(
   tokenIdentifier: string,
   now: number,
 ): Promise<boolean> {
-  const rows = await ctx.db
-    .query('learnAssessmentOpportunities')
-    .withIndex('by_userId_phase_pilotLearnerCancelledAt_closeAt', q => q
-      .eq('userId', tokenIdentifier)
-      .eq('phase', 'test_open')
-      .eq('pilotLearnerCancelledAt', undefined)
-      .gt('closeAt', now))
-    .take(OPEN_ASSESSMENT_SCAN_CAP)
-  if (rows.length >= OPEN_ASSESSMENT_SCAN_CAP) return true
-  return rows.some(row => isLiveOpenAssessmentTest(row, now))
+  const [phaseBatches, todayOpenRows] = await Promise.all([
+    Promise.all(
+      LEARN_HELP_OPEN_PHASES.map(phase =>
+        ctx.db
+          .query('learnAssessmentOpportunities')
+          .withIndex('by_userId_phase_pilotLearnerCancelledAt_closeAt', q => q
+            .eq('userId', tokenIdentifier)
+            .eq('phase', phase)
+            .eq('pilotLearnerCancelledAt', undefined)
+            .gt('closeAt', now))
+          .take(OPEN_ASSESSMENT_SCAN_CAP),
+      ),
+    ),
+    ctx.db
+      .query('learnAssessmentOpportunities')
+      .withIndex('by_userId_and_todayAdmission_and_closeAt_and_delayedCheckId', q => q
+        .eq('userId', tokenIdentifier)
+        .eq('todayAdmission', 'open')
+        .gt('closeAt', now))
+      .take(OPEN_ASSESSMENT_SCAN_CAP),
+  ])
+  if (todayOpenRows.length >= OPEN_ASSESSMENT_SCAN_CAP) return true
+  if (todayOpenRows.some(row => isLiveOpenAssessmentTest(row, now))) return true
+  for (const rows of phaseBatches) {
+    if (rows.length >= OPEN_ASSESSMENT_SCAN_CAP) return true
+    if (rows.some(row => isLiveOpenAssessmentTest(row, now))) return true
+  }
+  return false
 }
 
 async function requireCurrentPhaseGBlueprint(
@@ -1675,9 +1724,13 @@ export const upsertApprovedProviderProfile = internalMutation({
     if (
       !Number.isSafeInteger(args.windowStartsAt)
       || !Number.isSafeInteger(args.windowEndsAt)
+      || args.windowStartsAt <= 0
       || args.windowEndsAt <= args.windowStartsAt
     ) {
       throw new Error('Invalid provider profile window bounds')
+    }
+    if (countSpannedUtcMonths(args.windowStartsAt, args.windowEndsAt, PHASE_G_MAX_PROVIDER_WINDOW_MONTHS) > PHASE_G_MAX_PROVIDER_WINDOW_MONTHS) {
+      throw new Error(`Provider profile window cannot span more than ${PHASE_G_MAX_PROVIDER_WINDOW_MONTHS} UTC months`)
     }
     assertSafeNonNegativeInt(args.maxRequestsPerWindow, 'maxRequestsPerWindow')
     assertSafeNonNegativeInt(args.maxSpendMicroUsdPerWindow, 'maxSpendMicroUsdPerWindow')
@@ -1812,10 +1865,11 @@ export const upsertApprovedProviderProfile = internalMutation({
     if (activatingApproved) {
       const existingActives = await ctx.db
         .query('phaseGProviderProfiles')
-        .withIndex('by_provider_and_approvalStatus_and_enabled', q => q
+        .withIndex('by_provider_and_approvalStatus_and_enabled_and_windowEndsAt', q => q
           .eq('provider', args.provider)
           .eq('approvalStatus', 'approved')
-          .eq('enabled', true))
+          .eq('enabled', true)
+          .gt('windowEndsAt', args.windowStartsAt))
         .take(16)
       // M9: Enforce at most one active approved profile per (provider, lane) for any
       // overlapping window [windowStartsAt, windowEndsAt), while allowing pre-approved
@@ -2004,6 +2058,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     }
 
     let invalidatedOwnerSources = 0
+    const affectedFolderlessVoidIds = new Set<Id<'phaseGFolderlessVoids'>>()
     if (args.tokenIdentifier) {
       for (const url of new Set([...canonicalOwnerUrls, ...canonicalSharedUrls])) {
         const ownerSources = await ctx.db
@@ -2024,7 +2079,17 @@ export const invalidateSharedPublicSourceRights = internalMutation({
             revision: source.revision + 1,
             updatedAt: now,
           })
+          affectedFolderlessVoidIds.add(source.folderlessVoidId)
           invalidatedOwnerSources++
+        }
+      }
+      for (const voidId of affectedFolderlessVoidIds) {
+        const voidRow = await ctx.db.get(voidId)
+        if (voidRow && voidRow.userId === args.tokenIdentifier && voidRow.status === 'active') {
+          await ctx.db.patch(voidRow._id, {
+            revision: voidRow.revision + 1,
+            updatedAt: now,
+          })
         }
       }
     }
@@ -2727,9 +2792,6 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       }
     }
     const now = resolveNowMs(args.nowMs)
-    if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)) {
-      return { admitted: false as const, reason: 'assessment_help_denied' as const }
-    }
     if (scope.kind === 'blueprint' && args.acceptedSnapshotPins.length > 0) {
       const pinsValid = await verifyAcceptedSnapshotPins(ctx, args.tokenIdentifier, scope.learningVoidId, args.acceptedSnapshotPins)
       if (!pinsValid) {
@@ -2740,13 +2802,15 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       return { admitted: false as const, reason: 'run_deadline_exceeded' as const }
     }
 
-    if (args.deliverHelp && scope.kind === 'blueprint' && LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    if (args.deliverHelp && LEARN_MEASUREMENT_CAPABILITIES.responses) {
       const helpAdmission = await admitScopedLearnHelp(
         ctx,
         {
           version: LEARN_HELP_ADMISSION_VERSION,
           kind: 'search',
-          scope: { references: [{ kind: 'learning_void', id: scope.learningVoidId }] },
+          scope: scope.kind === 'blueprint'
+            ? { references: [{ kind: 'learning_void', id: scope.learningVoidId }] }
+            : null,
           idempotencyKey: await helpAdmissionKey('action:search', args.idempotencyKey),
         },
         true,
@@ -2754,6 +2818,10 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       if (helpAdmission.status === 'denied') {
         return { admitted: false as const, reason: helpAdmission.reasonCode }
       }
+    }
+
+    if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)) {
+      return { admitted: false as const, reason: 'assessment_help_denied' as const }
     }
 
     // A4 + A9 + A13: Atomically persist verified T1 folderless candidates inside
@@ -4237,7 +4305,17 @@ export const settleReservation = pilotInternalMutation({
       throw new Error('Phase G ledger integrity error')
     }
 
+    const effectiveDispatchedAt = reservation.dispatchedAt ?? now
+    const reservationMonthEnd = utcMonthEndMs(reservation.productMonthKey)
+    const dispatchMonthKey = utcMonthKeyFromTimestamp(effectiveDispatchedAt)
+    const settleMonthKey = utcMonthKeyFromTimestamp(now)
+    const crossesOrNearUtcMonthBoundary = dispatchMonthKey !== reservation.productMonthKey
+      || settleMonthKey !== reservation.productMonthKey
+      || dispatchMonthKey !== settleMonthKey
+      || effectiveDispatchedAt >= reservationMonthEnd - PHASE_G_ROLLOVER_BOUNDARY_WINDOW_MS
+      || now >= reservationMonthEnd - PHASE_G_ROLLOVER_BOUNDARY_WINDOW_MS
     const spansUtcMonthRollover = debitedCharge > 0
+      && crossesOrNearUtcMonthBoundary
       && settlementPlausibleMonths.plausibleChargeMonthKeys.length > 1
     const billingAttributionStatus = spansUtcMonthRollover
       ? 'estimated_pending_rollover_reconciliation' as const
@@ -4546,13 +4624,20 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       throw new Error('Billed product month cannot precede reservation product month')
     }
     if (billedMonthKey !== reservation.productMonthKey) {
-      const billedMonthStart = utcMonthStartMs(billedMonthKey)
-      const billedMonthEnd = utcMonthEndMs(billedMonthKey)
-      const overlapsWindow = providerWindow.windowStartsAt < billedMonthEnd
-        && providerWindow.windowEndsAt >= billedMonthStart
-      const inPlausibleMonths = reservation.plausibleChargeMonthKeys?.includes(billedMonthKey) === true
-      if (!overlapsWindow && !inPlausibleMonths) {
-        throw new Error('Billed product month does not match plausible charge months or pinned provider accounting window')
+      if (reservation.plausibleChargeMonthKeys && reservation.plausibleChargeMonthKeys.length > 0) {
+        const inPlausibleMonths = reservation.plausibleChargeMonthKeys.includes(billedMonthKey)
+        if (!inPlausibleMonths) {
+          throw new Error('Billed product month does not match plausible charge months or pinned provider accounting window')
+        }
+      }
+      else {
+        const billedMonthStart = utcMonthStartMs(billedMonthKey)
+        const billedMonthEnd = utcMonthEndMs(billedMonthKey)
+        const overlapsWindow = providerWindow.windowStartsAt < billedMonthEnd
+          && providerWindow.windowEndsAt > billedMonthStart
+        if (!overlapsWindow) {
+          throw new Error('Billed product month does not match plausible charge months or pinned provider accounting window')
+        }
       }
     }
 
@@ -4618,6 +4703,12 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
         }
         if (args.confirmedChargeMicroUsd > 0) {
           const billedPeriod = await getOrCreateBudgetPeriod(ctx, billedMonthKey, now)
+          if (
+            isBudgetPeriodCorrupt(billedPeriod)
+            || billedPeriod.reservedMicroUsd + billedPeriod.consumedMicroUsd + args.confirmedChargeMicroUsd > billedPeriod.ceilingMicroUsd
+          ) {
+            throw new Error('Billed product month ceiling exceeded; manual ledger reconciliation required')
+          }
           await ctx.db.patch(billedPeriod._id, {
             consumedMicroUsd: billedPeriod.consumedMicroUsd + args.confirmedChargeMicroUsd,
             revision: billedPeriod.revision + 1,
@@ -4699,6 +4790,12 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       })
       if (charged) {
         const billedPeriod = await getOrCreateBudgetPeriod(ctx, billedMonthKey, now)
+        if (
+          isBudgetPeriodCorrupt(billedPeriod)
+          || billedPeriod.reservedMicroUsd + billedPeriod.consumedMicroUsd + args.confirmedChargeMicroUsd > billedPeriod.ceilingMicroUsd
+        ) {
+          throw new Error('Billed product month ceiling exceeded; manual ledger reconciliation required')
+        }
         await ctx.db.patch(billedPeriod._id, {
           consumedMicroUsd: billedPeriod.consumedMicroUsd + args.confirmedChargeMicroUsd,
           revision: billedPeriod.revision + 1,
@@ -4990,6 +5087,16 @@ export const expireUndispatchedReservations = internalMutation({
   handler: async (ctx, args) => await runExpireUndispatchedReservations(ctx, args.nowMs),
 })
 
+type ExpireUndispatchedResult = {
+  released: number
+  purgedFingerprints?: number
+  purgedRateEvents?: number
+  purgedSharedSources?: number
+  purgedDispatchLeases?: number
+  hasMore: boolean
+  continuationScheduled?: boolean
+}
+
 /**
  * Scheduled cron wrapper for expiring undispatched Phase G reservations.
  * Short-circuits with 0 DB reads when Phase G is disabled (Learn Standard #1 / #642 Condition 2).
@@ -4997,12 +5104,27 @@ export const expireUndispatchedReservations = internalMutation({
 export const expireUndispatchedReservationsCron = internalMutation({
   args: {
     nowMs: v.optional(v.number()),
+    continuationDepth: v.optional(v.number()),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<ExpireUndispatchedResult> => {
     if (!isLedgerEnabled()) {
       return { released: 0, hasMore: false }
     }
-    return await runExpireUndispatchedReservations(ctx, args.nowMs)
+    const result = await runExpireUndispatchedReservations(ctx, args.nowMs)
+    const depth = typeof args.continuationDepth === 'number' && Number.isSafeInteger(args.continuationDepth) && args.continuationDepth >= 0
+      ? args.continuationDepth
+      : 0
+    if (result.hasMore && depth < MAX_EXPIRY_CRON_CONTINUATION_DEPTH) {
+      await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.expireUndispatchedReservationsCron, {
+        ...(args.nowMs !== undefined ? { nowMs: args.nowMs } : {}),
+        continuationDepth: depth + 1,
+      })
+      return {
+        ...result,
+        continuationScheduled: true,
+      }
+    }
+    return result
   },
 })
 

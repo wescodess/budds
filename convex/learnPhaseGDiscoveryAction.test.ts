@@ -3,6 +3,7 @@ import { convexTest } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { getFunctionName } from 'convex/server'
 import { api, internal } from './_generated/api'
+import type { Id } from './_generated/dataModel'
 import type { ActionCtx } from './_generated/server'
 import schema from './schema'
 import { orchestratePhaseGDiscovery, projectPhaseGDiscoveryResultForClient } from './learnPhaseGDiscoveryAction'
@@ -19,7 +20,21 @@ const phaseGFlags = vi.hoisted(() => ({
   nominatedUrlDiscovery: false,
   citationHopDiscovery: false,
   freeWebSearch: false,
+  measurementResponses: false,
 }))
+
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    get LEARN_MEASUREMENT_CAPABILITIES() {
+      return {
+        ...actual.LEARN_MEASUREMENT_CAPABILITIES,
+        responses: phaseGFlags.measurementResponses,
+      }
+    },
+  }
+})
 
 vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
@@ -1635,5 +1650,239 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
     expect(nomResult.coverageMet).toBe(true)
     const nomPermits = await tNom.run(ctx => ctx.db.query('phaseGSearchReservations').collect())
     expect(nomPermits.some(r => r.provider === 'publisher_safe_fetch' && r.maxChargeMicroUsd === 0)).toBe(true)
+  })
+
+  test('F5 & F6: folderless discovery invokes admitActionHelp/admitScopedLearnHelp with scope:null, blocks ready/preparing/todayAdmission:open with assistance_requested_denied journaling, and fails closed on mid-flight rights revocation', async () => {
+    try {
+      phaseGFlags.measurementResponses = true
+      const now = Date.now()
+
+      // 1. Pre-flight: with a live 'ready' assessment, folderless_first_lesson denies via admitActionHelp(scope: null)
+      //    BEFORE any egress AND journals assistance_requested_denied!
+      const tPre = convexTest(schema, modules)
+      const ownerPre = tPre.withIdentity(OWNER)
+      const seededPre = await seedEntitledScope(tPre)
+      const preVoid = await ownerPre.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Organic chemistry stereochemistry',
+        familiarity: 'Heard the terms',
+        focus: 'Enantiomers',
+      }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+      await tPre.run(async (ctx) => {
+        const seeded = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
+        await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, {
+          phase: 'ready',
+          submissionId: undefined,
+          openAt: Math.min(seededPre.now, now) - 60_000,
+          closeAt: Math.max(seededPre.now, now) + 3_600_000,
+        })
+      })
+
+      const blockedFetcher = vi.fn<FetchLike>()
+      const preDenied = await orchestratePhaseGDiscovery(
+        makeActionCtx(tPre),
+        {
+          teachingScope: {
+            kind: 'folderless_first_lesson',
+            folderlessVoidId: preVoid.voidId,
+            expectedVoidRevision: preVoid.revision,
+          },
+          idempotencyKey: 'f5-folderless-preflight-ready-1',
+        },
+        {
+          fetcher: blockedFetcher,
+          nowMs: () => seededPre.now,
+        },
+      )
+      expect(blockedFetcher).not.toHaveBeenCalled()
+      expect(preDenied).toMatchObject({
+        ok: false,
+        candidates: [],
+        allowLabelledT2Teaching: false,
+        reason: 'disclosure_unknown',
+      })
+      const preExposures = await tPre.run(ctx => ctx.db.query('learnAssessmentExposures').collect())
+      expect(preExposures.some(row => row.purpose === 'assistance_requested_denied' && row.status === 'requested_denied')).toBe(true)
+
+      // 2. Mid-flight delivery: no open check at pre-flight, then a live 'preparing' assessment opens right before
+      //    commitDiscoveryDeliveryAuthority -> denies with disclosure_unknown AND journals assistance_requested_denied!
+      const tMid = convexTest(schema, modules)
+      const ownerMid = tMid.withIdentity(OWNER)
+      const seededMid = await seedEntitledScope(tMid)
+      const midVoid = await ownerMid.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Nonabelian anyon braiding topology',
+        familiarity: 'Heard the terms',
+        focus: 'Topological quantum computing',
+      }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+      let midFetchCount = 0
+      const midResult = await orchestratePhaseGDiscovery(
+        makeActionCtx(tMid),
+        {
+          teachingScope: {
+            kind: 'folderless_first_lesson',
+            folderlessVoidId: midVoid.voidId,
+            expectedVoidRevision: midVoid.revision,
+          },
+          idempotencyKey: 'f5-folderless-midflight-preparing-1',
+        },
+        {
+          fetcher: async (input) => {
+            const url = String(input)
+            if (url.startsWith('https://en.wikipedia.org/')) {
+              return new Response(JSON.stringify({
+                pages: [
+                  { id: 1, key: 'Anyon', title: 'Anyon' },
+                  { id: 2, key: 'Topological_quantum_computer', title: 'Topological quantum computer' },
+                ],
+              }), { status: 200 })
+            }
+            if (url.startsWith('https://api.crossref.org/')) {
+              return new Response(JSON.stringify({
+                message: {
+                  items: [
+                    {
+                      DOI: '10.1000/anyon-braiding-f5',
+                      URL: 'https://journals.example.org/anyon-braiding-f5',
+                      title: ['Nonabelian Anyon Braiding Topology'],
+                      publisher: 'Example Physics Society',
+                    },
+                  ],
+                },
+              }), { status: 200 })
+            }
+            return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+          },
+          safeFetch: async (url) => {
+            midFetchCount++
+            if (midFetchCount === 3) {
+              // Open a live 'preparing' assessment right as the final verified candidate finishes,
+              // immediately before commitDiscoveryDeliveryAuthority runs!
+              await tMid.run(async (ctx) => {
+                const seeded = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
+                await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, {
+                  phase: 'preparing',
+                  submissionId: undefined,
+                  openAt: Math.min(seededMid.now, Date.now()) - 60_000,
+                  closeAt: Math.max(seededMid.now, Date.now()) + 3_600_000,
+                })
+              })
+            }
+            return makeSafeFetchSuccess(
+              url,
+              'permitted',
+              `Nonabelian anyon braiding topology in topological quantum computing (source ${midFetchCount}).`,
+            )
+          },
+          nowMs: () => seededMid.now,
+        },
+      )
+      expect(midResult).toMatchObject({
+        ok: false,
+        candidates: [],
+        allowLabelledT2Teaching: false,
+        reason: 'disclosure_unknown',
+      })
+      const midExposures = await tMid.run(ctx => ctx.db.query('learnAssessmentExposures').collect())
+      expect(midExposures.some(row => row.purpose === 'assistance_requested_denied' && row.status === 'requested_denied')).toBe(true)
+
+      // 3. F6 end-to-end: mid-flight invalidateSharedPublicSourceRights bumps folderlessVoid.revision so in-flight
+      //    folderless discovery fails closed at commitDiscoveryDeliveryAuthority with scope_changed_before_delivery!
+      phaseGFlags.measurementResponses = false
+      const tRevoke = convexTest(schema, modules)
+      const ownerRevoke = tRevoke.withIdentity(OWNER)
+      const seededRevoke = await seedEntitledScope(tRevoke)
+      const revVoid = await ownerRevoke.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Quantum harmonic oscillator',
+        familiarity: 'Heard the terms',
+        focus: 'Ladder operators',
+      }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+      await tRevoke.mutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        folderlessVoidId: revVoid.voidId,
+        expectedVoidRevision: revVoid.revision,
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: 'https://openstax.org/books/quantum-oscillator',
+            title: 'Quantum Oscillator',
+            publicLocator: 'https://openstax.org/books/quantum-oscillator',
+            attribution: 'OpenStax',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'html_license',
+            verifiedContentHash: 'sha256:qho-1',
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Quantum harmonic oscillator ladder operators.',
+          },
+        ],
+      })
+      const wsBefore = await ownerRevoke.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+        folderlessVoidId: revVoid.voidId,
+      }) as { workspace: { revision: number } }
+
+      let revokeFetchCount = 0
+      const revokeResult = await orchestratePhaseGDiscovery(
+        makeActionCtx(tRevoke),
+        {
+          teachingScope: {
+            kind: 'folderless_first_lesson',
+            folderlessVoidId: revVoid.voidId,
+            expectedVoidRevision: wsBefore.workspace.revision,
+          },
+          idempotencyKey: 'f6-inflight-rights-revoke-1',
+        },
+        {
+          fetcher: async (input) => {
+            const url = String(input)
+            if (url.startsWith('https://en.wikipedia.org/')) {
+              return new Response(JSON.stringify({
+                pages: [
+                  { id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' },
+                  { id: 2, key: 'Creation_and_annihilation_operators', title: 'Creation and annihilation operators' },
+                ],
+              }), { status: 200 })
+            }
+            if (url.startsWith('https://api.crossref.org/')) {
+              return new Response(JSON.stringify({
+                message: {
+                  items: [
+                    {
+                      DOI: '10.1000/qho-f6',
+                      URL: 'https://journals.example.org/qho-f6',
+                      title: ['Quantum Harmonic Oscillator Ladder Operators'],
+                      publisher: 'Example Physics Society',
+                    },
+                  ],
+                },
+              }), { status: 200 })
+            }
+            return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+          },
+          safeFetch: async (url) => {
+            revokeFetchCount++
+            if (revokeFetchCount === 3) {
+              await tRevoke.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+                urls: ['https://openstax.org/books/quantum-oscillator'],
+                tokenIdentifier: OWNER.tokenIdentifier,
+                nowMs: seededRevoke.now + 500,
+              })
+            }
+            return makeSafeFetchSuccess(
+              url,
+              'permitted',
+              `Quantum harmonic oscillator ladder operators tutorial (source ${revokeFetchCount}).`,
+            )
+          },
+          nowMs: () => seededRevoke.now,
+        },
+      )
+      expect(revokeResult).toMatchObject({
+        ok: false,
+        candidates: [],
+        allowLabelledT2Teaching: false,
+        reason: 'scope_changed_before_delivery',
+      })
+    }
+    finally {
+      phaseGFlags.measurementResponses = false
+    }
   })
 })

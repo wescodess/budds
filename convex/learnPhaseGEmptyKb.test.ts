@@ -648,4 +648,196 @@ describe('Phase G Folderless Empty-KB Convex Contracts (#830 / #831, ADR-0009)',
     expect(updated.workspace.stage).toBe('empty')
     expect(updated.workspace.sources).toHaveLength(0)
   })
+
+  test('F2 & F3: off-mode personal export redacts folderless study content during open assessment (0 reads for empty ordinary users), and ALL 5 workspace endpoints redact excerpts + undo blocked during open assessment', async () => {
+    const t = convexTest(schema, modules)
+    await seedOwner(t, OWNER_A, true)
+    await seedOwner(t, OWNER_B, true)
+    const ownerA = t.withIdentity(OWNER_A)
+    const ownerB = t.withIdentity(OWNER_B)
+
+    const created = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      clientDraftKey: 'f2-f3-draft',
+      title: 'Thermodynamics',
+      familiarity: 'Heard the terms',
+      focus: 'Carnot efficiency',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    await t.mutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      folderlessVoidId: created.voidId,
+      expectedVoidRevision: created.revision,
+      stage: 'lesson',
+      candidates: [
+        {
+          canonicalUrl: 'https://openstax.org/books/carnot-cycle',
+          title: 'Carnot Cycle',
+          publicLocator: 'https://openstax.org/books/carnot-cycle',
+          attribution: 'OpenStax',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          verifiedContentHash: 'sha256:carnot-hash-1',
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: 'SECRET_STUDY_EXCERPT_CARNOT_EFFICIENCY',
+        },
+      ],
+    })
+
+    const beforeOpen = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: created.voidId,
+    }) as {
+      workspace: {
+        revision: number
+        sources: Array<{ id: Id<'phaseGFolderlessSources'>, publicSourceId: string, verifiedExcerpt: string, excerptRedactedForAssessment?: boolean, revision: number }>
+      }
+    }
+    const source = beforeOpen.workspace.sources[0]!
+    expect(source.verifiedExcerpt).toBe('SECRET_STUDY_EXCERPT_CARNOT_EFFICIENCY')
+
+    // Promote source to T0 and save a reflection BEFORE opening an assessment
+    const promoted = await ownerA.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: created.voidId,
+      publicSourceId: source.publicSourceId,
+      expectedSourceRevision: source.revision,
+    }) as { sourceRevision: number, voidRevision: number }
+
+    const reflected = await ownerA.mutation(api.learnPhaseGEmptyKb.saveFolderlessReflection, {
+      folderlessVoidId: created.voidId,
+      expectedRevision: promoted.voidRevision,
+      reflection: 'SECRET_EXPLORATORY_REFLECTION_CARNOT',
+    }) as { revision: number }
+
+    // Open a live 'ready' assessment (openAt <= now < closeAt) — also verifies F5 predicate integration!
+    const now = Date.now()
+    const oppId = await t.run(async (ctx) => {
+      const seeded = await seedMeasurementStorage(ctx, OWNER_A.tokenIdentifier)
+      await ctx.db.patch(seeded.rows.learnAssessmentOpportunities, {
+        phase: 'ready',
+        submissionId: undefined,
+        openAt: now - 5_000,
+        closeAt: now + 60_000,
+      })
+      return seeded.rows.learnAssessmentOpportunities
+    })
+
+    // F3: EVERY public workspace endpoint redacts verifiedExcerpt while assessment is open!
+    const wsGet = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: created.voidId,
+    }) as { workspace: { sources: Array<{ verifiedExcerpt: string, excerptRedactedForAssessment?: boolean }> } }
+    expect(wsGet.workspace.sources[0]!.verifiedExcerpt).toBe('')
+    expect(wsGet.workspace.sources[0]!.excerptRedactedForAssessment).toBe(true)
+
+    const wsResumeById = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      folderlessVoidId: created.voidId,
+      title: 'Thermodynamics',
+      familiarity: 'Heard the terms',
+      focus: 'Carnot efficiency',
+    }) as { workspace: { sources: Array<{ verifiedExcerpt: string, excerptRedactedForAssessment?: boolean }> } }
+    expect(wsResumeById.workspace.sources[0]!.verifiedExcerpt).toBe('')
+    expect(wsResumeById.workspace.sources[0]!.excerptRedactedForAssessment).toBe(true)
+
+    const wsResumeByKey = await ownerA.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      clientDraftKey: 'f2-f3-draft',
+      title: 'Thermodynamics',
+      familiarity: 'Heard the terms',
+      focus: 'Carnot efficiency',
+    }) as { workspace: { sources: Array<{ verifiedExcerpt: string, excerptRedactedForAssessment?: boolean }> } }
+    expect(wsResumeByKey.workspace.sources[0]!.verifiedExcerpt).toBe('')
+    expect(wsResumeByKey.workspace.sources[0]!.excerptRedactedForAssessment).toBe(true)
+
+    const wsUpdated = await ownerA.mutation(api.learnPhaseGEmptyKb.updateFolderlessVoidIntent, {
+      folderlessVoidId: created.voidId,
+      expectedRevision: reflected.revision,
+      title: 'Thermodynamics',
+      familiarity: 'Applying in class',
+      focus: 'Carnot efficiency',
+    }) as { revision: number, workspace: { sources: Array<{ verifiedExcerpt: string, excerptRedactedForAssessment?: boolean }> } }
+    expect(wsUpdated.workspace.sources[0]!.verifiedExcerpt).toBe('')
+    expect(wsUpdated.workspace.sources[0]!.excerptRedactedForAssessment).toBe(true)
+
+    const wsSavedReflection = await ownerA.mutation(api.learnPhaseGEmptyKb.saveFolderlessReflection, {
+      folderlessVoidId: created.voidId,
+      expectedRevision: wsUpdated.revision,
+      reflection: 'SECRET_EXPLORATORY_REFLECTION_CARNOT_V2',
+    }) as { workspace: { sources: Array<{ verifiedExcerpt: string, excerptRedactedForAssessment?: boolean }> } }
+    expect(wsSavedReflection.workspace.sources[0]!.verifiedExcerpt).toBe('')
+    expect(wsSavedReflection.workspace.sources[0]!.excerptRedactedForAssessment).toBe(true)
+
+    // F3: undoDiscoveredSourcePromotion is ALSO blocked during an open assessment!
+    await expect(ownerA.mutation(api.learnPhaseGEmptyKb.undoDiscoveredSourcePromotion, {
+      folderlessVoidId: created.voidId,
+      publicSourceId: source.publicSourceId,
+      expectedSourceRevision: promoted.sourceRevision,
+    })).rejects.toThrow(/assessment is open/u)
+
+    // F2: Even in OFF-MODE (HAS_PHASE_G_CAPABILITIES === false), personal data export redacts
+    // verifiedExcerpt AND exploratoryReflection while an assessment is open!
+    phaseGFlags.enabled = false
+    const authorizeOwnerA = async () => {
+      let auth = await ownerA.mutation(api.dataExport.authorizePersonalExport, {})
+      for (let i = 0; i < 8 && !auth.done; i++) {
+        auth = await ownerA.mutation(api.dataExport.authorizePersonalExport, {
+          authorizationId: auth.authorizationId,
+          cursor: auth.cursor ?? undefined,
+        })
+      }
+      return auth.authorizationId
+    }
+    const authOpenId = await authorizeOwnerA()
+    const voidExportOpen = await ownerA.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessVoids',
+      paginationOpts: { numItems: 8, cursor: null },
+      authorizationId: authOpenId,
+    }) as { page: Array<Record<string, unknown>> }
+    expect(voidExportOpen.page).toHaveLength(1)
+    expect(voidExportOpen.page[0]!.exploratoryReflection).toBeUndefined()
+    expect(voidExportOpen.page[0]!.reflectionRedactedForAssessment).toBe(true)
+    expect(JSON.stringify(voidExportOpen)).not.toContain('SECRET_EXPLORATORY_REFLECTION')
+
+    const sourceExportOpen = await ownerA.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessSources',
+      paginationOpts: { numItems: 8, cursor: null },
+      authorizationId: authOpenId,
+    }) as { page: Array<Record<string, unknown>> }
+    expect(sourceExportOpen.page).toHaveLength(1)
+    expect(sourceExportOpen.page[0]!.verifiedExcerpt).toBeUndefined()
+    expect(sourceExportOpen.page[0]!.excerptRedactedForAssessment).toBe(true)
+    expect(JSON.stringify(sourceExportOpen)).not.toContain('SECRET_STUDY_EXCERPT_CARNOT_EFFICIENCY')
+
+    // Ordinary user with no folderless records: getExportMetadata omits folderless collections & empty page skips assessment reads
+    const ordinaryMeta = await ownerB.query(api.dataExport.getExportMetadata, {}) as Record<string, unknown>
+    expect(ordinaryMeta.phaseGCollections).toBeUndefined()
+    let authB = await ownerB.mutation(api.dataExport.authorizePersonalExport, {})
+    for (let i = 0; i < 8 && !authB.done; i++) {
+      authB = await ownerB.mutation(api.dataExport.authorizePersonalExport, {
+        authorizationId: authB.authorizationId,
+        cursor: authB.cursor ?? undefined,
+      })
+    }
+    const emptyVoidExport = await ownerB.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessVoids',
+      paginationOpts: { numItems: 8, cursor: null },
+      authorizationId: authB.authorizationId,
+    }) as { page: unknown[] }
+    expect(emptyVoidExport.page).toEqual([])
+
+    // Once the assessment closes, owner export restores exploratoryReflection and verifiedExcerpt!
+    await t.run(ctx => ctx.db.patch(oppId, { closeAt: Date.now() - 1_000 }))
+    const authClosedId = await authorizeOwnerA()
+    const voidExportClosed = await ownerA.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessVoids',
+      paginationOpts: { numItems: 8, cursor: null },
+      authorizationId: authClosedId,
+    }) as { page: Array<Record<string, unknown>> }
+    expect(voidExportClosed.page[0]!.exploratoryReflection).toBe('SECRET_EXPLORATORY_REFLECTION_CARNOT_V2')
+    expect(voidExportClosed.page[0]!.reflectionRedactedForAssessment).toBeUndefined()
+
+    const sourceExportClosed = await ownerA.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessSources',
+      paginationOpts: { numItems: 8, cursor: null },
+      authorizationId: authClosedId,
+    }) as { page: Array<Record<string, unknown>> }
+    expect(sourceExportClosed.page[0]!.verifiedExcerpt).toBe('SECRET_STUDY_EXCERPT_CARNOT_EFFICIENCY')
+    expect(sourceExportClosed.page[0]!.excerptRedactedForAssessment).toBeUndefined()
+  })
 })

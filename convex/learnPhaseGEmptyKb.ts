@@ -100,11 +100,18 @@ async function resolvePublicSourceId(source: Doc<'phaseGFolderlessSources'>): Pr
 }
 
 /**
- * A8: Owner personal-export allowlist projections for folderless Void tables.
- * Survives capability rollback; strictly omits raw internal `sourceKey` and
- * omits excerpts withdrawn due to `rightsStatus === 'prohibited'`.
+ * A8 / F2: Owner personal-export allowlist projections for folderless Void tables.
+ * Survives capability rollback; strictly omits raw internal `sourceKey`,
+ * omits excerpts withdrawn due to `rightsStatus === 'prohibited'`, and
+ * redacts study content (`exploratoryReflection`, `verifiedExcerpt`) while
+ * an assessment is open.
  */
-export function projectFolderlessVoidForOwnerExport(row: Doc<'phaseGFolderlessVoids'>) {
+export function projectFolderlessVoidForOwnerExport(
+  row: Doc<'phaseGFolderlessVoids'>,
+  options: { openAssessmentActive?: boolean } = {},
+) {
+  const openAssessmentActive = options.openAssessmentActive === true
+  const hasReflection = row.exploratoryReflection !== undefined && row.exploratoryReflection !== null
   return {
     _id: row._id,
     _creationTime: row._creationTime,
@@ -114,11 +121,14 @@ export function projectFolderlessVoidForOwnerExport(row: Doc<'phaseGFolderlessVo
     stage: row.stage,
     status: row.status,
     intentRevision: row.intentRevision ?? 1,
-    ...(row.exploratoryReflection !== undefined && row.exploratoryReflection !== null
+    ...(!openAssessmentActive && hasReflection
       ? { exploratoryReflection: row.exploratoryReflection }
       : {}),
     ...(row.reflectionUpdatedAt !== undefined && row.reflectionUpdatedAt !== null
       ? { reflectionUpdatedAt: row.reflectionUpdatedAt }
+      : {}),
+    ...(openAssessmentActive && hasReflection
+      ? { reflectionRedactedForAssessment: true as const }
       : {}),
     revision: row.revision,
     createdAt: row.createdAt,
@@ -126,9 +136,14 @@ export function projectFolderlessVoidForOwnerExport(row: Doc<'phaseGFolderlessVo
   }
 }
 
-export async function projectFolderlessSourceForOwnerExport(row: Doc<'phaseGFolderlessSources'>) {
+export async function projectFolderlessSourceForOwnerExport(
+  row: Doc<'phaseGFolderlessSources'>,
+  options: { openAssessmentActive?: boolean } = {},
+) {
+  const openAssessmentActive = options.openAssessmentActive === true
   const publicSourceId = await resolvePublicSourceId(row)
   const withdrawn = row.rightsStatus === 'prohibited'
+  const hasExcerpt = row.verifiedExcerpt !== undefined && row.verifiedExcerpt !== null
   return {
     _id: row._id,
     _creationTime: row._creationTime,
@@ -146,9 +161,12 @@ export async function projectFolderlessSourceForOwnerExport(row: Doc<'phaseGFold
     rightsStatus: row.rightsStatus,
     ...(row.rightsProvenance ? { rightsProvenance: row.rightsProvenance } : {}),
     verifiedContentType: row.verifiedContentType,
-    ...(withdrawn || row.verifiedExcerpt === undefined || row.verifiedExcerpt === null
+    ...(withdrawn || openAssessmentActive || !hasExcerpt
       ? {}
       : { verifiedExcerpt: row.verifiedExcerpt }),
+    ...(openAssessmentActive && !withdrawn && hasExcerpt
+      ? { excerptRedactedForAssessment: true as const }
+      : {}),
     hasEntailmentVerifiedT0Block: withdrawn ? false : Boolean(row.hasEntailmentVerifiedT0Block),
     ...(row.promotedAt !== undefined && row.promotedAt !== null && !withdrawn
       ? { promotedAt: row.promotedAt }
@@ -266,7 +284,9 @@ async function loadWorkspace(
       .eq('userId', tokenIdentifier)
       .eq('folderlessVoidId', voidRow._id))
     .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
-  return await projectFolderlessWorkspace(voidRow, sources, options)
+  const openAssessmentActive = options.openAssessmentActive
+    ?? (sources.length > 0 && await hasOpenAssessmentTest(ctx, tokenIdentifier, Date.now()))
+  return await projectFolderlessWorkspace(voidRow, sources, { openAssessmentActive })
 }
 
 async function resolveOwnedFolderlessSource(
@@ -712,6 +732,11 @@ export const undoDiscoveredSourcePromotion = mutation({
       throw new Error('Either sourceId or publicSourceId is required')
     }
 
+    const now = Date.now()
+    if (await hasOpenAssessmentTest(ctx, tokenIdentifier, now)) {
+      throw new Error('Cannot modify accepted study sources while an assessment is open')
+    }
+
     const [voidRow, sourceRow] = await Promise.all([
       ctx.db.get(args.folderlessVoidId),
       resolveOwnedFolderlessSource(ctx, {
@@ -735,7 +760,6 @@ export const undoDiscoveredSourcePromotion = mutation({
     }
 
     const publicSourceId = await resolvePublicSourceId(sourceRow)
-    const now = Date.now()
     const nextSourceRevision = sourceRow.revision + 1
     const nextVoidRevision = voidRow.revision + 1
     await ctx.db.patch(sourceRow._id, {
