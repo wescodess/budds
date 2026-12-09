@@ -6,6 +6,7 @@ import {
 } from '../../server/utils/ai-gateway'
 import {
   applyLearnModelRouteToGenerateParams,
+  isObservedLearnModelCompatibleWithRequested,
   type ResolvedLearnModelRoute,
 } from '../../server/utils/learn-model-router'
 import {
@@ -442,6 +443,7 @@ export type FrozenPublicationVerificationRequest = {
   verifierRequestDigest: string
   wireRequestBytes: number
   maxRequestBytes: number
+  requestedRoutingMode: 'legacy_passthrough' | 'open_weight_default'
   requestedExecution: LearnV2RequestedProviderExecution
   generatorExecutionPin: LearnV2GeneratorExecutionPin | null
   pinnedEvidence: readonly FrozenPinnedEvidenceRecord[]
@@ -2044,6 +2046,9 @@ export function buildFrozenPublicationVerificationRequest(
       verifierRequestDigest: sha256LearnDigest(serializedWireRequest),
       wireRequestBytes,
       maxRequestBytes: effectiveMaxBytes,
+      requestedRoutingMode: input.modelRoute?.mode === 'open_weight_default'
+        ? 'open_weight_default'
+        : 'legacy_passthrough',
       requestedExecution: requestedResult.execution,
       generatorExecutionPin: input.generatorExecutionPin ?? null,
       pinnedEvidence: evidenceResult.pinnedEvidence,
@@ -2245,6 +2250,7 @@ export function parseAndValidatePublicationVerificationResponse(input: {
   currentEvidence?: readonly LearnV2ConsumedEvidenceEntry[]
   currentCatalogState?: { catalogRevision: number, historyCoverageWatermark: string }
   generatorExecutionPin?: LearnV2GeneratorExecutionPin | null
+  enforceObservedModelIdentity?: boolean
 }): LearnV2PublicationVerificationOutcome {
   const frozen = input.frozenRequest
   const candidate = input.candidate ?? frozen.candidate
@@ -2261,6 +2267,22 @@ export function parseAndValidatePublicationVerificationResponse(input: {
     return failResult(
       'prose_coverage_unverified',
       'Verifier responseId cannot equal generatorResponseId (generator self-verdict is forbidden)',
+      { frozenRequest: frozen, observedExecution },
+    )
+  }
+
+  // Validate observed R4 verifier identity against the frozen requested slot model
+  // and approved provider aliases before accepting any verdict (#829).
+  if (
+    (frozen.requestedRoutingMode === 'open_weight_default' || input.enforceObservedModelIdentity === true)
+    && !isObservedLearnModelCompatibleWithRequested(
+      frozen.requestedExecution.requestedModel,
+      observedExecution.observedModel,
+    )
+  ) {
+    return failResult(
+      'prose_coverage_unverified',
+      'Verifier observedModel does not match frozen requested R4 verifier model',
       { frozenRequest: frozen, observedExecution },
     )
   }

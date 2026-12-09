@@ -2,6 +2,7 @@
 import { convexTest } from 'convex-test'
 import { describe, expect, test } from 'vitest'
 import type { GenerateParams, GenerateResponse } from '../server/utils/ai-gateway'
+import { resolveLearnModelRoute } from '../server/utils/learn-model-router'
 import { ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION } from '../shared/adaptive-controlled-feedback'
 import { sha256LearnDigest } from '../shared/learn-v2-learner-brief'
 import {
@@ -2225,5 +2226,92 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
       remediation: dupCriterionKeys,
       catalogueGate: makeCatalogueGate(),
     })).ok).toBe(false)
+  })
+
+  test('routed R4 verifier accepts exact/approved alias observedModel and fails closed on unexpected model substitution (#829)', async () => {
+    const r4Route = resolveLearnModelRoute('R4_entailment_verifier', {
+      legacyModel: '',
+      enabled: true,
+      env: {},
+    })
+    expect(r4Route.mode).toBe('open_weight_default')
+    expect(r4Route.model).toBe('mistralai/mistral-small-2603')
+
+    // 1. Exact match passes
+    const exactOutcome = await executePublicationVerification({
+      ...baseT0VerificationInput({
+        requestedModel: r4Route.model,
+        modelRoute: r4Route,
+      }),
+      provider: createDeterministicVerifierAdapter({ observedModel: 'mistralai/mistral-small-2603' }).provider,
+      now: () => 1_800_000_010_000,
+    })
+    expect(exactOutcome.ok).toBe(true)
+
+    // 2. Approved dated snapshot & vendor-stripped alias pass while preserving requestedModel separately
+    for (const validObserved of [
+      'mistralai/mistral-small-2603-20260317',
+      'mistral-small-2603',
+      'openrouter/mistralai/mistral-small-2603',
+    ]) {
+      const aliasOutcome = await executePublicationVerification({
+        ...baseT0VerificationInput({
+          requestedModel: r4Route.model,
+          modelRoute: r4Route,
+        }),
+        provider: createDeterministicVerifierAdapter({ observedModel: validObserved }).provider,
+        now: () => 1_800_000_010_000,
+      })
+      expect(aliasOutcome.ok, `expected valid alias ${validObserved} to pass`).toBe(true)
+      if (aliasOutcome.ok) {
+        expect(aliasOutcome.requestedExecution.requestedModel).toBe('mistralai/mistral-small-2603')
+        expect(aliasOutcome.observedExecution.observedModel).toBe(validObserved)
+      }
+    }
+
+    // 3. Unexpected model substitution & impossible calendar dates fail closed with prose_coverage_unverified
+    for (const substitutedObserved of [
+      'openai/gpt-4o-mini',
+      'qwen/qwen3-32b',
+      'mistralai/mistral-small-2603-mini',
+      'spoofed/mistral-small-2603',
+      'mistralai/mistral-small-2603-2026-02-30',
+      'mistralai/mistral-small-2603-2026-99-00',
+    ]) {
+      const blockedOutcome = await executePublicationVerification({
+        ...baseT0VerificationInput({
+          requestedModel: r4Route.model,
+          modelRoute: r4Route,
+        }),
+        provider: createDeterministicVerifierAdapter({ observedModel: substitutedObserved }).provider,
+        now: () => 1_800_000_010_000,
+      })
+      expect(blockedOutcome.ok, `expected substituted model ${substitutedObserved} to fail closed`).toBe(false)
+      if (!blockedOutcome.ok) {
+        expect(blockedOutcome.failureReason).toBe('prose_coverage_unverified')
+      }
+    }
+
+    // 4. Explicit enforceObservedModelIdentity=true rejects model substitution even when frozen request mode is legacy_passthrough (#836 R1)
+    const legacyFrozen = buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      requestedModel: 'openai/gpt-4o',
+      modelRoute: resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: 'openai/gpt-4o', enabled: false }),
+    }))
+    expect(legacyFrozen.ok).toBe(true)
+    if (legacyFrozen.ok) {
+      const fakeResponse = await createDeterministicVerifierAdapter({ observedModel: 'openai/gpt-4o-mini' }).provider(
+        legacyFrozen.frozen.generateParams,
+      )
+      const enforced = parseAndValidatePublicationVerificationResponse({
+        frozenRequest: legacyFrozen.frozen,
+        response: fakeResponse,
+        verifiedAt: 1_800_000_010_000,
+        enforceObservedModelIdentity: true,
+      })
+      expect(enforced.ok).toBe(false)
+      if (!enforced.ok) {
+        expect(enforced.failureReason).toBe('prose_coverage_unverified')
+      }
+    }
   })
 })
