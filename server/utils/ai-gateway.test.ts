@@ -626,6 +626,15 @@ describe('generateCompletionStream', () => {
     vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response('bad gateway', { status: 502 }))
     await expect(generateCompletionStream({ ...baseParams, stream: true }))
       .rejects.toMatchObject({ statusCode: 502, aiGatewayFailureKind: 'outcome_unknown' })
+
+    // Oversized 4xx error body preserves known definitive_failure status instead of overwriting with 502 invalid_response (#819)
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response('x'.repeat(256), { status: 429 }))
+    await expect(generateCompletionStream({ ...baseParams, stream: true, maxResponseBytes: 32 }))
+      .rejects.toMatchObject({
+        statusCode: 429,
+        aiGatewayFailureKind: 'definitive_failure',
+        message: 'AI Gateway error: Upstream provider request failed',
+      })
   })
 
   test('throws on API error response', async () => {

@@ -467,9 +467,15 @@ export async function generateCompletionStream(params: GenerateParams): Promise<
 
   if (!response.ok) {
     const failure = response.status >= 500 ? 'outcome_unknown' : 'definitive_failure'
+    const fallback = 'Upstream provider request failed'
+    const strictErrors = params.strictErrors === true
     const error = params.redactUpstreamErrorBody
-      ? 'Upstream provider request failed'
-      : await readBoundedResponseText(response, params.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES, params.strictErrors === true)
+      ? fallback
+      : await readBoundedResponseText(response, params.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES, strictErrors).catch((err) => {
+          if (classifyAiGatewayFailure(err) === 'not_dispatched') throw err
+          if (strictErrors && !isKnownAiGatewayFailure(err) && !(err instanceof TypeError) && !(err instanceof DOMException && ['AbortError', 'TimeoutError'].includes(err.name))) throw err
+          return fallback
+        })
     if (params.redactUpstreamErrorBody) cancelBody(response.body)
     throw providerError({ statusCode: response.status, message: `AI Gateway error: ${error}` }, failure)
   }

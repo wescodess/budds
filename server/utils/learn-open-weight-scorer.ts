@@ -549,10 +549,6 @@ export async function executeOpenWeightMasteryScoringCascade(
 
   const timeoutMs = input.timeoutMs ?? ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs
   const sharedController = new AbortController()
-  const timeoutHandle = setTimeout(() => {
-    sharedController.abort(new DOMException('Open-weight R5 mastery cascade timed out', 'TimeoutError'))
-  }, timeoutMs)
-
   const { primary, guard } = buildOpenWeightMasteryCascadeRequests(
     input.providerPayloadJson,
     sharedController.signal,
@@ -577,9 +573,11 @@ export async function executeOpenWeightMasteryScoringCascade(
       return await infer({ ...params, strictErrors })
     }
     catch (error) {
-      // Abort sibling leg on failure so dangling upstream work and timers stop immediately
+      // Abort sibling leg with a DOMException AbortError so in-flight gatewayFetch /
+      // gatewayResponseIo classify an aborted sibling as outcome_unknown (never inheriting
+      // the failing leg's definitive_failure / not_dispatched kind).
       if (!sharedController.signal.aborted) {
-        sharedController.abort(error)
+        sharedController.abort(new DOMException('Open-weight R5 mastery cascade sibling leg aborted', 'AbortError'))
       }
       throw error
     }
@@ -587,6 +585,9 @@ export async function executeOpenWeightMasteryScoringCascade(
 
   let primarySettled: PromiseSettledResult<GenerateResponse | ScoringGenerateResponse>
   let guardSettled: PromiseSettledResult<GenerateResponse | ScoringGenerateResponse>
+  const timeoutHandle = setTimeout(() => {
+    sharedController.abort(new DOMException('Open-weight R5 mastery cascade timed out', 'TimeoutError'))
+  }, timeoutMs)
   try {
     [primarySettled, guardSettled] = await Promise.allSettled([
       runLeg(primary),

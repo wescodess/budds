@@ -466,6 +466,33 @@ describe('server/utils/learn-open-weight-scorer', () => {
         expect(body.provider).toMatchObject({ zdr: true, data_collection: 'deny', allow_fallbacks: false })
         expect(body.response_format?.json_schema?.schema).toEqual(OPEN_WEIGHT_SCORER_RESPONSE_SCHEMA_V2)
       }
+
+      // In-flight sibling abort via real generateCompletion: primary returns 429 definitive_failure while
+      // guard is suspended on init.signal -> sibling rejects with AbortError -> escalated to outcome_unknown (#821)
+      fetchSpy.mockReset()
+      fetchSpy.mockImplementation(async (_url, init) => {
+        const reqBody = JSON.parse(String(init?.body)) as { model: string }
+        if (reqBody.model === 'qwen/qwen3-32b') {
+          return new Response('rate limited', { status: 429 })
+        }
+        return await new Promise<Response>((_resolve, reject) => {
+          const sig = init?.signal
+          if (sig?.aborted) {
+            reject(sig.reason)
+            return
+          }
+          sig?.addEventListener('abort', () => reject(sig.reason), { once: true })
+        })
+      })
+      await expect(executeOpenWeightMasteryScoringCascade({
+        providerPayloadJson: secretPayload,
+        criteria,
+        env: {
+          LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+          LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+        },
+        onTelemetry: () => {},
+      })).rejects.toMatchObject({ aiGatewayFailureKind: 'outcome_unknown' })
     }
     finally {
       fetchSpy.mockRestore()
