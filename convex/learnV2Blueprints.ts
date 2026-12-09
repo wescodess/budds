@@ -32,6 +32,8 @@ import {
   parseLearnV2BlueprintAliasCandidate,
   validateLearnV2BlueprintCandidate,
 } from '../shared/learn-v2-blueprint'
+import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
+import { bindCommittedBlueprintConceptLineageInTx } from './lib/learnConceptLineage'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 import { classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
 import { retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
@@ -1533,6 +1535,15 @@ export const commitBlueprintCandidate = internalMutation({
     }
 
     const now = Date.now()
+    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity) {
+      await bindCommittedBlueprintConceptLineageInTx(ctx, args.tokenIdentifier, {
+        blueprintRevisionId: blueprint._id,
+        committedObjectiveIds: [...objectiveIds.values()],
+        objectiveCount: candidate.objectives.length,
+        maxCriteriaCount: Math.max(0, ...candidate.objectives.map(objective => objective.assessmentContract.criteria.length)),
+        now,
+      })
+    }
     await ctx.db.patch(blueprint._id, {
       status: 'map_review',
       recordRevision: blueprint.recordRevision + 1,
