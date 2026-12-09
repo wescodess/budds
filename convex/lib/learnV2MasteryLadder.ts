@@ -22,6 +22,10 @@ import {
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { masteryScopeKey } from './learnV2MasteryScope'
+import {
+  invalidateExistingAuditSlotOnFailClosedRecompute,
+  syncMasteryLadderAuditSlotAfterRecompute,
+} from './learnV2MasteryLadderAudit'
 import type { LearnTeachingEpoch } from './learnV2TeachingEpochContract'
 import { getFrozenLearnTeachingEpoch } from './learnV2TeachingEpochRegistry'
 import {
@@ -1175,6 +1179,13 @@ export async function recomputeMasteryLadderRecord(
     }
 
     await markOwnerAndVoidHasMasteryLadderRecords(ctx, input.userId, authorities.learningVoid)
+    await invalidateExistingAuditSlotOnFailClosedRecompute(ctx, {
+      userId: input.userId,
+      scopeKey,
+      epochRef: authorities.epoch.ref,
+      reasonCode: overflowReason,
+      now,
+    })
 
     return {
       status: 'recomputed',
@@ -1254,6 +1265,13 @@ export async function recomputeMasteryLadderRecord(
     }
 
     await markOwnerAndVoidHasMasteryLadderRecords(ctx, input.userId, authorities.learningVoid)
+    await invalidateExistingAuditSlotOnFailClosedRecompute(ctx, {
+      userId: input.userId,
+      scopeKey,
+      epochRef: authorities.epoch.ref,
+      reasonCode: failClosedReason,
+      now,
+    })
 
     return {
       status: 'recomputed',
@@ -1352,6 +1370,23 @@ export async function recomputeMasteryLadderRecord(
   }
 
   await markOwnerAndVoidHasMasteryLadderRecords(ctx, input.userId, authorities.learningVoid)
+
+  await syncMasteryLadderAuditSlotAfterRecompute(ctx, {
+    userId: input.userId,
+    scopeKey,
+    ladderRecordId: ladderRecord._id,
+    learningVoidId: input.learningVoidId,
+    blueprintRevisionId: input.blueprintRevisionId,
+    objectiveId: input.objectiveId,
+    objective: authorities.objective,
+    contractV2: replay.contractCheck.contract,
+    epochRef: authorities.epoch.ref,
+    evaluation,
+    replayEvents: replay.events,
+    invalidatedSubmissionIds: replay.invalidatedSubmissionIds,
+    invalidatedAttemptIds: replay.invalidatedAttemptIds,
+    now,
+  })
 
   return {
     status: 'recomputed',
