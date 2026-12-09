@@ -65,6 +65,18 @@ function mapOpportunityPopulation(opp: Doc<'learnAssessmentOpportunities'>): Lea
     : 'today'
 }
 
+function extractOpportunityCaseId(opp: Doc<'learnAssessmentOpportunities'>): string {
+  return opp.assessmentPins.kind === 'measurement'
+    ? String(opp.assessmentPins.itemPins.caseId)
+    : String(opp.assessmentPins.caseId)
+}
+
+function extractOpportunityFormId(opp: Doc<'learnAssessmentOpportunities'>): string | null {
+  return opp.assessmentPins.kind === 'measurement'
+    ? `${String(opp.assessmentPins.itemPins.familyId)}:${opp.assessmentPins.itemPins.formLabel}`
+    : null
+}
+
 function mapObservationSourceKind(
   link: Doc<'learnConceptObservationLinks'>,
   oppBySubmissionId: ReadonlyMap<string, Doc<'learnAssessmentOpportunities'>>,
@@ -145,42 +157,55 @@ export async function runOfflineShadowEvaluationInTx(
     ctx.db
       .query('learnConceptMappings')
       .withIndex('by_userId', q => q.eq('userId', userId))
-      .take(MAX_OWNER_MAPPINGS_SCAN),
+      .take(MAX_OWNER_MAPPINGS_SCAN + 1),
     ctx.db
       .query('learnAssessmentOpportunities')
       .withIndex('by_userId', q => q.eq('userId', userId))
-      .take(MAX_OWNER_OPPORTUNITIES_SCAN),
+      .take(MAX_OWNER_OPPORTUNITIES_SCAN + 1),
   ])
 
-  // Map approved exact objective mappings to `(conceptId, capabilityId)` targetKeys.
-  // Exclude any objective with ambiguous approved exact mappings OR any open disputed mapping.
-  const exactTargetByObjective = new Map<string, string>()
-  const ambiguousObjectives = new Set<string>()
-  const disputedObjectives = new Set<string>()
+  if (mappings.length > MAX_OWNER_MAPPINGS_SCAN) {
+    throw new LearnInputValidationError(
+      `Offline shadow evaluation exceeded bounded concept mappings cap (${MAX_OWNER_MAPPINGS_SCAN})`,
+    )
+  }
+  if (opportunities.length > MAX_OWNER_OPPORTUNITIES_SCAN) {
+    throw new LearnInputValidationError(
+      `Offline shadow evaluation exceeded bounded assessment opportunities cap (${MAX_OWNER_OPPORTUNITIES_SCAN})`,
+    )
+  }
+
+  // Group objective mappings by objectiveId so each delayed opportunity can be scoped strictly
+  // to its blueprintRevisionId (or unscoped mappings) and checked for disputes, ambiguity, and active concept.
+  const mappingsByObjective = new Map<string, Doc<'learnConceptMappings'>[]>()
   for (const mapping of mappings) {
     if (!mapping.objectiveId) continue
     const objKey = String(mapping.objectiveId)
-    if (mapping.state === 'disputed') {
-      disputedObjectives.add(objKey)
-      continue
-    }
-    if (mapping.state !== 'approved' || mapping.relation !== 'exact' || !mapping.capabilityId) {
-      continue
-    }
-    const targetKey = buildConceptTargetKey(mapping.conceptId, mapping.capabilityId)
-    const existing = exactTargetByObjective.get(objKey)
-    if (existing && existing !== targetKey) {
-      ambiguousObjectives.add(objKey)
-    }
-    else {
-      exactTargetByObjective.set(objKey, targetKey)
-    }
+    const list = mappingsByObjective.get(objKey) ?? []
+    list.push(mapping)
+    mappingsByObjective.set(objKey, list)
   }
-  for (const objKey of ambiguousObjectives) {
-    exactTargetByObjective.delete(objKey)
-  }
-  for (const objKey of disputedObjectives) {
-    exactTargetByObjective.delete(objKey)
+
+  const conceptActiveCache = new Map<string, boolean>()
+  const isActiveConceptCapability = async (mapping: Doc<'learnConceptMappings'>): Promise<boolean> => {
+    if (!mapping.capabilityId) return false
+    const cacheKey = `${String(mapping.conceptId)}:${String(mapping.capabilityId)}`
+    const cached = conceptActiveCache.get(cacheKey)
+    if (cached !== undefined) return cached
+    const [concept, capability] = await Promise.all([
+      ctx.db.get(mapping.conceptId),
+      ctx.db.get(mapping.capabilityId),
+    ])
+    const active = Boolean(
+      concept
+      && concept.userId === userId
+      && concept.status === 'active'
+      && capability
+      && capability.userId === userId
+      && capability.conceptId === concept._id,
+    )
+    conceptActiveCache.set(cacheKey, active)
+    return active
   }
 
   const oppBySubmissionId = new Map<string, Doc<'learnAssessmentOpportunities'>>()
@@ -190,38 +215,87 @@ export async function runOfflineShadowEvaluationInTx(
     }
   }
 
-  // Load bounded observation links per referenced targetKey.
-  const linksByTargetKey = new Map<string, Doc<'learnConceptObservationLinks'>[]>()
-  const uniqueTargetKeys = [...new Set(exactTargetByObjective.values())].slice(0, MAX_OWNER_MAPPINGS_SCAN)
-  for (const targetKey of uniqueTargetKeys) {
-    const links = await ctx.db
-      .query('learnConceptObservationLinks')
-      .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
-        q.eq('userId', userId)
-          .eq('targetKey', targetKey)
-          .eq('useKind', 'knowledge')
-          .eq('status', 'admitted')
-          .lte('acceptedAt', cutoffUtcMs),
-      )
-      .order('desc')
-      .take(MAX_OWNER_LINKS_PER_TARGET)
-    linksByTargetKey.set(targetKey, links)
-  }
-
-  const targets: OfflineEvalTargetInput[] = []
+  // Resolve exact, unambiguous, non-disputed, active-concept targetKey per eligible delayed opportunity.
+  const eligibleDelayedOpps: Array<{
+    opp: Doc<'learnAssessmentOpportunities'>
+    horizon: LearnOfflineEvalHorizon
+    forecastAtUtcMs: number
+    targetKey: string
+  }> = []
   for (const opp of opportunities) {
     if (opp.purpose.kind !== 'measurement_delayed') continue
     const horizon: LearnOfflineEvalHorizon = opp.purpose.horizonDays === 30 ? 'day_30' : 'day_7'
     const forecastAtUtcMs = opp.purpose.clock.openAt
     if (forecastAtUtcMs > cutoffUtcMs) continue
 
-    const targetKey = exactTargetByObjective.get(String(opp.objectiveId))
-    if (!targetKey) continue
+    const objMappings = mappingsByObjective.get(String(opp.objectiveId)) ?? []
+    const scopedMappings = objMappings.filter(
+      mapping => mapping.blueprintRevisionId === undefined || mapping.blueprintRevisionId === opp.blueprintRevisionId,
+    )
+    if (scopedMappings.some(mapping => mapping.state === 'disputed')) {
+      continue
+    }
+    const approvedExact = scopedMappings.filter(
+      mapping => mapping.state === 'approved' && mapping.relation === 'exact' && mapping.capabilityId !== undefined,
+    )
+    if (approvedExact.length !== 1) {
+      continue
+    }
+    const exactMapping = approvedExact[0]!
+    if (!(await isActiveConceptCapability(exactMapping))) {
+      continue
+    }
+    const targetKey = buildConceptTargetKey(exactMapping.conceptId, exactMapping.capabilityId!)
+    eligibleDelayedOpps.push({ opp, horizon, forecastAtUtcMs, targetKey })
+  }
 
+  // Load bounded observation links and open dispute state per referenced targetKey (fail closed on cap overflow).
+  const linksByTargetKey = new Map<string, Doc<'learnConceptObservationLinks'>[]>()
+  const openDisputeCountByTargetKey = new Map<string, number>()
+  const uniqueTargetKeys = [...new Set(eligibleDelayedOpps.map(item => item.targetKey))]
+  for (const targetKey of uniqueTargetKeys) {
+    const [links, projection, openDisputeEvents] = await Promise.all([
+      ctx.db
+        .query('learnConceptObservationLinks')
+        .withIndex('by_userId_and_targetKey_and_useKind_and_status_and_acceptedAt', q =>
+          q.eq('userId', userId)
+            .eq('targetKey', targetKey)
+            .eq('useKind', 'knowledge')
+            .eq('status', 'admitted')
+            .lte('acceptedAt', cutoffUtcMs),
+        )
+        .order('desc')
+        .take(MAX_OWNER_LINKS_PER_TARGET + 1),
+      ctx.db
+        .query('learnLearnerModelProjections')
+        .withIndex('by_userId_and_targetKey', q => q.eq('userId', userId).eq('targetKey', targetKey))
+        .first(),
+      ctx.db
+        .query('learnLearnerModelEvents')
+        .withIndex('by_userId_and_disputeStatus_and_targetKey', q =>
+          q.eq('userId', userId).eq('disputeStatus', 'open').eq('targetKey', targetKey),
+        )
+        .take(1),
+    ])
+    if (links.length > MAX_OWNER_LINKS_PER_TARGET) {
+      throw new LearnInputValidationError(
+        `Offline shadow evaluation exceeded bounded observation links cap (${MAX_OWNER_LINKS_PER_TARGET})`,
+      )
+    }
+    linksByTargetKey.set(targetKey, links)
+    openDisputeCountByTargetKey.set(
+      targetKey,
+      Math.max(projection?.openDisputeCount ?? 0, openDisputeEvents.length),
+    )
+  }
+
+  const targets: OfflineEvalTargetInput[] = []
+  for (const { opp, horizon, forecastAtUtcMs, targetKey } of eligibleDelayedOpps) {
     const rawLinks = linksByTargetKey.get(targetKey) ?? []
     const observations: OfflineEvalObservationInput[] = []
     for (const link of rawLinks) {
       if (typeof link.passed !== 'boolean') continue
+      const obsOpp = oppBySubmissionId.get(String(link.submissionId))
       observations.push({
         observationId: String(link._id),
         submissionId: String(link.submissionId),
@@ -235,6 +309,7 @@ export async function runOfflineShadowEvaluationInTx(
         availableAtUtcMs: link.availableAt,
         knowledgeResetEpoch: link.knowledgeResetEpoch,
         sourceKind: mapObservationSourceKind(link, oppBySubmissionId),
+        formId: obsOpp ? extractOpportunityFormId(obsOpp) : null,
       })
     }
 
@@ -245,6 +320,7 @@ export async function runOfflineShadowEvaluationInTx(
     let outcomeCaseNovel = false
     let outcomeUnassisted = false
     let outcomeT0Backed = false
+    let pasteOrFocusFlagged = false
 
     if (opp.phase === 'scored_pass' || opp.phase === 'scored_fail') {
       const response = opp.submissionId ? await ctx.db.get(opp.submissionId) : null
@@ -260,6 +336,8 @@ export async function runOfflineShadowEvaluationInTx(
           outcomeCaseNovel = response.assistanceSnapshot.priorExposure === 'prospectively_unexposed'
           outcomeUnassisted = response.assistanceSnapshot.state === 'unassisted'
           outcomeT0Backed = response.currentEligibility === 'eligible' && response.validitySnapshot.status === 'valid'
+          pasteOrFocusFlagged = response.assistanceSnapshot.pasteObserved === true
+            || response.assistanceSnapshot.focusLossObserved === true
           outcomeStatus = 'observed'
           outcomePassed = opp.phase === 'scored_pass'
         }
@@ -288,6 +366,7 @@ export async function runOfflineShadowEvaluationInTx(
       outcomeStatus = 'ineligible'
     }
 
+    const formId = extractOpportunityFormId(opp)
     targets.push({
       targetId: String(opp._id),
       learnerKey: userId,
@@ -297,6 +376,11 @@ export async function runOfflineShadowEvaluationInTx(
       forecastAtUtcMs,
       activeKnowledgeResetEpoch: state?.knowledgeResetEpoch ?? 0,
       targetSubmissionId: opp.submissionId ? String(opp.submissionId) : null,
+      targetCaseId: extractOpportunityCaseId(opp),
+      targetFormId: formId,
+      formId,
+      startingLevel: opp.depth,
+      pasteOrFocusFlagged,
       outcomeStatus,
       outcomePassed,
       outcomeAuthorized,
@@ -307,6 +391,7 @@ export async function runOfflineShadowEvaluationInTx(
       observations,
       authorityFenceActive: state ? isAuthorityFenceActive(state) : false,
       personalizationEnabled: state?.enabled ?? true,
+      openDisputeCount: openDisputeCountByTargetKey.get(targetKey) ?? 0,
     })
   }
 

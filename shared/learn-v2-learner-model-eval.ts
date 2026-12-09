@@ -78,6 +78,7 @@ export type OfflineEvalTargetInput = Readonly<{
   forecastAtUtcMs: number
   activeKnowledgeResetEpoch: number
   targetSubmissionId?: string | null
+  targetCaseId?: string | null
   targetFormId?: string | null
   startingLevel?: string | null
   formId?: string | null
@@ -498,10 +499,11 @@ function filterAllowedHistoryObservations(
   target: OfflineEvalTargetInput,
 ): readonly OfflineEvalObservationInput[] {
   return target.observations.filter((obs) => {
-    // Strictly exclude the target's own result/form and anything unavailable at forecastAtUtcMs.
-    if (obs.availableAtUtcMs > target.forecastAtUtcMs) return false
-    if (obs.acceptedAtUtcMs > target.forecastAtUtcMs) return false
+    // Strictly exclude the target's own result/case/form and anything not strictly prior to forecastAtUtcMs.
+    if (obs.availableAtUtcMs >= target.forecastAtUtcMs) return false
+    if (obs.acceptedAtUtcMs >= target.forecastAtUtcMs) return false
     if (target.targetSubmissionId && obs.submissionId === target.targetSubmissionId) return false
+    if (target.targetCaseId && obs.caseId && obs.caseId === target.targetCaseId) return false
     const excludedFormId = target.targetFormId ?? target.formId
     if (excludedFormId && obs.formId && obs.formId === excludedFormId) return false
     return true
@@ -551,11 +553,19 @@ function forecastFromDelayedPassRateBaseline(
 
   // Plain running per-capability delayed pass rate across earlier available delayed outcomes,
   // deduplicated by submissionId so multi-component retries don't double count.
+  // Any disputed delayed observation in the active epoch fails closed to unavailable.
   const delayedBySubmission = new Map<string, { passed: boolean, acceptedAtUtcMs: number }>()
   for (const obs of allowedHistory) {
     if (obs.sourceKind !== 'measurement_delayed') continue
-    if (obs.status !== 'admitted') continue
     if (obs.knowledgeResetEpoch !== target.activeKnowledgeResetEpoch) continue
+    if (obs.status === 'disputed') {
+      return {
+        prediction: LEARN_OFFLINE_EVAL_LIMITS.neutralPriorPrediction,
+        abstained: true,
+        uncertainty: 'unavailable',
+      }
+    }
+    if (obs.status !== 'admitted') continue
     const existing = delayedBySubmission.get(obs.submissionId)
     if (!existing) {
       delayedBySubmission.set(obs.submissionId, { passed: obs.passed, acceptedAtUtcMs: obs.acceptedAtUtcMs })
@@ -590,12 +600,17 @@ function forecastTargetAllEstimators(
   const allowedHistory = filterAllowedHistoryObservations(target)
   const coldOnly = allowedHistory.filter(obs => obs.sourceKind === 'measurement_cold')
   const delayedOnly = allowedHistory.filter(obs => obs.sourceKind === 'measurement_delayed')
+  const clampedHistoricalLatest = target.historicalLatestEligibleAcceptedAtUtcMs !== undefined
+    && target.historicalLatestEligibleAcceptedAtUtcMs !== null
+    && target.historicalLatestEligibleAcceptedAtUtcMs < target.forecastAtUtcMs
+    ? target.historicalLatestEligibleAcceptedAtUtcMs
+    : null
 
   const exactTeaching = forecastFromKnowledgeEstimate(
     target,
     'live_teaching',
     allowedHistory,
-    target.historicalLatestEligibleAcceptedAtUtcMs ?? null,
+    clampedHistoricalLatest,
   )
   const delayedPassRate = forecastFromDelayedPassRateBaseline(target, allowedHistory)
   const neutralPrior: TargetForecast = {
@@ -619,7 +634,7 @@ function forecastTargetAllEstimators(
     target,
     'offline_eval',
     allowedHistory,
-    target.historicalLatestEligibleAcceptedAtUtcMs ?? null,
+    clampedHistoricalLatest,
   )
 
   return {
@@ -877,11 +892,11 @@ function evaluateStratum(
       list.push(row)
       byStartingLevel.set(key, list)
     }
-    if (row.target.formId && row.target.formId.trim().length > 0) {
-      const key = row.target.formId.trim()
-      const list = byFormId.get(key) ?? []
+    const splitFormId = (row.target.formId ?? row.target.targetFormId)?.trim()
+    if (splitFormId && splitFormId.length > 0) {
+      const list = byFormId.get(splitFormId) ?? []
       list.push(row)
-      byFormId.set(key, list)
+      byFormId.set(splitFormId, list)
     }
   }
 

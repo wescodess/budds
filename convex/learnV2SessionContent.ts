@@ -4484,7 +4484,7 @@ async function commitPhaseDV2SessionContentAtomically(
         initialCtx.serialized.brief.modelContext?.preferences.exampleInterests ?? [],
         {
           allowedReferenceTexts,
-          excludeKeysFromInterestTextCheck: ["evidence"],
+          excludeKeysFromInterestTextCheck: ["excerpt"],
         },
       );
     } catch {

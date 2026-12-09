@@ -2296,4 +2296,166 @@ describe('Phase E11: Learner Brief Model Context (`learn-v2.learner-brief-model-
     expect(afterRetry.newJob.briefSnapshotId).toBe(frozenOverflow.briefSnapshotId)
     expect(afterRetry.priorJob._id).toBe(priorJobId)
   })
+
+  test('[Stage B P2-1, P2-2 & P3-2] keeps brief/briefDigest consistent on dispatch 48 KiB shed, checks LLM claims inside evidence, and detects deleted modelState with non-initial epochs', async () => {
+    // 1. P2-2: With `excludeKeysFromInterestTextCheck: ['excerpt']`, authorized T0 excerpt text stays exempted
+    //    while an LLM-generated `claim` inside `evidence[]` injecting an untrusted non-source interest FAILS CLOSED!
+    const allowedReferenceTexts = [
+      'In fine art perspective, orthogonal projection isolates each part from the start.',
+    ]
+    expect(() =>
+      assertNoModelContextOrInterestsInRestrictedPayload(
+        'assessment_scoring',
+        {
+          rubric: { criteria: [{ key: 'dot-product', description: 'Explain each part from the start.', weightPercent: 100 }] },
+          challenge: 'Start by computing the orthogonal part.',
+          evidence: [{
+            alias: 'S1',
+            claim: 'Orthogonal projection isolates the parallel component.',
+            excerpt: 'In fine art perspective, orthogonal projection isolates each part from the start.',
+          }],
+          learnerResponse: 'x',
+        },
+        ['art', 'Quantum Origami'],
+        { allowedReferenceTexts, excludeKeysFromInterestTextCheck: ['excerpt'] },
+      ),
+    ).not.toThrow()
+
+    expect(() =>
+      assertNoModelContextOrInterestsInRestrictedPayload(
+        'assessment_scoring',
+        {
+          rubric: { criteria: [{ key: 'dot-product', description: 'Explain each part.', weightPercent: 100 }] },
+          challenge: 'Compute the projection.',
+          evidence: [{
+            alias: 'S1',
+            claim: 'Quantum Origami folds illustrate the projection vector.',
+            excerpt: 'In fine art perspective, orthogonal projection isolates each part from the start.',
+          }],
+          learnerResponse: 'x',
+        },
+        ['art', 'Quantum Origami'],
+        { allowedReferenceTexts, excludeKeysFromInterestTextCheck: ['excerpt'] },
+      ),
+    ).toThrow(/forbidden/u)
+
+    // 2. P2-1: When a Brief is frozen WITH `modelContext` and dispatch-time `maxRequestBytes` forces
+    //    `buildLearnGenerationProviderPayload` to shed `modelContext`, `reconstructFrozenLearnerBriefPayloadForOwner`
+    //    returns a `briefDigest` that matches `canonicalLearnerBriefDigest(result.brief)`!
+    const t = convexTest(schema, modules)
+    const env = await t.run(ctx => seedPhaseEBriefEnvironment(ctx, { withReadyProjection: true, withSupportSignals: true }))
+
+    testFlags.learnerModel = true
+    testFlags.conceptIdentity = true
+    testFlags.learnerBriefModelContext = true
+    testFlags.phaseDAdmission = true
+    testFlags.phaseEAdmission = true
+
+    // Clear stored excerpt BEFORE freezing so the folder-backed source resolves via transientFolderExcerpts at dispatch!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(env.sourceExcerptId, { excerpt: undefined })
+    })
+
+    const baseArgs = {
+      learningVoidId: env.learningVoidId,
+      blueprintRevisionId: env.blueprintRevisionId,
+      studyPlanRevisionId: env.studyPlanRevisionId,
+      studySessionId: env.studySessionId,
+      purpose: 'continuing_lesson' as const,
+      followUpReason: 'continuation' as const,
+      asOfUtcMs: NOW,
+      generatorVersion: 'learn-v2.session-content-generator.v2',
+      schemaVersion: 'learn-v2.session-generator-schema.v2',
+      promptVersion: 'learn-v2.session-generator-prompt.v2',
+      verifierVersion: 'learn-v2.prose-coverage.v1',
+      providerModel: 'openai/gpt-4.1-mini',
+      teachingEpochPin: env.epochRef,
+      now: NOW,
+    }
+    const frozenWithModel = await t.run(ctx => freezeAssembledLearnerBriefForOwner(ctx, env.userId, baseArgs))
+    expect(frozenWithModel.status).toBe('frozen')
+    if (frozenWithModel.status !== 'frozen') return
+    expect(frozenWithModel.built.brief.modelContext).toBeDefined()
+
+    const alias = Object.values(frozenWithModel.built.sourceAliases)[0]!
+    const shortTransientExcerpt = 'Projection formula rule.'
+    const baselineRec = await t.run(ctx =>
+      reconstructFrozenLearnerBriefPayloadForOwner(ctx, env.userId, {
+        briefSnapshotId: frozenWithModel.briefSnapshotId,
+        generatorVersion: baseArgs.generatorVersion,
+        schemaVersion: baseArgs.schemaVersion,
+        promptVersion: baseArgs.promptVersion,
+        verifierVersion: baseArgs.verifierVersion,
+        providerModel: baseArgs.providerModel,
+        transientFolderExcerpts: {
+          primary: new Map([[alias, shortTransientExcerpt]]),
+        },
+        nowUtcMs: NOW + 1000,
+      }),
+    )
+    expect(baselineRec.status).toBe('ready')
+    if (baselineRec.status !== 'ready') return
+    expect(baselineRec.brief.modelContext).toBeDefined()
+
+    // Supply a larger transient folder excerpt at dispatch so the complete serialized request
+    // exceeds `transientTightCap` -> triggers `omitBriefModelContextForOverflow` at dispatch!
+    const snapshotBeforeDispatch = (await t.run(ctx => ctx.db.get(frozenWithModel.briefSnapshotId)))!
+    const largeTransientExcerpt = 'Projection formula rule: '.padEnd(900, 'x')
+    const transientTightCap = baselineRec.requestBytes + 500
+    const shedAtDispatch = await t.run(ctx =>
+      reconstructFrozenLearnerBriefPayloadForOwner(ctx, env.userId, {
+        briefSnapshotId: frozenWithModel.briefSnapshotId,
+        generatorVersion: baseArgs.generatorVersion,
+        schemaVersion: baseArgs.schemaVersion,
+        promptVersion: baseArgs.promptVersion,
+        verifierVersion: baseArgs.verifierVersion,
+        providerModel: baseArgs.providerModel,
+        transientFolderExcerpts: {
+          primary: new Map([[alias, largeTransientExcerpt]]),
+        },
+        maxRequestBytes: transientTightCap,
+        nowUtcMs: NOW + 1000,
+      }),
+    )
+    expect(shedAtDispatch.status).toBe('ready')
+    if (shedAtDispatch.status !== 'ready') return
+    expect(shedAtDispatch.brief.modelContext).toBeUndefined()
+    expect(shedAtDispatch.brief.omissions).toContainEqual({ field: 'model_context', reason: 'byte_budget_overflow' })
+    // Self-consistency invariant: `briefDigest` MUST equal `canonicalLearnerBriefDigest(brief)` (NOT pre-shed `snapshot.briefDigest`)!
+    expect(shedAtDispatch.briefDigest).toBe(canonicalLearnerBriefDigest(shedAtDispatch.brief))
+    expect(shedAtDispatch.briefDigest).not.toBe(snapshotBeforeDispatch.briefDigest)
+
+    // 3. P3-2: Deleted `learnLearnerModelState` row when `modelContextPins` pinned `useEpoch > 1` or `knowledgeResetEpoch > 0`
+    //    (even with `invalidationEpoch === 0`) MUST mark snapshot stale with `model_context_invalidated`!
+    await t.run(async (ctx) => {
+      const state = (await ctx.db.query('learnLearnerModelState').withIndex('by_userId', q => q.eq('userId', env.userId)).first())!
+      await ctx.db.delete(state._id)
+      await ctx.db.patch(frozenWithModel.briefSnapshotId, {
+        modelContextPins: {
+          ...snapshotBeforeDispatch.modelContextPins!,
+          invalidationEpoch: 0,
+          useEpoch: 2,
+          knowledgeResetEpoch: 1,
+        },
+      })
+    })
+    const staleAfterStateDelete = await t.run(async (ctx) => {
+      const wm = await computeScopedHistoryWatermarkForOwner(ctx, env.userId, {
+        learningVoidId: env.learningVoidId,
+        blueprintRevisionId: env.blueprintRevisionId,
+        studyPlanRevisionId: env.studyPlanRevisionId,
+        studySessionId: env.studySessionId,
+        primaryObjectiveId: env.primaryObjectiveId,
+      })
+      return await assertLearnerBriefCurrent(ctx, env.userId, frozenWithModel.briefSnapshotId, {
+        catalogRevision: wm.catalogRevision,
+        historyCoverageWatermark: wm.historyCoverageWatermark,
+        nowUtcMs: NOW + 1000,
+      })
+    })
+    expect(staleAfterStateDelete.status).toBe('stale')
+    if (staleAfterStateDelete.status === 'stale') {
+      expect(staleAfterStateDelete.reasonCodes).toContain('model_context_invalidated')
+    }
+  })
 })

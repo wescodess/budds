@@ -1795,7 +1795,12 @@ export async function assertLearnerBriefCurrent(
           invalidationEpochChanged = true
         }
       }
-      else if (snapshot.modelContextPins.invalidationEpoch > 0) {
+      else if (
+        snapshot.modelContextPins.invalidationEpoch > 0
+        || snapshot.modelContextPins.useEpoch > 1
+        || snapshot.modelContextPins.knowledgeResetEpoch > 0
+        || snapshot.modelContextPins.supportResetEpoch > 0
+      ) {
         invalidationEpochChanged = true
       }
 
@@ -5333,7 +5338,7 @@ export async function reconstructFrozenLearnerBriefPayloadForOwner(
   return {
     status: 'ready',
     brief: payloadDecision.payload.brief,
-    briefDigest: reconstructedDigest,
+    briefDigest: canonicalLearnerBriefDigest(payloadDecision.payload.brief),
     payload: payloadDecision.payload,
     envelope: buildLearnGenerationPromptEnvelope(payloadDecision.payload),
     requestBytes: payloadDecision.requestBytes,
