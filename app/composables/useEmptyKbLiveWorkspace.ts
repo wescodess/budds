@@ -324,13 +324,11 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     workspace: LiveFolderlessWorkspaceProjection,
     opts: {
       hydrateStage?: boolean
-      allowOlderRevision?: boolean
       forceReflection?: boolean
     } = {},
   ) {
     if (
-      !opts.allowOlderRevision
-      && lastAppliedVoidId.value === workspace.voidId
+      lastAppliedVoidId.value === workspace.voidId
       && workspace.revision < lastAppliedRevision.value
     ) {
       return
@@ -475,6 +473,9 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       intentSaveInFlight = false
       clearLaneTimers()
       resetEmptyWorkspaceState({ emitHydration: shouldEmitHydration })
+      if (!shouldEmitHydration) {
+        options.onWorkspaceHydrated?.({ resetActionEpoch: true })
+      }
       await clearVoidIdFromRoute()
     },
     { immediate: true },
@@ -503,6 +504,9 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
         intentSaveInFlight = false
         clearLaneTimers()
         resetEmptyWorkspaceState({ emitHydration: shouldEmitHydration })
+        if (!shouldEmitHydration) {
+          options.onWorkspaceHydrated?.({ resetActionEpoch: true })
+        }
         await clearVoidIdFromRoute()
         return
       }
@@ -773,9 +777,10 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     if (
       latestWorkspace
       && latestWorkspace.voidId === folderlessVoidId.value
+      && latestWorkspace.revision >= Math.max(lastAppliedRevision.value, voidRevision.value)
       && isTerminalWorkspaceStage(latestWorkspace.stage)
     ) {
-      applyAuthoritativeWorkspace(latestWorkspace, { hydrateStage: true, allowOlderRevision: true })
+      applyAuthoritativeWorkspace(latestWorkspace, { hydrateStage: true })
       return
     }
     const nextRunToken = ++discoveryEpoch

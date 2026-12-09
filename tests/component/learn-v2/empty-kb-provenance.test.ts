@@ -2991,4 +2991,327 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     expect(wrapper.get('[data-testid="empty-kb-upload-status"]').text()).toContain('Uploaded macro-b.md to Void B Macroeconomics')
     wrapper.unmount()
   })
+
+  it('keeps actionEpoch synchronized when workspaceQuery.error or workspace:null resets an unhydrated cold-start submit', async () => {
+    const makeFreshWorkspace = (voidId: string, title: string, focus: string) => ({
+      voidId,
+      revision: 1,
+      intentRevision: 1,
+      lastDiscoveryIntentRevision: null,
+      stage: 'empty',
+      status: 'active',
+      intent: { title, familiarity: 'Heard the terms', focus },
+      exploratoryReflection: '',
+      reflectionUpdatedAt: null,
+      sources: [],
+      provenance: {
+        policyVersion: 'learn-v2.phase-g-provenance.v1',
+        acceptedT0Count: 0,
+        candidateT1Count: 0,
+        authoritativeT0SourceIds: [],
+        authoritativeT0PublicSourceIds: [],
+        hasEntailmentVerifiedT0Block: false,
+        masteryMeasurementAllowed: false,
+        canAwardMastery: false,
+        t2Label: 'not source-checked',
+      },
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_001_000,
+    })
+
+    // Probe 1A: malformed ?folderlessVoidId= triggers workspaceQuery.error while submit is pending
+    let emitQueryError!: (cause: unknown) => void
+    const onUpdateSpy = vi.fn((
+      _query: unknown,
+      _args: unknown,
+      _onSuccess: (value: unknown) => void,
+      onError?: (cause: unknown) => void,
+    ) => {
+      emitQueryError = (cause: unknown) => onError?.(cause)
+      return vi.fn()
+    })
+
+    createRoute.query.folderlessVoidId = 'bad_cold_start_id'
+    const wrapperError = await mountSuspended(EmptyKbCreateEntry, {
+      global: {
+        provide: {
+          [CONVEX_INJECTION_KEY as symbol]: {
+            onUpdate: onUpdateSpy,
+          },
+        },
+      },
+    })
+    vi.spyOn(wrapperError.vm.$router, 'replace').mockImplementation(async (target) => {
+      if (target && typeof target === 'object' && 'query' in target && target.query) {
+        createRoute.query = { ...(target.query as Record<string, string | undefined>) }
+      }
+    })
+
+    let rejectPendingUpdateA!: (err: Error) => void
+    convexHandlers['learnPhaseGEmptyKb:updateFolderlessVoidIntent']!.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => {
+        rejectPendingUpdateA = reject
+      }),
+    )
+
+    await wrapperError.get('[data-testid="empty-kb-topic-input"]').setValue('Photosynthesis pathways')
+    await wrapperError.get('[data-testid="empty-kb-focus-input"]').setValue('Calvin cycle')
+    await wrapperError.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+    await nextTick()
+
+    // While submit mutation is still in flight, workspaceQuery.error resets the dead cold-start ID
+    emitQueryError(new Error('Unable to decode ID "bad_cold_start_id" from table "phaseGFolderlessVoids"'))
+    await flushPromises()
+    await nextTick()
+
+    expect(createRoute.query.folderlessVoidId).toBeUndefined()
+    expect(wrapperError.find('[data-testid="empty-kb-stage-empty"]').exists()).toBe(true)
+    expect((wrapperError.get('[data-testid="empty-kb-topic-input"]').element as HTMLInputElement).value).toBe('Photosynthesis pathways')
+    expect((wrapperError.get('[data-testid="empty-kb-focus-input"]').element as HTMLInputElement).value).toBe('Calvin cycle')
+    expect(wrapperError.get('[data-testid="empty-kb-start-discovery-btn"]').attributes('disabled')).toBeUndefined()
+
+    // Now the stale in-flight mutation rejects -> MUST NOT strand stage='discovery' with 0 discovery calls!
+    rejectPendingUpdateA(new Error('ArgumentValidationError: Invalid folderlessVoidId'))
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapperError.find('[data-testid="empty-kb-stage-empty"]').exists()).toBe(true)
+    expect(wrapperError.find('[data-testid="empty-kb-stage-discovery"]').exists()).toBe(false)
+    expect(wrapperError.find('[data-testid="empty-kb-action-error"]').exists()).toBe(false)
+    expect(convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']).not.toHaveBeenCalled()
+    expect(convexHandlers['learnPhaseGDiscoveryAction:discoverSources']).not.toHaveBeenCalled()
+
+    // Learner can immediately resubmit their preserved draft to create a clean Void
+    convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']!.mockResolvedValueOnce({
+      enabled: true,
+      voidId: 'void_fresh_probe_1a',
+      created: true,
+      revision: 1,
+      workspace: makeFreshWorkspace('void_fresh_probe_1a', 'Photosynthesis pathways', 'Calvin cycle'),
+    })
+    convexHandlers['learnPhaseGDiscoveryAction:discoverSources']!.mockResolvedValueOnce({
+      ok: true,
+      enabled: true,
+      policyVersion: 'learn-v2.phase-g-waterfall.v1',
+      coverageMet: false,
+      coverageThreshold: 1,
+      verifiedCoverageCount: 0,
+      candidates: [],
+      allowLabelledT2Teaching: true,
+      t2FallbackNotice: null,
+    })
+
+    await wrapperError.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+    await flushPromises()
+    await nextTick()
+
+    expect(convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']).toHaveBeenCalledTimes(1)
+    expect(convexHandlers['learnPhaseGDiscoveryAction:discoverSources']).toHaveBeenCalledTimes(1)
+    expect(createRoute.query.folderlessVoidId).toBe('void_fresh_probe_1a')
+    expect(wrapperError.find('[data-testid="empty-kb-stage-not-measurable"]').exists()).toBe(true)
+    wrapperError.unmount()
+
+    // Probe 1B: deleted ?folderlessVoidId= returns { enabled: true, workspace: null } while submit is pending
+    workspaceQueryData.value = null
+    createRoute.query.folderlessVoidId = 'void_deleted_cold_start'
+    const wrapperNull = await mountSuspended(EmptyKbCreateEntry)
+    vi.spyOn(wrapperNull.vm.$router, 'replace').mockImplementation(async (target) => {
+      if (target && typeof target === 'object' && 'query' in target && target.query) {
+        createRoute.query = { ...(target.query as Record<string, string | undefined>) }
+      }
+    })
+
+    let rejectPendingUpdateB!: (err: Error) => void
+    convexHandlers['learnPhaseGEmptyKb:updateFolderlessVoidIntent']!.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => {
+        rejectPendingUpdateB = reject
+      }),
+    )
+
+    await wrapperNull.get('[data-testid="empty-kb-topic-input"]').setValue('Thermodynamics entropy')
+    await wrapperNull.get('[data-testid="empty-kb-start-discovery-btn"]').trigger('submit')
+    await nextTick()
+
+    workspaceQueryData.value = { enabled: true, workspace: null }
+    await flushPromises()
+    await nextTick()
+
+    expect(createRoute.query.folderlessVoidId).toBeUndefined()
+    expect(wrapperNull.find('[data-testid="empty-kb-stage-empty"]').exists()).toBe(true)
+    expect((wrapperNull.get('[data-testid="empty-kb-topic-input"]').element as HTMLInputElement).value).toBe('Thermodynamics entropy')
+    expect(wrapperNull.get('[data-testid="empty-kb-start-discovery-btn"]').attributes('disabled')).toBeUndefined()
+
+    rejectPendingUpdateB(new Error('Folderless Void not found'))
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapperNull.find('[data-testid="empty-kb-stage-empty"]').exists()).toBe(true)
+    expect(wrapperNull.find('[data-testid="empty-kb-stage-discovery"]').exists()).toBe(false)
+    expect(wrapperNull.find('[data-testid="empty-kb-action-error"]').exists()).toBe(false)
+    expect(convexHandlers['learnPhaseGEmptyKb:createOrResumeFolderlessVoid']).toHaveBeenCalledTimes(1)
+    expect(convexHandlers['learnPhaseGDiscoveryAction:discoverSources']).toHaveBeenCalledTimes(1)
+    wrapperNull.unmount()
+  })
+
+  it('prevents reconcileInterruptedDiscovery from regressing voidRevision or resurrecting A13-purged sources from stale cached workspaceQuery.data', async () => {
+    const staleSourceId = 'cand:dddd000011112222'
+    const freshSourceId = 'cand:eeee000033334444'
+    const staleRev2Source = {
+      id: 'fsrc_stale_rev2',
+      publicSourceId: staleSourceId,
+      tier: 'T1',
+      originalTier: 'T1',
+      canUndo: false,
+      title: 'OpenStax Stale Rev2 Source',
+      displayHost: 'openstax.org',
+      publicLocator: 'https://openstax.org/stale-rev2',
+      attribution: 'OpenStax',
+      rightsStatus: 'permitted',
+      verifiedContentType: 'text/html',
+      verifiedExcerpt: 'Old topic excerpt purged by A13 focus edit.',
+      hasEntailmentVerifiedT0Block: false,
+      promotedAt: null,
+      intentRevision: 1,
+      revision: 1,
+    }
+
+    const makeWorkspace = (
+      revision: number,
+      intentRevision: number,
+      stage: 'empty' | 'lesson',
+      focus: string,
+      sources: unknown[] = [],
+    ) => ({
+      voidId: 'void_a13_probe2',
+      revision,
+      intentRevision,
+      lastDiscoveryIntentRevision: stage === 'lesson' ? intentRevision : null,
+      stage,
+      status: 'active',
+      intent: { title: 'Electromagnetism', familiarity: 'Heard the terms', focus },
+      exploratoryReflection: '',
+      reflectionUpdatedAt: null,
+      sources,
+      provenance: {
+        policyVersion: 'learn-v2.phase-g-provenance.v1',
+        acceptedT0Count: 0,
+        candidateT1Count: sources.length,
+        authoritativeT0SourceIds: [],
+        authoritativeT0PublicSourceIds: [],
+        hasEntailmentVerifiedT0Block: false,
+        masteryMeasurementAllowed: false,
+        canAwardMastery: false,
+        t2Label: 'not source-checked',
+      },
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_002_000,
+    })
+
+    // Start hydrated on rev-2 lesson with T1 source cached in workspaceQuery.data
+    createRoute.query.folderlessVoidId = 'void_a13_probe2'
+    workspaceQueryData.value = {
+      enabled: true,
+      workspace: makeWorkspace(2, 1, 'lesson', 'Gauss law', [staleRev2Source]),
+    }
+
+    const wrapper = await mountSuspended(EmptyKbCreateEntry)
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="empty-kb-stage-lesson"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('OpenStax Stale Rev2 Source')
+
+    // Step 1: A13 focus edit succeeds -> server advances to rev 3 (stage='empty', sources: [])
+    // while workspaceQuery.data still holds stale cached rev 2 (stage='lesson', [staleRev2Source])!
+    convexHandlers['learnPhaseGEmptyKb:updateFolderlessVoidIntent']!.mockResolvedValueOnce({
+      enabled: true,
+      voidId: 'void_a13_probe2',
+      revision: 3,
+      intentRevision: 2,
+      workspace: makeWorkspace(3, 2, 'empty', 'Maxwell displacement current', []),
+    })
+    let resolveRelaunchedRev3!: (value: unknown) => void
+    convexHandlers['learnPhaseGDiscoveryAction:discoverSources']!
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveRelaunchedRev3 = resolve
+      }))
+
+    await wrapper.get('[data-testid="void-intent-edit-btn"]').trigger('click')
+    await wrapper.get('[data-testid="void-intent-focus-input"]').setValue('Maxwell displacement current')
+    await wrapper.get('[data-testid="void-intent-editor"]').trigger('submit')
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="empty-kb-stage-discovery"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('OpenStax Stale Rev2 Source')
+    expect(convexHandlers['learnPhaseGDiscoveryAction:discoverSources']).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: 'void_a13_probe2',
+          expectedVoidRevision: 3,
+        },
+      }),
+    )
+
+    // Step 2: Subsequent edit during rev-3 discovery FAILS while workspaceQuery.data STILL holds cached rev-2 lesson
+    convexHandlers['learnPhaseGEmptyKb:updateFolderlessVoidIntent']!.mockRejectedValueOnce(
+      new Error('Validation error: transient failure'),
+    )
+    await wrapper.get('[data-testid="void-intent-edit-btn"]').trigger('click')
+    await wrapper.get('[data-testid="void-intent-focus-input"]').setValue('Failing focus edit')
+    await wrapper.get('[data-testid="void-intent-editor"]').trigger('submit')
+    await flushPromises()
+    await nextTick()
+
+    // Must NOT regress voidRevision 3 -> 2, revert intent, or resurrect stale rev-2 source!
+    expect(wrapper.find('[data-testid="empty-kb-stage-discovery"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="empty-kb-stage-lesson"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('OpenStax Stale Rev2 Source')
+    expect(wrapper.text()).not.toContain('Gauss law')
+    expect(wrapper.get('[data-testid="empty-kb-action-error"]').text()).toBe('Could not save your Void intent.')
+    expect(convexHandlers['learnPhaseGDiscoveryAction:discoverSources']).toHaveBeenCalledTimes(2)
+    expect(convexHandlers['learnPhaseGDiscoveryAction:discoverSources']).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: 'void_a13_probe2',
+          expectedVoidRevision: 3,
+        },
+      }),
+    )
+
+    // Relaunched rev-3 discovery settles cleanly into lesson with fresh rev-3 source and rev-3 intent intact
+    resolveRelaunchedRev3({
+      ok: true,
+      enabled: true,
+      policyVersion: 'learn-v2.phase-g-waterfall.v1',
+      coverageMet: true,
+      coverageThreshold: 1,
+      verifiedCoverageCount: 1,
+      candidates: [
+        {
+          id: freshSourceId,
+          title: 'OpenStax Fresh Rev3 Source',
+          url: 'https://openstax.org/fresh-rev3',
+          snippet: 'Displacement current completes Ampere-Maxwell law.',
+          provenanceTier: 'T1',
+          rightsStatus: 'permitted',
+          attribution: 'OpenStax',
+        },
+      ],
+      allowLabelledT2Teaching: true,
+      t2FallbackNotice: null,
+    })
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="empty-kb-stage-lesson"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('Maxwell displacement current')
+    expect(wrapper.text()).not.toContain('Gauss law')
+    expect(wrapper.text()).toContain('OpenStax Fresh Rev3 Source')
+    expect(wrapper.text()).not.toContain('OpenStax Stale Rev2 Source')
+    wrapper.unmount()
+  })
 })
