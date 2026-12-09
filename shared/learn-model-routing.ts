@@ -214,15 +214,69 @@ export const LEARN_MODEL_OBSERVED_ALIASES: Readonly<Record<string, readonly stri
   'deepseek/deepseek-v3.2': Object.freeze(['deepseek/deepseek-v3-2']),
   'deepseek/deepseek-chat-v3-0324': Object.freeze(['deepseek/deepseek-v3-0324']),
   'qwen/qwen3-235b-a22b-2507': Object.freeze(['qwen/qwen3-235b-a22b-instruct-2507']),
-  'mistralai/mistral-large-latest': Object.freeze([
-    'mistralai/mistral-large',
-    'mistralai/mistral-large-2411',
-    'mistralai/mistral-large-2512',
-  ]),
 })
 
 const STRICT_OBSERVED_MODEL_ASCII_RE = /^[\x20-\x7e]{1,200}$/
-const STRICT_DATE_SNAPSHOT_SUFFIX_RE = /^(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{2})$/
+const SNAPSHOT_YYYY_MM_DD_RE = /^(\d{4})-(\d{2})-(\d{2})$/
+const SNAPSHOT_YYYYMMDD_RE = /^(\d{4})(\d{2})(\d{2})$/
+const SNAPSHOT_YYYY_MM_RE = /^(\d{4})-(\d{2})$/
+const SNAPSHOT_YYMM_RE = /^(\d{2})(\d{2})$/
+const SNAPSHOT_MM_DD_RE = /^(\d{2})-(\d{2})$/
+const MIN_SNAPSHOT_YEAR = 2020
+const MAX_SNAPSHOT_YEAR = 2099
+
+function isValidCalendarYmd(year: number, month: number, day: number): boolean {
+  if (
+    !Number.isSafeInteger(year)
+    || !Number.isSafeInteger(month)
+    || !Number.isSafeInteger(day)
+    || year < MIN_SNAPSHOT_YEAR
+    || year > MAX_SNAPSHOT_YEAR
+    || month < 1
+    || month > 12
+    || day < 1
+    || day > 31
+  ) {
+    return false
+  }
+  const date = new Date(Date.UTC(year, month - 1, day))
+  return (
+    date.getUTCFullYear() === year
+    && date.getUTCMonth() === month - 1
+    && date.getUTCDate() === day
+  )
+}
+
+function isValidCalendarDateSnapshotSuffix(suffix: string): boolean {
+  const ymdDash = SNAPSHOT_YYYY_MM_DD_RE.exec(suffix)
+  if (ymdDash) {
+    return isValidCalendarYmd(Number(ymdDash[1]), Number(ymdDash[2]), Number(ymdDash[3]))
+  }
+  const ymdCompact = SNAPSHOT_YYYYMMDD_RE.exec(suffix)
+  if (ymdCompact) {
+    return isValidCalendarYmd(Number(ymdCompact[1]), Number(ymdCompact[2]), Number(ymdCompact[3]))
+  }
+  const ymDash = SNAPSHOT_YYYY_MM_RE.exec(suffix)
+  if (ymDash) {
+    const year = Number(ymDash[1])
+    const month = Number(ymDash[2])
+    return isValidCalendarYmd(year, month, 1)
+  }
+  const yymm = SNAPSHOT_YYMM_RE.exec(suffix)
+  if (yymm) {
+    const year = 2000 + Number(yymm[1])
+    const month = Number(yymm[2])
+    return isValidCalendarYmd(year, month, 1)
+  }
+  const mmdd = SNAPSHOT_MM_DD_RE.exec(suffix)
+  if (mmdd) {
+    const month = Number(mmdd[1])
+    const day = Number(mmdd[2])
+    // Validate month/day against a leap year so 02-29 is permitted while 02-30/04-31/99-00 fail closed.
+    return isValidCalendarYmd(2024, month, day)
+  }
+  return false
+}
 
 function stripGatewayModelPrefix(normalized: string): string {
   return normalized.startsWith('openrouter/') ? normalized.slice('openrouter/'.length) : normalized
@@ -243,7 +297,7 @@ function matchesSlugOrDateSnapshot(observedSlug: string, candidateSlug: string):
   if (observedSlug === candidateSlug) return true
   if (!observedSlug.startsWith(`${candidateSlug}-`)) return false
   const suffix = observedSlug.slice(candidateSlug.length + 1)
-  return STRICT_DATE_SNAPSHOT_SUFFIX_RE.test(suffix)
+  return isValidCalendarDateSnapshotSuffix(suffix)
 }
 
 /**

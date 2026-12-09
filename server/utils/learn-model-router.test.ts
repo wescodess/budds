@@ -4,6 +4,7 @@ import {
   buildLearnModelCostTelemetry,
   emitLearnModelCostTelemetry,
   isObservedLearnModelCompatibleWithRequested,
+  reconstructHistoricalLearnModelRoute,
   reconstructLearnModelRouteFromDispatchSnapshot,
   resolveLearnBaselineMasteryScorerModel,
   resolveLearnJobProviderModel,
@@ -475,5 +476,40 @@ describe('server/utils/learn-model-router', () => {
     expect(isObservedLearnModelCompatibleWithRequested('openai/gpt-4o', 'gpt-4o-mini')).toBe(false)
     expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', '')).toBe(false)
     expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603\n')).toBe(false)
+
+    // Real calendar date validation & cross-generation floating alias rejection (#836 R1)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-2024-02-29')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-2026-03')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-2603')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-2026-02-30')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-2026-02-29')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-2026-99-00')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-20260230')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-20269900')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-2026-13-01')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-02-30')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-99-00')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-2613')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-small-2603', 'mistralai/mistral-small-2603-1999-01-01')).toBe(false)
+
+    // Floating mistral-large-latest must NOT cross-match distinct generations (2411 vs 2512)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-large-latest', 'mistralai/mistral-large-latest')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-large-latest', 'mistralai/mistral-large-latest-2026-03-17')).toBe(true)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-large-latest', 'mistralai/mistral-large-2411')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-large-latest', 'mistralai/mistral-large-2512')).toBe(false)
+    expect(isObservedLearnModelCompatibleWithRequested('mistralai/mistral-large-latest', 'mistralai/mistral-large')).toBe(false)
+
+    // Deterministic historical route reconstruction without consulting mutable process.env (#836 R1)
+    const histDefault = reconstructHistoricalLearnModelRoute('R4_entailment_verifier', 'mistralai/mistral-small-2603', 'open_weight_default')
+    expect(histDefault?.model).toBe('mistralai/mistral-small-2603')
+    expect(histDefault?.gatewayOverrides.providerOrder).toEqual(['Mistral'])
+    const histOverride = reconstructHistoricalLearnModelRoute('R4_entailment_verifier', 'qwen/qwen3-32b', 'open_weight_default')
+    expect(histOverride?.model).toBe('qwen/qwen3-32b')
+    expect(histOverride?.gatewayOverrides.providerOrder).toBeUndefined()
+    expect(histOverride?.gatewayOverrides.requireZeroDataRetention).toBe(true)
+    const histLegacy = reconstructHistoricalLearnModelRoute('R4_entailment_verifier', 'openai/gpt-4o', 'legacy_passthrough')
+    expect(histLegacy?.mode).toBe('legacy_passthrough')
+    expect(histLegacy?.model).toBe('openai/gpt-4o')
+    expect(reconstructHistoricalLearnModelRoute('R4_entailment_verifier', 'unallowlisted/custom-model', 'open_weight_default')).toBeNull()
   })
 })

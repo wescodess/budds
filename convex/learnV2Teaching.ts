@@ -1190,9 +1190,16 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         ...(args.providerModel !== undefined ? { providerModel: args.providerModel } : {}),
         ...(args.dispatchRouteSnapshotR2 !== undefined ? { dispatchRouteSnapshotR2: args.dispatchRouteSnapshotR2 } : {}),
       }, guard)
-      return res.status === 'stale'
-        ? { kind: 'stale' as const, reason: res.reason }
-        : { kind: 'ok' as const }
+      if (res.status === 'stale') return { kind: 'stale' as const, reason: res.reason }
+      if (res.status === 'blocked') return { kind: 'blocked' as const, reason: res.reason }
+      if (res.status === 'route_changed') {
+        return {
+          kind: 'route_changed' as const,
+          r2RouteSnapshot: res.r2RouteSnapshot,
+          ...(res.executionInputDigest !== undefined ? { executionInputDigest: res.executionInputDigest } : {}),
+        }
+      }
+      return { kind: 'ok' as const }
     }
     if (args.action === 'mark_verifier_dispatch') {
       const res = await sc.markSessionContentVerifierDispatchStartedInTx(ctx, {
@@ -1207,9 +1214,12 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         ...(args.verifierRouted !== undefined ? { verifierRouted: args.verifierRouted } : {}),
         ...(args.dispatchRouteSnapshotR4 !== undefined ? { dispatchRouteSnapshotR4: args.dispatchRouteSnapshotR4 } : {}),
       }, guard)
-      return res.status === 'stale'
-        ? { kind: 'stale' as const, reason: res.reason }
-        : { kind: 'ok' as const }
+      if (res.status === 'stale') return { kind: 'stale' as const, reason: res.reason }
+      if (res.status === 'blocked') return { kind: 'blocked' as const, reason: res.reason }
+      if (res.status === 'route_changed') {
+        return { kind: 'route_changed' as const, r4RouteSnapshot: res.r4RouteSnapshot }
+      }
+      return { kind: 'ok' as const }
     }
     if (args.action === 'record_response') {
       await sc.recordSessionContentProviderResponseInTx(ctx, {
@@ -1238,9 +1248,9 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         ...(args.transientFolderEvidenceJson !== undefined ? { transientFolderEvidenceJson: args.transientFolderEvidenceJson } : {}),
         ...(args.verifierObservedModel !== undefined ? { verifierObservedModel: args.verifierObservedModel } : {}),
       }, guard)
-      return res.status === 'ready'
-        ? { kind: 'ready' as const, sessionContentId: res.sessionContentId }
-        : { kind: res.status }
+      if (res.status === 'ready') return { kind: 'ready' as const, sessionContentId: res.sessionContentId }
+      if (res.status === 'blocked') return { kind: 'blocked' as const }
+      return { kind: 'generation_failed' as const }
     }
     await sc.terminalizeSessionContentGenerationInTx(ctx, {
       tokenIdentifier: args.tokenIdentifier,

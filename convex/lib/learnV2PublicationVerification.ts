@@ -2250,6 +2250,7 @@ export function parseAndValidatePublicationVerificationResponse(input: {
   currentEvidence?: readonly LearnV2ConsumedEvidenceEntry[]
   currentCatalogState?: { catalogRevision: number, historyCoverageWatermark: string }
   generatorExecutionPin?: LearnV2GeneratorExecutionPin | null
+  enforceObservedModelIdentity?: boolean
 }): LearnV2PublicationVerificationOutcome {
   const frozen = input.frozenRequest
   const candidate = input.candidate ?? frozen.candidate
@@ -2273,7 +2274,7 @@ export function parseAndValidatePublicationVerificationResponse(input: {
   // Validate observed R4 verifier identity against the frozen requested slot model
   // and approved provider aliases before accepting any verdict (#829).
   if (
-    frozen.requestedRoutingMode === 'open_weight_default'
+    (frozen.requestedRoutingMode === 'open_weight_default' || input.enforceObservedModelIdentity === true)
     && !isObservedLearnModelCompatibleWithRequested(
       frozen.requestedExecution.requestedModel,
       observedExecution.observedModel,

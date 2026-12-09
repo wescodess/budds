@@ -2269,12 +2269,14 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
       }
     }
 
-    // 3. Unexpected model substitution fails closed with prose_coverage_unverified
+    // 3. Unexpected model substitution & impossible calendar dates fail closed with prose_coverage_unverified
     for (const substitutedObserved of [
       'openai/gpt-4o-mini',
       'qwen/qwen3-32b',
       'mistralai/mistral-small-2603-mini',
       'spoofed/mistral-small-2603',
+      'mistralai/mistral-small-2603-2026-02-30',
+      'mistralai/mistral-small-2603-2026-99-00',
     ]) {
       const blockedOutcome = await executePublicationVerification({
         ...baseT0VerificationInput({
@@ -2287,6 +2289,28 @@ describe('Phase D9 authenticated Convex read helpers: exact pinned excerpts and 
       expect(blockedOutcome.ok, `expected substituted model ${substitutedObserved} to fail closed`).toBe(false)
       if (!blockedOutcome.ok) {
         expect(blockedOutcome.failureReason).toBe('prose_coverage_unverified')
+      }
+    }
+
+    // 4. Explicit enforceObservedModelIdentity=true rejects model substitution even when frozen request mode is legacy_passthrough (#836 R1)
+    const legacyFrozen = buildFrozenPublicationVerificationRequest(baseT0VerificationInput({
+      requestedModel: 'openai/gpt-4o',
+      modelRoute: resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: 'openai/gpt-4o', enabled: false }),
+    }))
+    expect(legacyFrozen.ok).toBe(true)
+    if (legacyFrozen.ok) {
+      const fakeResponse = await createDeterministicVerifierAdapter({ observedModel: 'openai/gpt-4o-mini' }).provider(
+        legacyFrozen.frozen.generateParams,
+      )
+      const enforced = parseAndValidatePublicationVerificationResponse({
+        frozenRequest: legacyFrozen.frozen,
+        response: fakeResponse,
+        verifiedAt: 1_800_000_010_000,
+        enforceObservedModelIdentity: true,
+      })
+      expect(enforced.ok).toBe(false)
+      if (!enforced.ok) {
+        expect(enforced.failureReason).toBe('prose_coverage_unverified')
       }
     }
   })

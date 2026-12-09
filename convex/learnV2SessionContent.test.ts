@@ -922,6 +922,52 @@ describe('Learn V2 session-content publication contract', () => {
       expect(substJob?.verifierObservedModel).toBeUndefined()
       const substPublished = await substSeed.t.run(ctx => ctx.db.query('sessionContent').collect())
       expect(substPublished).toHaveLength(0)
+
+      // 3. Rollback between routed R2 and R4 fails closed BEFORE R4 dispatch (ZERO R4 call even when legacy verifier env var is set) (#836 R1)
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', 'openai/gpt-4o')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'openai/gpt-4o')
+      const rbSeed = await seedGenerationGraph()
+      await rbSeed.t.run(ctx => ctx.db.patch(rbSeed.graph.jobId, { providerEnabled: true, providerModel: undefined }))
+      fetchMock.mockReset()
+      fetchMock.mockImplementationOnce(async () => {
+        // Emergency rollback while R2 is in flight
+        vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+        return new Response(JSON.stringify({
+          id: 'v1-rb-gen',
+          model: 'mistralai/mistral-small-2603',
+          choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+        }), { status: 200 })
+      })
+      const rbRes = await rbSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: rbSeed.graph.jobId,
+        expectedRevision: 1,
+      })
+      expect(rbRes).toEqual({ status: 'blocked' })
+      // Strictly 1 call (R2 only) — ZERO unshielded legacy R4 dispatch!
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const rbJob = await rbSeed.t.run(ctx => ctx.db.get(rbSeed.graph.jobId))
+      expect(rbJob?.status).toBe('blocked')
+      expect(rbJob?.terminalReason).toBe('provider_unavailable')
+      expect(await rbSeed.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+
+      // Server-side markSessionContentVerifierDispatchStarted also refuses unshielded R4 on a routed job after rollback
+      const directRbSeed = await seedGenerationGraph()
+      await directRbSeed.t.run(ctx => ctx.db.patch(directRbSeed.graph.jobId, {
+        status: 'running',
+        revision: 2,
+        leaseToken: 'lease-rb-r2-routed',
+        leaseExpiresAt: Date.now() + 60_000,
+        modelRoutingVersion: 'learn-model-routing.v1',
+        providerModel: 'mistralai/mistral-small-2603',
+      }))
+      await expect(directRbSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: directRbSeed.graph.jobId,
+        leaseToken: 'lease-rb-r2-routed',
+        expectedRevision: 2,
+      })).rejects.toThrow(/Session-content verifier routing rolled back/)
     }
     finally {
       fetchMock.mockRestore()

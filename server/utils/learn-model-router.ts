@@ -414,6 +414,37 @@ export function reconstructLearnModelRouteFromDispatchSnapshot(
 }
 
 /**
+ * Reconstructs a deterministic historical R2/R4 route from durable pre-upgrade
+ * job fields (`model`, `mode`) without reading mutable live environment vars.
+ * Returns `null` when an `open_weight_default` model is not an allowlisted Learn
+ * router model and therefore cannot be unambiguously reconstructed.
+ */
+export function reconstructHistoricalLearnModelRoute(
+  slot: LearnDispatchPinnedSlot,
+  model: string,
+  mode: 'legacy_passthrough' | 'open_weight_default',
+): ResolvedLearnModelRoute | null {
+  const trimmed = model.trim()
+  if (!trimmed) return null
+  if (mode === 'legacy_passthrough') {
+    return resolveLearnModelRoute(slot, {
+      legacyModel: trimmed,
+      enabled: false,
+    })
+  }
+  if (!isAllowedLearnRouterModel(trimmed)) {
+    return null
+  }
+  const envKey = LEARN_SLOT_ENV_OVERRIDE_KEYS[slot]
+  const reconstructed = resolveLearnModelRoute(slot, {
+    legacyModel: '',
+    enabled: true,
+    env: { [envKey]: trimmed },
+  })
+  return reconstructed.model === trimmed ? reconstructed : null
+}
+
+/**
  * Prevents rolled-back (`LEARN_OPEN_WEIGHT_ROUTING_ENABLED=false`) workers or
  * retries from dispatching a previously routed job through `legacy_passthrough`
  * without reasoning/privacy/pin controls. Preserves exact `storedModel`

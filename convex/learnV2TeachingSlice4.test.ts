@@ -3006,6 +3006,307 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
       const untouchedJob = (await offSeed.t.run(ctx => ctx.db.get(offSeed.ids.jobId)))!
       expect(untouchedJob.status).toBe('queued')
       expect(untouchedJob.revision).toBe(1)
+
+      // 4. Finding 1: Revoking owner Learn entitlement while treatment Phase D R2 is in flight
+      //    blocks before R4 dispatch (ZERO R4 call) and settles job + session cleanly;
+      //    revoking while R4 is in flight blocks at commit with ZERO published sessionContent!
+      useMockRegistry([treatmentEpochA])
+      registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+      vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+      const revokeBeforeR4 = await seedQueuedPhaseDTreatmentJob('revoke-r4-836')
+      fetchMock.mockReset()
+      fetchMock.mockImplementationOnce(async (_url, init) => {
+        // Revoke owner Learn entitlement while R2 is in flight
+        await revokeBeforeR4.t.run(async (ctx) => {
+          const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', LEARNER.tokenIdentifier)).unique()
+          if (user) {
+            await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: false, updatedAt: Date.now() } })
+          }
+        })
+        const wire = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }
+        const payload = JSON.parse(wire.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return new Response(JSON.stringify({
+          id: 'treat-revoke-r2-836',
+          model: 'mistralai/mistral-small-2603',
+          choices: [{
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: JSON.stringify(buildTreatmentV2Candidate(
+                payload.brief.goal.primaryObjective.alias,
+                payload.primarySources[0]!.alias,
+                'revoker2',
+              )),
+            },
+            finish_reason: 'stop',
+          }],
+        }), { status: 200 })
+      })
+      const revokeBeforeR4Res = await revokeBeforeR4.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: revokeBeforeR4.ids.jobId,
+        expectedRevision: 1,
+      })
+      expect(revokeBeforeR4Res).toEqual({ status: 'blocked' })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const revokeBeforeR4Job = (await revokeBeforeR4.t.run(ctx => ctx.db.get(revokeBeforeR4.ids.jobId)))!
+      const revokeBeforeR4Session = (await revokeBeforeR4.t.run(ctx => ctx.db.get(revokeBeforeR4.ids.sessionId)))!
+      expect(revokeBeforeR4Job.status).toBe('blocked')
+      expect(revokeBeforeR4Job.terminalReason).toBe('access_revoked')
+      expect(revokeBeforeR4Session.status).toBe('blocked')
+      expect(revokeBeforeR4Session.auditReasonCode).toBe('access_revoked')
+      expect(await revokeBeforeR4.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+
+      // Subcase 4B: Revoking owner entitlement while R4 is in flight blocks at commit with ZERO published content
+      const revokeBeforeCommit = await seedQueuedPhaseDTreatmentJob('revoke-commit-836')
+      fetchMock.mockReset()
+      fetchMock
+        .mockImplementationOnce(async (_url, init) => {
+          const wire = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }
+          const payload = JSON.parse(wire.messages[1]!.content) as {
+            brief: { goal: { primaryObjective: { alias: string } } }
+            primarySources: Array<{ alias: string }>
+          }
+          return new Response(JSON.stringify({
+            id: 'treat-revoke-commit-r2-836',
+            model: 'mistralai/mistral-small-2603',
+            choices: [{
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: JSON.stringify(buildTreatmentV2Candidate(
+                  payload.brief.goal.primaryObjective.alias,
+                  payload.primarySources[0]!.alias,
+                  'revokecommit',
+                )),
+              },
+              finish_reason: 'stop',
+            }],
+          }), { status: 200 })
+        })
+        .mockImplementationOnce(async (_url, init) => {
+          // Revoke owner Learn entitlement while R4 is in flight!
+          await revokeBeforeCommit.t.run(async (ctx) => {
+            const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', LEARNER.tokenIdentifier)).unique()
+            if (user) {
+              await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: false, updatedAt: Date.now() } })
+            }
+          })
+          return new Response(JSON.stringify({
+            id: 'treat-revoke-commit-r4-836',
+            model: 'mistralai/mistral-small-2603',
+            choices: [{
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: buildPassingV2VerifierJson(String(init?.body)),
+              },
+              finish_reason: 'stop',
+            }],
+          }), { status: 200 })
+        })
+      const revokeBeforeCommitRes = await revokeBeforeCommit.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: revokeBeforeCommit.ids.jobId,
+        expectedRevision: 1,
+      })
+      expect(revokeBeforeCommitRes).toEqual({ status: 'blocked' })
+      const revokeCommitJob = (await revokeBeforeCommit.t.run(ctx => ctx.db.get(revokeBeforeCommit.ids.jobId)))!
+      const revokeCommitSession = (await revokeBeforeCommit.t.run(ctx => ctx.db.get(revokeBeforeCommit.ids.sessionId)))!
+      expect(revokeCommitJob.status).toBe('blocked')
+      expect(revokeCommitJob.terminalReason).toBe('access_revoked')
+      expect(revokeCommitSession.status).toBe('blocked')
+      expect(revokeCommitSession.auditReasonCode).toBe('access_revoked')
+      expect(await revokeBeforeCommit.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
+
+      // 5. Finding 3: Rolling back APPROVED_LEARN_TEACHING_EPOCHS to empty during R2 makes record_response/mark_verifier_dispatch
+      //    return "unavailable" — treatment action MUST propagate "unavailable" with ZERO R4 call!
+      useMockRegistry([treatmentEpochA])
+      registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+      const unavailMid = await seedQueuedPhaseDTreatmentJob('unavail-mid-836')
+      fetchMock.mockReset()
+      fetchMock.mockImplementationOnce(async (_url, init) => {
+        // Roll back APPROVED_LEARN_TEACHING_EPOCHS to empty while R2 is in flight!
+        resetRegistry()
+        const wire = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> }
+        const payload = JSON.parse(wire.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return new Response(JSON.stringify({
+          id: 'treat-unavail-mid-836',
+          model: 'mistralai/mistral-small-2603',
+          choices: [{
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: JSON.stringify(buildTreatmentV2Candidate(
+                payload.brief.goal.primaryObjective.alias,
+                payload.primarySources[0]!.alias,
+                'unavailmid',
+              )),
+            },
+            finish_reason: 'stop',
+          }],
+        }), { status: 200 })
+      })
+      const unavailMidRes = await unavailMid.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: unavailMid.ids.jobId,
+        expectedRevision: 1,
+      })
+      expect(unavailMidRes).toEqual({ status: 'unavailable' })
+      // Strictly 1 call (R2 only) — ZERO R4 call when transition returned "unavailable"!
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      // 5B. Finding 3 (mocked mark_dispatch returning "unavailable"): ZERO R2 call!
+      const { runTreatmentSessionContentGeneration } = await import('./lib/learnV2TeachingSessionContentAction')
+      fetchMock.mockReset()
+      let mockPhaseDJson = ''
+      useMockRegistry([treatmentEpochA])
+      registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+      const snapForMock = await seedQueuedPhaseDTreatmentJob('unavail-mark-dispatch-836')
+      const leasedForMock = await snapForMock.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'lease',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: snapForMock.ids.jobId,
+        expectedRevision: 1,
+      })
+      if (leasedForMock.kind !== 'leased') throw new Error('Expected lease')
+      const begunForMock = await snapForMock.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'begin',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: snapForMock.ids.jobId,
+        leaseToken: leasedForMock.leaseToken,
+        expectedRevision: leasedForMock.revision,
+      })
+      if (begunForMock.kind !== 'running') throw new Error('Expected running')
+      const realInputForMock = await snapForMock.t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: snapForMock.ids.jobId,
+        leaseToken: leasedForMock.leaseToken,
+        expectedRevision: begunForMock.revision,
+      })
+      if (!realInputForMock || realInputForMock.kind !== 'provider' || !realInputForMock.phaseDJson) {
+        throw new Error('Expected Phase D provider input')
+      }
+      mockPhaseDJson = realInputForMock.phaseDJson
+      const fakeCtx = {
+        runMutation: vi.fn(async (_ref: unknown, payload: { action: string }) => {
+          if (payload.action === 'lease') return { kind: 'leased', leaseToken: 'lt-unavail', revision: 2 }
+          if (payload.action === 'begin') return { kind: 'running', revision: 3 }
+          if (payload.action === 'mark_dispatch') return { kind: 'unavailable' }
+          return { kind: 'unavailable' }
+        }),
+        runQuery: vi.fn(async () => ({
+          kind: 'provider',
+          providerEnabled: true,
+          model: 'mistralai/mistral-small-2603',
+          modelRoutingVersion: 'learn-model-routing.v1',
+          phaseDJson: mockPhaseDJson,
+          objective: realInputForMock.objective,
+          sources: realInputForMock.sources,
+        })),
+      } as unknown as Parameters<typeof runTreatmentSessionContentGeneration>[0]
+      const unavailMarkDispatchRes = await runTreatmentSessionContentGeneration(fakeCtx, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: snapForMock.ids.jobId,
+        expectedRevision: 1,
+      })
+      expect(unavailMarkDispatchRes).toEqual({ status: 'unavailable' })
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      // 6. Finding 8: Closing phaseDAdmission AFTER begin MUST NOT strip phaseDJson from an already-admitted job with briefSnapshotId!
+      useMockRegistry([treatmentEpochA])
+      registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+      const closedAdmSeed = await seedQueuedPhaseDTreatmentJob('closed-adm-836')
+      const leasedAdm = await closedAdmSeed.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'lease',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: closedAdmSeed.ids.jobId,
+        expectedRevision: 1,
+      })
+      if (leasedAdm.kind !== 'leased') throw new Error('Expected lease')
+      const begunAdm = await closedAdmSeed.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'begin',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: closedAdmSeed.ids.jobId,
+        leaseToken: leasedAdm.leaseToken,
+        expectedRevision: leasedAdm.revision,
+      })
+      if (begunAdm.kind !== 'running') throw new Error('Expected running')
+      // Close phaseDAdmission AFTER begin froze job.briefSnapshotId!
+      registryControl.controls = { phaseDAdmission: false, phaseDCanvasAdmission: false }
+      const inputAfterClose = await closedAdmSeed.t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: closedAdmSeed.ids.jobId,
+        leaseToken: leasedAdm.leaseToken,
+        expectedRevision: begunAdm.revision,
+      })
+      expect(inputAfterClose).not.toBeNull()
+      expect(inputAfterClose && inputAfterClose.kind === 'provider' ? Boolean(inputAfterClose.phaseDJson) : false).toBe(true)
+
+      // 7. Finding 2 (Treatment v1): Rolling back routing between routed R2 and R4 fails closed with ZERO R4 call
+      //    even when LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL is configured!
+      useMockRegistry([treatmentEpochA])
+      registryControl.controls = { phaseDAdmission: false, phaseDCanvasAdmission: false }
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'openai/gpt-4o')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', 'openai/gpt-4o')
+      const v1Rb = await seedQueuedPhaseDTreatmentJob('v1-rb-836')
+      fetchMock.mockReset()
+      fetchMock.mockImplementationOnce(async () => {
+        vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+        return new Response(JSON.stringify({
+          id: 'treat-v1-rb-r2-836',
+          model: 'mistralai/mistral-small-2603',
+          choices: [{
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                version: 'learn-v2.session-content.v1',
+                generatorVersion: 'treat-v1-rb',
+                assessmentRubric,
+                blocks: [
+                  { order: 0, kind: 'retrieval', content: 'Recall conservation of linear momentum.', claimOrders: [0] },
+                  { order: 1, kind: 'objective', content: 'Apply momentum conservation.', claimOrders: [0] },
+                  { order: 2, kind: 'cold_attempt', content: 'Predict the final velocity.', claimOrders: [0] },
+                  { order: 3, kind: 'explanation', content: 'Total linear momentum remains conserved.', claimOrders: [0] },
+                  { order: 4, kind: 'worked_example', content: 'Worked example with two carts.', claimOrders: [0] },
+                  { order: 5, kind: 'faded_example', content: 'Complete the missing division step.', claimOrders: [0] },
+                  { order: 6, kind: 'independent_application', content: 'Solve for a 4 kg and 2 kg collision.', claimOrders: [0] },
+                  { order: 7, kind: 'confidence_teach_back', content: 'Explain why zero net force matters.', claimOrders: [0] },
+                  { order: 8, kind: 'misconception_feedback', content: 'Do not average velocities directly.', claimOrders: [0] },
+                  { order: 9, kind: 'next_review', content: 'Review impulse-momentum theorem next.', claimOrders: [0] },
+                ],
+                claims: [{
+                  order: 0,
+                  claim: 'Total linear momentum remains conserved in an isolated system.',
+                  supportSourceSnapshotIds: ['source-001'],
+                }],
+              }),
+            },
+            finish_reason: 'stop',
+          }],
+        }), { status: 200 })
+      })
+      const v1RbRes = await v1Rb.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: v1Rb.ids.jobId,
+        expectedRevision: 1,
+      })
+      expect(v1RbRes).toEqual({ status: 'blocked' })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const v1RbJob = (await v1Rb.t.run(ctx => ctx.db.get(v1Rb.ids.jobId)))!
+      expect(v1RbJob.status).toBe('blocked')
+      expect(v1RbJob.terminalReason).toBe('provider_unavailable')
+      expect(await v1Rb.t.run(ctx => ctx.db.query('sessionContent').collect())).toHaveLength(0)
     }
     finally {
       fetchMock.mockRestore()

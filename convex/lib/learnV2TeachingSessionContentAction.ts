@@ -287,18 +287,36 @@ export async function runTreatmentSessionContentGeneration(
             expectedRevision: begun.revision,
             ...dispatchArgs,
           })
-          return res.kind === 'stale'
-            ? { status: 'stale' as const, reason: res.reason }
-            : { status: 'ok' as const }
+          if (res.kind === 'ok') return { status: 'ok' as const }
+          if (res.kind === 'stale') return { status: 'stale' as const, reason: res.reason }
+          if (res.kind === 'blocked') {
+            return {
+              status: 'blocked' as const,
+              ...('reason' in res && res.reason ? { reason: res.reason } : {}),
+            }
+          }
+          if (res.kind === 'route_changed' && 'r2RouteSnapshot' in res && res.r2RouteSnapshot) {
+            return {
+              status: 'route_changed' as const,
+              r2RouteSnapshot: res.r2RouteSnapshot,
+              ...('executionInputDigest' in res && res.executionInputDigest !== undefined
+                ? { executionInputDigest: res.executionInputDigest }
+                : {}),
+            }
+          }
+          return { status: 'unavailable' as const }
         },
         recordResponse: async (responseArgs) => {
-          await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          const res = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
             action: 'record_response',
             ...workArgs,
             leaseToken: lease.leaseToken,
             expectedRevision: begun.revision,
             ...responseArgs,
           })
+          if (res.kind === 'ok') return { status: 'ok' as const }
+          if (res.kind === 'blocked') return { status: 'blocked' as const }
+          return { status: 'unavailable' as const }
         },
         markVerifierDispatch: async (verifierArgs) => {
           const res = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
@@ -308,9 +326,18 @@ export async function runTreatmentSessionContentGeneration(
             expectedRevision: begun.revision,
             ...verifierArgs,
           })
-          return res.kind === 'stale'
-            ? { status: 'stale' as const, reason: res.reason }
-            : { status: 'ok' as const }
+          if (res.kind === 'ok') return { status: 'ok' as const }
+          if (res.kind === 'stale') return { status: 'stale' as const, reason: res.reason }
+          if (res.kind === 'blocked') {
+            return {
+              status: 'blocked' as const,
+              ...('reason' in res && res.reason ? { reason: res.reason } : {}),
+            }
+          }
+          if (res.kind === 'route_changed' && 'r4RouteSnapshot' in res && res.r4RouteSnapshot) {
+            return { status: 'route_changed' as const, r4RouteSnapshot: res.r4RouteSnapshot }
+          }
+          return { status: 'unavailable' as const }
         },
         commit: async (commitArgs) => {
           const committed = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
@@ -367,19 +394,61 @@ export async function runTreatmentSessionContentGeneration(
     return { status: 'blocked' }
   }
 
-  await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
-    action: 'mark_dispatch',
-    ...workArgs,
-    leaseToken: lease.leaseToken,
-    expectedRevision: begun.revision,
-    ...(sessionContentRoute.mode !== 'legacy_passthrough' ? { providerModel } : {}),
-  })
+  let activeSessionContentRoute = sessionContentRoute
+  let activeProviderModel = providerModel
+  let r2DispatchMarked = false
+  for (let routeAttempt = 0; routeAttempt < 4; routeAttempt++) {
+    let dispatchRes: Awaited<ReturnType<typeof ctx.runMutation<typeof internal.learnV2Teaching.transitionTreatmentSessionContentJob>>>
+    try {
+      dispatchRes = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_dispatch',
+        ...workArgs,
+        leaseToken: lease.leaseToken,
+        expectedRevision: begun.revision,
+        ...(activeSessionContentRoute.mode !== 'legacy_passthrough'
+          ? {
+              providerModel: activeProviderModel,
+              dispatchRouteSnapshotR2: snapshotLearnModelRouteForDispatch(activeSessionContentRoute),
+            }
+          : {}),
+      })
+    }
+    catch (error) {
+      if (error instanceof Error && error.message.includes('Session-content provider routing rolled back')) {
+        await terminalize('provider_unavailable', 'generation_failed')
+        return { status: 'generation_failed' }
+      }
+      if (isTeachingUnavailableError(error)) return { status: 'unavailable' }
+      throw error
+    }
+    if (dispatchRes.kind === 'ok') {
+      r2DispatchMarked = true
+      break
+    }
+    if (dispatchRes.kind === 'route_changed' && 'r2RouteSnapshot' in dispatchRes && dispatchRes.r2RouteSnapshot) {
+      activeSessionContentRoute = reconstructLearnModelRouteFromDispatchSnapshot(dispatchRes.r2RouteSnapshot)
+      activeProviderModel = activeSessionContentRoute.model.trim()
+      if (!activeProviderModel) {
+        await terminalize('provider_unavailable', 'generation_failed')
+        return { status: 'generation_failed' }
+      }
+      continue
+    }
+    if (dispatchRes.kind === 'stale' || dispatchRes.kind === 'blocked') {
+      return { status: 'blocked' }
+    }
+    return { status: 'unavailable' }
+  }
+  if (!r2DispatchMarked) {
+    await terminalize('provider_unavailable', 'generation_failed')
+    return { status: 'generation_failed' }
+  }
 
   let response: Awaited<ReturnType<typeof generateCompletion>>
   try {
     response = await generateCompletion(applyLearnModelRouteToGenerateParams({
       strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
-      model: providerModel,
+      model: activeProviderModel,
       temperature: 0,
       maxAttempts: 1,
       allowProviderFallbacks: false,
@@ -403,8 +472,8 @@ export async function runTreatmentSessionContentGeneration(
           }),
         },
       ],
-    }, sessionContentRoute))
-    emitLearnModelCostTelemetry(sessionContentRoute, response)
+    }, activeSessionContentRoute))
+    emitLearnModelCostTelemetry(activeSessionContentRoute, response)
   }
   catch (error) {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !isKnownAiGatewayFailure(error)) throw error
@@ -417,14 +486,24 @@ export async function runTreatmentSessionContentGeneration(
     return { status: outcomeUnknown ? 'blocked' : 'generation_failed' }
   }
 
-  await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
-    action: 'record_response',
-    ...workArgs,
-    leaseToken: lease.leaseToken,
-    expectedRevision: begun.revision,
-    providerResponseId: response.id,
-    providerResponseModel: response.model,
-  })
+  let recRes: Awaited<ReturnType<typeof ctx.runMutation<typeof internal.learnV2Teaching.transitionTreatmentSessionContentJob>>>
+  try {
+    recRes = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+      action: 'record_response',
+      ...workArgs,
+      leaseToken: lease.leaseToken,
+      expectedRevision: begun.revision,
+      providerResponseId: response.id,
+      providerResponseModel: response.model,
+    })
+  }
+  catch (error) {
+    if (isTeachingUnavailableError(error)) return { status: 'unavailable' }
+    throw error
+  }
+  if (recRes.kind !== 'ok') {
+    return { status: recRes.kind === 'blocked' ? 'blocked' : 'unavailable' }
+  }
 
   let raw: {
     assessmentRubric?: unknown
@@ -464,39 +543,58 @@ export async function runTreatmentSessionContentGeneration(
     }),
   )
 
-  const rollbackSafeLegacyVerifierModel = sessionContentRoute.mode === 'legacy_passthrough'
-    ? providerModel
-    : (isLearnOpenWeightRoutingEnabled()
-        ? providerModel
-        : (process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim()
-          || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
-          || ''))
-  const entailmentRoute = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: rollbackSafeLegacyVerifierModel })
+  if (activeSessionContentRoute.mode !== 'legacy_passthrough' && !isLearnOpenWeightRoutingEnabled()) {
+    await terminalize('provider_unavailable', 'blocked')
+    return { status: 'blocked' }
+  }
+  const rollbackSafeLegacyVerifierModel = activeProviderModel
+  let entailmentRoute = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: rollbackSafeLegacyVerifierModel })
   if (!entailmentRoute.model.trim()) {
     await terminalize('provider_unavailable', 'blocked')
     return { status: 'blocked' }
   }
-  try {
-    await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
-      action: 'mark_verifier_dispatch',
-      ...workArgs,
-      leaseToken: lease.leaseToken,
-      expectedRevision: begun.revision,
-      ...(entailmentRoute.mode !== 'legacy_passthrough'
-        ? {
-            verifierModel: entailmentRoute.model,
-            verifierRouted: true,
-            dispatchRouteSnapshotR4: snapshotLearnModelRouteForDispatch(entailmentRoute),
-          }
-        : {}),
-    })
-  }
-  catch (error) {
-    if (error instanceof Error && error.message.includes('Session-content verifier routing rolled back')) {
-      await terminalize('provider_unavailable', 'blocked')
+  let r4DispatchMarked = false
+  for (let routeAttempt = 0; routeAttempt < 4; routeAttempt++) {
+    let verifierMarkRes: Awaited<ReturnType<typeof ctx.runMutation<typeof internal.learnV2Teaching.transitionTreatmentSessionContentJob>>>
+    try {
+      verifierMarkRes = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_verifier_dispatch',
+        ...workArgs,
+        leaseToken: lease.leaseToken,
+        expectedRevision: begun.revision,
+        ...(entailmentRoute.mode !== 'legacy_passthrough'
+          ? {
+              verifierModel: entailmentRoute.model,
+              verifierRouted: true,
+              dispatchRouteSnapshotR4: snapshotLearnModelRouteForDispatch(entailmentRoute),
+            }
+          : {}),
+      })
+    }
+    catch (error) {
+      if (error instanceof Error && error.message.includes('Session-content verifier routing rolled back')) {
+        await terminalize('provider_unavailable', 'blocked')
+        return { status: 'blocked' }
+      }
+      if (isTeachingUnavailableError(error)) return { status: 'unavailable' }
+      throw error
+    }
+    if (verifierMarkRes.kind === 'ok') {
+      r4DispatchMarked = true
+      break
+    }
+    if (verifierMarkRes.kind === 'route_changed' && 'r4RouteSnapshot' in verifierMarkRes && verifierMarkRes.r4RouteSnapshot) {
+      entailmentRoute = reconstructLearnModelRouteFromDispatchSnapshot(verifierMarkRes.r4RouteSnapshot)
+      continue
+    }
+    if (verifierMarkRes.kind === 'stale' || verifierMarkRes.kind === 'blocked') {
       return { status: 'blocked' }
     }
-    throw error
+    return { status: 'unavailable' }
+  }
+  if (!r4DispatchMarked) {
+    await terminalize('provider_unavailable', 'blocked')
+    return { status: 'blocked' }
   }
 
   let verifier: Awaited<ReturnType<typeof generateCompletion>>
@@ -538,7 +636,9 @@ export async function runTreatmentSessionContentGeneration(
       expectedRevision: begun.revision,
       candidateJson: JSON.stringify(raw),
       verifierDecisionsJson: verifier.choices[0]!.message.content,
-      ...(entailmentRoute.mode !== 'legacy_passthrough' ? { verifierObservedModel: verifier.model } : {}),
+      ...(entailmentRoute.mode !== 'legacy_passthrough' || activeSessionContentRoute.mode !== 'legacy_passthrough' || Boolean(input.modelRoutingVersion)
+        ? { verifierObservedModel: verifier.model }
+        : {}),
     })
     return { status: committed.kind }
   }
