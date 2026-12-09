@@ -19,7 +19,7 @@
 |---|---:|---:|---:|---:|
 | **Ground-Truth Defects Caught (of 64)** | **51 / 64 (79.7%)** | 43 / 64 (67.2%)* | 23 / 64 (35.9%) | 20 / 64 (31.2%) |
 | **Precision (`confirmed / raised`)** | **100.0%** (51/51) | **100.0%** (42/42) | **100.0%** (23/23) | **100.0%** (20/20) |
-| **False-Positive Rate** | **0.0%** (0) | **0.0%** (0) | **0.0%** (0) | **0.0%** (0) |
+| **False findings (count)** | **0** | **0** | **0** | **0** |
 | **Confirmed by Severity (`P0 / P1 / P2 / P3`)** | `0 / 10 / 38 / 3` | `0 / 11 / 27 / 4`* | `0 / 8 / 11 / 4` | `0 / 7 / 12 / 1` |
 | **Unique Verified Catches** | **9** | 6 | **7** | **0** |
 | **Actionability & Root-Cause Depth (1–5)** | **4.90 / 5** | **4.93 / 5** | **4.77 / 5** | 4.13 / 5 |
@@ -30,16 +30,18 @@
 
 ## 3. Pairwise Complementarity (Union Recall Across All 64 Real Bugs)
 
-| Reviewer Pair | Family Diversity | Total Recall (of 64) | PR #824 (of 19) | PR #825 (of 30) | PR #827 (of 15) | Neon Quota Impact |
+| Reviewer Pair | Family Diversity | Total Recall (of 64) | PR #824 (of 19) | PR #825 (of 30) | PR #827 (of 15) | Estimated Neon Reviewer Calls (clean PR)† |
 |---|---|---:|---:|---:|---:|---|
-| **Astra 6.2 + Neon** *(Adopted)* | **Cross-Family (Codex + Antigravity)** | **58 / 64 (90.6%)** | **17 / 19 (89.5%)** | 27 / 30 (90.0%) | **14 / 15 (93.3%)** | **-50% to -67% Neon** |
-| Astra 6.2 + Sol 6.2 | Same-Family (Codex + Codex) | 57 / 64 (89.1%) | 17 / 19 (89.5%) | **28 / 30 (93.3%)** | 12 / 15 (80.0%) | -100% Neon *(Sol 6.2 filter risk)* |
-| Sol 6.2 + Neon | Cross-Family (Codex + Antigravity) | 55 / 64 (85.9%) | 16 / 19 (84.2%) | 26 / 30 (86.7%) | 13 / 15 (86.7%) | -50% to -67% Neon *(Sol 6.2 filter risk)* |
-| Astra 6.2 + Sol 6.1 | Same-Family (Codex + Codex) | 51 / 64 (79.7%) | 15 / 19 (78.9%) | 25 / 30 (83.3%) | 11 / 15 (73.3%) | +0 bugs over Astra 6.2 alone |
+| **Astra 6.2 + Neon** *(Adopted)* | **Cross-Family (Codex + Antigravity)** | **58 / 64 (90.6%)** | **17 / 19 (89.5%)** | 27 / 30 (90.0%) | **14 / 15 (93.3%)** | **1 of 3** (Stage B only) |
+| Astra 6.2 + Sol 6.2 | Same-Family (Codex + Codex) | 57 / 64 (89.1%) | 17 / 19 (89.5%) | **28 / 30 (93.3%)** | 12 / 15 (80.0%) | 0 of 3 *(Sol 6.2 filter risk)* |
+| Sol 6.2 + Neon | Cross-Family (Codex + Antigravity) | 55 / 64 (85.9%) | 16 / 19 (84.2%) | 26 / 30 (86.7%) | 13 / 15 (86.7%) | 1 of 3 *(Sol 6.2 filter risk)* |
+| Astra 6.2 + Sol 6.1 | Same-Family (Codex + Codex) | 51 / 64 (79.7%; +0 over Astra 6.2 alone) | 15 / 19 (78.9%) | 25 / 30 (83.3%) | 11 / 15 (73.3%) | 0 of 3 *(dominated)* |
+
+*†Reviewer-call estimate assumes a clean PR with 2 Stage A calls + 1 Stage B call = 3 reviewer calls (vs. 2 of 3 on Neon when Neon ran Stage A and Opus ran Stage B, or 3 of 3 if Neon ran both stages). Excludes fixer turns and Stage B reruns.*
 
 ## 4. Adopted Policy Decision (2026-12-09)
 
-Codified in `.agents/skills/review-gate/SKILL.md`, `AGENTS.md`, and `CLAUDE.md`:
+Codified in `.agents/skills/review-gate/SKILL.md`, `AGENTS.md`, and `CLAUDE.md`. The benchmark above tested `gpt-6.2-astra` at `ultra` and `gemini-4-neon` at `xhigh` (`58 / 64`, 90.6% union recall); the standard `high` iterative settings, manual fallback rule, and future billing return to `claude-opus-5-5` are owner policy:
 
 1. **Stage A (Primary Deep Review & Remediation Loops):** `codex` / `gpt-6.2-astra` (`reasoningEffort: "high"` for iterative fix checks and narrow delta re-checks; `"ultra"` for initial PR full audits and high-risk `#642` / security / schema PRs).
 2. **Stage B (Independent Cross-Family Final Sign-Off):** `antigravity` / `gemini-4-neon` (`thought_level: "high"` standard; `"xhigh"` on release-blocking, UI-a11y, or schema gates), returning to `claudeAgent` / `claude-opus-5-5` once Claude billing resumes.

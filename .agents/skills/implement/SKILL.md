@@ -8,7 +8,7 @@ Implement the work described by the user in the spec or tickets.
 
 Before starting any UI ticket, run [ui-design-gate](../ui-design-gate/SKILL.md). Read the saved human-approved HTML and decision note before writing UI code. Keep independent non-UI work moving while approval waits.
 
-Route all UI/UX work, including UI fixes, to Opus 5.5 (`claudeAgent`, `claude-opus-5-5`); other tickets can go to Gemini 4 Neon (`antigravity`, `gemini-4-neon`), using the quota fallback ladder in [review-gate](../review-gate/SKILL.md) when Neon quota is exhausted. Follow the gate's delegation and handback rules.
+Route all UI/UX work, including UI fixes, to Opus 5.5 (`claudeAgent`, `claude-opus-5-5`) unless the owner explicitly authorizes a temporary override in the current directive; other tickets can go to Gemini 4 Neon (`antigravity`, `gemini-4-neon`), using the quota fallback ladder in [review-gate](../review-gate/SKILL.md) when Neon quota is exhausted. Follow the gate's delegation and handback rules.
 
 Use /tdd where possible, at pre-agreed seams.
 

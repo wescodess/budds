@@ -13,9 +13,9 @@ Batch related components on one surface into one gate; do not ask for five ideas
 
 All UI/UX work runs on Opus 5.5: design-system creation, ideas, iteration, implementation, browser comparison, and UI fixes. Use `delegate_task` with provider `claudeAgent`, model `claude-opus-5-5`, and `target.options.effort` chosen for complexity. Other work can go to Gemini 4 Neon: provider `antigravity`, model `gemini-4-neon`, and `target.options.thought_level` chosen for complexity.
 
-One narrow exception: Gemini 4 Neon may judge UI screenshots, read-only, under the [Design Climb](../../../docs/design/climb.md). It never designs, implements, or fixes UI, and judge output is never approval.
+Two narrow exceptions: (1) Gemini 4 Neon may judge UI screenshots, read-only, under the [Design Climb](../../../docs/design/climb.md) (judge output is never approval); (2) the owner may explicitly authorize a temporary non-Opus UI implementation or fixer override in the current directive (visual approval still stays with the human dev).
 
-If the current agent is not Opus 5.5 and reaches UI work, stop that work and hand it back to the orchestrator for routing. If the required model is unavailable, report that blocker; do not substitute another model. Only the orchestrator talks to the human dev. Child agents return artifacts and options to it, then wait for the human's response through it.
+If the current agent is not Opus 5.5 and reaches UI work without an explicit owner override in the current directive, stop that work and hand it back to the orchestrator for routing. If the required model is unavailable, report that blocker; do not substitute another model. Only the orchestrator talks to the human dev. Child agents return artifacts and options to it, then wait for the human's response through it.
 
 ## Round 1
 
