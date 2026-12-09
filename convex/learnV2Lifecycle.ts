@@ -10,6 +10,7 @@ import { canAdmitTreatmentOnSurface, isLegacyTeachingAllowed, LEGACY_TEACHING_RE
 import { createLiveFolderChecker, getLiveFolder } from './lib/folderAncestry'
 import { isLearnV2TransitionAllowed } from '../shared/learn-v2-contract'
 import { cloneBlueprintChildren } from './lib/learnV2BlueprintClone'
+import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
 import { matchesLegacyFingerprint } from './lib/learnV2ResponsePrivacy'
 import { blueprintSummary, pageFields, projectFields, voidSummary } from './lib/learnV2AssessmentDisclosure'
 import { rejectStaleMapEdit } from './lib/learnV2MapEdit'
@@ -431,7 +432,17 @@ export async function forkBlueprintDraftInTx(
     updatedAt: now,
   })
   const copyMap = ['draft', 'map_review', 'accepted', 'active'].includes(source.status)
-  const clonedSourceIds = copyMap ? await cloneBlueprintChildren(ctx, userId, source, id) : new Map<string, Id<'learnSourceSnapshots'>>()
+  const clonedSourceIds = copyMap
+    ? await cloneBlueprintChildren(
+        ctx,
+        userId,
+        source,
+        id,
+        HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity
+          ? { now, targetRecordRevision: 1 }
+          : undefined,
+      )
+    : new Map<string, Id<'learnSourceSnapshots'>>()
   const generationSupportingSourceSnapshotIds = copyMap ? source.generationSupportingSourceSnapshotIds?.map(sourceId => {
     const cloneId = clonedSourceIds.get(String(sourceId))
     if (!cloneId) throw new Error('Blueprint supporting source scope mismatch')

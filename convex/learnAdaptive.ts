@@ -10,6 +10,13 @@ import { isLearnReadIncomplete, learnReadContext } from './lib/learnV2AuthorityR
 import { recordTodayDeliveryInterruption } from './lib/learnV2TodayAdmission'
 import { LearnInputValidationError, LearnScoringInputError, LearnAccessError, LearnScoringProtocolError } from '../shared/learn-v2-errors'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
+import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
+import {
+  buildContributionConceptProvenance,
+  linkCanonicalAssessedResultForContributionInTx,
+  syncConvertedContributionConceptLineageInTx,
+  syncRecordedContributionConceptLineageInTx,
+} from './lib/learnConceptLineage'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
@@ -111,6 +118,11 @@ async function contributionDigest(value: string) {
 }
 
 export async function loadContributionSource(ctx: QueryCtx | MutationCtx, userId: string, source: ContributionSource) {
+  const withConceptProvenance = (revision: string) => (
+    HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity
+      ? { revision, conceptProvenance: buildContributionConceptProvenance(source.feature, String(source.id)) }
+      : { revision }
+  )
   if (source.feature === 'chat') {
     const row = await ctx.db.get(source.id)
     if (!row || row.userId !== userId) return null
@@ -120,7 +132,7 @@ export async function loadContributionSource(ctx: QueryCtx | MutationCtx, userId
       const access = await messageReplayAccess(ctx, userId, row)
       if (!access.ownText || row.role !== 'user') return null
     }
-    return { revision: await contributionDigest(JSON.stringify(row)) }
+    return withConceptProvenance(await contributionDigest(JSON.stringify(row)))
   }
   if (source.feature === 'flashcards') {
     const row = await ctx.db.get(source.id)
@@ -128,7 +140,7 @@ export async function loadContributionSource(ctx: QueryCtx | MutationCtx, userId
     const room = await ctx.db.get(row.roomId)
     if (!room || room.userId !== userId || !(await getLiveFolder(ctx, userId, room.folderId))) return null
     await assertTeachingInputs(ctx, userId, [{ kind: 'flashcard_version', id: row._id }])
-    return { revision: await contributionDigest(JSON.stringify(row)) }
+    return withConceptProvenance(await contributionDigest(JSON.stringify(row)))
   }
   if (source.feature === 'quiz') {
     const row = await ctx.db.get(source.id)
@@ -140,19 +152,19 @@ export async function loadContributionSource(ctx: QueryCtx | MutationCtx, userId
     await assertQuizTeaching(ctx, userId, row._id)
     const sourceRecord = JSON.stringify([row, questions])
     if (new TextEncoder().encode(sourceRecord).length > 500_000) return null
-    return { revision: await contributionDigest(sourceRecord) }
+    return withConceptProvenance(await contributionDigest(sourceRecord))
   }
   if (source.feature === 'podcast') {
     const row = await ctx.db.get(source.id)
     if (!row || row.userId !== userId || row.status !== 'ready' || !(await getLiveFolder(ctx, userId, row.folderId))) return null
     await assertAudioTeaching(ctx, row)
-    return { revision: await contributionDigest(JSON.stringify(row)) }
+    return withConceptProvenance(await contributionDigest(JSON.stringify(row)))
   }
   const row = await ctx.db.get(source.id)
   if (!row || row.userId !== userId || !(await getLiveFolder(ctx, userId, row.folderId))) return null
   if (row.status !== 'success') return null
   await assertTeachingInputs(ctx, userId, [{ kind: 'document', id: row._id }])
-  return { revision: await contributionDigest(JSON.stringify(row)) }
+  return withConceptProvenance(await contributionDigest(JSON.stringify(row)))
 }
 
 export const inspectContributionSource = query({
@@ -299,6 +311,15 @@ export const recordContribution = mutation({
     await writeLearnActivityEvent(ctx, { userId, threadId: thread._id, eventType: 'contribution_recorded', eventVersion: 'contribution_recorded.v1',
       sourceVersion: CONTRIBUTION_VERSION, contractVersion: CONTRIBUTION_VERSION, semanticKey: `contribution:${String(contributionId)}`,
       occurredAt: now, reasonCode: 'source_verified', outcomeCode: 'recorded', metadata: {} })
+    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity) {
+      await syncRecordedContributionConceptLineageInTx(ctx, userId, {
+        contributionId,
+        threadId: thread._id,
+        learningVoidId: thread.learningVoidId,
+        evidenceSnapshotId: args.evidenceSnapshotId,
+        now,
+      })
+    }
     return { kind: 'recorded' as const, contributionId, replayed: false, revision: thread.revision }
   },
 })
@@ -416,6 +437,13 @@ export const convertContributionToActivity = mutation({
         sourceVersion: CONTRIBUTION_VERSION, contractVersion: composed.contractVersion,
         semanticKey: `contribution:${String(contribution._id)}:activity:${activityId}`, occurredAt: now,
         reasonCode: 'contribution_converted', outcomeCode: 'created', metadata: { activityClass: 'non_factual', boundaryOrdinal, planRevision } })
+      if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity) {
+        await syncConvertedContributionConceptLineageInTx(commandCtx, userId, {
+          contribution,
+          thread,
+          now,
+        })
+      }
       return { value: { activityDocumentId, activityId, activityClass: 'non_factual' as const,
         boundaryOrdinal, planRevision, replacesActivityId: latest?.activityId ?? null }, revision }
     },
@@ -1892,3 +1920,5 @@ export const submitResponse = pilotAction({
     return admission
   },
 })
+
+export { linkCanonicalAssessedResultForContributionInTx }
