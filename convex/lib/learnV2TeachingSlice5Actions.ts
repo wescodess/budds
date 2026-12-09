@@ -17,6 +17,11 @@ import {
   parseBaselineMasteryScoringResponse,
 } from '../../server/utils/learn-v2-mastery-scorer'
 import {
+  executeOpenWeightMasteryScoringCascade,
+  isOpenWeightR5ScorerEnabled,
+} from '../../server/utils/learn-open-weight-scorer'
+import { isApprovedBaselineMasteryScorerModel } from '../../shared/learn-model-routing'
+import {
   ADAPTIVE_V2_PILOT_MANIFEST,
   validateAdaptiveProviderPayload,
 } from '../../shared/adaptive-v2-pilot-policy'
@@ -25,7 +30,7 @@ import {
   LearnScoringInputError,
   LearnScoringProtocolError,
 } from '../../shared/learn-v2-errors'
-import { LEARN_V2_MASTERY_SCORER_VERSION } from '../../shared/learn-v2-mastery'
+import { LEARN_V2_MASTERY_SCORER_VERSION, LEARN_V2_MASTERY_THRESHOLD } from '../../shared/learn-v2-mastery'
 import { MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_PUBLIC_API_VERSION } from './learnV2PublicContract'
@@ -246,6 +251,15 @@ export async function runTreatmentMasteryAttempt(
     },
   )
   if (payloadRecorded.kind === 'unavailable') return { status: 'unavailable' as const }
+  const admittedOpenWeightR5 = input.openWeightR5Mode === true
+  const useOpenWeightR5AtDispatch = isOpenWeightR5ScorerEnabled()
+  if (
+    admittedOpenWeightR5 !== useOpenWeightR5AtDispatch
+    || (!useOpenWeightR5AtDispatch && input.requireApprovedBaseline === true && !isApprovedBaselineMasteryScorerModel(input.model))
+  ) {
+    await failJob('not_dispatched')
+    throw new Error('Mastery scorer is unavailable')
+  }
   try {
     const dispatched: Infer<typeof treatmentMasteryJobTransitionResultValidator> = await ctx.runMutation(
       internal.learnV2Teaching.transitionTreatmentMasteryScoringJob,
@@ -258,11 +272,37 @@ export async function runTreatmentMasteryAttempt(
     throw error
   }
   try {
-    const completion = await generateCompletion({
-      ...buildBaselineMasteryScoringRequest(input.model, providerPayloadJson, AbortSignal.timeout(ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs)),
-      strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
-    })
-    const result = parseBaselineMasteryScoringResponse(completion.choices[0]!.message.content)
+    let providerResponseId: string
+    let result: { criterionResults: Array<{ key: string, awarded: boolean }>, misconceptionTags: string[] }
+    const useOpenWeightR5Now = isOpenWeightR5ScorerEnabled()
+    if (admittedOpenWeightR5 !== useOpenWeightR5Now) {
+      throw Object.assign(new Error('Mastery scorer is unavailable'), { statusCode: 503, aiGatewayFailureKind: 'not_dispatched' as const })
+    }
+    if (admittedOpenWeightR5) {
+      const cascade = await executeOpenWeightMasteryScoringCascade({
+        providerPayloadJson,
+        criteria: input.rubric.criteria,
+        passingScorePercent: LEARN_V2_MASTERY_THRESHOLD,
+        timeoutMs: ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs,
+        strictErrors: true,
+      })
+      if (cascade.status !== 'agreed') {
+        throw new LearnScoringProtocolError(`Open-weight R5 mastery cascade did not agree (${cascade.status})`)
+      }
+      providerResponseId = cascade.primaryResponseId
+      result = { criterionResults: cascade.criterionResults, misconceptionTags: cascade.misconceptionTags }
+    }
+    else {
+      if (input.requireApprovedBaseline === true && !isApprovedBaselineMasteryScorerModel(input.model)) {
+        throw Object.assign(new Error('Mastery scorer is unavailable'), { statusCode: 503, aiGatewayFailureKind: 'not_dispatched' as const })
+      }
+      const completion = await generateCompletion({
+        ...buildBaselineMasteryScoringRequest(input.model, providerPayloadJson, AbortSignal.timeout(ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs)),
+        strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
+      })
+      providerResponseId = completion.id
+      result = parseBaselineMasteryScoringResponse(completion.choices[0]!.message.content)
+    }
     const recorded: Infer<typeof treatmentRecordMasteryAttemptResultValidator> = await ctx.runMutation(
       internal.learnV2Teaching.recordTreatmentMasteryAttempt,
       {
@@ -270,7 +310,7 @@ export async function runTreatmentMasteryAttempt(
         ...args,
         scoringJobId: jobId,
         scoringLeaseToken: leaseToken,
-        providerResponseId: completion.id,
+        providerResponseId,
         scoredSourceSnapshotIds: input.sourceSnapshotIds,
         scoredContentRevisionPins: input.contentRevisionPins,
         scorerVerdict: {

@@ -9,6 +9,10 @@ import {
   type GenerateResponse,
 } from '../../server/utils/ai-gateway'
 import {
+  applyLearnModelRouteToGenerateParams,
+  type ResolvedLearnModelRoute,
+} from '../../server/utils/learn-model-router'
+import {
   hasProhibitedRichTextChars,
   hasUnpairedUtf16Surrogate,
   validateLearnLink,
@@ -298,6 +302,7 @@ export type BuildFrozenGenerationRequestInput = {
   teachingAvailability: 't0_backed' | 'teaching_only_t1_t2'
   allowTeachingOnlyLowerTiers?: boolean
   requestedModel: string
+  modelRoute?: ResolvedLearnModelRoute
   providerMaxRequestBytes?: number
   maxResponseBytes?: number
   timeoutMs?: number
@@ -407,9 +412,16 @@ export function buildFrozenGenerationRequest(
     return { ok: false, failureReason: 'candidate_invalid', message: 'Provider max request bytes must be a positive safe integer' }
   }
 
+  if (input.modelRoute?.mode === 'byo_override') {
+    return { ok: false, failureReason: 'candidate_invalid', message: 'BYO model override cannot dispatch through Budds server-billed gateway' }
+  }
+  const effectiveRequestedModel = input.modelRoute && input.modelRoute.mode !== 'legacy_passthrough'
+    ? input.modelRoute.model
+    : input.requestedModel
+
   const requestedResult = buildRequestedProviderExecution({
     role: 'generator',
-    requestedModel: input.requestedModel,
+    requestedModel: effectiveRequestedModel,
     promptVersion: LEARN_V2_GENERATOR_PROMPT_VERSION,
     schemaVersion: LEARN_V2_GENERATOR_SCHEMA_VERSION,
     payloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
@@ -475,7 +487,7 @@ export function buildFrozenGenerationRequest(
     }
   }
 
-  const generateParams: GenerateParams = {
+  const baseGenerateParams: GenerateParams = {
     model: requestedResult.execution.requestedModel,
     temperature: 0,
     maxAttempts: 1,
@@ -495,6 +507,9 @@ export function buildFrozenGenerationRequest(
       { role: 'user', content: canonicalPayload },
     ],
   }
+  const generateParams = input.modelRoute
+    ? applyLearnModelRouteToGenerateParams(baseGenerateParams, input.modelRoute)
+    : baseGenerateParams
 
   const serializedWireBody = serializeCompletionRequest(generateParams)
   const wireRequestBytes = utf8ByteLength(serializedWireBody)

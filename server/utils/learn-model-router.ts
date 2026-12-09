@@ -5,8 +5,10 @@ import {
   LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS,
   LEARN_SLOT_ENV_OVERRIDE_KEYS,
   getLearnModelSlotPolicy,
+  isApprovedBaselineMasteryScorerModel,
   isLearnInferenceLane,
   isLearnOpenWeightRoutingEnabled,
+  isReasoningCapableLearnModel,
   isServerLockedLearnSlot,
   type LearnInferenceLane,
   type LearnModelSlot,
@@ -14,7 +16,6 @@ import {
 } from '../../shared/learn-model-routing'
 
 const STRICT_BYO_MODEL_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._-]{0,95}$/
-const MAX_RETURNED_MODEL_LENGTH = 200
 
 export interface ResolveLearnModelRouteOptions {
   /** Legacy model string used verbatim when open-weight routing is off (#642 parity). */
@@ -100,11 +101,15 @@ function normalizeByoModel(byoModel?: string | null): string | null {
   return trimmed
 }
 
+/**
+ * Allowlist-only telemetry model label sanitizer so adversarial or unexpected
+ * provider `model` strings can never echo learner text or excerpts into logs.
+ */
 function sanitizeTelemetryModelLabel(value: unknown): string | null {
   if (typeof value !== 'string') return null
-  const cleaned = value.trim().replace(/[^\x20-\x7e]/g, '')
+  const cleaned = value.replace(/[^\x20-\x7e]/g, '').trim()
   if (!cleaned) return null
-  return cleaned.slice(0, MAX_RETURNED_MODEL_LENGTH)
+  return isAllowedLearnRouterModel(cleaned) ? cleaned : 'unknown'
 }
 
 function toNonNegativeSafeTokenCount(value: unknown): number | null {
@@ -191,7 +196,7 @@ export function resolveLearnModelRoute(
     ...(usesDefaultProviderPin && policy.providerOrder.length > 0
       ? { providerOrder: [...policy.providerOrder] }
       : {}),
-    ...(policy.disableReasoning
+    ...(policy.disableReasoning && isReasoningCapableLearnModel(selectedModel)
       ? { reasoning: { enabled: false } }
       : {}),
     ...(usesDefaultProviderPin
@@ -250,8 +255,15 @@ export function applyLearnModelRouteToGenerateParams(
     ? false
     : overrides.collectLogPayload ?? baseParams.collectLogPayload
 
+  const {
+    providerOrder: _droppedProviderOrder,
+    maxPrice: _droppedMaxPrice,
+    reasoning: _droppedReasoning,
+    ...restBaseParams
+  } = baseParams
+
   return {
-    ...baseParams,
+    ...restBaseParams,
     model: route.model,
     ...(overrides.providerOrder ? { providerOrder: [...overrides.providerOrder] } : {}),
     ...(overrides.reasoning ? { reasoning: overrides.reasoning } : {}),
@@ -260,10 +272,142 @@ export function applyLearnModelRouteToGenerateParams(
     ...(mergedDenyDataCollection ? { denyProviderDataCollection: true } : {}),
     ...(mergedRequireZdr ? { requireZeroDataRetention: true } : {}),
     ...(mergedCollectLogPayload !== undefined ? { collectLogPayload: mergedCollectLogPayload } : {}),
-    ...(baseParams.max_tokens === undefined && route.maxOutputTokens !== null
+    redactUpstreamErrorBody: true,
+    ...(restBaseParams.max_tokens === undefined && route.maxOutputTokens !== null
       ? { max_tokens: route.maxOutputTokens }
       : {}),
   }
+}
+
+/**
+ * Prevents rolled-back (`LEARN_OPEN_WEIGHT_ROUTING_ENABLED=false`) workers or
+ * retries from dispatching a previously routed job through `legacy_passthrough`
+ * without reasoning/privacy/pin controls. Preserves exact `storedModel`
+ * passthrough for ordinary unmarked legacy jobs (#642), even if legacy env
+ * vars are later rotated or cleared.
+ */
+export function resolveLearnRollbackSafeLegacyModel(
+  storedModel: string | null | undefined,
+  legacyEnvModel: string | null | undefined,
+  env?: Readonly<Record<string, string | undefined>>,
+  storedModelRoutingVersion?: string | null | undefined,
+): string {
+  const trimmedStored = storedModel?.trim() || ''
+  const trimmedLegacyEnv = legacyEnvModel?.trim() || ''
+  if (!trimmedStored) return ''
+  if (!isLearnOpenWeightRoutingEnabled(env) && Boolean(storedModelRoutingVersion?.trim())) {
+    return trimmedLegacyEnv
+  }
+  return trimmedStored
+}
+
+/**
+ * Resolves the effective `providerModel` to record on a `learnJobs` row or use
+ * when loading job context. Preserves exact `legacyModel` passthrough when
+ * `LEARN_OPEN_WEIGHT_ROUTING_ENABLED` is off for unmarked legacy jobs; prevents
+ * rolled-back routed job rows (carrying `storedModelRoutingVersion`) from
+ * running unguarded in `legacy_passthrough`; supplies the resolved slot model
+ * (including any valid per-slot env override) when enabled without requiring
+ * legacy `LEARN_V2_*_MODEL` env vars.
+ */
+export function resolveLearnJobProviderModel(
+  slot: LearnModelSlot,
+  legacyModel: string | null | undefined,
+  env?: Readonly<Record<string, string | undefined>>,
+  fallbackLegacyEnvModel?: string | null | undefined,
+  storedModelRoutingVersion?: string | null | undefined,
+): string | undefined {
+  const safeLegacy = resolveLearnRollbackSafeLegacyModel(
+    legacyModel,
+    fallbackLegacyEnvModel,
+    env,
+    storedModelRoutingVersion,
+  )
+  const route = resolveLearnModelRoute(slot, { legacyModel: safeLegacy, env })
+  return route.model.trim() || undefined
+}
+
+/**
+ * Resolves the authoritative baseline mastery scorer model when R5 open-weight
+ * dual-family certification is NOT enabled (`LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED=false`).
+ * - When `LEARN_OPEN_WEIGHT_ROUTING_ENABLED` is off: returns `contentProviderModel`
+ *   verbatim for exact #642 capability-off parity.
+ * - When `LEARN_OPEN_WEIGHT_ROUTING_ENABLED` is on and `contentProviderModel` is an
+ *   uncertified open-weight content generator model (e.g. `mistralai/mistral-small-2603`),
+ *   refuses to silently promote it to authoritative mastery scorer and instead resolves
+ *   an explicit baseline scorer (`LEARN_V2_MASTERY_MODEL` / `LEARN_V2_SESSION_CONTENT_MODEL`),
+ *   failing closed (`undefined`) if none is configured or if it is an open-weight model.
+ */
+/**
+ * Returns true when compatibility baseline mastery scoring must enforce the
+ * approved proprietary scorer allowlist (`LEARN_BASELINE_PROPRIETARY_SCORER_MODELS`):
+ * - Always when `LEARN_OPEN_WEIGHT_ROUTING_ENABLED` is enabled.
+ * - After emergency rollback (`LEARN_OPEN_WEIGHT_ROUTING_ENABLED=false`) when
+ *   the published `sessionContent` row carries explicit `modelRoutingVersion`
+ *   provenance (meaning it was produced under enabled open-weight routing),
+ *   preserving exact #642 off-parity for ordinary legacy content even when
+ *   legacy env vars are later modified or cleared.
+ */
+export function requiresApprovedBaselineMasteryScorer(
+  contentProviderModel: string | null | undefined,
+  env?: Readonly<Record<string, string | undefined>>,
+  contentModelRoutingVersion?: string | null,
+): boolean {
+  if (isLearnOpenWeightRoutingEnabled(env)) {
+    return true
+  }
+  const trimmedContent = contentProviderModel?.trim() || ''
+  if (!trimmedContent) {
+    return false
+  }
+  return Boolean(contentModelRoutingVersion?.trim())
+}
+
+export function resolveLearnBaselineMasteryScorerModel(
+  contentProviderModel: string | null | undefined,
+  env?: Readonly<Record<string, string | undefined>>,
+  contentModelRoutingVersion?: string | null,
+): string | undefined {
+  const trimmedContent = contentProviderModel?.trim() || ''
+  if (!requiresApprovedBaselineMasteryScorer(contentProviderModel, env, contentModelRoutingVersion)) {
+    return trimmedContent ? (contentProviderModel ?? undefined) : undefined
+  }
+  if (trimmedContent && isApprovedBaselineMasteryScorerModel(trimmedContent)) {
+    return trimmedContent
+  }
+  const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)
+  const configuredBaseline = source?.LEARN_V2_MASTERY_MODEL?.trim()
+    || source?.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+    || ''
+  if (!configuredBaseline || !isApprovedBaselineMasteryScorerModel(configuredBaseline)) {
+    return undefined
+  }
+  return configuredBaseline
+}
+
+export type LearnModelCostTelemetrySink = (telemetry: LearnModelCostTelemetry) => void
+
+/**
+ * Emits payload-free cost and token telemetry only when open-weight routing is
+ * active (`mode !== 'legacy_passthrough'`), preserving exact off-parity when
+ * disabled and never retaining prompts, learner answers, or source excerpts.
+ */
+export function emitLearnModelCostTelemetry(
+  route: ResolvedLearnModelRoute,
+  response: Pick<GenerateResponse, 'model' | 'usage'>,
+  sink?: LearnModelCostTelemetrySink,
+): LearnModelCostTelemetry | null {
+  if (route.mode === 'legacy_passthrough') {
+    return null
+  }
+  const telemetry = buildLearnModelCostTelemetry(route, response)
+  if (sink) {
+    sink(telemetry)
+  }
+  else {
+    console.info('learn.model_routing.telemetry', telemetry)
+  }
+  return telemetry
 }
 
 /**

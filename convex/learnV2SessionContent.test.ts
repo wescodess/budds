@@ -668,4 +668,191 @@ describe('Learn V2 session-content publication contract', () => {
       studySessionId: future.graph.sessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'start-too-early',
     })).rejects.toThrow(/not scheduled for today/)
   })
+
+  test('routes R2_session_content and R4_entailment_verifier when LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true without legacy LEARN_V2_SESSION_CONTENT_MODEL and preserves off-parity (#820)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+
+    // 1. Default-off parity: missing legacy model fails closed with provider_unavailable
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+    const offSeed = await seedGenerationGraph()
+    await offSeed.t.run(ctx => ctx.db.patch(offSeed.graph.jobId, { providerEnabled: true, providerModel: undefined }))
+    const offResult = await offSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: offSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(offResult).toEqual({ status: 'generation_failed' })
+    const offJob = await offSeed.t.run(ctx => ctx.db.get(offSeed.graph.jobId))
+    expect(offJob?.terminalReason).toBe('provider_unavailable')
+
+    // 2. Enabled mode: open-weight routing supplies R2/R4 slot models without legacy env var and records resolved models on learnJobs
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    const onSeed = await seedGenerationGraph()
+    await onSeed.t.run(ctx => ctx.db.patch(onSeed.graph.jobId, { providerEnabled: true, providerModel: undefined }))
+
+    const candidatePayload = {
+      ...candidate(),
+      claims: [{ order: 0, claim: 'The source supports this fact.', supportSourceSnapshotIds: ['source-001'] }],
+    }
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'open-weight-r2-gen',
+        model: 'mistralai/mistral-small-2603',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 350, completion_tokens: 720, total_tokens: 1070, cost: 0.0004 },
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'open-weight-r4-ver',
+        model: 'mistralai/mistral-small-2603',
+        choices: [{ index: 0, message: { role: 'assistant', content: verifierDecisionsJson(onSeed.graph.snapshotId, onSeed.graph.excerptId) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 220, completion_tokens: 110, total_tokens: 330, cost: 0.0001 },
+      }), { status: 200 }))
+
+    const onResult = await onSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: onSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(onResult).toMatchObject({ status: 'ready' })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    const genInit = fetchMock.mock.calls[0]?.[1]
+    const genHeaders = genInit?.headers as Record<string, string>
+    const genBody = JSON.parse(String(genInit?.body)) as {
+      model: string
+      max_tokens: number
+      reasoning?: { enabled: boolean }
+      provider?: { data_collection?: string, order?: string[], allow_fallbacks?: boolean, zdr?: boolean }
+    }
+    expect(genHeaders['cf-aig-collect-log-payload']).toBe('false')
+    expect(genBody.model).toBe('mistralai/mistral-small-2603')
+    expect(genBody.max_tokens).toBe(4096)
+    expect(genBody.reasoning).toEqual({ enabled: false })
+    expect(genBody.provider).toMatchObject({
+      data_collection: 'deny',
+      order: ['Mistral'],
+      allow_fallbacks: false,
+    })
+
+    const verInit = fetchMock.mock.calls[1]?.[1]
+    const verHeaders = verInit?.headers as Record<string, string>
+    const verBody = JSON.parse(String(verInit?.body)) as {
+      model: string
+      max_tokens: number
+      reasoning?: { enabled: boolean }
+      provider?: { data_collection?: string, order?: string[], allow_fallbacks?: boolean, zdr?: boolean }
+    }
+    expect(verHeaders['cf-aig-collect-log-payload']).toBe('false')
+    expect(verBody.model).toBe('mistralai/mistral-small-2603')
+    expect(verBody.max_tokens).toBe(16384)
+    expect(verBody.reasoning).toEqual({ enabled: false })
+    expect(verBody.provider).toMatchObject({
+      data_collection: 'deny',
+      zdr: true,
+      order: ['Mistral'],
+      allow_fallbacks: false,
+    })
+
+    const finishedJob = await onSeed.t.run(ctx => ctx.db.get(onSeed.graph.jobId))
+    expect(finishedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+    expect(finishedJob?.modelRoutingVersion).toBe('learn-model-routing.v1')
+    expect(finishedJob?.verifierModel).toBe('mistralai/mistral-small-2603')
+    const publishedContent = await onSeed.t.run(ctx => ctx.db.query('sessionContent').collect())
+    expect(publishedContent[0]?.modelRoutingVersion).toBe('learn-model-routing.v1')
+
+    // 2b. Mid-flight rollback during verifier response preserves routed modelRoutingVersion on published sessionContent
+    const midflightRollbackSeed = await seedGenerationGraph()
+    await midflightRollbackSeed.t.run(ctx => ctx.db.patch(midflightRollbackSeed.graph.jobId, {
+      providerEnabled: true,
+      providerModel: 'mistralai/mistral-small-2603',
+      modelRoutingVersion: 'learn-model-routing.v1',
+    }))
+    fetchMock.mockClear()
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'open-weight-gen-midflight',
+        model: 'mistralai/mistral-small-2603',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+      }), { status: 200 }))
+      .mockImplementationOnce(async () => {
+        // Emergency rollback while R4 verifier response is in flight
+        vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+        return new Response(JSON.stringify({
+          id: 'open-weight-ver-midflight',
+          model: 'mistralai/mistral-small-2603',
+          choices: [{ index: 0, message: { role: 'assistant', content: verifierDecisionsJson(midflightRollbackSeed.graph.snapshotId, midflightRollbackSeed.graph.excerptId) }, finish_reason: 'stop' }],
+        }), { status: 200 })
+      })
+    const midflightRes = await midflightRollbackSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: midflightRollbackSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(midflightRes).toMatchObject({ status: 'ready' })
+    const midflightPublished = await midflightRollbackSeed.t.run(ctx => ctx.db.query('sessionContent').collect())
+    expect(midflightPublished[0]?.providerModel).toBe('mistralai/mistral-small-2603')
+    expect(midflightPublished[0]?.modelRoutingVersion).toBe('learn-model-routing.v1')
+
+    // 3. Ordinary off-mode v1 verification preserves generator model verbatim even when
+    // providerModel is open-weight (Llama) and LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL is set to GPT-4o mini,
+    // and omits modelRoutingVersion for exact off-mode write parity.
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'meta-llama/llama-3.1-70b-instruct')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', 'openai/gpt-4o-mini')
+    const legacySeed = await seedGenerationGraph()
+    await legacySeed.t.run(ctx => ctx.db.patch(legacySeed.graph.jobId, {
+      providerEnabled: true,
+      providerModel: 'meta-llama/llama-3.1-70b-instruct',
+    }))
+    fetchMock.mockClear()
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'legacy-llama-gen',
+        model: 'meta-llama/llama-3.1-70b-instruct',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+      }), { status: 200 }))
+      .mockImplementationOnce(async () => {
+        // Mid-flight routing enablement during an unmarked legacy verifier must NOT falsely mark ordinary content as routed
+        vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+        return new Response(JSON.stringify({
+          id: 'legacy-llama-ver',
+          model: 'meta-llama/llama-3.1-70b-instruct',
+          choices: [{ index: 0, message: { role: 'assistant', content: verifierDecisionsJson(legacySeed.graph.snapshotId, legacySeed.graph.excerptId) }, finish_reason: 'stop' }],
+        }), { status: 200 })
+      })
+
+    const legacyRes = await legacySeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: legacySeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    expect(legacyRes).toMatchObject({ status: 'ready' })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect((JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { model: string }).model).toBe('meta-llama/llama-3.1-70b-instruct')
+    expect((JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as { model: string }).model).toBe('meta-llama/llama-3.1-70b-instruct')
+    const legacyPublished = await legacySeed.t.run(ctx => ctx.db.query('sessionContent').collect())
+    expect(legacyPublished[0]?.modelRoutingVersion).toBeUndefined()
+
+    // 4. markSessionContentVerifierDispatchStarted rejects verifierRouted=true when routing rolled back
+    // even if verifierModel is a proprietary override like openai/gpt-4o-mini.
+    const rollbackSeed = await seedGenerationGraph()
+    await rollbackSeed.t.run(ctx => ctx.db.patch(rollbackSeed.graph.jobId, {
+      status: 'running',
+      revision: 2,
+      leaseToken: 'lease-rb-1',
+      leaseExpiresAt: Date.now() + 60_000,
+    }))
+    await expect(rollbackSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: rollbackSeed.graph.jobId,
+      leaseToken: 'lease-rb-1',
+      expectedRevision: 2,
+      verifierModel: 'openai/gpt-4o-mini',
+      verifierRouted: true,
+    })).rejects.toThrow(/Session-content verifier routing rolled back/)
+  })
 })

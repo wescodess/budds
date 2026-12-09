@@ -13,6 +13,7 @@ import { enqueueLearnOpportunityEdges, isRetiringLearnDueWork, learnDueWorkEnabl
 import { finalizeLearnDelayedCheckSession } from './learnV2DelayedDelivery'
 import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { privacyDigest } from './learnV2ResponsePrivacy'
+import { resolveLearnBaselineMasteryScorerModel } from '../../server/utils/learn-model-router'
 import { readLearnDedicatedCheckCapacity, readLearnOrdinaryPlanSessions } from './learnV2FixedChecks'
 import { getScopedMasteryRecord, masteryScopeKey } from './learnV2MasteryScope'
 import { appendLearnMeasurementFact, nextLearnMeasurementSourceSequence, readEarliestLearnFirstSlot, readLearnFirstSlotInventory, writeLearnMeasurementEnrollmentFact } from './learnV2MeasurementFacts'
@@ -128,7 +129,7 @@ export async function measurementCanvasReason(ctx: ReadCtx, userId: string, scop
       { version: pins.pilotConfigurationVersion, contract: activity.contractVersion, evaluation: activity.evaluationContract.version }, asOf) ? null : 'canvas_not_admitted'
   }
   const pilot = adaptiveV2PilotDecision(pins.pilotConfigurationVersion, {
-    model: content.providerModel ?? '', now: asOf, activityContractVersion: activity.contractVersion,
+    model: resolveLearnBaselineMasteryScorerModel(content.providerModel, undefined, content.modelRoutingVersion) ?? '', now: asOf, activityContractVersion: activity.contractVersion,
     evaluationContractVersion: activity.evaluationContract.version,
     learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]),
   })

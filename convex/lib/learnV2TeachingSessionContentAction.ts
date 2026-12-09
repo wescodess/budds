@@ -8,8 +8,11 @@ import {
 } from '../../server/utils/ai-gateway'
 import {
   applyLearnModelRouteToGenerateParams,
+  emitLearnModelCostTelemetry,
   resolveLearnModelRoute,
+  resolveLearnRollbackSafeLegacyModel,
 } from '../../server/utils/learn-model-router'
+import { isLearnOpenWeightRoutingEnabled } from '../../shared/learn-model-routing'
 import {
   LearnFolderEvidenceError,
   retrieveLearnV2FolderEvidence,
@@ -34,6 +37,7 @@ const PROVIDER_TIMEOUT_MS = 90_000
 type TreatmentProviderInput = {
   providerEnabled: boolean
   model: string | null
+  modelRoutingVersion?: string
   objective: { title: string, capability: string, assessmentRubric: LearnV2AssessmentContract }
   sources: Array<{
     alias: string
@@ -214,12 +218,21 @@ export async function runTreatmentSessionContentGeneration(
     return { status: 'blocked' }
   }
 
-  if (!input.providerEnabled || !input.model) {
+  const rollbackSafeLegacyModel = resolveLearnRollbackSafeLegacyModel(
+    input.model,
+    process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+    undefined,
+    input.modelRoutingVersion,
+  )
+  const sessionContentRoute = resolveLearnModelRoute('R2_session_content', {
+    legacyModel: rollbackSafeLegacyModel,
+  })
+  const providerModel = sessionContentRoute.model.trim()
+  if (!input.providerEnabled || !providerModel) {
     await terminalize('provider_unavailable', 'generation_failed')
     return { status: 'generation_failed' }
   }
 
-  const providerModel = input.model
   const folderSources = input.sources.flatMap(source => source.folderEvidence
     ? [{ alias: source.alias, ...source.folderEvidence }]
     : [])
@@ -254,10 +267,10 @@ export async function runTreatmentSessionContentGeneration(
     ...workArgs,
     leaseToken: lease.leaseToken,
     expectedRevision: begun.revision,
+    ...(sessionContentRoute.mode !== 'legacy_passthrough' ? { providerModel } : {}),
   })
 
   let response: Awaited<ReturnType<typeof generateCompletion>>
-  const sessionContentRoute = resolveLearnModelRoute('R2_session_content', { legacyModel: providerModel })
   try {
     response = await generateCompletion(applyLearnModelRouteToGenerateParams({
       strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
@@ -286,6 +299,7 @@ export async function runTreatmentSessionContentGeneration(
         },
       ],
     }, sessionContentRoute))
+    emitLearnModelCostTelemetry(sessionContentRoute, response)
   }
   catch (error) {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !isKnownAiGatewayFailure(error)) throw error
@@ -345,19 +359,40 @@ export async function runTreatmentSessionContentGeneration(
     }),
   )
 
-  await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
-    action: 'mark_verifier_dispatch',
-    ...workArgs,
-    leaseToken: lease.leaseToken,
-    expectedRevision: begun.revision,
-  })
+  const rollbackSafeLegacyVerifierModel = sessionContentRoute.mode === 'legacy_passthrough'
+    ? providerModel
+    : (isLearnOpenWeightRoutingEnabled()
+        ? providerModel
+        : (process.env.LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL?.trim()
+          || process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim()
+          || ''))
+  const entailmentRoute = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: rollbackSafeLegacyVerifierModel })
+  if (!entailmentRoute.model.trim()) {
+    await terminalize('provider_unavailable', 'blocked')
+    return { status: 'blocked' }
+  }
+  try {
+    await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+      action: 'mark_verifier_dispatch',
+      ...workArgs,
+      leaseToken: lease.leaseToken,
+      expectedRevision: begun.revision,
+      ...(entailmentRoute.mode !== 'legacy_passthrough' ? { verifierModel: entailmentRoute.model, verifierRouted: true } : {}),
+    })
+  }
+  catch (error) {
+    if (error instanceof Error && error.message.includes('Session-content verifier routing rolled back')) {
+      await terminalize('provider_unavailable', 'blocked')
+      return { status: 'blocked' }
+    }
+    throw error
+  }
 
   let verifier: Awaited<ReturnType<typeof generateCompletion>>
-  const entailmentRoute = resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: providerModel })
   try {
     verifier = await generateCompletion(applyLearnModelRouteToGenerateParams({
       strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses,
-      model: providerModel,
+      model: rollbackSafeLegacyVerifierModel,
       temperature: 0,
       maxAttempts: 1,
       allowProviderFallbacks: false,
@@ -371,6 +406,7 @@ export async function runTreatmentSessionContentGeneration(
         { role: 'user', content: JSON.stringify({ pairs }) },
       ],
     }, entailmentRoute))
+    emitLearnModelCostTelemetry(entailmentRoute, verifier)
   }
   catch (error) {
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !isKnownAiGatewayFailure(error)) throw error

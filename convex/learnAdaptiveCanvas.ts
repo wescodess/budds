@@ -18,6 +18,7 @@ import { assertPilotGenerationAllowed, hasObservedPilotCanvasChecks, hasStoredPi
 import { hasUnresolvedPilotDeliveryLoss } from './lib/learnV2CheckActionability'
 import { relevantOpenLearnCheck } from './lib/learnV2HelpAdmission'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
+import { resolveLearnBaselineMasteryScorerModel } from '../server/utils/learn-model-router'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import { ConvexError, v, type Infer } from 'convex/values'
 import { mutation, query, pilotInternalMutation, pilotInternalQuery, pilotMutation, pilotQuery, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
@@ -249,9 +250,10 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   }
   const proofs = pilotTeaching && content.pilotSpaceId === learningVoid._id ? await readPilotSessionProofs(ctx, userId, content) : null
   if (proofs === 'incomplete') return canvasUnavailable(SEPARATION_VERIFICATION_INCOMPLETE)
+  const baselineCanvasModel = resolveLearnBaselineMasteryScorerModel(content.providerModel, undefined, content.modelRoutingVersion)
   const teachingAdmitted = pilotTeaching
     ? !!proofs
-    : adaptiveV2PilotDecision(process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST, { model: content.providerModel ?? '', now,
+    : adaptiveV2PilotDecision(process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST, { model: baselineCanvasModel ?? '', now,
       activityContractVersion: 'learn-adaptive.activity-contract.v1', evaluationContractVersion: 'learn-adaptive.evaluation.v1',
       learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]) }).allowed
   const pilotVoid = pilotTeaching ? learningVoid._id : undefined
@@ -262,7 +264,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
   if (protocol.scoringBinding.kind !== 'model') return canvasUnavailable('scorer_unavailable')
   const scorer = await getLearnMeasurementScorer(protocol.scoringBinding)
   if (!scorer.saved || await privacyDigest((await scorer.registry.verifySaved(scorer.saved)).binding) !== await privacyDigest(protocol.scoringBinding)) return canvasUnavailable('scorer_unavailable')
-  const providerModel = pilotTeaching ? protocol.scoringBinding.requestedModel : content.providerModel
+  const providerModel = pilotTeaching ? protocol.scoringBinding.requestedModel : baselineCanvasModel
   if (entryPoint !== 'canvas') {
     const enrolled = await enrollLearnMeasurementForOwner(ctx, userId, { studySessionId: session._id, familyId: manifest.familyId, entryPoint,
       checkSurface: { version: LEARN_CHECK_SURFACE_VERSION, surface: 'canvas', measurementFlow: 'v2_today' } })

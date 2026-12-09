@@ -11,6 +11,8 @@ export const LEARN_OPEN_WEIGHT_ROUTING_DEFAULT_ENABLED = false as const
 
 export const LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY = 'LEARN_OPEN_WEIGHT_ROUTING_ENABLED' as const
 
+export const LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY = 'LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED' as const
+
 export const LEARN_MODEL_SLOTS = [
   'R1_blueprint',
   'R2_session_content',
@@ -79,6 +81,76 @@ export const LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS = Object.freeze([
   'meta-llama/llama-4-maverick',
 ] as const)
 
+/**
+ * Additional open-weight models in the server model allowlist (`server/utils/models.ts`)
+ * that can be selected via per-slot `LEARN_MODEL_SLOT_*` env overrides and must also
+ * fail closed / fall back safely under emergency rollback or baseline mastery isolation.
+ */
+export const LEARN_OPEN_WEIGHT_ALLOWLISTED_MODELS = Object.freeze([
+  ...LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS,
+  'meta-llama/llama-3.1-70b-instruct',
+  'deepseek/deepseek-chat-v3-0324',
+  'mistralai/mistral-large-latest',
+] as const)
+
+/**
+ * Subset of Learn router models that accept OpenRouter's `reasoning` parameter
+ * (so sending `reasoning: { enabled: false }` alongside `require_parameters: true`
+ * succeeds). Non-reasoning models — including `qwen/qwen3-235b-a22b-2507`
+ * (Instruct-2507 non-thinking variant) and rollback models (`openai/gpt-4o-mini`,
+ * `anthropic/claude-3.5-haiku`, `meta-llama/llama-4-maverick`) — are intentionally
+ * excluded so OpenRouter never rejects requests under `require_parameters: true`.
+ */
+export const LEARN_REASONING_CAPABLE_MODELS: ReadonlySet<string> = new Set([
+  'qwen/qwen3-32b',
+  'mistralai/mistral-small-2603',
+  'deepseek/deepseek-v3.2',
+])
+
+export function isReasoningCapableLearnModel(model: string): boolean {
+  return LEARN_REASONING_CAPABLE_MODELS.has(model.trim())
+}
+
+export function isOpenWeightBenchmarkedLearnModel(model: string): boolean {
+  const normalized = model.trim().toLowerCase()
+  if (!normalized) return false
+  return LEARN_OPEN_WEIGHT_BENCHMARKED_MODELS.some(candidate => (
+    normalized === candidate
+    || normalized.startsWith(`${candidate}:`)
+    || normalized.startsWith(`${candidate}-`)
+  ))
+}
+
+export function isOpenWeightLearnModel(model: string): boolean {
+  const normalized = model.trim().toLowerCase()
+  if (!normalized) return false
+  return LEARN_OPEN_WEIGHT_ALLOWLISTED_MODELS.some(candidate => (
+    normalized === candidate
+    || normalized.startsWith(`${candidate}:`)
+    || normalized.startsWith(`${candidate}-`)
+  ))
+}
+
+/**
+ * Approved proprietary baseline mastery scorer models permitted when
+ * `LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true` (or after emergency rollback of
+ * open-weight-generated content) while `LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED`
+ * remains `false`. Prevents uncertified open-weight models (including non-benchmarked
+ * open-weight allowlist entries such as `meta-llama/llama-3.1-70b-instruct`) from
+ * silently serving as authoritative mastery scorers before R5 dual-family certification.
+ */
+export const LEARN_BASELINE_PROPRIETARY_SCORER_MODELS: ReadonlySet<string> = new Set([
+  'openai/gpt-4o-mini',
+  'openai/gpt-4o',
+  'anthropic/claude-3.5-haiku',
+  'anthropic/claude-sonnet-4-5',
+  'google/gemini-2.5-flash-preview',
+])
+
+export function isApprovedBaselineMasteryScorerModel(model: string): boolean {
+  return LEARN_BASELINE_PROPRIETARY_SCORER_MODELS.has(model.trim())
+}
+
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
     Object.freeze(value)
@@ -125,6 +197,27 @@ export function isLearnOpenWeightRoutingEnabled(
   const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)
   if (!source) return LEARN_OPEN_WEIGHT_ROUTING_DEFAULT_ENABLED
   return source[LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY]?.trim() === 'true'
+}
+
+/**
+ * R5 open-weight dual-family mastery scoring stays default-off behind BOTH
+ * LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true AND explicit dual-family certification,
+ * bound strictly to the reviewed default primary/guard pair (`qwen/qwen3-32b` +
+ * `deepseek/deepseek-v3.2`) so uncertified slot overrides cannot execute under
+ * the certified epoch.
+ */
+export function isOpenWeightR5ScorerCertified(
+  env?: Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (!isLearnOpenWeightRoutingEnabled(env)) return false
+  const source = env ?? (typeof process !== 'undefined' ? process.env : undefined)
+  if (!source) return false
+  if (source[LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY]?.trim() !== 'true') return false
+  const slotOverride = source[LEARN_SLOT_ENV_OVERRIDE_KEYS.R5_mastery_scorer]?.trim()
+  if (slotOverride && slotOverride !== LEARN_MODEL_ROUTING_TABLE.slots.R5_mastery_scorer.defaultModel) {
+    return false
+  }
+  return true
 }
 
 export function getLearnModelSlotPolicy(slot: LearnModelSlot): LearnModelSlotPolicy {

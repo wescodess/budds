@@ -640,7 +640,7 @@ learnV2Mastery
   failSealedMasteryScoring [specific authority]: leaseToken -> identifier or key, submissionId -> learnResponses
   finishMasteryScoringFailure [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   getIndependentApplicationPrompt [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, studySessionId -> studySessions
-  getMasteryScoringInput [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  getMasteryScoringInput [shared guard]: idempotencyKey -> identifier or key, scoringJobId -> learnJobs, studySessionId -> studySessions
   getMasterySubmissionScoringState [specific authority]: idempotencyKey -> identifier or key, submissionId -> learnResponses
   getSealedMasteryAttemptOutcome [specific authority]: attemptId -> masteryAttempts
   getSealedMasteryScoringInput [specific authority]: submissionId -> learnResponses

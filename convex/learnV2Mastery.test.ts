@@ -2,11 +2,11 @@
 import { legacyScoringModules, legacyMasteryAttempt } from '../tests/fixtures/learn-v2-legacy-scoring'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { convexTest, type TestConvex } from 'convex-test'
-import type { FunctionArgs } from 'convex/server'
+import { getFunctionName, type FunctionArgs, type FunctionReference } from 'convex/server'
 import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import { toAdaptiveSubmissionAdmission } from './learnAdaptive'
-import { LEARN_V2_MASTERY_SCORING_ADMISSION } from './learnV2Mastery'
+import { LEARN_V2_MASTERY_SCORING_ADMISSION, submitMasteryAttemptForOwner } from './learnV2Mastery'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../shared/adaptive-v2-pilot-policy'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import schema from './schema'
@@ -1512,6 +1512,209 @@ describe('LA2-12 server-scored mastery attempts', () => {
     }))
     expect(state.attempts).toEqual([])
     expect(state.record).toMatchObject({ state: 'independent', recordRevision: 4 })
+  })
+
+  test('runs default-off R5 open-weight two-family cascade only when both routing and dual-family certification flags are enabled (#821)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+
+    const setup = await fixture()
+    const { scorerVerdict: _verdict, ...request } = setup.args('r5-open-weight-cascade-live', 80)
+    const { tokenIdentifier: _tokenIdentifier, ...publicRequest } = request
+    const verdictJson = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: false }, { key: 'edge', awarded: true }],
+      misconceptionTags: [],
+    })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      return new Response(JSON.stringify({
+        id: `r5-gen-${body.model}`,
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: verdictJson } }],
+        usage: { prompt_tokens: 160, completion_tokens: 40, total_tokens: 200, cost: 0.00018 },
+        openrouter_metadata: {
+          requested: body.model,
+          strategy: 'direct',
+          attempt: 1,
+          endpoints: { available: [{ provider: 'DeepInfra', model: body.model, selected: true }] },
+          pipeline: [],
+        },
+      }), { status: 200 })
+    })
+    try {
+      const result = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicRequest)
+      expect(result).toMatchObject({ status: 'completed', scorePercent: 99, state: 'independent' })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const dispatchedModels = fetchMock.mock.calls.map(([, init]) => (JSON.parse(String(init?.body)) as { model: string }).model)
+      expect(dispatchedModels).toEqual(['qwen/qwen3-32b', 'deepseek/deepseek-v3.2'])
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
+
+  test('never silently promotes an R2 open-weight content model to baseline R5 mastery scorer when routing is enabled and R5 certification is off (#820/#821)', async () => {
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+    vi.stubEnv('LEARN_V2_MASTERY_MODEL', '')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+
+    const setup = await fixture()
+    // Simulate a lesson published by R2 open-weight content generation
+    await setup.t.run(async (ctx) => {
+      const contents = await ctx.db.query('sessionContent').collect()
+      for (const content of contents) {
+        await ctx.db.patch(content._id, { providerModel: 'mistralai/mistral-small-2603' })
+      }
+    })
+    const { scorerVerdict: _verdict, ...request } = setup.args('r2-content-uncertified-r5-fail-closed', 80)
+    const { tokenIdentifier: _tokenIdentifier, ...publicRequest } = request
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    try {
+      // Without an explicit baseline scorer model configured, fails closed before any provider call
+      await expect(setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicRequest))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      // With LEARN_V2_MASTERY_MODEL configured, dispatches baseline scorer (never mistralai/mistral-small-2603)
+      // and binds recorded scorerModel to the lease-stamped model even if env changes mid-flight
+      vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
+      fetchMock.mockImplementationOnce(async () => {
+        vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'anthropic/claude-3.5-haiku')
+        return new Response(JSON.stringify({
+          id: 'baseline-gen-1',
+          model: 'openai/gpt-4o-mini',
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }], misconceptionTags: [] }) } }],
+          usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
+        }), { status: 200 })
+      })
+      const result = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, {
+        ...publicRequest,
+        idempotencyKey: 'r2-content-baseline-scorer-configured',
+      })
+      expect(result).toMatchObject({ status: 'completed', scorePercent: 100 })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { model: string }
+      expect(body.model).toBe('openai/gpt-4o-mini')
+      if (result.status !== 'completed') throw new Error('expected completed attempt')
+      const recordedAttempt = await setup.t.run(ctx => ctx.db.get(result.attemptId))
+      expect(recordedAttempt?.scorerModel).toBe('openai/gpt-4o-mini')
+
+      // Emergency rollback (LEARN_OPEN_WEIGHT_ROUTING_ENABLED=false) on routed R2 content (stamped with modelRoutingVersion)
+      // still fails closed without an approved baseline scorer.
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_V2_MASTERY_MODEL', '')
+      const rollbackSetup = await fixture()
+      await rollbackSetup.t.run(async (ctx) => {
+        const contents = await ctx.db.query('sessionContent').collect()
+        for (const content of contents) {
+          await ctx.db.patch(content._id, {
+            providerModel: 'mistralai/mistral-small-2603:nitro',
+            modelRoutingVersion: 'learn-model-routing.v1',
+          })
+        }
+      })
+      const { scorerVerdict: _rv, ...rollbackReq } = rollbackSetup.args('r2-content-rollback-fail-closed', 80)
+      const { tokenIdentifier: _rt, ...rollbackPublic } = rollbackReq
+      await expect(rollbackSetup.owner.action(api.learnV2Mastery.submitMasteryAttempt, rollbackPublic))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      // Ordinary legacy content (no modelRoutingVersion) with an open-weight providerModel keeps exact dev
+      // scoring behavior with routing off even after LEARN_V2_SESSION_CONTENT_MODEL is cleared.
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+      vi.stubEnv('LEARN_V2_MASTERY_MODEL', '')
+      const legacyLlamaSetup = await fixture()
+      await legacyLlamaSetup.t.run(async (ctx) => {
+        const contents = await ctx.db.query('sessionContent').collect()
+        for (const content of contents) {
+          await ctx.db.patch(content._id, { providerModel: 'meta-llama/llama-3.1-70b-instruct' })
+        }
+      })
+      fetchMock.mockImplementationOnce(async () => new Response(JSON.stringify({
+        id: 'legacy-llama-gen-1',
+        model: 'meta-llama/llama-3.1-70b-instruct',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: true }, { key: 'edge', awarded: true }], misconceptionTags: [] }) } }],
+        usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
+      }), { status: 200 }))
+      const { scorerVerdict: _lv, ...legacyLlamaReq } = legacyLlamaSetup.args('legacy-llama-off-parity', 80)
+      const { tokenIdentifier: _lt, ...legacyLlamaPublic } = legacyLlamaReq
+      const legacyLlamaRes = await legacyLlamaSetup.owner.action(api.learnV2Mastery.submitMasteryAttempt, legacyLlamaPublic)
+      expect(legacyLlamaRes).toMatchObject({ status: 'completed', scorePercent: 100 })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const legacyLlamaBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as { model: string }
+      expect(legacyLlamaBody.model).toBe('meta-llama/llama-3.1-70b-instruct')
+
+      // Mid-flight R5 certification flip in BOTH directions fails closed with zero provider calls.
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+      const revokeSetup = await fixture()
+      await revokeSetup.t.run(async (ctx) => {
+        const contents = await ctx.db.query('sessionContent').collect()
+        for (const content of contents) {
+          await ctx.db.patch(content._id, { providerModel: 'openai/gpt-4o-mini' })
+        }
+      })
+      const { scorerVerdict: _r5v, ...revokeReq } = revokeSetup.args('r5-midflight-revoke-proprietary', 80)
+      const { tokenIdentifier: _r5t, ...revokePublic } = revokeReq
+      const revokeCtx = {
+        runQuery: async (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => {
+          const out = await revokeSetup.t.query(ref, qArgs)
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.getMasteryScoringInput)) {
+            vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+          }
+          return out
+        },
+        runMutation: (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) =>
+          revokeSetup.t.mutation(ref, mArgs),
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0]
+      await expect(submitMasteryAttemptForOwner(revokeCtx, OWNER.tokenIdentifier, revokePublic))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const revokeJobs = await revokeSetup.t.run(ctx => ctx.db.query('learnJobs').collect())
+      expect(revokeJobs.some(job => job.terminalReason === 'provider_not_dispatched')).toBe(true)
+
+      // Reverse flip: enabling R5 certification AFTER markMasteryScoringDispatched on an admitted baseline
+      // attempt also fails closed as not_dispatched with zero provider calls.
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
+      const enableSetup = await fixture()
+      await enableSetup.t.run(async (ctx) => {
+        const contents = await ctx.db.query('sessionContent').collect()
+        for (const content of contents) {
+          await ctx.db.patch(content._id, { providerModel: 'openai/gpt-4o-mini' })
+        }
+      })
+      const { scorerVerdict: _e5v, ...enableReq } = enableSetup.args('r5-midflight-enable-after-dispatch', 80)
+      const { tokenIdentifier: _e5t, ...enablePublic } = enableReq
+      const enableCtx = {
+        runQuery: (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) =>
+          enableSetup.t.query(ref, qArgs),
+        runMutation: async (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => {
+          const out = await enableSetup.t.mutation(ref, mArgs)
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.markMasteryScoringDispatched)) {
+            vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+          }
+          return out
+        },
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0]
+      await expect(submitMasteryAttemptForOwner(enableCtx, OWNER.tokenIdentifier, enablePublic))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const enableJobs = await enableSetup.t.run(ctx => ctx.db.query('learnJobs').collect())
+      expect(enableJobs.some(job => job.terminalReason === 'provider_not_dispatched')).toBe(true)
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
   })
 })
 

@@ -36,7 +36,14 @@ import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/
 import { bindCommittedBlueprintConceptLineageInTx } from './lib/learnConceptLineage'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 import { classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
-import { applyLearnModelRouteToGenerateParams, resolveLearnModelRoute } from '../server/utils/learn-model-router'
+import {
+  applyLearnModelRouteToGenerateParams,
+  emitLearnModelCostTelemetry,
+  resolveLearnJobProviderModel,
+  resolveLearnModelRoute,
+  resolveLearnRollbackSafeLegacyModel,
+} from '../server/utils/learn-model-router'
+import { isLearnOpenWeightRoutingEnabled, LEARN_MODEL_ROUTING_VERSION } from '../shared/learn-model-routing'
 import { retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 
 const BLUEPRINT_JOB_TYPE = 'blueprint_generation'
@@ -749,7 +756,11 @@ export async function startBlueprintGenerationInTx(
   const reviewed = await reviewedSources(ctx, userId, blueprint, sources)
   const inputDigest = await generationInputDigest(ctx, userId, blueprint, intent, sources, reviewed)
   const providerEnabled = process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED === 'true'
-  const providerModel = providerEnabled ? process.env.LEARN_V2_BLUEPRINT_MODEL?.trim() : undefined
+  const providerModel = providerEnabled
+    ? (isLearnOpenWeightRoutingEnabled()
+        ? resolveLearnJobProviderModel('R1_blueprint', process.env.LEARN_V2_BLUEPRINT_MODEL)
+        : process.env.LEARN_V2_BLUEPRINT_MODEL?.trim())
+    : undefined
   const now = Date.now()
   const jobId = await ctx.db.insert('learnJobs', {
     userId,
@@ -766,6 +777,7 @@ export async function startBlueprintGenerationInTx(
     attempts: 0,
     providerEnabled,
     providerModel: providerModel || undefined,
+    ...(providerEnabled && isLearnOpenWeightRoutingEnabled() ? { modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}),
     providerPolicyVersion: BLUEPRINT_PROVIDER_POLICY_VERSION,
     ...optionalTeachingExecutionRef(decision),
     createdAt: now,
@@ -851,7 +863,11 @@ export const startBlueprintGeneration = mutation({
     const reviewed = await reviewedSources(ctx, userId, blueprint, sources)
     const inputDigest = await generationInputDigest(ctx, userId, blueprint, intent, sources, reviewed)
     const providerEnabled = process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED === 'true'
-    const providerModel = providerEnabled ? process.env.LEARN_V2_BLUEPRINT_MODEL?.trim() : undefined
+    const providerModel = providerEnabled
+      ? (isLearnOpenWeightRoutingEnabled()
+          ? resolveLearnJobProviderModel('R1_blueprint', process.env.LEARN_V2_BLUEPRINT_MODEL)
+          : process.env.LEARN_V2_BLUEPRINT_MODEL?.trim())
+      : undefined
     const now = Date.now()
     const jobId = await ctx.db.insert('learnJobs', {
       userId,
@@ -868,6 +884,7 @@ export const startBlueprintGeneration = mutation({
       attempts: 0,
       providerEnabled,
       providerModel: providerModel || undefined,
+      ...(providerEnabled && isLearnOpenWeightRoutingEnabled() ? { modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}),
       providerPolicyVersion: BLUEPRINT_PROVIDER_POLICY_VERSION,
       createdAt: now,
       updatedAt: now,
@@ -1037,6 +1054,7 @@ export const markBlueprintProviderDispatchStarted = internalMutation({
     leaseToken: v.string(),
     expectedRevision: v.number(),
     supportingSourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
+    providerModel: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
@@ -1052,9 +1070,13 @@ export const markBlueprintProviderDispatchStarted = internalMutation({
     }
     const uniqueSupportingIds = [...new Map(args.supportingSourceSnapshotIds.map(sourceId => [String(sourceId), sourceId])).values()]
     if (uniqueSupportingIds.length > LEARN_V2_BLUEPRINT_LIMITS.maximumAcceptedSources) throw new Error('Blueprint supporting source set exceeds its limit')
+    if (args.providerModel !== undefined && !isLearnOpenWeightRoutingEnabled()) {
+      throw new Error('Blueprint generation lease unavailable')
+    }
     await ctx.db.patch(job._id, {
       checkpoint: 'provider_dispatch_started',
       dispatchSupportingSourceSnapshotIds: uniqueSupportingIds,
+      ...(args.providerModel !== undefined ? { providerModel: args.providerModel, modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}),
       updatedAt: Date.now(),
     })
     return { status: 'running' as const }
@@ -1272,6 +1294,7 @@ export const getBlueprintGenerationInput = internalQuery({
       provider: {
         enabled: job.providerEnabled === true,
         model: job.providerModel ?? null,
+        ...(job.modelRoutingVersion ? { modelRoutingVersion: job.modelRoutingVersion } : {}),
         policyVersion: job.providerPolicyVersion ?? BLUEPRINT_PROVIDER_POLICY_VERSION,
       },
     }
@@ -1308,7 +1331,7 @@ export const executeBlueprintGeneration = internalAction({
     }
     let input: {
       intent: BlueprintIntent
-      provider: { enabled: boolean, model: string | null, policyVersion: string }
+      provider: { enabled: boolean, model: string | null, modelRoutingVersion?: string, policyVersion: string }
       sources: Array<{
         alias: string
         sourceSnapshotId: Id<'learnSourceSnapshots'>
@@ -1364,8 +1387,16 @@ export const executeBlueprintGeneration = internalAction({
       }
     }
     if (!input.provider.enabled || input.provider.policyVersion !== BLUEPRINT_PROVIDER_POLICY_VERSION) return await block('provider_unavailable')
-    const model = input.provider.model?.trim()
+    const rollbackSafeLegacyModel = resolveLearnRollbackSafeLegacyModel(
+      input.provider.model,
+      process.env.LEARN_V2_BLUEPRINT_MODEL,
+      undefined,
+      input.provider.modelRoutingVersion,
+    )
+    const blueprintRoute = resolveLearnModelRoute('R1_blueprint', { legacyModel: rollbackSafeLegacyModel })
+    const model = blueprintRoute.model.trim()
     if (!model) return await block('provider_unavailable')
+    const useOpenWeightBlueprint = blueprintRoute.mode !== 'legacy_passthrough'
     await ctx.runMutation(internal.learnV2Blueprints.markBlueprintProviderDispatchStarted, {
       tokenIdentifier: args.tokenIdentifier,
       jobId: args.jobId,
@@ -1374,6 +1405,7 @@ export const executeBlueprintGeneration = internalAction({
       supportingSourceSnapshotIds: providerSources
         .filter(source => source.accepted && source.availability === 'available')
         .map(source => source.sourceSnapshotId),
+      ...(useOpenWeightBlueprint ? { providerModel: model } : {}),
     })
     let responseText: string
     let providerResponseId: string
@@ -1381,8 +1413,6 @@ export const executeBlueprintGeneration = internalAction({
     const providerAbort = new AbortController()
     const providerDeadline = setTimeout(() => providerAbort.abort(), BLUEPRINT_PROVIDER_TIMEOUT_MS)
     try {
-      const blueprintRoute = resolveLearnModelRoute('R1_blueprint', { legacyModel: model })
-      const useOpenWeightBlueprint = blueprintRoute.mode !== 'legacy_passthrough'
       const response = await generateCompletion(applyLearnModelRouteToGenerateParams({
         model,
         temperature: 0,
@@ -1408,6 +1438,7 @@ export const executeBlueprintGeneration = internalAction({
           },
         ],
       }, blueprintRoute))
+      emitLearnModelCostTelemetry(blueprintRoute, response)
       responseText = response.choices[0]?.message.content ?? ''
       providerResponseId = response.id
       providerResponseModel = response.model

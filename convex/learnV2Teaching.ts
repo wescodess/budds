@@ -1091,6 +1091,7 @@ export const getTreatmentSessionContentInput = pilotInternalQuery({
       kind: 'provider' as const,
       providerEnabled: input.providerEnabled,
       model: input.model,
+      ...('modelRoutingVersion' in input && input.modelRoutingVersion ? { modelRoutingVersion: input.modelRoutingVersion } : {}),
       objective: {
         title: input.objective.title,
         capability: input.objective.capability,
@@ -1118,6 +1119,9 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
     expectedRevision: v.number(),
     fallback: v.optional(v.boolean()),
     leaseToken: v.optional(v.string()),
+    providerModel: v.optional(v.string()),
+    verifierModel: v.optional(v.string()),
+    verifierRouted: v.optional(v.boolean()),
     providerResponseId: v.optional(v.string()),
     providerResponseModel: v.optional(v.string()),
     candidateJson: v.optional(v.string()),
@@ -1159,6 +1163,7 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         jobId: args.jobId,
         leaseToken: args.leaseToken,
         expectedRevision: args.expectedRevision,
+        ...(args.providerModel !== undefined ? { providerModel: args.providerModel } : {}),
       }, guard)
       return { kind: 'ok' as const }
     }
@@ -1168,6 +1173,8 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         jobId: args.jobId,
         leaseToken: args.leaseToken,
         expectedRevision: args.expectedRevision,
+        ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
+        ...(args.verifierRouted !== undefined ? { verifierRouted: args.verifierRouted } : {}),
       }, guard)
       return { kind: 'ok' as const }
     }

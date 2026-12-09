@@ -1130,4 +1130,171 @@ describe('Learn V2 evidence-bound Blueprint generation', () => {
       delete process.env.NUXT_OPENROUTER_API_KEY
     }
   })
+
+  test('routes Blueprint generation without legacy LEARN_V2_BLUEPRINT_MODEL and stamps resolved slot model on learnJobs when LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true (#820)', async () => {
+    const setupResult = await setup()
+    process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED = 'true'
+    delete process.env.LEARN_V2_BLUEPRINT_MODEL
+    process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED = 'true'
+    process.env.NUXT_CLOUDFLARE_ACCOUNT_ID = 'test-account'
+    process.env.NUXT_CLOUDFLARE_AI_GATEWAY_ID = 'test-gateway'
+    process.env.NUXT_OPENROUTER_API_KEY = 'test-key'
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
+      id: 'open-weight-blueprint-no-legacy-env',
+      model: 'mistralai/mistral-small-2603',
+      choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(providerCandidate()) }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 380, completion_tokens: 850, total_tokens: 1230, cost: 0.00055 },
+    }), { status: 200 }))
+
+    try {
+      const started = await setupResult.owner.mutation(api.learnV2Blueprints.startBlueprintGeneration, {
+        learningVoidId: setupResult.learningVoidId,
+        blueprintRevisionId: setupResult.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        idempotencyKey: 'open-weight-no-legacy-env-test',
+      })
+      const queuedJob = await setupResult.t.run(ctx => ctx.db.get(started._id))
+      expect(queuedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+
+      await setupResult.t.finishAllScheduledFunctions(() => {})
+
+      const finishedJob = await setupResult.t.run(ctx => ctx.db.get(started._id))
+      expect(finishedJob?.status).toBe('awaiting_approval')
+      expect(finishedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+      const map = await setupResult.owner.query(api.learnV2Blueprints.getBlueprintMap, {
+        blueprintRevisionId: setupResult.blueprintRevisionId,
+      })
+      expect(map?.objectives).toHaveLength(6)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      const requestHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string> | undefined
+      const requestBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as {
+        model: string
+        max_tokens: number
+        reasoning?: { enabled: boolean }
+        provider?: { data_collection?: string, order?: string[], allow_fallbacks?: boolean }
+      }
+      expect(requestHeaders?.['cf-aig-collect-log-payload']).toBe('false')
+      expect(requestBody.model).toBe('mistralai/mistral-small-2603')
+      expect(requestBody.max_tokens).toBe(6144)
+      expect(requestBody.reasoning).toEqual({ enabled: false })
+      expect(requestBody.provider).toMatchObject({
+        data_collection: 'deny',
+        order: ['Mistral'],
+        allow_fallbacks: false,
+      })
+    }
+    finally {
+      fetchMock.mockRestore()
+      delete process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED
+      delete process.env.LEARN_V2_BLUEPRINT_MODEL
+      delete process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED
+      delete process.env.NUXT_CLOUDFLARE_ACCOUNT_ID
+      delete process.env.NUXT_CLOUDFLARE_AI_GATEWAY_ID
+      delete process.env.NUXT_OPENROUTER_API_KEY
+    }
+  })
+
+  test('blocks queued open-weight Blueprint job after emergency routing rollback without unguarded legacy dispatch and rejects capability-off providerModel patch (#820)', async () => {
+    const setupResult = await setup()
+    process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED = 'true'
+    delete process.env.LEARN_V2_BLUEPRINT_MODEL
+    process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED = 'true'
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    try {
+      const started = await setupResult.owner.mutation(api.learnV2Blueprints.startBlueprintGeneration, {
+        learningVoidId: setupResult.learningVoidId,
+        blueprintRevisionId: setupResult.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        idempotencyKey: 'open-weight-rollback-before-worker',
+      })
+      const queuedJob = await setupResult.t.run(ctx => ctx.db.get(started._id))
+      expect(queuedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+      expect(queuedJob?.modelRoutingVersion).toBe('learn-model-routing.v1')
+
+      // Emergency rollback: disable open-weight routing before worker executes
+      delete process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED
+      await setupResult.t.finishAllScheduledFunctions(() => {})
+
+      const blockedJob = await setupResult.t.run(ctx => ctx.db.get(started._id))
+      expect(blockedJob?.status).toBe('blocked')
+      expect(blockedJob?.terminalReason).toBe('provider_unavailable')
+      expect(fetchMock).not.toHaveBeenCalled()
+
+      // Ordinary unmarked legacy Blueprint job (routing off throughout) preserves its stored open-weight
+      // providerModel even if LEARN_V2_BLUEPRINT_MODEL is cleared before the scheduled worker executes (#642).
+      const legacySetup = await setup()
+      process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED = 'true'
+      process.env.LEARN_V2_BLUEPRINT_MODEL = 'meta-llama/llama-3.1-70b-instruct'
+      delete process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED
+      process.env.NUXT_CLOUDFLARE_ACCOUNT_ID = 'test-account'
+      process.env.NUXT_CLOUDFLARE_AI_GATEWAY_ID = 'test-gateway'
+      process.env.NUXT_OPENROUTER_API_KEY = 'test-key'
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'legacy-llama-blueprint-1',
+        model: 'meta-llama/llama-3.1-70b-instruct',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(providerCandidate()) }, finish_reason: 'stop' }],
+      }), { status: 200 }))
+      const legacyStarted = await legacySetup.owner.mutation(api.learnV2Blueprints.startBlueprintGeneration, {
+        learningVoidId: legacySetup.learningVoidId,
+        blueprintRevisionId: legacySetup.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        idempotencyKey: 'legacy-llama-off-parity-blueprint',
+      })
+      const legacyQueued = await legacySetup.t.run(ctx => ctx.db.get(legacyStarted._id))
+      expect(legacyQueued?.providerModel).toBe('meta-llama/llama-3.1-70b-instruct')
+      expect(legacyQueued?.modelRoutingVersion).toBeUndefined()
+      delete process.env.LEARN_V2_BLUEPRINT_MODEL
+      await legacySetup.t.finishAllScheduledFunctions(() => {})
+      const legacyFinished = await legacySetup.t.run(ctx => ctx.db.get(legacyStarted._id))
+      expect(legacyFinished?.status).toBe('awaiting_approval')
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect((JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { model: string }).model).toBe('meta-llama/llama-3.1-70b-instruct')
+      delete process.env.NUXT_CLOUDFLARE_ACCOUNT_ID
+      delete process.env.NUXT_CLOUDFLARE_AI_GATEWAY_ID
+      delete process.env.NUXT_OPENROUTER_API_KEY
+
+      // Capability-off dispatch checkpoint rejects routed providerModel patches from stale workers (#642)
+      const runningLeaseToken = 'stale-routed-worker-lease'
+      const staleJobId = await setupResult.t.run(ctx => ctx.db.insert('learnJobs', {
+        userId: identity.tokenIdentifier,
+        learningVoidId: setupResult.learningVoidId,
+        blueprintRevisionId: setupResult.blueprintRevisionId,
+        type: 'blueprint_generation',
+        status: 'running',
+        revision: 2,
+        idempotencyKey: 'stale-routed-worker-checkpoint',
+        requestFingerprint: 'fp-stale-checkpoint',
+        inputDigest: 'digest-stale-checkpoint',
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        attempts: 1,
+        leaseToken: runningLeaseToken,
+        leaseExpiresAt: Date.now() + 60_000,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }))
+      await expect(setupResult.t.mutation(internal.learnV2Blueprints.markBlueprintProviderDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: staleJobId,
+        leaseToken: runningLeaseToken,
+        expectedRevision: 2,
+        supportingSourceSnapshotIds: [],
+        providerModel: 'mistralai/mistral-small-2603',
+      })).rejects.toThrow(/Blueprint generation lease unavailable/)
+      const unchangedJob = await setupResult.t.run(ctx => ctx.db.get(staleJobId))
+      expect(unchangedJob?.providerModel).toBeUndefined()
+    }
+    finally {
+      fetchMock.mockRestore()
+      delete process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED
+      delete process.env.LEARN_V2_BLUEPRINT_MODEL
+      delete process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED
+    }
+  })
 })

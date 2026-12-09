@@ -5,6 +5,10 @@ import {
   type GenerateResponse,
 } from '../../server/utils/ai-gateway'
 import {
+  applyLearnModelRouteToGenerateParams,
+  type ResolvedLearnModelRoute,
+} from '../../server/utils/learn-model-router'
+import {
   ADAPTIVE_MISCONCEPTION_TAGS,
   ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
 } from '../../shared/adaptive-controlled-feedback'
@@ -380,6 +384,7 @@ export type BuildFrozenPublicationVerificationRequestInput = {
   requireZeroDataRetention?: true
   denyProviderDataCollection?: true
   signal?: AbortSignal
+  modelRoute?: ResolvedLearnModelRoute
   generatorExecutionPin?: LearnV2GeneratorExecutionPin | null
 }
 
@@ -1540,9 +1545,20 @@ export function buildFrozenPublicationVerificationRequest(
     }
   }
 
+  if (input.modelRoute?.mode === 'byo_override') {
+    return {
+      ok: false,
+      failureReason: 'candidate_invalid',
+      message: 'BYO model override cannot dispatch through Budds server-billed gateway',
+    }
+  }
+  const effectiveRequestedModel = input.modelRoute && input.modelRoute.mode !== 'legacy_passthrough'
+    ? input.modelRoute.model
+    : input.requestedModel
+
   const requestedResult = buildRequestedProviderExecution({
     role: 'verifier',
-    requestedModel: input.requestedModel,
+    requestedModel: effectiveRequestedModel,
     promptVersion: LEARN_V2_VERIFIER_PROMPT_VERSION,
     schemaVersion: LEARN_V2_VERIFIER_SCHEMA_VERSION,
     payloadPolicyVersion: LEARN_V2_VERIFIER_PAYLOAD_POLICY_VERSION,
@@ -1945,7 +1961,7 @@ export function buildFrozenPublicationVerificationRequest(
     }
   }
 
-  const generateParams: GenerateParams = {
+  const baseGenerateParams: GenerateParams = {
     model: requestedResult.execution.requestedModel,
     temperature: 0,
     maxAttempts: 1,
@@ -1968,6 +1984,27 @@ export function buildFrozenPublicationVerificationRequest(
       { role: 'system', content: LEARN_V2_VERIFIER_STATIC_SYSTEM_PROMPT },
       { role: 'user', content: canonicalVerifierUserJson },
     ],
+  }
+  const generateParams = input.modelRoute
+    ? applyLearnModelRouteToGenerateParams(baseGenerateParams, input.modelRoute)
+    : baseGenerateParams
+
+  if (
+    input.modelRoute
+    && input.modelRoute.mode !== 'legacy_passthrough'
+    && generateParams.max_tokens !== undefined
+  ) {
+    // Conservative upper-bound output token check against admitted claim-source pairs
+    // and surface verdicts so oversized sessions fail closed before dispatch instead
+    // of truncating mid-JSON (#821).
+    const estimatedOutputTokens = entailmentPairs.length * 130 + candidate.surfaces.length * 90 + 512
+    if (estimatedOutputTokens > generateParams.max_tokens) {
+      return {
+        ok: false,
+        failureReason: 'verification_input_too_large',
+        message: `Estimated verifier output (${estimatedOutputTokens} tokens for ${entailmentPairs.length} pairs and ${candidate.surfaces.length} surfaces) exceeds route max_tokens (${generateParams.max_tokens})`,
+      }
+    }
   }
 
   const serializedWireRequest = serializeCompletionRequest(generateParams)

@@ -2156,4 +2156,296 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
       idempotencyKey: 'r2_attach_deleted_folder_01',
     })).toEqual({ status: 'unavailable' })
   })
+
+  test('routes treatment session content generation via R2/R4 open-weight slots without legacy LEARN_V2_SESSION_CONTENT_MODEL when LEARN_OPEN_WEIGHT_ROUTING_ENABLED=true (#820)', async () => {
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+
+    const assessmentRubric = {
+      version: 'learn-v2.assessment.v1' as const,
+      kind: 'machine_checkable' as const,
+      responseFormat: 'short_text' as const,
+      instructions: 'Explain the principle clearly.',
+      passingScorePercent: 80 as const,
+      criteria: [{ key: 'accuracy', description: 'States the exact principle.', weightPercent: 100 }],
+    }
+    const candidatePayload = {
+      version: 'learn-v2.session-content.v1',
+      generatorVersion: 'treatment-open-weight-test',
+      assessmentRubric,
+      blocks: LEARN_V2_MASTERY_LOOP_BLOCKS.map((kind, order) => ({
+        order,
+        kind,
+        content: `${kind} grounded text`,
+        claimOrders: [0],
+      })),
+      claims: [{ order: 0, claim: 'Grounded statement.', supportSourceSnapshotIds: ['source-001'] }],
+    }
+    const verifierPayload = {
+      version: 'learn-v2.entailment.v2',
+      decisions: [{
+        claimOrder: 0,
+        sourceSnapshotId: 'snap-treatment-1',
+        sourceExcerptId: 'excerpt-treatment-1',
+        decision: 'entailed',
+        verifierVersion: 'learn-v2.entailment.v2',
+        confidence: 0.95,
+      }],
+    }
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'treatment-r2-gen',
+        model: 'mistralai/mistral-small-2603',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 300, completion_tokens: 600, total_tokens: 900, cost: 0.0003 },
+      }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'treatment-r4-ver',
+        model: 'mistralai/mistral-small-2603',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(verifierPayload) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 200, completion_tokens: 100, total_tokens: 300, cost: 0.0001 },
+      }), { status: 200 }))
+
+    const mutationCalls: Array<Record<string, unknown>> = []
+    const fakeActionCtx = {
+      runMutation: vi.fn(async (_fn: unknown, args: Record<string, unknown>) => {
+        mutationCalls.push(args)
+        if (args.action === 'lease') return { kind: 'leased', leaseToken: 'ow-lease', revision: 2 }
+        if (args.action === 'begin') return { kind: 'running', revision: 3 }
+        if (args.action === 'commit') return { kind: 'ready', sessionContentId: 'sc-1' }
+        return { kind: 'ok' }
+      }),
+      runQuery: vi.fn(async () => ({
+        kind: 'provider',
+        providerEnabled: true,
+        model: null,
+        objective: {
+          title: 'Conservation of Momentum',
+          capability: 'Apply conservation of linear momentum',
+          assessmentRubric,
+        },
+        sources: [{
+          alias: 'source-001',
+          sourceSnapshotId: 'snap-treatment-1' as Id<'learnSourceSnapshots'>,
+          sourceExcerptId: 'excerpt-treatment-1' as Id<'learnSourceExcerpts'>,
+          excerpt: 'Momentum is conserved in isolated collisions.',
+        }],
+      })),
+    } as unknown as ActionCtx
+
+    try {
+      const result = await runTreatmentSessionContentGeneration(fakeActionCtx, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: '10002learnJobs' as Id<'learnJobs'>,
+        expectedRevision: 1,
+      })
+      expect(result).toEqual({ status: 'ready' })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      const genInit = fetchMock.mock.calls[0]?.[1]
+      const genHeaders = genInit?.headers as Record<string, string>
+      const genBody = JSON.parse(String(genInit?.body)) as {
+        model: string
+        max_tokens: number
+        reasoning?: { enabled: boolean }
+        provider?: { data_collection?: string, order?: string[], allow_fallbacks?: boolean }
+      }
+      expect(genHeaders['cf-aig-collect-log-payload']).toBe('false')
+      expect(genBody.model).toBe('mistralai/mistral-small-2603')
+      expect(genBody.max_tokens).toBe(4096)
+      expect(genBody.reasoning).toEqual({ enabled: false })
+      expect(genBody.provider).toMatchObject({ data_collection: 'deny', order: ['Mistral'], allow_fallbacks: false })
+
+      const verInit = fetchMock.mock.calls[1]?.[1]
+      const verHeaders = verInit?.headers as Record<string, string>
+      const verBody = JSON.parse(String(verInit?.body)) as {
+        model: string
+        max_tokens: number
+        reasoning?: { enabled: boolean }
+        provider?: { data_collection?: string, zdr?: boolean, order?: string[], allow_fallbacks?: boolean }
+      }
+      expect(verHeaders['cf-aig-collect-log-payload']).toBe('false')
+      expect(verBody.model).toBe('mistralai/mistral-small-2603')
+      expect(verBody.max_tokens).toBe(16384)
+      expect(verBody.reasoning).toEqual({ enabled: false })
+      expect(verBody.provider).toMatchObject({ data_collection: 'deny', zdr: true, order: ['Mistral'], allow_fallbacks: false })
+
+      const markDispatchCall = mutationCalls.find(call => call.action === 'mark_dispatch')
+      expect(markDispatchCall?.providerModel).toBe('mistralai/mistral-small-2603')
+      const markVerifierCall = mutationCalls.find(call => call.action === 'mark_verifier_dispatch')
+      expect(markVerifierCall?.verifierModel).toBe('mistralai/mistral-small-2603')
+
+      // Verify real Convex mutation transitionTreatmentSessionContentJob persists providerModel & verifierModel to learnJobs
+      useMockRegistry([treatmentEpochA])
+      registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+      const stampA = refFor(treatmentEpochA)
+      const t = convexTest(schema, modules)
+      await setupUser(t, LEARNER, treatmentEpochA)
+      const persistedJobId = await t.run(async (ctx) => {
+        const folderId = await ctx.db.insert('folders', { userId: LEARNER.tokenIdentifier, name: 'Treatment OW Folder', documentCount: 0 })
+        const voidId = await ctx.db.insert('learningVoids', {
+          userId: LEARNER.tokenIdentifier, folderId, title: 'Treatment OW Void', status: 'scheduled',
+          revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+        const bpRootId = await ctx.db.insert('learnBlueprints', { userId: LEARNER.tokenIdentifier, learningVoidId: voidId, revision: 1, createdAt: BASE_NOW })
+        const bpId = await ctx.db.insert('learnBlueprintRevisions', {
+          userId: LEARNER.tokenIdentifier, blueprintId: bpRootId, learningVoidId: voidId, revision: 1, recordRevision: 1,
+          status: 'accepted', teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+        const objId = await ctx.db.insert('learnObjectives', {
+          userId: LEARNER.tokenIdentifier,
+          blueprintRevisionId: bpId,
+          order: 0,
+          title: 'Obj',
+          capability: 'Apply conservation of linear momentum',
+          assessmentContract: assessmentRubric,
+        })
+        const identityId = await ctx.db.insert('learnSourceIdentities', {
+          userId: LEARNER.tokenIdentifier,
+          learningVoidId: voidId,
+          origin: 'user_url',
+          externalKey: 'treatment-ow-src',
+          publicLocator: 'https://example.edu/momentum',
+          title: 'Momentum Notes',
+        })
+        const snapshotId = await ctx.db.insert('learnSourceSnapshots', {
+          userId: LEARNER.tokenIdentifier,
+          learningVoidId: voidId,
+          blueprintRevisionId: bpId,
+          sourceIdentityId: identityId,
+          revision: 1,
+          status: 'user_accepted',
+          effectiveStatus: 'user_accepted',
+          conflictStatus: 'clear',
+          rightsStatus: 'permitted',
+          createdAt: BASE_NOW,
+        })
+        await ctx.db.insert('learnObjectiveSources', {
+          userId: LEARNER.tokenIdentifier,
+          objectiveId: objId,
+          sourceSnapshotId: snapshotId,
+          coverage: 'strong',
+        })
+        await ctx.db.insert('learnSourceExcerpts', {
+          userId: LEARNER.tokenIdentifier,
+          sourceSnapshotId: snapshotId,
+          locator: 'page:1',
+          rightsStatus: 'permitted',
+          excerpt: 'Momentum is conserved in isolated collisions.',
+        })
+        const spId = await ctx.db.insert('studyPlans', { userId: LEARNER.tokenIdentifier, learningVoidId: voidId, revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW })
+        const planRevId = await ctx.db.insert('studyPlanRevisions', {
+          userId: LEARNER.tokenIdentifier, studyPlanId: spId, learningVoidId: voidId, blueprintRevisionId: bpId,
+          blueprintRecordRevision: 1, revision: 1, recordRevision: 1, status: 'accepted', timezone: 'UTC',
+          teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+        await ctx.db.patch(spId, { activeRevisionId: planRevId })
+        await ctx.db.patch(voidId, { activeBlueprintRevisionId: bpId })
+        const sessionId = await ctx.db.insert('studySessions', {
+          userId: LEARNER.tokenIdentifier, studyPlanRevisionId: planRevId, primaryObjectiveId: objId,
+          status: 'planned', revision: 1, scheduledStartAt: BASE_NOW + 60_000, scheduledEndAt: BASE_NOW + 1_860_000,
+          timezone: 'UTC', teachingExecutionRef: stampA,
+        })
+        const jobId = await ctx.db.insert('learnJobs', {
+          userId: LEARNER.tokenIdentifier, learningVoidId: voidId, blueprintRevisionId: bpId,
+          studyPlanRevisionId: planRevId, studySessionId: sessionId, type: 'session_content_generation',
+          status: 'running', revision: 2, leaseToken: 'real-tx-lease', leaseExpiresAt: Date.now() + 60_000,
+          idempotencyKey: 'real-tx-ow-job', inputDigest: 'sha256:real-tx', expectedVoidRevision: 1,
+          expectedBlueprintRecordRevision: 1, expectedSessionRevision: 1, attempts: 1,
+          dispatchSupportingSourceSnapshotIds: [snapshotId],
+          providerEnabled: true, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+        return { jobId, voidId, bpId, planRevId, sessionId, snapshotId }
+      })
+      const unmarkedInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: persistedJobId.jobId,
+        leaseToken: 'real-tx-lease',
+        expectedRevision: 2,
+      })
+      expect(unmarkedInput).toMatchObject({ kind: 'provider', providerEnabled: true, model: null })
+      expect(unmarkedInput && 'modelRoutingVersion' in unmarkedInput ? unmarkedInput.modelRoutingVersion : undefined).toBeUndefined()
+
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_dispatch',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: persistedJobId.jobId,
+        leaseToken: 'real-tx-lease',
+        expectedRevision: 2,
+        providerModel: 'mistralai/mistral-small-2603',
+      })
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_verifier_dispatch',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: persistedJobId.jobId,
+        leaseToken: 'real-tx-lease',
+        expectedRevision: 2,
+        verifierModel: 'mistralai/mistral-small-2603',
+      })
+      const persistedJob = await t.run(ctx => ctx.db.get(persistedJobId.jobId))
+      expect(persistedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+      expect(persistedJob?.modelRoutingVersion).toBe('learn-model-routing.v1')
+      expect(persistedJob?.verifierModel).toBe('mistralai/mistral-small-2603')
+
+      const routedInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: persistedJobId.jobId,
+        leaseToken: 'real-tx-lease',
+        expectedRevision: 2,
+      })
+      expect(routedInput).toMatchObject({
+        kind: 'provider',
+        providerEnabled: true,
+        model: 'mistralai/mistral-small-2603',
+        modelRoutingVersion: 'learn-model-routing.v1',
+      })
+
+      // Rolled-back routed treatment job fails closed via registered action with zero provider calls
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+      const rolledBackJobId = await t.run(async (ctx) => {
+        await ctx.db.patch(persistedJobId.jobId, { status: 'failed', terminalReason: 'superseded', updatedAt: Date.now() })
+        return await ctx.db.insert('learnJobs', {
+          userId: LEARNER.tokenIdentifier,
+          learningVoidId: persistedJobId.voidId,
+          blueprintRevisionId: persistedJobId.bpId,
+          studyPlanRevisionId: persistedJobId.planRevId,
+          studySessionId: persistedJobId.sessionId,
+          type: 'session_content_generation',
+          status: 'queued',
+          revision: 1,
+          idempotencyKey: 'real-tx-ow-rollback-job',
+          inputDigest: 'sha256:real-tx-rollback',
+          expectedVoidRevision: 1,
+          expectedBlueprintRecordRevision: 1,
+          expectedSessionRevision: 1,
+          attempts: 0,
+          dispatchSupportingSourceSnapshotIds: [persistedJobId.snapshotId],
+          providerEnabled: true,
+          providerModel: 'mistralai/mistral-small-2603',
+          modelRoutingVersion: 'learn-model-routing.v1',
+          teachingExecutionRef: stampA,
+          createdAt: BASE_NOW,
+          updatedAt: BASE_NOW,
+        })
+      })
+      fetchMock.mockClear()
+      const rollbackResult = await t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: rolledBackJobId,
+        expectedRevision: 1,
+      })
+      expect(rollbackResult).toEqual({ status: 'generation_failed' })
+      expect(fetchMock).not.toHaveBeenCalled()
+      const failedRollbackJob = await t.run(ctx => ctx.db.get(rolledBackJobId))
+      expect(failedRollbackJob?.terminalReason).toBe('provider_unavailable')
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
 })

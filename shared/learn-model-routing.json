@@ -57,7 +57,7 @@
       "denyProviderDataCollection": true,
       "requireZeroDataRetention": true,
       "disableReasoning": true,
-      "maxOutputTokens": 1600,
+      "maxOutputTokens": 16384,
       "maxPricePer1M": { "prompt": 0.30, "completion": 1.00 }
     },
     "R5_mastery_scorer": {
