@@ -5,6 +5,7 @@ import type { QueryCtx, MutationCtx } from '../_generated/server'
 import type { BaselineMasteryScoringInput } from '../../server/utils/learn-v2-mastery-scorer'
 import { assertMeasurementScoringContract, assertMeasurementScoringTransportContract } from '../../server/utils/learn-v2-measurement-item-contract'
 import { LEARN_MEASUREMENT_RUBRIC_SCORER_VERSION } from '../../server/utils/learn-v2-measurement-rubric-scorer'
+import { OPEN_WEIGHT_R5_SCORER_VERSION } from '../../server/utils/learn-open-weight-scorer'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS as storage } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { learnMeasurementItemPinsSchema, type learnPrivateScoringPayloadSchema } from '../../shared/learn-v2-measurement'
@@ -45,7 +46,11 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
     if (mode === 'recovery' && scoringSpec.kind === 'bounded_rubric') {
       if (await privacyDigest({ prompt: measured.item.prompt, declaredStimulus: measured.item.declaredStimulus ?? null,
         responseSpec: measured.item.responseSpec }) !== pins.promptDigest) throw new LearnScoringInputError('Learn scoring stimulus pins mismatch')
-      if (opportunity.scoringBinding.kind !== 'model' || opportunity.scoringBinding.scorerVersion !== LEARN_MEASUREMENT_RUBRIC_SCORER_VERSION) throw new LearnScoringInputError('Learn declared stimulus scorer configuration required')
+      if (opportunity.scoringBinding.kind !== 'model'
+        || (opportunity.scoringBinding.scorerVersion !== LEARN_MEASUREMENT_RUBRIC_SCORER_VERSION
+          && opportunity.scoringBinding.scorerVersion !== OPEN_WEIGHT_R5_SCORER_VERSION)) {
+        throw new LearnScoringInputError('Learn declared stimulus scorer configuration required')
+      }
     }
   } else {
     const blueprint = await ctx.db.get(opportunity.blueprintRevisionId)

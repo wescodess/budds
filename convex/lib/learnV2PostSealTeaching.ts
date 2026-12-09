@@ -162,7 +162,7 @@ async function validScore(ctx: ReadCtx, row: Doc<'learnAssessmentOpportunities'>
     || canonicalPrivacyJson(execution.assessmentPins) !== canonicalPrivacyJson(row.assessmentPins)
     || canonicalPrivacyJson(attempt.scoringBinding) !== canonicalPrivacyJson(row.scoringBinding)
     || canonicalPrivacyJson(execution.scoringBinding) !== canonicalPrivacyJson(row.scoringBinding)
-    || (attempt.serverScorePercent! >= 80) !== (row.phase === 'scored_pass')) return false
+    || (attempt.serverScorePercent! >= 80 && attempt.allEssentialCriteriaMet !== false) !== (row.phase === 'scored_pass')) return false
   try {
     const identityPolicy = row.scoringBinding.kind === 'model' ? (await getLearnMeasurementScorer(row.scoringBinding)).registry.identityPolicy
       : { version: LEARN_V2_SCORER_IDENTITY_POLICY_VERSION, verifiedModelAliases: [] }
@@ -685,7 +685,7 @@ async function teachingPayload(ctx: ReadCtx, userId: string, authority: Authorit
     || attempt.assessmentOpportunityId !== authority.row._id || attempt.serverScorePercent === undefined
     || !Number.isFinite(attempt.serverScorePercent) || attempt.serverScorePercent < 0 || attempt.serverScorePercent > 100) deny()
   assertCohortMatch(authority.row.teachingExecutionRef, [attempt], Boolean(authority.teachingRef))
-  const passed = attempt.serverScorePercent >= 80
+  const passed = attempt.serverScorePercent >= 80 && attempt.allEssentialCriteriaMet !== false
   const explanation = await instructionalBlock(ctx, userId, authority, await instructionalContent(ctx, userId, authority), 'explanation')
   const dependencies = explanation.dependencies
   let actual = stored

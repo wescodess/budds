@@ -1476,7 +1476,7 @@ export async function representativeCompletion(ctx: QueryCtx | MutationCtx, user
   }
   const event = passedEvent ?? failedEvent!
   if (event.taxonomyVersion === 'learn-v2.measurement-events.v1') return null
-  const passed = attempt.serverScorePercent! >= LEARN_V2_MASTERY_THRESHOLD
+  const passed = attempt.serverScorePercent! >= LEARN_V2_MASTERY_THRESHOLD && attempt.allEssentialCriteriaMet !== false
   if (activity.evaluationContract.passingScorePercent !== LEARN_V2_MASTERY_THRESHOLD
     || event.threadId !== activity.threadId || event.activityId !== activity._id
     || event.outcomeCode !== (passed ? 'pass' : 'fail') || Boolean(passedEvent) !== passed

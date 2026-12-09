@@ -837,7 +837,7 @@ export async function executeOpenWeightMasteryScoringCascade(
           ? 'definitive_failure'
           : 'not_dispatched'
 
-    if (classifyAiGatewayFailure(baseError) !== aggregatedKind) {
+    if (!isKnownAiGatewayFailure(baseError) || classifyAiGatewayFailure(baseError) !== aggregatedKind) {
       throw Object.assign(new Error(baseError.message, { cause: baseError }), {
         aiGatewayFailureKind: aggregatedKind,
       })
@@ -969,7 +969,23 @@ export async function executeOpenWeightMasteryScoringCascade(
 
   if (decision.status === 'escalate_tie_break') {
     if (effectiveTieBreakerModel !== null) {
-      const remainingTimeoutMs = Math.max(1, timeoutMs - (Date.now() - startedAtMs))
+      const remainingTimeoutMs = timeoutMs - (Date.now() - startedAtMs)
+      if (remainingTimeoutMs <= 0) {
+        return {
+          status: 'escalate_tie_break',
+          epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+          primaryModel: primary.model,
+          guardModel: guard.model,
+          decision,
+          primaryResponseId,
+          guardResponseId,
+          tieBreakerAttempted: false,
+          tieBreakerModel: null,
+          tieBreakerResponseId: null,
+          usage: pairUsage,
+          telemetry: pairTelemetry,
+        }
+      }
       const tieBreakerController = new AbortController()
       const tieBreakerRequest = buildOpenWeightMasteryScoringRequest(
         effectiveTieBreakerModel,
@@ -990,6 +1006,16 @@ export async function executeOpenWeightMasteryScoringCascade(
       }
       catch (error) {
         if (strictErrors && isUntaggedNonGatewayBug(error)) throw error
+        const tbKind = classifyAiGatewayFailure(error)
+        if (tbKind === 'outcome_unknown') {
+          if (isKnownAiGatewayFailure(error)) throw error
+          const message = error instanceof Error
+            ? error.message
+            : 'Open-weight R5 tie-breaker outcome unknown'
+          throw Object.assign(new Error(message, { cause: error }), {
+            aiGatewayFailureKind: 'outcome_unknown' as const,
+          })
+        }
         return {
           status: 'escalate_tie_break',
           epoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
@@ -1657,9 +1683,30 @@ export function createOpenWeightR5SealedScorerService(
         const provenance = r5Result.r5Provenance
         if (!provenance) return false
         const receipt = learnScoringExecutionReceiptSchema.parse(result.receipt)
+        const {
+          observedIdentity: _receiptIdentity,
+          outcome: _receiptOutcome,
+          verdict: _receiptVerdict,
+          usage: _receiptUsage,
+          integrityResult: _receiptIntegrity,
+          ...receiptRequestPins
+        } = receipt
+        const {
+          observedIdentity: _preparedIdentity,
+          outcome: _preparedOutcome,
+          verdict: _preparedVerdict,
+          usage: _preparedUsage,
+          integrityResult: _preparedIntegrity,
+          ...preparedRequestPins
+        } = prepared.receipt
+        if (scorerCanonicalJson(receiptRequestPins) !== scorerCanonicalJson(preparedRequestPins)) {
+          return false
+        }
         if (
           receipt.outcome !== 'validated'
           || !receipt.verdict
+          || receipt.verdict.responseDigest !== prepared.receipt.responseDigest
+          || validateMisconceptionTags(receipt.verdict.misconceptionTags) === null
           || receipt.observedIdentity.status !== 'verified'
           || receipt.observedIdentity.observedAt > clock()
           || receipt.observedIdentity.observedAt >= prepared.leaseExpiresAt
@@ -1691,6 +1738,22 @@ export function createOpenWeightR5SealedScorerService(
             return false
           }
         }
+        const expectedVerdictBody = {
+          criterionResults: receipt.verdict.criterionResults,
+          misconceptionTags: receipt.verdict.misconceptionTags,
+        }
+        const expectedVerdictDigest = await scorerDigest(scorerCanonicalJson(expectedVerdictBody))
+        if (
+          result.terminal.failure !== null
+          || result.terminal.provenance !== null
+          || result.terminal.generationId !== receipt.observedIdentity.generationId
+          || result.terminal.returnedModel !== receipt.observedIdentity.returnedScorerModel
+          || result.terminal.verdict === null
+          || scorerCanonicalJson(result.terminal.verdict) !== scorerCanonicalJson(expectedVerdictBody)
+          || result.terminal.outputDigest !== expectedVerdictDigest
+        ) {
+          return false
+        }
         const expectedDigest = await scorerDigest(scorerCanonicalJson({
           execution: prepared.receipt,
           terminal: result.terminal,
@@ -1705,10 +1768,6 @@ export function createOpenWeightR5SealedScorerService(
         ) {
           return false
         }
-        const expectedVerdictDigest = await scorerDigest(scorerCanonicalJson({
-          criterionResults: receipt.verdict.criterionResults,
-          misconceptionTags: receipt.verdict.misconceptionTags,
-        }))
         if (receipt.verdict.verdictDigest !== expectedVerdictDigest) return false
         return isLearnScoringReceiptCommittable(receipt, sealed.identityPolicy)
       }

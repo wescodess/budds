@@ -514,6 +514,7 @@ export async function freezeFirstIndependentClaimForOwner(ctx: MutationCtx, user
     || !basis.masteryRecordRevision || acceptedAt === undefined || acceptedAt > Date.now()
     || acceptedAt < (assignment?.status === 'admitted' ? assignment.enrollmentAt : protocol.enrollmentStartAt)
     || basis.serverScorePercent === undefined || basis.serverScorePercent < 80 || basis.serverScorePercent > 100
+    || basis.allEssentialCriteriaMet === false
     || !Number.isFinite(basis.serverScorePercent) || basis.assistanceSnapshot?.state !== 'unassisted'
     || basis.assistanceSnapshot.policyVersion !== LEARN_V2_ASSISTANCE_POLICY_VERSION
     || basis.validitySnapshot?.status !== 'valid' || basis.validitySnapshot.policyVersion !== LEARN_V2_VALIDITY_POLICY_VERSION

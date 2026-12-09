@@ -1104,7 +1104,7 @@ async function verifyPhaseDCanvasOpportunityAuthority(
       || !Number.isFinite(attempt.serverScorePercent)
       || attempt.serverScorePercent < 0
       || attempt.serverScorePercent > 100
-      || (attempt.serverScorePercent >= 80) !== (opportunity.phase === 'scored_pass')
+      || (attempt.serverScorePercent >= 80 && attempt.allEssentialCriteriaMet !== false) !== (opportunity.phase === 'scored_pass')
       || canonicalPrivacyJson(attempt.assistanceSnapshot ?? null) !== canonicalPrivacyJson(submission.assistanceSnapshot)
       || canonicalPrivacyJson(attempt.validitySnapshot ?? null) !== canonicalPrivacyJson(submission.validitySnapshot)
       || !isLegacyTeachingAllowed([attempt.teachingExecutionRef], { surface: 'canvas' })

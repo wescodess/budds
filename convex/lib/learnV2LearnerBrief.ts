@@ -1534,6 +1534,7 @@ export async function assertLearnerBriefCurrent(
       && calAttempt.kind === 'calibration'
       && typeof calAttempt.serverScorePercent === 'number'
       && calAttempt.serverScorePercent >= LEARN_V2_MASTERY_THRESHOLD
+      && calAttempt.allEssentialCriteriaMet !== false
       && calResponse
       && calResponse.userId === userId
       && calResponse.scopeKind === 'v2'
@@ -2196,7 +2197,7 @@ export async function hasLaterResolvingOutcomeForOwner(
   const isQualifyingPassAttempt = async (attempt: Doc<'masteryAttempts'>): Promise<boolean> => {
     if (attempt._id === basisAttempt._id || attempt.attemptedAt <= basisAttempt.attemptedAt) return false
     if (attempt.kind !== 'independent_application' && attempt.kind !== 'retained_transfer') return false
-    if (typeof attempt.serverScorePercent !== 'number' || attempt.serverScorePercent < LEARN_V2_MASTERY_THRESHOLD) return false
+    if (typeof attempt.serverScorePercent !== 'number' || attempt.serverScorePercent < LEARN_V2_MASTERY_THRESHOLD || attempt.allEssentialCriteriaMet === false) return false
     if (attempt.usedHint === true || attempt.usedReveal === true) return false
     if (attempt.submissionId) {
       const response = await ctx.db.get(attempt.submissionId)
@@ -2437,6 +2438,7 @@ export async function readBriefPrerequisiteSummaryForOwner(
         && assisted === false
         && proof.serverScored
         && proof.scorePercent >= LEARN_V2_MASTERY_THRESHOLD
+        && proofAttempt.allEssentialCriteriaMet !== false
         && evidenceAvailability === 'available'
       ) {
         proofAvailability = 'available'
@@ -3793,7 +3795,8 @@ async function resolveRemediationContextForOwner(
   const requestsRemediation = Boolean(
     storedCause
     || basisAttempt.masteryStateAfter === 'needs_review'
-    || basisAttempt.serverScorePercent < LEARN_V2_MASTERY_THRESHOLD,
+    || basisAttempt.serverScorePercent < LEARN_V2_MASTERY_THRESHOLD
+    || basisAttempt.allEssentialCriteriaMet === false,
   )
   if (!requestsRemediation) {
     return {

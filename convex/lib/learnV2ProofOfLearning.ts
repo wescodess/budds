@@ -813,6 +813,7 @@ function deriveQualitativeVerdict(
   if (attempt) {
     if (attempt.serverScorePercent !== undefined) {
       return attempt.serverScorePercent >= LEARN_V2_MASTERY_LADDER_LIMITS.passingScorePercent
+        && attempt.allEssentialCriteriaMet !== false
         ? 'passed'
         : 'did_not_meet_criteria'
     }

@@ -1105,3 +1105,28 @@ test('ordinary delivery and post-seal practice exposures never persist stimulusH
     expect(exposure).not.toHaveProperty('stimulusHash')
   }
 })
+
+test('validScore and teachingPayload treat high-numeric failed-essential R5 attempt as scored_fail with remediation lesson (R1a Finding 1)', async () => {
+  const f = await fixture({ score: true, pass: true, prepare: false })
+  await f.t.run(async (ctx) => {
+    const opp = (await ctx.db.get(f.opportunity._id))!
+    const attempt = (await ctx.db.get(opp.authoritativeAttemptId!))!
+    expect(attempt.serverScorePercent).toBeGreaterThanOrEqual(80)
+    await ctx.db.patch(opp._id, { phase: 'scored_fail' })
+    await ctx.db.patch(attempt._id, { allEssentialCriteriaMet: false })
+    for (const row of await ctx.db.query('learnPostSealSourceLinks').collect()) await ctx.db.delete(row._id)
+    for (const row of await ctx.db.query('learnPostSealTeachingSources').collect()) {
+      await ctx.db.patch(row._id, {
+        attemptId: attempt._id,
+        content: { status: 'pending' },
+        sourceDependencyCount: 0,
+      })
+    }
+  })
+  const teaching = await f.owner.mutation(api.learnV2PostSealTeaching.publishFeedback, f.reference)
+  expect(teaching, JSON.stringify(teaching)).toMatchObject({
+    status: 'available',
+    feedback: { tier: 'T0' },
+    lesson: { tier: 'T0' },
+  })
+})

@@ -46,12 +46,17 @@ type ReadCtx = QueryCtx | MutationCtx
 type OwnedSubmission = Awaited<ReturnType<typeof requireOwnedSubmission>>
 const limits = ADAPTIVE_V2_PILOT_MANIFEST.limits
 
+export interface RequireSavedLearnScoringInputOptions {
+  canvasR5AuthMode?: 'admission' | 'settle' | 'read'
+}
+
 export async function requireSavedLearnScoringInput(
   ctx: ReadCtx,
   userId: string,
   submissionId: Id<'learnResponses'>,
   owned?: OwnedSubmission,
   teachingGuard?: AnyTeachingTxGuard,
+  options?: RequireSavedLearnScoringInputOptions,
 ) {
   ctx = measurementReadContext(ctx, userId)
   if (!owned && !teachingGuard && (await requireAuth(ctx) !== userId || !await hasLearnV2Access(ctx, userId))) throw new LearnScoringInputError('Learn scoring access denied')
@@ -106,16 +111,38 @@ export async function requireSavedLearnScoringInput(
     const canvas = response.contextPins.canvas
     const thread = await ctx.db.get(canvas.threadId)
     const activity = await ctx.db.get(canvas.activityId)
-    const isR5SealedBinding = response.scoringBinding.kind === 'model'
-      && response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION
-    const r5Pair = isR5SealedBinding ? resolveCertifiedOpenWeightR5Pair() : null
+    const pinnedR5Models = job.providerModel?.trim() && job.providerGuardModel?.trim()
+      ? [
+          job.providerModel.trim(),
+          job.providerGuardModel.trim(),
+          ...(job.providerTieBreakerModel?.trim() ? [job.providerTieBreakerModel.trim()] : []),
+        ]
+      : null
+    const canvasR5AuthMode = options?.canvasR5AuthMode ?? 'admission'
     const learnerHash = await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId])
     const now = Date.now()
-    const modelsToAuthorize = isR5SealedBinding
-      ? (r5Pair
+    let modelsToAuthorize: string[] | null
+    if (response.scoringBinding.kind === 'model' && response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
+      if (canvasR5AuthMode === 'admission') {
+        if (opportunity.authoritativeAttemptId && pinnedR5Models) {
+          modelsToAuthorize = pinnedR5Models
+        } else {
+          const r5Pair = resolveCertifiedOpenWeightR5Pair()
+          modelsToAuthorize = r5Pair
+            ? [r5Pair.primaryModel, r5Pair.guardModel, ...(r5Pair.tieBreakerModel ? [r5Pair.tieBreakerModel] : [])]
+            : null
+        }
+      } else if (pinnedR5Models) {
+        modelsToAuthorize = pinnedR5Models
+      } else {
+        const r5Pair = resolveCertifiedOpenWeightR5Pair()
+        modelsToAuthorize = r5Pair
           ? [r5Pair.primaryModel, r5Pair.guardModel, ...(r5Pair.tieBreakerModel ? [r5Pair.tieBreakerModel] : [])]
-          : null)
-      : [response.scoringBinding.kind === 'model' ? response.scoringBinding.requestedModel : '']
+          : [response.scoringBinding.requestedModel]
+      }
+    } else {
+      modelsToAuthorize = [response.scoringBinding.kind === 'model' ? response.scoringBinding.requestedModel : '']
+    }
     if (!thread || !activity || thread.currentActivityId !== activity._id
       || !matchesLearnCanvasThreadRevision(thread, canvas) && !matchesEndedSealedCanvasThread(opportunity, thread, response)
       || activity.planRevision !== canvas.activityRevision || ['ended', 'replaced', 'blocked'].includes(activity.status)
@@ -140,7 +167,7 @@ export async function readSavedLearnScoringState(
   owned?: OwnedSubmission,
   teachingGuard?: AnyTeachingTxGuard,
 ): Promise<LearnV2SubmissionScore> {
-  const input = await requireSavedLearnScoringInput(ctx, userId, submissionId, owned, teachingGuard)
+  const input = await requireSavedLearnScoringInput(ctx, userId, submissionId, owned, teachingGuard, { canvasR5AuthMode: 'read' })
   const { opportunity, response, teachingRef } = input
   if (opportunity.authoritativeAttemptId) {
     const attempt = await ctx.db.get(opportunity.authoritativeAttemptId)
@@ -306,7 +333,16 @@ export async function reserveSavedLearnScoring(
     return { kind: 'blocked' as const }
   }
   const leaseToken = crypto.randomUUID()
-  await ctx.db.patch(job._id, { status: 'leased', leaseToken, leaseExpiresAt: Date.now() + limits.leaseMs, revision: job.revision + 1, updatedAt: Date.now() })
+  const clearStaleResponseIds = job.providerResponseId !== undefined
+    || job.guardResponseId !== undefined
+    || job.tieBreakerResponseId !== undefined
+    ? {
+        ...(job.providerResponseId !== undefined ? { providerResponseId: undefined } : {}),
+        ...(job.guardResponseId !== undefined ? { guardResponseId: undefined } : {}),
+        ...(job.tieBreakerResponseId !== undefined ? { tieBreakerResponseId: undefined } : {}),
+      }
+    : {}
+  await ctx.db.patch(job._id, { ...clearStaleResponseIds, status: 'leased', leaseToken, leaseExpiresAt: Date.now() + limits.leaseMs, revision: job.revision + 1, updatedAt: Date.now() })
   return { kind: 'acquired' as const, leaseToken }
 }
 
@@ -341,7 +377,6 @@ export async function saveLearnScoringExecution(ctx: MutationCtx, userId: string
         scorerEpoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
         scorerPrimaryModel: r5Pair.primaryModel,
         scorerGuardModel: r5Pair.guardModel,
-        ...(r5Pair.tieBreakerModel ? { scorerTieBreakerModel: r5Pair.tieBreakerModel } : {}),
       }
     : {}
   const executionId = await ctx.db.insert('learnScoringExecutions', { userId, storageVersion: 'learn-v2.measurement-storage.v1', createdAt: Date.now(),
@@ -362,16 +397,16 @@ export async function saveLearnScoringExecution(ctx: MutationCtx, userId: string
     attempts: receipt.dispatchOrdinal,
     revision: job.revision + 1,
     updatedAt: Date.now(),
-    ...(r5Pair
-      ? {
-          providerModel: r5Pair.primaryModel,
-          providerGuardModel: r5Pair.guardModel,
-          ...(r5Pair.tieBreakerModel ? { providerTieBreakerModel: r5Pair.tieBreakerModel } : {}),
-          scorerEpoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
-          scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
-          modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION,
-        }
-      : {}),
+        ...(r5Pair
+          ? {
+              providerModel: r5Pair.primaryModel,
+              providerGuardModel: r5Pair.guardModel,
+              providerTieBreakerModel: r5Pair.tieBreakerModel ?? undefined,
+              scorerEpoch: OPEN_WEIGHT_R5_SCORER_EPOCH,
+              scorerVersion: OPEN_WEIGHT_R5_SCORER_VERSION,
+              modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION,
+            }
+          : {}),
   })
   await ctx.db.patch(opportunity._id, { phase: 'scoring_pending', revision: opportunity.revision + 1 })
   return executionId
@@ -390,7 +425,7 @@ export async function saveLearnModelScoringResult(
     throw new LearnScoringInputError('Learn scoring receipt unavailable')
   }
   if (!teachingGuard && !isLegacyTeachingAllowed([execution.teachingExecutionRef])) throw new LearnScoringInputError('Learn scoring receipt unavailable')
-  const input = await requireSavedLearnScoringInput(ctx, userId, execution.submissionId, undefined, teachingGuard)
+  const input = await requireSavedLearnScoringInput(ctx, userId, execution.submissionId, undefined, teachingGuard, { canvasR5AuthMode: 'settle' })
   if (teachingGuard) {
     requireTreatmentTeachingRef(teachingGuard, {
       rawRefs: [input.teachingRef, execution.teachingExecutionRef],
@@ -399,47 +434,84 @@ export async function saveLearnModelScoringResult(
   }
   const { job, opportunity } = input
   if (job.status !== 'running' || !job.leaseToken || execution.leaseIdentityHash !== await privacyDigest(job.leaseToken)) throw new LearnScoringInputError('Learn scoring receipt conflicts')
-  const { service, prepared } = await prepareSavedLearnModelScoring(input, execution)
-  if (scorerCanonicalJson(prepared.receipt) !== scorerCanonicalJson(receiptFields(execution))) throw new LearnScoringInputError('Learn scoring request conflicts')
-  if (result.receipt.outcome === 'validated' && !await service.isConsumable(prepared, result)) throw new LearnScoringInputError('Learn scoring receipt is not verified')
+  const isR5ModelBinding = input.response.scoringBinding.kind === 'model'
+    && input.response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION
+  const r5RequestedModel = input.response.scoringBinding.kind === 'model'
+    ? input.response.scoringBinding.requestedModel
+    : null
+  const isR5DisabledRollbackReceipt = isR5ModelBinding
+    && result.receipt.outcome === 'error'
+    && result.receipt.integrityResult === 'r5_scorer_disabled'
+    && result.terminal.failure === 'not_dispatched'
+  const r5Provenance = (result as Partial<OpenWeightR5SealedExecutionResult>).r5Provenance
+  let savedRequestReceipt: LearnScoringExecutionReceipt
+  if (isR5DisabledRollbackReceipt) {
+    savedRequestReceipt = receiptFields(execution)
+    if (
+      result.receipt.verdict !== undefined
+      || result.receipt.usage !== null
+      || result.receipt.observedIdentity.status !== 'unknown'
+      || result.receipt.observedIdentity.requestedScorerModel !== r5RequestedModel
+      || result.terminal.generationId !== null
+      || result.terminal.returnedModel !== null
+      || result.terminal.verdict !== null
+      || result.terminal.outputDigest !== null
+      || (r5Provenance !== undefined && (
+        r5Provenance.epoch !== execution.scorerEpoch
+        || r5Provenance.primaryModel !== execution.scorerPrimaryModel
+        || r5Provenance.guardModel !== execution.scorerGuardModel
+        || r5Provenance.primaryResponseId !== null
+        || r5Provenance.guardResponseId !== null
+        || r5Provenance.tieBreakerModel !== null
+        || r5Provenance.tieBreakerResponseId !== null
+        || r5Provenance.allEssentialCriteriaMet !== null
+      ))
+    ) {
+      throw new LearnScoringInputError('Learn scoring receipt is not verified')
+    }
+  } else {
+    const { service, prepared } = await prepareSavedLearnModelScoring(input, execution)
+    if (scorerCanonicalJson(prepared.receipt) !== scorerCanonicalJson(receiptFields(execution))) throw new LearnScoringInputError('Learn scoring request conflicts')
+    if (result.receipt.outcome === 'validated' && !await service.isConsumable(prepared, result)) throw new LearnScoringInputError('Learn scoring receipt is not verified')
+    savedRequestReceipt = prepared.receipt
+  }
   const receipt = learnScoringExecutionReceiptSchema.parse(result.receipt)
   const { observedIdentity: _identity, outcome: _outcome, verdict: _verdict, usage: _usage, integrityResult: _integrity, ...request } = receipt
-  const { observedIdentity: _oldIdentity, outcome: _oldOutcome, verdict: _oldVerdict, usage: _oldUsage, integrityResult: _oldIntegrity, ...savedRequest } = prepared.receipt
+  const { observedIdentity: _oldIdentity, outcome: _oldOutcome, verdict: _oldVerdict, usage: _oldUsage, integrityResult: _oldIntegrity, ...savedRequest } = savedRequestReceipt
   if (scorerCanonicalJson(request) !== scorerCanonicalJson(savedRequest)) throw new LearnScoringInputError('Learn scoring result pins mismatch')
-  const r5Provenance = (result as Partial<OpenWeightR5SealedExecutionResult>).r5Provenance
-  const r5Patch = r5Provenance && input.response.scoringBinding.kind === 'model' && input.response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION
+  const r5Patch = r5Provenance && isR5ModelBinding
     ? {
         scorerEpoch: r5Provenance.epoch,
         scorerPrimaryModel: r5Provenance.primaryModel,
         scorerGuardModel: r5Provenance.guardModel,
-        ...(r5Provenance.guardResponseId ? { guardResponseId: r5Provenance.guardResponseId } : {}),
-        ...(r5Provenance.tieBreakerModel ? { scorerTieBreakerModel: r5Provenance.tieBreakerModel } : {}),
-        ...(r5Provenance.tieBreakerResponseId ? { tieBreakerResponseId: r5Provenance.tieBreakerResponseId } : {}),
+        guardResponseId: r5Provenance.guardResponseId ?? undefined,
+        scorerTieBreakerModel: r5Provenance.tieBreakerModel ?? undefined,
+        tieBreakerResponseId: r5Provenance.tieBreakerResponseId ?? undefined,
         ...(r5Provenance.allEssentialCriteriaMet !== null ? { allEssentialCriteriaMet: r5Provenance.allEssentialCriteriaMet } : {}),
       }
     : {}
   await ctx.db.patch(executionId, { observedIdentity: receipt.observedIdentity, outcome: receipt.outcome, verdict: receipt.verdict, usage: receipt.usage, integrityResult: receipt.integrityResult, ...r5Patch })
-  if (r5Provenance && input.response.scoringBinding.kind === 'model' && input.response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
-    const jobProvenancePatch = {
-      ...(r5Provenance.primaryResponseId ? { providerResponseId: r5Provenance.primaryResponseId } : {}),
-      ...(r5Provenance.guardResponseId ? { guardResponseId: r5Provenance.guardResponseId } : {}),
+  if (r5Provenance && isR5ModelBinding) {
+    await ctx.db.patch(job._id, {
+      providerResponseId: r5Provenance.primaryResponseId ?? undefined,
+      guardResponseId: r5Provenance.guardResponseId ?? undefined,
+      tieBreakerResponseId: r5Provenance.tieBreakerResponseId ?? undefined,
       ...(r5Provenance.tieBreakerModel ? { providerTieBreakerModel: r5Provenance.tieBreakerModel } : {}),
-      ...(r5Provenance.tieBreakerResponseId ? { tieBreakerResponseId: r5Provenance.tieBreakerResponseId } : {}),
-    }
-    if (Object.keys(jobProvenancePatch).length > 0) {
-      await ctx.db.patch(job._id, jobProvenancePatch)
-    }
+    })
   }
   if (receipt.outcome !== 'validated') {
     const isR5RetryableCascadeOutcome = receipt.outcome === 'error'
       && (receipt.integrityResult === 'r5_cascade_tie_break_required' || receipt.integrityResult === 'r5_cascade_invalid_verdict')
-    const retryable = isR5RetryableCascadeOutcome
+    const retryable = isR5DisabledRollbackReceipt
+      || isR5RetryableCascadeOutcome
       || (receipt.outcome === 'error' && ['not_dispatched', 'definitive_failure'].includes(result.terminal.failure ?? ''))
-    const terminalReason = isR5RetryableCascadeOutcome
-      ? receipt.integrityResult
-      : retryable
-        ? 'provider_definitive_failure'
-        : 'provider_outcome_requires_reconciliation'
+    const terminalReason = isR5DisabledRollbackReceipt
+      ? 'r5_scorer_disabled'
+      : isR5RetryableCascadeOutcome
+        ? receipt.integrityResult
+        : retryable
+          ? 'provider_definitive_failure'
+          : 'provider_outcome_requires_reconciliation'
     await ctx.db.patch(job._id, { status: retryable ? 'queued' : 'blocked', leaseToken: undefined, leaseExpiresAt: undefined,
       terminalReason, revision: job.revision + 1, updatedAt: Date.now() })
     await patchLearnCheckProgress(ctx, opportunity, { phase: retryable ? 'retryable_failure' : 'reconciliation_required', reasonCode: receipt.integrityResult, revision: opportunity.revision + 1 })

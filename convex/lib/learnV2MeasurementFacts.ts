@@ -129,6 +129,7 @@ async function validateFirstIndependentFact(ctx: MutationCtx, userId: string, va
     || acceptedAt !== claim.firstIndependentAt || value.occurredAt > Date.now()
     || basis.attemptLocalDate !== claim.firstIndependentLocalDate || basis.attemptTimezone !== claim.firstIndependentTimezone
     || basis.serverScorePercent === undefined || !Number.isFinite(basis.serverScorePercent) || basis.serverScorePercent < 80 || basis.serverScorePercent > 100
+    || basis.allEssentialCriteriaMet === false
     || basis.assistanceSnapshot?.state !== 'unassisted' || basis.assistanceSnapshot.policyVersion !== LEARN_V2_ASSISTANCE_POLICY_VERSION
     || basis.validitySnapshot?.status !== 'valid' || !basis.validitySnapshot.masteryEligible || basis.validitySnapshot.policyVersion !== LEARN_V2_VALIDITY_POLICY_VERSION
     || claim.policyPins.assistancePolicyVersion !== basis.assistanceSnapshot.policyVersion

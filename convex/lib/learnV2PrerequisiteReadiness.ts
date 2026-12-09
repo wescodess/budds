@@ -1918,7 +1918,7 @@ export async function readSessionPrerequisiteReadiness(
 
     let masteryAwarding = false
     if (attemptKind === 'independent_application' || attemptKind === 'retained_transfer') {
-      masteryAwarding = attemptValidityOk && responseValidityOk
+      masteryAwarding = attemptValidityOk && responseValidityOk && proofAttempt.allEssentialCriteriaMet !== false
     }
     else if (attemptKind === 'measurement_delayed') {
       const establishedRetained = proofAttempt.masteryStateAfter === 'retained'

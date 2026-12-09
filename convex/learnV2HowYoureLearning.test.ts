@@ -3845,4 +3845,35 @@ describe('Phase E12: Payload-safe Proof of Learning & "How you\'re learning" pro
       expect(allowedRetainedRes.handoff.nextCheckKind).toBe('retained_transfer')
     }
   })
+
+  test('derives did_not_meet_criteria for high-numeric failed-essential R5 attempt in Proof of Learning (R1a Finding 1)', async () => {
+    enableAllPhaseEFlags()
+    const t = convexTest(schema, modules)
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const ownerA = await t.run(async (ctx) => {
+      const owner = await seedOwnerBase(ctx, OWNER_A, epoch)
+      await seedLadderRecord(ctx, owner, OWNER_A, { liveReadiness: false })
+      const seeded = await seedSealedInstructionalCheck(ctx, owner, OWNER_A, {
+        key: 'r5-high-numeric-failed-essential',
+        kind: 'session_application',
+        acceptedAt: NOW - 2 * HOUR,
+        phase: 'submitted_sealed',
+        responseText: 'High score but missed an essential criterion.',
+        serverScorePercent: 99,
+      })
+      if (!seeded.attemptId) throw new Error('expected attemptId')
+      await ctx.db.patch(seeded.attemptId, { allEssentialCriteriaMet: false })
+      return owner
+    })
+
+    const detail = conceptProofDetailPayloadSchema.parse(
+      await asA.query(api.learnV2HowYoureLearning.getConceptProofDetail, {
+        conceptId: ownerA.conceptId,
+        capabilityId: ownerA.capabilityId,
+      }),
+    )
+    expect(detail.status).toBe('ok')
+    if (detail.status !== 'ok') throw new Error('expected ok proof detail')
+    expect(detail.proofComparison.coldWork?.verdict).toBe('did_not_meet_criteria')
+  })
 })
