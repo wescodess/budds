@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { getFunctionName } from 'convex/server'
 import { internal } from './_generated/api'
 import type { ActionCtx } from './_generated/server'
 import schema from './schema'
@@ -8,6 +9,7 @@ import { orchestratePhaseGDiscovery, projectPhaseGDiscoveryResultForClient } fro
 import { PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD } from './learnPhaseGSearch'
 import type { FetchLike } from '../server/utils/learn-phase-g-adapters'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import { LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../shared/learn-phase-g-capabilities'
 import { LEARN_V2_FETCH_POLICY_VERSION, LEARN_V2_RIGHTS_POLICY_VERSION, SafeFetchError, type SafeFetchResult } from '../server/utils/learn-v2-safe-fetch'
 
 const phaseGFlags = vi.hoisted(() => ({
@@ -854,5 +856,137 @@ describe('Phase G Default-Off Live Discovery Action (#822, ADR-0011, ADR-0014)',
     expect(JSON.stringify(originOnlyResult.candidates)).not.toContain('secret-cap-token-999')
     expect(acceptedFetcher).not.toHaveBeenCalled()
     expect(acceptedSafeFetch).not.toHaveBeenCalled()
+  })
+
+  test('normalizes redirected curated OER locators, skips paused free lane at dispatch to Crossref, and enforces post-delivery deadline', async () => {
+    // 1. Redirected curated_oer_catalog candidate projects origin-only URL (no redirect path/query token leak).
+    const projected = await projectPhaseGDiscoveryResultForClient({
+      ok: true,
+      enabled: true,
+      policyVersion: LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
+      coverageMet: true,
+      coverageThreshold: 1,
+      verifiedCoverageCount: 1,
+      stoppedAtStage: 'curated_oer_catalog',
+      candidates: [{
+        id: 'oer:openstax-calc',
+        title: 'Calculus Volume 1',
+        url: 'https://openstax.org/private-redirect/path?token=redirect-secret-123',
+        publicLocator: 'https://openstax.org/',
+        snippet: 'Verified excerpt',
+        lane: 'curated_oer_catalog',
+        provenanceTier: 'T1',
+        rightsStatus: 'permitted',
+        attribution: 'OpenStax',
+        publisher: 'OpenStax',
+        costMicroUsd: 0,
+        publisherFetchVerified: true,
+      }],
+      totalCostMicroUsd: 0,
+      traces: [],
+      allowLabelledT2Teaching: false,
+      t2FallbackNotice: null,
+    })
+    expect(projected.candidates[0]?.url).toBe('https://openstax.org/')
+    expect(JSON.stringify(projected)).not.toContain('redirect-secret-123')
+
+    // 2. Pausing Wikimedia between reserve and dispatch skips cleanly to Crossref instead of halting the waterfall.
+    const tSkip = convexTest(schema, modules)
+    const scopeSkip = await seedEntitledScope(tSkip)
+    const baseCtx = makeActionCtx(tSkip)
+    let pausedWikimedia = false
+    const pausingCtx = {
+      ...baseCtx,
+      runMutation: async (ref: unknown, args: Record<string, unknown>) => {
+        if (!pausedWikimedia && ref === internal.learnPhaseGSearch.markPermitDispatched) {
+          pausedWikimedia = true
+          await tSkip.run(async (ctx) => {
+            const windows = await ctx.db.query('phaseGSearchProviderWindows').collect()
+            for (const w of windows) {
+              if (w.provider === 'open_database_wikimedia') {
+                await ctx.db.patch(w._id, { status: 'paused' })
+              }
+            }
+          })
+        }
+        return await baseCtx.runMutation(ref as never, args as never)
+      },
+    }
+    const skipResult = await orchestratePhaseGDiscovery(
+      pausingCtx as never,
+      {
+        learningVoidId: scopeSkip.learningVoidId,
+        blueprintRevisionId: scopeSkip.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'quasigeostrophic baroclinic instability',
+        idempotencyKey: 'skip-paused-wikimedia-dispatch-1',
+        coverageThreshold: 1,
+      },
+      {
+        searchWikimedia: async () => ({ provider: 'open_database_wikimedia', costMicroUsd: 0, candidates: [] }),
+        searchCrossref: async () => ({
+          provider: 'open_database_crossref',
+          costMicroUsd: 0,
+          candidates: [{
+            id: 'crossref:1',
+            title: 'Topological Vector Spaces',
+            url: 'https://example.edu/tvs',
+            snippet: 'CrossRef verified',
+            lane: 'open_database_crossref',
+            provenanceTier: 'T1',
+            rightsStatus: 'unknown',
+            attribution: 'Example Press',
+            publisher: 'Example Press',
+            costMicroUsd: 0,
+            publisherFetchVerified: false,
+          }],
+        }),
+        safeFetch: async (url) => makeSafeFetchSuccess(url, 'permitted'),
+        nowMs: () => scopeSkip.now,
+      },
+    )
+    expect(skipResult.ok).toBe(true)
+    expect(skipResult.stoppedAtStage).toBe('open_database_crossref')
+    expect(skipResult.candidates).toHaveLength(1)
+
+    // 3. Advancing clock past 45s during delivery authorization suppresses candidates with run_deadline_exceeded.
+    const tLate = convexTest(schema, modules)
+    const scopeLate = await seedEntitledScope(tLate)
+    let clockNow = scopeLate.now
+    const lateBaseCtx = makeActionCtx(tLate)
+    const lateCtx = {
+      ...lateBaseCtx,
+      runQuery: async (ref: unknown, args: Record<string, unknown>) => {
+        const res = await lateBaseCtx.runQuery(ref as never, args as never)
+        if (getFunctionName(ref as never) === 'learnPhaseGSearch:verifyDiscoveryDeliveryAuthority') {
+          clockNow += 46_000
+        }
+        return res
+      },
+    }
+    const lateResult = await orchestratePhaseGDiscovery(
+      lateCtx as never,
+      {
+        learningVoidId: scopeLate.learningVoidId,
+        blueprintRevisionId: scopeLate.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        query: 'calculus derivatives',
+        idempotencyKey: 'late-delivery-deadline-1',
+        coverageThreshold: 1,
+      },
+      {
+        safeFetch: async (url) => makeSafeFetchSuccess(url, 'permitted'),
+        nowMs: () => clockNow,
+      },
+    )
+    expect(lateResult).toMatchObject({
+      ok: true,
+      coverageMet: false,
+      candidates: [],
+      allowLabelledT2Teaching: true,
+      reason: 'run_deadline_exceeded',
+    })
   })
 })

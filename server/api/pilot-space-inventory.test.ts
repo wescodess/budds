@@ -17,6 +17,15 @@ import { seedMeasurementStorage } from '../../tests/fixtures/learn-v2-measuremen
 import { signMessageProvenance } from '../../shared/learn-v2-message-provenance'
 import { deriveAudioOverviewJobCapability } from '../utils/audio-overview-job-auth'
 
+const phaseGTestState = vi.hoisted(() => ({ enabled: false }))
+vi.mock('../../shared/learn-phase-g-capabilities', async importOriginal => {
+  const original = await importOriginal<typeof import('../../shared/learn-phase-g-capabilities')>()
+  return {
+    ...original,
+    get HAS_PHASE_G_CAPABILITIES() { return phaseGTestState.enabled },
+  }
+})
+
 const root = fileURLToPath(new URL('../../', import.meta.url))
 const builders = new Set(['query', 'mutation', 'action', 'internalQuery', 'internalMutation', 'internalAction', 'httpAction'])
 const pilotBuilders = new Set(['pilotQuery', 'pilotMutation', 'pilotInternalQuery', 'pilotInternalMutation'])
@@ -48,6 +57,7 @@ const alternateAuthority = {
   learnAdaptiveCommands: ['detachV2CanvasHistory', 'runThreadDeletionJob'],
   learnAdaptiveCanvas: ['attachReadySession', 'attachWithinBudget', 'deliverCanvasWithinBudget', 'prepareCanvasSession', 'prepareCanvasWithinBudget', 'startCanvasSession', 'startCanvasWithinBudget', 'submitCanvasResponse', 'submitCanvasWithinBudget', 'getCanvas', 'getCanvasDelivery', 'getCanvasSubmissionAuthority', 'recordCanvasSubmissionOutcome'],
   learnPhaseGDiscoveryAction: ['discoverSources'],
+  learnPhaseGSearch: ['markPermitDispatched'],
   learnV2Assessments: ['deliverAssessmentStateWithinBudget', 'deliverAssessmentWithinBudget', 'getFeatureReadiness', 'grantAssessmentDelivery', 'grantWithinBudget', 'getAssessment', 'getAssessmentDelivery', 'getAssessmentState', 'getAssessmentStateDelivery', 'getPostSealTeaching'],
   learnV2Assistance: ['admitHelp', 'authorizeFileChat', 'deliverHelp', 'authorizePracticeAssistance'],
   learnV2Blueprints: ['executeBlueprintGeneration'],
@@ -1442,11 +1452,8 @@ test('registered retirement handles every scoped table and independent secondary
           expect(row).not.toHaveProperty('learningVoidId')
         }
         else if (table === 'phaseGSearchReservations') {
-          expect(row).toMatchObject({ userId: '__learn_phase_g_deleted_owner__' })
-          expect(row).not.toHaveProperty('learningVoidId')
-          expect(row).not.toHaveProperty('blueprintRevisionId')
-          expect(row).not.toHaveProperty('idempotencyKeyHash')
-          expect(row).not.toHaveProperty('queryDigest')
+          // With Phase G off, pilot retirement skips phaseGSearchReservations completely for exact dev parity.
+          expect(row).toMatchObject({ userId })
         }
         else expect(row, table).toBeNull()
       }
@@ -1456,6 +1463,114 @@ test('registered retirement handles every scoped table and independent secondary
     expect(checkedPendingCleanup).toBe(true)
   }
   finally { send.mockRestore(); vi.unstubAllEnvs(); vi.useRealTimers() }
+})
+
+test('phase G pilot retirement preserves dev verify-to-finish parity when off and anonymizes reservations when enabled', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest({ schema, modules: registrations, transactionLimits: true })
+    const baseOwnerTableCount = Object.entries(retirementTablePolicy)
+      .filter(([table, policy]) => policy.kind === 'owner' && table !== 'phaseGSearchReservations')
+      .length
+
+    // 1. With Phase G off, resuming verify at the final 24 base tables transitions straight to finish in 1 batch.
+    phaseGTestState.enabled = false
+    const offUser = 'https://inventory.example|phase-g-off-verify'
+    const offMarker = await t.run(async (ctx) => {
+      const { markerId } = await seedInventoryRoots(ctx, offUser, Date.now())
+      await ctx.db.patch(markerId, {
+        retirement: { phase: 'verify', table: baseOwnerTableCount - 24, cursor: null, found: false },
+      })
+      return markerId
+    })
+    await t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId: offMarker, userId: offUser })
+    const afterOffBatch = await t.run(ctx => ctx.db.get(offMarker))
+    expect(afterOffBatch?.retirement).toMatchObject({ phase: 'finish', table: 0 })
+
+    // 2. With Phase G enabled and owner.hasPhaseGSearchRecords === true, retirement anonymizes scoped reservations.
+    phaseGTestState.enabled = true
+    const onUser = 'https://inventory.example|phase-g-on-retirement'
+    const { markerId, learningVoidId, reservationId } = await t.run(async (ctx) => {
+      const now = Date.now()
+      const { markerId, learningVoidId } = await seedInventoryRoots(ctx, onUser, now)
+      const existingUser = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', onUser)).unique()
+      if (existingUser) await ctx.db.patch(existingUser._id, { hasPhaseGSearchRecords: true })
+      else await ctx.db.insert('users', { tokenIdentifier: onUser, name: 'Phase G Pilot Owner', hasPhaseGSearchRecords: true })
+      const budgetPeriodId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        productMonthKey: '2026-12',
+        ceilingMicroUsd: 25_000_000,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: 4_000,
+        unresolvedHoldCount: 0,
+        ledgerStatus: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const providerWindowId = await ctx.db.insert('phaseGSearchProviderWindows', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        provider: 'web_exa_lite',
+        providerAccountKey: 'default',
+        providerWindowKey: '2026-12',
+        windowStartsAt: now,
+        windowEndsAt: now + 86_400_000,
+        maxRequests: 100,
+        maxSpendMicroUsd: 25_000_000,
+        reservedRequests: 0,
+        consumedRequests: 1,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: 4_000,
+        unresolvedHoldCount: 0,
+        status: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const reservationId = await ctx.db.insert('phaseGSearchReservations', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        userId: onUser,
+        learningVoidId,
+        lane: 'web_exa_lite',
+        provider: 'web_exa_lite',
+        providerAccountKey: 'default',
+        budgetPeriodId,
+        providerWindowId,
+        productMonthKey: '2026-12',
+        providerWindowKey: '2026-12',
+        providerWindowEndsAt: now + 86_400_000,
+        maxChargeMicroUsd: 4_000,
+        heldMicroUsd: 4_000,
+        settledMicroUsd: 0,
+        status: 'ambiguous_hold',
+        dispatchState: 'dispatched',
+        reconciliationRequired: true,
+        permitNonceHash: `sha256:${'a'.repeat(64)}`,
+        idempotencyKeyHash: `sha256:${'b'.repeat(64)}`,
+        queryDigest: `sha256:${'c'.repeat(64)}`,
+        revision: 2,
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: now + 60_000,
+      })
+      return { markerId, learningVoidId, reservationId }
+    })
+    await t.withIdentity({ tokenIdentifier: onUser }).mutation(api.learnV2PilotRetirement.deleteVoid, { learningVoidId })
+    for (let batch = 0; batch < 1024; batch++) {
+      if (!(await t.run(ctx => ctx.db.get(markerId)))) break
+      await t.mutation(internal.learnV2PilotRetirement.runBatch, { markerId, userId: onUser })
+    }
+    const anonymized = await t.run(ctx => ctx.db.get(reservationId))
+    expect(anonymized).toMatchObject({ userId: '__learn_phase_g_deleted_owner__' })
+    expect(anonymized).not.toHaveProperty('learningVoidId')
+    expect(anonymized).not.toHaveProperty('blueprintRevisionId')
+    expect(anonymized).not.toHaveProperty('idempotencyKeyHash')
+    expect(anonymized).not.toHaveProperty('queryDigest')
+  }
+  finally {
+    phaseGTestState.enabled = false
+    vi.useRealTimers()
+  }
 })
 
 test('retirement clears expired membership during deletion and verifies live members before finishing', async () => {

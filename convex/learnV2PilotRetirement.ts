@@ -56,12 +56,11 @@ export const retirementTablePolicy: Record<string, TablePolicy> = Object.fromEnt
     if (table === 'attemptAnswers') return [table, { kind: 'attempt' }]
     return [table, { kind: 'owner', index: ownerIndexes[table as TableNames] ?? 'by_userId' }]
   }))
-const tables = [
-  ...Object.entries(retirementTablePolicy).flatMap(([table, policy]) =>
-    policy.kind === 'owner' && !isLearnPhaseGCollection(table) ? [{ table: table as TableNames, index: policy.index }] : []),
-  ...Object.entries(retirementTablePolicy).flatMap(([table, policy]) =>
-    policy.kind === 'owner' && isLearnPhaseGCollection(table) ? [{ table: table as TableNames, index: policy.index }] : []),
-]
+const baseTables = Object.entries(retirementTablePolicy).flatMap(([table, policy]) =>
+  policy.kind === 'owner' && !isLearnPhaseGCollection(table) ? [{ table: table as TableNames, index: policy.index }] : [])
+const phaseGTables = Object.entries(retirementTablePolicy).flatMap(([table, policy]) =>
+  policy.kind === 'owner' && isLearnPhaseGCollection(table) ? [{ table: table as TableNames, index: policy.index }] : [])
+const tables = [...baseTables, ...phaseGTables]
 
 const inventoryTables = Object.entries(retirementTablePolicy)
   .filter(([table, policy]) => policy.kind !== 'authority'
@@ -590,13 +589,10 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
     ...membership.slice(0, membershipBatchSize).flatMap(entry => membershipTarget(ctx, entry) ?? [])])
   let paginated = false
   const db = ctx.db as GenericDatabaseWriter<GenericDataModel>
-  for (let checked = 0; checked < 24 && table < tables.length; checked++) {
+  const activeTableCount = HAS_PHASE_G_CAPABILITIES ? tables.length : baseTables.length
+  for (let checked = 0; checked < 24 && table < activeTableCount; checked++) {
     const entry = tables[table]!
     if (isLearnPhaseGCollection(entry.table)) {
-      if (!HAS_PHASE_G_CAPABILITIES) {
-        table++
-        continue
-      }
       const owner = await ctx.db
         .query('users')
         .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', marker.userId))
@@ -656,7 +652,7 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
     cursor = null
     table++
   }
-  if (table < tables.length) return { ...state, table, cursor, found }
+  if (table < activeTableCount) return { ...state, table, cursor, found }
   // Each pass uses a bounded membership slice even when a single row has thousands of references.
   if (membership.length > membershipBatchSize) return { ...initial, phase: state.phase, found, memberAfter: membership[membershipBatchSize - 1]!.rowId }
   if (found) return initial

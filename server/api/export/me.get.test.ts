@@ -1555,22 +1555,98 @@ describe('GET /api/export/me', () => {
     getDocumentDownloadUrlMock.mockResolvedValue(null)
 
     // 1. Capability off (default): phaseGSearchReservations.json and manifest.phaseGStorage are omitted,
-    // and direct getUserDataPage for phaseGSearchReservations returns empty with zero rows.
+    // and direct getUserDataPage for phaseGSearchReservations is rejected by argument validation with zero DB work.
     const entriesOff = unzipSync(await handler(makeEvent('fixture-jwt')))
     const manifestOff = JSON.parse(strFromU8(entriesOff['manifest.json']!)) as Record<string, unknown>
     expect(entriesOff['phaseGSearchReservations.json']).toBeUndefined()
     expect(manifestOff).not.toHaveProperty('phaseGStorage')
     const directAuthOff = await authorizeExport(f.owner)
-    const directPageOff = await f.owner.query(api.dataExport.getUserDataPage, {
+    await expect(f.owner.query(api.dataExport.getUserDataPage, {
       collection: 'phaseGSearchReservations',
       authorizationId: directAuthOff,
       paginationOpts: { cursor: null, numItems: 8 },
-    })
-    expect(directPageOff).toMatchObject({ page: [], isDone: true })
+    })).rejects.toThrow()
 
     // 2. When Phase G capability is enabled and owner hasPhaseGSearchRecords === true,
-    // ZIP includes redacted owner records and manifest.phaseGStorage with zero provider/billing/hash leaks.
+    // reload convex/dataExport with the enabled collection validator and verify redacted export ZIP.
     capabilities.phaseG = true
+    vi.resetModules()
+    const enabledDataExport = await import('../../../convex/dataExport')
+    const enabledModules = {
+      ...import.meta.glob('../../../convex/**/*.ts'),
+      '../../../convex/dataExport.ts': async () => enabledDataExport,
+    }
+    const fOn = await folderBackedExportFixture(convexTest(schema, enabledModules), 'https://owner.example|zip-phase-g-redaction-on')
+    await fOn.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', fOn.userId)).unique()
+      if (user) await ctx.db.patch(user._id, { hasPhaseGSearchRecords: true })
+      else await ctx.db.insert('users', { tokenIdentifier: fOn.userId, name: 'Phase G Owner On', hasPhaseGSearchRecords: true })
+      const budgetPeriodId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        productMonthKey: '2026-12',
+        ceilingMicroUsd: LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: 4_000,
+        unresolvedHoldCount: 0,
+        ledgerStatus: 'active',
+        revision: 1,
+        createdAt: fOn.base.createdAt,
+        updatedAt: fOn.base.createdAt,
+      })
+      const providerWindowId = await ctx.db.insert('phaseGSearchProviderWindows', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        provider: 'web_exa_lite',
+        providerAccountKey: 'exa-billing-secret-zip',
+        providerWindowKey: '2026-12',
+        windowStartsAt: fOn.base.createdAt,
+        windowEndsAt: fOn.base.createdAt + 86_400_000,
+        maxRequests: 100,
+        maxSpendMicroUsd: LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+        reservedRequests: 0,
+        consumedRequests: 1,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: 4_000,
+        unresolvedHoldCount: 0,
+        status: 'active',
+        revision: 1,
+        createdAt: fOn.base.createdAt,
+        updatedAt: fOn.base.createdAt,
+      })
+      await ctx.db.insert('phaseGSearchReservations', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: fOn.userId,
+        lane: 'web_exa_lite',
+        provider: 'web_exa_lite',
+        providerAccountKey: 'exa-billing-secret-zip',
+        productMonthKey: '2026-12',
+        productDayKey: '2026-12-09',
+        providerWindowKey: '2026-12',
+        providerWindowEndsAt: fOn.base.createdAt + 86_400_000,
+        budgetPeriodId,
+        providerWindowId,
+        idempotencyKeyHash: secretCanary,
+        requestFingerprint: secretCanary,
+        queryDigest: secretCanary,
+        permitNonceHash: secretCanary,
+        status: 'settled_charged',
+        dispatchState: 'dispatched',
+        maxChargeMicroUsd: 4_000,
+        heldMicroUsd: 0,
+        settledMicroUsd: 4_000,
+        reconciliationRequired: false,
+        expiresAt: fOn.base.createdAt + 60_000,
+        revision: 2,
+        createdAt: fOn.base.createdAt,
+        updatedAt: fOn.base.createdAt,
+      })
+    })
+    authorizeExportMock.mockImplementation(args => fOn.owner.mutation(api.dataExport.authorizePersonalExport, args))
+    getExportMetadataMock.mockImplementation(() => fOn.owner.query(api.dataExport.getExportMetadata, {}))
+    getUserDataPageMock.mockImplementation(args => fOn.owner.query(api.dataExport.getUserDataPage, args))
+    getResponseReceiptPageMock.mockImplementation(args => fOn.owner.mutation(api.dataExport.getResponseReceiptPage, args))
+    getAttemptAnswersPageMock.mockImplementation(args => fOn.owner.query(api.dataExport.getAttemptAnswersPage, args))
+    getCourseSourceDocsPageMock.mockImplementation(args => fOn.owner.query(api.dataExport.getCourseSourceDocsPage, args))
+
     const entriesOn = unzipSync(await handler(makeEvent('fixture-jwt')))
     const manifestOn = JSON.parse(strFromU8(entriesOn['manifest.json']!)) as Record<string, unknown>
     expect(manifestOn.phaseGStorage).toMatchObject({

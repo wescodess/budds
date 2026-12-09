@@ -3274,13 +3274,14 @@ test('owner export pages preserve ordinary data and read costs with a published 
         })))
     return new Map(pages.map(page => [page.collection, page]))
   }
-  const baseline = await read(PERSONAL_EXPORT_COLLECTIONS)
+  const phaseGCollections = new Set<string>(Object.keys(PHASE_G_EXPORT_FLAGS))
+  const activeExportCollections = PERSONAL_EXPORT_COLLECTIONS.filter(collection => !phaseGCollections.has(collection))
+  const baseline = await read(activeExportCollections)
   const pinned = devGolden.ordinaryArchivePages
   const todayCollections = new Set(['learnMeasurementTodayLedgers', 'learnMeasurementTodayAuthorities', 'learnMeasurementTodayWindowEvents'])
   const progressionCollections = new Set<string>(Object.keys(PROGRESSION_EXPORT_FLAGS))
   const teachingBriefCollections = new Set<string>(Object.keys(TEACHING_BRIEF_EXPORT_FLAGS))
   const phaseECollections = new Set<string>(Object.keys(PHASE_E_EXPORT_FLAGS))
-  const phaseGCollections = new Set<string>(Object.keys(PHASE_G_EXPORT_FLAGS))
   const ordinaryBaseline = [...baseline.values()].filter(({ collection }) =>
     collection !== 'learnSeparationProofs'
     && collection !== 'learnPilotStimulusExposures'
@@ -3304,10 +3305,10 @@ test('owner export pages preserve ordinary data and read costs with a published 
   expect(provisioned.get('documents')).toEqual(baseline.get('documents'))
   await f.reserve()
   await f.publish()
-  const idle = await read(PERSONAL_EXPORT_COLLECTIONS)
+  const idle = await read(activeExportCollections)
   vi.spyOn(Math, 'random').mockReturnValue(0)
   const check = await openTodayCold(f, f.graph.studySessionId, false)
-  const open = await read(PERSONAL_EXPORT_COLLECTIONS)
+  const open = await read(activeExportCollections)
   const members = await t.run(async ctx => {
     const marker = (await ctx.db.query('learnPilotFolderTombstones').withIndex('by_userId_and_creationKey', q => q.eq('userId', userId)).unique())!
     const rows = await ctx.db.query('learnPilotRetirementRows').withIndex('by_markerId_and_rowId', q => q.eq('markerId', marker._id)).take(512)
@@ -3315,7 +3316,7 @@ test('owner export pages preserve ordinary data and read costs with a published 
     return rows
   })
   const participantMetadata = new Set<string>(LEARN_MEASUREMENT_STORAGE_MANIFEST.filter(entry => entry.export !== 'withheld').map(entry => entry.table))
-  for (const table of PERSONAL_EXPORT_COLLECTIONS) {
+  for (const table of activeExportCollections) {
     const active = open.get(table)!
     const inactive = idle.get(table)!
     if (participantMetadata.has(table)) {

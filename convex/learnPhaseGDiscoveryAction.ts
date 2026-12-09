@@ -130,7 +130,7 @@ function toLearnerSafeReason(reason: string | undefined): PhaseGClientDiscoveryR
 }
 
 function toSafePublicLocator(candidate: DiscoveryCandidate): string {
-  if (candidate.lane === 'existing_accepted' || candidate.lane === 'curated_oer_catalog') {
+  if (candidate.lane === 'existing_accepted') {
     return candidate.url
   }
   const source = candidate.publicLocator ?? candidate.url
@@ -602,11 +602,20 @@ export async function orchestratePhaseGDiscovery(
     }
 
     if (dispatch.kind !== 'dispatched') {
+      const reasonCode = typeof dispatch.reason === 'string' ? dispatch.reason : String(dispatch.kind)
+      if (!paidProvider && (reasonCode === 'provider_window_exhausted' || reasonCode === 'provider_window_paused')) {
+        return {
+          status: 'skipped',
+          candidates: [],
+          costMicroUsd: 0,
+          reasonCode,
+        }
+      }
       return {
         status: 'denied',
         candidates: [],
         costMicroUsd: 0,
-        reasonCode: typeof dispatch.reason === 'string' ? dispatch.reason : String(dispatch.kind),
+        reasonCode,
       }
     }
 
@@ -812,8 +821,10 @@ export async function orchestratePhaseGDiscovery(
     blueprintRevisionId: args.blueprintRevisionId,
     expectedVoidRevision: args.expectedVoidRevision,
     expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
+    deadlineAt: runDeadlineAt,
+    ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
   }) as { admitted: boolean, reason?: string }
-  if (!deliveryAuthority.admitted) {
+  if (!deliveryAuthority.admitted && deliveryAuthority.reason !== 'run_deadline_exceeded') {
     return {
       ok: false,
       enabled: true,
@@ -831,7 +842,7 @@ export async function orchestratePhaseGDiscovery(
     }
   }
 
-  const deadlineExceededBeforeDelivery = remainingRunMs() <= 0
+  const deadlineExceededBeforeDelivery = deliveryAuthority.reason === 'run_deadline_exceeded' || remainingRunMs() <= 0
   const deliveryHelp = await authorizeHelp(!deadlineExceededBeforeDelivery && waterfall.candidates.length > 0)
   if (deliveryHelp.status === 'denied') {
     return {
@@ -851,7 +862,7 @@ export async function orchestratePhaseGDiscovery(
     }
   }
 
-  if (deadlineExceededBeforeDelivery) {
+  if (deadlineExceededBeforeDelivery || remainingRunMs() <= 0) {
     const notice = createLabelledT2FallbackNotice('run_deadline_exceeded')
     return {
       ok: true,

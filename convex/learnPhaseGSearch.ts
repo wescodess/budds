@@ -3,10 +3,12 @@ import type { Doc, Id } from './_generated/dataModel'
 import {
   internalMutation,
   internalQuery,
+  pilotInternalMutation,
   query,
   type MutationCtx,
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
+import { assertInternalPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
@@ -677,22 +679,42 @@ export const prepareDiscoveryContext = internalQuery({
 
     const now = resolveNowMs(args.nowMs)
     const productMonthKey = utcMonthKeyFromTimestamp(now)
-    const [killSwitched, budgetPeriod, acceptedSnapshots] = await Promise.all([
-      hasActiveKillSwitch(ctx),
-      ctx.db
-        .query('phaseGSearchBudgetPeriods')
-        .withIndex('by_productMonthKey', q => q.eq('productMonthKey', productMonthKey))
-        .unique(),
-      ctx.db
-        .query('learnSourceSnapshots')
-        .withIndex('by_userId_and_voidId_and_effective_and_status_and_purgedAt', q => q
-          .eq('userId', args.tokenIdentifier)
-          .eq('learningVoidId', args.learningVoidId)
-          .eq('effectiveStatus', 'user_accepted')
-          .eq('status', 'user_accepted')
-          .eq('evidencePurgedAt', undefined))
-        .take(EXISTING_ACCEPTED_SCAN_LIMIT),
-    ])
+    const acceptedSnapshots = await ctx.db
+      .query('learnSourceSnapshots')
+      .withIndex('by_userId_and_voidId_and_effective_and_status_and_purgedAt', q => q
+        .eq('userId', args.tokenIdentifier)
+        .eq('learningVoidId', args.learningVoidId)
+        .eq('effectiveStatus', 'user_accepted')
+        .eq('status', 'user_accepted')
+        .eq('evidencePurgedAt', undefined))
+      .take(EXISTING_ACCEPTED_SCAN_LIMIT)
+
+    let ledgerUnavailableReason: string | undefined
+    try {
+      const [killSwitched, budgetPeriod] = await Promise.all([
+        hasActiveKillSwitch(ctx),
+        ctx.db
+          .query('phaseGSearchBudgetPeriods')
+          .withIndex('by_productMonthKey', q => q.eq('productMonthKey', productMonthKey))
+          .unique(),
+      ])
+      if (killSwitched) {
+        ledgerUnavailableReason = 'kill_switch_active'
+      }
+      else if (budgetPeriod && isBudgetPeriodCorrupt(budgetPeriod)) {
+        ledgerUnavailableReason = 'ledger_integrity_error'
+      }
+      else if (budgetPeriod && budgetPeriod.ledgerStatus !== 'active') {
+        ledgerUnavailableReason = budgetPeriod.ledgerStatus === 'kill_switched'
+          ? 'kill_switch_active'
+          : 'ledger_paused'
+      }
+    }
+    catch {
+      // Transient ledger read outage after owner/scope/assessment admission
+      // stops external discovery while preserving eligible labelled T2 teaching.
+      ledgerUnavailableReason = 'dispatch_ledger_unavailable'
+    }
 
     // Mirror convex/learnV2Sources.ts: include legacy accepted rows whose
     // effectiveStatus is undefined so existing web sources are not missed.
@@ -714,19 +736,6 @@ export const prepareDiscoveryContext = internalQuery({
           combinedAcceptedSnapshots.push(row)
         }
       }
-    }
-
-    let ledgerUnavailableReason: string | undefined
-    if (killSwitched) {
-      ledgerUnavailableReason = 'kill_switch_active'
-    }
-    else if (budgetPeriod && isBudgetPeriodCorrupt(budgetPeriod)) {
-      ledgerUnavailableReason = 'ledger_integrity_error'
-    }
-    else if (budgetPeriod && budgetPeriod.ledgerStatus !== 'active') {
-      ledgerUnavailableReason = budgetPeriod.ledgerStatus === 'kill_switched'
-        ? 'kill_switch_active'
-        : 'ledger_paused'
     }
 
     // Deduplicate accepted snapshots by sourceIdentityId (keeping highest revision)
@@ -820,6 +829,8 @@ export const verifyDiscoveryDeliveryAuthority = internalQuery({
     blueprintRevisionId: v.id('learnBlueprintRevisions'),
     expectedVoidRevision: v.number(),
     expectedBlueprintRecordRevision: v.number(),
+    deadlineAt: v.optional(v.number()),
+    nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     if (!isLedgerEnabled() || !LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall) {
@@ -852,6 +863,9 @@ export const verifyDiscoveryDeliveryAuthority = internalQuery({
     }
     if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier)) {
       return { admitted: false as const, reason: 'assessment_help_denied' as const }
+    }
+    if (args.deadlineAt !== undefined && resolveNowMs(args.nowMs) >= args.deadlineAt) {
+      return { admitted: false as const, reason: 'run_deadline_exceeded' as const }
     }
     return { admitted: true as const }
   },
@@ -1184,7 +1198,7 @@ export const reserveAndSealDispatchPermit = internalMutation({
  * provider egress. Replay of an already-used permit is rejected so one
  * reservation can never authorize two outbound provider calls.
  */
-export const markPermitDispatched = internalMutation({
+export const markPermitDispatched = pilotInternalMutation({
   args: {
     tokenIdentifier: v.string(),
     reservationId: v.id('phaseGSearchReservations'),
@@ -1199,6 +1213,12 @@ export const markPermitDispatched = internalMutation({
         ...t2FallbackEnvelope('phase_g_disabled'),
       }
     }
+
+    await assertInternalPilotGenerationAllowed(
+      ctx,
+      [{ table: 'phaseGSearchReservations', id: args.reservationId }],
+      args.tokenIdentifier,
+    )
 
     assertPositiveRevision(args.expectedRevision, 'expected revision')
     const reservation = await ctx.db.get(args.reservationId)
@@ -1389,6 +1409,28 @@ export const markPermitDispatched = internalMutation({
       return {
         kind: 'denied' as const,
         ...t2FallbackEnvelope(reason),
+      }
+    }
+    if (reservation.maxChargeMicroUsd > 0) {
+      const carryover = await computePriorMonthCarryoverExposure(ctx, reservation.productMonthKey)
+      if (carryover.saturated || carryover.priorPeriodPaused) {
+        const reason = carryover.saturated ? 'ledger_carryover_limit_reached' : 'ledger_paused'
+        await releaseUndispatchedHold(ctx, reservation, now)
+        await ctx.db.patch(reservation._id, {
+          status: 'released_undispatched',
+          heldMicroUsd: 0,
+          reconciliationRequired: false,
+          productDayKey: undefined,
+          voidScopeKey: undefined,
+          outcomeCode: reason,
+          settledAt: now,
+          updatedAt: now,
+          revision: reservation.revision + 1,
+        })
+        return {
+          kind: 'denied' as const,
+          ...t2FallbackEnvelope(reason),
+        }
       }
     }
 
@@ -1994,6 +2036,16 @@ export const expireUndispatchedReservations = internalMutation({
         || providerWindow.reservedMicroUsd < row.heldMicroUsd
         || providerWindow.reservedRequests < 1
       ) {
+        // Move corrupt/inconsistent expired holds out of the reserved expiry
+        // index into explicit reconciliation so healthy holds behind them are
+        // never starved while held funds remain conservatively preserved.
+        await ctx.db.patch(row._id, {
+          status: 'ambiguous_hold',
+          reconciliationRequired: true,
+          outcomeCode: 'expiry_ledger_integrity_error',
+          updatedAt: now,
+          revision: row.revision + 1,
+        })
         continue
       }
       await ctx.db.patch(budgetPeriod._id, {

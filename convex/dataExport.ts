@@ -25,7 +25,11 @@ import type { QueryCtx } from './_generated/server'
 // the 16 MiB transaction and return-value ceilings even at the per-row limit.
 const MAX_EXPORT_PAGE_SIZE = 8
 
-const exportCollectionValidator = v.union(...PERSONAL_EXPORT_COLLECTIONS.map(table => v.literal(table)))
+const exportCollectionValidator = v.union(
+  ...PERSONAL_EXPORT_COLLECTIONS
+    .filter(table => HAS_PHASE_G_CAPABILITIES || !Object.hasOwn(PHASE_G_EXPORT_FLAGS, table))
+    .map(table => v.literal(table)),
+)
 
 function boundedPaginationOpts(paginationOpts: { numItems: number, cursor: string | null }) {
   return {

@@ -10,7 +10,8 @@ import schema from './schema'
 import { composeAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 import { unwrapTeachingMutationResult } from '../shared/learn-v2-teaching-mutation'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
-import { PERSONAL_EXPORT_COLLECTIONS } from './lib/learnV2PersonalExportCollections'
+import { PERSONAL_EXPORT_COLLECTIONS, PHASE_G_EXPORT_FLAGS } from './lib/learnV2PersonalExportCollections'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { withholdsMeasurementExport } from './lib/learnV2MeasurementExport'
 import { PERSONAL_RESPONSE_COLLECTIONS, personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
@@ -49,7 +50,7 @@ test('every projected archive page applies scope to its stored rows', async () =
   const raw = await t.run(async ctx => {
     const result: Record<string, { _id: string }> = {}
     for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
-      if (collection === 'documents' || withholdsMeasurementExport(collection)) continue
+      if (collection === 'documents' || withholdsMeasurementExport(collection) || (!HAS_PHASE_G_CAPABILITIES && Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection))) continue
       const fields = Object.fromEntries(archiveProbeFields(schema.tables[collection].validator)
         .filter(key => key !== 'pilotScoped' && key !== 'pilotSpaceId').map(key => [key, null]))
       const id = await ctx.db.insert(collection, { ...fields, userId, phase: 'cancelled',

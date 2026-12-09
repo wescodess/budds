@@ -5,7 +5,7 @@ import { api, internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import schema from './schema'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
-import { LEARN_PHASE_G_COLLECTIONS } from '../shared/learn-phase-g-capabilities'
+import { LEARN_PHASE_G_COLLECTIONS, LEARN_PHASE_G_STORAGE_VERSION } from '../shared/learn-phase-g-capabilities'
 import {
   drainPhaseGReservationsForAccountDeletion,
   PHASE_G_DELETED_OWNER,
@@ -1670,5 +1670,241 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     })
     expect(legacyOff).toMatchObject({ kind: 'denied', reason: 'phase_g_disabled', allowLabelledT2Teaching: true })
     phaseGFlags.enabled = true
+  })
+
+  test('markPermitDispatched stays zero-read when off, rechecks paused prior-month carryover on paid dispatch, and expiry sweep quarantines corrupt holds without starving healthy rows', async () => {
+    // 1. Off-mode markPermitDispatched executes 0 queries and 0 doc reads even when owner has a pilot marker.
+    phaseGFlags.enabled = false
+    const tOff = convexTest(schema, modules)
+    const fakeResId = await tOff.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId: OWNER_A.tokenIdentifier, name: 'Pilot', documentCount: 0 })
+      const voidId = await ctx.db.insert('learningVoids', {
+        userId: OWNER_A.tokenIdentifier,
+        folderId,
+        pilotScoped: true,
+        title: 'Pilot Void',
+        status: 'draft',
+        revision: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      })
+      await ctx.db.insert('learnPilotFolderTombstones', { userId: OWNER_A.tokenIdentifier, folderId, learningVoidId: voidId })
+      const bpId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        productMonthKey: '2026-12',
+        ceilingMicroUsd: 25_000_000,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: 0,
+        unresolvedHoldCount: 0,
+        ledgerStatus: 'active',
+        revision: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      })
+      const pwId = await ctx.db.insert('phaseGSearchProviderWindows', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        provider: 'open_database_wikimedia',
+        providerAccountKey: 'keyless',
+        providerWindowKey: '2026-12',
+        windowStartsAt: 0,
+        windowEndsAt: 9_999_999_999_999,
+        maxRequests: 10,
+        maxSpendMicroUsd: 0,
+        reservedRequests: 0,
+        consumedRequests: 0,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: 0,
+        unresolvedHoldCount: 0,
+        status: 'active',
+        revision: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      })
+      const resId = await ctx.db.insert('phaseGSearchReservations', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        lane: 'open_database_wikimedia',
+        provider: 'open_database_wikimedia',
+        providerAccountKey: 'keyless',
+        budgetPeriodId: bpId,
+        providerWindowId: pwId,
+        productMonthKey: '2026-12',
+        providerWindowKey: '2026-12',
+        providerWindowEndsAt: 9_999_999_999_999,
+        maxChargeMicroUsd: 0,
+        heldMicroUsd: 0,
+        settledMicroUsd: 0,
+        status: 'reserved',
+        dispatchState: 'permit_sealed',
+        reconciliationRequired: false,
+        permitNonceHash: hexHash('ff01'),
+        revision: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+        expiresAt: 60_000,
+      })
+      await ctx.db.delete(resId)
+      return resId
+    })
+    const offDispatchMetrics = await tOff.mutation(async (ctx) => {
+      const result = await ctx.runMutation(markPermitDispatchedRef, {
+        tokenIdentifier: OWNER_A.tokenIdentifier,
+        reservationId: fakeResId,
+        permitToken: 'unused-token',
+        expectedRevision: 1,
+      })
+      const metrics = await ctx.meta.getTransactionMetrics()
+      return { result, queries: metrics.databaseQueries.used, rows: metrics.documentsRead.used }
+    })
+    expect(offDispatchMetrics).toEqual({
+      result: expect.objectContaining({ kind: 'denied', reason: 'phase_g_disabled' }),
+      queries: 0,
+      rows: 0,
+    })
+
+    // 2. Paid dispatch rechecks paused prior-month carryover and releases the unused hold on refusal.
+    phaseGFlags.enabled = true
+    const tCarry = convexTest(schema, modules)
+    const decMs = Date.UTC(2026, 11, 20, 12, 0, 0)
+    const janMs = Date.UTC(2027, 0, 5, 12, 0, 0)
+    const { scope: scopeCarry } = await seedEntitledOwnerAndVoid(tCarry, OWNER_A, { now: decMs })
+    const decRes = await tCarry.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeCarry,
+      provider: 'web_exa_lite',
+      providerWindowKey: '2026-12-cross',
+      providerWindowStartsAt: Date.UTC(2026, 11, 1),
+      providerWindowEndsAt: Date.UTC(2027, 1, 1),
+      idempotencyKeyHash: hexHash('c001'),
+      requestFingerprint: hexHash('c002'),
+      queryDigest: hexHash('c003'),
+      nowMs: decMs,
+    }) as { reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    await tCarry.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: decRes.reservationId,
+      permitToken: decRes.permitToken,
+      expectedRevision: decRes.revision,
+      nowMs: decMs + 50,
+    })
+    await tCarry.mutation(settleReservationRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: decRes.reservationId,
+      permitToken: decRes.permitToken,
+      settlementIdempotencyKey: 'dec-ambiguous-carryover',
+      outcome: 'ambiguous_timeout',
+      nowMs: decMs + 100,
+    })
+    // Reserve a January permit while December is still active, then pause December BEFORE January dispatches.
+    const janRes = await tCarry.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeCarry,
+      provider: 'web_exa_lite',
+      idempotencyKeyHash: hexHash('c011'),
+      requestFingerprint: hexHash('c012'),
+      queryDigest: hexHash('c013'),
+      nowMs: janMs,
+    }) as { kind: string, reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+    expect(janRes.kind).toBe('admitted')
+    await tCarry.mutation(setBudgetPeriodStatusRef, {
+      productMonthKey: '2026-12',
+      ledgerStatus: 'paused',
+      pauseReason: 'carryover_pause_test',
+      nowMs: janMs + 10,
+    })
+    const janDispatch = await tCarry.mutation(markPermitDispatchedRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      reservationId: janRes.reservationId,
+      permitToken: janRes.permitToken,
+      expectedRevision: janRes.revision,
+      nowMs: janMs + 20,
+    })
+    expect(janDispatch).toMatchObject({ kind: 'denied', reason: 'ledger_paused' })
+    const janRow = await tCarry.run(ctx => ctx.db.get(janRes.reservationId))
+    expect(janRow?.status).toBe('released_undispatched')
+    expect(janRow?.productDayKey).toBeUndefined()
+    expect(janRow?.voidScopeKey).toBeUndefined()
+
+    // 3. Expiry sweep quarantines 32 corrupt expired holds so a 33rd healthy expired hold releases on the next sweep.
+    const tExp = convexTest(schema, modules)
+    const expNow = Date.UTC(2026, 11, 15, 10, 0, 0)
+    const { scope: scopeExp } = await seedEntitledOwnerAndVoid(tExp, OWNER_A, { now: expNow })
+    const healthy = await tExp.mutation(reserveAndSealDispatchPermitRef, {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      ...scopeExp,
+      provider: 'open_database_wikimedia',
+      idempotencyKeyHash: hexHash('e101'),
+      requestFingerprint: hexHash('e102'),
+      queryDigest: hexHash('e103'),
+      nowMs: expNow,
+    }) as { reservationId: Id<'phaseGSearchReservations'> }
+    const corruptIds = await tExp.run(async (ctx) => {
+      const corruptBp = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        productMonthKey: '2026-11',
+        ceilingMicroUsd: 25_000_000,
+        reservedMicroUsd: -1,
+        consumedMicroUsd: 0,
+        unresolvedHoldCount: 0,
+        ledgerStatus: 'active',
+        revision: 1,
+        createdAt: expNow - 100_000,
+        updatedAt: expNow - 100_000,
+      })
+      const corruptPw = await ctx.db.insert('phaseGSearchProviderWindows', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        provider: 'open_database_crossref',
+        providerAccountKey: 'keyless',
+        providerWindowKey: '2026-11',
+        windowStartsAt: expNow - 100_000,
+        windowEndsAt: expNow + 100_000,
+        maxRequests: 100,
+        maxSpendMicroUsd: 0,
+        reservedRequests: 0,
+        consumedRequests: 0,
+        reservedMicroUsd: 0,
+        consumedMicroUsd: 0,
+        unresolvedHoldCount: 0,
+        status: 'active',
+        revision: 1,
+        createdAt: expNow - 100_000,
+        updatedAt: expNow - 100_000,
+      })
+      const ids: Id<'phaseGSearchReservations'>[] = []
+      for (let i = 0; i < 32; i++) {
+        ids.push(await ctx.db.insert('phaseGSearchReservations', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: OWNER_A.tokenIdentifier,
+          lane: 'open_database_crossref',
+          provider: 'open_database_crossref',
+          providerAccountKey: 'keyless',
+          budgetPeriodId: corruptBp,
+          providerWindowId: corruptPw,
+          productMonthKey: '2026-11',
+          providerWindowKey: '2026-11',
+          providerWindowEndsAt: expNow + 100_000,
+          maxChargeMicroUsd: 0,
+          heldMicroUsd: 0,
+          settledMicroUsd: 0,
+          status: 'reserved',
+          dispatchState: 'permit_sealed',
+          reconciliationRequired: false,
+          permitNonceHash: hexHash(`bad${i}`),
+          revision: 1,
+          createdAt: expNow - 50_000 + i,
+          updatedAt: expNow - 50_000 + i,
+          expiresAt: expNow - 10_000 + i,
+        }))
+      }
+      return ids
+    })
+    const sweep1 = await tExp.mutation(expireUndispatchedReservationsRef, { nowMs: expNow + PHASE_G_RESERVATION_TTL_MS })
+    expect(sweep1).toEqual({ released: 0, hasMore: true })
+    const sweep2 = await tExp.mutation(expireUndispatchedReservationsRef, { nowMs: expNow + PHASE_G_RESERVATION_TTL_MS })
+    expect(sweep2).toEqual({ released: 1, hasMore: false })
+    const healthyDoc = await tExp.run(ctx => ctx.db.get(healthy.reservationId))
+    expect(healthyDoc?.status).toBe('released_undispatched')
+    const firstCorruptDoc = await tExp.run(ctx => ctx.db.get(corruptIds[0]!))
+    expect(firstCorruptDoc).toMatchObject({ status: 'ambiguous_hold', reconciliationRequired: true, outcomeCode: 'expiry_ledger_integrity_error' })
   })
 })

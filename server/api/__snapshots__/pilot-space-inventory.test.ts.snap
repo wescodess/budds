@@ -470,10 +470,10 @@ learnPhaseGSearch
   expireUndispatchedReservations [shared guard]
   getBudgetLedgerStatus [shared guard]: productMonthKey -> identifier or key
   getOwnerDiscoveryStatus [shared guard]
-  markPermitDispatched [shared guard]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations
+  markPermitDispatched [specific authority]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations
   prepareDiscoveryContext [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
   reconcileAmbiguousHold [shared guard]: billedProductMonthKey -> identifier or key, productMonthKey -> identifier or key, providerWindowKey -> identifier or key, reconciliationIdempotencyKey -> identifier or key, reservationId -> phaseGSearchReservations
-  reserveAndSealDispatchPermit [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, providerAccountKey -> identifier or key, providerWindowKey -> identifier or key
+  reserveAndSealDispatchPermit [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, providerAccountKey -> identifier or key, providerWindowKey -> identifier or key, voidScopeKey -> identifier or key
   setBudgetPeriodStatus [shared guard]: productMonthKey -> identifier or key
   settleReservation [shared guard]: permitToken -> identifier or key, providerRequestId -> identifier or key, reservationId -> phaseGSearchReservations, settlementIdempotencyKey -> identifier or key
   verifyDiscoveryDeliveryAuthority [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids
