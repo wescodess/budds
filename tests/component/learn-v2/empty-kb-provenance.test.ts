@@ -806,15 +806,66 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
 
   it('suppresses withdrawn T0 passages, strips raw error metadata, respects omitted reducedMotion, and handles DOI IDs and contradictory T2 labels', async () => {
     const dataset = buildEmptyKbProvenanceDataset('lesson')
-    // 1. Withdrawing T0 source suppresses its protected passage behind an evidence_unavailable tombstone (ADR-0007/ADR-0009)
-    const withdrawalWrapper = mountWorkspace('lesson')
+    // 1. Withdrawing or downgrading a T0 source suppresses its protected passage behind an evidence_unavailable tombstone (ADR-0007/ADR-0009),
+    // and local-only T1->T0 acceptance feedback must NOT restore the withdrawn T0 passage or mastery until authoritative T0 returns.
+    const withdrawalWrapper = mountWorkspace('lesson', { allowUndoPreview: false })
     expect(withdrawalWrapper.find('[data-testid="lesson-block-t0-block-t0-pam"]').exists()).toBe(true)
-    await withdrawalWrapper.setProps({ sources: [] })
+    const downgradedSources = dataset.sources.map(source =>
+      source.id === 'src-openstax-bio' ? { ...source, tier: 'T1' as const } : source,
+    )
+    await withdrawalWrapper.setProps({ sources: downgradedSources, initialSourceTrayOpen: true })
     await nextTick()
     expect(withdrawalWrapper.find('[data-testid="lesson-block-t0-block-t0-pam"]').exists()).toBe(false)
     expect(withdrawalWrapper.get('[data-testid="lesson-block-unavailable-block-t0-pam"]').text()).toContain('Evidence unavailable')
     expect(withdrawalWrapper.get('[data-testid="provenance-strip-not-measurable"]').text()).toContain('Not yet measurable')
+    await withdrawalWrapper.get('[data-testid="provenance-inspect-sources-btn"]').trigger('click')
+    await withdrawalWrapper.get('[data-testid="tray-accept-source-src-openstax-bio"]').trigger('click')
+    await flushPromises()
+    expect(withdrawalWrapper.find('[data-testid="lesson-block-t0-block-t0-pam"]').exists()).toBe(false)
+    expect(withdrawalWrapper.get('[data-testid="lesson-block-unavailable-block-t0-pam"]').text()).toContain('Evidence unavailable')
+    expect((withdrawalWrapper.vm as unknown as { masteryMeasurementAllowed: boolean }).masteryMeasurementAllowed).toBe(false)
+    await withdrawalWrapper.setProps({ sources: [] })
+    await nextTick()
+    expect(withdrawalWrapper.find('[data-testid="lesson-block-t0-block-t0-pam"]').exists()).toBe(false)
     withdrawalWrapper.unmount()
+
+    // 1b. NotMeasurableView open tray copy stays consistent with masteryMeasurementAllowed=false
+    const nmTrayWrapper = mountWorkspace('not-measurable', { initialSourceTrayOpen: true })
+    await nmTrayWrapper.get('[data-testid="not-measurable-tray-accept-btn"]').trigger('click')
+    await flushPromises()
+    expect(nmTrayWrapper.get('[data-testid="not-measurable-tray-accepted-row"]').text()).toContain('not yet measurable until verified evidence loads')
+    expect(nmTrayWrapper.get('[data-testid="not-measurable-tray-accepted-row"]').text()).not.toContain('grounded checks enabled')
+    nmTrayWrapper.unmount()
+
+    // 1c. In-flight promotion settling while learner edits Void Intent preserves focus inside void-intent-editor
+    let releaseIntentPromo!: () => void
+    const intentFocusWrapper = mountWorkspace('lesson', {
+      promoteSourceHandler: () => new Promise<void>((resolve) => {
+        releaseIntentPromo = resolve
+      }),
+    })
+    document.body.appendChild(intentFocusWrapper.element)
+    await intentFocusWrapper.get('[data-testid="inline-accept-source-src-nih-crispr"]').trigger('click')
+    await intentFocusWrapper.get('[data-testid="void-intent-edit-btn"]').trigger('click')
+    await nextTick()
+    const focusInput = intentFocusWrapper.get('[data-testid="void-intent-focus-input"]').element as HTMLInputElement
+    focusInput.focus()
+    expect(document.activeElement).toBe(focusInput)
+    releaseIntentPromo()
+    await flushPromises()
+    await nextTick()
+    expect(document.activeElement).toBe(focusInput)
+    intentFocusWrapper.unmount()
+
+    // 1d. T0 source link with empty citationLabel/title retains non-empty accessible fallback name
+    const fallbackT0Sources = dataset.sources.map(source =>
+      source.id === 'src-openstax-bio'
+        ? { ...source, citationLabel: '', title: '', url: 'https://openstax.org/books/biology-2e/pages/1-1', displayHost: 'openstax.org' }
+        : source,
+    )
+    const fallbackLinkWrapper = mountWorkspace('lesson', { sources: fallbackT0Sources })
+    expect(fallbackLinkWrapper.get('[data-testid="source-link-block-t0-pam"]').text().trim()).toContain('openstax.org')
+    fallbackLinkWrapper.unmount()
 
     // 2. Rejected action handlers never leak provider names, request IDs, or dollar costs into learner alerts
     const errorWrapper = mountWorkspace('empty', {
@@ -831,7 +882,7 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
     expect(alertText).not.toContain('0.004')
     errorWrapper.unmount()
 
-    // 3. Contradictory T2 label prefix and missing label fail closed without throwing
+    // 3. Contradictory T2 label prefix, missing label, and missing useKind fail closed without throwing
     expect(validateRenderableT2Block({
       id: 'contradictory-t2',
       tier: 'T2',
@@ -848,19 +899,30 @@ describe('Empty-KB Cold-Start & T0/T1/T2 Provenance Evidence Strip UI', () => {
       boundaryNote: 'Analogy only',
       paragraphs: ['Missing label'],
     }).ok).toBe(false)
+    expect(validateRenderableT2Block({
+      id: 'missing-use-t2',
+      tier: 'T2',
+      useKind: undefined as unknown as 'analogy',
+      label: 'Not source-checked · model bridge',
+      boundaryNote: 'Analogy only',
+      paragraphs: ['Missing useKind'],
+    }).ok).toBe(false)
 
-    // 4. Omitting reducedMotion prop honors window.matchMedia('(prefers-reduced-motion: reduce)')
+    // 4. Omitting reducedMotion prop honors window.matchMedia('(prefers-reduced-motion: reduce)') on live startDiscovery()
     vi.useFakeTimers()
     const originalMatchMedia = window.matchMedia
     window.matchMedia = vi.fn().mockReturnValue({ matches: true }) as unknown as typeof window.matchMedia
     try {
       const rmWrapper = mount(EmptyKbProvenanceWorkspace, {
         props: {
-          ...buildEmptyKbProvenanceDataset('discovery-searching'),
+          ...buildEmptyKbProvenanceDataset('empty'),
         },
       })
+      await rmWrapper.get('form').trigger('submit')
+      await flushPromises()
       await vi.advanceTimersByTimeAsync(5_000)
       expect((rmWrapper.vm as unknown as { discoveryPhase: string }).discoveryPhase).toBe('searching')
+      expect(rmWrapper.get('[data-testid="discovery-substatus"]').text()).toContain('Auto-open off (reduced motion)')
       rmWrapper.unmount()
     }
     finally {

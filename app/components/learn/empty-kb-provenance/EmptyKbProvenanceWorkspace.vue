@@ -249,6 +249,7 @@ defineExpose({
       :intent-editor-open="controller.intentEditorOpen.value"
       :intent-saved-notice="controller.intentSavedNotice.value"
       :sources="controller.effectiveSources.value"
+      :authoritative-t0-source-ids="controller.authoritativeT0SourceIds.value"
       :blocks="blocks"
       :promoted-source-ids="controller.promotedSourceIds.value"
       :source-tray-open="controller.sourceTrayOpen.value"

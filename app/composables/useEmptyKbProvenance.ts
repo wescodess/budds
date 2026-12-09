@@ -127,6 +127,10 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     })
   })
 
+  const authoritativeT0SourceIds = computed<ReadonlySet<string>>(() =>
+    new Set(sources.value.filter(source => source.tier === 'T0').map(source => source.id)),
+  )
+
   const acceptedSourceCount = computed(() =>
     effectiveSources.value.filter(source => source.tier === 'T0').length,
   )
@@ -136,20 +140,18 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
   )
 
   const hasT0EvidenceBlock = computed(() => {
-    // ADR-0009: mastery measurement requires accepted T0 source authority
-    // backing an entailment-verified T0 teaching block — never unverified T1 prose.
-    const effectiveT0Ids = new Set(
-      effectiveSources.value.filter(source => source.tier === 'T0').map(source => source.id),
-    )
-    if (effectiveT0Ids.size === 0) return false
+    // ADR-0007 / ADR-0009: mastery measurement requires authoritative T0 source
+    // authority backing an entailment-verified T0 teaching block — never
+    // unverified T1 prose or local-only acceptance feedback before re-verification.
+    if (authoritativeT0SourceIds.value.size === 0) return false
     return blocks.value.some(block =>
-      block.tier === 'T0' && effectiveT0Ids.has(block.sourceId),
+      block.tier === 'T0' && authoritativeT0SourceIds.value.has(block.sourceId),
     )
   })
 
   const masteryMeasurementAllowed = computed(() =>
     canAwardMasteryForWorkspace({
-      acceptedT0Count: acceptedSourceCount.value,
+      acceptedT0Count: authoritativeT0SourceIds.value.size,
       hasT0EvidenceBlock: hasT0EvidenceBlock.value,
     }),
   )
@@ -391,6 +393,7 @@ export function useEmptyKbProvenance(options: EmptyKbProvenanceControllerOptions
     reducedMotion,
     sources,
     effectiveSources,
+    authoritativeT0SourceIds,
     promotedSourceIds,
     acceptedSourceCount,
     candidateSourceCount,

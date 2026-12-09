@@ -172,7 +172,7 @@ export function validateRenderableT2Block(block: T2TeachingBlock | null | undefi
   const startsWithRequiredPhrase = normalizedLabel.startsWith(T2_REQUIRED_LABEL)
   return validateT2TeachingBlock({
     tier: 'T2',
-    useKind: block?.useKind ?? 'analogy',
+    useKind: typeof block?.useKind === 'string' ? block.useKind : '',
     label: startsWithRequiredPhrase ? T2_REQUIRED_LABEL : '',
     awardsMastery: false,
     countsAsEvidence: false,

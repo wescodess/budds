@@ -39,6 +39,7 @@ const props = withDefaults(defineProps<{
   intentEditorOpen?: boolean
   intentSavedNotice?: boolean
   sources: readonly LessonSourceItem[]
+  authoritativeT0SourceIds?: ReadonlySet<string>
   blocks: readonly LessonTeachingBlock[]
   promotedSourceIds: ReadonlySet<string>
   sourceTrayOpen?: boolean
@@ -145,11 +146,18 @@ function findElementByTestId(root: HTMLElement | null, testId: string): HTMLElem
   return null
 }
 
+function hasAuthoritativeT0Source(sourceId: string): boolean {
+  if (props.authoritativeT0SourceIds) {
+    return props.authoritativeT0SourceIds.has(sourceId)
+  }
+  return sourcesById.value.get(sourceId)?.tier === 'T0' && !props.promotedSourceIds.has(sourceId)
+}
+
 function isFocusInsideIntentEditor(): boolean {
   if (typeof document === 'undefined') return false
   const active = document.activeElement as HTMLElement | null
   if (!active || active === document.body) return false
-  return Boolean(active.closest('[data-testid^="void-intent-editor-"]'))
+  return Boolean(active.closest('[data-testid="void-intent-editor"], [data-testid^="void-intent-editor-"]'))
 }
 
 watch(
@@ -415,9 +423,9 @@ function isValidT2(block: T2TeachingBlock): boolean {
 
     <!-- Editorial Teaching Blocks with Strict Visual & Epistemic Separation -->
     <template v-for="block in blocks" :key="block.id">
-      <!-- T0 Accepted Study Source Block (suppressed per ADR-0007/ADR-0009 if source withdrawn) -->
+      <!-- T0 Accepted Study Source Block (suppressed per ADR-0007/ADR-0009 if source withdrawn or downgraded) -->
       <article
-        v-if="block.tier === 'T0' && sourcesById.get(block.sourceId)?.tier === 'T0'"
+        v-if="block.tier === 'T0' && hasAuthoritativeT0Source(block.sourceId)"
         class="flex min-w-0 flex-col gap-2.5 border-l-[3px] border-l-[var(--learn-success)] py-1 pl-[18px]"
         :data-testid="`lesson-block-t0-${block.id}`"
       >
@@ -465,7 +473,7 @@ function isValidT2(block: T2TeachingBlock): boolean {
               :class="EVIDENCE_STRIP_SOURCE_LINK"
               :data-testid="`source-link-${block.id}`"
             >
-              <span class="min-w-0 [overflow-wrap:anywhere]">{{ sourcesById.get(block.sourceId)?.citationLabel ?? '[1]' }} {{ sourcesById.get(block.sourceId)?.title }}</span>
+              <span class="min-w-0 [overflow-wrap:anywhere]">{{ [sourcesById.get(block.sourceId)?.citationLabel?.trim(), sourcesById.get(block.sourceId)?.title?.trim() || sourcesById.get(block.sourceId)?.displayHost?.trim() || 'Study source'].filter(Boolean).join(' ') }}</span>
               <ExternalLink class="size-[13px] shrink-0" aria-hidden="true" />
             </a>
             <span

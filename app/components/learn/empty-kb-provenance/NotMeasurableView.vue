@@ -100,6 +100,13 @@ watch(
   },
 )
 
+function isFocusInsideIntentEditor(): boolean {
+  if (typeof document === 'undefined') return false
+  const active = document.activeElement as HTMLElement | null
+  if (!active || active === document.body) return false
+  return Boolean(active.closest('[data-testid="void-intent-editor"], [data-testid^="void-intent-editor-"]'))
+}
+
 watch(
   () => [props.candidatePromoted, props.acceptedSourceCount, props.candidateSource?.id ?? null] as const,
   ([promoted, acceptedCount, currentCandidateId]) => {
@@ -111,7 +118,9 @@ watch(
     if ((pending.kind === 'strip-undo' || pending.kind === 'tray-undo') && promoted && !targetDisappeared) return
 
     pendingFocusRestore.value = null
+    if (isFocusInsideIntentEditor()) return
     void nextTick(() => {
+      if (isFocusInsideIntentEditor()) return
       const root = rootSectionRef.value
       const selectors = targetDisappeared && acceptedCount <= pending.baselineAcceptedCount
         ? ['[data-testid="not-measurable-upload-primary-btn"]', '[data-testid="not-measurable-inspect-sources-btn"]']
@@ -365,7 +374,7 @@ function requestUndoCandidate(sourceId: string, origin: 'strip' | 'tray') {
             <span class="min-w-0 flex-1 [overflow-wrap:anywhere]">{{ candidateSource.title }}</span>
           </div>
           <span class="font-inter text-xs font-medium leading-[1.5] text-muted-foreground [overflow-wrap:anywhere]">
-            Accepted study source · grounded checks enabled
+            {{ masteryMeasurementAllowed ? 'Accepted study source · grounded checks enabled' : 'Accepted study source · not yet measurable until verified evidence loads' }}
           </span>
         </div>
 
