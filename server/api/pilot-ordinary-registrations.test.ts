@@ -464,6 +464,40 @@ const ISOLATED_CONVEX_ONLY_PACKAGE_PATTERNS = [
   /@open-spaced-repetition\/srs-kit/,
 ] as const
 
+const MONGODB_SECURITY_OVERRIDE_KEY = 'mongodb@>=3.3.3 <7.8.0'
+const MONGODB_SECURITY_OVERRIDE_VERSION = '7.8.0'
+
+const UNUSED_SECURITY_OVERRIDES = Object.freeze({
+  [MONGODB_SECURITY_OVERRIDE_KEY]: MONGODB_SECURITY_OVERRIDE_VERSION,
+} as const)
+
+const UNUSED_SECURITY_OVERRIDE_PACKAGE_PATTERNS = [
+  /\bmongodb\b/,
+  /@better-auth\/mongo-adapter/,
+] as const
+
+const MONGODB_OPTIONAL_PEER_PACKAGES = new Set([
+  "'@better-auth/mongo-adapter@1.7.16'",
+  'better-auth@1.7.16',
+])
+
+const PRUNED_OPTIONAL_MONGODB_LOCKFILE_PACKAGES = new Set([
+  "'@mongodb-js/saslprep@1.6.1'",
+  "'@types/webidl-conversions@7.0.3'",
+  "'@types/whatwg-url@13.0.0'",
+  'bson@7.3.3',
+  'memory-pager@1.5.0',
+  'mongodb-connection-string-url@7.0.2',
+  'mongodb@7.1.1',
+  'sparse-bitfield@3.0.3',
+  'tr46@5.1.1',
+  'webidl-conversions@7.0.0',
+  'whatwg-url@14.2.0',
+])
+
+const NUXT_BETTER_AUTH_BASELINE_PEER_HASH = 'e7modiqpp5at2rgbpwemmm6z6y'
+const NUXT_BETTER_AUTH_PRUNED_PEER_HASH = 'arsl4boyypzfn5ivhu6qfmoqfy'
+
 function listFilesRecursive(dir: string): string[] {
   const results: string[] = []
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -474,12 +508,21 @@ function listFilesRecursive(dir: string): string[] {
   return results
 }
 
-function stripIsolatedLockfileEntries(lockfile: string): string {
+function stripMongodbPeerSuffix(value: string, context: string): string {
+  if (!value.includes('(mongodb@7.1.1)')) {
+    throw new Error(`Expected (mongodb@7.1.1) peer suffix in ${context}`)
+  }
+  return value.replace('(mongodb@7.1.1)', '')
+}
+
+function stripIsolatedLockfileEntries(lockfile: string, normalizeMongodbOverride: boolean): string {
   const lines = lockfile.split('\n')
   const out: string[] = []
   let section = ''
   let inRootImporter = false
   let inRootDeps = false
+  let strippedMongodbOverrideCount = 0
+  const normalizedOptionalPeerBlocks = new Set<string>()
   let index = 0
 
   while (index < lines.length) {
@@ -489,6 +532,16 @@ function stripIsolatedLockfileEntries(lockfile: string): string {
       inRootImporter = false
       inRootDeps = false
       out.push(line)
+      index++
+      continue
+    }
+
+    if (
+      normalizeMongodbOverride
+      && section === 'overrides'
+      && line === `  ${MONGODB_SECURITY_OVERRIDE_KEY}: ${MONGODB_SECURITY_OVERRIDE_VERSION}`
+    ) {
+      strippedMongodbOverrideCount++
       index++
       continue
     }
@@ -519,6 +572,33 @@ function stripIsolatedLockfileEntries(lockfile: string): string {
         if (lines[index] === '') index++
         continue
       }
+      if (normalizeMongodbOverride && MONGODB_OPTIONAL_PEER_PACKAGES.has(pkgKey)) {
+        out.push(line)
+        index++
+        let subSection = ''
+        let replacedPeerRange = false
+        let verifiedOptionalMeta = false
+        while (index < lines.length && lines[index] !== '' && /^ {4}/.test(lines[index]!)) {
+          const pkgLine = lines[index]!
+          if (/^ {4}[^ ]/.test(pkgLine)) subSection = pkgLine.trim().replace(/:$/, '')
+          if (subSection === 'peerDependencies' && pkgLine === `      mongodb: ${MONGODB_SECURITY_OVERRIDE_VERSION}`) {
+            out.push('      mongodb: ^6.0.0 || ^7.0.0')
+            replacedPeerRange = true
+            index++
+            continue
+          }
+          if (subSection === 'peerDependenciesMeta' && pkgLine === '      mongodb:' && lines[index + 1] === '        optional: true') {
+            verifiedOptionalMeta = true
+          }
+          out.push(pkgLine)
+          index++
+        }
+        if (!replacedPeerRange || !verifiedOptionalMeta) {
+          throw new Error(`Expected optional mongodb peer override on ${pkgKey} in pnpm-lock.yaml`)
+        }
+        normalizedOptionalPeerBlocks.add(pkgKey)
+        continue
+      }
     } else if (section === 'snapshots' && /^ {2}[^ ]/.test(line)) {
       if (line === "  '@open-spaced-repetition/srs-kit@1.0.0': {}") {
         index++
@@ -542,6 +622,226 @@ function stripIsolatedLockfileEntries(lockfile: string): string {
     index++
   }
 
+  if (normalizeMongodbOverride) {
+    if (strippedMongodbOverrideCount !== 1) {
+      throw new Error(`Expected exactly 1 mongodb override entry in pnpm-lock.yaml, found ${strippedMongodbOverrideCount}`)
+    }
+    if (normalizedOptionalPeerBlocks.size !== MONGODB_OPTIONAL_PEER_PACKAGES.size) {
+      throw new Error(`Expected ${MONGODB_OPTIONAL_PEER_PACKAGES.size} optional mongodb peer blocks, found ${normalizedOptionalPeerBlocks.size}`)
+    }
+  }
+
+  return out.join('\n')
+}
+
+function stripPrunedOptionalMongodbFromBaselineLockfile(lockfile: string): string {
+  const lines = lockfile.split('\n')
+  const out: string[] = []
+  let section = ''
+  let inRootImporter = false
+  let inRootDeps = false
+  let currentImporterDep = ''
+  let normalizedImporterEntries = 0
+  const prunedPackages = new Set<string>()
+  const prunedSnapshots = new Set<string>()
+  let normalizedSnapshotBlocks = 0
+  let index = 0
+
+  while (index < lines.length) {
+    const line = lines[index]!
+    if (/^[a-zA-Z0-9_-]+:$/.test(line)) {
+      section = line.slice(0, -1)
+      inRootImporter = false
+      inRootDeps = false
+      currentImporterDep = ''
+      out.push(line)
+      index++
+      continue
+    }
+
+    if (section === 'importers') {
+      if (/^ {2}[^ ]/.test(line)) {
+        inRootImporter = line === '  .:'
+        inRootDeps = false
+        currentImporterDep = ''
+      } else if (inRootImporter && /^ {4}[^ ]/.test(line)) {
+        inRootDeps = line === '    dependencies:'
+        currentImporterDep = ''
+      } else if (inRootImporter && inRootDeps && /^ {6}[^ ]/.test(line)) {
+        currentImporterDep = line.trim().replace(/:$/, '')
+      } else if (inRootImporter && inRootDeps && line.startsWith('        version: ')) {
+        if (currentImporterDep === "'@convex-dev/better-auth'" || currentImporterDep === 'better-auth') {
+          out.push(stripMongodbPeerSuffix(line, `baseline importer ${currentImporterDep}`))
+          normalizedImporterEntries++
+          index++
+          continue
+        }
+        if (
+          currentImporterDep === "'@onmax/nuxt-better-auth'"
+          && line === `        version: 0.1.2(${NUXT_BETTER_AUTH_BASELINE_PEER_HASH})`
+        ) {
+          out.push(`        version: 0.1.2(${NUXT_BETTER_AUTH_PRUNED_PEER_HASH})`)
+          normalizedImporterEntries++
+          index++
+          continue
+        }
+      }
+    } else if (section === 'packages' && /^ {2}[^ ]/.test(line)) {
+      const pkgKey = line.trim().replace(/:$/, '')
+      if (PRUNED_OPTIONAL_MONGODB_LOCKFILE_PACKAGES.has(pkgKey)) {
+        prunedPackages.add(pkgKey)
+        index++
+        while (index < lines.length && lines[index] !== '' && /^ {4}/.test(lines[index]!)) {
+          index++
+        }
+        if (lines[index] === '') index++
+        continue
+      }
+    } else if (section === 'snapshots' && /^ {2}[^ ]/.test(line)) {
+      const snapshotKey = line.trim().replace(/:$/, '')
+      if (PRUNED_OPTIONAL_MONGODB_LOCKFILE_PACKAGES.has(snapshotKey)) {
+        index++
+        let isOptional = false
+        while (index < lines.length && lines[index] !== '' && /^ {4}/.test(lines[index]!)) {
+          if (lines[index] === '    optional: true') isOptional = true
+          index++
+        }
+        if (!isOptional) {
+          throw new Error(`Refusing to prune non-optional baseline snapshot ${snapshotKey}`)
+        }
+        prunedSnapshots.add(snapshotKey)
+        if (lines[index] === '') index++
+        continue
+      }
+
+      if (snapshotKey.startsWith("'@better-auth/mongo-adapter@1.7.16(")) {
+        out.push(stripMongodbPeerSuffix(line, 'baseline snapshot @better-auth/mongo-adapter'))
+        index++
+        let strippedOptionalMongodb = false
+        while (index < lines.length && lines[index] !== '' && /^ {4}/.test(lines[index]!)) {
+          if (lines[index] === '    optionalDependencies:' && lines[index + 1] === '      mongodb: 7.1.1') {
+            strippedOptionalMongodb = true
+            index += 2
+            continue
+          }
+          out.push(lines[index]!)
+          index++
+        }
+        if (!strippedOptionalMongodb) {
+          throw new Error('Expected optional mongodb: 7.1.1 dependency on baseline @better-auth/mongo-adapter snapshot')
+        }
+        normalizedSnapshotBlocks++
+        continue
+      }
+
+      if (snapshotKey.startsWith("'@convex-dev/better-auth@0.13.0(")) {
+        out.push(stripMongodbPeerSuffix(line, 'baseline snapshot @convex-dev/better-auth'))
+        index++
+        let strippedDep = false
+        while (index < lines.length && lines[index] !== '' && /^ {4}/.test(lines[index]!)) {
+          if (lines[index]!.startsWith('      better-auth: ')) {
+            out.push(stripMongodbPeerSuffix(lines[index]!, 'baseline @convex-dev/better-auth better-auth dep'))
+            strippedDep = true
+          } else {
+            out.push(lines[index]!)
+          }
+          index++
+        }
+        if (!strippedDep) {
+          throw new Error('Expected better-auth dependency on baseline @convex-dev/better-auth snapshot')
+        }
+        normalizedSnapshotBlocks++
+        continue
+      }
+
+      if (snapshotKey === `'@onmax/nuxt-better-auth@0.1.2(${NUXT_BETTER_AUTH_BASELINE_PEER_HASH})'`) {
+        out.push(`  '@onmax/nuxt-better-auth@0.1.2(${NUXT_BETTER_AUTH_PRUNED_PEER_HASH})':`)
+        index++
+        let strippedDeps = 0
+        while (index < lines.length && lines[index] !== '' && /^ {4}/.test(lines[index]!)) {
+          if (lines[index]!.startsWith('      auth: ') || lines[index]!.startsWith('      better-auth: ')) {
+            out.push(stripMongodbPeerSuffix(lines[index]!, 'baseline @onmax/nuxt-better-auth dep'))
+            strippedDeps++
+          } else {
+            out.push(lines[index]!)
+          }
+          index++
+        }
+        if (strippedDeps !== 2) {
+          throw new Error(`Expected 2 mongodb peer suffixes on baseline @onmax/nuxt-better-auth snapshot, found ${strippedDeps}`)
+        }
+        normalizedSnapshotBlocks++
+        continue
+      }
+
+      if (snapshotKey.startsWith('auth@1.7.16(')) {
+        out.push(stripMongodbPeerSuffix(line, 'baseline snapshot auth'))
+        index++
+        let strippedDep = false
+        while (index < lines.length && lines[index] !== '' && /^ {4}/.test(lines[index]!)) {
+          if (lines[index]!.startsWith('      better-auth: ')) {
+            out.push(stripMongodbPeerSuffix(lines[index]!, 'baseline auth better-auth dep'))
+            strippedDep = true
+          } else {
+            out.push(lines[index]!)
+          }
+          index++
+        }
+        if (!strippedDep) {
+          throw new Error('Expected better-auth dependency on baseline auth snapshot')
+        }
+        normalizedSnapshotBlocks++
+        continue
+      }
+
+      if (snapshotKey.startsWith('better-auth@1.7.16(')) {
+        out.push(stripMongodbPeerSuffix(line, 'baseline snapshot better-auth'))
+        index++
+        let subSection = ''
+        let strippedAdapterDep = false
+        let strippedOptionalMongodb = false
+        while (index < lines.length && lines[index] !== '' && /^ {4}/.test(lines[index]!)) {
+          const snapLine = lines[index]!
+          if (/^ {4}[^ ]/.test(snapLine)) subSection = snapLine.trim().replace(/:$/, '')
+          if (subSection === 'dependencies' && snapLine.startsWith("      '@better-auth/mongo-adapter': ")) {
+            out.push(stripMongodbPeerSuffix(snapLine, 'baseline better-auth mongo-adapter dep'))
+            strippedAdapterDep = true
+            index++
+            continue
+          }
+          if (subSection === 'optionalDependencies' && snapLine === '      mongodb: 7.1.1') {
+            strippedOptionalMongodb = true
+            index++
+            continue
+          }
+          out.push(snapLine)
+          index++
+        }
+        if (!strippedAdapterDep || !strippedOptionalMongodb) {
+          throw new Error('Expected mongo-adapter dep and optional mongodb: 7.1.1 on baseline better-auth snapshot')
+        }
+        normalizedSnapshotBlocks++
+        continue
+      }
+    }
+
+    out.push(line)
+    index++
+  }
+
+  if (normalizedImporterEntries !== 3) {
+    throw new Error(`Expected 3 baseline importer entries with mongodb peer suffix, found ${normalizedImporterEntries}`)
+  }
+  if (prunedPackages.size !== PRUNED_OPTIONAL_MONGODB_LOCKFILE_PACKAGES.size) {
+    throw new Error(`Expected ${PRUNED_OPTIONAL_MONGODB_LOCKFILE_PACKAGES.size} pruned optional mongodb packages, found ${prunedPackages.size}`)
+  }
+  if (prunedSnapshots.size !== PRUNED_OPTIONAL_MONGODB_LOCKFILE_PACKAGES.size) {
+    throw new Error(`Expected ${PRUNED_OPTIONAL_MONGODB_LOCKFILE_PACKAGES.size} pruned optional mongodb snapshots, found ${prunedSnapshots.size}`)
+  }
+  if (normalizedSnapshotBlocks !== 5) {
+    throw new Error(`Expected 5 baseline better-auth snapshot blocks with mongodb peer suffix, found ${normalizedSnapshotBlocks}`)
+  }
+
   return out.join('\n')
 }
 
@@ -555,12 +855,16 @@ function assertFrameworkHandlersUnaffected(cwd: string, route: string): void {
     route,
   ).toBe('')
 
+  type ParityPackageJson = Record<string, unknown> & {
+    dependencies: Record<string, string>
+    pnpm: Record<string, unknown> & { overrides: Record<string, string> }
+  }
   const baselinePkg = JSON.parse(
     execFileSync('git', ['show', `${ORDINARY_PARITY_DEV}:package.json`], { cwd, encoding: 'utf8' }),
-  ) as Record<string, unknown> & { dependencies: Record<string, string> }
+  ) as ParityPackageJson
   const currentPkg = JSON.parse(
     readFileSync(join(cwd, 'package.json'), 'utf8'),
-  ) as Record<string, unknown> & { dependencies: Record<string, string> }
+  ) as ParityPackageJson
 
   for (const [pkg, expectedVersion] of Object.entries(ISOLATED_CONVEX_ONLY_DEPS)) {
     expect(Object.hasOwn(baselinePkg.dependencies, pkg), `${route}: baseline must not contain ${pkg}`).toBe(false)
@@ -571,25 +875,59 @@ function assertFrameworkHandlersUnaffected(cwd: string, route: string): void {
   const strippedDependencies = Object.fromEntries(
     Object.entries(currentPkg.dependencies).filter(([pkg]) => !Object.hasOwn(ISOLATED_CONVEX_ONLY_DEPS, pkg)),
   )
-  expect({ ...currentPkg, dependencies: strippedDependencies }, `${route}: package.json`).toStrictEqual(baselinePkg)
 
+  for (const [override, expectedVersion] of Object.entries(UNUSED_SECURITY_OVERRIDES)) {
+    expect(Object.hasOwn(baselinePkg.pnpm.overrides, override), `${route}: baseline must not contain override ${override}`).toBe(false)
+    if (Object.hasOwn(currentPkg.pnpm.overrides, override)) {
+      expect(currentPkg.pnpm.overrides[override], `${route}: ${override} override pin`).toBe(expectedVersion)
+    }
+  }
+  const strippedOverrides = Object.fromEntries(
+    Object.entries(currentPkg.pnpm.overrides).filter(([override]) => !Object.hasOwn(UNUSED_SECURITY_OVERRIDES, override)),
+  )
+
+  expect(
+    {
+      ...currentPkg,
+      dependencies: strippedDependencies,
+      pnpm: { ...currentPkg.pnpm, overrides: strippedOverrides },
+    },
+    `${route}: package.json`,
+  ).toStrictEqual(baselinePkg)
+
+  const hasMongodbOverride = Object.hasOwn(currentPkg.pnpm.overrides, MONGODB_SECURITY_OVERRIDE_KEY)
   const baselineLock = execFileSync('git', ['show', `${ORDINARY_PARITY_DEV}:pnpm-lock.yaml`], { cwd, encoding: 'utf8' })
   const currentLock = readFileSync(join(cwd, 'pnpm-lock.yaml'), 'utf8')
-  expect(stripIsolatedLockfileEntries(currentLock), `${route}: pnpm-lock.yaml`).toBe(baselineLock)
+  const expectedLock = hasMongodbOverride ? stripPrunedOptionalMongodbFromBaselineLockfile(baselineLock) : baselineLock
+  expect(stripIsolatedLockfileEntries(currentLock, hasMongodbOverride), `${route}: pnpm-lock.yaml`).toBe(expectedLock)
 
   const selfTestPath = fileURLToPath(import.meta.url)
-  const runtimeFiles = [
+  const nuxtRuntimeFiles = [
     join(cwd, 'nuxt.config.ts'),
     ...listFilesRecursive(join(cwd, 'server')),
     ...listFilesRecursive(join(cwd, 'app')),
   ].filter(file => file !== selfTestPath)
 
-  for (const file of runtimeFiles) {
+  for (const file of nuxtRuntimeFiles) {
     const content = readFileSync(file, 'utf8')
     for (const pattern of ISOLATED_CONVEX_ONLY_PACKAGE_PATTERNS) {
       expect(
         pattern.test(content),
         `${route}: isolated Convex-only dependency must not be referenced in ${relative(cwd, file)}`,
+      ).toBe(false)
+    }
+  }
+
+  const allRuntimeFiles = [
+    ...nuxtRuntimeFiles,
+    ...listFilesRecursive(join(cwd, 'convex')),
+  ]
+  for (const file of allRuntimeFiles) {
+    const content = readFileSync(file, 'utf8')
+    for (const pattern of UNUSED_SECURITY_OVERRIDE_PACKAGE_PATTERNS) {
+      expect(
+        pattern.test(content),
+        `${route}: unused security-overridden dependency must not be referenced in ${relative(cwd, file)}`,
       ).toBe(false)
     }
   }
