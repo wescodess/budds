@@ -2278,6 +2278,64 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
       expect(markDispatchCall?.providerModel).toBe('mistralai/mistral-small-2603')
       const markVerifierCall = mutationCalls.find(call => call.action === 'mark_verifier_dispatch')
       expect(markVerifierCall?.verifierModel).toBe('mistralai/mistral-small-2603')
+
+      // Verify real Convex mutation transitionTreatmentSessionContentJob persists providerModel & verifierModel to learnJobs
+      useMockRegistry([treatmentEpochA])
+      registryControl.controls = { phaseDAdmission: true, phaseDCanvasAdmission: false }
+      const stampA = refFor(treatmentEpochA)
+      const t = convexTest(schema, modules)
+      await setupUser(t, LEARNER, treatmentEpochA)
+      const persistedJobId = await t.run(async (ctx) => {
+        const folderId = await ctx.db.insert('folders', { userId: LEARNER.tokenIdentifier, name: 'Treatment OW Folder', documentCount: 0 })
+        const voidId = await ctx.db.insert('learningVoids', {
+          userId: LEARNER.tokenIdentifier, folderId, title: 'Treatment OW Void', status: 'scheduled',
+          revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+        const bpRootId = await ctx.db.insert('learnBlueprints', { userId: LEARNER.tokenIdentifier, learningVoidId: voidId, revision: 1, createdAt: BASE_NOW })
+        const bpId = await ctx.db.insert('learnBlueprintRevisions', {
+          userId: LEARNER.tokenIdentifier, blueprintId: bpRootId, learningVoidId: voidId, revision: 1, recordRevision: 1,
+          status: 'accepted', teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+        const objId = await ctx.db.insert('learnObjectives', { userId: LEARNER.tokenIdentifier, blueprintRevisionId: bpId, order: 0, title: 'Obj' })
+        const spId = await ctx.db.insert('studyPlans', { userId: LEARNER.tokenIdentifier, learningVoidId: voidId, revision: 1, teachingExecutionRef: stampA, createdAt: BASE_NOW })
+        const planRevId = await ctx.db.insert('studyPlanRevisions', {
+          userId: LEARNER.tokenIdentifier, studyPlanId: spId, learningVoidId: voidId, blueprintRevisionId: bpId,
+          blueprintRecordRevision: 1, revision: 1, recordRevision: 1, status: 'accepted', timezone: 'UTC',
+          teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+        const sessionId = await ctx.db.insert('studySessions', {
+          userId: LEARNER.tokenIdentifier, studyPlanRevisionId: planRevId, primaryObjectiveId: objId,
+          status: 'planned', revision: 1, scheduledStartAt: BASE_NOW + 60_000, scheduledEndAt: BASE_NOW + 1_860_000,
+          timezone: 'UTC', teachingExecutionRef: stampA,
+        })
+        return await ctx.db.insert('learnJobs', {
+          userId: LEARNER.tokenIdentifier, learningVoidId: voidId, blueprintRevisionId: bpId,
+          studyPlanRevisionId: planRevId, studySessionId: sessionId, type: 'session_content_generation',
+          status: 'running', revision: 2, leaseToken: 'real-tx-lease', leaseExpiresAt: Date.now() + 60_000,
+          idempotencyKey: 'real-tx-ow-job', inputDigest: 'sha256:real-tx', expectedVoidRevision: 1,
+          expectedBlueprintRecordRevision: 1, expectedSessionRevision: 1, attempts: 1,
+          providerEnabled: true, teachingExecutionRef: stampA, createdAt: BASE_NOW, updatedAt: BASE_NOW,
+        })
+      })
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_dispatch',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: persistedJobId,
+        leaseToken: 'real-tx-lease',
+        expectedRevision: 2,
+        providerModel: 'mistralai/mistral-small-2603',
+      })
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_verifier_dispatch',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: persistedJobId,
+        leaseToken: 'real-tx-lease',
+        expectedRevision: 2,
+        verifierModel: 'mistralai/mistral-small-2603',
+      })
+      const persistedJob = await t.run(ctx => ctx.db.get(persistedJobId))
+      expect(persistedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+      expect(persistedJob?.verifierModel).toBe('mistralai/mistral-small-2603')
     }
     finally {
       fetchMock.mockRestore()

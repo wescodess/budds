@@ -346,14 +346,6 @@ function getGatewayConfig() {
 }
 
 export function serializeCompletionRequest(params: GenerateParams): string {
-  const nonJsonProvider = {
-    ...(params.allowProviderFallbacks === false ? { allow_fallbacks: false } : {}),
-    ...(params.requireZeroDataRetention ? { zdr: true } : {}),
-    ...(params.denyProviderDataCollection ? { data_collection: 'deny' } : {}),
-    ...(params.providerOrder?.length ? { order: params.providerOrder, only: params.providerOrder } : {}),
-    ...(params.maxPrice ? { max_price: params.maxPrice } : {}),
-  }
-
   return JSON.stringify({
     model: params.model,
     messages: params.messages,
@@ -388,7 +380,7 @@ export function serializeCompletionRequest(params: GenerateParams): string {
             ...(params.maxPrice ? { max_price: params.maxPrice } : {}),
           },
         }
-      : Object.keys(nonJsonProvider).length > 0 ? { provider: nonJsonProvider } : {}),
+      : params.maxPrice ? { provider: { max_price: params.maxPrice } } : {}),
   })
 }
 
@@ -455,12 +447,51 @@ export async function generateCompletion(params: GenerateParams): Promise<Genera
 
 export async function generateCompletionStream(params: GenerateParams): Promise<ReadableStream> {
   const { baseUrl, headers: baseHeaders } = getGatewayConfig()
+  const headers = buildOptionalGatewayHeaders(baseHeaders, params)
+  const url = `${baseUrl}/openrouter/v1/chat/completions`
+
+  const requestBody = serializeNonJsonCompletionRequest(params, true)
+  if (params.maxRequestBytes !== undefined && new TextEncoder().encode(requestBody).byteLength > params.maxRequestBytes) {
+    throw providerError({ statusCode: 413, message: 'AI Gateway request exceeded the byte limit' }, 'not_dispatched')
+  }
+  if (params.signal?.aborted) {
+    throw providerError({ statusCode: 499, message: 'AI Gateway request aborted before send' }, 'not_dispatched')
+  }
+
+  const response = await (params.strictErrors === true ? gatewayFetch : fetch)(url, {
+    method: 'POST',
+    headers,
+    signal: params.signal,
+    body: requestBody,
+  })
+
+  if (!response.ok) {
+    const failure = response.status >= 500 ? 'outcome_unknown' : 'definitive_failure'
+    const error = params.redactUpstreamErrorBody
+      ? 'Upstream provider request failed'
+      : await readBoundedResponseText(response, params.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES, params.strictErrors === true)
+    if (params.redactUpstreamErrorBody) cancelBody(response.body)
+    throw providerError({ statusCode: response.status, message: `AI Gateway error: ${error}` }, failure)
+  }
+
+  return response.body!
+}
+
+function buildOptionalGatewayHeaders(baseHeaders: Record<string, string>, params: GenerateParams): Record<string, string> {
   const headers = { ...baseHeaders }
   if (params.maxAttempts !== undefined) headers['cf-aig-max-attempts'] = String(params.maxAttempts)
   if (params.collectLogPayload !== undefined) headers['cf-aig-collect-log-payload'] = String(params.collectLogPayload)
   if (params.skipGatewayCache !== undefined) headers['cf-aig-skip-cache'] = String(params.skipGatewayCache)
-  const url = `${baseUrl}/openrouter/v1/chat/completions`
+  return headers
+}
 
+/**
+ * Serializes non-JSON and streaming completion requests (e.g., R3_socratic_tutor
+ * and R6_interactive_lab Tier 3) while forwarding provider privacy, pinning,
+ * price, and reasoning controls without mutating the frozen Phase C
+ * `serializeCompletionRequest` SHA-256 implementation pin.
+ */
+export function serializeNonJsonCompletionRequest(params: GenerateParams, stream = false): string {
   const provider = {
     ...(params.allowProviderFallbacks === false ? { allow_fallbacks: false } : {}),
     ...(params.requireZeroDataRetention ? { zdr: true } : {}),
@@ -469,28 +500,73 @@ export async function generateCompletionStream(params: GenerateParams): Promise<
     ...(params.maxPrice ? { max_price: params.maxPrice } : {}),
   }
 
-  const response = await fetch(url, {
+  return JSON.stringify({
+    model: params.model,
+    messages: params.messages,
+    temperature: params.temperature ?? 0.7,
+    max_tokens: params.max_tokens ?? 2048,
+    stream,
+    ...(params.reasoning ? { reasoning: params.reasoning } : {}),
+    ...(Object.keys(provider).length > 0 ? { provider } : {}),
+  })
+}
+
+/**
+ * Non-JSON completion transport for Learn text/applet slots (R3_socratic_tutor,
+ * R6_interactive_lab Tier 3) that require provider privacy/pin/reasoning controls
+ * and `cf-aig-collect-log-payload: false` without modifying frozen Phase C
+ * `serializeCompletionRequest` / `generateCompletion` SHA-256 pins.
+ */
+export async function generateNonJsonCompletion(params: GenerateParams): Promise<GenerateResponse> {
+  const { baseUrl, headers: baseHeaders } = getGatewayConfig()
+  const headers = buildOptionalGatewayHeaders(baseHeaders, params)
+  const url = `${baseUrl}/openrouter/v1/chat/completions`
+
+  const requestBody = serializeNonJsonCompletionRequest(params, false)
+  if (params.maxRequestBytes !== undefined && new TextEncoder().encode(requestBody).byteLength > params.maxRequestBytes) {
+    throw providerError({ statusCode: 413, message: 'AI Gateway request exceeded the byte limit' }, 'not_dispatched')
+  }
+  const maximumBytes = params.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
+  if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1) {
+    throw providerError({ statusCode: 500, message: 'Invalid AI Gateway response byte limit' }, 'not_dispatched')
+  }
+  if (params.signal?.aborted) {
+    throw providerError({ statusCode: 499, message: 'AI Gateway request aborted before send' }, 'not_dispatched')
+  }
+  const strictErrors = params.strictErrors === true
+  const response = await (strictErrors ? gatewayFetch : fetch)(url, {
     method: 'POST',
     headers,
     signal: params.signal,
-    body: JSON.stringify({
-      model: params.model,
-      messages: params.messages,
-      temperature: params.temperature ?? 0.7,
-      max_tokens: params.max_tokens ?? 2048,
-      stream: true,
-      ...(params.reasoning ? { reasoning: params.reasoning } : {}),
-      ...(Object.keys(provider).length > 0 ? { provider } : {}),
-    }),
+    body: requestBody,
   })
 
   if (!response.ok) {
+    const failure = response.status >= 500 ? 'outcome_unknown' : 'definitive_failure'
+    const fallback = 'Upstream provider request failed'
     const error = params.redactUpstreamErrorBody
-      ? 'Upstream provider request failed'
-      : await readBoundedResponseText(response, params.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES)
+      ? fallback
+      : await readBoundedResponseText(response, maximumBytes, strictErrors).catch((err) => {
+          if (strictErrors && !isKnownAiGatewayFailure(err) && !(err instanceof TypeError) && !(err instanceof DOMException && ['AbortError', 'TimeoutError'].includes(err.name))) throw err
+          return fallback
+        })
     if (params.redactUpstreamErrorBody) cancelBody(response.body)
-    throw providerError({ statusCode: response.status, message: `AI Gateway error: ${error}` })
+    const retryAfter = response.headers?.get?.('retry-after')
+    const delay = retryAfter ? (/^\d+(?:\.\d+)?$/.test(retryAfter.trim()) ? Number(retryAfter) * 1_000 : Date.parse(retryAfter) - Date.now()) : NaN
+    throw Object.assign(
+      providerError({ statusCode: response.status, message: `AI Gateway error: ${error}` }, failure),
+      Number.isFinite(delay) ? { retryAfterMs: Math.max(0, delay) } : {},
+    )
   }
 
-  return response.body!
+  const responseText = await readBoundedResponseText(response, maximumBytes, strictErrors)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(responseText)
+  }
+  catch (error) {
+    if (strictErrors && !(error instanceof SyntaxError)) throw error
+    throw providerError({ statusCode: 502, message: 'AI Gateway returned invalid JSON' }, 'invalid_response')
+  }
+  return validateGenerateResponse(parsed, false)
 }

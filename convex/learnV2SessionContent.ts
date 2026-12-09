@@ -6310,9 +6310,10 @@ export const retrySessionContentGeneration = mutation({
             throw new LearnSessionContentInputError("stale_brief_input");
           }
         } else {
-          const providerModel = priorJob.providerModel?.trim()
-            || resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
-            || "learn-v2.unconfigured-model";
+          const providerModel = resolveLearnJobProviderModel(
+            "R2_session_content",
+            priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+          ) || "learn-v2.unconfigured-model";
           const precheckWatermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
             learningVoidId: priorBrief.learningVoidId,
             blueprintRevisionId: priorBrief.blueprintRevisionId,
@@ -6430,7 +6431,10 @@ export const retrySessionContentGeneration = mutation({
         attempts: attemptsUsed,
         dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
         providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
-        providerModel: priorJob.providerModel ?? resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL),
+        providerModel: resolveLearnJobProviderModel(
+          "R2_session_content",
+          priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+        ),
         providerPolicyVersion: priorJob.providerPolicyVersion ?? "learn-v2.session-content-provider.v1",
         providerPayloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
         providerMaxRequestBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxGenerationRequestBytes,
@@ -6442,9 +6446,10 @@ export const retrySessionContentGeneration = mutation({
       });
 
       if (reuseBriefSnapshot) {
-        const providerModel = priorJob.providerModel?.trim()
-          || resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
-          || "learn-v2.unconfigured-model";
+        const providerModel = resolveLearnJobProviderModel(
+          "R2_session_content",
+          priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+        ) || "learn-v2.unconfigured-model";
         const postRetryAssembled = await assembleLearnerBriefForOwner(ctx, userId, {
           learningVoidId: reuseBriefSnapshot.learningVoidId,
           blueprintRevisionId: reuseBriefSnapshot.blueprintRevisionId,
@@ -7653,9 +7658,10 @@ export async function retrySessionContentGenerationInTx(
           throw new LearnSessionContentInputError("stale_brief_input");
         }
       } else {
-        const providerModel = priorJob.providerModel?.trim()
-          || resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
-          || "learn-v2.unconfigured-model";
+        const providerModel = resolveLearnJobProviderModel(
+          "R2_session_content",
+          priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+        ) || "learn-v2.unconfigured-model";
         const precheckWatermark = await computeScopedHistoryWatermarkForOwner(ctx, userId, {
           learningVoidId: priorBrief.learningVoidId,
           blueprintRevisionId: priorBrief.blueprintRevisionId,
@@ -7767,7 +7773,10 @@ export async function retrySessionContentGenerationInTx(
       attempts: attemptsUsed,
       dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
       providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
-      providerModel: priorJob.providerModel ?? resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL),
+      providerModel: resolveLearnJobProviderModel(
+        "R2_session_content",
+        priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+      ),
       providerPolicyVersion: priorJob.providerPolicyVersion ?? "learn-v2.session-content-provider.v1",
       providerPayloadPolicyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
       providerMaxRequestBytes: LEARN_V2_PROVIDER_DISPATCH_LIMITS.maxGenerationRequestBytes,
@@ -7779,9 +7788,10 @@ export async function retrySessionContentGenerationInTx(
       updatedAt: now,
     });
     if (reuseBriefSnapshot) {
-      const providerModel = priorJob.providerModel?.trim()
-        || resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
-        || "learn-v2.unconfigured-model";
+      const providerModel = resolveLearnJobProviderModel(
+        "R2_session_content",
+        priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+      ) || "learn-v2.unconfigured-model";
       const postRetryAssembled = await assembleLearnerBriefForOwner(ctx, userId, {
         learningVoidId: reuseBriefSnapshot.learningVoidId,
         blueprintRevisionId: reuseBriefSnapshot.blueprintRevisionId,

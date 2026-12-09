@@ -1513,6 +1513,48 @@ describe('LA2-12 server-scored mastery attempts', () => {
     expect(state.attempts).toEqual([])
     expect(state.record).toMatchObject({ state: 'independent', recordRevision: 4 })
   })
+
+  test('runs default-off R5 open-weight two-family cascade only when both routing and dual-family certification flags are enabled (#821)', async () => {
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+
+    const setup = await fixture()
+    const { scorerVerdict: _verdict, ...request } = setup.args('r5-open-weight-cascade-live', 80)
+    const { tokenIdentifier: _tokenIdentifier, ...publicRequest } = request
+    const verdictJson = JSON.stringify({
+      criterionResults: [{ key: 'core', awarded: true }, { key: 'boundary', awarded: false }, { key: 'edge', awarded: true }],
+      misconceptionTags: [],
+    })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { model: string }
+      return new Response(JSON.stringify({
+        id: `r5-gen-${body.model}`,
+        model: body.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: verdictJson } }],
+        usage: { prompt_tokens: 160, completion_tokens: 40, total_tokens: 200, cost: 0.00018 },
+        openrouter_metadata: {
+          requested: body.model,
+          strategy: 'direct',
+          attempt: 1,
+          endpoints: { available: [{ provider: 'DeepInfra', model: body.model, selected: true }] },
+          pipeline: [],
+        },
+      }), { status: 200 })
+    })
+    try {
+      const result = await setup.owner.action(api.learnV2Mastery.submitMasteryAttempt, publicRequest)
+      expect(result).toMatchObject({ status: 'completed', scorePercent: 99, state: 'independent' })
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const dispatchedModels = fetchMock.mock.calls.map(([, init]) => (JSON.parse(String(init?.body)) as { model: string }).model)
+      expect(dispatchedModels).toEqual(['qwen/qwen3-32b', 'deepseek/deepseek-v3.2'])
+    }
+    finally {
+      fetchMock.mockRestore()
+    }
+  })
 })
 
 

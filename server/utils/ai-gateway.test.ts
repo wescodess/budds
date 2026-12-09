@@ -6,7 +6,14 @@ vi.stubGlobal('createError', (opts: { statusCode: number; message: string }) =>
 )
 vi.stubGlobal('fetch', vi.fn())
 
-const { generateCompletion, generateCompletionStream, serializeCompletionRequest, classifyAiGatewayFailure } = await import('./ai-gateway')
+const {
+  generateCompletion,
+  generateCompletionStream,
+  generateNonJsonCompletion,
+  serializeCompletionRequest,
+  serializeNonJsonCompletionRequest,
+  classifyAiGatewayFailure,
+} = await import('./ai-gateway')
 const { gradeQuizAnswers, quizGradingRequest, QUIZ_GRADER_POLICY } = await import('./quiz-grading')
 
 const validConfig = {
@@ -410,10 +417,10 @@ describe('generateCompletion', () => {
     expect(text).not.toHaveBeenCalled()
   })
 
-  test('forwards provider privacy, pin, price, reasoning, and log-suppression controls on non-JSON completions without require_parameters (#819)', async () => {
+  test('forwards provider privacy, pin, price, reasoning, and log-suppression controls on non-JSON completions without require_parameters or Phase C pin mutation (#819)', async () => {
     vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(JSON.stringify(minimalResponse)))
 
-    await generateCompletion({
+    await generateNonJsonCompletion({
       ...baseParams,
       model: 'qwen/qwen3-32b',
       temperature: 0.4,
@@ -452,10 +459,17 @@ describe('generateCompletion', () => {
       },
     })
     expect(body.provider).not.toHaveProperty('require_parameters')
+
+    // Enforces maxRequestBytes and pre-send abort before fetch
+    await expect(generateNonJsonCompletion({ ...baseParams, maxRequestBytes: 8 }))
+      .rejects.toMatchObject({ statusCode: 413, aiGatewayFailureKind: 'not_dispatched' })
+    await expect(generateNonJsonCompletion({ ...baseParams, signal: AbortSignal.abort() }))
+      .rejects.toMatchObject({ statusCode: 499, aiGatewayFailureKind: 'not_dispatched' })
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1)
   })
 
   test('omits provider and reasoning on non-JSON completions when controls are not supplied (#819 parity)', () => {
-    const body = JSON.parse(serializeCompletionRequest(baseParams))
+    const body = JSON.parse(serializeNonJsonCompletionRequest(baseParams))
     expect(body).toEqual({
       model: 'openai/gpt-4o',
       messages: baseParams.messages,
@@ -597,8 +611,21 @@ describe('generateCompletionStream', () => {
 
     await expect(
       generateCompletionStream({ ...baseParams, stream: true, redactUpstreamErrorBody: true }),
-    ).rejects.toThrow('AI Gateway error: Upstream provider request failed')
+    ).rejects.toMatchObject({
+      message: 'AI Gateway error: Upstream provider request failed',
+      statusCode: 429,
+      aiGatewayFailureKind: 'definitive_failure',
+    })
     expect(cancel).toHaveBeenCalledOnce()
+
+    // Streaming pre-send guards and 5xx outcome_unknown classification (#819)
+    await expect(generateCompletionStream({ ...baseParams, stream: true, maxRequestBytes: 8 }))
+      .rejects.toMatchObject({ statusCode: 413, aiGatewayFailureKind: 'not_dispatched' })
+    await expect(generateCompletionStream({ ...baseParams, stream: true, signal: AbortSignal.abort() }))
+      .rejects.toMatchObject({ statusCode: 499, aiGatewayFailureKind: 'not_dispatched' })
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response('bad gateway', { status: 502 }))
+    await expect(generateCompletionStream({ ...baseParams, stream: true }))
+      .rejects.toMatchObject({ statusCode: 502, aiGatewayFailureKind: 'outcome_unknown' })
   })
 
   test('throws on API error response', async () => {

@@ -1168,6 +1168,23 @@ describe('Learn V2 evidence-bound Blueprint generation', () => {
       })
       expect(map?.objectives).toHaveLength(6)
       expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      const requestHeaders = fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string> | undefined
+      const requestBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as {
+        model: string
+        max_tokens: number
+        reasoning?: { enabled: boolean }
+        provider?: { data_collection?: string, order?: string[], allow_fallbacks?: boolean }
+      }
+      expect(requestHeaders?.['cf-aig-collect-log-payload']).toBe('false')
+      expect(requestBody.model).toBe('mistralai/mistral-small-2603')
+      expect(requestBody.max_tokens).toBe(6144)
+      expect(requestBody.reasoning).toEqual({ enabled: false })
+      expect(requestBody.provider).toMatchObject({
+        data_collection: 'deny',
+        order: ['Mistral'],
+        allow_fallbacks: false,
+      })
     }
     finally {
       fetchMock.mockRestore()

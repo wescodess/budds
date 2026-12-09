@@ -343,5 +343,133 @@ describe('server/utils/learn-open-weight-scorer', () => {
       onTelemetry: () => {},
     })
     expect(invalidRes.status).toBe('invalid_verdict')
+
+    // Rejects response_healing provenance fail-closed (#821)
+    const healedInfer = vi.fn().mockResolvedValue({
+      id: 'gen-healed',
+      model: 'qwen/qwen3-32b',
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: JSON.stringify({ criterionResults: [{ key: 'k1', awarded: true }, { key: 'k2', awarded: true }, { key: 'k3', awarded: true }], misconceptionTags: [] }) } }],
+      usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      scoringProvenance: {
+        version: 'learn-v2.scoring-provenance.v1' as const,
+        metadataValid: true,
+        requestedModel: 'qwen/qwen3-32b',
+        selectedModel: 'qwen/qwen3-32b',
+        servingProvider: 'DeepInfra',
+        upstreamRequestId: null,
+        endpoint: null,
+        revision: null,
+        fingerprint: null,
+        strategy: 'direct',
+        attemptCount: 1,
+        attempts: null,
+        pipelineTypes: ['response_healing'],
+        finishReason: 'stop',
+        nativeFinishReason: null,
+        refused: false,
+        errored: false,
+        usage: null,
+      },
+    })
+    const healedRes = await executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria,
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      },
+      infer: healedInfer,
+      onTelemetry: () => {},
+    })
+    expect(healedRes.status).toBe('invalid_verdict')
+
+    // Partial failure: primary fails not_dispatched while guard fulfills -> aborts sibling signal, emits guard telemetry, escalates to outcome_unknown (#821)
+    const partialTelemetry: LearnModelCostTelemetry[] = []
+    let observedGuardSignal: AbortSignal | undefined
+    const partialInfer = vi.fn()
+      .mockImplementationOnce(async () => {
+        throw Object.assign(new Error('Primary exceeded wire cap'), { statusCode: 413, aiGatewayFailureKind: 'not_dispatched' })
+      })
+      .mockImplementationOnce(async (params: GenerateParams) => {
+        observedGuardSignal = params.signal
+        return {
+          id: 'gen-guard-billed',
+          model: 'deepseek/deepseek-v3.2',
+          choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant' as const, content: JSON.stringify({ criterionResults: [{ key: 'k1', awarded: true }, { key: 'k2', awarded: true }, { key: 'k3', awarded: true }], misconceptionTags: [] }) } }],
+          usage: { prompt_tokens: 150, completion_tokens: 30, total_tokens: 180, cost: 0.00015 },
+        }
+      })
+    await expect(executeOpenWeightMasteryScoringCascade({
+      providerPayloadJson: secretPayload,
+      criteria,
+      env: {
+        LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+        LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+      },
+      infer: partialInfer,
+      onTelemetry: event => partialTelemetry.push(event),
+    })).rejects.toMatchObject({ aiGatewayFailureKind: 'outcome_unknown' })
+    expect(observedGuardSignal?.aborted).toBe(true)
+    expect(partialTelemetry).toHaveLength(1)
+    expect(partialTelemetry[0]?.requestedModel).toBe('deepseek/deepseek-v3.2')
+
+    // Real generateCompletion transport via mocked global fetch proves wire schema, headers, ZDR, and metadata opt-in (#821)
+    vi.stubEnv('NUXT_CLOUDFLARE_ACCOUNT_ID', 'test-account')
+    vi.stubEnv('NUXT_CLOUDFLARE_AI_GATEWAY_ID', 'test-gateway')
+    vi.stubEnv('NUXT_OPENROUTER_API_KEY', 'test-key')
+    const wirePayload = JSON.stringify({
+      criterionResults: [
+        { key: 'k1', awarded: true },
+        { key: 'k2', awarded: true },
+        { key: 'k3', awarded: false },
+      ],
+      misconceptionTags: [],
+    })
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const reqBody = JSON.parse(String(init?.body)) as { model: string }
+      return new Response(JSON.stringify({
+        id: `wire-${reqBody.model}`,
+        model: reqBody.model,
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: wirePayload } }],
+        usage: { prompt_tokens: 180, completion_tokens: 40, total_tokens: 220, cost: 0.0002 },
+        openrouter_metadata: {
+          requested: reqBody.model,
+          strategy: 'direct',
+          attempt: 1,
+          endpoints: { available: [{ provider: 'DeepInfra', model: reqBody.model, selected: true }] },
+          pipeline: [],
+        },
+      }), { status: 200 })
+    })
+    try {
+      const wireResult = await executeOpenWeightMasteryScoringCascade({
+        providerPayloadJson: secretPayload,
+        criteria,
+        env: {
+          LEARN_OPEN_WEIGHT_ROUTING_ENABLED: 'true',
+          LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED: 'true',
+        },
+        onTelemetry: () => {},
+      })
+      expect(wireResult.status).toBe('agreed')
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
+      for (const [, init] of fetchSpy.mock.calls) {
+        const headers = init?.headers as Record<string, string>
+        const body = JSON.parse(String(init?.body)) as {
+          reasoning?: { enabled: boolean }
+          provider?: { zdr?: boolean, data_collection?: string, allow_fallbacks?: boolean }
+          response_format?: { json_schema?: { schema?: unknown } }
+        }
+        expect(headers['cf-aig-collect-log-payload']).toBe('false')
+        expect(headers['X-OpenRouter-Metadata']).toBe('enabled')
+        expect(body.reasoning).toEqual({ enabled: false })
+        expect(body.provider).toMatchObject({ zdr: true, data_collection: 'deny', allow_fallbacks: false })
+        expect(body.response_format?.json_schema?.schema).toEqual(OPEN_WEIGHT_SCORER_RESPONSE_SCHEMA_V2)
+      }
+    }
+    finally {
+      fetchSpy.mockRestore()
+      vi.unstubAllEnvs()
+    }
   })
 })

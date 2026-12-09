@@ -1,5 +1,7 @@
 import {
+  classifyAiGatewayFailure,
   generateCompletion,
+  type AiGatewayFailureKind,
   type GenerateParams,
   type GenerateResponse,
   type ScoringGenerateResponse,
@@ -546,19 +548,19 @@ export async function executeOpenWeightMasteryScoringCascade(
   }
 
   const timeoutMs = input.timeoutMs ?? ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs
+  const sharedController = new AbortController()
+  const timeoutHandle = setTimeout(() => {
+    sharedController.abort(new DOMException('Open-weight R5 mastery cascade timed out', 'TimeoutError'))
+  }, timeoutMs)
+
   const { primary, guard } = buildOpenWeightMasteryCascadeRequests(
     input.providerPayloadJson,
-    AbortSignal.timeout(timeoutMs),
-    AbortSignal.timeout(timeoutMs),
+    sharedController.signal,
+    sharedController.signal,
     input.env,
   )
   const infer: OpenWeightCascadeInferFn = input.infer ?? generateCompletion
   const strictErrors = input.strictErrors ?? true
-
-  const [primaryResponse, guardResponse] = await Promise.all([
-    infer({ ...primary, strictErrors }),
-    infer({ ...guard, strictErrors }),
-  ])
 
   const primaryRoute = resolveLearnModelRoute('R5_mastery_scorer', {
     legacyModel: primary.model,
@@ -569,22 +571,90 @@ export async function executeOpenWeightMasteryScoringCascade(
     ...primaryRoute,
     model: guard.model,
   }
-  const primaryTelemetry = emitLearnModelCostTelemetry(
-    primaryRoute,
-    toTelemetryResponse(primaryResponse),
-    input.onTelemetry,
-  )!
-  const guardTelemetry = emitLearnModelCostTelemetry(
-    guardRoute,
-    toTelemetryResponse(guardResponse),
-    input.onTelemetry,
-  )!
+
+  const runLeg = async (params: GenerateParams): Promise<GenerateResponse | ScoringGenerateResponse> => {
+    try {
+      return await infer({ ...params, strictErrors })
+    }
+    catch (error) {
+      // Abort sibling leg on failure so dangling upstream work and timers stop immediately
+      if (!sharedController.signal.aborted) {
+        sharedController.abort(error)
+      }
+      throw error
+    }
+  }
+
+  let primarySettled: PromiseSettledResult<GenerateResponse | ScoringGenerateResponse>
+  let guardSettled: PromiseSettledResult<GenerateResponse | ScoringGenerateResponse>
+  try {
+    [primarySettled, guardSettled] = await Promise.allSettled([
+      runLeg(primary),
+      runLeg(guard),
+    ])
+  }
+  finally {
+    clearTimeout(timeoutHandle)
+  }
+
+  const primaryTelemetry = primarySettled.status === 'fulfilled'
+    ? emitLearnModelCostTelemetry(primaryRoute, toTelemetryResponse(primarySettled.value), input.onTelemetry)!
+    : null
+  const guardTelemetry = guardSettled.status === 'fulfilled'
+    ? emitLearnModelCostTelemetry(guardRoute, toTelemetryResponse(guardSettled.value), input.onTelemetry)!
+    : null
+
+  if (primarySettled.status === 'rejected' || guardSettled.status === 'rejected') {
+    const primaryError = primarySettled.status === 'rejected' ? primarySettled.reason : null
+    const guardError = guardSettled.status === 'rejected' ? guardSettled.reason : null
+    const primaryKind: AiGatewayFailureKind | 'fulfilled' = primarySettled.status === 'fulfilled'
+      ? 'fulfilled'
+      : classifyAiGatewayFailure(primaryError)
+    const guardKind: AiGatewayFailureKind | 'fulfilled' = guardSettled.status === 'fulfilled'
+      ? 'fulfilled'
+      : classifyAiGatewayFailure(guardError)
+
+    const baseError = primaryError instanceof Error
+      ? primaryError
+      : guardError instanceof Error
+        ? guardError
+        : new Error('Open-weight R5 mastery cascade transport failed')
+
+    // Never downgrade mixed outcomes to not_dispatched or definitive_failure when either leg
+    // already dispatched/fulfilled or encountered an unknown outcome.
+    const aggregatedKind: AiGatewayFailureKind = primaryKind === 'fulfilled' || guardKind === 'fulfilled'
+      || primaryKind === 'outcome_unknown' || guardKind === 'outcome_unknown'
+      ? 'outcome_unknown'
+      : primaryKind === 'invalid_response' || guardKind === 'invalid_response'
+        ? 'invalid_response'
+        : primaryKind === 'definitive_failure' || guardKind === 'definitive_failure'
+          ? 'definitive_failure'
+          : 'not_dispatched'
+
+    if (classifyAiGatewayFailure(baseError) !== aggregatedKind) {
+      throw Object.assign(new Error(baseError.message, { cause: baseError }), {
+        aiGatewayFailureKind: aggregatedKind,
+      })
+    }
+    throw baseError
+  }
+
+  const primaryResponse = primarySettled.value
+  const guardResponse = guardSettled.value
 
   const isTerminalHealthy = (response: GenerateResponse | ScoringGenerateResponse): boolean => {
     const choice = response.choices[0]
     if (!choice || choice.finish_reason !== 'stop') return false
     const provenance = response.scoringProvenance
-    if (provenance && (!provenance.metadataValid || provenance.refused || provenance.errored)) {
+    if (
+      provenance
+      && (
+        !provenance.metadataValid
+        || provenance.refused
+        || provenance.errored
+        || provenance.pipelineTypes?.includes('response_healing')
+      )
+    ) {
       return false
     }
     return true
@@ -612,7 +682,7 @@ export async function executeOpenWeightMasteryScoringCascade(
       decision,
       primaryResponseId: primaryResponse.id ?? null,
       guardResponseId: guardResponse.id ?? null,
-      telemetry: [primaryTelemetry, guardTelemetry],
+      telemetry: [primaryTelemetry!, guardTelemetry!],
     }
   }
 
@@ -623,7 +693,7 @@ export async function executeOpenWeightMasteryScoringCascade(
       decision,
       primaryResponseId: primaryResponse.id ?? null,
       guardResponseId: guardResponse.id ?? null,
-      telemetry: [primaryTelemetry, guardTelemetry],
+      telemetry: [primaryTelemetry!, guardTelemetry!],
     }
   }
 
@@ -648,7 +718,7 @@ export async function executeOpenWeightMasteryScoringCascade(
       },
       primaryResponseId,
       guardResponseId,
-      telemetry: [primaryTelemetry, guardTelemetry],
+      telemetry: [primaryTelemetry!, guardTelemetry!],
     }
   }
 
@@ -667,6 +737,6 @@ export async function executeOpenWeightMasteryScoringCascade(
     evaluation,
     criterionResults: primaryVerdict!.criterionResults,
     misconceptionTags: decision.misconceptionTags,
-    telemetry: [primaryTelemetry, guardTelemetry],
+    telemetry: [primaryTelemetry!, guardTelemetry!],
   }
 }

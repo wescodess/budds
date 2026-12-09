@@ -1516,7 +1516,7 @@ if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnFolderEv
           criteria: input.rubric.criteria,
           passingScorePercent: LEARN_V2_MASTERY_THRESHOLD,
           timeoutMs: ADAPTIVE_V2_PILOT_MANIFEST.limits.timeoutMs,
-          strictErrors: LEARN_MEASUREMENT_CAPABILITIES.responses || true,
+          strictErrors: true,
         })
         if (cascade.status !== 'agreed') {
           throw new LearnScoringProtocolError(`Open-weight R5 mastery cascade did not agree (${cascade.status})`)

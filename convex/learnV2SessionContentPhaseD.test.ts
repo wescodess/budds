@@ -4240,4 +4240,73 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
     expect(completedJob.providerRequestDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
     expect(completedJob.verifierRequestDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
   })
+
+  test('Phase D retry after emergency LEARN_MODEL_SLOT_R2_SESSION_CONTENT rollback updates providerModel and executionInputDigest without stale_brief_input loop (#820)', async () => {
+    phaseDControl.generateCompletionMock.mockReset()
+    const seeded = await seedPhaseDGraph()
+    vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', '')
+    await seeded.t.run(ctx => ctx.db.patch(seeded.graph.jobId, { providerModel: 'mistralai/mistral-small-2603' }))
+
+    // Attempt 1 fails pre-dispatch on default open-weight model -> generation_failed (retry_same_frozen_input)
+    phaseDControl.generateCompletionMock.mockRejectedValueOnce(
+      Object.assign(new Error('Mistral pre-dispatch outage'), { statusCode: 503, aiGatewayFailureKind: 'not_dispatched' }),
+    )
+    const firstAttempt = await seeded.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: seeded.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(firstAttempt).toEqual({ status: 'generation_failed' })
+
+    // Operator activates emergency rollback on R2 to non-reasoning allowlisted model and learner retries
+    vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', 'openai/gpt-4o-mini')
+    const retried = await seeded.owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, {
+      studySessionId: seeded.graph.sessionId,
+      expectedSessionRevision: 2,
+      idempotencyKey: 'retry-after-r2-rollback-820',
+    })
+    expect(retried).toMatchObject({ status: 'pending' })
+    if (retried.status !== 'pending') throw new Error('expected pending retry job')
+
+    const retryJob = (await seeded.t.run(ctx => ctx.db.get(retried.jobId)))!
+    expect(retryJob.providerModel).toBe('openai/gpt-4o-mini')
+
+    phaseDControl.generateCompletionMock
+      .mockImplementationOnce(async (params) => {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          brief: { goal: { primaryObjective: { alias: string } } }
+          primarySources: Array<{ alias: string }>
+        }
+        return makeCompletionResponse(
+          'gen-phase-d-rollback-retry',
+          'openai/gpt-4o-mini',
+          JSON.stringify(makeStandardV2Candidate({
+            purpose: 'first_lesson',
+            workload: 'standard',
+            primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+            primarySourceAlias: payload.primarySources[0]!.alias,
+            retrievalStatus: 'not_applicable_no_prior_teaching',
+            variantTag: 'rollback820',
+          })),
+        )
+      })
+      .mockImplementationOnce(async (verifierParams) => makeCompletionResponse(
+        'ver-phase-d-rollback-retry',
+        'mistralai/mistral-small-2603',
+        buildPassingVerifierContentFromRequest(verifierParams),
+      ))
+
+    const secondAttempt = await seeded.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: retried.jobId,
+      expectedRevision: 1,
+    })
+    expect(secondAttempt).toMatchObject({ status: 'ready' })
+    const genParams = phaseDControl.generateCompletionMock.mock.calls[1]![0]!
+    expect(genParams.model).toBe('openai/gpt-4o-mini')
+    expect(genParams.reasoning).toBeUndefined()
+    expect(genParams.providerOrder).toBeUndefined()
+  })
 })
