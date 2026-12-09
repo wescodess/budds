@@ -8,7 +8,6 @@ import {
   isApprovedBaselineMasteryScorerModel,
   isLearnInferenceLane,
   isLearnOpenWeightRoutingEnabled,
-  isOpenWeightLearnModel,
   isReasoningCapableLearnModel,
   isServerLockedLearnSlot,
   type LearnInferenceLane,
@@ -282,19 +281,21 @@ export function applyLearnModelRouteToGenerateParams(
 
 /**
  * Prevents rolled-back (`LEARN_OPEN_WEIGHT_ROUTING_ENABLED=false`) workers or
- * retries from dispatching a previously stamped open-weight model through
- * `legacy_passthrough` without reasoning/privacy/pin controls. Preserves exact
- * `storedModel` passthrough for ordinary non-open-weight legacy models (#642).
+ * retries from dispatching a previously routed job through `legacy_passthrough`
+ * without reasoning/privacy/pin controls. Preserves exact `storedModel`
+ * passthrough for ordinary unmarked legacy jobs (#642), even if legacy env
+ * vars are later rotated or cleared.
  */
 export function resolveLearnRollbackSafeLegacyModel(
   storedModel: string | null | undefined,
   legacyEnvModel: string | null | undefined,
   env?: Readonly<Record<string, string | undefined>>,
+  storedModelRoutingVersion?: string | null | undefined,
 ): string {
   const trimmedStored = storedModel?.trim() || ''
   const trimmedLegacyEnv = legacyEnvModel?.trim() || ''
   if (!trimmedStored) return ''
-  if (!isLearnOpenWeightRoutingEnabled(env) && isOpenWeightLearnModel(trimmedStored) && trimmedStored !== trimmedLegacyEnv) {
+  if (!isLearnOpenWeightRoutingEnabled(env) && Boolean(storedModelRoutingVersion?.trim())) {
     return trimmedLegacyEnv
   }
   return trimmedStored
@@ -303,18 +304,25 @@ export function resolveLearnRollbackSafeLegacyModel(
 /**
  * Resolves the effective `providerModel` to record on a `learnJobs` row or use
  * when loading job context. Preserves exact `legacyModel` passthrough when
- * `LEARN_OPEN_WEIGHT_ROUTING_ENABLED` is off; prevents rolled-back open-weight
- * job rows from running unguarded in `legacy_passthrough`; supplies the
- * resolved slot model (including any valid per-slot env override) when enabled
- * without requiring legacy `LEARN_V2_*_MODEL` env vars.
+ * `LEARN_OPEN_WEIGHT_ROUTING_ENABLED` is off for unmarked legacy jobs; prevents
+ * rolled-back routed job rows (carrying `storedModelRoutingVersion`) from
+ * running unguarded in `legacy_passthrough`; supplies the resolved slot model
+ * (including any valid per-slot env override) when enabled without requiring
+ * legacy `LEARN_V2_*_MODEL` env vars.
  */
 export function resolveLearnJobProviderModel(
   slot: LearnModelSlot,
   legacyModel: string | null | undefined,
   env?: Readonly<Record<string, string | undefined>>,
   fallbackLegacyEnvModel?: string | null | undefined,
+  storedModelRoutingVersion?: string | null | undefined,
 ): string | undefined {
-  const safeLegacy = resolveLearnRollbackSafeLegacyModel(legacyModel, fallbackLegacyEnvModel, env)
+  const safeLegacy = resolveLearnRollbackSafeLegacyModel(
+    legacyModel,
+    fallbackLegacyEnvModel,
+    env,
+    storedModelRoutingVersion,
+  )
   const route = resolveLearnModelRoute(slot, { legacyModel: safeLegacy, env })
   return route.model.trim() || undefined
 }

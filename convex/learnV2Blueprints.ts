@@ -43,7 +43,7 @@ import {
   resolveLearnModelRoute,
   resolveLearnRollbackSafeLegacyModel,
 } from '../server/utils/learn-model-router'
-import { isLearnOpenWeightRoutingEnabled } from '../shared/learn-model-routing'
+import { isLearnOpenWeightRoutingEnabled, LEARN_MODEL_ROUTING_VERSION } from '../shared/learn-model-routing'
 import { retrieveLearnV2FolderEvidence } from '../server/utils/learn-v2-folder-evidence'
 
 const BLUEPRINT_JOB_TYPE = 'blueprint_generation'
@@ -777,6 +777,7 @@ export async function startBlueprintGenerationInTx(
     attempts: 0,
     providerEnabled,
     providerModel: providerModel || undefined,
+    ...(providerEnabled && isLearnOpenWeightRoutingEnabled() ? { modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}),
     providerPolicyVersion: BLUEPRINT_PROVIDER_POLICY_VERSION,
     ...optionalTeachingExecutionRef(decision),
     createdAt: now,
@@ -883,6 +884,7 @@ export const startBlueprintGeneration = mutation({
       attempts: 0,
       providerEnabled,
       providerModel: providerModel || undefined,
+      ...(providerEnabled && isLearnOpenWeightRoutingEnabled() ? { modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}),
       providerPolicyVersion: BLUEPRINT_PROVIDER_POLICY_VERSION,
       createdAt: now,
       updatedAt: now,
@@ -1074,7 +1076,7 @@ export const markBlueprintProviderDispatchStarted = internalMutation({
     await ctx.db.patch(job._id, {
       checkpoint: 'provider_dispatch_started',
       dispatchSupportingSourceSnapshotIds: uniqueSupportingIds,
-      ...(args.providerModel !== undefined ? { providerModel: args.providerModel } : {}),
+      ...(args.providerModel !== undefined ? { providerModel: args.providerModel, modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}),
       updatedAt: Date.now(),
     })
     return { status: 'running' as const }
@@ -1292,6 +1294,7 @@ export const getBlueprintGenerationInput = internalQuery({
       provider: {
         enabled: job.providerEnabled === true,
         model: job.providerModel ?? null,
+        ...(job.modelRoutingVersion ? { modelRoutingVersion: job.modelRoutingVersion } : {}),
         policyVersion: job.providerPolicyVersion ?? BLUEPRINT_PROVIDER_POLICY_VERSION,
       },
     }
@@ -1328,7 +1331,7 @@ export const executeBlueprintGeneration = internalAction({
     }
     let input: {
       intent: BlueprintIntent
-      provider: { enabled: boolean, model: string | null, policyVersion: string }
+      provider: { enabled: boolean, model: string | null, modelRoutingVersion?: string, policyVersion: string }
       sources: Array<{
         alias: string
         sourceSnapshotId: Id<'learnSourceSnapshots'>
@@ -1387,6 +1390,8 @@ export const executeBlueprintGeneration = internalAction({
     const rollbackSafeLegacyModel = resolveLearnRollbackSafeLegacyModel(
       input.provider.model,
       process.env.LEARN_V2_BLUEPRINT_MODEL,
+      undefined,
+      input.provider.modelRoutingVersion,
     )
     const blueprintRoute = resolveLearnModelRoute('R1_blueprint', { legacyModel: rollbackSafeLegacyModel })
     const model = blueprintRoute.model.trim()

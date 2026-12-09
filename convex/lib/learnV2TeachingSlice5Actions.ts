@@ -274,7 +274,11 @@ export async function runTreatmentMasteryAttempt(
   try {
     let providerResponseId: string
     let result: { criterionResults: Array<{ key: string, awarded: boolean }>, misconceptionTags: string[] }
-    if (isOpenWeightR5ScorerEnabled()) {
+    const useOpenWeightR5Now = isOpenWeightR5ScorerEnabled()
+    if (admittedOpenWeightR5 !== useOpenWeightR5Now) {
+      throw Object.assign(new Error('Mastery scorer is unavailable'), { statusCode: 503, aiGatewayFailureKind: 'not_dispatched' as const })
+    }
+    if (admittedOpenWeightR5) {
       const cascade = await executeOpenWeightMasteryScoringCascade({
         providerPayloadJson,
         criteria: input.rubric.criteria,
@@ -289,7 +293,7 @@ export async function runTreatmentMasteryAttempt(
       result = { criterionResults: cascade.criterionResults, misconceptionTags: cascade.misconceptionTags }
     }
     else {
-      if (admittedOpenWeightR5 || useOpenWeightR5AtDispatch || (input.requireApprovedBaseline === true && !isApprovedBaselineMasteryScorerModel(input.model))) {
+      if (input.requireApprovedBaseline === true && !isApprovedBaselineMasteryScorerModel(input.model)) {
         throw Object.assign(new Error('Mastery scorer is unavailable'), { statusCode: 503, aiGatewayFailureKind: 'not_dispatched' as const })
       }
       const completion = await generateCompletion({

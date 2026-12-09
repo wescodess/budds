@@ -758,9 +758,43 @@ describe('Learn V2 session-content publication contract', () => {
 
     const finishedJob = await onSeed.t.run(ctx => ctx.db.get(onSeed.graph.jobId))
     expect(finishedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+    expect(finishedJob?.modelRoutingVersion).toBe('learn-model-routing.v1')
     expect(finishedJob?.verifierModel).toBe('mistralai/mistral-small-2603')
     const publishedContent = await onSeed.t.run(ctx => ctx.db.query('sessionContent').collect())
     expect(publishedContent[0]?.modelRoutingVersion).toBe('learn-model-routing.v1')
+
+    // 2b. Mid-flight rollback during verifier response preserves routed modelRoutingVersion on published sessionContent
+    const midflightRollbackSeed = await seedGenerationGraph()
+    await midflightRollbackSeed.t.run(ctx => ctx.db.patch(midflightRollbackSeed.graph.jobId, {
+      providerEnabled: true,
+      providerModel: 'mistralai/mistral-small-2603',
+      modelRoutingVersion: 'learn-model-routing.v1',
+    }))
+    fetchMock.mockClear()
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'open-weight-gen-midflight',
+        model: 'mistralai/mistral-small-2603',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(candidatePayload) }, finish_reason: 'stop' }],
+      }), { status: 200 }))
+      .mockImplementationOnce(async () => {
+        // Emergency rollback while R4 verifier response is in flight
+        vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+        return new Response(JSON.stringify({
+          id: 'open-weight-ver-midflight',
+          model: 'mistralai/mistral-small-2603',
+          choices: [{ index: 0, message: { role: 'assistant', content: verifierDecisionsJson(midflightRollbackSeed.graph.snapshotId, midflightRollbackSeed.graph.excerptId) }, finish_reason: 'stop' }],
+        }), { status: 200 })
+      })
+    const midflightRes = await midflightRollbackSeed.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: identity.tokenIdentifier,
+      jobId: midflightRollbackSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    expect(midflightRes).toMatchObject({ status: 'ready' })
+    const midflightPublished = await midflightRollbackSeed.t.run(ctx => ctx.db.query('sessionContent').collect())
+    expect(midflightPublished[0]?.providerModel).toBe('mistralai/mistral-small-2603')
+    expect(midflightPublished[0]?.modelRoutingVersion).toBe('learn-model-routing.v1')
 
     // 3. Ordinary off-mode v1 verification preserves generator model verbatim even when
     // providerModel is open-weight (Llama) and LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL is set to GPT-4o mini,

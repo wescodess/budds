@@ -302,18 +302,22 @@ describe('server/utils/learn-model-router', () => {
     })).toBe('deepseek/deepseek-v3.2')
 
     // Rollback safety & #642 off-parity: unset stored model stays empty (never backfilled from live env),
-    // while disabling routing never dispatches a previously stamped open-weight model in legacy_passthrough
+    // ordinary unmarked legacy jobs preserve their stored model verbatim even if legacy env is cleared,
+    // while rolled-back routed jobs (carrying modelRoutingVersion) never dispatch unguarded in legacy_passthrough.
     expect(resolveLearnRollbackSafeLegacyModel(undefined, 'openai/gpt-4o-mini', {})).toBe('')
     expect(resolveLearnRollbackSafeLegacyModel('', 'openai/gpt-4o-mini', {})).toBe('')
-    expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603', undefined, {})).toBe('')
-    expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603', 'openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
-    expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603:nitro', 'openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
-    expect(resolveLearnRollbackSafeLegacyModel('meta-llama/llama-3.1-70b-instruct', undefined, {})).toBe('')
-    expect(resolveLearnRollbackSafeLegacyModel('meta-llama/llama-3.1-70b-instruct', 'openai/gpt-4o-mini', {})).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnRollbackSafeLegacyModel('meta-llama/llama-3.1-70b-instruct', undefined, {})).toBe('meta-llama/llama-3.1-70b-instruct')
+    expect(resolveLearnRollbackSafeLegacyModel('meta-llama/llama-3.1-70b-instruct', 'openai/gpt-4o-mini', {})).toBe('meta-llama/llama-3.1-70b-instruct')
     expect(resolveLearnRollbackSafeLegacyModel('openai/gpt-4o-mini', undefined, {})).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603', undefined, {}, 'learn-model-routing.v1')).toBe('')
+    expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603', 'openai/gpt-4o-mini', {}, 'learn-model-routing.v1')).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnRollbackSafeLegacyModel('mistralai/mistral-small-2603:nitro', 'openai/gpt-4o-mini', {}, 'learn-model-routing.v1')).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnRollbackSafeLegacyModel('meta-llama/llama-3.1-70b-instruct', undefined, {}, 'learn-model-routing.v1')).toBe('')
+    expect(resolveLearnRollbackSafeLegacyModel('meta-llama/llama-3.1-70b-instruct', 'openai/gpt-4o-mini', {}, 'learn-model-routing.v1')).toBe('openai/gpt-4o-mini')
     expect(resolveLearnJobProviderModel('R2_session_content', undefined, {}, 'openai/gpt-4o-mini')).toBeUndefined()
-    expect(resolveLearnJobProviderModel('R2_session_content', 'mistralai/mistral-small-2603', {}, 'openai/gpt-4o-mini')).toBe('openai/gpt-4o-mini')
-    expect(resolveLearnJobProviderModel('R2_session_content', 'mistralai/mistral-small-2603', {}, undefined)).toBeUndefined()
+    expect(resolveLearnJobProviderModel('R2_session_content', 'meta-llama/llama-3.1-70b-instruct', {}, undefined)).toBe('meta-llama/llama-3.1-70b-instruct')
+    expect(resolveLearnJobProviderModel('R2_session_content', 'mistralai/mistral-small-2603', {}, 'openai/gpt-4o-mini', 'learn-model-routing.v1')).toBe('openai/gpt-4o-mini')
+    expect(resolveLearnJobProviderModel('R2_session_content', 'mistralai/mistral-small-2603', {}, undefined, 'learn-model-routing.v1')).toBeUndefined()
 
     // Baseline R5 mastery scorer isolation: verbatim passthrough when off for unmarked legacy content
     // (even for open-weight models after clearing legacy env vars), fail-closed across routing-on

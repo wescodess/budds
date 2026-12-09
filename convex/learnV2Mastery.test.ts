@@ -2,11 +2,11 @@
 import { legacyScoringModules, legacyMasteryAttempt } from '../tests/fixtures/learn-v2-legacy-scoring'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { convexTest, type TestConvex } from 'convex-test'
-import type { FunctionArgs } from 'convex/server'
+import { getFunctionName, type FunctionArgs, type FunctionReference } from 'convex/server'
 import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import { toAdaptiveSubmissionAdmission } from './learnAdaptive'
-import { LEARN_V2_MASTERY_SCORING_ADMISSION } from './learnV2Mastery'
+import { LEARN_V2_MASTERY_SCORING_ADMISSION, submitMasteryAttemptForOwner } from './learnV2Mastery'
 import { ADAPTIVE_V2_PILOT_MANIFEST } from '../shared/adaptive-v2-pilot-policy'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import schema from './schema'
@@ -1652,7 +1652,7 @@ describe('LA2-12 server-scored mastery attempts', () => {
       const legacyLlamaBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as { model: string }
       expect(legacyLlamaBody.model).toBe('meta-llama/llama-3.1-70b-instruct')
 
-      // Mid-flight R5 certification revocation for a proprietary content model fails closed with zero provider calls.
+      // Mid-flight R5 certification flip in BOTH directions fails closed with zero provider calls.
       vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
       vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
       const revokeSetup = await fixture()
@@ -1664,11 +1664,53 @@ describe('LA2-12 server-scored mastery attempts', () => {
       })
       const { scorerVerdict: _r5v, ...revokeReq } = revokeSetup.args('r5-midflight-revoke-proprietary', 80)
       const { tokenIdentifier: _r5t, ...revokePublic } = revokeReq
-      const inputWithR5 = await revokeSetup.t.query(internal.learnV2Mastery.getMasteryScoringInput, {
-        tokenIdentifier: OWNER.tokenIdentifier,
-        ...revokePublic,
+      const revokeCtx = {
+        runQuery: async (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) => {
+          const out = await revokeSetup.t.query(ref, qArgs)
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.getMasteryScoringInput)) {
+            vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+          }
+          return out
+        },
+        runMutation: (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) =>
+          revokeSetup.t.mutation(ref, mArgs),
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0]
+      await expect(submitMasteryAttemptForOwner(revokeCtx, OWNER.tokenIdentifier, revokePublic))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const revokeJobs = await revokeSetup.t.run(ctx => ctx.db.query('learnJobs').collect())
+      expect(revokeJobs.some(job => job.terminalReason === 'provider_not_dispatched')).toBe(true)
+
+      // Reverse flip: enabling R5 certification AFTER markMasteryScoringDispatched on an admitted baseline
+      // attempt also fails closed as not_dispatched with zero provider calls.
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'false')
+      vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
+      const enableSetup = await fixture()
+      await enableSetup.t.run(async (ctx) => {
+        const contents = await ctx.db.query('sessionContent').collect()
+        for (const content of contents) {
+          await ctx.db.patch(content._id, { providerModel: 'openai/gpt-4o-mini' })
+        }
       })
-      expect(inputWithR5).toMatchObject({ kind: 'score', model: 'openai/gpt-4o-mini', openWeightR5Mode: true })
+      const { scorerVerdict: _e5v, ...enableReq } = enableSetup.args('r5-midflight-enable-after-dispatch', 80)
+      const { tokenIdentifier: _e5t, ...enablePublic } = enableReq
+      const enableCtx = {
+        runQuery: (ref: FunctionReference<'query', 'internal'>, qArgs: Record<string, unknown>) =>
+          enableSetup.t.query(ref, qArgs),
+        runMutation: async (ref: FunctionReference<'mutation', 'internal'>, mArgs: Record<string, unknown>) => {
+          const out = await enableSetup.t.mutation(ref, mArgs)
+          if (getFunctionName(ref) === getFunctionName(internal.learnV2Mastery.markMasteryScoringDispatched)) {
+            vi.stubEnv('LEARN_OPEN_WEIGHT_R5_DUAL_FAMILY_CERTIFIED', 'true')
+          }
+          return out
+        },
+      } as unknown as Parameters<typeof submitMasteryAttemptForOwner>[0]
+      await expect(submitMasteryAttemptForOwner(enableCtx, OWNER.tokenIdentifier, enablePublic))
+        .rejects.toThrow(/Mastery scorer is unavailable/)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      const enableJobs = await enableSetup.t.run(ctx => ctx.db.query('learnJobs').collect())
+      expect(enableJobs.some(job => job.terminalReason === 'provider_not_dispatched')).toBe(true)
     }
     finally {
       fetchMock.mockRestore()

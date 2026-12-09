@@ -37,6 +37,7 @@ const PROVIDER_TIMEOUT_MS = 90_000
 type TreatmentProviderInput = {
   providerEnabled: boolean
   model: string | null
+  modelRoutingVersion?: string
   objective: { title: string, capability: string, assessmentRubric: LearnV2AssessmentContract }
   sources: Array<{
     alias: string
@@ -220,6 +221,8 @@ export async function runTreatmentSessionContentGeneration(
   const rollbackSafeLegacyModel = resolveLearnRollbackSafeLegacyModel(
     input.model,
     process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+    undefined,
+    input.modelRoutingVersion,
   )
   const sessionContentRoute = resolveLearnModelRoute('R2_session_content', {
     legacyModel: rollbackSafeLegacyModel,

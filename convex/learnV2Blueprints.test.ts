@@ -1214,6 +1214,7 @@ describe('Learn V2 evidence-bound Blueprint generation', () => {
       })
       const queuedJob = await setupResult.t.run(ctx => ctx.db.get(started._id))
       expect(queuedJob?.providerModel).toBe('mistralai/mistral-small-2603')
+      expect(queuedJob?.modelRoutingVersion).toBe('learn-model-routing.v1')
 
       // Emergency rollback: disable open-weight routing before worker executes
       delete process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED
@@ -1223,6 +1224,40 @@ describe('Learn V2 evidence-bound Blueprint generation', () => {
       expect(blockedJob?.status).toBe('blocked')
       expect(blockedJob?.terminalReason).toBe('provider_unavailable')
       expect(fetchMock).not.toHaveBeenCalled()
+
+      // Ordinary unmarked legacy Blueprint job (routing off throughout) preserves its stored open-weight
+      // providerModel even if LEARN_V2_BLUEPRINT_MODEL is cleared before the scheduled worker executes (#642).
+      const legacySetup = await setup()
+      process.env.LEARN_V2_BLUEPRINT_PROVIDER_ENABLED = 'true'
+      process.env.LEARN_V2_BLUEPRINT_MODEL = 'meta-llama/llama-3.1-70b-instruct'
+      delete process.env.LEARN_OPEN_WEIGHT_ROUTING_ENABLED
+      process.env.NUXT_CLOUDFLARE_ACCOUNT_ID = 'test-account'
+      process.env.NUXT_CLOUDFLARE_AI_GATEWAY_ID = 'test-gateway'
+      process.env.NUXT_OPENROUTER_API_KEY = 'test-key'
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({
+        id: 'legacy-llama-blueprint-1',
+        model: 'meta-llama/llama-3.1-70b-instruct',
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(providerCandidate()) }, finish_reason: 'stop' }],
+      }), { status: 200 }))
+      const legacyStarted = await legacySetup.owner.mutation(api.learnV2Blueprints.startBlueprintGeneration, {
+        learningVoidId: legacySetup.learningVoidId,
+        blueprintRevisionId: legacySetup.blueprintRevisionId,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        idempotencyKey: 'legacy-llama-off-parity-blueprint',
+      })
+      const legacyQueued = await legacySetup.t.run(ctx => ctx.db.get(legacyStarted._id))
+      expect(legacyQueued?.providerModel).toBe('meta-llama/llama-3.1-70b-instruct')
+      expect(legacyQueued?.modelRoutingVersion).toBeUndefined()
+      delete process.env.LEARN_V2_BLUEPRINT_MODEL
+      await legacySetup.t.finishAllScheduledFunctions(() => {})
+      const legacyFinished = await legacySetup.t.run(ctx => ctx.db.get(legacyStarted._id))
+      expect(legacyFinished?.status).toBe('awaiting_approval')
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect((JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as { model: string }).model).toBe('meta-llama/llama-3.1-70b-instruct')
+      delete process.env.NUXT_CLOUDFLARE_ACCOUNT_ID
+      delete process.env.NUXT_CLOUDFLARE_AI_GATEWAY_ID
+      delete process.env.NUXT_OPENROUTER_API_KEY
 
       // Capability-off dispatch checkpoint rejects routed providerModel patches from stale workers (#642)
       const runningLeaseToken = 'stale-routed-worker-lease'
