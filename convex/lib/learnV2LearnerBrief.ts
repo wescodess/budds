@@ -1,12 +1,14 @@
 import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
+  LEARN_V2_ASSESSMENT_V2_VERSION,
   LEARN_V2_EXPLICIT_PREFERENCES_VERSION,
   LEARN_V2_KNOWLEDGE_ESTIMATE_VERSION,
   LEARN_V2_LEARNER_BRIEF_MODEL_CONTEXT_VERSION,
   LEARN_V2_LEARNER_MODEL_VERSION,
   LEARN_V2_SUPPORT_ESTIMATE_VERSION,
 } from '../../shared/learn-phase-e-capabilities'
+import { isLearnV2StructuredAssessmentContract } from '../../shared/learn-v2-blueprint'
 import {
   LEARN_V2_GENERATION_FRESHNESS_VERSION,
   LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
@@ -4394,21 +4396,20 @@ export type AssembleLearnerBriefResult =
 function buildPublicAssessmentContract(
   objective: Doc<'learnObjectives'>,
 ): LearnGenerationProviderPayload['assessmentContract'] | null {
-  if (
-    !objective.assessmentContract
-    || typeof objective.assessmentContract === 'string'
-    || objective.assessmentContract.version !== 'learn-v2.assessment.v1'
-  ) return null
-  const criteriaKeys = objective.assessmentContract.criteria.map(c => c.key).slice(0, 8)
+  const rubric = objective.assessmentContract
+  if (!rubric || typeof rubric === 'string' || !isLearnV2StructuredAssessmentContract(rubric)) return null
+  const criteriaKeys = rubric.criteria.map(c => c.key).slice(0, 8)
   if (criteriaKeys.length === 0) return null
-  return {
-    version: objective.assessmentContract.version,
-    kind: objective.assessmentContract.kind,
-    responseFormat: objective.assessmentContract.responseFormat,
-    instructions: objective.assessmentContract.instructions,
-    passingScorePercent: objective.assessmentContract.passingScorePercent,
+  const fields = {
+    kind: rubric.kind,
+    responseFormat: rubric.responseFormat,
+    instructions: rubric.instructions,
+    passingScorePercent: rubric.passingScorePercent,
     criteriaKeys,
   }
+  return rubric.version === LEARN_V2_ASSESSMENT_V2_VERSION
+    ? { version: rubric.version, ...fields, essentialCriterionKeys: rubric.essentialCriterionKeys }
+    : { version: rubric.version, ...fields }
 }
 
 /**
@@ -4469,7 +4470,7 @@ export async function assembleLearnerBriefForOwner(
     return {
       status: 'failed',
       reasonCode: 'candidate_invalid',
-      message: 'Primary objective is missing a structured v1 assessment contract',
+      message: 'Primary objective is missing a structured assessment contract',
     }
   }
 

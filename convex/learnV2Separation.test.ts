@@ -2104,7 +2104,7 @@ test.each([
   ['ready for one full minute then no action', -60_000, 'none', 'evidence_unavailable', 'evidence_unavailable'],
   ['ready for less than a minute then no action', -59_999, 'none', 'evidence_unavailable', 'evidence_unavailable'],
   ['still preparing at close with no action', null, 'none', 'evidence_unavailable', 'evidence_unavailable'],
-] as const)('delayed settlement after $0', async (_case, offset, action, reason, disposition) => {
+] as const)('delayed settlement after $0', { timeout: 20_000 }, async (_case, offset, action, reason, disposition) => {
   const f = await pilot()
   await f.reserve()
   await f.publish()

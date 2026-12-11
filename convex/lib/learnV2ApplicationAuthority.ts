@@ -28,6 +28,7 @@ import {
   type LearnTerminalDisposition,
 } from '../../shared/learn-v2-assistance'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
+import { isLearnV2StructuredAssessmentContract } from '../../shared/learn-v2-blueprint'
 import { requiresApprovedBaselineMasteryScorer, resolveLearnBaselineMasteryScorerModel } from '../../server/utils/learn-model-router'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
@@ -64,7 +65,8 @@ import {
   studyPlanSchedulingInputV2Schema,
 } from '../../shared/learn-v2-scheduling'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../../shared/learn-v2-session-content'
-import { baselineMasteryScoringArtifacts } from '../../server/utils/learn-v2-mastery-scorer'
+import { resolveCertifiedOpenWeightR5Pair } from '../../server/utils/learn-open-weight-scorer'
+import { resolveApplicationScorerBinding } from './learnV2SessionApplication'
 import { getLiveFolder } from './folderAncestry'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { findCurrentAdaptiveActivityForSessionContent, writeLearnActivityEvent } from './learnAdaptiveEvents'
@@ -79,7 +81,6 @@ import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import { readLearnDedicatedCheckCapacity, readLearnSessionPlanAuthority } from './learnV2FixedChecks'
 import { invalidateLearnerBriefDependenciesBatch } from './learnV2LearnerBriefInvalidation'
 import { readScopedMasteryProofStatus } from './learnV2MasteryScope'
-import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { documentHasCurrentRevision } from './learnV2BackingSource'
 import { hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { patchOrdinaryLearnCheckClosure, writePilotCheckDisposition } from './learnV2PilotCheckDisposition'
@@ -1396,7 +1397,7 @@ export async function openIndependentApplicationForOwner(
   }
   if (
     !rubric
-    || rubric.version !== 'learn-v2.assessment.v1'
+    || !isLearnV2StructuredAssessmentContract(rubric)
     || !objective.assessmentContract
     || typeof objective.assessmentContract !== 'object'
     || canonicalJson(rubric) !== canonicalJson(objective.assessmentContract)
@@ -1498,11 +1499,14 @@ export async function openIndependentApplicationForOwner(
     return blocked('evidence_unavailable', ['content_pins_unavailable'], false)
   }
 
-  const resolvedBaselineScorerModel = resolveLearnBaselineMasteryScorerModel(content.providerModel, undefined, content.modelRoutingVersion)
-  if (requiresApprovedBaselineMasteryScorer(content.providerModel, undefined, content.modelRoutingVersion) && !resolvedBaselineScorerModel?.trim()) {
+  const isPilotScope = hasStoredPilotScope(voidRow) || hasStoredPilotScope(session) || hasStoredPilotScope(content)
+  const certifiedR5 = isPilotScope ? null : resolveCertifiedOpenWeightR5Pair()
+  const resolvedModel = certifiedR5?.primaryModel
+    ?? resolveLearnBaselineMasteryScorerModel(content.providerModel, undefined, content.modelRoutingVersion)
+  if (!certifiedR5 && requiresApprovedBaselineMasteryScorer(content.providerModel, undefined, content.modelRoutingVersion) && !resolvedModel?.trim()) {
     return blocked('evidence_unavailable', ['baseline_scorer_unavailable'], false)
   }
-  const providerModel = resolvedBaselineScorerModel?.trim() || 'openai/gpt-4o-mini'
+  const providerModel = resolvedModel?.trim() || 'openai/gpt-4o-mini'
   const now = Date.now()
 
   // Resolve and validate mandatory Canvas pins + active Adaptive pilot manifest when opened from Canvas.
@@ -1532,15 +1536,21 @@ export async function openIndependentApplicationForOwner(
       ? ADAPTIVE_V2_PILOT_MANIFEST.version
       : process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST?.trim()
     if (!hasStoredPilotScope(voidRow)) {
-      const pilotDecision = adaptiveV2PilotDecision(configuredVersion, {
-        model: providerModel,
-        now,
-        activityContractVersion: linked.activity.contractVersion,
-        evaluationContractVersion: linked.activity.evaluationContract.version,
-        learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]),
-      })
-      if (!pilotDecision.allowed || !configuredVersion) {
-        return blocked('evidence_unavailable', [pilotDecision.allowed ? 'pilot_manifest_missing' : pilotDecision.code], false)
+      const modelsToAuthorize = certifiedR5
+        ? [certifiedR5.primaryModel, certifiedR5.guardModel, ...(certifiedR5.tieBreakerModel ? [certifiedR5.tieBreakerModel] : [])]
+        : [providerModel]
+      const learnerHash = await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId])
+      for (const model of modelsToAuthorize) {
+        const pilotDecision = adaptiveV2PilotDecision(configuredVersion, {
+          model,
+          now,
+          activityContractVersion: linked.activity.contractVersion,
+          evaluationContractVersion: linked.activity.evaluationContract.version,
+          learnerHash,
+        })
+        if (!pilotDecision.allowed || !configuredVersion) {
+          return blocked('evidence_unavailable', [pilotDecision.allowed ? 'pilot_manifest_missing' : pilotDecision.code], false)
+        }
       }
     }
     canvasPins = {
@@ -1627,14 +1637,8 @@ export async function openIndependentApplicationForOwner(
     return blocked('evidence_unavailable', ['t0_source_scope_unavailable'], false)
   }
 
-  const { registry } = await getLearnMeasurementScorer()
-  const { binding } = registry.resolveNew({
-    kind: 'legacy_published',
-    publishedContent: {
-      providerModel,
-      requestSettingsDigest: (await baselineMasteryScoringArtifacts()).requestSettingsDigest,
-    },
-  })
+  const binding = await resolveApplicationScorerBinding(certifiedR5, providerModel)
+  if (!binding) return blocked('evidence_unavailable', ['baseline_scorer_unavailable'], false)
 
   const nextSessionRevision = session.revision + 1
   const promptDigest = await canonicalDigest(applicationBlock.content)

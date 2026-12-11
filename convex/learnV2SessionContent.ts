@@ -118,7 +118,7 @@ import {
   type LearnV2TeachingCandidateV2,
 } from "../shared/learn-v2-session-content";
 import { localDateAt } from "../shared/learn-v2-mastery";
-import type { LearnV2AssessmentContract } from "../shared/learn-v2-blueprint";
+import { isLearnV2StructuredAssessmentContract, type LearnV2AssessmentContract, type LearnV2StructuredAssessmentContract } from "../shared/learn-v2-blueprint";
 import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, writeLearnActivityEvent } from "./lib/learnAdaptiveEvents";
 import { hasAdaptiveExperienceAccess } from "./lib/adaptiveLearnAccess";
 import { loadAdaptiveClaimProjection } from "./lib/adaptiveClaimProjection";
@@ -252,7 +252,7 @@ export type PhaseDSerializedGenerationInput = {
   retrievalStatus: Doc<"learnLearnerBriefSnapshots">["retrievalStatus"];
   brief: LearnLearnerBrief;
   assessmentContract: LearnGenerationProviderPayload["assessmentContract"];
-  assessmentRubric: LearnV2AssessmentContract;
+  assessmentRubric: LearnV2StructuredAssessmentContract;
   primaryObjective: LearnV2ObjectiveVerificationTarget;
   retrievalTarget: LearnV2RetrievalVerificationContext | null;
   primarySources: Array<{
@@ -1070,7 +1070,7 @@ async function loadPhaseDGenerationContextForOwner(
     || primaryObjective.blueprintRevisionId !== input.blueprint._id
     || !primaryObjective.assessmentContract
     || typeof primaryObjective.assessmentContract === "string"
-    || primaryObjective.assessmentContract.version !== "learn-v2.assessment.v1"
+    || !isLearnV2StructuredAssessmentContract(primaryObjective.assessmentContract)
   ) {
     return { ok: false, reason: "stale_brief_input", message: "Primary objective or structured assessment contract is unavailable" };
   }
@@ -1561,7 +1561,7 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
   rawJson: unknown;
   sourceAliases: Readonly<Record<string, string>>;
   objectiveAliases: Readonly<Record<string, string>>;
-  assessmentRubric: LearnV2AssessmentContract;
+  assessmentRubric: LearnV2StructuredAssessmentContract;
   primaryObjectiveId: string;
   acceptedPrimarySourceSnapshotIds: string[];
   acceptedRetrievalSourceSnapshotIds: string[];
@@ -3537,10 +3537,7 @@ export async function getSessionContentGenerationInputInTx(
     )
       throw new LearnSessionContentInputError("input_revision_conflict");
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
-    if (
-      !objective?.assessmentContract
-      || (typeof objective.assessmentContract !== "string" && objective.assessmentContract.version !== "learn-v2.assessment.v1")
-    )
+    if (!objective?.assessmentContract)
       throw new LearnSessionContentInputError("objective_rubric_unavailable");
     if (
       job.briefSnapshotId !== undefined
@@ -3580,6 +3577,8 @@ export async function getSessionContentGenerationInputInTx(
         phaseD: phaseDCtx.serialized,
       };
     }
+    if (typeof objective.assessmentContract !== "string" && objective.assessmentContract.version !== "learn-v2.assessment.v1")
+      throw new LearnSessionContentInputError("objective_rubric_unavailable");
     const sources = [] as Array<{
       alias: string;
       sourceSnapshotId: Id<"learnSourceSnapshots">;
@@ -3679,10 +3678,7 @@ export const getSessionContentGenerationInput = internalQuery({
     )
       throw new LearnSessionContentInputError("input_revision_conflict");
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
-    if (
-      !objective?.assessmentContract
-      || (typeof objective.assessmentContract !== "string" && objective.assessmentContract.version !== "learn-v2.assessment.v1")
-    )
+    if (!objective?.assessmentContract)
       throw new LearnSessionContentInputError("objective_rubric_unavailable");
     if (
       job.briefSnapshotId !== undefined
@@ -3722,6 +3718,8 @@ export const getSessionContentGenerationInput = internalQuery({
         phaseD: phaseDCtx.serialized,
       };
     }
+    if (typeof objective.assessmentContract !== "string" && objective.assessmentContract.version !== "learn-v2.assessment.v1")
+      throw new LearnSessionContentInputError("objective_rubric_unavailable");
     const sources = [] as Array<{
       alias: string;
       sourceSnapshotId: Id<"learnSourceSnapshots">;
