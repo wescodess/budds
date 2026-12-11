@@ -1,4 +1,5 @@
 import { v } from 'convex/values'
+import { learnV2AssessmentContractV2Validator } from '../../shared/learn-v2-mastery-ladder'
 
 export const GOOGLE_CALENDAR_EVENTS_URL = 'https://www.googleapis.com/calendar/v3/calendars/primary/events'
 export const GOOGLE_CALENDAR_FREE_BUSY_URL = 'https://www.googleapis.com/calendar/v3/freeBusy'
@@ -170,6 +171,7 @@ export const treatmentSessionContentInputValidator = v.union(
       capability: v.string(),
       assessmentRubric: v.union(
         v.string(),
+        learnV2AssessmentContractV2Validator,
         v.object({
           version: v.literal('learn-v2.assessment.v1'),
           kind: v.union(v.literal('machine_checkable'), v.literal('bounded_rubric')),

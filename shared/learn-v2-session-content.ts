@@ -1,5 +1,5 @@
 import { LearnInputValidationError } from './learn-v2-errors'
-import type { LearnV2AssessmentContract } from './learn-v2-blueprint'
+import { LEARN_V2_ASSESSMENT_V2_VERSION, validateLearnV2AssessmentContractV2, type LearnV2AssessmentContract, type LearnV2StructuredAssessmentContract } from './learn-v2-blueprint'
 import { z } from 'zod'
 import {
   learnDigestSchema,
@@ -513,7 +513,7 @@ export type LearnV2TeachingCandidateV2 = {
     | { status: 'retrieval_target_unknown' }
   teachingAvailability: 't0_backed' | 'teaching_only_t1_t2'
   assessmentEligibility: 'eligible_t0' | 'ineligible_no_t0'
-  assessmentRubric: LearnV2AssessmentContract | null
+  assessmentRubric: LearnV2StructuredAssessmentContract | null
   surfaces: LearnV2TeachingSurfaceV2[]
   claims: LearnV2TeachingClaimV2[]
   remediationManifest: LearnV2RemediationManifest | null
@@ -712,7 +712,7 @@ export function normalizeLearnV2SessionContentV2ProviderOutput(
     sourceAliases?: ReadonlyMap<string, string>
     objectiveAliases?: ReadonlyMap<string, string>
   },
-  assessmentRubric: LearnV2AssessmentContract | null,
+  assessmentRubric: LearnV2StructuredAssessmentContract | null,
 ): RecordValue {
   const candidate = object(input, 'Session content v2 candidate')
   if (Array.isArray(candidate.blocks)) {
@@ -896,7 +896,11 @@ export function validateLearnV2TeachingCandidateV2(
     throw new LearnInputValidationError('t0_backed teaching session requires eligible_t0 and a valid assessment rubric')
   }
 
-  const assessmentRubric = candidate.assessmentRubric === null ? null : assessment(candidate.assessmentRubric)
+  const assessmentRubric = candidate.assessmentRubric === null
+    ? null
+    : object(candidate.assessmentRubric, 'Assessment rubric').version === LEARN_V2_ASSESSMENT_V2_VERSION
+      ? validateLearnV2AssessmentContractV2(candidate.assessmentRubric, 'rubric')
+      : assessment(candidate.assessmentRubric)
 
   // Validate source bounds
   const acceptedPrimary = new Set(context.acceptedPrimarySourceSnapshotIds)

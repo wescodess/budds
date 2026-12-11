@@ -4,7 +4,13 @@ import type { MutationCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { baselineMasteryScoringArtifacts } from '../../server/utils/learn-v2-mastery-scorer'
+import {
+  resolveCertifiedOpenWeightR5Pair,
+  sealOpenWeightR5ScorerConfigurationForPair,
+  type CertifiedOpenWeightR5Pair,
+} from '../../server/utils/learn-open-weight-scorer'
 import { resolveLearnBaselineMasteryScorerModel } from '../../server/utils/learn-model-router'
+import { LEARN_V2_ASSESSMENT_V2_VERSION, validateLearnV2AssessmentContractV2 } from '../../shared/learn-v2-blueprint'
 import { sessionMeasurementScope } from './learnV2MeasurementItems'
 import { assessmentCasesForPair, normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
 import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
@@ -20,6 +26,20 @@ import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import { LearnTeachingUnavailableError, requireTreatmentTeachingRef } from './learnV2TeachingErrors'
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
+
+// Both issuers must bind the exact pair authorized for this opening. A failed
+// seal cannot fall back to an unrelated published scorer.
+export async function resolveApplicationScorerBinding(pair: CertifiedOpenWeightR5Pair | null, providerModel: string) {
+  if (pair) return (await sealOpenWeightR5ScorerConfigurationForPair(pair))?.binding ?? null
+  const { registry } = await getLearnMeasurementScorer()
+  return registry.resolveNew({
+    kind: 'legacy_published',
+    publishedContent: {
+      providerModel,
+      requestSettingsDigest: (await baselineMasteryScoringArtifacts()).requestSettingsDigest,
+    },
+  }).binding
+}
 
 export async function bindSessionApplication(
   ctx: MutationCtx,
@@ -92,13 +112,17 @@ export async function bindSessionApplication(
   const cases = await assessmentCasesForPair(ctx, userId, fingerprints, pilotSpaceId)
   const caseRow = cases[0]
   if (cases.length !== 1 || !caseRow || caseRow.usageClass !== 'instructional' || caseRow.reservedAt !== undefined) throw new Error('Learn application case unavailable')
-  const { registry } = await getLearnMeasurementScorer()
+  const certifiedR5 = pilotSpaceId ? null : resolveCertifiedOpenWeightR5Pair()
   const protocol = pilotSpaceId ? getFrozenLearnMeasurementProtocol() : null
-  const providerModel = pilotSpaceId && protocol?.scoringBinding.kind === 'model'
+  const providerModel = certifiedR5?.primaryModel ?? (pilotSpaceId && protocol?.scoringBinding.kind === 'model'
     ? protocol.scoringBinding.requestedModel
-    : (resolveLearnBaselineMasteryScorerModel(content.providerModel, undefined, content.modelRoutingVersion) ?? '')
-  const { binding } = registry.resolveNew({ kind: 'legacy_published', publishedContent: { providerModel,
-    requestSettingsDigest: (await baselineMasteryScoringArtifacts()).requestSettingsDigest } })
+    : (resolveLearnBaselineMasteryScorerModel(content.providerModel, undefined, content.modelRoutingVersion) ?? ''))
+  if (rubric.version === LEARN_V2_ASSESSMENT_V2_VERSION || scope.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION) {
+    validateLearnV2AssessmentContractV2(rubric, 'application')
+    if (await privacyDigest(rubric) !== scope.assessmentContractDigest) throw new Error('Learn application rubric unavailable')
+  }
+  const binding = await resolveApplicationScorerBinding(certifiedR5, providerModel)
+  if (!binding) throw new Error('Learn application scorer unavailable')
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(33)
   const supports = []
   for (const claim of claims) supports.push(...await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(9))

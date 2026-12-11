@@ -2210,9 +2210,10 @@ export async function evaluateSessionAdmissionForOwner(
     authorityReasons.push('content_unpinned')
   }
 
-  const allowAssessmentV2 = HAS_PHASE_E_CAPABILITIES
-    && LEARN_PHASE_E_CAPABILITIES.masteryLadder
-    && isPhaseEMasteryLadderEpochRef(expectedEpochRef)
+  const allowAssessmentV2 = sessionContent.contentVersion === 'learn-v2.session-content.v2'
+    || (HAS_PHASE_E_CAPABILITIES
+      && LEARN_PHASE_E_CAPABILITIES.masteryLadder
+      && isPhaseEMasteryLadderEpochRef(expectedEpochRef))
   const objectiveRubric = parseRubricObject(primaryObjective.assessmentContract, allowAssessmentV2)
   if (!objectiveRubric || objectiveRubric.passingScorePercent !== LEARN_V2_MASTERY_THRESHOLD) {
     authorityReasons.push('rubric_invalid')
