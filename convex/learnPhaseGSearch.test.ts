@@ -464,7 +464,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       actualChargeMicroUsd: 3_200,
       nowMs: now + 600,
     }) as Record<string, unknown>
-    expect(dupSameKey).toMatchObject({ kind: 'replayed', settledMicroUsd: 4_000 })
+    expect(dupSameKey).toMatchObject({ kind: 'replayed', settledMicroUsd: 4_000, providerAccountKey: expect.any(String) })
 
     const dupNewKey = await t.mutation(settleReservationRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
@@ -5822,9 +5822,9 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
 })
 
 test.each([
-  ['legacy-owner-a', 3044, 2080],
-  [OWNER_A.tokenIdentifier, 3096, 2106],
-] as const)('#845 first legacy Exa settlement preserves d57f7910 cost and receipt for %s', async (userId, read, written) => {
+  ['legacy-owner-a', 3044, 2080, 981],
+  [OWNER_A.tokenIdentifier, 3096, 2106, 1007],
+] as const)('#845 first legacy Exa settlement preserves d57f7910 cost and receipt for %s', async (userId, read, written, replayRead) => {
   phaseGFlags.enabled = false
   const t = convexTest(schema, modules)
   const now = Date.UTC(2026, 11, 5)
@@ -5874,7 +5874,19 @@ test.each([
     settlementOutcomeDigest: await digest(JSON.stringify({ outcome: 'charged', actualChargeMicroUsd: 4000, outcomeCode: null })),
   })
   expect(measured.cost).toEqual([4, 6, read, 4, written])
-  expect(await t.mutation(settleReservationRef, args)).toMatchObject({ kind: 'replayed' })
+  const replay = await t.mutation(async (ctx) => {
+    const receipt = await ctx.runMutation(settleReservationRef, args)
+    const m = await ctx.meta.getTransactionMetrics()
+    return { receipt, cost: [m.databaseQueries.used, m.documentsRead.used, m.bytesRead.used, m.documentsWritten.used, m.bytesWritten.used] }
+  })
+  expect.soft(replay.receipt).toEqual({
+    ...measured.receipt, kind: 'replayed', dispatchState: 'dispatched', productMonthKey, providerWindowKey: productMonthKey,
+    maxChargeMicroUsd: 4000, outcomeCode: 'settled_charged', createdAt: now, dispatchedAt: now,
+  })
+  expect(replay.cost).toEqual([1, 1, replayRead, 0, 0])
+  for (const estimatedChargeMicroUsd of [100, 200]) {
+    await expect.soft(t.mutation(settleReservationRef, { ...args, estimatedChargeMicroUsd })).rejects.toThrow('different outcome')
+  }
 })
 
 test('#845 paid-only rollback denies reserve, releases unused holds and preserves dispatched v2 settlement', async () => {

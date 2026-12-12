@@ -1505,7 +1505,7 @@ async function computePriorMonthCarryoverExposure(
   return { carryoverMicroUsd, carryoverCount, rolloverSettlementCount, saturated: false, priorPeriodPaused }
 }
 
-function reservationSummary(row: Doc<'phaseGSearchReservations'>) {
+function reservationSummary(row: Doc<'phaseGSearchReservations'>, legacyReplay = false) {
   return {
     reservationId: row._id,
     status: row.status,
@@ -1516,7 +1516,7 @@ function reservationSummary(row: Doc<'phaseGSearchReservations'>) {
     ...(row.plausibleChargeMonthKeys !== undefined ? { plausibleChargeMonthKeys: row.plausibleChargeMonthKeys } : {}),
     productMonthKey: row.productMonthKey,
     providerWindowKey: row.providerWindowKey,
-    providerAccountKey: row.providerAccountKey,
+    ...(!legacyReplay ? { providerAccountKey: row.providerAccountKey } : {}),
     ...(row.providerProfileVersion !== undefined ? { providerProfileVersion: row.providerProfileVersion } : {}),
     ...(row.providerProfileRevision !== undefined ? { providerProfileRevision: row.providerProfileRevision } : {}),
     ...(row.providerCredentialRef !== undefined ? { providerCredentialRef: row.providerCredentialRef } : {}),
@@ -4331,16 +4331,15 @@ export const settleReservation = pilotInternalMutation({
 
     // Exact idempotency replay check (v2 or pinned-base v1 rollback replay).
     if (reservation.settlementIdempotencyKeyHash === settlementKeyHash) {
-      const matchesReplay = reservation.settlementReceiptVersion === 2
-        ? reservation.settlementOutcomeDigest === v2OutcomeDigest
-        : ((!isV2Reservation || args.estimatedChargeMicroUsd === undefined) && reservation.settlementOutcomeDigest === legacyOutcomeDigest)
-          || reservation.settlementOutcomeDigest === v2OutcomeDigest
-      if (!matchesReplay) {
+      const legacyReplay = reservation.settlementReceiptVersion !== 2
+        && args.estimatedChargeMicroUsd === undefined
+        && reservation.settlementOutcomeDigest === legacyOutcomeDigest
+      if (!legacyReplay && reservation.settlementOutcomeDigest !== v2OutcomeDigest) {
         throw new Error('Settlement idempotency key was used for a different outcome')
       }
       return {
         kind: 'replayed' as const,
-        ...reservationSummary(reservation),
+        ...reservationSummary(reservation, legacyReplay),
         ...(reservation.status === 'ambiguous_hold' ? t2FallbackEnvelope(reservation.outcomeCode ?? 'ambiguous_hold') : {}),
       }
     }
