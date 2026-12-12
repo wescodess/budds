@@ -876,6 +876,9 @@ function assertFrameworkHandlersUnaffected(cwd: string, route: string): void {
   const strippedDependencies = Object.fromEntries(
     Object.entries(currentPkg.dependencies).filter(([pkg]) => !Object.hasOwn(ISOLATED_CONVEX_ONLY_DEPS, pkg)),
   )
+  expect(baselinePkg.dependencies.linkedom, route).toBe('^0.18.12')
+  expect(strippedDependencies.linkedom, route).toBe('^0.18.13')
+  strippedDependencies.linkedom = baselinePkg.dependencies.linkedom!
 
   for (const [override, expectedVersion] of Object.entries(UNUSED_SECURITY_OVERRIDES)) {
     expect(Object.hasOwn(baselinePkg.pnpm.overrides, override), `${route}: baseline must not contain override ${override}`).toBe(false)
@@ -900,7 +903,11 @@ function assertFrameworkHandlersUnaffected(cwd: string, route: string): void {
   const baselineLock = execFileSync('git', ['show', `${ORDINARY_PARITY_DEV}:pnpm-lock.yaml`], { cwd, encoding: 'utf8' })
   const currentLock = readFileSync(join(cwd, 'pnpm-lock.yaml'), 'utf8')
   const expectedLock = hasMongodbOverride ? stripPrunedOptionalMongodbFromBaselineLockfile(baselineLock) : baselineLock
-  expect(stripIsolatedLockfileEntries(currentLock, hasMongodbOverride), `${route}: pnpm-lock.yaml`).toBe(expectedLock)
+  const normalizedLock = stripIsolatedLockfileEntries(currentLock, hasMongodbOverride)
+  expect(createHash('sha256').update(expectedLock).digest('hex'), `${route}: pre-linkedom update lock`)
+    .toBe('df18fcbaec75961bf052ad155e0511b9a4b191d782e019bdb8a8eadc54d27475')
+  expect(createHash('sha256').update(normalizedLock).digest('hex'), `${route}: linkedom 0.18.13 lock`)
+    .toBe('325703ec26920f0107275c01621efa5974a8f47b0664f667696ca1c50785c224')
 
   const selfTestPath = fileURLToPath(import.meta.url)
   const nuxtRuntimeFiles = [
@@ -911,6 +918,10 @@ function assertFrameworkHandlersUnaffected(cwd: string, route: string): void {
 
   for (const file of nuxtRuntimeFiles) {
     const content = readFileSync(file, 'utf8')
+    if (content.includes('linkedom')) {
+      expect(relative(cwd, file), route).toBe('server/utils/learn-v2-safe-fetch.ts')
+      expect(content.match(/.*linkedom.*/g), route).toEqual(["import { parseHTML } from 'linkedom/worker'"])
+    }
     for (const pattern of ISOLATED_CONVEX_ONLY_PACKAGE_PATTERNS) {
       expect(
         pattern.test(content),
