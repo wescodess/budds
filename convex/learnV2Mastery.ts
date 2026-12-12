@@ -477,20 +477,37 @@ async function legacyScoringScope(
   const work = await resolveStoredMeasurementWork(ctx, { userId, session: scope.session })
   if (work)
     throw new Error('Saved submission and verified execution receipt required')
-  // This scope is re-read at reservation, input, dispatch and commit, even after rollback.
-  // A prospective rubric can only be scored through the saved submission path.
-  const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as {
+  // Recheck either positive v2 pin at reservation, input, dispatch and commit, even after rollback.
+  const objective = scope.objective.assessmentContract
+  if ((typeof objective === 'object' && objective.version === LEARN_V2_ASSESSMENT_V2_VERSION)
+    || snapshotPinsV2(scope.content.assessmentRubricSnapshot)) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    throw new Error('Saved submission and verified execution receipt required')
+  }
+  return scope
+}
+
+function snapshotPinsV2(snapshot: string | undefined): boolean {
+  if (!snapshot) return false
+  try {
+    const parsed: unknown = JSON.parse(snapshot)
+    return !!parsed && typeof parsed === 'object' && 'version' in parsed && parsed.version === LEARN_V2_ASSESSMENT_V2_VERSION
+  }
+  catch (error) {
+    // Legacy parse errors belong to scoring input, after the reservation is acquired.
+    if (error instanceof SyntaxError) return false
+    throw error
+  }
+}
+
+function legacyRubric(snapshot: string | undefined) {
+  const rubric = JSON.parse(snapshot ?? 'null') as {
     version: string
     essentialCriterionKeys?: string[]
     criteria: Array<{ key: string, description?: string, weightPercent: number, essential?: boolean }>
   } | null
-  const objectiveRubric = scope.objective.assessmentContract
-  if (rubric?.version !== 'learn-v2.assessment.v1'
-    || !objectiveRubric || typeof objectiveRubric === 'string' || objectiveRubric.version !== 'learn-v2.assessment.v1') {
-    if (teachingGuard) throw new LearnTeachingUnavailableError()
-    throw new Error('Saved submission and verified execution receipt required')
-  }
-  return { ...scope, rubric }
+  if (!rubric || rubric.version !== 'learn-v2.assessment.v1') throw new Error('Started session rubric is unavailable')
+  return rubric
 }
 
 async function adaptiveScoringAuthority(
@@ -1623,7 +1640,7 @@ export const getMasteryScoringInput = internalQuery({
     }
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, args.studySessionId)
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const { rubric } = scope
+    const rubric = legacyRubric(scope.content.assessmentRubricSnapshot)
     if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
@@ -2952,7 +2969,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
       if (!authority.allowed || authority.activity.scoringJobId !== scoringJob._id) throw new Error('Adaptive scoring reply requires reconciliation')
     }
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.session.startedSessionContentRevision !== scope.content.revision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const { rubric } = scope
+    const rubric = legacyRubric(scope.content.assessmentRubricSnapshot)
     if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is no longer pinned to the objective')
     const scorePercent = scoreCriteria(rubric.criteria, args.scorerVerdict.criterionResults)
     const { allEssentialCriteriaMet, effectiveScorePercent } = evaluateSessionVerdict(rubric, args.scorerVerdict, scorePercent)
@@ -3344,7 +3361,7 @@ export async function getTreatmentMasteryScoringInputInTx(
       pilotAllows: !hasStoredPilotScope(job),
     })
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const { rubric } = scope
+    const rubric = legacyRubric(scope.content.assessmentRubricSnapshot)
     if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
@@ -3578,7 +3595,7 @@ export async function recordTreatmentMasteryAttemptInTx(
       pilotAllows: true,
     })
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.session.startedSessionContentRevision !== scope.content.revision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const { rubric } = scope
+    const rubric = legacyRubric(scope.content.assessmentRubricSnapshot)
     if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is no longer pinned to the objective')
     const scorePercent = scoreCriteria(rubric.criteria, args.scorerVerdict.criterionResults)
     const { allEssentialCriteriaMet, effectiveScorePercent } = evaluateSessionVerdict(rubric, args.scorerVerdict, scorePercent)

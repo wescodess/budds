@@ -741,10 +741,10 @@ describe('D8 remediation cause ordering, measurement-leak canaries, and untruste
     })
     const publicV2 = {
       version: 'learn-v2.assessment.v2', kind: 'bounded_rubric', responseFormat: 'short_text',
-      instructions: 'Compute final velocity.',
+      instructions: 'Respond in a short text answer.',
     }
     expect(validateLearnGenerationProviderPayload({ ...builtPayload.payload, assessmentContract: publicV2 }).allowed).toBe(true)
-    for (const extra of [{ criteriaKeys: ['momentum'] }, { essentialCriterionKeys: ['momentum'] }, { passingScorePercent: 80 }]) {
+    for (const extra of [{ instructions: 'Compute final velocity.' }, { instructions: 'Respond using the requested structured fields.' }, { criteriaKeys: ['momentum'] }, { essentialCriterionKeys: ['momentum'] }, { passingScorePercent: 80 }]) {
       expect(validateLearnGenerationProviderPayload({
         ...builtPayload.payload, assessmentContract: { ...publicV2, ...extra },
       })).toMatchObject({ allowed: false, code: 'candidate_invalid' })

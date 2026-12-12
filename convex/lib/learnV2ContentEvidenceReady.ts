@@ -18,14 +18,15 @@ const OBSOLETE_V2_BLOCK_KINDS = new Set<string>(LEARN_V2_OBSOLETE_GENERATED_KIND
 // Mirrors the complete published-content readiness boundary used by Today and
 // shared V2 scoring. A Canvas may display fewer claims, but it cannot admit a
 // session whose other claims or supports would fail the V2 scorer later.
-export async function readLearnV2ContentEvidenceSources(
+export async function readLearnV2ContentEvidence(
   ctx: QueryCtx | MutationCtx,
   userId: string,
   content: Doc<'sessionContent'>,
   learningVoidId: Id<'learningVoids'>,
   supportManifestDigest?: string,
   bound = supportManifestDigest !== undefined,
-): Promise<Set<Id<'learnSourceSnapshots'>> | null> {
+  promptDigest?: string,
+) {
   if (content.userId !== userId || content.status !== 'published'
     || hasStoredPilotScope(content) && await isRetiringPilot(ctx, { learningVoidId }, userId)) return null
   const isV2 = content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
@@ -54,6 +55,7 @@ export async function readLearnV2ContentEvidenceSources(
     const hasVerificationPins = content.verificationReceipt !== undefined
       || content.surfaceManifestDigest !== undefined
       || content.verifierRequestDigest !== undefined
+    if (promptDigest !== undefined && !hasVerificationPins) return null
     if (hasVerificationPins) {
       if (
         content.teachingAvailability !== 't0_backed'
@@ -102,6 +104,10 @@ export async function readLearnV2ContentEvidenceSources(
         .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id))
       const blocks = bound ? await readLearnAuthorityRows(ctx, blocksRange, 16, CARRY_EVIDENCE_BYTES) : await blocksRange.take(17)
       if (!blocks?.length || blocks.length > 16 || blocks.length !== receipt.surfaceVerdictCount) return null
+      if (promptDigest !== undefined) {
+        const prompts = blocks.filter(block => block.kind === 'independent_application' || block.kind === 'transfer_challenge')
+        if (prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== promptDigest) return null
+      }
       for (const block of blocks) {
         if (
           block.userId !== userId
@@ -125,6 +131,7 @@ export async function readLearnV2ContentEvidenceSources(
   const sourceIds = new Set<Id<'learnSourceSnapshots'>>()
   const manifest: Doc<'learnClaimSupports'>[] = []
   let totalSupports = 0
+  let maxSupportsPerClaim = 0
   for (const claim of claims) {
     if (claim.userId !== userId || claim.sessionContentId !== content._id) return null
     if (isV2 && claim.provenanceTier !== undefined && claim.provenanceTier !== 'T0_accepted_evidence') return null
@@ -133,6 +140,7 @@ export async function readLearnV2ContentEvidenceSources(
     const supports = bound ? await readLearnAuthorityRows(ctx, supportsRange, 8, CARRY_EVIDENCE_BYTES) : await supportsRange.take(9)
     if (!supports?.length || supports.length > 8) return null
     totalSupports += supports.length
+    maxSupportsPerClaim = Math.max(maxSupportsPerClaim, supports.length)
     if (supportManifestDigest !== undefined) manifest.push(...supports)
     for (const support of supports) {
       if (bound) await requireLearnAuthorityReadRoom(ctx, 8)
@@ -159,7 +167,12 @@ export async function readLearnV2ContentEvidenceSources(
     }
   }
   if (expectedEntailmentPairCount !== null && totalSupports !== expectedEntailmentPairCount) return null
-  return sourceIds.size > 0 && (supportManifestDigest === undefined || await privacyDigest(manifest) === supportManifestDigest) ? sourceIds : null
+  if (!sourceIds.size || (supportManifestDigest !== undefined && await privacyDigest(manifest) !== supportManifestDigest)) return null
+  return { sourceIds, claimCount: claims.length, maxSupportsPerClaim }
+}
+
+export async function readLearnV2ContentEvidenceSources(...args: Parameters<typeof readLearnV2ContentEvidence>) {
+  return (await readLearnV2ContentEvidence(...args))?.sourceIds ?? null
 }
 
 export async function isLearnV2ContentEvidenceReady(...args: Parameters<typeof readLearnV2ContentEvidenceSources>) {

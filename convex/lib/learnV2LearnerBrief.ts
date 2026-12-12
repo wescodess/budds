@@ -10,6 +10,7 @@ import {
 } from '../../shared/learn-phase-e-capabilities'
 import { isLearnV2StructuredAssessmentContract } from '../../shared/learn-v2-blueprint'
 import {
+  GENERATION_RESPONSE_INSTRUCTIONS,
   LEARN_V2_GENERATION_FRESHNESS_VERSION,
   LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
   LEARN_V2_GENERATION_RECONCILIATION_VERSION,
@@ -80,6 +81,7 @@ import { buildConceptTargetKey } from './learnConceptIdentity'
 import { hasLearnV2Access } from './learnV2Access'
 import { resolveEffectivePreferencesInTx } from './learnV2LearnerModelPreferences'
 import { isAuthorityFenceActive } from './learnV2LearnerModelReplay'
+import { isV2ApplicationProof, readBoundV2ApplicationProof } from './learnV2ApplicationProof'
 import { getScopedMasteryRecord, readScopedMasteryReadinessRecord } from './learnV2MasteryScope'
 import {
   legacySourceIds,
@@ -2323,6 +2325,7 @@ export async function readBriefPrerequisiteSummaryForOwner(
     blueprintRevisionId: Id<'learnBlueprintRevisions'>
     studySessionId: Id<'studySessions'>
     primaryObjectiveId: Id<'learnObjectives'>
+    expectedTeachingExecutionRef?: LearnTeachingExecutionRef
   },
 ): Promise<{
   objectives: Doc<'learnObjectives'>[]
@@ -2360,6 +2363,21 @@ export async function readBriefPrerequisiteSummaryForOwner(
         && rawResponse.blueprintRevisionId === args.blueprintRevisionId
         ? rawResponse
         : null
+      const objective = objectives.find(row => row._id === ancestorId)
+      if (record && isV2ApplicationProof(objective, proofAttempt, response)) {
+        proof = record.state === 'independent' || record.state === 'retained'
+          ? await readBoundV2ApplicationProof(ctx, args, objective, proofAttempt, response, proofSource)
+          : null
+        readinessRecords.push({
+          objectiveId: ancestorId, blueprintRevisionId: args.blueprintRevisionId, recordRevision: record.recordRevision ?? 0,
+          state: record.state, readinessAttemptId: record.readinessAttemptId ?? null, lastAttemptId: record.lastAttemptId ?? null, proof,
+        })
+        prerequisites.push({
+          objectiveId: ancestorId, state: record.state, proofAvailability: proof ? 'available' : 'unavailable',
+          proofRevision: proof?.proofRevision ?? null, lastPerformanceAt: record.lastAttemptAt ?? proofAttempt.attemptedAt,
+        })
+        continue
+      }
       const missingPinnedResponse = proofAttempt.submissionId !== undefined && response === null
       const assisted: boolean | 'unknown' = missingPinnedResponse
         ? 'unknown'
@@ -4410,16 +4428,13 @@ function buildPublicAssessmentContract(
 ): LearnGenerationProviderPayload['assessmentContract'] | null {
   const rubric = objective.assessmentContract
   if (!rubric || typeof rubric === 'string' || !isLearnV2StructuredAssessmentContract(rubric)) return null
+  const { version, kind, responseFormat } = rubric
+  if (version === LEARN_V2_ASSESSMENT_V2_VERSION) {
+    return { version, kind, responseFormat, instructions: GENERATION_RESPONSE_INSTRUCTIONS[responseFormat] }
+  }
   const criteriaKeys = rubric.criteria.map(c => c.key).slice(0, 8)
   if (criteriaKeys.length === 0) return null
-  const fields = {
-    kind: rubric.kind,
-    responseFormat: rubric.responseFormat,
-    instructions: rubric.instructions,
-  }
-  return rubric.version === LEARN_V2_ASSESSMENT_V2_VERSION
-    ? { version: rubric.version, ...fields }
-    : { version: rubric.version, ...fields, passingScorePercent: rubric.passingScorePercent, criteriaKeys }
+  return { version, kind, responseFormat, instructions: rubric.instructions, passingScorePercent: rubric.passingScorePercent, criteriaKeys }
 }
 
 /**
@@ -4558,6 +4573,7 @@ export async function assembleLearnerBriefForOwner(
     blueprintRevisionId: blueprintRevision._id,
     studySessionId: studySession._id,
     primaryObjectiveId: primaryObjective._id,
+    expectedTeachingExecutionRef: studySession.teachingExecutionRef,
   })
   if (prereqSummary.objectivesOverflow || prereqSummary.edgesOverflow) {
     return {

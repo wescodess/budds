@@ -118,7 +118,7 @@ import {
   type LearnV2TeachingCandidateV2,
 } from "../shared/learn-v2-session-content";
 import { localDateAt } from "../shared/learn-v2-mastery";
-import { isLearnV2StructuredAssessmentContract, type LearnV2AssessmentContract, type LearnV2StructuredAssessmentContract } from "../shared/learn-v2-blueprint";
+import { isLearnV2StructuredAssessmentContract, type LearnV2AssessmentContract, type LearnV2AssessmentContractV2, type LearnV2StructuredAssessmentContract } from "../shared/learn-v2-blueprint";
 import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, writeLearnActivityEvent } from "./lib/learnAdaptiveEvents";
 import { hasAdaptiveExperienceAccess } from "./lib/adaptiveLearnAccess";
 import { loadAdaptiveClaimProjection } from "./lib/adaptiveClaimProjection";
@@ -1557,20 +1557,60 @@ async function loadPhaseDGenerationContextForOwner(
   };
 }
 
-function containsPrivateRubricText(rubric: LearnV2StructuredAssessmentContract, value: unknown): boolean {
-  if (rubric.version === "learn-v2.assessment.v1") return false;
-  const keys = new Set(rubric.criteria.map(c => c.key));
-  const descriptions = rubric.criteria.map(c => c.description.toLowerCase());
-  const contains = (entry: unknown): boolean => {
-    if (typeof entry === "string") {
-      const text = entry.normalize("NFKC").toLowerCase();
-      return /essentialcriterionkeys|criteriakeys|weightpercent|assessmentrubric/.test(text)
-        || text.split(/[^a-z0-9-]+/).some(token => keys.has(token))
-        || descriptions.some(description => text.includes(description));
-    }
-    return !!entry && typeof entry === "object" && Object.values(entry).some(contains);
-  };
-  return contains(value);
+// Only prose crosses this boundary. Roles, aliases, version strings and other
+// structural fields can legitimately coincide with criterion names.
+function generationProse({ brief, primarySources, retrievalSources }: LearnGenerationProviderPayload) {
+  const { desiredOutcome, primaryObjective, originatingThreadIntent } = brief.goal;
+  const preferences = brief.modelContext?.preferences;
+  return [
+    primaryObjective.title, primaryObjective.capability, originatingThreadIntent?.outcomeExcerpt,
+    desiredOutcome.status === "explicit" ? desiredOutcome.excerpt : desiredOutcome.status === "void_title_fallback" ? desiredOutcome.label : null,
+    ...(brief.retrievalTarget.status === "selected" ? [brief.retrievalTarget.title, brief.retrievalTarget.capability] : []),
+    ...Object.values(brief.excerpts).map(entry => entry?.text),
+    ...brief.preferences.entries.map(entry => entry.value),
+    preferences?.representation, preferences?.practiceStyle, ...(preferences?.exampleInterests ?? []),
+    ...primarySources.map(source => source.excerpt), ...retrievalSources.map(source => source.excerpt),
+  ];
+}
+
+function publicationProse(candidate: LearnV2TeachingCandidateV2) {
+  return [
+    ...candidate.surfaces.flatMap(surface => [
+      // Include diagram source and guide points as well as text after Markdown rendering.
+      surface.canonicalText, learnRichContentToPlainText(surface.body), surface.fadedPractice?.finalStepSummary,
+      surface.t1Attribution?.attributionLabel, surface.t1Attribution?.canonicalLocator,
+    ]),
+    ...candidate.claims.flatMap(row => [row.claim, row.t1Attribution?.attributionLabel, row.t1Attribution?.canonicalLocator]),
+    candidate.remediationManifest?.changeSummary,
+  ];
+}
+
+function disclosesGrading(rubric: LearnV2AssessmentContractV2, prose: (string | null | undefined)[]) {
+  const fold = (text: string) => text.normalize("NFKC").toLowerCase().replace(/\p{Cf}/gu, "");
+  const words = (text: string) => fold(text).replace(/%/g, " percent ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const phrases = [rubric.instructions, ...rubric.criteria.map(row => row.description)]
+    .map(words).filter(phrase => phrase.includes(" "));
+  const identifiers = new Set(rubric.criteria.map(row => fold(row.key)).filter(key => /[._:-]/.test(key)));
+  const labels = rubric.criteria.map(row => words(row.key));
+  return prose.some(value => {
+    if (!value) return false;
+    const text = ` ${words(value)} `;
+    if (phrases.some(phrase => text.includes(` ${phrase} `))) return true;
+    // Match literal compound identifiers without banning their component words in prose.
+    const tokens = fold(value).replace(/\p{Pd}/gu, "-").match(/[\p{L}\p{N}]+(?:[._:-][\p{L}\p{N}]+)+/gu);
+    if (tokens?.some(token => identifiers.has(token))) return true;
+    if (/\b(?:essential\s*criterion\s*keys|criteria\s*keys|weight\s*percent|assessment\s*rubric)\b/.test(text)
+      || /\b(?:criterion|criteria|rubric) (?:\d+|weight|points?|score)\b/.test(text)
+      || /\b(?:correct|expected|model|full credit) (?:answer|result|solution) (?:is|equals|\d)\b/.test(text)
+      || /\b(?:correct|expected) (?:\p{L}+ ){1,6}\p{N}/u.test(text)) return true;
+    return labels.some(label => {
+      const parts = text.split(` ${label} `);
+      return parts.some((part, index) => index > 0 && (
+        /^(?:is |worth |weighted |at |for |weight ){0,3}\d+ (?:percent|points?|marks?)\b/.test(part)
+        || /\b(?:\d+ (?:percent|points?|marks?)(?: for)?|criterion|rubric|essential)$/.test(parts[index - 1]!)
+      ));
+    });
+  });
 }
 
 function canonicalizeAndValidatePhaseDCandidate(input: {
@@ -1775,7 +1815,7 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
     throw new LearnInputValidationError("Non-remediation candidate must have null remediationManifest");
   }
   // Both the action and publication transaction validate every releasable surface and claim.
-  if (containsPrivateRubricText(input.assessmentRubric, [candidate.surfaces, candidate.claims, candidate.remediationManifest])) {
+  if (input.assessmentRubric.version !== "learn-v2.assessment.v1" && disclosesGrading(input.assessmentRubric, publicationProse(candidate))) {
     throw new LearnInputValidationError("protected_payload_blocked: Generated content contains private rubric text");
   }
   if (candidate.teachingAvailability === "t0_backed") {
@@ -6513,7 +6553,7 @@ export async function executePhaseDSessionContentPipeline(input: {
     });
     return { status: "blocked" };
   }
-  if (containsPrivateRubricText(phaseD.assessmentRubric, payloadDecision.payload)) {
+  if (phaseD.assessmentRubric.version !== "learn-v2.assessment.v1" && disclosesGrading(phaseD.assessmentRubric, generationProse(payloadDecision.payload))) {
     await bridge.terminalize({
       reason: "protected_payload_blocked",
       sessionStatus: "blocked",

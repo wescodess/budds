@@ -2036,10 +2036,14 @@ export const learnGenerationSourceEnvelopeEntrySchema = z.strictObject({
   excerptDigest: learnDigestSchema,
 })
 
+export const GENERATION_RESPONSE_INSTRUCTIONS = {
+  short_text: 'Respond in a short text answer.',
+  structured: 'Respond using the requested structured fields.',
+} as const
+
 const generationAssessmentFields = {
   kind: z.enum(['machine_checkable', 'bounded_rubric']),
   responseFormat: z.enum(['short_text', 'structured']),
-  instructions: learnTextSchema(1_000),
 }
 
 export const learnGenerationProviderPayloadSchema = z.strictObject({
@@ -2053,13 +2057,15 @@ export const learnGenerationProviderPayloadSchema = z.strictObject({
     z.strictObject({
       version: z.literal('learn-v2.assessment.v1'),
       ...generationAssessmentFields,
+      instructions: learnTextSchema(1_000),
       passingScorePercent: z.literal(80),
       criteriaKeys: z.array(z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,63}$/)).min(1).max(8),
     }),
     z.strictObject({
       version: z.literal('learn-v2.assessment.v2'),
       ...generationAssessmentFields,
-    }),
+      instructions: z.enum(GENERATION_RESPONSE_INSTRUCTIONS),
+    }).refine(value => value.instructions === GENERATION_RESPONSE_INSTRUCTIONS[value.responseFormat]),
   ]),
 })
 
