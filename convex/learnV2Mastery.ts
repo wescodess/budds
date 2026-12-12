@@ -121,10 +121,7 @@ import {
   LEARN_PHASE_E_CAPABILITIES,
   LEARN_V2_ASSESSMENT_V2_VERSION,
 } from '../shared/learn-phase-e-capabilities'
-import {
-  evaluateLearnV2AssessmentV2Pass,
-  isLearnV2StructuredAssessmentContract,
-} from '../shared/learn-v2-blueprint'
+import { evaluateLearnV2AssessmentV2Pass } from '../shared/learn-v2-blueprint'
 import { dispatchPhaseEMasteryAttemptPostCommit } from './lib/learnPhaseEPostCommit'
 import { isPhaseEMasteryLadderEpochRef } from './lib/learnV2MasteryLadder'
 import { disabledLearnV2Result, LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
@@ -480,7 +477,20 @@ async function legacyScoringScope(
   const work = await resolveStoredMeasurementWork(ctx, { userId, session: scope.session })
   if (work)
     throw new Error('Saved submission and verified execution receipt required')
-  return scope
+  // This scope is re-read at reservation, input, dispatch and commit, even after rollback.
+  // A prospective rubric can only be scored through the saved submission path.
+  const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as {
+    version: string
+    essentialCriterionKeys?: string[]
+    criteria: Array<{ key: string, description?: string, weightPercent: number, essential?: boolean }>
+  } | null
+  const objectiveRubric = scope.objective.assessmentContract
+  if (rubric?.version !== 'learn-v2.assessment.v1'
+    || !objectiveRubric || typeof objectiveRubric === 'string' || objectiveRubric.version !== 'learn-v2.assessment.v1') {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    throw new Error('Saved submission and verified execution receipt required')
+  }
+  return { ...scope, rubric }
 }
 
 async function adaptiveScoringAuthority(
@@ -1573,23 +1583,18 @@ function evaluateSessionVerdict(
   scorePercent: number,
 ) {
   const isR5Verdict = verdict.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION
-  if (!isR5Verdict && rubric.version !== LEARN_V2_ASSESSMENT_V2_VERSION) {
+  if (!isR5Verdict) {
     return { allEssentialCriteriaMet: undefined, effectiveScorePercent: scorePercent }
   }
   const evaluation = evaluateEssentialMasteryPass(toEssentialCriteriaSpecs(rubric), verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
-  if (isR5Verdict && (
+  if (
     (verdict.allEssentialCriteriaMet !== undefined && verdict.allEssentialCriteriaMet !== evaluation.allEssentialCriteriaMet)
     || (verdict.passed !== undefined && verdict.passed !== evaluation.passed)
-  )) throw new Error('Server scorer verdict is invalid')
+  ) throw new Error('Server scorer verdict is invalid')
   return {
     allEssentialCriteriaMet: evaluation.allEssentialCriteriaMet,
     effectiveScorePercent: evaluation.passed ? scorePercent : Math.min(scorePercent, LEARN_V2_MASTERY_THRESHOLD - 1),
   }
-}
-
-function isSessionRubricSupported(content: Doc<'sessionContent'>, rubric: { version: string }) {
-  return (rubric.version !== LEARN_V2_ASSESSMENT_V2_VERSION || content.contentVersion === 'learn-v2.session-content.v2')
-    && isLearnV2StructuredAssessmentContract(rubric)
 }
 
 export const getMasteryScoringInput = internalQuery({
@@ -1618,8 +1623,8 @@ export const getMasteryScoringInput = internalQuery({
     }
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, args.studySessionId)
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, essentialCriterionKeys?: string[], criteria: Array<{ key: string, description?: string, weightPercent: number, essential?: boolean }> } | null
-    if (!rubric || !isSessionRubricSupported(scope.content, rubric) || canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
+    const { rubric } = scope
+    if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
@@ -2947,8 +2952,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
       if (!authority.allowed || authority.activity.scoringJobId !== scoringJob._id) throw new Error('Adaptive scoring reply requires reconciliation')
     }
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.session.startedSessionContentRevision !== scope.content.revision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, essentialCriterionKeys?: string[], criteria: Array<{ key: string, description?: string, weightPercent: number, essential?: boolean }> } | null
-    if (!rubric || !isSessionRubricSupported(scope.content, rubric)) throw new Error('Started session rubric is unavailable')
+    const { rubric } = scope
     if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is no longer pinned to the objective')
     const scorePercent = scoreCriteria(rubric.criteria, args.scorerVerdict.criterionResults)
     const { allEssentialCriteriaMet, effectiveScorePercent } = evaluateSessionVerdict(rubric, args.scorerVerdict, scorePercent)
@@ -2986,7 +2990,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
           ...(args.tieBreakerResponseId ? { tieBreakerResponseId: args.tieBreakerResponseId.trim() } : {}),
           allEssentialCriteriaMet,
         }
-      : allEssentialCriteriaMet !== undefined ? { allEssentialCriteriaMet } : {}
+      : {}
     const attemptId = await ctx.db.insert('masteryAttempts', { userId: args.tokenIdentifier, blueprintRevisionId: scope.blueprint._id, objectiveId: scope.objective._id, studySessionId: scope.session._id, sessionContentId: scope.content._id, studyPlanRevisionId: scope.plan._id, kind, activityContractVersion: 'learn-v2.mastery-attempt.v1', providerVersion: 'openrouter-via-cloudflare-ai-gateway.v1', attemptedAt: now, attemptLocalDate, attemptTimezone, idempotencyKey: args.idempotencyKey, requestFingerprint: requestFingerprintValue.digest, serverScorePercent: scorePercent, response: args.response, criterionResultsJson: JSON.stringify(args.scorerVerdict.criterionResults), misconceptionTagsJson: JSON.stringify(args.scorerVerdict.misconceptionTags), feedbackTemplateVersion: ADAPTIVE_FEEDBACK_TEMPLATE_VERSION, misconceptionTaxonomyVersion: ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION, feedbackProjectionJson: JSON.stringify(storedControlledFeedback), usedHint: scope.session.substantiveHintUsedAt !== undefined, usedReveal: scope.session.answerRevealedAt !== undefined, confidence: args.confidence, rubricVersion: rubric.version, rubricSnapshot: scope.content.assessmentRubricSnapshot, scorerVersion: args.scorerVerdict.scorerVersion, scorerModel: recordedScorerModel, ...r5AttemptFields, verifierVersionsJson: JSON.stringify(evidence.verifierVersions), sourceSnapshotIdsJson: JSON.stringify(scoredSourceSnapshotIds.map(String).sort()), contentRevisionPinsJson: JSON.stringify(scoredContentRevisionPins), sessionRevision: scope.session.revision, contentRevision: scope.content.revision, planRevision: scope.plan.revision, planRecordRevision: scope.planRecordRevision, blueprintRecordRevision: scope.blueprint.recordRevision, masteryStateBefore: outcome.previousState, masteryStateAfter: outcome.state, masteryTransitionReason: outcome.reason, masteryTransitionVersion: outcome.transitionVersion, masteryRecordRevision, result: outcome.state })
     const followUp = await createFollowUp(ctx, { userId: args.tokenIdentifier, scope, work: scope.session, attemptId, outcome, now, timezone: attemptTimezone, firstIndependentLocalDate: outcome.setFirstIndependent ? attemptLocalDate : record?.firstIndependentLocalDate, sourceIds: evidence.sourceSnapshotIds })
     const patch = { state: outcome.state, schedulingPriority: outcome.remediation ? 'remediation' as const : 'standard' as const, recordRevision: masteryRecordRevision, lastAttemptAt: now, lastAttemptId: attemptId, nextReviewAt: followUp?.scheduledStartAt, remediationAttemptId: outcome.remediation ? attemptId : undefined, ...(outcome.setFirstIndependent ? { firstIndependentPassAt: now, firstIndependentLocalDate: attemptLocalDate, firstIndependentTimezone: attemptTimezone } : {}), updatedAt: now }
@@ -3340,8 +3344,8 @@ export async function getTreatmentMasteryScoringInputInTx(
       pilotAllows: !hasStoredPilotScope(job),
     })
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, essentialCriterionKeys?: string[], criteria: Array<{ key: string, description?: string, weightPercent: number, essential?: boolean }> } | null
-    if (!rubric || !isSessionRubricSupported(scope.content, rubric) || canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
+    const { rubric } = scope
+    if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
@@ -3574,8 +3578,7 @@ export async function recordTreatmentMasteryAttemptInTx(
       pilotAllows: true,
     })
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.session.startedSessionContentRevision !== scope.content.revision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, essentialCriterionKeys?: string[], criteria: Array<{ key: string, description?: string, weightPercent: number, essential?: boolean }> } | null
-    if (!rubric || !isSessionRubricSupported(scope.content, rubric)) throw new Error('Started session rubric is unavailable')
+    const { rubric } = scope
     if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is no longer pinned to the objective')
     const scorePercent = scoreCriteria(rubric.criteria, args.scorerVerdict.criterionResults)
     const { allEssentialCriteriaMet, effectiveScorePercent } = evaluateSessionVerdict(rubric, args.scorerVerdict, scorePercent)
@@ -3613,7 +3616,7 @@ export async function recordTreatmentMasteryAttemptInTx(
           ...(args.tieBreakerResponseId ? { tieBreakerResponseId: args.tieBreakerResponseId.trim() } : {}),
           allEssentialCriteriaMet,
         }
-      : allEssentialCriteriaMet !== undefined ? { allEssentialCriteriaMet } : {}
+      : {}
     const attemptId = await ctx.db.insert('masteryAttempts', {
       userId: args.tokenIdentifier, blueprintRevisionId: scope.blueprint._id, objectiveId: scope.objective._id,
       studySessionId: scope.session._id, sessionContentId: scope.content._id, studyPlanRevisionId: scope.plan._id, kind,

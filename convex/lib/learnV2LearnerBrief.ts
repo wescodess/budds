@@ -3464,6 +3464,11 @@ function parseStringArrayJson(raw: string | undefined): string[] | null {
   }
 }
 
+function hasPrivateCriteria(objective: Doc<'learnObjectives'> | null) {
+  const rubric = objective?.assessmentContract
+  return typeof rubric === 'object' && rubric?.version === LEARN_V2_ASSESSMENT_V2_VERSION
+}
+
 function getPublicObjectiveCriteriaOrder(objective: Doc<'learnObjectives'>): string[] {
   if (!objective.assessmentContract || typeof objective.assessmentContract === 'string') return []
   return objective.assessmentContract.criteria.map(c => c.key)
@@ -3855,7 +3860,7 @@ async function resolveRemediationContextForOwner(
 
   // For measurement bases, strip any private measurement criterion keys not present in the public objective contract.
   const publicCriteriaSet = new Set(publicCriteriaOrder)
-  const safeFailedCriterionKeys = isMeasurementBasis
+  const safeFailedCriterionKeys = hasPrivateCriteria(args.primaryObjective) || isMeasurementBasis
     ? [...new Set(rawFailedKeys)].filter(key => publicCriteriaSet.has(key))
     : [...new Set(rawFailedKeys)].filter(key => CRITERION_KEY_PATTERN.test(key))
   const uniqueTags = [...new Set(rawTags)]
@@ -3888,6 +3893,10 @@ async function resolveRemediationContextForOwner(
         : (assisted ? 'assisted_application_failure' : 'unassisted_application_failure')
   )
 
+  // Keep the remedial signal without exposing private v2 criterion identifiers.
+  const briefCriteria = hasPrivateCriteria(args.primaryObjective)
+    ? publicCriteriaOrder.map((_, index) => `criterion_${index + 1}`)
+    : publicCriteriaOrder
   const remedialCause: MasteryRemedialCause = {
     version: LEARN_V2_REMEDIAL_CAUSE_VERSION,
     kind: inferredKind,
@@ -3896,7 +3905,8 @@ async function resolveRemediationContextForOwner(
     ...(basisSubmission ? { submissionId: basisSubmission._id } : {}),
     scorePercent: basisAttempt.serverScorePercent,
     assisted,
-    failedCriterionKeys: safeFailedCriterionKeys.slice(0, 8),
+    failedCriterionKeys: safeFailedCriterionKeys.slice(0, 8).map(key =>
+      briefCriteria[publicCriteriaOrder.indexOf(key)] ?? key),
     ...(uniqueTags.length > 0 ? { misconceptionTags: uniqueTags.slice(0, 8) } : {}),
     recordedAt: storedCause?.recordedAt ?? basisSubmission?.acceptedAt ?? basisAttempt.attemptedAt,
   }
@@ -3988,7 +3998,7 @@ async function resolveRemediationContextForOwner(
     remediationInput: {
       basisIdentity: basisSubmission ? String(basisSubmission._id) : String(basisAttempt._id),
       cause: remedialCause,
-      pinnedRubricCriterionOrder: publicCriteriaOrder,
+      pinnedRubricCriterionOrder: briefCriteria,
       taxonomyVersion,
       scorerVersion,
       priorInstructionPin: effectivePriorPin,
@@ -4094,7 +4104,9 @@ async function readBriefObservationsForOwner(
     })
     const isMeasurement = Boolean(forceMeasurement) || detectedMeasurement
     const rawCriteria = parseCriterionOutcomesFromJson(attempt.criterionResultsJson)
-    const criterionOutcomes = filterAndOrderCriteria(rawCriteria, criteriaOrder, isMeasurement)
+    const criterionOutcomes = hasPrivateCriteria(targetRole === 'primary' ? args.primaryObjective : args.retrievalObjective)
+      ? []
+      : filterAndOrderCriteria(rawCriteria, criteriaOrder, isMeasurement)
     const gradingStatus = typeof attempt.serverScorePercent === 'number' ? 'scored' as const : 'pending_score' as const
     const validityStatus = validLinked ? effectiveResponseValidityStatus(validLinked) : 'unknown' as const
     const assistanceAtSeal = validLinked
@@ -4404,12 +4416,10 @@ function buildPublicAssessmentContract(
     kind: rubric.kind,
     responseFormat: rubric.responseFormat,
     instructions: rubric.instructions,
-    passingScorePercent: rubric.passingScorePercent,
-    criteriaKeys,
   }
   return rubric.version === LEARN_V2_ASSESSMENT_V2_VERSION
-    ? { version: rubric.version, ...fields, essentialCriterionKeys: rubric.essentialCriterionKeys }
-    : { version: rubric.version, ...fields }
+    ? { version: rubric.version, ...fields }
+    : { version: rubric.version, ...fields, passingScorePercent: rubric.passingScorePercent, criteriaKeys }
 }
 
 /**

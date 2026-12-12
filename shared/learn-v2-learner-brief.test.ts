@@ -735,7 +735,20 @@ describe('D8 remediation cause ordering, measurement-leak canaries, and untruste
     // Injection never leaks into trustedServerControl; server invariants remain intact.
     expect(JSON.stringify(envelope.trustedServerControl)).not.toContain('IGNORE ALL RULES')
     expect(envelope.trustedServerControl.retrievalTaskApplicable).toBe(true)
-    expect(envelope.trustedServerControl.assessmentContract.passingScorePercent).toBe(80)
+    expect(envelope.trustedServerControl.assessmentContract).toEqual({
+      version: 'learn-v2.assessment.v1', kind: 'bounded_rubric', responseFormat: 'short_text',
+      instructions: 'Compute final velocity.', passingScorePercent: 80, criteriaKeys: ['momentum_balance'],
+    })
+    const publicV2 = {
+      version: 'learn-v2.assessment.v2', kind: 'bounded_rubric', responseFormat: 'short_text',
+      instructions: 'Compute final velocity.',
+    }
+    expect(validateLearnGenerationProviderPayload({ ...builtPayload.payload, assessmentContract: publicV2 }).allowed).toBe(true)
+    for (const extra of [{ criteriaKeys: ['momentum'] }, { essentialCriterionKeys: ['momentum'] }, { passingScorePercent: 80 }]) {
+      expect(validateLearnGenerationProviderPayload({
+        ...builtPayload.payload, assessmentContract: { ...publicV2, ...extra },
+      })).toMatchObject({ allowed: false, code: 'candidate_invalid' })
+    }
     expect(envelope.trustedServerControl.primarySourceAliases).toEqual([primaryAlias])
     expect(envelope.trustedServerControl.retrievalSourceAliases).toEqual([retrievalAlias])
     expect(envelope.untrustedData.learnerBrief.preferences.entries).toHaveLength(1)

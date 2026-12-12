@@ -1557,6 +1557,22 @@ async function loadPhaseDGenerationContextForOwner(
   };
 }
 
+function containsPrivateRubricText(rubric: LearnV2StructuredAssessmentContract, value: unknown): boolean {
+  if (rubric.version === "learn-v2.assessment.v1") return false;
+  const keys = new Set(rubric.criteria.map(c => c.key));
+  const descriptions = rubric.criteria.map(c => c.description.toLowerCase());
+  const contains = (entry: unknown): boolean => {
+    if (typeof entry === "string") {
+      const text = entry.normalize("NFKC").toLowerCase();
+      return /essentialcriterionkeys|criteriakeys|weightpercent|assessmentrubric/.test(text)
+        || text.split(/[^a-z0-9-]+/).some(token => keys.has(token))
+        || descriptions.some(description => text.includes(description));
+    }
+    return !!entry && typeof entry === "object" && Object.values(entry).some(contains);
+  };
+  return contains(value);
+}
+
 function canonicalizeAndValidatePhaseDCandidate(input: {
   rawJson: unknown;
   sourceAliases: Readonly<Record<string, string>>;
@@ -1757,6 +1773,10 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
     }
   } else if (candidate.remediationManifest !== null) {
     throw new LearnInputValidationError("Non-remediation candidate must have null remediationManifest");
+  }
+  // Both the action and publication transaction validate every releasable surface and claim.
+  if (containsPrivateRubricText(input.assessmentRubric, [candidate.surfaces, candidate.claims, candidate.remediationManifest])) {
+    throw new LearnInputValidationError("protected_payload_blocked: Generated content contains private rubric text");
   }
   if (candidate.teachingAvailability === "t0_backed") {
     if (!candidate.assessmentRubric || canonicalJson(candidate.assessmentRubric) !== canonicalJson(input.assessmentRubric)) {
@@ -5316,7 +5336,7 @@ async function commitPhaseDV2SessionContentAtomically(
       initialCtx.serialized.brief.goal.primaryObjective.title,
       initialCtx.serialized.brief.goal.primaryObjective.capability,
       initialCtx.serialized.assessmentContract.instructions,
-      ...initialCtx.serialized.assessmentContract.criteriaKeys,
+      ...initialCtx.serialized.assessmentRubric.criteria.map(c => c.key),
       ...objectiveCriteriaDescriptions,
     ];
     try {
@@ -6488,6 +6508,14 @@ export async function executePhaseDSessionContentPipeline(input: {
   if (!payloadDecision.allowed) {
     await bridge.terminalize({
       reason: payloadDecision.code,
+      sessionStatus: "blocked",
+      reconciliationState: "not_required",
+    });
+    return { status: "blocked" };
+  }
+  if (containsPrivateRubricText(phaseD.assessmentRubric, payloadDecision.payload)) {
+    await bridge.terminalize({
+      reason: "protected_payload_blocked",
       sessionStatus: "blocked",
       reconciliationState: "not_required",
     });

@@ -2040,10 +2040,7 @@ const generationAssessmentFields = {
   kind: z.enum(['machine_checkable', 'bounded_rubric']),
   responseFormat: z.enum(['short_text', 'structured']),
   instructions: learnTextSchema(1_000),
-  passingScorePercent: z.literal(80),
 }
-const generationV2Keys = z.array(z.string().min(1).max(64).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/))
-  .min(1).max(8).refine(keys => new Set(keys).size === keys.length)
 
 export const learnGenerationProviderPayloadSchema = z.strictObject({
   policyVersion: z.literal(LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION),
@@ -2056,16 +2053,14 @@ export const learnGenerationProviderPayloadSchema = z.strictObject({
     z.strictObject({
       version: z.literal('learn-v2.assessment.v1'),
       ...generationAssessmentFields,
+      passingScorePercent: z.literal(80),
       criteriaKeys: z.array(z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,63}$/)).min(1).max(8),
     }),
     z.strictObject({
       version: z.literal('learn-v2.assessment.v2'),
       ...generationAssessmentFields,
-      criteriaKeys: generationV2Keys,
-      essentialCriterionKeys: generationV2Keys,
     }),
-  ]).refine(contract => contract.version === 'learn-v2.assessment.v1'
-    || contract.essentialCriterionKeys.every(key => contract.criteriaKeys.includes(key))),
+  ]),
 })
 
 export type LearnGenerationProviderPayload = z.infer<typeof learnGenerationProviderPayloadSchema>

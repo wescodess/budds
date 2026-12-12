@@ -65,6 +65,7 @@ const HOUR_MS = 3_600_000
 
 const control = vi.hoisted(() => ({
   hasPhaseE: false,
+  measurement: true,
   epochs: new Map<string, LearnTeachingEpoch>(),
   generateCompletionMock: vi.fn<(params: GenerateParams) => Promise<GenerateResponse | ScoringGenerateResponse>>(),
 }))
@@ -90,10 +91,10 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
     ...actual,
     LEARN_MEASUREMENT_CAPABILITIES: {
       ...actual.LEARN_MEASUREMENT_CAPABILITIES,
-      enrollment: true,
-      responses: true,
-      scoring: true,
-      delivery: true,
+      get enrollment() { return control.measurement },
+      get responses() { return control.measurement },
+      get scoring() { return control.measurement },
+      get delivery() { return control.measurement },
     },
   }
 })
@@ -293,6 +294,7 @@ function buildSurface(spec: {
 
 function makePhaseDCandidate(opts: {
   primaryObjectiveAlias: string
+  echo?: string
   primarySourceAlias: string
   rubric: LearnV2AssessmentContractV2 | typeof CONTRACT_V1
   tag: string
@@ -325,7 +327,7 @@ function makePhaseDCandidate(opts: {
       targetObjectiveAlias: opts.primaryObjectiveAlias,
       caseAlias: null,
       claimOrders: [0],
-      body: makeMarkdownBody(`Before checking the rule, predict how total momentum changes when two carts lock together (${tag}).`, [0]),
+      body: makeMarkdownBody(`${opts.echo ?? ''}Before checking the rule, predict how total momentum changes when two carts lock together (${tag}).`, [0]),
     }),
     buildSurface({
       role: 'prediction_guide',
@@ -687,7 +689,7 @@ async function seedPhaseDSessionReadyForGeneration(opts: {
  * Transitions a published Phase D session to `in_progress` with completed formative
  * practice tasks so `openIndependentApplication` can open the novel application case.
  */
-async function startSessionAndFinishFormative(
+async function seedSyntheticFormativeAndNoveltyPrerequisites(
   t: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['t'],
   ids: {
     voidId: Id<'learningVoids'>
@@ -876,6 +878,7 @@ beforeEach(() => {
   vi.useFakeTimers()
   vi.setSystemTime(BASE_NOW)
   control.hasPhaseE = false
+  control.measurement = true
   control.epochs.clear()
   control.generateCompletionMock.mockReset()
 })
@@ -888,7 +891,7 @@ afterEach(() => {
 type Rubric = LearnV2AssessmentContractV2 | typeof CONTRACT_V1
 const contract = 'learn-v2.teaching.v1' as const
 
-function simulateProviders(rubric: Rubric, tag: string, missEssential = false) {
+function simulateProviders(rubric: Rubric, tag: string, missEssential = false, echo?: string) {
   control.generateCompletionMock.mockImplementation(async (params) => {
     const call = control.generateCompletionMock.mock.calls.length
     if (call > 2) {
@@ -900,6 +903,7 @@ function simulateProviders(rubric: Rubric, tag: string, missEssential = false) {
     const content = call === 1
       ? JSON.stringify(makePhaseDCandidate({
           primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
+          echo: echo === 'provider' ? payload.assessmentContract.essentialCriterionKeys?.join(', ') ?? payload.assessmentContract.criteriaKeys?.join(', ') ?? 'Momentum: ' : echo,
           primarySourceAlias: payload.primarySources[0].alias,
           tag,
           // A stale generator cannot downgrade the server-pinned assessment.
@@ -914,7 +918,7 @@ function simulateProviders(rubric: Rubric, tag: string, missEssential = false) {
   })
 }
 
-async function publish(rubric: Rubric, tag: string, options: { treatment?: boolean, missEssential?: boolean } = {}) {
+async function publishAndStart(rubric: Rubric, tag: string, options: { treatment?: boolean, missEssential?: boolean } = {}) {
   const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric, tag, treatment: options.treatment })
   simulateProviders(rubric, tag, options.missEssential)
   const result = await t.action(options.treatment
@@ -923,12 +927,6 @@ async function publish(rubric: Rubric, tag: string, options: { treatment?: boole
     tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
   })
   expect(result).toMatchObject({ status: 'ready' })
-  const payload = JSON.parse(control.generateCompletionMock.mock.calls[0]![0].messages[1]!.content)
-  expect(payload.assessmentContract).toEqual({
-    version: rubric.version, kind: rubric.kind, responseFormat: rubric.responseFormat,
-    instructions: rubric.instructions, passingScorePercent: 80, criteriaKeys: rubric.criteria.map(c => c.key),
-    ...(rubric.version === LEARN_V2_ASSESSMENT_V2_VERSION ? { essentialCriterionKeys: rubric.essentialCriterionKeys } : {}),
-  })
   const published = (await t.run(ctx => ctx.db.query('sessionContent')
     .withIndex('by_userId_and_studySessionId_and_revision', q =>
       q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId)).unique()))!
@@ -947,7 +945,13 @@ async function publish(rubric: Rubric, tag: string, options: { treatment?: boole
     expect(await owner.mutation(api.learnV2SessionContent.startStudySession, startArgs))
       .toMatchObject({ status: 'in_progress' })
   }
-  const started = await startSessionAndFinishFormative(t, ids, published._id)
+  const session = (await t.run(ctx => ctx.db.get(ids.sessionId)))!
+  return { t, owner, ids, published, session }
+}
+
+async function publish(rubric: Rubric, tag: string, options: { treatment?: boolean, missEssential?: boolean } = {}) {
+  const { t, owner, ids, published } = await publishAndStart(rubric, tag, options)
+  const started = await seedSyntheticFormativeAndNoveltyPrerequisites(t, ids, published._id)
   const request = {
     version: LEARN_V2_OPEN_APPLICATION_VERSION, idempotencyKey: `open-application-${tag}`,
     studySessionId: ids.sessionId, expectedSessionRevision: started.sessionRevision,
@@ -960,12 +964,141 @@ async function publish(rubric: Rubric, tag: string, options: { treatment?: boole
 function assertRubricPrivate(value: unknown) {
   const serialized = JSON.stringify(value)
   for (const canary of ['"assessmentRubric"', 'assessmentRubricSnapshot', 'essentialCriterionKeys', 'weightPercent', 'criterionResults',
-    'allEssentialCriteriaMet', 'scoringBinding', 'system-boundary', CONTRACT_V2.criteria[0]!.description]) {
+    'allEssentialCriteriaMet', 'scoringBinding', ...CONTRACT_V2.criteria.flatMap(c => [c.key, c.description])]) {
     expect(serialized).not.toContain(canary)
   }
 }
 
 describe('Certified R5 application issuance with the production scorer inventory', () => {
+  test.each([
+    { treatment: false, certified: false },
+    { treatment: false, certified: true },
+    { treatment: true, certified: false },
+    { treatment: true, certified: true },
+  ])('refuses unsealed v2 after start (treatment=$treatment, certified=$certified)', async ({ treatment, certified }) => {
+    const { t, owner, ids, session, published } = await publishAndStart(CONTRACT_V2, 'direct', { treatment })
+    control.measurement = treatment && certified
+    vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, String(certified))
+    vi.stubEnv(LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY, String(certified))
+    vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
+    const args = {
+      studySessionId: ids.sessionId, expectedSessionRevision: session.revision, expectedContentRevision: published.revision,
+      expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1,
+      response: 'No external impulse. Divide momentum by total mass.', confidence: 4, idempotencyKey: 'unsealed-v2-direct',
+    }
+    if (treatment) {
+      expect(await owner.action(api.learnV2Teaching.submitMasteryAttempt, { contract, ...args })).toEqual({ status: 'unavailable' })
+    }
+    else {
+      await expect(owner.action(api.learnV2Mastery.submitMasteryAttempt, args)).rejects.toThrow('Saved submission and verified execution receipt required')
+    }
+    expect(control.generateCompletionMock).toHaveBeenCalledTimes(2)
+    await t.run(async (ctx) => {
+      expect(await ctx.db.query('learnAssessmentOpportunities').first()).toBeNull()
+      expect(await ctx.db.query('learnResponses').first()).toBeNull()
+      expect(await ctx.db.query('masteryAttempts').first()).toBeNull()
+      expect(await ctx.db.query('learnJobs').withIndex('by_userId_and_idempotencyKey', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('idempotencyKey', args.idempotencyKey)).unique()).toBeNull()
+      expect(await ctx.db.get(ids.sessionId)).toEqual(session)
+    })
+  })
+
+  test.each([false, true])('rechecks unsealed leases at input, dispatch and commit (treatment=%s)', async (treatment) => {
+    const { t, ids, session, published } = await publishAndStart(CONTRACT_V1, 'inflight', { treatment })
+    control.measurement = false
+    vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, 'false')
+    vi.stubEnv(LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY, 'false')
+    vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
+    const args = {
+      tokenIdentifier: OWNER.tokenIdentifier, studySessionId: ids.sessionId, expectedSessionRevision: session.revision,
+      expectedContentRevision: published.revision, expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1,
+      response: 'No external impulse. Divide momentum by total mass.', confidence: 4, idempotencyKey: 'unsealed-inflight',
+    }
+    const reservation = treatment
+      ? await t.mutation(internal.learnV2Teaching.beginTreatmentMasteryScoring, { ...args, contract })
+      : await t.mutation(internal.learnV2Mastery.beginMasteryScoring, args)
+    if (reservation.kind !== 'acquired') throw new Error(JSON.stringify(reservation))
+    const { jobId, leaseToken } = reservation
+    const lease = { jobId, leaseToken, tokenIdentifier: args.tokenIdentifier }
+    const input = () => treatment
+      ? t.query(internal.learnV2Teaching.getTreatmentMasteryScoringInput, { ...args, jobId, leaseToken })
+      : t.query(internal.learnV2Mastery.getMasteryScoringInput, { ...args, scoringJobId: jobId })
+    const evidence = await input()
+    if (evidence.kind !== 'score') throw new Error(JSON.stringify(evidence))
+    const payload = { ...lease, requestDigest: sha256LearnDigest(args), requestBytes: 128 }
+    if (treatment) await t.mutation(internal.learnV2Teaching.transitionTreatmentMasteryScoringJob, { ...payload, action: 'record_payload' })
+    else await t.mutation(internal.learnV2Mastery.recordMasteryScoringPayload, payload)
+    const dispatch = () => treatment
+      ? t.mutation(internal.learnV2Teaching.transitionTreatmentMasteryScoringJob, { ...lease, action: 'mark_dispatched' })
+      : t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, lease)
+    // Simulate a stale worker holding a valid legacy lease against prospective content.
+    const pin = (rubric: Rubric) => t.run(async (ctx) => {
+      await ctx.db.patch(ids.objectiveId, { assessmentContract: rubric })
+      await ctx.db.patch(published._id, { assessmentRubricSnapshot: JSON.stringify(rubric) })
+    })
+    const refused = async (operation: Promise<unknown>) => {
+      if (treatment) expect(await operation).toEqual({ kind: 'unavailable' })
+      else await expect(operation).rejects.toThrow('Saved submission and verified execution receipt required')
+    }
+    await pin(CONTRACT_V2)
+    await refused(input())
+    await refused(dispatch())
+    expect(await t.run(ctx => ctx.db.query('learnMasteryScoringRateEvents').first())).toBeNull()
+    await pin(CONTRACT_V1)
+    await dispatch()
+    expect(await t.run(ctx => ctx.db.get(jobId))).toMatchObject({ status: 'running' })
+    await pin(CONTRACT_V2)
+    const commit = {
+      ...args, scoringJobId: jobId, scoringLeaseToken: leaseToken, providerResponseId: 'stale-worker',
+      scoredSourceSnapshotIds: evidence.sourceSnapshotIds, scoredContentRevisionPins: evidence.contentRevisionPins,
+      scorerVerdict: {
+        scorerVersion: 'learn-v2.mastery-scorer.v1', verifierVersions: evidence.verifierVersions,
+        criterionResults: CONTRACT_V2.criteria.map(({ key }) => ({ key, awarded: true })), misconceptionTags: [],
+      },
+    }
+    await refused(treatment
+      ? t.mutation(internal.learnV2Teaching.recordTreatmentMasteryAttempt, commit)
+      : t.mutation(internal.learnV2Mastery.recordMasteryAttempt, commit))
+    expect(await t.run(ctx => ctx.db.query('masteryAttempts').first())).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(ids.sessionId))).toEqual(session)
+  })
+
+  test.each(['system-boundary', 'numeric-result', CONTRACT_V2.criteria[0]!.description])('rejects private rubric text in generated surfaces (%s)', async (echo) => {
+    const { t, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag: 'stale-echo' })
+    simulateProviders(CONTRACT_V2, 'stale-echo', false, echo + ' ')
+    const result = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+    })
+    expect(result.status).toBe('blocked')
+    expect(control.generateCompletionMock).toHaveBeenCalledTimes(1)
+    expect(await t.run(ctx => ctx.db.query('sessionContent').first())).toBeNull()
+  })
+
+  test.each([CONTRACT_V1, CONTRACT_V2])('keeps the $version generation contract public under provider echo', async (rubric) => {
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric, tag: 'echo' })
+    simulateProviders(rubric, 'echo', false, 'provider')
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const start = await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ids.sessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'start-echo-session',
+    })
+    expect(start).toMatchObject({ status: 'in_progress' })
+    const content = await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })
+    expect(content).not.toBeNull()
+    assertRubricPrivate(content)
+    assertRubricPrivate(await owner.query(api.learnV2Today.getToday, {}))
+    assertRubricPrivate(await owner.query(api.learnV2Journey.getSessionCandidate, { studySessionId: ids.sessionId, learningVoidId: ids.voidId }))
+    const payload = JSON.parse(control.generateCompletionMock.mock.calls[0]![0].messages[1]!.content)
+    expect(payload.assessmentContract).toEqual({
+      version: rubric.version, kind: rubric.kind, responseFormat: rubric.responseFormat, instructions: rubric.instructions,
+      ...(rubric.version === CONTRACT_V1.version ? { passingScorePercent: 80, criteriaKeys: rubric.criteria.map(c => c.key) } : {}),
+    })
+    if (rubric.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
+      for (const [params] of control.generateCompletionMock.mock.calls) assertRubricPrivate(JSON.parse(params.messages[1]!.content))
+    }
+  })
+
   test.each([
     { tag: 'essential-missed', rubric: CONTRACT_V2, missEssential: true },
     { tag: 'essential-met', rubric: CONTRACT_V2, missEssential: false },
@@ -1034,6 +1167,55 @@ describe('Certified R5 application issuance with the production scorer inventory
     })
     expect(control.generateCompletionMock.mock.calls.slice(2).map(([p]) => p.model).sort())
       .toEqual(['deepseek/deepseek-v3.2', 'qwen/qwen3-32b'])
+
+    // Synthetic dependent objective and session exercise the registered prerequisite read.
+    const studySessionId = await t.run(async (ctx) => {
+      const userId = OWNER.tokenIdentifier
+      const blueprintRevisionId = ids.blueprintRevisionId
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId, blueprintRevisionId, order: 1, title: 'Collisions', capability: 'Analyse collisions',
+        depth: 'working', estimatedMinutes: 30, assessmentContract: CONTRACT_V1,
+      })
+      await ctx.db.insert('learnObjectivePrerequisites', { userId, blueprintRevisionId, objectiveId, prerequisiteObjectiveId: ids.objectiveId })
+      return await ctx.db.insert('studySessions', {
+        userId, studyPlanRevisionId: ids.planRevisionId, primaryObjectiveId: objectiveId,
+        status: 'ready', revision: 1, scheduledStartAt: Date.now(), timezone: 'UTC', placementKind: 'learning',
+      })
+    })
+    const read = () => owner.query(api.learnV2Journey.getSessionCandidate, { studySessionId, learningVoidId: ids.voidId })
+    const dependent = await read()
+    expect(dependent).not.toBeNull()
+    if (missEssential) {
+      expect(dependent?.readiness?.status).toBe('blocked')
+      return
+    }
+    expect(dependent?.readiness).toBeUndefined()
+    if (rubric.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
+      if (!response || response.scopeKind !== 'v2' || !execution) throw new Error('Missing sealed application evidence')
+      vi.stubEnv(LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY, 'false')
+      expect(await read()).toEqual(dependent)
+      await t.run(ctx => ctx.db.patch(ids.objectiveId, { assessmentContract: { ...CONTRACT_V2, essentialCriterionKeys: ['numeric-result'] } }))
+      expect((await read())?.readiness?.status).toBe('blocked')
+      await t.run(ctx => ctx.db.patch(ids.objectiveId, { assessmentContract: CONTRACT_V2 }))
+      await t.run(ctx => ctx.db.patch(attempt._id, { assessmentPins: undefined }))
+      expect((await read())?.readiness?.status).toBe('blocked')
+      await t.run(ctx => ctx.db.patch(attempt._id, { assessmentPins: attempt.assessmentPins }))
+      await t.run(ctx => ctx.db.patch(attempt._id, { criterionResultsJson: '[]' }))
+      expect((await read())?.readiness?.status).toBe('blocked')
+      await t.run(ctx => ctx.db.patch(attempt._id, { criterionResultsJson: attempt.criterionResultsJson }))
+      await t.run(ctx => ctx.db.patch(attempt._id, { allEssentialCriteriaMet: undefined }))
+      expect((await read())?.readiness?.status).toBe('blocked')
+      await t.run(ctx => ctx.db.patch(attempt._id, { allEssentialCriteriaMet: true }))
+      await t.run(ctx => ctx.db.patch(response._id, { assessmentContractDigest: sha256LearnDigest(CONTRACT_V1) }))
+      expect((await read())?.readiness?.status).toBe('blocked')
+      await t.run(ctx => ctx.db.patch(response._id, { assessmentContractDigest: response.assessmentContractDigest }))
+      await t.run(ctx => ctx.db.patch(execution._id, { frozenConfiguration: { ...execution.frozenConfiguration, snapshot: '{}' } }))
+      expect((await read())?.readiness?.status).toBe('blocked')
+      await t.run(ctx => ctx.db.patch(execution._id, { frozenConfiguration: execution.frozenConfiguration }))
+      expect(await read()).toEqual(dependent)
+      await t.run(ctx => ctx.db.patch(execution._id, { invalidatedAt: Date.now() }))
+      expect((await read())?.readiness?.status).toBe('blocked')
+    }
   })
 
   test('keeps the closed baseline when certification or routing is absent and seals Phase C when enabled', async () => {
@@ -1112,7 +1294,7 @@ describe('Certified R5 application issuance with the production scorer inventory
           })
           return { sessionId, contentId }
         })
-        const started = await startSessionAndFinishFormative(t, { ...ids, sessionId }, contentId)
+        const started = await seedSyntheticFormativeAndNoveltyPrerequisites(t, { ...ids, sessionId }, contentId)
         current = {
           ...request, studySessionId: sessionId, expectedSessionRevision: started.sessionRevision,
           candidateCaseRef: started.candidateCaseRef, idempotencyKey: `ladder-followup-open-${index}`,

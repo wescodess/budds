@@ -5,7 +5,7 @@ import {
   LEARN_PHASE_E_CAPABILITIES,
   LEARN_V2_ASSESSMENT_V2_VERSION,
 } from '../../shared/learn-phase-e-capabilities'
-import { validateLearnV2AssessmentContractV2 } from '../../shared/learn-v2-blueprint'
+import { evaluateLearnV2AssessmentV2Pass, validateLearnV2AssessmentContractV2 } from '../../shared/learn-v2-blueprint'
 import { sha256LearnDigest } from '../../shared/learn-v2-learner-brief'
 import {
   LEARN_V2_ADMISSION_AUTHORITY_BLOCK_REASONS,
@@ -50,7 +50,15 @@ import {
   isPhaseEMasteryLadderEpochRef,
 } from './learnV2MasteryLadder'
 import { hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
-import { sourceBodyAvailable } from './learnV2ResponsePrivacy'
+import { canonicalPrivacyJson, privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
+import { getLearnMeasurementScorer, receiptFields } from './learnV2MeasurementScoring'
+import { isLearnScoringReceiptCommittable } from '../../shared/learn-v2-measurement'
+import { LearnInputValidationError, LearnScoringProtocolError } from '../../shared/learn-v2-errors'
+import {
+  OPEN_WEIGHT_R5_SCORER_EPOCH,
+  OPEN_WEIGHT_R5_SCORER_VERSION,
+  sealOpenWeightR5ScorerConfigurationForPair,
+} from '../../server/utils/learn-open-weight-scorer'
 import { recordReadinessAdmissionSnapshot } from './learnV2RevisionReplacement'
 import type { LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
 
@@ -155,6 +163,112 @@ function parseRubricSnapshotJson(raw: string | undefined, allowAssessmentV2 = fa
   }
   catch {
     return null
+  }
+}
+
+// Sealed session attempts carry pins, not a copy of the rubric. Verify the committed
+// receipt against its original binding, independently of today's routing switches.
+async function verifiedV2ApplicationPass(
+  ctx: DatabaseCtx,
+  objective: Doc<'learnObjectives'> | undefined,
+  attempt: Doc<'masteryAttempts'>,
+  response: Extract<Doc<'learnResponses'>, { scopeKind: 'v2' }> | null,
+): Promise<boolean> {
+  const contract = objective?.assessmentContract
+  if (!contract || typeof contract === 'string' || contract.version !== LEARN_V2_ASSESSMENT_V2_VERSION
+    || !response || !('assessmentOpportunityId' in response) || response.contextPins.kind !== 'session'
+    || response.assessmentPins.kind !== 'session_application' || response.scoringBinding.kind !== 'model'
+    || response.assessmentPins.rubricVersion !== contract.version || response.assessmentContractVersion !== contract.version
+    || response.assessmentPins.rubricDigest !== response.assessmentContractDigest
+    || response.assessmentContractDigest !== await privacyDigest(contract)
+    || !attempt.scoringExecutionId || attempt.assessmentOpportunityId !== response.assessmentOpportunityId
+    || attempt.allEssentialCriteriaMet !== true || attempt.scorerVersion !== response.scoringBinding.scorerVersion
+    || attempt.acceptedAt !== response.acceptedAt || attempt.requestFingerprint !== response.payloadDigest
+    || attempt.rubricSnapshot !== undefined || (attempt.rubricVersion !== undefined && attempt.rubricVersion !== contract.version)
+    || canonicalPrivacyJson(attempt.assistanceSnapshot) !== canonicalPrivacyJson(response.assistanceSnapshot)
+    || canonicalPrivacyJson(attempt.validitySnapshot) !== canonicalPrivacyJson(response.validitySnapshot)) return false
+
+  const pins = response.contextPins
+  const [content, opportunity, execution] = await Promise.all([
+    ctx.db.get(pins.sessionContentId), ctx.db.get(response.assessmentOpportunityId), ctx.db.get(attempt.scoringExecutionId),
+  ])
+  if (!content || !opportunity || !execution || content.contentVersion !== 'learn-v2.session-content.v2'
+    || content.studySessionId !== pins.studySessionId || content.studyPlanRevisionId !== pins.studyPlanRevisionId
+    || content._id !== attempt.sessionContentId || content.studySessionId !== attempt.studySessionId
+    || content.studyPlanRevisionId !== attempt.studyPlanRevisionId || content.revision !== pins.contentRevision
+    || content.inputDigest !== pins.contentInputDigest || content.generatorVersion !== pins.generatorVersion
+    || content.status !== 'published' || !content.assessmentRubricSnapshot || opportunity.phase !== 'scored_pass' || opportunity.purpose.kind !== attempt.kind
+    || opportunity.scoringJobId !== execution.jobId || execution.committedAt !== attempt.scoreCommittedAt
+    || execution.committedAt === undefined || execution.responseDigest !== response.payloadDigest
+    || execution.assessmentOpportunityId !== opportunity._id || execution.verdict?.scorePercent !== attempt.serverScorePercent
+    || canonicalPrivacyJson(opportunity.contextPins) !== canonicalPrivacyJson(pins)) return false
+
+  const job = await ctx.db.get(execution.jobId)
+  if (!job || job.status !== 'succeeded' || job.type !== 'sealed_response_scoring'
+    || job.assessmentOpportunityId !== opportunity._id || job.submissionId !== response._id
+    || job.learningVoidId !== response.learningVoidId || job.requestFingerprint !== response.payloadDigest) return false
+  for (const row of [content, opportunity, response, execution, job]) {
+    if (row.userId !== attempt.userId || row.blueprintRevisionId !== attempt.blueprintRevisionId
+      || !sameOptionalTeachingRef(row.teachingExecutionRef, attempt.teachingExecutionRef)) return false
+  }
+  if (content.objectiveId !== attempt.objectiveId) return false
+  for (const row of [opportunity, execution]) {
+    if (row.authoritativeAttemptId !== attempt._id || row.submissionId !== response._id
+      || row.evidenceStatus !== 'available' || row.invalidatedAt !== undefined
+      || row.objectiveId !== attempt.objectiveId || row.learningVoidId !== response.learningVoidId
+      || row.blueprintRecordRevision !== response.blueprintRecordRevision || row.depth !== response.depth
+      || row.assessmentContractVersion !== contract.version || row.assessmentContractDigest !== response.assessmentContractDigest) return false
+  }
+  const binding = response.scoringBinding
+  if ([attempt, opportunity, execution].some(row => canonicalPrivacyJson(row.assessmentPins) !== canonicalPrivacyJson(response.assessmentPins))
+    || [attempt, opportunity, execution, job].some(row => canonicalPrivacyJson(row.scoringBinding) !== canonicalPrivacyJson(binding))) return false
+
+  try {
+    const rubric = validateLearnV2AssessmentContractV2(JSON.parse(content.assessmentRubricSnapshot), 'readiness')
+    if (canonicalPrivacyJson(rubric) !== canonicalPrivacyJson(contract)) return false
+    const { authoritativeAttemptId: _attempt, committedAt: _committed, ...receipt } = receiptFields(execution)
+    if (!receipt.verdict || !attempt.criterionResultsJson || receipt.observedIdentity.status !== 'verified'
+      || attempt.requestedScorerModel !== binding.requestedModel || attempt.returnedScorerModel !== receipt.observedIdentity.returnedScorerModel
+      || receipt.verdict.verdictDigest !== await privacyDigest({
+        criterionResults: receipt.verdict.criterionResults, misconceptionTags: receipt.verdict.misconceptionTags,
+      })
+      || canonicalPrivacyJson(JSON.parse(attempt.criterionResultsJson)) !== canonicalPrivacyJson(receipt.verdict.criterionResults)
+      || !evaluateLearnV2AssessmentV2Pass({
+        contract: rubric, scorePercent: receipt.verdict.scorePercent, criterionResults: receipt.verdict.criterionResults,
+      }).passed) return false
+
+    if (binding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
+      if (job.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH || job.scorerVersion !== binding.scorerVersion
+        || !job.providerModel || !job.providerGuardModel || execution.scorerEpoch !== job.scorerEpoch
+        || execution.scorerPrimaryModel !== job.providerModel || execution.scorerGuardModel !== job.providerGuardModel
+        || attempt.scorerEpoch !== job.scorerEpoch || attempt.scorerModel !== job.providerModel
+        || attempt.scorerGuardModel !== job.providerGuardModel || execution.allEssentialCriteriaMet !== true
+        || !execution.guardResponseId?.trim() || attempt.guardResponseId !== execution.guardResponseId
+        || job.guardResponseId !== execution.guardResponseId || job.providerResponseId !== receipt.observedIdentity.generationId
+        || execution.guardResponseId === receipt.observedIdentity.generationId
+        || attempt.scorerTieBreakerModel !== execution.scorerTieBreakerModel
+        || attempt.tieBreakerResponseId !== execution.tieBreakerResponseId || job.tieBreakerResponseId !== execution.tieBreakerResponseId) return false
+      if ((execution.scorerTieBreakerModel !== undefined || execution.tieBreakerResponseId !== undefined)
+        && (!execution.tieBreakerResponseId?.trim() || !execution.scorerTieBreakerModel
+          || execution.scorerTieBreakerModel !== job.providerTieBreakerModel
+          || execution.tieBreakerResponseId === execution.guardResponseId
+          || execution.tieBreakerResponseId === receipt.observedIdentity.generationId)) return false
+      const sealed = await sealOpenWeightR5ScorerConfigurationForPair({
+        epoch: job.scorerEpoch, scorerVersion: binding.scorerVersion, primaryModel: job.providerModel,
+        guardModel: job.providerGuardModel, tieBreakerModel: job.providerTieBreakerModel ?? null,
+      })
+      return !!sealed && canonicalPrivacyJson(sealed.binding) === canonicalPrivacyJson(binding)
+        && canonicalPrivacyJson(sealed.frozenConfiguration) === canonicalPrivacyJson(receipt.frozenConfiguration)
+        && isLearnScoringReceiptCommittable(receipt, sealed.identityPolicy)
+    }
+    const { registry } = await getLearnMeasurementScorer(binding)
+    await registry.verifySaved({ binding, frozenConfiguration: receipt.frozenConfiguration })
+    return isLearnScoringReceiptCommittable(receipt, registry.identityPolicy)
+  }
+  catch (error) {
+    if (error instanceof SyntaxError || error instanceof z.ZodError
+      || error instanceof LearnInputValidationError || error instanceof LearnScoringProtocolError) return false
+    throw error
   }
 }
 
@@ -1878,7 +1992,17 @@ export async function readSessionPrerequisiteReadiness(
 
     let rubricPinned = false
     let passingScorePercent: number = LEARN_V2_MASTERY_THRESHOLD
-    if (proofAttempt.rubricSnapshot !== undefined) {
+    const objective = boundedObjectives.find(row => row._id === ancestorId)
+    const objectiveContract = objective?.assessmentContract
+    const v2Application = (proofAttempt.kind === 'independent_application' || proofAttempt.kind === 'retained_transfer')
+      && ((typeof objectiveContract === 'object' && objectiveContract.version === LEARN_V2_ASSESSMENT_V2_VERSION)
+        || scopedResponse?.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        || (proofAttempt.assessmentPins?.kind === 'session_application'
+          && proofAttempt.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION))
+    if (v2Application) {
+      rubricPinned = await verifiedV2ApplicationPass(ctx, objective, proofAttempt, scopedResponse)
+    }
+    else if (proofAttempt.rubricSnapshot !== undefined) {
       const parsedRubric = parseRubricSnapshotJson(proofAttempt.rubricSnapshot)
       if (
         parsedRubric
