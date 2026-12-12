@@ -1,4 +1,5 @@
-import { isPublicEvidenceWithdrawn, sessionPublicEvidenceAvailable } from './lib/learnPhaseGSourceAuthority'
+import { isPublicEvidenceWithdrawn, sessionPublicEvidenceAvailable, sessionPublicEvidenceIds } from './lib/learnPhaseGSourceAuthority'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForMember, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { patchLearnCheckProgress } from './lib/learnV2PilotCheckDisposition'
 import { observePilotTodayRouteLoss } from './lib/learnV2PilotDeliveryWindow'
@@ -789,7 +790,7 @@ async function exactContentEvidence(ctx: MutationCtx | QueryCtx, userId: string,
       const source = sourceId && await ctx.db.get(sourceId)
       if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined
         || !source || source.userId !== userId || source.evidencePurgedAt !== undefined || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'
-        || source._id !== excerpt.sourceSnapshotId || !sourceIds.has(String(source._id)) && await isPublicEvidenceWithdrawn(ctx, source)
+        || source._id !== excerpt.sourceSnapshotId || !sourceIds.has(String(source._id)) && (HAS_PHASE_G_CAPABILITIES || source.publicAccess !== undefined) && await isPublicEvidenceWithdrawn(ctx, source)
         || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8) throw new Error('Started session evidence is unavailable')
       sourceIds.set(String(source._id), source._id)
       verifierVersions.add(support.verifierVersion)
@@ -1263,7 +1264,11 @@ export const beginMasteryScoring = internalMutation({
           modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION,
         }
       : {}
-    const jobId = await ctx.db.insert('learnJobs', { userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, blueprintRevisionId: scope.blueprint._id, studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, ...(adaptiveActivity && args.adaptiveAdmission ? { adaptiveThreadId: args.adaptiveAdmission.threadId, adaptiveActivityId: adaptiveActivity._id } : {}), type: SCORING_JOB_TYPE, status: 'leased', revision: 1, idempotencyKey: args.idempotencyKey, requestFingerprint: fingerprints.digest, ...await masteryScoringLedger(args, args.adaptiveAdmission), expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, expectedSessionRevision: args.expectedSessionRevision, attempts: 0, providerModel: scoringProviderModel, ...r5JobFields, leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', createdAt: now, updatedAt: now })
+    const tracksPublicEvidence = Boolean(
+      scope.content.publicEvidenceIds?.length
+      || (HAS_PHASE_G_CAPABILITIES && (await sessionPublicEvidenceIds(ctx, scope.content, scope.blueprint))?.length),
+    )
+    const jobId = await ctx.db.insert('learnJobs', { ...(tracksPublicEvidence ? { hasPublicEvidence: true as const } : {}), userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, blueprintRevisionId: scope.blueprint._id, studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, ...(adaptiveActivity && args.adaptiveAdmission ? { adaptiveThreadId: args.adaptiveAdmission.threadId, adaptiveActivityId: adaptiveActivity._id } : {}), type: SCORING_JOB_TYPE, status: 'leased', revision: 1, idempotencyKey: args.idempotencyKey, requestFingerprint: fingerprints.digest, ...await masteryScoringLedger(args, args.adaptiveAdmission), expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, expectedSessionRevision: args.expectedSessionRevision, attempts: 0, providerModel: scoringProviderModel, ...r5JobFields, leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', createdAt: now, updatedAt: now })
     if (adaptiveActivity) {
       await ctx.db.patch(adaptiveActivity._id, { status: 'scoring', scoringJobId: jobId, submittedResponse: args.response, updatedAt: now })
       await emitAdaptiveMeaningfulResponse(ctx, { userId: args.tokenIdentifier, threadId: args.adaptiveAdmission!.threadId, activity: adaptiveActivity, jobId, occurredAt: now })
@@ -1336,6 +1341,9 @@ export const authorizeMasteryScoringIo = internalMutation({
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.status !== 'leased' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Mastery scoring lease unavailable')
     if (!args.adaptiveAdmission) {
+      if (!HAS_PHASE_G_CAPABILITIES && job.hasPublicEvidence !== true) {
+        return { kind: 'allowed' as const }
+      }
       // Folder retrieval can itself transmit the prompt of a mixed-source lesson.
       if (!job.studySessionId) throw new Error('Mastery scoring authority is unavailable')
       await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId)

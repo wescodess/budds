@@ -20,8 +20,8 @@ import {
 } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import {
-  cacheRevision, canDeliverSource, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
-  readAuthority, sourceContentKey, sourceRightsKey, writeAuthority,
+  cacheRevision, canDeliverSource, invalidateOwnerEvidenceForSweeps, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
+  readAuthority, readLiveSharedCacheGrants, type RightsSweep, sourceContentKey, sourceRightsKey, sourceRightsMetadataKey, type StoredRightsGrant, writeAuthority,
 } from './lib/learnPhaseGSourceAuthority'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
@@ -2009,6 +2009,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     license: v.optional(v.string()),
     licenseUrl: v.optional(v.string()),
     rightsProvenance: v.union(v.literal('link_license'), v.literal('html_license')),
+    rightsPolicyVersion: v.optional(v.string()),
     contentHash: v.string(),
     contentType: v.union(v.literal('text/html'), v.literal('text/plain'), v.literal('application/pdf')),
     verifiedExcerpt: v.string(),
@@ -2043,14 +2044,21 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       entries.push(entry)
     }
     const contentKey = await sourceContentKey(args.contentHash)
+    const sanitizedLicenseUrl = args.licenseUrl ? canonicalizeSharedPublicSourceUrl(args.licenseUrl) : null
+    const rightsMetadataHash = await sourceRightsMetadataKey({
+      rightsProvenance: args.rightsProvenance,
+      license: args.license,
+      licenseUrl: sanitizedLicenseUrl ?? args.licenseUrl,
+      rightsPolicyVersion: args.rightsPolicyVersion,
+    })
     const observation = await latestObservation(ctx) + 1
     if (args.fetch && (!Number.isSafeInteger(args.fetch.observationVersion) || args.fetch.observationVersion >= observation)) {
       return { kind: 'rejected' as const }
     }
     const grants = []
-    const corrections: Sweep[] = []
+    const corrections: RightsSweep[] = []
     for (const entry of entries) {
-      const grant = await writeAuthority(ctx, entry, observation, args.rightsProvenance, now, contentKey)
+      const grant = await writeAuthority(ctx, entry, observation, args.rightsProvenance, now, contentKey, rightsMetadataHash)
       grants.push(grant)
       if (grant.revision > entry.revision) corrections.push({ id: grant.id, revision: grant.revision })
     }
@@ -2059,7 +2067,10 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     }
     const rightsRevision = grants[0]!.revision
     const entry = entries[0]!
-    const existing = entry.cache && !entry.denied && entry.contentKey === contentKey ? entry.cache : null
+    const existing = entry.cache && !entry.denied && entry.contentKey === contentKey
+      && (!entry.rightsMetadataHash || entry.rightsMetadataHash === rightsMetadataHash)
+      ? entry.cache
+      : null
     const kind = entry.root || entry.cache ? 'updated' as const : 'stored' as const
     if (!LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache || !canonicalUrl || !publicLocator) {
       return { kind, sourceId: grants[0]!.id, rightsRevision, grants }
@@ -2070,7 +2081,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       .map(url => canonicalizeSharedPublicSourceUrl(url))
       .filter((url): url is string => url !== null)
       .slice(0, 8)
-    const sanitizedLicenseUrl = args.licenseUrl ? canonicalizeSharedPublicSourceUrl(args.licenseUrl) : null
+    const storedGrants: StoredRightsGrant[] = grants.map(({ key, revision }) => ({ key, revision }))
 
     const doc = {
       storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
@@ -2084,6 +2095,9 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       rightsStatus: 'permitted' as const,
       rightsProvenance: args.rightsProvenance,
       rightsRevision,
+      rightsMetadataHash,
+      rightsGrants: storedGrants,
+      ...(storedGrants.length > 1 ? { hasRedirectHops: true as const } : {}),
       ...(existing?.rightsWithdrawnAt !== undefined ? { rightsWithdrawnAt: existing.rightsWithdrawnAt } : {}),
       contentHash: args.contentHash.trim().slice(0, 128),
       contentType: args.contentType,
@@ -2115,14 +2129,16 @@ type InvalidateSharedPublicSourceRightsResult =
     continuationScheduled?: boolean
   }
 
-type Sweep = { id: Id<'phaseGSharedPublicSources'>, revision: number }
-
 // Withdrawal and corrections linearize at the root. A continuation can only
 // drain an older epoch and never needs a learner ID, URL or dependency payload.
 export const invalidateSharedPublicSourceRights = internalMutation({
   args: {
     urls: v.optional(v.array(v.string())),
     sweeps: v.optional(v.array(v.object({ id: v.id('phaseGSharedPublicSources'), revision: v.number() }))),
+    continuation: v.optional(v.object({
+      stage: v.union(v.literal('shared_hops'), v.literal('folderless_hops'), v.literal('snapshot_hops')),
+      cursor: v.union(v.string(), v.null()),
+    })),
     publisherReservationId: v.optional(v.id('phaseGSearchReservations')),
     tokenIdentifier: v.optional(v.string()),
     folderlessVoidId: v.optional(v.id('phaseGFolderlessVoids')),
@@ -2143,7 +2159,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       }
     }
     const now = resolveNowMs(args.nowMs)
-    const pending = new Map<string, Sweep>()
+    const pending = new Map<string, RightsSweep>()
     let invalidatedShared = 0
     for (const sweep of args.sweeps?.slice(0, 8) ?? []) {
       const row = await ctx.db.get(sweep.id)
@@ -2162,69 +2178,18 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       invalidatedShared++
     }
 
-    let invalidatedOwnerSources = 0
+    const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, {
+      tokenIdentifier: args.tokenIdentifier,
+      folderlessVoidId: args.folderlessVoidId,
+      continuation: args.continuation,
+    })
+    for (const { id } of pending.values()) await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
+
     let continuationScheduled = false
-    const affectedVoids = new Map<Id<'phaseGFolderlessVoids'>, string>()
-    const invalidateSourceRow = async (source: Doc<'phaseGFolderlessSources'>) => {
-      await ctx.db.patch(source._id, {
-        rightsStatus: 'prohibited',
-        verifiedExcerpt: '',
-        tier: 'T1',
-        promotedAt: undefined,
-        hasEntailmentVerifiedT0Block: false,
-        verifiedTeachingBlockId: undefined,
-        verifiedBlockAt: undefined,
-        revision: source.revision + 1,
-        updatedAt: now,
-      })
-      affectedVoids.set(source.folderlessVoidId, source.userId)
-      invalidatedOwnerSources++
-    }
-
-    let remaining: number = LEARN_PHASE_G_CLEANUP_BATCH_SIZE
-    const visit = async (source: Doc<'phaseGFolderlessSources'>) => {
-      remaining--
-      if (source.rightsStatus === 'prohibited') return
-      const key = source.rightsKey ?? await sourceRightsKey(source.canonicalUrl ?? source.publicLocator)
-      const sweep = key && pending.get(key)
-      if (!key || (sweep && (source.rightsRevision ?? 0) < sweep.revision)) await invalidateSourceRow(source)
-      else if (!source.rightsKey) await ctx.db.patch(source._id, { rightsKey: key })
-    }
-    if (pending.size && args.tokenIdentifier && args.folderlessVoidId) {
-      const active = await ctx.db.query('phaseGFolderlessSources')
-        .withIndex('by_userId_and_folderlessVoidId', q => q.eq('userId', args.tokenIdentifier!).eq('folderlessVoidId', args.folderlessVoidId!))
-        .take(remaining)
-      for (const source of active) await visit(source)
-    }
-
-    // Migrate legacy live rows out of the unkeyed range exactly once. Each
-    // visit removes a row from its range, including unrelated legacy aliases.
-    for (const key of pending.size ? [undefined, ...pending.keys()] : []) {
-      for (const status of ['permitted', 'unknown'] as const) {
-        if (!remaining) break
-        const rows = await ctx.db.query('phaseGFolderlessSources')
-          .withIndex('by_rightsKey_and_rightsStatus_and_rightsRevision', (q) => {
-            const live = q.eq('rightsKey', key).eq('rightsStatus', status)
-            return key ? live.lt('rightsRevision', pending.get(key)!.revision) : live
-          }).take(remaining)
-        for (const source of rows) await visit(source)
-      }
-    }
-    for (const { id } of pending.values()) await ctx.db.patch(id, { sweepPending: !remaining || undefined })
-
-    for (const [voidId, ownerId] of affectedVoids) {
-      const voidRow = await ctx.db.get(voidId)
-      if (voidRow && voidRow.userId === ownerId && voidRow.status === 'active') {
-        await ctx.db.patch(voidRow._id, {
-          revision: voidRow.revision + 1,
-          updatedAt: now,
-        })
-      }
-    }
-
-    if (!remaining) {
+    if (drained.hasMore) {
       await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
         sweeps: [...pending.values()],
+        ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
       })
       continuationScheduled = true
     }
@@ -2232,7 +2197,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     return {
       kind: 'invalidated' as const,
       invalidatedShared,
-      invalidatedOwnerSources,
+      invalidatedOwnerSources: drained.invalidatedOwnerSources,
       ...(continuationScheduled ? { continuationScheduled: true } : {}),
     }
   },
@@ -2686,13 +2651,15 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       }
       for (const row of cachedRows) {
         if (row.rightsStatus !== 'permitted' || row.expiresAt <= now || !row.verifiedExcerpt.trim()) continue
-        if (await isCanonicalSharedSourceWithdrawn(ctx, row.canonicalUrl, row.rightsRevision, row.contentHash)) continue
+        const liveGrants = await readLiveSharedCacheGrants(ctx, row)
+        if (!liveGrants) continue
         const rightsProvenance = row.rightsProvenance === 'link_license' || row.rightsProvenance === 'html_license'
           ? row.rightsProvenance
           : 'none'
         const candidate: DiscoveryCandidate = {
           id: `shared:${String(row._id)}`,
           cachePin: await cacheRevision(row),
+          ...(liveGrants.length ? { grants: liveGrants } : {}),
           title: row.title,
           verifiedTitle: row.title,
           url: row.canonicalUrl,
@@ -3049,12 +3016,23 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         }
 
         const rightsKey = await sourceRightsKey(canonical) ?? undefined
+        const storedGrants: StoredRightsGrant[] | undefined = candidate.grants?.length
+          ? candidate.grants.slice(0, 6).map(({ key, revision }) => ({ key, revision }))
+          : undefined
+        const grantsMatchExisting = (existingGrants: readonly StoredRightsGrant[] | undefined) => {
+          const left = existingGrants ?? []
+          const right = storedGrants ?? []
+          return left.length === right.length && left.every((grant, idx) => grant.key === right[idx]?.key && grant.revision === right[idx]?.revision)
+        }
+        const normalizedCandidateLicense = candidate.license?.trim() ? candidate.license.trim().slice(0, 80) : undefined
         const dedupKey = `${canonical}|${contentHash.toLowerCase()}`
         const existingMatch = existingByDedupKey.get(dedupKey)
         if (existingMatch) {
           const publicSourceId = existingMatch.publicSourceId ?? await computeOpaquePublicSourceId(canonical, contentHash)
           const needsRefresh = existingMatch.rightsStatus !== 'permitted'
             || (existingMatch.rightsRevision ?? 0) !== (candidate.rightsRevision ?? 0)
+            || !grantsMatchExisting(existingMatch.rightsGrants)
+            || existingMatch.license !== normalizedCandidateLicense
             || (existingMatch.tier !== 'T0'
               && existingMatch.intentRevision !== undefined
               && existingMatch.intentRevision !== currentIntentRevision)
@@ -3064,7 +3042,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             const refreshedTitle = candidate.title.trim().slice(0, 300) || displayHost
             const refreshedAttribution = candidate.attribution.trim().slice(0, 240) || displayHost
             const refreshedPublisher = candidate.publisher?.trim() ? candidate.publisher.trim().slice(0, 160) : undefined
-            const refreshedLicense = candidate.license?.trim() ? candidate.license.trim().slice(0, 80) : undefined
+            const refreshedLicense = normalizedCandidateLicense
             const refreshedLicenseUrl = candidate.licenseUrl
               ? (canonicalizeDiscoveryUrl(candidate.licenseUrl) ?? undefined)
               : undefined
@@ -3074,6 +3052,8 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
               canonicalUrl: canonical,
               rightsRevision: candidate.rightsRevision,
               rightsKey,
+              rightsGrants: storedGrants,
+              hasRedirectHops: storedGrants && storedGrants.length > 1 ? true as const : undefined,
               intentRevision: currentIntentRevision,
               displayHost,
               title: refreshedTitle,
@@ -3133,6 +3113,8 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           canonicalUrl: canonical,
           rightsRevision: candidate.rightsRevision,
           rightsKey,
+          ...(storedGrants ? { rightsGrants: storedGrants } : {}),
+          ...(storedGrants && storedGrants.length > 1 ? { hasRedirectHops: true as const } : {}),
           intentRevision: currentIntentRevision,
           tier: 'T1',
           originalTier: 'T1',
@@ -4281,6 +4263,10 @@ export const settleReservation = pilotInternalMutation({
         ...reservationSummary(reservation, legacyReplay),
         ...(reservation.status === 'ambiguous_hold' ? t2FallbackEnvelope(reservation.outcomeCode ?? 'ambiguous_hold') : {}),
       }
+    }
+
+    if (!isV2Reservation && args.estimatedChargeMicroUsd !== undefined) {
+      throw new Error('Estimated charge is not supported for legacy Phase G reservations')
     }
 
     // ADR-0014: Once in `ambiguous_hold`, a subsequent settlement call with a

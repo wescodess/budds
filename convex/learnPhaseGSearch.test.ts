@@ -5923,3 +5923,97 @@ test('#845 paid-only rollback denies reserve, releases unused holds and preserve
   })).toMatchObject({ kind: 'settled', settledMicroUsd: 4000, billingAttributionStatus: 'not_applicable' })
   expect(await t.run(ctx => ctx.db.query('phaseGProviderDispatchLeases').first())).toBeNull()
 })
+
+test('legacy settlement rejects unsupported estimatedChargeMicroUsd before settlement, allows identical retry rejection, and preserves legacy + v2 replay parity', async () => {
+  phaseGFlags.enabled = false
+  const t = convexTest(schema, modules)
+  const now = Date.UTC(2026, 11, 5)
+  const productMonthKey = '2026-12'
+  const permitToken = 'legacy-permit'
+  const legacyUserId = 'legacy-owner-a'
+  const digest = async (value: string) => {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
+    return 'sha256:' + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')
+  }
+  const legacyRes = await t.run(async (ctx) => {
+    const common = { storageVersion: 'learn-v2.phase-g-storage.v1' as const, revision: 1, createdAt: now, updatedAt: now }
+    const provider = { provider: 'web_exa_lite' as const, providerAccountKey: 'exa', providerWindowKey: productMonthKey }
+    const balance = { reservedMicroUsd: 4000, consumedMicroUsd: 0, unresolvedHoldCount: 0 }
+    const budgetPeriodId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+      ...common, ...balance, productMonthKey, ceilingMicroUsd: 25_000_000, ledgerStatus: 'active',
+    })
+    const providerWindowId = await ctx.db.insert('phaseGSearchProviderWindows', {
+      ...common, ...balance, ...provider, windowStartsAt: utcMonthStartMs(productMonthKey), windowEndsAt: utcMonthEndMs(productMonthKey),
+      maxRequests: 1000, maxSpendMicroUsd: 25_000_000, reservedRequests: 1, consumedRequests: 0, status: 'active',
+    })
+    const id = await ctx.db.insert('phaseGSearchReservations', {
+      ...common, ...provider, budgetPeriodId, providerWindowId, productMonthKey, lane: 'web_exa_lite',
+      userId: legacyUserId, providerWindowEndsAt: utcMonthEndMs(productMonthKey),
+      maxChargeMicroUsd: 4000, heldMicroUsd: 4000, settledMicroUsd: 0, status: 'dispatched',
+      dispatchState: 'dispatched', reconciliationRequired: true, permitNonceHash: await digest(permitToken),
+      permitUsedAt: now, dispatchedAt: now, expiresAt: now + 300_000,
+    })
+    return (await ctx.db.get(id))!
+  })
+
+  // Unsettled legacy reservation MUST reject estimatedChargeMicroUsd BEFORE settling, on first call AND identical retry.
+  const badArgs = {
+    tokenIdentifier: legacyUserId,
+    reservationId: legacyRes._id,
+    permitToken,
+    settlementIdempotencyKey: 'settle-legacy',
+    outcome: 'charged' as const,
+    actualChargeMicroUsd: 4000,
+    estimatedChargeMicroUsd: 3200,
+    resultCount: 1,
+    nowMs: now + 100,
+  }
+  await expect(t.mutation(settleReservationRef, badArgs)).rejects.toThrow(/Estimated charge is not supported/u)
+  await expect(t.mutation(settleReservationRef, badArgs)).rejects.toThrow(/Estimated charge is not supported/u)
+  const afterReject = await t.run(ctx => ctx.db.get(legacyRes._id))
+  expect(afterReject).toMatchObject({
+    status: 'dispatched',
+    heldMicroUsd: 4000,
+    settledMicroUsd: 0,
+  })
+  expect(afterReject?.settlementIdempotencyKeyHash).toBeUndefined()
+
+  // Settling without estimatedChargeMicroUsd succeeds with exact 4/6/4/2080 legacy parity and clean identical replay.
+  const { estimatedChargeMicroUsd: _omit, ...goodArgs } = badArgs
+  const settled = await t.mutation(async (ctx) => {
+    const receipt = await ctx.runMutation(settleReservationRef, goodArgs)
+    const m = await ctx.meta.getTransactionMetrics()
+    return { receipt, queries: m.databaseQueries.used, docs: m.documentsRead.used, writes: m.documentsWritten.used, bytesWritten: m.bytesWritten.used }
+  })
+  expect(settled.receipt).toMatchObject({ kind: 'settled', status: 'settled_charged', settledMicroUsd: 4000 })
+  expect([settled.queries, settled.docs, settled.writes, settled.bytesWritten]).toEqual([4, 6, 4, 2_080])
+  const replayed = await t.mutation(async (ctx) => {
+    const receipt = await ctx.runMutation(settleReservationRef, goodArgs)
+    const m = await ctx.meta.getTransactionMetrics()
+    return { receipt, queries: m.databaseQueries.used, docs: m.documentsRead.used, writes: m.documentsWritten.used }
+  })
+  expect(replayed.receipt).toMatchObject({ kind: 'replayed', status: 'settled_charged', settledMicroUsd: 4000 })
+  expect([replayed.queries, replayed.docs, replayed.writes]).toEqual([1, 1, 0])
+
+  // V2 reservations continue to support estimatedChargeMicroUsd and replay identically.
+  const tV2 = convexTest(schema, modules)
+  phaseGFlags.enabled = true
+  phaseGFlags.paid = true
+  const { scope } = await seedEntitledOwnerAndVoid(tV2, OWNER_A, { now })
+  const reserved = await tV2.mutation(reserveAndSealDispatchPermitRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, ...scope, provider: 'web_exa_lite', nowMs: now,
+    idempotencyKeyHash: hexHash('v2-est'), requestFingerprint: hexHash('v2-est'), queryFingerprint: keyedFingerprint('v2-est'),
+  })
+  if (reserved.kind !== 'admitted') throw new Error('Expected admitted v2 reservation')
+  expect(await tV2.mutation(markPermitDispatchedRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, reservationId: reserved.reservationId,
+    permitToken: reserved.permitToken, expectedRevision: reserved.revision, nowMs: now + 1,
+  })).toMatchObject({ kind: 'dispatched' })
+  const v2SettleArgs = {
+    tokenIdentifier: OWNER_A.tokenIdentifier, reservationId: reserved.reservationId, permitToken: reserved.permitToken,
+    settlementIdempotencyKey: 'v2-est-settle', outcome: 'charged' as const,
+    actualChargeMicroUsd: 4000, estimatedChargeMicroUsd: 3200, resultCount: 1, nowMs: now + 2,
+  }
+  expect(await tV2.mutation(settleReservationRef, v2SettleArgs)).toMatchObject({ kind: 'settled', settledMicroUsd: 4000 })
+  expect(await tV2.mutation(settleReservationRef, v2SettleArgs)).toMatchObject({ kind: 'replayed', settledMicroUsd: 4000 })
+})

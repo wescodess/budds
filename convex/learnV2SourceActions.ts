@@ -22,7 +22,10 @@ type FetchSourceArgs = {
 export async function orchestrateSourceFetch(
   ctx: Pick<ActionCtx, 'auth' | 'runMutation'>,
   args: FetchSourceArgs,
-  fetcher: (url: string) => Promise<SafeFetchResult> = safeFetchSource,
+  fetcher: (url: string, options?: {
+    onSourceUrl?: (url: string) => void
+    onRobotsDenied?: (url: string) => void
+  }) => Promise<SafeFetchResult> = safeFetchSource,
 ): Promise<Record<string, unknown>> {
     const identity = await ctx.auth.getUserIdentity()
     if (!identity) throw new Error('Learn V2 access denied')
@@ -40,10 +43,17 @@ export async function orchestrateSourceFetch(
     const leaseId = admission.leaseId as never
     const leaseToken = String(admission.leaseToken)
     let leaseSettled = false
+    const observedUrls = new Set<string>([String(admission.url)])
+    const observeUrl = (url: string) => { observedUrls.add(url) }
     try {
       const beforeFetch = await authorizeHelp()
       if (beforeFetch.status === 'denied') return { ok: false, ...beforeFetch }
-      const fetched = await fetcher(String(admission.url))
+      const fetched = await fetcher(String(admission.url), {
+        onSourceUrl: observeUrl,
+        onRobotsDenied: observeUrl,
+      })
+      for (const url of fetched.observedUrls ?? []) observeUrl(url)
+      observeUrl(fetched.finalUrl)
       const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
         tokenIdentifier: identity.tokenIdentifier,
         ...args,
@@ -53,7 +63,10 @@ export async function orchestrateSourceFetch(
         result: {
           kind: 'success',
           finalUrl: fetched.finalUrl,
+          observedUrls: [...observedUrls],
           publicLocator: fetched.publicLocator,
+          ...(fetched.license ? { license: fetched.license } : {}),
+          ...(fetched.licenseUrl ? { licenseUrl: fetched.licenseUrl } : {}),
           contentHash: fetched.contentHash,
           contentType: fetched.contentType,
           wireBytes: fetched.wireBytes,
@@ -71,6 +84,7 @@ export async function orchestrateSourceFetch(
     }
     catch (error) {
       if (error instanceof SafeFetchError && !error.retryable) {
+        for (const url of error.observedUrls ?? []) observeUrl(url)
         const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
           tokenIdentifier: identity.tokenIdentifier,
           ...args,
@@ -80,6 +94,7 @@ export async function orchestrateSourceFetch(
           result: {
             kind: 'failure',
             reason: error.code,
+            observedUrls: [...observedUrls],
             fetchPolicyVersion: LEARN_V2_FETCH_POLICY_VERSION,
           },
         })
@@ -114,7 +129,7 @@ export const fetchSource = action({
     expectedRevision: v.number(),
     idempotencyKey: v.string(),
   },
-  handler: (ctx, args) => orchestrateSourceFetch(ctx, args, async (url) => deterministicLearnV2Source(url) ?? await safeFetchSource(url)),
+  handler: (ctx, args) => orchestrateSourceFetch(ctx, args, async (url, options) => deterministicLearnV2Source(url) ?? await safeFetchSource(url, options)),
 })
 
 /** Public, bounded URL-admission continuation. A URL is never reviewable
@@ -127,7 +142,7 @@ export const fetchAndPrepareSourceForReview = action({
     idempotencyKey: v.string(),
   },
   handler: async (ctx, args): Promise<Record<string, unknown>> => {
-    const fetched = await orchestrateSourceFetch(ctx, args, async (url) => deterministicLearnV2Source(url) ?? await safeFetchSource(url))
+    const fetched = await orchestrateSourceFetch(ctx, args, async (url, options) => deterministicLearnV2Source(url) ?? await safeFetchSource(url, options))
     if (fetched.ok === false || fetched.status !== 'fetched') return fetched
     const identity = await ctx.auth.getUserIdentity()
     if (!identity) throw new Error('Learn V2 access denied')

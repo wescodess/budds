@@ -2,7 +2,10 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 import { LEARN_V2_BLUEPRINT_LIMITS } from '../../shared/learn-v2-blueprint'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../../shared/learn-phase-e-capabilities'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 import { inheritConceptMappingsForClonedObjectiveInTx } from './learnConceptLineage'
+import { hasPublicEvidence, isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
+import { sanitizePublicSourceLocator } from './learnV2SourceSanitization'
 
 function stored<T extends { _id: unknown, _creationTime: unknown }>(row: T) {
   const { _id: _id, _creationTime: _creationTime, ...value } = row
@@ -64,15 +67,43 @@ export async function cloneBlueprintChildren(
   if (sourceLinkCount > LEARN_V2_BLUEPRINT_LIMITS.maximumObjectiveSourceLinks) throw new Error('Blueprint objective source set exceeds its bounded contract')
 
   const sourceIds = new Map<string, Id<'learnSourceSnapshots'>>()
+  const withdrawnCloneIds = new Set<string>()
   const clonedExcerptsBySnapshotId = new Map<string, Id<'learnSourceExcerpts'>[]>()
   for (const sourceSnapshot of sourceRows.values()) {
     const { folderManifestId: _folderManifestId, ...sourceValue } = stored(sourceSnapshot)
     const { hasPhaseEDependencies: _hasPhaseEDependencies, ...cleanSourceValue } = sourceValue
+    const cloneNow = options?.now ?? Date.now()
+    const isWithdrawn = sourceSnapshot.evidencePurgedAt !== undefined
+      || sourceSnapshot.rightsStatus === 'prohibited'
+      || (sourceSnapshot.effectiveStatus ?? sourceSnapshot.status) === 'unavailable'
+      || ((sourceSnapshot.publicAccess !== undefined || hasPublicEvidence(sourceSnapshot) || HAS_PHASE_G_CAPABILITIES)
+        && await isPublicEvidenceWithdrawn(ctx, sourceSnapshot))
+    if (isWithdrawn) {
+      const cloneId = await ctx.db.insert('learnSourceSnapshots', {
+        ...(conceptIdentityEnabled ? cleanSourceValue : sourceValue),
+        blueprintRevisionId: targetId,
+        status: ['user_accepted', 'rejected'].includes(sourceSnapshot.status) ? sourceSnapshot.status : 'unavailable',
+        effectiveStatus: 'unavailable',
+        rightsStatus: 'prohibited',
+        unavailableReason: sourceSnapshot.unavailableReason ?? 'policy_denied',
+        privateLocator: undefined,
+        publicLocator: sanitizePublicSourceLocator(sourceSnapshot.publicLocator),
+        objectKey: undefined,
+        folderId: undefined,
+        filename: undefined,
+        evidencePurgedAt: sourceSnapshot.evidencePurgedAt ?? cloneNow,
+        createdAt: cloneNow,
+        updatedAt: cloneNow,
+      })
+      sourceIds.set(String(sourceSnapshot._id), cloneId)
+      withdrawnCloneIds.add(String(cloneId))
+      continue
+    }
     const cloneId = await ctx.db.insert('learnSourceSnapshots', {
       ...(conceptIdentityEnabled ? cleanSourceValue : sourceValue),
       blueprintRevisionId: targetId,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
+      createdAt: cloneNow,
+      updatedAt: cloneNow,
     })
     sourceIds.set(String(sourceSnapshot._id), cloneId)
     const excerpts = await ctx.db.query('learnSourceExcerpts')
@@ -135,7 +166,7 @@ export async function cloneBlueprintChildren(
       const sourceSnapshotId = sourceIds.get(String(link.sourceSnapshotId))
       if (!sourceSnapshotId) throw new Error('Blueprint objective source scope mismatch')
       await ctx.db.insert('learnObjectiveSources', { userId, objectiveId, sourceSnapshotId, coverage: link.coverage })
-      if (conceptIdentityEnabled && link.coverage !== 'gap') {
+      if (conceptIdentityEnabled && link.coverage !== 'gap' && !withdrawnCloneIds.has(String(sourceSnapshotId))) {
         clonedSupportingSnapshotIds.push(sourceSnapshotId)
         for (const excerptId of clonedExcerptsBySnapshotId.get(String(sourceSnapshotId)) ?? []) {
           clonedSupportingExcerptIds.push(excerptId)

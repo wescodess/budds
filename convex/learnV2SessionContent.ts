@@ -179,6 +179,7 @@ import {
 } from "./lib/learnV2PhaseDCanvasProjection";
 import type { LearnTodayTeachingProjection } from "../shared/learn-v2-teaching-api";
 import { LEARN_MEASUREMENT_CAPABILITIES } from "../shared/learn-v2-measurement-storage-manifest";
+import { HAS_PHASE_G_CAPABILITIES } from "../shared/learn-phase-g-capabilities";
 import { isFrozenTodayCanvasAssignment, todayCanvasChecksEnabled } from "../shared/learn-v2-today-check";
 import { closeUnplayableTodayChecks, canEnrollTodayMeasurementColdCheck, prepareTodayLesson, resolveTodayAssessment, resolveTodayLesson, todayAssessmentSummary, type TodayAssessment, type TodayLesson } from './learnV2Today';
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner } from './lib/learnV2AssessmentDelivery';
@@ -1348,8 +1349,13 @@ async function loadPhaseDGenerationContextForOwner(
     };
   }
 
-  const publicEvidenceIds = new Set([...assembled.primarySources, ...assembled.retrievalSources]
-    .filter(source => !source.folderEvidence).map(source => source.snapshot._id));
+  const publicEvidenceIds = new Set(
+    HAS_PHASE_G_CAPABILITIES
+      ? [...assembled.primarySources, ...assembled.retrievalSources]
+          .filter(source => !source.folderEvidence)
+          .map(source => source.snapshot._id)
+      : [],
+  );
   let remediation: LearnV2RemediationVerificationContext | null = null;
   let exposedCaseAliases: string[] | undefined;
   if (snapshot.purpose === "remediation") {
@@ -3619,7 +3625,8 @@ export async function getSessionContentGenerationInputInTx(
         )
         .first();
       if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== learningVoid._id
-        || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt || await isPublicEvidenceWithdrawn(ctx, source))
+        || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt
+        || ((HAS_PHASE_G_CAPABILITIES || source.publicAccess !== undefined) && await isPublicEvidenceWithdrawn(ctx, source)))
         throw new LearnSessionContentInputError("evidence_unavailable");
       const base = {
         alias: `source-${String(sources.length + 1).padStart(3, "0")}`,
@@ -3756,7 +3763,8 @@ export const getSessionContentGenerationInput = internalQuery({
         )
         .first();
       if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== learningVoid._id
-        || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt || await isPublicEvidenceWithdrawn(ctx, source))
+        || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt
+        || ((HAS_PHASE_G_CAPABILITIES || source.publicAccess !== undefined) && await isPublicEvidenceWithdrawn(ctx, source)))
         throw new LearnSessionContentInputError("evidence_unavailable");
       const base = {
         alias: `source-${String(sources.length + 1).padStart(3, "0")}`,
@@ -5402,7 +5410,7 @@ async function commitPhaseDV2SessionContentAtomically(
     objectiveId: input.session.primaryObjectiveId,
     revision: 1,
     status: "published",
-    publicEvidenceIds: initialCtx.publicEvidenceIds,
+    ...(initialCtx.publicEvidenceIds.length ? { publicEvidenceIds: initialCtx.publicEvidenceIds } : {}),
     contentVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
     proseCoverageVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
     richContentVersion: LEARN_RICH_CONTENT_VERSION,
@@ -5709,11 +5717,12 @@ export async function commitTreatmentSessionContentCandidateInTx(
     const storedEvidence = excerpt?.rightsStatus === "permitted" && !!excerpt.excerpt?.trim() && source.rightsStatus === "permitted";
     const folderLocator = !!excerpt && identity?.userId === args.tokenIdentifier && identity.learningVoidId === job.learningVoidId
       && identity.origin === "folder_document" && !!identity.folderDocumentId && typeof source.contentHash === "string" && typeof source.sourceRevision === "string";
-    if (!excerpt || (!storedEvidence && !folderLocator) || await isPublicEvidenceWithdrawn(ctx, source, identity)) {
+    if (!excerpt || (!storedEvidence && !folderLocator)
+      || ((HAS_PHASE_G_CAPABILITIES || source.publicAccess !== undefined) && await isPublicEvidenceWithdrawn(ctx, source, identity))) {
       await blockGuarded(ctx, job, "evidence_unavailable", guard);
       return { status: "blocked" as const };
     }
-    if (hasPublicEvidence(source, identity)) publicEvidenceIds.push(source._id);
+    if (HAS_PHASE_G_CAPABILITIES && hasPublicEvidence(source, identity)) publicEvidenceIds.push(source._id);
     sourceToExcerpt.set(String(source._id), excerpt._id);
     scoringExcerpts.set(String(source._id), excerpt.excerpt ?? '');
     sourceEvidence.set(String(source._id), {
@@ -6049,11 +6058,12 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       const storedEvidence = excerpt?.rightsStatus === "permitted" && !!excerpt.excerpt?.trim() && source.rightsStatus === "permitted";
       const folderLocator = !!excerpt && identity?.userId === args.tokenIdentifier && identity.learningVoidId === job.learningVoidId
         && identity.origin === "folder_document" && !!identity.folderDocumentId && typeof source.contentHash === "string" && typeof source.sourceRevision === "string";
-      if (!excerpt || (!storedEvidence && !folderLocator) || await isPublicEvidenceWithdrawn(ctx, source, identity)) {
+      if (!excerpt || (!storedEvidence && !folderLocator)
+        || ((HAS_PHASE_G_CAPABILITIES || source.publicAccess !== undefined) && await isPublicEvidenceWithdrawn(ctx, source, identity))) {
         await block(ctx, job, "evidence_unavailable");
         return { status: "blocked" as const };
       }
-      if (hasPublicEvidence(source, identity)) publicEvidenceIds.push(source._id);
+      if (HAS_PHASE_G_CAPABILITIES && hasPublicEvidence(source, identity)) publicEvidenceIds.push(source._id);
       sourceToExcerpt.set(String(source._id), excerpt._id);
       scoringExcerpts.set(String(source._id), excerpt.excerpt ?? '');
       sourceEvidence.set(String(source._id), {

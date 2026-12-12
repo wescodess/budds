@@ -519,10 +519,38 @@ it('reports the actual robots-denied redirect target for Phase G suppression wit
     response(302, { location: 'https://publisher.example.com/restricted' }),
     response(200, { 'content-type': 'text/plain' }, Buffer.from('User-agent: *\nDisallow: /restricted')),
   )
-  await expect(safeFetchSource('https://example.com/article', { transport, onRobotsDenied, onSourceUrl })).rejects.toMatchObject({ code: 'robots_denied' })
+  await expect(safeFetchSource('https://example.com/article', { transport, onRobotsDenied, onSourceUrl })).rejects.toMatchObject({
+    code: 'robots_denied',
+    observedUrls: [
+      'https://example.com/article',
+      'https://example.com/intermediate',
+      'https://publisher.example.com/restricted',
+    ],
+  })
   expect(onRobotsDenied).toHaveBeenCalledWith('https://publisher.example.com/restricted')
   expect(transport).toHaveBeenCalledTimes(5)
   expect(onSourceUrl.mock.calls.flat()).toEqual([
     'https://example.com/article', 'https://example.com/intermediate', 'https://publisher.example.com/restricted',
+  ])
+})
+
+it('records every redirect hop in SafeFetchResult.observedUrls on success', async () => {
+  const transport = vi.fn<PinnedTransport>()
+  transport.mockResolvedValueOnce(response(404))
+  transport.mockResolvedValueOnce(response(302, { location: 'https://cdn.example.com/hop-b' }))
+  transport.mockResolvedValueOnce(response(404))
+  transport.mockResolvedValueOnce(response(301, { location: 'https://publisher.example.com/final-c' }))
+  transport.mockResolvedValueOnce(response(404))
+  transport.mockResolvedValueOnce(response(200, {
+    'content-type': 'text/html; charset=utf-8',
+    link: '<https://creativecommons.org/publicdomain/zero/1.0/>; rel="license"',
+  }, Buffer.from('<html><head><title>Final</title></head><body><p>Verified public chapter.</p></body></html>')))
+
+  const fetched = await safeFetchSource('https://example.com/start-a', { transport })
+  expect(fetched.finalUrl).toBe('https://publisher.example.com/final-c')
+  expect(fetched.observedUrls).toEqual([
+    'https://example.com/start-a',
+    'https://cdn.example.com/hop-b',
+    'https://publisher.example.com/final-c',
   ])
 })

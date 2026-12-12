@@ -151,6 +151,9 @@ export async function canReadSourceEvidence(ctx: ReadCtx, source: Doc<'learnSour
 export async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: string, source: Doc<'learnSourceSnapshots'>) {
   if (source.userId !== userId) return false
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    if (source.publicAccess !== undefined && (source.rightsStatus === 'prohibited' || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable')) {
+      return false
+    }
     return source.rightsStatus !== 'permitted' || !hasPublicEvidence(source) || !await isPublicEvidenceWithdrawn(ctx, source)
   }
   if (source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable') return false
@@ -326,7 +329,7 @@ export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, u
         && content.revision === contextPins.contentRevision && content.inputDigest === contextPins.contentInputDigest
         && content.generatorVersion === contextPins.generatorVersion
         && (postSeal ? await postSealSessionRevisionMatches(ctx, row, session, submission, teachingGuard) : session.revision === contextPins.sessionRevision))
-      if (pinsMatch && content && blueprint) evidenceAvailable &&= await sessionPublicEvidenceAvailable(ctx, content, blueprint)
+      if (pinsMatch && content && blueprint) evidenceAvailable &&= await sessionPublicEvidenceAvailable(ctx, content, blueprint, true)
       if (contextPins.canvas) {
         const canvas = contextPins.canvas
         const [thread, activity] = await Promise.all([ctx.db.get(canvas.threadId), ctx.db.get(canvas.activityId)])

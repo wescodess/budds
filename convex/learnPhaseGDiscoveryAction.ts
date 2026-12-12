@@ -856,6 +856,7 @@ export async function orchestratePhaseGDiscovery(
         attribution: fetched.license ? `${publisher} (${fetched.license})` : publisher,
         license: fetched.license, licenseUrl: fetched.licenseUrl,
         rightsProvenance: fetched.rights.provenance,
+        rightsPolicyVersion: fetched.rights.policyVersion,
         contentHash: fetched.contentHash, contentType: fetched.contentType, verifiedExcerpt: fetched.excerpt,
         citationUrls, nowMs: resolveNow(),
       })

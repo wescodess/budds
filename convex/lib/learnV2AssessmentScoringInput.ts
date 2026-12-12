@@ -67,7 +67,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       const session = await getLearnSession(ctx, pins.studySessionId)
       if (!content || content.userId !== userId || content.revision !== pins.contentRevision || content.status !== 'published'
         || session?.userId !== userId || mode !== 'publication' && session.startedSessionContentId !== content._id) throw new LearnScoringInputError('Learn scoring pins mismatch')
-      if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint)) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint, true)) throw new LearnScoringInputError('Learn scoring evidence unavailable')
       rubricSnapshot = content.assessmentRubricSnapshot ?? null
       rubric = JSON.parse(rubricSnapshot ?? 'null')
       if (!rubric || opportunity.assessmentPins.kind !== 'session_application' || await privacyDigest(rubric) !== opportunity.assessmentPins.rubricDigest) throw new LearnScoringInputError('Learn scoring rubric unavailable')

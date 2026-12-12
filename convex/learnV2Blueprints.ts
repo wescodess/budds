@@ -412,7 +412,8 @@ async function reviewedSources(
     for (const source of [...currentRows, ...legacyRows]) {
       if (selected.size >= LEARN_V2_BLUEPRINT_LIMITS.maximumAcceptedSources) break
       if (source.userId !== userId || source.learningVoidId !== blueprint.learningVoidId
-        || source.blueprintRevisionId !== blueprint._id || source.status === 'rejected') continue
+        || source.blueprintRevisionId !== blueprint._id || source.status === 'rejected'
+        || (source.rightsStatus === 'prohibited' && source.unavailableReason === 'policy_denied')) continue
       const identity = await ctx.db.get(source.sourceIdentityId)
       if (!identity || identity.userId !== userId || identity.learningVoidId !== blueprint.learningVoidId) continue
       if (sourcePolicyAllowsOrigin(intent, identity.origin)) selected.set(String(source._id), source)

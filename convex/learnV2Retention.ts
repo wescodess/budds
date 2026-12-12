@@ -827,7 +827,13 @@ async function purgeExcerpt(
   }
   if (supports.length === BATCH_SIZE) return true
   const locator = sanitizePublicSourceLocator(excerpt.locator) ?? 'source-unavailable'
-  await ctx.db.patch(excerpt._id, { locator, excerpt: undefined, privateLocator: undefined, evidencePurgedAt: Date.now() })
+  await ctx.db.patch(excerpt._id, {
+    locator,
+    excerpt: undefined,
+    privateLocator: undefined,
+    ...(reason === 'policy_denied' ? { rightsStatus: 'prohibited' as const } : {}),
+    evidencePurgedAt: Date.now(),
+  })
   return false
 }
 
@@ -838,6 +844,7 @@ export const purgeSourceEvidence = internalMutation({
   args: {
     userId: v.string(),
     sourceIdentityId: v.id('learnSourceIdentities'),
+    sourceSnapshotId: v.optional(v.id('learnSourceSnapshots')),
     reason: v.optional(v.string()),
     ...reportRevokedAtArg,
   },
@@ -848,15 +855,27 @@ export const purgeSourceEvidence = internalMutation({
     const retiring = ownedIdentity ? !!marker?.retirement
       : await isRetiringPilotTarget(ctx, input.userId, { table: 'learnSourceIdentities', id: input.sourceIdentityId })
     if (retiring) return { pending: false }
-    const entries = await ctx.db.query('learnFolderSourceManifestEntries')
-      .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
-        .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
-      .take(BATCH_SIZE)
-    const snapshots = entries.length ? [] : await ctx.db.query('learnSourceSnapshots')
-      .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
-        .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
-      .take(BATCH_SIZE)
-    const hasOwnedEvidence = entries.length || snapshots.length || (identity?.userId === input.userId && identity.tombstonedAt === undefined)
+    const targetedSnapshot = input.sourceSnapshotId !== undefined
+    const entries = targetedSnapshot
+      ? []
+      : await ctx.db.query('learnFolderSourceManifestEntries')
+          .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
+            .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
+          .take(BATCH_SIZE)
+    const snapshots = targetedSnapshot
+      ? (() => ctx.db.get(input.sourceSnapshotId!).then(row => (
+          row && row.userId === input.userId && row.sourceIdentityId === input.sourceIdentityId && row.evidencePurgedAt === undefined
+            ? [row]
+            : []
+        )))()
+      : entries.length
+        ? Promise.resolve([])
+        : ctx.db.query('learnSourceSnapshots')
+            .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
+              .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
+            .take(BATCH_SIZE)
+    const resolvedSnapshots = await snapshots
+    const hasOwnedEvidence = entries.length || resolvedSnapshots.length || (!targetedSnapshot && identity?.userId === input.userId && identity.tombstonedAt === undefined)
     if (marker && hasOwnedEvidence) await revokePilotEvidence(ctx, marker)
     if (hasOwnedEvidence || input.reportRevokedAt !== undefined) {
       await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.sourceIdentityId], {
@@ -868,7 +887,9 @@ export const purgeSourceEvidence = internalMutation({
     // Snapshot ownership is the cleanup authority. A denormalized identity can
     // already be absent (or even point at a foreign row after damaged legacy
     // state); neither condition may strand this owner's protected descendants.
-    if (identity?.userId === args.userId) {
+    // Targeted snapshot-epoch purges must not tombstone the shared identity so
+    // newer verified regrant snapshots on the same URL remain intact.
+    if (!targetedSnapshot && identity?.userId === args.userId) {
       await ctx.db.patch(identity._id, {
         ...(identity.origin === 'user_url'
           ? { externalKey: await tombstonedSourceExternalKey(String(identity._id)) }
@@ -909,7 +930,7 @@ export const purgeSourceEvidence = internalMutation({
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
       return { pending: true }
     }
-    for (const snapshot of snapshots) {
+    for (const snapshot of resolvedSnapshots) {
       if (snapshot.hasLearnerBriefDependencies) {
         if (await invalidateLearnerBriefDependenciesBatch(ctx, args.userId, { kind: 'source_snapshot', id: snapshot._id }, 'source_dependency_purged')) {
           await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
@@ -993,6 +1014,7 @@ export const purgeSourceEvidence = internalMutation({
       await ctx.db.patch(snapshot._id, {
         status: ['user_accepted', 'rejected'].includes(snapshot.status) ? snapshot.status : 'unavailable',
         effectiveStatus: 'unavailable',
+        ...(reason === 'policy_denied' ? { rightsStatus: 'prohibited' as const } : {}),
         unavailableReason: snapshot.unavailableReason ?? reason,
         publicLocator,
         // markUnavailable already advanced and sealed the authoritative
@@ -1006,6 +1028,7 @@ export const purgeSourceEvidence = internalMutation({
         privateLocator: undefined,
         evidencePurgedAt: Date.now(),
       })
+      if (targetedSnapshot) return { pending: false }
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
       return { pending: true }
     }

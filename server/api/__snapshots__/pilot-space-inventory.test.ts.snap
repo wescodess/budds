@@ -482,7 +482,7 @@ learnPhaseGSearch
   expireUndispatchedReservationsCron [shared guard]
   getBudgetLedgerStatus [shared guard]: productMonthKey -> identifier or key
   getOwnerDiscoveryStatus [shared guard]
-  invalidateSharedPublicSourceRights [shared guard]
+  invalidateSharedPublicSourceRights [shared guard]: publisherReservationId -> phaseGSearchReservations
   markPermitDispatched [specific authority]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations
   prepareDiscoveryContext [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, objectiveId -> learnObjectives, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   reconcileAmbiguousHold [specific authority]: billedProductMonthKey -> identifier or key, billingEvidenceId -> identifier or key, productMonthKey -> identifier or key, providerAccountKey -> identifier or key, providerRequestId -> identifier or key, providerWindowKey -> identifier or key, reconciliationIdempotencyKey -> identifier or key, reservationId -> phaseGSearchReservations
@@ -814,7 +814,7 @@ learnV2Retention
   purgeLegacySourceCopies [specific authority]: sourceSnapshotId -> learnSourceSnapshots, userId -> identifier or key
   purgeResponseCopies [specific authority]: submissionId -> learnResponses, userId -> identifier or key
   purgeScopedActivityCopies [specific authority]: source.id -> documents, source.id -> folders, threadId -> learningThreads, userId -> identifier or key
-  purgeSourceEvidence [specific authority]: sourceIdentityId -> learnSourceIdentities, userId -> identifier or key
+  purgeSourceEvidence [specific authority]: sourceIdentityId -> learnSourceIdentities, sourceSnapshotId -> learnSourceSnapshots, userId -> identifier or key
 
 learnV2Search
   acquireDispatchLease [shared guard]: executionToken -> identifier or key, reservationId -> searchReservations
@@ -2095,6 +2095,7 @@ sessionContent [owner]
   briefSnapshotId -> learnLearnerBriefSnapshots
   objectiveId -> learnObjectives
   pilotSpaceId -> learningVoids
+  publicEvidenceIds -> learnSourceSnapshots
   studyPlanRevisionId -> studyPlanRevisions
   studySessionId -> studySessions
 sessionContentBlocks [owner]

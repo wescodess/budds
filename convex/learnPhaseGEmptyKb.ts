@@ -8,7 +8,7 @@ import {
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
-import { sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
+import { isRightsGrantWithdrawn, sourceContentKey, sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import {
   HAS_PHASE_G_CAPABILITIES,
@@ -892,6 +892,7 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
       sourceKey: v.optional(v.string()),
       canonicalUrl: v.optional(v.string()),
       rightsRevision: v.optional(v.number()),
+      grants: v.optional(v.array(v.object({ key: v.string(), revision: v.number() }))),
       title: v.string(),
       publicLocator: v.string(),
       attribution: v.string(),
@@ -963,6 +964,21 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
 
       const publicSourceId = await computeOpaquePublicSourceId(canonical, contentHash)
       if (candidate.rightsStatus !== 'permitted' || await isCanonicalSharedSourceWithdrawn(ctx, canonical, candidate.rightsRevision, contentHash)) continue
+      const rightsKey = await sourceRightsKey(canonical) ?? undefined
+      const contentKey = await sourceContentKey(contentHash)
+      const storedGrants = candidate.grants?.length
+        ? candidate.grants.slice(0, 6).map(({ key, revision }) => ({ key, revision }))
+        : undefined
+      if (storedGrants) {
+        let hopWithdrawn = false
+        for (const grant of storedGrants) {
+          if (await isRightsGrantWithdrawn(ctx, grant, contentKey)) {
+            hopWithdrawn = true
+            break
+          }
+        }
+        if (hopWithdrawn) continue
+      }
       const displayHost = new URL(canonical).hostname
       await ctx.db.insert('phaseGFolderlessSources', {
         storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
@@ -972,7 +988,9 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
         publicSourceId,
         canonicalUrl: canonical,
         rightsRevision: candidate.rightsRevision,
-        rightsKey: await sourceRightsKey(canonical) ?? undefined,
+        rightsKey,
+        ...(storedGrants ? { rightsGrants: storedGrants } : {}),
+        ...(storedGrants && storedGrants.length > 1 ? { hasRedirectHops: true as const } : {}),
         intentRevision: currentIntentRevision,
         tier: 'T1',
         originalTier: 'T1',

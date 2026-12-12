@@ -48,12 +48,14 @@ export type SafeFetchReason =
 export class SafeFetchError extends Error {
   readonly code: SafeFetchReason
   readonly retryable: boolean
+  readonly observedUrls?: string[]
 
-  constructor(code: SafeFetchReason, retryable = false) {
+  constructor(code: SafeFetchReason, retryable = false, observedUrls?: string[]) {
     super(code)
     this.name = 'SafeFetchError'
     this.code = code
     this.retryable = code === 'deadline_exceeded' || retryable
+    if (observedUrls?.length) this.observedUrls = observedUrls
   }
 }
 
@@ -745,6 +747,7 @@ function redirectStatus(status: number) {
 
 export type SafeFetchResult = {
   finalUrl: string
+  observedUrls?: string[]
   publicLocator: string
   title?: string
   license?: string
@@ -793,15 +796,21 @@ export async function safeFetchSource(value: string, options: {
   const transport = options.transport ?? createPinnedHttpsTransport({ now })
   let current = parseAndValidateSourceUrl(value)
   const acceptedMime = new Set(['text/html', 'text/plain', 'application/pdf'])
+  const observedUrls: string[] = []
+  const recordObservedUrl = (url: URL) => {
+    const normalized = canonicalSourceUrl(url.toString())
+    if (!observedUrls.includes(normalized)) observedUrls.push(normalized)
+  }
 
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
     assertDeadline(deadlineAt, now)
+    recordObservedUrl(current)
     options.onSourceUrl?.(current.href)
     const robots = await fetchRobots(current, transport, deadlineAt, now)
     assertDeadline(deadlineAt, now)
     if (!isRobotsAllowed(robots, current)) {
       options.onRobotsDenied?.(current.href)
-      throw new SafeFetchError('robots_denied')
+      throw new SafeFetchError('robots_denied', false, [...observedUrls])
     }
 
     const response = await transport(current, deadlineAt)
@@ -869,6 +878,7 @@ export async function safeFetchSource(value: string, options: {
       assertDeadline(deadlineAt, now)
       return {
         finalUrl: canonicalSourceUrl(current.toString()),
+        observedUrls: [...observedUrls],
         publicLocator: publicLocator(current.toString()),
         ...(verifiedTitle ? { title: verifiedTitle } : {}),
         ...(verifiedLicense ? { license: verifiedLicense.license, licenseUrl: verifiedLicense.licenseUrl } : {}),

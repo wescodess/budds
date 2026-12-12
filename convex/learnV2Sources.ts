@@ -1,4 +1,11 @@
-import { isPublicEvidenceWithdrawn, latestObservation, pinVerifiedPublicAccess } from './lib/learnPhaseGSourceAuthority'
+import {
+  commitVerifiedPublicAccess,
+  invalidateOwnerEvidenceForSweeps,
+  isPublicEvidenceWithdrawn,
+  latestObservation,
+  type RightsSweep,
+  withdrawObservedPublicAccess,
+} from './lib/learnPhaseGSourceAuthority'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { getLiveFolder } from './lib/folderAncestry'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
@@ -724,7 +731,10 @@ const fetchResult = v.union(
   v.object({
     kind: v.literal('success'),
     finalUrl: v.string(),
+    observedUrls: v.optional(v.array(v.string())),
     publicLocator: v.string(),
+    license: v.optional(v.string()),
+    licenseUrl: v.optional(v.string()),
     contentHash: v.string(),
     contentType: v.union(v.literal('text/html'), v.literal('text/plain'), v.literal('application/pdf')),
     wireBytes: v.number(),
@@ -739,6 +749,7 @@ const fetchResult = v.union(
   v.object({
     kind: v.literal('failure'),
     reason: safeFetchFailureReason,
+    observedUrls: v.optional(v.array(v.string())),
     fetchPolicyVersion,
   }),
 )
@@ -777,6 +788,24 @@ export const commitFetchResult = internalMutation({
     const identity = await ctx.db.get(source.sourceIdentityId)
     if (!identity || identity.userId !== userId || identity.tombstonedAt || !identity.canonicalUrl) throw new Error('Source identity unavailable')
     const now = Date.now()
+    const applySweeps = async (sweeps: readonly RightsSweep[]) => {
+      const pending = new Map<string, RightsSweep>()
+      for (const sweep of sweeps.slice(0, 8)) {
+        const row = await ctx.db.get(sweep.id)
+        if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
+      }
+      if (!pending.size) return
+      const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now)
+      for (const { id } of pending.values()) {
+        await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
+      }
+      if (drained.hasMore) {
+        await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+          sweeps: [...pending.values()],
+          ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
+        })
+      }
+    }
     let response: Record<string, unknown>
     if (args.result.kind === 'success') {
       requireSourceTransition(source.status, 'fetched')
@@ -797,9 +826,39 @@ export const commitFetchResult = internalMutation({
       }
       const nextRevision = incrementRecordRevision(source.recordRevision)
       const retainPrivateLocator = args.result.rightsStatus === 'permitted'
-      const publicAccess = retainPrivateLocator
-        ? await pinVerifiedPublicAccess(ctx, identity.canonicalUrl, finalUrl, args.result.contentHash, lease.observationVersion)
-        : undefined
+      let publicAccess:
+        | {
+            submitted: { key: string, revision: number }
+            fetched: { key: string, revision: number }
+            hops: Array<{ key: string, revision: number }>
+          }
+        | undefined
+      if (retainPrivateLocator) {
+        const committedAccess = await commitVerifiedPublicAccess(ctx, {
+          submitted: identity.canonicalUrl,
+          fetched: finalUrl,
+          observedUrls: args.result.observedUrls,
+          hash: args.result.contentHash,
+          observation: lease.observationVersion,
+          rightsProvenance: args.result.rightsProvenance as 'link_license' | 'html_license',
+          license: args.result.license,
+          licenseUrl: args.result.licenseUrl,
+          rightsPolicyVersion: args.result.rightsPolicyVersion,
+          now,
+        })
+        publicAccess = committedAccess.publicAccess
+        if (committedAccess.corrections.length) {
+          await applySweeps(committedAccess.corrections)
+        }
+      }
+      else {
+        const { sweeps } = await withdrawObservedPublicAccess(ctx, {
+          urls: [identity.canonicalUrl, finalUrl, ...(args.result.observedUrls ?? [])],
+          reason: args.result.rightsStatus === 'prohibited' ? 'noarchive' : 'rights_unknown',
+          now,
+        })
+        if (sweeps.length) await applySweeps(sweeps)
+      }
       await ctx.db.patch(source._id, {
         status: 'fetched',
         effectiveStatus: 'fetched',
@@ -809,6 +868,13 @@ export const commitFetchResult = internalMutation({
         publicLocator: finalPublicLocator,
         privateLocator: retainPrivateLocator ? finalUrl : undefined,
         publicAccess,
+        ...(publicAccess
+          ? {
+              publicRightsKey: publicAccess.fetched.key,
+              publicRightsRevision: publicAccess.fetched.revision,
+              ...(publicAccess.hops.length > 1 ? { hasRedirectHops: true as const } : {}),
+            }
+          : {}),
         contentType: args.result.contentType,
         wireBytes: args.result.wireBytes,
         decodedBytes: args.result.decodedBytes,
@@ -842,6 +908,14 @@ export const commitFetchResult = internalMutation({
     }
     else {
       requireSourceTransition(source.status, 'unavailable')
+      if (args.result.reason === 'robots_denied') {
+        const { sweeps } = await withdrawObservedPublicAccess(ctx, {
+          urls: [identity.canonicalUrl, ...(args.result.observedUrls ?? [])],
+          reason: 'robots_denied',
+          now,
+        })
+        if (sweeps.length) await applySweeps(sweeps)
+      }
       const nextRevision = incrementRecordRevision(source.recordRevision)
       await ctx.db.patch(source._id, {
         status: 'unavailable',

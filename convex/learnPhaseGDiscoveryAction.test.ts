@@ -2843,3 +2843,161 @@ test.each(['expiry', 'eviction', 'hash', 'revision', 'bytes', 'valid'] as const)
   expect.soft(result.verifiedCoverageCount).toBe(count)
   expect((await reload()).workspace!.sources).toHaveLength(count)
 })
+
+test.each(['A', 'B', 'C'] as const)('registered A -> B -> C discovery withdraws cache, both learners, T0 promotion, and rollback export when hop %s is revoked', async (revokedHop) => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-phase-g-export-secret')
+  try {
+    const t = convexTest(schema, modules)
+    const hopA = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+    const hopB = 'https://redirect.example.org/hop-b/quantum'
+    const hopC = 'https://publisher.example.org/final-c/quantum'
+    const excerpt = 'Quantum harmonic oscillator energy levels and ladder operators.'
+
+    const learner1 = await folderlessActionFixture(t)
+    const makeOtherLearner = async (tokenIdentifier: string, name: string) => {
+      const owner = t.withIdentity({ tokenIdentifier, name })
+      await owner.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier, enabled: true })
+      const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Quantum harmonic oscillator', focus: 'Ladder operators', familiarity: 'Heard the terms',
+      })
+      if (!created.enabled) throw new Error('missing workspace')
+      const folderlessVoidId = created.voidId
+      return {
+        owner,
+        folderlessVoidId,
+        run: (expectedVoidRevision = 1) => owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+          teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId, expectedVoidRevision },
+          idempotencyKey: `registered-discovery-${name}`,
+        }),
+        reload: () => owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, { folderlessVoidId }),
+      }
+    }
+
+    phaseGFlags.sharedPublicSourceCache = true
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+        : { message: { items: [] } },
+    ))))
+    vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      options?.onSourceUrl?.(hopA)
+      options?.onSourceUrl?.(hopB)
+      options?.onSourceUrl?.(hopC)
+      return {
+        ...makeSafeFetchSuccess(hopC, 'permitted', excerpt),
+        observedUrls: [hopA, hopB, hopC],
+        contentHash: 'abc-redirect-hash-001',
+      }
+    })
+
+    const run1 = await learner1.run()
+    expect(run1.candidates).toHaveLength(1)
+    const ws1Before = (await learner1.reload()).workspace!
+    expect(ws1Before.sources).toHaveLength(1)
+    expect(ws1Before.sources[0]).toMatchObject({ verifiedExcerpt: excerpt })
+    expect(ws1Before.sources[0]?.rightsWithdrawn).toBeUndefined()
+
+    // Second entitled learner hits the shared public cache for C (Wikimedia returns empty).
+    const learner2 = await makeOtherLearner('https://auth.example.com|phase-g-owner-2', 'Owner-2')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ pages: [], message: { items: [] } }))))
+    const run2 = await learner2.run()
+    expect(run2.candidates).toHaveLength(1)
+    const ws2Before = (await learner2.reload()).workspace!
+    expect(ws2Before.sources).toHaveLength(1)
+    expect(ws2Before.sources[0]).toMatchObject({ verifiedExcerpt: excerpt })
+    expect(ws2Before.sources[0]?.rightsWithdrawn).toBeUndefined()
+
+    // Confirm both learners' stored folderless sources and the shared cache row persist all 3 hop grants.
+    const storedBefore = await t.run(async (ctx) => ({
+      shared: await ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', hopC)).unique(),
+      folderless: await ctx.db.query('phaseGFolderlessSources').collect(),
+    }))
+    expect(storedBefore.shared?.rightsGrants).toHaveLength(3)
+    expect(storedBefore.shared?.hasRedirectHops).toBe(true)
+    expect(storedBefore.folderless).toHaveLength(2)
+    expect(storedBefore.folderless.every(row => row.rightsGrants?.length === 3 && row.hasRedirectHops === true)).toBe(true)
+
+    const revokedUrl = revokedHop === 'A' ? hopA : revokedHop === 'B' ? hopB : hopC
+    const withdrawal = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [revokedUrl],
+      reason: 'rights_prohibited',
+    })
+    expect(withdrawal).toMatchObject({ kind: 'invalidated', invalidatedShared: 1 })
+    expect(withdrawal.invalidatedOwnerSources).toBe(2)
+
+    // Learner 3 must NOT receive C from the shared cache after A, B, or C is revoked.
+    const learner3 = await makeOtherLearner('https://auth.example.com|phase-g-owner-3', 'Owner-3')
+    const prep3 = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, {
+      tokenIdentifier: 'https://auth.example.com|phase-g-owner-3',
+      teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId: learner3.folderlessVoidId, expectedVoidRevision: 1 },
+    })
+    expect(prep3.sharedPublicCandidates).toEqual([])
+
+    // Both Learner 1 and Learner 2 must see immediate suppression and T0 promotion refusal.
+    const learnerRows = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())
+    for (const learner of [{ ...learner1, owner: t.withIdentity(OWNER) }, learner2]) {
+      const ws = (await learner.reload()).workspace!
+      expect(ws.sources[0]).toMatchObject({ rightsWithdrawn: true, verifiedExcerpt: '', tier: 'T1' })
+      const row = learnerRows.find(r => r.folderlessVoidId === learner.folderlessVoidId)!
+      await expect(learner.owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+        folderlessVoidId: learner.folderlessVoidId,
+        sourceId: row._id,
+        expectedSourceRevision: row.revision,
+      })).rejects.toThrow(/prohibited/u)
+    }
+
+    // Roll back all Phase G flags: personal export must still redact both learners.
+    phaseGFlags.enabled = false
+    phaseGFlags.sharedPublicSourceCache = false
+    for (const learner of [{ ...learner1, owner: t.withIdentity(OWNER) }, learner2]) {
+      let auth = await learner.owner.mutation(api.dataExport.authorizePersonalExport, {})
+      while (!auth.done) {
+        auth = await learner.owner.mutation(api.dataExport.authorizePersonalExport, {
+          authorizationId: auth.authorizationId, cursor: auth.cursor ?? undefined,
+        })
+      }
+      const exported = await learner.owner.query(api.dataExport.getUserDataPage, {
+        collection: 'phaseGFolderlessSources',
+        paginationOpts: { numItems: 8, cursor: null },
+        authorizationId: auth.authorizationId,
+      })
+      expect(exported.page[0]).toMatchObject({ rightsStatus: 'prohibited', hasEntailmentVerifiedT0Block: false })
+      expect(JSON.stringify(exported)).not.toContain(excerpt)
+    }
+
+    await t.finishAllScheduledFunctions(() => {})
+    const afterCleanup = await t.run(async (ctx) => ({
+      cacheRow: await ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', hopC)).unique(),
+      folderless: await ctx.db.query('phaseGFolderlessSources').collect(),
+    }))
+    expect(afterCleanup.cacheRow).toBeNull()
+    expect(afterCleanup.folderless.every(row => row.rightsStatus === 'prohibited' && row.verifiedExcerpt === '')).toBe(true)
+
+    // Same-byte regrant of the revoked hop must NEVER revive either learner's stale grant.
+    phaseGFlags.enabled = true
+    phaseGFlags.sharedPublicSourceCache = true
+    const regrant = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: revokedUrl,
+      publicLocator: revokedUrl,
+      title: 'Quantum harmonic oscillator',
+      attribution: 'Publisher',
+      license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license',
+      contentHash: 'abc-redirect-hash-001',
+      contentType: 'text/html',
+      verifiedExcerpt: excerpt,
+      expectedRightsRevision: 1,
+    })
+    expect(regrant).toMatchObject({ rightsRevision: 1 })
+    for (const learner of [learner1, learner2]) {
+      const ws = (await learner.reload()).workspace!
+      expect(ws.sources[0]).toMatchObject({ rightsWithdrawn: true, verifiedExcerpt: '', tier: 'T1' })
+    }
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
