@@ -2829,8 +2829,17 @@ export default defineSchema({
     attribution: v.string(),
     license: v.optional(v.string()),
     licenseUrl: v.optional(v.string()),
-    rightsStatus: v.literal('permitted'),
-    rightsProvenance: v.union(v.literal('link_license'), v.literal('html_license')),
+    rightsStatus: v.union(v.literal('permitted'), v.literal('prohibited')),
+    rightsProvenance: v.union(
+      v.literal('link_license'),
+      v.literal('html_license'),
+      v.literal('noarchive'),
+      v.literal('robots_denied'),
+      v.literal('rights_unknown'),
+    ),
+    rightsWithdrawnAt: v.optional(v.number()),
+    rightsRevision: v.optional(v.number()),
+    sweepPending: v.optional(v.boolean()),
     contentHash: v.string(),
     contentType: v.union(v.literal('text/html'), v.literal('text/plain'), v.literal('application/pdf')),
     verifiedExcerpt: v.string(),
@@ -2843,6 +2852,7 @@ export default defineSchema({
   })
     .index('by_canonicalUrl', ['canonicalUrl'])
     .index('by_expiresAt', ['expiresAt'])
+    .index('by_rightsStatus_and_expiresAt', ['rightsStatus', 'expiresAt'])
     .searchIndex('search_shared_public_sources', {
       searchField: 'searchText',
       filterFields: ['rightsStatus'],
@@ -2884,6 +2894,7 @@ export default defineSchema({
     sourceKey: v.string(),
     publicSourceId: v.optional(v.string()),
     canonicalUrl: v.optional(v.string()),
+    rightsRevision: v.optional(v.number()),
     intentRevision: v.optional(v.number()),
     tier: v.union(v.literal('T0'), v.literal('T1')),
     originalTier: v.union(v.literal('T0'), v.literal('T1')),
@@ -2913,7 +2924,8 @@ export default defineSchema({
     .index('by_userId_and_folderlessVoidId_and_publicSourceId', ['userId', 'folderlessVoidId', 'publicSourceId'])
     .index('by_userId_and_folderlessVoidId_and_canonicalUrl', ['userId', 'folderlessVoidId', 'canonicalUrl'])
     .index('by_userId_and_canonicalUrl', ['userId', 'canonicalUrl'])
-    .index('by_userId_and_canonicalUrl_and_rightsStatus', ['userId', 'canonicalUrl', 'rightsStatus']),
+    .index('by_userId_and_canonicalUrl_and_rightsStatus', ['userId', 'canonicalUrl', 'rightsStatus'])
+    .index('by_rightsStatus_and_canonicalUrl_and_publicLocator', ['rightsStatus', 'canonicalUrl', 'publicLocator']),
   phaseGSearchReservations: defineTable({
     storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
     userId: v.string(),

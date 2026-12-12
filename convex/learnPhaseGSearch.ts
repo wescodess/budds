@@ -47,6 +47,7 @@ import {
   ALLOWED_T2_TEACHING_USES,
   canonicalizeDiscoveryUrl,
   canonicalizeSharedPublicSourceUrl,
+  deriveCanonicalRightsUrl,
   extractObjectiveGapTerms,
   matchesObjectiveGapRelevance,
   PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
@@ -81,7 +82,6 @@ export const PHASE_G_CROSSREF_MAX_RPS = 3
 const EXPIRY_CLEANUP_BATCH = 32
 const MAX_EXPIRY_CRON_CONTINUATION_DEPTH = 10
 const RIGHTS_INVALIDATION_OWNER_BATCH = 64
-const MAX_RIGHTS_INVALIDATION_CONTINUATION_DEPTH = 10
 const PHASE_G_MAX_PROVIDER_WINDOW_MONTHS = 13
 const MAX_CARRYOVER_SCAN = 256
 const FAIR_USE_SCAN_CAP = 32
@@ -231,6 +231,63 @@ export const PHASE_G_PROVIDER_MAX_CHARGE_MICRO_USD: Readonly<Record<PhaseGProvid
 
 function isLedgerEnabled(): boolean {
   return HAS_PHASE_G_CAPABILITIES && LEARN_PHASE_G_CAPABILITIES.sharedReservationLedger
+}
+
+export function isProviderLaneEnabled(provider: PhaseGProvider): boolean {
+  if (!isLedgerEnabled() || !LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall) return false
+  switch (provider) {
+    case 'curated_oer_catalog':
+      return LEARN_PHASE_G_CAPABILITIES.curatedOerCatalog
+    case 'shared_public_source':
+      return LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache
+    case 'nominated_url':
+      return LEARN_PHASE_G_CAPABILITIES.nominatedUrlDiscovery
+    case 'citation_hop':
+      return LEARN_PHASE_G_CAPABILITIES.citationHopDiscovery
+    case 'open_database_wikimedia':
+      return LEARN_PHASE_G_CAPABILITIES.openDatabaseWikimedia
+    case 'open_database_crossref':
+      return LEARN_PHASE_G_CAPABILITIES.openDatabaseCrossref
+    case 'free_web_search':
+      return LEARN_PHASE_G_CAPABILITIES.freeWebSearch
+    case 'web_exa_lite':
+      return LEARN_PHASE_G_CAPABILITIES.paidOverflowExaLite
+    case 'publisher_safe_fetch':
+      return LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall
+  }
+}
+
+async function canonicalRights(ctx: QueryCtx | MutationCtx, rawUrl: string | undefined) {
+  const canonicalUrl = deriveCanonicalRightsUrl(rawUrl)
+  if (!canonicalUrl) return null
+  return await ctx.db.query('phaseGSharedPublicSources')
+    .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', canonicalUrl))
+    .unique()
+}
+
+export async function isCanonicalSharedSourceWithdrawn(
+  ctx: QueryCtx | MutationCtx,
+  rawUrl: string | undefined,
+  rightsRevision = 0,
+): Promise<boolean> {
+  const shared = await canonicalRights(ctx, rawUrl)
+  return shared?.rightsStatus === 'prohibited' || (shared?.rightsRevision ?? 0) !== rightsRevision
+}
+
+export async function isFolderlessSourceWithdrawn(ctx: QueryCtx | MutationCtx, source: Doc<'phaseGFolderlessSources'>) {
+  return source.rightsStatus !== 'permitted'
+    || await isCanonicalSharedSourceWithdrawn(ctx, source.canonicalUrl ?? source.publicLocator, source.rightsRevision)
+}
+
+function isV2PhaseGReservation(reservation: Doc<'phaseGSearchReservations'>): boolean {
+  return reservation.providerProfileId !== undefined
+    || reservation.providerProfileVersion !== undefined
+    || reservation.providerProfileRevision !== undefined
+    || reservation.providerCredentialRef !== undefined
+    || reservation.providerEndpointOrigin !== undefined
+    || reservation.teachingScopeKind !== undefined
+    || reservation.plausibleChargeMonthKeys !== undefined
+    || reservation.billingAttributionStatus !== undefined
 }
 
 function t2FallbackEnvelope(reason: string) {
@@ -1454,16 +1511,16 @@ function reservationSummary(row: Doc<'phaseGSearchReservations'>) {
     status: row.status,
     dispatchState: row.dispatchState,
     reconciliationRequired: row.reconciliationRequired,
-    billingAttributionStatus: row.billingAttributionStatus,
-    rolloverCarryoverMicroUsd: row.rolloverCarryoverMicroUsd,
-    plausibleChargeMonthKeys: row.plausibleChargeMonthKeys,
+    ...(row.billingAttributionStatus !== undefined ? { billingAttributionStatus: row.billingAttributionStatus } : {}),
+    ...(row.rolloverCarryoverMicroUsd !== undefined ? { rolloverCarryoverMicroUsd: row.rolloverCarryoverMicroUsd } : {}),
+    ...(row.plausibleChargeMonthKeys !== undefined ? { plausibleChargeMonthKeys: row.plausibleChargeMonthKeys } : {}),
     productMonthKey: row.productMonthKey,
     providerWindowKey: row.providerWindowKey,
     providerAccountKey: row.providerAccountKey,
-    providerProfileVersion: row.providerProfileVersion,
-    providerProfileRevision: row.providerProfileRevision,
-    providerCredentialRef: row.providerCredentialRef,
-    providerEndpointOrigin: row.providerEndpointOrigin,
+    ...(row.providerProfileVersion !== undefined ? { providerProfileVersion: row.providerProfileVersion } : {}),
+    ...(row.providerProfileRevision !== undefined ? { providerProfileRevision: row.providerProfileRevision } : {}),
+    ...(row.providerCredentialRef !== undefined ? { providerCredentialRef: row.providerCredentialRef } : {}),
+    ...(row.providerEndpointOrigin !== undefined ? { providerEndpointOrigin: row.providerEndpointOrigin } : {}),
     maxChargeMicroUsd: row.maxChargeMicroUsd,
     heldMicroUsd: row.heldMicroUsd,
     settledMicroUsd: row.settledMicroUsd,
@@ -1538,7 +1595,9 @@ async function releaseUndispatchedHold(
     revision: providerWindow.revision + 1,
     updatedAt: now,
   })
-  await releaseAccountDispatchLease(ctx, reservation, now)
+  if (isV2PhaseGReservation(reservation)) {
+    await releaseAccountDispatchLease(ctx, reservation, now)
+  }
 }
 
 /**
@@ -1681,6 +1740,10 @@ async function verifyAcceptedSnapshotPins(
       || sourceIdentity.learningVoidId !== learningVoidId
       || sourceIdentity.tombstonedAt !== undefined
     ) {
+      return false
+    }
+    if (sourceIdentity.origin !== 'folder_document'
+      && await isCanonicalSharedSourceWithdrawn(ctx, sourceIdentity.canonicalUrl ?? snapshot.publicLocator ?? sourceIdentity.publicLocator)) {
       return false
     }
     if (sourceIdentity.origin === 'folder_document') {
@@ -1970,10 +2033,11 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     verifiedExcerpt: v.string(),
     doi: v.optional(v.string()),
     citationUrls: v.optional(v.array(v.string())),
+    expectedRightsRevision: v.optional(v.number()),
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
-    if (!HAS_PHASE_G_CAPABILITIES || !LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache) {
+    if (!HAS_PHASE_G_CAPABILITIES) {
       return { kind: 'disabled' as const }
     }
     // M4: Strictly reject capability-bearing query/fragment URLs in the shared cache.
@@ -1985,6 +2049,24 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       return { kind: 'rejected' as const }
     }
     const now = resolveNowMs(args.nowMs)
+    const existing = await ctx.db
+      .query('phaseGSharedPublicSources')
+      .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', canonicalUrl))
+      .unique()
+
+    // A fetch can reinstate rights only if it began after the last withdrawal.
+    // Old responses, including those arriving after a subsequent reinstatement,
+    // must never replace the new cache entry or authorize delivery.
+    const rightsRevision = existing?.rightsRevision ?? 0
+    if (existing && (existing.sweepPending || (args.expectedRightsRevision ?? 0) !== rightsRevision)) {
+      return { kind: 'withdrawn' as const, sourceId: existing._id }
+    }
+    if (!LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache) {
+      if (existing?.rightsStatus !== 'prohibited') return { kind: 'disabled' as const }
+      // Keep the revision barrier, without caching any publisher material.
+      await ctx.db.patch(existing._id, { rightsStatus: 'permitted', rightsProvenance: args.rightsProvenance })
+      return { kind: 'updated' as const, sourceId: existing._id }
+    }
     const topicTokens = extractObjectiveGapTerms([title, verifiedExcerpt]).slice(0, 32)
     const searchText = [title, ...topicTokens].join(' ').slice(0, 1_500)
     const sanitizedCitations = (args.citationUrls ?? [])
@@ -1992,10 +2074,6 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       .filter((url): url is string => url !== null)
       .slice(0, 8)
     const sanitizedLicenseUrl = args.licenseUrl ? canonicalizeSharedPublicSourceUrl(args.licenseUrl) : null
-    const existing = await ctx.db
-      .query('phaseGSharedPublicSources')
-      .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', canonicalUrl))
-      .unique()
 
     const doc = {
       storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
@@ -2008,6 +2086,8 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       ...(sanitizedLicenseUrl ? { licenseUrl: sanitizedLicenseUrl } : {}),
       rightsStatus: 'permitted' as const,
       rightsProvenance: args.rightsProvenance,
+      rightsRevision,
+      ...(existing?.rightsWithdrawnAt !== undefined ? { rightsWithdrawnAt: existing.rightsWithdrawnAt } : {}),
       contentHash: args.contentHash.trim().slice(0, 128),
       contentType: args.contentType,
       verifiedExcerpt,
@@ -2043,164 +2123,165 @@ type InvalidateSharedPublicSourceRightsResult =
   }
 
 /**
- * A5: Immediately invalidates cached shared public source rows AND owner
- * folderless source excerpts when a live fetch observes `rightsStatus: 'prohibited'`.
- * Short-circuits with ZERO DB reads/writes/scheduler calls when Phase G is disabled.
+ * A5 / #845: Records a canonical rights-withdrawal tombstone on
+ * `phaseGSharedPublicSources` AND sweeps ALL affected learners'
+ * `phaseGFolderlessSources` excerpts (active Void first, then bounded cross-learner
+ * paginated sweep + continuation) when a live fetch observes `prohibited`,
+ * `robots_denied`, or `rights.status === 'unknown'`.
+ * Disabled ordinary calls do no work. Already-dispatched observations and
+ * scheduled cleanup must finish through rollback for personal export safety.
  */
 export const invalidateSharedPublicSourceRights = internalMutation({
   args: {
     urls: v.array(v.string()),
+    publisherReservationId: v.optional(v.id('phaseGSearchReservations')),
     tokenIdentifier: v.optional(v.string()),
     folderlessVoidId: v.optional(v.id('phaseGFolderlessVoids')),
+    reason: v.optional(v.union(
+      v.literal('rights_prohibited'),
+      v.literal('robots_denied'),
+      v.literal('rights_unknown'),
+    )),
     continuationDepth: v.optional(v.number()),
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args): Promise<InvalidateSharedPublicSourceRightsResult> => {
-    if (!HAS_PHASE_G_CAPABILITIES) {
-      return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
+    if (!HAS_PHASE_G_CAPABILITIES && !args.continuationDepth) {
+      const dispatch = args.publisherReservationId ? await ctx.db.get(args.publisherReservationId) : null
+      if (dispatch?.provider !== 'publisher_safe_fetch' || dispatch.dispatchState !== 'dispatched'
+        || dispatch.userId !== args.tokenIdentifier) {
+        return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
+      }
     }
     const now = resolveNowMs(args.nowMs)
-    const depth = typeof args.continuationDepth === 'number'
-      && Number.isSafeInteger(args.continuationDepth)
-      && args.continuationDepth >= 0
-      ? args.continuationDepth
-      : 0
-    const maxInputUrls = depth > 0 ? 16 : 8
-    const canonicalSharedUrls = new Set<string>()
-    const canonicalOwnerUrls = new Set<string>()
-    for (const rawUrl of args.urls.slice(0, maxInputUrls)) {
-      const sharedUrl = canonicalizeSharedPublicSourceUrl(rawUrl)
-      if (sharedUrl) canonicalSharedUrls.add(sharedUrl)
-      const fullUrl = canonicalizeDiscoveryUrl(rawUrl)
-      if (fullUrl) {
-        canonicalOwnerUrls.add(fullUrl)
-        // Also derive query-stripped form for shared cache match even if input had query params.
-        try {
-          const parsed = new URL(fullUrl)
-          parsed.search = ''
-          parsed.hash = ''
-          const stripped = canonicalizeSharedPublicSourceUrl(parsed.toString())
-          if (stripped) canonicalSharedUrls.add(stripped)
-        }
-        catch {
-          // Ignore malformed URLs.
-        }
-      }
-    }
-
+    const depth = args.continuationDepth ?? 0
+    const urls = new Set(args.urls.slice(0, 8).map(deriveCanonicalRightsUrl).filter((url): url is string => !!url))
     let invalidatedShared = 0
-    if (depth === 0) {
-      for (const url of canonicalSharedUrls) {
-        const existing = await ctx.db
-          .query('phaseGSharedPublicSources')
-          .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', url))
-          .unique()
-        if (existing) {
-          await ctx.db.delete(existing._id)
-          invalidatedShared++
-        }
+    const tombstones = new Map<string, Id<'phaseGSharedPublicSources'>>()
+    for (const url of urls) {
+      const existing = await canonicalRights(ctx, url)
+      if (depth > 0) {
+        // A duplicate continuation cannot erase a later verified reinstatement.
+        if (existing?.rightsStatus === 'prohibited' && existing.sweepPending) tombstones.set(url, existing._id)
+        continue
       }
+      const { hostname, origin } = new URL(url)
+      const tombstone = {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        canonicalUrl: url,
+        publicLocator: origin + '/',
+        title: hostname,
+        attribution: hostname,
+        rightsStatus: 'prohibited' as const,
+        rightsProvenance: args.reason === 'robots_denied' ? 'robots_denied' as const
+          : args.reason === 'rights_unknown' ? 'rights_unknown' as const : 'noarchive' as const,
+        rightsWithdrawnAt: now,
+        rightsRevision: (existing?.rightsRevision ?? 0) + 1,
+        contentHash: '',
+        contentType: 'text/html' as const,
+        verifiedExcerpt: '',
+        topicTokens: [],
+        searchText: '',
+        verifiedAt: now,
+        expiresAt: MAX_VALID_UTC_TIMESTAMP_MS,
+      }
+      if (existing) {
+        await ctx.db.replace(existing._id, tombstone)
+        tombstones.set(url, existing._id)
+      }
+      else {
+        tombstones.set(url, await ctx.db.insert('phaseGSharedPublicSources', tombstone))
+      }
+      invalidatedShared++
     }
 
     let invalidatedOwnerSources = 0
     let continuationScheduled = false
-    const affectedFolderlessVoidIds = new Set<Id<'phaseGFolderlessVoids'>>()
-    if (args.tokenIdentifier) {
-      const ownerUrls = [...new Set([...canonicalOwnerUrls, ...canonicalSharedUrls])]
-      const invalidateOwnerSourceRow = async (source: Doc<'phaseGFolderlessSources'>): Promise<void> => {
-        const alreadyInvalidated = source.rightsStatus === 'prohibited'
-          && source.verifiedExcerpt === ''
-          && source.tier === 'T1'
-          && source.promotedAt === undefined
-          && source.hasEntailmentVerifiedT0Block === false
-          && source.verifiedTeachingBlockId === undefined
-          && source.verifiedBlockAt === undefined
-        if (alreadyInvalidated) return
-        await ctx.db.patch(source._id, {
-          rightsStatus: 'prohibited',
-          verifiedExcerpt: '',
-          tier: 'T1',
-          promotedAt: undefined,
-          hasEntailmentVerifiedT0Block: false,
-          verifiedTeachingBlockId: undefined,
-          verifiedBlockAt: undefined,
-          revision: source.revision + 1,
+    const affectedVoids = new Map<Id<'phaseGFolderlessVoids'>, string>()
+    const invalidateSourceRow = async (source: Doc<'phaseGFolderlessSources'>) => {
+      const alreadyInvalidated = source.rightsStatus === 'prohibited'
+        && source.verifiedExcerpt === ''
+        && source.tier === 'T1'
+        && source.promotedAt === undefined
+        && source.hasEntailmentVerifiedT0Block === false
+        && source.verifiedTeachingBlockId === undefined
+        && source.verifiedBlockAt === undefined
+      if (alreadyInvalidated) return
+      await ctx.db.patch(source._id, {
+        rightsStatus: 'prohibited',
+        verifiedExcerpt: '',
+        tier: 'T1',
+        promotedAt: undefined,
+        hasEntailmentVerifiedT0Block: false,
+        verifiedTeachingBlockId: undefined,
+        verifiedBlockAt: undefined,
+        revision: source.revision + 1,
+        updatedAt: now,
+      })
+      affectedVoids.set(source.folderlessVoidId, source.userId)
+      invalidatedOwnerSources++
+    }
+
+    // 1. Synchronously invalidate matching rows in the observing owner's active Void FIRST
+    // so F6 revision bump & revocation never starve behind historical Voids or other learners.
+    if (args.tokenIdentifier && args.folderlessVoidId) {
+      const activeVoidSources = await ctx.db
+        .query('phaseGFolderlessSources')
+        .withIndex('by_userId_and_folderlessVoidId', q => q
+          .eq('userId', args.tokenIdentifier!)
+          .eq('folderlessVoidId', args.folderlessVoidId!))
+        .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
+      for (const source of activeVoidSources) {
+        const url = deriveCanonicalRightsUrl(source.canonicalUrl ?? source.publicLocator)
+        if (url && tombstones.has(url)) await invalidateSourceRow(source)
+      }
+    }
+
+    // Drain only live rows. Exact and query-bearing URLs are separate index
+    // ranges, including legacy rows that only have a public locator.
+    const remainingUrls: string[] = []
+    let remaining = RIGHTS_INVALIDATION_OWNER_BATCH
+    for (const [url, id] of tombstones) {
+      for (const status of ['permitted', 'unknown'] as const) {
+        for (const legacy of [false, true]) {
+          for (const query of [false, true]) {
+            if (!remaining) break
+            const batch = await ctx.db.query('phaseGFolderlessSources')
+              .withIndex('by_rightsStatus_and_canonicalUrl_and_publicLocator', (q) => {
+                const live = q.eq('rightsStatus', status)
+                if (legacy) {
+                  const locator = live.eq('canonicalUrl', undefined)
+                  return query ? locator.gte('publicLocator', url + '?').lt('publicLocator', url + '@') : locator.eq('publicLocator', url)
+                }
+                return query ? live.gte('canonicalUrl', url + '?').lt('canonicalUrl', url + '@') : live.eq('canonicalUrl', url)
+              })
+              .take(remaining)
+            for (const row of batch) await invalidateSourceRow(row)
+            remaining -= batch.length
+          }
+        }
+      }
+      if (!remaining) remainingUrls.push(url)
+      if (!remaining || depth > 0) await ctx.db.patch(id, { sweepPending: !remaining || undefined })
+    }
+
+    for (const [voidId, ownerId] of affectedVoids) {
+      const voidRow = await ctx.db.get(voidId)
+      if (voidRow && voidRow.userId === ownerId && voidRow.status === 'active') {
+        await ctx.db.patch(voidRow._id, {
+          revision: voidRow.revision + 1,
           updatedAt: now,
         })
-        affectedFolderlessVoidIds.add(source.folderlessVoidId)
-        invalidatedOwnerSources++
       }
+    }
 
-      // 1. Synchronously invalidate matching owner rows in the active Void FIRST
-      // so F6 revision bump & revocation never starve behind historical Voids.
-      if (args.folderlessVoidId) {
-        for (const url of ownerUrls) {
-          const activeVoidSources = await ctx.db
-            .query('phaseGFolderlessSources')
-            .withIndex('by_userId_and_folderlessVoidId_and_canonicalUrl', q => q
-              .eq('userId', args.tokenIdentifier!)
-              .eq('folderlessVoidId', args.folderlessVoidId!)
-              .eq('canonicalUrl', url))
-            .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
-          for (const source of activeVoidSources) {
-            await invalidateOwnerSourceRow(source)
-          }
-        }
-      }
-
-      // 2. Cross-Void owner invalidation: scan ONLY live ('permitted' | 'unknown')
-      // rows in bounded batches so already-prohibited rows can never starve live rows.
-      const remainingUrls = new Set<string>()
-      let remainingBudget = RIGHTS_INVALIDATION_OWNER_BATCH
-      const liveRightsStatuses = ['permitted', 'unknown'] as const
-      for (const url of ownerUrls) {
-        if (remainingBudget <= 0) {
-          remainingUrls.add(url)
-          continue
-        }
-        for (const rightsStatus of liveRightsStatuses) {
-          if (remainingBudget <= 0) {
-            remainingUrls.add(url)
-            break
-          }
-          const batchLimit = remainingBudget
-          const ownerSources = await ctx.db
-            .query('phaseGFolderlessSources')
-            .withIndex('by_userId_and_canonicalUrl_and_rightsStatus', q => q
-              .eq('userId', args.tokenIdentifier!)
-              .eq('canonicalUrl', url)
-              .eq('rightsStatus', rightsStatus))
-            .take(batchLimit)
-          for (const source of ownerSources) {
-            await invalidateOwnerSourceRow(source)
-          }
-          remainingBudget -= ownerSources.length
-          if (ownerSources.length >= batchLimit) {
-            remainingUrls.add(url)
-            break
-          }
-        }
-      }
-
-      for (const voidId of affectedFolderlessVoidIds) {
-        const voidRow = await ctx.db.get(voidId)
-        if (voidRow && voidRow.userId === args.tokenIdentifier && voidRow.status === 'active') {
-          await ctx.db.patch(voidRow._id, {
-            revision: voidRow.revision + 1,
-            updatedAt: now,
-          })
-        }
-      }
-
-      if (remainingUrls.size > 0 && depth < MAX_RIGHTS_INVALIDATION_CONTINUATION_DEPTH) {
-        await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-          urls: [...remainingUrls],
-          tokenIdentifier: args.tokenIdentifier,
-          continuationDepth: depth + 1,
-          ...(args.nowMs !== undefined ? { nowMs: args.nowMs } : {}),
-        })
-        continuationScheduled = true
-      }
+    if (remainingUrls.length > 0) {
+      await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+        urls: remainingUrls,
+        continuationDepth: depth + 1,
+        ...(args.nowMs !== undefined ? { nowMs: args.nowMs } : {}),
+      })
+      continuationScheduled = true
     }
 
     return {
@@ -2350,6 +2431,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         if (source.tier !== 'T0' || source.rightsStatus === 'prohibited' || !source.verifiedExcerpt.trim()) continue
         const canonical = canonicalizeDiscoveryUrl(source.canonicalUrl ?? source.publicLocator)
         if (!canonical) continue
+        if (await isFolderlessSourceWithdrawn(ctx, source)) continue
         const candidate: DiscoveryCandidate = {
           id: `accepted:folderless:${String(source._id)}`,
           ...(source.publicSourceId ? { publicSourceId: source.publicSourceId } : {}),
@@ -2362,6 +2444,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
           lane: 'existing_accepted',
           provenanceTier: 'T0',
           rightsStatus: source.rightsStatus,
+          rightsRevision: source.rightsRevision,
           ...(source.license ? { license: source.license } : {}),
           ...(source.licenseUrl ? { licenseUrl: source.licenseUrl } : {}),
           attribution: source.attribution,
@@ -2585,7 +2668,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
 
         const rawPublicLocator = snapshot.publicLocator ?? sourceIdentity.publicLocator ?? sourceIdentity.canonicalUrl
         const canonicalPublic = rawPublicLocator ? canonicalizeDiscoveryUrl(rawPublicLocator) : null
-        if (!canonicalPublic) continue
+        if (!canonicalPublic || await isCanonicalSharedSourceWithdrawn(ctx, sourceIdentity.canonicalUrl ?? canonicalPublic)) continue
         const parsedPublic = new URL(canonicalPublic)
         const originOnlyUrl = `${parsedPublic.origin}/`
         if (sourceIdentity.canonicalUrl) {
@@ -2639,12 +2722,15 @@ export const prepareDiscoveryContext = pilotInternalQuery({
           .eq('rightsStatus', 'permitted'))
         .take(SHARED_SOURCE_SCAN_LIMIT)
       // Fallback for legacy pre-A12 rows without searchText (only if search returned < SHARED_SOURCE_SCAN_LIMIT).
+      // Use by_rightsStatus_and_expiresAt so canonical prohibited tombstones never starve permitted cache rows.
       const cachedRows = [...indexedRows]
       if (cachedRows.length < SHARED_SOURCE_SCAN_LIMIT) {
         const seenSharedIds = new Set(cachedRows.map(row => String(row._id)))
         const recentRows = await ctx.db
           .query('phaseGSharedPublicSources')
-          .withIndex('by_expiresAt', q => q.gt('expiresAt', now))
+          .withIndex('by_rightsStatus_and_expiresAt', q => q
+            .eq('rightsStatus', 'permitted')
+            .gt('expiresAt', now))
           .take(SHARED_SOURCE_SCAN_LIMIT - cachedRows.length)
         for (const row of recentRows) {
           if (!seenSharedIds.has(String(row._id))) {
@@ -2654,7 +2740,10 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         }
       }
       for (const row of cachedRows) {
-        if (row.expiresAt <= now) continue
+        if (row.rightsStatus !== 'permitted' || row.expiresAt <= now || !row.verifiedExcerpt.trim()) continue
+        const rightsProvenance = row.rightsProvenance === 'link_license' || row.rightsProvenance === 'html_license'
+          ? row.rightsProvenance
+          : 'none'
         const candidate: DiscoveryCandidate = {
           id: `shared:${String(row._id)}`,
           title: row.title,
@@ -2675,9 +2764,10 @@ export const prepareDiscoveryContext = pilotInternalQuery({
           costMicroUsd: 0,
           publisherFetchVerified: true,
           verifiedContentHash: row.contentHash,
+          rightsRevision: row.rightsRevision,
           verifiedContentType: row.contentType,
           verifiedExcerpt: row.verifiedExcerpt,
-          verifiedRightsProvenance: row.rightsProvenance,
+          verifiedRightsProvenance: rightsProvenance,
         }
         if (matchesObjectiveGapRelevance(candidate, gapTerms)) {
           sharedPublicCandidates.push(candidate)
@@ -2808,6 +2898,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
     teachingScope: phaseGTeachingScopeValidator,
     idempotencyKey: v.string(),
     acceptedSnapshotPins: v.array(acceptedSnapshotPinValidator),
+    candidatePins: v.optional(v.array(v.object({ canonicalUrl: v.string(), rightsRevision: v.optional(v.number()) }))),
     deliverHelp: v.boolean(),
     folderlessDelivery: v.optional(v.object({
       stage: v.union(
@@ -2819,6 +2910,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       ),
       candidates: v.array(v.object({
         canonicalUrl: v.string(),
+        rightsRevision: v.optional(v.number()),
         publicLocator: v.string(),
         title: v.string(),
         attribution: v.string(),
@@ -2934,6 +3026,16 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       return { admitted: false as const, reason: 'assessment_help_denied' as const }
     }
 
+    // #845 (R1a #2): Check canonical rights-withdrawal tombstones on phaseGSharedPublicSources
+    // BEFORE persisting or returning any candidate (covers both folderless and blueprint scopes).
+    const suppressedCanonicalUrlsSet = new Set<string>()
+    for (const pin of [...(args.candidatePins ?? []), ...(args.folderlessDelivery?.candidates ?? [])]) {
+      const url = deriveCanonicalRightsUrl(pin.canonicalUrl)
+      if (url && await isCanonicalSharedSourceWithdrawn(ctx, url, pin.rightsRevision)) {
+        suppressedCanonicalUrlsSet.add(url)
+      }
+    }
+
     // A4 + A9 + A13: Atomically persist verified T1 folderless candidates inside
     // the SAME delivery authority transaction, deduplicated by canonical URL +
     // verified content hash, bound to intentRevision, with stable opaque `cand:...` IDs.
@@ -2956,16 +3058,19 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
 
       const existingByDedupKey = new Map<string, Doc<'phaseGFolderlessSources'>>()
       const seenHashes = new Set<string>()
+      let hasActiveSource = false
       for (const row of existingSources) {
         const rowUrl = canonicalizeDiscoveryUrl(row.canonicalUrl ?? row.publicLocator)
+        const rowCanonicallyWithdrawn = await isFolderlessSourceWithdrawn(ctx, row)
         const rowHash = row.verifiedContentHash.trim().toLowerCase()
         if (rowUrl && rowHash) {
           existingByDedupKey.set(`${rowUrl}|${rowHash}`, row)
         }
-        const isActiveNonProhibited = row.rightsStatus !== 'prohibited'
+        const isActiveNonProhibited = !rowCanonicallyWithdrawn
           && (row.intentRevision === undefined || row.intentRevision === currentIntentRevision || row.tier === 'T0')
         if (rowHash && isActiveNonProhibited) {
           seenHashes.add(rowHash)
+          hasActiveSource = true
         }
       }
 
@@ -2978,11 +3083,18 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         const excerpt = candidate.verifiedExcerpt.trim()
         if (!canonical || !publicLoc || !contentHash || !excerpt) continue
 
+        // #845 (R1a #2): Refuse/suppress any candidate whose canonical shared source is withdrawn.
+        const sharedCanonicalUrl = deriveCanonicalRightsUrl(canonical)
+        if (!sharedCanonicalUrl || candidate.rightsStatus !== 'permitted' || suppressedCanonicalUrlsSet.has(sharedCanonicalUrl)) {
+          continue
+        }
+
         const dedupKey = `${canonical}|${contentHash.toLowerCase()}`
         const existingMatch = existingByDedupKey.get(dedupKey)
         if (existingMatch) {
           const publicSourceId = existingMatch.publicSourceId ?? await computeOpaquePublicSourceId(canonical, contentHash)
-          const needsRefresh = existingMatch.rightsStatus === 'prohibited'
+          const needsRefresh = existingMatch.rightsStatus !== 'permitted'
+            || (existingMatch.rightsRevision ?? 0) !== (candidate.rightsRevision ?? 0)
             || (existingMatch.tier !== 'T0'
               && existingMatch.intentRevision !== undefined
               && existingMatch.intentRevision !== currentIntentRevision)
@@ -3000,6 +3112,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             await ctx.db.patch(existingMatch._id, {
               publicSourceId,
               canonicalUrl: canonical,
+              rightsRevision: candidate.rightsRevision,
               intentRevision: currentIntentRevision,
               displayHost,
               title: refreshedTitle,
@@ -3024,6 +3137,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
               ...existingMatch,
               publicSourceId,
               canonicalUrl: canonical,
+              rightsRevision: candidate.rightsRevision,
               intentRevision: currentIntentRevision,
               displayHost,
               title: refreshedTitle,
@@ -3045,6 +3159,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
               updatedAt: now,
             })
             seenHashes.add(contentHash.toLowerCase())
+            hasActiveSource = true
             refreshed++
             persistedFolderlessSources.push({
               canonicalUrl: canonical,
@@ -3057,6 +3172,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           if (!existingMatch.publicSourceId) {
             await ctx.db.patch(existingMatch._id, { publicSourceId, updatedAt: now })
           }
+          hasActiveSource = true
           persistedFolderlessSources.push({
             canonicalUrl: canonical,
             publicSourceId,
@@ -3077,6 +3193,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           sourceKey: publicSourceId,
           publicSourceId,
           canonicalUrl: canonical,
+          rightsRevision: candidate.rightsRevision,
           intentRevision: currentIntentRevision,
           tier: 'T1',
           originalTier: 'T1',
@@ -3100,6 +3217,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           updatedAt: now,
         })
         seenHashes.add(contentHash.toLowerCase())
+        hasActiveSource = true
         recorded++
         persistedFolderlessSources.push({
           canonicalUrl: canonical,
@@ -3119,16 +3237,20 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         }
       }
 
+      const resolvedStage = args.folderlessDelivery.stage === 'lesson' && !hasActiveSource
+        ? 'not-measurable' as const
+        : args.folderlessDelivery.stage
+
       folderlessVoidRevision = folderlessVoid.revision
       if (
         recorded > 0
         || refreshed > 0
-        || folderlessVoid.stage !== args.folderlessDelivery.stage
+        || folderlessVoid.stage !== resolvedStage
         || folderlessVoid.lastDiscoveryIntentRevision !== currentIntentRevision
       ) {
         folderlessVoidRevision = folderlessVoid.revision + 1
         await ctx.db.patch(folderlessVoid._id, {
-          stage: args.folderlessDelivery.stage,
+          stage: resolvedStage,
           lastDiscoveryIntentRevision: currentIntentRevision,
           revision: folderlessVoidRevision,
           updatedAt: now,
@@ -3136,10 +3258,12 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       }
     }
 
+    const suppressedCanonicalUrls = [...suppressedCanonicalUrlsSet]
     return {
       admitted: true as const,
       ...(folderlessVoidRevision !== undefined ? { folderlessVoidRevision } : {}),
       ...(persistedFolderlessSources.length > 0 ? { persistedFolderlessSources } : {}),
+      ...(suppressedCanonicalUrls.length > 0 ? { suppressedCanonicalUrls } : {}),
     }
   },
 })
@@ -3181,6 +3305,14 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
       return {
         kind: 'denied' as const,
         ...t2FallbackEnvelope('phase_g_disabled'),
+      }
+    }
+    // #845 (R1a #4): Enforce live lane capability switch at reservation time too
+    // so mid-flight rollback of paidOverflowExaLite (or any lane) immediately blocks new holds.
+    if (!isProviderLaneEnabled(args.provider)) {
+      return {
+        kind: 'denied' as const,
+        ...t2FallbackEnvelope('provider_lane_disabled'),
       }
     }
 
@@ -3680,6 +3812,7 @@ export const markPermitDispatched = pilotInternalMutation({
     reservationId: v.id('phaseGSearchReservations'),
     permitToken: v.string(),
     expectedRevision: v.number(),
+    publisherUrl: v.optional(v.string()),
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
@@ -3755,6 +3888,9 @@ export const markPermitDispatched = pilotInternalMutation({
       }
     }
 
+    if (!isProviderLaneEnabled(reservation.provider)) {
+      return await releaseBeforeDispatch('provider_lane_disabled', true)
+    }
     if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
       return await releaseBeforeDispatch('account_deletion_active')
     }
@@ -4100,6 +4236,9 @@ export const markPermitDispatched = pilotInternalMutation({
 
     return {
       kind: 'dispatched' as const,
+      ...(reservation.provider === 'publisher_safe_fetch' && args.publisherUrl
+        ? { rightsRevision: (await canonicalRights(ctx, args.publisherUrl))?.rightsRevision ?? 0 }
+        : {}),
       reservationId: reservation._id,
       revision: reservation.revision + 1,
       dispatchedAt: now,
@@ -4173,6 +4312,7 @@ export const settleReservation = pilotInternalMutation({
       throw new Error('Invalid dispatch permit token')
     }
 
+    const isV2Reservation = isV2PhaseGReservation(reservation)
     const settlementKeyHash = await sha256(`settle:${args.settlementIdempotencyKey}`)
     // M2: Versioned settlement receipt digest; recognize exact pinned-base (v1)
     // legacy replays cleanly during rollback while storing v2 for all new receipts.
@@ -4193,7 +4333,7 @@ export const settleReservation = pilotInternalMutation({
     if (reservation.settlementIdempotencyKeyHash === settlementKeyHash) {
       const matchesReplay = reservation.settlementReceiptVersion === 2
         ? reservation.settlementOutcomeDigest === v2OutcomeDigest
-        : (args.estimatedChargeMicroUsd === undefined && reservation.settlementOutcomeDigest === legacyOutcomeDigest)
+        : ((!isV2Reservation || args.estimatedChargeMicroUsd === undefined) && reservation.settlementOutcomeDigest === legacyOutcomeDigest)
           || reservation.settlementOutcomeDigest === v2OutcomeDigest
       if (!matchesReplay) {
         throw new Error('Settlement idempotency key was used for a different outcome')
@@ -4236,12 +4376,21 @@ export const settleReservation = pilotInternalMutation({
     ])
     if (!budgetPeriod || !providerWindow) throw new Error('Phase G ledger unavailable')
 
-    // A1: Release account-scoped live concurrency & exclusive dispatch lease.
-    await releaseAccountDispatchLease(ctx, reservation, now)
+    // The persisted dispatch determines which accounting machinery exists,
+    // even if the feature switches changed before the provider replied.
+    const receipt = {
+      settlementIdempotencyKeyHash: settlementKeyHash,
+      settlementOutcomeDigest: isV2Reservation ? v2OutcomeDigest : legacyOutcomeDigest,
+      ...(isV2Reservation ? { settlementReceiptVersion: 2 } : {}),
+    }
+    // A1: Release account-scoped live concurrency & exclusive dispatch lease ONLY for v2 reservations.
+    if (isV2Reservation) {
+      await releaseAccountDispatchLease(ctx, reservation, now)
+    }
 
     // A1: Honor FULL Retry-After duration on account scope (survives window rollover)
     // AND pause lane for operator review if Retry-After exceeds safety ceiling (1h).
-    const fullRetryAfterMs = typeof args.retryAfterMs === 'number' && Number.isFinite(args.retryAfterMs) && args.retryAfterMs > 0
+    const fullRetryAfterMs = isV2Reservation && typeof args.retryAfterMs === 'number' && Number.isFinite(args.retryAfterMs) && args.retryAfterMs > 0
       ? Math.max(1_000, Math.floor(args.retryAfterMs))
       : undefined
     const exceedsCooldownSafetyCeiling = fullRetryAfterMs !== undefined && fullRetryAfterMs > PHASE_G_COOLDOWN_REVIEW_CEILING_MS
@@ -4252,7 +4401,7 @@ export const settleReservation = pilotInternalMutation({
           ...(exceedsCooldownSafetyCeiling ? { status: 'review_required' as const } : {}),
         }
       : {}
-    const releaseDispatchLeasePatch = {
+    const releaseDispatchLeasePatch = !isV2Reservation ? {} : {
       ...(providerWindow.activeDispatchReservationId === String(reservation._id)
         ? { activeDispatchReservationId: undefined, activeDispatchLeaseExpiresAt: undefined }
         : {}),
@@ -4283,13 +4432,19 @@ export const settleReservation = pilotInternalMutation({
     }
 
     // M6: Compute plausibleChargeMonthKeys across dispatch/settlement & UTC boundary.
-    const settlementPlausibleMonths = computePlausibleChargeMonthKeys({
-      productMonthKey: reservation.productMonthKey,
-      providerWindowEndsAt: reservation.providerWindowEndsAt,
-      dispatchedAt: reservation.dispatchedAt ?? now,
-      settledAt: now,
-      existing: reservation.plausibleChargeMonthKeys,
-    })
+    const months = isV2Reservation
+      ? computePlausibleChargeMonthKeys({
+          productMonthKey: reservation.productMonthKey,
+          providerWindowEndsAt: reservation.providerWindowEndsAt,
+          dispatchedAt: reservation.dispatchedAt ?? now,
+          settledAt: now,
+          existing: reservation.plausibleChargeMonthKeys,
+        })
+      : undefined
+    const noChargeReceipt = {
+      ...receipt,
+      ...(months ? { ...months, billingAttributionStatus: 'not_applicable' as const, rolloverCarryoverMicroUsd: 0 } : {}),
+    }
 
     // Handle ambiguous_timeout / malformed_reply:
     // - Paid lanes (maxChargeMicroUsd > 0): retain FULL heldMicroUsd until reconciled
@@ -4319,13 +4474,7 @@ export const settleReservation = pilotInternalMutation({
           heldMicroUsd: 0,
           settledMicroUsd: 0,
           reconciliationRequired: false,
-          billingAttributionStatus: 'not_applicable',
-          rolloverCarryoverMicroUsd: 0,
-          plausibleChargeMonthKeys: settlementPlausibleMonths.plausibleChargeMonthKeys,
-          rolloverCarryoverUntilMonthKey: settlementPlausibleMonths.rolloverCarryoverUntilMonthKey,
-          settlementIdempotencyKeyHash: settlementKeyHash,
-          settlementOutcomeDigest: v2OutcomeDigest,
-          settlementReceiptVersion: 2,
+          ...noChargeReceipt,
           outcomeCode: code,
           settledAt: now,
           updatedAt: now,
@@ -4358,26 +4507,28 @@ export const settleReservation = pilotInternalMutation({
         revision: providerWindow.revision + 1,
         updatedAt: now,
       })
-      if (code === 'provider_charge_exceeded') {
-        const accountState = await getOrCreateProviderAccountState(ctx, reservation.provider, reservation.providerAccountKey, now)
-        await ctx.db.patch(accountState._id, {
-          status: 'review_required',
-          revision: accountState.revision + 1,
-          updatedAt: now,
+      if (isV2Reservation) {
+        if (code === 'provider_charge_exceeded') {
+          const accountState = await getOrCreateProviderAccountState(ctx, reservation.provider, reservation.providerAccountKey, now)
+          await ctx.db.patch(accountState._id, {
+            status: 'review_required',
+            revision: accountState.revision + 1,
+            updatedAt: now,
+          })
+        }
+        await emitDeduplicatedAlert(ctx, {
+          dedupeKey: `${reservation.productMonthKey}:anomaly:${reservation.provider}:${code}`,
+          productMonthKey: reservation.productMonthKey,
+          provider: reservation.provider,
+          providerAccountKey: reservation.providerAccountKey,
+          severity: 'anomaly',
+          alertCode: code,
+          exposureMicroUsd: budgetPeriod.reservedMicroUsd + budgetPeriod.consumedMicroUsd,
+          ceilingMicroUsd: budgetPeriod.ceilingMicroUsd,
+          recipients: budgetPeriod.alertRecipients,
+          now,
         })
       }
-      await emitDeduplicatedAlert(ctx, {
-        dedupeKey: `${reservation.productMonthKey}:anomaly:${reservation.provider}:${code}`,
-        productMonthKey: reservation.productMonthKey,
-        provider: reservation.provider,
-        providerAccountKey: reservation.providerAccountKey,
-        severity: 'anomaly',
-        alertCode: code,
-        exposureMicroUsd: budgetPeriod.reservedMicroUsd + budgetPeriod.consumedMicroUsd,
-        ceilingMicroUsd: budgetPeriod.ceilingMicroUsd,
-        recipients: budgetPeriod.alertRecipients,
-        now,
-      })
       await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, { errorCount: 1 }, now)
 
       // Note: if `markPermitDispatched` ack was lost before timeout, seal
@@ -4390,11 +4541,8 @@ export const settleReservation = pilotInternalMutation({
         dispatchedAt: reservation.dispatchedAt ?? now,
         reconciliationRequired: true,
         heldMicroUsd: reservation.maxChargeMicroUsd,
-        plausibleChargeMonthKeys: settlementPlausibleMonths.plausibleChargeMonthKeys,
-        rolloverCarryoverUntilMonthKey: settlementPlausibleMonths.rolloverCarryoverUntilMonthKey,
-        settlementIdempotencyKeyHash: settlementKeyHash,
-        settlementOutcomeDigest: v2OutcomeDigest,
-        settlementReceiptVersion: 2,
+        ...receipt,
+        ...months,
         outcomeCode: code,
         updatedAt: now,
         revision: reservation.revision + 1,
@@ -4443,13 +4591,7 @@ export const settleReservation = pilotInternalMutation({
         heldMicroUsd: 0,
         settledMicroUsd: 0,
         reconciliationRequired: false,
-        billingAttributionStatus: 'not_applicable',
-        rolloverCarryoverMicroUsd: 0,
-        plausibleChargeMonthKeys: settlementPlausibleMonths.plausibleChargeMonthKeys,
-        rolloverCarryoverUntilMonthKey: settlementPlausibleMonths.rolloverCarryoverUntilMonthKey,
-        settlementIdempotencyKeyHash: settlementKeyHash,
-        settlementOutcomeDigest: v2OutcomeDigest,
-        settlementReceiptVersion: 2,
+        ...noChargeReceipt,
         outcomeCode: args.outcomeCode ?? 'definitive_no_charge',
         settledAt: now,
         updatedAt: now,
@@ -4501,7 +4643,7 @@ export const settleReservation = pilotInternalMutation({
       || now >= reservationMonthEnd - PHASE_G_ROLLOVER_BOUNDARY_WINDOW_MS
     const spansUtcMonthRollover = debitedCharge > 0
       && crossesOrNearUtcMonthBoundary
-      && settlementPlausibleMonths.plausibleChargeMonthKeys.length > 1
+      && (months?.plausibleChargeMonthKeys.length ?? 0) > 1
     const billingAttributionStatus = spansUtcMonthRollover
       ? 'estimated_pending_rollover_reconciliation' as const
       : 'not_applicable' as const
@@ -4525,7 +4667,7 @@ export const settleReservation = pilotInternalMutation({
     })
 
     const finalStatus = debitedCharge > 0 ? 'settled_charged' as const : 'settled_no_charge' as const
-    const providerRequestIdHash = args.providerRequestId ? await sha256(args.providerRequestId.trim()) : undefined
+    const providerRequestIdHash = args.providerRequestId ? await sha256(isV2Reservation ? args.providerRequestId.trim() : args.providerRequestId) : undefined
     await ctx.db.patch(reservation._id, {
       status: finalStatus,
       dispatchState: 'dispatched',
@@ -4533,16 +4675,10 @@ export const settleReservation = pilotInternalMutation({
       dispatchedAt: reservation.dispatchedAt ?? now,
       heldMicroUsd: 0,
       settledMicroUsd: debitedCharge,
-      estimatedChargeMicroUsd,
-      billingAttributionStatus,
-      rolloverCarryoverMicroUsd,
-      plausibleChargeMonthKeys: settlementPlausibleMonths.plausibleChargeMonthKeys,
-      rolloverCarryoverUntilMonthKey: settlementPlausibleMonths.rolloverCarryoverUntilMonthKey,
+      ...(months ? { ...months, estimatedChargeMicroUsd, billingAttributionStatus, rolloverCarryoverMicroUsd } : {}),
       reconciliationRequired: spansUtcMonthRollover,
       ...(providerRequestIdHash ? { providerRequestIdHash } : {}),
-      settlementIdempotencyKeyHash: settlementKeyHash,
-      settlementOutcomeDigest: v2OutcomeDigest,
-      settlementReceiptVersion: 2,
+      ...receipt,
       outcomeCode: args.outcomeCode ?? (debitedCharge > 0 ? 'settled_charged' : 'settled_zero_cost'),
       settledAt: now,
       updatedAt: now,
@@ -4560,9 +4696,7 @@ export const settleReservation = pilotInternalMutation({
       kind: 'settled' as const,
       reservationId: reservation._id,
       status: finalStatus,
-      billingAttributionStatus,
-      rolloverCarryoverMicroUsd,
-      plausibleChargeMonthKeys: settlementPlausibleMonths.plausibleChargeMonthKeys,
+      ...(months ? { billingAttributionStatus, rolloverCarryoverMicroUsd, plausibleChargeMonthKeys: months.plausibleChargeMonthKeys } : {}),
       heldMicroUsd: 0,
       settledMicroUsd: debitedCharge,
       reconciliationRequired: spansUtcMonthRollover,
@@ -5231,7 +5365,21 @@ async function runExpireUndispatchedReservations(
     .withIndex('by_expiresAt', q => q.lte('expiresAt', now))
     .take(EXPIRY_CLEANUP_BATCH)
   for (const source of expiredSharedSources) {
-    await ctx.db.delete(source._id)
+    // Never delete canonical rights-withdrawal tombstones during cache TTL cleanup.
+    if (source.rightsStatus === 'prohibited') continue
+    if (source.rightsRevision) {
+      // Expire the cached material, retaining only the withdrawal barrier.
+      const hostname = new URL(source.canonicalUrl).hostname
+      await ctx.db.replace(source._id, {
+        storageVersion: source.storageVersion, canonicalUrl: source.canonicalUrl,
+        publicLocator: new URL(source.canonicalUrl).origin + '/', title: hostname, attribution: hostname,
+        rightsStatus: source.rightsStatus, rightsProvenance: source.rightsProvenance,
+        rightsRevision: source.rightsRevision, rightsWithdrawnAt: source.rightsWithdrawnAt,
+        verifiedExcerpt: '', topicTokens: [], searchText: '', contentHash: '', contentType: source.contentType,
+        verifiedAt: source.verifiedAt, expiresAt: MAX_VALID_UTC_TIMESTAMP_MS,
+      })
+    }
+    else await ctx.db.delete(source._id)
     purgedSharedSources++
   }
 
