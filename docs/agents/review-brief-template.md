@@ -1,6 +1,6 @@
 # Review brief template
 
-Use for Astra 6.2 Stage A (parallel Lens A + Lens B, risk-rotated gate lenses, or single-lens delta) and cross-family Stage B (Gemini 4 Neon, or Opus 5.5 when active) reviews. Replace the angle-bracket fields before dispatch. Describe product behaviour plainly, including the action, state or result the reviewer must verify.
+Use for Astra 6.3 (`codex` / `gpt-6.3-astra`) Stage A (parallel Lens A + Lens B, risk-rotated gate lenses, or single-lens delta) and fresh independent cross-family Stage B reviews against Gemini 4 Neon-authored changes. Replace the angle-bracket fields before dispatch. Describe product behaviour plainly, including the action, state or result the reviewer must verify.
 
 ## Setup
 
@@ -13,7 +13,7 @@ Use for Astra 6.2 Stage A (parallel Lens A + Lens B, risk-rotated gate lenses, o
 
 - `<ticket or spec, changed files, and affected entry points>`
 - `<applicable design decision records, standards, and threat model>`
-- [Review gate](../../.agents/skills/review-gate/SKILL.md) and, for Learn, the [numbered Learn standards](learn-standards.md).
+- [Review gate](../../.agents/skills/review-gate/SKILL.md), [Neon dev guardrails](neon-dev-guardrails.md) (verify the author's `G-01`..`G-08` self-audit claims against the diff), and, for Learn, the [numbered Learn standards](learn-standards.md).
 
 ## Review bar and signal triage
 
@@ -30,7 +30,7 @@ Use for Astra 6.2 Stage A (parallel Lens A + Lens B, risk-rotated gate lenses, o
 
 ## Tuned high-impact review checks
 
-Split **Lens A** and **Lens B** across parallel reviewers (`a` + `b`) in Round 1 dual-lens Stage A (with Lens B carrying the mandatory Round 1b operational-wiring checks from [review-gate](../../.agents/skills/review-gate/SKILL.md#review-mechanics-for-all-work)). On later full rounds, pair a risk-rotated gate lens from [Stage A](../../.agents/skills/review-gate/SKILL.md#stage-a-astra-62-loop) with the latest fix delta. Run both lenses scoped to the diff in single-reviewer passes (Stage B, sequential Round 1, or narrow delta). Applicable to Stage A and Stage B reviewers (Astra 6.2, Gemini 4 Neon, or Opus 5.5 when active).
+Split **Lens A** and **Lens B** across parallel reviewers (`a` + `b`) in Round 1 dual-lens Stage A (with Lens B carrying the mandatory Round 1b operational-wiring checks from [review-gate](../../.agents/skills/review-gate/SKILL.md#review-mechanics-for-all-work)). On later full rounds, pair a risk-rotated gate lens from [Stage A](../../.agents/skills/review-gate/SKILL.md#stage-a-astra-63-loop) with the latest fix delta. Run both lenses scoped to the diff in single-reviewer passes (Stage B, sequential Round 1, or narrow delta). Applicable to fresh independent Stage A and Stage B reviewers (`codex` / `gpt-6.3-astra`, or an approved non-Codex family when reviewing a Codex-authored fix).
 
 ### Lens A — Adversarial runtime, state-machine & framework trap hunter
 
