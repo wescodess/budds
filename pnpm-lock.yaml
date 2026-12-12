@@ -52,7 +52,7 @@ importers:
         version: 3.1029.0
       '@convex-dev/better-auth':
         specifier: 0.13.0
-        version: 0.13.0(patch_hash=ln3ykdtff6tnfmb2n4w3c5glhq)(@standard-schema/spec@1.1.0)(better-auth@1.7.16(@opentelemetry/api@1.9.1)(@prisma/client@5.22.0)(drizzle-orm@0.45.2(@electric-sql/pglite@0.4.1)(@opentelemetry/api@1.9.1)(@prisma/client@5.22.0)(@types/better-sqlite3@7.6.13)(@types/pg@8.23.1)(better-sqlite3@12.8.0)(kysely@0.29.5)(mysql2@3.23.1(@types/node@26.4.1))(pg@8.23.0)(postgres@3.4.7))(mysql2@3.23.1(@types/node@26.4.1))(pg@8.23.0)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(vitest@4.1.12)(vue@3.5.44(typescript@5.9.3)))(convex@1.46.0(react@19.2.4))(prettier@3.9.10)(react@19.2.4)(typescript@5.9.3)
+        version: 0.13.0(patch_hash=ln3ykdtff6tnfmb2n4w3c5glhq)(@standard-schema/spec@1.1.0)(better-auth@1.7.16(@opentelemetry/api@1.9.1)(@prisma/client@5.22.0)(drizzle-orm@0.45.2(@electric-sql/pglite@0.4.1)(@opentelemetry/api@1.9.1)(@prisma/client@5.22.0)(@types/better-sqlite3@7.6.13)(@types/pg@8.23.1)(better-sqlite3@12.8.0)(kysely@0.29.5)(mysql2@3.23.1(@types/node@26.4.1))(pg@8.23.0)(postgres@3.4.7))(mysql2@3.23.1(@types/node@26.4.1))(pg@8.23.0)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(vitest@4.1.12)(vue@3.5.44(typescript@5.9.3)))(convex@1.48.0(react@19.2.4))(prettier@3.9.10)(react@19.2.4)(typescript@5.9.3)
       '@convex-vue/core':
         specifier: 0.0.4
         version: 0.0.4(react@19.2.4)(typescript@5.9.3)
@@ -99,8 +99,8 @@ importers:
         specifier: ^2.1.1
         version: 2.1.1
       convex:
-        specifier: 1.46.0
-        version: 1.46.0(react@19.2.4)
+        specifier: 1.48.0
+        version: 1.48.0(react@19.2.4)
       dompurify:
         specifier: 3.5.0
         version: 3.5.0
@@ -111,8 +111,8 @@ importers:
         specifier: ^0.8.3
         version: 0.8.3
       linkedom:
-        specifier: ^0.18.12
-        version: 0.18.12
+        specifier: ^0.18.13
+        version: 0.18.13
       mermaid:
         specifier: ^12.2.0
         version: 12.3.0
@@ -124,7 +124,7 @@ importers:
         version: 4.6.4(a5gawwkwrtfn62cecdnjxsfd7m)
       nuxt-convex:
         specifier: 0.0.6
-        version: 0.0.6(patch_hash=m2hybjclhmbhirs74bb2wklqcu)(@convex-vue/core@0.0.4(react@19.2.4)(typescript@5.9.3))(convex@1.46.0(react@19.2.4))(magicast@0.5.5)
+        version: 0.0.6(patch_hash=m2hybjclhmbhirs74bb2wklqcu)(@convex-vue/core@0.0.4(react@19.2.4)(typescript@5.9.3))(convex@1.48.0(react@19.2.4))(magicast@0.5.5)
       reka-ui:
         specifier: ^2.9.5
         version: 2.9.5(vue@3.5.44(typescript@5.9.3))
@@ -191,7 +191,7 @@ importers:
         version: 2.5.1(@vue/compiler-dom@3.5.44)(@vue/server-renderer@3.5.44)(vue@3.5.44(typescript@5.9.3))
       convex-test:
         specifier: ^0.0.56
-        version: 0.0.56(convex@1.46.0(react@19.2.4))
+        version: 0.0.56(convex@1.48.0(react@19.2.4))
       eslint:
         specifier: ^10.9.1
         version: 10.9.1(jiti@2.7.0)
@@ -3400,6 +3400,10 @@ packages:
   boolbase@1.0.0:
     resolution: {integrity: sha512-JZOSA7Mo9sNGB8+UjSgzdLtokWAky1zbztM3WRLCbZ70/3cTANmQmOdR7y2g+J0e2WXywy1yS468tY+IruqEww==}
 
+  boolbase@2.0.0:
+    resolution: {integrity: sha512-DkVaaQHymRhpYEYo9x1oo7Q7B0Y6KJUsjm3c9eTyFDby4MHLBTwZ6ZDWBel5zrYxj1WsZgC5oLpiz+93MluXeA==}
+    engines: {node: '>=20.19.0'}
+
   bowser@2.14.1:
     resolution: {integrity: sha512-tzPjzCxygAKWFOJP011oxFHs57HzIhOEracIgAePE4pqB3LikALKnSzUyU4MGs9/iCEUuHlAJTjTc5M+u7YEGg==}
 
@@ -3669,8 +3673,8 @@ packages:
     peerDependencies:
       convex: ^1.43.0
 
-  convex@1.46.0:
-    resolution: {integrity: sha512-dhBwDQTZDOhi5SUGAX17EWNehCdNq6/UFrSL0eLZuGfMkdsQbCVWVRZCzbZ5CF+/pgvoGxtApbEoTSipqL4JTw==}
+  convex@1.48.0:
+    resolution: {integrity: sha512-M9jEgTvCN8ziP/VgQQUH+j0ijM7g+NmQd8tFlvETK8/HMC/aaqHZwcu4hBO30X5DV2VIyYK4mOoLQGIb1766ew==}
     engines: {node: '>=20.0.0', npm: '>=7.0.0'}
     hasBin: true
     peerDependencies:
@@ -3746,12 +3750,13 @@ packages:
       srvx:
         optional: true
 
-  css-select@5.2.2:
-    resolution: {integrity: sha512-TizTzUddG/xYLA3NXodFM0fSbNizXjOKhqiQQwvhlspadZokn1KDy0NZFS0wuEubIYAV5/c1/lAr0TaaFXEXzw==}
+  css-select@7.0.0:
+    resolution: {integrity: sha512-snmjEVXy+1LnwXdxhYvTMj1d9tOh4HxkA1YmoayVBeeyR2C14Pum7fcxJIm4SswYspVy866eYNwlH6xC3/VH5g==}
+    engines: {node: '>=20.19.0'}
 
-  css-what@6.2.2:
-    resolution: {integrity: sha512-u/O3vwbptzhMs3L1fQE82ZSLHQQfto5gyZzwteVIEyeaY5Fc7R4dapF/BvRoSYFeqfBk4m0V1Vafq5Pjv25wvA==}
-    engines: {node: '>= 6'}
+  css-what@8.1.0:
+    resolution: {integrity: sha512-P7VMq265N8+Qgb8o6dPpyGgq4oPa8kLaLKOadQva5Tk+JwPALXRh9TIqN3U4moxXJIUFrMFbgqg9D54FuWpGgQ==}
+    engines: {node: '>=20.19.0'}
 
   cssesc@3.0.0:
     resolution: {integrity: sha512-/Tb/JcjK111nNScGob5MNtsntNM1aCNUDipB/TkwZFhyDrrE47SOx/18wF2bbjgc3ZzCSKW1T5nt5EbFoAz/Vg==}
@@ -4175,18 +4180,34 @@ packages:
   dom-serializer@2.0.0:
     resolution: {integrity: sha512-wIkAryiqt/nV5EQKqQpo3SToSOV9J0DnbJqwK7Wv/Trc92zIAYZ4FlMu+JPFW1DfGFt81ZTCGgDEabffXeLyJg==}
 
+  dom-serializer@3.2.0:
+    resolution: {integrity: sha512-qSwy2wBIDAEcElArdIvo2TIarfWJuyKrtmNFPQ43l3ADeEdvXxTcmjFKb+Xw+1ryolATMQLCsecVnypTnFeHKg==}
+    engines: {node: '>=20.19.0'}
+
   domelementtype@2.3.0:
     resolution: {integrity: sha512-OLETBj6w0OsagBwdXnPdN0cnMfF9opN69co+7ZrbfPGrdpPVNBUj02spi6B1N7wChLQiPn4CSH/zJvXw56gmHw==}
+
+  domelementtype@3.0.0:
+    resolution: {integrity: sha512-umCQid3jKbDmVjx8jGaW7uUykm4DEUeyV21hPxNMo2nV955DhUThwqyOIDtreepP31hl84X7G5U9ZfsWvIB3Pg==}
+    engines: {node: '>=20.19.0'}
 
   domhandler@5.0.3:
     resolution: {integrity: sha512-cgwlv/1iFQiFnU96XXgROh8xTeetsnJiDsTc7TYCLFd9+/WNkIqPTxiM/8pSd8VIrhXGTf1Ny1q1hquVqDJB5w==}
     engines: {node: '>= 4'}
+
+  domhandler@6.0.1:
+    resolution: {integrity: sha512-gYzvtM72ZtxQO0T048kd6HWSbbGCNOUwcnfQ01cqIJ4X2IYKFFHZ5mKvrQETcFXxsRObZulDaKmy//R7TPtsBg==}
+    engines: {node: '>=20.19.0'}
 
   dompurify@3.5.0:
     resolution: {integrity: sha512-LYC0ZkE8P1V42JsRYTwMdme/2ET8SpOc5AA2eOFjP/IadvRd2fwiT4TVz5vkfy0XUx12aS2UaRkTnfVPNOv9vw==}
 
   domutils@3.2.2:
     resolution: {integrity: sha512-6kZKyUajlDuqlHKVX1w7gyslj9MPIXzIFiz/rGu35uC1wMi+kMhQwGhl4lt9unC9Vb9INnY9Z3/ZA3+FhASLaw==}
+
+  domutils@4.1.2:
+    resolution: {integrity: sha512-oSgrKh9KaGyxAsJSThQksmgAExC1H+pns6jiR63KYshmOIO96L5mt77RwcjsVT9SyRH/AyjLOVqORK49HQ+XAg==}
+    engines: {node: '>=20.19.0'}
 
   dot-prop@10.2.0:
     resolution: {integrity: sha512-BTJ9aZYL3vCfZlZOBLy9v8TUqWGQ0pzFnygKwFZt5udj6viBoFIBviKPUoZLDCPn1FoXffv6McQFDenrm5Krfw==}
@@ -4368,6 +4389,10 @@ packages:
 
   entities@8.1.0:
     resolution: {integrity: sha512-kxL7msIffSuh9aaFAMD7rxAIuTRMAHMeBtgHW2yUdWw732ZNh4MehkF2gdjvtdmikkaIP9bFDDJOPlsvm7avrA==}
+    engines: {node: '>=20.19.0'}
+
+  entities@9.0.0:
+    resolution: {integrity: sha512-oJFNDJg3kTPwAD1cNn2+WmUq4wFoo09npc3Ydf1D7ED4smRiWrsKnaLxykrTWgyGEcusc87P5dxlAleol9kpkg==}
     engines: {node: '>=20.19.0'}
 
   error-ex@1.3.4:
@@ -5413,8 +5438,8 @@ packages:
   lines-and-columns@1.2.4:
     resolution: {integrity: sha512-7ylylesZQ/PV29jhEDl3Ufjo6ZX7gCqJr5F7PKrqc93v7fzSymt1BpwEU8nAUXs8qzzvqhbjhK5QZg6Mt/HkBg==}
 
-  linkedom@0.18.12:
-    resolution: {integrity: sha512-jalJsOwIKuQJSeTvsgzPe9iJzyfVaEJiEXl+25EkKevsULHvMJzpNqwvj1jOESWdmgKDiXObyjOYwlUqG7wo1Q==}
+  linkedom@0.18.13:
+    resolution: {integrity: sha512-ES/o9qotMpzpN2MHs+Iq/JcVoOj8Fa5wiQYrTdFpvAnwXL0g66XHHUc9WUMk6nAlBtGsFQ24ne+SYnvnaQ2FSw==}
     engines: {node: '>=16'}
     peerDependencies:
       canvas: '>= 2'
@@ -5842,6 +5867,10 @@ packages:
   nth-check@2.1.1:
     resolution: {integrity: sha512-lqjrjmaOoAnWfMmBPL+XNnynZh2+swxiX3WUE0s4yEHI6m+AwrK2UZOimIRl3X/4QctVqS8AiZjFqyOGrMXb/w==}
 
+  nth-check@3.0.1:
+    resolution: {integrity: sha512-GX0gsdbGVCgnRgbeGaubfjpBXyYRWOOCVeYh08bSQvDZqxz5ndXs1OTfAt/h36G1xvI94YIspsI0sVFqAV9+RQ==}
+    engines: {node: '>=20.19.0'}
+
   nuxt-convex@0.0.6:
     resolution: {integrity: sha512-UbG+gA4fktOui8ZMqd8w77hc0a1j48DAktDJoFZsCFXg1L80XEiC8NRhdPkCoTKOh00k/qm4SFkBYn329YZ2lw==}
     peerDependencies:
@@ -6173,11 +6202,6 @@ packages:
 
   prettier@3.9.10:
     resolution: {integrity: sha512-skGHTH1Yb9QvaTC4hWnRTzEYtCpApF0UMBPz+t/0ZPzP8ihefo/btKd+QA7pUE0fEwA1SbS/NmhyEcstdXOIdA==}
-    engines: {node: '>=14'}
-    hasBin: true
-
-  prettier@3.9.6:
-    resolution: {integrity: sha512-OpN0zzVdiaiAhxpuuj5efpIS4sY9j7bY6uR5mnj5yPzGkdkjNKSJeUThPb60Jw29QuAZgA4o+/iB49kFiaBX6g==}
     engines: {node: '>=14'}
     hasBin: true
 
@@ -8444,13 +8468,13 @@ snapshots:
 
   '@colordx/core@7.3.0': {}
 
-  '@convex-dev/better-auth@0.13.0(patch_hash=ln3ykdtff6tnfmb2n4w3c5glhq)(@standard-schema/spec@1.1.0)(better-auth@1.7.16(@opentelemetry/api@1.9.1)(@prisma/client@5.22.0)(drizzle-orm@0.45.2(@electric-sql/pglite@0.4.1)(@opentelemetry/api@1.9.1)(@prisma/client@5.22.0)(@types/better-sqlite3@7.6.13)(@types/pg@8.23.1)(better-sqlite3@12.8.0)(kysely@0.29.5)(mysql2@3.23.1(@types/node@26.4.1))(pg@8.23.0)(postgres@3.4.7))(mysql2@3.23.1(@types/node@26.4.1))(pg@8.23.0)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(vitest@4.1.12)(vue@3.5.44(typescript@5.9.3)))(convex@1.46.0(react@19.2.4))(prettier@3.9.10)(react@19.2.4)(typescript@5.9.3)':
+  '@convex-dev/better-auth@0.13.0(patch_hash=ln3ykdtff6tnfmb2n4w3c5glhq)(@standard-schema/spec@1.1.0)(better-auth@1.7.16(@opentelemetry/api@1.9.1)(@prisma/client@5.22.0)(drizzle-orm@0.45.2(@electric-sql/pglite@0.4.1)(@opentelemetry/api@1.9.1)(@prisma/client@5.22.0)(@types/better-sqlite3@7.6.13)(@types/pg@8.23.1)(better-sqlite3@12.8.0)(kysely@0.29.5)(mysql2@3.23.1(@types/node@26.4.1))(pg@8.23.0)(postgres@3.4.7))(mysql2@3.23.1(@types/node@26.4.1))(pg@8.23.0)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(vitest@4.1.12)(vue@3.5.44(typescript@5.9.3)))(convex@1.48.0(react@19.2.4))(prettier@3.9.10)(react@19.2.4)(typescript@5.9.3)':
     dependencies:
       '@better-fetch/fetch': 1.3.3
       better-auth: 1.7.16(@opentelemetry/api@1.9.1)(@prisma/client@5.22.0)(drizzle-orm@0.45.2(@electric-sql/pglite@0.4.1)(@opentelemetry/api@1.9.1)(@prisma/client@5.22.0)(@types/better-sqlite3@7.6.13)(@types/pg@8.23.1)(better-sqlite3@12.8.0)(kysely@0.29.5)(mysql2@3.23.1(@types/node@26.4.1))(pg@8.23.0)(postgres@3.4.7))(mysql2@3.23.1(@types/node@26.4.1))(pg@8.23.0)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(vitest@4.1.12)(vue@3.5.44(typescript@5.9.3))
       common-tags: 1.8.2
-      convex: 1.46.0(react@19.2.4)
-      convex-helpers: 0.1.133(@standard-schema/spec@1.1.0)(convex@1.46.0(react@19.2.4))(prettier@3.9.10)(react@19.2.4)(typescript@5.9.3)(zod@4.6.6)
+      convex: 1.48.0(react@19.2.4)
+      convex-helpers: 0.1.133(@standard-schema/spec@1.1.0)(convex@1.48.0(react@19.2.4))(prettier@3.9.10)(react@19.2.4)(typescript@5.9.3)(zod@4.6.6)
       jose: 6.2.11
       react: 19.2.4
       semver: 7.8.5
@@ -8465,7 +8489,7 @@ snapshots:
   '@convex-vue/core@0.0.4(react@19.2.4)(typescript@5.9.3)':
     dependencies:
       '@vueuse/core': 10.11.1(vue@3.5.44(typescript@5.9.3))
-      convex: 1.46.0(react@19.2.4)
+      convex: 1.48.0(react@19.2.4)
       vue: 3.5.44(typescript@5.9.3)
       vue-router: 4.6.4(vue@3.5.44(typescript@5.9.3))
     transitivePeerDependencies:
@@ -11446,7 +11470,7 @@ snapshots:
       get-tsconfig: 4.14.3
       jiti: 2.7.0
       open: 11.0.2
-      prettier: 3.9.6
+      prettier: 3.9.10
       prompts: 2.4.2
       semver: 7.8.5
       yocto-spinner: 1.2.2
@@ -11607,6 +11631,8 @@ snapshots:
     optional: true
 
   boolbase@1.0.0: {}
+
+  boolbase@2.0.0: {}
 
   bowser@2.14.1: {}
 
@@ -11827,9 +11853,9 @@ snapshots:
 
   convert-source-map@2.0.0: {}
 
-  convex-helpers@0.1.133(@standard-schema/spec@1.1.0)(convex@1.46.0(react@19.2.4))(prettier@3.9.10)(react@19.2.4)(typescript@5.9.3)(zod@4.6.6):
+  convex-helpers@0.1.133(@standard-schema/spec@1.1.0)(convex@1.48.0(react@19.2.4))(prettier@3.9.10)(react@19.2.4)(typescript@5.9.3)(zod@4.6.6):
     dependencies:
-      convex: 1.46.0(react@19.2.4)
+      convex: 1.48.0(react@19.2.4)
     optionalDependencies:
       '@standard-schema/spec': 1.1.0
       prettier: 3.9.10
@@ -11837,11 +11863,11 @@ snapshots:
       typescript: 5.9.3
       zod: 4.6.6
 
-  convex-test@0.0.56(convex@1.46.0(react@19.2.4)):
+  convex-test@0.0.56(convex@1.48.0(react@19.2.4)):
     dependencies:
-      convex: 1.46.0(react@19.2.4)
+      convex: 1.48.0(react@19.2.4)
 
-  convex@1.46.0(react@19.2.4):
+  convex@1.48.0(react@19.2.4):
     dependencies:
       esbuild: 0.27.0
       prettier: 3.9.10
@@ -11907,15 +11933,15 @@ snapshots:
     optionalDependencies:
       srvx: 1.0.8
 
-  css-select@5.2.2:
+  css-select@7.0.0:
     dependencies:
-      boolbase: 1.0.0
-      css-what: 6.2.2
-      domhandler: 5.0.3
-      domutils: 3.2.2
-      nth-check: 2.1.1
+      boolbase: 2.0.0
+      css-what: 8.1.0
+      domhandler: 6.0.1
+      domutils: 4.1.2
+      nth-check: 3.0.1
 
-  css-what@6.2.2: {}
+  css-what@8.1.0: {}
 
   cssesc@3.0.0: {}
 
@@ -12351,11 +12377,23 @@ snapshots:
       domhandler: 5.0.3
       entities: 4.5.0
 
+  dom-serializer@3.2.0:
+    dependencies:
+      domelementtype: 3.0.0
+      domhandler: 6.0.1
+      entities: 9.0.0
+
   domelementtype@2.3.0: {}
+
+  domelementtype@3.0.0: {}
 
   domhandler@5.0.3:
     dependencies:
       domelementtype: 2.3.0
+
+  domhandler@6.0.1:
+    dependencies:
+      domelementtype: 3.0.0
 
   dompurify@3.5.0:
     optionalDependencies:
@@ -12366,6 +12404,12 @@ snapshots:
       dom-serializer: 2.0.0
       domelementtype: 2.3.0
       domhandler: 5.0.3
+
+  domutils@4.1.2:
+    dependencies:
+      dom-serializer: 3.2.0
+      domelementtype: 3.0.0
+      domhandler: 6.0.1
 
   dot-prop@10.2.0:
     dependencies:
@@ -12449,6 +12493,8 @@ snapshots:
   entities@7.0.1: {}
 
   entities@8.1.0: {}
+
+  entities@9.0.0: {}
 
   error-ex@1.3.4:
     dependencies:
@@ -13560,9 +13606,9 @@ snapshots:
 
   lines-and-columns@1.2.4: {}
 
-  linkedom@0.18.12:
+  linkedom@0.18.13:
     dependencies:
-      css-select: 5.2.2
+      css-select: 7.0.0
       cssom: 0.5.0
       html-escaper: 3.0.3
       htmlparser2: 10.1.0
@@ -14297,12 +14343,16 @@ snapshots:
     dependencies:
       boolbase: 1.0.0
 
-  nuxt-convex@0.0.6(patch_hash=m2hybjclhmbhirs74bb2wklqcu)(@convex-vue/core@0.0.4(react@19.2.4)(typescript@5.9.3))(convex@1.46.0(react@19.2.4))(magicast@0.5.5):
+  nth-check@3.0.1:
+    dependencies:
+      boolbase: 2.0.0
+
+  nuxt-convex@0.0.6(patch_hash=m2hybjclhmbhirs74bb2wklqcu)(@convex-vue/core@0.0.4(react@19.2.4)(typescript@5.9.3))(convex@1.48.0(react@19.2.4))(magicast@0.5.5):
     dependencies:
       '@convex-vue/core': 0.0.4(react@19.2.4)(typescript@5.9.3)
       '@nuxt/kit': 4.4.2(magicast@0.5.5)
       consola: 3.4.2
-      convex: 1.46.0(react@19.2.4)
+      convex: 1.48.0(react@19.2.4)
       defu: 6.1.7
       pathe: 2.0.3
     transitivePeerDependencies:
@@ -14790,8 +14840,6 @@ snapshots:
   prelude-ls@1.2.1: {}
 
   prettier@3.9.10: {}
-
-  prettier@3.9.6: {}
 
   pretty-bytes@7.2.0: {}
 
