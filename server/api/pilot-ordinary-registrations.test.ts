@@ -876,6 +876,9 @@ function assertFrameworkHandlersUnaffected(cwd: string, route: string): void {
   const strippedDependencies = Object.fromEntries(
     Object.entries(currentPkg.dependencies).filter(([pkg]) => !Object.hasOwn(ISOLATED_CONVEX_ONLY_DEPS, pkg)),
   )
+  expect(baselinePkg.dependencies.convex, route).toBe('1.46.0')
+  expect(strippedDependencies.convex, route).toBe('1.48.0')
+  strippedDependencies.convex = baselinePkg.dependencies.convex!
   expect(baselinePkg.dependencies.linkedom, route).toBe('^0.18.12')
   expect(strippedDependencies.linkedom, route).toBe('^0.18.13')
   strippedDependencies.linkedom = baselinePkg.dependencies.linkedom!
@@ -904,10 +907,10 @@ function assertFrameworkHandlersUnaffected(cwd: string, route: string): void {
   const currentLock = readFileSync(join(cwd, 'pnpm-lock.yaml'), 'utf8')
   const expectedLock = hasMongodbOverride ? stripPrunedOptionalMongodbFromBaselineLockfile(baselineLock) : baselineLock
   const normalizedLock = stripIsolatedLockfileEntries(currentLock, hasMongodbOverride)
-  expect(createHash('sha256').update(expectedLock).digest('hex'), `${route}: pre-linkedom update lock`)
+  expect(createHash('sha256').update(expectedLock).digest('hex'), `${route}: pre-linkedom/convex update lock`)
     .toBe('df18fcbaec75961bf052ad155e0511b9a4b191d782e019bdb8a8eadc54d27475')
-  expect(createHash('sha256').update(normalizedLock).digest('hex'), `${route}: linkedom 0.18.13 lock`)
-    .toBe('325703ec26920f0107275c01621efa5974a8f47b0664f667696ca1c50785c224')
+  expect(createHash('sha256').update(normalizedLock).digest('hex'), `${route}: linkedom 0.18.13 + convex 1.48.0 lock`)
+    .toBe('58212699d00230b2a0aab6e197b168ccb55b3905fdb99335d372883edd0ef019')
 
   const selfTestPath = fileURLToPath(import.meta.url)
   const nuxtRuntimeFiles = [
