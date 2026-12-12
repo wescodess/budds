@@ -236,10 +236,14 @@ export type DiscoveryWaterfallStage = typeof DISCOVERY_WATERFALL_STAGES[number]
 
 export type DiscoveryRightsStatus = 'permitted' | 'unknown' | 'prohibited'
 
+export type SourceGrant = { id: string, key: string, revision: number }
+
 export type DiscoveryCandidate = {
   id: string
   publicSourceId?: string
   rightsRevision?: number
+  grants?: SourceGrant[]
+  cachePin?: string
   title: string
   verifiedTitle?: string
   url: string
@@ -272,6 +276,7 @@ export type VerifiedPublisherCoverage =
       verified: true
       finalUrl: string
       rightsRevision?: number
+      grants?: SourceGrant[]
       publicLocator?: string
       title?: string
       license?: string
@@ -1340,6 +1345,7 @@ export async function runDiscoveryWaterfall(
           ...(verification.licenseUrl ? { licenseUrl: verification.licenseUrl } : {}),
           rightsStatus: verification.rightsStatus,
           rightsRevision: verification.rightsRevision,
+          grants: verification.grants,
           publisherFetchVerified: true,
           verifiedContentHash: verification.contentHash,
           verifiedContentType: verification.contentType,

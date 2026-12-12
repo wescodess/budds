@@ -1089,7 +1089,7 @@ test('#845 withdrawal suppresses unswept recipients, rollback export and stale d
     const denied = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
       tokenIdentifier: OWNER_A.tokenIdentifier, folderlessVoidId: observer.folderlessVoidId, urls: [evidence.canonicalUrl],
     })
-    expect(denied).toMatchObject({ invalidatedOwnerSources: 65, continuationScheduled: true })
+    expect(denied).toMatchObject({ invalidatedOwnerSources: 8, continuationScheduled: true })
     expect((await t.run(ctx => ctx.db.get(recipient.sourceId)))?.rightsStatus).toBe('permitted')
     expect((await recipient.reload()).workspace!.sources[0]).toMatchObject({ rightsWithdrawn: true, verifiedExcerpt: '', tier: 'T1' })
     await expect(recipient.promote()).rejects.toThrow(/prohibited/u)
@@ -1124,6 +1124,53 @@ test('#845 withdrawal suppresses unswept recipients, rollback export and stale d
     expect(await store(1)).toMatchObject({ kind: 'updated' })
     expect(await store(0)).toMatchObject({ kind: 'withdrawn' })
     expect((await recipient.reload()).workspace!.sources[0]).toMatchObject({ rightsWithdrawn: true, verifiedExcerpt: '' })
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test('ordinary cache eviction preserves independent T0, correction and delayed rollback cleanup spare only the replacement', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const store = (contentHash: string, expectedRightsRevision = 0) => t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: evidence.canonicalUrl, publicLocator: evidence.publicLocator, title: evidence.title,
+      attribution: evidence.attribution, rightsProvenance: evidence.rightsProvenance, verifiedExcerpt: evidence.verifiedExcerpt,
+      contentType: evidence.verifiedContentType, contentHash, expectedRightsRevision,
+    })
+    const cached = await store(evidence.verifiedContentHash)
+    const sourceId = cached.sourceId
+    if (!sourceId) throw new Error('missing cache')
+    const owner = await withEvidence(t, OWNER_A)
+    await owner.promote()
+    await t.run(ctx => ctx.db.delete(sourceId))
+    expect((await owner.reload()).workspace!.sources[0]).toMatchObject({ tier: 'T0', verifiedExcerpt: evidence.verifiedExcerpt })
+
+    expect(await store('corrected')).toMatchObject({ rightsRevision: 1 })
+    expect((await owner.reload()).workspace!.sources[0]).toMatchObject({ tier: 'T1', verifiedExcerpt: '', rightsWithdrawn: true })
+    const args = { tokenIdentifier: OWNER_A.tokenIdentifier, teachingScope: {
+      kind: 'folderless_first_lesson' as const, folderlessVoidId: owner.folderlessVoidId, expectedVoidRevision: 3,
+    } }
+    expect((await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, args)).existingAcceptedCandidates).toEqual([])
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { urls: [evidence.canonicalUrl] })
+    const fresh = await store('replacement', 2)
+    expect(fresh).toMatchObject({ rightsRevision: 2 })
+    const current = (await owner.reload()).workspace!
+    const commit = await t.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+      ...args, teachingScope: { ...args.teachingScope, expectedVoidRevision: current.revision },
+      acceptedSnapshotPins: [], idempotencyKey: 'replacement', deliverHelp: true,
+      folderlessDelivery: { stage: 'lesson', candidates: [{ ...evidence, rightsRevision: 2, verifiedContentHash: 'replacement' }] },
+    })
+    expect(commit).toMatchObject({ admitted: true, persistedFolderlessSources: [{ revision: 1 }] })
+    phaseGFlags.enabled = false
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    phaseGFlags.enabled = true
+    const rows = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())
+    expect(rows).toMatchObject([
+      { rightsStatus: 'prohibited', tier: 'T1', verifiedExcerpt: '' },
+      { rightsStatus: 'permitted', tier: 'T1', verifiedExcerpt: evidence.verifiedExcerpt, rightsRevision: 2 },
+    ])
   }
   finally {
     vi.useRealTimers()

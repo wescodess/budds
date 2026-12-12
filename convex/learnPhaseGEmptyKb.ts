@@ -8,6 +8,7 @@ import {
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
+import { sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import {
   HAS_PHASE_G_CAPABILITIES,
@@ -961,7 +962,7 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
       if (seenDedupKeys.has(dedupKey) || seenHashes.has(contentHash.toLowerCase())) continue
 
       const publicSourceId = await computeOpaquePublicSourceId(canonical, contentHash)
-      if (candidate.rightsStatus !== 'permitted' || await isCanonicalSharedSourceWithdrawn(ctx, canonical, candidate.rightsRevision)) continue
+      if (candidate.rightsStatus !== 'permitted' || await isCanonicalSharedSourceWithdrawn(ctx, canonical, candidate.rightsRevision, contentHash)) continue
       const displayHost = new URL(canonical).hostname
       await ctx.db.insert('phaseGFolderlessSources', {
         storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
@@ -971,6 +972,7 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
         publicSourceId,
         canonicalUrl: canonical,
         rightsRevision: candidate.rightsRevision,
+        rightsKey: await sourceRightsKey(canonical) ?? undefined,
         intentRevision: currentIntentRevision,
         tier: 'T1',
         originalTier: 'T1',

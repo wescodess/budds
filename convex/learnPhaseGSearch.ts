@@ -19,6 +19,10 @@ import {
   pilotMarker,
 } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
+import {
+  cacheRevision, canDeliverSource, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
+  readAuthority, sourceContentKey, sourceRightsKey, writeAuthority,
+} from './lib/learnPhaseGSourceAuthority'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
@@ -58,7 +62,7 @@ import {
 
 export const PHASE_G_MONTHLY_BUDGET_MICRO_USD = LEARN_PHASE_G_MONTHLY_BUDGET_MICRO_USD
 export const PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD = LEARN_PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD
-export { EXA_QUALIFIED_WORST_CASE_MICRO_USD }
+export { EXA_QUALIFIED_WORST_CASE_MICRO_USD, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn }
 export const PHASE_G_DELETED_OWNER = '__learn_phase_g_deleted_owner__'
 export const PHASE_G_RESERVATION_TTL_MS = 5 * 60 * 1000
 export const PHASE_G_DISPATCH_LEASE_MS = 30 * 1000
@@ -81,7 +85,6 @@ export const PHASE_G_CROSSREF_MAX_RPS = 3
 
 const EXPIRY_CLEANUP_BATCH = 32
 const MAX_EXPIRY_CRON_CONTINUATION_DEPTH = 10
-const RIGHTS_INVALIDATION_OWNER_BATCH = 64
 const PHASE_G_MAX_PROVIDER_WINDOW_MONTHS = 13
 const MAX_CARRYOVER_SCAN = 256
 const FAIR_USE_SCAN_CAP = 32
@@ -255,28 +258,6 @@ export function isProviderLaneEnabled(provider: PhaseGProvider): boolean {
     case 'publisher_safe_fetch':
       return LEARN_PHASE_G_CAPABILITIES.discoveryWaterfall
   }
-}
-
-async function canonicalRights(ctx: QueryCtx | MutationCtx, rawUrl: string | undefined) {
-  const canonicalUrl = deriveCanonicalRightsUrl(rawUrl)
-  if (!canonicalUrl) return null
-  return await ctx.db.query('phaseGSharedPublicSources')
-    .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', canonicalUrl))
-    .unique()
-}
-
-export async function isCanonicalSharedSourceWithdrawn(
-  ctx: QueryCtx | MutationCtx,
-  rawUrl: string | undefined,
-  rightsRevision = 0,
-): Promise<boolean> {
-  const shared = await canonicalRights(ctx, rawUrl)
-  return shared?.rightsStatus === 'prohibited' || (shared?.rightsRevision ?? 0) !== rightsRevision
-}
-
-export async function isFolderlessSourceWithdrawn(ctx: QueryCtx | MutationCtx, source: Doc<'phaseGFolderlessSources'>) {
-  return source.rightsStatus !== 'permitted'
-    || await isCanonicalSharedSourceWithdrawn(ctx, source.canonicalUrl ?? source.publicLocator, source.rightsRevision)
 }
 
 function isV2PhaseGReservation(reservation: Doc<'phaseGSearchReservations'>): boolean {
@@ -1743,7 +1724,7 @@ async function verifyAcceptedSnapshotPins(
       return false
     }
     if (sourceIdentity.origin !== 'folder_document'
-      && await isCanonicalSharedSourceWithdrawn(ctx, sourceIdentity.canonicalUrl ?? snapshot.publicLocator ?? sourceIdentity.publicLocator)) {
+      && await isPhaseGSnapshotWithdrawn(ctx, snapshot, sourceIdentity)) {
       return false
     }
     if (sourceIdentity.origin === 'folder_document') {
@@ -2034,38 +2015,54 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     doi: v.optional(v.string()),
     citationUrls: v.optional(v.array(v.string())),
     expectedRightsRevision: v.optional(v.number()),
+    fetch: v.optional(v.object({ observationVersion: v.number(), urls: v.array(v.string()) })),
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     if (!HAS_PHASE_G_CAPABILITIES) {
       return { kind: 'disabled' as const }
     }
-    // M4: Strictly reject capability-bearing query/fragment URLs in the shared cache.
+    // A query-bearing publisher response can update its opaque authority only.
     const canonicalUrl = canonicalizeSharedPublicSourceUrl(args.canonicalUrl)
     const publicLocator = canonicalizeSharedPublicSourceUrl(args.publicLocator)
     const title = args.title.normalize('NFKC').replace(/\s+/gu, ' ').trim().slice(0, 300)
     const verifiedExcerpt = args.verifiedExcerpt.trim().slice(0, 2_000)
-    if (!canonicalUrl || !publicLocator || !title || !verifiedExcerpt || !args.contentHash.trim()) {
+    const target = deriveCanonicalRightsUrl(args.canonicalUrl)
+    if (!target || !title || !verifiedExcerpt || !args.contentHash.trim() || (!args.fetch && (!canonicalUrl || !publicLocator))) {
       return { kind: 'rejected' as const }
     }
     const now = resolveNowMs(args.nowMs)
-    const existing = await ctx.db
-      .query('phaseGSharedPublicSources')
-      .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', canonicalUrl))
-      .unique()
-
-    // A fetch can reinstate rights only if it began after the last withdrawal.
-    // Old responses, including those arriving after a subsequent reinstatement,
-    // must never replace the new cache entry or authorize delivery.
-    const rightsRevision = existing?.rightsRevision ?? 0
-    if (existing && (existing.sweepPending || (args.expectedRightsRevision ?? 0) !== rightsRevision)) {
-      return { kind: 'withdrawn' as const, sourceId: existing._id }
+    const urls = new Set([target, ...(args.fetch?.urls ?? []).map(deriveCanonicalRightsUrl)])
+    if (urls.size > 6) return { kind: 'rejected' as const }
+    const entries = []
+    for (const url of urls) {
+      const entry = await readAuthority(ctx, url ?? undefined)
+      if (!entry || (args.fetch
+        ? (entry.root?.observationVersion ?? 0) > args.fetch.observationVersion
+        : entry.revision !== (args.expectedRightsRevision ?? 0))) return { kind: 'withdrawn' as const }
+      entries.push(entry)
     }
-    if (!LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache) {
-      if (existing?.rightsStatus !== 'prohibited') return { kind: 'disabled' as const }
-      // Keep the revision barrier, without caching any publisher material.
-      await ctx.db.patch(existing._id, { rightsStatus: 'permitted', rightsProvenance: args.rightsProvenance })
-      return { kind: 'updated' as const, sourceId: existing._id }
+    const contentKey = await sourceContentKey(args.contentHash)
+    const observation = await latestObservation(ctx) + 1
+    if (args.fetch && (!Number.isSafeInteger(args.fetch.observationVersion) || args.fetch.observationVersion >= observation)) {
+      return { kind: 'rejected' as const }
+    }
+    const grants = []
+    const corrections: Sweep[] = []
+    for (const entry of entries) {
+      const grant = await writeAuthority(ctx, entry, observation, args.rightsProvenance, now, contentKey)
+      grants.push(grant)
+      if (grant.revision > entry.revision) corrections.push({ id: grant.id, revision: grant.revision })
+    }
+    if (corrections.length) {
+      await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { sweeps: corrections })
+    }
+    const rightsRevision = grants[0]!.revision
+    const entry = entries[0]!
+    const existing = entry.cache && !entry.denied && entry.contentKey === contentKey ? entry.cache : null
+    const kind = entry.root || entry.cache ? 'updated' as const : 'stored' as const
+    if (!LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache || !canonicalUrl || !publicLocator) {
+      return { kind, sourceId: grants[0]!.id, rightsRevision, grants }
     }
     const topicTokens = extractObjectiveGapTerms([title, verifiedExcerpt]).slice(0, 32)
     const searchText = [title, ...topicTokens].join(' ').slice(0, 1_500)
@@ -2099,13 +2096,9 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       expiresAt: now + PHASE_G_SHARED_SOURCE_TTL_MS,
     }
 
-    if (existing) {
-      // A5: Full replace clears obsolete optional licence/citation/publisher/doi fields.
-      await ctx.db.replace(existing._id, doc)
-      return { kind: 'updated' as const, sourceId: existing._id }
-    }
-    const sourceId = await ctx.db.insert('phaseGSharedPublicSources', doc)
-    return { kind: 'stored' as const, sourceId }
+    if (existing) await ctx.db.replace(existing._id, doc)
+    const sourceId = existing?._id ?? await ctx.db.insert('phaseGSharedPublicSources', doc)
+    return { kind, sourceId, rightsRevision, grants }
   },
 })
 
@@ -2122,18 +2115,14 @@ type InvalidateSharedPublicSourceRightsResult =
     continuationScheduled?: boolean
   }
 
-/**
- * A5 / #845: Records a canonical rights-withdrawal tombstone on
- * `phaseGSharedPublicSources` AND sweeps ALL affected learners'
- * `phaseGFolderlessSources` excerpts (active Void first, then bounded cross-learner
- * paginated sweep + continuation) when a live fetch observes `prohibited`,
- * `robots_denied`, or `rights.status === 'unknown'`.
- * Disabled ordinary calls do no work. Already-dispatched observations and
- * scheduled cleanup must finish through rollback for personal export safety.
- */
+type Sweep = { id: Id<'phaseGSharedPublicSources'>, revision: number }
+
+// Withdrawal and corrections linearize at the root. A continuation can only
+// drain an older epoch and never needs a learner ID, URL or dependency payload.
 export const invalidateSharedPublicSourceRights = internalMutation({
   args: {
-    urls: v.array(v.string()),
+    urls: v.optional(v.array(v.string())),
+    sweeps: v.optional(v.array(v.object({ id: v.id('phaseGSharedPublicSources'), revision: v.number() }))),
     publisherReservationId: v.optional(v.id('phaseGSearchReservations')),
     tokenIdentifier: v.optional(v.string()),
     folderlessVoidId: v.optional(v.id('phaseGFolderlessVoids')),
@@ -2146,52 +2135,30 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args): Promise<InvalidateSharedPublicSourceRightsResult> => {
-    if (!HAS_PHASE_G_CAPABILITIES && !args.continuationDepth) {
+    if (!HAS_PHASE_G_CAPABILITIES && !args.continuationDepth && !args.sweeps) {
       const dispatch = args.publisherReservationId ? await ctx.db.get(args.publisherReservationId) : null
       if (dispatch?.provider !== 'publisher_safe_fetch' || dispatch.dispatchState !== 'dispatched'
-        || dispatch.userId !== args.tokenIdentifier) {
+        || !args.tokenIdentifier || !ownsSettlementRight(dispatch, args.tokenIdentifier)) {
         return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
       }
     }
     const now = resolveNowMs(args.nowMs)
-    const depth = args.continuationDepth ?? 0
-    const urls = new Set(args.urls.slice(0, 8).map(deriveCanonicalRightsUrl).filter((url): url is string => !!url))
+    const pending = new Map<string, Sweep>()
     let invalidatedShared = 0
-    const tombstones = new Map<string, Id<'phaseGSharedPublicSources'>>()
+    for (const sweep of args.sweeps?.slice(0, 8) ?? []) {
+      const row = await ctx.db.get(sweep.id)
+      if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
+    }
+    const urls = new Set(args.urls?.slice(0, 8).map(deriveCanonicalRightsUrl))
+    const observation = urls.size ? await latestObservation(ctx) + 1 : 0
     for (const url of urls) {
-      const existing = await canonicalRights(ctx, url)
-      if (depth > 0) {
-        // A duplicate continuation cannot erase a later verified reinstatement.
-        if (existing?.rightsStatus === 'prohibited' && existing.sweepPending) tombstones.set(url, existing._id)
-        continue
-      }
-      const { hostname, origin } = new URL(url)
-      const tombstone = {
-        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
-        canonicalUrl: url,
-        publicLocator: origin + '/',
-        title: hostname,
-        attribution: hostname,
-        rightsStatus: 'prohibited' as const,
-        rightsProvenance: args.reason === 'robots_denied' ? 'robots_denied' as const
-          : args.reason === 'rights_unknown' ? 'rights_unknown' as const : 'noarchive' as const,
-        rightsWithdrawnAt: now,
-        rightsRevision: (existing?.rightsRevision ?? 0) + 1,
-        contentHash: '',
-        contentType: 'text/html' as const,
-        verifiedExcerpt: '',
-        topicTokens: [],
-        searchText: '',
-        verifiedAt: now,
-        expiresAt: MAX_VALID_UTC_TIMESTAMP_MS,
-      }
-      if (existing) {
-        await ctx.db.replace(existing._id, tombstone)
-        tombstones.set(url, existing._id)
-      }
-      else {
-        tombstones.set(url, await ctx.db.insert('phaseGSharedPublicSources', tombstone))
-      }
+      const entry = url && await readAuthority(ctx, url)
+      if (!entry) continue
+      if (args.continuationDepth && !entry.cache?.sweepPending) continue
+      const reason = args.reason === 'robots_denied' ? 'robots_denied'
+        : args.reason === 'rights_unknown' ? 'rights_unknown' : 'noarchive'
+      const { id, key, revision } = await writeAuthority(ctx, entry, observation, reason, now)
+      pending.set(key, { id, revision })
       invalidatedShared++
     }
 
@@ -2199,14 +2166,6 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     let continuationScheduled = false
     const affectedVoids = new Map<Id<'phaseGFolderlessVoids'>, string>()
     const invalidateSourceRow = async (source: Doc<'phaseGFolderlessSources'>) => {
-      const alreadyInvalidated = source.rightsStatus === 'prohibited'
-        && source.verifiedExcerpt === ''
-        && source.tier === 'T1'
-        && source.promotedAt === undefined
-        && source.hasEntailmentVerifiedT0Block === false
-        && source.verifiedTeachingBlockId === undefined
-        && source.verifiedBlockAt === undefined
-      if (alreadyInvalidated) return
       await ctx.db.patch(source._id, {
         rightsStatus: 'prohibited',
         verifiedExcerpt: '',
@@ -2222,48 +2181,36 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       invalidatedOwnerSources++
     }
 
-    // 1. Synchronously invalidate matching rows in the observing owner's active Void FIRST
-    // so F6 revision bump & revocation never starve behind historical Voids or other learners.
-    if (args.tokenIdentifier && args.folderlessVoidId) {
-      const activeVoidSources = await ctx.db
-        .query('phaseGFolderlessSources')
-        .withIndex('by_userId_and_folderlessVoidId', q => q
-          .eq('userId', args.tokenIdentifier!)
-          .eq('folderlessVoidId', args.folderlessVoidId!))
-        .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
-      for (const source of activeVoidSources) {
-        const url = deriveCanonicalRightsUrl(source.canonicalUrl ?? source.publicLocator)
-        if (url && tombstones.has(url)) await invalidateSourceRow(source)
-      }
+    let remaining: number = LEARN_PHASE_G_CLEANUP_BATCH_SIZE
+    const visit = async (source: Doc<'phaseGFolderlessSources'>) => {
+      remaining--
+      if (source.rightsStatus === 'prohibited') return
+      const key = source.rightsKey ?? await sourceRightsKey(source.canonicalUrl ?? source.publicLocator)
+      const sweep = key && pending.get(key)
+      if (!key || (sweep && (source.rightsRevision ?? 0) < sweep.revision)) await invalidateSourceRow(source)
+      else if (!source.rightsKey) await ctx.db.patch(source._id, { rightsKey: key })
+    }
+    if (pending.size && args.tokenIdentifier && args.folderlessVoidId) {
+      const active = await ctx.db.query('phaseGFolderlessSources')
+        .withIndex('by_userId_and_folderlessVoidId', q => q.eq('userId', args.tokenIdentifier!).eq('folderlessVoidId', args.folderlessVoidId!))
+        .take(remaining)
+      for (const source of active) await visit(source)
     }
 
-    // Drain only live rows. Exact and query-bearing URLs are separate index
-    // ranges, including legacy rows that only have a public locator.
-    const remainingUrls: string[] = []
-    let remaining = RIGHTS_INVALIDATION_OWNER_BATCH
-    for (const [url, id] of tombstones) {
+    // Migrate legacy live rows out of the unkeyed range exactly once. Each
+    // visit removes a row from its range, including unrelated legacy aliases.
+    for (const key of pending.size ? [undefined, ...pending.keys()] : []) {
       for (const status of ['permitted', 'unknown'] as const) {
-        for (const legacy of [false, true]) {
-          for (const query of [false, true]) {
-            if (!remaining) break
-            const batch = await ctx.db.query('phaseGFolderlessSources')
-              .withIndex('by_rightsStatus_and_canonicalUrl_and_publicLocator', (q) => {
-                const live = q.eq('rightsStatus', status)
-                if (legacy) {
-                  const locator = live.eq('canonicalUrl', undefined)
-                  return query ? locator.gte('publicLocator', url + '?').lt('publicLocator', url + '@') : locator.eq('publicLocator', url)
-                }
-                return query ? live.gte('canonicalUrl', url + '?').lt('canonicalUrl', url + '@') : live.eq('canonicalUrl', url)
-              })
-              .take(remaining)
-            for (const row of batch) await invalidateSourceRow(row)
-            remaining -= batch.length
-          }
-        }
+        if (!remaining) break
+        const rows = await ctx.db.query('phaseGFolderlessSources')
+          .withIndex('by_rightsKey_and_rightsStatus_and_rightsRevision', (q) => {
+            const live = q.eq('rightsKey', key).eq('rightsStatus', status)
+            return key ? live.lt('rightsRevision', pending.get(key)!.revision) : live
+          }).take(remaining)
+        for (const source of rows) await visit(source)
       }
-      if (!remaining) remainingUrls.push(url)
-      if (!remaining || depth > 0) await ctx.db.patch(id, { sweepPending: !remaining || undefined })
     }
+    for (const { id } of pending.values()) await ctx.db.patch(id, { sweepPending: !remaining || undefined })
 
     for (const [voidId, ownerId] of affectedVoids) {
       const voidRow = await ctx.db.get(voidId)
@@ -2275,11 +2222,9 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       }
     }
 
-    if (remainingUrls.length > 0) {
+    if (!remaining) {
       await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-        urls: remainingUrls,
-        continuationDepth: depth + 1,
-        ...(args.nowMs !== undefined ? { nowMs: args.nowMs } : {}),
+        sweeps: [...pending.values()],
       })
       continuationScheduled = true
     }
@@ -2668,7 +2613,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
 
         const rawPublicLocator = snapshot.publicLocator ?? sourceIdentity.publicLocator ?? sourceIdentity.canonicalUrl
         const canonicalPublic = rawPublicLocator ? canonicalizeDiscoveryUrl(rawPublicLocator) : null
-        if (!canonicalPublic || await isCanonicalSharedSourceWithdrawn(ctx, sourceIdentity.canonicalUrl ?? canonicalPublic)) continue
+        if (!canonicalPublic || await isPhaseGSnapshotWithdrawn(ctx, snapshot, sourceIdentity)) continue
         const parsedPublic = new URL(canonicalPublic)
         const originOnlyUrl = `${parsedPublic.origin}/`
         if (sourceIdentity.canonicalUrl) {
@@ -2730,7 +2675,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
           .query('phaseGSharedPublicSources')
           .withIndex('by_rightsStatus_and_expiresAt', q => q
             .eq('rightsStatus', 'permitted')
-            .gt('expiresAt', now))
+            .gt('expiresAt', now).lt('expiresAt', Number.MAX_SAFE_INTEGER))
           .take(SHARED_SOURCE_SCAN_LIMIT - cachedRows.length)
         for (const row of recentRows) {
           if (!seenSharedIds.has(String(row._id))) {
@@ -2741,11 +2686,13 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       }
       for (const row of cachedRows) {
         if (row.rightsStatus !== 'permitted' || row.expiresAt <= now || !row.verifiedExcerpt.trim()) continue
+        if (await isCanonicalSharedSourceWithdrawn(ctx, row.canonicalUrl, row.rightsRevision, row.contentHash)) continue
         const rightsProvenance = row.rightsProvenance === 'link_license' || row.rightsProvenance === 'html_license'
           ? row.rightsProvenance
           : 'none'
         const candidate: DiscoveryCandidate = {
           id: `shared:${String(row._id)}`,
+          cachePin: await cacheRevision(row),
           title: row.title,
           verifiedTitle: row.title,
           url: row.canonicalUrl,
@@ -2885,6 +2832,13 @@ export const verifyDiscoveryDeliveryAuthority = pilotInternalQuery({
   },
 })
 
+const candidateAuthorityFields = {
+  canonicalUrl: v.string(),
+  rightsRevision: v.optional(v.number()),
+  cachePin: v.optional(v.string()),
+  grants: v.optional(v.array(v.object({ key: v.string(), revision: v.number(), id: v.string() }))),
+}
+
 /**
  * Atomic delivery revalidation & `deliverHelp` commitment (#830 / ADR-0007 / ADR-0009):
  * Re-verifies live entitlement, account-deletion tombstone, teaching scope,
@@ -2898,7 +2852,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
     teachingScope: phaseGTeachingScopeValidator,
     idempotencyKey: v.string(),
     acceptedSnapshotPins: v.array(acceptedSnapshotPinValidator),
-    candidatePins: v.optional(v.array(v.object({ canonicalUrl: v.string(), rightsRevision: v.optional(v.number()) }))),
+    candidatePins: v.optional(v.array(v.object({ ...candidateAuthorityFields, verifiedContentHash: v.optional(v.string()) }))),
     deliverHelp: v.boolean(),
     folderlessDelivery: v.optional(v.object({
       stage: v.union(
@@ -2909,8 +2863,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         v.literal('recovery'),
       ),
       candidates: v.array(v.object({
-        canonicalUrl: v.string(),
-        rightsRevision: v.optional(v.number()),
+        ...candidateAuthorityFields,
         publicLocator: v.string(),
         title: v.string(),
         attribution: v.string(),
@@ -3002,6 +2955,22 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       return { admitted: false as const, reason: 'run_deadline_exceeded' as const }
     }
 
+    // Decide what the caller may actually return before committing practice
+    // exposure. A denied assessment still journals the attempted request.
+    const suppressedCanonicalUrlsSet = new Set<string>()
+    const pins = [...(args.candidatePins ?? []), ...(args.folderlessDelivery?.candidates ?? [])]
+    const liveUrls = new Set<string>()
+    for (const pin of pins) {
+      const url = deriveCanonicalRightsUrl(pin.canonicalUrl)
+      if (!url) continue
+      if (('rightsStatus' in pin && pin.rightsStatus !== 'permitted') || !await canDeliverSource(ctx, pin, now)) {
+        suppressedCanonicalUrlsSet.add(url)
+      }
+      else liveUrls.add(url)
+    }
+    const hasSurvivor = (scope.kind === 'blueprint' && args.acceptedSnapshotPins.length > 0)
+      || [...liveUrls].some(url => !suppressedCanonicalUrlsSet.has(url))
+
     const openAssessment = await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)
 
     if (args.deliverHelp && LEARN_MEASUREMENT_CAPABILITIES.responses) {
@@ -3015,7 +2984,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             : null,
           idempotencyKey: await helpAdmissionKey('action:search', args.idempotencyKey),
         },
-        !openAssessment,
+        !openAssessment && hasSurvivor,
       )
       if (helpAdmission.status === 'denied') {
         return { admitted: false as const, reason: helpAdmission.reasonCode }
@@ -3024,16 +2993,6 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
 
     if (openAssessment) {
       return { admitted: false as const, reason: 'assessment_help_denied' as const }
-    }
-
-    // #845 (R1a #2): Check canonical rights-withdrawal tombstones on phaseGSharedPublicSources
-    // BEFORE persisting or returning any candidate (covers both folderless and blueprint scopes).
-    const suppressedCanonicalUrlsSet = new Set<string>()
-    for (const pin of [...(args.candidatePins ?? []), ...(args.folderlessDelivery?.candidates ?? [])]) {
-      const url = deriveCanonicalRightsUrl(pin.canonicalUrl)
-      if (url && await isCanonicalSharedSourceWithdrawn(ctx, url, pin.rightsRevision)) {
-        suppressedCanonicalUrlsSet.add(url)
-      }
     }
 
     // A4 + A9 + A13: Atomically persist verified T1 folderless candidates inside
@@ -3089,6 +3048,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           continue
         }
 
+        const rightsKey = await sourceRightsKey(canonical) ?? undefined
         const dedupKey = `${canonical}|${contentHash.toLowerCase()}`
         const existingMatch = existingByDedupKey.get(dedupKey)
         if (existingMatch) {
@@ -3109,10 +3069,11 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
               ? (canonicalizeDiscoveryUrl(candidate.licenseUrl) ?? undefined)
               : undefined
             const refreshedExcerpt = excerpt.slice(0, 2_000)
-            await ctx.db.patch(existingMatch._id, {
+            const replacement = {
               publicSourceId,
               canonicalUrl: canonical,
               rightsRevision: candidate.rightsRevision,
+              rightsKey,
               intentRevision: currentIntentRevision,
               displayHost,
               title: refreshedTitle,
@@ -3125,39 +3086,16 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
               rightsProvenance: candidate.rightsProvenance,
               verifiedContentType: candidate.verifiedContentType,
               verifiedExcerpt: refreshedExcerpt,
-              tier: 'T1',
+              tier: 'T1' as const,
               promotedAt: undefined,
               hasEntailmentVerifiedT0Block: false,
               verifiedTeachingBlockId: undefined,
               verifiedBlockAt: undefined,
               revision: nextRevision,
               updatedAt: now,
-            })
-            existingByDedupKey.set(dedupKey, {
-              ...existingMatch,
-              publicSourceId,
-              canonicalUrl: canonical,
-              rightsRevision: candidate.rightsRevision,
-              intentRevision: currentIntentRevision,
-              displayHost,
-              title: refreshedTitle,
-              publicLocator: publicLoc,
-              attribution: refreshedAttribution,
-              publisher: refreshedPublisher,
-              license: refreshedLicense,
-              licenseUrl: refreshedLicenseUrl,
-              rightsStatus: candidate.rightsStatus,
-              rightsProvenance: candidate.rightsProvenance,
-              verifiedContentType: candidate.verifiedContentType,
-              verifiedExcerpt: refreshedExcerpt,
-              tier: 'T1',
-              promotedAt: undefined,
-              hasEntailmentVerifiedT0Block: false,
-              verifiedTeachingBlockId: undefined,
-              verifiedBlockAt: undefined,
-              revision: nextRevision,
-              updatedAt: now,
-            })
+            }
+            await ctx.db.patch(existingMatch._id, replacement)
+            existingByDedupKey.set(dedupKey, { ...existingMatch, ...replacement })
             seenHashes.add(contentHash.toLowerCase())
             hasActiveSource = true
             refreshed++
@@ -3194,6 +3132,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           publicSourceId,
           canonicalUrl: canonical,
           rightsRevision: candidate.rightsRevision,
+          rightsKey,
           intentRevision: currentIntentRevision,
           tier: 'T1',
           originalTier: 'T1',
@@ -4237,7 +4176,7 @@ export const markPermitDispatched = pilotInternalMutation({
     return {
       kind: 'dispatched' as const,
       ...(reservation.provider === 'publisher_safe_fetch' && args.publisherUrl
-        ? { rightsRevision: (await canonicalRights(ctx, args.publisherUrl))?.rightsRevision ?? 0 }
+        ? { observationVersion: await latestObservation(ctx) }
         : {}),
       reservationId: reservation._id,
       revision: reservation.revision + 1,
@@ -5366,7 +5305,8 @@ async function runExpireUndispatchedReservations(
   for (const source of expiredSharedSources) {
     // Never delete canonical rights-withdrawal tombstones during cache TTL cleanup.
     if (source.rightsStatus === 'prohibited') continue
-    if (source.rightsRevision) {
+    if (source.observationVersion !== undefined) continue
+    if (source.rightsRevision && !(await readAuthority(ctx, source.canonicalUrl))?.root) {
       // Expire the cached material, retaining only the withdrawal barrier.
       const hostname = new URL(source.canonicalUrl).hostname
       await ctx.db.replace(source._id, {

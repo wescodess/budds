@@ -1442,9 +1442,10 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
 
     // Inspect phaseGSharedPublicSources directly: ZERO Learner A topic phrase, ZERO query-bearing URL!
     const sharedRows = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
-    expect(sharedRows).toHaveLength(1)
-    expect(sharedRows[0]!.canonicalUrl).toBe(cleanUrl)
-    expect(sharedRows[0]!.title).toBe('OpenStax Carnot Reversible Entropy Cycle')
+    expect(sharedRows.filter(row => row.verifiedExcerpt)).toMatchObject([
+      { canonicalUrl: cleanUrl, title: 'OpenStax Carnot Reversible Entropy Cycle' },
+    ])
+    expect(JSON.stringify(sharedRows)).not.toContain('private-cap')
     expect(JSON.stringify(sharedRows)).not.toContain(learnerASecretPhrase)
     expect(JSON.stringify(sharedRows)).not.toContain('secret_token=leak123')
 
@@ -1631,13 +1632,11 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
         nowMs: () => prohibitedScope.now + 1_000,
       },
     )
-    const remainingShared = await tProhibited.run(ctx => ctx.db
-      .query('phaseGSharedPublicSources')
-      .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', cachedUrl))
-      .unique())
-    expect(remainingShared).toMatchObject({
+    const remainingShared = await tProhibited.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(JSON.stringify(remainingShared)).not.toContain(cachedUrl)
+    expect(remainingShared).toContainEqual(expect.objectContaining({
       rightsStatus: 'prohibited', verifiedExcerpt: '', topicTokens: [], searchText: '', rightsRevision: 1,
-    })
+    }))
 
     // A10: Production server-side nominator runs inside nominated_url WITHOUT client-supplied URLs and gates via $0 publisher_safe_fetch permit!
     const tNom = convexTest(schema, modules)
@@ -2470,7 +2469,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       // (which triggers recordInterveningLearning if admitScopedLearnHelp runs with delivery=true),
       // PLUS an unrelated Void B with a LIVE open assessment check (which makes hasOpenAssessmentTest=true
       // while admitScopedLearnHelp for Void A sees no open match on Void A!).
-      const { voidAId, blueprintRevAId, oppOnVoidAId } = await t.run(async (ctx) => {
+      const { voidAId, blueprintRevAId, oppOnVoidAId, oppOnVoidBId } = await t.run(async (ctx) => {
         const seededA = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
         const activeRevA = await ctx.db.get(seededA.scope.blueprintRevisionId)
         const editableRevAId = await ctx.db.insert('learnBlueprintRevisions', {
@@ -2503,6 +2502,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
           voidAId: seededA.scope.learningVoidId,
           blueprintRevAId: editableRevAId,
           oppOnVoidAId: seededA.rows.learnAssessmentOpportunities,
+          oppOnVoidBId: seededB.rows.learnAssessmentOpportunities,
         }
       })
 
@@ -2532,6 +2532,23 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
 
       const afterDeniedExposures = await t.run(ctx => ctx.db.query('learnAssessmentExposures').collect())
       expect(afterDeniedExposures).toHaveLength(beforeCount)
+
+      await t.run(ctx => ctx.db.patch(oppOnVoidBId, { phase: 'ready', openAt: now + 600_000 }))
+      const withdrawn = 'https://example.org/quantum'
+      await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { urls: [withdrawn] })
+      const commit = (urls: string[]) => owner.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        teachingScope: { kind: 'blueprint', learningVoidId: voidAId, blueprintRevisionId: blueprintRevAId,
+          expectedVoidRevision: 1, expectedBlueprintRecordRevision: 1 },
+        acceptedSnapshotPins: [], candidatePins: urls.map(canonicalUrl => ({ canonicalUrl })),
+        idempotencyKey: 'survivors-' + urls.length, deliverHelp: true, nowMs: now,
+      })
+      expect(await commit([withdrawn])).toMatchObject({ admitted: true, suppressedCanonicalUrls: [withdrawn] })
+      const practice = () => t.run(async ctx => (await ctx.db.query('learnAssessmentExposures').collect())
+        .filter(row => row.purpose === 'practice' && row.learningVoidId === voidAId))
+      expect.soft(await practice()).toHaveLength(0)
+      expect(await commit([withdrawn, 'https://example.org/live'])).toMatchObject({ admitted: true })
+      expect(await practice()).toHaveLength(1)
 
       // 2. When a live test_open check IS on Void A itself, admitScopedLearnHelp(deliver=false)
       //    STILL denies and journals assistance_requested_denied!
@@ -2654,9 +2671,10 @@ test.each(['robots_denied', 'unknown', 'deadline_exceeded', 'network_failure', '
     phaseGFlags.enabled = true
     expect(fetchPublisher).toHaveBeenCalled()
     const workspace = (await reload()).workspace!
-    const shared = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', url)).unique())
+    const shared = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
     if (inflight || signal === 'robots_denied' || signal === 'unknown' || signal === 'rollback') {
-      expect(shared).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+      expect(shared).toContainEqual(expect.objectContaining({ rightsStatus: 'prohibited', verifiedExcerpt: '' }))
+      expect(JSON.stringify(shared)).not.toContain(url)
       expect(result).toMatchObject({ candidates: [], verifiedCoverageCount: 0, coverageMet: false })
       if (inflight) expect(workspace.sources).toHaveLength(0)
       else {
@@ -2672,7 +2690,7 @@ test.each(['robots_denied', 'unknown', 'deadline_exceeded', 'network_failure', '
       }
     }
     else {
-      expect(shared).toBeNull()
+      expect(shared).toEqual([])
       expect(workspace.sources[0]).toMatchObject({ rightsStatus: 'permitted', verifiedExcerpt: 'Original quantum oscillator passage.' })
     }
   },
@@ -2693,4 +2711,135 @@ test('#845 rolling back only the paid lane during open database discovery preven
   expect(transport).toHaveBeenCalledTimes(2)
   expect(await t.run(ctx => ctx.db.query('phaseGSearchReservations')
     .withIndex('by_userId_and_provider_and_productDayKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('provider', 'web_exa_lite')).first())).toBeNull()
+})
+
+test.each(['robots_denied', 'unknown'] as const)('registered %s suppresses every observed hop and equivalent path without retaining private locators', async (signal) => {
+  const t = convexTest(schema, modules)
+  const { run, folderlessVoidId } = await folderlessActionFixture(t)
+  const start = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+  const middle = 'https://publisher.example.org/private-capability/%71uantum?ticket=private-query'
+  const end = 'https://publisher.example.org/secret-final'
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+    String(input).includes('wikipedia.org') ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] } : { message: { items: [] } },
+  ))))
+  vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested, options) => {
+    if (requested !== start) throw new SafeFetchError('network_failure')
+    options?.onSourceUrl?.(middle)
+    options?.onSourceUrl?.(end)
+    if (signal === 'unknown') return makeSafeFetchSuccess(end, 'unknown')
+    options?.onRobotsDenied?.(end)
+    throw new SafeFetchError('robots_denied')
+  })
+  await run()
+  const aliases = [start, 'https://publisher.example.org/private-capability/quantum', end]
+  const workspace = await t.run(ctx => ctx.db.get(folderlessVoidId))
+  const commit = await t.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+    teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId, expectedVoidRevision: workspace!.revision },
+    tokenIdentifier: OWNER.tokenIdentifier, acceptedSnapshotPins: [], deliverHelp: true, idempotencyKey: 'chain',
+    candidatePins: aliases.map(canonicalUrl => ({ canonicalUrl })),
+  })
+  expect.soft(commit).toMatchObject({ suppressedCanonicalUrls: aliases })
+  const records = await t.run(async ctx => [await ctx.db.query('phaseGSharedPublicSources').collect(), await ctx.db.system.query('_scheduled_functions').collect()])
+  expect(JSON.stringify(records)).not.toMatch(/private-capability|private-query|secret-final|Quantum_harmonic_oscillator/)
+})
+
+test.each(['submitted', 'fetched', 'correction'] as const)('Blueprint preparation and delivery recheck the %s representation', async (event) => {
+  const t = convexTest(schema, modules)
+  const submitted = 'https://example.org/start'
+  const fetched = 'https://publisher.example.org/quantum'
+  const { teachingScope, now } = await seedEntitledScope(t, {
+    withAcceptedUrls: [{ url: submitted, filename: 'Quantum braiding of nonabelian anyons' }],
+  })
+  await t.run(async (ctx) => {
+    const snapshot = (await ctx.db.query('learnSourceSnapshots').first())!
+    await ctx.db.patch(snapshot._id, { privateLocator: fetched + '?edition=2', publicLocator: 'https://publisher.example.org/' })
+    await ctx.db.patch(snapshot.sourceIdentityId, { canonicalUrl: submitted, privateLocator: submitted })
+  })
+  const args = { tokenIdentifier: OWNER.tokenIdentifier, teachingScope, nowMs: now }
+  const before = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, args)
+  expect(before.existingAcceptedCandidates).toHaveLength(1)
+  if (event === 'correction') {
+    phaseGFlags.sharedPublicSourceCache = true
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: fetched, publicLocator: fetched, title: 'Quantum', attribution: 'Publisher',
+      rightsProvenance: 'html_license', contentHash: 'changed', contentType: 'text/html', verifiedExcerpt: 'New quantum text',
+    })
+  }
+  else {
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { urls: [event === 'submitted' ? submitted : fetched] })
+  }
+  expect.soft((await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, args)).existingAcceptedCandidates).toEqual([])
+  const pins = { ...args, acceptedSnapshotPins: before.acceptedSnapshotPins! }
+  const denied = { admitted: false, reason: 'accepted_source_revoked_before_delivery' }
+  expect.soft(await t.query(internal.learnPhaseGSearch.verifyDiscoveryDeliveryAuthority, pins)).toEqual(denied)
+  expect(await t.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+    ...pins, idempotencyKey: 'redirected', deliverHelp: true,
+  })).toEqual(denied)
+})
+
+test.each(['redirect', 'query', 'racing'] as const)('a fresh %s fetch uses the destination epoch without reviving stale grants', async (variant) => {
+  const t = convexTest(schema, modules)
+  const { run, reload, folderlessVoidId } = await folderlessActionFixture(t)
+  const target = 'https://publisher.example.org/quantum'
+  const finalUrl = target + (variant === 'query' ? '?edition=private' : '')
+  const revoke = () => t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { urls: [target] })
+  await revoke()
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+    String(input).includes('wikipedia.org') ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] } : { message: { items: [] } },
+  ))))
+  vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested) => {
+    if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+    if (variant === 'racing') await revoke()
+    return { ...makeSafeFetchSuccess(finalUrl, 'permitted', 'Quantum harmonic oscillator and ladder operators.'), contentHash: 'fresh-hash' }
+  })
+  const result = await run()
+  const workspace = (await reload()).workspace!
+  const count = variant === 'racing' ? 0 : 1
+  expect(result.candidates).toHaveLength(count)
+  expect(workspace.sources).toHaveLength(count)
+  if (count) {
+    const source = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').first())
+    expect(source).toMatchObject({ rightsRevision: 1, tier: 'T1' })
+    const stale = await t.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+      teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId, expectedVoidRevision: workspace.revision },
+      tokenIdentifier: OWNER.tokenIdentifier, acceptedSnapshotPins: [], deliverHelp: true, idempotencyKey: 'stale',
+      candidatePins: [{ canonicalUrl: target, rightsRevision: 0 }],
+    })
+    expect(stale).toMatchObject({ suppressedCanonicalUrls: [target] })
+  }
+  expect(JSON.stringify(await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect()))).not.toContain('edition=private')
+})
+
+test.each(['expiry', 'eviction', 'hash', 'revision', 'bytes', 'valid'] as const)('registered cache delivery rechecks %s after preparation', async (event) => {
+  const t = convexTest(schema, modules)
+  const { run, reload, now } = await folderlessActionFixture(t)
+  phaseGFlags.sharedPublicSourceCache = true
+  const canonicalUrl = 'https://example.org/quantum'
+  const stored = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+    canonicalUrl, publicLocator: canonicalUrl, title: 'Quantum harmonic oscillator', attribution: 'Publisher',
+    rightsProvenance: 'html_license', contentHash: 'cached-hash', contentType: 'text/html',
+    verifiedExcerpt: 'Cached quantum harmonic oscillator and ladder operators.', nowMs: now,
+  })
+  const sourceId = stored.sourceId
+  if (!sourceId) throw new Error('missing cache')
+  let visited = false
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    if (!visited) {
+      visited = true
+      await t.run(async (ctx) => {
+        if (event === 'expiry') await ctx.db.patch(sourceId, { expiresAt: now })
+        if (event === 'eviction') await ctx.db.delete(sourceId)
+        if (event === 'hash') await ctx.db.patch(sourceId, { contentHash: 'new-hash' })
+        if (event === 'revision') await ctx.db.patch(sourceId, { rightsRevision: 1 })
+        if (event === 'bytes') await ctx.db.patch(sourceId, { verifiedExcerpt: 'Different bytes' })
+      })
+    }
+    return new Response(JSON.stringify({ pages: [], message: { items: [] } }))
+  }))
+  const result = await run()
+  expect(visited).toBe(true)
+  const count = event === 'valid' ? 1 : 0
+  expect.soft(result.candidates).toHaveLength(count)
+  expect.soft(result.verifiedCoverageCount).toBe(count)
+  expect((await reload()).workspace!.sources).toHaveLength(count)
 })

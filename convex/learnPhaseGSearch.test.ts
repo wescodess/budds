@@ -3957,7 +3957,9 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       nowMs: now + 31 * 86_400_000,
     }) as { purgedSharedSources: number }
     expect(retResult.purgedSharedSources).toBe(1)
-    expect(await tRet.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())).toEqual([])
+    expect(await tRet.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())).toMatchObject([
+      { canonicalUrl: expect.stringMatching(/^sha256:/u), verifiedExcerpt: '', title: '', publicLocator: '' },
+    ])
     phaseGFlags.enabled = true
 
     // A14: Configurable alert thresholds & recipients persisted on budget period and recorded on phaseGSearchAlerts!
@@ -5579,50 +5581,47 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     expect(await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())).toHaveLength(0)
 
     // 2. Enabled mode: synchronously invalidates activeVoidId FIRST + bumps activeVoidId.revision,
-    //    drains 64 cross-Void live rows without touching prohibited rows, and schedules continuation!
-    phaseGFlags.enabled = true
-    const firstBatch = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-      urls: [sharedUrl],
-      tokenIdentifier: OWNER_A.tokenIdentifier,
-      folderlessVoidId: activeVoidId,
-      nowMs: now + 100,
-    })
-    expect(firstBatch).toMatchObject({
-      kind: 'invalidated',
-      invalidatedOwnerSources: 65, // 1 active Void + 64 cross-Void batch
-      continuationScheduled: true,
-    })
+    //    shares one eight-row budget with the cross-Void drain and schedules continuation!
+    vi.useFakeTimers()
+    try {
+      phaseGFlags.enabled = true
+      const firstBatch = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+        urls: [sharedUrl],
+        tokenIdentifier: OWNER_A.tokenIdentifier,
+        folderlessVoidId: activeVoidId,
+        nowMs: now + 100,
+      })
+      expect(firstBatch).toMatchObject({
+        kind: 'invalidated',
+        invalidatedOwnerSources: 8, // 1 active Void + 7 cross-Void
+        continuationScheduled: true,
+      })
 
-    // Active Void 91 MUST be invalidated synchronously on the first call with F6 revision bump!
-    const activeAfterFirst = await t.run(async ctx => ({
-      voidRow: await ctx.db.get(activeVoidId),
-      sourceRow: await ctx.db.get(activeSourceId),
-    }))
-    expect(activeAfterFirst.voidRow?.revision).toBe(5)
-    expect(activeAfterFirst.sourceRow).toMatchObject({
-      rightsStatus: 'prohibited',
-      tier: 'T1',
-      verifiedExcerpt: '',
-      hasEntailmentVerifiedT0Block: false,
-      revision: 3,
-    })
-    expect(activeAfterFirst.sourceRow?.promotedAt).toBeUndefined()
+      // Active Void 91 MUST be invalidated synchronously on the first call with F6 revision bump!
+      const activeAfterFirst = await t.run(async ctx => ({
+        voidRow: await ctx.db.get(activeVoidId),
+        sourceRow: await ctx.db.get(activeSourceId),
+      }))
+      expect(activeAfterFirst.voidRow?.revision).toBe(5)
+      expect(activeAfterFirst.sourceRow).toMatchObject({
+        rightsStatus: 'prohibited',
+        tier: 'T1',
+        verifiedExcerpt: '',
+        hasEntailmentVerifiedT0Block: false,
+        revision: 3,
+      })
+      expect(activeAfterFirst.sourceRow?.promotedAt).toBeUndefined()
 
-    const scheduledAfterFirst = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
-    expect(scheduledAfterFirst.length).toBeGreaterThanOrEqual(1)
+      const scheduledAfterFirst = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+      expect(scheduledAfterFirst.length).toBeGreaterThanOrEqual(1)
 
-    // 3. Continuation depth 1 drains the remaining 6 live (2 permitted + 4 unknown) rows cleanly!
-    const secondBatch = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-      urls: [sharedUrl],
-      tokenIdentifier: OWNER_A.tokenIdentifier,
-      continuationDepth: 1,
-      nowMs: now + 200,
-    })
-    expect(secondBatch).toMatchObject({
-      kind: 'invalidated',
-      invalidatedOwnerSources: 6,
-    })
-    expect('continuationScheduled' in secondBatch ? secondBatch.continuationScheduled : undefined).toBeUndefined()
+      expect(JSON.stringify(scheduledAfterFirst)).not.toContain(sharedUrl)
+      phaseGFlags.enabled = false
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+    }
+    finally {
+      vi.useRealTimers()
+    }
 
     // Every single live Void across all 91 Voids is now prohibited with empty excerpt & bumped revision,
     // while none of the 20 pre-existing prohibited Voids had spurious revision bumps!

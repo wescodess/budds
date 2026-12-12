@@ -2840,6 +2840,7 @@ export default defineSchema({
     rightsWithdrawnAt: v.optional(v.number()),
     rightsRevision: v.optional(v.number()),
     sweepPending: v.optional(v.boolean()),
+    observationVersion: v.optional(v.number()),
     contentHash: v.string(),
     contentType: v.union(v.literal('text/html'), v.literal('text/plain'), v.literal('application/pdf')),
     verifiedExcerpt: v.string(),
@@ -2852,6 +2853,7 @@ export default defineSchema({
   })
     .index('by_canonicalUrl', ['canonicalUrl'])
     .index('by_expiresAt', ['expiresAt'])
+    .index('by_observationVersion', ['observationVersion'])
     .index('by_rightsStatus_and_expiresAt', ['rightsStatus', 'expiresAt'])
     .searchIndex('search_shared_public_sources', {
       searchField: 'searchText',
@@ -2895,6 +2897,7 @@ export default defineSchema({
     publicSourceId: v.optional(v.string()),
     canonicalUrl: v.optional(v.string()),
     rightsRevision: v.optional(v.number()),
+    rightsKey: v.optional(v.string()),
     intentRevision: v.optional(v.number()),
     tier: v.union(v.literal('T0'), v.literal('T1')),
     originalTier: v.union(v.literal('T0'), v.literal('T1')),
@@ -2925,7 +2928,8 @@ export default defineSchema({
     .index('by_userId_and_folderlessVoidId_and_canonicalUrl', ['userId', 'folderlessVoidId', 'canonicalUrl'])
     .index('by_userId_and_canonicalUrl', ['userId', 'canonicalUrl'])
     .index('by_userId_and_canonicalUrl_and_rightsStatus', ['userId', 'canonicalUrl', 'rightsStatus'])
-    .index('by_rightsStatus_and_canonicalUrl_and_publicLocator', ['rightsStatus', 'canonicalUrl', 'publicLocator']),
+    .index('by_rightsStatus_and_canonicalUrl_and_publicLocator', ['rightsStatus', 'canonicalUrl', 'publicLocator'])
+    .index('by_rightsKey_and_rightsStatus_and_rightsRevision', ['rightsKey', 'rightsStatus', 'rightsRevision']),
   phaseGSearchReservations: defineTable({
     storageVersion: v.literal('learn-v2.phase-g-storage.v1'),
     userId: v.string(),
