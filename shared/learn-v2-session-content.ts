@@ -1,5 +1,5 @@
 import { LearnInputValidationError } from './learn-v2-errors'
-import { LEARN_V2_ASSESSMENT_V2_VERSION, validateLearnV2AssessmentContractV2, type LearnV2AssessmentContract, type LearnV2StructuredAssessmentContract } from './learn-v2-blueprint'
+import type { LearnV2AssessmentContract } from './learn-v2-blueprint'
 import { z } from 'zod'
 import {
   learnDigestSchema,
@@ -92,6 +92,7 @@ export function learnV2TeachingCandidateFailureReason(error: unknown) {
   if (/remediation_change_unverified|remediation change verdict/i.test(message)) return 'remediation_change_unverified'
   if (/retrieval_evidence_unavailable|retrieval target/i.test(message)) return 'retrieval_evidence_unavailable'
   if (/tier_policy_failed|provenance tier|mixed-tier|T0-only|not_source_checked/i.test(message)) return 'tier_policy_failed'
+  if (/protected_payload_blocked/i.test(message)) return 'protected_payload_blocked'
   if (/entailment_verification_failed|Entailment verification/i.test(message)) return 'entailment_verification_failed'
   if (/rich content|Mermaid|markdown|unsafe_link|forbidden_link_origin|malformed_link|link URL/i.test(message)) return 'rich_content_invalid'
   return learnV2SessionCandidateFailureReason(error)
@@ -513,7 +514,7 @@ export type LearnV2TeachingCandidateV2 = {
     | { status: 'retrieval_target_unknown' }
   teachingAvailability: 't0_backed' | 'teaching_only_t1_t2'
   assessmentEligibility: 'eligible_t0' | 'ineligible_no_t0'
-  assessmentRubric: LearnV2StructuredAssessmentContract | null
+  assessmentRubric: LearnV2AssessmentContract | null
   surfaces: LearnV2TeachingSurfaceV2[]
   claims: LearnV2TeachingClaimV2[]
   remediationManifest: LearnV2RemediationManifest | null
@@ -527,6 +528,7 @@ export type LearnV2TeachingCandidateValidationContext = {
   retrievalTargetObjectiveId?: string | null
   fetchedT1SourceIds?: readonly string[]
   allowTeachingOnlyLowerTiers?: boolean
+  assessmentRubricSeparated?: boolean
   failedCaseAlias?: string | null
   forbiddenLinkOrigins?: readonly string[]
 }
@@ -706,13 +708,46 @@ export function computeSurfaceManifestDigest(
   })
 }
 
+const FORBIDDEN_SEPARATED_CANDIDATE_KEYS = new Set([
+  'assessmentRubricSnapshot',
+  'essentialCriterionKeys',
+  'criteria',
+  'criteriaKeys',
+  'criterionResults',
+  'allEssentialCriteriaMet',
+  'answerKey',
+  'rubric',
+  'scoringSpec',
+  'scoringBinding',
+])
+
+function assertNoForbiddenSeparatedGradingKeys(value: unknown, depth = 0): void {
+  if (depth > 12 || value === null || typeof value !== 'object') return
+  if (Array.isArray(value)) {
+    for (const item of value) assertNoForbiddenSeparatedGradingKeys(item, depth + 1)
+    return
+  }
+  for (const [key, entry] of Object.entries(value as RecordValue)) {
+    if (key === 'assessmentRubric') {
+      if (depth > 0 || (entry !== undefined && entry !== null)) {
+        throw new LearnInputValidationError('protected_payload_blocked: Separated teaching candidate must not contain assessmentRubric')
+      }
+      continue
+    }
+    if (FORBIDDEN_SEPARATED_CANDIDATE_KEYS.has(key)) {
+      throw new LearnInputValidationError(`protected_payload_blocked: Separated teaching candidate contains forbidden grading field '${key}'`)
+    }
+    assertNoForbiddenSeparatedGradingKeys(entry, depth + 1)
+  }
+}
+
 export function normalizeLearnV2SessionContentV2ProviderOutput(
   input: unknown,
   aliases: {
     sourceAliases?: ReadonlyMap<string, string>
     objectiveAliases?: ReadonlyMap<string, string>
   },
-  assessmentRubric: LearnV2StructuredAssessmentContract | null,
+  assessmentRubric: LearnV2AssessmentContract | null,
 ): RecordValue {
   const candidate = object(input, 'Session content v2 candidate')
   if (Array.isArray(candidate.blocks)) {
@@ -724,6 +759,9 @@ export function normalizeLearnV2SessionContentV2ProviderOutput(
         }
       }
     }
+  }
+  if (assessmentRubric === null) {
+    assertNoForbiddenSeparatedGradingKeys(candidate, 0)
   }
   const normalized: RecordValue = { ...candidate, assessmentRubric }
   const sourceAliases = aliases.sourceAliases ?? new Map<string, string>()
@@ -892,15 +930,21 @@ export function validateLearnV2TeachingCandidateV2(
       throw new LearnInputValidationError('tier_policy_failed: teaching_only_t1_t2 cannot be assessment-eligible or carry an assessment rubric')
     }
   }
-  else if (assessmentEligibility !== 'eligible_t0' || candidate.assessmentRubric === null) {
+  else if (assessmentEligibility !== 'eligible_t0') {
+    throw new LearnInputValidationError('t0_backed teaching session requires eligible_t0 and a valid assessment rubric')
+  }
+  else if (context.assessmentRubricSeparated) {
+    if (candidate.assessmentRubric !== null) {
+      throw new LearnInputValidationError('protected_payload_blocked: Separated teaching candidate must not carry assessmentRubric')
+    }
+  }
+  else if (candidate.assessmentRubric === null) {
     throw new LearnInputValidationError('t0_backed teaching session requires eligible_t0 and a valid assessment rubric')
   }
 
   const assessmentRubric = candidate.assessmentRubric === null
     ? null
-    : object(candidate.assessmentRubric, 'Assessment rubric').version === LEARN_V2_ASSESSMENT_V2_VERSION
-      ? validateLearnV2AssessmentContractV2(candidate.assessmentRubric, 'rubric')
-      : assessment(candidate.assessmentRubric)
+    : assessment(candidate.assessmentRubric)
 
   // Validate source bounds
   const acceptedPrimary = new Set(context.acceptedPrimarySourceSnapshotIds)

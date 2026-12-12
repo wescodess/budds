@@ -5,6 +5,7 @@ import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
+import { LEARN_V2_ASSESSMENT_V2_VERSION } from '../../shared/learn-v2-blueprint'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
@@ -193,7 +194,12 @@ export async function readSavedLearnScoringState(
         pilotAllows: !hasStoredPilotScope(attempt),
       })
     }
-    const passed = attempt.serverScorePercent! >= 80 && attempt.allEssentialCriteriaMet !== false
+    const isV2ModelAssessment = response.scoringBinding.kind === 'model'
+      && (response.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        || (response.assessmentPins.kind === 'session_application'
+          && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION))
+    const passed = attempt.serverScorePercent! >= 80
+      && (isV2ModelAssessment ? attempt.allEssentialCriteriaMet === true : attempt.allEssentialCriteriaMet !== false)
     return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'scored', submissionId,
       result: learnSafeAssessmentResultSchema.parse({ attemptId: attempt._id, scorePercent: attempt.serverScorePercent, thresholdPercent: 80,
         scoreCommittedAt: attempt.scoreCommittedAt, feedbackCodes: [response.validitySnapshot.status !== 'valid' || response.currentEligibility !== 'eligible' ? 'excluded_result'

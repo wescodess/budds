@@ -1097,7 +1097,7 @@ export const getTreatmentSessionContentInput = pilotInternalQuery({
       objective: {
         title: input.objective.title,
         capability: input.objective.capability,
-        assessmentRubric: input.objective.assessmentRubric!,
+        assessmentRubric: input.objective.assessmentRubric,
       },
       sources: input.sources,
     }

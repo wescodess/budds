@@ -375,8 +375,17 @@ function legacyFeedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProj
   }
 }
 
+function attemptUsesProtectedCriteria(attempt: Doc<'masteryAttempts'>): boolean {
+  return attempt.submissionId !== undefined
+    || attempt.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+    || (attempt.assessmentPins?.kind === 'session_application'
+      && attempt.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
+}
+
 function storedFeedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection {
-  return LEARN_MEASUREMENT_CAPABILITIES.responses ? feedback(attempt) : legacyFeedback(attempt)
+  return LEARN_MEASUREMENT_CAPABILITIES.responses || attemptUsesProtectedCriteria(attempt)
+    ? feedback(attempt)
+    : legacyFeedback(attempt)
 }
 
 function feedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection {
@@ -2513,8 +2522,10 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       if (scorerCanonicalJson(expected.verdict) !== scorerCanonicalJson(receipt.verdict)) throw new Error('Learn deterministic receipt mismatch')
     } else {
       if (scoreCriteria(input.scoringInput.rubric.criteria, receipt.verdict.criterionResults) !== scorePercent) throw new Error('Learn rubric receipt mismatch')
-      if (isR5SealedCommit || (response.assessmentPins.kind === 'session_application'
-        && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)) {
+      if (isR5SealedCommit
+        || response.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        || (response.assessmentPins.kind === 'session_application'
+          && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)) {
         const rubric = JSON.parse(input.rubricSnapshot) as Parameters<typeof toEssentialCriteriaSpecs>[0]
         essentialEvaluation = evaluateEssentialMasteryPass(toEssentialCriteriaSpecs(rubric), receipt.verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
       }
@@ -4251,8 +4262,10 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       if (scorerCanonicalJson(expected.verdict) !== scorerCanonicalJson(receipt.verdict)) throw new Error('Learn deterministic receipt mismatch')
     } else {
       if (scoreCriteria(input.scoringInput.rubric.criteria, receipt.verdict.criterionResults) !== scorePercent) throw new Error('Learn rubric receipt mismatch')
-      if (isR5SealedCommit || (response.assessmentPins.kind === 'session_application'
-        && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)) {
+      if (isR5SealedCommit
+        || response.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        || (response.assessmentPins.kind === 'session_application'
+          && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)) {
         const rubric = JSON.parse(input.rubricSnapshot) as Parameters<typeof toEssentialCriteriaSpecs>[0]
         essentialEvaluation = evaluateEssentialMasteryPass(toEssentialCriteriaSpecs(rubric), receipt.verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
       }

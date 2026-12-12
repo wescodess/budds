@@ -42,7 +42,7 @@ type TreatmentProviderInput = {
   model: string | null
   modelRoutingVersion?: string
   phaseDJson?: string
-  objective: { title: string, capability: string, assessmentRubric: LearnV2AssessmentContract }
+  objective: { title: string, capability: string, assessmentRubric: LearnV2AssessmentContract | null }
   sources: Array<{
     alias: string
     sourceSnapshotId: Id<'learnSourceSnapshots'>
@@ -365,6 +365,12 @@ export async function runTreatmentSessionContentGeneration(
     return { status: outcome.status }
   }
 
+  if (!input.objective.assessmentRubric) {
+    await terminalize('objective_rubric_unavailable', 'blocked')
+    return { status: 'blocked' }
+  }
+  const legacyAssessmentRubric = input.objective.assessmentRubric
+
   const folderSources = input.sources.flatMap(source => source.folderEvidence
     ? [{ alias: source.alias, ...source.folderEvidence }]
     : [])
@@ -517,7 +523,7 @@ export async function runTreatmentSessionContentGeneration(
     raw = normalizeLearnV2SessionContentProviderOutput(
       JSON.parse(response.choices[0]!.message.content),
       aliases,
-      input.objective.assessmentRubric,
+      legacyAssessmentRubric,
     ) as typeof raw
     generated = validateLearnV2SessionContentCandidate(
       raw,

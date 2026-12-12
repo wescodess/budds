@@ -645,7 +645,13 @@ export async function publishInstructionalSessionCases(ctx: MutationCtx, userId:
   const catalog = publicationCatalog(ownerCatalog, pilot ?? undefined)
   const compared = await corpus(ctx, userId, catalog, new Set(), pilotSpaceId)
   const reservations = compared.cases.filter(row => row.usageClass === 'measurement_reserved' || row.reservedAt !== undefined)
-  const texts = [...candidate.blocks.map(row => row.content), ...candidate.claims.map(row => row.claim), measurementCanonical(candidate.assessmentRubric)]
+  const texts = [
+    ...candidate.blocks.map(row => row.content),
+    ...candidate.claims.map(row => row.claim),
+    ...(candidate.assessmentRubric !== null && candidate.assessmentRubric !== undefined
+      ? [measurementCanonical(candidate.assessmentRubric)]
+      : []),
+  ]
   const solutions = texts.map(text => equalGroupsTeachingSolution(separation?.kind === 'session' ? separation.candidate.generatorVersion : undefined, text))
   const fingerprints = await Promise.all(texts.map((text, index) => normalizedInstructionalCaseFingerprints(text, solutions[index]!)))
   if (fingerprints.some(pin => reservations.some(row => row.scenarioFingerprint === pin.scenarioFingerprint || row.solutionFingerprint === pin.solutionFingerprint))) fail('instructional_case_reserved')

@@ -43,10 +43,13 @@ import {
 } from '../shared/learn-v2-case-prompt'
 import { isLearnAssessmentTestOnly } from '../shared/learn-v2-delayed-check'
 import {
+  GENERATION_RESPONSE_INSTRUCTIONS,
   LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+  OPAQUE_V2_CRITERION_ID_RE,
   assertNoModelContextOrInterestsInRestrictedPayload,
   buildLearnGenerationProviderPayload,
   canonicalLearnerBriefDigest,
+  deriveOpaqueAssessmentCriterionId,
   evaluateGenerationReconciliationPolicy,
   sha256LearnDigest,
   type LearnGenerationProviderPayload,
@@ -118,7 +121,13 @@ import {
   type LearnV2TeachingCandidateV2,
 } from "../shared/learn-v2-session-content";
 import { localDateAt } from "../shared/learn-v2-mastery";
-import { isLearnV2StructuredAssessmentContract, type LearnV2AssessmentContract, type LearnV2AssessmentContractV2, type LearnV2StructuredAssessmentContract } from "../shared/learn-v2-blueprint";
+import {
+  LEARN_V2_ASSESSMENT_V2_VERSION,
+  isLearnV2StructuredAssessmentContract,
+  validateLearnV2AssessmentContractV2,
+  type LearnV2AssessmentContract,
+  type LearnV2StructuredAssessmentContract,
+} from "../shared/learn-v2-blueprint";
 import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, writeLearnActivityEvent } from "./lib/learnAdaptiveEvents";
 import { hasAdaptiveExperienceAccess } from "./lib/adaptiveLearnAccess";
 import { loadAdaptiveClaimProjection } from "./lib/adaptiveClaimProjection";
@@ -252,7 +261,8 @@ export type PhaseDSerializedGenerationInput = {
   retrievalStatus: Doc<"learnLearnerBriefSnapshots">["retrievalStatus"];
   brief: LearnLearnerBrief;
   assessmentContract: LearnGenerationProviderPayload["assessmentContract"];
-  assessmentRubric: LearnV2StructuredAssessmentContract;
+  assessmentContractDigest: string;
+  assessmentRubric: LearnV2AssessmentContract | null;
   primaryObjective: LearnV2ObjectiveVerificationTarget;
   retrievalTarget: LearnV2RetrievalVerificationContext | null;
   primarySources: Array<{
@@ -1034,6 +1044,7 @@ async function loadPhaseDGenerationContextForOwner(
     ok: true;
     snapshot: Doc<"learnLearnerBriefSnapshots">;
     serialized: PhaseDSerializedGenerationInput;
+    authoritativeAssessmentRubric: LearnV2StructuredAssessmentContract;
     payload: LearnGenerationProviderPayload | null;
     liveCatalogRevision: number;
     liveCatalogWatermark: string;
@@ -1320,6 +1331,7 @@ async function loadPhaseDGenerationContextForOwner(
   }
 
   let retrievalTarget: LearnV2RetrievalVerificationContext | null = null;
+  let retrievalObjectiveRubric: unknown = undefined;
   if (snapshot.retrievalStatus === "selected" && snapshot.retrievalObjectiveId) {
     const retObj = await ctx.db.get(snapshot.retrievalObjectiveId);
     if (
@@ -1330,6 +1342,7 @@ async function loadPhaseDGenerationContextForOwner(
     ) {
       return { ok: false, reason: "retrieval_evidence_unavailable", message: "Retrieval target objective is unavailable" };
     }
+    retrievalObjectiveRubric = retObj.assessmentContract;
     retrievalTarget = {
       objectiveId: String(retObj._id),
       title: retObj.title,
@@ -1512,9 +1525,30 @@ async function loadPhaseDGenerationContextForOwner(
         })()
       : undefined);
 
+  const authoritativeAssessmentRubric = primaryObjective.assessmentContract as LearnV2StructuredAssessmentContract;
+  const isV2Assessment = authoritativeAssessmentRubric.version === LEARN_V2_ASSESSMENT_V2_VERSION;
+  const serializedAssessmentRubric: LearnV2AssessmentContract | null = isV2Assessment
+    ? null
+    : authoritativeAssessmentRubric;
+  const assessmentContractDigest = sha256LearnDigest(authoritativeAssessmentRubric);
+  try {
+    assertPhaseDV2GenerationBoundarySeparated({
+      primaryObjectiveId: String(primaryObjective._id),
+      authoritativeRubric: authoritativeAssessmentRubric,
+      assessmentContract: assembled.assessmentContract,
+      serializedAssessmentRubric,
+      brief: assembled.built.brief,
+      retrievalObjectiveRubric,
+    });
+  } catch (error) {
+    const reason = mapPhaseDCandidateFailureReason(error);
+    return { ok: false, reason, message: error instanceof Error ? error.message : "Held-out assessment separation failed" };
+  }
+
   return {
     ok: true,
     snapshot,
+    authoritativeAssessmentRubric,
     payload,
     liveCatalogRevision: catalogueRes.catalog?.catalogRevision ?? watermark.catalogRevision,
     liveCatalogWatermark: catalogueRes.catalog?.historyCoverageWatermark ?? watermark.historyCoverageWatermark,
@@ -1531,7 +1565,8 @@ async function loadPhaseDGenerationContextForOwner(
       retrievalStatus: snapshot.retrievalStatus,
       brief: assembled.built.brief,
       assessmentContract: assembled.assessmentContract,
-      assessmentRubric: primaryObjective.assessmentContract,
+      assessmentContractDigest,
+      assessmentRubric: serializedAssessmentRubric,
       primaryObjective: {
         objectiveId: String(primaryObjective._id),
         title: primaryObjective.title,
@@ -1557,67 +1592,69 @@ async function loadPhaseDGenerationContextForOwner(
   };
 }
 
-// Only prose crosses this boundary. Roles, aliases, version strings and other
-// structural fields can legitimately coincide with criterion names.
-function generationProse({ brief, primarySources, retrievalSources }: LearnGenerationProviderPayload) {
-  const { desiredOutcome, primaryObjective, originatingThreadIntent } = brief.goal;
-  const preferences = brief.modelContext?.preferences;
-  return [
-    primaryObjective.title, primaryObjective.capability, originatingThreadIntent?.outcomeExcerpt,
-    desiredOutcome.status === "explicit" ? desiredOutcome.excerpt : desiredOutcome.status === "void_title_fallback" ? desiredOutcome.label : null,
-    ...(brief.retrievalTarget.status === "selected" ? [brief.retrievalTarget.title, brief.retrievalTarget.capability] : []),
-    ...Object.values(brief.excerpts).map(entry => entry?.text),
-    ...brief.preferences.entries.map(entry => entry.value),
-    preferences?.representation, preferences?.practiceStyle, ...(preferences?.exampleInterests ?? []),
-    ...primarySources.map(source => source.excerpt), ...retrievalSources.map(source => source.excerpt),
-  ];
-}
-
-function publicationProse(candidate: LearnV2TeachingCandidateV2) {
-  return [
-    ...candidate.surfaces.flatMap(surface => [
-      // Include diagram source and guide points as well as text after Markdown rendering.
-      surface.canonicalText, learnRichContentToPlainText(surface.body), surface.fadedPractice?.finalStepSummary,
-      surface.t1Attribution?.attributionLabel, surface.t1Attribution?.canonicalLocator,
-    ]),
-    ...candidate.claims.flatMap(row => [row.claim, row.t1Attribution?.attributionLabel, row.t1Attribution?.canonicalLocator]),
-    candidate.remediationManifest?.changeSummary,
-  ];
-}
-
-function disclosesGrading(rubric: LearnV2AssessmentContractV2, prose: (string | null | undefined)[]) {
-  const fold = (text: string) => text.normalize("NFKC").toLowerCase().replace(/\p{Cf}/gu, "");
-  const words = (text: string) => fold(text).replace(/%/g, " percent ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  const phrases = [rubric.instructions, ...rubric.criteria.map(row => row.description)]
-    .map(words).filter(phrase => phrase.includes(" "));
-  const identifiers = new Set(rubric.criteria.map(row => fold(row.key)).filter(key => /[._:-]/.test(key)));
-  const labels = rubric.criteria.map(row => words(row.key));
-  return prose.some(value => {
-    if (!value) return false;
-    const text = ` ${words(value)} `;
-    if (phrases.some(phrase => text.includes(` ${phrase} `))) return true;
-    // Match literal compound identifiers without banning their component words in prose.
-    const tokens = fold(value).replace(/\p{Pd}/gu, "-").match(/[\p{L}\p{N}]+(?:[._:-][\p{L}\p{N}]+)+/gu);
-    if (tokens?.some(token => identifiers.has(token))) return true;
-    if (/\b(?:essential\s*criterion\s*keys|criteria\s*keys|weight\s*percent|assessment\s*rubric)\b/.test(text)
-      || /\b(?:criterion|criteria|rubric) (?:\d+|weight|points?|score)\b/.test(text)
-      || /\b(?:correct|expected|model|full credit) (?:answer|result|solution) (?:is|equals|\d)\b/.test(text)
-      || /\b(?:correct|expected) (?:\p{L}+ ){1,6}\p{N}/u.test(text)) return true;
-    return labels.some(label => {
-      const parts = text.split(` ${label} `);
-      return parts.some((part, index) => index > 0 && (
-        /^(?:is |worth |weighted |at |for |weight ){0,3}\d+ (?:percent|points?|marks?)\b/.test(part)
-        || /\b(?:\d+ (?:percent|points?|marks?)(?: for)?|criterion|rubric|essential)$/.test(parts[index - 1]!)
-      ));
-    });
-  });
+/**
+ * Independently verifies structural separation between the teaching generation
+ * boundary and the server-owned held-out `learn-v2.assessment.v2` rubric.
+ * Enforces positive allowlists and server-issued opaque IDs — never prose blacklists.
+ */
+function assertPhaseDV2GenerationBoundarySeparated(input: {
+  primaryObjectiveId: string;
+  authoritativeRubric: LearnV2StructuredAssessmentContract;
+  assessmentContract: LearnGenerationProviderPayload["assessmentContract"];
+  serializedAssessmentRubric: LearnV2AssessmentContract | null;
+  brief: LearnLearnerBrief;
+  retrievalObjectiveRubric?: unknown;
+}): void {
+  if (input.authoritativeRubric.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
+    const validated = validateLearnV2AssessmentContractV2(input.authoritativeRubric, "rubric");
+    if (input.serializedAssessmentRubric !== null) {
+      throw new LearnInputValidationError("protected_payload_blocked: Held-out v2 rubric must not enter teaching generation input");
+    }
+    if (
+      input.assessmentContract.version !== LEARN_V2_ASSESSMENT_V2_VERSION
+      || input.assessmentContract.kind !== validated.kind
+      || input.assessmentContract.responseFormat !== validated.responseFormat
+      || input.assessmentContract.instructions !== GENERATION_RESPONSE_INSTRUCTIONS[validated.responseFormat]
+      || Object.keys(input.assessmentContract).length !== 4
+    ) {
+      throw new LearnInputValidationError("protected_payload_blocked: Teaching generation assessmentContract violates v2 structural allowlist");
+    }
+    if (input.brief.recentObservations.some(obs => obs.targetRole === "primary" && obs.criterionOutcomes.length > 0)) {
+      throw new LearnInputValidationError("protected_payload_blocked: Held-out v2 criterion outcomes cannot cross into teaching generation brief");
+    }
+    if (input.brief.remediationDirective) {
+      const contractDigest = sha256LearnDigest(validated);
+      const allowedOpaqueIds = new Set(
+        validated.criteria.map(criterion => deriveOpaqueAssessmentCriterionId({
+          objectiveId: input.primaryObjectiveId,
+          assessmentContractDigest: contractDigest,
+          criterionKey: criterion.key,
+        })),
+      );
+      if (
+        input.brief.remediationDirective.failedCriterionKeys.some(
+          key => !OPAQUE_V2_CRITERION_ID_RE.test(key) || !allowedOpaqueIds.has(key),
+        )
+      ) {
+        throw new LearnInputValidationError("protected_payload_blocked: Held-out v2 remediation must use server-issued opaque criterion IDs");
+      }
+    }
+  }
+  const isRetrievalV2 = typeof input.retrievalObjectiveRubric === "object"
+    && input.retrievalObjectiveRubric !== null
+    && "version" in input.retrievalObjectiveRubric
+    && (input.retrievalObjectiveRubric as { version?: unknown }).version === LEARN_V2_ASSESSMENT_V2_VERSION;
+  if (isRetrievalV2 && input.brief.recentObservations.some(obs => obs.targetRole === "retrieval" && obs.criterionOutcomes.length > 0)) {
+    throw new LearnInputValidationError("protected_payload_blocked: Held-out v2 retrieval criterion outcomes cannot cross into teaching generation brief");
+  }
 }
 
 function canonicalizeAndValidatePhaseDCandidate(input: {
   rawJson: unknown;
   sourceAliases: Readonly<Record<string, string>>;
   objectiveAliases: Readonly<Record<string, string>>;
-  assessmentRubric: LearnV2StructuredAssessmentContract;
+  assessmentContractVersion: LearnV2StructuredAssessmentContract["version"];
+  assessmentRubric: LearnV2AssessmentContract | null;
   primaryObjectiveId: string;
   acceptedPrimarySourceSnapshotIds: string[];
   acceptedRetrievalSourceSnapshotIds: string[];
@@ -1632,12 +1669,16 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
   expectedRepairStrategy: Doc<"learnLearnerBriefSnapshots">["remediationRepairStrategy"] | null;
   failedCaseAlias: string | null;
 }): { candidate: LearnV2TeachingCandidateV2; candidateDigest: string } {
+  const assessmentRubricSeparated = input.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION;
+  if (assessmentRubricSeparated && input.assessmentRubric !== null) {
+    throw new LearnInputValidationError("protected_payload_blocked: Held-out v2 rubric must stay separated from teaching candidate");
+  }
   const sourceAliasMap = new Map(Object.entries(input.sourceAliases));
   const objectiveAliasMap = new Map(Object.entries(input.objectiveAliases));
   const normalized = normalizeLearnV2SessionContentV2ProviderOutput(
     input.rawJson,
     { sourceAliases: sourceAliasMap, objectiveAliases: objectiveAliasMap },
-    input.assessmentRubric,
+    assessmentRubricSeparated ? null : input.assessmentRubric,
   );
 
   // Resolve server-owned retrieval exposureAlias -> real priorDeliveryExposureId so raw IDs stay off the wire.
@@ -1777,6 +1818,7 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
     acceptedRetrievalSourceSnapshotIds: input.acceptedRetrievalSourceSnapshotIds,
     retrievalTargetObjectiveId: input.retrievalTargetObjectiveId,
     allowTeachingOnlyLowerTiers: false,
+    assessmentRubricSeparated,
     failedCaseAlias: input.failedCaseAlias,
   });
 
@@ -1814,12 +1856,12 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
   } else if (candidate.remediationManifest !== null) {
     throw new LearnInputValidationError("Non-remediation candidate must have null remediationManifest");
   }
-  // Both the action and publication transaction validate every releasable surface and claim.
-  if (input.assessmentRubric.version !== "learn-v2.assessment.v1" && disclosesGrading(input.assessmentRubric, publicationProse(candidate))) {
-    throw new LearnInputValidationError("protected_payload_blocked: Generated content contains private rubric text");
-  }
   if (candidate.teachingAvailability === "t0_backed") {
-    if (!candidate.assessmentRubric || canonicalJson(candidate.assessmentRubric) !== canonicalJson(input.assessmentRubric)) {
+    if (assessmentRubricSeparated) {
+      if (candidate.assessmentRubric !== null) {
+        throw new LearnInputValidationError("protected_payload_blocked: Separated teaching candidate must not carry assessmentRubric");
+      }
+    } else if (!candidate.assessmentRubric || !input.assessmentRubric || canonicalJson(candidate.assessmentRubric) !== canonicalJson(input.assessmentRubric)) {
       throw new LearnInputValidationError("rubric_revision_conflict: Candidate assessmentRubric does not match pinned objective rubric");
     }
   }
@@ -2411,7 +2453,7 @@ type ProviderInput = {
   providerEnabled: boolean;
   model: string | null;
   modelRoutingVersion?: string;
-  objective: { title: string; capability: string; assessmentRubric: LearnV2AssessmentContract };
+  objective: { title: string; capability: string; assessmentRubric: LearnV2AssessmentContract | null };
   sources: Array<{
     alias: string;
     sourceSnapshotId: Id<"learnSourceSnapshots">;
@@ -3631,7 +3673,7 @@ export async function getSessionContentGenerationInputInTx(
         objective: {
           title: objective.title,
           capability: objective.capability ?? "",
-          assessmentRubric: objective.assessmentContract,
+          assessmentRubric: phaseDCtx.serialized.assessmentRubric,
         },
         sources: compatSources,
         phaseD: phaseDCtx.serialized,
@@ -3772,7 +3814,7 @@ export const getSessionContentGenerationInput = internalQuery({
         objective: {
           title: objective.title,
           capability: objective.capability ?? "",
-          assessmentRubric: objective.assessmentContract,
+          assessmentRubric: phaseDCtx.serialized.assessmentRubric,
         },
         sources: compatSources,
         phaseD: phaseDCtx.serialized,
@@ -5179,6 +5221,7 @@ async function commitPhaseDV2SessionContentAtomically(
       rawJson: rawParsed,
       sourceAliases: initialCtx.serialized.sourceAliases,
       objectiveAliases: initialCtx.serialized.objectiveAliases,
+      assessmentContractVersion: initialCtx.serialized.assessmentContract.version,
       assessmentRubric: initialCtx.serialized.assessmentRubric,
       primaryObjectiveId: initialCtx.serialized.primaryObjective.objectiveId,
       acceptedPrimarySourceSnapshotIds: initialCtx.serialized.primarySources.map(s => s.sourceSnapshotId),
@@ -5239,6 +5282,7 @@ async function commitPhaseDV2SessionContentAtomically(
         generatorRequestDigest: job.providerRequestDigest,
       }
     : null;
+  const isV2Assessment = initialCtx.authoritativeAssessmentRubric.version === LEARN_V2_ASSESSMENT_V2_VERSION;
   const buildFrozenForRoute = (route: ResolvedLearnModelRoute) =>
     buildFrozenPublicationVerificationRequest({
       requestedModel: route.model.trim() || verifierRequestedModel,
@@ -5251,6 +5295,7 @@ async function commitPhaseDV2SessionContentAtomically(
       catalogueGate: gateRes.gate,
       generatorExecutionPin: generatorPin,
       allowTeachingOnlyLowerTiers: false,
+      assessmentRubricSeparated: isV2Assessment,
       requireZeroDataRetention: true,
       denyProviderDataCollection: true,
     });
@@ -5353,11 +5398,36 @@ async function commitPhaseDV2SessionContentAtomically(
     );
   }
 
+  // 7b. Independently verify held-out assessment separation and bind server-owned rubric
+  //     directly from authoritative primaryObjective.assessmentContract before publication.
+  let pinnedAssessmentRubric: LearnV2StructuredAssessmentContract | null = null;
+  if (candidate.teachingAvailability === "t0_backed") {
+    if (isV2Assessment) {
+      if (candidate.assessmentRubric !== null) {
+        return await failAndTerminalize("protected_payload_blocked", "blocked");
+      }
+      try {
+        const validatedV2 = validateLearnV2AssessmentContractV2(initialCtx.authoritativeAssessmentRubric, "rubric");
+        if (sha256LearnDigest(validatedV2) !== initialCtx.serialized.assessmentContractDigest) {
+          return await failAndTerminalize("stale_brief_input", "blocked");
+        }
+        pinnedAssessmentRubric = validatedV2;
+      } catch {
+        return await failAndTerminalize("stale_brief_input", "blocked");
+      }
+    } else {
+      if (!candidate.assessmentRubric || canonicalJson(candidate.assessmentRubric) !== canonicalJson(initialCtx.authoritativeAssessmentRubric)) {
+        return await failAndTerminalize("candidate_invalid", "generation_failed");
+      }
+      pinnedAssessmentRubric = candidate.assessmentRubric;
+    }
+  }
+
   // 8. Validate scoring contract bounds for t0_backed independent application prompt.
   const excerptBySnapshotId = new Map(
     initialCtx.serialized.consumedEvidence.map(entry => [entry.sourceSnapshotId, entry.excerptText]),
   );
-  if (LEARN_MEASUREMENT_CAPABILITIES.responses && candidate.teachingAvailability === "t0_backed" && candidate.assessmentRubric) {
+  if (LEARN_MEASUREMENT_CAPABILITIES.responses && candidate.teachingAvailability === "t0_backed" && pinnedAssessmentRubric) {
     const appSurface = candidate.surfaces.find(surface => surface.role === "independent_application_prompt");
     if (!appSurface) {
       return await failAndTerminalize("candidate_invalid", "generation_failed");
@@ -5369,14 +5439,15 @@ async function commitPhaseDV2SessionContentAtomically(
         excerpt: excerptBySnapshotId.get(sourceId) ?? "",
       })))
       .map((row, index) => ({ ...row, alias: `S${index + 1}` }));
-    const scoringContractInput = { rubric: candidate.assessmentRubric, challenge: appSurface.canonicalText, evidence, learnerResponse: "x" };
-    const objectiveCriteriaDescriptions = initialCtx.serialized.assessmentRubric.criteria.map(c => c.description);
+    const scoringContractInput = { rubric: pinnedAssessmentRubric, challenge: appSurface.canonicalText, evidence, learnerResponse: "x" };
+    const objectiveCriteriaDescriptions = pinnedAssessmentRubric.criteria.map(c => c.description);
     const allowedReferenceTexts = [
       ...initialCtx.serialized.consumedEvidence.map(entry => entry.excerptText),
       initialCtx.serialized.brief.goal.primaryObjective.title,
       initialCtx.serialized.brief.goal.primaryObjective.capability,
+      pinnedAssessmentRubric.instructions,
       initialCtx.serialized.assessmentContract.instructions,
-      ...initialCtx.serialized.assessmentRubric.criteria.map(c => c.key),
+      ...pinnedAssessmentRubric.criteria.map(c => c.key),
       ...objectiveCriteriaDescriptions,
     ];
     try {
@@ -5450,7 +5521,7 @@ async function commitPhaseDV2SessionContentAtomically(
     providerModel: job.providerResponseModel,
     ...(effectiveModelRoutingVersion ? { modelRoutingVersion: effectiveModelRoutingVersion } : {}),
     providerRequestId: job.providerResponseId,
-    ...(candidate.assessmentRubric ? { assessmentRubricSnapshot: JSON.stringify(candidate.assessmentRubric) } : {}),
+    ...(pinnedAssessmentRubric ? { assessmentRubricSnapshot: JSON.stringify(pinnedAssessmentRubric) } : {}),
     generatorVersion: candidate.generatorVersion,
     ...(args.teachingPatch ?? {}),
     createdAt: now,
@@ -6553,14 +6624,6 @@ export async function executePhaseDSessionContentPipeline(input: {
     });
     return { status: "blocked" };
   }
-  if (phaseD.assessmentRubric.version !== "learn-v2.assessment.v1" && disclosesGrading(phaseD.assessmentRubric, generationProse(payloadDecision.payload))) {
-    await bridge.terminalize({
-      reason: "protected_payload_blocked",
-      sessionStatus: "blocked",
-      reconciliationState: "not_required",
-    });
-    return { status: "blocked" };
-  }
   briefPayloadDigest = briefPayloadDigest ?? payloadDecision.providerRequestDigest;
 
   let frozenGenResult: Extract<ReturnType<typeof buildFrozenGenerationRequest>, { ok: true }> | null = null;
@@ -6719,6 +6782,7 @@ export async function executePhaseDSessionContentPipeline(input: {
       rawJson,
       sourceAliases: phaseD.sourceAliases,
       objectiveAliases: phaseD.objectiveAliases,
+      assessmentContractVersion: phaseD.assessmentContract.version,
       assessmentRubric: phaseD.assessmentRubric,
       primaryObjectiveId: phaseD.primaryObjective.objectiveId,
       acceptedPrimarySourceSnapshotIds: primarySources.map(s => s.sourceSnapshotId),
@@ -6838,6 +6902,7 @@ export async function executePhaseDSessionContentPipeline(input: {
         generatorRequestDigest: frozenGen.frozen.providerRequestDigest,
       },
       allowTeachingOnlyLowerTiers: false,
+      assessmentRubricSeparated: phaseD.assessmentContract.version === LEARN_V2_ASSESSMENT_V2_VERSION,
       signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
       requireZeroDataRetention: true,
       denyProviderDataCollection: true,
@@ -7137,6 +7202,14 @@ export const executeSessionContentGeneration = internalAction({
         },
       });
     }
+    if (!input.objective.assessmentRubric) {
+      await ctx.runMutation(internal.learnV2SessionContent.terminalizeSessionContentGeneration, {
+        ...workArgs, leaseToken: lease.leaseToken, expectedRevision: begun.revision,
+        reason: "objective_rubric_unavailable", sessionStatus: "blocked",
+      });
+      return { status: "blocked" };
+    }
+    const legacyAssessmentRubric = input.objective.assessmentRubric;
     const folderSources = input.sources.flatMap((source) => source.folderEvidence
       ? [{ alias: source.alias, ...source.folderEvidence }]
       : []);
@@ -7321,7 +7394,7 @@ export const executeSessionContentGeneration = internalAction({
       raw = normalizeLearnV2SessionContentProviderOutput(
         JSON.parse(response.choices[0]!.message.content),
         aliases,
-        input.objective.assessmentRubric,
+        legacyAssessmentRubric,
       ) as typeof raw;
       // Validation here only builds the exact pair list for the independent
       // pass. Publication repeats validation in the mutation and cannot be

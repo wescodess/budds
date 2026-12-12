@@ -106,7 +106,19 @@ export async function bindSessionApplication(
   const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
   const prompts = blocks.filter(block => block.kind === 'independent_application' && block.content)
   if (blocks.length > 16 || prompts.length !== 1 || !content.assessmentRubricSnapshot) throw new Error('Learn application prompt unavailable')
-  const rubric = JSON.parse(content.assessmentRubricSnapshot) as { version: string }
+  let rubric: { version: string }
+  try {
+    const parsed: unknown = JSON.parse(content.assessmentRubricSnapshot)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof (parsed as { version?: unknown }).version !== 'string') {
+      throw new Error('Learn application rubric unavailable')
+    }
+    rubric = parsed as { version: string }
+  }
+  catch (error) {
+    if (error instanceof SyntaxError) throw new Error('Learn application rubric unavailable', { cause: error })
+    throw error
+  }
+  if (rubric.version !== scope.assessmentContractVersion) throw new Error('Learn application rubric unavailable')
   const prompt = prompts[0]!.content!
   const fingerprints = await normalizedInstructionalCaseFingerprints(prompt, equalGroupsTeachingSolution(content.generatorVersion, prompt))
   const cases = await assessmentCasesForPair(ctx, userId, fingerprints, pilotSpaceId)

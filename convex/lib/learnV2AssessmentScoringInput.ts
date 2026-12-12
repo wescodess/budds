@@ -7,9 +7,12 @@ import { assertMeasurementScoringContract, assertMeasurementScoringTransportCont
 import { LEARN_MEASUREMENT_RUBRIC_SCORER_VERSION } from '../../server/utils/learn-v2-measurement-rubric-scorer'
 import { OPEN_WEIGHT_R5_SCORER_VERSION } from '../../server/utils/learn-open-weight-scorer'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS as storage } from '../../shared/learn-v2-measurement-storage-manifest'
-import { LearnScoringInputError } from '../../shared/learn-v2-errors'
+import { LEARN_V2_ASSESSMENT_V2_VERSION, validateLearnV2AssessmentContractV2 } from '../../shared/learn-v2-blueprint'
+import { LearnInputValidationError, LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { learnMeasurementItemPinsSchema, type learnPrivateScoringPayloadSchema } from '../../shared/learn-v2-measurement'
+import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../../shared/learn-v2-session-content'
 import { calibrationEvidence } from '../learnV2MapCalibration'
+import { readLearnV2ContentEvidence } from './learnV2ContentEvidenceReady'
 import { learnCalibrationScoringProtocol } from './learnV2MeasurementCalibrationScorer'
 import { measurementItemReason, measurementScopeReason } from './learnV2Measurement'
 import { readMeasurementScoringInput } from './learnV2MeasurementItemContract'
@@ -23,9 +26,20 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
   teachingGuard?: AnyTeachingTxGuard) {
   if (opportunity.userId !== userId) throw new LearnScoringInputError('Learn scoring access denied')
   const objective = await ctx.db.get(opportunity.objectiveId)
-  if (!objective || objective.userId !== userId || !objective.assessmentContract || typeof objective.assessmentContract === 'string'
+  if (!objective || objective.userId !== userId || objective.blueprintRevisionId !== opportunity.blueprintRevisionId
+    || !objective.assessmentContract || typeof objective.assessmentContract === 'string'
+    || objective.assessmentContract.version !== opportunity.assessmentContractVersion
     || await privacyDigest(objective.assessmentContract) !== opportunity.assessmentContractDigest) throw new LearnScoringInputError('Learn scoring rubric unavailable')
   const contract = objective.assessmentContract
+  if (contract.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
+    try {
+      validateLearnV2AssessmentContractV2(contract, 'scoring')
+    }
+    catch (error) {
+      if (error instanceof LearnInputValidationError) throw new LearnScoringInputError('Learn scoring rubric unavailable')
+      throw error
+    }
+  }
   let scoringInput: BaselineMasteryScoringInput
   let scoringSpec: ReturnType<typeof learnPrivateScoringPayloadSchema.parse> | null = null
   let rubricSnapshot: string | null = null
@@ -58,17 +72,77 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
     if (!blueprint || blueprint.userId !== userId || blueprint.recordRevision !== opportunity.blueprintRecordRevision
       || learningVoid?.activeBlueprintRevisionId !== blueprint._id) throw new LearnScoringInputError('Learn scoring pins mismatch')
     const evidence: BaselineMasteryScoringInput['evidence'] = []
-    let rubric = { version: contract.version as string, criteria: contract.criteria }
+    let rubric: BaselineMasteryScoringInput['rubric'] & { essentialCriterionKeys?: string[] } = {
+      version: contract.version,
+      criteria: contract.criteria,
+      ...(contract.version === LEARN_V2_ASSESSMENT_V2_VERSION
+        ? { essentialCriterionKeys: contract.essentialCriterionKeys }
+        : {}),
+    }
     let challenge = contract.instructions
     if (opportunity.contextPins.kind === 'session') {
       const pins = opportunity.contextPins
       const content = await ctx.db.get(pins.sessionContentId)
       const session = await getLearnSession(ctx, pins.studySessionId)
       if (!content || content.userId !== userId || content.revision !== pins.contentRevision || content.status !== 'published'
-        || session?.userId !== userId || mode !== 'publication' && session.startedSessionContentId !== content._id) throw new LearnScoringInputError('Learn scoring pins mismatch')
+        || content.studySessionId !== pins.studySessionId || content.studyPlanRevisionId !== pins.studyPlanRevisionId
+        || content.blueprintRevisionId !== opportunity.blueprintRevisionId || content.objectiveId !== opportunity.objectiveId
+        || content.inputDigest !== pins.contentInputDigest || content.generatorVersion !== pins.generatorVersion
+        || !session || session.userId !== userId || session.studyPlanRevisionId !== pins.studyPlanRevisionId
+        || session.primaryObjectiveId !== opportunity.objectiveId
+        || (mode !== 'publication' && session.startedSessionContentId !== content._id)) throw new LearnScoringInputError('Learn scoring pins mismatch')
       rubricSnapshot = content.assessmentRubricSnapshot ?? null
-      rubric = JSON.parse(rubricSnapshot ?? 'null')
-      if (!rubric || opportunity.assessmentPins.kind !== 'session_application' || await privacyDigest(rubric) !== opportunity.assessmentPins.rubricDigest) throw new LearnScoringInputError('Learn scoring rubric unavailable')
+      let parsedRubric: unknown
+      try {
+        parsedRubric = JSON.parse(rubricSnapshot ?? 'null')
+      }
+      catch (error) {
+        if (error instanceof SyntaxError) throw new LearnScoringInputError('Learn scoring rubric unavailable')
+        throw error
+      }
+      if (
+        !parsedRubric || typeof parsedRubric !== 'object' || Array.isArray(parsedRubric)
+        || opportunity.assessmentPins.kind !== 'session_application'
+        || !('version' in parsedRubric) || parsedRubric.version !== opportunity.assessmentPins.rubricVersion
+        || await privacyDigest(parsedRubric) !== opportunity.assessmentPins.rubricDigest
+      ) {
+        throw new LearnScoringInputError('Learn scoring rubric unavailable')
+      }
+      const isV2Contract = contract.version === LEARN_V2_ASSESSMENT_V2_VERSION
+      if (isV2Contract) {
+        if (
+          opportunity.assessmentPins.rubricVersion !== contract.version
+          || opportunity.assessmentPins.rubricDigest !== opportunity.assessmentContractDigest
+        ) {
+          throw new LearnScoringInputError('Learn scoring rubric unavailable')
+        }
+        try {
+          validateLearnV2AssessmentContractV2(parsedRubric, 'scoring')
+        }
+        catch (error) {
+          if (error instanceof LearnInputValidationError) throw new LearnScoringInputError('Learn scoring rubric unavailable')
+          throw error
+        }
+      }
+      rubric = parsedRubric as typeof rubric
+      const isV2Content = content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+      const hasVerificationPins = content.verificationReceipt !== undefined
+        || content.surfaceManifestDigest !== undefined
+        || content.verifierRequestDigest !== undefined
+      if (hasVerificationPins || isV2Contract) {
+        const enforceSupportDigest = hasVerificationPins || isV2Content || mode !== 'publication'
+        const verifiedEvidence = await readLearnV2ContentEvidence(
+          ctx,
+          userId,
+          content,
+          opportunity.learningVoidId,
+          enforceSupportDigest ? opportunity.assessmentPins.supportManifestDigest : undefined,
+          true,
+          opportunity.assessmentPins.promptDigest,
+          isV2Contract && isV2Content,
+        )
+        if (!verifiedEvidence) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      }
       const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
       const prompts = blocks.filter(row => (row.kind === 'independent_application' || row.kind === 'transfer_challenge') && row.content)
       if (blocks.length > 16 || prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== opportunity.assessmentPins.promptDigest) throw new LearnScoringInputError('Learn scoring prompt unavailable')

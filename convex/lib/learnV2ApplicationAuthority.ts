@@ -77,6 +77,12 @@ import {
 } from './learnV2ArtifactLineage'
 import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
 import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
+import {
+  isPhaseEMasteryLadderReadinessActive,
+  isV2ApplicationProof,
+  readBoundV2ApplicationProof,
+  readPhaseEMasteryLadderAncestorProof,
+} from './learnV2ApplicationProof'
 import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import { readLearnDedicatedCheckCapacity, readLearnSessionPlanAuthority } from './learnV2FixedChecks'
 import { invalidateLearnerBriefDependenciesBatch } from './learnV2LearnerBriefInvalidation'
@@ -105,6 +111,7 @@ import {
   requireTreatmentTeachingRef,
   sameStoredTeachingRef,
 } from './learnV2TeachingErrors'
+import type { LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
@@ -713,6 +720,7 @@ async function checkPrerequisitesReady(
   learningVoidId: Id<'learningVoids'>,
   blueprintRevisionId: Id<'learnBlueprintRevisions'>,
   objectiveId: Id<'learnObjectives'>,
+  expectedTeachingExecutionRef?: LearnTeachingExecutionRef,
 ): Promise<{ ready: boolean, missingObjectiveIds: Id<'learnObjectives'>[], reasonCodes: string[] }> {
   const objectives = await ctx.db.query('learnObjectives')
     .withIndex('by_userId_and_blueprintRevisionId_and_order', q =>
@@ -803,11 +811,60 @@ async function checkPrerequisitesReady(
 
   const missingObjectiveIds: Id<'learnObjectives'>[] = []
   const reasonCodes: string[] = []
+  const objectiveById = new Map(objectives.map(node => [node._id, node]))
+  const phaseELadderActive = isPhaseEMasteryLadderReadinessActive(expectedTeachingExecutionRef)
+  if (phaseELadderActive) {
+    for (const ancestorId of ancestors) {
+      const ladderResult = await readPhaseEMasteryLadderAncestorProof(
+        ctx,
+        userId,
+        { learningVoidId, blueprintRevisionId, expectedTeachingExecutionRef },
+        ancestorId,
+        objectiveById.get(ancestorId),
+      )
+      if (ladderResult.kind !== 'record' || ladderResult.proofAvailability !== 'available' || !ladderResult.record.proof) {
+        missingObjectiveIds.push(ancestorId)
+        reasonCodes.push('prerequisite_mastery_unverified')
+      }
+    }
+    return {
+      ready: missingObjectiveIds.length === 0,
+      missingObjectiveIds,
+      reasonCodes: [...new Set(reasonCodes)],
+    }
+  }
   for (const ancestorId of ancestors) {
     const proofStatus = await readScopedMasteryProofStatus(ctx, userId, blueprintRevisionId, ancestorId)
     if (!proofStatus.satisfied || !proofStatus.proofAttempt) {
       missingObjectiveIds.push(ancestorId)
       reasonCodes.push('prerequisite_mastery_unverified')
+      continue
+    }
+    const rawResponse = proofStatus.proofAttempt.submissionId
+      ? await ctx.db.get(proofStatus.proofAttempt.submissionId)
+      : null
+    const scopedResponse = rawResponse
+      && rawResponse.userId === userId
+      && rawResponse.scopeKind === 'v2'
+      && rawResponse.learningVoidId === learningVoidId
+      && rawResponse.blueprintRevisionId === blueprintRevisionId
+      && rawResponse.objectiveId === ancestorId
+      ? rawResponse
+      : null
+    const ancestorObjective = objectiveById.get(ancestorId)
+    if (isV2ApplicationProof(ancestorObjective, proofStatus.proofAttempt, scopedResponse)) {
+      const boundProof = await readBoundV2ApplicationProof(
+        ctx,
+        { learningVoidId, expectedTeachingExecutionRef },
+        ancestorObjective,
+        proofStatus.proofAttempt,
+        scopedResponse,
+        'readiness_pointer',
+      )
+      if (!boundProof) {
+        missingObjectiveIds.push(ancestorId)
+        reasonCodes.push('prerequisite_proof_evidence_unavailable')
+      }
       continue
     }
     const evidenceLive = await verifyProofAttemptLiveT0Evidence(
@@ -1376,7 +1433,14 @@ export async function openIndependentApplicationForOwner(
     return blocked('evidence_unavailable', ['assessment_ineligible_no_t0'], false)
   }
 
-  const prerequisiteCheck = await checkPrerequisitesReady(ctx, userId, voidRow._id, blueprint._id, objective._id)
+  const prerequisiteCheck = await checkPrerequisitesReady(
+    ctx,
+    userId,
+    voidRow._id,
+    blueprint._id,
+    objective._id,
+    teachingRef ?? session.teachingExecutionRef,
+  )
   if (!prerequisiteCheck.ready) {
     return blocked(
       'prerequisites_not_ready',

@@ -24,6 +24,7 @@ import {
   canonicalLearnerBriefDigest,
   computeFrozenGenerationInputDigest,
   computeGenerationCommandIntentDigest,
+  deriveOpaqueAssessmentCriterionId,
   evaluateLearnerBriefFreshness,
   selectBriefRetrievalTarget,
   sha256LearnDigest,
@@ -81,7 +82,12 @@ import { buildConceptTargetKey } from './learnConceptIdentity'
 import { hasLearnV2Access } from './learnV2Access'
 import { resolveEffectivePreferencesInTx } from './learnV2LearnerModelPreferences'
 import { isAuthorityFenceActive } from './learnV2LearnerModelReplay'
-import { isV2ApplicationProof, readBoundV2ApplicationProof } from './learnV2ApplicationProof'
+import {
+  isPhaseEMasteryLadderReadinessActive,
+  isV2ApplicationProof,
+  readBoundV2ApplicationProof,
+  readPhaseEMasteryLadderAncestorProof,
+} from './learnV2ApplicationProof'
 import { getScopedMasteryRecord, readScopedMasteryReadinessRecord } from './learnV2MasteryScope'
 import {
   legacySourceIds,
@@ -2343,8 +2349,44 @@ export async function readBriefPrerequisiteSummaryForOwner(
   const ancestorIds = collectTransitiveAncestorIds(args.primaryObjectiveId, edges)
   const readinessRecords: LearnPrerequisiteReadinessInput['records'] = []
   const prerequisites: Array<BuildLearnerBriefInput['prerequisites'][number]> = []
+  const phaseELadderActive = isPhaseEMasteryLadderReadinessActive(args.expectedTeachingExecutionRef)
 
-  for (const ancestorId of ancestorIds) {
+  if (phaseELadderActive) {
+    for (const ancestorId of ancestorIds) {
+      const objective = objectives.find(row => row._id === ancestorId)
+      const ladderResult = await readPhaseEMasteryLadderAncestorProof(
+        ctx,
+        userId,
+        {
+          learningVoidId: args.learningVoidId,
+          blueprintRevisionId: args.blueprintRevisionId,
+          expectedTeachingExecutionRef: args.expectedTeachingExecutionRef,
+        },
+        ancestorId,
+        objective,
+      )
+      if (ladderResult.kind === 'missing') {
+        prerequisites.push({
+          objectiveId: ancestorId,
+          state: 'unseen',
+          proofAvailability: 'unavailable',
+          proofRevision: null,
+          lastPerformanceAt: null,
+        })
+        continue
+      }
+      readinessRecords.push(ladderResult.record)
+      prerequisites.push({
+        objectiveId: ancestorId,
+        state: ladderResult.state,
+        proofAvailability: ladderResult.proofAvailability,
+        proofRevision: ladderResult.proofRevision,
+        lastPerformanceAt: ladderResult.lastPerformanceAt,
+      })
+    }
+  }
+  else {
+    for (const ancestorId of ancestorIds) {
     const { record, proofAttempt, proofSource } = await readScopedMasteryReadinessRecord(
       ctx,
       userId,
@@ -2492,6 +2534,7 @@ export async function readBriefPrerequisiteSummaryForOwner(
       proofRevision,
       lastPerformanceAt: record?.lastAttemptAt ?? proofAttempt?.attemptedAt ?? null,
     })
+  }
   }
 
   const readinessResult = evaluatePrerequisiteReadiness({
@@ -3911,9 +3954,18 @@ async function resolveRemediationContextForOwner(
         : (assisted ? 'assisted_application_failure' : 'unassisted_application_failure')
   )
 
-  // Keep the remedial signal without exposing private v2 criterion identifiers.
-  const briefCriteria = hasPrivateCriteria(args.primaryObjective)
-    ? publicCriteriaOrder.map((_, index) => `criterion_${index + 1}`)
+  // Keep the remedial signal using deterministic server-issued opaque IDs without
+  // exposing private v2 criterion keys, descriptions, weights, or positional indices.
+  const privateV2Contract = hasPrivateCriteria(args.primaryObjective)
+    ? args.primaryObjective.assessmentContract
+    : null
+  const privateV2ContractDigest = privateV2Contract ? sha256LearnDigest(privateV2Contract) : null
+  const briefCriteria = privateV2ContractDigest
+    ? publicCriteriaOrder.map(criterionKey => deriveOpaqueAssessmentCriterionId({
+        objectiveId: String(args.primaryObjective._id),
+        assessmentContractDigest: privateV2ContractDigest,
+        criterionKey,
+      }))
     : publicCriteriaOrder
   const remedialCause: MasteryRemedialCause = {
     version: LEARN_V2_REMEDIAL_CAUSE_VERSION,

@@ -375,6 +375,7 @@ export type BuildFrozenPublicationVerificationRequestInput = {
   consumedEvidence: readonly LearnV2ConsumedEvidenceEntry[]
   fetchedT1Evidence?: readonly LearnV2FetchedT1EvidenceEntry[]
   allowTeachingOnlyLowerTiers?: boolean
+  assessmentRubricSeparated?: boolean
   expectedSurfaceTiers?: Readonly<Partial<Record<LearnTeachingSurfaceRole, LearnV2ProvenanceTier>>>
   forbiddenLinkOrigins?: readonly string[]
   forbiddenRawIds?: readonly string[]
@@ -585,6 +586,7 @@ function mapValidationErrorToFailureReason(error: unknown): LearnV2GenerationFai
   }
   const raw = learnV2TeachingCandidateFailureReason(error)
   switch (raw) {
+    case 'protected_payload_blocked':
     case 'verification_input_too_large':
     case 'prose_coverage_unverified':
     case 'prose_coverage_failed':
@@ -1602,6 +1604,7 @@ export function buildFrozenPublicationVerificationRequest(
     retrievalTargetObjectiveId: input.retrievalTarget?.objectiveId ?? null,
     fetchedT1SourceIds: evidenceResult.pinnedFetchedT1.map(entry => entry.fetchedSourceId),
     allowTeachingOnlyLowerTiers: input.allowTeachingOnlyLowerTiers === true,
+    ...(input.assessmentRubricSeparated ? { assessmentRubricSeparated: true } : {}),
     failedCaseAlias: input.remediation?.predecessorTeaching.failedCaseAlias ?? null,
     ...(input.forbiddenLinkOrigins ? { forbiddenLinkOrigins: input.forbiddenLinkOrigins } : {}),
   }

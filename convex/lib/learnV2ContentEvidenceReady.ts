@@ -26,6 +26,7 @@ export async function readLearnV2ContentEvidence(
   supportManifestDigest?: string,
   bound = supportManifestDigest !== undefined,
   promptDigest?: string,
+  requireVerificationPins = false,
 ) {
   if (content.userId !== userId || content.status !== 'published'
     || hasStoredPilotScope(content) && await isRetiringPilot(ctx, { learningVoidId }, userId)) return null
@@ -55,7 +56,7 @@ export async function readLearnV2ContentEvidence(
     const hasVerificationPins = content.verificationReceipt !== undefined
       || content.surfaceManifestDigest !== undefined
       || content.verifierRequestDigest !== undefined
-    if (promptDigest !== undefined && !hasVerificationPins) return null
+    if (requireVerificationPins && !hasVerificationPins) return null
     if (hasVerificationPins) {
       if (
         content.teachingAvailability !== 't0_backed'
@@ -123,6 +124,22 @@ export async function readLearnV2ContentEvidence(
         }
       }
     }
+    else if (promptDigest !== undefined) {
+      const blocksRange = ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id))
+      const blocks = bound ? await readLearnAuthorityRows(ctx, blocksRange, 16, CARRY_EVIDENCE_BYTES) : await blocksRange.take(17)
+      if (!blocks?.length || blocks.length > 16) return null
+      const prompts = blocks.filter(block => (block.kind === 'independent_application' || block.kind === 'transfer_challenge') && Boolean(block.content?.trim()))
+      if (prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== promptDigest) return null
+    }
+  }
+  else if (promptDigest !== undefined) {
+    const blocksRange = ctx.db.query('sessionContentBlocks')
+      .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id))
+    const blocks = bound ? await readLearnAuthorityRows(ctx, blocksRange, 16, CARRY_EVIDENCE_BYTES) : await blocksRange.take(17)
+    if (!blocks?.length || blocks.length > 16) return null
+    const prompts = blocks.filter(block => (block.kind === 'independent_application' || block.kind === 'transfer_challenge') && Boolean(block.content?.trim()))
+    if (prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== promptDigest) return null
   }
   const claimsRange = ctx.db.query('sessionContentClaims')
     .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id))
