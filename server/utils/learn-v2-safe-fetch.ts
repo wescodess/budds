@@ -797,6 +797,7 @@ function truncateCodePoints(value: string, limit: number) {
 }
 
 export async function safeFetchSource(value: string, options: {
+  onRobotsDenied?: (url: string) => void
   transport?: PinnedTransport
   deadlineMs?: number
   now?: () => number
@@ -813,7 +814,10 @@ export async function safeFetchSource(value: string, options: {
     assertDeadline(deadlineAt, now)
     const robots = await fetchRobots(current, transport, deadlineAt, now)
     assertDeadline(deadlineAt, now)
-    if (!isRobotsAllowed(robots, current)) throw new SafeFetchError('robots_denied')
+    if (!isRobotsAllowed(robots, current)) {
+      options.onRobotsDenied?.(current.href)
+      throw new SafeFetchError('robots_denied')
+    }
 
     const response = await transport(current, deadlineAt)
     try {

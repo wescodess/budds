@@ -8,6 +8,7 @@ import type { ActionCtx } from './_generated/server'
 import schema from './schema'
 import { orchestratePhaseGDiscovery, projectPhaseGDiscoveryResultForClient } from './learnPhaseGDiscoveryAction'
 import { PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD, PHASE_G_MONTHLY_BUDGET_MICRO_USD, utcMonthEndMs, utcMonthKeyFromTimestamp, utcMonthStartMs } from './learnPhaseGSearch'
+import * as safeFetchModule from '../server/utils/learn-v2-safe-fetch'
 import type { FetchLike } from '../server/utils/learn-phase-g-adapters'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_PHASE_G_STORAGE_VERSION, LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../shared/learn-phase-g-capabilities'
@@ -21,6 +22,7 @@ const phaseGFlags = vi.hoisted(() => ({
   citationHopDiscovery: false,
   freeWebSearch: false,
   measurementResponses: false,
+  paid: true,
 }))
 
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
@@ -54,7 +56,7 @@ vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
         openDatabaseWikimedia: phaseGFlags.enabled,
         openDatabaseCrossref: phaseGFlags.enabled,
         freeWebSearch: phaseGFlags.enabled && phaseGFlags.freeWebSearch,
-        paidOverflowExaLite: phaseGFlags.enabled,
+        paidOverflowExaLite: phaseGFlags.enabled && phaseGFlags.paid,
         sharedReservationLedger: phaseGFlags.enabled,
       }
     },
@@ -337,6 +339,10 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  phaseGFlags.paid = true
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
   phaseGFlags.enabled = true
   phaseGFlags.sharedPublicSourceCache = false
   phaseGFlags.nominatedUrlDiscovery = false
@@ -1629,7 +1635,9 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       .query('phaseGSharedPublicSources')
       .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', cachedUrl))
       .unique())
-    expect(remainingShared).toBeNull()
+    expect(remainingShared).toMatchObject({
+      rightsStatus: 'prohibited', verifiedExcerpt: '', topicTokens: [], searchText: '', rightsRevision: 1,
+    })
 
     // A10: Production server-side nominator runs inside nominated_url WITHOUT client-supplied URLs and gates via $0 publisher_safe_fetch permit!
     const tNom = convexTest(schema, modules)
@@ -1924,6 +1932,12 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       tokenIdentifier: OWNER.tokenIdentifier,
       nowMs: seeded.now - 10_000,
     })
+    // A later verified publisher response must precede any new active copy.
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: prohibitedUrl, publicLocator: prohibitedUrl, expectedRightsRevision: 1,
+      title: 'Quantum harmonic oscillator', attribution: 'Wikipedia', rightsProvenance: 'html_license',
+      contentHash: 'sha256:active-qho', contentType: 'text/html', verifiedExcerpt: 'Zero-point energy ladder operators.',
+    })
     const olderVoidBefore = await t.run(ctx => ctx.db.get(olderVoid.voidId))
     expect(olderVoidBefore).not.toBeNull()
 
@@ -1943,6 +1957,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       candidates: [
         {
           canonicalUrl: prohibitedUrl,
+          rightsRevision: 1,
           title: 'Quantum harmonic oscillator',
           publicLocator: prohibitedUrl,
           attribution: 'Wikipedia',
@@ -2581,4 +2596,101 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       phaseGFlags.measurementResponses = false
     }
   })
+})
+
+async function folderlessActionFixture(t: TestConvex) {
+  const { now } = await seedEntitledScope(t)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(now)
+  phaseGFlags.paid = false
+  vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('unexpected request') }))
+  vi.spyOn(safeFetchModule, 'safeFetchSource').mockRejectedValue(new SafeFetchError('network_failure', true))
+  const owner = t.withIdentity(OWNER)
+  const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+    title: 'Quantum harmonic oscillator', focus: 'Ladder operators', familiarity: 'Heard the terms',
+  })
+  if (!created.enabled) throw new Error('missing workspace')
+  const folderlessVoidId = created.voidId
+  const run = (expectedVoidRevision = 1) => owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+    teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId, expectedVoidRevision },
+    idempotencyKey: 'registered-discovery',
+  })
+  const reload = () => owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, { folderlessVoidId })
+  const record = (urls: string[]) => t.mutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+    tokenIdentifier: OWNER.tokenIdentifier, folderlessVoidId, expectedVoidRevision: 1, stage: 'lesson',
+    candidates: urls.map((canonicalUrl, index) => ({
+      canonicalUrl, publicLocator: canonicalUrl, title: 'Quantum oscillator', attribution: 'Example',
+      rightsStatus: 'permitted' as const, rightsProvenance: 'html_license' as const, verifiedContentHash: 'hash-' + index,
+      verifiedContentType: 'text/html' as const, verifiedExcerpt: 'Original quantum oscillator passage.',
+    })),
+  })
+  return { run, reload, owner, folderlessVoidId, record, now }
+}
+
+test.each(['robots_denied', 'unknown', 'deadline_exceeded', 'network_failure', 'http_status', 'inflight', 'inflight_empty', 'rollback'] as const)(
+  '#845 registered refetch and withdrawal during a live publisher request (%s)', async (signal) => {
+    const t = convexTest(schema, modules)
+    const { run, reload, owner, folderlessVoidId, record } = await folderlessActionFixture(t)
+    const url = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+    const redirected = 'https://publisher.example.org/restricted'
+    const inflight = signal === 'inflight' || signal === 'inflight_empty'
+    if (!inflight) await record(signal === 'robots_denied' ? [url, redirected] : [url])
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+        : { message: { items: [] } },
+    ))))
+    const fetchPublisher = vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested, options) => {
+      if (signal === 'robots_denied') options?.onRobotsDenied?.(redirected)
+      if (signal === 'rollback') phaseGFlags.enabled = false
+      if (signal === 'unknown' || signal === 'rollback') return makeSafeFetchSuccess(requested, 'unknown')
+      if (inflight) {
+        await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { urls: [url], tokenIdentifier: 'another-owner' })
+        return makeSafeFetchSuccess(requested, 'permitted', signal === 'inflight_empty' ? '' : 'Withdrawn quantum oscillator passage.')
+      }
+      throw new SafeFetchError(signal, signal !== 'robots_denied')
+    })
+    const result = await run(inflight ? 1 : 2)
+    phaseGFlags.enabled = true
+    expect(fetchPublisher).toHaveBeenCalled()
+    const workspace = (await reload()).workspace!
+    const shared = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', url)).unique())
+    if (inflight || signal === 'robots_denied' || signal === 'unknown' || signal === 'rollback') {
+      expect(shared).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+      expect(result).toMatchObject({ candidates: [], verifiedCoverageCount: 0, coverageMet: false })
+      if (inflight) expect(workspace.sources).toHaveLength(0)
+      else {
+        if (signal === 'robots_denied') {
+          expect(workspace.sources).toHaveLength(2)
+          expect(workspace.sources.every(row => row.rightsWithdrawn && !row.verifiedExcerpt)).toBe(true)
+        }
+        const row = workspace.sources[0]!
+        expect(row).toMatchObject({ tier: 'T1', verifiedExcerpt: '', rightsWithdrawn: true })
+        await expect(owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+          folderlessVoidId, publicSourceId: row.publicSourceId, expectedSourceRevision: row.revision,
+        })).rejects.toThrow(/prohibited/u)
+      }
+    }
+    else {
+      expect(shared).toBeNull()
+      expect(workspace.sources[0]).toMatchObject({ rightsStatus: 'permitted', verifiedExcerpt: 'Original quantum oscillator passage.' })
+    }
+  },
+)
+
+test('#845 rolling back only the paid lane during open database discovery prevents the next paid call', async () => {
+  const t = convexTest(schema, modules)
+  const { run } = await folderlessActionFixture(t)
+  phaseGFlags.paid = true
+  vi.stubEnv('EXA_API_KEY', 'exa_test_secret_key_123456')
+  const transport = vi.fn(async (input: string) => {
+    if (String(input).includes('crossref.org')) phaseGFlags.paid = false
+    return new Response(JSON.stringify({ pages: [], message: { items: [] } }))
+  })
+  vi.stubGlobal('fetch', transport)
+  await run()
+  expect(phaseGFlags.paid).toBe(false)
+  expect(transport).toHaveBeenCalledTimes(2)
+  expect(await t.run(ctx => ctx.db.query('phaseGSearchReservations')
+    .withIndex('by_userId_and_provider_and_productDayKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('provider', 'web_exa_lite')).first())).toBeNull()
 })

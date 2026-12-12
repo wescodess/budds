@@ -238,6 +238,7 @@ export type DiscoveryRightsStatus = 'permitted' | 'unknown' | 'prohibited'
 export type DiscoveryCandidate = {
   id: string
   publicSourceId?: string
+  rightsRevision?: number
   title: string
   verifiedTitle?: string
   url: string
@@ -269,6 +270,7 @@ export type VerifiedPublisherCoverage =
   | {
       verified: true
       finalUrl: string
+      rightsRevision?: number
       publicLocator?: string
       title?: string
       license?: string
@@ -779,6 +781,25 @@ export function canonicalizeSharedPublicSourceUrl(rawUrl: string): string | null
   }
 }
 
+/**
+ * Derives the query-stripped canonical URL used to key canonical rights
+ * withdrawal tombstones across learners (matching `phaseGSharedPublicSources`).
+ */
+export function deriveCanonicalRightsUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null
+  const canonical = canonicalizeDiscoveryUrl(rawUrl)
+  if (!canonical) return null
+  try {
+    const parsed = new URL(canonical)
+    parsed.search = ''
+    parsed.hash = ''
+    return canonicalizeSharedPublicSourceUrl(parsed.toString())
+  }
+  catch {
+    return null
+  }
+}
+
 function containsWholePhrase(paddedHaystack: string, needle: string): boolean {
   return needle.length > 0 && paddedHaystack.includes(` ${needle} `)
 }
@@ -912,12 +933,7 @@ export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE = 2 as const
 export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN = 12 as const
 
 function isCandidateVerifiedForCoverage(candidate: DiscoveryCandidate): boolean {
-  if (candidate.rightsStatus === 'prohibited') return false
-  // A7 / ADR-0009: excerpt-less rights-unknown pages never satisfy verified coverage,
-  // enforced BEFORE the existing-T0 shortcut.
-  if (candidate.rightsStatus === 'unknown' && !candidate.verifiedExcerpt?.trim()) {
-    return false
-  }
+  if (candidate.rightsStatus !== 'permitted') return false
   if (candidate.lane === 'existing_accepted' && candidate.provenanceTier === 'T0') {
     return true
   }
@@ -1297,7 +1313,7 @@ export async function runDiscoveryWaterfall(
           }
           continue
         }
-        if (verification.rightsStatus === 'unknown' && !verification.excerpt?.trim()) {
+        if (verification.rightsStatus !== 'permitted') {
           rejectedUnverified++
           continue
         }
@@ -1321,6 +1337,7 @@ export async function runDiscoveryWaterfall(
           ...(verification.license ? { license: verification.license } : {}),
           ...(verification.licenseUrl ? { licenseUrl: verification.licenseUrl } : {}),
           rightsStatus: verification.rightsStatus,
+          rightsRevision: verification.rightsRevision,
           publisherFetchVerified: true,
           verifiedContentHash: verification.contentHash,
           verifiedContentType: verification.contentType,

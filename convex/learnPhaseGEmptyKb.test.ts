@@ -1034,3 +1034,98 @@ describe('Phase G Folderless Empty-KB Convex Contracts (#830 / #831, ADR-0009)',
     expect(zeroResumeAfterClose.workspace.reflectionRedactedForAssessment).toBeUndefined()
   })
 })
+
+const evidence = {
+  canonicalUrl: 'https://example.org/bayes',
+  publicLocator: 'https://example.org/bayes',
+  title: 'Bayesian inference', attribution: 'Example', rightsStatus: 'permitted' as const,
+  rightsProvenance: 'html_license' as const, verifiedContentHash: 'verified-bayes',
+  verifiedContentType: 'text/html' as const,
+  verifiedExcerpt: 'Bayesian inference updates prior probabilities after observing new evidence.',
+}
+
+async function withEvidence(t: TestConvex, identity: typeof OWNER_A, candidate = evidence) {
+  await seedOwner(t, identity)
+  const owner = t.withIdentity(identity)
+  const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+    title: 'Bayesian inference', familiarity: 'Heard the terms', focus: 'Posterior probabilities',
+  })
+  if (!created.enabled) throw new Error('missing workspace')
+  const folderlessVoidId = created.voidId
+  await t.mutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+    tokenIdentifier: identity.tokenIdentifier, folderlessVoidId, expectedVoidRevision: 1, stage: 'lesson', candidates: [candidate],
+  })
+  const source = await t.run(ctx => ctx.db.query('phaseGFolderlessSources')
+    .withIndex('by_userId', q => q.eq('userId', identity.tokenIdentifier)).first())
+  if (!source) throw new Error('missing source')
+  const promote = () => owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+    folderlessVoidId, sourceId: source._id, expectedSourceRevision: 1,
+  })
+  const reload = () => owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, { folderlessVoidId })
+  return { folderlessVoidId, owner, promote, reload, sourceId: source._id }
+}
+
+test('#845 withdrawal suppresses unswept recipients, rollback export and stale delivery before the next batch', async () => {
+  vi.useFakeTimers()
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-phase-g-export-secret')
+  try {
+    const t = convexTest(schema, modules)
+    const observer = await withEvidence(t, OWNER_A)
+    await t.run(async (ctx) => {
+      const row = (await ctx.db.get(observer.sourceId))!
+      const { _id, _creationTime, ...copy } = row
+      expect(_id).toBe(observer.sourceId)
+      expect(_creationTime).toBeGreaterThan(0)
+      for (let i = 0; i < 64; i++) {
+        const userId = 'old-' + i
+        const folderlessVoidId = await ctx.db.insert('phaseGFolderlessVoids', {
+          storageVersion: copy.storageVersion, userId, title: 'Bayes', familiarity: 'Heard the terms',
+          focus: '', stage: 'lesson', status: 'active', revision: 1, createdAt: 1, updatedAt: 1,
+        })
+        await ctx.db.insert('phaseGFolderlessSources', { ...copy, folderlessVoidId, userId })
+      }
+    })
+    const recipient = await withEvidence(t, OWNER_B, { ...evidence, canonicalUrl: evidence.canonicalUrl + '?edition=2' })
+    const denied = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      tokenIdentifier: OWNER_A.tokenIdentifier, folderlessVoidId: observer.folderlessVoidId, urls: [evidence.canonicalUrl],
+    })
+    expect(denied).toMatchObject({ invalidatedOwnerSources: 65, continuationScheduled: true })
+    expect((await t.run(ctx => ctx.db.get(recipient.sourceId)))?.rightsStatus).toBe('permitted')
+    expect((await recipient.reload()).workspace!.sources[0]).toMatchObject({ rightsWithdrawn: true, verifiedExcerpt: '', tier: 'T1' })
+    await expect(recipient.promote()).rejects.toThrow(/prohibited/u)
+    const stale = await recipient.owner.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+      tokenIdentifier: OWNER_B.tokenIdentifier, teachingScope: {
+        kind: 'folderless_first_lesson', folderlessVoidId: recipient.folderlessVoidId, expectedVoidRevision: 2,
+      },
+      idempotencyKey: 'stale-delivery', acceptedSnapshotPins: [], deliverHelp: true,
+      folderlessDelivery: { stage: 'lesson', candidates: [evidence] },
+    })
+    expect(stale).toMatchObject({ admitted: true, suppressedCanonicalUrls: [evidence.canonicalUrl] })
+    expect(stale).not.toHaveProperty('persistedFolderlessSources')
+    phaseGFlags.enabled = false
+    let auth = await recipient.owner.mutation(api.dataExport.authorizePersonalExport, {})
+    while (!auth.done) auth = await recipient.owner.mutation(api.dataExport.authorizePersonalExport, {
+      authorizationId: auth.authorizationId, cursor: auth.cursor ?? undefined,
+    })
+    const exported = await recipient.owner.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessSources', paginationOpts: { numItems: 8, cursor: null }, authorizationId: auth.authorizationId,
+    })
+    expect(exported.page[0]).toMatchObject({ rightsStatus: 'prohibited', hasEntailmentVerifiedT0Block: false })
+    expect(JSON.stringify(exported)).not.toContain(evidence.verifiedExcerpt)
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    expect(await t.run(ctx => ctx.db.get(recipient.sourceId))).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+    phaseGFlags.enabled = true
+    const store = (expectedRightsRevision: number) => t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: evidence.canonicalUrl, publicLocator: evidence.publicLocator, title: evidence.title,
+      attribution: evidence.attribution, rightsProvenance: evidence.rightsProvenance, verifiedExcerpt: evidence.verifiedExcerpt,
+      contentType: evidence.verifiedContentType, contentHash: evidence.verifiedContentHash, expectedRightsRevision,
+    })
+    expect(await store(0)).toMatchObject({ kind: 'withdrawn' })
+    expect(await store(1)).toMatchObject({ kind: 'updated' })
+    expect(await store(0)).toMatchObject({ kind: 'withdrawn' })
+    expect((await recipient.reload()).workspace!.sources[0]).toMatchObject({ rightsWithdrawn: true, verifiedExcerpt: '' })
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
