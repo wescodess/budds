@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn, sessionPublicEvidenceAvailable } from './lib/learnPhaseGSourceAuthority'
 import { hasRevokedPilotEvidence, readPilotSeparationChecks } from './lib/learnV2SeparationEvidence'
 import { createArtifactLineageReadContext, pilotLessonEvidenceStatus, pilotCheckSeparationStatus } from './lib/learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy'
@@ -1375,6 +1376,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     if (candidate.session.status === 'planned') return { status: 'pending' as const, sessionId: candidate.session._id, scheduledStartAt: candidate.session.scheduledStartAt, nextScheduledAt }
     const content = candidate.pilot?.content ?? await currentTodayContent(ctx, userId, candidate.session, candidate.plan, candidate.blueprint)
     if (!content) return { status: 'blocked' as const, reason: 'started_content_unavailable', nextScheduledAt }
+    if (!await sessionPublicEvidenceAvailable(ctx, content, candidate.blueprint)) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
     const assessment = candidate.pilot?.assessment ?? (await resolveTodayLesson(ctx, userId, candidate.session)).assessment
     if (assessment.kind === 'blocked') return { status: 'blocked' as const, reason: assessment.reasonCode,
       sessionId: candidate.session._id, sessionRevision: candidate.session.revision, canRetryGeneration: false, nextScheduledAt }
@@ -1487,6 +1489,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
           const source = sourceId && await ctx.db.get(sourceId)
           if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined
             || !source || source.userId !== userId || source.evidencePurgedAt !== undefined || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'
+            || source._id !== excerpt.sourceSnapshotId || await isPublicEvidenceWithdrawn(ctx, source)
             || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
           const storedEvidence = source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && !!excerpt.excerpt?.trim()
           const identity = storedEvidence ? null : await ctx.db.get(source.sourceIdentityId)

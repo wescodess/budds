@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn, publicEvidenceAvailable } from './lib/learnPhaseGSourceAuthority'
 import { v } from 'convex/values'
 import { getLiveFolder } from './lib/folderAncestry'
 import { blueprintSummary, mapSummary, milestoneSummary, projectFields, projectObjective, sourceLinkSummary } from './lib/learnV2AssessmentDisclosure'
@@ -381,7 +382,10 @@ async function acceptedSources(
       || identity.learningVoidId !== source.learningVoidId) {
       throw new Error('Accepted source identity is unavailable')
     }
-    if (sourcePolicyAllowsOrigin(intent, identity.origin)) allowedRows.push(source)
+    // Old snapshots can coexist with fresh acquisitions. Exclude them from
+    // new inputs. The input digest still fences already-running jobs.
+    if (sourcePolicyAllowsOrigin(intent, identity.origin)
+      && !(source.rightsStatus === 'permitted' && await isPublicEvidenceWithdrawn(ctx, source, identity))) allowedRows.push(source)
   }
   if (allowedRows.length === 0) throw new Error('Blueprint generation requires an accepted source allowed by its source policy')
   return allowedRows.sort((left, right) => String(left._id).localeCompare(String(right._id)))
@@ -1070,6 +1074,7 @@ export const markBlueprintProviderDispatchStarted = internalMutation({
     }
     const uniqueSupportingIds = [...new Map(args.supportingSourceSnapshotIds.map(sourceId => [String(sourceId), sourceId])).values()]
     if (uniqueSupportingIds.length > LEARN_V2_BLUEPRINT_LIMITS.maximumAcceptedSources) throw new Error('Blueprint supporting source set exceeds its limit')
+    if (!await publicEvidenceAvailable(ctx, job.userId, uniqueSupportingIds, job.learningVoidId)) throw new Error('Blueprint supporting evidence unavailable')
     if (args.providerModel !== undefined && !isLearnOpenWeightRoutingEnabled()) {
       throw new Error('Blueprint generation lease unavailable')
     }
@@ -1212,6 +1217,7 @@ async function sourceGenerationProjection(
     && excerpt.evidencePurgedAt === undefined
     && source.evidencePurgedAt === undefined
     && Boolean(excerpt.excerpt?.trim())
+    && !await isPublicEvidenceWithdrawn(ctx, source, identity)
   let publisherDomain: string | null = null
   for (const value of [identity.publicLocator, source.publicLocator, identity.canonicalUrl]) {
     if (!value) continue

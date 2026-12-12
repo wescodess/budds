@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn, publicEvidenceAvailable } from './learnPhaseGSourceAuthority'
 import { LEARN_RICH_CONTENT_VERSION } from '../../shared/learn-rich-content'
 import { sha256LearnDigest } from '../../shared/learn-v2-learner-brief'
 import {
@@ -28,6 +29,7 @@ export async function readLearnV2ContentEvidenceSources(
 ): Promise<Set<Id<'learnSourceSnapshots'>> | null> {
   if (content.userId !== userId || content.status !== 'published'
     || hasStoredPilotScope(content) && await isRetiringPilot(ctx, { learningVoidId }, userId)) return null
+  if (content.publicEvidenceIds?.length && !await publicEvidenceAvailable(ctx, userId, content.publicEvidenceIds, learningVoidId)) return null
   const isV2 = content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
   let expectedEntailmentPairCount: number | null = null
   if (isV2) {
@@ -147,6 +149,7 @@ export async function readLearnV2ContentEvidenceSources(
         || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8) return null
       const identity = await ctx.db.get(source.sourceIdentityId)
       if (!identity || identity.userId !== userId || identity.learningVoidId !== learningVoidId || identity.tombstonedAt !== undefined) return null
+      if (!bound && !isV2 && !sourceIds.has(source._id) && await isPublicEvidenceWithdrawn(ctx, source, identity)) return null
       const storedEvidence = source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && !!excerpt.excerpt?.trim()
       const folderLocator = identity.origin === 'folder_document' && !!identity.folderDocumentId
         && source.rightsStatus !== 'prohibited' && excerpt.rightsStatus !== 'prohibited'

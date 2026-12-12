@@ -1,3 +1,4 @@
+import { sessionPublicEvidenceAvailable } from './lib/learnPhaseGSourceAuthority'
 import { closePilotCheckForSeparation } from './lib/learnV2MeasurementDueWork'
 import { recordPilotDeliveryDenial } from './lib/learnV2PilotCheckDisposition'
 import { recordPilotDeliveryWitness } from './lib/learnV2PilotDeliveryWindow'
@@ -1706,6 +1707,7 @@ async function attachReadySessionLegacyCore(
       return null
     }
   }
+  if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint)) return canvasUnavailable('evidence_unavailable')
   if (shouldFailClosedOnPhaseDRecord(access.owner, 'canvas', session, content)) {
     return registration.kind === 'versioned' ? null : canvasUnavailable('unavailable')
   }
@@ -2084,6 +2086,7 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
     const objective = activity.objectiveId && await ctx.db.get(activity.objectiveId)
     if (!plan || !stablePlan || !blueprint || !objective || plan.userId !== userId || blueprint.userId !== userId || objective.userId !== userId
       || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, stablePlan.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef, content.teachingExecutionRef], { surface: 'canvas' })) return null
+    if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint)) return null
     const isPhaseDV2 = isProspectivePhaseDSession(session, content)
     if (isPhaseDV2 && shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content)) {
       options.onPhaseDFailClosed?.()

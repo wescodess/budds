@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn } from './lib/learnPhaseGSourceAuthority'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
 import { getLiveFolder } from './lib/folderAncestry'
 import { isKnownAiGatewayFailure, classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
@@ -198,7 +199,7 @@ async function scopedSources(ctx: MutationCtx, userId: string, blueprintRevision
 
 async function sourceCanSupport(ctx: MutationCtx, userId: string, blueprint: Doc<'learnBlueprintRevisions'>, source: Doc<'learnSourceSnapshots'>) {
   if ((source.effectiveStatus ?? source.status) !== 'user_accepted' || source.evidencePurgedAt !== undefined
-    || source.rightsStatus === 'prohibited' || source.conflictStatus !== 'clear') return false
+    || source.rightsStatus === 'prohibited' || source.conflictStatus !== 'clear' || await isPublicEvidenceWithdrawn(ctx, source)) return false
   if ((blueprint.generationSupportingSourceSnapshotIds ?? []).some(id => id === source._id)) return true
   if (source.objectKey && source.contentHash && source.sourceRevision) return true
   const excerpt = await ctx.db.query('learnSourceExcerpts')

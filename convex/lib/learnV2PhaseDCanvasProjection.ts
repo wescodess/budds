@@ -1,3 +1,4 @@
+import { sessionPublicEvidenceAvailable } from './learnPhaseGSourceAuthority'
 import { v } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -1081,6 +1082,7 @@ export async function loadPhaseDSessionProjectionForOwner(
   if (content.contentVersion !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) return null
   if (shouldFailClosedOnPhaseDRecord(owner, flow, session, content)) return null
   if (!resolveCallerPhaseDEligibility(owner, flow).phaseDEnabled) return null
+  if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint)) return null
 
   const includeSavedResponse = params.includeSavedResponse !== false
   const teachingEpoch = session.teachingExecutionRef

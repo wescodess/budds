@@ -1297,3 +1297,190 @@ describe('Learn V2 session-content publication contract', () => {
     expect(legacyV1MarkedJob?.verifierModel).toBeUndefined()
   })
 })
+
+const publisher = vi.hoisted(() => ({ enabled: false }))
+vi.mock('../shared/learn-phase-g-capabilities', async original => {
+  const actual = await original<typeof import('../shared/learn-phase-g-capabilities')>()
+  return { ...actual, get HAS_PHASE_G_CAPABILITIES() { return publisher.enabled },
+    LEARN_PHASE_G_CAPABILITIES: { ...actual.LEARN_PHASE_G_CAPABILITIES, get sharedPublicSourceCache() { return publisher.enabled } } }
+})
+
+describe('#855 public evidence', () => {
+  beforeEach(() => { publisher.enabled = true })
+  afterEach(() => { publisher.enabled = false })
+  const submitted = 'https://example.org/book'
+  const fetched = 'https://publisher.example.org/chapter'
+  const contentHash = 'b'.repeat(64)
+  const { tokenIdentifier } = identity
+  async function lesson() {
+    const { t, owner, graph } = await seedGenerationGraph()
+    await t.run(async ctx => {
+      await ctx.db.patch(graph.sourceIdentityId, { canonicalUrl: submitted })
+      await ctx.db.patch(graph.jobId, { providerResponseModel: 'test/mastery-model' })
+      await ctx.db.patch(graph.snapshotId, { privateLocator: fetched + '?secret=value', publicLocator: 'https://publisher.example.org/', contentHash })
+      await ctx.db.patch(graph.sessionId, { scheduledStartAt: Date.now() - 1 })
+    })
+    const { lease, begun } = await leaseAndBegin(t, graph.jobId)
+    const work = { tokenIdentifier, jobId: graph.jobId, leaseToken: lease.leaseToken, expectedRevision: begun.revision }
+    const input = () => t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, work)
+    const publish = () => t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+      ...work, candidateJson: JSON.stringify(candidate()).replaceAll(sourceId, String(graph.snapshotId)),
+      verifierDecisionsJson: verifierDecisionsJson(graph.snapshotId, graph.excerptId),
+    })
+    const start = () => owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: graph.sessionId, expectedSessionRevision: 2, expectedContentRevision: 1, idempotencyKey: 'start-with-evidence',
+    })
+    const read = () => owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: graph.sessionId })
+    const withdraw = (url: string) => t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { urls: [url] })
+    const grant = (url: string, revision: number) => t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: url, publicLocator: url, title: 'Chapter', attribution: 'Publisher', contentHash, rightsProvenance: 'html_license',
+      contentType: 'text/html', verifiedExcerpt: 'The source supports this fact.', expectedRightsRevision: revision,
+    })
+    return { t, graph, owner, work, input, publish, start, read, withdraw, grant }
+  }
+
+  test.each([submitted, fetched])('withdrawal of %s blocks input and dispatch', async url => {
+    const f = await lesson()
+    expect((await f.input()).sources[0]?.excerpt).toBe('The source supports this fact.')
+    expect(await f.withdraw(url)).toMatchObject({ invalidatedShared: 1 })
+    await expect.soft(f.input()).rejects.toThrow('evidence_unavailable')
+    await expect(f.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, f.work))
+      .rejects.toThrow('evidence_unavailable')
+    expect.soft(await f.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted,
+      { ...f.work, dispatchProtocolVersion: 2 })).toMatchObject({ status: 'blocked' })
+    expect(await f.t.run(ctx => ctx.db.query('sessionContent').first())).toBeNull()
+  })
+
+  test('rechecks the verifier and a reserved scoring job before dispatch', async () => {
+    const verifier = await lesson()
+    expect(await verifier.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted,
+      { ...verifier.work, dispatchProtocolVersion: 2 })).toMatchObject({ status: 'ok' })
+    await verifier.withdraw(submitted)
+    expect(await verifier.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted,
+      { ...verifier.work, dispatchProtocolVersion: 2 })).toMatchObject({ status: 'blocked' })
+    const f = await lesson()
+    await f.publish()
+    await f.start()
+    const lease = await f.t.mutation(internal.learnV2Mastery.beginMasteryScoring, {
+      tokenIdentifier, studySessionId: f.graph.sessionId, expectedSessionRevision: 3, expectedContentRevision: 1,
+      expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1, response: 'My answer', confidence: 4, idempotencyKey: 'reserved-scoring',
+    })
+    if (lease.kind !== 'acquired') throw new Error('Expected a scoring lease')
+    await f.withdraw(fetched)
+    publisher.enabled = false
+    await expect(f.t.mutation(internal.learnV2Mastery.authorizeMasteryScoringIo, {
+      tokenIdentifier, jobId: lease.jobId, leaseToken: lease.leaseToken, stage: 'evidence_retrieval',
+    })).rejects.toThrow(/evidence/)
+    await expect(f.t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, {
+      tokenIdentifier, jobId: lease.jobId, leaseToken: lease.leaseToken,
+    })).rejects.toThrow(/evidence/)
+  })
+
+  test('withdrawal during generation rejects publication even after a same-byte regrant', async () => {
+    const f = await lesson()
+    await f.input()
+    await f.withdraw(fetched)
+    expect(await f.grant(fetched, 1)).toMatchObject({ rightsRevision: 1 })
+    expect(await f.publish()).toMatchObject({ status: 'blocked' })
+    expect(await f.t.run(ctx => ctx.db.query('sessionContent').first())).toBeNull()
+  })
+
+  test.each(['ready', 'started', 'legacy'] as const)('withdrawal suppresses %s lessons after rollback', async stage => {
+    const f = await lesson()
+    const grant = await f.grant(fetched, 0)
+    if (grant.kind !== 'stored') throw new Error('expected cached source')
+    expect(await f.publish()).toMatchObject({ status: 'ready' })
+    await f.t.run(async ctx => {
+      await ctx.db.delete(grant.sourceId)
+      if (stage === 'legacy') {
+        const row = (await ctx.db.query('sessionContent').first())!
+        if ('publicEvidenceIds' in row) await ctx.db.patch(row._id, { publicEvidenceIds: undefined })
+      }
+    })
+    if (stage !== 'ready') expect(await f.start()).toMatchObject({ status: 'in_progress' })
+    expect(JSON.stringify(await f.read())).toContain('The source supports this fact.')
+    const score = { tokenIdentifier, studySessionId: f.graph.sessionId, expectedSessionRevision: 3, expectedContentRevision: 1,
+      expectedPlanRecordRevision: 1, expectedBlueprintRecordRevision: 1, response: 'My answer', confidence: 4, idempotencyKey: 'score-with-evidence' }
+    if (stage === 'started') expect(await f.t.query(internal.learnV2Mastery.getMasteryScoringInput, score)).toMatchObject({ kind: 'score' })
+    await f.withdraw(stage === 'ready' ? submitted : fetched)
+    publisher.enabled = false
+    expect.soft(await f.read()).toBeNull()
+    const delivery = await f.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+      studySessionId: f.graph.sessionId, idempotencyKey: 'withdrawn-delivery',
+    })
+    expect(delivery.value).toBeNull()
+    if (stage === 'ready') await expect(f.start()).rejects.toThrow(/evidence/)
+    else await expect(f.t.query(internal.learnV2Mastery.getMasteryScoringInput, score)).rejects.toThrow(/evidence/)
+  })
+
+  test('a new verified acquisition pins both epochs, while racing fetches and old copies stay rejected', async () => {
+    const f = await lesson()
+    const { t, graph, owner } = f
+    await t.run(ctx => ctx.db.patch(graph.blueprintRevisionId, { status: 'source_review' }))
+    const acquire = async (key: string) => {
+      const { sourceSnapshotId } = await owner.mutation(api.learnV2Sources.registerCandidate, { learningVoidId: graph.voidId,
+        blueprintRevisionId: graph.blueprintRevisionId, url: submitted + '?secret=owner', expectedVoidRevision: 2,
+        expectedBlueprintRecordRevision: 1, idempotencyKey: 'register-' + key })
+      const args = { sourceSnapshotId, tokenIdentifier, expectedRevision: 1, idempotencyKey: 'fetch-' + key }
+      const lease = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, args)
+      if (lease.kind !== 'acquired') throw new Error('expected fetch lease')
+      const commit = () => t.mutation(internal.learnV2Sources.commitFetchResult, {
+        ...args, leaseId: lease.leaseId, leaseToken: lease.leaseToken, requestFingerprint: lease.requestFingerprint,
+        result: { kind: 'success', finalUrl: fetched + '?secret=redirect', publicLocator: fetched, contentHash, contentType: 'text/html',
+          wireBytes: 100, decodedBytes: 100, excerpt: 'Newly verified chapter', trustClassification: 'untrusted_source_data',
+          rightsStatus: 'permitted', rightsProvenance: 'link_license', rightsPolicyVersion: 'learn-v2.rights.v2', fetchPolicyVersion: 'learn-v2.fetch.v2' },
+      })
+      return { commit, sourceSnapshotId }
+    }
+    const racing = await acquire('racing')
+    await f.withdraw(fetched)
+    await f.grant(fetched, 1)
+    await expect.soft(racing.commit()).rejects.toThrow(/evidence/)
+    await f.withdraw(submitted)
+    await f.grant(submitted, 1)
+    const fresh = await acquire('fresh')
+    await fresh.commit()
+    const sourceSnapshotId = fresh.sourceSnapshotId
+    await t.mutation(internal.learnV2Sources.recordEvaluation, { tokenIdentifier, sourceSnapshotId, expectedRevision: 2, idempotencyKey: 'evaluate-fresh', conflictStatus: 'clear' })
+    await owner.mutation(api.learnV2Sources.acceptSource, { sourceSnapshotId, expectedRevision: 3, idempotencyKey: 'accept-fresh' })
+    await t.run(async ctx => {
+      await ctx.db.patch(graph.voidId, { status: 'source_review' })
+      await ctx.db.patch(graph.blueprintRevisionId, { intentVersion: 'learn-v2.blueprint-intent.v1',
+        desiredOutcome: 'Apply evidence from the newly verified chapter', mode: 'apply', desiredDepth: 'working', sourcePolicy: 'web_only' })
+      await ctx.db.delete(graph.objectiveId)
+    })
+    const blueprintJob = await owner.mutation(api.learnV2Blueprints.startBlueprintGeneration, {
+      learningVoidId: graph.voidId, blueprintRevisionId: graph.blueprintRevisionId, expectedVoidRevision: 2,
+      expectedBlueprintRecordRevision: 2, idempotencyKey: 'fresh-blueprint',
+    })
+    const lease = await t.mutation(internal.learnV2Blueprints.leaseBlueprintGeneration, {
+      tokenIdentifier, jobId: blueprintJob._id, expectedRevision: 1,
+    })
+    if (lease.kind !== 'leased') throw new Error('Expected Blueprint lease')
+    const work = { tokenIdentifier, jobId: blueprintJob._id, leaseToken: lease.leaseToken }
+    const begun = await t.mutation(internal.learnV2Blueprints.beginBlueprintGeneration, { ...work, expectedRevision: lease.revision })
+    const input = await t.query(internal.learnV2Blueprints.getBlueprintGenerationInput, { ...work, expectedRevision: begun.revision })
+    expect(input.sources).toMatchObject([{ sourceSnapshotId, accepted: true, excerpt: 'Newly verified chapter' }])
+    const { cloneBlueprintChildren } = await import('./lib/learnV2BlueprintClone')
+    const { isPhaseGSnapshotWithdrawn } = await import('./lib/learnPhaseGSourceAuthority')
+    const clone = await t.run(async ctx => {
+      const blueprint = (await ctx.db.get(graph.blueprintRevisionId))!
+      const target = await ctx.db.insert('learnBlueprintRevisions', { userId: tokenIdentifier, learningVoidId: graph.voidId,
+        blueprintId: blueprint.blueprintId, revision: 2, recordRevision: 1, status: 'draft', createdAt: 1, updatedAt: 1 })
+      return (await cloneBlueprintChildren(ctx, tokenIdentifier, blueprint, target)).get(String(sourceSnapshotId))!
+    })
+    const withdrawn = (id: Id<'learnSourceSnapshots'>) => t.run(async ctx => isPhaseGSnapshotWithdrawn(ctx, (await ctx.db.get(id))!))
+    expect(await withdrawn(graph.snapshotId)).toBe(true)
+    expect(await withdrawn(sourceSnapshotId)).toBe(false)
+    expect(await withdrawn(clone)).toBe(false)
+    const readSource = () => owner.query(api.learnV2Sources.getSource, { sourceSnapshotId })
+    expect((await readSource()).contentHash).toBe(contentHash)
+    await f.withdraw(submitted)
+    await f.grant(submitted, 2)
+    expect(await withdrawn(clone)).toBe(true)
+    publisher.enabled = false
+    expect((await readSource()).contentHash).toBeUndefined()
+    expect(await withdrawn(sourceSnapshotId)).toBe(true)
+    expect(JSON.stringify(await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').take(10)))).not.toContain('secret')
+  })
+})

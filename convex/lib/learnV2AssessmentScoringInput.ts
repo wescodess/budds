@@ -1,3 +1,4 @@
+import { publicEvidenceAvailable, sessionPublicEvidenceAvailable } from './learnPhaseGSourceAuthority'
 import { getLearnSession } from './learnV2SessionStates'
 import type { Doc } from '../_generated/dataModel'
 import { ConvexError } from 'convex/values'
@@ -66,6 +67,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       const session = await getLearnSession(ctx, pins.studySessionId)
       if (!content || content.userId !== userId || content.revision !== pins.contentRevision || content.status !== 'published'
         || session?.userId !== userId || mode !== 'publication' && session.startedSessionContentId !== content._id) throw new LearnScoringInputError('Learn scoring pins mismatch')
+      if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint)) throw new LearnScoringInputError('Learn scoring evidence unavailable')
       rubricSnapshot = content.assessmentRubricSnapshot ?? null
       rubric = JSON.parse(rubricSnapshot ?? 'null')
       if (!rubric || opportunity.assessmentPins.kind !== 'session_application' || await privacyDigest(rubric) !== opportunity.assessmentPins.rubricDigest) throw new LearnScoringInputError('Learn scoring rubric unavailable')
@@ -81,7 +83,10 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
         for (const support of supports) {
           const excerpt = await ctx.db.get(support.sourceExcerptId)
           if (support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available'
-            || !excerpt?.excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+            || !excerpt?.excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined
+            || support.sourceSnapshotId && support.sourceSnapshotId !== excerpt.sourceSnapshotId
+            || (excerpt.privateLocator || excerpt.locator.startsWith('https:'))
+              && !await publicEvidenceAvailable(ctx, userId, [excerpt.sourceSnapshotId], opportunity.learningVoidId)) throw new LearnScoringInputError('Learn scoring evidence unavailable')
           evidence.push({ alias: `S${evidence.length + 1}`, claim: claim.claim, excerpt: excerpt.excerpt })
         }
       }
@@ -90,7 +95,8 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       if (!links.length || links.length > 8) throw new LearnScoringInputError('Learn scoring evidence unavailable')
       for (const link of links) {
         const excerpts = await ctx.db.query('learnSourceExcerpts').withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('sourceSnapshotId', link.sourceSnapshotId)).take(1)
-        if (!excerpts[0]?.excerpt) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+        if (!excerpts[0]?.excerpt || (excerpts[0].privateLocator || excerpts[0].locator.startsWith('https:'))
+          && !await publicEvidenceAvailable(ctx, userId, [link.sourceSnapshotId], opportunity.learningVoidId)) throw new LearnScoringInputError('Learn scoring evidence unavailable')
         evidence.push({ alias: `S${evidence.length + 1}`, claim: objective.title, excerpt: excerpts[0].excerpt })
       }
     }

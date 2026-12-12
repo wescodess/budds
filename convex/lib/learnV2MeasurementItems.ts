@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
 import { getLearnSession } from './learnV2SessionStates'
 import { getLiveFolder } from './folderAncestry'
 import { invalidateTodayAuthority } from './learnV2TodayAdmission'
@@ -152,7 +153,7 @@ async function liveSupport(ctx: ReadCtx, userId: string, scope: Capability, pin:
   if (matching && matching.length > 1) throw new Error('Duplicate measurement source link')
   const link = matching ? matching[0] ?? null : await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', scope.objectiveId).eq('sourceSnapshotId', source._id)).unique()
   if (!identity || identity.userId !== userId || identity.learningVoidId !== scope.learningVoidId || identity.tombstonedAt !== undefined
-    || latest?._id !== source._id || !link || link.coverage === 'gap') fail('evidence_unavailable')
+    || await isPublicEvidenceWithdrawn(ctx, source, identity) || latest?._id !== source._id || !link || link.coverage === 'gap') fail('evidence_unavailable')
   if (identity.origin === 'folder_document') {
     const document = identity.folderDocumentId && await ctx.db.get(identity.folderDocumentId)
     if (!document || document.userId !== userId || document.status !== 'success' || document.contentHash !== source.contentHash
@@ -262,6 +263,7 @@ export async function stageMeasurementFamily(ctx: MutationCtx, job: Doc<'learnJo
   if (sources.some(source => !source || source.userId !== job.userId || source.learningVoidId !== family.learningVoidId
     || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'
     || source.evidencePurgedAt !== undefined || source.rightsStatus !== 'permitted' || source.conflictStatus !== 'clear')) fail('unmeasurable_no_t0')
+  for (const source of sources) if (source && await isPublicEvidenceWithdrawn(ctx, source)) fail('unmeasurable_no_t0')
   const inPilot = family.pilotSpaceId !== undefined
   const candidate = inPilot ? await equalGroupsFamilyRenderer.render(ctx, family, links)
     : await measurementItemAdapters.generate({ job, family, sources: sources as Doc<'learnSourceSnapshots'>[] })

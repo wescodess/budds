@@ -1,10 +1,10 @@
-import type { Doc } from '../_generated/dataModel'
+import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { deriveCanonicalRightsUrl, type SourceGrant } from '../../shared/learn-phase-g-discovery'
 import { LEARN_PHASE_G_CAPABILITIES, LEARN_PHASE_G_STORAGE_VERSION } from '../../shared/learn-phase-g-capabilities'
-import { privacyDigest } from './learnV2ResponsePrivacy'
+import { privacyDigest } from './learnPrivacyDigest'
 
-type ReadCtx = QueryCtx | MutationCtx
+type ReadCtx = Pick<QueryCtx, 'db'>
 type Shared = Doc<'phaseGSharedPublicSources'>
 
 // The URL index has two disjoint namespaces. HTTPS keys are evictable cache
@@ -83,21 +83,118 @@ export async function isFolderlessSourceWithdrawn(ctx: ReadCtx, source: Doc<'pha
       source.rightsRevision, source.verifiedContentHash, source.rightsKey)
 }
 
-// This guard is additive to ownership, acceptance and entailment. Legacy
-// snapshots have no regrant pin, so they can only use the original epoch.
-export async function isPhaseGSnapshotWithdrawn(ctx: ReadCtx, snapshot: Doc<'learnSourceSnapshots'>,
-  identity?: Doc<'learnSourceIdentities'> | null): Promise<boolean> {
+// An owner fetch never admits a URL to the public cache or overrides a denial.
+// Only the verified acquisition can bind new epochs, never acceptance or cloning.
+export async function pinVerifiedPublicAccess(ctx: ReadCtx, submitted: string, fetched: string,
+  hash: string, observation: number | undefined) {
+  const contentKey = await sourceContentKey(hash)
+  const pin = async (url: string) => {
+    const entry = await readAuthority(ctx, url)
+    if (!entry || !permits(entry, entry.revision, contentKey)
+      || (entry.root?.observationVersion ?? 0) > (observation ?? 0)
+      || (observation === undefined && entry.revision !== 0)) throw new Error('Source evidence unavailable')
+    return { key: entry.key, revision: entry.revision }
+  }
+  const first = await pin(submitted)
+  return { submitted: first, fetched: submitted === fetched ? first : await pin(fetched) }
+}
+
+type Snapshot = Doc<'learnSourceSnapshots'>
+type Identity = Doc<'learnSourceIdentities'>
+
+// Folder files and locally authored evidence have no publisher. Legacy web
+// fetches stored a locator before publicAccess existed. Never gate on flags.
+export function hasPublicEvidence(snapshot: Snapshot, identity?: Identity | null) {
+  return snapshot.publicAccess !== undefined || snapshot.fetchPolicyVersion !== undefined
+    || snapshot.privateLocator?.startsWith('https:') || snapshot.publicLocator?.startsWith('https:')
+    || !!(identity?.canonicalUrl || identity?.privateLocator?.startsWith('https:') || identity?.publicLocator?.startsWith('https:'))
+}
+
+export async function isPublicEvidenceWithdrawn(ctx: ReadCtx, snapshot: Snapshot, identity?: Identity | null) {
+  // Older digest-bearing snapshots can carry the URL on the identity alone.
+  if (identity === undefined && snapshot.contentHash && !hasPublicEvidence(snapshot)
+    && snapshot.rightsStatus === 'permitted' && !snapshot.objectKey) {
+    identity = await ctx.db.get(snapshot.sourceIdentityId)
+    if (!identity) return true
+  }
+  return hasPublicEvidence(snapshot, identity) && await isPhaseGSnapshotWithdrawn(ctx, snapshot, identity, true)
+}
+
+export async function isPhaseGSnapshotWithdrawn(ctx: ReadCtx, snapshot: Snapshot,
+  identity?: Identity | null, allowLegacyEvidence = false): Promise<boolean> {
   const source = identity === undefined ? await ctx.db.get(snapshot.sourceIdentityId) : identity
   if (!source || source._id !== snapshot.sourceIdentityId || source.userId !== snapshot.userId
     || source.learningVoidId !== snapshot.learningVoidId || source.tombstonedAt !== undefined) return true
-  if (source.origin === 'folder_document') return false
-  if (snapshot.rightsStatus !== 'permitted' || !snapshot.contentHash) return true
-  const submitted = source.canonicalUrl ?? source.privateLocator ?? source.publicLocator
-  const fetched = snapshot.privateLocator ?? snapshot.publicLocator ?? submitted
-  for (const url of new Set([submitted, fetched])) {
-    if (await isCanonicalSharedSourceWithdrawn(ctx, url, 0, snapshot.contentHash)) return true
+  if (source.origin === 'folder_document') return !!snapshot.publicAccess
+  if (snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) return true
+  const legacy = allowLegacyEvidence && !snapshot.publicAccess && !snapshot.fetchPolicyVersion
+  const locator = legacy && !snapshot.privateLocator?.startsWith('https:') ? snapshot.publicLocator
+    : snapshot.privateLocator ?? snapshot.publicLocator
+  const submitted = source.canonicalUrl ?? source.privateLocator ?? source.publicLocator ?? (legacy ? locator : undefined)
+  const fetched = locator ?? submitted
+  if (!snapshot.contentHash) {
+    // Pre-fetch-policy teaching records can have a URL but no digest. Never
+    // infer a content match, grant a new epoch or admit these to discovery.
+    if (!legacy) return true
+    for (const url of new Set([submitted, fetched])) {
+      const entry = await readAuthority(ctx, url)
+      if (!permits(entry) || entry.contentKey) return true
+    }
+    return false
+  }
+  const pins = snapshot.publicAccess
+  if (pins && (!source.canonicalUrl || !snapshot.privateLocator)) return true
+  for (const [url, pin] of [[submitted, pins?.submitted], [fetched, pins?.fetched]] as const) {
+    if (await isCanonicalSharedSourceWithdrawn(ctx, url, pin?.revision, snapshot.contentHash, pin?.key)) return true
+    if (submitted === fetched && pins?.submitted.key === pins?.fetched.key
+      && pins?.submitted.revision === pins?.fetched.revision) break
   }
   return false
+}
+
+export async function publicEvidenceAvailable(ctx: ReadCtx, userId: string,
+  ids: readonly Id<'learnSourceSnapshots'>[], learningVoidId?: Id<'learningVoids'>) {
+  if (ids.length > 64) return false
+  for (const id of new Set(ids)) {
+    const snapshot = await ctx.db.get(id)
+    if (!snapshot || snapshot.userId !== userId || (learningVoidId && snapshot.learningVoidId !== learningVoidId)
+      || await isPublicEvidenceWithdrawn(ctx, snapshot)) return false
+  }
+  return true
+}
+
+// Retain all web inputs, including inputs which the model didn't cite. V1
+// and V2 publications before this field both wrote candidateDigest and a
+// succeeded job in the same transaction. Reuse its exact dispatch set.
+export async function sessionPublicEvidenceIds(ctx: ReadCtx, content: Doc<'sessionContent'>,
+  blueprint: Doc<'learnBlueprintRevisions'>): Promise<Id<'learnSourceSnapshots'>[] | null> {
+  if (content.publicEvidenceIds !== undefined) {
+    return content.publicEvidenceIds
+  }
+  if (blueprint.sourcePolicy === 'folder_only' || content.assessmentPurpose) return []
+  if (!content.candidateDigest && !blueprint.generationSupportingSourceSnapshotIds && !blueprint.sourcePolicy) return []
+  const jobs = await ctx.db.query('learnJobs').withIndex('by_userId_and_studySessionId_and_type_and_status', q =>
+    q.eq('userId', content.userId).eq('studySessionId', content.studySessionId)
+      .eq('type', 'session_content_generation').eq('status', 'succeeded')).take(2)
+  if (jobs.length > 1) return null
+  const job = jobs[0]
+  if (job && job.blueprintRevisionId !== blueprint._id) return null
+  const ids = job?.dispatchSupportingSourceSnapshotIds ?? blueprint.generationSupportingSourceSnapshotIds
+  if (ids?.length) return ids
+  if (job || blueprint.sourcePolicy || !content.objectiveId) return null
+  // Earlier lessons without a generation job or a Blueprint source policy
+  // can still have a pinned objective. Check its entire supporting set.
+  const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId',
+    q => q.eq('userId', content.userId).eq('objectiveId', content.objectiveId!)).take(65)
+  if (links.length > 64) return null
+  const supporting = links.filter(link => link.coverage !== 'gap').map(link => link.sourceSnapshotId)
+  return supporting.length ? supporting : null
+}
+
+export async function sessionPublicEvidenceAvailable(ctx: ReadCtx, content: Doc<'sessionContent'>,
+  blueprint: Doc<'learnBlueprintRevisions'>) {
+  const ids = await sessionPublicEvidenceIds(ctx, content, blueprint)
+  return ids !== null && publicEvidenceAvailable(ctx, content.userId, ids, blueprint.learningVoidId)
 }
 
 export function cacheRevision(row: Shared) {

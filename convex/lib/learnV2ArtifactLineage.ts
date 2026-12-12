@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
 import { hasLearnCarriedSessionAuthority } from './learnV2FixedChecks'
 import { MAX_FOLDER_ANCESTRY_DEPTH } from './folderAncestry'
 import { acceptedPlanRecordRevision, readLearnSessionPlanPin } from './learnV2PlanPins'
@@ -839,7 +840,8 @@ async function sourceAvailable(scope: Invocation, userId: string, source: Depend
     const learningVoid = await liveVoid(scope, userId, snapshot.learningVoidId)
     if ((hasStoredPilotScope(learningVoid) ? learningVoid._id : undefined) !== pilotSpaceId) return false
     const identity = await scope.get(snapshot.sourceIdentityId)
-    if (!identity || identity.userId !== userId || identity.learningVoidId !== snapshot.learningVoidId || identity.tombstonedAt !== undefined) return false
+    if (!identity || identity.userId !== userId || identity.learningVoidId !== snapshot.learningVoidId || identity.tombstonedAt !== undefined
+      || await isPublicEvidenceWithdrawn(scope.ctx, snapshot, identity)) return false
     if (identity.folderDocumentId) {
       const document = await liveDocument(scope, userId, identity.folderDocumentId, indexingDocument)
       // Mirrors learnV2Sources.prepareFetchedSourceForReview and learnAdaptive.loadContributionSource. Compare

@@ -1,3 +1,5 @@
+import { privacyDigest } from './learnPrivacyDigest'
+import { isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
 import { hasStoredPilotScope, isRetiringPilot } from './learnV2PilotBoundary'
 import { learnResponsePayloadSchema } from '../../shared/learn-v2-responses'
 import { getLiveFolder } from './folderAncestry'
@@ -12,19 +14,7 @@ export function personalExportResponseContext(ctx: QueryCtx, userId: string): Qu
   return new Proxy(ctx, { get: (target, property) => property === personalExportOwner ? userId : Reflect.get(target, property) })
 }
 
-export function canonicalPrivacyJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalPrivacyJson).join(',')}]`
-  if (value !== null && typeof value === 'object') {
-    const record = value as Record<string, unknown>
-    return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalPrivacyJson(record[key])}`).join(',')}}`
-  }
-  return JSON.stringify(value)
-}
-
-export async function privacyDigest(value: unknown) {
-  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonicalPrivacyJson(value)))
-  return `sha256:${[...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
-}
+export { canonicalPrivacyJson, privacyDigest } from './learnPrivacyDigest'
 
 export async function digestLegacyFingerprint(value: string) {
   if (/^sha256:[a-f0-9]{64}$/.test(value)) return value
@@ -91,7 +81,7 @@ async function sourceBodyAuthority(ctx: QueryCtx | MutationCtx, userId: string, 
       || source.rightsStatus === 'prohibited' || source.conflictStatus === 'unresolved') return null
     const identity = await ctx.db.get(source.sourceIdentityId)
     if (!identity || identity.userId !== userId || identity.learningVoidId !== source.learningVoidId
-      || identity.tombstonedAt !== undefined) return null
+      || identity.tombstonedAt !== undefined || await isPublicEvidenceWithdrawn(ctx, source, identity)) return null
     if (!await liveResponseAggregate(ctx, userId, { scopeKind: 'v2', learningVoidId: source.learningVoidId })) return null
     if (identity.origin === 'folder_document' && !identity.folderDocumentId) return null
     if (identity.folderDocumentId) {

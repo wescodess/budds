@@ -1,3 +1,4 @@
+import { hasPublicEvidence, isPublicEvidenceWithdrawn, sessionPublicEvidenceAvailable } from './learnPhaseGSourceAuthority'
 import { getLearnSession } from './learnV2SessionStates'
 import { getLiveFolder } from './folderAncestry'
 import { z } from 'zod'
@@ -148,12 +149,16 @@ export async function canReadSourceEvidence(ctx: ReadCtx, source: Doc<'learnSour
 }
 
 export async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: string, source: Doc<'learnSourceSnapshots'>) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return source.userId === userId
-  if (source.userId !== userId || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable') return false
+  if (source.userId !== userId) return false
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    return source.rightsStatus !== 'permitted' || !hasPublicEvidence(source) || !await isPublicEvidenceWithdrawn(ctx, source)
+  }
+  if (source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable') return false
   const voidRow = await ctx.db.get(source.learningVoidId)
   if (!voidRow || voidRow.userId !== userId || !(await getLiveFolder(ctx, userId, voidRow.folderId))) return false
   const identity = await ctx.db.get(source.sourceIdentityId)
   if (!identity || identity.userId !== userId || identity.learningVoidId !== source.learningVoidId || identity.tombstonedAt !== undefined) return false
+  if (source.rightsStatus === 'permitted' && await isPublicEvidenceWithdrawn(ctx, source, identity)) return false
   if (identity.folderDocumentId) {
     const document = await ctx.db.get(identity.folderDocumentId)
     if (!document || document.userId !== userId || !(await getLiveFolder(ctx, userId, document.folderId))
@@ -321,6 +326,7 @@ export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, u
         && content.revision === contextPins.contentRevision && content.inputDigest === contextPins.contentInputDigest
         && content.generatorVersion === contextPins.generatorVersion
         && (postSeal ? await postSealSessionRevisionMatches(ctx, row, session, submission, teachingGuard) : session.revision === contextPins.sessionRevision))
+      if (pinsMatch && content && blueprint) evidenceAvailable &&= await sessionPublicEvidenceAvailable(ctx, content, blueprint)
       if (contextPins.canvas) {
         const canvas = contextPins.canvas
         const [thread, activity] = await Promise.all([ctx.db.get(canvas.threadId), ctx.db.get(canvas.activityId)])

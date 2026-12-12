@@ -1,3 +1,4 @@
+import { sessionPublicEvidenceAvailable } from './lib/learnPhaseGSourceAuthority'
 import { makeFunctionReference } from 'convex/server'
 import { getLiveFolder, inspectFolderAncestry } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads } from './lib/learnV2SessionStates'
@@ -478,6 +479,7 @@ export const getSessionCandidate = query({
       && content.studyPlanRevisionId === plan._id
       && content.blueprintRevisionId === blueprint._id
       && content.objectiveId === objective._id
+      && await sessionPublicEvidenceAvailable(ctx, content, blueprint)
       && (!requireStartedPin
         || session.startedSessionContentId === content._id && session.startedSessionContentRevision === content.revision))
     if (shouldFailClosedOnPhaseDRecord(owner, 'today', session, content)) return null

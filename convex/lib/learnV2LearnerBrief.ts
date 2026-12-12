@@ -1,3 +1,4 @@
+import { sessionPublicEvidenceAvailable } from './learnPhaseGSourceAuthority'
 import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
@@ -1679,6 +1680,9 @@ export async function assertLearnerBriefCurrent(
         const row = dep.sessionContentId ? await ctx.db.get(dep.sessionContentId) : null
         if (!row || row.userId !== userId || (row.status !== 'published' && row.status !== 'superseded') || row.revision !== dep.pinnedRevision) {
           revisionMatches = false
+        }
+        else if (!blueprintRevision || !await sessionPublicEvidenceAvailable(ctx, row, blueprintRevision)) {
+          purged = true
         }
         else if (dep.pinnedDigest && computeLearnerBriefContentDigest(row) !== dep.pinnedDigest) {
           digestMatches = false

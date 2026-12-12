@@ -2292,3 +2292,43 @@ test('preserves checkDestination when a gate.kind === teach delivery is denied b
     },
   })
 })
+
+test.each(['open', 'scoring', 'completed'] as const)('#855 live withdrawal at %s preserves only historical results', async stage => {
+  const f = await fixture()
+  const url = 'https://publisher.example.org/lesson'
+  await f.t.run(async ctx => {
+    await ctx.db.patch(f.graph.sourceIdentityId, { canonicalUrl: 'https://example.org/lesson' })
+    await ctx.db.patch(f.graph.sourceSnapshotId, { privateLocator: url + '?private=token' })
+  })
+  const withdraw = async () => {
+    const { readAuthority, writeAuthority } = await import('./lib/learnPhaseGSourceAuthority')
+    await f.t.run(async ctx => {
+      const entry = await readAuthority(ctx, url)
+      await writeAuthority(ctx, entry!, 1, 'noarchive', Date.now())
+    })
+  }
+  if (stage === 'open') {
+    const opportunity = await f.open()
+    const ref = { assessmentOpportunityId: opportunity._id, version: LEARN_V2_PUBLIC_API_VERSION }
+    expect(await f.owner.query(api.learnV2Assessments.getAssessment, ref)).toMatchObject({ status: 'delivered' })
+    await withdraw()
+    expect(await f.owner.query(api.learnV2Assessments.getAssessment, ref)).toMatchObject({ status: 'unavailable' })
+    const reads = await f.reads()
+    expect(forms(reads).size).toBe(0)
+    for (const canary of [...TEACHING, ...PRIVATE]) expect(JSON.stringify(reads)).not.toContain(canary)
+    return
+  }
+  const { command, executionId } = await f.pending()
+  const commit = () => f.owner.mutation(mastery.commitSealedMasteryAttempt, { ...command, executionId })
+  if (stage === 'completed') {
+    const id = await commit()
+    const before = await f.t.run(ctx => ctx.db.get(id))
+    await withdraw()
+    expect(await f.t.run(ctx => ctx.db.get(id))).toEqual(before)
+    return
+  }
+  await withdraw()
+  await expect(f.owner.query(mastery.getSealedMasteryScoringInput, command)).rejects.toThrow(/unavailable/)
+  await expect(commit()).rejects.toThrow(/unavailable/)
+  expect(await f.t.run(ctx => ctx.db.query('masteryAttempts').first())).toBeNull()
+})

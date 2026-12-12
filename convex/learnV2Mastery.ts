@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn, sessionPublicEvidenceAvailable } from './lib/learnPhaseGSourceAuthority'
 import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForMember, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { patchLearnCheckProgress } from './lib/learnV2PilotCheckDisposition'
 import { observePilotTodayRouteLoss } from './lib/learnV2PilotDeliveryWindow'
@@ -463,6 +464,7 @@ async function sessionScope(
     || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id
     || content.status !== 'published' || content.studySessionId !== session._id || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== objective._id || content.studyPlanRevisionId !== plan._id
     || session.startedSessionContentRevision !== content.revision) throw new Error('Started session pin is no longer current')
+  if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint)) throw new Error('Started session evidence is unavailable')
   return { session, plan, root, content, blueprint, objective, voidRow,
     planRecordRevision: authority.recordRevision, teachingRef }
 }
@@ -787,6 +789,7 @@ async function exactContentEvidence(ctx: MutationCtx | QueryCtx, userId: string,
       const source = sourceId && await ctx.db.get(sourceId)
       if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined
         || !source || source.userId !== userId || source.evidencePurgedAt !== undefined || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'
+        || source._id !== excerpt.sourceSnapshotId || !sourceIds.has(String(source._id)) && await isPublicEvidenceWithdrawn(ctx, source)
         || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8) throw new Error('Started session evidence is unavailable')
       sourceIds.set(String(source._id), source._id)
       verifierVersions.add(support.verifierVersion)
@@ -1332,7 +1335,12 @@ export const authorizeMasteryScoringIo = internalMutation({
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.status !== 'leased' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Mastery scoring lease unavailable')
-    if (!args.adaptiveAdmission) return { kind: 'allowed' as const }
+    if (!args.adaptiveAdmission) {
+      // Folder retrieval can itself transmit the prompt of a mixed-source lesson.
+      if (!job.studySessionId) throw new Error('Mastery scoring authority is unavailable')
+      await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId)
+      return { kind: 'allowed' as const }
+    }
     if (!job.studySessionId || job.providerPilotManifestVersion !== args.adaptiveAdmission.manifestVersion) return { kind: 'denied' as const, code: 'adaptive_activity_authority_unavailable', retryable: false }
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId)
     const authority = await adaptiveScoringAuthority(ctx, args.tokenIdentifier, scope, args.adaptiveAdmission, undefined, job)

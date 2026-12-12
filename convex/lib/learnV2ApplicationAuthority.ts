@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
 import { v, type Infer, type ObjectType } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -1606,7 +1607,8 @@ export async function openIndependentApplicationForOwner(
         return blocked('evidence_unavailable', ['t0_support_evidence_unavailable'], false)
       }
       const identity = await ctx.db.get(source.sourceIdentityId)
-      if (!identity || identity.userId !== userId || identity.learningVoidId !== voidRow._id || identity.tombstonedAt !== undefined) {
+      if (!identity || identity.userId !== userId || identity.learningVoidId !== voidRow._id || identity.tombstonedAt !== undefined
+        || !verifiedSourceIds.has(source._id) && await isPublicEvidenceWithdrawn(ctx, source, identity)) {
         return blocked('evidence_unavailable', ['t0_source_identity_unavailable'], false)
       }
       const storedEvidence = source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && Boolean(excerpt.excerpt?.trim())

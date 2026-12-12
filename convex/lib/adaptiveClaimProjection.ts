@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import {
@@ -56,6 +57,8 @@ export async function loadAdaptiveClaimGraph(
     ])
     const excerpt = support ? await ctx.db.get(support.sourceExcerptId) : null
     const identity = snapshot ? await ctx.db.get(snapshot.sourceIdentityId) : null
+    if (snapshot && await isPublicEvidenceWithdrawn(ctx, snapshot, identity))
+      return { claim, support, snapshot: null, excerpt: null, identity: null }
     return { claim, support, snapshot, excerpt, identity }
   }))
 }
@@ -236,6 +239,7 @@ export async function loadPhaseDAdaptiveClaimProjection(
       const snapshot = snapshotId ? await ctx.db.get(snapshotId) : null
       const identity = snapshot ? await ctx.db.get(snapshot.sourceIdentityId) : null
 
+      if (snapshot && await isPublicEvidenceWithdrawn(ctx, snapshot, identity)) return { claims: [], integrityState: 'insufficient' }
       let folderDocumentMissing = false
       if (identity?.folderDocumentId) {
         const document = await ctx.db.get(identity.folderDocumentId)

@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
 import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
@@ -664,7 +665,8 @@ async function buildReplayEventsForScope(
   const checkSnapshotLive = async (snapshotId: Id<'learnSourceSnapshots'>): Promise<boolean> => {
     const key = String(snapshotId)
     if (!snapshotCache.has(key)) {
-      snapshotCache.set(key, await ctx.db.get(snapshotId))
+      const snapshot = await ctx.db.get(snapshotId)
+      snapshotCache.set(key, snapshot && !await isPublicEvidenceWithdrawn(ctx, snapshot) ? snapshot : null)
     }
     const snap = snapshotCache.get(key) ?? null
     const live = isSourceSnapshotLive(snap, userId, learningVoidId)
@@ -1649,7 +1651,7 @@ export async function evaluatePhaseEMasteryLadderDeliveryGate(
   for (const link of objectiveSources) {
     if (link.coverage === 'gap') continue
     const snap = await ctx.db.get(link.sourceSnapshotId)
-    if (isSourceSnapshotLive(snap, userId, opportunity.learningVoidId)) {
+    if (snap && isSourceSnapshotLive(snap, userId, opportunity.learningVoidId) && !await isPublicEvidenceWithdrawn(ctx, snap)) {
       hasLiveT0Support = true
       break
     }

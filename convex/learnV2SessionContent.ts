@@ -184,6 +184,7 @@ import { closeUnplayableTodayChecks, canEnrollTodayMeasurementColdCheck, prepare
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner } from './lib/learnV2AssessmentDelivery';
 import { recordLearnMeasurementInstructionForOwner } from './lib/learnV2Measurement';
 import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
+import { hasPublicEvidence, isPublicEvidenceWithdrawn, publicEvidenceAvailable, sessionPublicEvidenceAvailable, sessionPublicEvidenceIds } from './lib/learnPhaseGSourceAuthority';
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady';
 import {
   evaluateSessionAdmissionForOwner,
@@ -800,8 +801,9 @@ async function loadPhaseDPredecessorTeachingForOwner(
   userId: string,
   snapshot: Doc<"learnLearnerBriefSnapshots">,
   brief: LearnLearnerBrief,
+  blueprint: Doc<"learnBlueprintRevisions">,
 ): Promise<
-  | { ok: true; remediation: LearnV2RemediationVerificationContext; exposedCaseAliases: string[] }
+  | { ok: true; publicEvidenceIds: Id<"learnSourceSnapshots">[]; remediation: LearnV2RemediationVerificationContext; exposedCaseAliases: string[] }
   | { ok: false; reason: LearnV2GenerationFailureReason; message: string }
 > {
   if (snapshot.purpose !== "remediation") {
@@ -835,6 +837,10 @@ async function loadPhaseDPredecessorTeachingForOwner(
       reason: "stale_brief_input",
       message: "Pinned predecessor sessionContent is missing or changed since Brief freeze",
     };
+  }
+  const publicEvidenceIds = await sessionPublicEvidenceIds(ctx, priorContent, blueprint);
+  if (!publicEvidenceIds || !await publicEvidenceAvailable(ctx, userId, publicEvidenceIds, blueprint.learningVoidId)) {
+    return { ok: false, reason: "stale_brief_input", message: "Predecessor teaching evidence unavailable" };
   }
   const priorBlocks = await ctx.db.query("sessionContentBlocks")
     .withIndex("by_userId_and_sessionContentId_and_order", q => q.eq("userId", userId).eq("sessionContentId", priorContent._id))
@@ -892,6 +898,7 @@ async function loadPhaseDPredecessorTeachingForOwner(
 
   return {
     ok: true,
+    publicEvidenceIds,
     exposedCaseAliases: [...exposedCaseAliases],
     remediation: {
       basisAttemptId: String(snapshot.basisAttemptId),
@@ -1033,6 +1040,7 @@ async function loadPhaseDGenerationContextForOwner(
   | {
     ok: true;
     snapshot: Doc<"learnLearnerBriefSnapshots">;
+    publicEvidenceIds: Id<"learnSourceSnapshots">[];
     serialized: PhaseDSerializedGenerationInput;
     payload: LearnGenerationProviderPayload | null;
     liveCatalogRevision: number;
@@ -1340,19 +1348,23 @@ async function loadPhaseDGenerationContextForOwner(
     };
   }
 
+  const publicEvidenceIds = new Set([...assembled.primarySources, ...assembled.retrievalSources]
+    .filter(source => !source.folderEvidence).map(source => source.snapshot._id));
   let remediation: LearnV2RemediationVerificationContext | null = null;
   let exposedCaseAliases: string[] | undefined;
   if (snapshot.purpose === "remediation") {
-    const remRes = await loadPhaseDPredecessorTeachingForOwner(ctx, userId, snapshot, assembled.built.brief);
+    const remRes = await loadPhaseDPredecessorTeachingForOwner(ctx, userId, snapshot, assembled.built.brief, input.blueprint);
     if (!remRes.ok) {
       return { ok: false, reason: remRes.reason, message: remRes.message };
     }
+    for (const id of remRes.publicEvidenceIds) publicEvidenceIds.add(id);
     remediation = remRes.remediation;
     exposedCaseAliases = remRes.exposedCaseAliases;
   } else if (assembled.built.brief.caseHistory.length > 0) {
     exposedCaseAliases = assembled.built.brief.caseHistory.map(item => item.caseAlias);
   }
 
+  if (publicEvidenceIds.size > 64) return { ok: false, reason: "stale_brief_input", message: "Teaching evidence exceeds bounds" };
   const catalogueRes = await evaluatePhaseDCatalogueGateForOwner(ctx, userId, {
     ...(exposedCaseAliases ? { exposedCaseAliases } : {}),
     ...(options.candidateForSemanticCheck ? { candidateForSemanticCheck: options.candidateForSemanticCheck } : {}),
@@ -1516,6 +1528,7 @@ async function loadPhaseDGenerationContextForOwner(
     ok: true,
     snapshot,
     payload,
+    publicEvidenceIds: [...publicEvidenceIds],
     liveCatalogRevision: catalogueRes.catalog?.catalogRevision ?? watermark.catalogRevision,
     liveCatalogWatermark: catalogueRes.catalog?.historyCoverageWatermark ?? watermark.historyCoverageWatermark,
     catalog: catalogueRes.catalog,
@@ -3529,13 +3542,8 @@ export async function getSessionContentGenerationInputInTx(
           excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
         }> };
     }
-    const learningVoid = await ctx.db.get(job.learningVoidId);
-    if (
-      !learningVoid ||
-      learningVoid.revision !== job.expectedVoidRevision ||
-      !(await getLiveFolder(ctx, args.tokenIdentifier, learningVoid.folderId))
-    )
-      throw new LearnSessionContentInputError("input_revision_conflict");
+    // The input transaction has already verified this revision and folder.
+    const { learningVoid } = input;
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
     if (
       !objective?.assessmentContract
@@ -3611,7 +3619,7 @@ export async function getSessionContentGenerationInputInTx(
         )
         .first();
       if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== learningVoid._id
-        || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt)
+        || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt || await isPublicEvidenceWithdrawn(ctx, source))
         throw new LearnSessionContentInputError("evidence_unavailable");
       const base = {
         alias: `source-${String(sources.length + 1).padStart(3, "0")}`,
@@ -3671,13 +3679,8 @@ export const getSessionContentGenerationInput = internalQuery({
           excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
         }> };
     }
-    const learningVoid = await ctx.db.get(job.learningVoidId);
-    if (
-      !learningVoid ||
-      learningVoid.revision !== job.expectedVoidRevision ||
-      !(await getLiveFolder(ctx, args.tokenIdentifier, learningVoid.folderId))
-    )
-      throw new LearnSessionContentInputError("input_revision_conflict");
+    // The input transaction has already verified this revision and folder.
+    const { learningVoid } = input;
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
     if (
       !objective?.assessmentContract
@@ -3753,7 +3756,7 @@ export const getSessionContentGenerationInput = internalQuery({
         )
         .first();
       if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== learningVoid._id
-        || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt)
+        || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt || await isPublicEvidenceWithdrawn(ctx, source))
         throw new LearnSessionContentInputError("evidence_unavailable");
       const base = {
         alias: `source-${String(sources.length + 1).padStart(3, "0")}`,
@@ -3782,6 +3785,20 @@ export const getSessionContentGenerationInput = internalQuery({
     };
   },
 });
+
+async function checkDispatchEvidence(
+  ctx: MutationCtx,
+  job: Doc<"learnJobs">,
+  protocol: 2 | undefined,
+  guard?: InternalTeachingContinuationGuard,
+) {
+  const ids = job.dispatchSupportingSourceSnapshotIds;
+  if (!ids?.length || await publicEvidenceAvailable(ctx, job.userId, ids, job.learningVoidId)) return null;
+  // Older actions ignore a returned block and would still send the payload.
+  if (protocol !== 2) throw new LearnSessionContentInputError("evidence_unavailable");
+  await settleRevokedSessionContentJob(ctx, job, guard);
+  return { status: "blocked" as const, reason: "access_revoked" as const };
+}
 
 export async function markSessionContentDispatchStartedInTx(
   ctx: MutationCtx,
@@ -3816,6 +3833,8 @@ export async function markSessionContentDispatchStartedInTx(
     (job.leaseExpiresAt ?? 0) <= now
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  const revoked = await checkDispatchEvidence(ctx, job, args.dispatchProtocolVersion, guard);
+  if (revoked) return revoked;
   const routingEnabled = isLearnOpenWeightRoutingEnabled();
   if (
     guard !== undefined
@@ -4006,6 +4025,8 @@ export const markSessionContentDispatchStarted = internalMutation({
       (job.leaseExpiresAt ?? 0) <= now
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
+    const revoked = await checkDispatchEvidence(ctx, job, args.dispatchProtocolVersion);
+    if (revoked) return revoked;
     const routingEnabled = isLearnOpenWeightRoutingEnabled();
     if (
       job.teachingExecutionRef !== undefined
@@ -4196,6 +4217,8 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     (job.leaseExpiresAt ?? 0) <= now
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  const revoked = await checkDispatchEvidence(ctx, job, args.dispatchProtocolVersion, guard);
+  if (revoked) return revoked;
   const routingEnabled = isLearnOpenWeightRoutingEnabled();
   if (
     guard !== undefined
@@ -4361,6 +4384,8 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
       (job.leaseExpiresAt ?? 0) <= now
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
+    const revoked = await checkDispatchEvidence(ctx, job, args.dispatchProtocolVersion);
+    if (revoked) return revoked;
     const routingEnabled = isLearnOpenWeightRoutingEnabled();
     if (
       job.teachingExecutionRef !== undefined
@@ -5377,6 +5402,7 @@ async function commitPhaseDV2SessionContentAtomically(
     objectiveId: input.session.primaryObjectiveId,
     revision: 1,
     status: "published",
+    publicEvidenceIds: initialCtx.publicEvidenceIds,
     contentVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
     proseCoverageVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
     richContentVersion: LEARN_RICH_CONTENT_VERSION,
@@ -5661,6 +5687,7 @@ export async function commitTreatmentSessionContentCandidateInTx(
   }
   const sourceToExcerpt = new Map<string, Id<"learnSourceExcerpts">>();
   const sourceEvidence = new Map<string, { sourceExcerptId: string }>();
+  const publicEvidenceIds: Id<"learnSourceSnapshots">[] = [];
   const scoringExcerpts = new Map<string, string>();
   for (const sourceId of job.dispatchSupportingSourceSnapshotIds ?? []) {
     const source = await ctx.db.get(sourceId);
@@ -5682,10 +5709,11 @@ export async function commitTreatmentSessionContentCandidateInTx(
     const storedEvidence = excerpt?.rightsStatus === "permitted" && !!excerpt.excerpt?.trim() && source.rightsStatus === "permitted";
     const folderLocator = !!excerpt && identity?.userId === args.tokenIdentifier && identity.learningVoidId === job.learningVoidId
       && identity.origin === "folder_document" && !!identity.folderDocumentId && typeof source.contentHash === "string" && typeof source.sourceRevision === "string";
-    if (!excerpt || (!storedEvidence && !folderLocator)) {
+    if (!excerpt || (!storedEvidence && !folderLocator) || await isPublicEvidenceWithdrawn(ctx, source, identity)) {
       await blockGuarded(ctx, job, "evidence_unavailable", guard);
       return { status: "blocked" as const };
     }
+    if (hasPublicEvidence(source, identity)) publicEvidenceIds.push(source._id);
     sourceToExcerpt.set(String(source._id), excerpt._id);
     scoringExcerpts.set(String(source._id), excerpt.excerpt ?? '');
     sourceEvidence.set(String(source._id), {
@@ -5790,6 +5818,7 @@ export async function commitTreatmentSessionContentCandidateInTx(
     objectiveId: input.session.primaryObjectiveId,
     revision: 1,
     status: "published",
+    ...(publicEvidenceIds.length ? { publicEvidenceIds } : {}),
     inputDigest: job.inputDigest,
     candidateDigest: await digest(candidate),
     providerModel: job.providerResponseModel,
@@ -5998,6 +6027,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && candidate.generatorVersion === EQUAL_GROUPS_RENDERER && !pilot) requireSeparation(false);
     const sourceToExcerpt = new Map<string, Id<"learnSourceExcerpts">>();
     const sourceEvidence = new Map<string, { sourceExcerptId: string }>();
+    const publicEvidenceIds: Id<"learnSourceSnapshots">[] = [];
     const scoringExcerpts = new Map<string, string>();
     for (const sourceId of job.dispatchSupportingSourceSnapshotIds ?? []) {
       const source = await ctx.db.get(sourceId);
@@ -6019,10 +6049,11 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       const storedEvidence = excerpt?.rightsStatus === "permitted" && !!excerpt.excerpt?.trim() && source.rightsStatus === "permitted";
       const folderLocator = !!excerpt && identity?.userId === args.tokenIdentifier && identity.learningVoidId === job.learningVoidId
         && identity.origin === "folder_document" && !!identity.folderDocumentId && typeof source.contentHash === "string" && typeof source.sourceRevision === "string";
-      if (!excerpt || (!storedEvidence && !folderLocator)) {
+      if (!excerpt || (!storedEvidence && !folderLocator) || await isPublicEvidenceWithdrawn(ctx, source, identity)) {
         await block(ctx, job, "evidence_unavailable");
         return { status: "blocked" as const };
       }
+      if (hasPublicEvidence(source, identity)) publicEvidenceIds.push(source._id);
       sourceToExcerpt.set(String(source._id), excerpt._id);
       scoringExcerpts.set(String(source._id), excerpt.excerpt ?? '');
       sourceEvidence.set(String(source._id), {
@@ -6144,6 +6175,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       objectiveId: input.session.primaryObjectiveId,
       revision: 1,
       status: "published",
+      ...(publicEvidenceIds.length ? { publicEvidenceIds } : {}),
       inputDigest: job.inputDigest,
       candidateDigest: await digest(candidate),
       providerModel: job.providerResponseModel,
@@ -8219,6 +8251,8 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       throw new LearnSessionContentInputError("Published session content is required");
     if (!isLegacyTeachingAllowed([content.teachingExecutionRef]))
       return { status: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const };
+    if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint))
+      throw new LearnSessionContentInputError("Published session content evidence is unavailable");
     if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
       if (learningVoid.status === "archived" || !await getLiveFolder(ctx, userId, learningVoid.folderId)) {
         throw new LearnSessionContentInputError("Study session is not ready");
@@ -8529,6 +8563,7 @@ const getSessionContentRead = defineTeachingRead({
       || isTestOnlyMeasurementSession(content)
       || content.studyPlanRevisionId !== plan._id || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== session.primaryObjectiveId
       || (isStartedStatus && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) return null;
+    if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint)) return null;
     if (session.status === "completed" && content.contentVersion !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
       return null;
     }
@@ -9324,7 +9359,7 @@ export async function startStudySessionInTx(
     rawRefs: [session.teachingExecutionRef, content.teachingExecutionRef],
     pilotAllows: !hasStoredPilotScope(content),
   });
-  if (!contentDecision.allowed) return null;
+  if (!contentDecision.allowed || !await sessionPublicEvidenceAvailable(ctx, content, blueprint)) return null;
   if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
     if (learningVoid.status === "archived" || !await getLiveFolder(ctx, userId, learningVoid.folderId)) return null;
     if (content.teachingAvailability !== "teaching_only_t1_t2" && !await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true)) {
@@ -9526,6 +9561,7 @@ export async function getSessionContentInTx(
     || (session.status === "in_progress" && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) {
     return null;
   }
+  if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint)) return null;
   const decision = guard.resolveContinue({
     rawRefs: [session.teachingExecutionRef, plan.teachingExecutionRef, stable.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, content.teachingExecutionRef],
     pilotAllows: !hasStoredPilotScope(session) && !hasStoredPilotScope(plan) && !hasStoredPilotScope(stable)

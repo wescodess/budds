@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
 import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
@@ -592,14 +593,16 @@ async function inspectSourceLineageInTx(
       const identity = snapshot?.sourceIdentityId
         ? await ctx.db.get(snapshot.sourceIdentityId)
         : null
+      const withdrawn = snapshot && await isPublicEvidenceWithdrawn(ctx, snapshot, identity)
       if (
         isSourceSnapshotLiveForOwner(snapshot, userId, target.learningVoidId)
+        && !withdrawn
         && identity !== null
         && identity.userId === userId
         && identity.tombstonedAt === undefined
       ) {
         hasLiveT0 = true
-      } else if (isSourceSnapshotRemovedOrWithdrawn(snapshot, identity, userId)) {
+      } else if (isSourceSnapshotRemovedOrWithdrawn(snapshot, identity, userId) || withdrawn) {
         sawRemovedT0 = true
         recordRemovedAt(snapshot?.evidencePurgedAt ?? identity?.tombstonedAt ?? snapshot?.rejectedAt ?? snapshot?.updatedAt)
       }
@@ -642,7 +645,7 @@ async function inspectSourceLineageInTx(
     if (dep.sourceSnapshotId && dep.learningVoidId) {
       const snap = await ctx.db.get(dep.sourceSnapshotId)
       const identity = snap?.sourceIdentityId ? await ctx.db.get(snap.sourceIdentityId) : null
-      if (isSourceSnapshotRemovedOrWithdrawn(snap, identity, userId)) {
+      if (isSourceSnapshotRemovedOrWithdrawn(snap, identity, userId) || snap && await isPublicEvidenceWithdrawn(ctx, snap, identity)) {
         sawRemovedT0 = true
         recordRemovedAt(snap?.evidencePurgedAt ?? identity?.tombstonedAt ?? snap?.updatedAt)
       }
@@ -659,7 +662,7 @@ async function inspectSourceLineageInTx(
     if (dep.sourceSnapshotId) {
       const snap = await ctx.db.get(dep.sourceSnapshotId)
       const identity = snap?.sourceIdentityId ? await ctx.db.get(snap.sourceIdentityId) : null
-      if (isSourceSnapshotRemovedOrWithdrawn(snap, identity, userId)) {
+      if (isSourceSnapshotRemovedOrWithdrawn(snap, identity, userId) || snap && await isPublicEvidenceWithdrawn(ctx, snap, identity)) {
         sawRemovedT0 = true
         recordRemovedAt(snap?.evidencePurgedAt ?? identity?.tombstonedAt ?? snap?.updatedAt)
       }

@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
 import {
   generateCompletion,
   serializeCompletionRequest,
@@ -3007,6 +3008,7 @@ export async function loadConsumedEvidenceDictionaryForOwner(
       || identity.userId !== userId
       || identity.learningVoidId !== args.learningVoidId
       || identity.tombstonedAt !== undefined
+      || await isPublicEvidenceWithdrawn(ctx, snapshot, identity)
     ) {
       return {
         ok: false,

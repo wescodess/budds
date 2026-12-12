@@ -1,3 +1,4 @@
+import { isPublicEvidenceWithdrawn, latestObservation, pinVerifiedPublicAccess } from './lib/learnPhaseGSourceAuthority'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { getLiveFolder } from './lib/folderAncestry'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
@@ -232,7 +233,7 @@ const sourceSummary = v.object({
 })
 
 function sourceView(source: Doc<'learnSourceSnapshots'>, teachingAllowed = true) {
-  teachingAllowed ||= !LEARN_MEASUREMENT_CAPABILITIES.responses
+  teachingAllowed ||= !LEARN_MEASUREMENT_CAPABILITIES.responses && !source.publicAccess && !source.fetchPolicyVersion
   return {
     _id: source._id,
     sourceIdentityId: source.sourceIdentityId,
@@ -692,6 +693,7 @@ export const replayOrAcquireFetch = internalMutation({
     if (recent.length >= LEARN_V2_FETCH_ADMISSION_POLICY.ownerRateLimit) return { kind: 'retryable_denial' as const, reason: 'rate_limited' as const }
     const leaseToken = crypto.randomUUID()
     const leaseId = await ctx.db.insert('learnSourceFetchLeases', {
+      observationVersion: await latestObservation(ctx),
       userId,
       learningVoidId: source.learningVoidId,
       sourceSnapshotId: source._id,
@@ -795,6 +797,9 @@ export const commitFetchResult = internalMutation({
       }
       const nextRevision = incrementRecordRevision(source.recordRevision)
       const retainPrivateLocator = args.result.rightsStatus === 'permitted'
+      const publicAccess = retainPrivateLocator
+        ? await pinVerifiedPublicAccess(ctx, identity.canonicalUrl, finalUrl, args.result.contentHash, lease.observationVersion)
+        : undefined
       await ctx.db.patch(source._id, {
         status: 'fetched',
         effectiveStatus: 'fetched',
@@ -803,6 +808,7 @@ export const commitFetchResult = internalMutation({
         sourceRevision: `sha256:${args.result.contentHash}`,
         publicLocator: finalPublicLocator,
         privateLocator: retainPrivateLocator ? finalUrl : undefined,
+        publicAccess,
         contentType: args.result.contentType,
         wireBytes: args.result.wireBytes,
         decodedBytes: args.result.decodedBytes,
@@ -1100,7 +1106,8 @@ async function terminalCommand(ctx: MutationCtx, args: {
   let acceptedSourceSetChanged = false
   if (args.command === 'accept_source') {
     requireSourceTransition(source.status, 'user_accepted')
-    if (effectiveStatus(source) !== 'evaluated' || source.conflictStatus !== 'clear' || source.rightsStatus === 'prohibited') throw new Error('Source cannot be accepted')
+    if (effectiveStatus(source) !== 'evaluated' || source.conflictStatus !== 'clear' || source.rightsStatus === 'prohibited'
+      || (source.publicAccess || source.privateLocator) && await isPublicEvidenceWithdrawn(ctx, source)) throw new Error('Source cannot be accepted')
     if (!source.blueprintRevisionId) throw new Error('Blueprint revision not found')
     const currentAccepted = await ctx.db.query('learnSourceSnapshots')
       .withIndex('by_userId_and_blueprintRevisionId_and_effectiveStatus', q => q
