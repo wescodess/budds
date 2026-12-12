@@ -6,6 +6,7 @@ import type { IncomingHttpHeaders, IncomingMessage } from 'node:http'
 import { promisify } from 'node:util'
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib'
 import { parseHTML } from 'linkedom/worker'
+import { normalizeRobotsOctets } from '../../shared/learn-robots-octets'
 
 export const LEARN_V2_FETCH_POLICY_VERSION = 'learn-v2.fetch.v2'
 export const LEARN_V2_RIGHTS_POLICY_VERSION = 'learn-v2.rights.v2'
@@ -406,24 +407,6 @@ function validateContentSignature(body: Buffer, mediaType: string) {
 
 type RobotsRule = { allow: boolean, pattern: string, length: number }
 
-const UNRESERVED_OCTET = /^[A-Za-z0-9._~-]$/
-
-// RFC 9309 compares URI octets after decoding percent-encoded unreserved
-// characters. Reserved/non-ASCII octets stay escaped and hex is canonicalized
-// so equivalent paths cannot disagree only by escape spelling.
-function normalizeRobotsOctets(value: string) {
-  const encoded = [...value].map((character) => {
-    if (character.charCodeAt(0) <= 0x7f) return character
-    return [...Buffer.from(character, 'utf8')]
-      .map(octet => `%${octet.toString(16).padStart(2, '0').toUpperCase()}`)
-      .join('')
-  }).join('')
-  return encoded.replace(/%([0-9a-fA-F]{2})/g, (match, hex: string) => {
-    const character = String.fromCharCode(Number.parseInt(hex, 16))
-    return UNRESERVED_OCTET.test(character) ? character : `%${hex.toUpperCase()}`
-  })
-}
-
 function robotsPatternOctetLength(pattern: string) {
   const source = pattern.endsWith('$') ? pattern.slice(0, -1) : pattern
   let length = 0
@@ -797,6 +780,7 @@ function truncateCodePoints(value: string, limit: number) {
 }
 
 export async function safeFetchSource(value: string, options: {
+  onSourceUrl?: (url: string) => void
   onRobotsDenied?: (url: string) => void
   transport?: PinnedTransport
   deadlineMs?: number
@@ -812,6 +796,7 @@ export async function safeFetchSource(value: string, options: {
 
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
     assertDeadline(deadlineAt, now)
+    options.onSourceUrl?.(current.href)
     const robots = await fetchRobots(current, transport, deadlineAt, now)
     assertDeadline(deadlineAt, now)
     if (!isRobotsAllowed(robots, current)) {

@@ -1,3 +1,4 @@
+import { normalizeRobotsOctets } from './learn-robots-octets'
 import {
   LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
   LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
@@ -744,6 +745,7 @@ export function canonicalizeDiscoveryUrl(rawUrl: string): string | null {
       return null
     }
     parsed.hash = ''
+    parsed.pathname = normalizeRobotsOctets(parsed.pathname)
     if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
       parsed.pathname = parsed.pathname.replace(/\/+$/u, '')
     }

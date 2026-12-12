@@ -510,13 +510,19 @@ describe('Learn V2 safe fetch', () => {
 })
 
 it('reports the actual robots-denied redirect target for Phase G suppression without changing the error', async () => {
+  const onSourceUrl = vi.fn()
   const onRobotsDenied = vi.fn()
   const transport = sequence(
+    response(404),
+    response(302, { location: '/intermediate' }),
     response(404),
     response(302, { location: 'https://publisher.example.com/restricted' }),
     response(200, { 'content-type': 'text/plain' }, Buffer.from('User-agent: *\nDisallow: /restricted')),
   )
-  await expect(safeFetchSource('https://example.com/article', { transport, onRobotsDenied })).rejects.toMatchObject({ code: 'robots_denied' })
+  await expect(safeFetchSource('https://example.com/article', { transport, onRobotsDenied, onSourceUrl })).rejects.toMatchObject({ code: 'robots_denied' })
   expect(onRobotsDenied).toHaveBeenCalledWith('https://publisher.example.com/restricted')
-  expect(transport).toHaveBeenCalledTimes(3)
+  expect(transport).toHaveBeenCalledTimes(5)
+  expect(onSourceUrl.mock.calls.flat()).toEqual([
+    'https://example.com/article', 'https://example.com/intermediate', 'https://publisher.example.com/restricted',
+  ])
 })
