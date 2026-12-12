@@ -1,6 +1,6 @@
 # Review brief template
 
-Use for Astra 6.3 (`codex` / `gpt-6.3-astra`) Stage A (parallel Lens A + Lens B, risk-rotated gate lenses, or single-lens delta) and fresh independent cross-family Stage B reviews against Gemini 4 Neon-authored changes. Replace the angle-bracket fields before dispatch. Describe product behaviour plainly, including the action, state or result the reviewer must verify.
+Use for Astra 6.3 (`codex` / `gpt-6.3-astra`) Stage A (parallel Lens A + Lens B, risk-rotated gate lenses, or single-lens delta) and fresh independent cross-family Stage B reviews against Gemini 4 Neon-authored changes. Effort precedence follows [review-gate](../../.agents/skills/review-gate/SKILL.md#routing-and-preparation): `"ultra"` for all code/runtime Round 1 full audits and high-risk security, authority, privacy, schema, `#642`, or `#817` gates; `"high"` or `"xhigh"` for lower-risk narrow delta re-checks and follow-up verification; pure documentation/policy-only PRs (zero runtime, schema, or config changes) may run Stage A and Stage B at `"high"` effort. Replace the angle-bracket fields before dispatch. Describe product behaviour plainly, including the action, state or result the reviewer must verify.
 
 ## Setup
 
@@ -30,7 +30,7 @@ Use for Astra 6.3 (`codex` / `gpt-6.3-astra`) Stage A (parallel Lens A + Lens B,
 
 ## Tuned high-impact review checks
 
-Split **Lens A** and **Lens B** across parallel reviewers (`a` + `b`) in Round 1 dual-lens Stage A (with Lens B carrying the mandatory Round 1b operational-wiring checks from [review-gate](../../.agents/skills/review-gate/SKILL.md#review-mechanics-for-all-work)). On later full rounds, pair a risk-rotated gate lens from [Stage A](../../.agents/skills/review-gate/SKILL.md#stage-a-astra-63-loop) with the latest fix delta. Run both lenses scoped to the diff in single-reviewer passes (Stage B, sequential Round 1, or narrow delta). Applicable to fresh independent Stage A and Stage B reviewers (`codex` / `gpt-6.3-astra`, or an approved non-Codex family when reviewing a Codex-authored fix).
+Split **Lens A** and **Lens B** across parallel reviewers (`a` + `b`) in Round 1 dual-lens Stage A (with Lens B carrying the mandatory Round 1b operational-wiring checks from [review-gate](../../.agents/skills/review-gate/SKILL.md#review-mechanics-for-all-work)). On later full rounds, pair a risk-rotated gate lens from [Stage A](../../.agents/skills/review-gate/SKILL.md#stage-a-astra-63-loop) with the latest fix delta. Run both lenses scoped to the diff in single-reviewer passes (Stage B, sequential Round 1, or narrow delta). Applicable to fresh independent Stage A and Stage B reviewers (`codex` / `gpt-6.3-astra`, paired with an approved non-Codex family whenever an owner-authorized Codex run authored or fixed code on the PR).
 
 ### Lens A — Adversarial runtime, state-machine & framework trap hunter
 

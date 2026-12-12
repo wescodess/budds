@@ -1,6 +1,6 @@
 # Neon dev guardrails (Astra 6.3 -> Neon Immunity System)
 
-Mandatory pre-flight checklist and closed-loop anti-regression ledger for every `gemini-4-neon` (`antigravity`) development and fix task. Its goal is to prevent recurring defect families caught by `gpt-6.2-astra` and `gpt-6.3-astra` from ever reaching review a second time.
+Mandatory pre-flight checklist and closed-loop anti-regression ledger for every `gemini-4-neon` (`antigravity`) development and fix task. Its goal is to prevent recurring defect families identified during prior reviews from ever reaching review a second time.
 
 ## Pre-flight & pre-push self-audit protocol
 
@@ -56,9 +56,9 @@ Mandatory pre-flight checklist and closed-loop anti-regression ledger for every 
 
 ### `G-08` Framework & schema traps (`#827`, `#825`, `#844`)
 
-- **Rule:** Watch Vue optional `boolean` props coercing `undefined -> false`, preserve additive-only schema indexes (`assertAdditiveSchema`), enforce `DOMException('AbortError')`, guard async UI/session controllers with monotonic generation tokens from commit 1 (checked before state writes, after `nextTick`, and in `finally`), and preserve focus across async state swaps.
-- **Failure signature:** Omitted optional boolean props flip semantics to `false`, schema changes drop/rename indexes, cancelled fetches throw wrong error shapes, stale async completions overwrite newer state, or async swaps drop keyboard focus.
-- **Required pre-push proof:** Targeted tests covering omitted optional boolean props, `assertAdditiveSchema`, `DOMException('AbortError')` cancellation, stale-epoch rejection via monotonic generation tokens, and focus retention across async swaps.
+- **Rule:** Watch Vue optional `boolean` props coercing `undefined -> false`, preserve additive-only schema indexes (`assertAdditiveSchema`), construct abort errors as `new DOMException('Aborted', 'AbortError')` (so `error.name === 'AbortError'`, never single-argument `DOMException('AbortError')` which produces `name === 'Error'` and misclassifies timeouts as unavailable), guard async UI/session controllers with monotonic generation tokens from commit 1 (checked before state writes, after `nextTick`, and in `finally`), and preserve focus across async state swaps.
+- **Failure signature:** Omitted optional boolean props flip semantics to `false`, schema changes drop/rename indexes, cancelled fetches throw wrong error shapes (e.g. `DOMException` with `name === 'Error'` misclassifying timeouts as unavailable), stale async completions overwrite newer state, or async swaps drop keyboard focus.
+- **Required pre-push proof:** Targeted tests covering omitted optional boolean props, `assertAdditiveSchema`, `new DOMException('Aborted', 'AbortError')` cancellation explicitly asserting `error.name === 'AbortError'`, stale-epoch rejection via monotonic generation tokens, and focus retention across async swaps.
 
 ## Pre-push guardrail self-audit template
 
@@ -76,5 +76,5 @@ Paste and complete in every PR description or round handoff before invoking Astr
 | G-05 | PASS / N/A | <1-hop grep targets & sibling/export/deletion/retirement/fixture check> |
 | G-06 | PASS / N/A | <server-confirmed UI state & failure-reason mapping test, or why N/A> |
 | G-07 | PASS / N/A | <built dist/_nuxt, precomputed.mjs, SSR prefetch & registrations check, or why N/A> |
-| G-08 | PASS / N/A | <Vue boolean prop, additive schema, AbortError, gen-token & focus proof, or why N/A> |
+| G-08 | PASS / N/A | <Vue boolean prop, additive schema, `new DOMException('Aborted', 'AbortError')` (`error.name === 'AbortError'`), gen-token & focus proof, or why N/A> |
 ```
