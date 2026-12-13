@@ -50,7 +50,6 @@ import { createVersionedTeachingTxGuard } from './lib/learnV2TeachingSlice5Guard
 import { getMasteryLadderStateForScope } from './lib/learnV2MasteryLadder'
 import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
-import { MEASUREMENT_HARNESS_VERSION, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
 
@@ -739,50 +738,15 @@ async function completeFormativeAndValidateCaseForOpen(
     const contractVersion = typeof objective.assessmentContract === 'object' && objective.assessmentContract !== null
       ? objective.assessmentContract.version
       : LEARN_V2_ASSESSMENT_V2_VERSION
-    const catalog = (await ctx.db.query('learnAssessmentCatalogs')
-      .withIndex('by_userId', q => q.eq('userId', OWNER.tokenIdentifier))
-      .unique())!
     const fp = await normalizedInstructionalCaseFingerprints(appBlock.content!, appBlock.content!)
-    const existingCase = await ctx.db.query('learnAssessmentCases')
+    const publishedCase = await ctx.db.query('learnAssessmentCases')
       .withIndex('by_userId_and_scenarioFingerprint', q =>
         q.eq('userId', OWNER.tokenIdentifier).eq('scenarioFingerprint', fp.scenarioFingerprint))
       .first()
-    const caseId = existingCase?._id ?? await ctx.db.insert('learnAssessmentCases', {
-      userId: OWNER.tokenIdentifier,
-      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-      createdAt: now,
-      caseKey: appBlock.caseAlias!,
-      ...fp,
-      identityPolicyVersion: 'learn-v2.case-identity.v1',
-      usageClass: 'unknown',
+    expect(publishedCase).toMatchObject({
+      usageClass: 'instructional',
     })
-    const valId = await ctx.db.insert('learnMeasurementValidations', {
-      userId: OWNER.tokenIdentifier,
-      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-      learningVoidId: args.learningVoidId,
-      blueprintRevisionId: args.blueprintRevisionId,
-      objectiveId: args.objectiveId,
-      blueprintRecordRevision: blueprint.recordRevision,
-      assessmentContractVersion: contractVersion,
-      assessmentContractDigest: contractDigest,
-      depth: objective.depth ?? 'working',
-      evidenceStatus: 'available',
-      createdAt: now,
-      subject: { kind: 'case', caseId },
-      subjectRevision: 1,
-      subjectDigest: fp.scenarioFingerprint,
-      check: 'same_case_novelty',
-      decision: 'pass',
-      reasonCode: 'instructional_holdout_checked',
-      validatorVersion: measurementItemAdapters.version,
-      validatorModel: null,
-      promptVersion: MEASUREMENT_HARNESS_VERSION,
-      harnessArtifactDigest: await measurementDigest({ policy: 'learn-v2.measurement-novelty.v1', corpus: 'live' }),
-      comparedCatalogRevision: catalog.catalogRevision,
-      corpusDigest: await measurementDigest([]),
-      coverageWatermark: catalog.historyCoverageWatermark,
-    })
-    await ctx.db.patch(caseId, { usageClass: 'instructional', identityValidationId: valId })
+    expect(publishedCase?.identityValidationId).toBeDefined()
 
     const nextRevision = session.revision + 1
     await ctx.db.patch(args.studySessionId, {

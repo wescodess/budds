@@ -69,7 +69,10 @@ import {
   resolvePhaseEMasteryLadderEpoch,
 } from './learnV2MasteryLadder'
 import {
+  MEASUREMENT_NOVELTY_VERSION,
+  MEASUREMENT_PUBLICATION_VERSION,
   MeasurementValidationError,
+  computeMeasurementCorpusDigest,
   measurementDigest,
   measurementItemAdapters,
   requireMeasurementCapability,
@@ -84,8 +87,6 @@ import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution
 import type { VersionedTeachingTxGuard } from './learnV2TeachingSlice4Guards'
 
 const DELAYED_CHECK_PROVIDER_TIMEOUT_MS = 90_000
-const DELAYED_CHECK_NOVELTY_POLICY_VERSION = 'learn-v2.measurement-novelty.v1'
-const DELAYED_CHECK_PUBLICATION_VERSION = 'learn-v2.phase-e-delayed-publication.v1'
 const DELAYED_CHECK_SCHEDULING_POLICY_VERSION = 'learn-v2.phase-e-delayed-schedule.v1'
 const DELAYED_CHECK_PROTOCOL_VERSION = 'learn-v2.phase-e-mastery-ladder.v1'
 const DELAYED_CHECK_ELIGIBILITY_POLICY_VERSION = 'learn-v2.phase-e-delayed-check.v1'
@@ -1328,7 +1329,7 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
   const existingCases = await ctx.db.query('learnAssessmentCases')
     .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', args.tokenIdentifier).eq('pilotSpaceId', undefined))
     .take(MAX_EXISTING_CASES_READ + 1)
-  if (existingCases.length > MAX_EXISTING_CASES_READ) {
+  if (existingCases.length + 1 > MAX_EXISTING_CASES_READ || !Number.isSafeInteger(catalog.catalogRevision + 1)) {
     return await args.failAndTerminalize('novel_item_unavailable', 'blocked')
   }
   const fingerprints = await normalizedInstructionalCaseFingerprints(
@@ -1368,13 +1369,6 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
       }
     }
   }
-  const corpusDigest = await measurementDigest(existingCases.map(row => ({
-    caseKey: row.caseKey,
-    scenarioFingerprint: row.scenarioFingerprint,
-    solutionFingerprint: row.solutionFingerprint,
-    usageClass: row.usageClass,
-  })))
-
   let measuredScope: Awaited<ReturnType<typeof sessionMeasurementScope>>
   try {
     measuredScope = await sessionMeasurementScope(ctx, args.tokenIdentifier, input.session)
@@ -1395,8 +1389,7 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
     return await args.failAndTerminalize('provider_unavailable', 'blocked')
   }
 
-  // Reserve unseen delayed assessment case with live catalog validation pin.
-  const nextCatalogRevision = await advancePublicationCatalog(ctx.db, catalog)
+  // Reserve unseen delayed assessment case with live catalog validation pin bound to the committed corpus.
   const caseKey = await privacyDigest(['phase-e-delayed-case.v1', input.session._id, fingerprints.scenarioFingerprint])
   const caseId = await ctx.db.insert('learnAssessmentCases', {
     userId: args.tokenIdentifier,
@@ -1405,8 +1398,25 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
     caseKey,
     scenarioFingerprint: fingerprints.scenarioFingerprint,
     solutionFingerprint: fingerprints.solutionFingerprint,
-    identityPolicyVersion: DELAYED_CHECK_NOVELTY_POLICY_VERSION,
+    identityPolicyVersion: MEASUREMENT_NOVELTY_VERSION,
     usageClass: 'unknown',
+  })
+  const nextCatalogRevision = await advancePublicationCatalog(ctx.db, catalog)
+  const committedCatalog = { ...catalog, catalogRevision: nextCatalogRevision }
+  const committedCorpusDigest = await computeMeasurementCorpusDigest(committedCatalog, [
+    ...existingCases,
+    {
+      _id: caseId,
+      scenarioFingerprint: fingerprints.scenarioFingerprint,
+      solutionFingerprint: fingerprints.solutionFingerprint,
+      identityPolicyVersion: MEASUREMENT_NOVELTY_VERSION,
+      usageClass: 'instructional',
+      reservedAt: undefined,
+    },
+  ])
+  const harnessArtifactDigest = await measurementDigest({
+    policy: MEASUREMENT_NOVELTY_VERSION,
+    corpus: committedCorpusDigest,
   })
   const identityValidationId = await ctx.db.insert('learnMeasurementValidations', {
     userId: args.tokenIdentifier,
@@ -1419,14 +1429,14 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
     subjectDigest: await measurementDigest(fingerprints),
     check: 'same_case_novelty',
     decision: 'pass',
-    reasonCode: 'phase_e_delayed_case_novel',
+    reasonCode: 'instructional_holdout_checked',
     validatorVersion: measurementItemAdapters.version,
     validatorModel: null,
-    promptVersion: DELAYED_CHECK_PUBLICATION_VERSION,
-    harnessArtifactDigest: await measurementDigest({ policy: DELAYED_CHECK_NOVELTY_POLICY_VERSION, corpus: corpusDigest }),
+    promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+    harnessArtifactDigest,
     comparedCatalogRevision: nextCatalogRevision,
-    corpusDigest,
-    coverageWatermark: catalog.historyCoverageWatermark,
+    corpusDigest: committedCorpusDigest,
+    coverageWatermark: committedCatalog.historyCoverageWatermark,
   })
   await ctx.db.patch(caseId, {
     usageClass: 'instructional',
