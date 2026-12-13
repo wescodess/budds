@@ -476,20 +476,21 @@ learnPhaseGEmptyKb
   updateFolderlessVoidIntent [shared guard]
 
 learnPhaseGSearch
+  backfillPhaseGSourceProvenance [shared guard]
   cancelUndispatchedReservation [specific authority]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations
-  commitDiscoveryDeliveryAuthority [specific authority]: acceptedSnapshotPins.sourceSnapshotId -> learnSourceSnapshots, folderlessDelivery.candidates.publicLocator -> identifier or key, idempotencyKey -> identifier or key, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
+  commitDiscoveryDeliveryAuthority [specific authority]: acceptedSnapshotPins.sourceSnapshotId -> learnSourceSnapshots, candidatePins.representationKey -> identifier or key, folderlessDelivery.candidates.publicLocator -> identifier or key, folderlessDelivery.candidates.representationKey -> identifier or key, idempotencyKey -> identifier or key, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   expireUndispatchedReservations [shared guard]
   expireUndispatchedReservationsCron [shared guard]
   getBudgetLedgerStatus [shared guard]: productMonthKey -> identifier or key
   getOwnerDiscoveryStatus [shared guard]
-  invalidateSharedPublicSourceRights [shared guard]
+  invalidateSharedPublicSourceRights [shared guard]: fetchLeaseId -> learnSourceFetchLeases, fetchLeaseToken -> identifier or key, publisherReservationId -> phaseGSearchReservations
   markPermitDispatched [specific authority]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations
   prepareDiscoveryContext [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, objectiveId -> learnObjectives, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   reconcileAmbiguousHold [specific authority]: billedProductMonthKey -> identifier or key, billingEvidenceId -> identifier or key, productMonthKey -> identifier or key, providerAccountKey -> identifier or key, providerRequestId -> identifier or key, providerWindowKey -> identifier or key, reconciliationIdempotencyKey -> identifier or key, reservationId -> phaseGSearchReservations
   reserveAndSealDispatchPermit [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, discoveryRunKey -> identifier or key, learningVoidId -> learningVoids, providerAccountKey -> identifier or key, providerWindowKey -> identifier or key, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives, voidScopeKey -> identifier or key
   setBudgetPeriodStatus [shared guard]: productMonthKey -> identifier or key
   settleReservation [specific authority]: permitToken -> identifier or key, providerRequestId -> identifier or key, reservationId -> phaseGSearchReservations, settlementIdempotencyKey -> identifier or key
-  storeVerifiedSharedPublicSource [shared guard]: publicLocator -> identifier or key
+  storeVerifiedSharedPublicSource [shared guard]: fetchLeaseId -> learnSourceFetchLeases, fetchLeaseToken -> identifier or key, publicLocator -> identifier or key, publisherReservationId -> phaseGSearchReservations
   upsertApprovedProviderProfile [shared guard]: providerAccountKey -> identifier or key, providerWindowKey -> identifier or key
   verifyDiscoveryDeliveryAuthority [specific authority]: acceptedSnapshotPins.sourceSnapshotId -> learnSourceSnapshots, blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
 
@@ -814,7 +815,7 @@ learnV2Retention
   purgeLegacySourceCopies [specific authority]: sourceSnapshotId -> learnSourceSnapshots, userId -> identifier or key
   purgeResponseCopies [specific authority]: submissionId -> learnResponses, userId -> identifier or key
   purgeScopedActivityCopies [specific authority]: source.id -> documents, source.id -> folders, threadId -> learningThreads, userId -> identifier or key
-  purgeSourceEvidence [specific authority]: sourceIdentityId -> learnSourceIdentities, userId -> identifier or key
+  purgeSourceEvidence [specific authority]: sourceIdentityId -> learnSourceIdentities, sourceSnapshotId -> learnSourceSnapshots, userId -> identifier or key
 
 learnV2Search
   acquireDispatchLease [shared guard]: executionToken -> identifier or key, reservationId -> searchReservations

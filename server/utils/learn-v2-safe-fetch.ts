@@ -6,6 +6,7 @@ import type { IncomingHttpHeaders, IncomingMessage } from 'node:http'
 import { promisify } from 'node:util'
 import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib'
 import { parseHTML } from 'linkedom/worker'
+import { normalizeRobotsOctets } from '../../shared/learn-robots-octets'
 
 export const LEARN_V2_FETCH_POLICY_VERSION = 'learn-v2.fetch.v2'
 export const LEARN_V2_RIGHTS_POLICY_VERSION = 'learn-v2.rights.v2'
@@ -33,6 +34,8 @@ export type SafeFetchReason =
   | 'http_status'
   | 'partial_content'
   | 'authentication_required'
+  | 'resource_gone'
+  | 'rights_prohibited'
   | 'unsupported_mime'
   | 'unsupported_charset'
   | 'unsupported_encoding'
@@ -47,13 +50,27 @@ export type SafeFetchReason =
 export class SafeFetchError extends Error {
   readonly code: SafeFetchReason
   readonly retryable: boolean
+  readonly observedUrls?: string[]
 
-  constructor(code: SafeFetchReason, retryable = false) {
+  constructor(code: SafeFetchReason, retryable = false, observedUrls?: string[]) {
     super(code)
     this.name = 'SafeFetchError'
     this.code = code
     this.retryable = code === 'deadline_exceeded' || retryable
+    if (observedUrls?.length) this.observedUrls = observedUrls
   }
+}
+
+export function safeFetchWithdrawalReason(code: SafeFetchReason): 'robots_denied' | 'rights_prohibited' | null {
+  if (code === 'robots_denied') return 'robots_denied'
+  if (code === 'authentication_required' || code === 'resource_gone' || code === 'rights_prohibited') {
+    return 'rights_prohibited'
+  }
+  return null
+}
+
+function hasNoArchiveHeader(headers: IncomingHttpHeaders) {
+  return /\bnoarchive\b/i.test(header(headers, 'x-robots-tag') ?? '')
 }
 
 export type ResolvedAddress = { address: string, family: 4 | 6 }
@@ -406,24 +423,6 @@ function validateContentSignature(body: Buffer, mediaType: string) {
 
 type RobotsRule = { allow: boolean, pattern: string, length: number }
 
-const UNRESERVED_OCTET = /^[A-Za-z0-9._~-]$/
-
-// RFC 9309 compares URI octets after decoding percent-encoded unreserved
-// characters. Reserved/non-ASCII octets stay escaped and hex is canonicalized
-// so equivalent paths cannot disagree only by escape spelling.
-function normalizeRobotsOctets(value: string) {
-  const encoded = [...value].map((character) => {
-    if (character.charCodeAt(0) <= 0x7f) return character
-    return [...Buffer.from(character, 'utf8')]
-      .map(octet => `%${octet.toString(16).padStart(2, '0').toUpperCase()}`)
-      .join('')
-  }).join('')
-  return encoded.replace(/%([0-9a-fA-F]{2})/g, (match, hex: string) => {
-    const character = String.fromCharCode(Number.parseInt(hex, 16))
-    return UNRESERVED_OCTET.test(character) ? character : `%${hex.toUpperCase()}`
-  })
-}
-
 function robotsPatternOctetLength(pattern: string) {
   const source = pattern.endsWith('$') ? pattern.slice(0, -1) : pattern
   let length = 0
@@ -703,16 +702,33 @@ async function requestBody(args: {
   maxWireBytes: number
   maxDecodedBytes: number
   acceptedMime?: Set<string>
+  observedUrls?: readonly string[]
+  phaseGWithdrawalClassification?: boolean
 }) {
   const response = await args.transport(args.url, args.deadlineAt)
   try {
     assertDeadline(args.deadlineAt, args.now)
+    const observed = args.observedUrls?.length ? [...args.observedUrls] : undefined
     const status = response.statusCode ?? 0
+    const retryableStatus = status === 408 || status === 425 || status === 429 || status >= 500
+    if (args.phaseGWithdrawalClassification) {
+      if (status === 401 || status === 403) {
+        throw new SafeFetchError('authentication_required', false, observed)
+      }
+      if (status === 410) {
+        throw new SafeFetchError('resource_gone', false, observed)
+      }
+      if (!retryableStatus && hasNoArchiveHeader(response.headers)) {
+        throw new SafeFetchError('rights_prohibited', false, observed)
+      }
+    }
     if (status === 206 || header(response.headers, 'content-range') !== undefined) throw new SafeFetchError('partial_content')
-    if (status === 401 || status === 403) throw new SafeFetchError('authentication_required')
+    if (status === 401 || status === 403) {
+      throw new SafeFetchError('authentication_required', false, observed)
+    }
     const declaredLength = Number(header(response.headers, 'content-length'))
     if (Number.isFinite(declaredLength) && declaredLength > args.maxWireBytes) throw new SafeFetchError('declared_size_overflow')
-    if (status !== 200) throw new SafeFetchError('http_status', status === 408 || status === 425 || status === 429 || status >= 500)
+    if (status !== 200) throw new SafeFetchError('http_status', retryableStatus)
     const { mediaType, charset } = mediaTypeAndCharset(header(response.headers, 'content-type'))
     if (args.acceptedMime && !args.acceptedMime.has(mediaType)) throw new SafeFetchError('unsupported_mime')
     const wire = await collectWireBody(response, args.maxWireBytes, args.deadlineAt, args.now)
@@ -762,6 +778,7 @@ function redirectStatus(status: number) {
 
 export type SafeFetchResult = {
   finalUrl: string
+  observedUrls?: string[]
   publicLocator: string
   title?: string
   license?: string
@@ -797,29 +814,45 @@ function truncateCodePoints(value: string, limit: number) {
 }
 
 export async function safeFetchSource(value: string, options: {
+  onSourceUrl?: (url: string) => void
+  onRobotsDenied?: (url: string) => void
   transport?: PinnedTransport
   deadlineMs?: number
   now?: () => number
   maxWireBytes?: number
   maxDecodedBytes?: number
+  phaseGWithdrawalClassification?: boolean
 } = {}): Promise<SafeFetchResult> {
   const now = options.now ?? Date.now
   const deadlineAt = now() + (options.deadlineMs ?? DEFAULT_DEADLINE_MS)
   const transport = options.transport ?? createPinnedHttpsTransport({ now })
   let current = parseAndValidateSourceUrl(value)
   const acceptedMime = new Set(['text/html', 'text/plain', 'application/pdf'])
+  const observedUrls: string[] = []
+  const recordObservedUrl = (url: URL) => {
+    const normalized = canonicalSourceUrl(url.toString())
+    if (!observedUrls.includes(normalized)) observedUrls.push(normalized)
+  }
 
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
     assertDeadline(deadlineAt, now)
+    recordObservedUrl(current)
+    options.onSourceUrl?.(current.href)
     const robots = await fetchRobots(current, transport, deadlineAt, now)
     assertDeadline(deadlineAt, now)
-    if (!isRobotsAllowed(robots, current)) throw new SafeFetchError('robots_denied')
+    if (!isRobotsAllowed(robots, current)) {
+      options.onRobotsDenied?.(current.href)
+      throw new SafeFetchError('robots_denied', false, [...observedUrls])
+    }
 
     const response = await transport(current, deadlineAt)
     try {
       assertDeadline(deadlineAt, now)
       const status = response.statusCode ?? 0
       if (redirectStatus(status)) {
+        if (options.phaseGWithdrawalClassification && hasNoArchiveHeader(response.headers)) {
+          throw new SafeFetchError('rights_prohibited', false, [...observedUrls])
+        }
         const location = header(response.headers, 'location')
         if (!location) throw new SafeFetchError('redirect_missing_location')
         if (redirects === MAX_REDIRECTS) throw new SafeFetchError('redirect_limit')
@@ -836,6 +869,8 @@ export async function safeFetchSource(value: string, options: {
         maxWireBytes: options.maxWireBytes ?? MAX_WIRE_BYTES,
         maxDecodedBytes: options.maxDecodedBytes ?? MAX_DECODED_BYTES,
         acceptedMime,
+        observedUrls,
+        phaseGWithdrawalClassification: options.phaseGWithdrawalClassification,
       })
       validateContentSignature(result.body, result.mediaType)
       assertDeadline(deadlineAt, now)
@@ -880,6 +915,7 @@ export async function safeFetchSource(value: string, options: {
       assertDeadline(deadlineAt, now)
       return {
         finalUrl: canonicalSourceUrl(current.toString()),
+        observedUrls: [...observedUrls],
         publicLocator: publicLocator(current.toString()),
         ...(verifiedTitle ? { title: verifiedTitle } : {}),
         ...(verifiedLicense ? { license: verifiedLicense.license, licenseUrl: verifiedLicense.licenseUrl } : {}),

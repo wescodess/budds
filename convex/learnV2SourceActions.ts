@@ -8,9 +8,11 @@ import {
   LEARN_V2_FETCH_POLICY_VERSION,
   SafeFetchError,
   safeFetchSource,
+  safeFetchWithdrawalReason,
   type SafeFetchResult,
 } from '../server/utils/learn-v2-safe-fetch'
 import { deterministicLearnV2Source } from '../server/utils/learn-v2-e2e-fixtures'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { admitActionHelp } from './lib/learnV2HelpActions'
 
 type FetchSourceArgs = {
@@ -22,7 +24,11 @@ type FetchSourceArgs = {
 export async function orchestrateSourceFetch(
   ctx: Pick<ActionCtx, 'auth' | 'runMutation'>,
   args: FetchSourceArgs,
-  fetcher: (url: string) => Promise<SafeFetchResult> = safeFetchSource,
+  fetcher: (url: string, options?: {
+    onSourceUrl?: (url: string) => void
+    onRobotsDenied?: (url: string) => void
+    phaseGWithdrawalClassification?: boolean
+  }) => Promise<SafeFetchResult> = safeFetchSource,
 ): Promise<Record<string, unknown>> {
     const identity = await ctx.auth.getUserIdentity()
     if (!identity) throw new Error('Learn V2 access denied')
@@ -39,38 +45,124 @@ export async function orchestrateSourceFetch(
     }
     const leaseId = admission.leaseId as never
     const leaseToken = String(admission.leaseToken)
+    const trackPublicAccess = HAS_PHASE_G_CAPABILITIES || typeof admission.observationVersion === 'number'
     let leaseSettled = false
+    const observedUrls = new Set<string>([String(admission.url)])
+    const observeUrl = (url: string) => { observedUrls.add(url) }
+    const persistObservedWithdrawal = async (reason: 'rights_prohibited' | 'rights_unknown' | 'robots_denied') => {
+      if (!trackPublicAccess && !HAS_PHASE_G_CAPABILITIES) return
+      const result = await ctx.runMutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+        urls: [...observedUrls],
+        tokenIdentifier: identity.tokenIdentifier,
+        fetchLeaseId: leaseId,
+        fetchLeaseToken: leaseToken,
+        reason,
+      }) as { kind?: string } | null
+      if (result?.kind !== 'invalidated') {
+        throw new Error('Failed to record canonical source rights withdrawal')
+      }
+    }
+    const persistObservedPermittedCorrection = async (fetched: SafeFetchResult) => {
+      if (!trackPublicAccess && !HAS_PHASE_G_CAPABILITIES) return
+      if (fetched.rights.status !== 'permitted'
+        || (fetched.rights.provenance !== 'link_license' && fetched.rights.provenance !== 'html_license')) {
+        return
+      }
+      await ctx.runMutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+        canonicalUrl: fetched.finalUrl,
+        submittedUrl: String(admission.url),
+        publicLocator: fetched.publicLocator,
+        title: '',
+        attribution: '',
+        ...(fetched.license ? { license: fetched.license } : {}),
+        ...(fetched.licenseUrl ? { licenseUrl: fetched.licenseUrl } : {}),
+        rightsProvenance: fetched.rights.provenance,
+        rightsPolicyVersion: fetched.rights.policyVersion,
+        contentHash: fetched.contentHash,
+        contentType: fetched.contentType,
+        verifiedExcerpt: '',
+        tokenIdentifier: identity.tokenIdentifier,
+        fetchLeaseId: leaseId,
+        fetchLeaseToken: leaseToken,
+        fetch: {
+          observationVersion: typeof admission.observationVersion === 'number' ? admission.observationVersion : 0,
+          urls: [...observedUrls],
+        },
+      })
+    }
     try {
       const beforeFetch = await authorizeHelp()
       if (beforeFetch.status === 'denied') return { ok: false, ...beforeFetch }
-      const fetched = await fetcher(String(admission.url))
-      const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
-        tokenIdentifier: identity.tokenIdentifier,
-        ...args,
-        leaseId,
-        leaseToken,
-        requestFingerprint: String(admission.requestFingerprint),
-        result: {
-          kind: 'success',
-          finalUrl: fetched.finalUrl,
-          publicLocator: fetched.publicLocator,
-          contentHash: fetched.contentHash,
-          contentType: fetched.contentType,
-          wireBytes: fetched.wireBytes,
-          decodedBytes: fetched.decodedBytes,
-          excerpt: fetched.excerpt,
-          trustClassification: fetched.trustClassification,
-          rightsStatus: fetched.rights.status,
-          rightsProvenance: fetched.rights.provenance,
-          rightsPolicyVersion: fetched.rights.policyVersion,
-          fetchPolicyVersion: fetched.fetchPolicyVersion,
-        },
+      const fetched = await fetcher(String(admission.url), {
+        onSourceUrl: observeUrl,
+        onRobotsDenied: observeUrl,
+        ...(trackPublicAccess ? { phaseGWithdrawalClassification: true } : {}),
       })
-      leaseSettled = true
-      return committed
+      for (const url of fetched.observedUrls ?? []) observeUrl(url)
+      observeUrl(fetched.finalUrl)
+      // Persist definitive publisher withdrawals BEFORE commitFetchResult so a
+      // concurrent candidate revision/status refusal can never roll back the tombstone.
+      if (fetched.rights.status === 'prohibited' || fetched.rights.status === 'unknown') {
+        await persistObservedWithdrawal(
+          fetched.rights.status === 'prohibited' ? 'rights_prohibited' : 'rights_unknown',
+        )
+      }
+      try {
+        const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
+          tokenIdentifier: identity.tokenIdentifier,
+          ...args,
+          leaseId,
+          leaseToken,
+          requestFingerprint: String(admission.requestFingerprint),
+          result: {
+            kind: 'success',
+            finalUrl: fetched.finalUrl,
+            observedUrls: [...observedUrls],
+            publicLocator: fetched.publicLocator,
+            ...(fetched.license ? { license: fetched.license } : {}),
+            ...(fetched.licenseUrl ? { licenseUrl: fetched.licenseUrl } : {}),
+            contentHash: fetched.contentHash,
+            contentType: fetched.contentType,
+            wireBytes: fetched.wireBytes,
+            decodedBytes: fetched.decodedBytes,
+            excerpt: fetched.excerpt,
+            trustClassification: fetched.trustClassification,
+            rightsStatus: fetched.rights.status,
+            rightsProvenance: fetched.rights.provenance,
+            rightsPolicyVersion: fetched.rights.policyVersion,
+            fetchPolicyVersion: fetched.fetchPolicyVersion,
+          },
+        })
+        leaseSettled = true
+        return committed
+      }
+      catch (commitError) {
+        // Persist authenticated permitted publisher corrections even when a
+        // concurrent candidate removal, revision conflict, or mid-fetch owner
+        // entitlement withdrawal refuses commitFetchResult (whose throw rolls
+        // back its transaction while leaving the server-issued lease intact).
+        const commitMessage = commitError instanceof Error ? commitError.message : ''
+        if (fetched.rights.status === 'permitted'
+          && commitMessage !== 'Source evidence unavailable'
+          && commitMessage !== 'Fetch lease unavailable'
+          && commitMessage !== 'Fetch lease expired') {
+          try {
+            await persistObservedPermittedCorrection(fetched)
+          }
+          catch {
+            // Never mask the authoritative candidate refusal error.
+          }
+        }
+        throw commitError
+      }
     }
     catch (error) {
       if (error instanceof SafeFetchError && !error.retryable) {
+        for (const url of error.observedUrls ?? []) observeUrl(url)
+        const withdrawalReason = trackPublicAccess ? safeFetchWithdrawalReason(error.code) : null
+        if (withdrawalReason) {
+          await persistObservedWithdrawal(withdrawalReason)
+        }
         const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
           tokenIdentifier: identity.tokenIdentifier,
           ...args,
@@ -80,6 +172,7 @@ export async function orchestrateSourceFetch(
           result: {
             kind: 'failure',
             reason: error.code,
+            observedUrls: [...observedUrls],
             fetchPolicyVersion: LEARN_V2_FETCH_POLICY_VERSION,
           },
         })
@@ -114,7 +207,7 @@ export const fetchSource = action({
     expectedRevision: v.number(),
     idempotencyKey: v.string(),
   },
-  handler: (ctx, args) => orchestrateSourceFetch(ctx, args, async (url) => deterministicLearnV2Source(url) ?? await safeFetchSource(url)),
+  handler: (ctx, args) => orchestrateSourceFetch(ctx, args, async (url, options) => deterministicLearnV2Source(url) ?? await safeFetchSource(url, options)),
 })
 
 /** Public, bounded URL-admission continuation. A URL is never reviewable
@@ -127,7 +220,7 @@ export const fetchAndPrepareSourceForReview = action({
     idempotencyKey: v.string(),
   },
   handler: async (ctx, args): Promise<Record<string, unknown>> => {
-    const fetched = await orchestrateSourceFetch(ctx, args, async (url) => deterministicLearnV2Source(url) ?? await safeFetchSource(url))
+    const fetched = await orchestrateSourceFetch(ctx, args, async (url, options) => deterministicLearnV2Source(url) ?? await safeFetchSource(url, options))
     if (fetched.ok === false || fetched.status !== 'fetched') return fetched
     const identity = await ctx.auth.getUserIdentity()
     if (!identity) throw new Error('Learn V2 access denied')

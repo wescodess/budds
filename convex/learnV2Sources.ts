@@ -1,3 +1,17 @@
+import {
+  commitVerifiedPublicAccess,
+  deriveOriginPrefixes,
+  ensurePhaseGProvenanceBackfilled,
+  hasPublicEvidence,
+  hasStoredPublicSourceProvenance,
+  isPhaseGSnapshotWithdrawn,
+  latestObservation,
+  loadPendingRightsSweeps,
+  type RightsSweep,
+  withdrawObservedPublicAccess,
+} from './lib/learnPhaseGSourceAuthority'
+import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { getLiveFolder } from './lib/folderAncestry'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
@@ -150,6 +164,8 @@ const safeFetchFailureReason = v.union(
   v.literal('http_status'),
   v.literal('partial_content'),
   v.literal('authentication_required'),
+  v.literal('resource_gone'),
+  v.literal('rights_prohibited'),
   v.literal('unsupported_mime'),
   v.literal('unsupported_charset'),
   v.literal('unsupported_encoding'),
@@ -231,8 +247,8 @@ const sourceSummary = v.object({
   createdAt: v.number(), updatedAt: v.number(),
 })
 
-function sourceView(source: Doc<'learnSourceSnapshots'>, teachingAllowed = true) {
-  teachingAllowed ||= !LEARN_MEASUREMENT_CAPABILITIES.responses
+function sourceView(source: Doc<'learnSourceSnapshots'>, teachingAllowed = true, evidenceAllowed = true) {
+  teachingAllowed = evidenceAllowed && (teachingAllowed || !LEARN_MEASUREMENT_CAPABILITIES.responses)
   return {
     _id: source._id,
     sourceIdentityId: source.sourceIdentityId,
@@ -244,7 +260,10 @@ function sourceView(source: Doc<'learnSourceSnapshots'>, teachingAllowed = true)
     effectiveStatus: effectiveStatus(source),
     contentHash: teachingAllowed ? source.contentHash : undefined,
     contentType: source.contentType,
-    publicLocator: !LEARN_MEASUREMENT_CAPABILITIES.responses || teachingAllowed && source.evidencePurgedAt === undefined && effectiveStatus(source) !== 'unavailable' ? sanitizePublicSourceLocator(source.publicLocator) : undefined,
+    publicLocator: (evidenceAllowed && !LEARN_MEASUREMENT_CAPABILITIES.responses)
+      || (teachingAllowed && source.evidencePurgedAt === undefined && effectiveStatus(source) !== 'unavailable')
+      ? sanitizePublicSourceLocator(source.publicLocator)
+      : undefined,
     rightsStatus: source.rightsStatus,
     rightsProvenance: source.rightsProvenance,
     rightsPolicyVersion: source.rightsPolicyVersion,
@@ -457,13 +476,28 @@ export const registerCandidate = mutation({
   },
 })
 
+async function sourcePublicAccessAllowed(
+  ctx: QueryCtx | MutationCtx,
+  source: Doc<'learnSourceSnapshots'>,
+  identity?: Doc<'learnSourceIdentities'> | null,
+) {
+  if (source.status === 'candidate') return true
+  if (identity?.origin === 'folder_document') return !source.publicAccess
+  if (!HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(source)) return true
+  if (source.rightsStatus === 'prohibited') return false
+  if (!hasPublicEvidence(source, identity)) return true
+  return !(await isPhaseGSnapshotWithdrawn(ctx, source, identity))
+}
+
 export const getSource = query({
   args: { sourceSnapshotId: v.id('learnSourceSnapshots') },
   returns: sourceSummary,
   handler: async (ctx, args) => {
     const userId = await requireLearnV2QueryAccess(ctx)
     const source = await requireOwnedSource(ctx, userId, args.sourceSnapshotId)
-    return sourceView(source, await canReadAssessmentTeaching(ctx, source.learningVoidId) && await canReadSourceEvidence(ctx, source))
+    const teachingAllowed = await canReadAssessmentTeaching(ctx, source.learningVoidId)
+    const publicAllowed = await sourcePublicAccessAllowed(ctx, source)
+    return sourceView(source, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, source), publicAllowed)
   },
 })
 
@@ -517,7 +551,10 @@ export const listSources = query({
       })
       const nextSegment = result.isDone ? nextSourceSegment(requestedStatus, state.segment) : null
       return {
-        page: await Promise.all(result.page.map(async row => sourceView(row, teachingAllowed && await canReadSourceEvidence(ctx, row)))),
+        page: await Promise.all(result.page.map(async (row) => {
+          const publicAllowed = await sourcePublicAccessAllowed(ctx, row)
+          return sourceView(row, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, row), publicAllowed)
+        })),
         isDone: result.isDone && nextSegment === null,
         continueCursor: result.isDone
           ? nextSegment === null ? '' : await encodeSourceCursor(userId, args.learningVoidId, requestedStatus, nextSegment, null, state.startedAt)
@@ -527,7 +564,14 @@ export const listSources = query({
     const result = await ctx.db.query('learnSourceSnapshots')
       .withIndex('by_userId_and_learningVoidId_and_status', q => q.eq('userId', userId).eq('learningVoidId', args.learningVoidId))
       .paginate(paginationOpts)
-    return { page: await Promise.all(result.page.map(async row => sourceView(row, teachingAllowed && await canReadSourceEvidence(ctx, row)))), isDone: result.isDone, continueCursor: result.continueCursor }
+    return {
+      page: await Promise.all(result.page.map(async (row) => {
+        const publicAllowed = await sourcePublicAccessAllowed(ctx, row)
+        return sourceView(row, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, row), publicAllowed)
+      })),
+      isDone: result.isDone,
+      continueCursor: result.continueCursor,
+    }
   },
 })
 
@@ -589,16 +633,18 @@ const listSourceReviewRead = defineTeachingRead({
     const page = []
     for (const { source, identity, reviewedObjectives } of metadata) {
       const title = await readSourceReviewTitle(ctx, userId, source, identity, teachingAllowed)
-      const available = !LEARN_MEASUREMENT_CAPABILITIES.responses ? await sourceBodyAvailable(ctx, userId, source._id, { allowUnaccepted: true }) : await privacyRead(ctx, userId, ['source-review-available', source._id], false,
+      const baseAvailable = !LEARN_MEASUREMENT_CAPABILITIES.responses ? await sourceBodyAvailable(ctx, userId, source._id, { allowUnaccepted: true }) : await privacyRead(ctx, userId, ['source-review-available', source._id], false,
         async scoped => teachingAllowed && await sourceBodyAvailable(scoped, userId, source._id, { allowUnaccepted: true }))
+      const phaseGAccessAllowed = await sourcePublicAccessAllowed(ctx, source, identity)
+      const available = baseAvailable && phaseGAccessAllowed
       const excerpt = available ? await retainedSourceExcerpt(ctx, userId, source._id, { allowUnaccepted: true }) : null
-      const hasContent = source.rightsStatus === 'permitted' && excerpt?.rightsStatus === 'permitted'
+      const hasContent = available && source.rightsStatus === 'permitted' && excerpt?.rightsStatus === 'permitted'
         && excerpt.evidencePurgedAt === undefined && Boolean(excerpt.excerpt?.trim())
-      const hasLocator = (!LEARN_MEASUREMENT_CAPABILITIES.responses || available) && Boolean(sanitizePublicSourceLocator(source.publicLocator)
+      const hasLocator = phaseGAccessAllowed && (!LEARN_MEASUREMENT_CAPABILITIES.responses || available) && Boolean(sanitizePublicSourceLocator(source.publicLocator)
         ?? sanitizePublicSourceLocator(identity.publicLocator)
         ?? sanitizePublicSourceLocator(excerpt?.locator))
       page.push({
-        ...sourceView(source, available),
+        ...sourceView(source, available, phaseGAccessAllowed),
         identity: {
           origin: identity.origin,
           title: reviewTitle(title ?? undefined),
@@ -690,8 +736,17 @@ export const replayOrAcquireFetch = internalMutation({
     const recent = await ctx.db.query('learnSourceFetchRateEvents')
       .withIndex('by_userId_and_expiresAt', q => q.eq('userId', userId).gt('expiresAt', now)).take(LEARN_V2_FETCH_ADMISSION_POLICY.ownerRateLimit)
     if (recent.length >= LEARN_V2_FETCH_ADMISSION_POLICY.ownerRateLimit) return { kind: 'retryable_denial' as const, reason: 'rate_limited' as const }
+    let observationVersion: number | undefined
+    if (HAS_PHASE_G_CAPABILITIES) {
+      const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+      if (!backfillReady.ok) {
+        return { kind: 'retryable_denial' as const, reason: backfillReady.reason }
+      }
+      observationVersion = await latestObservation(ctx)
+    }
     const leaseToken = crypto.randomUUID()
     const leaseId = await ctx.db.insert('learnSourceFetchLeases', {
+      ...(observationVersion !== undefined ? { observationVersion } : {}),
       userId,
       learningVoidId: source.learningVoidId,
       sourceSnapshotId: source._id,
@@ -714,6 +769,7 @@ export const replayOrAcquireFetch = internalMutation({
       leaseToken,
       url: identity.canonicalUrl,
       requestFingerprint,
+      ...(observationVersion !== undefined ? { observationVersion } : {}),
     }
   },
 })
@@ -722,7 +778,10 @@ const fetchResult = v.union(
   v.object({
     kind: v.literal('success'),
     finalUrl: v.string(),
+    observedUrls: v.optional(v.array(v.string())),
     publicLocator: v.string(),
+    license: v.optional(v.string()),
+    licenseUrl: v.optional(v.string()),
     contentHash: v.string(),
     contentType: v.union(v.literal('text/html'), v.literal('text/plain'), v.literal('application/pdf')),
     wireBytes: v.number(),
@@ -737,6 +796,7 @@ const fetchResult = v.union(
   v.object({
     kind: v.literal('failure'),
     reason: safeFetchFailureReason,
+    observedUrls: v.optional(v.array(v.string())),
     fetchPolicyVersion,
   }),
 )
@@ -775,6 +835,26 @@ export const commitFetchResult = internalMutation({
     const identity = await ctx.db.get(source.sourceIdentityId)
     if (!identity || identity.userId !== userId || identity.tombstonedAt || !identity.canonicalUrl) throw new Error('Source identity unavailable')
     const now = Date.now()
+    const applySweeps = async (sweeps: readonly RightsSweep[], observedUrls?: readonly string[]) => {
+      const pending = await loadPendingRightsSweeps(ctx, sweeps)
+      if (!pending.size) return
+      const originPrefixes = observedUrls?.length ? deriveOriginPrefixes(observedUrls) : undefined
+      const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, {
+        observedUrls,
+        ...(originPrefixes?.length ? { originPrefixes } : {}),
+      })
+      const sweepRefs = [...pending.values()].map(({ id, revision }) => ({ id, revision }))
+      for (const { id } of pending.values()) {
+        await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
+      }
+      if (drained.hasMore) {
+        await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+          sweeps: sweepRefs,
+          ...(originPrefixes?.length ? { originPrefixes } : {}),
+          ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
+        })
+      }
+    }
     let response: Record<string, unknown>
     if (args.result.kind === 'success') {
       requireSourceTransition(source.status, 'fetched')
@@ -795,6 +875,57 @@ export const commitFetchResult = internalMutation({
       }
       const nextRevision = incrementRecordRevision(source.recordRevision)
       const retainPrivateLocator = args.result.rightsStatus === 'permitted'
+      const trackPhaseG = HAS_PHASE_G_CAPABILITIES || lease.observationVersion !== undefined
+      let publicAccess:
+        | {
+            submitted: { key: string, revision: number, pathOnly?: true }
+            fetched: { key: string, revision: number, pathOnly?: true }
+            hops: Array<{ key: string, revision: number, pathOnly?: true }>
+            rightsMetadataHash: string
+          }
+        | undefined
+      let primaryRightsKey: string | undefined
+      let primaryRightsRevision: number | undefined
+      if (trackPhaseG) {
+        if (retainPrivateLocator) {
+          const committedAccess = await commitVerifiedPublicAccess(ctx, {
+            submitted: identity.canonicalUrl,
+            fetched: finalUrl,
+            observedUrls: args.result.observedUrls,
+            hash: args.result.contentHash,
+            observation: lease.observationVersion,
+            rightsProvenance: args.result.rightsProvenance as 'link_license' | 'html_license',
+            license: args.result.license,
+            licenseUrl: args.result.licenseUrl,
+            rightsPolicyVersion: args.result.rightsPolicyVersion,
+            now,
+            mode: 'admit',
+            allowRegrantFromDenied: false,
+            failOnDenied: true,
+          })
+          if (committedAccess.kind !== 'ok') throw new Error('Source evidence unavailable')
+          publicAccess = committedAccess.publicAccess
+          primaryRightsKey = committedAccess.primaryRightsKey
+          primaryRightsRevision = committedAccess.primaryRightsRevision
+          if (committedAccess.corrections.length) {
+            await applySweeps(committedAccess.corrections, [identity.canonicalUrl, finalUrl, ...(args.result.observedUrls ?? [])])
+          }
+        }
+        else {
+          // Persist a non-sensitive Phase G denial provenance marker so rollback
+          // getSource/listSources/listSourceReview/acceptSource remain fail-closed.
+          primaryRightsKey = 'denied'
+          if (lease.withdrawalRecordedAt === undefined) {
+            const withdrawalUrls = [identity.canonicalUrl, finalUrl, ...(args.result.observedUrls ?? [])]
+            const { sweeps } = await withdrawObservedPublicAccess(ctx, {
+              urls: withdrawalUrls,
+              reason: args.result.rightsStatus === 'prohibited' ? 'noarchive' : 'rights_unknown',
+              now,
+            })
+            if (sweeps.length) await applySweeps(sweeps, withdrawalUrls)
+          }
+        }
+      }
       await ctx.db.patch(source._id, {
         status: 'fetched',
         effectiveStatus: 'fetched',
@@ -803,6 +934,16 @@ export const commitFetchResult = internalMutation({
         sourceRevision: `sha256:${args.result.contentHash}`,
         publicLocator: finalPublicLocator,
         privateLocator: retainPrivateLocator ? finalUrl : undefined,
+        ...(publicAccess
+          ? {
+              publicAccess,
+              publicRightsKey: primaryRightsKey,
+              publicRightsRevision: primaryRightsRevision,
+              ...(publicAccess.hops.length > 1 ? { hasRedirectHops: true as const } : {}),
+            }
+          : primaryRightsKey !== undefined
+            ? { publicRightsKey: primaryRightsKey }
+            : {}),
         contentType: args.result.contentType,
         wireBytes: args.result.wireBytes,
         decodedBytes: args.result.decodedBytes,
@@ -822,6 +963,7 @@ export const commitFetchResult = internalMutation({
         excerpt: args.result.rightsStatus === 'permitted' ? args.result.excerpt : undefined,
         rightsStatus: args.result.rightsStatus,
         trustClassification: 'untrusted_source_data',
+        ...(publicAccess ? { publicRightsTracked: true as const } : {}),
       })
       if (!retainPrivateLocator) {
         await ctx.db.patch(identity._id, {
@@ -836,6 +978,21 @@ export const commitFetchResult = internalMutation({
     }
     else {
       requireSourceTransition(source.status, 'unavailable')
+      const trackPhaseGFailure = (
+        args.result.reason === 'robots_denied'
+        || args.result.reason === 'authentication_required'
+        || args.result.reason === 'resource_gone'
+        || args.result.reason === 'rights_prohibited'
+      ) && (HAS_PHASE_G_CAPABILITIES || lease.observationVersion !== undefined)
+      if (trackPhaseGFailure && lease.withdrawalRecordedAt === undefined) {
+        const failureUrls = [identity.canonicalUrl, ...(args.result.observedUrls ?? [])]
+        const { sweeps } = await withdrawObservedPublicAccess(ctx, {
+          urls: failureUrls,
+          reason: args.result.reason === 'robots_denied' ? 'robots_denied' : 'noarchive',
+          now,
+        })
+        if (sweeps.length) await applySweeps(sweeps, failureUrls)
+      }
       const nextRevision = incrementRecordRevision(source.recordRevision)
       await ctx.db.patch(source._id, {
         status: 'unavailable',
@@ -843,6 +1000,7 @@ export const commitFetchResult = internalMutation({
         recordRevision: nextRevision,
         unavailableReason: args.result.reason.slice(0, 96),
         privateLocator: undefined,
+        ...(trackPhaseGFailure ? { publicRightsKey: 'denied' } : {}),
         fetchPolicyVersion: args.result.fetchPolicyVersion,
         updatedAt: now,
       })
@@ -1100,7 +1258,8 @@ async function terminalCommand(ctx: MutationCtx, args: {
   let acceptedSourceSetChanged = false
   if (args.command === 'accept_source') {
     requireSourceTransition(source.status, 'user_accepted')
-    if (effectiveStatus(source) !== 'evaluated' || source.conflictStatus !== 'clear' || source.rightsStatus === 'prohibited') throw new Error('Source cannot be accepted')
+    if (effectiveStatus(source) !== 'evaluated' || source.conflictStatus !== 'clear' || source.rightsStatus === 'prohibited'
+      || !(await sourcePublicAccessAllowed(ctx, source))) throw new Error('Source cannot be accepted')
     if (!source.blueprintRevisionId) throw new Error('Blueprint revision not found')
     const currentAccepted = await ctx.db.query('learnSourceSnapshots')
       .withIndex('by_userId_and_blueprintRevisionId_and_effectiveStatus', q => q
@@ -1128,6 +1287,8 @@ async function terminalCommand(ctx: MutationCtx, args: {
       rejectedAt: now,
       publicLocator: sanitizePublicSourceLocator(source.publicLocator),
       privateLocator: undefined,
+      ...(source.publicRightsKey !== undefined ? { publicRightsKey: 'purged' } : {}),
+      ...(source.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
       recordRevision,
       updatedAt: now,
     })

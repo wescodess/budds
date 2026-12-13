@@ -8,6 +8,7 @@ import {
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
+import { canDeliverSource, isRightsGrantWithdrawn, sourceContentKey, sourceRepresentationRightsKey, sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import {
   HAS_PHASE_G_CAPABILITIES,
@@ -18,12 +19,14 @@ import {
 import {
   assertPromotableToT0,
   canonicalizeDiscoveryUrl,
+  deriveCanonicalRightsUrl,
   T2_REQUIRED_LABEL,
 } from '../shared/learn-phase-g-discovery'
 import {
   assertOrdinaryOwnerScope,
   computeOpaquePublicSourceId,
   hasOpenAssessmentTest,
+  isFolderlessSourceWithdrawn,
 } from './learnPhaseGSearch'
 
 const MAX_TITLE_CHARS = 200
@@ -138,11 +141,11 @@ export function projectFolderlessVoidForOwnerExport(
 
 export async function projectFolderlessSourceForOwnerExport(
   row: Doc<'phaseGFolderlessSources'>,
-  options: { openAssessmentActive?: boolean } = {},
+  options: { openAssessmentActive?: boolean, canonicallyWithdrawn?: boolean } = {},
 ) {
   const openAssessmentActive = options.openAssessmentActive === true
   const publicSourceId = await resolvePublicSourceId(row)
-  const withdrawn = row.rightsStatus === 'prohibited'
+  const withdrawn = row.rightsStatus !== 'permitted' || options.canonicallyWithdrawn === true
   const hasExcerpt = row.verifiedExcerpt !== undefined && row.verifiedExcerpt !== null
   return {
     _id: row._id,
@@ -153,12 +156,12 @@ export async function projectFolderlessSourceForOwnerExport(
     originalTier: row.originalTier,
     title: row.title,
     displayHost: row.displayHost,
-    publicLocator: row.publicLocator,
+    publicLocator: deriveCanonicalRightsUrl(row.publicLocator) ?? row.publicLocator,
     attribution: row.attribution,
     ...(row.publisher ? { publisher: row.publisher } : {}),
     ...(row.license ? { license: row.license } : {}),
     ...(row.licenseUrl ? { licenseUrl: row.licenseUrl } : {}),
-    rightsStatus: row.rightsStatus,
+    rightsStatus: withdrawn ? ('prohibited' as const) : row.rightsStatus,
     ...(row.rightsProvenance ? { rightsProvenance: row.rightsProvenance } : {}),
     verifiedContentType: row.verifiedContentType,
     ...(withdrawn || openAssessmentActive || !hasExcerpt
@@ -180,10 +183,14 @@ export async function projectFolderlessSourceForOwnerExport(
 async function projectFolderlessWorkspace(
   voidRow: Doc<'phaseGFolderlessVoids'>,
   sources: Doc<'phaseGFolderlessSources'>[],
-  options: { openAssessmentActive?: boolean } = {},
+  options: {
+    openAssessmentActive?: boolean
+    withdrawnIds: ReadonlySet<Id<'phaseGFolderlessSources'>>
+  },
 ) {
   const openAssessmentActive = options.openAssessmentActive === true
   const currentIntentRevision = voidRow.intentRevision ?? 1
+  const isSourceWithdrawn = (source: Doc<'phaseGFolderlessSources'>) => options.withdrawnIds.has(source._id)
   // A13: Only project sources bound to the current intentRevision (or already-accepted T0).
   const activeSources = sources.filter(source =>
     source.intentRevision === undefined
@@ -191,15 +198,17 @@ async function projectFolderlessWorkspace(
     || source.tier === 'T0')
 
   const sortedSources = [...activeSources].sort((a, b) => {
-    if (a.tier !== b.tier) return a.tier === 'T0' ? -1 : 1
+    const tierA = isSourceWithdrawn(a) ? 'T1' : a.tier
+    const tierB = isSourceWithdrawn(b) ? 'T1' : b.tier
+    if (tierA !== tierB) return tierA === 'T0' ? -1 : 1
     return a.createdAt - b.createdAt
   })
 
-  // A5: Prohibited/withdrawn sources NEVER count as authoritative T0 or entailment-verified.
-  const validT0Sources = sortedSources.filter(source => source.tier === 'T0' && source.rightsStatus !== 'prohibited')
+  // A5 & #845: Prohibited or canonically withdrawn sources NEVER count as authoritative T0 or entailment-verified.
+  const validT0Sources = sortedSources.filter(source => source.tier === 'T0' && !isSourceWithdrawn(source))
   const authoritativeT0SourceIds = validT0Sources.map(source => source._id)
   const authoritativeT0PublicSourceIds = await Promise.all(validT0Sources.map(resolvePublicSourceId))
-  const candidateT1Count = sortedSources.filter(source => source.tier === 'T1' && source.rightsStatus !== 'prohibited').length
+  const candidateT1Count = sortedSources.filter(source => source.tier === 'T1' && !isSourceWithdrawn(source)).length
   const hasEntailmentVerifiedT0Block = validT0Sources.some(
     source => source.hasEntailmentVerifiedT0Block === true,
   )
@@ -210,7 +219,7 @@ async function projectFolderlessWorkspace(
   const projectedSources = await Promise.all(
     sortedSources.map(async (source) => {
       const publicSourceId = await resolvePublicSourceId(source)
-      const withdrawn = source.rightsStatus === 'prohibited'
+      const withdrawn = isSourceWithdrawn(source)
       const redactExcerpt = withdrawn || openAssessmentActive
       return {
         id: source._id,
@@ -221,15 +230,15 @@ async function projectFolderlessWorkspace(
         canUndo: !withdrawn && source.tier === 'T0' && source.originalTier === 'T1',
         title: source.title,
         displayHost: source.displayHost,
-        publicLocator: source.publicLocator,
+        publicLocator: deriveCanonicalRightsUrl(source.publicLocator) ?? source.publicLocator,
         attribution: source.attribution,
         ...(source.publisher ? { publisher: source.publisher } : {}),
         ...(source.license ? { license: source.license } : {}),
         ...(source.licenseUrl ? { licenseUrl: source.licenseUrl } : {}),
-        rightsStatus: source.rightsStatus,
+        rightsStatus: withdrawn ? ('prohibited' as const) : source.rightsStatus,
         ...(source.rightsProvenance ? { rightsProvenance: source.rightsProvenance } : {}),
         verifiedContentType: source.verifiedContentType,
-        // A4 & A5: Omit/redact excerpt during an open assessment OR after rights withdrawal.
+        // A4, A5 & #845: Omit/redact excerpt during an open assessment OR after canonical rights withdrawal.
         verifiedExcerpt: redactExcerpt ? '' : source.verifiedExcerpt,
         ...(withdrawn ? { rightsWithdrawn: true as const } : {}),
         ...(openAssessmentActive ? { excerptRedactedForAssessment: true as const } : {}),
@@ -287,10 +296,18 @@ async function loadWorkspace(
       .eq('userId', tokenIdentifier)
       .eq('folderlessVoidId', voidRow._id))
     .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
+
+  const withdrawnIds = new Set<Id<'phaseGFolderlessSources'>>()
+  for (const source of sources) {
+    if (await isFolderlessSourceWithdrawn(ctx, source)) withdrawnIds.add(source._id)
+  }
   const openAssessmentActive = options.openAssessmentActive
     ?? ((sources.length > 0 || Boolean(voidRow.exploratoryReflection))
       && await hasOpenAssessmentTest(ctx, tokenIdentifier, Date.now()))
-  return await projectFolderlessWorkspace(voidRow, sources, { openAssessmentActive })
+  return await projectFolderlessWorkspace(voidRow, sources, {
+    openAssessmentActive,
+    withdrawnIds,
+  })
 }
 
 async function resolveOwnedFolderlessSource(
@@ -664,8 +681,8 @@ export const promoteDiscoveredSourceToT0 = mutation({
     if (sourceRow.revision !== args.expectedSourceRevision) {
       throw new Error('Discovered source revision conflict')
     }
-    // A5: Prohibited/withdrawn sources can never be promoted to T0.
-    if (sourceRow.rightsStatus === 'prohibited') {
+    // A5 & #845: Prohibited or canonically withdrawn sources can never be promoted to T0.
+    if (await isFolderlessSourceWithdrawn(ctx, sourceRow)) {
       throw new Error('Source rights are prohibited and cannot be promoted to T0')
     }
 
@@ -874,6 +891,8 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
     candidates: v.array(v.object({
       sourceKey: v.optional(v.string()),
       canonicalUrl: v.optional(v.string()),
+      rightsRevision: v.optional(v.number()),
+      grants: v.optional(v.array(v.object({ key: v.string(), revision: v.number(), pathOnly: v.optional(v.literal(true)) }))),
       title: v.string(),
       publicLocator: v.string(),
       attribution: v.string(),
@@ -921,13 +940,15 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
         .eq('folderlessVoidId', voidRow._id))
       .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
 
-    // A13: Deduplicate strictly by stable canonicalUrl + contentHash (never host + ordinal!).
+    // A13: Deduplicate strictly by opaque representation identity + contentHash (never raw query URL or host + ordinal).
     const seenDedupKeys = new Set<string>()
     const seenHashes = new Set<string>()
     for (const row of existingSources) {
-      const url = canonicalizeDiscoveryUrl(row.canonicalUrl ?? row.publicLocator)
+      const rowIdentity = row.representationKey
+        ?? row.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
+        ?? await sourceRepresentationRightsKey(row.canonicalUrl ?? row.publicLocator)
       const hash = row.verifiedContentHash.trim().toLowerCase()
-      if (url && hash) seenDedupKeys.add(`${url}|${hash}`)
+      if (rowIdentity && hash) seenDedupKeys.add(`${rowIdentity}|${hash}`)
       if (hash) seenHashes.add(hash)
     }
 
@@ -935,23 +956,50 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
     for (const candidate of args.candidates) {
       if (existingSources.length + recorded >= MAX_FOLDERLESS_SOURCES_PER_VOID) break
       const canonical = canonicalizeDiscoveryUrl(candidate.canonicalUrl ?? candidate.publicLocator)
-      const publicLoc = canonicalizeDiscoveryUrl(candidate.publicLocator) ?? canonical
+      const sanitizedCanonical = canonical ? deriveCanonicalRightsUrl(canonical) : null
+      const publicLoc = deriveCanonicalRightsUrl(candidate.publicLocator) ?? sanitizedCanonical
+      const reprKey = canonical ? await sourceRepresentationRightsKey(canonical) : null
       const contentHash = candidate.verifiedContentHash.trim()
       const excerpt = candidate.verifiedExcerpt.trim()
-      if (!canonical || !publicLoc || !contentHash || !excerpt) continue
+      if (!canonical || !sanitizedCanonical || !publicLoc || !reprKey || !contentHash || !excerpt) continue
 
-      const dedupKey = `${canonical}|${contentHash.toLowerCase()}`
+      const dedupKey = `${reprKey}|${contentHash.toLowerCase()}`
       if (seenDedupKeys.has(dedupKey) || seenHashes.has(contentHash.toLowerCase())) continue
 
       const publicSourceId = await computeOpaquePublicSourceId(canonical, contentHash)
-      const displayHost = new URL(canonical).hostname
+      if (candidate.rightsStatus !== 'permitted' || !await canDeliverSource(ctx, {
+        canonicalUrl: canonical,
+        rightsRevision: candidate.rightsRevision,
+        verifiedContentHash: contentHash,
+      }, now)) continue
+      const rightsKey = await sourceRightsKey(canonical) ?? undefined
+      const contentKey = await sourceContentKey(contentHash)
+      const storedGrants = candidate.grants?.length
+        ? candidate.grants.slice(0, 12).map(({ key, revision, pathOnly }) => ({ key, revision, ...(pathOnly ? { pathOnly } : {}) }))
+        : undefined
+      if (storedGrants) {
+        let hopWithdrawn = false
+        for (const grant of storedGrants) {
+          if (await isRightsGrantWithdrawn(ctx, grant, grant.pathOnly ? undefined : contentKey)) {
+            hopWithdrawn = true
+            break
+          }
+        }
+        if (hopWithdrawn) continue
+      }
+      const displayHost = new URL(sanitizedCanonical).hostname
       await ctx.db.insert('phaseGFolderlessSources', {
         storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
         userId: args.tokenIdentifier,
         folderlessVoidId: voidRow._id,
         sourceKey: publicSourceId,
         publicSourceId,
-        canonicalUrl: canonical,
+        canonicalUrl: sanitizedCanonical,
+        representationKey: reprKey,
+        rightsRevision: candidate.rightsRevision,
+        rightsKey,
+        ...(storedGrants ? { rightsGrants: storedGrants } : {}),
+        ...((storedGrants && storedGrants.length > 1) || rightsKey ? { hasRedirectHops: true as const } : {}),
         intentRevision: currentIntentRevision,
         tier: 'T1',
         originalTier: 'T1',
@@ -1076,7 +1124,7 @@ export const markFolderlessSourceBlockVerified = internalMutation({
     if (sourceRow.tier !== 'T0') {
       throw new Error('Only accepted T0 sources can back an entailment-verified T0 teaching block')
     }
-    if (sourceRow.rightsStatus === 'prohibited' || !sourceRow.verifiedExcerpt.trim()) {
+    if (await isFolderlessSourceWithdrawn(ctx, sourceRow) || !sourceRow.verifiedExcerpt.trim()) {
       throw new Error('Source lacks active verified evidence required for T0 block linkage')
     }
 

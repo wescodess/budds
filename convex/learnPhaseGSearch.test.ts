@@ -25,9 +25,11 @@ import {
   utcMonthStartMs,
 } from './learnPhaseGSearch'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import { sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
 
 const phaseGFlags = vi.hoisted(() => ({
   enabled: true,
+  paid: true,
   actualHasPhaseG: false,
 }))
 
@@ -49,7 +51,7 @@ vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
         openDatabaseWikimedia: phaseGFlags.enabled,
         openDatabaseCrossref: phaseGFlags.enabled,
         freeWebSearch: phaseGFlags.enabled,
-        paidOverflowExaLite: phaseGFlags.enabled,
+        paidOverflowExaLite: phaseGFlags.enabled && phaseGFlags.paid,
         sharedReservationLedger: phaseGFlags.enabled,
       }
     },
@@ -255,6 +257,7 @@ async function seedEntitledOwnerAndVoid(
 }
 
 beforeEach(() => {
+  phaseGFlags.paid = true
   phaseGFlags.enabled = true
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
   vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-phase-g-export-secret')
@@ -462,7 +465,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       actualChargeMicroUsd: 3_200,
       nowMs: now + 600,
     }) as Record<string, unknown>
-    expect(dupSameKey).toMatchObject({ kind: 'replayed', settledMicroUsd: 4_000 })
+    expect(dupSameKey).toMatchObject({ kind: 'replayed', settledMicroUsd: 4_000, providerAccountKey: expect.any(String) })
 
     const dupNewKey = await t.mutation(settleReservationRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
@@ -3955,7 +3958,10 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       nowMs: now + 31 * 86_400_000,
     }) as { purgedSharedSources: number }
     expect(retResult.purgedSharedSources).toBe(1)
-    expect(await tRet.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())).toEqual([])
+    expect(await tRet.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())).toMatchObject([
+      { canonicalUrl: expect.stringMatching(/^sha256:/u), verifiedExcerpt: '', title: '', publicLocator: '' },
+      { canonicalUrl: expect.stringMatching(/^repr:sha256:/u), verifiedExcerpt: '', title: '', publicLocator: '' },
+    ])
     phaseGFlags.enabled = true
 
     // A14: Configurable alert thresholds & recipients persisted on budget period and recorded on phaseGSearchAlerts!
@@ -4924,6 +4930,12 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     // Publisher reinstates rights with unchanged content hash -> commitDiscoveryDeliveryAuthority refreshes
     // the stale prohibited row in place and bumps folderlessVoid.revision once.
     const owner = t.withIdentity(OWNER_A)
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: 'https://openstax.org/books/quantum-oscillator', publicLocator: 'https://openstax.org/books/quantum-oscillator',
+      title: 'Quantum oscillator', attribution: 'OpenStax', rightsProvenance: 'link_license',
+      contentHash: 'sha256:same-hash-p2-p3', contentType: 'text/html', verifiedExcerpt: 'Reinstated verified excerpt.',
+      expectedRightsRevision: 2,
+    })
     const commitRes = await owner.mutation(commitDiscoveryDeliveryAuthorityRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
       teachingScope: {
@@ -4938,6 +4950,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
         stage: 'lesson',
         candidates: [
           {
+            rightsRevision: 2,
             canonicalUrl: 'https://openstax.org/books/quantum-oscillator',
             publicLocator: 'https://openstax.org/books/quantum-oscillator',
             title: 'Quantum Oscillator (Reinstated)',
@@ -5065,6 +5078,12 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     expect(voidAfterRevokeA?.revision).toBe(editedA.revision + 1)
 
     // Rediscovery at intentRevision 2 refreshes the SAME row in place with zero duplicate publicSourceId!
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: urlA, publicLocator: urlA,
+      title: 'Quantum oscillator', attribution: 'OpenStax', rightsProvenance: 'link_license',
+      contentHash: hashA, contentType: 'text/html', verifiedExcerpt: 'Reinstated verified excerpt for Path A at intentRevision 2.',
+      expectedRightsRevision: 1,
+    })
     const refreshedA = await owner.mutation(commitDiscoveryDeliveryAuthorityRef, {
       tokenIdentifier: OWNER_A.tokenIdentifier,
       teachingScope: {
@@ -5079,6 +5098,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
         stage: 'lesson',
         candidates: [
           {
+            rightsRevision: 1,
             canonicalUrl: urlA,
             publicLocator: `${urlA}?section=eigenvalues`,
             title: 'Quantum Oscillator Path A (v2)',
@@ -5120,7 +5140,8 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       intentRevision: 2,
       tier: 'T1',
       title: 'Quantum Oscillator Path A (v2)',
-      publicLocator: `${urlA}?section=eigenvalues`,
+      // #848 Fix #8: Raw query strings are stripped before persisting publicLocator on folderless rows.
+      publicLocator: urlA,
       attribution: 'OpenStax v2',
       publisher: 'OpenStax Press',
       license: 'CC BY-SA 4.0',
@@ -5261,7 +5282,8 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       intentRevision: 2,
       tier: 'T1',
       title: 'Fourier Series Path B (v2)',
-      publicLocator: `${urlB}?section=gibbs`,
+      // #848 Fix #8: Raw query strings are stripped before persisting publicLocator on folderless rows.
+      publicLocator: urlB,
       publisher: 'OpenStax Math',
       revision: undoneB.sourceRevision + 1,
     })
@@ -5563,50 +5585,47 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     expect(await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())).toHaveLength(0)
 
     // 2. Enabled mode: synchronously invalidates activeVoidId FIRST + bumps activeVoidId.revision,
-    //    drains 64 cross-Void live rows without touching prohibited rows, and schedules continuation!
-    phaseGFlags.enabled = true
-    const firstBatch = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-      urls: [sharedUrl],
-      tokenIdentifier: OWNER_A.tokenIdentifier,
-      folderlessVoidId: activeVoidId,
-      nowMs: now + 100,
-    })
-    expect(firstBatch).toMatchObject({
-      kind: 'invalidated',
-      invalidatedOwnerSources: 65, // 1 active Void + 64 cross-Void batch
-      continuationScheduled: true,
-    })
+    //    shares one eight-row budget with the cross-Void drain and schedules continuation!
+    vi.useFakeTimers()
+    try {
+      phaseGFlags.enabled = true
+      const firstBatch = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+        urls: [sharedUrl],
+        tokenIdentifier: OWNER_A.tokenIdentifier,
+        folderlessVoidId: activeVoidId,
+        nowMs: now + 100,
+      })
+      expect(firstBatch).toMatchObject({
+        kind: 'invalidated',
+        invalidatedOwnerSources: 8, // 1 active Void + 7 cross-Void
+        continuationScheduled: true,
+      })
 
-    // Active Void 91 MUST be invalidated synchronously on the first call with F6 revision bump!
-    const activeAfterFirst = await t.run(async ctx => ({
-      voidRow: await ctx.db.get(activeVoidId),
-      sourceRow: await ctx.db.get(activeSourceId),
-    }))
-    expect(activeAfterFirst.voidRow?.revision).toBe(5)
-    expect(activeAfterFirst.sourceRow).toMatchObject({
-      rightsStatus: 'prohibited',
-      tier: 'T1',
-      verifiedExcerpt: '',
-      hasEntailmentVerifiedT0Block: false,
-      revision: 3,
-    })
-    expect(activeAfterFirst.sourceRow?.promotedAt).toBeUndefined()
+      // Active Void 91 MUST be invalidated synchronously on the first call with F6 revision bump!
+      const activeAfterFirst = await t.run(async ctx => ({
+        voidRow: await ctx.db.get(activeVoidId),
+        sourceRow: await ctx.db.get(activeSourceId),
+      }))
+      expect(activeAfterFirst.voidRow?.revision).toBe(5)
+      expect(activeAfterFirst.sourceRow).toMatchObject({
+        rightsStatus: 'prohibited',
+        tier: 'T1',
+        verifiedExcerpt: '',
+        hasEntailmentVerifiedT0Block: false,
+        revision: 3,
+      })
+      expect(activeAfterFirst.sourceRow?.promotedAt).toBeUndefined()
 
-    const scheduledAfterFirst = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
-    expect(scheduledAfterFirst.length).toBeGreaterThanOrEqual(1)
+      const scheduledAfterFirst = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+      expect(scheduledAfterFirst.length).toBeGreaterThanOrEqual(1)
 
-    // 3. Continuation depth 1 drains the remaining 6 live (2 permitted + 4 unknown) rows cleanly!
-    const secondBatch = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-      urls: [sharedUrl],
-      tokenIdentifier: OWNER_A.tokenIdentifier,
-      continuationDepth: 1,
-      nowMs: now + 200,
-    })
-    expect(secondBatch).toMatchObject({
-      kind: 'invalidated',
-      invalidatedOwnerSources: 6,
-    })
-    expect('continuationScheduled' in secondBatch ? secondBatch.continuationScheduled : undefined).toBeUndefined()
+      expect(JSON.stringify(scheduledAfterFirst)).not.toContain(sharedUrl)
+      phaseGFlags.enabled = false
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+    }
+    finally {
+      vi.useRealTimers()
+    }
 
     // Every single live Void across all 91 Voids is now prohibited with empty excerpt & bumped revision,
     // while none of the 20 pre-existing prohibited Voids had spurious revision bumps!
@@ -5804,3 +5823,1236 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     })
   })
 })
+
+test.each([
+  ['legacy-owner-a', 3044, 2080, 981],
+  [OWNER_A.tokenIdentifier, 3096, 2106, 1007],
+] as const)('#848 first legacy Exa settlement preserves d57f7910 cost and receipt for %s', async (userId, read, written, replayRead) => {
+  phaseGFlags.enabled = false
+  const t = convexTest(schema, modules)
+  const now = Date.UTC(2026, 11, 5)
+  const productMonthKey = '2026-12'
+  const permitToken = 'legacy-permit'
+  const digest = async (value: string) => {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
+    return 'sha256:' + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')
+  }
+  const prior = await t.run(async (ctx) => {
+    const common = { storageVersion: LEARN_PHASE_G_STORAGE_VERSION, createdAt: now, updatedAt: now, revision: 1 }
+    const balance = { reservedMicroUsd: 4000, consumedMicroUsd: 0, unresolvedHoldCount: 0 }
+    const provider = { provider: 'web_exa_lite' as const, providerAccountKey: 'exa', providerWindowKey: productMonthKey }
+    const budgetPeriodId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+      ...common, ...balance, productMonthKey, ceilingMicroUsd: 25_000_000, ledgerStatus: 'active',
+    })
+    const providerWindowId = await ctx.db.insert('phaseGSearchProviderWindows', {
+      ...common, ...balance, ...provider, windowStartsAt: utcMonthStartMs(productMonthKey), windowEndsAt: utcMonthEndMs(productMonthKey),
+      maxRequests: 1000, maxSpendMicroUsd: 25_000_000, reservedRequests: 1, consumedRequests: 0, status: 'active',
+    })
+    const id = await ctx.db.insert('phaseGSearchReservations', {
+      ...common, ...provider, budgetPeriodId, providerWindowId, productMonthKey, lane: 'web_exa_lite',
+      userId, providerWindowEndsAt: utcMonthEndMs(productMonthKey),
+      maxChargeMicroUsd: 4000, heldMicroUsd: 4000, settledMicroUsd: 0, status: 'dispatched',
+      dispatchState: 'dispatched', reconciliationRequired: true, permitNonceHash: await digest(permitToken),
+      permitUsedAt: now, dispatchedAt: now, expiresAt: now + 300_000,
+    })
+    return (await ctx.db.get(id))!
+  })
+  const args = {
+    tokenIdentifier: prior.userId, reservationId: prior._id, permitToken, settlementIdempotencyKey: 'settle-legacy',
+    outcome: 'charged' as const, actualChargeMicroUsd: 4000, resultCount: 1, nowMs: now + 100,
+  }
+  const measured = await t.mutation(async (ctx) => {
+    const receipt = await ctx.runMutation(settleReservationRef, args)
+    const m = await ctx.meta.getTransactionMetrics()
+    return { receipt, cost: [m.databaseQueries.used, m.documentsRead.used, m.bytesRead.used, m.documentsWritten.used, m.bytesWritten.used] }
+  })
+  expect(measured.receipt).toEqual({
+    kind: 'settled', reservationId: prior._id, status: 'settled_charged', heldMicroUsd: 0,
+    settledMicroUsd: 4000, reconciliationRequired: false, revision: 2, settledAt: now + 100,
+  })
+  expect(await t.run(ctx => ctx.db.get(prior._id))).toEqual({
+    ...prior, status: 'settled_charged', heldMicroUsd: 0, settledMicroUsd: 4000, reconciliationRequired: false,
+    outcomeCode: 'settled_charged', settledAt: now + 100, updatedAt: now + 100, revision: 2,
+    settlementIdempotencyKeyHash: await digest('settle:settle-legacy'),
+    settlementOutcomeDigest: await digest(JSON.stringify({ outcome: 'charged', actualChargeMicroUsd: 4000, outcomeCode: null })),
+  })
+  expect(measured.cost).toEqual([4, 6, read, 4, written])
+  const replay = await t.mutation(async (ctx) => {
+    const receipt = await ctx.runMutation(settleReservationRef, args)
+    const m = await ctx.meta.getTransactionMetrics()
+    return { receipt, cost: [m.databaseQueries.used, m.documentsRead.used, m.bytesRead.used, m.documentsWritten.used, m.bytesWritten.used] }
+  })
+  expect.soft(replay.receipt).toEqual({
+    ...measured.receipt, kind: 'replayed', dispatchState: 'dispatched', productMonthKey, providerWindowKey: productMonthKey,
+    maxChargeMicroUsd: 4000, outcomeCode: 'settled_charged', createdAt: now, dispatchedAt: now,
+  })
+  expect(replay.cost).toEqual([1, 1, replayRead, 0, 0])
+  for (const estimatedChargeMicroUsd of [100, 200]) {
+    await expect.soft(t.mutation(settleReservationRef, { ...args, estimatedChargeMicroUsd })).rejects.toThrow('different outcome')
+  }
+})
+
+test('#848 paid-only rollback denies reserve, releases unused holds and preserves dispatched v2 settlement', async () => {
+  const t = convexTest(schema, modules)
+  const now = Date.UTC(2026, 11, 5, 12)
+  const { scope } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
+  const tokenIdentifier = OWNER_A.tokenIdentifier
+  const reserve = (key: string) => t.mutation(reserveAndSealDispatchPermitRef, {
+    tokenIdentifier, ...scope, provider: 'web_exa_lite', nowMs: now,
+    idempotencyKeyHash: hexHash(key), requestFingerprint: hexHash(key), queryFingerprint: keyedFingerprint(key),
+  })
+  phaseGFlags.paid = false
+  expect(await reserve('a1')).toMatchObject({ kind: 'denied', reason: 'provider_lane_disabled' })
+  expect(await t.run(ctx => ctx.db.query('phaseGSearchReservations').first())).toBeNull()
+  phaseGFlags.paid = true
+  const reserved = await reserve('b2')
+  if (reserved.kind !== 'admitted') throw new Error('missing permit')
+  phaseGFlags.paid = false
+  const dispatch = (permit: typeof reserved) => t.mutation(markPermitDispatchedRef, {
+    tokenIdentifier, reservationId: permit.reservationId, permitToken: permit.permitToken, expectedRevision: permit.revision, nowMs: now + 1,
+  })
+  expect(await dispatch(reserved)).toMatchObject({ kind: 'denied', reason: 'provider_lane_disabled' })
+  const released = await t.run(ctx => ctx.db.get(reserved.reservationId))
+  expect(released).toMatchObject({ status: 'released_undispatched', heldMicroUsd: 0 })
+  expect(await t.run(ctx => ctx.db.get(released!.budgetPeriodId))).toMatchObject({ reservedMicroUsd: 0 })
+  expect(await t.run(ctx => ctx.db.get(released!.providerWindowId))).toMatchObject({ reservedRequests: 0, reservedMicroUsd: 0 })
+  phaseGFlags.paid = true
+  const live = await reserve('c3')
+  if (live.kind !== 'admitted') throw new Error('missing permit')
+  expect(await dispatch(live)).toMatchObject({ kind: 'dispatched' })
+  phaseGFlags.enabled = false
+  expect(await t.mutation(settleReservationRef, {
+    tokenIdentifier, reservationId: live.reservationId, permitToken: live.permitToken, nowMs: now + 2,
+    settlementIdempotencyKey: 'rollback-v2', outcome: 'charged', actualChargeMicroUsd: 4000,
+  })).toMatchObject({ kind: 'settled', settledMicroUsd: 4000, billingAttributionStatus: 'not_applicable' })
+  expect(await t.run(ctx => ctx.db.query('phaseGProviderDispatchLeases').first())).toBeNull()
+})
+
+test('legacy settlement rejects unsupported estimatedChargeMicroUsd before settlement, allows identical retry rejection, and preserves legacy + v2 replay parity', async () => {
+  phaseGFlags.enabled = false
+  const t = convexTest(schema, modules)
+  const now = Date.UTC(2026, 11, 5)
+  const productMonthKey = '2026-12'
+  const permitToken = 'legacy-permit'
+  const legacyUserId = 'legacy-owner-a'
+  const digest = async (value: string) => {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
+    return 'sha256:' + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')
+  }
+  const legacyRes = await t.run(async (ctx) => {
+    const common = { storageVersion: 'learn-v2.phase-g-storage.v1' as const, revision: 1, createdAt: now, updatedAt: now }
+    const provider = { provider: 'web_exa_lite' as const, providerAccountKey: 'exa', providerWindowKey: productMonthKey }
+    const balance = { reservedMicroUsd: 4000, consumedMicroUsd: 0, unresolvedHoldCount: 0 }
+    const budgetPeriodId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+      ...common, ...balance, productMonthKey, ceilingMicroUsd: 25_000_000, ledgerStatus: 'active',
+    })
+    const providerWindowId = await ctx.db.insert('phaseGSearchProviderWindows', {
+      ...common, ...balance, ...provider, windowStartsAt: utcMonthStartMs(productMonthKey), windowEndsAt: utcMonthEndMs(productMonthKey),
+      maxRequests: 1000, maxSpendMicroUsd: 25_000_000, reservedRequests: 1, consumedRequests: 0, status: 'active',
+    })
+    const id = await ctx.db.insert('phaseGSearchReservations', {
+      ...common, ...provider, budgetPeriodId, providerWindowId, productMonthKey, lane: 'web_exa_lite',
+      userId: legacyUserId, providerWindowEndsAt: utcMonthEndMs(productMonthKey),
+      maxChargeMicroUsd: 4000, heldMicroUsd: 4000, settledMicroUsd: 0, status: 'dispatched',
+      dispatchState: 'dispatched', reconciliationRequired: true, permitNonceHash: await digest(permitToken),
+      permitUsedAt: now, dispatchedAt: now, expiresAt: now + 300_000,
+    })
+    return (await ctx.db.get(id))!
+  })
+
+  const badArgs = {
+    tokenIdentifier: legacyUserId,
+    reservationId: legacyRes._id,
+    permitToken,
+    settlementIdempotencyKey: 'settle-legacy',
+    outcome: 'charged' as const,
+    actualChargeMicroUsd: 4000,
+    estimatedChargeMicroUsd: 3200,
+    resultCount: 1,
+    nowMs: now + 100,
+  }
+  await expect(t.mutation(settleReservationRef, badArgs)).rejects.toThrow(/Estimated charge is not supported/u)
+  await expect(t.mutation(settleReservationRef, badArgs)).rejects.toThrow(/Estimated charge is not supported/u)
+  const afterReject = await t.run(ctx => ctx.db.get(legacyRes._id))
+  expect(afterReject).toMatchObject({
+    status: 'dispatched',
+    heldMicroUsd: 4000,
+    settledMicroUsd: 0,
+  })
+  expect(afterReject?.settlementIdempotencyKeyHash).toBeUndefined()
+
+  const { estimatedChargeMicroUsd: _omit, ...goodArgs } = badArgs
+  const settled = await t.mutation(async (ctx) => {
+    const receipt = await ctx.runMutation(settleReservationRef, goodArgs)
+    const m = await ctx.meta.getTransactionMetrics()
+    return { receipt, queries: m.databaseQueries.used, docs: m.documentsRead.used, writes: m.documentsWritten.used, bytesWritten: m.bytesWritten.used }
+  })
+  expect(settled.receipt).toMatchObject({ kind: 'settled', status: 'settled_charged', settledMicroUsd: 4000 })
+  expect([settled.queries, settled.docs, settled.writes, settled.bytesWritten]).toEqual([4, 6, 4, 2_080])
+  const replayed = await t.mutation(async (ctx) => {
+    const receipt = await ctx.runMutation(settleReservationRef, goodArgs)
+    const m = await ctx.meta.getTransactionMetrics()
+    return { receipt, queries: m.databaseQueries.used, docs: m.documentsRead.used, writes: m.documentsWritten.used }
+  })
+  expect(replayed.receipt).toMatchObject({ kind: 'replayed', status: 'settled_charged', settledMicroUsd: 4000 })
+  expect([replayed.queries, replayed.docs, replayed.writes]).toEqual([1, 1, 0])
+
+  const tV2 = convexTest(schema, modules)
+  phaseGFlags.enabled = true
+  phaseGFlags.paid = true
+  const { scope } = await seedEntitledOwnerAndVoid(tV2, OWNER_A, { now })
+  const reserved = await tV2.mutation(reserveAndSealDispatchPermitRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, ...scope, provider: 'web_exa_lite', nowMs: now,
+    idempotencyKeyHash: hexHash('v2-est'), requestFingerprint: hexHash('v2-est'), queryFingerprint: keyedFingerprint('v2-est'),
+  })
+  if (reserved.kind !== 'admitted') throw new Error('Expected admitted v2 reservation')
+  expect(await tV2.mutation(markPermitDispatchedRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, reservationId: reserved.reservationId,
+    permitToken: reserved.permitToken, expectedRevision: reserved.revision, nowMs: now + 1,
+  })).toMatchObject({ kind: 'dispatched' })
+  const v2SettleArgs = {
+    tokenIdentifier: OWNER_A.tokenIdentifier, reservationId: reserved.reservationId, permitToken: reserved.permitToken,
+    settlementIdempotencyKey: 'v2-est-settle', outcome: 'charged' as const,
+    actualChargeMicroUsd: 4000, estimatedChargeMicroUsd: 3200, resultCount: 1, nowMs: now + 2,
+  }
+  expect(await tV2.mutation(settleReservationRef, v2SettleArgs)).toMatchObject({ kind: 'settled', settledMicroUsd: 4000 })
+  expect(await tV2.mutation(settleReservationRef, v2SettleArgs)).toMatchObject({ kind: 'replayed', settledMicroUsd: 4000 })
+})
+
+test('#848 Fix #9: different-key legacy settlement terminal branches omit providerAccountKey (exact d57f7910 shape) while v2 retains it', async () => {
+  phaseGFlags.enabled = false
+  const t = convexTest(schema, modules)
+  const now = Date.UTC(2026, 11, 5)
+  const productMonthKey = '2026-12'
+  const permitToken = 'legacy-diff-key-permit'
+  const legacyUserId = 'legacy-owner-diff-key'
+  const digest = async (value: string) => {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
+    return 'sha256:' + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')
+  }
+  const seedLegacyDispatched = async () => t.run(async (ctx) => {
+    const common = { storageVersion: LEARN_PHASE_G_STORAGE_VERSION, createdAt: now, updatedAt: now, revision: 1 }
+    const balance = { reservedMicroUsd: 4000, consumedMicroUsd: 0, unresolvedHoldCount: 0 }
+    const provider = { provider: 'web_exa_lite' as const, providerAccountKey: 'exa', providerWindowKey: productMonthKey }
+    const budgetPeriodId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+      ...common, ...balance, productMonthKey, ceilingMicroUsd: 25_000_000, ledgerStatus: 'active',
+    })
+    const providerWindowId = await ctx.db.insert('phaseGSearchProviderWindows', {
+      ...common, ...balance, ...provider, windowStartsAt: utcMonthStartMs(productMonthKey), windowEndsAt: utcMonthEndMs(productMonthKey),
+      maxRequests: 1000, maxSpendMicroUsd: 25_000_000, reservedRequests: 1, consumedRequests: 0, status: 'active',
+    })
+    const id = await ctx.db.insert('phaseGSearchReservations', {
+      ...common, ...provider, budgetPeriodId, providerWindowId, productMonthKey, lane: 'web_exa_lite',
+      userId: legacyUserId, providerWindowEndsAt: utcMonthEndMs(productMonthKey),
+      maxChargeMicroUsd: 4000, heldMicroUsd: 4000, settledMicroUsd: 0, status: 'dispatched',
+      dispatchState: 'dispatched', reconciliationRequired: true, permitNonceHash: await digest(permitToken),
+      permitUsedAt: now, dispatchedAt: now, expiresAt: now + 300_000,
+    })
+    return (await ctx.db.get(id))!
+  })
+
+  // 1. Settled legacy reservation -> different-key retry returns `already_settled` WITHOUT `providerAccountKey`.
+  const settledLegacy = await seedLegacyDispatched()
+  await t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: settledLegacy._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-settle-primary',
+    outcome: 'charged',
+    actualChargeMicroUsd: 4000,
+    resultCount: 1,
+    nowMs: now + 100,
+  })
+  const alreadySettled = await t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: settledLegacy._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-settle-different-key',
+    outcome: 'charged',
+    actualChargeMicroUsd: 4000,
+    resultCount: 1,
+    nowMs: now + 200,
+  }) as Record<string, unknown>
+  expect('providerAccountKey' in alreadySettled).toBe(false)
+  expect(alreadySettled).toEqual({
+    kind: 'already_settled',
+    reservationId: settledLegacy._id,
+    status: 'settled_charged',
+    dispatchState: 'dispatched',
+    reconciliationRequired: false,
+    productMonthKey,
+    providerWindowKey: productMonthKey,
+    maxChargeMicroUsd: 4000,
+    heldMicroUsd: 0,
+    settledMicroUsd: 4000,
+    revision: 2,
+    outcomeCode: 'settled_charged',
+    createdAt: now,
+    dispatchedAt: now,
+    settledAt: now + 100,
+  })
+
+  // 2. Ambiguous-hold legacy reservation -> different-key retry returns `already_held_for_reconciliation` WITHOUT `providerAccountKey`.
+  const heldLegacy = await seedLegacyDispatched()
+  await t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: heldLegacy._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-ambig-primary',
+    outcome: 'ambiguous_timeout',
+    outcomeCode: 'ambiguous_timeout',
+    nowMs: now + 100,
+  })
+  const alreadyHeld = await t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: heldLegacy._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-ambig-different-key',
+    outcome: 'definitive_no_charge',
+    nowMs: now + 200,
+  }) as Record<string, unknown>
+  expect('providerAccountKey' in alreadyHeld).toBe(false)
+  expect(alreadyHeld).toMatchObject({
+    kind: 'already_held_for_reconciliation',
+    reservationId: heldLegacy._id,
+    status: 'ambiguous_hold',
+    dispatchState: 'dispatched',
+    reconciliationRequired: true,
+    productMonthKey,
+    providerWindowKey: productMonthKey,
+    maxChargeMicroUsd: 4000,
+    heldMicroUsd: 4000,
+    settledMicroUsd: 0,
+    revision: 2,
+    outcomeCode: 'ambiguous_timeout',
+    allowLabelledT2Teaching: true,
+    fallbackTier: 'T2',
+    reason: 'ambiguous_timeout',
+  })
+
+  // 3. V2 reservation different-key retries still retain `providerAccountKey`.
+  const tV2 = convexTest(schema, modules)
+  phaseGFlags.enabled = true
+  phaseGFlags.paid = true
+  const { scope } = await seedEntitledOwnerAndVoid(tV2, OWNER_A, { now })
+  const reserved = await tV2.mutation(reserveAndSealDispatchPermitRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, ...scope, provider: 'web_exa_lite', nowMs: now,
+    idempotencyKeyHash: hexHash('v2-diff-1'), requestFingerprint: hexHash('v2-diff-1'), queryFingerprint: keyedFingerprint('v2-diff-1'),
+  })
+  if (reserved.kind !== 'admitted') throw new Error('Expected admitted v2 reservation')
+  await tV2.mutation(markPermitDispatchedRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, reservationId: reserved.reservationId,
+    permitToken: reserved.permitToken, expectedRevision: reserved.revision, nowMs: now + 1,
+  })
+  await tV2.mutation(settleReservationRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, reservationId: reserved.reservationId, permitToken: reserved.permitToken,
+    settlementIdempotencyKey: 'v2-diff-primary', outcome: 'charged', actualChargeMicroUsd: 4000, resultCount: 1, nowMs: now + 2,
+  })
+  const v2AlreadySettled = await tV2.mutation(settleReservationRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, reservationId: reserved.reservationId, permitToken: reserved.permitToken,
+    settlementIdempotencyKey: 'v2-diff-retry', outcome: 'charged', actualChargeMicroUsd: 4000, resultCount: 1, nowMs: now + 3,
+  }) as Record<string, unknown>
+  expect(v2AlreadySettled.kind).toBe('already_settled')
+  expect(v2AlreadySettled.providerAccountKey).toBe(TEST_EXA_ACCOUNT)
+})
+
+test('#848 R2 M1: legacy depth-1 invalidation preserves 0-query disabled parity on empty DB and prohibits 65th folderless record without sweepPending when enabled', async () => {
+  const now = Date.UTC(2026, 11, 10, 16, 0, 0)
+  const targetUrl = 'https://legacy-continuation.example.org/guide'
+
+  // 1. Disabled mode on empty DB with continuationDepth: 1 -> exact disabled envelope + 0 DB queries/reads/writes!
+  const tOff = convexTest(schema, modules)
+  phaseGFlags.enabled = false
+  const offProbe = await tOff.mutation(async (ctx) => {
+    const result = await ctx.runMutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [targetUrl],
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      continuationDepth: 1,
+      nowMs: now,
+    })
+    const m = await ctx.meta.getTransactionMetrics()
+    return {
+      result,
+      queries: m.databaseQueries.used,
+      reads: m.documentsRead.used,
+      writes: m.documentsWritten.used,
+    }
+  })
+  expect(offProbe.result).toEqual({
+    kind: 'disabled',
+    invalidatedShared: 0,
+    invalidatedOwnerSources: 0,
+  })
+  expect(offProbe.queries).toBe(0)
+  expect(offProbe.reads).toBe(0)
+  expect(offProbe.writes).toBe(0)
+  expect(await tOff.run(ctx => ctx.db.system.query('_scheduled_functions').collect())).toHaveLength(0)
+
+  // 2. Enabled mode: legacy depth-1 continuation scheduled by base (64 already prohibited + 65th live,
+  //    NO sweepPending cache row) MUST prohibit record 65, withhold excerpt, and block T0 promotion!
+  const tOn = convexTest(schema, modules)
+  phaseGFlags.enabled = true
+  await tOn.run(async (ctx) => {
+    await ctx.db.insert('users', {
+      tokenIdentifier: OWNER_A.tokenIdentifier,
+      name: OWNER_A.name,
+      learnV2Entitlement: { enabled: true, updatedAt: now },
+    })
+  })
+  const { record65VoidId, record65SourceId } = await tOn.run(async (ctx) => {
+    let lastVoidId: Id<'phaseGFolderlessVoids'> | null = null
+    let lastSourceId: Id<'phaseGFolderlessSources'> | null = null
+    for (let i = 0; i < 65; i++) {
+      const voidId = await ctx.db.insert('phaseGFolderlessVoids', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        title: `Legacy continuation void ${i}`,
+        familiarity: 'Heard the terms',
+        focus: 'Testing legacy continuation',
+        stage: 'lesson',
+        status: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const isRecord65 = i === 64
+      const sourceId = await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        folderlessVoidId: voidId,
+        sourceKey: `legacy-cont-key-${i}`,
+        publicSourceId: `cand:legacycont${String(i).padStart(4, '0')}`,
+        canonicalUrl: targetUrl,
+        tier: 'T1',
+        originalTier: 'T1',
+        title: `Legacy source ${i}`,
+        displayHost: 'legacy-continuation.example.org',
+        publicLocator: targetUrl,
+        attribution: 'Legacy Publisher',
+        rightsStatus: isRecord65 ? 'permitted' : 'prohibited',
+        verifiedContentHash: 'a'.repeat(64),
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: isRecord65 ? 'Record 65 live excerpt that must be withdrawn.' : '',
+        hasEntailmentVerifiedT0Block: false,
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      if (isRecord65) {
+        lastVoidId = voidId
+        lastSourceId = sourceId
+      }
+    }
+    return { record65VoidId: lastVoidId!, record65SourceId: lastSourceId! }
+  })
+
+  // Confirm NO shared cache/sweepPending row exists (base deleted cache at depth 0).
+  expect(await tOn.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())).toHaveLength(0)
+
+  const depth1Result = await tOn.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+    urls: [targetUrl],
+    tokenIdentifier: OWNER_A.tokenIdentifier,
+    continuationDepth: 1,
+    nowMs: now + 100,
+  })
+  expect(depth1Result).toMatchObject({
+    kind: 'invalidated',
+    invalidatedOwnerSources: 1,
+  })
+
+  const record65After = await tOn.run(ctx => ctx.db.get(record65SourceId))
+  expect(record65After).toMatchObject({
+    rightsStatus: 'prohibited',
+    verifiedExcerpt: '',
+    tier: 'T1',
+    hasEntailmentVerifiedT0Block: false,
+    revision: 2,
+  })
+
+  const ownerA = tOn.withIdentity(OWNER_A)
+  const workspace = await ownerA.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+    folderlessVoidId: record65VoidId,
+  }) as { workspace: { sources: Array<{ id: Id<'phaseGFolderlessSources'>, rightsStatus: string, verifiedExcerpt: string }> } }
+  const wsSource = workspace.workspace.sources.find(s => s.id === record65SourceId)
+  expect(wsSource).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+
+  await expect(ownerA.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+    folderlessVoidId: record65VoidId,
+    sourceId: record65SourceId,
+    expectedSourceRevision: record65After!.revision,
+  })).rejects.toThrow(/prohibited/u)
+})
+
+test('#848 R2 M2 & A5: legacy terminal settleReservation (with estimatedChargeMicroUsd) and reconcileAmbiguousHold (d57f7910 envelope) preserve already_settled parity while non-terminal calls stay strict', async () => {
+  const t = convexTest(schema, modules)
+  phaseGFlags.enabled = false
+  const now = Date.UTC(2026, 11, 10, 17, 0, 0)
+  const productMonthKey = utcMonthKeyFromTimestamp(now)
+  const permitToken = 'legacy-terminal-permit-token-1234'
+  const legacyUserId = 'https://auth.example.com|legacy-terminal-owner'
+  const digest = async (value: string) => {
+    const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))
+    return `sha256:${[...bytes].map(b => b.toString(16).padStart(2, '0')).join('')}`
+  }
+
+  const seedLegacyReservation = async (status: 'dispatched' | 'ambiguous_hold') => t.run(async (ctx) => {
+    const common = { storageVersion: LEARN_PHASE_G_STORAGE_VERSION, createdAt: now, updatedAt: now, revision: 1 }
+    const balance = { reservedMicroUsd: 4000, consumedMicroUsd: 0, unresolvedHoldCount: status === 'ambiguous_hold' ? 1 : 0 }
+    const provider = { provider: 'web_exa_lite' as const, providerAccountKey: 'exa', providerWindowKey: productMonthKey }
+    const budgetPeriodId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+      ...common, ...balance, productMonthKey, ceilingMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD, ledgerStatus: 'active',
+    })
+    const providerWindowId = await ctx.db.insert('phaseGSearchProviderWindows', {
+      ...common, ...balance, ...provider, windowStartsAt: utcMonthStartMs(productMonthKey), windowEndsAt: utcMonthEndMs(productMonthKey),
+      maxRequests: 100, reservedRequests: 1, consumedRequests: 0, maxSpendMicroUsd: PHASE_G_MONTHLY_BUDGET_MICRO_USD,
+      status: 'active',
+    })
+    const id = await ctx.db.insert('phaseGSearchReservations', {
+      ...common, ...provider, budgetPeriodId, providerWindowId, productMonthKey, lane: 'web_exa_lite',
+      userId: legacyUserId, providerWindowEndsAt: utcMonthEndMs(productMonthKey),
+      maxChargeMicroUsd: 4000, heldMicroUsd: 4000, settledMicroUsd: 0, status,
+      dispatchState: 'dispatched', reconciliationRequired: true, permitNonceHash: await digest(permitToken),
+      permitUsedAt: now, dispatchedAt: now, expiresAt: now + 300_000,
+      ...(status === 'ambiguous_hold' ? { outcomeCode: 'ambiguous_timeout' } : {}),
+    })
+    return (await ctx.db.get(id))!
+  })
+
+  // 1. Settle a legacy reservation cleanly, then retry with a DIFFERENT key AND estimatedChargeMicroUsd: 3200
+  //    while capabilities are OFF -> must return `already_settled` with 0 writes and NO `providerAccountKey`!
+  const settledLegacy = await seedLegacyReservation('dispatched')
+  await t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: settledLegacy._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-m2-primary',
+    outcome: 'charged',
+    actualChargeMicroUsd: 4000,
+    resultCount: 1,
+    nowMs: now + 100,
+  })
+  const m2Retry = await t.mutation(async (ctx) => {
+    const result = await ctx.runMutation(settleReservationRef, {
+      tokenIdentifier: legacyUserId,
+      reservationId: settledLegacy._id,
+      permitToken,
+      settlementIdempotencyKey: 'legacy-m2-different-key-with-estimate',
+      outcome: 'charged',
+      actualChargeMicroUsd: 4000,
+      estimatedChargeMicroUsd: 3200,
+      resultCount: 1,
+      nowMs: now + 200,
+    }) as Record<string, unknown>
+    const m = await ctx.meta.getTransactionMetrics()
+    return { result, writes: m.documentsWritten.used }
+  })
+  expect(m2Retry.writes).toBe(0)
+  expect('providerAccountKey' in m2Retry.result).toBe(false)
+  expect(m2Retry.result).toEqual({
+    kind: 'already_settled',
+    reservationId: settledLegacy._id,
+    status: 'settled_charged',
+    dispatchState: 'dispatched',
+    reconciliationRequired: false,
+    productMonthKey,
+    providerWindowKey: productMonthKey,
+    maxChargeMicroUsd: 4000,
+    heldMicroUsd: 0,
+    settledMicroUsd: 4000,
+    revision: 2,
+    outcomeCode: 'settled_charged',
+    createdAt: now,
+    dispatchedAt: now,
+    settledAt: now + 100,
+  })
+
+  // Same-key replay with unbound estimatedChargeMicroUsd still fails the digest check!
+  await expect(t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: settledLegacy._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-m2-primary',
+    outcome: 'charged',
+    actualChargeMicroUsd: 4000,
+    estimatedChargeMicroUsd: 3200,
+    resultCount: 1,
+    nowMs: now + 200,
+  })).rejects.toThrow(/different outcome/u)
+
+  // Non-terminal legacy reservation with estimatedChargeMicroUsd STILL throws!
+  const openLegacy = await seedLegacyReservation('dispatched')
+  await expect(t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: openLegacy._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-m2-non-terminal-estimate',
+    outcome: 'charged',
+    actualChargeMicroUsd: 4000,
+    estimatedChargeMicroUsd: 3200,
+    resultCount: 1,
+    nowMs: now + 200,
+  })).rejects.toThrow(/Estimated charge is not supported for legacy Phase G reservations/u)
+
+  // 2. A5: Different-key reconcileAmbiguousHold on already-settled legacy reservation using original d57f7910 envelope
+  //    (omitting billingEvidenceId, providerAccountKey, binding args) -> byte-identical legacy `already_settled` with 0 writes!
+  const a5Retry = await t.mutation(async (ctx) => {
+    const result = await ctx.runMutation(reconcileAmbiguousHoldRef, {
+      reservationId: settledLegacy._id,
+      reconciliationIdempotencyKey: 'legacy-a5-different-key',
+      provider: 'web_exa_lite',
+      providerWindowKey: productMonthKey,
+      productMonthKey,
+      confirmedChargeMicroUsd: 4000,
+      evidenceSource: 'exa_invoice_2026_12',
+      nowMs: now + 300,
+    }) as Record<string, unknown>
+    const m = await ctx.meta.getTransactionMetrics()
+    return { result, writes: m.documentsWritten.used }
+  })
+  expect(a5Retry.writes).toBe(0)
+  expect('providerAccountKey' in a5Retry.result).toBe(false)
+  expect(a5Retry.result).toEqual({
+    kind: 'already_settled',
+    reservationId: settledLegacy._id,
+    status: 'settled_charged',
+    dispatchState: 'dispatched',
+    reconciliationRequired: false,
+    productMonthKey,
+    providerWindowKey: productMonthKey,
+    maxChargeMicroUsd: 4000,
+    heldMicroUsd: 0,
+    settledMicroUsd: 4000,
+    revision: 2,
+    outcomeCode: 'settled_charged',
+    createdAt: now,
+    dispatchedAt: now,
+    settledAt: now + 100,
+  })
+
+  // Non-terminal legacy reconciliation STILL strictly requires verified billing evidence ID!
+  const openHold = await seedLegacyReservation('ambiguous_hold')
+  await expect(t.mutation(reconcileAmbiguousHoldRef, {
+    reservationId: openHold._id,
+    reconciliationIdempotencyKey: 'legacy-a5-open-hold-no-evidence',
+    provider: 'web_exa_lite',
+    providerWindowKey: productMonthKey,
+    productMonthKey,
+    confirmedChargeMicroUsd: 4000,
+    evidenceSource: 'exa_invoice_2026_12',
+    nowMs: now + 300,
+  })).rejects.toThrow(/Invalid verified billing evidence ID/u)
+
+  // R3 P2-low: Non-terminal legacy `ambiguous_hold` rejects `estimatedChargeMicroUsd` on a different-key retry
+  // just like `dispatched`, while without an estimate it still returns `already_held_for_reconciliation` cleanly.
+  await expect(t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: openHold._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-ambiguous-hold-with-estimate',
+    outcome: 'charged',
+    actualChargeMicroUsd: 4000,
+    estimatedChargeMicroUsd: 3200,
+    resultCount: 1,
+    nowMs: now + 310,
+  })).rejects.toThrow(/Estimated charge is not supported for legacy Phase G reservations/u)
+
+  const holdWithoutEstimate = await t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: openHold._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-ambiguous-hold-no-estimate',
+    outcome: 'charged',
+    actualChargeMicroUsd: 4000,
+    resultCount: 1,
+    nowMs: now + 320,
+  }) as Record<string, unknown>
+  expect(holdWithoutEstimate.kind).toBe('already_held_for_reconciliation')
+  expect('providerAccountKey' in holdWithoutEstimate).toBe(false)
+})
+
+test('#848 R3 M1: storeVerifiedSharedPublicSource and invalidateSharedPublicSourceRights return disabled with 0 DB queries/reads/writes even for nowMs 0 or fractional when Phase G is off without authenticated rollback work', async () => {
+  const t = convexTest(schema, modules)
+  phaseGFlags.enabled = false
+
+  for (const badNowMs of [0, 1797000000000.5]) {
+    const storeProbe = await t.mutation(async (ctx) => {
+      const result = await ctx.runMutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+        canonicalUrl: 'https://openstax.org/books/off-mode-m1',
+        publicLocator: 'https://openstax.org/books/off-mode-m1',
+        title: 'Off-mode M1 Probe',
+        attribution: 'OpenStax',
+        rightsProvenance: 'html_license',
+        contentHash: 'a'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'Off-mode probe excerpt.',
+        nowMs: badNowMs,
+      })
+      const m = await ctx.meta.getTransactionMetrics()
+      return {
+        result,
+        queries: m.databaseQueries.used,
+        reads: m.documentsRead.used,
+        writes: m.documentsWritten.used,
+      }
+    })
+    expect(storeProbe).toEqual({
+      result: { kind: 'disabled' },
+      queries: 0,
+      reads: 0,
+      writes: 0,
+    })
+
+    const invalidateProbe = await t.mutation(async (ctx) => {
+      const result = await ctx.runMutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+        urls: ['https://openstax.org/books/off-mode-m1'],
+        nowMs: badNowMs,
+      })
+      const m = await ctx.meta.getTransactionMetrics()
+      return {
+        result,
+        queries: m.databaseQueries.used,
+        reads: m.documentsRead.used,
+        writes: m.documentsWritten.used,
+      }
+    })
+    expect(invalidateProbe).toEqual({
+      result: { kind: 'disabled', invalidatedShared: 0, invalidatedOwnerSources: 0 },
+      queries: 0,
+      reads: 0,
+      writes: 0,
+    })
+  }
+
+  // Strict timestamp validation remains enforced when authenticated rollback work is supplied while off...
+  await expect(t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+    canonicalUrl: 'https://openstax.org/books/off-mode-m1',
+    publicLocator: 'https://openstax.org/books/off-mode-m1',
+    title: 'Off-mode M1 Probe',
+    attribution: 'OpenStax',
+    rightsProvenance: 'html_license',
+    contentHash: 'a'.repeat(64),
+    contentType: 'text/html',
+    verifiedExcerpt: 'Off-mode probe excerpt.',
+    fetchLeaseToken: 'rollback-lease-token',
+    nowMs: 0,
+  })).rejects.toThrow(/Invalid timestamp/u)
+
+  await expect(t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+    urls: ['https://openstax.org/books/off-mode-m1'],
+    fetchLeaseToken: 'rollback-lease-token',
+    nowMs: 1797000000000.5,
+  })).rejects.toThrow(/Invalid timestamp/u)
+
+  // ...and when Phase G capabilities are enabled.
+  phaseGFlags.enabled = true
+  await expect(t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+    canonicalUrl: 'https://openstax.org/books/off-mode-m1',
+    publicLocator: 'https://openstax.org/books/off-mode-m1',
+    title: 'Active M1 Probe',
+    attribution: 'OpenStax',
+    rightsProvenance: 'html_license',
+    contentHash: 'a'.repeat(64),
+    contentType: 'text/html',
+    verifiedExcerpt: 'Active probe excerpt.',
+    nowMs: 0,
+  })).rejects.toThrow(/Invalid timestamp/u)
+
+  await expect(t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+    urls: ['https://openstax.org/books/off-mode-m1'],
+    nowMs: 1797000000000.5,
+  })).rejects.toThrow(/Invalid timestamp/u)
+})
+
+test('#863 Item 3: withdrawing /manual purges legacy 75f1cb91 percent-encoded /%6Danual shared-cache bytes while protecting replacement content', async () => {
+  vi.useFakeTimers()
+  try {
+    phaseGFlags.enabled = true
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 13, 2, 0, 0)
+    const canonicalUrl = 'https://legacy-cache-863.example.org/manual'
+    const encodedLegacyUrl = 'https://legacy-cache-863.example.org/%6Danual'
+    const unrelatedUrl = 'https://unrelated-cache-863.example.org/keep'
+
+    // 1. Seed a legacy 75f1cb91 shared-cache row with percent-encoded path and NO redirect markers / rightsRevision / rightsGrants,
+    //    plus an unrelated cached row that must stay untouched.
+    const { legacyId, unrelatedId } = await t.run(async (ctx) => {
+      const legacyId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: encodedLegacyUrl,
+        publicLocator: 'https://legacy-cache-863.example.org/',
+        title: 'Legacy Manual',
+        attribution: 'legacy-cache-863.example.org (CC0-1.0)',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'a'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'LEGACY_SECRET_EXCERPT_BYTES_863',
+        topicTokens: ['legacy', 'manual'],
+        searchText: 'Legacy Manual legacy manual',
+        verifiedAt: now - 10_000,
+        expiresAt: now + 86_400_000,
+      })
+      const unrelatedId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: unrelatedUrl,
+        publicLocator: 'https://unrelated-cache-863.example.org/',
+        title: 'Unrelated Manual',
+        attribution: 'unrelated-cache-863.example.org (CC0-1.0)',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'b'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'UNRELATED_KEEP_EXCERPT',
+        topicTokens: ['unrelated', 'manual'],
+        searchText: 'Unrelated Manual unrelated manual',
+        verifiedAt: now - 10_000,
+        expiresAt: now + 86_400_000,
+      })
+      return { legacyId, unrelatedId }
+    })
+
+    // 2. Withdraw canonical /manual and drain all scheduled continuations.
+    const withdrawn = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [canonicalUrl],
+      reason: 'rights_prohibited',
+      nowMs: now,
+    })
+    expect(withdrawn.kind).toBe('invalidated')
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // 3. Assert legacy /%6Danual cache row and its stored bytes are completely purged, while unrelated row stays intact.
+    expect(await t.run(ctx => ctx.db.get(legacyId))).toBeNull()
+    const remaining = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(JSON.stringify(remaining)).not.toContain('LEGACY_SECRET_EXCERPT_BYTES_863')
+    expect(await t.run(ctx => ctx.db.get(unrelatedId))).toMatchObject({
+      rightsStatus: 'permitted',
+      verifiedExcerpt: 'UNRELATED_KEEP_EXCERPT',
+    })
+
+    // 4. Replacement-content protection: seed a fresh legacy /%6Danual row behind >8 same-origin cache rows so withdrawal
+    //    defers shared_hops_v2 to a continuation, then regrant /manual with replacement content at the new revision BEFORE
+    //    draining continuations. After draining, stale legacy bytes are purged while the replacement cache row survives!
+    const regrantUrl = 'https://replacement-863.example.org/manual'
+    const regrantEncodedUrl = 'https://replacement-863.example.org/%6Danual'
+    const staleLegacyId = await t.run(async (ctx) => {
+      for (let i = 0; i < 10; i++) {
+        await ctx.db.insert('phaseGSharedPublicSources', {
+          storageVersion: 'learn-v2.phase-g-storage.v1',
+          canonicalUrl: `https://replacement-863.example.org/!filler-${String(i).padStart(2, '0')}`,
+          publicLocator: 'https://replacement-863.example.org/',
+          title: `Filler ${i}`,
+          attribution: 'filler',
+          license: 'CC0-1.0',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          contentHash: 'c'.repeat(64),
+          contentType: 'text/html',
+          verifiedExcerpt: `Filler excerpt ${i}`,
+          topicTokens: ['filler'],
+          searchText: `Filler ${i}`,
+          verifiedAt: now - 10_000,
+          expiresAt: now + 86_400_000,
+        })
+      }
+      return await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: regrantEncodedUrl,
+        publicLocator: 'https://replacement-863.example.org/',
+        title: 'Stale Legacy Replacement Manual',
+        attribution: 'replacement-863.example.org (CC0-1.0)',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'd'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'STALE_PRE_REGRANT_BYTES',
+        topicTokens: ['stale'],
+        searchText: 'Stale Legacy Replacement Manual',
+        verifiedAt: now - 10_000,
+        expiresAt: now + 86_400_000,
+      })
+    })
+
+    const withdrawnRegrant = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [regrantUrl],
+      reason: 'robots_denied',
+      nowMs: now + 100,
+    })
+    expect(withdrawnRegrant).toMatchObject({ kind: 'invalidated', continuationScheduled: true })
+
+    // Regrant /manual with replacement content at revision 1 BEFORE continuation drains!
+    const storedReplacement = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: regrantUrl,
+      publicLocator: regrantUrl,
+      title: 'Replacement Permitted Manual',
+      attribution: 'replacement-863.example.org (CC0-1.0)',
+      license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license',
+      contentHash: 'e'.repeat(64),
+      contentType: 'text/html',
+      verifiedExcerpt: 'FRESH_REPLACEMENT_EXCERPT_BYTES',
+      expectedRightsRevision: 1,
+      nowMs: now + 200,
+    })
+    expect(storedReplacement).toMatchObject({ kind: 'updated', rightsRevision: 1 })
+
+    // Drain all scheduled continuations.
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // Stale legacy row (rev 0 < 1) MUST be deleted, while replacement cache row (rev 1) MUST survive!
+    expect(await t.run(ctx => ctx.db.get(staleLegacyId))).toBeNull()
+    const replacementRow = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources')
+      .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', regrantUrl))
+      .unique())
+    expect(replacementRow).toMatchObject({
+      rightsStatus: 'permitted',
+      rightsRevision: 1,
+      verifiedExcerpt: 'FRESH_REPLACEMENT_EXCERPT_BYTES',
+    })
+    const allAfter = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(JSON.stringify(allAfter)).not.toContain('STALE_PRE_REGRANT_BYTES')
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test('R1b #3: legacy 0618dda5 shared_hops continuation cursor (by_hasRedirectHops_and_rightsStatus) restarts cleanly at shared_hops_v2 without cursor rejection', async () => {
+  vi.useFakeTimers()
+  try {
+    phaseGFlags.enabled = true
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 13, 2, 10, 0)
+    const targetUrl = 'https://legacy-cursor-864.example.org/manual'
+    const encodedLegacyUrl = 'https://legacy-cursor-864.example.org/%6Danual'
+    const redirectedUrl = 'https://redirect-target-864.example.org/article'
+
+    // 1. Seed a canonical withdrawal sweep row (rev 1, sweepPending: true), a legacy /%6Danual cache row,
+    //    and multi-hop redirected cache rows so we can mint a REAL by_hasRedirectHops_and_rightsStatus cursor.
+    const { sweepId, legacyEncodedId, redirectedCacheId, legacyCursor } = await t.run(async (ctx) => {
+      const targetKey = await sourceRightsKey(targetUrl)
+      if (!targetKey) throw new Error('Expected targetKey')
+      const sweepId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: targetKey,
+        publicLocator: '',
+        title: '',
+        attribution: '',
+        rightsStatus: 'prohibited',
+        rightsProvenance: 'robots_denied',
+        rightsRevision: 1,
+        observationVersion: 1,
+        rightsWithdrawnAt: now,
+        sweepPending: true,
+        contentHash: '',
+        contentType: 'text/html',
+        verifiedExcerpt: '',
+        topicTokens: [],
+        searchText: '',
+        verifiedAt: now,
+        expiresAt: Number.MAX_SAFE_INTEGER,
+      })
+      const legacyEncodedId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: encodedLegacyUrl,
+        publicLocator: 'https://legacy-cursor-864.example.org/',
+        title: 'Legacy Encoded Manual',
+        attribution: 'legacy-cursor-864.example.org',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'a'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'LEGACY_CURSOR_SECRET_EXCERPT',
+        topicTokens: ['legacy'],
+        searchText: 'Legacy Encoded Manual',
+        verifiedAt: now - 5_000,
+        expiresAt: now + 86_400_000,
+      })
+      // Seed 2 rows with hasRedirectHops: true so paginating numItems: 1 issues a genuine non-null cursor!
+      await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: 'https://unrelated-hop-864.example.org/keep',
+        publicLocator: 'https://unrelated-hop-864.example.org/',
+        title: 'Unrelated Hop',
+        attribution: 'unrelated',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        hasRedirectHops: true,
+        rightsGrants: [{ key: 'unrelated-key', revision: 0 }],
+        contentHash: 'b'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'Keep unrelated hop.',
+        topicTokens: ['unrelated'],
+        searchText: 'Unrelated Hop',
+        verifiedAt: now - 5_000,
+        expiresAt: now + 86_400_000,
+      })
+      const redirectedCacheId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: redirectedUrl,
+        publicLocator: 'https://redirect-target-864.example.org/',
+        title: 'Redirected Matching Hop',
+        attribution: 'redirected',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        hasRedirectHops: true,
+        rightsGrants: [{ key: targetKey, revision: 0, pathOnly: true }],
+        contentHash: 'c'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'REDIRECTED_HOP_SECRET_EXCERPT',
+        topicTokens: ['redirected'],
+        searchText: 'Redirected Matching Hop',
+        verifiedAt: now - 5_000,
+        expiresAt: now + 86_400_000,
+      })
+      const page1 = await ctx.db.query('phaseGSharedPublicSources')
+        .withIndex('by_hasRedirectHops_and_rightsStatus', q => q.eq('hasRedirectHops', true).eq('rightsStatus', 'permitted'))
+        .paginate({ cursor: null, numItems: 1 })
+      if (page1.isDone || !page1.continueCursor) throw new Error('Expected non-null legacy cursor')
+      return { sweepId, legacyEncodedId, redirectedCacheId, legacyCursor: page1.continueCursor }
+    })
+
+    // 2. Deliver an already-queued 0618dda5 legacy continuation job with an opaque production-format
+    //    by_hasRedirectHops_and_rightsStatus cursor AND >8 cache rows so shared_hops_v2 must itself paginate!
+    //    Also confirm a live convex-test by_hasRedirectHops_and_rightsStatus cursor is accepted cleanly.
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 9; i++) {
+        await ctx.db.insert('phaseGSharedPublicSources', {
+          storageVersion: 'learn-v2.phase-g-storage.v1',
+          canonicalUrl: `https://aaa-cursor-filler-${String(i).padStart(2, '0')}.example.org/doc`,
+          publicLocator: 'https://aaa-cursor-filler.example.org/',
+          title: `Cursor Filler ${i}`,
+          attribution: 'filler',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          contentHash: 'd'.repeat(64),
+          contentType: 'text/html',
+          verifiedExcerpt: `Cursor filler ${i}`,
+          topicTokens: ['filler'],
+          searchText: `Cursor Filler ${i}`,
+          verifiedAt: now - 5_000,
+          expiresAt: now + 86_400_000,
+        })
+      }
+    })
+    const resumedOpaque = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      sweeps: [{ id: sweepId, revision: 1 }],
+      continuation: { stage: 'shared_hops', cursor: 'opaque-0618dda5-by_hasRedirectHops_and_rightsStatus-cursor' },
+      nowMs: now + 100,
+    })
+    expect(resumedOpaque).toMatchObject({ kind: 'invalidated', continuationScheduled: true })
+    const scheduledAfterReset = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+    const nextJobArgs = scheduledAfterReset
+      .filter(j => j.name === 'learnPhaseGSearch:invalidateSharedPublicSourceRights')
+      .map(j => j.args[0] as { continuation?: { stage?: string } })
+    expect(nextJobArgs.some(a => a.continuation?.stage === 'shared_hops_v2')).toBe(true)
+    expect(nextJobArgs.every(a => a.continuation?.stage !== 'shared_hops')).toBe(true)
+
+    const resumedLiveCursor = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      sweeps: [{ id: sweepId, revision: 1 }],
+      continuation: { stage: 'shared_hops', cursor: legacyCursor },
+      nowMs: now + 110,
+    })
+    expect(resumedLiveCursor.kind).toBe('invalidated')
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // 3. Both the legacy /%6Danual row AND the cross-origin multi-hop row MUST be purged cleanly, sweepPending cleared!
+    expect(await t.run(ctx => ctx.db.get(legacyEncodedId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(redirectedCacheId))).toBeNull()
+    expect((await t.run(ctx => ctx.db.get(sweepId)))?.sweepPending).toBeUndefined()
+    const remaining = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(JSON.stringify(remaining)).not.toContain('LEGACY_CURSOR_SECRET_EXCERPT')
+    expect(JSON.stringify(remaining)).not.toContain('REDIRECTED_HOP_SECRET_EXCERPT')
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test.each([
+  ['changed_bytes', 'admit'],
+  ['identical_bytes_pdm', 'admit'],
+  ['changed_bytes', 'corrections_only'],
+  ['identical_bytes_pdm', 'corrections_only'],
+] as const)(
+  'R1a A3: cache-only legacy /%6Danual row (0 owner snapshots) triggers cleanup on %s (%s) and never duplicates in prepareDiscoveryContext',
+  async (variant, mode) => {
+    vi.useFakeTimers()
+    try {
+      phaseGFlags.enabled = true
+      const t = convexTest(schema, modules)
+      const now = Date.UTC(2026, 11, 13, 2, 20, 0)
+      const ownerIdentity = { tokenIdentifier: `https://auth.example.com|a3-owner-${variant}-${mode}`, name: 'A3 Owner' }
+      const owner = t.withIdentity(ownerIdentity)
+      await owner.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: ownerIdentity.tokenIdentifier, enabled: true })
+      const voidRes = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Topology manifolds',
+        familiarity: 'Heard the terms',
+        focus: 'Compact manifolds handbook',
+      })
+      if (!voidRes.enabled) throw new Error('Expected enabled folderless void')
+
+      const canonicalUrl = `https://cache-only-a3-${variant}-${mode}.example.org/manual`
+      const encodedLegacyUrl = `https://cache-only-a3-${variant}-${mode}.example.org/%6Danual`
+      const h1 = '1'.repeat(64)
+      const h2 = '2'.repeat(64)
+
+      // 1. Seed ONLY a legacy permitted /%6Danual cache row (ZERO owner snapshots, ZERO folderless sources).
+      const legacyCacheId = await t.run(ctx => ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: encodedLegacyUrl,
+        publicLocator: `https://cache-only-a3-${variant}-${mode}.example.org/`,
+        title: 'Topology Manifolds Legacy Handbook',
+        attribution: 'cache-only-a3 (CC0-1.0)',
+        license: 'CC0-1.0',
+        licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: h1,
+        contentType: 'text/html',
+        verifiedExcerpt: 'STALE_LEGACY_CC0_TOPOLOGY_MANIFOLDS_EXCERPT',
+        topicTokens: ['topology', 'manifolds', 'compact', 'handbook'],
+        searchText: 'Topology Manifolds Legacy Handbook topology manifolds compact handbook',
+        verifiedAt: now - 10_000,
+        expiresAt: now + 86_400_000,
+      }))
+      expect(await t.run(ctx => ctx.db.query('learnSourceSnapshots').collect())).toHaveLength(0)
+      expect(await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())).toHaveLength(0)
+
+      // 2. Observe /manual with changed bytes or identical bytes + PDM.
+      const newHash = variant === 'changed_bytes' ? h2 : h1
+      const newLicense = variant === 'identical_bytes_pdm' ? 'PDM-1.0' : 'CC0-1.0'
+      const newLicenseUrl = variant === 'identical_bytes_pdm'
+        ? 'https://creativecommons.org/publicdomain/mark/1.0/'
+        : 'https://creativecommons.org/publicdomain/zero/1.0/'
+      const newExcerpt = variant === 'changed_bytes'
+        ? 'FRESH_UPDATED_TOPOLOGY_MANIFOLDS_EXCERPT'
+        : 'FRESH_PDM_TOPOLOGY_MANIFOLDS_EXCERPT'
+
+      if (mode === 'admit') {
+        const stored = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+          canonicalUrl,
+          publicLocator: canonicalUrl,
+          title: 'Topology Manifolds Fresh Handbook',
+          attribution: `cache-only-a3 (${newLicense})`,
+          license: newLicense,
+          licenseUrl: newLicenseUrl,
+          rightsProvenance: 'html_license',
+          contentHash: newHash,
+          contentType: 'text/html',
+          verifiedExcerpt: newExcerpt,
+          fetch: { observationVersion: 0, urls: [canonicalUrl] },
+          nowMs: now,
+        })
+        expect(stored.kind).toMatch(/stored|updated/u)
+
+        // Cleanup MUST have been scheduled even with ZERO owner snapshots!
+        const scheduled = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+        expect(scheduled.length).toBeGreaterThanOrEqual(1)
+
+        // PRE-DRAIN: prepareDiscoveryContext MUST return ONLY the new canonical candidate (NEVER the stale /%6Danual duplicate!).
+        const preDrainCtx = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, {
+          tokenIdentifier: ownerIdentity.tokenIdentifier,
+          teachingScope: {
+            kind: 'folderless_first_lesson',
+            folderlessVoidId: voidRes.voidId,
+            expectedVoidRevision: voidRes.revision,
+          },
+          nowMs: now + 50,
+        })
+        expect(preDrainCtx.admitted).toBe(true)
+        const matchingPre = (preDrainCtx.sharedPublicCandidates ?? []).filter(c => c.url.includes(`cache-only-a3-${variant}-${mode}`))
+        expect(matchingPre).toHaveLength(1)
+        expect(matchingPre[0]).toMatchObject({
+          url: canonicalUrl,
+          license: newLicense,
+          verifiedExcerpt: newExcerpt,
+        })
+        expect(JSON.stringify(preDrainCtx)).not.toContain('STALE_LEGACY_CC0_TOPOLOGY_MANIFOLDS_EXCERPT')
+      }
+      else {
+        // Reserve and dispatch a REAL publisher_safe_fetch permit through registered mutations, then flip Phase G OFF (corrections_only).
+        await seedApprovedProfiles(t, { now })
+        const monthKey = utcMonthKeyFromTimestamp(now)
+        const reserved = await t.mutation(reserveAndSealDispatchPermitRef, {
+          tokenIdentifier: ownerIdentity.tokenIdentifier,
+          teachingScope: {
+            kind: 'folderless_first_lesson',
+            folderlessVoidId: voidRes.voidId,
+            expectedVoidRevision: voidRes.revision,
+          },
+          provider: 'publisher_safe_fetch',
+          discoveryRunKey: hexHash(`a3run${variant === 'changed_bytes' ? '01' : '02'}`),
+          idempotencyKeyHash: hexHash(`a3id${variant === 'changed_bytes' ? '01' : '02'}`),
+          requestFingerprint: hexHash(`a3fp${variant === 'changed_bytes' ? '01' : '02'}`),
+          queryFingerprint: keyedFingerprint(`a3qf${variant === 'changed_bytes' ? '01' : '02'}`),
+          nowMs: now - 500,
+        }) as { kind: string, reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+        expect(reserved.kind).toBe('admitted')
+        const dispatched = await t.mutation(internal.learnPhaseGSearch.markPermitDispatched, {
+          tokenIdentifier: ownerIdentity.tokenIdentifier,
+          reservationId: reserved.reservationId,
+          permitToken: reserved.permitToken,
+          expectedRevision: reserved.revision,
+          publisherUrl: canonicalUrl,
+          nowMs: now - 100,
+        }) as { kind: string, observationVersion?: number }
+        expect(dispatched.kind).toBe('dispatched')
+        void monthKey
+        phaseGFlags.enabled = false
+        await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+          canonicalUrl,
+          publicLocator: canonicalUrl,
+          title: 'Topology Manifolds Fresh Handbook',
+          attribution: `cache-only-a3 (${newLicense})`,
+          license: newLicense,
+          licenseUrl: newLicenseUrl,
+          rightsProvenance: 'html_license',
+          contentHash: newHash,
+          contentType: 'text/html',
+          verifiedExcerpt: newExcerpt,
+          publisherReservationId: reserved.reservationId,
+          tokenIdentifier: ownerIdentity.tokenIdentifier,
+          fetch: { observationVersion: dispatched.observationVersion ?? 0, urls: [canonicalUrl] },
+          nowMs: now,
+        })
+      }
+
+      // 3. Drain all scheduled functions -> stale legacy /%6Danual row & excerpt MUST be completely deleted!
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+      expect(await t.run(ctx => ctx.db.get(legacyCacheId))).toBeNull()
+      const allShared = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+      expect(JSON.stringify(allShared)).not.toContain('STALE_LEGACY_CC0_TOPOLOGY_MANIFOLDS_EXCERPT')
+      if (mode === 'admit') {
+        const canonicalRow = allShared.find(r => r.canonicalUrl === canonicalUrl)
+        expect(canonicalRow).toMatchObject({
+          rightsStatus: 'permitted',
+          license: newLicense,
+          verifiedExcerpt: newExcerpt,
+        })
+      }
+      else {
+        // Re-enable and verify prepareDiscoveryContext never returns the purged legacy row.
+        phaseGFlags.enabled = true
+        const postCtx = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, {
+          tokenIdentifier: ownerIdentity.tokenIdentifier,
+          teachingScope: {
+            kind: 'folderless_first_lesson',
+            folderlessVoidId: voidRes.voidId,
+            expectedVoidRevision: voidRes.revision,
+          },
+          nowMs: now + 200,
+        })
+        expect(JSON.stringify(postCtx)).not.toContain('STALE_LEGACY_CC0_TOPOLOGY_MANIFOLDS_EXCERPT')
+      }
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  },
+)
