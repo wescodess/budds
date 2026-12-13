@@ -36,6 +36,10 @@ import {
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 import { baselineMasteryScoringArtifacts } from '../server/utils/learn-v2-mastery-scorer'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
+import {
+  commitVerifiedPublicAccess,
+  withdrawObservedPublicAccess,
+} from './lib/learnPhaseGSourceAuthority'
 
 const flags = vi.hoisted(() => ({
   hasEpochs: false,
@@ -44,11 +48,30 @@ const flags = vi.hoisted(() => ({
   responses: false,
   scoring: false,
   delivery: false,
+  phaseG: false,
   scorer: null as {
     registry: Awaited<ReturnType<typeof createLearnScorerRegistry>>
     saved: Awaited<ReturnType<typeof sealLearnScorerConfiguration>>
   } | null,
 }))
+
+vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  return {
+    ...actual,
+    get HAS_PHASE_G_CAPABILITIES() {
+      return flags.phaseG
+    },
+    get LEARN_PHASE_G_CAPABILITIES() {
+      return {
+        ...actual.LEARN_PHASE_G_CAPABILITIES,
+        sharedReservationLedger: flags.phaseG,
+        discoveryWaterfall: flags.phaseG,
+        sharedPublicSourceCache: flags.phaseG,
+      }
+    },
+  }
+})
 
 vi.mock('./lib/learnV2TeachingEpochFlag', () => ({
   get HAS_APPROVED_LEARN_TEACHING_EPOCHS() {
@@ -1140,6 +1163,7 @@ afterEach(() => {
   flags.responses = false
   flags.scoring = false
   flags.delivery = false
+  flags.phaseG = false
   Object.assign(ADAPTIVE_V2_PILOT_MANIFEST, ORIGINAL_PILOT_MANIFEST)
   vi.useRealTimers()
   vi.unstubAllEnvs()
@@ -2989,5 +3013,218 @@ describe('Phase D10 formative response commit and reference-comparison feedback'
     expect(receiptsForKey).toHaveLength(1)
     const replacedReceipt = receiptsForKey[0]!
     expect('expiresAt' in replacedReceipt ? replacedReceipt.expiresAt : undefined).toBeGreaterThan(NOW)
+  })
+
+  test('R1 #5: withdrawing an uncited 3rd web manifest member suppresses formative feedback grant, grant replay, feedback query, and stage-state query while preserving learner retainedWork (active & post-rollback)', async () => {
+    const PRIMARY_URL = 'https://physics.example.org/momentum-primary'
+    const RETRIEVAL_URL = 'https://physics.example.org/impulse-retrieval'
+    const UNCITED_S3_URL = 'https://physics.example.org/uncited-supplement-s3'
+
+    const attachThreeSourceWebManifest = async (f: SeededFixture) => {
+      return await f.t.run(async (ctx) => {
+        const userId = OWNER.tokenIdentifier
+        const [admitPrimary, admitRetrieval, admitS3] = await Promise.all([
+          commitVerifiedPublicAccess(ctx, {
+            submitted: PRIMARY_URL,
+            fetched: PRIMARY_URL,
+            hash: '1'.repeat(64),
+            rightsProvenance: 'link_license',
+            license: 'CC-BY-4.0',
+            now: NOW - 85_000,
+            mode: 'admit',
+          }),
+          commitVerifiedPublicAccess(ctx, {
+            submitted: RETRIEVAL_URL,
+            fetched: RETRIEVAL_URL,
+            hash: '3'.repeat(64),
+            rightsProvenance: 'link_license',
+            license: 'CC-BY-4.0',
+            now: NOW - 85_000,
+            mode: 'admit',
+          }),
+          commitVerifiedPublicAccess(ctx, {
+            submitted: UNCITED_S3_URL,
+            fetched: UNCITED_S3_URL,
+            hash: '5'.repeat(64),
+            rightsProvenance: 'link_license',
+            license: 'CC-BY-4.0',
+            now: NOW - 85_000,
+            mode: 'admit',
+          }),
+        ])
+        if (admitPrimary.kind !== 'ok' || admitRetrieval.kind !== 'ok' || admitS3.kind !== 'ok') {
+          throw new Error('Failed to admit 3-source public web manifest')
+        }
+        await ctx.db.patch(f.primarySourceIdentityId, {
+          canonicalUrl: PRIMARY_URL,
+          publicLocator: PRIMARY_URL,
+          privateLocator: PRIMARY_URL,
+        })
+        await ctx.db.patch(f.primarySourceSnapshotId, {
+          publicLocator: PRIMARY_URL,
+          privateLocator: PRIMARY_URL,
+          contentHash: '1'.repeat(64),
+          publicRightsKey: admitPrimary.primaryRightsKey,
+          publicRightsRevision: admitPrimary.primaryRightsRevision,
+          publicAccess: admitPrimary.publicAccess,
+          fetchedAt: NOW - 85_000,
+        })
+        await ctx.db.patch(f.retrievalSourceIdentityId, {
+          canonicalUrl: RETRIEVAL_URL,
+          publicLocator: RETRIEVAL_URL,
+          privateLocator: RETRIEVAL_URL,
+        })
+        await ctx.db.patch(f.retrievalSourceSnapshotId, {
+          publicLocator: RETRIEVAL_URL,
+          privateLocator: RETRIEVAL_URL,
+          contentHash: '3'.repeat(64),
+          publicRightsKey: admitRetrieval.primaryRightsKey,
+          publicRightsRevision: admitRetrieval.primaryRightsRevision,
+          publicAccess: admitRetrieval.publicAccess,
+          fetchedAt: NOW - 85_000,
+        })
+        const s3IdentityId = await ctx.db.insert('learnSourceIdentities', {
+          userId,
+          learningVoidId: f.voidId,
+          origin: 'user_url',
+          externalKey: `url:${UNCITED_S3_URL}`,
+          canonicalUrl: UNCITED_S3_URL,
+          publicLocator: UNCITED_S3_URL,
+          privateLocator: UNCITED_S3_URL,
+          title: 'Uncited Supplement S3',
+        })
+        const s3SnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+          userId,
+          learningVoidId: f.voidId,
+          blueprintRevisionId: f.blueprintRevisionId,
+          sourceIdentityId: s3IdentityId,
+          revision: 1,
+          recordRevision: 1,
+          status: 'user_accepted',
+          effectiveStatus: 'user_accepted',
+          conflictStatus: 'clear',
+          rightsStatus: 'permitted',
+          publicLocator: UNCITED_S3_URL,
+          privateLocator: UNCITED_S3_URL,
+          contentHash: '5'.repeat(64),
+          publicRightsKey: admitS3.primaryRightsKey,
+          publicRightsRevision: admitS3.primaryRightsRevision,
+          publicAccess: admitS3.publicAccess,
+          fetchedAt: NOW - 85_000,
+          createdAt: NOW - 85_000,
+        })
+        const manifest = [f.primarySourceSnapshotId, f.retrievalSourceSnapshotId, s3SnapshotId]
+          .sort((a, b) => String(a).localeCompare(String(b)))
+        await ctx.db.patch(f.sessionContentId, { publicSourceSnapshotIds: manifest })
+        return { s3SnapshotId }
+      })
+    }
+
+    // Scenario A: First feedback grant is refused after uncited S3 is withdrawn (active AND post-rollback)
+    setPhaseDFlags({ hasEpochs: true, phaseDAdmission: true, responses: true })
+    flags.phaseG = true
+    const fFirstGrant = await createFormativeFixture()
+    await attachThreeSourceWebManifest(fFirstGrant)
+    const committedA = await commitStage(fFirstGrant, 'retrieval', 'My initial impulse recall.', 'key_r1_5_commit_first')
+    expect(committedA.kind).toBe('accepted')
+
+    await fFirstGrant.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [UNCITED_S3_URL], reason: 'robots_denied', now: NOW + 1_000 })
+    })
+
+    for (const flagState of [true, false] as const) {
+      flags.phaseG = flagState
+      const deniedGrant = await fFirstGrant.owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+        version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+        idempotencyKey: `key_r1_5_first_grant_${String(flagState)}`,
+        responseSlotId: fFirstGrant.slots.retrieval!,
+        expectedSlotRevision: 2,
+        flow: 'today',
+      })
+      expect(deniedGrant).toMatchObject({ status: 'unavailable', reasonCode: 'retrieval_evidence_unavailable' })
+      expect(JSON.stringify(deniedGrant)).not.toContain(CANARY_RETRIEVAL_GUIDE)
+      expect(JSON.stringify(deniedGrant)).not.toContain(CANARY_RETRIEVAL_CLAIM)
+      expect(JSON.stringify(deniedGrant)).not.toContain('guideDigest')
+    }
+
+    // Scenario B: Post-grant replay, getFormativeFeedback (preserving retainedWork), and getFormativeStageState
+    setPhaseDFlags({ hasEpochs: true, phaseDAdmission: true, responses: true })
+    flags.phaseG = true
+    const fPostGrant = await createFormativeFixture()
+    await attachThreeSourceWebManifest(fPostGrant)
+    const learnerText = 'My retained recall: impulse equals force times contact duration.'
+    const committedB = await commitStage(fPostGrant, 'retrieval', learnerText, 'key_r1_5_commit_post')
+    expect(committedB.kind).toBe('accepted')
+
+    // Positive control before withdrawing S3: first grant succeeds and discloses guide
+    const granted = await fPostGrant.owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: 'key_r1_5_grant_live_01',
+      responseSlotId: fPostGrant.slots.retrieval!,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(granted.status).toBe('granted')
+    if (granted.status !== 'granted') throw new Error('Expected live grant before withdrawal')
+    expect(granted.receipt.guideDigest).toMatch(/^sha256:/)
+
+    const liveFeedbackBeforeWithdraw = await fPostGrant.owner.query(api.learnV2Responses.getFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      responseSlotId: fPostGrant.slots.retrieval!,
+      flow: 'today',
+    })
+    expect(liveFeedbackBeforeWithdraw.status).toBe('available')
+    expect(JSON.stringify(liveFeedbackBeforeWithdraw)).toContain(CANARY_RETRIEVAL_GUIDE)
+
+    // Withdraw uncited S3 (S1 & S2 remain completely live and cited!)
+    await fPostGrant.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [UNCITED_S3_URL], reason: 'noarchive', now: NOW + 2_000 })
+    })
+
+    for (const flagState of [true, false] as const) {
+      flags.phaseG = flagState
+
+      // 1. Same-key grant replay MUST refuse and withhold guide body / guideDigest / claims
+      const replayed = await fPostGrant.owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+        version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+        idempotencyKey: 'key_r1_5_grant_live_01',
+        responseSlotId: fPostGrant.slots.retrieval!,
+        expectedSlotRevision: 2,
+        flow: 'today',
+      })
+      expect(replayed).toMatchObject({ status: 'unavailable', reasonCode: 'retrieval_evidence_unavailable' })
+      expect(JSON.stringify(replayed)).not.toContain(CANARY_RETRIEVAL_GUIDE)
+      expect(JSON.stringify(replayed)).not.toContain(CANARY_RETRIEVAL_CLAIM)
+      expect(JSON.stringify(replayed)).not.toContain('guideDigest')
+
+      // 2. getFormativeFeedback MUST withhold guide & claims while PRESERVING learner's retainedWork!
+      const queriedFeedback = await fPostGrant.owner.query(api.learnV2Responses.getFormativeFeedback, {
+        version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+        responseSlotId: fPostGrant.slots.retrieval!,
+        flow: 'today',
+      })
+      expect(queriedFeedback).toMatchObject({
+        status: 'unavailable',
+        reasonCode: 'retrieval_evidence_unavailable',
+      })
+      if (queriedFeedback.status !== 'unavailable') throw new Error('Expected unavailable formative feedback')
+      expect(queriedFeedback.retainedWork).toMatchObject({
+        bodyAvailability: 'available',
+        submittedText: learnerText,
+      })
+      expect(JSON.stringify(queriedFeedback)).not.toContain(CANARY_RETRIEVAL_GUIDE)
+      expect(JSON.stringify(queriedFeedback)).not.toContain(CANARY_RETRIEVAL_CLAIM)
+      expect(JSON.stringify(queriedFeedback)).not.toContain('guideDigest')
+
+      // 3. getFormativeStageState MUST fail closed and withhold all guide/claim text
+      const stageState = await fPostGrant.owner.query(api.learnV2Responses.getFormativeStageState, {
+        version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+        studySessionId: fPostGrant.studySessionId,
+        flow: 'today',
+      })
+      expect(stageState).toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+      expect(JSON.stringify(stageState)).not.toContain(CANARY_RETRIEVAL_GUIDE)
+      expect(JSON.stringify(stageState)).not.toContain(CANARY_RETRIEVAL_CLAIM)
+    }
   })
 })

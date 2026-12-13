@@ -38,7 +38,11 @@ import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
-import { areContentManifestPublicSourcesLive, isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
+import {
+  areContentManifestPublicSourcesLive,
+  isDownstreamPublicSourceWithdrawn,
+  type DownstreamAuthorityMemo,
+} from './lib/learnPhaseGDownstreamAuthority'
 import { evaluateLearnMeasurementAdmission, LEARN_CHECK_SURFACE_VERSION, learnMeasurementItemPinsSchema } from '../shared/learn-v2-measurement'
 import { learnTimezoneSchema } from '../shared/learn-v2-responses'
 import { isEqualGroupsRenderer } from './lib/learnV2EqualGroupsPack'
@@ -1477,9 +1481,12 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
         assessment: todayAssessmentSummary(assessment), nextScheduledAt }
     }
     if (!candidate.pilot) {
+      const todayAuthorityMemo: DownstreamAuthorityMemo = {}
       if (
-        content.publicSourceSnapshotIds !== undefined
-        && !await areContentManifestPublicSourcesLive(ctx, userId, content, candidate.voidRow._id)
+        !await areContentManifestPublicSourcesLive(ctx, userId, content, candidate.voidRow._id, {
+          blueprint: candidate.blueprint,
+          memo: todayAuthorityMemo,
+        })
       ) {
         return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
       }
@@ -1500,7 +1507,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
           const folderLocator = identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId
             && typeof source.contentHash === 'string' && typeof source.sourceRevision === 'string'
           if (!storedEvidence && !folderLocator) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
-          if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity ?? undefined)) {
+          if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity ?? undefined, { memo: todayAuthorityMemo })) {
             return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
           }
         }

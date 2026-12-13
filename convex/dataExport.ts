@@ -443,7 +443,7 @@ export const getUserDataPage = pilotQuery({
       case 'studySessionRetrievalObjectives': return await ordinaryPage('studySessionRetrievalObjectives')
       case 'sessionContent': {
         const result = await ordinaryPage('sessionContent')
-        return { ...result, page: result.page.map(({ teachingExecutionRef: _teachingExecutionRef, publicSourceSnapshotIds: _publicSourceSnapshotIds, ...row }) => row) }
+        return { ...result, page: result.page.map(({ teachingExecutionRef: _teachingExecutionRef, ...row }) => row) }
       }
       case 'sessionContentBlocks': return await ordinaryPage('sessionContentBlocks')
       case 'sessionContentClaims': return await ordinaryPage('sessionContentClaims')

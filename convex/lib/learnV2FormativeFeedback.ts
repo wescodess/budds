@@ -98,6 +98,12 @@ import { LearnTeachingUnavailableError, requireTreatmentTeachingRef, sameStoredT
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
+import {
+  isContentPublicSourceAuthorityRequired,
+  isDownstreamPublicSourceWithdrawn,
+  verifySessionContentPublicSourcesLive,
+  type DownstreamAuthorityMemo,
+} from './learnPhaseGDownstreamAuthority'
 
 type ReadCtx = QueryCtx | MutationCtx
 type Flow = 'today' | 'canvas'
@@ -630,6 +636,7 @@ async function verifyLiveT0SourceForClaims(
     expectedEvidenceGroup?: 'primary' | 'retrieval'
     expectedTargetObjectiveId?: Id<'learnObjectives'>
     requireObjectiveSourceLink?: boolean
+    authorityMemo?: DownstreamAuthorityMemo
   } = {},
 ): Promise<{
   ok: true
@@ -755,6 +762,9 @@ async function verifyLiveT0SourceForClaims(
         if (!document || document.userId !== userId || document.status !== 'success' || !folder || !documentMatchesSnapshot(document, source)) {
           return { ok: false, reasonCode: failEvidence }
         }
+      }
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { memo: options.authorityMemo })) {
+        return { ok: false, reasonCode: failEvidence }
       }
       if (!await sourceBodyAvailable(ctx, userId, source._id)) {
         return { ok: false, reasonCode: failEvidence }
@@ -1370,6 +1380,7 @@ async function validateFormativeSlotAndBlocks(
     content: Doc<'sessionContent'>
     blocks: readonly Doc<'sessionContentBlocks'>[]
     teachingRef: StoredLearnTeachingExecutionRef | undefined
+    authorityMemo?: DownstreamAuthorityMemo
   },
 ): Promise<{
   ok: true
@@ -1549,6 +1560,17 @@ async function validateFormativeSlotAndBlocks(
     return { ok: false, reasonCode: 'guide_pins_mismatch' }
   }
 
+  const authorityMemo: DownstreamAuthorityMemo = input.authorityMemo ?? {}
+  if (
+    isContentPublicSourceAuthorityRequired(content, blueprint)
+    && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id, {
+      blueprint,
+      memo: authorityMemo,
+    })).ok
+  ) {
+    return { ok: false, reasonCode: stage === 'retrieval' ? 'retrieval_evidence_unavailable' : 'evidence_unavailable' }
+  }
+
   const evidenceGroup = stage === 'retrieval' ? 'retrieval' as const : 'primary' as const
   if (stage === 'retrieval') {
     if (!promptClaimOrders.length) {
@@ -1558,6 +1580,7 @@ async function validateFormativeSlotAndBlocks(
       expectedEvidenceGroup: 'retrieval',
       expectedTargetObjectiveId: slot.targetObjectiveId,
       requireObjectiveSourceLink: true,
+      authorityMemo,
     })
     if (!promptEvidence.ok) return promptEvidence
   }
@@ -1566,6 +1589,7 @@ async function validateFormativeSlotAndBlocks(
     expectedEvidenceGroup: evidenceGroup,
     expectedTargetObjectiveId: slot.targetObjectiveId,
     requireObjectiveSourceLink: stage === 'retrieval',
+    authorityMemo,
   })
   if (!guideEvidence.ok) return guideEvidence
 
@@ -2818,6 +2842,17 @@ export async function readFormativeStageStateForOwner(
     return unavailable('session_unavailable')
   }
 
+  const authorityMemo: DownstreamAuthorityMemo = {}
+  if (
+    isContentPublicSourceAuthorityRequired(content, blueprint)
+    && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id, {
+      blueprint,
+      memo: authorityMemo,
+    })).ok
+  ) {
+    return unavailable('evidence_unavailable')
+  }
+
   const voidPilotScoped = hasStoredPilotScope(voidRow) ? true : undefined
 
   const blocks = await ctx.db.query('sessionContentBlocks')
@@ -3005,6 +3040,7 @@ export async function readFormativeStageStateForOwner(
         content,
         blocks,
         teachingRef,
+        authorityMemo,
       })
       if (!validated.ok) {
         withheldSurfaces.push({
@@ -3118,6 +3154,7 @@ export async function readFormativeStageStateForOwner(
         expectedEvidenceGroup: descriptor.evidenceGroup,
         expectedTargetObjectiveId: block.targetObjectiveId,
         requireObjectiveSourceLink: descriptor.evidenceGroup === 'retrieval',
+        authorityMemo,
       })
       if (!evidenceCheck.ok) {
         withheldSurfaces.push({

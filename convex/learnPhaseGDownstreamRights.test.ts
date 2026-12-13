@@ -12,6 +12,7 @@ import {
 import { resolveAssessmentDisclosureContextForOwner } from './lib/learnV2AssessmentDisclosure'
 import { readLearnAssessmentScoringInput } from './lib/learnV2AssessmentScoringInput'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
+import { startStudySessionInTx } from './learnV2SessionContent'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 
 const phaseGFlags = vi.hoisted(() => ({
@@ -132,8 +133,11 @@ async function seedPublicWebGraph(options: {
   fetchedUrl?: string
   contentHash?: string
   legacyUnmarked?: boolean
-  incompleteProvenance?: 'missing_hash' | 'missing_locator'
+  incompleteProvenance?: 'missing_hash' | 'missing_locator' | 'missing_fetched_locator' | 'origin_only_fetched_locator' | 'origin_only_slash_fetched_locator'
+  hasRedirectHops?: boolean
+  sourcePolicy?: 'folder_only' | 'folder_plus_web' | 'web_only'
   includeSecondWebSource?: boolean
+  includeSecondUnmarkedWebSource?: boolean
   sessionStatus?: 'planned' | 'ready' | 'in_progress'
 } = {}): Promise<SeededGraph> {
   const t = options.runtime ?? convexTest(schema, modules)
@@ -182,6 +186,7 @@ async function seedPublicWebGraph(options: {
       revision: 1,
       recordRevision: 1,
       status: 'accepted',
+      ...(options.sourcePolicy ? { sourcePolicy: options.sourcePolicy } : {}),
       createdAt: now,
       updatedAt: now,
     })
@@ -250,13 +255,30 @@ async function seedPublicWebGraph(options: {
       primaryRightsRevision = committed.primaryRightsRevision
     }
 
+    const snapshotPublicLocator = options.incompleteProvenance === 'missing_locator'
+      ? 'opaque-locator'
+      : options.incompleteProvenance === 'missing_fetched_locator'
+        ? new URL(fetchedUrl).origin
+        : options.incompleteProvenance === 'origin_only_fetched_locator'
+          ? new URL(fetchedUrl).origin
+          : options.incompleteProvenance === 'origin_only_slash_fetched_locator'
+            ? `${new URL(fetchedUrl).origin}/`
+            : fetchedUrl
+    const snapshotPrivateLocator = options.incompleteProvenance === 'missing_locator'
+      || options.incompleteProvenance === 'missing_fetched_locator'
+      ? undefined
+      : options.incompleteProvenance === 'origin_only_fetched_locator'
+        ? new URL(fetchedUrl).origin
+        : options.incompleteProvenance === 'origin_only_slash_fetched_locator'
+          ? `${new URL(fetchedUrl).origin}/`
+          : fetchedUrl
     const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
       userId: id.tokenIdentifier,
       learningVoidId: voidId,
       origin: 'user_url',
       externalKey: `url:${submittedUrl}`,
       canonicalUrl: options.incompleteProvenance === 'missing_locator' ? undefined : submittedUrl,
-      publicLocator: options.incompleteProvenance === 'missing_locator' ? 'opaque-locator' : fetchedUrl,
+      publicLocator: snapshotPublicLocator,
       privateLocator: options.incompleteProvenance === 'missing_locator' ? undefined : submittedUrl,
       title: 'Thermodynamics Primer',
     })
@@ -271,8 +293,9 @@ async function seedPublicWebGraph(options: {
       effectiveStatus: 'user_accepted',
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
-      publicLocator: options.incompleteProvenance === 'missing_locator' ? 'opaque-locator' : fetchedUrl,
-      privateLocator: options.incompleteProvenance === 'missing_locator' ? undefined : fetchedUrl,
+      publicLocator: snapshotPublicLocator,
+      privateLocator: snapshotPrivateLocator,
+      ...(options.hasRedirectHops ? { hasRedirectHops: true } : {}),
       contentHash: options.incompleteProvenance === 'missing_hash' ? undefined : contentHash,
       publicRightsKey: primaryRightsKey,
       publicRightsRevision: primaryRightsRevision,
@@ -284,8 +307,8 @@ async function seedPublicWebGraph(options: {
     const excerptId = await ctx.db.insert('learnSourceExcerpts', {
       userId: id.tokenIdentifier,
       sourceSnapshotId: snapshotId,
-      locator: options.incompleteProvenance === 'missing_locator' ? 'section:1' : fetchedUrl,
-      privateLocator: options.incompleteProvenance === 'missing_locator' ? undefined : fetchedUrl,
+      locator: options.incompleteProvenance === 'missing_locator' ? 'section:1' : snapshotPublicLocator,
+      privateLocator: snapshotPrivateLocator,
       excerpt: 'Energy is conserved across closed thermodynamic systems.',
       rightsStatus: 'permitted',
       trustClassification: 'untrusted_source_data',
@@ -299,17 +322,31 @@ async function seedPublicWebGraph(options: {
 
     let secondSnapshotId: Id<'learnSourceSnapshots'> | undefined
     const dispatchSnapshotIds: Id<'learnSourceSnapshots'>[] = [snapshotId]
-    if (options.includeSecondWebSource) {
-      const committed2 = await commitVerifiedPublicAccess(ctx, {
-        submitted: SECOND_URL,
-        fetched: SECOND_URL,
-        hash: HASH_S2,
-        rightsProvenance: 'link_license',
-        license: 'CC-BY-4.0',
-        now,
-        mode: 'admit',
-      })
-      if (committed2.kind !== 'ok') throw new Error(`Failed to admit secondary public source: ${committed2.kind}`)
+    if (options.includeSecondWebSource || options.includeSecondUnmarkedWebSource) {
+      let secondPublicAccess:
+        | {
+            submitted: { key: string, revision: number, pathOnly?: true }
+            fetched: { key: string, revision: number, pathOnly?: true }
+            hops?: Array<{ key: string, revision: number, pathOnly?: true }>
+          }
+        | undefined
+      let secondPrimaryRightsKey: string | undefined
+      let secondPrimaryRightsRevision: number | undefined
+      if (!options.includeSecondUnmarkedWebSource) {
+        const committed2 = await commitVerifiedPublicAccess(ctx, {
+          submitted: SECOND_URL,
+          fetched: SECOND_URL,
+          hash: HASH_S2,
+          rightsProvenance: 'link_license',
+          license: 'CC-BY-4.0',
+          now,
+          mode: 'admit',
+        })
+        if (committed2.kind !== 'ok') throw new Error(`Failed to admit secondary public source: ${committed2.kind}`)
+        secondPublicAccess = committed2.publicAccess
+        secondPrimaryRightsKey = committed2.primaryRightsKey
+        secondPrimaryRightsRevision = committed2.primaryRightsRevision
+      }
       const identity2 = await ctx.db.insert('learnSourceIdentities', {
         userId: id.tokenIdentifier,
         learningVoidId: voidId,
@@ -334,9 +371,9 @@ async function seedPublicWebGraph(options: {
         publicLocator: SECOND_URL,
         privateLocator: SECOND_URL,
         contentHash: HASH_S2,
-        publicRightsKey: committed2.primaryRightsKey,
-        publicRightsRevision: committed2.primaryRightsRevision,
-        publicAccess: committed2.publicAccess,
+        publicRightsKey: secondPrimaryRightsKey,
+        publicRightsRevision: secondPrimaryRightsRevision,
+        publicAccess: secondPublicAccess,
         trustClassification: 'untrusted_source_data',
         fetchedAt: now,
         createdAt: now,
@@ -1484,5 +1521,738 @@ describe('Phase G live public-source rights enforcement across downstream teachi
       studySessionId: activeFolder.sessionId,
     })
     expect(activeDto?.blocks.length).toBeGreaterThan(0)
+  })
+
+  test('R1 #1: rollback (true -> false) never restores withdrawn unmarked legacy web teaching, drawers, Today, Mission, hints, assessment delivery, scoring, or in-flight generation jobs', async () => {
+    // 1. Pre-activation off-mode unmarked web lesson (zero Phase G authority history -> works & compact probe only)
+    phaseGFlags.enabled = false
+    const legacy = await seedPublicWebGraph({
+      legacyUnmarked: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    const contentId = await publishLessonThroughRegisteredPipeline(legacy)
+    const preActivationStored = await legacy.t.run(ctx => ctx.db.get(contentId))
+    expect(preActivationStored?.publicSourceSnapshotIds).toBeUndefined()
+    await legacy.t.run(ctx => ctx.db.patch(contentId, { providerModel: 'test/mastery-model' }))
+    const startRes = await startLesson(legacy, 'start-pre-activation-unmarked')
+    const drawer = await attachEvidenceDrawerActivity(legacy, contentId)
+    const oppId = await seedAssessmentOpportunityForSession(legacy, contentId)
+
+    // Pre-activation before any Phase G authority exists: lesson is readable
+    const preActivationDto = await legacy.owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: legacy.sessionId,
+    })
+    expect(preActivationDto?.blocks.length).toBeGreaterThan(0)
+
+    // Acquire and dispatch a mastery scoring lease pre-withdrawal
+    const midScoreBegin = await legacy.t.mutation(internal.learnV2Mastery.beginMasteryScoring, {
+      tokenIdentifier: legacy.userId,
+      studySessionId: legacy.sessionId,
+      expectedSessionRevision: startRes.revision,
+      expectedContentRevision: startRes.sessionContentRevision,
+      expectedPlanRecordRevision: 1,
+      expectedBlueprintRecordRevision: 1,
+      response: 'Energy is conserved.',
+      confidence: 4,
+      idempotencyKey: 'score-unmarked-rollback',
+    })
+    if (midScoreBegin.kind !== 'acquired') throw new Error(`Expected acquired scoring lease, got ${midScoreBegin.kind}`)
+    const midScoreInput = await legacy.t.query(internal.learnV2Mastery.getMasteryScoringInput, {
+      tokenIdentifier: legacy.userId,
+      studySessionId: legacy.sessionId,
+      expectedSessionRevision: startRes.revision,
+      expectedContentRevision: startRes.sessionContentRevision,
+      expectedPlanRecordRevision: 1,
+      expectedBlueprintRecordRevision: 1,
+      response: 'Energy is conserved.',
+      confidence: 4,
+      idempotencyKey: 'score-unmarked-rollback',
+      scoringJobId: midScoreBegin.jobId,
+    })
+    if (midScoreInput.kind !== 'score') throw new Error(`Expected score input, got ${midScoreInput.kind}`)
+    await legacy.t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, {
+      tokenIdentifier: legacy.userId,
+      jobId: midScoreBegin.jobId,
+      leaseToken: midScoreBegin.leaseToken,
+    })
+
+    // Also seed an unmarked in-flight generation job in the SAME runtime
+    const inFlight = await seedPublicWebGraph({
+      runtime: legacy.t,
+      identity: OWNER_B,
+      legacyUnmarked: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    const { leaseToken: inFlightLease, runningRevision: inFlightRev } = await leaseAndBeginJob(inFlight)
+
+    // 2. Enable Phase G and withdraw NEVER-admitted pre-activation fetched URL (writes canonical tombstone, no repr: row!)
+    phaseGFlags.enabled = true
+    await legacy.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [FETCHED_URL], reason: 'robots_denied', now: 1_800_000_020_000 })
+    })
+
+    // 3. Roll back Phase G flags (true -> false)
+    phaseGFlags.enabled = false
+
+    // ALL surfaces MUST remain suppressed post-rollback!
+    expect(await legacy.owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: legacy.sessionId,
+    })).toBeNull()
+    expect(await legacy.owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+      studySessionId: legacy.sessionId,
+      idempotencyKey: 'delivery-unmarked-rollback',
+    })).toMatchObject({ value: null })
+
+    const publicDrawer = await legacy.owner.query(api.learnAdaptiveEvidence.getThreadActivityEvidence, {
+      threadId: drawer.threadId,
+      activityId: drawer.activityKey,
+    })
+    expect(publicDrawer).toMatchObject({ eligibility: 'blocked', integrityState: 'unavailable', claims: [] })
+
+    const internalDrawer = await legacy.owner.query(internal.learnAdaptiveEvidence.getActivityEvidence, {
+      activityId: drawer.activityKey,
+    })
+    expect(internalDrawer).toMatchObject({ eligibility: 'blocked', integrityState: 'unavailable', claims: [] })
+
+    const today = await legacy.owner.query(api.learnV2Today.getToday, {})
+    expect(today).toMatchObject({ status: 'blocked', reason: 'content_evidence_unavailable' })
+
+    const mission = await legacy.owner.query(api.learnV2Journey.getMission, { learningVoidId: legacy.voidId })
+    expect(mission?.sources.counts.accepted).toBe(0)
+    expect(mission?.sources.counts.unavailable).toBe(1)
+    expect(mission?.sources.items[0]).toMatchObject({
+      effectiveStatus: 'unavailable',
+      rightsStatus: 'prohibited',
+      publicLocator: null,
+      excerpt: null,
+    })
+
+    await expect(legacy.owner.mutation(api.learnV2Mastery.recordAssistanceUse, {
+      studySessionId: legacy.sessionId,
+      expectedSessionRevision: startRes.revision,
+      kind: 'substantive_hint',
+    })).rejects.toThrow(/Requested assistance is unavailable/)
+
+    const assessmentCheck = await legacy.t.run(async (ctx) => {
+      const disclosure = await resolveAssessmentDisclosureContextForOwner(ctx, legacy.userId, oppId)
+      let scoringRejected = false
+      try {
+        const opp = (await ctx.db.get(oppId))!
+        await readLearnAssessmentScoringInput(ctx, legacy.userId, opp, 'acceptance', 'Energy is conserved.')
+      }
+      catch {
+        scoringRejected = true
+      }
+      return { evidenceAvailable: disclosure?.evidenceAvailable ?? false, scoringRejected }
+    })
+    expect(assessmentCheck).toEqual({ evidenceAvailable: false, scoringRejected: true })
+
+    await expect(legacy.t.mutation(internal.learnV2Mastery.recordMasteryAttempt, {
+      tokenIdentifier: legacy.userId,
+      studySessionId: legacy.sessionId,
+      expectedSessionRevision: startRes.revision,
+      expectedContentRevision: startRes.sessionContentRevision,
+      expectedPlanRecordRevision: 1,
+      expectedBlueprintRecordRevision: 1,
+      response: 'Energy is conserved.',
+      confidence: 4,
+      idempotencyKey: 'score-unmarked-rollback',
+      scoringJobId: midScoreBegin.jobId,
+      scoringLeaseToken: midScoreBegin.leaseToken,
+      providerResponseId: 'resp-unmarked-rollback',
+      scoredSourceSnapshotIds: midScoreInput.sourceSnapshotIds,
+      scoredContentRevisionPins: midScoreInput.contentRevisionPins,
+      scorerVerdict: masteryVerdict(),
+    })).rejects.toThrow(/Started session evidence is unavailable/)
+
+    // Unmarked in-flight generation job MUST block rather than publishing ready after rollback!
+    const inFlightCommit = await inFlight.t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+      tokenIdentifier: inFlight.userId,
+      jobId: inFlight.jobId,
+      leaseToken: inFlightLease,
+      expectedRevision: inFlightRev,
+      candidateJson: JSON.stringify(makeCandidate(inFlight.snapshotId)),
+      verifierDecisionsJson: makeVerifierDecisions(inFlight.snapshotId, inFlight.excerptId),
+    })
+    expect(inFlightCommit.status).toBe('blocked')
+    const inFlightSession = await inFlight.t.run(ctx => ctx.db.get(inFlight.sessionId))
+    expect(inFlightSession?.status).toBe('planned')
+  })
+
+  test('R1 #2: legacy 2-source unmarked job citing only S1 reconstructs complete lineage, backfills [S1, S2], blocks on uncited S2 withdrawal (active & post-rollback), and fails closed when lineage is missing', async () => {
+    // Part A: Start-time backfill persists BOTH S1 and uncited S2
+    phaseGFlags.enabled = false
+    const backfillGraph = await seedPublicWebGraph({
+      legacyUnmarked: true,
+      includeSecondUnmarkedWebSource: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    const backfillContentId = await publishLessonThroughRegisteredPipeline(backfillGraph)
+    expect((await backfillGraph.t.run(ctx => ctx.db.get(backfillContentId)))?.publicSourceSnapshotIds).toBeUndefined()
+
+    phaseGFlags.enabled = true
+    await startLesson(backfillGraph, 'start-legacy-2source-backfill')
+    const afterBackfill = await backfillGraph.t.run(ctx => ctx.db.get(backfillContentId))
+    expect(afterBackfill?.publicSourceSnapshotIds).toEqual(
+      [backfillGraph.snapshotId, backfillGraph.secondSnapshotId!].sort((a, b) => String(a).localeCompare(String(b))),
+    )
+
+    // Part B: Unbackfilled 2-source legacy lesson suppresses all surfaces on uncited S2 withdrawal (both active & post-rollback)
+    phaseGFlags.enabled = false
+    const unbackfilled = await seedPublicWebGraph({
+      legacyUnmarked: true,
+      includeSecondUnmarkedWebSource: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    const unbackfilledContentId = await publishLessonThroughRegisteredPipeline(unbackfilled)
+    await unbackfilled.t.run(ctx => ctx.db.patch(unbackfilledContentId, { providerModel: 'test/mastery-model' }))
+    const unbackfilledStart = await startLesson(unbackfilled, 'start-legacy-2source-unbackfilled')
+    const drawer = await attachEvidenceDrawerActivity(unbackfilled, unbackfilledContentId)
+    expect((await unbackfilled.t.run(ctx => ctx.db.get(unbackfilledContentId)))?.publicSourceSnapshotIds).toBeUndefined()
+
+    // Withdraw uncited S2 while Phase G is active
+    phaseGFlags.enabled = true
+    await unbackfilled.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [SECOND_URL], reason: 'noarchive', now: 1_800_000_021_000 })
+    })
+
+    for (const flagState of [true, false] as const) {
+      phaseGFlags.enabled = flagState
+      expect(await unbackfilled.owner.query(api.learnV2SessionContent.getSessionContent, {
+        studySessionId: unbackfilled.sessionId,
+      })).toBeNull()
+      expect(await unbackfilled.owner.query(api.learnAdaptiveEvidence.getThreadActivityEvidence, {
+        threadId: drawer.threadId,
+        activityId: drawer.activityKey,
+      })).toMatchObject({ eligibility: 'blocked', integrityState: 'unavailable', claims: [] })
+      expect(await unbackfilled.owner.query(api.learnV2Today.getToday, {})).toMatchObject({
+        status: 'blocked',
+        reason: 'content_evidence_unavailable',
+      })
+      await expect(unbackfilled.owner.mutation(api.learnV2Mastery.recordAssistanceUse, {
+        studySessionId: unbackfilled.sessionId,
+        expectedSessionRevision: unbackfilledStart.revision,
+        kind: 'substantive_hint',
+      })).rejects.toThrow(/Requested assistance is unavailable/)
+      await expect(unbackfilled.t.mutation(internal.learnV2Mastery.beginMasteryScoring, {
+        tokenIdentifier: unbackfilled.userId,
+        studySessionId: unbackfilled.sessionId,
+        expectedSessionRevision: unbackfilledStart.revision,
+        expectedContentRevision: 1,
+        expectedPlanRecordRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        response: 'Energy is conserved.',
+        confidence: 4,
+        idempotencyKey: `score-uncited-s2-${String(flagState)}`,
+      })).rejects.toThrow(/Started session evidence is unavailable/)
+    }
+
+    // Part C: Missing generation lineage for an unmarked legacy web lesson MUST fail closed
+    phaseGFlags.enabled = true
+    const orphan = await seedPublicWebGraph({
+      legacyUnmarked: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    const orphanContentId = await publishLessonThroughRegisteredPipeline(orphan)
+    await orphan.t.run(async (ctx) => {
+      await ctx.db.patch(orphanContentId, { publicSourceSnapshotIds: undefined })
+      await ctx.db.delete(orphan.jobId)
+    })
+    expect(await orphan.owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: orphan.sessionId,
+    })).toBeNull()
+    const orphanSession = (await orphan.t.run(ctx => ctx.db.get(orphan.sessionId)))!
+    await expect(orphan.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: orphan.sessionId,
+      expectedSessionRevision: orphanSession.revision,
+      expectedContentRevision: 1,
+      idempotencyKey: 'start-orphan-legacy-web',
+    })).rejects.toThrow(/evidence is unavailable/)
+  })
+
+  test('R1 #3: dispatch checkpoints refuse and write zero rate events when public source is withdrawn between input assembly and dispatch', async () => {
+    phaseGFlags.enabled = true
+
+    // 1. Blueprint provider dispatch checkpoint
+    const bpGraph = await seedPublicWebGraph({ sourcePolicy: 'folder_plus_web' })
+    const bpJobId = await bpGraph.t.run(async (ctx) => {
+      const now = 1_800_000_022_000
+      return await ctx.db.insert('learnJobs', {
+        userId: bpGraph.userId,
+        learningVoidId: bpGraph.voidId,
+        blueprintRevisionId: bpGraph.blueprintRevisionId,
+        type: 'blueprint_generation',
+        status: 'running',
+        revision: 2,
+        idempotencyKey: 'bp-dispatch-checkpoint-test',
+        inputDigest: `sha256:${'b'.repeat(64)}`,
+        expectedVoidRevision: 2,
+        expectedBlueprintRecordRevision: 1,
+        attempts: 0,
+        leaseToken: 'bp-lease-1',
+        leaseExpiresAt: now + 60_000,
+        createdAt: now,
+        updatedAt: now,
+      })
+    })
+    await bpGraph.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [SUBMITTED_URL], reason: 'robots_denied', now: 1_800_000_022_500 })
+    })
+    await expect(bpGraph.t.mutation(internal.learnV2Blueprints.markBlueprintProviderDispatchStarted, {
+      tokenIdentifier: bpGraph.userId,
+      jobId: bpJobId,
+      leaseToken: 'bp-lease-1',
+      expectedRevision: 2,
+      supportingSourceSnapshotIds: [bpGraph.snapshotId],
+    })).rejects.toThrow(/accepted sources|unavailable/i)
+    expect((await bpGraph.t.run(ctx => ctx.db.get(bpJobId)))?.checkpoint).not.toBe('provider_dispatch_started')
+
+    // 2. Session content provider dispatch checkpoint
+    const genGraph = await seedPublicWebGraph({ sourcePolicy: 'folder_plus_web' })
+    const { leaseToken: genLease, runningRevision: genRev } = await leaseAndBeginJob(genGraph)
+    const genInput = await genGraph.t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+      tokenIdentifier: genGraph.userId,
+      jobId: genGraph.jobId,
+      leaseToken: genLease,
+      expectedRevision: genRev,
+    })
+    expect(genInput.sources.length).toBe(1)
+    await genGraph.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [FETCHED_URL], reason: 'noarchive', now: 1_800_000_023_000 })
+    })
+    const genDispatchBlocked = await genGraph.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: genGraph.userId,
+      jobId: genGraph.jobId,
+      leaseToken: genLease,
+      expectedRevision: genRev,
+      dispatchProtocolVersion: 2,
+    })
+    expect(genDispatchBlocked).toEqual({ status: 'blocked', reason: 'evidence_unavailable' })
+    const genJobAfter = await genGraph.t.run(ctx => ctx.db.get(genGraph.jobId))
+    expect(genJobAfter?.status).toBe('blocked')
+    expect(genJobAfter?.checkpoint).not.toBe('provider_dispatch_started')
+
+    // 3. Verifier dispatch checkpoint
+    const verifierGraph = await seedPublicWebGraph({ sourcePolicy: 'folder_plus_web' })
+    const { leaseToken: verLease, runningRevision: verRev } = await leaseAndBeginJob(verifierGraph)
+    const dispatchOk = await verifierGraph.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: verifierGraph.userId,
+      jobId: verifierGraph.jobId,
+      leaseToken: verLease,
+      expectedRevision: verRev,
+      dispatchProtocolVersion: 2,
+    })
+    expect(dispatchOk).toEqual({ status: 'ok' })
+    await verifierGraph.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [SUBMITTED_URL], reason: 'robots_denied', now: 1_800_000_023_500 })
+    })
+    const verDispatchBlocked = await verifierGraph.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: verifierGraph.userId,
+      jobId: verifierGraph.jobId,
+      leaseToken: verLease,
+      expectedRevision: verRev,
+      dispatchProtocolVersion: 2,
+    })
+    expect(verDispatchBlocked).toEqual({ status: 'blocked', reason: 'evidence_unavailable' })
+    const verJobAfter = await verifierGraph.t.run(ctx => ctx.db.get(verifierGraph.jobId))
+    expect(verJobAfter?.status).toBe('blocked')
+    expect(verJobAfter?.checkpoint).not.toBe('verifier_dispatch_started')
+
+    // 4. Mastery scoring Io authorization & dispatch checkpoint (active AND post-rollback) -> zero rate events!
+    for (const rollbackBeforeDispatch of [false, true] as const) {
+      phaseGFlags.enabled = true
+      const scoreGraph = await seedPublicWebGraph({ sourcePolicy: 'folder_plus_web' })
+      const contentId = await publishLessonThroughRegisteredPipeline(scoreGraph)
+      await scoreGraph.t.run(ctx => ctx.db.patch(contentId, { providerModel: 'test/mastery-model' }))
+      const started = await startLesson(scoreGraph, `start-score-dispatch-${String(rollbackBeforeDispatch)}`)
+      const begun = await scoreGraph.t.mutation(internal.learnV2Mastery.beginMasteryScoring, {
+        tokenIdentifier: scoreGraph.userId,
+        studySessionId: scoreGraph.sessionId,
+        expectedSessionRevision: started.revision,
+        expectedContentRevision: started.sessionContentRevision,
+        expectedPlanRecordRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        response: 'Energy is conserved.',
+        confidence: 4,
+        idempotencyKey: `score-dispatch-cp-${String(rollbackBeforeDispatch)}`,
+      })
+      if (begun.kind !== 'acquired') throw new Error(`Expected acquired scoring lease, got ${begun.kind}`)
+      const scoringInput = await scoreGraph.t.query(internal.learnV2Mastery.getMasteryScoringInput, {
+        tokenIdentifier: scoreGraph.userId,
+        studySessionId: scoreGraph.sessionId,
+        expectedSessionRevision: started.revision,
+        expectedContentRevision: started.sessionContentRevision,
+        expectedPlanRecordRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        response: 'Energy is conserved.',
+        confidence: 4,
+        idempotencyKey: `score-dispatch-cp-${String(rollbackBeforeDispatch)}`,
+        scoringJobId: begun.jobId,
+      })
+      expect(scoringInput.kind).toBe('score')
+
+      // Withdraw between input assembly and dispatch checkpoint
+      await scoreGraph.t.run(async (ctx) => {
+        await withdrawObservedPublicAccess(ctx, { urls: [FETCHED_URL], reason: 'robots_denied', now: 1_800_000_024_000 })
+      })
+      if (rollbackBeforeDispatch) {
+        phaseGFlags.enabled = false
+      }
+
+      const ioAuth = await scoreGraph.t.mutation(internal.learnV2Mastery.authorizeMasteryScoringIo, {
+        tokenIdentifier: scoreGraph.userId,
+        jobId: begun.jobId,
+        leaseToken: begun.leaseToken,
+        stage: 'provider_dispatch',
+      })
+      expect(ioAuth).toMatchObject({ kind: 'denied', code: 'evidence_unavailable', retryable: false })
+
+      await expect(scoreGraph.t.mutation(internal.learnV2Mastery.markMasteryScoringDispatched, {
+        tokenIdentifier: scoreGraph.userId,
+        jobId: begun.jobId,
+        leaseToken: begun.leaseToken,
+      })).rejects.toThrow(/Started session evidence is unavailable/)
+
+      const jobAndRates = await scoreGraph.t.run(async (ctx) => {
+        const job = await ctx.db.get(begun.jobId)
+        const rateEvents = await ctx.db.query('learnMasteryScoringRateEvents')
+          .withIndex('by_userId_and_createdAt', q => q.eq('userId', scoreGraph.userId))
+          .collect()
+        return { status: job?.status, checkpoint: job?.checkpoint, rateEventCount: rateEvents.length }
+      })
+      expect(jobAndRates).toEqual({
+        status: 'leased',
+        checkpoint: 'reserved',
+        rateEventCount: 0,
+      })
+    }
+  })
+
+  test('R1 #4: missing or origin-only fetched privateLocator on unmarked redirected evidence fails closed, while complete non-redirected and redirected snapshots pass', async () => {
+    phaseGFlags.enabled = true
+
+    for (const variant of [
+      { incompleteProvenance: 'missing_fetched_locator' as const, hasRedirectHops: true },
+      { incompleteProvenance: 'missing_fetched_locator' as const, hasRedirectHops: false },
+      { incompleteProvenance: 'origin_only_fetched_locator' as const, hasRedirectHops: false },
+      { incompleteProvenance: 'origin_only_slash_fetched_locator' as const, hasRedirectHops: false },
+    ]) {
+      const { incompleteProvenance, hasRedirectHops } = variant
+      const broken = await seedPublicWebGraph({
+        legacyUnmarked: true,
+        incompleteProvenance,
+        hasRedirectHops,
+        sourcePolicy: 'folder_plus_web',
+      })
+      const { leaseToken, runningRevision } = await leaseAndBeginJob(broken)
+      await expect(broken.t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+        tokenIdentifier: broken.userId,
+        jobId: broken.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+      })).rejects.toThrow(/evidence_unavailable/)
+
+      const commitRes = await broken.t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+        tokenIdentifier: broken.userId,
+        jobId: broken.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        candidateJson: JSON.stringify(makeCandidate(broken.snapshotId)),
+        verifierDecisionsJson: makeVerifierDecisions(broken.snapshotId, broken.excerptId),
+      })
+      expect(commitRes.status).toBe('blocked')
+
+      // Even if a pre-activation lesson was published before Phase G, start & 8-block delivery fail closed
+      phaseGFlags.enabled = false
+      const publishedBroken = await seedPublicWebGraph({
+        legacyUnmarked: true,
+        incompleteProvenance,
+        hasRedirectHops,
+        sourcePolicy: 'folder_plus_web',
+      })
+      const contentId = await publishLessonThroughRegisteredPipeline(publishedBroken)
+      phaseGFlags.enabled = true
+      const readySess = (await publishedBroken.t.run(ctx => ctx.db.get(publishedBroken.sessionId)))!
+      await expect(publishedBroken.owner.mutation(api.learnV2SessionContent.startStudySession, {
+        studySessionId: publishedBroken.sessionId,
+        expectedSessionRevision: readySess.revision,
+        expectedContentRevision: 1,
+        idempotencyKey: `start-broken-${incompleteProvenance}-${String(hasRedirectHops)}`,
+      })).rejects.toThrow(/evidence is unavailable/)
+      expect(await publishedBroken.owner.query(api.learnV2SessionContent.getSessionContent, {
+        studySessionId: publishedBroken.sessionId,
+      })).toBeNull()
+      expect(contentId).toBeTruthy()
+    }
+
+    // Positive controls: complete non-redirected AND complete redirected permitted web snapshots still pass!
+    phaseGFlags.enabled = true
+    for (const pair of [
+      { label: 'non-redirected', submittedUrl: FETCHED_URL, fetchedUrl: FETCHED_URL },
+      { label: 'redirected', submittedUrl: SUBMITTED_URL, fetchedUrl: FETCHED_URL },
+    ]) {
+      const okGraph = await seedPublicWebGraph({
+        submittedUrl: pair.submittedUrl,
+        fetchedUrl: pair.fetchedUrl,
+        sourcePolicy: 'folder_plus_web',
+      })
+      await publishLessonThroughRegisteredPipeline(okGraph)
+      await startLesson(okGraph, `start-complete-${pair.label}`)
+      const dto = await okGraph.owner.query(api.learnV2SessionContent.getSessionContent, {
+        studySessionId: okGraph.sessionId,
+      })
+      expect(dto?.blocks.length).toBeGreaterThan(0)
+    }
+  })
+
+  test('R1 #6: adaptive replayActivityPlan and recordMeaningfulActivityStarted fail closed on uncited manifest S2 withdrawal (active & post-rollback)', async () => {
+    phaseGFlags.enabled = true
+    const graph = await seedPublicWebGraph({
+      includeSecondWebSource: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    const contentId = await publishLessonThroughRegisteredPipeline(graph)
+    const { threadId, claimId, supportId } = await graph.t.run(async (ctx) => {
+      const now = 1_800_000_025_000
+      const claim = (await ctx.db.query('sessionContentClaims')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', graph.userId).eq('sessionContentId', contentId))
+        .first())!
+      const support = (await ctx.db.query('learnClaimSupports')
+        .withIndex('by_userId_and_sessionContentClaimId', q =>
+          q.eq('userId', graph.userId).eq('sessionContentClaimId', claim._id))
+        .first())!
+      const tid = await ctx.db.insert('learningThreads', {
+        userId: graph.userId,
+        originalNeed: 'Learn conservation of energy.',
+        intent: 'understand',
+        availableTime: '25',
+        authorityKind: 'v2_mission',
+        learningVoidId: graph.voidId,
+        sourceScope: { kind: 'folder', sourceId: String(graph.folderId) },
+        evidenceState: 'ready',
+        lifecycle: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      return { threadId: tid, claimId: claim._id, supportId: support._id }
+    })
+
+    // Commit a genuine cited_explanation adaptive plan via the registered pipeline
+    const committed = await graph.owner.mutation(internal.learnAdaptiveActivities.commitActivityPlan, {
+      threadId,
+      expectedRevision: 1,
+      idempotencyKey: 'adaptive-replay-s2-commit-1',
+      boundaryOrdinal: 1,
+      planRevision: 1,
+      activityId: 'adaptive-replay-s2-1',
+      activityClass: 'factual',
+      intent: 'understand',
+      objectiveId: graph.objectiveId,
+      purpose: 'Explain conservation of energy.',
+      reasonCode: 'accepted_evidence_explanation',
+      primitiveSequence: [{
+        type: 'cited_explanation',
+        action: 'continue',
+        props: {
+          heading: 'Conservation of Energy',
+          explanation: 'Protected explanation prose from lesson.',
+          sourceRefs: [String(graph.snapshotId)],
+        },
+      }],
+      requiredAction: { kind: 'continue', label: 'Continue' },
+      evaluationContract: {
+        version: 'learn-adaptive.evaluation.v1',
+        kind: 'acknowledgement',
+        responseFormat: 'none',
+        passingScorePercent: null,
+      },
+      accessibilityMetadata: {
+        heading: 'Conservation of Energy',
+        instructions: 'Read and continue.',
+        focusTargetTestId: 'learn-primitive-cited-explanation',
+        liveRegionMode: 'polite',
+      },
+      learningVoidId: graph.voidId,
+      blueprintRevisionId: graph.blueprintRevisionId,
+      sessionContentId: contentId,
+      evidenceReferences: [{
+        claimId,
+        supportId,
+        sourceSnapshotId: graph.snapshotId,
+      }],
+      decisionInputs: {
+        routerVersion: 'learn-adaptive.router.v1',
+        availableTime: '25',
+        sourceState: 'ready',
+        priorActivityId: null,
+        priorAttemptId: null,
+        priorOutcome: null,
+        assistance: 'none',
+        confidence: null,
+      },
+    })
+    expect(committed.kind).toBe('ok')
+    if (committed.kind !== 'ok') throw new Error('Expected committed adaptive plan')
+    const activityDocId = committed.value.activityDocumentId as Id<'learningThreadActivities'>
+
+    // Start the study session (transitions adaptive activity to started & writes activity_started event)
+    await startLesson(graph, 'start-adaptive-uncited-s2')
+
+    // Positive control before withdrawal: replay succeeds
+    const liveReplay = await graph.owner.query(internal.learnAdaptiveActivities.replayActivityPlan, {
+      activityId: 'adaptive-replay-s2-1',
+    })
+    expect(liveReplay.ok).toBe(true)
+
+    // Withdraw uncited S2
+    await graph.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [SECOND_URL], reason: 'robots_denied', now: 1_800_000_026_000 })
+    })
+
+    // Both active Phase G AND post-rollback must block replayActivityPlan and recordMeaningfulActivityStarted
+    for (const flagState of [true, false] as const) {
+      phaseGFlags.enabled = flagState
+      const blockedReplay = await graph.owner.query(internal.learnAdaptiveActivities.replayActivityPlan, {
+        activityId: 'adaptive-replay-s2-1',
+      })
+      expect(blockedReplay).toEqual({ ok: false, reason: 'evidence_unavailable' })
+      expect(JSON.stringify(blockedReplay)).not.toContain('Protected explanation prose')
+
+      await expect(graph.owner.mutation(api.learnV2SessionContent.recordMeaningfulActivityStarted, {
+        studySessionId: graph.sessionId,
+        expectedContentRevision: 1,
+      })).rejects.toThrow(/Adaptive activity is not ready/)
+    }
+
+    const meaningfulEvents = await graph.t.run(async (ctx) => {
+      const events = await ctx.db.query('learnActivityEvents')
+        .withIndex('by_userId_and_threadId_and_occurredAt', q =>
+          q.eq('userId', graph.userId).eq('threadId', threadId))
+        .collect()
+      return events.filter(event => event.activityId === activityDocId && event.eventType === 'meaningful_activity_started')
+    })
+    expect(meaningfulEvents).toHaveLength(0)
+  })
+
+  test('R1 #8: same-key startStudySession and treatment startStudySessionInTx replay refuse withdrawn lessons after rollback while folder_only replay stays exact +0 reads', async () => {
+    // 1. Legacy startStudySession replay after rollback (with stored manifest)
+    phaseGFlags.enabled = true
+    const legacyReplay = await seedPublicWebGraph({ sourcePolicy: 'folder_plus_web' })
+    await publishLessonThroughRegisteredPipeline(legacyReplay)
+    const readySession = (await legacyReplay.t.run(ctx => ctx.db.get(legacyReplay.sessionId)))!
+    const firstStart = await legacyReplay.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: legacyReplay.sessionId,
+      expectedSessionRevision: readySession.revision,
+      expectedContentRevision: 1,
+      idempotencyKey: 'replay-rollback-legacy-1',
+    })
+    expect(firstStart.status).toBe('in_progress')
+    expect('checkPublicSourcesOnReplay' in (firstStart as Record<string, unknown>)).toBe(false)
+
+    // Withdraw & roll back Phase G to false
+    await legacyReplay.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [SUBMITTED_URL], reason: 'robots_denied', now: 1_800_000_027_000 })
+    })
+    phaseGFlags.enabled = false
+
+    await expect(legacyReplay.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: legacyReplay.sessionId,
+      expectedSessionRevision: readySession.revision,
+      expectedContentRevision: 1,
+      idempotencyKey: 'replay-rollback-legacy-1',
+    })).rejects.toThrow(/Study session is not ready/)
+
+    // 2. Treatment startStudySessionInTx replay after rollback
+    phaseGFlags.enabled = true
+    const treatmentReplay = await seedPublicWebGraph({ sourcePolicy: 'folder_plus_web' })
+    const treatmentContentId = await publishLessonThroughRegisteredPipeline(treatmentReplay)
+    const treatmentReadySession = (await treatmentReplay.t.run(ctx => ctx.db.get(treatmentReplay.sessionId)))!
+    const teachingExecutionRef = {
+      version: 'learn-v2.teaching-execution.v1' as const,
+      kind: 'treatment' as const,
+      epochId: 'test.epoch.v1',
+      digest: `sha256:${'9'.repeat(64)}`,
+    }
+    const treatmentGuard = {
+      resolveContinue: () => ({ allowed: true as const, patch: { teachingExecutionRef } }),
+      hasPilotScope: () => false,
+    }
+    const txFirst = await treatmentReplay.t.run(async (ctx) => {
+      return await startStudySessionInTx(
+        ctx,
+        {
+          studySessionId: treatmentReplay.sessionId,
+          expectedSessionRevision: treatmentReadySession.revision,
+          expectedContentRevision: 1,
+          idempotencyKey: 'replay-rollback-treatment-1',
+        },
+        treatmentReplay.userId,
+        treatmentGuard,
+      )
+    })
+    expect(txFirst).toEqual({
+      status: 'in_progress',
+      sessionContentId: treatmentContentId,
+      sessionContentRevision: 1,
+    })
+
+    // Withdraw & roll back Phase G to false -> treatment replay MUST return null!
+    await treatmentReplay.t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, { urls: [FETCHED_URL], reason: 'noarchive', now: 1_800_000_028_000 })
+    })
+    phaseGFlags.enabled = false
+    const txReplayed = await treatmentReplay.t.run(async (ctx) => {
+      return await startStudySessionInTx(
+        ctx,
+        {
+          studySessionId: treatmentReplay.sessionId,
+          expectedSessionRevision: treatmentReadySession.revision,
+          expectedContentRevision: 1,
+          idempotencyKey: 'replay-rollback-treatment-1',
+        },
+        treatmentReplay.userId,
+        treatmentGuard,
+      )
+    })
+    expect(txReplayed).toBeNull()
+
+    // 3. folder_only start replay keeps exact +0 extra reads even when phaseGSharedPublicSources has rows
+    const measureFolderReplay = async (seedShared: boolean) => {
+      const t = convexTest({ schema, modules, transactionLimits: true })
+      const folder = await seedFolderOnlyGraph(t)
+      if (seedShared) {
+        await t.run(async (ctx) => {
+          await withdrawObservedPublicAccess(ctx, { urls: [SUBMITTED_URL, FETCHED_URL], reason: 'robots_denied', now: 1_800_000_029_000 })
+        })
+      }
+      await t.withIdentity(OWNER).mutation(api.learnV2SessionContent.startStudySession, {
+        studySessionId: folder.sessionId,
+        expectedSessionRevision: 2,
+        expectedContentRevision: 1,
+        idempotencyKey: 'folder-replay-parity-key',
+      })
+      return await t.withIdentity(OWNER).mutation(async (ctx) => {
+        const res = await ctx.runMutation(api.learnV2SessionContent.startStudySession, {
+          studySessionId: folder.sessionId,
+          expectedSessionRevision: 2,
+          expectedContentRevision: 1,
+          idempotencyKey: 'folder-replay-parity-key',
+        })
+        const metrics = await ctx.meta.getTransactionMetrics()
+        return {
+          status: res.status,
+          ranges: metrics.databaseQueries.used,
+          documents: metrics.documentsRead.used,
+          bytes: metrics.bytesRead.used,
+          writes: metrics.documentsWritten.used,
+        }
+      })
+    }
+    const replayBaseline = await measureFolderReplay(false)
+    const replayWithShared = await measureFolderReplay(true)
+    expect(replayBaseline.status).toBe('in_progress')
+    expect(replayWithShared).toEqual(replayBaseline)
   })
 })

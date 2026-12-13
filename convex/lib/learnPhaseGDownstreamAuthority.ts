@@ -1,6 +1,7 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
+import { deriveCanonicalRepresentationUrl, deriveCanonicalRightsUrl } from '../../shared/learn-phase-g-discovery'
 import {
   hasPublicEvidence,
   hasStoredPublicSourceProvenance,
@@ -15,19 +16,135 @@ type ReadCtx = Pick<QueryCtx, 'db'> | Pick<MutationCtx, 'db'>
 type Snapshot = Doc<'learnSourceSnapshots'>
 type Identity = Doc<'learnSourceIdentities'>
 type SessionContent = Doc<'sessionContent'>
+type BlueprintRevision = Doc<'learnBlueprintRevisions'>
 type ClaimSupport = Doc<'learnClaimSupports'>
+
+export type DownstreamAuthorityMemo = {
+  hasPhaseGAuthority?: boolean
+}
+
+export type SessionContentForAuthority = Pick<
+  SessionContent,
+  | '_id'
+  | 'userId'
+  | 'studySessionId'
+  | 'studyPlanRevisionId'
+  | 'blueprintRevisionId'
+  | 'objectiveId'
+  | 'publicSourceSnapshotIds'
+  | 'briefSnapshotId'
+  | 'inputDigest'
+  | 'candidateDigest'
+  | 'providerRequestId'
+  | 'contentVersion'
+  | 'generatorVersion'
+>
 
 const MAX_PUBLIC_SOURCE_DEPENDENCIES = 64
 const MAX_CONTENT_CLAIMS = 32
 const MAX_SUPPORTS_PER_CLAIM = 8
+const MAX_SUCCEEDED_GENERATION_JOBS = 16
+const SESSION_CONTENT_JOB_TYPE = 'session_content_generation'
 
 /**
  * Pure row-level gate: returns true only when Phase G is active OR the snapshot
- * itself carries stored Phase G public-source provenance. Ordinary off-mode and
- * non-Phase-G snapshots short-circuit with zero DB reads.
+ * itself carries stored Phase G public-source provenance.
  */
 export function needsDownstreamPublicSourceCheck(snapshot: Snapshot): boolean {
   return HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(snapshot)
+}
+
+/**
+ * Pure row-level check for unmarked public-web snapshot provenance.
+ * Strictly returns false for `folder_document` snapshots and synthetic local
+ * off-mode fixtures so ordinary `folder_only` / off-mode paths stay at exact +0
+ * ranges, docs, and bytes.
+ */
+export function hasUnmarkedPublicWebSnapshotProvenance(
+  snapshot: Snapshot,
+  identity?: Identity | null,
+): boolean {
+  if (identity?.origin === 'folder_document') {
+    return false
+  }
+  if (hasStoredPublicSourceProvenance(snapshot)) {
+    return true
+  }
+  if (
+    snapshot.fetchPolicyVersion !== undefined
+    || snapshot.trustClassification === 'untrusted_source_data'
+    || snapshot.fetchedAt !== undefined
+    || snapshot.hasRedirectHops === true
+    || snapshot.privateLocator?.startsWith('https:')
+    || snapshot.publicLocator?.startsWith('https:')
+  ) {
+    return true
+  }
+  if (identity) {
+    return Boolean(
+      identity.canonicalUrl
+      || identity.privateLocator?.startsWith('https:')
+      || identity.publicLocator?.startsWith('https:'),
+    )
+  }
+  // Real web snapshots carry contentHash without folder `sourceRevision`
+  // (uploaded folder documents always record `sourceRevision` with `contentHash`).
+  return Boolean(snapshot.contentHash?.trim()) && snapshot.sourceRevision === undefined
+}
+
+/**
+ * Pure row-level gate identifying whether a `sessionContent` row could depend
+ * on public-web sources even when Phase G flags are off (`!HAS_PHASE_G_CAPABILITIES`).
+ * Returns false on `folder_only` blueprints and ordinary off-mode fixtures without
+ * `publicSourceSnapshotIds`, keeping `folder_only` and ordinary off-mode paths at +0 reads.
+ */
+export function hasPotentialUnmarkedWebContent(
+  content: Pick<SessionContent, 'publicSourceSnapshotIds' | 'candidateDigest' | 'contentVersion' | 'generatorVersion'>,
+  blueprint?: Pick<BlueprintRevision, 'sourcePolicy'> | null,
+): boolean {
+  if (content.publicSourceSnapshotIds !== undefined) {
+    return true
+  }
+  if (
+    content.generatorVersion === 'learn-v2.validated-item.v1'
+    || content.generatorVersion === 'learn-v2.equal-groups.renderer.v1'
+  ) {
+    return false
+  }
+  if (blueprint?.sourcePolicy === 'folder_only') {
+    return false
+  }
+  if (blueprint?.sourcePolicy === 'folder_plus_web' || blueprint?.sourcePolicy === 'web_only') {
+    return true
+  }
+  return content.candidateDigest !== undefined
+    || content.contentVersion === 'learn-v2.session-content.v2'
+}
+
+/**
+ * Per-handler compact probe (NEVER WeakMap<ctx.db>) checking whether Phase G
+ * has recorded any canonical authority/withdrawal row in `phaseGSharedPublicSources`.
+ * Uses the existing `by_canonicalUrl` index so ordinary off-mode deployments
+ * with zero Phase G history execute at most 1 empty index range, 0 docs, 0 bytes
+ * on unmarked web paths and 0 ranges on `folder_only` paths.
+ */
+export async function hasRecordedPhaseGCanonicalAuthority(
+  ctx: ReadCtx,
+  memo?: DownstreamAuthorityMemo,
+): Promise<boolean> {
+  if (HAS_PHASE_G_CAPABILITIES) return true
+  if (memo?.hasPhaseGAuthority !== undefined) {
+    return memo.hasPhaseGAuthority
+  }
+  const existing = await ctx.db
+    .query('phaseGSharedPublicSources')
+    .withIndex('by_canonicalUrl')
+    .first()
+  const hasAuthority = existing !== null
+  if (memo) {
+    memo.hasPhaseGAuthority = hasAuthority
+  }
+  return hasAuthority
 }
 
 /**
@@ -38,6 +155,7 @@ export function needsDownstreamPublicSourceCheck(snapshot: Snapshot): boolean {
 export function isPublicWebSnapshotForManifest(
   snapshot: Snapshot,
   identity: Identity | null | undefined,
+  options: { includeUnmarkedWeb?: boolean } = {},
 ): boolean {
   if (identity?.origin === 'folder_document') {
     return snapshot.publicAccess !== undefined
@@ -45,16 +163,67 @@ export function isPublicWebSnapshotForManifest(
   if (hasStoredPublicSourceProvenance(snapshot)) {
     return true
   }
-  return HAS_PHASE_G_CAPABILITIES && hasPublicEvidence(snapshot, identity)
+  return (HAS_PHASE_G_CAPABILITIES || options.includeUnmarkedWeb === true)
+    && (hasPublicEvidence(snapshot, identity) || hasUnmarkedPublicWebSnapshotProvenance(snapshot, identity))
 }
 
-function hasUrlQuery(url: string | undefined): boolean {
-  if (!url) return false
+function hasRepresentationQuery(url: string | undefined): boolean {
+  const repr = deriveCanonicalRepresentationUrl(url)
+  const path = deriveCanonicalRightsUrl(url)
+  return Boolean(repr && path && repr !== path)
+}
+
+function parseExactHttpsUrl(raw: string | undefined): URL | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
   try {
-    return new URL(url).search.length > 0
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+      return null
+    }
+    return parsed
   }
   catch {
-    return false
+    return null
+  }
+}
+
+function isOriginOnlyUrl(url: URL): boolean {
+  return (url.pathname === '' || url.pathname === '/') && url.search === ''
+}
+
+function resolveCompletePublicWebLocators(
+  snapshot: Snapshot,
+  identity: Identity,
+): { ok: true, submitted: string, fetched: string } | { ok: false } {
+  const submittedRaw = identity.canonicalUrl ?? identity.privateLocator
+  const submittedParsed = parseExactHttpsUrl(submittedRaw)
+  const fetchedRaw = snapshot.privateLocator
+  const fetchedParsed = parseExactHttpsUrl(fetchedRaw)
+  if (!submittedRaw || !submittedParsed || !fetchedRaw || !fetchedParsed) {
+    return { ok: false }
+  }
+  if (!deriveCanonicalRightsUrl(submittedRaw) || !deriveCanonicalRightsUrl(fetchedRaw)) {
+    return { ok: false }
+  }
+  // An origin-only fetched locator (`https://example.com` or `https://example.com/`)
+  // cannot identify the exact fetched page after a redirect or locator sanitization.
+  if (isOriginOnlyUrl(fetchedParsed)) {
+    return { ok: false }
+  }
+  const publicParsed = parseExactHttpsUrl(snapshot.publicLocator)
+  if (publicParsed && publicParsed.origin !== fetchedParsed.origin) {
+    return { ok: false }
+  }
+  // Redirected snapshots must carry pinned hop grants so intermediate hops can be verified.
+  if (snapshot.hasRedirectHops === true && !snapshot.publicAccess?.hops?.length) {
+    return { ok: false }
+  }
+  return {
+    ok: true,
+    submitted: submittedRaw.trim(),
+    fetched: fetchedRaw.trim(),
   }
 }
 
@@ -62,17 +231,27 @@ function hasUrlQuery(url: string | undefined): boolean {
  * Single canonical read-only downstream authority predicate for an accepted
  * source snapshot. Delegates to `isPhaseGSnapshotWithdrawn` (submitted URL,
  * fetched/redirected URL, redirect hops, representation key, and content hash)
- * while preserving exact +0-range parity on off-mode and folder-document paths
- * and failing closed on incomplete web-source provenance.
+ * while preserving exact +0-range parity on `folder_only` and ordinary off-mode
+ * paths, enforcing live rollback checks whenever Phase G has recorded canonical
+ * authority, and failing closed on missing/origin-only fetched locators or
+ * incomplete web-source provenance.
  */
 export async function isDownstreamPublicSourceWithdrawn(
   ctx: ReadCtx,
   snapshot: Snapshot,
   identity?: Identity | null,
-  options: { forceCanonicalCheck?: boolean } = {},
+  options: { forceCanonicalCheck?: boolean, memo?: DownstreamAuthorityMemo } = {},
 ): Promise<boolean> {
+  if (identity?.origin === 'folder_document') {
+    return snapshot.publicAccess !== undefined
+  }
   if (!options.forceCanonicalCheck && !needsDownstreamPublicSourceCheck(snapshot)) {
-    return false
+    if (!hasUnmarkedPublicWebSnapshotProvenance(snapshot, identity)) {
+      return false
+    }
+    if (!await hasRecordedPhaseGCanonicalAuthority(ctx, options.memo)) {
+      return false
+    }
   }
   const resolvedIdentity = identity === undefined
     ? await ctx.db.get(snapshot.sourceIdentityId)
@@ -92,19 +271,16 @@ export async function isDownstreamPublicSourceWithdrawn(
   if (!snapshot.contentHash?.trim()) {
     return true
   }
-  const hasExactLocatorProvenance = Boolean(
-    resolvedIdentity.canonicalUrl
-    || resolvedIdentity.privateLocator?.startsWith('https:')
-    || snapshot.privateLocator?.startsWith('https:'),
-  )
-  if (!hasExactLocatorProvenance) {
+  const locators = resolveCompletePublicWebLocators(snapshot, resolvedIdentity)
+  if (!locators.ok) {
     return true
   }
   if (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(snapshot)) {
     return await isPhaseGSnapshotWithdrawn(ctx, snapshot, resolvedIdentity)
   }
-  // Manifest-pinned legacy web snapshots evaluated after Phase G rollback still
-  // check canonical submitted + fetched URLs, representation key, and content hash.
+  // Manifest-pinned or unmarked pre-activation web snapshots evaluated after
+  // Phase G rollback still verify canonical submitted + fetched URLs,
+  // representation authority, and content hash against live shared records.
   const eff = snapshot.effectiveStatus ?? snapshot.status
   if (
     snapshot.rightsStatus !== 'permitted'
@@ -116,11 +292,9 @@ export async function isDownstreamPublicSourceWithdrawn(
   ) {
     return true
   }
-  const submitted = resolvedIdentity.canonicalUrl ?? resolvedIdentity.privateLocator ?? resolvedIdentity.publicLocator
-  const fetched = snapshot.privateLocator ?? snapshot.publicLocator ?? submitted
   const contentKey = await sourceContentKey(snapshot.contentHash)
-  for (const url of new Set([submitted, fetched])) {
-    if (await isCanonicalSharedSourceWithdrawn(ctx, url, 0, hasUrlQuery(url) ? undefined : snapshot.contentHash)) {
+  for (const url of new Set([locators.submitted, locators.fetched])) {
+    if (await isCanonicalSharedSourceWithdrawn(ctx, url, 0, hasRepresentationQuery(url) ? undefined : snapshot.contentHash)) {
       return true
     }
     const reprKey = await sourceRepresentationRightsKey(url)
@@ -139,16 +313,21 @@ export async function isDownstreamPublicSourceWithdrawn(
 
 /**
  * Row-level gate for `sessionContent` reads/starts/assistance:
- * - Off-mode lessons without a web-dependency manifest short-circuit (+0 reads).
+ * - While Phase G is active, ALL lessons are verified.
  * - Lessons with `publicSourceSnapshotIds` ALWAYS enforce live authority even
  *   after Phase G capability rollback (`true -> false`).
- * - While Phase G is active, unmarked pre-activation legacy lessons are also
- *   verified across all claim supports.
+ * - Unmarked pre-activation web lessons (`hasPotentialUnmarkedWebContent`) are
+ *   gated through `verifySessionContentPublicSourcesLive` (which runs at most
+ *   one compact `by_canonicalUrl` probe per handler and short-circuits when
+ *   zero Phase G authority rows exist).
+ * - `folder_only` blueprints and ordinary off-mode fixtures short-circuit with
+ *   exact +0 reads.
  */
 export function isContentPublicSourceAuthorityRequired(
-  content: Pick<SessionContent, 'publicSourceSnapshotIds'>,
+  content: Pick<SessionContent, 'publicSourceSnapshotIds' | 'candidateDigest' | 'contentVersion' | 'generatorVersion'>,
+  blueprint?: Pick<BlueprintRevision, 'sourcePolicy'> | null,
 ): boolean {
-  return HAS_PHASE_G_CAPABILITIES || content.publicSourceSnapshotIds !== undefined
+  return HAS_PHASE_G_CAPABILITIES || hasPotentialUnmarkedWebContent(content, blueprint)
 }
 
 async function verifyAcceptedSnapshotLive(
@@ -157,6 +336,8 @@ async function verifyAcceptedSnapshotLive(
   learningVoidId: Id<'learningVoids'>,
   snapshotId: Id<'learnSourceSnapshots'>,
   requirePublicManifestMember: boolean,
+  forceCanonicalForWeb: boolean,
+  memo?: DownstreamAuthorityMemo,
 ): Promise<{ ok: false } | { ok: true, isPublicWeb: boolean }> {
   const snapshot = await ctx.db.get(snapshotId)
   if (
@@ -186,24 +367,186 @@ async function verifyAcceptedSnapshotLive(
     }
     return { ok: true, isPublicWeb: false }
   }
-  if (await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { forceCanonicalCheck: requirePublicManifestMember })) {
+  if (await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, {
+    forceCanonicalCheck: requirePublicManifestMember || forceCanonicalForWeb,
+    memo,
+  })) {
     return { ok: false }
   }
-  return { ok: true, isPublicWeb: isPublicWebSnapshotForManifest(snapshot, identity) }
+  return {
+    ok: true,
+    isPublicWeb: isPublicWebSnapshotForManifest(snapshot, identity, {
+      includeUnmarkedWeb: requirePublicManifestMember || forceCanonicalForWeb,
+    }),
+  }
+}
+
+type LegacyLineageResult =
+  | { kind: 'established', snapshotIds: Id<'learnSourceSnapshots'>[] }
+  | { kind: 'missing_lineage' }
+  | { kind: 'incomplete' }
+
+/**
+ * Reconstructs the complete revision-bound generation and verification source
+ * dependency set for an unmarked legacy `sessionContent` record from its
+ * originating frozen Learner Brief (`briefSnapshotId`) and/or `succeeded`
+ * `session_content_generation` `learnJobs` record, capturing uncited generation
+ * dependencies (`S2`) that are absent from `learnClaimSupports`.
+ */
+async function reconstructLegacyContentGenerationDependencies(
+  ctx: ReadCtx,
+  userId: string,
+  content: SessionContentForAuthority,
+  learningVoidId: Id<'learningVoids'>,
+): Promise<LegacyLineageResult> {
+  const collected = new Map<string, Id<'learnSourceSnapshots'>>()
+  const addId = (id: Id<'learnSourceSnapshots'>): boolean => {
+    const key = String(id)
+    if (!collected.has(key)) {
+      if (collected.size >= MAX_PUBLIC_SOURCE_DEPENDENCIES) return false
+      collected.set(key, id)
+    }
+    return true
+  }
+
+  if (content.briefSnapshotId !== undefined) {
+    const brief = await ctx.db.get(content.briefSnapshotId)
+    if (
+      !brief
+      || brief.userId !== userId
+      || brief.learningVoidId !== learningVoidId
+      || brief.studySessionId !== content.studySessionId
+      || (brief.sessionContentId !== undefined && brief.sessionContentId !== content._id)
+      || (content.inputDigest !== undefined && brief.executionInputDigest !== content.inputDigest)
+    ) {
+      return { kind: 'incomplete' }
+    }
+    for (const pin of brief.selectedPins.sourceSnapshotPins) {
+      if (!addId(pin.sourceSnapshotId)) return { kind: 'incomplete' }
+    }
+    const briefDeps = await ctx.db.query('learnLearnerBriefDependencies')
+      .withIndex('by_userId_and_briefSnapshotId', q =>
+        q.eq('userId', userId).eq('briefSnapshotId', brief._id))
+      .take(MAX_PUBLIC_SOURCE_DEPENDENCIES + 1)
+    if (briefDeps.length > MAX_PUBLIC_SOURCE_DEPENDENCIES) {
+      return { kind: 'incomplete' }
+    }
+    for (const dep of briefDeps) {
+      if (dep.sourceSnapshotId !== undefined && !addId(dep.sourceSnapshotId)) {
+        return { kind: 'incomplete' }
+      }
+    }
+    if (brief.generationJobId !== undefined) {
+      const job = await ctx.db.get(brief.generationJobId)
+      if (
+        !job
+        || job.userId !== userId
+        || job.learningVoidId !== learningVoidId
+        || job.studySessionId !== content.studySessionId
+        || job.type !== SESSION_CONTENT_JOB_TYPE
+        || job.status !== 'succeeded'
+      ) {
+        return { kind: 'incomplete' }
+      }
+      for (const sourceId of job.dispatchSupportingSourceSnapshotIds ?? []) {
+        if (!addId(sourceId)) return { kind: 'incomplete' }
+      }
+    }
+    return { kind: 'established', snapshotIds: [...collected.values()] }
+  }
+
+  const succeededJobs = await ctx.db.query('learnJobs')
+    .withIndex('by_userId_and_studySessionId_and_type_and_status', q =>
+      q
+        .eq('userId', userId)
+        .eq('studySessionId', content.studySessionId)
+        .eq('type', SESSION_CONTENT_JOB_TYPE)
+        .eq('status', 'succeeded'))
+    .take(MAX_SUCCEEDED_GENERATION_JOBS + 1)
+  if (succeededJobs.length > MAX_SUCCEEDED_GENERATION_JOBS) {
+    return { kind: 'incomplete' }
+  }
+
+  const matchingJobs = succeededJobs.filter((job) => {
+    if (job.learningVoidId !== learningVoidId) return false
+    if (content.studyPlanRevisionId !== undefined && job.studyPlanRevisionId !== content.studyPlanRevisionId) return false
+    if (content.blueprintRevisionId !== undefined && job.blueprintRevisionId !== content.blueprintRevisionId) return false
+    if (content.inputDigest !== undefined && job.inputDigest !== content.inputDigest) return false
+    if (
+      content.providerRequestId !== undefined
+      && job.providerResponseId !== undefined
+      && job.providerResponseId !== content.providerRequestId
+    ) {
+      return false
+    }
+    return true
+  })
+
+  if (matchingJobs.length === 0) {
+    return { kind: 'missing_lineage' }
+  }
+
+  for (const job of matchingJobs) {
+    const dispatchIds = job.dispatchSupportingSourceSnapshotIds
+    if (!dispatchIds || dispatchIds.length === 0 || dispatchIds.length > MAX_PUBLIC_SOURCE_DEPENDENCIES) {
+      return { kind: 'incomplete' }
+    }
+    for (const sourceId of dispatchIds) {
+      if (!addId(sourceId)) return { kind: 'incomplete' }
+    }
+  }
+
+  return { kind: 'established', snapshotIds: [...collected.values()] }
 }
 
 /**
- * Verifies every snapshot in `content.publicSourceSnapshotIds` (complete
- * web-dependency manifest). Intended for callers that already validate all
- * claim-support snapshots individually in their own loop.
+ * Verifies every public-web dependency in `content.publicSourceSnapshotIds`,
+ * OR — for unmarked legacy lessons while Phase G is active or canonical Phase G
+ * authority has been recorded — reconstructs and verifies the complete
+ * originating generation dependency manifest (failing closed if legacy web
+ * lineage cannot be established).
  */
 export async function areContentManifestPublicSourcesLive(
   ctx: ReadCtx,
   userId: string,
-  content: Pick<SessionContent, 'userId' | 'publicSourceSnapshotIds'>,
+  content: SessionContentForAuthority,
   learningVoidId: Id<'learningVoids'>,
+  options: {
+    blueprint?: Pick<BlueprintRevision, 'sourcePolicy'> | null
+    memo?: DownstreamAuthorityMemo
+  } = {},
 ): Promise<boolean> {
+  const memo = options.memo ?? {}
   if (content.publicSourceSnapshotIds === undefined) {
+    if (!HAS_PHASE_G_CAPABILITIES) {
+      if (!hasPotentialUnmarkedWebContent(content, options.blueprint)) {
+        return true
+      }
+      if (!await hasRecordedPhaseGCanonicalAuthority(ctx, memo)) {
+        return true
+      }
+    }
+    if (content.userId !== userId) {
+      return false
+    }
+    const lineage = await reconstructLegacyContentGenerationDependencies(ctx, userId, content, learningVoidId)
+    if (lineage.kind === 'incomplete') {
+      return false
+    }
+    if (lineage.kind === 'missing_lineage') {
+      return (await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoidId, {
+        blueprint: options.blueprint,
+        memo,
+      })).ok
+    }
+    const seen = new Set<string>()
+    for (const snapshotId of lineage.snapshotIds) {
+      const key = String(snapshotId)
+      if (seen.has(key)) continue
+      seen.add(key)
+      const verified = await verifyAcceptedSnapshotLive(ctx, userId, learningVoidId, snapshotId, false, true, memo)
+      if (!verified.ok) return false
+    }
     return true
   }
   if (content.userId !== userId) {
@@ -218,7 +561,7 @@ export async function areContentManifestPublicSourcesLive(
     const key = String(snapshotId)
     if (seen.has(key)) continue
     seen.add(key)
-    const verified = await verifyAcceptedSnapshotLive(ctx, userId, learningVoidId, snapshotId, true)
+    const verified = await verifyAcceptedSnapshotLive(ctx, userId, learningVoidId, snapshotId, true, true, memo)
     if (!verified.ok) return false
   }
   return true
@@ -226,21 +569,31 @@ export async function areContentManifestPublicSourcesLive(
 
 /**
  * Full live public-source authority verification for a `sessionContent` record:
- * checks both the complete web-dependency manifest (`publicSourceSnapshotIds`)
- * AND every snapshot referenced by `sessionContentClaims` -> `learnClaimSupports`
- * (covering unmarked pre-activation legacy lessons and rollback reads).
+ * checks the complete web-dependency manifest (`publicSourceSnapshotIds`) OR
+ * reconstructs the complete originating generation dependency set for unmarked
+ * pre-activation lessons (failing closed when legacy web lineage cannot be
+ * established), AND verifies every snapshot referenced by `sessionContentClaims`
+ * -> `learnClaimSupports` (covering both active Phase G and post-rollback reads).
  */
 export async function verifySessionContentPublicSourcesLive(
   ctx: ReadCtx,
   userId: string,
-  content: Pick<SessionContent, '_id' | 'userId' | 'publicSourceSnapshotIds'>,
+  content: SessionContentForAuthority,
   learningVoidId: Id<'learningVoids'>,
   options: {
     preloadedSupports?: readonly ClaimSupport[]
+    blueprint?: Pick<BlueprintRevision, 'sourcePolicy'> | null
+    memo?: DownstreamAuthorityMemo
   } = {},
 ): Promise<{ ok: true, publicSourceSnapshotIds: Id<'learnSourceSnapshots'>[] } | { ok: false }> {
-  if (!isContentPublicSourceAuthorityRequired(content)) {
-    return { ok: true, publicSourceSnapshotIds: [] }
+  const memo = options.memo ?? {}
+  if (content.publicSourceSnapshotIds === undefined && !HAS_PHASE_G_CAPABILITIES) {
+    if (!hasPotentialUnmarkedWebContent(content, options.blueprint)) {
+      return { ok: true, publicSourceSnapshotIds: [] }
+    }
+    if (!await hasRecordedPhaseGCanonicalAuthority(ctx, memo)) {
+      return { ok: true, publicSourceSnapshotIds: [] }
+    }
   }
   if (content.userId !== userId) {
     return { ok: false }
@@ -256,12 +609,21 @@ export async function verifySessionContentPublicSourcesLive(
     if (checkedIds.has(key)) return true
     if (checkedIds.size >= MAX_PUBLIC_SOURCE_DEPENDENCIES) return false
     checkedIds.add(key)
-    const verified = await verifyAcceptedSnapshotLive(ctx, userId, learningVoidId, snapshotId, requirePublicManifestMember)
+    const verified = await verifyAcceptedSnapshotLive(
+      ctx,
+      userId,
+      learningVoidId,
+      snapshotId,
+      requirePublicManifestMember,
+      true,
+      memo,
+    )
     if (!verified.ok) return false
     if (verified.isPublicWeb) verifiedPublicIds.push(snapshotId)
     return true
   }
 
+  let legacyLineage: LegacyLineageResult | null = null
   if (content.publicSourceSnapshotIds !== undefined) {
     if (
       content.publicSourceSnapshotIds.length === 0
@@ -271,6 +633,17 @@ export async function verifySessionContentPublicSourcesLive(
     }
     for (const snapshotId of content.publicSourceSnapshotIds) {
       if (!await checkOne(snapshotId, true)) return { ok: false }
+    }
+  }
+  else {
+    legacyLineage = await reconstructLegacyContentGenerationDependencies(ctx, userId, content, learningVoidId)
+    if (legacyLineage.kind === 'incomplete') {
+      return { ok: false }
+    }
+    if (legacyLineage.kind === 'established') {
+      for (const snapshotId of legacyLineage.snapshotIds) {
+        if (!await checkOne(snapshotId, false)) return { ok: false }
+      }
     }
   }
 
@@ -312,6 +685,19 @@ export async function verifySessionContentPublicSourcesLive(
     }
   }
 
+  // Fail closed when an unmarked legacy lesson involves public web sources (or a
+  // web-capable blueprint policy) and its complete generation lineage cannot be established.
+  if (
+    legacyLineage?.kind === 'missing_lineage'
+    && (
+      verifiedPublicIds.length > 0
+      || options.blueprint?.sourcePolicy === 'folder_plus_web'
+      || options.blueprint?.sourcePolicy === 'web_only'
+    )
+  ) {
+    return { ok: false }
+  }
+
   verifiedPublicIds.sort((a, b) => String(a).localeCompare(String(b)))
   return { ok: true, publicSourceSnapshotIds: verifiedPublicIds }
 }
@@ -323,10 +709,11 @@ export async function verifySessionContentPublicSourcesLive(
  */
 export function buildPublicSourceManifestIds(
   entries: ReadonlyArray<{ snapshot: Snapshot, identity: Identity | null | undefined }>,
+  options: { includeUnmarkedWeb?: boolean } = {},
 ): Id<'learnSourceSnapshots'>[] {
   const unique = new Map<string, Id<'learnSourceSnapshots'>>()
   for (const { snapshot, identity } of entries) {
-    if (isPublicWebSnapshotForManifest(snapshot, identity)) {
+    if (isPublicWebSnapshotForManifest(snapshot, identity, options)) {
       unique.set(String(snapshot._id), snapshot._id)
     }
   }

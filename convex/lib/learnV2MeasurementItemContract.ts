@@ -9,7 +9,7 @@ import type { LearnResponsePayload } from '../../shared/learn-v2-responses'
 import { assertMeasurementScoringContract, assertMeasurementScoringTransportContract } from '../../server/utils/learn-v2-measurement-item-contract'
 import { scorerCanonicalJson, type BaselineMasteryScoringInput } from '../../server/utils/learn-v2-mastery-scorer'
 import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
-import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
+import { isDownstreamPublicSourceWithdrawn, type DownstreamAuthorityMemo } from './learnPhaseGDownstreamAuthority'
 
 export function measurementLearnerResponse(payload: LearnResponsePayload) {
   return payload.kind === 'text' ? payload.text : payload.kind === 'source_comparison' ? payload.comparison : scorerCanonicalJson(payload)
@@ -22,6 +22,13 @@ export async function readMeasurementScoringInput(ctx: Pick<QueryCtx, 'db'>, use
   if (!item || !spec || item.userId !== userId || spec.userId !== userId || spec.itemId !== item._id || !item.prompt) throw new LearnScoringInputError('Learn scoring item unavailable')
   const payload = learnPrivateScoringPayloadSchema.parse(spec.payload)
   const evidence: BaselineMasteryScoringInput['evidence'] = []
+  const authorityMemo: DownstreamAuthorityMemo = {}
+  const blueprintSourcePolicy = !HAS_PHASE_G_CAPABILITIES && item.blueprintRevisionId
+    ? (await ctx.db.get(item.blueprintRevisionId))?.sourcePolicy
+    : undefined
+  const mayHaveUnmarkedWebSources = HAS_PHASE_G_CAPABILITIES
+    || blueprintSourcePolicy === 'folder_plus_web'
+    || blueprintSourcePolicy === 'web_only'
   const claimLimit = mode === 'recovery' ? storageLimits.maxClaims : limits.claims
   const supportLimit = mode === 'recovery' ? storageLimits.maxSupportsPerClaim : limits.supportsPerClaim
   const claims = await readMeasurementClaims(ctx, userId, itemId, claimLimit)
@@ -33,12 +40,12 @@ export async function readMeasurementScoringInput(ctx: Pick<QueryCtx, 'db'>, use
       const excerpt = await ctx.db.get(support.sourceExcerptId)
       if (!excerpt?.excerpt || excerpt.userId !== userId) throw new LearnScoringInputError('Learn scoring evidence unavailable')
       if (
-        HAS_PHASE_G_CAPABILITIES
+        mayHaveUnmarkedWebSources
         || excerpt.trustClassification === 'untrusted_source_data'
         || excerpt.privateLocator?.startsWith('https:')
       ) {
         const source = await ctx.db.get(support.sourceSnapshotId)
-        if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source)) {
+        if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { memo: authorityMemo })) {
           throw new LearnScoringInputError('Learn scoring evidence unavailable')
         }
       }

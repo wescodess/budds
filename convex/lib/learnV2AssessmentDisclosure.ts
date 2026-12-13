@@ -329,8 +329,10 @@ export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, u
         && content.revision === contextPins.contentRevision && content.inputDigest === contextPins.contentInputDigest
         && content.generatorVersion === contextPins.generatorVersion
         && (postSeal ? await postSealSessionRevisionMatches(ctx, row, session, submission, teachingGuard) : session.revision === contextPins.sessionRevision))
-      if (content && isContentPublicSourceAuthorityRequired(content)) {
-        evidenceAvailable &&= (await verifySessionContentPublicSourcesLive(ctx, userId, content, row.learningVoidId)).ok
+      if (content && isContentPublicSourceAuthorityRequired(content, blueprint)) {
+        evidenceAvailable &&= (await verifySessionContentPublicSourcesLive(ctx, userId, content, row.learningVoidId, {
+          blueprint,
+        })).ok
       }
       if (contextPins.canvas) {
         const canvas = contextPins.canvas

@@ -15,6 +15,7 @@ import {
   isContentPublicSourceAuthorityRequired,
   isDownstreamPublicSourceWithdrawn,
   verifySessionContentPublicSourcesLive,
+  type DownstreamAuthorityMemo,
 } from './lib/learnPhaseGDownstreamAuthority'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { assertPilotGenerationAllowed } from './lib/learnV2PilotBoundary'
@@ -52,15 +53,19 @@ async function requireEvidenceAuthority(ctx: MutationCtx, userId: string, args: 
   if (!learningVoid || learningVoid.userId !== userId) throw new Error('Learning Void not found')
   await requireActiveBlueprint(ctx, userId, learningVoid, blueprint?._id)
   const loaded = await loadAdaptiveClaimGraph(ctx, args.evidenceReferences)
+  const authorityMemo: DownstreamAuthorityMemo = {}
   if (
     content
-    && isContentPublicSourceAuthorityRequired(content)
-    && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id)).ok
+    && isContentPublicSourceAuthorityRequired(content, blueprint)
+    && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id, {
+      blueprint,
+      memo: authorityMemo,
+    })).ok
   ) {
     throw new Error('Factual activity evidence rights are unavailable')
   }
   for (const entry of loaded) {
-    if (entry.snapshot && await isDownstreamPublicSourceWithdrawn(ctx, entry.snapshot, entry.identity)) {
+    if (entry.snapshot && await isDownstreamPublicSourceWithdrawn(ctx, entry.snapshot, entry.identity, { memo: authorityMemo })) {
       throw new Error('Factual activity evidence rights are unavailable')
     }
   }
@@ -303,6 +308,7 @@ export const replayActivityPlan = internalQuery({
         sessionContentId: row.sessionContentId,
         sessionContentRevision: row.generationInputs.sessionContentRevision,
         evidenceReferences: row.evidenceReferences,
+        learningVoidId: row.learningVoidId ?? thread.learningVoidId ?? undefined,
       })
       if (projection.integrityState !== 'accepted') {
         return {

@@ -63,6 +63,7 @@ import {
   isContentPublicSourceAuthorityRequired,
   isDownstreamPublicSourceWithdrawn,
   verifySessionContentPublicSourcesLive,
+  type DownstreamAuthorityMemo,
 } from './learnPhaseGDownstreamAuthority'
 import {
   deriveCalibrationRestorationMinutes,
@@ -1563,9 +1564,12 @@ export async function openIndependentApplicationForOwner(
   }
 
   // Single-pass verified T0 evidence & support manifest matching readLearnV2ContentEvidenceSources / bindSessionApplication.
+  const openApplicationMemo: DownstreamAuthorityMemo = {}
   if (
-    content.publicSourceSnapshotIds !== undefined
-    && !await areContentManifestPublicSourcesLive(ctx, userId, content, voidRow._id)
+    !await areContentManifestPublicSourcesLive(ctx, userId, content, voidRow._id, {
+      blueprint,
+      memo: openApplicationMemo,
+    })
   ) {
     return blocked('evidence_unavailable', ['t0_source_snapshot_unavailable'], false)
   }
@@ -1621,7 +1625,7 @@ export async function openIndependentApplicationForOwner(
       if (!identity || identity.userId !== userId || identity.learningVoidId !== voidRow._id || identity.tombstonedAt !== undefined) {
         return blocked('evidence_unavailable', ['t0_source_identity_unavailable'], false)
       }
-      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { memo: openApplicationMemo })) {
         return blocked('evidence_unavailable', ['t0_source_snapshot_unavailable'], false)
       }
       const storedEvidence = source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && Boolean(excerpt.excerpt?.trim())
@@ -2247,8 +2251,10 @@ export async function deliverOpportunityAssistanceWithMeta(
 
   const now = Date.now()
   if (
-    isContentPublicSourceAuthorityRequired(content)
-    && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id)).ok
+    isContentPublicSourceAuthorityRequired(content, blueprint)
+    && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id, {
+      blueprint,
+    })).ok
   ) {
     if (targetOpportunity) {
       return {

@@ -1256,12 +1256,14 @@ export async function loadPhaseDSessionProjectionForOwner(
       return null
     }
     if (content.teachingAvailability !== 'teaching_only_t1_t2') {
-      const evidenceReady = await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true)
+      const evidenceReady = await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true, blueprint)
       if (!evidenceReady) return null
     }
     else if (
-      isContentPublicSourceAuthorityRequired(content)
-      && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id)).ok
+      isContentPublicSourceAuthorityRequired(content, blueprint)
+      && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id, {
+        blueprint,
+      })).ok
     ) {
       return null
     }

@@ -33,7 +33,7 @@ import {
   validateLearnV2BlueprintCandidate,
 } from '../shared/learn-v2-blueprint'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
-import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
+import { isDownstreamPublicSourceWithdrawn, type DownstreamAuthorityMemo } from './lib/learnPhaseGDownstreamAuthority'
 import { bindCommittedBlueprintConceptLineageInTx } from './lib/learnConceptLineage'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 import { classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
@@ -365,6 +365,7 @@ async function acceptedSources(
   if (rows.length === 0) throw new Error('Blueprint generation requires an accepted source')
   if (rows.length > LEARN_V2_BLUEPRINT_LIMITS.maximumAcceptedSources) throw new Error('Blueprint generation has too many accepted sources')
   const allowedRows = []
+  const authorityMemo: DownstreamAuthorityMemo = {}
   for (const source of rows) {
     if (source.status !== 'user_accepted'
       || (source.effectiveStatus !== undefined && source.effectiveStatus !== 'user_accepted')
@@ -382,7 +383,7 @@ async function acceptedSources(
       || identity.learningVoidId !== source.learningVoidId) {
       throw new Error('Accepted source identity is unavailable')
     }
-    if (source.rightsStatus === 'permitted' && await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
+    if (source.rightsStatus === 'permitted' && await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { memo: authorityMemo })) {
       throw new Error('Accepted source is no longer eligible')
     }
     if (sourcePolicyAllowsOrigin(intent, identity.origin)) allowedRows.push(source)
@@ -1077,6 +1078,44 @@ export const markBlueprintProviderDispatchStarted = internalMutation({
     if (args.providerModel !== undefined && !isLearnOpenWeightRoutingEnabled()) {
       throw new Error('Blueprint generation lease unavailable')
     }
+    const authorityMemo: DownstreamAuthorityMemo = {}
+    if (job.blueprintRevisionId) {
+      const blueprint = await ctx.db.get(job.blueprintRevisionId)
+      if (!blueprint || blueprint.userId !== args.tokenIdentifier || blueprint.learningVoidId !== job.learningVoidId) {
+        throw new Error('Blueprint generation lease unavailable')
+      }
+      if (blueprint.intentVersion && blueprint.sourcePolicy) {
+        await acceptedSources(ctx, args.tokenIdentifier, blueprint)
+      }
+    }
+    for (const sourceId of uniqueSupportingIds) {
+      const source = await ctx.db.get(sourceId)
+      if (
+        !source
+        || source.userId !== args.tokenIdentifier
+        || source.learningVoidId !== job.learningVoidId
+        || (job.blueprintRevisionId !== undefined && source.blueprintRevisionId !== job.blueprintRevisionId)
+        || source.status !== 'user_accepted'
+        || (source.effectiveStatus !== undefined && source.effectiveStatus !== 'user_accepted')
+        || source.conflictStatus !== 'clear'
+        || source.evidencePurgedAt !== undefined
+        || source.rightsStatus === 'prohibited'
+      ) {
+        throw new Error('Blueprint supporting source is unavailable')
+      }
+      const identity = await ctx.db.get(source.sourceIdentityId)
+      if (
+        !identity
+        || identity._id !== source.sourceIdentityId
+        || identity.userId !== args.tokenIdentifier
+        || identity.learningVoidId !== job.learningVoidId
+      ) {
+        throw new Error('Blueprint supporting source is unavailable')
+      }
+      if (source.rightsStatus === 'permitted' && await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { memo: authorityMemo })) {
+        throw new Error('Blueprint supporting source is unavailable')
+      }
+    }
     await ctx.db.patch(job._id, {
       checkpoint: 'provider_dispatch_started',
       dispatchSupportingSourceSnapshotIds: uniqueSupportingIds,
@@ -1198,6 +1237,7 @@ async function sourceGenerationProjection(
   userId: string,
   blueprint: Doc<'learnBlueprintRevisions'>,
   source: Doc<'learnSourceSnapshots'>,
+  authorityMemo?: DownstreamAuthorityMemo,
 ) {
   const identity = await ctx.db.get(source.sourceIdentityId)
   if (!identity || identity.userId !== userId || identity.learningVoidId !== blueprint.learningVoidId) throw new Error('Reviewed source identity unavailable')
@@ -1210,7 +1250,7 @@ async function sourceGenerationProjection(
     ?? sanitizePublicSourceLocator(excerpt?.locator)
   const locatorOnly = Boolean(safeLocator || excerpt?.locator?.startsWith('sha256:'))
   const publicSourceWithdrawn = source.rightsStatus === 'permitted'
-    && await isDownstreamPublicSourceWithdrawn(ctx, source, identity)
+    && await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { memo: authorityMemo })
   const available = !publicSourceWithdrawn
     && effectiveStatus === 'user_accepted'
     && source.conflictStatus === 'clear'
@@ -1287,8 +1327,9 @@ export const getBlueprintGenerationInput = internalQuery({
     if (await generationInputDigest(ctx, args.tokenIdentifier, blueprint, intent, accepted, reviewed) !== job.inputDigest) throw new Error('Blueprint generation source set changed')
     const acceptedIds = new Set(accepted.map(source => String(source._id)))
     const sources = []
+    const authorityMemo: DownstreamAuthorityMemo = {}
     for (const [index, source] of reviewed.entries()) {
-      const projected = await sourceGenerationProjection(ctx, args.tokenIdentifier, blueprint, source)
+      const projected = await sourceGenerationProjection(ctx, args.tokenIdentifier, blueprint, source, authorityMemo)
       sources.push({
         alias: `source-${String(index + 1).padStart(3, '0')}`,
         ...projected,

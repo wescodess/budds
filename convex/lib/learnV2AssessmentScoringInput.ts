@@ -18,7 +18,12 @@ import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
-import { areContentManifestPublicSourcesLive, isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
+import {
+  areContentManifestPublicSourcesLive,
+  isContentPublicSourceAuthorityRequired,
+  isDownstreamPublicSourceWithdrawn,
+  type DownstreamAuthorityMemo,
+} from './learnPhaseGDownstreamAuthority'
 
 export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCtx, userId: string,
   opportunity: Doc<'learnAssessmentOpportunities'>, mode: 'publication' | 'acceptance' | 'recovery', learnerResponse: string,
@@ -68,9 +73,12 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       const session = await getLearnSession(ctx, pins.studySessionId)
       if (!content || content.userId !== userId || content.revision !== pins.contentRevision || content.status !== 'published'
         || session?.userId !== userId || mode !== 'publication' && session.startedSessionContentId !== content._id) throw new LearnScoringInputError('Learn scoring pins mismatch')
+      const scoringAuthorityMemo: DownstreamAuthorityMemo = {}
       if (
-        content.publicSourceSnapshotIds !== undefined
-        && !await areContentManifestPublicSourcesLive(ctx, userId, content, opportunity.learningVoidId)
+        !await areContentManifestPublicSourcesLive(ctx, userId, content, opportunity.learningVoidId, {
+          blueprint,
+          memo: scoringAuthorityMemo,
+        })
       ) {
         throw new LearnScoringInputError('Learn scoring evidence unavailable')
       }
@@ -83,6 +91,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       challenge = prompts[0]!.content!
       const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(storage.maxClaims + 1)
       if (!claims.length || claims.length > storage.maxClaims) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      const checkSessionSupportSources = isContentPublicSourceAuthorityRequired(content, blueprint)
       for (const claim of claims) {
         const supports = await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(storage.maxSupportsPerClaim + 1)
         if (!supports.length || supports.length > storage.maxSupportsPerClaim) throw new LearnScoringInputError('Learn scoring evidence unavailable')
@@ -92,12 +101,12 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
             || !excerpt?.excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined) throw new LearnScoringInputError('Learn scoring evidence unavailable')
           if (
             HAS_PHASE_G_CAPABILITIES
-            || content.publicSourceSnapshotIds !== undefined
+            || checkSessionSupportSources
             || excerpt.trustClassification === 'untrusted_source_data'
             || excerpt.privateLocator?.startsWith('https:')
           ) {
             const source = await ctx.db.get(support.sourceSnapshotId ?? excerpt.sourceSnapshotId)
-            if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source)) {
+            if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { memo: scoringAuthorityMemo })) {
               throw new LearnScoringInputError('Learn scoring evidence unavailable')
             }
           }
@@ -105,18 +114,22 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
         }
       }
     } else {
+      const calibrationAuthorityMemo: DownstreamAuthorityMemo = {}
+      const checkCalibrationWebSources = HAS_PHASE_G_CAPABILITIES
+        || blueprint.sourcePolicy === 'folder_plus_web'
+        || blueprint.sourcePolicy === 'web_only'
       const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objective._id)).take(9)
       if (!links.length || links.length > 8) throw new LearnScoringInputError('Learn scoring evidence unavailable')
       for (const link of links) {
         const excerpts = await ctx.db.query('learnSourceExcerpts').withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('sourceSnapshotId', link.sourceSnapshotId)).take(1)
         if (!excerpts[0]?.excerpt) throw new LearnScoringInputError('Learn scoring evidence unavailable')
         if (
-          HAS_PHASE_G_CAPABILITIES
+          checkCalibrationWebSources
           || excerpts[0].trustClassification === 'untrusted_source_data'
           || excerpts[0].privateLocator?.startsWith('https:')
         ) {
           const source = await ctx.db.get(link.sourceSnapshotId)
-          if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source)) {
+          if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { memo: calibrationAuthorityMemo })) {
             throw new LearnScoringInputError('Learn scoring evidence unavailable')
           }
         }

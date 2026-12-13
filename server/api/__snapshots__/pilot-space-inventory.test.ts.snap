@@ -2095,6 +2095,7 @@ sessionContent [owner]
   briefSnapshotId -> learnLearnerBriefSnapshots
   objectiveId -> learnObjectives
   pilotSpaceId -> learningVoids
+  publicSourceSnapshotIds -> learnSourceSnapshots
   studyPlanRevisionId -> studyPlanRevisions
   studySessionId -> studySessions
 sessionContentBlocks [owner]

@@ -17,7 +17,7 @@ import { hasObservedPilotAuthority, hasStoredPilotScope } from './lib/learnV2Pil
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
-import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
+import { isDownstreamPublicSourceWithdrawn, type DownstreamAuthorityMemo } from './lib/learnPhaseGDownstreamAuthority'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import {
   attemptSummary, blueprintSummary, canReadAssessmentTeaching, disclosureLiterals, mapSummary, masterySummary,
@@ -128,11 +128,12 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
   if (rows.length > MAX_SOURCES) throw new Error('Learn V2 source set exceeds its bounded contract')
   const counts = { total: rows.length, accepted: 0, evaluated: 0, rejected: 0, unavailable: 0, pending: 0 }
   const withdrawnIds = new Set<string>()
+  const authorityMemo: DownstreamAuthorityMemo = {}
   for (const source of rows) {
     const rawStatus = source.effectiveStatus ?? source.status
     const withdrawn = rawStatus === 'user_accepted'
       && source.rightsStatus === 'permitted'
-      && await isDownstreamPublicSourceWithdrawn(ctx, source)
+      && await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { memo: authorityMemo })
     if (withdrawn) withdrawnIds.add(String(source._id))
     const status = withdrawn ? 'unavailable' : rawStatus
     if (status === 'user_accepted') counts.accepted += 1

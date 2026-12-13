@@ -39,6 +39,7 @@ import {
 import {
   isContentPublicSourceAuthorityRequired,
   verifySessionContentPublicSourcesLive,
+  type DownstreamAuthorityMemo,
 } from './lib/learnPhaseGDownstreamAuthority'
 
 const integrity = disclosureLiterals(['accepted', 'insufficient', 'conflicting', 'stale', 'deleted', 'unavailable'])
@@ -285,9 +286,13 @@ async function readActivityEvidence(
       if (releasedClaimOrders.length === 0) {
         return blockedResult('unavailable')
       }
+      const phaseDEvidenceMemo: DownstreamAuthorityMemo = {}
       if (
-        isContentPublicSourceAuthorityRequired(content)
-        && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id)).ok
+        isContentPublicSourceAuthorityRequired(content, blueprint)
+        && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id, {
+          blueprint,
+          memo: phaseDEvidenceMemo,
+        })).ok
       ) {
         return blockedResult('unavailable')
       }
@@ -301,6 +306,8 @@ async function readActivityEvidence(
         releasedClaimOrders,
         surfaceRolesByOrder,
         preloadedSessionContent: content,
+        blueprint,
+        authorityMemo: phaseDEvidenceMemo,
       })
       const statusAllowsEligibility = !['blocked', 'ended', 'replaced'].includes(activity.status)
       return {
@@ -350,21 +357,33 @@ async function readActivityEvidence(
   }
 
   const evidenceVoidId = activity.learningVoidId ?? thread.learningVoidId
+  const evidenceMemo: DownstreamAuthorityMemo = {}
+  const evidenceBlueprint = preloadedContent?.blueprintRevisionId
+    && preloadedContent.publicSourceSnapshotIds === undefined
+    && isContentPublicSourceAuthorityRequired(preloadedContent)
+    ? await ctx.db.get(preloadedContent.blueprintRevisionId)
+    : null
   if (
     preloadedContent
     && evidenceVoidId
-    && isContentPublicSourceAuthorityRequired(preloadedContent)
-    && !(await verifySessionContentPublicSourcesLive(ctx, userId, preloadedContent, evidenceVoidId)).ok
+    && isContentPublicSourceAuthorityRequired(preloadedContent, evidenceBlueprint)
+    && !(await verifySessionContentPublicSourcesLive(ctx, userId, preloadedContent, evidenceVoidId, {
+      blueprint: evidenceBlueprint,
+      memo: evidenceMemo,
+    })).ok
   ) {
     return blockedResult('unavailable')
   }
   const { claims, integrityState } = await loadAdaptiveClaimProjection(ctx, {
     userId,
     historical,
+    ...(evidenceVoidId ? { learningVoidId: evidenceVoidId } : {}),
     sessionContentId: activity.sessionContentId,
     sessionContentRevision: activity.generationInputs.sessionContentRevision,
     evidenceReferences: activity.evidenceReferences,
     preloadedSessionContent: preloadedContent,
+    ...(evidenceBlueprint ? { blueprint: evidenceBlueprint } : {}),
+    authorityMemo: evidenceMemo,
   })
   const statusAllowsEligibility = !['blocked', 'ended', 'replaced'].includes(activity.status)
   if (sourceState !== 'ready') {
