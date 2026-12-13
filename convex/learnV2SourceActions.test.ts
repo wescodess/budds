@@ -115,4 +115,33 @@ describe('Learn V2 source action orchestration', () => {
     })).rejects.toThrow(/Failed to record canonical source rights withdrawal/u)
     expect(runMutation).toHaveBeenCalledTimes(3)
   })
+
+  test.each(['resource_gone', 'rights_prohibited', 'authentication_required'] as const)(
+    'persists canonical withdrawal before commitFetchResult for %s',
+    async (code) => {
+      const runMutation = vi.fn()
+        .mockResolvedValueOnce({
+          kind: 'acquired',
+          leaseId: 'lease-id',
+          leaseToken: 'lease-token',
+          url: 'https://example.com/article',
+          requestFingerprint: 'fingerprint',
+          observationVersion: 4,
+        })
+        .mockResolvedValueOnce({ kind: 'invalidated', invalidatedShared: 1, invalidatedOwnerSources: 1 })
+        .mockResolvedValueOnce({ sourceSnapshotId, status: 'unavailable', effectiveStatus: 'unavailable', unavailableReason: code, recordRevision: 2 })
+      const committed = await orchestrateSourceFetch({
+        auth: { getUserIdentity: async () => ({ tokenIdentifier: 'owner' }) },
+        runMutation,
+      } as never, { sourceSnapshotId, expectedRevision: 1, idempotencyKey: `fetch-${code}` }, async () => {
+        throw new SafeFetchError(code, false, ['https://example.com/article', 'https://cdn.example.com/final'])
+      })
+      expect(committed).toMatchObject({ status: 'unavailable', unavailableReason: code })
+      expect(runMutation).toHaveBeenCalledTimes(3)
+      expect(runMutation.mock.calls[1]?.[1]).toMatchObject({
+        urls: ['https://example.com/article', 'https://cdn.example.com/final'],
+        reason: 'rights_prohibited',
+      })
+    },
+  )
 })
