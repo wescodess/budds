@@ -14,9 +14,9 @@ Mandatory pre-flight checklist and closed-loop anti-regression ledger for every 
 
 ### `G-01` Live canonical authority over cached snapshots (`#845`, `#848`, `#855`, `#846`)
 
-- **Rule:** Never trust cached `permitted` or `T0` flags, and never delete a cache row to withdraw rights. Persist a canonical tombstone or revision, enforce live suppression at *every* read, generation, publication, start, promotion, export, and rollback boundary, validate **both** submitted and redirected fetched URL/hash identities, and immediately wipe hydrated client state on `{ enabled: false }` or pilot refusal.
-- **Failure signature:** Revoked/suppressed sources or retired pilots keep passing cached flag checks, survive a redirect to a suppressed target, or linger in hydrated UI state after disablement/refusal.
-- **Required pre-push proof:** Automated test revoking/suppressing a previously permitted or `T0` item (including redirected URL/hash identity) asserting live denial at every touched boundary, plus a client test confirming hydrated state is wiped immediately on `{ enabled: false }` or refusal.
+- **Rule:** Never trust cached `permitted` or `T0` flags, and never delete a cache row to withdraw rights. Use **one** unified canonical authority engine (never a separate rollback-only shadow authority), persist canonical withdrawal tombstones **before** checking candidate revisions, version pre-I/O observations uniformly, enforce live suppression at *every* read, generation, publication, start, promotion, export, and rollback boundary (sweeping every disclosure surface including Evidence Drawer `learnAdaptiveEvidence.ts` and digestless legacy web snapshots), validate **both** submitted and redirected fetched URL/hash identities, and immediately wipe hydrated client state on `{ enabled: false }` or pilot refusal.
+- **Failure signature:** Revoked/suppressed sources or retired pilots keep passing cached flag checks, diverge through a rollback-only shadow authority, discard withdrawals on concurrent candidate removal, survive a redirect to a suppressed target, leak through Evidence Drawer or digestless legacy snapshots, or linger in hydrated UI state after disablement/refusal.
+- **Required pre-push proof:** Automated test revoking/suppressing a previously permitted or `T0` item (including redirected URL/hash identity and concurrent candidate removal) asserting live denial at every touched boundary, plus a client test confirming hydrated state is wiped immediately on `{ enabled: false }` or refusal.
 
 ### `G-02` End-to-end registered proof, not stubbed helpers (`#844`, `#845`, `#820`, `#826`)
 
@@ -30,11 +30,11 @@ Mandatory pre-flight checklist and closed-loop anti-regression ledger for every 
 - **Failure signature:** Learner payloads or serialized DTOs leak held-out fields, rubric text, or grading metadata through unprojected fields, alternate serialization paths, or bypassable string filters.
 - **Required pre-push proof:** Automated test asserting exact allowlisted keys on serialized learner/client responses and verifying fail-closed rejection before publication if isolation invariants cannot be proved.
 
-### `G-04` Row-level provenance & dual-gate flag-flip / rollback parity (`#845`, `#824`, `#825`)
+### `G-04` Row-level provenance & dual-gate flag-flip / rollback parity (`#845`, `#848`, `#824`, `#825`)
 
-- **Rule:** Enforce capability and lane flags at **both** reservation and dispatch. Gate v2 settlement and rollback logic on provenance stored on the row itself (never global flag state alone) so legacy pre-upgrade rows preserve exact off-mode DB query, write, byte, and receipt parity (`d57f7910` 4-query / 2,080-byte path).
-- **Failure signature:** Mid-flight `true -> false` or `false -> true` flag flips either double-dispatch, strand in-flight work, or add extra DB reads/writes/bytes on ordinary legacy rows when capabilities are off.
-- **Required pre-push proof:** Automated test covering `true -> false` and `false -> true` flag flips across reservation and dispatch, plus off-mode enumerating parity proving legacy pre-upgrade rows hold exact query/write/byte/receipt parity.
+- **Rule:** Enforce capability and lane flags at **both** reservation and dispatch. Gate v2 settlement, authority lookups, and rollback logic strictly on row/web-source provenance stored on the row itself (never global flag state alone, never global table-presence `.take(1)` polls or `WeakMap<ctx.db>` memoization on off-mode / `no pilot` / `folder_only` paths, which break wrapped `ctx.db` proxies and `+0`-range parity), and never add extra properties to off-mode return contracts so legacy pre-upgrade rows preserve exact off-mode DB query, write, byte, and receipt parity (`d57f7910` 4-query / 2,080-byte path).
+- **Failure signature:** Mid-flight `true -> false` or `false -> true` flag flips either double-dispatch, strand in-flight work, leak extra off-mode return fields, or add extra DB reads/writes/bytes on ordinary legacy rows when capabilities are off (including when unrelated shared-authority rows exist).
+- **Required pre-push proof:** Automated test covering `true -> false` and `false -> true` flag flips across reservation and dispatch, plus off-mode enumerating parity proving legacy pre-upgrade rows hold exact `+0`-range query/write/byte/receipt parity even with unrelated shared rows present.
 
 ### `G-05` 1-hop blast-radius audit before commit (`#824`, `#825`, `#835`, `#841`)
 

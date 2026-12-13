@@ -10,6 +10,27 @@ import { openOwnerCursor } from './lib/ownerCursor'
 import { SafeFetchError, classifyRetentionRights } from '../server/utils/learn-v2-safe-fetch'
 import schema from './schema'
 
+const phaseGFlags = vi.hoisted(() => ({
+  enabled: false,
+}))
+
+vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  return {
+    ...actual,
+    get HAS_PHASE_G_CAPABILITIES() {
+      return phaseGFlags.enabled
+    },
+    get LEARN_PHASE_G_CAPABILITIES() {
+      return {
+        ...actual.LEARN_PHASE_G_CAPABILITIES,
+        discoveryWaterfall: phaseGFlags.enabled,
+        sharedPublicSourceCache: phaseGFlags.enabled,
+      }
+    },
+  }
+})
+
 const modules = import.meta.glob('./**/*.ts')
 const identity = { tokenIdentifier: 'https://auth.example.com|source-owner', name: 'Source Owner' }
 
@@ -17,7 +38,9 @@ beforeEach(() => {
   vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-source-cursor-secret')
 })
 afterEach(() => {
+  phaseGFlags.enabled = false
   vi.unstubAllEnvs()
+  vi.useRealTimers()
 })
 
 async function setup() {
@@ -1504,5 +1527,414 @@ describe('Learn V2 source lifecycle', () => {
     finally {
       vi.useRealTimers()
     }
+  })
+
+  test.each(['robots_denied', 'authentication_required', 'noarchive', 'unknown', 'http_503'] as const)(
+    '#848 persists withdrawal tombstones BEFORE candidate-revision refusal on concurrent removal (%s)',
+    async (signal) => {
+      vi.stubEnv('LEARN_V2_ENABLED', 'true')
+      phaseGFlags.enabled = true
+      const setupResult = await setup()
+      const { t, owner } = setupResult
+      const submittedUrl = `https://publisher.example.org/concurrent-${signal}`
+      const hoppedUrl = `https://publisher.example.org/hop-${signal}`
+      const registered = await register(setupResult, `concurrent-${signal}`, submittedUrl)
+
+      // Seed an active prior authority grant so we can assert revision advancement / no-op.
+      await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+        canonicalUrl: submittedUrl,
+        publicLocator: submittedUrl,
+        title: 'Prior granted source',
+        attribution: 'Publisher',
+        rightsProvenance: 'html_license',
+        contentHash: 'a'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'Prior verified excerpt.',
+      })
+
+      const actionCtx = {
+        auth: { getUserIdentity: async () => identity },
+        runQuery: (ref: Parameters<typeof owner.query>[0], args: Record<string, unknown>) => owner.query(ref, args as never),
+        runMutation: (ref: Parameters<typeof owner.mutation>[0], args: Record<string, unknown>) => owner.mutation(ref, args as never),
+      }
+
+      let fetcherCalled = false
+      const outcome = orchestrateSourceFetch(actionCtx as never, {
+        sourceSnapshotId: registered.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `concurrent-fetch-${signal}`,
+      }, async (_url, options) => {
+        fetcherCalled = true
+        options?.onSourceUrl?.(submittedUrl)
+        options?.onSourceUrl?.(hoppedUrl)
+        // Concurrently mark the candidate unavailable mid-fetch so commitFetchResult MUST reject with revision conflict!
+        await owner.mutation(api.learnV2Sources.markUnavailable, {
+          sourceSnapshotId: registered.sourceSnapshotId,
+          expectedRevision: 1,
+          idempotencyKey: `concurrent-remove-${signal}`,
+          reason: 'source_deleted',
+        })
+        if (signal === 'robots_denied') {
+          options?.onRobotsDenied?.(hoppedUrl)
+          throw new SafeFetchError('robots_denied', false, [submittedUrl, hoppedUrl])
+        }
+        if (signal === 'authentication_required') {
+          throw new SafeFetchError('authentication_required', false, [submittedUrl, hoppedUrl])
+        }
+        if (signal === 'http_503') {
+          throw new SafeFetchError('http_status', true, [submittedUrl, hoppedUrl])
+        }
+        return {
+          finalUrl: hoppedUrl,
+          observedUrls: [submittedUrl, hoppedUrl],
+          publicLocator: hoppedUrl,
+          contentHash: 'b'.repeat(64),
+          contentType: 'text/html' as const,
+          wireBytes: 128,
+          decodedBytes: 128,
+          excerpt: signal === 'noarchive' ? undefined : 'Unlicensed body.',
+          trustClassification: 'untrusted_source_data' as const,
+          rights: {
+            status: signal === 'noarchive' ? 'prohibited' as const : 'unknown' as const,
+            provenance: signal === 'noarchive' ? 'noarchive' as const : 'none' as const,
+            policyVersion: 'learn-v2.rights.v2',
+          },
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+        }
+      })
+
+      if (signal === 'http_503') {
+        expect(await outcome).toMatchObject({ ok: false, retryable: true, reason: 'http_status', infrastructureFailure: true })
+      }
+      else {
+        // commitFetchResult rejects due to concurrent candidate rejection/revision conflict.
+        await expect(outcome).rejects.toThrow(/revision conflict|Invalid source transition|unavailable/iu)
+      }
+      expect(fetcherCalled).toBe(true)
+
+      const { readAuthority } = await import('./lib/learnPhaseGSourceAuthority')
+      const submittedAuth = await t.run(ctx => readAuthority(ctx, submittedUrl))
+      const hoppedAuth = await t.run(ctx => readAuthority(ctx, hoppedUrl))
+
+      if (signal === 'http_503') {
+        // Transient 503 MUST NOT withdraw prior authority!
+        expect(submittedAuth?.denied).toBe(false)
+        expect(submittedAuth?.revision).toBe(0)
+        expect(hoppedAuth?.denied).toBe(false)
+      }
+      else {
+        // Definitive publisher withdrawal tombstones MUST persist for BOTH submitted & hopped URLs!
+        expect(submittedAuth?.denied).toBe(true)
+        expect(submittedAuth?.revision).toBe(1)
+        expect(hoppedAuth?.denied).toBe(true)
+        expect(hoppedAuth?.revision).toBe(1)
+      }
+    },
+  )
+
+  test('#848 non-stalling bounded owner cleanup marks purged snapshots publicRightsKey=purged and drains replacement lessons via storedSnapshotRevisionForKey', async () => {
+    vi.useFakeTimers()
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = true
+    const setupResult = await setup()
+    const { t, learningVoidId, blueprintRevisionId } = setupResult
+    const now = Date.now()
+    const targetUrl = 'https://cleanup.example.org/non-stalling-lesson'
+    const { sourceRepresentationRightsKey, sourceRightsKey } = await import('./lib/learnPhaseGSourceAuthority')
+    const { storedSnapshotRevisionForKey } = await import('./lib/learnPhaseGSourceInvalidation')
+    const [pathKey, reprKey] = await Promise.all([sourceRightsKey(targetUrl), sourceRepresentationRightsKey(targetUrl)])
+
+    // 1. Seed 10 already-purged legacy snapshots with rightsStatus='permitted' and publicRightsKey=undefined
+    //    (more than one cleanup batch), PLUS a live unpinned snapshot whose stored publicRightsKey=reprKey
+    //    at publicRightsRevision=1 so only an independent pathKey sweep (rev 0 < 1) must still match it!
+    const { purgedIds, liveReplacementId } = await t.run(async (ctx) => {
+      const ids: Id<'learnSourceSnapshots'>[] = []
+      for (let i = 0; i < 10; i++) {
+        const identityId = await ctx.db.insert('learnSourceIdentities', {
+          userId: identity.tokenIdentifier,
+          learningVoidId,
+          origin: 'user_url',
+          externalKey: `https://cleanup.example.org/old-${i}`,
+          canonicalUrl: `https://cleanup.example.org/old-${i}`,
+        })
+        const snapId = await ctx.db.insert('learnSourceSnapshots', {
+          userId: identity.tokenIdentifier,
+          sourceIdentityId: identityId,
+          learningVoidId,
+          blueprintRevisionId,
+          revision: 1,
+          recordRevision: 1,
+          status: 'rejected',
+          effectiveStatus: 'rejected',
+          rightsStatus: 'permitted',
+          evidencePurgedAt: now - 5_000,
+          createdAt: now - 10_000 + i,
+          updatedAt: now - 5_000,
+        })
+        ids.push(snapId)
+      }
+      const liveIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: identity.tokenIdentifier,
+        learningVoidId,
+        origin: 'user_url',
+        externalKey: targetUrl,
+        canonicalUrl: targetUrl,
+      })
+      const liveSnapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: identity.tokenIdentifier,
+        sourceIdentityId: liveIdentityId,
+        learningVoidId,
+        blueprintRevisionId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        contentHash: 'c'.repeat(64),
+        privateLocator: targetUrl,
+        publicLocator: targetUrl,
+        publicRightsKey: reprKey!,
+        publicRightsRevision: 1,
+        hasRedirectHops: true,
+        createdAt: now,
+        updatedAt: now,
+      })
+      return { purgedIds: ids, liveReplacementId: liveSnapId }
+    })
+
+    // Confirm storedSnapshotRevisionForKey returns 1 for reprKey and 0 for independent pathKey!
+    const liveBefore = (await t.run(ctx => ctx.db.get(liveReplacementId)))!
+    expect(storedSnapshotRevisionForKey(liveBefore, reprKey!)).toBe(1)
+    expect(storedSnapshotRevisionForKey(liveBefore, pathKey!)).toBe(0)
+
+    // 2. Withdraw targetUrl -> bounded cleanup MUST drain purged snapshots to publicRightsKey='purged'
+    //    AND drain liveReplacementId behind them without stalling!
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [targetUrl],
+      reason: 'robots_denied',
+      nowMs: now + 100,
+    })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    const purgedAfter = await t.run(ctx => Promise.all(purgedIds.map(id => ctx.db.get(id))))
+    expect(purgedAfter.every(row => row?.publicRightsKey === 'purged' && row?.hasRedirectHops === undefined)).toBe(true)
+
+    const liveAfter = await t.run(ctx => ctx.db.get(liveReplacementId))
+    expect(liveAfter).toMatchObject({
+      rightsStatus: 'prohibited',
+      effectiveStatus: 'unavailable',
+      publicRightsKey: 'purged',
+    })
+    expect(liveAfter?.hasRedirectHops).toBeUndefined()
+    expect(liveAfter?.evidencePurgedAt).toBeDefined()
+  })
+
+  test('#848 off-mode ordinary source lifecycle incurs zero Phase G metadata pins even when an unrelated phaseGSharedPublicSources row exists', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = false
+    const setupResult = await setup()
+    const { t, owner } = setupResult
+    const now = Date.now()
+
+    // Seed an unrelated phaseGSharedPublicSources row while capabilities are OFF.
+    await t.run(ctx => ctx.db.insert('phaseGSharedPublicSources', {
+      storageVersion: 'learn-v2.phase-g-storage.v1',
+      canonicalUrl: 'https://unrelated.example.org/article',
+      publicLocator: 'https://unrelated.example.org/article',
+      title: 'Unrelated shared row',
+      attribution: 'Example',
+      rightsStatus: 'prohibited',
+      rightsProvenance: 'robots_denied',
+      rightsRevision: 1,
+      observationVersion: 1,
+      contentHash: '',
+      contentType: 'text/html',
+      verifiedExcerpt: '',
+      topicTokens: [],
+      searchText: '',
+      verifiedAt: now,
+      expiresAt: Number.MAX_SAFE_INTEGER,
+    }))
+
+    const url = 'https://ordinary.example.org/lesson'
+    const registered = await register(setupResult, 'ordinary-off-mode', url)
+    const admission = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'off-mode-fetch-1',
+    })
+    expect(admission.kind).toBe('acquired')
+    if (admission.kind !== 'acquired') throw new Error('Expected acquired lease')
+    // Off-mode MUST NOT add observationVersion to return shape or lease row!
+    expect('observationVersion' in admission).toBe(false)
+    const leaseRow = await t.run(ctx => ctx.db.get(admission.leaseId))
+    expect(leaseRow?.observationVersion).toBeUndefined()
+
+    const committed = await t.mutation(internal.learnV2Sources.commitFetchResult, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'off-mode-fetch-1',
+      leaseId: admission.leaseId,
+      leaseToken: admission.leaseToken,
+      requestFingerprint: admission.requestFingerprint,
+      result: {
+        kind: 'success',
+        finalUrl: url,
+        publicLocator: url,
+        contentHash: 'd'.repeat(64),
+        contentType: 'text/html',
+        wireBytes: 256,
+        decodedBytes: 256,
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        rightsPolicyVersion: 'learn-v2.rights.v2',
+        fetchPolicyVersion: 'learn-v2.fetch.v2',
+        trustClassification: 'untrusted_source_data',
+        excerpt: 'Ordinary source excerpt.',
+      },
+    })
+    expect(committed.status).toBe('fetched')
+
+    // Ordinary snapshot MUST carry ZERO Phase G pins when capabilities are off!
+    const snapshot = await t.run(ctx => ctx.db.get(registered.sourceSnapshotId))
+    expect(snapshot?.publicAccess).toBeUndefined()
+    expect(snapshot?.publicRightsKey).toBeUndefined()
+    expect(snapshot?.publicRightsRevision).toBeUndefined()
+    expect(snapshot?.hasRedirectHops).toBeUndefined()
+
+    // Ordinary getSource / listSources / listSourceReview / acceptSource all work cleanly with zero Phase G interference.
+    const fetched = await owner.query(api.learnV2Sources.getSource, { sourceSnapshotId: registered.sourceSnapshotId })
+    expect(fetched?.rightsStatus).toBe('permitted')
+    const listed = await collectSourcesByStatus(setupResult, 'fetched', 8)
+    expect(listed.rows.map(r => r._id)).toEqual([registered.sourceSnapshotId])
+    const review = await owner.query(api.learnV2Sources.listSourceReview, {
+      blueprintRevisionId: setupResult.blueprintRevisionId,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(review.page.some(r => r._id === registered.sourceSnapshotId)).toBe(true)
+    const evaluated = await owner.mutation(api.learnV2Sources.prepareFetchedSourceForReview, {
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: committed.recordRevision,
+      idempotencyKey: 'off-mode-eval-1',
+    })
+    const accepted = await owner.mutation(api.learnV2Sources.acceptSource, {
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: evaluated.recordRevision,
+      idempotencyKey: 'off-mode-accept-1',
+    })
+    expect(accepted.status).toBe('user_accepted')
+  })
+
+  test('#848 unified canonical authority enforces rollback withdrawal across getSource/listSources/listSourceReview/acceptSource and checks local state before shared fast path', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = true
+    const setupResult = await setup()
+    const { t, owner } = setupResult
+    const submittedUrl = 'https://rollback.example.org/start'
+    const finalUrl = 'https://rollback.example.org/final'
+    const registered = await register(setupResult, 'rollback-unified', submittedUrl)
+
+    const admission = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'rollback-fetch-1',
+    })
+    if (admission.kind !== 'acquired') throw new Error('Expected acquired lease')
+    expect(typeof admission.observationVersion).toBe('number')
+
+    const committed = await t.mutation(internal.learnV2Sources.commitFetchResult, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'rollback-fetch-1',
+      leaseId: admission.leaseId,
+      leaseToken: admission.leaseToken,
+      requestFingerprint: admission.requestFingerprint,
+      result: {
+        kind: 'success',
+        finalUrl,
+        publicLocator: finalUrl,
+        observedUrls: [submittedUrl, finalUrl],
+        contentHash: 'e'.repeat(64),
+        contentType: 'text/html',
+        wireBytes: 256,
+        decodedBytes: 256,
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        rightsPolicyVersion: 'learn-v2.rights.v2',
+        fetchPolicyVersion: 'learn-v2.fetch.v2',
+        trustClassification: 'untrusted_source_data',
+        excerpt: 'Phase G permitted excerpt.',
+      },
+    })
+    const evaluated = await owner.mutation(api.learnV2Sources.prepareFetchedSourceForReview, {
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: committed.recordRevision,
+      idempotencyKey: 'rollback-eval-1',
+    })
+
+    // Roll back all Phase G capabilities!
+    phaseGFlags.enabled = false
+
+    // 1. Local state denial (status='unavailable' & identity.tombstonedAt) MUST short-circuit BEFORE shared-authority fast path!
+    const { isPhaseGSnapshotWithdrawn } = await import('./lib/learnPhaseGSourceAuthority')
+    const snapBefore = (await t.run(ctx => ctx.db.get(registered.sourceSnapshotId)))!
+    const idBefore = (await t.run(ctx => ctx.db.get(snapBefore.sourceIdentityId)))!
+    expect(await t.run(ctx => isPhaseGSnapshotWithdrawn(ctx, snapBefore, idBefore))).toBe(false)
+    expect(await t.run(ctx => isPhaseGSnapshotWithdrawn(ctx, { ...snapBefore, status: 'unavailable' }, idBefore))).toBe(true)
+    expect(await t.run(ctx => isPhaseGSnapshotWithdrawn(ctx, snapBefore, { ...idBefore, tombstonedAt: Date.now() }))).toBe(true)
+
+    // 2. Withdraw the submitted redirect hop while Phase G is still enabled, then roll back BEFORE scheduled
+    //    purgeSourceEvidence runs — also test immediate suppression when a live withdrawal occurs mid-rollback
+    //    via an active fetch lease acquired before rollback!
+    const secondReg = await register(setupResult, 'rollback-observer', submittedUrl)
+    phaseGFlags.enabled = true
+    const observerLease = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: secondReg.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'rollback-observer-fetch',
+    })
+    if (observerLease.kind !== 'acquired') throw new Error('Expected observer lease')
+
+    // Flip ALL Phase G capabilities OFF (mid-flight rollback)!
+    phaseGFlags.enabled = false
+
+    const withdrawn = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [submittedUrl],
+      tokenIdentifier: identity.tokenIdentifier,
+      fetchLeaseId: observerLease.leaseId,
+      fetchLeaseToken: observerLease.leaseToken,
+      reason: 'robots_denied',
+      nowMs: Date.now(),
+    })
+    expect(withdrawn.kind).toBe('invalidated')
+
+    // Even during rollback and before scheduled purgeSourceEvidence runs, getSource/listSources/listSourceReview/acceptSource MUST suppress!
+    const got = await owner.query(api.learnV2Sources.getSource, { sourceSnapshotId: registered.sourceSnapshotId })
+    expect(got).toMatchObject({ effectiveStatus: 'unavailable', rightsStatus: 'prohibited' })
+    expect(got?.contentHash).toBeUndefined()
+    expect(got?.publicLocator).toBeUndefined()
+    const listedEvaluated = await collectSourcesByStatus(setupResult, 'evaluated', 8)
+    expect(listedEvaluated.rows).toEqual([])
+    const review = await owner.query(api.learnV2Sources.listSourceReview, {
+      blueprintRevisionId: setupResult.blueprintRevisionId,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    const reviewRow = review.page.find(r => r._id === registered.sourceSnapshotId)
+    expect(reviewRow).toMatchObject({
+      effectiveStatus: 'unavailable',
+      rightsStatus: 'prohibited',
+      excerpt: null,
+      rights: expect.objectContaining({ status: 'prohibited', access: 'evidence_unavailable' }),
+    })
+    await expect(owner.mutation(api.learnV2Sources.acceptSource, {
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: evaluated.recordRevision,
+      idempotencyKey: 'rollback-accept-after-withdraw',
+    })).rejects.toThrow(/cannot be accepted|prohibited|unavailable|revision conflict/iu)
   })
 })
