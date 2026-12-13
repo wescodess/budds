@@ -52,7 +52,7 @@ import {
   isMeasurementOnlyPurpose,
   resolveEffectiveSessionDurationMinutes,
 } from './lib/learnV2PrerequisiteReadiness'
-import { isLivePhaseDSessionContentProviderEnabled, isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
+import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 import { isPhaseDTeachingRuntimeActive } from './lib/learnV2PhaseDCanvasProjection'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
@@ -1368,15 +1368,28 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
       const phaseDBlockedRetryCheck = !candidate.pilot
         && !isTestOnlyMeasurementSession(candidate.session)
         && (isPhaseDProgressionEnabled('today') || candidate.session.activeBriefSnapshotId !== undefined)
-      const providerRetryAvailable = !phaseDBlockedRetryCheck || isLivePhaseDSessionContentProviderEnabled()
+      let canRetryGeneration = !candidate.pilot
+        && !(LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(candidate.session))
+      if (canRetryGeneration && phaseDBlockedRetryCheck) {
+        const { evaluateSessionContentRetryEligibilityForOwner } = await import('./lib/learnV2SessionContentRetryEligibility')
+        const eligibility = await evaluateSessionContentRetryEligibilityForOwner(ctx, {
+          userId,
+          session: candidate.session,
+          plan: candidate.plan,
+          root: candidate.root,
+          learningVoid: candidate.voidRow,
+          blueprint: candidate.blueprint,
+          primaryObjective: candidate.objective,
+          now: Date.now(),
+        })
+        canRetryGeneration = eligibility.eligible
+      }
       return {
         status: 'blocked' as const,
         reason: candidate.session.auditReasonCode ?? 'session_generation_unavailable',
         sessionId: candidate.session._id,
         sessionRevision: candidate.session.revision,
-        canRetryGeneration: !candidate.pilot
-          && !(LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(candidate.session))
-          && providerRetryAvailable,
+        canRetryGeneration,
         nextScheduledAt,
       }
     }

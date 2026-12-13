@@ -2420,6 +2420,16 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       briefPayloadDigest: sha256LearnDigest('exp-ver-brief'),
       providerRequestBytes: 1000,
     })
+    const expVerJobBeforeResp = (await expVer.t.run(ctx => ctx.db.get(expVer.graph.jobId)))!
+    await expVer.t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: expVer.graph.jobId,
+      leaseToken: l1.leaseToken,
+      expectedRevision: b1.revision,
+      providerResponseId: 'gen-exp-ver-01',
+      providerResponseModel: expVerJobBeforeResp.providerModel ?? 'openrouter/anthropic/claude-d11',
+      providerRequestDigest: dWire,
+    })
     await expVer.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
       tokenIdentifier: OWNER.tokenIdentifier,
       jobId: expVer.graph.jobId,
@@ -4863,6 +4873,15 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       dispatchProtocolVersion: 2,
     })
     expect(okMarkR2).toEqual({ status: 'ok' })
+    await preMarkSeed.t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preMarkSeed.graph.jobId,
+      leaseToken: lPre.leaseToken,
+      expectedRevision: bPre.revision,
+      providerResponseId: 'gen-pre-mark-836',
+      providerResponseModel: 'deepseek/deepseek-v3.2',
+      providerRequestDigest: freshWireDigest,
+    })
     vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', 'qwen/qwen3-32b')
     const staleMarkR4 = await preMarkSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
       tokenIdentifier: OWNER.tokenIdentifier,
@@ -5298,6 +5317,15 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       dispatchRouteSnapshotR2: liveR2Snap,
       dispatchProtocolVersion: 2,
     })).toEqual({ status: 'ok' })
+    await preUpR4Seed.t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: preUpR4Seed.graph.jobId,
+      leaseToken: lPreUpR4.leaseToken,
+      expectedRevision: bPreUpR4.revision,
+      providerResponseId: 'gen-preup-r4-01',
+      providerResponseModel: liveR2Snap.model,
+      providerRequestDigest: r2WirePreUp,
+    })
     const preUpR4MissingSnap = await preUpR4Seed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
       tokenIdentifier: OWNER.tokenIdentifier,
       jobId: preUpR4Seed.graph.jobId,
@@ -5407,6 +5435,15 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       dispatchRouteSnapshotR2: liveR2Snap,
       dispatchProtocolVersion: 2,
     })).toEqual({ status: 'ok' })
+    await sameNameSeed.t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sameNameSeed.graph.jobId,
+      leaseToken: lSame.leaseToken,
+      expectedRevision: bSame.revision,
+      providerResponseId: 'gen-same-name-r2-01',
+      providerResponseModel: liveR2Snap.model,
+      providerRequestDigest: r2SameWire,
+    })
     const sameNameR4Missing = await sameNameSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
       tokenIdentifier: OWNER.tokenIdentifier,
       jobId: sameNameSeed.graph.jobId,
