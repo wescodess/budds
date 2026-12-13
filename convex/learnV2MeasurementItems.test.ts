@@ -6,7 +6,12 @@ import { api, internal } from './_generated/api'
 import type { Doc } from './_generated/dataModel'
 import schema from './schema'
 import {
-  MEASUREMENT_HARNESS_VERSION, measurementDigest, measurementItemAdapters,
+  MEASUREMENT_HARNESS_VERSION,
+  MEASUREMENT_NOVELTY_VERSION,
+  MEASUREMENT_PUBLICATION_VERSION,
+  computeMeasurementCorpusDigest,
+  measurementDigest,
+  measurementItemAdapters,
 } from './lib/learnV2MeasurementItems'
 import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
 import { LEARN_V2_MASTERY_LOOP_BLOCKS } from '../shared/learn-v2-session-content'
@@ -261,7 +266,30 @@ describe('held-out family publication commands', () => {
     const args = await validate(f)
     const teaching = await teachingJob(f, 'A separate instructional case with its own solution.')
     expect(await f.t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, teaching)).toMatchObject({ status: 'ready' })
-    expect((await inventory(f)).catalog?.catalogRevision).toBe(2)
+    const afterTeaching = await inventory(f)
+    expect(afterTeaching.catalog?.catalogRevision).toBe(2)
+    // Every newly published instructional case validation MUST bind atomically to the committed
+    // catalogue revision (2) and committed corpus digest (including the new instructional cases).
+    const expectedCorpusDigest = await computeMeasurementCorpusDigest(afterTeaching.catalog!, afterTeaching.cases)
+    const expectedHarnessDigest = await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: expectedCorpusDigest })
+    const instructionalCases = afterTeaching.cases.filter(row => row.usageClass === 'instructional')
+    expect(instructionalCases.length).toBeGreaterThan(0)
+    const instructionalValidations = await f.t.run(ctx => Promise.all(instructionalCases.map(row => ctx.db.get(row.identityValidationId!))))
+    for (const [idx, val] of instructionalValidations.entries()) {
+      const row = instructionalCases[idx]!
+      expect(val).toMatchObject({
+        reasonCode: 'instructional_holdout_checked',
+        decision: 'pass',
+        check: 'same_case_novelty',
+        comparedCatalogRevision: 2,
+        corpusDigest: expectedCorpusDigest,
+        harnessArtifactDigest: expectedHarnessDigest,
+        subjectDigest: await measurementDigest({ scenarioFingerprint: row.scenarioFingerprint, solutionFingerprint: row.solutionFingerprint }),
+        coverageWatermark: afterTeaching.catalog!.historyCoverageWatermark,
+        validatorVersion: measurementItemAdapters.version,
+        promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+      })
+    }
     expect(await f.t.mutation(commands.publishFamily, args)).toMatchObject({ status: 'quarantined', reasonCode: 'catalog_revision_conflict' })
     expect((await inventory(f)).items.every(item => item.status !== 'published')).toBe(true)
   })

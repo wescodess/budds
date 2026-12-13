@@ -1368,13 +1368,42 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     const selected = await selectTodayLesson(ctx, userId, { admissions, hasMeasurementHistory })
     if (selected.status !== 'selected') return selected
     const { candidate, nextScheduledAt } = selected
-    if (candidate.session.status === 'blocked' || candidate.session.status === 'generation_failed') return {
-      status: 'blocked' as const,
-      reason: candidate.session.auditReasonCode ?? 'session_generation_unavailable',
-      sessionId: candidate.session._id,
-      sessionRevision: candidate.session.revision,
-      canRetryGeneration: !candidate.pilot && !(LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(candidate.session)),
-      nextScheduledAt,
+    if (candidate.session.status === 'blocked' || candidate.session.status === 'generation_failed') {
+      const hasDurablePhaseDSessionEvidence = candidate.session.activeBriefSnapshotId !== undefined
+        || candidate.session.teachingPurpose !== undefined
+        || candidate.session.followUpReason !== undefined
+        || candidate.session.workloadTreatment !== undefined
+        || candidate.session.readinessSnapshotId !== undefined
+        || candidate.session.auditReasonCode === 'attempt_limit_exhausted'
+        || candidate.session.auditReasonCode === 'reconciliation_required'
+        || candidate.session.auditReasonCode === 'stale_brief_input'
+      const phaseDBlockedRetryCheck = !candidate.pilot
+        && !isTestOnlyMeasurementSession(candidate.session)
+        && (isPhaseDProgressionEnabled('today') || hasDurablePhaseDSessionEvidence)
+      let canRetryGeneration = !candidate.pilot
+        && !(LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(candidate.session))
+      if (canRetryGeneration && phaseDBlockedRetryCheck) {
+        const { evaluateSessionContentRetryEligibilityForOwner } = await import('./lib/learnV2SessionContentRetryEligibility')
+        const eligibility = await evaluateSessionContentRetryEligibilityForOwner(ctx, {
+          userId,
+          session: candidate.session,
+          plan: candidate.plan,
+          root: candidate.root,
+          learningVoid: candidate.voidRow,
+          blueprint: candidate.blueprint,
+          primaryObjective: candidate.objective,
+          now: Date.now(),
+        })
+        canRetryGeneration = eligibility.eligible
+      }
+      return {
+        status: 'blocked' as const,
+        reason: candidate.session.auditReasonCode ?? 'session_generation_unavailable',
+        sessionId: candidate.session._id,
+        sessionRevision: candidate.session.revision,
+        canRetryGeneration,
+        nextScheduledAt,
+      }
     }
     if (candidate.session.status === 'planned') return { status: 'pending' as const, sessionId: candidate.session._id, scheduledStartAt: candidate.session.scheduledStartAt, nextScheduledAt }
     const content = candidate.pilot?.content ?? await currentTodayContent(ctx, userId, candidate.session, candidate.plan, candidate.blueprint)

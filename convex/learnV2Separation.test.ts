@@ -19,8 +19,16 @@ import { learnMeasurementProtocolSchema } from './lib/learnV2MeasurementAssignme
 import { materializeLearnMeasurementAssignment, recordPilotCheckDenial, settlePilotCheck } from './lib/learnV2MeasurementDueWork'
 import { finalizePinnedPlanWork } from './lib/learnV2PlanWorkExpiry'
 import { recordPilotDeliveryWitness } from './lib/learnV2PilotDeliveryWindow'
-import { MEASUREMENT_HARNESS_VERSION, equalGroupsFamilyRenderer, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
-import { instructionalReservationSemanticAdapter, normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
+import {
+  MEASUREMENT_HARNESS_VERSION,
+  MEASUREMENT_NOVELTY_VERSION,
+  MEASUREMENT_PUBLICATION_VERSION,
+  equalGroupsFamilyRenderer,
+  measurementDigest,
+  measurementItemAdapters,
+  readMeasurementCorpusDigestForCatalog,
+} from './lib/learnV2MeasurementItems'
+import { instructionalReservationSemanticAdapter, normalizedInstructionalCaseFingerprints, publicationCatalog } from './lib/learnV2ArtifactLineage'
 import {
   EQUAL_GROUPS_RENDERER, EQUAL_GROUPS_SOURCE, renderEqualGroupsCheck, renderEqualGroupsQuiz, renderEqualGroupsSession,
 } from './lib/learnV2EqualGroupsPack'
@@ -4638,3 +4646,89 @@ test('mid-export course scope stays fail-closed for ordinary pilotScoped patches
     })).rejects.toThrow('Export authorization unavailable')
   }
 })
+
+test.each([true, false] as const)(
+  'registered publishPilotLesson (teachFirst=%s) commits every instructional novelty proof bound to final pilot catalogue revision and live corpus digest, and subsequent drift invalidates them (#850)',
+  async (teachFirst) => {
+    const f = await pilot(false, 'ABC', teachFirst)
+    if (!teachFirst) {
+      await f.reserve()
+      await f.publish()
+    }
+
+    // Immediately after publishPilotLesson commits, EVERY newly created instructional novelty proof
+    // MUST match the final committed pilot catalogue revision and exact live pilot partition corpus digest.
+    const committed = await f.t.run(async (ctx) => {
+      const ownerCatalog = (await ctx.db.get(f.graph.catalogId))!
+      const pilotVoid = (await ctx.db.get(f.graph.learningVoidId))!
+      const pilotCatalog = publicationCatalog(ownerCatalog, pilotVoid)
+      const cases = await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', userId).eq('pilotSpaceId', f.graph.learningVoidId))
+        .take(64)
+      const instructionalCases = cases.filter(row => row.usageClass === 'instructional')
+      const validations = await Promise.all(instructionalCases.map(row => ctx.db.get(row.identityValidationId!)))
+      const liveCorpus = await readMeasurementCorpusDigestForCatalog(ctx, userId, pilotCatalog, f.graph.learningVoidId)
+      if (liveCorpus.status !== 'ok') throw new Error('Expected ok pilot corpus digest')
+      const expectedHarnessDigest = await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: liveCorpus.digest })
+      const expectedSubjectDigests = await Promise.all(instructionalCases.map(row =>
+        measurementDigest({ scenarioFingerprint: row.scenarioFingerprint, solutionFingerprint: row.solutionFingerprint })))
+      return {
+        pilotCatalog,
+        instructionalCases,
+        validations,
+        liveCorpusDigest: liveCorpus.digest,
+        expectedHarnessDigest,
+        expectedSubjectDigests,
+      }
+    })
+
+    expect(committed.instructionalCases).toHaveLength(12)
+    expect(committed.pilotCatalog.catalogRevision).toBe(teachFirst ? 2 : 3)
+    for (const [idx, validation] of committed.validations.entries()) {
+      expect(validation).toMatchObject({
+        reasonCode: 'instructional_holdout_checked',
+        decision: 'pass',
+        check: 'same_case_novelty',
+        comparedCatalogRevision: committed.pilotCatalog.catalogRevision,
+        corpusDigest: committed.liveCorpusDigest,
+        harnessArtifactDigest: committed.expectedHarnessDigest,
+        subjectDigest: committed.expectedSubjectDigests[idx],
+        coverageWatermark: committed.pilotCatalog.historyCoverageWatermark,
+        validatorVersion: measurementItemAdapters.version,
+        promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+      })
+    }
+
+    // Negative control 1: mutating the pilot partition corpus (without bumping revision) invalidates every proof's corpusDigest.
+    const afterCorpusDrift = await f.t.run(async (ctx) => {
+      const fp = await normalizedInstructionalCaseFingerprints('Subsequent pilot corpus case.', 'Subsequent pilot corpus case.')
+      await ctx.db.insert('learnAssessmentCases', {
+        userId,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now + 100,
+        pilotSpaceId: f.graph.learningVoidId,
+        caseKey: `pilot-drift:${String(teachFirst)}`,
+        ...fp,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+      const ownerCatalog = (await ctx.db.get(f.graph.catalogId))!
+      const pilotVoid = (await ctx.db.get(f.graph.learningVoidId))!
+      const pilotCatalog = publicationCatalog(ownerCatalog, pilotVoid)
+      const driftedCorpus = await readMeasurementCorpusDigestForCatalog(ctx, userId, pilotCatalog, f.graph.learningVoidId)
+      if (driftedCorpus.status !== 'ok') throw new Error('Expected ok pilot corpus digest')
+      return driftedCorpus.digest
+    })
+    expect(afterCorpusDrift).not.toBe(committed.liveCorpusDigest)
+    expect(committed.validations.every(val => val!.corpusDigest !== afterCorpusDrift)).toBe(true)
+
+    // Negative control 2: subsequent pilot catalogue revision advance invalidates every proof's comparedCatalogRevision.
+    const afterRevisionBump = await f.t.run(async (ctx) => {
+      const pilotVoid = (await ctx.db.get(f.graph.learningVoidId))!
+      const nextRevision = (pilotVoid.pilotCatalogRevision ?? 1) + 1
+      await ctx.db.patch(f.graph.learningVoidId, { pilotCatalogRevision: nextRevision })
+      return nextRevision
+    })
+    expect(committed.validations.every(val => val!.comparedCatalogRevision !== afterRevisionBump)).toBe(true)
+  },
+)

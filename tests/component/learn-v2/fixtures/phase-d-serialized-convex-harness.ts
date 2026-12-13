@@ -26,6 +26,13 @@ import {
 import { computeScopedHistoryWatermarkForOwner } from '../../../../convex/lib/learnV2LearnerBrief'
 import { normalizedInstructionalCaseFingerprints } from '../../../../convex/lib/learnV2ArtifactLineage'
 import {
+  MEASUREMENT_NOVELTY_VERSION,
+  MEASUREMENT_PUBLICATION_VERSION,
+  computeMeasurementCorpusDigest,
+  measurementDigest,
+  measurementItemAdapters,
+} from '../../../../convex/lib/learnV2MeasurementItems'
+import {
   computeLearnTeachingEpochDigest,
   LEARN_TEACHING_CONTRACTS,
   learnTeachingEpochSchema,
@@ -234,7 +241,7 @@ export async function seedD15PhaseDGraph(
       assessmentContract: D15_STANDARD_RUBRIC,
     })
 
-    await ctx.db.insert('learnAssessmentCatalogs', {
+    const catalogId = await ctx.db.insert('learnAssessmentCatalogs', {
       userId: D15_OWNER.tokenIdentifier,
       storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       catalogRevision: 1,
@@ -245,6 +252,7 @@ export async function seedD15PhaseDGraph(
       measurementCapability: { enabled: false },
       createdAt: now - 95_000,
     })
+    const catalog = (await ctx.db.get(catalogId))!
 
     const srcIdentityA = await ctx.db.insert('learnSourceIdentities', {
       userId: D15_OWNER.tokenIdentifier,
@@ -713,7 +721,7 @@ export async function seedD15PhaseDGraph(
     await createSlot('teach_back', 'teach_back_prompt', 'teach_back_guide', targetObjectiveId, teachBackPromptBody, teachBackGuideBody, teachBackGuideMeta)
 
     // Register instructional & novel application cases in learnAssessmentCases + learnMeasurementValidations
-    const contractDigest = sha256LearnDigest(D15_STANDARD_RUBRIC)
+    const contractDigest = await measurementDigest(D15_STANDARD_RUBRIC)
     const workedCanonical = canonicalLearnV2SurfaceText(workedExampleBody, null)
     const appCanonical = canonicalLearnV2SurfaceText(applicationBody, null)
     const fpA = await normalizedInstructionalCaseFingerprints(workedCanonical, workedCanonical)
@@ -728,6 +736,27 @@ export async function seedD15PhaseDGraph(
       identityPolicyVersion: 'learn-v2.case-identity.v1',
       createdAt: now - 12_000,
     })
+    const caseBId = await ctx.db.insert('learnAssessmentCases', {
+      userId: D15_OWNER.tokenIdentifier,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      caseKey: serverCaseAliasByRole.get('independent_application_prompt')!,
+      usageClass: 'unknown',
+      scenarioFingerprint: fpB.scenarioFingerprint,
+      solutionFingerprint: fpB.solutionFingerprint,
+      identityPolicyVersion: 'learn-v2.case-identity.v1',
+      createdAt: now - 12_000,
+    })
+    const existingCases = await ctx.db.query('learnAssessmentCases')
+      .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', D15_OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+      .take(64)
+    const corpusDigest = await computeMeasurementCorpusDigest(
+      catalog,
+      existingCases.map(row => (row._id === caseAId || row._id === caseBId) ? { ...row, usageClass: 'instructional' as const } : row),
+    )
+    const harnessArtifactDigest = await measurementDigest({
+      policy: MEASUREMENT_NOVELTY_VERSION,
+      corpus: corpusDigest,
+    })
     const validationAId = await ctx.db.insert('learnMeasurementValidations', {
       userId: D15_OWNER.tokenIdentifier,
       storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -740,32 +769,22 @@ export async function seedD15PhaseDGraph(
       depth: 'working',
       subject: { kind: 'case', caseId: caseAId },
       subjectRevision: 1,
-      subjectDigest: fpA.scenarioFingerprint,
+      subjectDigest: await measurementDigest(fpA),
       check: 'same_case_novelty',
       decision: 'pass',
-      reasonCode: 'novel_verified',
-      validatorVersion: 'novelty-verifier.v1',
+      reasonCode: 'instructional_holdout_checked',
+      validatorVersion: measurementItemAdapters.version,
       validatorModel: null,
-      promptVersion: 'novelty-prompt.v1',
-      harnessArtifactDigest: fpA.solutionFingerprint,
-      comparedCatalogRevision: 1,
-      corpusDigest: fpA.scenarioFingerprint,
-      coverageWatermark: 'wm-d15-initial',
+      promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+      harnessArtifactDigest,
+      comparedCatalogRevision: catalog.catalogRevision,
+      corpusDigest,
+      coverageWatermark: catalog.historyCoverageWatermark,
       evidenceStatus: 'available',
       createdAt: now - 12_000,
     })
     await ctx.db.patch(caseAId, { identityValidationId: validationAId, usageClass: 'instructional' })
 
-    const caseBId = await ctx.db.insert('learnAssessmentCases', {
-      userId: D15_OWNER.tokenIdentifier,
-      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-      caseKey: serverCaseAliasByRole.get('independent_application_prompt')!,
-      usageClass: 'unknown',
-      scenarioFingerprint: fpB.scenarioFingerprint,
-      solutionFingerprint: fpB.solutionFingerprint,
-      identityPolicyVersion: 'learn-v2.case-identity.v1',
-      createdAt: now - 12_000,
-    })
     const validationBId = await ctx.db.insert('learnMeasurementValidations', {
       userId: D15_OWNER.tokenIdentifier,
       storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -778,17 +797,17 @@ export async function seedD15PhaseDGraph(
       depth: 'working',
       subject: { kind: 'case', caseId: caseBId },
       subjectRevision: 1,
-      subjectDigest: fpB.scenarioFingerprint,
+      subjectDigest: await measurementDigest(fpB),
       check: 'same_case_novelty',
       decision: 'pass',
-      reasonCode: 'novel_verified',
-      validatorVersion: 'novelty-verifier.v1',
+      reasonCode: 'instructional_holdout_checked',
+      validatorVersion: measurementItemAdapters.version,
       validatorModel: null,
-      promptVersion: 'novelty-prompt.v1',
-      harnessArtifactDigest: fpB.solutionFingerprint,
-      comparedCatalogRevision: 1,
-      corpusDigest: fpA.scenarioFingerprint,
-      coverageWatermark: 'wm-d15-initial',
+      promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+      harnessArtifactDigest,
+      comparedCatalogRevision: catalog.catalogRevision,
+      corpusDigest,
+      coverageWatermark: catalog.historyCoverageWatermark,
       evidenceStatus: 'available',
       createdAt: now - 12_000,
     })

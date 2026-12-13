@@ -2228,6 +2228,7 @@ describe('Phase E11: Learner Brief Model Context (`learn-v2.learner-brief-model-
 
     // Put the session into retryable `generation_failed` state with a pre-dispatch `failed` Phase D job
     // linked to `frozenOverflow.briefSnapshotId` (triggers `policyDecision.action === 'retry_same_frozen_input'`).
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
     const priorJobId = await t.run(async (ctx) => {
       const jobId = await ctx.db.insert('learnJobs', {
         userId: env.userId,
@@ -2240,6 +2241,7 @@ describe('Phase E11: Learner Brief Model Context (`learn-v2.learner-brief-model-
         revision: 2,
         attempts: 1,
         idempotencyKey: 'retry-overflow-prior-job-1',
+        providerEnabled: true,
         providerModel,
         briefSnapshotId: frozenOverflow.briefSnapshotId,
         commandIntentDigest: priorSnap.commandIntentDigest,

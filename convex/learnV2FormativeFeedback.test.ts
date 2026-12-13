@@ -28,6 +28,13 @@ import {
   type LearnV2FadedPracticeMetadata,
 } from '../shared/learn-v2-session-content'
 import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
+import {
+  MEASUREMENT_NOVELTY_VERSION,
+  MEASUREMENT_PUBLICATION_VERSION,
+  computeMeasurementCorpusDigest,
+  measurementDigest,
+  measurementItemAdapters,
+} from './lib/learnV2MeasurementItems'
 import { equalGroupsTeachingSolution } from './lib/learnV2EqualGroupsPack'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
@@ -532,6 +539,30 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
       identityPolicyVersion: 'learn-v2.case-identity.v1',
       usageClass: 'unknown',
     })
+    const caseIdB = await ctx.db.insert('learnAssessmentCases', {
+      userId,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      createdAt: NOW - 55_000,
+      caseKey: caseAliasB,
+      scenarioFingerprint: fingerprintsB.scenarioFingerprint,
+      solutionFingerprint: fingerprintsB.solutionFingerprint,
+      identityPolicyVersion: 'learn-v2.case-identity.v1',
+      usageClass: 'unknown',
+    })
+    const catalogRow = (await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).unique())!
+    const existingCases = await ctx.db.query('learnAssessmentCases')
+      .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', userId).eq('pilotSpaceId', undefined))
+      .take(64)
+    const corpusDigest = await computeMeasurementCorpusDigest(
+      catalogRow,
+      existingCases.map(row =>
+        row._id === caseIdP || row._id === caseIdB ? { ...row, usageClass: 'instructional' as const } : row,
+      ),
+    )
+    const harnessArtifactDigest = await measurementDigest({
+      policy: MEASUREMENT_NOVELTY_VERSION,
+      corpus: corpusDigest,
+    })
     const validationIdP = await ctx.db.insert('learnMeasurementValidations', {
       userId,
       storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -546,30 +577,20 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
       evidenceStatus: 'available',
       subject: { kind: 'case', caseId: caseIdP },
       subjectRevision: 1,
-      subjectDigest: `sha256:${'6'.repeat(64)}`,
+      subjectDigest: await measurementDigest(fingerprintsP),
       check: 'same_case_novelty',
       decision: 'pass',
-      reasonCode: 'distinct_case',
-      validatorVersion: 'validator.v1',
+      reasonCode: 'instructional_holdout_checked',
+      validatorVersion: measurementItemAdapters.version,
       validatorModel: null,
-      promptVersion: 'prompt.v1',
-      harnessArtifactDigest: `sha256:${'7'.repeat(64)}`,
-      comparedCatalogRevision: 1,
-      corpusDigest: `sha256:${'8'.repeat(64)}`,
+      promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+      harnessArtifactDigest,
+      comparedCatalogRevision: catalogRow.catalogRevision,
+      corpusDigest,
       coverageWatermark: watermark,
     })
     await ctx.db.patch(caseIdP, { usageClass: 'instructional', identityValidationId: validationIdP })
 
-    const caseIdB = await ctx.db.insert('learnAssessmentCases', {
-      userId,
-      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-      createdAt: NOW - 55_000,
-      caseKey: caseAliasB,
-      scenarioFingerprint: fingerprintsB.scenarioFingerprint,
-      solutionFingerprint: fingerprintsB.solutionFingerprint,
-      identityPolicyVersion: 'learn-v2.case-identity.v1',
-      usageClass: 'unknown',
-    })
     const validationIdB = await ctx.db.insert('learnMeasurementValidations', {
       userId,
       storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -584,16 +605,16 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
       evidenceStatus: 'available',
       subject: { kind: 'case', caseId: caseIdB },
       subjectRevision: 1,
-      subjectDigest: `sha256:${'9'.repeat(64)}`,
+      subjectDigest: await measurementDigest(fingerprintsB),
       check: 'same_case_novelty',
       decision: 'pass',
-      reasonCode: 'distinct_case',
-      validatorVersion: 'validator.v1',
+      reasonCode: 'instructional_holdout_checked',
+      validatorVersion: measurementItemAdapters.version,
       validatorModel: null,
-      promptVersion: 'prompt.v1',
-      harnessArtifactDigest: `sha256:${'a'.repeat(64)}`,
-      comparedCatalogRevision: 1,
-      corpusDigest: `sha256:${'b'.repeat(64)}`,
+      promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+      harnessArtifactDigest,
+      comparedCatalogRevision: catalogRow.catalogRevision,
+      corpusDigest,
       coverageWatermark: watermark,
     })
     await ctx.db.patch(caseIdB, { usageClass: 'instructional', identityValidationId: validationIdB })

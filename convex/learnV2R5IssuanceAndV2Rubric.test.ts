@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import { convexTest } from 'convex-test'
+import { convexTest, type TestConvex } from 'convex-test'
 import { anyApi, type ApiFromModules } from 'convex/server'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
@@ -76,7 +76,14 @@ import { openIndependentApplicationForOwner } from './lib/learnV2ApplicationAuth
 import { readSessionPrerequisiteReadiness } from './lib/learnV2PrerequisiteReadiness'
 import { createVersionedTeachingTxGuard } from './lib/learnV2TeachingSlice5Guards'
 import { getMasteryLadderStateForScope } from './lib/learnV2MasteryLadder'
-import { MEASUREMENT_HARNESS_VERSION, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
+import {
+  MEASUREMENT_HARNESS_VERSION,
+  MEASUREMENT_NOVELTY_VERSION,
+  MEASUREMENT_PUBLICATION_VERSION,
+  computeMeasurementCorpusDigest,
+  measurementDigest,
+  measurementItemAdapters,
+} from './lib/learnV2MeasurementItems'
 import { syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 
 // Deliberately NO mock on ./lib/learnV2MeasurementScorerInventory:
@@ -95,6 +102,8 @@ const HOUR_MS = 3_600_000
 const control = vi.hoisted(() => ({
   hasPhaseE: false,
   measurement: true,
+  delivery: undefined as boolean | undefined,
+  enrollment: undefined as boolean | undefined,
   phaseDAdmission: true,
   phaseDCanvasAdmission: false,
   protocol: null as unknown,
@@ -134,10 +143,10 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
     ...actual,
     LEARN_MEASUREMENT_CAPABILITIES: {
       ...actual.LEARN_MEASUREMENT_CAPABILITIES,
-      get enrollment() { return control.measurement },
+      get enrollment() { return control.enrollment ?? control.measurement },
       get responses() { return control.measurement },
       get scoring() { return control.measurement },
-      get delivery() { return control.measurement },
+      get delivery() { return control.delivery ?? control.measurement },
     },
   }
 })
@@ -694,6 +703,7 @@ async function seedPhaseDSessionReadyForGeneration(opts: {
   tag: string
   treatment?: boolean
   routingEnabled?: boolean
+  catalogMeasurementEnabled?: boolean
 }) {
   const routed = opts.routingEnabled !== false
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
@@ -766,7 +776,7 @@ async function seedPhaseDSessionReadyForGeneration(opts: {
       historyBasisVersion: 'learn-v2.history-basis.v1',
       historyCoverageWatermark: `wm-${opts.tag}`,
       instrumentationEpoch: `epoch-${opts.tag}`,
-      measurementCapability: { enabled: false },
+      measurementCapability: { enabled: opts.catalogMeasurementEnabled === true },
       createdAt: now - 10_000,
     })
 
@@ -931,15 +941,26 @@ async function seedSyntheticFormativeAndNoveltyPrerequisites(
       userId: OWNER.tokenIdentifier, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       caseKey: appBlock.caseAlias!, ...fp, identityPolicyVersion: 'learn-v2.case-identity.v1', usageClass: 'unknown',
     })
+    const existingCases = await ctx.db.query('learnAssessmentCases')
+      .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+      .take(64)
+    const corpusDigest = await computeMeasurementCorpusDigest(
+      catalog,
+      existingCases.map(row => row._id === caseId ? { ...row, usageClass: 'instructional' as const } : row),
+    )
+    const harnessArtifactDigest = await measurementDigest({
+      policy: MEASUREMENT_NOVELTY_VERSION,
+      corpus: corpusDigest,
+    })
     const identityValidationId = await ctx.db.insert('learnMeasurementValidations', {
       userId: OWNER.tokenIdentifier, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       learningVoidId: ids.voidId, blueprintRevisionId: ids.blueprintRevisionId, objectiveId: ids.objectiveId,
       blueprintRecordRevision: 1, assessmentContractVersion: contractVersion, assessmentContractDigest: contractDigest,
-      depth: 'working', subject: { kind: 'case', caseId }, subjectRevision: 1, subjectDigest: fp.scenarioFingerprint,
-      check: 'same_case_novelty', decision: 'pass', reasonCode: 'novel_verified',
-      validatorVersion: 'novelty-verifier.v1', validatorModel: null, promptVersion: 'novelty-prompt.v1',
-      harnessArtifactDigest: fp.solutionFingerprint, comparedCatalogRevision: catalog.catalogRevision,
-      corpusDigest: sha256LearnDigest(blocks), coverageWatermark: catalog.historyCoverageWatermark!, evidenceStatus: 'available',
+      depth: 'working', subject: { kind: 'case', caseId }, subjectRevision: 1, subjectDigest: await measurementDigest(fp),
+      check: 'same_case_novelty', decision: 'pass', reasonCode: 'instructional_holdout_checked',
+      validatorVersion: measurementItemAdapters.version, validatorModel: null, promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+      harnessArtifactDigest, comparedCatalogRevision: catalog.catalogRevision,
+      corpusDigest, coverageWatermark: catalog.historyCoverageWatermark!, evidenceStatus: 'available',
     })
     await ctx.db.patch(caseId, { identityValidationId, usageClass: 'instructional' })
     const contextPins = {
@@ -1073,6 +1094,8 @@ beforeEach(() => {
   vi.setSystemTime(BASE_NOW)
   control.hasPhaseE = false
   control.measurement = true
+  control.delivery = undefined
+  control.enrollment = undefined
   control.phaseDAdmission = true
   control.phaseDCanvasAdmission = false
   control.protocol = null
@@ -6576,16 +6599,25 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
       expect(afterRefusal.session.auditReasonCode).toBe('provider_unavailable')
 
       if (!treatment) {
-        const today = await owner.query(api.learnV2Today.getToday, {})
-        expect(today).toMatchObject({
+        const todayWhileDisabled = await owner.query(api.learnV2Today.getToday, {})
+        expect(todayWhileDisabled).toMatchObject({
+          status: 'blocked',
+          reason: 'provider_unavailable',
+          sessionId: ids.sessionId,
+          canRetryGeneration: false,
+        })
+      }
+
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      if (!treatment) {
+        const todayAfterRestore = await owner.query(api.learnV2Today.getToday, {})
+        expect(todayAfterRestore).toMatchObject({
           status: 'blocked',
           reason: 'provider_unavailable',
           sessionId: ids.sessionId,
           canRetryGeneration: true,
         })
       }
-
-      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
       const retryJobId = await invokePublicRetry(owner, ids.sessionId, afterRefusal.session.revision, `${tag}-retry-1`)
 
       control.generateCompletionMock.mockReset()
@@ -6704,5 +6736,2822 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
         invokePublicRetry(owner, ids.sessionId, after1.revision, `${tag}-retry-withdrawn`),
       ).rejects.toThrow('stale_brief_input')
     }
+  })
+
+  test.each([
+    { treatment: false },
+    { treatment: true },
+  ])('Issue #869 (Item 1): retrying during provider suspension rejects cleanly with zero mutation/attempt loss, Today hides retry until restored, and restored retry succeeds on the same frozen brief (treatment=$treatment)', async ({ treatment }) => {
+    const execAction = treatment
+      ? internal.learnV2Teaching.executeTreatmentSessionContentGeneration
+      : internal.learnV2SessionContent.executeSessionContentGeneration
+
+    const invokePublicRetry = async (
+      owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+      sessionId: Id<'studySessions'>,
+      expectedSessionRevision: number,
+      idempotencyKey: string,
+    ): Promise<Id<'learnJobs'>> => {
+      if (treatment) {
+        const retried = await owner.mutation(api.learnV2Teaching.retrySessionContentGeneration, {
+          contract,
+          studySessionId: sessionId,
+          expectedSessionRevision,
+          idempotencyKey,
+        })
+        if (retried.status !== 'ok') throw new Error(`Expected retry ok, got ${JSON.stringify(retried)}`)
+        return retried.result.jobId
+      }
+      const retried = await owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, {
+        studySessionId: sessionId,
+        expectedSessionRevision,
+        idempotencyKey,
+      })
+      return retried.jobId
+    }
+
+    // 1. Trigger a definitive pre-verifier refusal by disabling provider after Call 2.
+    control.generateCompletionMock.mockReset()
+    const tag = `i869-susp-${treatment ? 't' : 'o'}`
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+    simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+      onAfterHeldOutCall: () => {
+        vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+      },
+    })
+    const firstRun = await t.action(execAction, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+    })
+    expect(firstRun).toMatchObject({ status: 'blocked' })
+    expect(control.generateCompletionMock).toHaveBeenCalledTimes(2)
+
+    const beforeSuspendedRetry = await t.run(async (ctx) => {
+      const job = (await ctx.db.get(ids.jobId))!
+      const session = (await ctx.db.get(ids.sessionId))!
+      const brief = job.briefSnapshotId ? await ctx.db.get(job.briefSnapshotId) : null
+      const jobs = await ctx.db.query('learnJobs').collect()
+      const receipts = await ctx.db.query('learnPlanCommandReceipts').collect()
+      return { job, session, brief, jobCount: jobs.length, receiptCount: receipts.length }
+    })
+    expect(beforeSuspendedRetry.job.status).toBe('blocked')
+    expect(beforeSuspendedRetry.job.terminalReason).toBe('provider_unavailable')
+    expect(beforeSuspendedRetry.job.reconciliationState).toBe('not_required')
+    expect(beforeSuspendedRetry.job.attempts).toBe(1)
+    expect(beforeSuspendedRetry.brief?.status).toBe('frozen')
+    expect(beforeSuspendedRetry.jobCount).toBe(1)
+
+    // (b) Today MUST hide / NOT advertise retry while provider is suspended!
+    if (!treatment) {
+      const todaySuspended = await owner.query(api.learnV2Today.getToday, {})
+      expect(todaySuspended).toMatchObject({
+        status: 'blocked',
+        reason: 'provider_unavailable',
+        sessionId: ids.sessionId,
+        sessionRevision: beforeSuspendedRetry.session.revision,
+        canRetryGeneration: false,
+      })
+    }
+
+    // (a) Retrying while provider is disabled MUST reject cleanly with ZERO prior-job mutation,
+    //     ZERO session/brief mutation, ZERO attempt consumption, and ZERO replacement job creation!
+    await expect(
+      invokePublicRetry(owner, ids.sessionId, beforeSuspendedRetry.session.revision, `${tag}-retry-while-suspended`),
+    ).rejects.toThrow('provider_unavailable')
+
+    const afterSuspendedRetry = await t.run(async (ctx) => {
+      const job = (await ctx.db.get(ids.jobId))!
+      const session = (await ctx.db.get(ids.sessionId))!
+      const brief = job.briefSnapshotId ? await ctx.db.get(job.briefSnapshotId) : null
+      const jobs = await ctx.db.query('learnJobs').collect()
+      const receipts = await ctx.db.query('learnPlanCommandReceipts').collect()
+      return { job, session, brief, jobCount: jobs.length, receiptCount: receipts.length }
+    })
+    expect(afterSuspendedRetry.job).toEqual(beforeSuspendedRetry.job)
+    expect(afterSuspendedRetry.session).toEqual(beforeSuspendedRetry.session)
+    expect(afterSuspendedRetry.brief).toEqual(beforeSuspendedRetry.brief)
+    expect(afterSuspendedRetry.jobCount).toBe(1)
+    expect(afterSuspendedRetry.receiptCount).toBe(beforeSuspendedRetry.receiptCount)
+
+    // (c) Restore provider -> Today advertises retry AND retry succeeds cleanly on the EXACT SAME frozen brief!
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+    if (!treatment) {
+      const todayRestored = await owner.query(api.learnV2Today.getToday, {})
+      expect(todayRestored).toMatchObject({
+        status: 'blocked',
+        reason: 'provider_unavailable',
+        sessionId: ids.sessionId,
+        sessionRevision: beforeSuspendedRetry.session.revision,
+        canRetryGeneration: true,
+      })
+    }
+
+    const retryJobId = await invokePublicRetry(
+      owner,
+      ids.sessionId,
+      beforeSuspendedRetry.session.revision,
+      `${tag}-retry-after-restore`,
+    )
+    const afterRestoredRetry = await t.run(async (ctx) => {
+      const replacementJob = (await ctx.db.get(retryJobId))!
+      const brief = replacementJob.briefSnapshotId ? await ctx.db.get(replacementJob.briefSnapshotId) : null
+      return { replacementJob, brief }
+    })
+    expect(afterRestoredRetry.replacementJob.providerEnabled).toBe(true)
+    expect(afterRestoredRetry.replacementJob.attempts).toBe(1)
+    expect(afterRestoredRetry.replacementJob.briefSnapshotId).toBe(beforeSuspendedRetry.job.briefSnapshotId)
+    expect(afterRestoredRetry.brief?.status).toBe('frozen')
+    expect(afterRestoredRetry.brief?.generationJobId).toBe(retryJobId)
+
+    control.generateCompletionMock.mockReset()
+    simulateProviders(CONTRACT_V2, `${tag}-r2`, false)
+    const secondRun = await t.action(execAction, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: retryJobId, expectedRevision: 1,
+    })
+    expect(secondRun).toMatchObject({ status: 'ready' })
+    expect(control.generateCompletionMock).toHaveBeenCalledTimes(3)
+    const published = await t.run(ctx => ctx.db.query('sessionContent').first())
+    expect(published?.status).toBe('published')
+
+    // (d) Confirm 2-lease ceiling, ambiguity, and withdrawal blocks remain enforced even across suspension/restoration.
+    {
+      control.generateCompletionMock.mockReset()
+      const capTag = `i869-cap-${treatment ? 't' : 'o'}`
+      const cap = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag: capTag, treatment })
+      simulateProviders(CONTRACT_V2, capTag, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await cap.t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: cap.ids.jobId, expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const s1 = (await cap.t.run(ctx => ctx.db.get(cap.ids.sessionId)))!
+      // Multiple rejected retries during suspension MUST NOT consume budget!
+      await expect(invokePublicRetry(cap.owner, cap.ids.sessionId, s1.revision, `${capTag}-susp-1`)).rejects.toThrow('provider_unavailable')
+      await expect(invokePublicRetry(cap.owner, cap.ids.sessionId, s1.revision, `${capTag}-susp-2`)).rejects.toThrow('provider_unavailable')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const retry1 = await invokePublicRetry(cap.owner, cap.ids.sessionId, s1.revision, `${capTag}-ok-1`)
+      control.generateCompletionMock.mockReset()
+      simulateProviders(CONTRACT_V2, `${capTag}-r2`, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await cap.t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: retry1, expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const s2 = (await cap.t.run(ctx => ctx.db.get(cap.ids.sessionId)))!
+      // Even while suspended, an already-exhausted 2-lease ceiling still reports key_cannot_reset_budget!
+      await expect(invokePublicRetry(cap.owner, cap.ids.sessionId, s2.revision, `${capTag}-over-susp`)).rejects.toThrow('key_cannot_reset_budget')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      await expect(invokePublicRetry(cap.owner, cap.ids.sessionId, s2.revision, `${capTag}-over-rest`)).rejects.toThrow('key_cannot_reset_budget')
+    }
+  })
+
+  test.each([
+    { treatment: false, routingEnabled: true },
+    { treatment: false, routingEnabled: false },
+    { treatment: true, routingEnabled: true },
+    { treatment: true, routingEnabled: false },
+  ])('Issue #869 (Item 2): dispatch markers enforce strict monotonic checkpoints and immutable request identities with exact-same-digest idempotent replay across all 8 combinations (treatment=$treatment, routingEnabled=$routingEnabled)', async ({ treatment, routingEnabled }) => {
+    const tag = `i869-mono-${treatment ? 't' : 'o'}-${routingEnabled ? 'r' : 'u'}`
+    const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      treatment,
+      routingEnabled,
+    })
+
+    let leaseToken: string
+    let runningRevision: number
+    let briefPayloadDigest: string
+    let r2ModelHint: string | null
+
+    if (treatment) {
+      const lease = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'lease',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        expectedRevision: 1,
+      })
+      if (lease.kind !== 'leased') throw new Error(`Expected lease, got ${JSON.stringify(lease)}`)
+      leaseToken = lease.leaseToken
+      const begun = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'begin',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: lease.revision,
+      })
+      if (begun.kind !== 'running') throw new Error(`Expected running, got ${JSON.stringify(begun)}`)
+      runningRevision = begun.revision
+      const genInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+      })
+      if (!genInput || genInput.kind !== 'provider' || !genInput.phaseDJson) throw new Error('Expected treatment phaseD')
+      const parsedPhaseD = JSON.parse(genInput.phaseDJson) as { briefPayloadDigest?: string, briefDigest?: string }
+      briefPayloadDigest = parsedPhaseD.briefPayloadDigest ?? parsedPhaseD.briefDigest ?? sha256LearnDigest(`brief-${tag}`)
+      r2ModelHint = genInput.model
+    }
+    else {
+      const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        expectedRevision: 1,
+      })
+      if (lease.kind !== 'leased') throw new Error(`Expected lease, got ${JSON.stringify(lease)}`)
+      leaseToken = lease.leaseToken
+      const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: lease.revision,
+      })
+      if (begun.status !== 'running') throw new Error(`Expected running, got ${JSON.stringify(begun)}`)
+      runningRevision = begun.revision
+      const genInput = await t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+      })
+      if (!('phaseD' in genInput) || !genInput.phaseD) throw new Error('Expected ordinary phaseD')
+      briefPayloadDigest = genInput.phaseD.briefPayloadDigest ?? sha256LearnDigest(`brief-${tag}`)
+      r2ModelHint = genInput.model
+    }
+
+    const r2Route = resolveLearnModelRoute('R2_session_content', {
+      legacyModel: r2ModelHint ?? 'openrouter/anthropic/claude-d11-gen',
+    })
+    const r2Snapshot = r2Route.mode === 'open_weight_default'
+      ? snapshotLearnModelRouteForDispatch(r2Route)
+      : undefined
+    const r4Route = resolveLearnModelRoute('R4_entailment_verifier', {
+      legacyModel: 'openrouter/anthropic/claude-d11-ver',
+    })
+    const r4Snapshot = r4Route.mode === 'open_weight_default'
+      ? snapshotLearnModelRouteForDispatch(r4Route)
+      : undefined
+
+    const providerRequestDigest = sha256LearnDigest(`req-c1-${tag}`)
+    const conflictingCall1Digest = sha256LearnDigest(`req-c1-spoof-${tag}`)
+    const conflictingBriefDigest = sha256LearnDigest(`brief-spoof-${tag}`)
+    const heldOutApplicationRequestDigest = sha256LearnDigest(`req-c2-${tag}`)
+    const conflictingCall2Digest = sha256LearnDigest(`req-c2-spoof-${tag}`)
+    const candidateDigest = sha256LearnDigest(`cand-${tag}`)
+    const conflictingCandidateDigest = sha256LearnDigest(`cand-spoof-${tag}`)
+    const verifierRequestDigest = sha256LearnDigest(`req-ver-${tag}`)
+    const conflictingVerifierDigest = sha256LearnDigest(`req-ver-spoof-${tag}`)
+    const call1ResponseId = `gen-c1-${tag}`
+    const call2ResponseId = `heldout-c2-${tag}`
+
+    const call1DispatchArgs = {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      leaseToken,
+      expectedRevision: runningRevision,
+      providerRequestDigest,
+      briefPayloadDigest,
+      providerRequestBytes: 512,
+      dispatchProtocolVersion: 2 as const,
+      ...(r2Snapshot !== undefined ? { providerModel: r2Route.model.trim(), dispatchRouteSnapshotR2: r2Snapshot } : {}),
+    }
+    const call2DispatchArgs = {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      leaseToken,
+      expectedRevision: runningRevision,
+      providerRequestDigest,
+      heldOutApplicationRequestDigest,
+      ...(r2Snapshot !== undefined ? { dispatchRouteSnapshotR2: r2Snapshot } : {}),
+    }
+    const verifierDispatchArgs = {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      leaseToken,
+      expectedRevision: runningRevision,
+      providerRequestDigest,
+      heldOutApplicationRequestDigest,
+      candidateDigest,
+      verifierRequestDigest,
+      verifierModel: r4Route.model.trim(),
+      dispatchProtocolVersion: 2 as const,
+      ...(r4Snapshot !== undefined ? { verifierRouted: true, dispatchRouteSnapshotR4: r4Snapshot } : {}),
+    }
+
+    const markCall1 = async (overrides: Partial<typeof call1DispatchArgs> = {}) => {
+      const payload = { ...call1DispatchArgs, ...overrides }
+      if (treatment) {
+        return await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'mark_dispatch',
+          ...payload,
+        })
+      }
+      return await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, payload)
+    }
+    const markCall2 = async (overrides: Partial<typeof call2DispatchArgs> = {}) => {
+      const payload = { ...call2DispatchArgs, ...overrides }
+      if (treatment) {
+        return await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'mark_held_out_dispatch',
+          ...payload,
+        })
+      }
+      return await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        dispatchStage: 'held_out_application',
+        ...payload,
+      })
+    }
+    const markVerifier = async (overrides: Partial<typeof verifierDispatchArgs> = {}) => {
+      const payload = { ...verifierDispatchArgs, ...overrides }
+      if (treatment) {
+        return await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'mark_verifier_dispatch',
+          ...payload,
+        })
+      }
+      return await t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, payload)
+    }
+    const expectOk = (res: unknown) => {
+      expect(res).toEqual(treatment ? { kind: 'ok' } : { status: 'ok' })
+    }
+
+    // 1. Call 1 dispatch -> exact-same-digest replay succeeds; conflicting wire/brief digest rejects without mutation!
+    expectOk(await markCall1())
+    const afterC1 = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterC1.checkpoint).toBe('provider_dispatch_started')
+    expect(afterC1.providerRequestDigest).toBe(providerRequestDigest)
+
+    expectOk(await markCall1())
+    await expect(markCall1({ providerRequestDigest: conflictingCall1Digest })).rejects.toThrow('Session-content lease unavailable')
+    await expect(markCall1({ briefPayloadDigest: conflictingBriefDigest })).rejects.toThrow('Session-content lease unavailable')
+    const afterC1Checks = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterC1Checks.checkpoint).toBe('provider_dispatch_started')
+    expect(afterC1Checks.providerRequestDigest).toBe(providerRequestDigest)
+    expect(afterC1Checks.status).toBe('running')
+
+    // Record Call 1 response.
+    if (treatment) {
+      expectOk(await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'record_response',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerResponseId: call1ResponseId,
+        providerResponseModel: r2Route.model.trim(),
+        providerRequestDigest,
+      }))
+    }
+    else {
+      await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerResponseId: call1ResponseId,
+        providerResponseModel: r2Route.model.trim(),
+        providerRequestDigest,
+      })
+    }
+
+    // 2. Call 2 dispatch -> exact-same-digest replay succeeds; conflicting digest rejects without mutation!
+    expectOk(await markCall2())
+    expectOk(await markCall2())
+    await expect(markCall2({ heldOutApplicationRequestDigest: conflictingCall2Digest })).rejects.toThrow('Session-content lease unavailable')
+    const afterC2Checks = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterC2Checks.checkpoint).toBe('held_out_dispatch_started')
+    expect(afterC2Checks.heldOutApplicationRequestDigest).toBe(heldOutApplicationRequestDigest)
+
+    // Verifier dispatch MUST NOT skip past Call 2 before held_out_response_received!
+    await expect(markVerifier()).rejects.toThrow('Session-content lease unavailable')
+    expect((await t.run(ctx => ctx.db.get(ids.jobId)))?.checkpoint).toBe('held_out_dispatch_started')
+
+    // Record Call 2 response.
+    if (treatment) {
+      expectOk(await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'record_held_out_response',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerResponseId: call2ResponseId,
+        providerResponseModel: r2Route.model.trim(),
+        providerRequestDigest,
+        heldOutApplicationRequestDigest,
+      }))
+    }
+    else {
+      await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        dispatchStage: 'held_out_application',
+        providerResponseId: call2ResponseId,
+        providerResponseModel: r2Route.model.trim(),
+        providerRequestDigest,
+        heldOutApplicationRequestDigest,
+      })
+    }
+
+    // 3. Verifier dispatch -> advances checkpoint to verifier_dispatch_started!
+    expectOk(await markVerifier())
+    const atVerifier = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(atVerifier.checkpoint).toBe('verifier_dispatch_started')
+    expect(atVerifier.verifierRequestDigest).toBe(verifierRequestDigest)
+    expect(atVerifier.candidateDigest).toBe(candidateDigest)
+
+    // (a) Repeating Call 1 dispatch (same OR different digest) after verifier_dispatch_started MUST reject with ZERO checkpoint rewind!
+    await expect(markCall1()).rejects.toThrow('Session-content lease unavailable')
+    await expect(markCall1({ providerRequestDigest: conflictingCall1Digest })).rejects.toThrow('Session-content lease unavailable')
+    // Repeating Call 2 dispatch after verifier_dispatch_started MUST also reject with ZERO checkpoint rewind!
+    await expect(markCall2()).rejects.toThrow('Session-content lease unavailable')
+    await expect(markCall2({ heldOutApplicationRequestDigest: conflictingCall2Digest })).rejects.toThrow('Session-content lease unavailable')
+
+    const afterRegressionAttempts = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterRegressionAttempts.checkpoint).toBe('verifier_dispatch_started')
+    expect(afterRegressionAttempts.providerRequestDigest).toBe(providerRequestDigest)
+    expect(afterRegressionAttempts.heldOutApplicationRequestDigest).toBe(heldOutApplicationRequestDigest)
+    expect(afterRegressionAttempts.verifierRequestDigest).toBe(verifierRequestDigest)
+    expect(afterRegressionAttempts.candidateDigest).toBe(candidateDigest)
+
+    // (b) Repeating Verifier dispatch with a DIFFERENT verifierRequestDigest (or candidateDigest) MUST reject with ZERO identity overwrite!
+    await expect(markVerifier({ verifierRequestDigest: conflictingVerifierDigest })).rejects.toThrow('Session-content lease unavailable')
+    await expect(markVerifier({ candidateDigest: conflictingCandidateDigest })).rejects.toThrow('Session-content lease unavailable')
+
+    const afterOverwriteAttempts = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterOverwriteAttempts.checkpoint).toBe('verifier_dispatch_started')
+    expect(afterOverwriteAttempts.verifierRequestDigest).toBe(verifierRequestDigest)
+    expect(afterOverwriteAttempts.candidateDigest).toBe(candidateDigest)
+
+    // (c) Exact-same-digest idempotent replay at verifier_dispatch_started continues working cleanly!
+    expectOk(await markVerifier())
+    const afterIdempotentVerifierReplay = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterIdempotentVerifierReplay.checkpoint).toBe('verifier_dispatch_started')
+    expect(afterIdempotentVerifierReplay.verifierRequestDigest).toBe(verifierRequestDigest)
+    expect(afterIdempotentVerifierReplay.candidateDigest).toBe(candidateDigest)
+
+    // (d) Expiry recovery retains the ORIGINAL verifierRequestDigest (neither rewound to Call 1 nor overwritten with spoof)!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.jobId, { leaseExpiresAt: Date.now() - 1_000 })
+    })
+    if (treatment) {
+      await t.mutation(internal.learnV2Teaching.recoverTreatmentSessionContentJob, {
+        userId: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+      })
+    }
+    else {
+      await t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    }
+    const recovered = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(recovered.status).toBe('blocked')
+    expect(recovered.terminalReason).toBe('reconciliation_required')
+    expect(recovered.reconciliationState).toBe('required')
+    expect(recovered.reconciliationRequestDigest).toBe(verifierRequestDigest)
+    expect(recovered.reconciliationRequestDigest).not.toBe(conflictingVerifierDigest)
+    expect(recovered.reconciliationRequestDigest).not.toBe(providerRequestDigest)
+  })
+
+  test.each([
+    { treatment: false, routingEnabled: true },
+    { treatment: false, routingEnabled: false },
+    { treatment: true, routingEnabled: true },
+    { treatment: true, routingEnabled: false },
+  ])('Issue #869 R1a+R1b Fix #2: verifier requires persisted predecessor receipt derived from frozen contract (v1 -> Call 1 receipt, v2 -> Call 2 receipt) on both lanes (treatment=$treatment, routingEnabled=$routingEnabled)', async ({ treatment, routingEnabled }) => {
+    const startLeaseAndCall1 = async (rubric: Rubric, tag: string) => {
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+        rubric,
+        tag,
+        treatment,
+        routingEnabled,
+      })
+      let leaseToken: string
+      let runningRevision: number
+      let briefPayloadDigest: string
+      let r2ModelHint: string | null
+      if (treatment) {
+        const lease = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'lease',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          expectedRevision: 1,
+        })
+        if (lease.kind !== 'leased') throw new Error('Expected lease')
+        leaseToken = lease.leaseToken
+        const begun = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'begin',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: lease.revision,
+        })
+        if (begun.kind !== 'running') throw new Error('Expected running')
+        runningRevision = begun.revision
+        const genInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+        })
+        if (!genInput || genInput.kind !== 'provider' || !genInput.phaseDJson) throw new Error('Expected treatment phaseD')
+        const parsed = JSON.parse(genInput.phaseDJson) as { briefPayloadDigest?: string, briefDigest?: string }
+        briefPayloadDigest = parsed.briefPayloadDigest ?? parsed.briefDigest ?? sha256LearnDigest(`brief-${tag}`)
+        r2ModelHint = genInput.model
+      }
+      else {
+        const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          expectedRevision: 1,
+        })
+        if (lease.kind !== 'leased') throw new Error('Expected lease')
+        leaseToken = lease.leaseToken
+        const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: lease.revision,
+        })
+        if (begun.status !== 'running') throw new Error('Expected running')
+        runningRevision = begun.revision
+        const genInput = await t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+        })
+        if (!('phaseD' in genInput) || !genInput.phaseD) throw new Error('Expected ordinary phaseD')
+        briefPayloadDigest = genInput.phaseD.briefPayloadDigest ?? sha256LearnDigest(`brief-${tag}`)
+        r2ModelHint = genInput.model
+      }
+      const r2Route = resolveLearnModelRoute('R2_session_content', {
+        legacyModel: r2ModelHint ?? 'openrouter/anthropic/claude-d11-gen',
+      })
+      const r2Snapshot = r2Route.mode === 'open_weight_default'
+        ? snapshotLearnModelRouteForDispatch(r2Route)
+        : undefined
+      const r4Route = resolveLearnModelRoute('R4_entailment_verifier', {
+        legacyModel: 'openrouter/anthropic/claude-d11-ver',
+      })
+      const r4Snapshot = r4Route.mode === 'open_weight_default'
+        ? snapshotLearnModelRouteForDispatch(r4Route)
+        : undefined
+      const providerRequestDigest = sha256LearnDigest(`fix2-c1-${tag}`)
+      const call1Args = {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerRequestDigest,
+        briefPayloadDigest,
+        providerRequestBytes: 512,
+        dispatchProtocolVersion: 2 as const,
+        ...(r2Snapshot !== undefined ? { providerModel: r2Route.model.trim(), dispatchRouteSnapshotR2: r2Snapshot } : {}),
+      }
+      if (treatment) {
+        expect(await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'mark_dispatch',
+          ...call1Args,
+        })).toEqual({ kind: 'ok' })
+      }
+      else {
+        expect(await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, call1Args)).toEqual({ status: 'ok' })
+      }
+      const markVer = async (extra: { heldOutApplicationRequestDigest?: string } = {}) => {
+        const payload = {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+          providerRequestDigest,
+          candidateDigest: sha256LearnDigest(`fix2-cand-${tag}`),
+          verifierRequestDigest: sha256LearnDigest(`fix2-ver-${tag}`),
+          verifierModel: r4Route.model.trim(),
+          dispatchProtocolVersion: 2 as const,
+          ...(r4Snapshot !== undefined ? { verifierRouted: true, dispatchRouteSnapshotR4: r4Snapshot } : {}),
+          ...extra,
+        }
+        if (treatment) {
+          return await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'mark_verifier_dispatch',
+            ...payload,
+          })
+        }
+        return await t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, payload)
+      }
+      const recordCall1 = async () => {
+        if (treatment) {
+          await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'record_response',
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerResponseId: `gen-fix2-c1-${tag}`,
+            providerResponseModel: r2Route.model.trim(),
+            providerRequestDigest,
+          })
+        }
+        else {
+          await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerResponseId: `gen-fix2-c1-${tag}`,
+            providerResponseModel: r2Route.model.trim(),
+            providerRequestDigest,
+          })
+        }
+      }
+      return { t, ids, leaseToken, runningRevision, providerRequestDigest, r2Route, r2Snapshot, markVer, recordCall1 }
+    }
+
+    // Part A (v2 contract): reject at provider_dispatch_started AND at provider_response_received; accept ONLY after held_out_response_received!
+    {
+      const tag = `fix2-v2-${treatment ? 't' : 'o'}-${routingEnabled ? 'r' : 'u'}`
+      const v2 = await startLeaseAndCall1(CONTRACT_V2, tag)
+      const heldOutDigest = sha256LearnDigest(`fix2-c2-${tag}`)
+
+      // Variant 1: at provider_dispatch_started (no Call 1 receipt) -> MUST reject!
+      await expect(v2.markVer()).rejects.toThrow('Session-content lease unavailable')
+      const afterEarlyVer = (await v2.t.run(ctx => ctx.db.get(v2.ids.jobId)))!
+      expect(afterEarlyVer.checkpoint).toBe('provider_dispatch_started')
+      expect(afterEarlyVer.verifierRequestDigest).toBeUndefined()
+
+      // Record Call 1 receipt -> checkpoint is now provider_response_received
+      await v2.recordCall1()
+      expect((await v2.t.run(ctx => ctx.db.get(v2.ids.jobId)))?.checkpoint).toBe('provider_response_received')
+
+      // Variant 2: on v2 job at provider_response_received (BEFORE Call 2 ran!) -> MUST reject!
+      await expect(v2.markVer()).rejects.toThrow('Session-content lease unavailable')
+      await expect(v2.markVer({ heldOutApplicationRequestDigest: heldOutDigest })).rejects.toThrow('Session-content lease unavailable')
+      const afterPreCall2Ver = (await v2.t.run(ctx => ctx.db.get(v2.ids.jobId)))!
+      expect(afterPreCall2Ver.checkpoint).toBe('provider_response_received')
+      expect(afterPreCall2Ver.verifierRequestDigest).toBeUndefined()
+
+      // Positive control: run Call 2 mark + Call 2 receipt -> Verifier advances cleanly!
+      if (treatment) {
+        await v2.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'mark_held_out_dispatch',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: v2.ids.jobId,
+          leaseToken: v2.leaseToken,
+          expectedRevision: v2.runningRevision,
+          providerRequestDigest: v2.providerRequestDigest,
+          heldOutApplicationRequestDigest: heldOutDigest,
+          ...(v2.r2Snapshot !== undefined ? { dispatchRouteSnapshotR2: v2.r2Snapshot } : {}),
+        })
+        await v2.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'record_held_out_response',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: v2.ids.jobId,
+          leaseToken: v2.leaseToken,
+          expectedRevision: v2.runningRevision,
+          providerResponseId: `heldout-fix2-c2-${tag}`,
+          providerResponseModel: v2.r2Route.model.trim(),
+          providerRequestDigest: v2.providerRequestDigest,
+          heldOutApplicationRequestDigest: heldOutDigest,
+        })
+      }
+      else {
+        await v2.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+          dispatchStage: 'held_out_application',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: v2.ids.jobId,
+          leaseToken: v2.leaseToken,
+          expectedRevision: v2.runningRevision,
+          providerRequestDigest: v2.providerRequestDigest,
+          heldOutApplicationRequestDigest: heldOutDigest,
+          ...(v2.r2Snapshot !== undefined ? { dispatchRouteSnapshotR2: v2.r2Snapshot } : {}),
+        })
+        await v2.t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+          dispatchStage: 'held_out_application',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: v2.ids.jobId,
+          leaseToken: v2.leaseToken,
+          expectedRevision: v2.runningRevision,
+          providerResponseId: `heldout-fix2-c2-${tag}`,
+          providerResponseModel: v2.r2Route.model.trim(),
+          providerRequestDigest: v2.providerRequestDigest,
+          heldOutApplicationRequestDigest: heldOutDigest,
+        })
+      }
+      expect(await v2.markVer({ heldOutApplicationRequestDigest: heldOutDigest })).toEqual(treatment ? { kind: 'ok' } : { status: 'ok' })
+      expect((await v2.t.run(ctx => ctx.db.get(v2.ids.jobId)))?.checkpoint).toBe('verifier_dispatch_started')
+    }
+
+    // Part B (v1 single-call contract): reject at provider_dispatch_started; accept cleanly after Call 1 receipt (provider_response_received)!
+    {
+      const tag = `fix2-v1-${treatment ? 't' : 'o'}-${routingEnabled ? 'r' : 'u'}`
+      const v1 = await startLeaseAndCall1(CONTRACT_V1, tag)
+
+      // Variant: at provider_dispatch_started (no Call 1 receipt) -> MUST reject!
+      await expect(v1.markVer()).rejects.toThrow('Session-content lease unavailable')
+      expect((await v1.t.run(ctx => ctx.db.get(v1.ids.jobId)))?.checkpoint).toBe('provider_dispatch_started')
+      expect((await v1.t.run(ctx => ctx.db.get(v1.ids.jobId)))?.verifierRequestDigest).toBeUndefined()
+
+      // Control: after Call 1 receipt -> Verifier advances cleanly!
+      await v1.recordCall1()
+      expect(await v1.markVer()).toEqual(treatment ? { kind: 'ok' } : { status: 'ok' })
+      expect((await v1.t.run(ctx => ctx.db.get(v1.ids.jobId)))?.checkpoint).toBe('verifier_dispatch_started')
+    }
+  })
+
+  test.each([
+    { treatment: false },
+    { treatment: true },
+  ])('Issue #869 R1a+R1b Fix #3: in-flight Call 2 and Verifier replays during provider suspension preserve checkpoint/lease for expiry reconciliation while fresh pre-dispatch refusals still settle not_required (treatment=$treatment)', async ({ treatment }) => {
+    const setupToCheckpoint = async (target: 'provider_response_received' | 'held_out_dispatch_started' | 'held_out_response_received' | 'verifier_dispatch_started', tag: string) => {
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+        rubric: CONTRACT_V2,
+        tag,
+        treatment,
+        routingEnabled: false,
+      })
+      let leaseToken: string
+      let runningRevision: number
+      let briefPayloadDigest: string
+      let r2ModelHint: string | null
+      if (treatment) {
+        const lease = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'lease', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+        })
+        if (lease.kind !== 'leased') throw new Error('Expected lease')
+        leaseToken = lease.leaseToken
+        const begun = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'begin', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: lease.revision,
+        })
+        if (begun.kind !== 'running') throw new Error('Expected running')
+        runningRevision = begun.revision
+        const genInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision,
+        })
+        if (!genInput || genInput.kind !== 'provider' || !genInput.phaseDJson) throw new Error('Expected treatment phaseD')
+        const parsed = JSON.parse(genInput.phaseDJson) as { briefPayloadDigest?: string, briefDigest?: string }
+        briefPayloadDigest = parsed.briefPayloadDigest ?? parsed.briefDigest ?? sha256LearnDigest(`brief-${tag}`)
+        r2ModelHint = genInput.model
+      }
+      else {
+        const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+        })
+        if (lease.kind !== 'leased') throw new Error('Expected lease')
+        leaseToken = lease.leaseToken
+        const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: lease.revision,
+        })
+        if (begun.status !== 'running') throw new Error('Expected running')
+        runningRevision = begun.revision
+        const genInput = await t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision,
+        })
+        if (!('phaseD' in genInput) || !genInput.phaseD) throw new Error('Expected ordinary phaseD')
+        briefPayloadDigest = genInput.phaseD.briefPayloadDigest ?? sha256LearnDigest(`brief-${tag}`)
+        r2ModelHint = genInput.model
+      }
+      const r2Model = (r2ModelHint ?? 'openrouter/anthropic/claude-d11-gen').trim()
+      const providerRequestDigest = sha256LearnDigest(`fix3-c1-${tag}`)
+      const heldOutApplicationRequestDigest = sha256LearnDigest(`fix3-c2-${tag}`)
+      const candidateDigest = sha256LearnDigest(`fix3-cand-${tag}`)
+      const verifierRequestDigest = sha256LearnDigest(`fix3-ver-${tag}`)
+      const call2Args = {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerRequestDigest,
+        heldOutApplicationRequestDigest,
+      }
+      const verifierArgs = {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerRequestDigest,
+        heldOutApplicationRequestDigest,
+        candidateDigest,
+        verifierRequestDigest,
+        verifierModel: 'openrouter/anthropic/claude-d11-ver',
+        dispatchProtocolVersion: 2 as const,
+      }
+      const call1 = async () => treatment
+        ? await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'mark_dispatch',
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerRequestDigest,
+            briefPayloadDigest,
+            providerRequestBytes: 512,
+            dispatchProtocolVersion: 2,
+          })
+        : await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerRequestDigest,
+            briefPayloadDigest,
+            providerRequestBytes: 512,
+            dispatchProtocolVersion: 2,
+          })
+      const call2 = async () => treatment
+        ? await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, { action: 'mark_held_out_dispatch', ...call2Args })
+        : await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, { dispatchStage: 'held_out_application', ...call2Args })
+      const verifier = async () => treatment
+        ? await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, { action: 'mark_verifier_dispatch', ...verifierArgs })
+        : await t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, verifierArgs)
+
+      await call1()
+      if (treatment) {
+        await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'record_response',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+          providerResponseId: `gen-fix3-c1-${tag}`,
+          providerResponseModel: r2Model,
+          providerRequestDigest,
+        })
+      }
+      else {
+        await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+          providerResponseId: `gen-fix3-c1-${tag}`,
+          providerResponseModel: r2Model,
+          providerRequestDigest,
+        })
+      }
+      if (target !== 'provider_response_received') {
+        await call2()
+      }
+      if (target === 'held_out_response_received' || target === 'verifier_dispatch_started') {
+        if (treatment) {
+          await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'record_held_out_response',
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerResponseId: `heldout-fix3-c2-${tag}`,
+            providerResponseModel: r2Model,
+            providerRequestDigest,
+            heldOutApplicationRequestDigest,
+          })
+        }
+        else {
+          await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+            dispatchStage: 'held_out_application',
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerResponseId: `heldout-fix3-c2-${tag}`,
+            providerResponseModel: r2Model,
+            providerRequestDigest,
+            heldOutApplicationRequestDigest,
+          })
+        }
+      }
+      if (target === 'verifier_dispatch_started') {
+        await verifier()
+      }
+      const expireAndRecover = async () => {
+        await t.run(ctx => ctx.db.patch(ids.jobId, { leaseExpiresAt: Date.now() - 1_000 }))
+        if (treatment) {
+          await t.mutation(internal.learnV2Teaching.recoverTreatmentSessionContentJob, {
+            userId: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+          })
+        }
+        else {
+          await t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+        }
+      }
+      return { t, ids, leaseToken, heldOutApplicationRequestDigest, verifierRequestDigest, call2, verifier, expireAndRecover }
+    }
+
+    // 1. Call 2 in-flight replay while suspended (variant) preserves exact job/checkpoint/lease -> expiry records reconciliation_required + heldOutApplicationRequestDigest
+    {
+      const c2Replay = await setupToCheckpoint('held_out_dispatch_started', `fix3-c2-replay-${treatment ? 't' : 'o'}`)
+      const beforeReplay = (await c2Replay.t.run(ctx => ctx.db.get(c2Replay.ids.jobId)))!
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+      expect(await c2Replay.call2()).toEqual(treatment
+        ? { kind: 'blocked', reason: 'provider_unavailable' }
+        : { status: 'blocked', reason: 'provider_unavailable' })
+      const preserved = (await c2Replay.t.run(ctx => ctx.db.get(c2Replay.ids.jobId)))!
+      expect(preserved).toEqual(beforeReplay)
+      expect(preserved.status).toBe('running')
+      expect(preserved.checkpoint).toBe('held_out_dispatch_started')
+      expect(preserved.leaseToken).toBe(c2Replay.leaseToken)
+      expect(preserved.heldOutApplicationRequestDigest).toBe(c2Replay.heldOutApplicationRequestDigest)
+      expect(preserved.terminalReason).toBeUndefined()
+
+      await c2Replay.expireAndRecover()
+      const recovered = (await c2Replay.t.run(ctx => ctx.db.get(c2Replay.ids.jobId)))!
+      expect(recovered.status).toBe('blocked')
+      expect(recovered.terminalReason).toBe('reconciliation_required')
+      expect(recovered.reconciliationState).toBe('required')
+      expect(recovered.reconciliationRequestDigest).toBe(c2Replay.heldOutApplicationRequestDigest)
+    }
+
+    // Control: fresh pre-Call-2 refusal while suspended still settles blocked + not_required cleanly
+    {
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const c2Fresh = await setupToCheckpoint('provider_response_received', `fix3-c2-fresh-${treatment ? 't' : 'o'}`)
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+      expect(await c2Fresh.call2()).toEqual(treatment
+        ? { kind: 'blocked', reason: 'provider_unavailable' }
+        : { status: 'blocked', reason: 'provider_unavailable' })
+      const settled = (await c2Fresh.t.run(ctx => ctx.db.get(c2Fresh.ids.jobId)))!
+      expect(settled.status).toBe('blocked')
+      expect(settled.terminalReason).toBe('provider_unavailable')
+      expect(settled.reconciliationState).toBe('not_required')
+      expect(settled.checkpoint).toBeUndefined()
+      expect(settled.leaseToken).toBeUndefined()
+    }
+
+    // 2. Verifier in-flight replay while suspended (variant) preserves exact job/checkpoint/lease -> expiry records reconciliation_required + verifierRequestDigest
+    {
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const verReplay = await setupToCheckpoint('verifier_dispatch_started', `fix3-ver-replay-${treatment ? 't' : 'o'}`)
+      const beforeReplay = (await verReplay.t.run(ctx => ctx.db.get(verReplay.ids.jobId)))!
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+      expect(await verReplay.verifier()).toEqual(treatment
+        ? { kind: 'blocked', reason: 'provider_unavailable' }
+        : { status: 'blocked', reason: 'provider_unavailable' })
+      const preserved = (await verReplay.t.run(ctx => ctx.db.get(verReplay.ids.jobId)))!
+      expect(preserved).toEqual(beforeReplay)
+      expect(preserved.status).toBe('running')
+      expect(preserved.checkpoint).toBe('verifier_dispatch_started')
+      expect(preserved.leaseToken).toBe(verReplay.leaseToken)
+      expect(preserved.verifierRequestDigest).toBe(verReplay.verifierRequestDigest)
+      expect(preserved.terminalReason).toBeUndefined()
+
+      await verReplay.expireAndRecover()
+      const recovered = (await verReplay.t.run(ctx => ctx.db.get(verReplay.ids.jobId)))!
+      expect(recovered.status).toBe('blocked')
+      expect(recovered.terminalReason).toBe('reconciliation_required')
+      expect(recovered.reconciliationState).toBe('required')
+      expect(recovered.reconciliationRequestDigest).toBe(verReplay.verifierRequestDigest)
+    }
+
+    // Control: fresh pre-Verifier refusal while suspended still settles blocked + not_required cleanly
+    {
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const verFresh = await setupToCheckpoint('held_out_response_received', `fix3-ver-fresh-${treatment ? 't' : 'o'}`)
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+      expect(await verFresh.verifier()).toEqual(treatment
+        ? { kind: 'blocked', reason: 'provider_unavailable' }
+        : { status: 'blocked', reason: 'provider_unavailable' })
+      const settled = (await verFresh.t.run(ctx => ctx.db.get(verFresh.ids.jobId)))!
+      expect(settled.status).toBe('blocked')
+      expect(settled.terminalReason).toBe('provider_unavailable')
+      expect(settled.reconciliationState).toBe('not_required')
+      expect(settled.checkpoint).toBeUndefined()
+      expect(settled.leaseToken).toBeUndefined()
+    }
+  })
+
+  test.each([
+    { treatment: false },
+    { treatment: true },
+  ])('Issue #869 R1a Fix #4: Today and versioned treatment session recovery align canRetryGeneration with retry mutation across eligible, suspended, ambiguity, withdrawal, and exhausted-lease states while preserving ordinary Today separation (treatment=$treatment)', async ({ treatment }) => {
+    const execAction = treatment
+      ? internal.learnV2Teaching.executeTreatmentSessionContentGeneration
+      : internal.learnV2SessionContent.executeSessionContentGeneration
+
+    const invokePublicRetry = async (
+      owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+      sessionId: Id<'studySessions'>,
+      expectedSessionRevision: number,
+      idempotencyKey: string,
+    ): Promise<Id<'learnJobs'>> => {
+      if (treatment) {
+        const retried = await owner.mutation(api.learnV2Teaching.retrySessionContentGeneration, {
+          contract,
+          studySessionId: sessionId,
+          expectedSessionRevision,
+          idempotencyKey,
+        })
+        if (retried.status !== 'ok') throw new Error(`Expected retry ok, got ${JSON.stringify(retried)}`)
+        return retried.result.jobId
+      }
+      const retried = await owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, {
+        studySessionId: sessionId,
+        expectedSessionRevision,
+        idempotencyKey,
+      })
+      return retried.jobId
+    }
+
+    const readRecoverySurface = async (
+      owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+      sessionId: Id<'studySessions'>,
+    ) => {
+      if (treatment) {
+        // Ordinary unversioned getToday MUST remain strictly separated (empty) for stamped treatment sessions!
+        expect(await owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'empty' })
+        // Versioned teaching read with wrong/unauthorized user MUST return unavailable!
+        return await owner.query(api.learnV2Teaching.getSessionContent, {
+          contract,
+          studySessionId: sessionId,
+        })
+      }
+      return await owner.query(api.learnV2Today.getToday, {})
+    }
+
+    const seedRefusedSession = async (tag: string) => {
+      control.generateCompletionMock.mockReset()
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const seeded = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+      simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await seeded.t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: seeded.ids.jobId,
+        expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const session = (await seeded.t.run(ctx => ctx.db.get(seeded.ids.sessionId)))!
+      const job = (await seeded.t.run(ctx => ctx.db.get(seeded.ids.jobId)))!
+      return { ...seeded, session, job }
+    }
+
+    // 1. Control (eligible after provider restore) vs Suspended variant:
+    {
+      const s = await seedRefusedSession(`fix4-elig-${treatment ? 't' : 'o'}`)
+      expect(await readRecoverySurface(s.owner, s.ids.sessionId)).toMatchObject({
+        status: 'blocked',
+        reason: 'provider_unavailable',
+        sessionId: s.ids.sessionId,
+        sessionRevision: s.session.revision,
+        canRetryGeneration: false,
+      })
+      if (treatment) {
+        const stranger = s.t.withIdentity({ tokenIdentifier: 'https://clerk.example|stranger-fix4', subject: 'stranger-fix4' })
+        expect(await stranger.query(api.learnV2Teaching.getSessionContent, {
+          contract,
+          studySessionId: s.ids.sessionId,
+        })).toEqual({ status: 'unavailable' })
+      }
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      expect(await readRecoverySurface(s.owner, s.ids.sessionId)).toMatchObject({
+        status: 'blocked',
+        reason: 'provider_unavailable',
+        sessionId: s.ids.sessionId,
+        sessionRevision: s.session.revision,
+        canRetryGeneration: true,
+      })
+      const retryJobId = await invokePublicRetry(s.owner, s.ids.sessionId, s.session.revision, `fix4-elig-retry-${treatment ? 't' : 'o'}`)
+      expect(retryJobId).toBeTruthy()
+    }
+
+    // 2. Ambiguity variant (provider restored, reconciliationState='required') -> canRetryGeneration: false (matches retry rejection!)
+    {
+      const s = await seedRefusedSession(`fix4-ambig-${treatment ? 't' : 'o'}`)
+      await s.t.run(ctx => ctx.db.patch(s.ids.jobId, {
+        reconciliationState: 'required',
+        reconciliationRequestDigest: s.job.heldOutApplicationRequestDigest,
+        terminalReason: 'reconciliation_required',
+      }))
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      expect(await readRecoverySurface(s.owner, s.ids.sessionId)).toMatchObject({
+        status: 'blocked',
+        sessionId: s.ids.sessionId,
+        canRetryGeneration: false,
+      })
+      await expect(
+        invokePublicRetry(s.owner, s.ids.sessionId, s.session.revision, `fix4-ambig-retry-${treatment ? 't' : 'o'}`),
+      ).rejects.toThrow(/shortcut_forbidden|reconciliation_required/)
+    }
+
+    // 3. Withdrawal variant (provider restored, source rights withdrawn) -> canRetryGeneration: false (matches retry rejection!)
+    {
+      const s = await seedRefusedSession(`fix4-withdraw-${treatment ? 't' : 'o'}`)
+      await s.t.run(ctx => ctx.db.patch(s.ids.sourceSnapshotId, {
+        rightsStatus: 'prohibited',
+        effectiveStatus: 'unavailable',
+        recordRevision: 2,
+      }))
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      expect(await readRecoverySurface(s.owner, s.ids.sessionId)).toMatchObject({
+        status: 'blocked',
+        sessionId: s.ids.sessionId,
+        canRetryGeneration: false,
+      })
+      await expect(
+        invokePublicRetry(s.owner, s.ids.sessionId, s.session.revision, `fix4-withdraw-retry-${treatment ? 't' : 'o'}`),
+      ).rejects.toThrow('stale_brief_input')
+    }
+
+    // 4. Exhausted-lease variant (provider restored, 2-lease ceiling reached) -> canRetryGeneration: false (matches retry rejection!)
+    {
+      const tag = `fix4-exhaust-${treatment ? 't' : 'o'}`
+      const s = await seedRefusedSession(tag)
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const retry1 = await invokePublicRetry(s.owner, s.ids.sessionId, s.session.revision, `${tag}-r1`)
+      control.generateCompletionMock.mockReset()
+      simulateProviders(CONTRACT_V2, `${tag}-r2`, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await s.t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: retry1,
+        expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const after2 = (await s.t.run(ctx => ctx.db.get(s.ids.sessionId)))!
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      expect(await readRecoverySurface(s.owner, s.ids.sessionId)).toMatchObject({
+        status: 'blocked',
+        sessionId: s.ids.sessionId,
+        sessionRevision: after2.revision,
+        canRetryGeneration: false,
+      })
+      await expect(
+        invokePublicRetry(s.owner, s.ids.sessionId, after2.revision, `${tag}-r2-over`),
+      ).rejects.toThrow('key_cannot_reset_budget')
+    }
+  })
+
+  test.each([
+    { treatment: false },
+    { treatment: true },
+  ])('Issue #869 R1a Fix #5 (P2): unrouted verifier replay rejects unexpected legacy_passthrough route snapshot while omitted-snapshot control replays cleanly (treatment=$treatment)', async ({ treatment }) => {
+    const tag = `fix5-unrouted-${treatment ? 't' : 'o'}`
+    const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      treatment,
+      routingEnabled: false,
+    })
+    let leaseToken: string
+    let runningRevision: number
+    let briefPayloadDigest: string
+    let r2ModelHint: string | null
+    if (treatment) {
+      const lease = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'lease', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+      })
+      if (lease.kind !== 'leased') throw new Error('Expected lease')
+      leaseToken = lease.leaseToken
+      const begun = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'begin', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: lease.revision,
+      })
+      if (begun.kind !== 'running') throw new Error('Expected running')
+      runningRevision = begun.revision
+      const genInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision,
+      })
+      if (!genInput || genInput.kind !== 'provider' || !genInput.phaseDJson) throw new Error('Expected treatment phaseD')
+      const parsed = JSON.parse(genInput.phaseDJson) as { briefPayloadDigest?: string, briefDigest?: string }
+      briefPayloadDigest = parsed.briefPayloadDigest ?? parsed.briefDigest ?? sha256LearnDigest(`brief-${tag}`)
+      r2ModelHint = genInput.model
+    }
+    else {
+      const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+      })
+      if (lease.kind !== 'leased') throw new Error('Expected lease')
+      leaseToken = lease.leaseToken
+      const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: lease.revision,
+      })
+      if (begun.status !== 'running') throw new Error('Expected running')
+      runningRevision = begun.revision
+      const genInput = await t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision,
+      })
+      if (!('phaseD' in genInput) || !genInput.phaseD) throw new Error('Expected ordinary phaseD')
+      briefPayloadDigest = genInput.phaseD.briefPayloadDigest ?? sha256LearnDigest(`brief-${tag}`)
+      r2ModelHint = genInput.model
+    }
+
+    const r2Model = (r2ModelHint ?? 'openrouter/anthropic/claude-d11-gen').trim()
+    const verifierModel = 'openrouter/anthropic/claude-d11-ver'
+    const providerRequestDigest = sha256LearnDigest(`fix5-c1-${tag}`)
+    const heldOutApplicationRequestDigest = sha256LearnDigest(`fix5-c2-${tag}`)
+    const candidateDigest = sha256LearnDigest(`fix5-cand-${tag}`)
+    const verifierRequestDigest = sha256LearnDigest(`fix5-ver-${tag}`)
+    const legacyR4Snapshot = snapshotLearnModelRouteForDispatch(
+      resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: verifierModel, enabled: false }),
+    )
+    expect(legacyR4Snapshot.mode).toBe('legacy_passthrough')
+
+    if (treatment) {
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_dispatch', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerRequestDigest, briefPayloadDigest, providerRequestBytes: 512, dispatchProtocolVersion: 2,
+      })
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'record_response', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerResponseId: `gen-fix5-c1-${tag}`, providerResponseModel: r2Model, providerRequestDigest,
+      })
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_held_out_dispatch', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerRequestDigest, heldOutApplicationRequestDigest,
+      })
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'record_held_out_response', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerResponseId: `heldout-fix5-c2-${tag}`, providerResponseModel: r2Model, providerRequestDigest, heldOutApplicationRequestDigest,
+      })
+    }
+    else {
+      await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerRequestDigest, briefPayloadDigest, providerRequestBytes: 512, dispatchProtocolVersion: 2,
+      })
+      await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerResponseId: `gen-fix5-c1-${tag}`, providerResponseModel: r2Model, providerRequestDigest,
+      })
+      await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        dispatchStage: 'held_out_application', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerRequestDigest, heldOutApplicationRequestDigest,
+      })
+      await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        dispatchStage: 'held_out_application', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerResponseId: `heldout-fix5-c2-${tag}`, providerResponseModel: r2Model, providerRequestDigest, heldOutApplicationRequestDigest,
+      })
+    }
+
+    const markVer = async (withLegacySnapshot: boolean) => {
+      const payload = {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerRequestDigest,
+        heldOutApplicationRequestDigest,
+        candidateDigest,
+        verifierRequestDigest,
+        verifierModel,
+        dispatchProtocolVersion: 2 as const,
+        ...(withLegacySnapshot ? { dispatchRouteSnapshotR4: legacyR4Snapshot } : {}),
+      }
+      return treatment
+        ? await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, { action: 'mark_verifier_dispatch', ...payload })
+        : await t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, payload)
+    }
+
+    // Fresh unrouted verifier dispatch succeeds
+    expect(await markVer(false)).toEqual(treatment ? { kind: 'ok' } : { status: 'ok' })
+    // Control: omitted-snapshot exact replay succeeds cleanly
+    expect(await markVer(false)).toEqual(treatment ? { kind: 'ok' } : { status: 'ok' })
+    // Variant: supplying unexpected legacy_passthrough route snapshot on unrouted replay MUST reject!
+    await expect(markVer(true)).rejects.toThrow('Session-content lease unavailable')
+  })
+
+  test('Issue #869 R2 regression: Today matches retry mutation after Phase D admission rollback for pre-freeze lease exhaustion', async () => {
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+    const tag = '869-r2-prefreeze-rollback'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      treatment: false,
+    })
+
+    // Simulate a legacy-shaped studySession (no Phase D plan fields or activeBriefSnapshotId) whose job ran
+    // with stored Phase D commandIntentDigest and exhausted both leases before freezing a brief.
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.sessionId, {
+        teachingPurpose: undefined,
+        followUpReason: undefined,
+        workloadTreatment: undefined,
+        readinessSnapshotId: undefined,
+        activeBriefSnapshotId: undefined,
+        scheduledStartAt: BASE_NOW - 60_000,
+        scheduledEndAt: BASE_NOW + 3_600_000,
+      })
+      await ctx.db.patch(ids.jobId, {
+        status: 'leased',
+        attempts: 2,
+        leaseToken: 'expired-prefreeze-lease',
+        leaseExpiresAt: Date.now() - 1_000,
+        commandIntentDigest: sha256LearnDigest(`intent-${tag}`),
+        modelRoutingVersion: 'learn-model-routing.v1',
+        briefSnapshotId: undefined,
+      })
+    })
+
+    await t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    const settledSession = (await t.run(ctx => ctx.db.get(ids.sessionId)))!
+    expect(settledSession.status).toBe('generation_failed')
+    expect(settledSession.auditReasonCode).toBe('attempt_limit_exhausted')
+    expect(settledSession.activeBriefSnapshotId).toBeUndefined()
+
+    // Control: with Phase D admission enabled, Today reports canRetryGeneration: false.
+    control.phaseDAdmission = true
+    const todayEnabled = await owner.query(api.learnV2Today.getToday, {})
+    expect(todayEnabled).toMatchObject({
+      status: 'blocked',
+      sessionId: ids.sessionId,
+      reason: 'attempt_limit_exhausted',
+      canRetryGeneration: false,
+    })
+
+    // Variant: after Phase D admission rolls back, Today STILL reports canRetryGeneration: false,
+    // matching retrySessionContentGeneration rejecting with key_cannot_reset_budget.
+    control.phaseDAdmission = false
+    const todayRolledBack = await owner.query(api.learnV2Today.getToday, {})
+    expect(todayRolledBack).toMatchObject({
+      status: 'blocked',
+      sessionId: ids.sessionId,
+      reason: 'attempt_limit_exhausted',
+      canRetryGeneration: false,
+    })
+    await expect(owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: settledSession.revision,
+      idempotencyKey: `retry-after-rollback-${tag}`,
+    })).rejects.toThrow('key_cannot_reset_budget')
+  })
+})
+
+/**
+ * Completes ONLY pre-application formative practice tasks on a started session.
+ * Deliberately inserts ZERO learnAssessmentCases and ZERO learnMeasurementValidations
+ * so openIndependentApplication and sealPhaseDSubmissionAuthority must rely strictly on
+ * the real novelty validation committed by publishInstructionalSessionCases.
+ */
+async function seedFormativeTasksOnly(
+  t: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['t'],
+  ids: {
+    voidId: Id<'learningVoids'>
+    planId: Id<'studyPlans'>
+    sessionId: Id<'studySessions'>
+    planRevisionId: Id<'studyPlanRevisions'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    objectiveId: Id<'learnObjectives'>
+  },
+  contentId: Id<'sessionContent'>,
+) {
+  return await t.run(async (ctx) => {
+    const session = (await ctx.db.get(ids.sessionId))!
+    const content = (await ctx.db.get(contentId))!
+    const objective = (await ctx.db.get(ids.objectiveId))!
+    const blocks = await ctx.db.query('sessionContentBlocks')
+      .withIndex('by_userId_and_sessionContentId_and_order', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', contentId))
+      .take(16)
+    const appBlock = blocks.find(b => b.kind === 'independent_application' || b.kind === 'transfer_challenge')!
+    const now = Date.now()
+    const epoch = session.teachingExecutionRef ? { teachingExecutionRef: session.teachingExecutionRef } : {}
+    const hasRetrieval = blocks.some(b => b.surfaceRole === 'retrieval_prompt')
+    const nextRevision = session.status === 'in_progress' ? session.revision : session.revision + 1
+    await ctx.db.patch(ids.sessionId, {
+      status: 'in_progress',
+      revision: nextRevision,
+      startedSessionContentId: contentId,
+      startedSessionContentRevision: content.revision,
+      formativeStageState: {
+        stage: 'practice',
+        retrieval: hasRetrieval ? 'released' : 'na',
+        prediction: 'released',
+        practice: 'released',
+        teachBack: 'seal_wait',
+        sealed: false,
+      },
+    })
+    const contractDigest = await privacyDigest(objective.assessmentContract)
+    const contractVersion = typeof objective.assessmentContract === 'object' && objective.assessmentContract !== null
+      ? objective.assessmentContract.version
+      : 'learn-v2.assessment.v1'
+    const contextPins = {
+      kind: 'session' as const,
+      studyPlanId: ids.planId,
+      studyPlanRevisionId: ids.planRevisionId,
+      planRevision: 1,
+      planRecordRevision: 1,
+      studySessionId: ids.sessionId,
+      sessionRevision: nextRevision,
+      sessionContentId: contentId,
+      contentRevision: content.revision,
+      contentInputDigest: content.inputDigest!,
+      generatorVersion: content.generatorVersion!,
+    }
+    for (const stage of (hasRetrieval ? ['retrieval', 'prediction', 'practice'] : ['prediction', 'practice']) as ReadonlyArray<'retrieval' | 'prediction' | 'practice'>) {
+      const promptBlock = blocks.find(b => b.surfaceRole === `${stage}_prompt`)
+      if (!promptBlock) continue
+      const promptDigest = await privacyDigest(promptBlock.content ?? '')
+      const exposureId = await ctx.db.insert('learnAssessmentExposures', {
+        ...epoch,
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 5_000,
+        serverTime: now - 5_000,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        studySessionId: ids.sessionId,
+        purpose: 'practice',
+        status: 'granted',
+        projectionDigest: promptDigest,
+        deliveryReceiptHash: await privacyDigest([stage, ids.sessionId, now]),
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        provenanceVersion: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      })
+      const slotId = await ctx.db.insert('learnResponseSlots', {
+        ...epoch,
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 5_000,
+        evidenceStatus: 'available',
+        scopeKind: 'v2',
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: contractVersion,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins,
+        stage,
+        slotKey: `${stage}:${ids.sessionId}:1`,
+        blockId: promptBlock.surfaceId ?? `block:${stage}:1`,
+        promptDigest,
+        promptRevision: 1,
+        responseFormatVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        deliveryExposureId: exposureId,
+        revision: 2,
+        status: 'accepted',
+      })
+      const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+        ...epoch,
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 4_000,
+        learningVoidId: ids.voidId,
+        idempotencyKeyHash: await privacyDigest([stage, 'receipt', ids.sessionId]),
+        requestDigest: await privacyDigest([stage, 'submission', ids.sessionId]),
+        commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        target: { responseSlotId: slotId },
+        result: { kind: 'rejected', reasonCode: 'unavailable' },
+        expiresAt: now + 86_400_000,
+      })
+      const submissionId = await ctx.db.insert('learnResponses', {
+        ...epoch,
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 4_000,
+        evidenceStatus: 'available',
+        acceptedAt: now - 4_000,
+        payloadDigest: await privacyDigest(`Learner formative work for ${stage}`),
+        assistanceSnapshot: {
+          policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+          state: 'unassisted',
+          assistanceRevision: 0,
+          substantiveHintUsedAt: null,
+          answerRevealedAt: null,
+          priorExposure: 'prospectively_unexposed',
+          outsideHelp: 'not_reported',
+          pasteObserved: false,
+          focusLossObserved: false,
+          instrumentationVersion: 'learn-v2.instrumentation.v1',
+          instrumentationProvenance: 'client_observation.v1',
+        },
+        validitySnapshot: {
+          policyVersion: LEARN_V2_VALIDITY_POLICY_VERSION,
+          status: 'excluded',
+          measurementEligible: false,
+          masteryEligible: false,
+          exclusionReasons: ['formative'],
+        },
+        bodyAvailability: 'available',
+        currentEligibility: 'excluded',
+        responseContractVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        disclosurePolicyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        receiptId,
+        scopeKind: 'v2',
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: contractVersion,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins,
+        responseSlotId: slotId,
+      })
+      await ctx.db.patch(slotId, { submissionId })
+    }
+    return {
+      sessionRevision: nextRevision,
+      contentRevision: content.revision,
+      candidateCaseRef: appBlock.caseAlias ?? `case:${contentId}:${content.revision}`,
+      applicationPrompt: appBlock.content!,
+    }
+  })
+}
+
+describe('Issue #850: Atomic instructional novelty proof bound to committed catalogue revision', () => {
+  beforeEach(() => {
+    control.delivery = false
+    control.enrollment = false
+  })
+
+  test.each([
+    { label: 'v1 ordinary', rubric: CONTRACT_V1, treatment: false },
+    { label: 'v2 ordinary', rubric: CONTRACT_V2, treatment: false },
+    { label: 'v2 treatment', rubric: CONTRACT_V2, treatment: true },
+  ])('registered $label publication binds validation & corpus evidence atomically to committed catalogue revision and opens/seals directly with ZERO synthetic validation', async ({ label, rubric, treatment }) => {
+    const tag = `850-direct-${label.replaceAll(' ', '-')}`
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric,
+      tag,
+      treatment,
+      catalogMeasurementEnabled: true,
+    })
+    simulateProviders(rubric, tag, false)
+
+    const genResult = await t.action(treatment
+      ? internal.learnV2Teaching.executeTreatmentSessionContentGeneration
+      : internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      expectedRevision: 1,
+    })
+    expect(genResult).toMatchObject({ status: 'ready' })
+
+    const published = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId)).unique()))!
+
+    const startArgs = {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: published.revision,
+      idempotencyKey: `start-${tag}`,
+    }
+    if (treatment) {
+      expect(await owner.mutation(api.learnV2Teaching.startStudySession, { ...startArgs, contract }))
+        .toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
+    }
+    else {
+      expect(await owner.mutation(api.learnV2SessionContent.startStudySession, startArgs))
+        .toMatchObject({ status: 'in_progress' })
+    }
+
+    // Complete ONLY formative tasks — ZERO synthetic learnAssessmentCases or learnMeasurementValidations!
+    const started = await seedFormativeTasksOnly(t, ids, published._id)
+
+    // Verify committed catalogue revision (1 -> 2) and atomic novelty validation + corpus evidence binding.
+    const audit = await t.run(async (ctx) => {
+      const catalog = (await ctx.db.get(ids.catalogId))!
+      const cases = await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+        .take(64)
+      const fp = await normalizedInstructionalCaseFingerprints(started.applicationPrompt, started.applicationPrompt)
+      const appCase = cases.find(row => row.scenarioFingerprint === fp.scenarioFingerprint && row.solutionFingerprint === fp.solutionFingerprint)!
+      const validation = (await ctx.db.get(appCase.identityValidationId!))!
+      const expectedCorpusDigest = await computeMeasurementCorpusDigest(catalog, cases)
+      const expectedHarnessDigest = await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: expectedCorpusDigest })
+      const expectedSubjectDigest = await measurementDigest(fp)
+      return { catalog, appCase, validation, expectedCorpusDigest, expectedHarnessDigest, expectedSubjectDigest }
+    })
+
+    expect(audit.catalog.catalogRevision).toBe(2)
+    expect(audit.appCase.usageClass).toBe('instructional')
+    expect(audit.validation).toMatchObject({
+      reasonCode: 'instructional_holdout_checked',
+      decision: 'pass',
+      check: 'same_case_novelty',
+      comparedCatalogRevision: 2,
+      corpusDigest: audit.expectedCorpusDigest,
+      harnessArtifactDigest: audit.expectedHarnessDigest,
+      subjectDigest: audit.expectedSubjectDigest,
+      coverageWatermark: audit.catalog.historyCoverageWatermark,
+      validatorVersion: measurementItemAdapters.version,
+      promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+    })
+
+    // Registered opening succeeds directly without any replacement validation!
+    const openRequest = {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag}`,
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: started.sessionRevision,
+      expectedContentRevision: started.contentRevision,
+      teachingEpisodeId: `episode-${tag}`,
+      candidateCaseRef: started.candidateCaseRef,
+      flow: 'today' as const,
+    }
+    const opened = treatment
+      ? await t.run(ctx => openIndependentApplicationForOwner(ctx, OWNER.tokenIdentifier, openRequest, createVersionedTeachingTxGuard(contract)))
+      : await owner.mutation(api.learnV2Mastery.openIndependentApplication, openRequest)
+    expect(opened).toMatchObject({ status: 'opened', phase: 'test_open' })
+    if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
+
+    // Registered seal also validates the committed novelty proof and preserves full mastery eligibility.
+    const submissionPayload = {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: `submit-${tag}`,
+      response: {
+        target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+        expectedRevision: opened.revision,
+        payload: { kind: 'text' as const, text: 'In an isolated collision with zero net external impulse, final velocity equals total initial momentum divided by combined mass.' },
+        confidence: 4,
+      },
+    }
+    let acceptedSubmissionId: Id<'learnResponses'>
+    if (treatment) {
+      const accepted = await owner.mutation(api.learnV2Teaching.acceptMasterySubmission, { contract, submission: submissionPayload })
+      expect(accepted).toMatchObject({ status: 'ok', receipt: { kind: 'accepted' } })
+      if (accepted.status !== 'ok' || accepted.receipt.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+      acceptedSubmissionId = accepted.receipt.submissionId
+    }
+    else {
+      const accepted = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: submissionPayload })
+      expect(accepted).toMatchObject({ kind: 'accepted' })
+      if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+      acceptedSubmissionId = accepted.submissionId
+    }
+    const sealed = (await t.run(ctx => ctx.db.get(acceptedSubmissionId)))!
+    expect(sealed.validitySnapshot).toMatchObject({ status: 'valid', masteryEligible: true })
+    expect(sealed.currentEligibility).toBe('eligible')
+  })
+
+  test.each([
+    'catalog_revision_advanced',
+    'watermark_changed',
+    'added_instructional_case_without_bump',
+    'mutated_instructional_case_without_bump',
+    'added_holdout_case_without_bump',
+    'tampered_corpus_digest',
+    'tampered_harness_digest',
+    'tampered_subject_digest',
+    'tampered_contract_digest',
+  ] as const)('paired negative control (%s): subsequent catalogue/corpus drift or tampered validation binding still fails closed at registered opening', async (mutationKind) => {
+    const tag = `850-neg-${mutationKind}`
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      catalogMeasurementEnabled: true,
+    })
+    simulateProviders(CONTRACT_V2, tag, false)
+
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+
+    const published = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId)).unique()))!
+
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: published.revision,
+      idempotencyKey: `start-${tag}`,
+    })).toMatchObject({ status: 'in_progress' })
+
+    const started = await seedFormativeTasksOnly(t, ids, published._id)
+
+    await t.run(async (ctx) => {
+      const cases = await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+        .take(64)
+      const fp = await normalizedInstructionalCaseFingerprints(started.applicationPrompt, started.applicationPrompt)
+      const appCase = cases.find(row => row.scenarioFingerprint === fp.scenarioFingerprint && row.solutionFingerprint === fp.solutionFingerprint)!
+      const otherCase = cases.find(row => row._id !== appCase._id)!
+      const validationId = appCase.identityValidationId!
+      const now = Date.now()
+
+      if (mutationKind === 'catalog_revision_advanced') {
+        await ctx.db.patch(ids.catalogId, { catalogRevision: 3 })
+      }
+      else if (mutationKind === 'watermark_changed') {
+        await ctx.db.patch(ids.catalogId, { historyCoverageWatermark: `wm-${tag}-advanced` })
+      }
+      else if (mutationKind === 'added_instructional_case_without_bump') {
+        const extraFp = await normalizedInstructionalCaseFingerprints('Unrelated added instructional case prompt.', 'Unrelated added instructional case prompt.')
+        const extraCaseId = await ctx.db.insert('learnAssessmentCases', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now,
+          caseKey: `extra:${tag}`,
+          ...extraFp,
+          identityPolicyVersion: 'learn-v2.case-identity.v1',
+          usageClass: 'unknown',
+        })
+        await ctx.db.patch(extraCaseId, { usageClass: 'instructional', identityValidationId: validationId })
+      }
+      else if (mutationKind === 'mutated_instructional_case_without_bump') {
+        const mutatedFp = await normalizedInstructionalCaseFingerprints('Mutated sibling instructional case.', 'Mutated sibling instructional case.')
+        await ctx.db.patch(otherCase._id, { scenarioFingerprint: mutatedFp.scenarioFingerprint })
+      }
+      else if (mutationKind === 'added_holdout_case_without_bump') {
+        const holdoutFp = await normalizedInstructionalCaseFingerprints('New holdout measurement check prompt.', 'New holdout measurement check solution.')
+        await ctx.db.insert('learnAssessmentCases', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now,
+          caseKey: `holdout:${tag}`,
+          ...holdoutFp,
+          identityPolicyVersion: 'learn-v2.case-identity.v1',
+          usageClass: 'measurement_reserved',
+          identityValidationId: validationId,
+          reservedAt: now,
+        })
+      }
+      else if (mutationKind === 'tampered_corpus_digest') {
+        await ctx.db.patch(validationId, { corpusDigest: `sha256:${'f'.repeat(64)}` })
+      }
+      else if (mutationKind === 'tampered_harness_digest') {
+        await ctx.db.patch(validationId, { harnessArtifactDigest: `sha256:${'e'.repeat(64)}` })
+      }
+      else if (mutationKind === 'tampered_subject_digest') {
+        await ctx.db.patch(validationId, { subjectDigest: `sha256:${'d'.repeat(64)}` })
+      }
+      else if (mutationKind === 'tampered_contract_digest') {
+        await ctx.db.patch(validationId, { assessmentContractDigest: `sha256:${'c'.repeat(64)}` })
+      }
+    })
+
+    const expectedReason = mutationKind === 'tampered_subject_digest' || mutationKind === 'tampered_contract_digest'
+      ? 'case_novelty_validation_mismatch'
+      : 'case_novelty_validation_stale'
+    const res = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag}`,
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: started.sessionRevision,
+      expectedContentRevision: started.contentRevision,
+      teachingEpisodeId: `episode-${tag}`,
+      candidateCaseRef: started.candidateCaseRef,
+      flow: 'today',
+    })
+    expect(res).toMatchObject({
+      status: 'blocked',
+      code: 'novelty_uncertain',
+      reasonCodes: [expectedReason],
+    })
+  })
+
+  test('post-open pre-seal corpus drift excludes sealed submission from mastery (#453 freshness at seal boundary)', async () => {
+    const tag = '850-post-open-seal-drift'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      catalogMeasurementEnabled: true,
+    })
+    simulateProviders(CONTRACT_V2, tag, false)
+
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+
+    const published = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId)).unique()))!
+
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: published.revision,
+      idempotencyKey: `start-${tag}`,
+    })).toMatchObject({ status: 'in_progress' })
+
+    const started = await seedFormativeTasksOnly(t, ids, published._id)
+    const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag}`,
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: started.sessionRevision,
+      expectedContentRevision: started.contentRevision,
+      teachingEpisodeId: `episode-${tag}`,
+      candidateCaseRef: started.candidateCaseRef,
+      flow: 'today',
+    })
+    if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
+
+    // Mutate corpus AFTER open and BEFORE seal (without bumping catalogRevision).
+    await t.run(async (ctx) => {
+      const extraFp = await normalizedInstructionalCaseFingerprints('Post-open corpus injection case.', 'Post-open corpus injection case.')
+      await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: Date.now(),
+        caseKey: `post-open:${tag}`,
+        ...extraFp,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+    })
+
+    const accepted = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: `submit-${tag}`,
+        response: {
+          target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+          expectedRevision: opened.revision,
+          payload: { kind: 'text', text: 'Isolated system momentum conservation response.' },
+          confidence: 4,
+        },
+      },
+    })
+    if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+    const sealed = (await t.run(ctx => ctx.db.get(accepted.submissionId)))!
+    expect(sealed.validitySnapshot).toMatchObject({ status: 'excluded', masteryEligible: false })
+  })
+
+  test('holdout overlap blocks registered v2 publication with ZERO partial cases, validations, or catalogue revision advance', async () => {
+    const tag = '850-holdout-atomic-reject'
+    const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      catalogMeasurementEnabled: true,
+    })
+
+    // Seed a measurement_reserved holdout case matching the held-out application prompt that Call 2 will generate.
+    const expectedApp = makeHeldOutApplicationCandidate({
+      primaryObjectiveAlias: 'obj-1',
+      primarySourceAlias: 'src-1',
+      purpose: 'first_lesson',
+      tag,
+    })
+    const holdoutPrompt = expectedApp.surface.canonicalText
+    // Inject the holdout reservation AFTER verifier completes so publishInstructionalSessionCases
+    // at atomic commit time MUST reject it with zero partial cases, validations, or catalog bump.
+    let holdoutIds: { caseId: Id<'learnAssessmentCases'>, valId: Id<'learnMeasurementValidations'> } | null = null
+    simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+      onAfterVerifierCall: async () => {
+        holdoutIds = await t.run(async (ctx) => {
+          const now = Date.now()
+          const fp = await normalizedInstructionalCaseFingerprints(holdoutPrompt, holdoutPrompt)
+          const caseId = await ctx.db.insert('learnAssessmentCases', {
+            userId: OWNER.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            createdAt: now,
+            caseKey: `holdout-reserved:${tag}`,
+            ...fp,
+            identityPolicyVersion: 'learn-v2.case-identity.v1',
+            usageClass: 'unknown',
+            reservedAt: now,
+          })
+          const valId = await ctx.db.insert('learnMeasurementValidations', {
+            userId: OWNER.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            createdAt: now,
+            learningVoidId: ids.voidId,
+            blueprintRevisionId: ids.blueprintRevisionId,
+            objectiveId: ids.objectiveId,
+            blueprintRecordRevision: 1,
+            assessmentContractVersion: CONTRACT_V2.version,
+            assessmentContractDigest: await privacyDigest(CONTRACT_V2),
+            depth: 'working',
+            subject: { kind: 'case', caseId },
+            subjectRevision: 1,
+            subjectDigest: await measurementDigest(fp),
+            check: 'same_case_novelty',
+            decision: 'pass',
+            reasonCode: 'validated_inventory',
+            validatorVersion: measurementItemAdapters.version,
+            validatorModel: null,
+            promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+            harnessArtifactDigest: `sha256:${'1'.repeat(64)}`,
+            comparedCatalogRevision: 1,
+            corpusDigest: `sha256:${'2'.repeat(64)}`,
+            coverageWatermark: `wm-${tag}`,
+            evidenceStatus: 'available',
+          })
+          await ctx.db.patch(caseId, { usageClass: 'measurement_reserved', identityValidationId: valId })
+          return { caseId, valId }
+        })
+      },
+    })
+    const genResult = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      expectedRevision: 1,
+    })
+    expect(genResult).toMatchObject({ status: 'generation_failed' })
+    expect(holdoutIds).not.toBeNull()
+
+    const after = await t.run(async ctx => ({
+      catalog: (await ctx.db.get(ids.catalogId))!,
+      session: (await ctx.db.get(ids.sessionId))!,
+      job: (await ctx.db.get(ids.jobId))!,
+      contents: await ctx.db.query('sessionContent').take(4),
+      cases: await ctx.db.query('learnAssessmentCases').take(32),
+      validations: await ctx.db.query('learnMeasurementValidations').take(32),
+    }))
+    expect(after.catalog.catalogRevision).toBe(1)
+    expect(after.session.status).toBe('generation_failed')
+    expect(after.job.terminalReason).toBe('candidate_invalid')
+    expect(after.contents).toEqual([])
+    expect(after.cases.map(row => row._id)).toEqual([holdoutIds!.caseId])
+    expect(after.validations.map(row => row._id)).toEqual([holdoutIds!.valId])
+  })
+
+  test('subsequent registered session publication invalidates prior session opening while opening its own fresh application, and never re-blesses a reused instructional prompt', async () => {
+    const tag1 = '850-multi-s1'
+    const tag2 = '850-multi-s2'
+    const tag3 = '850-multi-s3'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag: tag1,
+      catalogMeasurementEnabled: true,
+    })
+
+    // 1. Publish Session 1 (catalog 1 -> 2).
+    simulateProviders(CONTRACT_V2, tag1, false)
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const content1 = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId)).unique()))!
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: content1.revision,
+      idempotencyKey: `start-${tag1}`,
+    })).toMatchObject({ status: 'in_progress' })
+    const started1 = await seedFormativeTasksOnly(t, ids, content1._id)
+
+    // 2. Publish Session 2 with distinct prompts (catalog 2 -> 3).
+    const s2 = await t.run(async (ctx) => {
+      const now = Date.now()
+      const sessionId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: ids.planRevisionId,
+        primaryObjectiveId: ids.objectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: now + 3_600_000,
+        scheduledEndAt: now + 5_400_000,
+        timezone: 'UTC',
+        placementKind: 'learning',
+        teachingPurpose: 'first_lesson',
+        followUpReason: 'initial_sequence',
+        workloadTreatment: 'standard',
+        effectiveDurationMinutes: 30,
+        originalEstimatedMinutes: 30,
+      })
+      const jobId = await seedGenerationJob(ctx, { ...ids, sessionId }, tag2, { routingEnabled: true })
+      return { sessionId, jobId }
+    })
+    simulateProviders(CONTRACT_V2, tag2, false)
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: s2.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const content2 = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', s2.sessionId)).unique()))!
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: s2.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: content2.revision,
+      idempotencyKey: `start-${tag2}`,
+    })).toMatchObject({ status: 'in_progress' })
+    const started2 = await seedFormativeTasksOnly(t, { ...ids, sessionId: s2.sessionId }, content2._id)
+
+    expect((await t.run(ctx => ctx.db.get(ids.catalogId)))!.catalogRevision).toBe(3)
+
+    // Session 1's opening MUST now fail closed with case_novelty_validation_stale (rev 2 !== rev 3)!
+    expect(await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag1}-stale`,
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: started1.sessionRevision,
+      expectedContentRevision: started1.contentRevision,
+      teachingEpisodeId: `episode-${tag1}`,
+      candidateCaseRef: started1.candidateCaseRef,
+      flow: 'today',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'novelty_uncertain',
+      reasonCodes: ['case_novelty_validation_stale'],
+    })
+
+    // Session 2's fresh independent application opens directly at committed revision 3!
+    expect(await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag2}-fresh`,
+      studySessionId: s2.sessionId,
+      expectedSessionRevision: started2.sessionRevision,
+      expectedContentRevision: started2.contentRevision,
+      teachingEpisodeId: `episode-${tag2}`,
+      candidateCaseRef: started2.candidateCaseRef,
+      flow: 'today',
+    })).toMatchObject({ status: 'opened', phase: 'test_open' })
+
+    // 3. Session 3 reuses Session 1's already-published instructional application prompt (catalog 3 -> 4).
+    //    publishInstructionalSessionCases MUST NOT re-bless the already-instructional case to rev 4!
+    const s3 = await t.run(async (ctx) => {
+      const now = Date.now()
+      const sessionId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: ids.planRevisionId,
+        primaryObjectiveId: ids.objectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: now + 7_200_000,
+        scheduledEndAt: now + 9_000_000,
+        timezone: 'UTC',
+        placementKind: 'learning',
+        teachingPurpose: 'first_lesson',
+        followUpReason: 'initial_sequence',
+        workloadTreatment: 'standard',
+        effectiveDurationMinutes: 30,
+        originalEstimatedMinutes: 30,
+      })
+      const jobId = await seedGenerationJob(ctx, { ...ids, sessionId }, tag3, { routingEnabled: true })
+      return { sessionId, jobId }
+    })
+    simulateProviders(CONTRACT_V2, tag3, false, undefined, 'surface', {
+      mutateHeldOutApplication: (appCandidate) => {
+        appCandidate.surface.canonicalText = started1.applicationPrompt
+        appCandidate.surface.body = makeMarkdownBody(started1.applicationPrompt, [0])
+      },
+    })
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: s3.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const content3 = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', s3.sessionId)).unique()))!
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: s3.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: content3.revision,
+      idempotencyKey: `start-${tag3}`,
+    })).toMatchObject({ status: 'in_progress' })
+    const started3 = await seedFormativeTasksOnly(t, { ...ids, sessionId: s3.sessionId }, content3._id)
+
+    expect((await t.run(ctx => ctx.db.get(ids.catalogId)))!.catalogRevision).toBe(4)
+    expect(await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag3}-reused`,
+      studySessionId: s3.sessionId,
+      expectedSessionRevision: started3.sessionRevision,
+      expectedContentRevision: started3.contentRevision,
+      teachingEpisodeId: `episode-${tag3}`,
+      candidateCaseRef: started3.candidateCaseRef,
+      flow: 'today',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'novelty_uncertain',
+      reasonCodes: ['case_novelty_validation_stale'],
+    })
+  })
+
+  test.each([
+    'reasonCode_only',
+    'reasonCode_with_subject_drift',
+    'reasonCode_with_corpus_drift',
+  ] as const)('R1a #1 regression (%s): mutating stored reasonCode to validated_inventory fails closed at BOTH openIndependentApplication and acceptMasterySubmission', async (mutationKind) => {
+    const mutateInstructionalValidation = async (
+      t: TestConvex<typeof schema>,
+      applicationPrompt: string,
+      tag: string,
+    ) => {
+      await t.run(async (ctx) => {
+        const cases = await ctx.db.query('learnAssessmentCases')
+          .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+          .take(64)
+        const fp = await normalizedInstructionalCaseFingerprints(applicationPrompt, applicationPrompt)
+        const appCase = cases.find(row => row.scenarioFingerprint === fp.scenarioFingerprint && row.solutionFingerprint === fp.solutionFingerprint)!
+        const validationId = appCase.identityValidationId!
+        if (mutationKind === 'reasonCode_only') {
+          await ctx.db.patch(validationId, { reasonCode: 'validated_inventory' })
+        }
+        else if (mutationKind === 'reasonCode_with_subject_drift') {
+          await ctx.db.patch(validationId, {
+            reasonCode: 'validated_inventory',
+            subjectDigest: `sha256:${'d'.repeat(64)}`,
+          })
+        }
+        else {
+          await ctx.db.patch(validationId, { reasonCode: 'validated_inventory' })
+          const driftFp = await normalizedInstructionalCaseFingerprints(`Drifted corpus case ${tag}.`, `Drifted corpus case ${tag}.`)
+          await ctx.db.insert('learnAssessmentCases', {
+            userId: OWNER.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            createdAt: Date.now(),
+            caseKey: `drift:${tag}`,
+            ...driftFp,
+            identityPolicyVersion: 'learn-v2.case-identity.v1',
+            usageClass: 'unknown',
+          })
+        }
+      })
+    }
+
+    // 1. Open boundary: mutating reasonCode to 'validated_inventory' MUST fail closed at openIndependentApplication.
+    const openTag = `850-r1a1-open-${mutationKind}`
+    const openSetup = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag: openTag,
+      catalogMeasurementEnabled: true,
+    })
+    simulateProviders(CONTRACT_V2, openTag, false)
+    expect(await openSetup.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: openSetup.ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const openContent = (await openSetup.t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', openSetup.ids.sessionId)).unique()))!
+    expect(await openSetup.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: openSetup.ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: openContent.revision,
+      idempotencyKey: `start-${openTag}`,
+    })).toMatchObject({ status: 'in_progress' })
+    const openStarted = await seedFormativeTasksOnly(openSetup.t, openSetup.ids, openContent._id)
+    await mutateInstructionalValidation(openSetup.t, openStarted.applicationPrompt, openTag)
+    expect(await openSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${openTag}`,
+      studySessionId: openSetup.ids.sessionId,
+      expectedSessionRevision: openStarted.sessionRevision,
+      expectedContentRevision: openStarted.contentRevision,
+      teachingEpisodeId: `episode-${openTag}`,
+      candidateCaseRef: openStarted.candidateCaseRef,
+      flow: 'today',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'novelty_uncertain',
+      reasonCodes: ['case_novelty_validation_mismatch'],
+    })
+
+    // 2. Seal boundary: mutating reasonCode to 'validated_inventory' AFTER open and BEFORE seal MUST exclude submission from mastery.
+    const sealTag = `850-r1a1-seal-${mutationKind}`
+    const sealSetup = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag: sealTag,
+      catalogMeasurementEnabled: true,
+    })
+    simulateProviders(CONTRACT_V2, sealTag, false)
+    expect(await sealSetup.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sealSetup.ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const sealContent = (await sealSetup.t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', sealSetup.ids.sessionId)).unique()))!
+    expect(await sealSetup.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: sealSetup.ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: sealContent.revision,
+      idempotencyKey: `start-${sealTag}`,
+    })).toMatchObject({ status: 'in_progress' })
+    const sealStarted = await seedFormativeTasksOnly(sealSetup.t, sealSetup.ids, sealContent._id)
+    const opened = await sealSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${sealTag}`,
+      studySessionId: sealSetup.ids.sessionId,
+      expectedSessionRevision: sealStarted.sessionRevision,
+      expectedContentRevision: sealStarted.contentRevision,
+      teachingEpisodeId: `episode-${sealTag}`,
+      candidateCaseRef: sealStarted.candidateCaseRef,
+      flow: 'today',
+    })
+    expect(opened).toMatchObject({ status: 'opened', phase: 'test_open' })
+    if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
+
+    await mutateInstructionalValidation(sealSetup.t, sealStarted.applicationPrompt, sealTag)
+
+    const accepted = await sealSetup.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: `submit-${sealTag}`,
+        response: {
+          target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+          expectedRevision: opened.revision,
+          payload: { kind: 'text', text: 'Isolated system momentum conservation response.' },
+          confidence: 4,
+        },
+      },
+    })
+    if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+    expect(accepted).toMatchObject({ kind: 'accepted' })
+    const sealed = (await sealSetup.t.run(ctx => ctx.db.get(accepted.submissionId)))!
+    expect(sealed.validitySnapshot).toMatchObject({ status: 'excluded', masteryEligible: false })
+    expect(sealed.currentEligibility).toBe('excluded')
+  })
+
+  test('R1a #1 positive control: non-instructional measurement opportunity with validated_inventory proof remains unaffected at seal', async () => {
+    const tag = '850-r1a1-measurement-control'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      catalogMeasurementEnabled: true,
+    })
+
+    // Construct a non-instructional measurement_cold opportunity backed by a reserved case with a
+    // measurement-family validation (reasonCode='validated_inventory' and manifest-level subjectDigest).
+    const measurementOppId = await t.run(async (ctx) => {
+      const now = Date.now()
+      const catalog = (await ctx.db.get(ids.catalogId))!
+      const contractDigest = await privacyDigest(CONTRACT_V2)
+      const sealedScorer = await sealOpenWeightR5ScorerConfiguration()
+      if (!sealedScorer) throw new Error('Expected sealed R5 scorer')
+      const scoringBinding = sealedScorer.binding
+      const familyDigest = await measurementDigest({ manifest: tag })
+      const fp = await normalizedInstructionalCaseFingerprints(`Measurement check prompt ${tag}.`, `Measurement check solution ${tag}.`)
+      const reservedCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        caseKey: `measurement:${tag}`,
+        ...fp,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+        reservedAt: now,
+      })
+      const familyId = await ctx.db.insert('learnMeasurementFamilies', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        familyKey: `fam:${tag}`,
+        revision: 1,
+        recordRevision: 1,
+        equivalenceVersion: 'equiv.v1',
+        equivalenceDescriptor: {
+          operation: 'momentum_conservation',
+          contentCoverage: 'isolated_collision',
+          transferDemand: 'near',
+          responseModality: 'text',
+          scoreScale: 'percent_0_100',
+          criteriaDigest: `sha256:${'3'.repeat(64)}`,
+          thresholdVersion: 'threshold.v1',
+          rationale: 'Positive control measurement family.',
+          difficultyPrior: 'medium',
+        },
+        coreFormCount: 2,
+        totalFormCount: 2,
+        validationArtifactDigest: `sha256:${'4'.repeat(64)}`,
+        status: 'quarantined',
+        reasonCode: 'validated_inventory',
+      })
+      const itemId = await ctx.db.insert('learnMeasurementItems', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        familyId,
+        familyRevision: 1,
+        itemKey: `fam:${tag}:A`,
+        revision: 1,
+        formLabel: 'A',
+        reserve: false,
+        caseId: reservedCaseId,
+        prompt: `Measurement check prompt ${tag}.`,
+        promptDigest: `sha256:${'5'.repeat(64)}`,
+        responseSpec: { kind: 'bounded_rubric', version: 'learn-v2.response-spec.v1', maxCodeUnits: 12000 },
+        scoringSpecRevision: 1,
+        scoringSpecDigest: `sha256:${'6'.repeat(64)}`,
+        generatorVersion: 'measurement-gen.v1',
+        generationJobId: ids.jobId,
+        inputDigest: `sha256:${'7'.repeat(64)}`,
+        catalogRevision: catalog.catalogRevision,
+        supportManifestDigest: `sha256:${'8'.repeat(64)}`,
+        status: 'candidate',
+      })
+      const specId = await ctx.db.insert('learnMeasurementScoringSpecs', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        itemId,
+        revision: 1,
+        digest: `sha256:${'6'.repeat(64)}`,
+        payload: { kind: 'bounded_rubric', keyInsufficientReason: 'Open-ended derivation requires rubric scoring.', criteria: CONTRACT_V2.criteria },
+        referenceSolution: `Measurement check solution ${tag}.`,
+        derivation: 'Step-by-step derivation.',
+        scoringBinding,
+      })
+      const validationId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        subject: { kind: 'case', caseId: reservedCaseId },
+        subjectRevision: 1,
+        subjectDigest: familyDigest,
+        check: 'same_case_novelty',
+        decision: 'pass',
+        reasonCode: 'validated_inventory',
+        validatorVersion: measurementItemAdapters.version,
+        validatorModel: null,
+        promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+        harnessArtifactDigest: `sha256:${'9'.repeat(64)}`,
+        comparedCatalogRevision: catalog.catalogRevision,
+        corpusDigest: `sha256:${'a'.repeat(64)}`,
+        coverageWatermark: catalog.historyCoverageWatermark,
+      })
+      const publicationValidationId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        subject: { kind: 'item', itemId },
+        subjectRevision: 1,
+        subjectDigest: familyDigest,
+        check: 'publication',
+        decision: 'pass',
+        reasonCode: 'validated_inventory',
+        validatorVersion: measurementItemAdapters.version,
+        validatorModel: null,
+        promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+        harnessArtifactDigest: `sha256:${'9'.repeat(64)}`,
+        comparedCatalogRevision: catalog.catalogRevision,
+        corpusDigest: `sha256:${'a'.repeat(64)}`,
+        coverageWatermark: catalog.historyCoverageWatermark,
+      })
+      await ctx.db.patch(familyId, { status: 'provisional_equivalent', validationId })
+      await ctx.db.patch(reservedCaseId, { usageClass: 'measurement_reserved', identityValidationId: validationId })
+      await ctx.db.patch(itemId, { status: 'published', scoringSpecId: specId, publicationValidationId })
+      const fpB = await normalizedInstructionalCaseFingerprints(`Measurement check B prompt ${tag}.`, `Measurement check B solution ${tag}.`)
+      const reservedCaseBId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        caseKey: `measurement:${tag}:B`,
+        ...fpB,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+        reservedAt: now,
+      })
+      const itemBId = await ctx.db.insert('learnMeasurementItems', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        familyId,
+        familyRevision: 1,
+        itemKey: `fam:${tag}:B`,
+        revision: 1,
+        formLabel: 'B',
+        reserve: false,
+        caseId: reservedCaseBId,
+        prompt: `Measurement check B prompt ${tag}.`,
+        promptDigest: `sha256:${'e'.repeat(64)}`,
+        responseSpec: { kind: 'bounded_rubric', version: 'learn-v2.response-spec.v1', maxCodeUnits: 12000 },
+        scoringSpecRevision: 1,
+        scoringSpecDigest: `sha256:${'6'.repeat(64)}`,
+        generatorVersion: 'measurement-gen.v1',
+        generationJobId: ids.jobId,
+        inputDigest: `sha256:${'7'.repeat(64)}`,
+        catalogRevision: catalog.catalogRevision,
+        supportManifestDigest: `sha256:${'8'.repeat(64)}`,
+        status: 'candidate',
+      })
+      const coldItemPins = {
+        itemId,
+        itemRevision: 1,
+        promptDigest: `sha256:${'5'.repeat(64)}`,
+        caseId: reservedCaseId,
+        familyId,
+        familyRevision: 1,
+        formLabel: 'A' as const,
+        equivalenceVersion: 'equiv.v1',
+        noveltyPolicyVersion: MEASUREMENT_NOVELTY_VERSION,
+        scoringSpecId: specId,
+        scoringSpecRevision: 1,
+        scoringSpecDigest: `sha256:${'6'.repeat(64)}`,
+        supportManifestDigest: `sha256:${'8'.repeat(64)}`,
+        publicationValidationId,
+      }
+      const delayedItemPins = {
+        ...coldItemPins,
+        itemId: itemBId,
+        caseId: reservedCaseBId,
+        formLabel: 'B' as const,
+        promptDigest: `sha256:${'e'.repeat(64)}`,
+      }
+      const assignmentId = await ctx.db.insert('learnMeasurementAssignments', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        assignmentKey: `assign:${tag}`,
+        epoch: catalog.instrumentationEpoch,
+        baselineSha: 'a'.repeat(40),
+        flow: 'v2_today',
+        entryPoint: 'today',
+        cohortVersion: 'cohort.v1',
+        historyStatus: 'prospectively_unexposed',
+        historyBasisVersion: catalog.historyBasisVersion,
+        instrumentationEpoch: catalog.instrumentationEpoch,
+        exclusionReasons: [],
+        familyId,
+        familyRevision: 1,
+        status: 'admitted',
+        protocolStatus: 'frozen',
+        responseKind: 'bounded_rubric',
+        allocation: {
+          kind: 'two_case',
+          horizonDays: 7,
+          cold: coldItemPins,
+          delayed: delayedItemPins,
+        },
+        randomizationSeed: `seed:${tag}`,
+        allocationVersion: 'learn-v2.allocation.v1',
+        sequenceIndex: 0,
+        protocolVersion: 'learn-v2.protocol.v1',
+        schedulingPolicyVersion: 'learn-v2.scheduling.v1',
+        enrollmentAt: now - 1_000,
+        enrollmentTimezone: 'UTC',
+        anchorKind: 'enrollment',
+        anchorEventId: null,
+        anchorAt: null,
+        windowPolicyDigest: `sha256:${'1'.repeat(64)}`,
+        scoringBinding,
+      })
+      const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        contextPins: {
+          kind: 'planned_measurement',
+          studyPlanId: ids.planId,
+          studyPlanRevisionId: ids.planRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+        },
+        delayedCheckId: `cold-${tag}`,
+        assignmentId,
+        purpose: { kind: 'measurement_cold', assignmentId, protocolVersion: 'learn-v2.protocol.v1' },
+        assessmentPins: {
+          kind: 'measurement',
+          itemPins: coldItemPins,
+        },
+        scoringBinding,
+        phase: 'test_open',
+        revision: 1,
+        eligibilityPolicyVersion: 'learn-v2.assistance.opportunity-scoped.v2',
+        operationalEligibility: 'eligible',
+        openAt: now - 1_000,
+        closeAt: now + 60_000,
+        checkSequence: 0,
+        originalSlot: true,
+        deliveryGrantId: undefined,
+      })
+      const sourceSnapshot = (await ctx.db.get(ids.sourceSnapshotId))!
+      const sourceExcerpt = (await ctx.db.get(ids.sourceExcerptId))!
+      const contentHash = sourceSnapshot.contentHash ?? await measurementDigest(sourceExcerpt.excerpt!)
+      const sourceRevision = sourceSnapshot.sourceRevision ?? 'rev-1'
+      if (!sourceSnapshot.contentHash || !sourceSnapshot.sourceRevision) {
+        await ctx.db.patch(sourceSnapshot._id, { contentHash, sourceRevision })
+      }
+      const claimId = await ctx.db.insert('learnMeasurementClaims', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        itemId,
+        scoringSpecId: specId,
+        order: 0,
+        part: 'solution',
+        claim: 'Total linear momentum is conserved in an isolated system.',
+        claimDigest: await measurementDigest('Total linear momentum is conserved in an isolated system.'),
+        revision: 1,
+      })
+      const supportPin = {
+        sourceSnapshotId: sourceSnapshot._id,
+        sourceSnapshotRevision: sourceSnapshot.revision,
+        sourceRecordRevision: sourceSnapshot.recordRevision ?? 1,
+        sourceRevision,
+        sourceContentHash: contentHash,
+        sourceExcerptId: sourceExcerpt._id,
+        excerptDigest: await measurementDigest(sourceExcerpt.excerpt!),
+        locatorDigest: await measurementDigest(sourceExcerpt.locator),
+        supportRevision: 1,
+        rightsStatus: 'permitted' as const,
+        accessStatus: 'available' as const,
+        conflictStatus: 'none' as const,
+        entailment: 'entailed' as const,
+        verifierVersion: 'learn-v2.entailment-verifier.v1',
+        verifierModel: 'deterministic-test',
+      }
+      await ctx.db.insert('learnMeasurementSupports', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        claimId,
+        itemId,
+        scoringSpecId: specId,
+        ...supportPin,
+        supportDigest: await measurementDigest(supportPin),
+      })
+      const grantId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        serverTime: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        studySessionId: ids.sessionId,
+        assignmentId,
+        assessmentOpportunityId: oppId,
+        caseId: reservedCaseId,
+        itemId,
+        itemRevision: 1,
+        familyId,
+        formLabel: 'A',
+        purpose: 'cold_measurement',
+        status: 'granted',
+        projectionDigest: `sha256:${'5'.repeat(64)}`,
+        deliveryReceiptHash: `sha256:${'c'.repeat(64)}`,
+        policyVersion: 'learn-v2.assistance.opportunity-scoped.v2',
+        provenanceVersion: 'learn-v2.measurement-delivery.v1',
+      })
+      await ctx.db.patch(oppId, { deliveryGrantId: grantId })
+      return oppId
+    })
+
+    const accepted = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: `submit-${tag}`,
+        response: {
+          target: { assessmentOpportunityId: measurementOppId },
+          expectedRevision: 1,
+          payload: { kind: 'text', text: 'Measurement check answer with momentum reasoning.' },
+        },
+      },
+    })
+    if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+    expect(accepted).toMatchObject({ kind: 'accepted' })
+    const sealed = (await t.run(ctx => ctx.db.get(accepted.submissionId)))!
+    expect(sealed.validitySnapshot).toMatchObject({ status: 'valid', measurementEligible: true })
+  })
+
+  test('R2b regression: registered legacy v1 treatment commit enforces holdout reservation and binds novelty proofs to the committed catalogue revision', async () => {
+    const runLegacyTreatmentCommit = async (tag: string, reserveApplicationPrompt: boolean) => {
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+        rubric: CONTRACT_V1,
+        tag,
+        treatment: true,
+        catalogMeasurementEnabled: true,
+      })
+      const leased = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'lease',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        expectedRevision: 1,
+      })
+      if (leased.kind !== 'leased') throw new Error(JSON.stringify(leased))
+      const begun = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'begin',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken: leased.leaseToken,
+        expectedRevision: leased.revision,
+      })
+      if (begun.kind !== 'running') throw new Error(JSON.stringify(begun))
+      const appPrompt = `Legacy treatment v1 application prompt for ${tag}.`
+      const { excerptId, snapshotId } = await t.run(async (ctx) => {
+        const snap = (await ctx.db.query('learnSourceSnapshots').first())!
+        const exc = (await ctx.db.query('learnSourceExcerpts')
+          .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
+            q.eq('userId', OWNER.tokenIdentifier).eq('sourceSnapshotId', snap._id).eq('evidencePurgedAt', undefined))
+          .first())!
+        await ctx.db.patch(ids.jobId, {
+          briefSnapshotId: undefined,
+          dispatchSupportingSourceSnapshotIds: [snap._id],
+          providerModel: 'openai/gpt-4o',
+          providerResponseId: `resp-${tag}`,
+          providerResponseModel: 'openai/gpt-4o',
+          verifierModel: undefined,
+          modelRoutingVersion: undefined,
+          dispatchRouteSnapshot: undefined,
+          checkpoint: 'verifier_dispatch_started',
+        })
+        if (reserveApplicationPrompt) {
+          const fp = await normalizedInstructionalCaseFingerprints(appPrompt, appPrompt)
+          const reservedCaseId = await ctx.db.insert('learnAssessmentCases', {
+            userId: OWNER.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            caseKey: `reserved-${tag}`,
+            usageClass: 'unknown',
+            scenarioFingerprint: fp.scenarioFingerprint,
+            solutionFingerprint: fp.solutionFingerprint,
+            identityPolicyVersion: 'learn-v2.case-identity.v1',
+            createdAt: BASE_NOW,
+          })
+          const valId = await ctx.db.insert('learnMeasurementValidations', {
+            userId: OWNER.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            createdAt: BASE_NOW,
+            learningVoidId: ids.voidId,
+            blueprintRevisionId: ids.blueprintRevisionId,
+            objectiveId: ids.objectiveId,
+            blueprintRecordRevision: 1,
+            assessmentContractVersion: CONTRACT_V1.version,
+            assessmentContractDigest: await measurementDigest(CONTRACT_V1),
+            depth: 'working',
+            subject: { kind: 'case', caseId: reservedCaseId },
+            subjectRevision: 1,
+            subjectDigest: await measurementDigest(fp),
+            check: 'same_case_novelty',
+            decision: 'pass',
+            reasonCode: 'validated_inventory',
+            validatorVersion: measurementItemAdapters.version,
+            validatorModel: null,
+            promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+            harnessArtifactDigest: `sha256:${'1'.repeat(64)}`,
+            comparedCatalogRevision: 1,
+            corpusDigest: `sha256:${'2'.repeat(64)}`,
+            coverageWatermark: `wm-${tag}`,
+            evidenceStatus: 'available',
+          })
+          await ctx.db.patch(reservedCaseId, {
+            usageClass: 'measurement_reserved',
+            identityValidationId: valId,
+            reservedAt: BASE_NOW,
+          })
+        }
+        return { excerptId: exc._id, snapshotId: snap._id }
+      })
+      const blocks = [
+        'retrieval',
+        'objective',
+        'cold_attempt',
+        'explanation',
+        'worked_example',
+        'faded_example',
+        'independent_application',
+        'confidence_teach_back',
+        'misconception_feedback',
+        'next_review',
+      ].map((kind, order) => ({
+        order,
+        kind,
+        content: kind === 'independent_application' ? appPrompt : `${kind} block content for ${tag}.`,
+        claimOrders: [0],
+      }))
+      const candidateJson = JSON.stringify({
+        version: 'learn-v2.session-content.v1',
+        generatorVersion: `legacy-treat-v1-${tag}`,
+        assessmentRubric: CONTRACT_V1,
+        blocks,
+        claims: [{
+          order: 0,
+          claim: 'Total linear momentum remains conserved in an isolated system.',
+          supportSourceSnapshotIds: [String(snapshotId)],
+        }],
+      })
+      const verifierDecisionsJson = JSON.stringify({
+        version: 'learn-v2.entailment.v2',
+        decisions: [{
+          claimOrder: 0,
+          sourceSnapshotId: String(snapshotId),
+          sourceExcerptId: String(excerptId),
+          decision: 'entailed',
+          verifierVersion: 'learn-v2.entailment.v2',
+          confidence: 0.95,
+        }],
+      })
+      const commitCall = () => t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'commit',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken: leased.leaseToken,
+        expectedRevision: begun.revision,
+        candidateJson,
+        verifierDecisionsJson,
+      })
+      return { t, ids, appPrompt, commitCall }
+    }
+
+    // Variant: exact reserved-case match fails closed with instructional_case_reserved and writes zero content.
+    const reserved = await runLegacyTreatmentCommit('850-r2b-treat-v1-reserved', true)
+    await expect(reserved.commitCall()).rejects.toThrow('instructional_case_reserved')
+    const reservedAudit = await reserved.t.run(async ctx => ({
+      contents: await ctx.db.query('sessionContent').collect(),
+      catalog: (await ctx.db.get(reserved.ids.catalogId))!,
+      validations: await ctx.db.query('learnMeasurementValidations').collect(),
+    }))
+    expect(reservedAudit.contents).toHaveLength(0)
+    expect(reservedAudit.catalog.catalogRevision).toBe(1)
+    expect(reservedAudit.validations).toHaveLength(1)
+
+    // Control: clean legacy v1 treatment commit succeeds, advances catalogue 1 -> 2, and binds novelty proofs.
+    const clean = await runLegacyTreatmentCommit('850-r2b-treat-v1-clean', false)
+    expect(await clean.commitCall()).toMatchObject({ kind: 'ready' })
+    const cleanAudit = await clean.t.run(async (ctx) => {
+      const catalog = (await ctx.db.get(clean.ids.catalogId))!
+      const cases = await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+        .take(64)
+      const fp = await normalizedInstructionalCaseFingerprints(clean.appPrompt, clean.appPrompt)
+      const appCase = cases.find(row => row.scenarioFingerprint === fp.scenarioFingerprint && row.solutionFingerprint === fp.solutionFingerprint)!
+      const validation = (await ctx.db.get(appCase.identityValidationId!))!
+      const expectedCorpusDigest = await computeMeasurementCorpusDigest(catalog, cases)
+      const expectedHarnessDigest = await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: expectedCorpusDigest })
+      return { catalog, validation, expectedCorpusDigest, expectedHarnessDigest, expectedSubjectDigest: await measurementDigest(fp) }
+    })
+    expect(cleanAudit.catalog.catalogRevision).toBe(2)
+    expect(cleanAudit.validation).toMatchObject({
+      reasonCode: 'instructional_holdout_checked',
+      decision: 'pass',
+      check: 'same_case_novelty',
+      comparedCatalogRevision: 2,
+      corpusDigest: cleanAudit.expectedCorpusDigest,
+      harnessArtifactDigest: cleanAudit.expectedHarnessDigest,
+      subjectDigest: cleanAudit.expectedSubjectDigest,
+      validatorVersion: measurementItemAdapters.version,
+      promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+    })
   })
 })
