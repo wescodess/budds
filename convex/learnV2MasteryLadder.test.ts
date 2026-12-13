@@ -563,7 +563,7 @@ async function seedScoredAssessment(
     order: 0,
     claim: `Momentum claim for ${params.label}`,
   })
-  await ctx.db.insert('learnClaimSupports', {
+  const supportId = await ctx.db.insert('learnClaimSupports', {
     userId: USER_ID,
     sessionContentClaimId: claimId,
     sourceSnapshotId: snapId,
@@ -574,6 +574,8 @@ async function seedScoredAssessment(
     verifierVersion: 'verifier.v1',
     confidence: 0.96,
   })
+  const supportRow = (await ctx.db.get(supportId))!
+  const supportManifestDigest = await privacyDigest([supportRow])
 
   const caseId = params.reuseCaseId ?? await insertValidatedCase(ctx, scope, params.label, params.grantedAtUtcMs, true)
 
@@ -603,7 +605,7 @@ async function seedScoredAssessment(
     promptDigest: DIGEST_64,
     rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
     rubricDigest: DIGEST_64,
-    supportManifestDigest: DIGEST_64,
+    supportManifestDigest,
   }
   const scoringBinding = {
     kind: 'model' as const,
@@ -768,7 +770,7 @@ async function seedScoredAssessment(
       sourceSnapshotId: snapId,
       sourceSnapshotRevision: params.sourceIndex + 1,
       sourceRecordRevision: 1,
-      supportManifestDigest: DIGEST_64,
+      supportManifestDigest,
     },
     createdAt: params.acceptedAtUtcMs,
   })

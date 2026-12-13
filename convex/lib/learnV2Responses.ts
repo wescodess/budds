@@ -569,7 +569,7 @@ async function prepareResponse(ctx: MutationCtx, userId: string, entry: Entry, r
   const validity = assessment?.validity ?? parseLearnContract(learnValiditySnapshotSchema, { policyVersion: LEARN_V2_VALIDITY_POLICY_VERSION,
         status: 'excluded', measurementEligible: false, masteryEligible: false, exclusionReasons: ['formative'] })
   if (entry.payload.kind !== 'text' && 'stage' in row) reject('invalid_payload')
-  if ('assessmentPins' in row && LEARN_MEASUREMENT_CAPABILITIES.responses) {
+  if ('assessmentPins' in row && (LEARN_MEASUREMENT_CAPABILITIES.responses || row.assessmentPins.kind === 'measurement')) {
     try {
       await readLearnAssessmentScoringInput(ctx, userId, row, 'acceptance', measurementLearnerResponse(entry.payload), teachingGuard)
     } catch (error) {

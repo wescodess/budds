@@ -45,13 +45,21 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
   let rubricSnapshot: string | null = null
   if (opportunity.assessmentPins.kind === 'measurement') {
     const pins = opportunity.assessmentPins.itemPins
-    if (mode === 'recovery') {
-      const reason = await measurementScopeReason(ctx, userId, opportunity, undefined, false, teachingGuard)
-        ?? await measurementItemReason(ctx, userId, learnMeasurementItemPinsSchema.parse(pins), opportunity, opportunity.scoringBinding)
+    if (mode === 'acceptance' || mode === 'recovery') {
+      const parsedPins = learnMeasurementItemPinsSchema.parse(pins)
+      const reason = (mode === 'recovery'
+        ? await measurementScopeReason(ctx, userId, opportunity, undefined, false, teachingGuard)
+        : null)
+        ?? await measurementItemReason(ctx, userId, parsedPins, opportunity, opportunity.scoringBinding, {
+          checkContents: true,
+          checkDeliverySettings: mode === 'recovery',
+        })
       if (reason) throw new LearnScoringInputError('Learn scoring evidence unavailable')
-      const separation = await pilotCheckSeparationStatus(ctx, userId, opportunity)
-      if (separation === 'incomplete') throw new ConvexError(SEPARATION_VERIFICATION_INCOMPLETE)
-      if (separation === 'unavailable') throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      if (mode === 'recovery') {
+        const separation = await pilotCheckSeparationStatus(ctx, userId, opportunity)
+        if (separation === 'incomplete') throw new ConvexError(SEPARATION_VERIFICATION_INCOMPLETE)
+        if (separation === 'unavailable') throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      }
     }
     const measuredRubric = contract.version === LEARN_V2_ASSESSMENT_V2_VERSION
       ? { version: contract.version, criteria: contract.criteria, essentialCriterionKeys: contract.essentialCriterionKeys }

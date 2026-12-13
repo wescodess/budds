@@ -4,7 +4,8 @@ import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
-import { LearnScoringInputError } from '../../shared/learn-v2-errors'
+import { z } from 'zod'
+import { LearnInputValidationError, LearnScoringInputError, LearnScoringProtocolError } from '../../shared/learn-v2-errors'
 import { LEARN_V2_ASSESSMENT_V2_VERSION } from '../../shared/learn-v2-blueprint'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -16,9 +17,9 @@ import { hasLearnV2Access } from './learnV2Access'
 import { requireAuth } from './auth'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import { learnAssessmentPinsSchema, learnScoringExecutionReceiptSchema, type LearnScoringExecutionReceipt } from '../../shared/learn-v2-measurement'
+import { isLearnScoringReceiptCommittable, LEARN_V2_SCORER_IDENTITY_POLICY_VERSION, learnAssessmentPinsSchema, learnScoringExecutionReceiptSchema, type LearnScoringExecutionReceipt } from '../../shared/learn-v2-measurement'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
-import { createLearnMasteryScorerService, parseMasteryScoringResponseV2, scorerCanonicalJson, type LearnScoringExecutionResult, type PreparedLearnScoringExecution } from '../../server/utils/learn-v2-mastery-scorer'
+import { createLearnMasteryScorerService, parseMasteryScoringResponseV2, scorerCanonicalJson, scorerDigest, type LearnScoringExecutionResult, type PreparedLearnScoringExecution } from '../../server/utils/learn-v2-mastery-scorer'
 import {
   OPEN_WEIGHT_R5_SCORER_EPOCH,
   OPEN_WEIGHT_R5_SCORER_VERSION,
@@ -271,13 +272,13 @@ export async function readSavedLearnScoringState(
           pilotAllows: !hasStoredPilotScope(execution),
         })
       }
-      if (
-        response.scoringBinding.kind === 'model'
-        && execution.verdict.verdictDigest !== await privacyDigest({
-          criterionResults: execution.verdict.criterionResults,
-          misconceptionTags: execution.verdict.misconceptionTags,
-        })
-      ) {
+      const receiptVerified = await verifyCommittedLearnScoringReceipt({
+        attempt,
+        execution,
+        job: input.job,
+        binding: response.scoringBinding,
+      })
+      if (!receiptVerified) {
         throw new LearnScoringInputError('Learn scored result unavailable')
       }
       if (attempt.criterionResultsJson !== undefined) {
@@ -324,20 +325,6 @@ export async function readSavedLearnScoringState(
         && execution.allEssentialCriteriaMet !== attempt.allEssentialCriteriaMet
       ) {
         throw new LearnScoringInputError('Learn scored result unavailable')
-      }
-      if (isR5Binding) {
-        if (
-          execution.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
-          || attempt.scorerEpoch !== execution.scorerEpoch
-          || !execution.scorerPrimaryModel
-          || !execution.scorerGuardModel
-          || !execution.guardResponseId?.trim()
-          || attempt.scorerModel !== execution.scorerPrimaryModel
-          || attempt.scorerGuardModel !== execution.scorerGuardModel
-          || attempt.guardResponseId !== execution.guardResponseId
-        ) {
-          throw new LearnScoringInputError('Learn scored result unavailable')
-        }
       }
     }
     return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'scored', submissionId,
@@ -726,6 +713,135 @@ export async function saveLearnModelScoringResult(
     await patchLearnCheckProgress(ctx, opportunity, { phase: retryable ? 'retryable_failure' : 'reconciliation_required', reasonCode: receipt.integrityResult, revision: opportunity.revision + 1 })
   }
   return receipt.outcome === 'validated'
+}
+
+export async function verifyCommittedLearnScoringReceipt(args: {
+  attempt: Doc<'masteryAttempts'>
+  execution: Doc<'learnScoringExecutions'>
+  job: Doc<'learnJobs'>
+  binding: Doc<'learnAssessmentOpportunities'>['scoringBinding']
+}): Promise<boolean> {
+  const { attempt, execution, job, binding } = args
+  if (
+    job.status !== 'succeeded'
+    || job.type !== 'sealed_response_scoring'
+    || job.submissionId !== execution.submissionId
+    || job.assessmentOpportunityId !== execution.assessmentOpportunityId
+    || job.requestFingerprint !== execution.responseDigest
+    || scorerCanonicalJson(job.scoringBinding) !== scorerCanonicalJson(binding)
+    || scorerCanonicalJson(execution.scoringBinding) !== scorerCanonicalJson(binding)
+  ) {
+    return false
+  }
+  let receipt: Omit<LearnScoringExecutionReceipt, 'authoritativeAttemptId' | 'committedAt'>
+  try {
+    const { authoritativeAttemptId: _attempt, committedAt: _committed, ...parsed } = receiptFields(execution)
+    receipt = parsed
+  }
+  catch (error) {
+    if (error instanceof z.ZodError || error instanceof LearnInputValidationError || error instanceof LearnScoringProtocolError) return false
+    throw error
+  }
+  if (!receipt.verdict) return false
+
+  if (binding.kind === 'deterministic') {
+    const snapshot = scorerCanonicalJson(binding)
+    const digest = await privacyDigest(binding)
+    return attempt.scorerVersion === binding.engineVersion
+      && receipt.frozenConfiguration.snapshot === snapshot
+      && receipt.frozenConfiguration.digest === digest
+      && isLearnScoringReceiptCommittable(receipt, {
+        version: LEARN_V2_SCORER_IDENTITY_POLICY_VERSION,
+        verifiedModelAliases: [],
+      })
+  }
+
+  if (
+    receipt.observedIdentity.status !== 'verified'
+    || attempt.scorerVersion !== binding.scorerVersion
+    || attempt.requestedScorerModel !== binding.requestedModel
+    || attempt.returnedScorerModel !== receipt.observedIdentity.returnedScorerModel
+    || receipt.verdict.verdictDigest !== await privacyDigest({
+      criterionResults: receipt.verdict.criterionResults,
+      misconceptionTags: receipt.verdict.misconceptionTags,
+    })
+  ) {
+    return false
+  }
+
+  if (binding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
+    if (
+      job.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
+      || job.scorerVersion !== binding.scorerVersion
+      || !job.providerModel
+      || !job.providerGuardModel
+      || execution.scorerEpoch !== job.scorerEpoch
+      || execution.scorerPrimaryModel !== job.providerModel
+      || execution.scorerGuardModel !== job.providerGuardModel
+      || attempt.scorerEpoch !== job.scorerEpoch
+      || attempt.scorerModel !== job.providerModel
+      || attempt.scorerGuardModel !== job.providerGuardModel
+      || !execution.guardResponseId?.trim()
+      || attempt.guardResponseId !== execution.guardResponseId
+      || job.guardResponseId !== execution.guardResponseId
+      || job.providerResponseId !== receipt.observedIdentity.generationId
+      || execution.guardResponseId === receipt.observedIdentity.generationId
+      || attempt.scorerTieBreakerModel !== execution.scorerTieBreakerModel
+      || attempt.tieBreakerResponseId !== execution.tieBreakerResponseId
+      || job.tieBreakerResponseId !== execution.tieBreakerResponseId
+    ) {
+      return false
+    }
+    if (
+      (execution.scorerTieBreakerModel !== undefined || execution.tieBreakerResponseId !== undefined)
+      && (
+        !execution.tieBreakerResponseId?.trim()
+        || !execution.scorerTieBreakerModel
+        || execution.scorerTieBreakerModel !== job.providerTieBreakerModel
+        || execution.tieBreakerResponseId === execution.guardResponseId
+        || execution.tieBreakerResponseId === receipt.observedIdentity.generationId
+      )
+    ) {
+      return false
+    }
+    const sealed = await sealOpenWeightR5ScorerConfigurationForPair({
+      epoch: job.scorerEpoch,
+      scorerVersion: binding.scorerVersion,
+      primaryModel: job.providerModel,
+      guardModel: job.providerGuardModel,
+      tieBreakerModel: job.providerTieBreakerModel ?? null,
+    })
+    return !!sealed
+      && scorerCanonicalJson(sealed.binding) === scorerCanonicalJson(binding)
+      && scorerCanonicalJson(sealed.frozenConfiguration) === scorerCanonicalJson(receipt.frozenConfiguration)
+      && isLearnScoringReceiptCommittable(receipt, sealed.identityPolicy)
+  }
+
+  try {
+    if (
+      receipt.frozenConfiguration.digest !== binding.configurationDigest
+      || await scorerDigest(receipt.frozenConfiguration.snapshot) !== binding.configurationDigest
+    ) {
+      return false
+    }
+    const { registry, saved } = await getLearnMeasurementScorer(binding)
+    if (saved && saved.binding.configurationId === binding.configurationId) {
+      if (
+        scorerCanonicalJson(saved.binding) !== scorerCanonicalJson(binding)
+        || scorerCanonicalJson(saved.frozenConfiguration) !== scorerCanonicalJson(receipt.frozenConfiguration)
+      ) {
+        return false
+      }
+    }
+    else {
+      await registry.verifySaved({ binding, frozenConfiguration: receipt.frozenConfiguration })
+    }
+    return isLearnScoringReceiptCommittable(receipt, registry.identityPolicy)
+  }
+  catch (error) {
+    if (error instanceof z.ZodError || error instanceof LearnInputValidationError || error instanceof LearnScoringProtocolError) return false
+    throw error
+  }
 }
 
 export function receiptFields(row: Doc<'learnScoringExecutions'>) {

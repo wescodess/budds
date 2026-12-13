@@ -3,7 +3,12 @@ import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
 } from '../../shared/learn-phase-e-capabilities'
-import { LEARN_V2_ASSESSMENT_V2_VERSION, evaluateLearnV2AssessmentV2Pass, validateLearnV2AssessmentContractV2 } from '../../shared/learn-v2-blueprint'
+import {
+  LEARN_V2_ASSESSMENT_V2_VERSION,
+  evaluateLearnV2AssessmentV2Pass,
+  validateLearnV2AssessmentContractV2,
+  type LearnV2AssessmentContractV2,
+} from '../../shared/learn-v2-blueprint'
 import { LEARN_V2_MASTERY_THRESHOLD } from '../../shared/learn-v2-mastery'
 import { LEARN_V2_PREREQUISITE_LIMITS, type LearnPrerequisiteReadinessInput } from '../../shared/learn-v2-prerequisites'
 import type { Doc, Id } from '../_generated/dataModel'
@@ -16,13 +21,12 @@ import { isQualifyingReadinessAttempt } from './learnV2MasteryScope'
 import { canonicalPrivacyJson, privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import type { LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
 import { sameStoredTeachingRef } from './learnV2TeachingErrors'
-import { getLearnMeasurementScorer, receiptFields } from './learnV2MeasurementScoring'
-import { isLearnScoringReceiptCommittable } from '../../shared/learn-v2-measurement'
+import { verifyCommittedLearnScoringReceipt } from './learnV2MeasurementScoring'
 import { LearnInputValidationError, LearnScoringProtocolError } from '../../shared/learn-v2-errors'
 import {
-  OPEN_WEIGHT_R5_SCORER_EPOCH,
   OPEN_WEIGHT_R5_SCORER_VERSION,
-  sealOpenWeightR5ScorerConfigurationForPair,
+  evaluateEssentialMasteryPass,
+  toEssentialCriteriaSpecs,
 } from '../../server/utils/learn-open-weight-scorer'
 
 type DatabaseCtx = QueryCtx | MutationCtx
@@ -194,6 +198,26 @@ function isExcerptLiveForLadderSource(
   return storedEvidence || folderLocator
 }
 
+function sameSnapshotIdSet(
+  left: ReadonlySet<Id<'learnSourceSnapshots'>>,
+  right: ReadonlySet<Id<'learnSourceSnapshots'>>,
+): boolean {
+  if (left.size !== right.size) return false
+  for (const id of left) {
+    if (!right.has(id)) return false
+  }
+  return true
+}
+
+function readSealedSupportManifestDigest(
+  assessmentPins: Doc<'masteryAttempts'>['assessmentPins'] | Extract<Doc<'learnResponses'>, { assessmentPins: unknown }>['assessmentPins'] | undefined,
+): string | undefined {
+  if (!assessmentPins) return undefined
+  return assessmentPins.kind === 'measurement'
+    ? assessmentPins.itemPins.supportManifestDigest
+    : assessmentPins.supportManifestDigest
+}
+
 async function inspectLadderNonV2Evidence(
   ctx: DatabaseCtx,
   userId: string,
@@ -306,6 +330,22 @@ async function inspectLadderNonV2Evidence(
     }
   }
 
+  const responseManifestDigest = 'assessmentPins' in response
+    ? readSealedSupportManifestDigest(response.assessmentPins)
+    : undefined
+  const attemptManifestDigest = readSealedSupportManifestDigest(attempt.assessmentPins)
+  if (
+    responseManifestDigest !== undefined
+    && attemptManifestDigest !== undefined
+    && responseManifestDigest !== attemptManifestDigest
+  ) {
+    return unavailable
+  }
+  const expectedSupportManifestDigest = responseManifestDigest ?? attemptManifestDigest
+  if (expectedSupportManifestDigest !== undefined && !expectedSupportManifestDigest.trim()) {
+    return unavailable
+  }
+
   // 2. Verify canonical submission evidence links.
   const links = await ctx.db.query('learnResponseEvidenceLinks')
     .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id))
@@ -313,10 +353,19 @@ async function inspectLadderNonV2Evidence(
   if (!links.length || links.length > limit) return unavailable
 
   const linkSnapshotIds = new Set<Id<'learnSourceSnapshots'>>()
+  const linkManifestDigests = new Set<string>()
   for (const link of links) {
     if (link.userId !== userId || link.evidenceStatus !== 'available' || link.invalidatedAt !== undefined) return unavailable
     const dep = link.dependency
     if (dep.kind === 'snapshot') {
+      if (
+        !dep.supportManifestDigest.trim()
+        || (expectedSupportManifestDigest !== undefined && dep.supportManifestDigest !== expectedSupportManifestDigest)
+      ) {
+        return unavailable
+      }
+      linkManifestDigests.add(dep.supportManifestDigest)
+      if (linkManifestDigests.size > 1) return unavailable
       const live = await isLiveAcceptedSourceForLadder(ctx, userId, learningVoidId, dep.sourceSnapshotId)
       if (
         !live.ok
@@ -337,6 +386,10 @@ async function inspectLadderNonV2Evidence(
     else if (!await getLiveFolder(ctx, userId, dep.folderId)) {
       return unavailable
     }
+  }
+  if (linkSnapshotIds.size === 0) return unavailable
+  if (attempt.contentRevisionPinsJson !== undefined && !sameSnapshotIdSet(linkSnapshotIds, pinSourceIds)) {
+    return unavailable
   }
 
   // 3. Verify pinned sessionContent scope, revision, and live content evidence.
@@ -363,6 +416,7 @@ async function inspectLadderNonV2Evidence(
   ) {
     return unavailable
   }
+  let contentSourceIds: Set<Id<'learnSourceSnapshots'>> | null = null
   if (sessionContentId !== undefined) {
     const content = await ctx.db.get(sessionContentId)
     const expectedContentRevision = attempt.contentRevision
@@ -379,19 +433,30 @@ async function inspectLadderNonV2Evidence(
     ) {
       return unavailable
     }
-    const evidence = await readLearnV2ContentEvidence(ctx, userId, content, learningVoidId, undefined, true)
+    const isMeasurementPinned = ('assessmentPins' in response && response.assessmentPins.kind === 'measurement')
+      || attempt.assessmentPins?.kind === 'measurement'
+    const contentManifestDigest = isMeasurementPinned
+      ? undefined
+      : (expectedSupportManifestDigest ?? [...linkManifestDigests][0])
+    const evidence = await readLearnV2ContentEvidence(ctx, userId, content, learningVoidId, contentManifestDigest, true)
     if (!evidence) return unavailable
     claimCount = Math.max(claimCount, evidence.claimCount)
     maxSupportsPerClaim = Math.max(maxSupportsPerClaim, evidence.maxSupportsPerClaim)
+    contentSourceIds = new Set<Id<'learnSourceSnapshots'>>()
     for (const id of evidence.sourceIds) {
       const live = await isLiveAcceptedSourceForLadder(ctx, userId, learningVoidId, id)
       if (!live.ok) return unavailable
+      contentSourceIds.add(id)
       combinedSourceIds.add(id)
     }
     if (combinedSourceIds.size > limit) return unavailable
+    if (!sameSnapshotIdSet(contentSourceIds, linkSnapshotIds)) return unavailable
+    if (attempt.contentRevisionPinsJson !== undefined && !sameSnapshotIdSet(contentSourceIds, pinSourceIds)) {
+      return unavailable
+    }
   }
 
-  // 4. Verify attempt.sourceSnapshotIdsJson pins against live accepted sources and link/pin sets.
+  // 4. Verify attempt.sourceSnapshotIdsJson pins against live accepted sources and link/pin/content sets.
   if (attempt.sourceSnapshotIdsJson !== undefined) {
     let parsedRaw: unknown
     try {
@@ -413,16 +478,13 @@ async function inspectLadderNonV2Evidence(
       jsonSourceIds.add(normalized)
       combinedSourceIds.add(normalized)
     }
-    if (
-      attempt.contentRevisionPinsJson !== undefined
-      && (jsonSourceIds.size !== pinSourceIds.size || [...jsonSourceIds].some(id => !pinSourceIds.has(id)))
-    ) {
+    if (attempt.contentRevisionPinsJson !== undefined && !sameSnapshotIdSet(jsonSourceIds, pinSourceIds)) {
       return unavailable
     }
-    if (
-      linkSnapshotIds.size > 0
-      && (jsonSourceIds.size !== linkSnapshotIds.size || [...jsonSourceIds].some(id => !linkSnapshotIds.has(id)))
-    ) {
+    if (!sameSnapshotIdSet(jsonSourceIds, linkSnapshotIds)) {
+      return unavailable
+    }
+    if (contentSourceIds !== null && !sameSnapshotIdSet(jsonSourceIds, contentSourceIds)) {
       return unavailable
     }
   }
@@ -438,19 +500,40 @@ async function inspectLadderNonV2Evidence(
   }
 }
 
-function parseLadderRubricSnapshotJson(raw: string): { version: string, passingScorePercent: number } | null {
+function parseLadderRubricSnapshotJson(raw: string):
+  | { version: typeof LEARN_V2_ASSESSMENT_V2_VERSION, passingScorePercent: number, contract: LearnV2AssessmentContractV2 }
+  | { version: 'learn-v2.assessment.v1', passingScorePercent: number, contract: null }
+  | null {
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
     const record = parsed as Record<string, unknown>
     if (record.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
       const validated = validateLearnV2AssessmentContractV2(record, 'readiness')
-      return { version: validated.version, passingScorePercent: validated.passingScorePercent }
+      return { version: validated.version, passingScorePercent: validated.passingScorePercent, contract: validated }
     }
     if (record.version === 'learn-v2.assessment.v1' && record.passingScorePercent === LEARN_V2_MASTERY_THRESHOLD) {
-      return { version: 'learn-v2.assessment.v1', passingScorePercent: LEARN_V2_MASTERY_THRESHOLD }
+      return { version: 'learn-v2.assessment.v1', passingScorePercent: LEARN_V2_MASTERY_THRESHOLD, contract: null }
     }
     return null
+  }
+  catch {
+    return null
+  }
+}
+
+function parseLadderCriterionResultsJson(raw: string): Array<{ key: string, awarded: boolean }> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed) || parsed.length === 0) return null
+    const rows: Array<{ key: string, awarded: boolean }> = []
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+      const record = item as Record<string, unknown>
+      if (typeof record.key !== 'string' || typeof record.awarded !== 'boolean') return null
+      rows.push({ key: record.key, awarded: record.awarded })
+    }
+    return rows
   }
   catch {
     return null
@@ -698,9 +781,11 @@ export async function readPhaseEMasteryLadderAncestorProof(
         }
       }
 
-      // Every basis entry must have a pinned rubric and meet its passing threshold.
+      // Every basis entry must have a pinned rubric and meet its passing threshold
+      // (including exact essential-criterion reevaluation for pinned v2 rubrics).
       let entryPassingScorePercent: number = LEARN_V2_MASTERY_THRESHOLD
       let entryRubricPinned = false
+      let entryV2Contract: LearnV2AssessmentContractV2 | null = null
       if (attempt.rubricSnapshot !== undefined) {
         const parsedRubric = parseLadderRubricSnapshotJson(attempt.rubricSnapshot)
         if (
@@ -709,6 +794,7 @@ export async function readPhaseEMasteryLadderAncestorProof(
         ) {
           entryRubricPinned = true
           entryPassingScorePercent = parsedRubric.passingScorePercent
+          entryV2Contract = parsedRubric.contract
         }
       }
       else if (
@@ -720,14 +806,62 @@ export async function readPhaseEMasteryLadderAncestorProof(
       ) {
         entryRubricPinned = true
         entryPassingScorePercent = LEARN_V2_MASTERY_THRESHOLD
+        if (rawResponse.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION) {
+          const objContract = objective?.assessmentContract
+          if (objContract && typeof objContract !== 'string' && objContract.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
+            try {
+              const validated = validateLearnV2AssessmentContractV2(objContract, 'readiness')
+              if (await privacyDigest(validated) === rawResponse.assessmentContractDigest) {
+                entryV2Contract = validated
+                entryPassingScorePercent = validated.passingScorePercent
+              }
+            }
+            catch {
+              return null
+            }
+          }
+        }
       }
       if (
         !entryRubricPinned
         || typeof attempt.serverScorePercent !== 'number'
         || !Number.isFinite(attempt.serverScorePercent)
         || attempt.serverScorePercent < entryPassingScorePercent
+        || attempt.allEssentialCriteriaMet === false
       ) {
         return null
+      }
+      const isDeterministicBinding = 'scoringBinding' in rawResponse && rawResponse.scoringBinding.kind === 'deterministic'
+      const expectsV2EssentialCheck = !isDeterministicBinding && (
+        entryV2Contract !== null
+        || attempt.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        || rawResponse.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        || ('assessmentPins' in rawResponse && rawResponse.assessmentPins.kind === 'session_application'
+          && rawResponse.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
+        || (attempt.assessmentPins?.kind === 'session_application'
+          && attempt.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
+      )
+      if (expectsV2EssentialCheck) {
+        if (!entryV2Contract || typeof attempt.criterionResultsJson !== 'string') return null
+        const parsedCriterionResults = parseLadderCriterionResultsJson(attempt.criterionResultsJson)
+        if (!parsedCriterionResults) return null
+        try {
+          const specs = toEssentialCriteriaSpecs(entryV2Contract)
+          if (!specs.some(spec => spec.essential === true)) return null
+          const essentialEval = evaluateEssentialMasteryPass(specs, parsedCriterionResults, entryPassingScorePercent)
+          if (
+            !essentialEval.passed
+            || !essentialEval.allEssentialCriteriaMet
+            || essentialEval.scorePercent !== attempt.serverScorePercent
+            || (attempt.allEssentialCriteriaMet !== undefined
+              && attempt.allEssentialCriteriaMet !== essentialEval.allEssentialCriteriaMet)
+          ) {
+            return null
+          }
+        }
+        catch {
+          return null
+        }
       }
 
       // Historical ladder entries stored a rubric on the attempt and used v1 lesson content.
@@ -920,44 +1054,14 @@ async function verifiedV2ApplicationPass(
   try {
     const rubric = validateLearnV2AssessmentContractV2(JSON.parse(content.assessmentRubricSnapshot), 'readiness')
     if (canonicalPrivacyJson(rubric) !== canonicalPrivacyJson(contract)) return false
-    const { authoritativeAttemptId: _attempt, committedAt: _committed, ...receipt } = receiptFields(execution)
-    if (!receipt.verdict || !attempt.criterionResultsJson || receipt.observedIdentity.status !== 'verified'
-      || attempt.requestedScorerModel !== binding.requestedModel || attempt.returnedScorerModel !== receipt.observedIdentity.returnedScorerModel
-      || receipt.verdict.verdictDigest !== await privacyDigest({
-        criterionResults: receipt.verdict.criterionResults, misconceptionTags: receipt.verdict.misconceptionTags,
-      })
-      || canonicalPrivacyJson(JSON.parse(attempt.criterionResultsJson)) !== canonicalPrivacyJson(receipt.verdict.criterionResults)
+    if (!execution.verdict || !attempt.criterionResultsJson
+      || (binding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION && execution.allEssentialCriteriaMet !== true)
+      || canonicalPrivacyJson(JSON.parse(attempt.criterionResultsJson)) !== canonicalPrivacyJson(execution.verdict.criterionResults)
       || !evaluateLearnV2AssessmentV2Pass({
-        contract: rubric, scorePercent: receipt.verdict.scorePercent, criterionResults: receipt.verdict.criterionResults,
+        contract: rubric, scorePercent: execution.verdict.scorePercent, criterionResults: execution.verdict.criterionResults,
       }).passed) return false
 
-    if (binding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
-      if (job.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH || job.scorerVersion !== binding.scorerVersion
-        || !job.providerModel || !job.providerGuardModel || execution.scorerEpoch !== job.scorerEpoch
-        || execution.scorerPrimaryModel !== job.providerModel || execution.scorerGuardModel !== job.providerGuardModel
-        || attempt.scorerEpoch !== job.scorerEpoch || attempt.scorerModel !== job.providerModel
-        || attempt.scorerGuardModel !== job.providerGuardModel || execution.allEssentialCriteriaMet !== true
-        || !execution.guardResponseId?.trim() || attempt.guardResponseId !== execution.guardResponseId
-        || job.guardResponseId !== execution.guardResponseId || job.providerResponseId !== receipt.observedIdentity.generationId
-        || execution.guardResponseId === receipt.observedIdentity.generationId
-        || attempt.scorerTieBreakerModel !== execution.scorerTieBreakerModel
-        || attempt.tieBreakerResponseId !== execution.tieBreakerResponseId || job.tieBreakerResponseId !== execution.tieBreakerResponseId) return false
-      if ((execution.scorerTieBreakerModel !== undefined || execution.tieBreakerResponseId !== undefined)
-        && (!execution.tieBreakerResponseId?.trim() || !execution.scorerTieBreakerModel
-          || execution.scorerTieBreakerModel !== job.providerTieBreakerModel
-          || execution.tieBreakerResponseId === execution.guardResponseId
-          || execution.tieBreakerResponseId === receipt.observedIdentity.generationId)) return false
-      const sealed = await sealOpenWeightR5ScorerConfigurationForPair({
-        epoch: job.scorerEpoch, scorerVersion: binding.scorerVersion, primaryModel: job.providerModel,
-        guardModel: job.providerGuardModel, tieBreakerModel: job.providerTieBreakerModel ?? null,
-      })
-      return !!sealed && canonicalPrivacyJson(sealed.binding) === canonicalPrivacyJson(binding)
-        && canonicalPrivacyJson(sealed.frozenConfiguration) === canonicalPrivacyJson(receipt.frozenConfiguration)
-        && isLearnScoringReceiptCommittable(receipt, sealed.identityPolicy)
-    }
-    const { registry } = await getLearnMeasurementScorer(binding)
-    await registry.verifySaved({ binding, frozenConfiguration: receipt.frozenConfiguration })
-    return isLearnScoringReceiptCommittable(receipt, registry.identityPolicy)
+    return await verifyCommittedLearnScoringReceipt({ attempt, execution, job, binding })
   }
   catch (error) {
     if (error instanceof SyntaxError || error instanceof z.ZodError
