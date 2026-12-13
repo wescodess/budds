@@ -4,12 +4,12 @@ import {
   hasAnyRetainedPublicSourceAuthority,
   hasPublicEvidence,
   hasStoredPublicSourceProvenance,
-  invalidateOwnerEvidenceForSweeps,
   isPublicEvidenceWithdrawn,
   latestObservation,
   type RightsSweep,
   withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
+import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { getLiveFolder } from './lib/folderAncestry'
@@ -896,10 +896,9 @@ export const commitFetchResult = internalMutation({
             rightsPolicyVersion: args.result.rightsPolicyVersion,
             now,
           })
-          if (retainedCorrections.updatedPrimary) {
-            primaryRightsKey = retainedCorrections.updatedPrimary.key
-            primaryRightsRevision = retainedCorrections.updatedPrimary.revision
-          }
+          publicAccess = retainedCorrections.publicAccess
+          primaryRightsKey = retainedCorrections.primaryRightsKey
+          primaryRightsRevision = retainedCorrections.primaryRightsRevision
           if (retainedCorrections.corrections.length) {
             await applySweeps(retainedCorrections.corrections)
           }

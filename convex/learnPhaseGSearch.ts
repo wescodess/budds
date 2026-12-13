@@ -20,9 +20,10 @@ import {
 } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import {
-  cacheRevision, canDeliverSource, invalidateOwnerEvidenceForSweeps, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
-  readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, readRepresentationAuthority, type RightsSweep, sourceContentKey, sourceRightsKey, sourceRightsMetadataKey, type StoredRightsGrant, writeAuthority, writePathBarrierAuthority,
+  cacheRevision, canDeliverSource, hasLegacyContentAuthority, invalidateRetainedPublicSourceAuthorityCache, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
+  markRetainedPublicSourceAuthorityPresent, readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, readRepresentationAuthority, type RightsSweep, sourceContentKey, sourceRightsKey, sourceRightsMetadataKey, type StoredRightsGrant, writeAuthority, writePathBarrierAuthority,
 } from './lib/learnPhaseGSourceAuthority'
+import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
@@ -2065,7 +2066,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
         const reprEntry = await readRepresentationAuthority(ctx, reprUrl, isBarePath ? (pathEntry?.cache ?? null) : null)
         const entry = reprEntry?.root
           ? reprEntry
-          : (isBarePath && pathEntry && (pathEntry.root || pathEntry.cache) ? pathEntry : null)
+          : (isBarePath && hasLegacyContentAuthority(pathEntry) ? pathEntry : null)
         if (!entry || seenKeys.has(entry.key)) continue
         seenKeys.add(entry.key)
         if ((!entry.root && !entry.cache) || entry.denied) continue
@@ -2118,8 +2119,9 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       }
       const reprEntry = await readRepresentationAuthority(ctx, reprUrl, isBarePath ? pathEntry.cache : null)
       if (!reprEntry) return { kind: 'withdrawn' as const }
-      const legacyBareContentKey = !reprEntry.root && isBarePath ? pathEntry.contentKey : undefined
-      const legacyBareMetaHash = !reprEntry.root && isBarePath ? pathEntry.rightsMetadataHash : undefined
+      const hasLegacyBare = !reprEntry.root && isBarePath && hasLegacyContentAuthority(pathEntry)
+      const legacyBareContentKey = hasLegacyBare ? pathEntry.contentKey : undefined
+      const legacyBareMetaHash = hasLegacyBare ? pathEntry.rightsMetadataHash : undefined
       const effectiveReprEntry = legacyBareContentKey || legacyBareMetaHash
         ? {
             ...reprEntry,
@@ -2231,6 +2233,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
 
     if (existing) await ctx.db.replace(existing._id, doc)
     const sourceId = existing?._id ?? await ctx.db.insert('phaseGSharedPublicSources', doc)
+    markRetainedPublicSourceAuthorityPresent(ctx)
     return { kind, sourceId, rightsRevision, grants }
   },
 })
@@ -5463,7 +5466,10 @@ async function runExpireUndispatchedReservations(
         verifiedAt: source.verifiedAt, expiresAt: MAX_VALID_UTC_TIMESTAMP_MS,
       })
     }
-    else await ctx.db.delete(source._id)
+    else {
+      await ctx.db.delete(source._id)
+      invalidateRetainedPublicSourceAuthorityCache(ctx)
+    }
     purgedSharedSources++
   }
 

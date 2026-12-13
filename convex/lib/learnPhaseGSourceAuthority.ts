@@ -1,23 +1,23 @@
-import { makeFunctionReference } from 'convex/server'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { deriveCanonicalRepresentationUrl, deriveCanonicalRightsUrl, type SourceGrant } from '../../shared/learn-phase-g-discovery'
 import {
   HAS_PHASE_G_CAPABILITIES,
   LEARN_PHASE_G_CAPABILITIES,
-  LEARN_PHASE_G_CLEANUP_BATCH_SIZE,
   LEARN_PHASE_G_STORAGE_VERSION,
 } from '../../shared/learn-phase-g-capabilities'
 import { privacyDigest } from './learnPrivacyDigest'
-import { sanitizePublicSourceLocator } from './learnV2SourceSanitization'
 
 type ReadCtx = Pick<QueryCtx, 'db'>
 type Shared = Doc<'phaseGSharedPublicSources'>
 
 const DEFAULT_RIGHTS_POLICY_VERSION = 'learn-v2.rights.v2'
 const MAX_STORED_GRANTS = 12
-const purgeContentCopiesRef = makeFunctionReference<'mutation'>('learnV2Retention:purgeContentCopies')
-const purgeSourceEvidenceRef = makeFunctionReference<'mutation'>('learnV2Retention:purgeSourceEvidence')
+
+// Per-transaction presence cache keyed on ctx.db. Stores the in-flight Promise
+// synchronously so concurrent Promise.all callers (e.g. listSources over 8 URLs)
+// share a single O(1) .take(1) compact range probe per transaction.
+const retainedAuthorityCache = new WeakMap<object, Promise<boolean>>()
 
 export type StoredRightsGrant = {
   key: string
@@ -57,13 +57,31 @@ export async function sourceRepresentationRightsKey(url: string | undefined) {
   return `repr:${await privacyDigest(['phase-g.repr.v1', repr])}`
 }
 
-// Single O(1) presence probe: on a fresh capability-off deployment with zero
-// retained shared authority rows, this costs 1 compact range query, 0 docs read,
-// 0 bytes read, and 0 writes — allowing rollback paths to enforce live authority
-// whenever ANY retained authority exists without per-source off-mode read bloat.
+export function markRetainedPublicSourceAuthorityPresent(ctx: ReadCtx) {
+  retainedAuthorityCache.set(ctx.db, Promise.resolve(true))
+}
+
+export function invalidateRetainedPublicSourceAuthorityCache(ctx: ReadCtx) {
+  retainedAuthorityCache.delete(ctx.db)
+}
+
+// Single O(1) presence probe memoized per transaction (ctx.db): on a fresh
+// capability-off deployment with zero retained shared authority rows, this costs
+// at most 1 compact range query per transaction, 0 docs read, 0 bytes read, and
+// 0 writes — allowing rollback paths to enforce live authority whenever ANY
+// retained authority exists without per-source off-mode read bloat.
 export async function hasAnyRetainedPublicSourceAuthority(ctx: ReadCtx): Promise<boolean> {
-  const rows = await ctx.db.query('phaseGSharedPublicSources').take(1)
-  return rows.length > 0
+  const cached = retainedAuthorityCache.get(ctx.db)
+  if (cached) return await cached
+  const pending = ctx.db.query('phaseGSharedPublicSources').take(1).then(
+    rows => rows.length > 0,
+    (error) => {
+      if (retainedAuthorityCache.get(ctx.db) === pending) retainedAuthorityCache.delete(ctx.db)
+      throw error
+    },
+  )
+  retainedAuthorityCache.set(ctx.db, pending)
+  return await pending
 }
 
 export function sourceContentKey(hash: string) {
@@ -88,6 +106,10 @@ function sharedRow(ctx: ReadCtx, key: string) {
   return ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', key)).unique()
 }
 
+function hasStoredContentHash(row: Shared | null | undefined): boolean {
+  return Boolean(row && row.contentHash.trim().length > 0)
+}
+
 // A dispatch cannot know its redirect targets yet. Snapshot a monotonic
 // observation sequence, then compare only the URLs actually visited.
 export async function latestObservation(ctx: ReadCtx) {
@@ -100,14 +122,18 @@ export async function readAuthority(ctx: ReadCtx, url: string | undefined) {
   if (!canonical || !key) return null
   const [root, cache] = await Promise.all([sharedRow(ctx, key), sharedRow(ctx, canonical)])
   const record = root ?? cache // pre-index records carry their own withdrawal barrier
-  const rightsMetadataHash = root?.rightsMetadataHash
-    ?? (cache && cache.rightsStatus === 'permitted'
+  const rootHasContent = hasStoredContentHash(root)
+  const cacheHasContent = hasStoredContentHash(cache)
+  // Empty pathOnly barriers (contentHash === '') never carry representation content
+  // or licence metadata and MUST NOT fabricate a rightsMetadataHash.
+  const rightsMetadataHash = (rootHasContent ? root?.rightsMetadataHash : undefined)
+    ?? (cacheHasContent && cache?.rightsStatus === 'permitted'
       ? await sourceRightsMetadataKey({
           rightsProvenance: cache.rightsProvenance,
           license: cache.license,
           licenseUrl: cache.licenseUrl,
         })
-      : root && root.rightsStatus === 'permitted'
+      : rootHasContent && root?.rightsStatus === 'permitted'
         && (root.rightsProvenance === 'link_license' || root.rightsProvenance === 'html_license')
         ? await sourceRightsMetadataKey({
             rightsProvenance: root.rightsProvenance,
@@ -119,12 +145,19 @@ export async function readAuthority(ctx: ReadCtx, url: string | undefined) {
     key, root, cache,
     revision: record?.rightsRevision ?? 0,
     denied: record?.rightsStatus === 'prohibited' || cache?.rightsStatus === 'prohibited',
-    contentKey: root?.contentHash || (cache?.contentHash ? await sourceContentKey(cache.contentHash) : undefined),
+    contentKey: rootHasContent ? root!.contentHash : (cacheHasContent ? await sourceContentKey(cache!.contentHash) : undefined),
     rightsMetadataHash,
   }
 }
 
 type Authority = NonNullable<Awaited<ReturnType<typeof readAuthority>>>
+
+// True ONLY when a bare-path authority row carries positive evidence of legacy
+// representation content (non-empty contentHash) rather than being an empty
+// pathOnly barrier created for query-bearing siblings.
+export function hasLegacyContentAuthority(entry: Authority | null | undefined): entry is Authority {
+  return Boolean(entry && (hasStoredContentHash(entry.root) || hasStoredContentHash(entry.cache)))
+}
 
 export async function readRepresentationAuthority(
   ctx: ReadCtx,
@@ -142,14 +175,16 @@ export async function readRepresentationAuthority(
       ? (bareCache !== undefined ? Promise.resolve(bareCache) : sharedRow(ctx, path))
       : Promise.resolve(null),
   ])
-  const rightsMetadataHash = root?.rightsMetadataHash
-    ?? (cache && cache.rightsStatus === 'permitted'
+  const rootHasContent = hasStoredContentHash(root)
+  const cacheHasContent = hasStoredContentHash(cache)
+  const rightsMetadataHash = (rootHasContent ? root?.rightsMetadataHash : undefined)
+    ?? (cacheHasContent && cache?.rightsStatus === 'permitted'
       ? await sourceRightsMetadataKey({
           rightsProvenance: cache.rightsProvenance,
           license: cache.license,
           licenseUrl: cache.licenseUrl,
         })
-      : root && root.rightsStatus === 'permitted'
+      : rootHasContent && root?.rightsStatus === 'permitted'
         && (root.rightsProvenance === 'link_license' || root.rightsProvenance === 'html_license')
         ? await sourceRightsMetadataKey({
             rightsProvenance: root.rightsProvenance,
@@ -163,7 +198,7 @@ export async function readRepresentationAuthority(
     cache,
     revision: root?.rightsRevision ?? 0,
     denied: root?.rightsStatus === 'prohibited' || cache?.rightsStatus === 'prohibited',
-    contentKey: root?.contentHash || (cache?.contentHash ? await sourceContentKey(cache.contentHash) : undefined),
+    contentKey: rootHasContent ? root!.contentHash : (cacheHasContent ? await sourceContentKey(cache!.contentHash) : undefined),
     rightsMetadataHash,
   }
 }
@@ -189,6 +224,7 @@ export async function writePathBarrierAuthority(
   if (entry.cache && entry.denied) await ctx.db.delete(entry.cache._id)
   if (entry.root) await ctx.db.replace(entry.root._id, row)
   const id = entry.root?._id ?? await ctx.db.insert('phaseGSharedPublicSources', row)
+  markRetainedPublicSourceAuthorityPresent(ctx)
   return { id, key: entry.key, revision: entry.revision, pathOnly: true as const }
 }
 
@@ -223,6 +259,7 @@ export async function writeAuthority(
   if (cacheEvicted && entry.cache) await ctx.db.delete(entry.cache._id)
   if (entry.root) await ctx.db.replace(entry.root._id, row)
   const id = entry.root?._id ?? await ctx.db.insert('phaseGSharedPublicSources', row)
+  markRetainedPublicSourceAuthorityPresent(ctx)
   return { id, key: entry.key, revision, cacheEvicted }
 }
 
@@ -376,6 +413,9 @@ export async function readLiveFolderlessSourceGrants(
 }
 
 export async function readLiveSharedCacheGrants(ctx: ReadCtx, row: Shared): Promise<SourceGrant[] | null> {
+  if (!HAS_PHASE_G_CAPABILITIES && !(await hasAnyRetainedPublicSourceAuthority(ctx))) {
+    return null
+  }
   const primary = await readAuthority(ctx, row.canonicalUrl)
   const contentKey = await sourceContentKey(row.contentHash)
   if (!primary || primary.denied) return null
@@ -485,10 +525,12 @@ export async function commitVerifiedPublicAccess(
     const pathEntry = pathPlan.entry
     const reprEntry = await readRepresentationAuthority(ctx, reprUrl, isBarePath ? pathEntry.cache : null)
     if (!reprEntry || reprEntry.denied) throw new Error('Source evidence unavailable')
-    // Backward compatibility: if a legacy bare-path root still holds contentHash/rightsMetadataHash
-    // without a repr: row yet, honour its content/metadata baseline so corrections advance cleanly.
-    const legacyBareContentKey = !reprEntry.root && isBarePath ? pathEntry.contentKey : undefined
-    const legacyBareMetaHash = !reprEntry.root && isBarePath ? pathEntry.rightsMetadataHash : undefined
+    // Backward compatibility: ONLY if a legacy bare-path root carries positive
+    // content evidence (non-empty contentHash) without a repr: row yet, honour
+    // its content/metadata baseline so corrections advance cleanly.
+    const hasLegacyBare = !reprEntry.root && isBarePath && hasLegacyContentAuthority(pathEntry)
+    const legacyBareContentKey = hasLegacyBare ? pathEntry.contentKey : undefined
+    const legacyBareMetaHash = hasLegacyBare ? pathEntry.rightsMetadataHash : undefined
     const effectiveReprEntry: Authority = legacyBareContentKey || legacyBareMetaHash
       ? {
           ...reprEntry,
@@ -567,11 +609,14 @@ export async function commitVerifiedPublicAccess(
   }
 }
 
-// Post-rollback correction check for leases acquired AFTER capability rollback.
-// Never creates new shared rows or shared grants; only checks existing retained
-// authority rows for observed URLs, fails closed if any observed path/repr is
-// denied, and advances rightsRevision + returns sweeps when content or licence
-// metadata changed on an existing retained authority row.
+// Post-rollback correction & local dependency-pinning check for leases acquired
+// AFTER capability rollback. Never creates new shared rows or shared grants in
+// phaseGSharedPublicSources; checks existing retained authority rows for all
+// observed URLs, fails closed if any observed path/repr is denied, advances
+// rightsRevision + returns sweeps when content or licence metadata changed on
+// an existing retained content authority row, and ALWAYS returns owner-local
+// opaque dependency pins (publicAccess + verified current representation
+// revision) so intermediate hops and corrected revisions stay strictly bound.
 export async function applyRetainedPublicAccessCorrections(
   ctx: MutationCtx,
   args: {
@@ -587,16 +632,27 @@ export async function applyRetainedPublicAccessCorrections(
   },
 ): Promise<{
   corrections: RightsSweep[]
-  updatedPrimary?: { key: string, revision: number }
+  publicAccess?: {
+    submitted: StoredRightsGrant
+    fetched: StoredRightsGrant
+    hops: StoredRightsGrant[]
+  }
+  primaryRightsKey?: string
+  primaryRightsRevision?: number
 }> {
   const reprSubmitted = deriveCanonicalRepresentationUrl(args.submitted)
   const reprFetched = deriveCanonicalRepresentationUrl(args.fetched)
-  if (!reprSubmitted || !reprFetched) return { corrections: [] }
+  const canonicalSubmitted = deriveCanonicalRightsUrl(args.submitted)
+  const canonicalFetched = deriveCanonicalRightsUrl(args.fetched)
+  if (!reprSubmitted || !reprFetched || !canonicalSubmitted || !canonicalFetched) {
+    throw new Error('Source evidence unavailable')
+  }
   const reprUrlList = [...new Set([
     reprSubmitted,
     reprFetched,
     ...(args.observedUrls ?? []).map(deriveCanonicalRepresentationUrl).filter((url): url is string => url !== null),
-  ])].slice(0, 6)
+  ])]
+  if (reprUrlList.length > 6) throw new Error('Source evidence unavailable')
 
   const contentKey = await sourceContentKey(args.hash)
   const rightsMetadataHash = await sourceRightsMetadataKey({
@@ -606,55 +662,103 @@ export async function applyRetainedPublicAccessCorrections(
     rightsPolicyVersion: args.rightsPolicyVersion,
   })
 
-  const pathCache = new Map<string, Authority | null>()
-  const pendingWrites: Array<{ reprUrl: string, entry: Authority }> = []
+  const pathEntries = new Map<string, Authority>()
+  const reprEntries = new Map<string, Authority>()
+  const legacyBarePathUrls = new Set<string>()
+  const pendingWrites: Array<{ key: string, entry: Authority }> = []
   const seenWriteKeys = new Set<string>()
 
   for (const reprUrl of reprUrlList) {
     const pathUrl = deriveCanonicalRightsUrl(reprUrl)
-    if (!pathUrl) continue
-    let pathEntry = pathCache.get(pathUrl)
-    if (pathEntry === undefined) {
-      pathEntry = await readAuthority(ctx, pathUrl)
-      pathCache.set(pathUrl, pathEntry)
-      if (pathEntry?.denied) throw new Error('Source evidence unavailable')
+    if (!pathUrl) throw new Error('Source evidence unavailable')
+    let pathEntry = pathEntries.get(pathUrl)
+    if (!pathEntry) {
+      const entry = await readAuthority(ctx, pathUrl)
+      if (!entry || entry.denied) throw new Error('Source evidence unavailable')
+      pathEntry = entry
+      pathEntries.set(pathUrl, entry)
     }
     const isBarePath = reprUrl === pathUrl
-    const reprEntry = await readRepresentationAuthority(ctx, reprUrl, isBarePath ? (pathEntry?.cache ?? null) : null)
-    if (reprEntry?.denied) throw new Error('Source evidence unavailable')
-    if (reprEntry?.root) {
+    const reprEntry = await readRepresentationAuthority(ctx, reprUrl, isBarePath ? (pathEntry.cache ?? null) : null)
+    if (!reprEntry || reprEntry.denied) throw new Error('Source evidence unavailable')
+    reprEntries.set(reprUrl, reprEntry)
+
+    if (reprEntry.root) {
       const contentChanged = Boolean(reprEntry.contentKey && reprEntry.contentKey !== contentKey)
       const metadataChanged = Boolean(reprEntry.rightsMetadataHash && reprEntry.rightsMetadataHash !== rightsMetadataHash)
       if ((contentChanged || metadataChanged) && !seenWriteKeys.has(reprEntry.key)) {
         seenWriteKeys.add(reprEntry.key)
-        pendingWrites.push({ reprUrl, entry: reprEntry })
+        pendingWrites.push({ key: reprEntry.key, entry: reprEntry })
       }
     }
-    else if (isBarePath && pathEntry && (pathEntry.root || pathEntry.cache)) {
-      // Backward compatibility for legacy bare-path authority rows created before repr: split.
+    else if (isBarePath && hasLegacyContentAuthority(pathEntry)) {
+      // Backward compatibility ONLY for legacy bare-path content authority rows
+      // created before repr: split. Empty pathOnly barriers (contentHash === '')
+      // are never mistaken for bare-path content authority.
+      legacyBarePathUrls.add(pathUrl)
       const contentChanged = Boolean(pathEntry.contentKey && pathEntry.contentKey !== contentKey)
       const metadataChanged = Boolean(pathEntry.rightsMetadataHash && pathEntry.rightsMetadataHash !== rightsMetadataHash)
       if ((contentChanged || metadataChanged) && !seenWriteKeys.has(pathEntry.key)) {
         seenWriteKeys.add(pathEntry.key)
-        pendingWrites.push({ reprUrl, entry: pathEntry })
+        pendingWrites.push({ key: pathEntry.key, entry: pathEntry })
       }
     }
   }
 
-  if (!pendingWrites.length) return { corrections: [] }
-  const observation = await latestObservation(ctx) + 1
   const corrections: RightsSweep[] = []
-  let updatedPrimary: { key: string, revision: number } | undefined
-  for (const { reprUrl, entry } of pendingWrites) {
-    const grant = await writeAuthority(ctx, entry, observation, args.rightsProvenance, args.now, contentKey, rightsMetadataHash)
-    if (grant.revision > entry.revision) {
-      corrections.push({ id: grant.id, revision: grant.revision })
-    }
-    if (reprUrl === reprFetched) {
-      updatedPrimary = { key: grant.key, revision: grant.revision }
+  const updatedRevisions = new Map<string, number>()
+  if (pendingWrites.length) {
+    const observation = await latestObservation(ctx) + 1
+    for (const { key, entry } of pendingWrites) {
+      const grant = await writeAuthority(ctx, entry, observation, args.rightsProvenance, args.now, contentKey, rightsMetadataHash)
+      updatedRevisions.set(key, grant.revision)
+      if (grant.revision > entry.revision) {
+        corrections.push({ id: grant.id, revision: grant.revision })
+      }
     }
   }
-  return { corrections, updatedPrimary }
+
+  // Construct owner-local opaque dependency pins without minting new shared rows.
+  const pathGrants = new Map<string, StoredRightsGrant>()
+  for (const [pathUrl, entry] of pathEntries) {
+    const revision = updatedRevisions.get(entry.key) ?? entry.revision
+    const isLegacyContent = legacyBarePathUrls.has(pathUrl)
+    pathGrants.set(
+      pathUrl,
+      isLegacyContent
+        ? { key: entry.key, revision }
+        : { key: entry.key, revision, pathOnly: true },
+    )
+  }
+
+  const reprGrants = new Map<string, StoredRightsGrant>()
+  for (const [reprUrl, entry] of reprEntries) {
+    const pathUrl = deriveCanonicalRightsUrl(reprUrl)!
+    if (entry.root || (reprUrl === reprFetched && !legacyBarePathUrls.has(pathUrl))) {
+      const revision = updatedRevisions.get(entry.key) ?? entry.revision
+      reprGrants.set(reprUrl, { key: entry.key, revision })
+    }
+  }
+
+  const hopsMap = new Map<string, StoredRightsGrant>()
+  for (const grant of pathGrants.values()) hopsMap.set(grant.key, grant)
+  for (const grant of reprGrants.values()) hopsMap.set(grant.key, grant)
+  const hops = [...hopsMap.values()]
+  const submittedGrant = pathGrants.get(canonicalSubmitted)!
+  const fetchedPathGrant = pathGrants.get(canonicalFetched)!
+  const fetchedReprGrant = reprGrants.get(reprFetched)
+  const primaryGrant = fetchedReprGrant ?? fetchedPathGrant
+
+  return {
+    corrections,
+    publicAccess: {
+      submitted: submittedGrant,
+      fetched: fetchedPathGrant,
+      hops,
+    },
+    primaryRightsKey: primaryGrant.key,
+    primaryRightsRevision: primaryGrant.revision,
+  }
 }
 
 export async function withdrawObservedPublicAccess(
@@ -717,6 +821,14 @@ export function hasPublicEvidence(snapshot: Snapshot, identity?: Identity | null
 }
 
 export async function isPublicEvidenceWithdrawn(ctx: ReadCtx, snapshot: Snapshot, identity?: Identity | null) {
+  if (!HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(snapshot)) {
+    if (!hasPublicEvidence(snapshot, identity) && !isIdentityOnlyLegacyPublicSnapshot(snapshot)) {
+      return false
+    }
+    if (!(await hasAnyRetainedPublicSourceAuthority(ctx))) {
+      return snapshot.rightsStatus === 'prohibited' || snapshot.evidencePurgedAt !== undefined
+    }
+  }
   // Older digest-bearing snapshots can carry the URL on the identity alone.
   if (identity === undefined && isIdentityOnlyLegacyPublicSnapshot(snapshot)) {
     identity = await ctx.db.get(snapshot.sourceIdentityId)
@@ -727,6 +839,10 @@ export async function isPublicEvidenceWithdrawn(ctx: ReadCtx, snapshot: Snapshot
 
 export async function isPhaseGSnapshotWithdrawn(ctx: ReadCtx, snapshot: Snapshot,
   identity?: Identity | null, allowLegacyEvidence = false): Promise<boolean> {
+  if (!HAS_PHASE_G_CAPABILITIES && allowLegacyEvidence && !hasStoredPublicSourceProvenance(snapshot)
+    && !(await hasAnyRetainedPublicSourceAuthority(ctx))) {
+    return snapshot.rightsStatus === 'prohibited' || snapshot.evidencePurgedAt !== undefined
+  }
   const source = identity === undefined ? await ctx.db.get(snapshot.sourceIdentityId) : identity
   if (!source || source._id !== snapshot.sourceIdentityId || source.userId !== snapshot.userId
     || source.learningVoidId !== snapshot.learningVoidId || source.tombstonedAt !== undefined) return true
@@ -787,9 +903,18 @@ export async function isPhaseGSnapshotWithdrawn(ctx: ReadCtx, snapshot: Snapshot
   return false
 }
 
-export async function publicEvidenceAvailable(ctx: ReadCtx, userId: string,
-  ids: readonly Id<'learnSourceSnapshots'>[], learningVoidId?: Id<'learningVoids'>) {
+export async function publicEvidenceAvailable(
+  ctx: ReadCtx,
+  userId: string,
+  ids: readonly Id<'learnSourceSnapshots'>[],
+  learningVoidId?: Id<'learningVoids'>,
+  options: { enforceLocalState?: boolean } = {},
+) {
   if (ids.length > 64) return false
+  if (ids.length === 0) return true
+  if (!HAS_PHASE_G_CAPABILITIES && !options.enforceLocalState && !(await hasAnyRetainedPublicSourceAuthority(ctx))) {
+    return true
+  }
   for (const id of new Set(ids)) {
     const snapshot = await ctx.db.get(id)
     if (!snapshot || snapshot.userId !== userId || (learningVoidId && snapshot.learningVoidId !== learningVoidId)
@@ -798,22 +923,12 @@ export async function publicEvidenceAvailable(ctx: ReadCtx, userId: string,
   return true
 }
 
-// Retain all web inputs, including inputs which the model didn't cite. V1
-// and V2 publications before this field both wrote candidateDigest and a
-// succeeded job in the same transaction. Reuse its exact dispatch set.
-export async function sessionPublicEvidenceIds(
+async function deriveCompleteSessionSourceIds(
   ctx: ReadCtx,
   content: Doc<'sessionContent'>,
   blueprint: Doc<'learnBlueprintRevisions'>,
-  allowLegacyLookup = false,
-  requireManifest = false,
+  requireManifest: boolean,
 ): Promise<Id<'learnSourceSnapshots'>[] | null> {
-  if (content.publicEvidenceIds !== undefined) {
-    return content.publicEvidenceIds
-  }
-  if (!HAS_PHASE_G_CAPABILITIES && !allowLegacyLookup && !requireManifest) return []
-  if (!requireManifest && (blueprint.sourcePolicy === 'folder_only' || content.assessmentPurpose)) return []
-  if (!requireManifest && !allowLegacyLookup && !content.candidateDigest && !blueprint.generationSupportingSourceSnapshotIds && !blueprint.sourcePolicy) return []
   const jobs = await ctx.db.query('learnJobs').withIndex('by_userId_and_studySessionId_and_type_and_status', q =>
     q.eq('userId', content.userId).eq('studySessionId', content.studySessionId)
       .eq('type', 'session_content_generation').eq('status', 'succeeded')).take(2)
@@ -852,6 +967,39 @@ export async function sessionPublicEvidenceIds(
   return []
 }
 
+// Retain all web inputs, including inputs which the model didn't cite. V1
+// and V2 publications before this field both wrote candidateDigest and a
+// succeeded job in the same transaction. Reuse its exact dispatch set and
+// reconcile any partial stored publicEvidenceIds against the complete set.
+export async function sessionPublicEvidenceIds(
+  ctx: ReadCtx,
+  content: Doc<'sessionContent'>,
+  blueprint: Doc<'learnBlueprintRevisions'>,
+  allowLegacyLookup = false,
+  requireManifest = false,
+): Promise<Id<'learnSourceSnapshots'>[] | null> {
+  const enforceReconciliation = HAS_PHASE_G_CAPABILITIES || await hasAnyRetainedPublicSourceAuthority(ctx)
+  if (content.publicEvidenceIds !== undefined) {
+    if (!enforceReconciliation) {
+      return content.publicEvidenceIds
+    }
+    const reconciled = await deriveCompleteSessionSourceIds(
+      ctx,
+      content,
+      blueprint,
+      requireManifest || Boolean(content.candidateDigest || blueprint.sourcePolicy),
+    )
+    if (reconciled === null) return null
+    const combined = [...new Set([...content.publicEvidenceIds, ...reconciled])]
+    if (combined.length > 64) return null
+    return combined
+  }
+  if (!HAS_PHASE_G_CAPABILITIES && !allowLegacyLookup && !requireManifest) return []
+  if (!requireManifest && (blueprint.sourcePolicy === 'folder_only' || content.assessmentPurpose)) return []
+  if (!requireManifest && !allowLegacyLookup && !content.candidateDigest && !blueprint.generationSupportingSourceSnapshotIds && !blueprint.sourcePolicy) return []
+  return await deriveCompleteSessionSourceIds(ctx, content, blueprint, requireManifest)
+}
+
 export async function sessionPublicEvidenceAvailable(
   ctx: ReadCtx,
   content: Doc<'sessionContent'>,
@@ -862,12 +1010,25 @@ export async function sessionPublicEvidenceAvailable(
   if (content.publicEvidenceIds === undefined) {
     if (!requireManifest && (blueprint.sourcePolicy === 'folder_only' || content.assessmentPurpose)) return true
     if (!requireManifest && !allowLegacyLookup && !content.candidateDigest && !blueprint.generationSupportingSourceSnapshotIds && !blueprint.sourcePolicy) return true
-    if (!HAS_PHASE_G_CAPABILITIES && !allowLegacyLookup && !requireManifest && !await hasAnyRetainedPublicSourceAuthority(ctx)) {
+    if (!HAS_PHASE_G_CAPABILITIES && !requireManifest && !(await hasAnyRetainedPublicSourceAuthority(ctx))) {
       return true
     }
   }
-  const ids = await sessionPublicEvidenceIds(ctx, content, blueprint, allowLegacyLookup || !HAS_PHASE_G_CAPABILITIES, requireManifest)
-  return ids !== null && publicEvidenceAvailable(ctx, content.userId, ids, blueprint.learningVoidId)
+  const enforceReconciliation = HAS_PHASE_G_CAPABILITIES || await hasAnyRetainedPublicSourceAuthority(ctx)
+  const ids = await sessionPublicEvidenceIds(
+    ctx,
+    content,
+    blueprint,
+    allowLegacyLookup || enforceReconciliation,
+    requireManifest,
+  )
+  return ids !== null && await publicEvidenceAvailable(
+    ctx,
+    content.userId,
+    ids,
+    blueprint.learningVoidId,
+    { enforceLocalState: content.publicEvidenceIds !== undefined || requireManifest },
+  )
 }
 
 export function cacheRevision(row: Shared) {
@@ -927,483 +1088,4 @@ export async function canDeliverSource(ctx: ReadCtx, pin: {
       && await cacheRevision(cache) === pin.cachePin
   }
   return true
-}
-
-function grantsMatchPending(grants: readonly StoredRightsGrant[] | undefined, pending: ReadonlyMap<string, RightsSweep>) {
-  if (!grants?.length) return false
-  return grants.some((grant) => {
-    const sweep = pending.get(grant.key)
-    return !!sweep && grant.revision < sweep.revision
-  })
-}
-
-export async function invalidateOwnerEvidenceForSweeps(
-  ctx: MutationCtx,
-  pending: ReadonlyMap<string, RightsSweep>,
-  now: number,
-  options: {
-    tokenIdentifier?: string
-    folderlessVoidId?: Id<'phaseGFolderlessVoids'>
-    continuation?: RightsSweepContinuation
-    batchSize?: number
-  } = {},
-) {
-  let invalidatedOwnerSources = 0
-  let remaining = options.batchSize ?? LEARN_PHASE_G_CLEANUP_BATCH_SIZE
-  const affectedVoids = new Map<Id<'phaseGFolderlessVoids'>, string>()
-  let nextContinuation: RightsSweepContinuation | undefined
-
-  const invalidateFolderlessRow = async (source: Doc<'phaseGFolderlessSources'>) => {
-    await ctx.db.patch(source._id, {
-      rightsStatus: 'prohibited',
-      verifiedExcerpt: '',
-      tier: 'T1',
-      promotedAt: undefined,
-      hasEntailmentVerifiedT0Block: false,
-      verifiedTeachingBlockId: undefined,
-      verifiedBlockAt: undefined,
-      revision: source.revision + 1,
-      updatedAt: now,
-    })
-    affectedVoids.set(source.folderlessVoidId, source.userId)
-    invalidatedOwnerSources++
-  }
-
-  const invalidateSnapshotRow = async (snapshot: Snapshot) => {
-    const nextRecordRevision = (snapshot.recordRevision ?? 1) + 1
-    await ctx.db.patch(snapshot._id, {
-      status: ['user_accepted', 'rejected'].includes(snapshot.status) ? snapshot.status : 'unavailable',
-      effectiveStatus: 'unavailable',
-      rightsStatus: 'prohibited',
-      unavailableReason: snapshot.unavailableReason ?? 'policy_denied',
-      privateLocator: undefined,
-      publicLocator: sanitizePublicSourceLocator(snapshot.publicLocator),
-      ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
-      recordRevision: nextRecordRevision,
-      updatedAt: now,
-    })
-    const excerpts = await ctx.db.query('learnSourceExcerpts')
-      .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
-        q.eq('userId', snapshot.userId).eq('sourceSnapshotId', snapshot._id).eq('evidencePurgedAt', undefined))
-      .take(2)
-    const touchedContentIds = new Set<Id<'sessionContent'>>()
-    for (const excerpt of excerpts) {
-      await ctx.db.patch(excerpt._id, {
-        locator: sanitizePublicSourceLocator(excerpt.locator) ?? 'source-unavailable',
-        privateLocator: undefined,
-        excerpt: undefined,
-        rightsStatus: 'prohibited',
-      })
-      const availableSupports = await ctx.db.query('learnClaimSupports')
-        .withIndex('by_userId_and_sourceExcerptId_and_evidenceStatus', q =>
-          q.eq('userId', snapshot.userId).eq('sourceExcerptId', excerpt._id).eq('evidenceStatus', 'evidence_available'))
-        .take(8)
-      const legacySupports = availableSupports.length < 8
-        ? await ctx.db.query('learnClaimSupports')
-            .withIndex('by_userId_and_sourceExcerptId_and_evidenceStatus', q =>
-              q.eq('userId', snapshot.userId).eq('sourceExcerptId', excerpt._id).eq('evidenceStatus', undefined))
-            .take(8 - availableSupports.length)
-        : []
-      for (const support of [...availableSupports, ...legacySupports]) {
-        const claim = await ctx.db.get(support.sessionContentClaimId)
-        if (claim?.userId === snapshot.userId) {
-          touchedContentIds.add(claim.sessionContentId)
-          await ctx.db.patch(claim._id, { claim: '[purged]' })
-          await ctx.scheduler.runAfter(0, purgeContentCopiesRef, {
-            userId: snapshot.userId,
-            sessionContentId: claim.sessionContentId,
-            purgeClaims: true,
-          })
-        }
-        await ctx.db.patch(support._id, { evidenceStatus: 'evidence_unavailable' })
-      }
-    }
-    // Also discover dependent sessionContent where this snapshot was an uncited generation input.
-    const genJobs = await ctx.db.query('learnJobs')
-      .withIndex('by_userId_and_learningVoidId_and_type', q =>
-        q.eq('userId', snapshot.userId).eq('learningVoidId', snapshot.learningVoidId).eq('type', 'session_content_generation'))
-      .take(8)
-    for (const genJob of genJobs) {
-      if (!genJob.studySessionId || !genJob.dispatchSupportingSourceSnapshotIds?.includes(snapshot._id)) continue
-      const contents = await ctx.db.query('sessionContent')
-        .withIndex('by_userId_and_studySessionId_and_revision', q =>
-          q.eq('userId', snapshot.userId).eq('studySessionId', genJob.studySessionId!))
-        .take(4)
-      for (const content of contents) {
-        if (!touchedContentIds.has(content._id)) {
-          touchedContentIds.add(content._id)
-          await ctx.scheduler.runAfter(0, purgeContentCopiesRef, {
-            userId: snapshot.userId,
-            sessionContentId: content._id,
-            purgeClaims: true,
-          })
-        }
-      }
-    }
-    for (const sessionContentId of touchedContentIds) {
-      const content = await ctx.db.get(sessionContentId)
-      if (content && content.userId === snapshot.userId) {
-        if (!content.publicEvidenceIds?.some(id => id === snapshot._id)) {
-          await ctx.db.patch(content._id, {
-            publicEvidenceIds: [...(content.publicEvidenceIds ?? []), snapshot._id],
-          })
-        }
-        const scoringJobs = await ctx.db.query('learnJobs')
-          .withIndex('by_userId_and_studySessionId_and_type_and_status', q =>
-            q.eq('userId', snapshot.userId).eq('studySessionId', content.studySessionId)
-              .eq('type', 'mastery_scoring').eq('status', 'leased'))
-          .take(2)
-        for (const job of scoringJobs) {
-          if (job.hasPublicEvidence !== true) {
-            await ctx.db.patch(job._id, { hasPublicEvidence: true })
-          }
-        }
-      }
-    }
-    await ctx.scheduler.runAfter(0, purgeSourceEvidenceRef, {
-      userId: snapshot.userId,
-      sourceIdentityId: snapshot.sourceIdentityId,
-      sourceSnapshotId: snapshot._id,
-      reason: 'policy_denied',
-    })
-    invalidatedOwnerSources++
-  }
-
-  const folderlessMatchesPending = async (source: Doc<'phaseGFolderlessSources'>) => {
-    const url = source.canonicalUrl ?? source.publicLocator
-    const pathKey = source.rightsKey ?? await sourceRightsKey(url)
-    const reprKey = await sourceRepresentationRightsKey(url)
-    const rev = source.rightsRevision ?? 0
-    const pathSweep = pathKey ? pending.get(pathKey) : undefined
-    const reprSweep = reprKey ? pending.get(reprKey) : undefined
-    const hasStoredReprGrant = Boolean(reprKey && source.rightsGrants?.some(g => g.key === reprKey))
-    const matched = !pathKey
-      || (Boolean(pathSweep) && rev < pathSweep!.revision)
-      || (!hasStoredReprGrant && Boolean(reprSweep) && rev < reprSweep!.revision)
-      || grantsMatchPending(source.rightsGrants, pending)
-    return { matched, pathKey }
-  }
-
-  const visitFolderless = async (source: Doc<'phaseGFolderlessSources'>) => {
-    remaining--
-    if (source.rightsStatus === 'prohibited') return
-    const { matched, pathKey } = await folderlessMatchesPending(source)
-    if (matched) {
-      await invalidateFolderlessRow(source)
-    }
-    else if (!source.rightsKey || !source.hasRedirectHops) {
-      await ctx.db.patch(source._id, {
-        ...(source.rightsKey ? {} : { rightsKey: pathKey! }),
-        ...(source.hasRedirectHops ? {} : { hasRedirectHops: true as const }),
-      })
-    }
-  }
-
-  const legacySnapshotKeys = async (snapshot: Snapshot, identity: Identity) => {
-    const submitted = identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator
-    const fetched = snapshot.privateLocator ?? snapshot.publicLocator ?? submitted
-    const [submittedKey, fetchedKey, submittedReprKey, fetchedReprKey] = await Promise.all([
-      sourceRightsKey(submitted),
-      sourceRightsKey(fetched),
-      sourceRepresentationRightsKey(submitted),
-      sourceRepresentationRightsKey(fetched),
-    ])
-    return { submittedKey, fetchedKey, submittedReprKey, fetchedReprKey }
-  }
-
-  const visitSnapshot = async (snapshot: Snapshot, queriedKey?: string) => {
-    remaining--
-    if (snapshot.rightsStatus !== 'permitted') return
-    if (snapshot.evidencePurgedAt !== undefined) {
-      if (snapshot.publicRightsKey !== 'purged' || snapshot.hasRedirectHops !== undefined) {
-        await ctx.db.patch(snapshot._id, {
-          publicRightsKey: 'purged',
-          ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
-        })
-      }
-      return
-    }
-    if (snapshot.publicAccess) {
-      const hops = snapshot.publicAccess.hops ?? [snapshot.publicAccess.submitted, snapshot.publicAccess.fetched]
-      let matched = grantsMatchPending(hops, pending)
-      if (!matched && !hops.some(h => h.key.startsWith('repr:'))) {
-        const fetchedReprKey = await sourceRepresentationRightsKey(snapshot.privateLocator ?? snapshot.publicLocator)
-        const reprSweep = fetchedReprKey ? pending.get(fetchedReprKey) : undefined
-        if (reprSweep && (snapshot.publicRightsRevision ?? 0) < reprSweep.revision) matched = true
-      }
-      if (matched) {
-        await invalidateSnapshotRow(snapshot)
-      }
-      else {
-        const sweepFloor = queriedKey ? (pending.get(queriedKey)?.revision ?? 0) : 0
-        const nextKey = snapshot.publicRightsKey ?? snapshot.publicAccess.fetched.key
-        const nextRev = Math.max(snapshot.publicRightsRevision ?? snapshot.publicAccess.fetched.revision, snapshot.publicRightsKey === queriedKey ? sweepFloor : 0)
-        if (snapshot.publicRightsKey === undefined || (queriedKey !== undefined && snapshot.publicRightsKey === queriedKey && (snapshot.publicRightsRevision ?? 0) < sweepFloor)) {
-          await ctx.db.patch(snapshot._id, {
-            publicRightsKey: nextKey,
-            publicRightsRevision: nextRev,
-            ...(hops.length > 1 ? { hasRedirectHops: true as const } : {}),
-          })
-        }
-      }
-      return
-    }
-    const identity = await ctx.db.get(snapshot.sourceIdentityId)
-    if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) {
-      if (snapshot.publicRightsKey !== 'local') await ctx.db.patch(snapshot._id, { publicRightsKey: 'local' })
-      return
-    }
-    const { submittedKey, fetchedKey, submittedReprKey, fetchedReprKey } = await legacySnapshotKeys(snapshot, identity)
-    const keys = [...new Set([submittedKey, fetchedKey, submittedReprKey, fetchedReprKey].filter((k): k is string => Boolean(k)))]
-    const revision = snapshot.publicRightsRevision ?? 0
-    const matched = keys.some((k) => {
-      const sweep = pending.get(k)
-      return Boolean(sweep && revision < sweep.revision)
-    })
-    if (matched) {
-      await invalidateSnapshotRow(snapshot)
-      return
-    }
-    const sweepFloor = queriedKey ? (pending.get(queriedKey)?.revision ?? 0) : 0
-    const nextKey = fetchedReprKey ?? submittedReprKey ?? fetchedKey ?? submittedKey ?? 'local'
-    const nextRev = Math.max(revision, queriedKey !== undefined && nextKey === queriedKey ? sweepFloor : 0)
-    if (snapshot.publicRightsKey === undefined || (queriedKey !== undefined && snapshot.publicRightsKey === queriedKey && revision < sweepFloor)) {
-      await ctx.db.patch(snapshot._id, {
-        publicRightsKey: nextKey,
-        publicRightsRevision: nextRev,
-        ...(keys.length > 1 ? { hasRedirectHops: true as const } : {}),
-      })
-    }
-  }
-
-  if (pending.size > 0) {
-    if (!options.continuation) {
-      if (options.tokenIdentifier && options.folderlessVoidId && remaining > 0) {
-        const active = await ctx.db.query('phaseGFolderlessSources')
-          .withIndex('by_userId_and_folderlessVoidId', q =>
-            q.eq('userId', options.tokenIdentifier!).eq('folderlessVoidId', options.folderlessVoidId!))
-          .take(remaining)
-        for (const source of active) await visitFolderless(source)
-      }
-
-      // Migrate legacy live folderless rows out of the unkeyed range exactly once.
-      for (const key of [undefined, ...pending.keys()]) {
-        for (const status of ['permitted', 'unknown'] as const) {
-          if (!remaining) break
-          const rows = await ctx.db.query('phaseGFolderlessSources')
-            .withIndex('by_rightsKey_and_rightsStatus_and_rightsRevision', (q) => {
-              const live = q.eq('rightsKey', key).eq('rightsStatus', status)
-              return key ? live.lt('rightsRevision', pending.get(key)!.revision) : live
-            }).take(remaining)
-          for (const source of rows) await visitFolderless(source)
-        }
-      }
-
-      // Drain direct and legacy-unkeyed owner snapshots matching the swept rights keys.
-      for (const key of [undefined, ...pending.keys()]) {
-        if (!remaining) break
-        const rows = await ctx.db.query('learnSourceSnapshots')
-          .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', (q) => {
-            const live = q.eq('publicRightsKey', key).eq('rightsStatus', 'permitted')
-            return key ? live.lt('publicRightsRevision', pending.get(key)!.revision) : live
-          }).take(remaining)
-        for (const snapshot of rows) await visitSnapshot(snapshot, key)
-      }
-    }
-
-    // Drain multi-hop redirect records whose primary key may be a later hop (e.g. C when A or B is withdrawn).
-    // Only enter Phase 4 once Phases 1-3 finished with remaining budget; otherwise let the next batch finish Phases 1-3 first.
-    // At most one .paginate() call may execute per Convex mutation; small sets (<= remaining) drain synchronously via .take().
-    let usedPagination = false
-    const stages: Array<RightsSweepContinuation['stage']> = ['shared_hops', 'folderless_hops', 'snapshot_hops']
-    const startIdx = options.continuation ? stages.indexOf(options.continuation.stage) : 0
-    const enteredPhase4 = Boolean(options.continuation) || remaining > 0
-    for (let idx = Math.max(0, startIdx); enteredPhase4 && idx < stages.length; idx++) {
-      const stage = stages[idx]!
-      const cursor = options.continuation && idx === startIdx ? options.continuation.cursor : null
-      if (!remaining) {
-        nextContinuation = { stage, cursor }
-        break
-      }
-
-      if (stage === 'shared_hops') {
-        const query = () => ctx.db.query('phaseGSharedPublicSources')
-          .withIndex('by_hasRedirectHops_and_rightsStatus', q => q.eq('hasRedirectHops', true).eq('rightsStatus', 'permitted'))
-        let page: Doc<'phaseGSharedPublicSources'>[]
-        let done = true
-        let continueCursor: string | null = null
-        if (cursor === null) {
-          const probe = await query().take(remaining + 1)
-          if (probe.length <= remaining) {
-            page = probe
-          }
-          else if (!usedPagination) {
-            usedPagination = true
-            const paginated = await query().paginate({ cursor: null, numItems: remaining })
-            page = paginated.page
-            done = paginated.isDone
-            continueCursor = paginated.continueCursor
-          }
-          else {
-            nextContinuation = { stage, cursor: null }
-            break
-          }
-        }
-        else if (!usedPagination) {
-          usedPagination = true
-          const paginated = await query().paginate({ cursor, numItems: remaining })
-          page = paginated.page
-          done = paginated.isDone
-          continueCursor = paginated.continueCursor
-        }
-        else {
-          nextContinuation = { stage, cursor }
-          break
-        }
-        for (const row of page) {
-          remaining = Math.max(0, remaining - 1)
-          if (grantsMatchPending(row.rightsGrants, pending)) await ctx.db.delete(row._id)
-        }
-        if (!done) {
-          nextContinuation = { stage, cursor: continueCursor }
-          break
-        }
-      }
-      else if (stage === 'folderless_hops') {
-        const query = () => ctx.db.query('phaseGFolderlessSources')
-          .withIndex('by_hasRedirectHops_and_rightsStatus', q => q.eq('hasRedirectHops', true).eq('rightsStatus', 'permitted'))
-        let page: Doc<'phaseGFolderlessSources'>[]
-        let done = true
-        let continueCursor: string | null = null
-        if (cursor === null) {
-          const probe = await query().take(remaining + 1)
-          if (probe.length <= remaining) {
-            page = probe
-          }
-          else if (!usedPagination) {
-            usedPagination = true
-            const paginated = await query().paginate({ cursor: null, numItems: remaining })
-            page = paginated.page
-            done = paginated.isDone
-            continueCursor = paginated.continueCursor
-          }
-          else {
-            nextContinuation = { stage, cursor: null }
-            break
-          }
-        }
-        else if (!usedPagination) {
-          usedPagination = true
-          const paginated = await query().paginate({ cursor, numItems: remaining })
-          page = paginated.page
-          done = paginated.isDone
-          continueCursor = paginated.continueCursor
-        }
-        else {
-          nextContinuation = { stage, cursor }
-          break
-        }
-        for (const source of page) {
-          remaining = Math.max(0, remaining - 1)
-          if (source.rightsStatus !== 'prohibited' && (await folderlessMatchesPending(source)).matched) {
-            await invalidateFolderlessRow(source)
-          }
-        }
-        if (!done) {
-          nextContinuation = { stage, cursor: continueCursor }
-          break
-        }
-      }
-      else {
-        const query = () => ctx.db.query('learnSourceSnapshots')
-          .withIndex('by_hasRedirectHops_and_rightsStatus_and_evidencePurgedAt', q =>
-            q.eq('hasRedirectHops', true).eq('rightsStatus', 'permitted').eq('evidencePurgedAt', undefined))
-        let page: Snapshot[]
-        let done = true
-        let continueCursor: string | null = null
-        if (cursor === null) {
-          const probe = await query().take(remaining + 1)
-          if (probe.length <= remaining) {
-            page = probe
-          }
-          else if (!usedPagination) {
-            usedPagination = true
-            const paginated = await query().paginate({ cursor: null, numItems: remaining })
-            page = paginated.page
-            done = paginated.isDone
-            continueCursor = paginated.continueCursor
-          }
-          else {
-            nextContinuation = { stage, cursor: null }
-            break
-          }
-        }
-        else if (!usedPagination) {
-          usedPagination = true
-          const paginated = await query().paginate({ cursor, numItems: remaining })
-          page = paginated.page
-          done = paginated.isDone
-          continueCursor = paginated.continueCursor
-        }
-        else {
-          nextContinuation = { stage, cursor }
-          break
-        }
-        for (const snapshot of page) {
-          remaining = Math.max(0, remaining - 1)
-          if (snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) continue
-          if (snapshot.publicAccess) {
-            const hops = snapshot.publicAccess.hops ?? [snapshot.publicAccess.submitted, snapshot.publicAccess.fetched]
-            let matched = grantsMatchPending(hops, pending)
-            if (!matched && !hops.some(h => h.key.startsWith('repr:'))) {
-              const fetchedReprKey = await sourceRepresentationRightsKey(snapshot.privateLocator ?? snapshot.publicLocator)
-              const reprSweep = fetchedReprKey ? pending.get(fetchedReprKey) : undefined
-              if (reprSweep && (snapshot.publicRightsRevision ?? 0) < reprSweep.revision) matched = true
-            }
-            if (matched) await invalidateSnapshotRow(snapshot)
-          }
-          else {
-            const identity = await ctx.db.get(snapshot.sourceIdentityId)
-            if (!identity || identity.origin === 'folder_document') continue
-            const { submittedKey, fetchedKey, submittedReprKey, fetchedReprKey } = await legacySnapshotKeys(snapshot, identity)
-            const keys = [...new Set([submittedKey, fetchedKey, submittedReprKey, fetchedReprKey].filter((k): k is string => Boolean(k)))]
-            const rev = snapshot.publicRightsRevision ?? 0
-            if (keys.some((k) => {
-              const sweep = pending.get(k)
-              return Boolean(sweep && rev < sweep.revision)
-            })) {
-              await invalidateSnapshotRow(snapshot)
-            }
-          }
-        }
-        if (!done) {
-          nextContinuation = { stage, cursor: continueCursor }
-          break
-        }
-      }
-    }
-
-    for (const [voidId, ownerId] of affectedVoids) {
-      const voidRow = await ctx.db.get(voidId)
-      if (voidRow && voidRow.userId === ownerId && voidRow.status === 'active') {
-        await ctx.db.patch(voidRow._id, {
-          revision: voidRow.revision + 1,
-          updatedAt: now,
-        })
-      }
-    }
-
-    const hasMore = enteredPhase4 ? nextContinuation !== undefined : !remaining
-    return {
-      invalidatedOwnerSources,
-      hasMore,
-      nextContinuation,
-    }
-  }
-
-  return {
-    invalidatedOwnerSources: 0,
-    hasMore: false,
-    nextContinuation: undefined,
-  }
 }

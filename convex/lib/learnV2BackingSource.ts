@@ -1,4 +1,4 @@
-import { hasStoredPublicSourceProvenance, isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
+import { hasAnyRetainedPublicSourceAuthority, hasPublicEvidence, hasStoredPublicSourceProvenance, isIdentityOnlyLegacyPublicSnapshot, isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
 import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
@@ -31,7 +31,9 @@ export async function sourceSupportsGeneration(
   if (!source || source.userId !== userId || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'
     || source.conflictStatus !== 'clear' || source.evidencePurgedAt !== undefined) return false
   if (source.rightsStatus === 'permitted') {
-    const needsCheck = HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source)
+    const isPublicWeb = hasPublicEvidence(source) || isIdentityOnlyLegacyPublicSnapshot(source)
+    const needsCheck = hasStoredPublicSourceProvenance(source)
+      || (isPublicWeb && (HAS_PHASE_G_CAPABILITIES || await hasAnyRetainedPublicSourceAuthority(ctx)))
     if (needsCheck && await isPublicEvidenceWithdrawn(ctx, source)) return false
     observeSource?.(source)
     return true

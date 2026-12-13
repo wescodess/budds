@@ -1269,9 +1269,7 @@ export const beginMasteryScoring = internalMutation({
       : {}
     const tracksPublicEvidence = Boolean(
       scope.content.publicEvidenceIds?.length
-      || ((HAS_PHASE_G_CAPABILITIES
-        || (Boolean(scope.content.candidateDigest || scope.blueprint.generationSupportingSourceSnapshotIds || scope.blueprint.sourcePolicy)
-          && await hasAnyRetainedPublicSourceAuthority(ctx)))
+      || ((HAS_PHASE_G_CAPABILITIES || await hasAnyRetainedPublicSourceAuthority(ctx))
         && (await sessionPublicEvidenceIds(ctx, scope.content, scope.blueprint, true))?.length),
     )
     const jobId = await ctx.db.insert('learnJobs', { ...(tracksPublicEvidence ? { hasPublicEvidence: true as const } : {}), userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, blueprintRevisionId: scope.blueprint._id, studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, ...(adaptiveActivity && args.adaptiveAdmission ? { adaptiveThreadId: args.adaptiveAdmission.threadId, adaptiveActivityId: adaptiveActivity._id } : {}), type: SCORING_JOB_TYPE, status: 'leased', revision: 1, idempotencyKey: args.idempotencyKey, requestFingerprint: fingerprints.digest, ...await masteryScoringLedger(args, args.adaptiveAdmission), expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, expectedSessionRevision: args.expectedSessionRevision, attempts: 0, providerModel: scoringProviderModel, ...r5JobFields, leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', createdAt: now, updatedAt: now })

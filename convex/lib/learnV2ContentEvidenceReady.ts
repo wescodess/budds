@@ -29,7 +29,7 @@ export async function readLearnV2ContentEvidenceSources(
 ): Promise<Set<Id<'learnSourceSnapshots'>> | null> {
   if (content.userId !== userId || content.status !== 'published'
     || hasStoredPilotScope(content) && await isRetiringPilot(ctx, { learningVoidId }, userId)) return null
-  if (content.publicEvidenceIds?.length && !await publicEvidenceAvailable(ctx, userId, content.publicEvidenceIds, learningVoidId)) return null
+  if (content.publicEvidenceIds?.length && !await publicEvidenceAvailable(ctx, userId, content.publicEvidenceIds, learningVoidId, { enforceLocalState: true })) return null
   const isV2 = content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
   let expectedEntailmentPairCount: number | null = null
   if (isV2) {

@@ -115,7 +115,7 @@ async function readActivityEvidence(
     ? await ctx.db.get(activity.sessionContentId)
     : null
   if (preloadedContent?.publicEvidenceIds?.length && !await publicEvidenceAvailable(
-    ctx, userId, preloadedContent.publicEvidenceIds, activity.learningVoidId ?? undefined,
+    ctx, userId, preloadedContent.publicEvidenceIds, activity.learningVoidId ?? undefined, { enforceLocalState: true },
   )) return blockedResult('unavailable')
   const isProspectiveContent = preloadedContent !== null && (
     preloadedContent.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION

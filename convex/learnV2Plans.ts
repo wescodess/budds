@@ -3,7 +3,7 @@ import { getLiveFolder, isFolderAncestryLive } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession, promoteReadLearnLegacySessions } from './lib/learnV2SessionStates'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
-import { hasPublicEvidence, hasStoredPublicSourceProvenance } from './lib/learnPhaseGSourceAuthority'
+import { hasAnyRetainedPublicSourceAuthority, hasPublicEvidence, hasStoredPublicSourceProvenance, isIdentityOnlyLegacyPublicSnapshot } from './lib/learnPhaseGSourceAuthority'
 import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
@@ -432,12 +432,19 @@ async function supportedSourceIds(ctx: MutationCtx, userId: string, objectiveId:
   if (links.length > 64) throw new Error('Session content source scope is outside the bounded contract')
   const sourceIds: Id<'learnSourceSnapshots'>[] = []
   let hasPublicSource = false
+  let hasCandidatePublicSource = false
   for (const link of links) {
     if (link.coverage !== 'gap' && await sourceSupportsGeneration(ctx, userId, link.sourceSnapshotId, (source) => {
       if (hasStoredPublicSourceProvenance(source) || (HAS_PHASE_G_CAPABILITIES && hasPublicEvidence(source))) {
         hasPublicSource = true
       }
+      else if (hasPublicEvidence(source) || isIdentityOnlyLegacyPublicSnapshot(source)) {
+        hasCandidatePublicSource = true
+      }
     })) sourceIds.push(link.sourceSnapshotId)
+  }
+  if (!hasPublicSource && hasCandidatePublicSource && await hasAnyRetainedPublicSourceAuthority(ctx)) {
+    hasPublicSource = true
   }
   const unique = [...new Map(sourceIds.map(id => [String(id), id])).values()].sort((a, b) => String(a).localeCompare(String(b)))
   return { sourceIds: unique, hasPublicSource }
