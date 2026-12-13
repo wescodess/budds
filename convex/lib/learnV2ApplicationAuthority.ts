@@ -37,6 +37,7 @@ import {
 } from './learnV2ApplicationRegistrationValidators'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
 import { LEARN_V2_ASSESSMENT_V2_VERSION, isLearnV2StructuredAssessmentContract } from '../../shared/learn-v2-blueprint'
+import { detectPrivateRubricEcho } from '../../shared/learn-v2-rubric-echo-guard'
 import { requiresApprovedBaselineMasteryScorer, resolveLearnBaselineMasteryScorerModel } from '../../server/utils/learn-model-router'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
@@ -1977,6 +1978,16 @@ export async function readIndependentApplicationPromptForOwner(
     }
   }
   if (!matchedPrompt) {
+    return {
+      status: 'withheld',
+      studySessionId: session._id,
+      reasonCode: 'evidence_unavailable',
+    }
+  }
+  if (detectPrivateRubricEcho({
+    rubrics: [content.assessmentRubricSnapshot, scope.objective.assessmentContract],
+    texts: [{ label: 'independent_application_prompt', text: matchedPrompt }],
+  }).leaked) {
     return {
       status: 'withheld',
       studySessionId: session._id,

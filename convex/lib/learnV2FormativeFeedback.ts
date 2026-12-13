@@ -30,6 +30,10 @@ import {
 } from '../../shared/learn-v2-formative'
 import { sha256LearnDigest } from '../../shared/learn-v2-learner-brief'
 import {
+  detectPrivateRubricEcho,
+  type LearnRubricEchoTextEntry,
+} from '../../shared/learn-v2-rubric-echo-guard'
+import {
   LEARN_MEASUREMENT_CAPABILITIES,
   LEARN_MEASUREMENT_STORAGE_VERSION,
 } from '../../shared/learn-v2-measurement-storage-manifest'
@@ -3272,6 +3276,37 @@ export async function readFormativeStageStateForOwner(
         targetObjectiveId: claim.targetObjectiveId ?? session.primaryObjectiveId,
         sourceCount: new Set(supports.map(s => s.sourceSnapshotId)).size,
       })
+    }
+  }
+
+  const formativeEchoTexts: LearnRubricEchoTextEntry[] = []
+  for (const surface of surfaces) {
+    formativeEchoTexts.push({ label: `surface:${surface.role}:plain`, text: surface.plainText })
+    if (surface.comparisonGuide?.essentialPoints) {
+      for (let i = 0; i < surface.comparisonGuide.essentialPoints.length; i++) {
+        formativeEchoTexts.push({ label: `surface:${surface.role}:guidePoint:${i}`, text: surface.comparisonGuide.essentialPoints[i]! })
+      }
+    }
+    if (surface.fadedPracticeGuide?.finalStepSummary) {
+      formativeEchoTexts.push({ label: `surface:${surface.role}:finalStepSummary`, text: surface.fadedPracticeGuide.finalStepSummary })
+    }
+  }
+  for (const claim of safeClaims) {
+    formativeEchoTexts.push({ label: `claim:${claim.order}`, text: claim.claim })
+  }
+  if (formativeEchoTexts.length > 0) {
+    const rubricsToCheck: unknown[] = []
+    if (content.assessmentRubricSnapshot !== undefined) {
+      rubricsToCheck.push(content.assessmentRubricSnapshot)
+    }
+    else {
+      const objective = await ctx.db.get(session.primaryObjectiveId)
+      if (objective?.assessmentContract) {
+        rubricsToCheck.push(objective.assessmentContract)
+      }
+    }
+    if (detectPrivateRubricEcho({ rubrics: rubricsToCheck, texts: formativeEchoTexts }).leaked) {
+      return unavailable('evidence_unavailable')
     }
   }
 

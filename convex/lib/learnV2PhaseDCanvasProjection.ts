@@ -17,6 +17,10 @@ import {
 } from '../../shared/learn-v2-formative'
 import { sha256LearnDigest } from '../../shared/learn-v2-learner-brief'
 import {
+  detectPrivateRubricEcho,
+  type LearnRubricEchoTextEntry,
+} from '../../shared/learn-v2-rubric-echo-guard'
+import {
   LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
   LEARN_V2_SURFACE_REGISTRY,
   canonicalLearnV2SurfaceText,
@@ -1235,6 +1239,28 @@ export async function loadPhaseDSessionProjectionForOwner(
     })
     if (formativeSlots === null) return null
 
+    const readyEchoTexts: LearnRubricEchoTextEntry[] = []
+    for (const surface of surfaces) {
+      readyEchoTexts.push({ label: `surface:${surface.role}:plain`, text: surface.plainText })
+      if (surface.comparisonGuide?.essentialPoints) {
+        for (let i = 0; i < surface.comparisonGuide.essentialPoints.length; i++) {
+          readyEchoTexts.push({ label: `surface:${surface.role}:guidePoint:${i}`, text: surface.comparisonGuide.essentialPoints[i]! })
+        }
+      }
+      if (surface.fadedPracticeGuide?.finalStepSummary) {
+        readyEchoTexts.push({ label: `surface:${surface.role}:finalStepSummary`, text: surface.fadedPracticeGuide.finalStepSummary })
+      }
+    }
+    for (const claim of claims) {
+      readyEchoTexts.push({ label: `claim:${claim.order}`, text: claim.claim })
+    }
+    if (detectPrivateRubricEcho({
+      rubrics: [content.assessmentRubricSnapshot, objective.assessmentContract],
+      texts: readyEchoTexts,
+    }).leaked) {
+      return null
+    }
+
     return {
       contentVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
       sessionContentId: content._id,
@@ -1476,6 +1502,28 @@ export async function loadPhaseDSessionProjectionForOwner(
         : retrievalApplicability === 'retrieval_evidence_unavailable'
           ? { status: 'retrieval_evidence_unavailable' }
           : { status: 'retrieval_target_unknown' }
+
+  const inProgressEchoTexts: LearnRubricEchoTextEntry[] = []
+  for (const surface of surfaces) {
+    inProgressEchoTexts.push({ label: `surface:${surface.role}:plain`, text: surface.plainText })
+    if (surface.comparisonGuide?.essentialPoints) {
+      for (let i = 0; i < surface.comparisonGuide.essentialPoints.length; i++) {
+        inProgressEchoTexts.push({ label: `surface:${surface.role}:guidePoint:${i}`, text: surface.comparisonGuide.essentialPoints[i]! })
+      }
+    }
+    if (surface.fadedPracticeGuide?.finalStepSummary) {
+      inProgressEchoTexts.push({ label: `surface:${surface.role}:finalStepSummary`, text: surface.fadedPracticeGuide.finalStepSummary })
+    }
+  }
+  for (const claim of claims) {
+    inProgressEchoTexts.push({ label: `claim:${claim.order}`, text: claim.claim })
+  }
+  if (detectPrivateRubricEcho({
+    rubrics: [content.assessmentRubricSnapshot, objective.assessmentContract],
+    texts: inProgressEchoTexts,
+  }).leaked) {
+    return null
+  }
 
   return {
     contentVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,

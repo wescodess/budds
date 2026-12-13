@@ -3525,9 +3525,14 @@ function parseStringArrayJson(raw: string | undefined): string[] | null {
   }
 }
 
-function hasPrivateCriteria(objective: Doc<'learnObjectives'> | null) {
+function isV2AssessmentContract(objective: Doc<'learnObjectives'> | null): boolean {
   const rubric = objective?.assessmentContract
-  return typeof rubric === 'object' && rubric?.version === LEARN_V2_ASSESSMENT_V2_VERSION
+  return typeof rubric === 'object' && rubric !== null && rubric.version === LEARN_V2_ASSESSMENT_V2_VERSION
+}
+
+function hasPrivateCriteria(objective: Doc<'learnObjectives'> | null): boolean {
+  const rubric = objective?.assessmentContract
+  return typeof rubric === 'object' && rubric !== null && isLearnV2StructuredAssessmentContract(rubric)
 }
 
 function hasV2RowProvenance(
@@ -4093,12 +4098,13 @@ async function resolveRemediationContextForOwner(
     }
   }
 
-  // For measurement bases or private v2 contracts (including historical v2 rows after v2->v1
+  // For measurement bases or structured v1/v2 contracts (including historical v2 rows after v2->v1
   // contract drift), never expose private criterion keys.
+  const isCurrentV2Contract = isV2AssessmentContract(args.primaryObjective)
   const objectiveHasPrivateCriteria = hasPrivateCriteria(args.primaryObjective)
   const basisIsV2Provenance = hasV2RowProvenance(basisAttempt, basisSubmission, basisOpportunity, validatedExecution)
   const publicCriteriaSet = new Set(publicCriteriaOrder)
-  const safeFailedCriterionKeys = (basisIsV2Provenance && !objectiveHasPrivateCriteria)
+  const safeFailedCriterionKeys = (basisIsV2Provenance && !isCurrentV2Contract)
     ? []
     : objectiveHasPrivateCriteria || isMeasurementBasis
       ? [...new Set(rawFailedKeys)].filter(key => publicCriteriaSet.has(key))
@@ -4702,7 +4708,7 @@ function buildPublicAssessmentContract(
   }
   const criteriaKeys = rubric.criteria.map(c => c.key).slice(0, 8)
   if (criteriaKeys.length === 0) return null
-  return { version, kind, responseFormat, instructions: rubric.instructions, passingScorePercent: rubric.passingScorePercent, criteriaKeys }
+  return { version, kind, responseFormat, instructions: GENERATION_RESPONSE_INSTRUCTIONS[responseFormat] }
 }
 
 /**

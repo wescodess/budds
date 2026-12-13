@@ -709,14 +709,30 @@ describe('D8 remediation cause ordering, measurement-leak canaries, and untruste
         version: 'learn-v2.assessment.v1',
         kind: 'bounded_rubric',
         responseFormat: 'short_text',
-        instructions: 'Compute final velocity.',
-        passingScorePercent: 80,
-        criteriaKeys: ['momentum_balance'],
+        instructions: 'Respond in a short text answer.',
       },
     })
     expect(badRetrieval).toMatchObject({ allowed: false, code: 'candidate_invalid' })
 
-    const builtPayload = buildLearnGenerationProviderPayload({
+    const opaqueV1Key = deriveOpaqueAssessmentCriterionId({
+      objectiveId: 'obj_primary_1',
+      assessmentContractDigest: sha256LearnDigest('v1-contract-digest'),
+      criterionKey: 'momentum_balance',
+    })
+    const separatedBrief = {
+      ...built.brief,
+      recentObservations: built.brief.recentObservations.map(obs =>
+        obs.targetRole === 'primary' ? { ...obs, criterionOutcomes: [] } : obs),
+      remediationDirective: built.brief.remediationDirective
+        ? { ...built.brief.remediationDirective, failedCriterionKeys: [opaqueV1Key] }
+        : null,
+    }
+
+    // Raw criterionOutcomes or non-opaque failedCriterionKeys cannot cross a v1 payload boundary either (#856).
+    expect(validateLearnGenerationProviderPayload({
+      policyVersion: LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
+      purpose: built.brief.purpose,
+      workload: built.brief.workload.treatment,
       brief: built.brief,
       primarySources: [{ alias: primaryAlias, excerpt: 'Primary source evidence.', excerptDigest: sha256LearnDigest('p') }],
       retrievalSources: [{ alias: retrievalAlias, excerpt: 'Retrieval source evidence.', excerptDigest: sha256LearnDigest('r') }],
@@ -724,9 +740,19 @@ describe('D8 remediation cause ordering, measurement-leak canaries, and untruste
         version: 'learn-v2.assessment.v1',
         kind: 'bounded_rubric',
         responseFormat: 'short_text',
-        instructions: 'Compute final velocity.',
-        passingScorePercent: 80,
-        criteriaKeys: ['momentum_balance'],
+        instructions: 'Respond in a short text answer.',
+      },
+    })).toMatchObject({ allowed: false, code: 'protected_payload_blocked' })
+
+    const builtPayload = buildLearnGenerationProviderPayload({
+      brief: separatedBrief,
+      primarySources: [{ alias: primaryAlias, excerpt: 'Primary source evidence.', excerptDigest: sha256LearnDigest('p') }],
+      retrievalSources: [{ alias: retrievalAlias, excerpt: 'Retrieval source evidence.', excerptDigest: sha256LearnDigest('r') }],
+      assessmentContract: {
+        version: 'learn-v2.assessment.v1',
+        kind: 'bounded_rubric',
+        responseFormat: 'short_text',
+        instructions: 'Respond in a short text answer.',
       },
     })
     expect(builtPayload.allowed).toBe(true)
@@ -738,7 +764,7 @@ describe('D8 remediation cause ordering, measurement-leak canaries, and untruste
     expect(envelope.trustedServerControl.retrievalTaskApplicable).toBe(true)
     expect(envelope.trustedServerControl.assessmentContract).toEqual({
       version: 'learn-v2.assessment.v1', kind: 'bounded_rubric', responseFormat: 'short_text',
-      instructions: 'Compute final velocity.', passingScorePercent: 80, criteriaKeys: ['momentum_balance'],
+      instructions: 'Respond in a short text answer.',
     })
     const publicV2 = {
       version: 'learn-v2.assessment.v2' as const, kind: 'bounded_rubric' as const, responseFormat: 'short_text' as const,
@@ -747,6 +773,7 @@ describe('D8 remediation cause ordering, measurement-leak canaries, and untruste
     // Raw criterionOutcomes or non-opaque failedCriterionKeys cannot cross a v2 payload boundary.
     expect(validateLearnGenerationProviderPayload({
       ...builtPayload.payload,
+      brief: built.brief,
       assessmentContract: publicV2,
     })).toMatchObject({ allowed: false, code: 'protected_payload_blocked' })
 
@@ -783,12 +810,15 @@ describe('D8 remediation cause ordering, measurement-leak canaries, and untruste
       expect(validateLearnGenerationProviderPayload({
         ...builtPayload.payload, brief: v2Brief, assessmentContract: { ...publicV2, ...extra },
       })).toMatchObject({ allowed: false, code: 'candidate_invalid' })
+      expect(validateLearnGenerationProviderPayload({
+        ...builtPayload.payload, brief: separatedBrief, assessmentContract: { ...builtPayload.payload.assessmentContract, ...extra },
+      })).toMatchObject({ allowed: false, code: 'candidate_invalid' })
     }
     expect(envelope.trustedServerControl.primarySourceAliases).toEqual([primaryAlias])
     expect(envelope.trustedServerControl.retrievalSourceAliases).toEqual([retrievalAlias])
     expect(envelope.untrustedData.learnerBrief.preferences.entries).toHaveLength(1)
     expect(envelope.untrustedData.learnerBrief.preferences.entries[0]?.value).toBe(injection)
-    expect(canonicalLearnerBriefDigest(envelope.untrustedData.learnerBrief)).toBe(built.digest)
+    expect(canonicalLearnerBriefDigest(envelope.untrustedData.learnerBrief)).toBe(canonicalLearnerBriefDigest(separatedBrief))
   })
 
   test('deduplicates observations associatively across all permutations when basis flag sits on lower-rank duplicate (R1 P1-3)', () => {

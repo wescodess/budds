@@ -6,7 +6,7 @@ import type { Id } from './_generated/dataModel'
 import schema from './schema'
 import { ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION } from '../shared/adaptive-controlled-feedback'
 import { LEARN_V2_MASTERY_TRANSITION_V2_VERSION, LEARN_V2_PRIOR_INSTRUCTION_PIN_VERSION, LEARN_V2_REMEDIAL_CAUSE_VERSION } from '../shared/learn-v2-mastery-v2'
-import { LEARN_V2_LEARNER_BRIEF_LIMITS, LEARN_V2_LEARNER_BRIEF_VERSION, canonicalLearnJson, sha256LearnDigest } from '../shared/learn-v2-learner-brief'
+import { LEARN_V2_LEARNER_BRIEF_LIMITS, LEARN_V2_LEARNER_BRIEF_VERSION, canonicalLearnJson, deriveOpaqueAssessmentCriterionId, sha256LearnDigest } from '../shared/learn-v2-learner-brief'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION, LEARN_V2_PROSE_COVERAGE_VERSION } from '../shared/learn-v2-session-content'
 import { LEARN_V2_CALIBRATION_CREDIT_TTL_MS } from '../shared/learn-v2-scheduling'
 import { deleteAdaptiveThreadAuthorityBatch } from './learnAdaptiveCommands'
@@ -1129,15 +1129,22 @@ describe('Phase D8 authenticated Convex Learner Brief, retrieval writer, measure
     expect(JSON.stringify(snapRow)).not.toContain('DISABLED_PREF_CANARY')
     expect(JSON.stringify(snapRow)).not.toContain('IGNORE INSTRUCTIONS')
 
-    // Old causal basis included directly with staleContext: true, real ageMs, pinned rubric order, taxonomy repairStrategy
+    // Old causal basis included directly with staleContext: true, real ageMs, opaque server-issued criterion IDs in pinned rubric order, taxonomy repairStrategy
+    const expectedContractDigest = sha256LearnDigest(ASSESSMENT_CONTRACT_B)
     expect(frozen.built.brief.remediationDirective).toMatchObject({
       staleContext: true,
       ageMs: 60 * DAY_MS,
-      failedCriterionKeys: ['units', 'momentum_balance'],
+      failedCriterionKeys: ['units', 'momentum_balance'].map(criterionKey =>
+        deriveOpaqueAssessmentCriterionId({
+          objectiveId: String(w.objectiveBId),
+          assessmentContractDigest: expectedContractDigest,
+          criterionKey,
+        })),
       errorTags: ['missing_required_step', 'calculation_or_unit_error'],
       repairStrategy: 'trace_steps',
       measurementContextWithheld: false,
     })
+    expect(JSON.stringify(frozen.built.brief.remediationDirective)).not.toContain('momentum_balance')
     expect(frozen.built.brief.recentObservations[0]).toMatchObject({
       outsideRecentWindow: true,
       ageMs: 60 * DAY_MS,
@@ -1797,7 +1804,14 @@ describe('Phase D8 authenticated Convex Learner Brief, retrieval writer, measure
       expect(allSerialized).not.toContain(canary)
     }
     expect(recon.brief.remediationDirective?.measurementContextWithheld).toBe(true)
-    expect(recon.brief.remediationDirective?.failedCriterionKeys).toEqual(['momentum_balance'])
+    expect(recon.brief.remediationDirective?.failedCriterionKeys).toEqual([
+      deriveOpaqueAssessmentCriterionId({
+        objectiveId: String(w.objectiveBId),
+        assessmentContractDigest: sha256LearnDigest(ASSESSMENT_CONTRACT_B),
+        criterionKey: 'momentum_balance',
+      }),
+    ])
+    expect(allSerialized).not.toContain('momentum_balance')
     expect(recon.brief.remediationDirective?.errorTags).toEqual(['confused_concepts'])
     expect(recon.brief.excerpts.causalAnswer).toBeNull()
     expect(recon.brief.excerpts.causalPrompt).toBeNull()
@@ -3434,10 +3448,11 @@ describe('Phase D8 authenticated Convex Learner Brief, retrieval writer, measure
     }))
     expect(assembled.status).toBe('assembled')
     if (assembled.status !== 'assembled') return
-    // Private rubric key NEVER leaked; valid public key preserved; orphaned exposure skipped so A selected!
+    // Private rubric keys (both measurement and v1) NEVER leak into observations; orphaned exposure skipped so A selected!
     expect(canonicalLearnJson(assembled.built.brief)).not.toContain(PRIVATE_RUBRIC_CANARY)
     expect(canonicalLearnJson(assembled.built.brief)).not.toContain('INVALID UPPERCASE KEY')
-    expect(assembled.built.brief.recentObservations[0]?.criterionOutcomes).toEqual([{ key: 'momentum_balance', awarded: false }])
+    expect(canonicalLearnJson(assembled.built.brief)).not.toContain('momentum_balance')
+    expect(assembled.built.brief.recentObservations[0]?.criterionOutcomes).toEqual([])
     expect(assembled.retrievalResolution.selection).toMatchObject({
       status: 'selected',
       objectiveId: String(w.objectiveAId),

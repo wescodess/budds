@@ -36,6 +36,7 @@ import { validateLearnRichContent } from '../shared/learn-rich-content'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION, ADAPTIVE_ACTIVITY_REPLAY_VERSION, ADAPTIVE_ASSESSMENT_PLAN_VERSION, canonicalAdaptiveActivityJson, composeAdaptiveActivityPlan, readAdaptiveAssessmentReference, replayAdaptiveActivityPlan, type AdaptiveEvidenceState, type ComposedAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 import { localDateAt } from '../shared/learn-v2-mastery'
+import { detectPrivateRubricEcho } from '../shared/learn-v2-rubric-echo-guard'
 import { adaptiveRecoveryCopy } from '../shared/learn-adaptive-recovery'
 import { executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
 import { liveEvidenceState } from './learnAdaptiveRecovery'
@@ -1836,6 +1837,18 @@ async function attachReadySessionLegacyCore(
   const application = blocks.find(block =>
     (isPhaseDV2Content && block.surfaceRole === 'independent_application_prompt' || block.kind === 'independent_application') && block.content?.trim())
   if (!isTeachingOnlyPhaseDV2 && (!explanation || !application)) throw new Error('Ready Canvas content is unavailable')
+  if (!isPhaseDV2Content && explanation && application) {
+    const attachRubrics = [content.assessmentRubricSnapshot, objective.assessmentContract]
+    if (detectPrivateRubricEcho({
+      rubrics: attachRubrics,
+      texts: [
+        { label: 'block:explanation', text: explanation.content ?? '' },
+        { label: 'block:independent_application', text: application.content ?? '' },
+      ],
+    }).leaked) {
+      throw new Error('Ready Canvas content is unavailable')
+    }
+  }
   const evidenceReferences = [] as Array<{
     claimId: Id<'sessionContentClaims'>, supportId: Id<'learnClaimSupports'>, sourceSnapshotId: Id<'learnSourceSnapshots'>,
     sourceSnapshotRevision: number, sourceRecordRevision: number, sourceEffectiveStatus: 'user_accepted', verifierVersion: string, integrityState: 'accepted'
@@ -2239,13 +2252,29 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
         canvasTeachingProjection = apiProjection
       }
     }
-    const prompt = blocks.length <= 16 ? blocks.find(block => block.kind === 'independent_application')?.content : undefined
+    const rawPrompt = blocks.length <= 16 ? blocks.find(block => block.kind === 'independent_application')?.content : undefined
+    const legacyCanvasEchoLeaked = !isPhaseDV2 && detectPrivateRubricEcho({
+      rubrics: [content.assessmentRubricSnapshot, objective.assessmentContract],
+      texts: [
+        ...blocks.flatMap(block => block.content ? [{ label: `block:${block.kind}:${block.order}`, text: block.content }] : []),
+        ...(activity.primitivePlan[0]?.type === 'cited_explanation'
+          ? [
+              { label: 'primitive:heading', text: activity.primitivePlan[0].props.heading },
+              { label: 'primitive:explanation', text: activity.primitivePlan[0].props.explanation },
+            ]
+          : []),
+        ...(activity.fallback?.body
+          ? [{ label: 'fallback:body', text: activity.fallback.body }]
+          : []),
+      ],
+    }).leaked
+    const prompt = legacyCanvasEchoLeaked ? undefined : rawPrompt
     const evidenceAccepted = isTeachingOnlyPhaseDV2
       ? Boolean(phaseDTeaching && canvasTeachingProjection)
       : evidence?.integrityState === 'accepted'
     const status = pausedPhaseD
       ? 'paused' as const
-      : !current || continuationBlocked || readinessBlock !== undefined || phaseDProjectionFailed || !replay.ok || !evidenceAccepted || (!isPhaseDV2 && !prompt?.trim())
+      : !current || continuationBlocked || readinessBlock !== undefined || phaseDProjectionFailed || legacyCanvasEchoLeaked || !replay.ok || !evidenceAccepted || (!isPhaseDV2 && !prompt?.trim())
         ? 'blocked' as const
         : activity.status === 'eligible' && session.status === 'ready' ? 'ready' as const
           : activity.status === 'started' && session.status === 'in_progress' ? 'started' as const
