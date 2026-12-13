@@ -755,6 +755,14 @@ export const getSessionContent = query({
   returns: v.union(
     unavailableValidator,
     v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, content: sessionContentSummaryValidator }),
+    v.object({
+      status: v.literal('blocked'),
+      contract: learnTeachingContractValidator,
+      reason: v.string(),
+      sessionId: v.id('studySessions'),
+      sessionRevision: v.number(),
+      canRetryGeneration: v.boolean(),
+    }),
   ),
   handler: async (ctx, { contract, studySessionId }) => {
     if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
@@ -764,8 +772,19 @@ export const getSessionContent = query({
       import('./learnV2SessionContent'),
       import('./lib/learnV2TeachingSlice4Guards'),
     ])
-    const content = await getSessionContentInTx(ctx, studySessionId, access.userId, createVersionedTeachingTxGuard(contract))
-    return content ? { status: 'available' as const, contract, content } : { status: 'unavailable' as const }
+    const result = await getSessionContentInTx(ctx, studySessionId, access.userId, createVersionedTeachingTxGuard(contract))
+    if (!result) return { status: 'unavailable' as const }
+    if ('kind' in result && result.kind === 'blocked') {
+      return {
+        status: 'blocked' as const,
+        contract,
+        reason: result.reason,
+        sessionId: result.sessionId,
+        sessionRevision: result.sessionRevision,
+        canRetryGeneration: result.canRetryGeneration,
+      }
+    }
+    return { status: 'available' as const, contract, content: result }
   },
 })
 

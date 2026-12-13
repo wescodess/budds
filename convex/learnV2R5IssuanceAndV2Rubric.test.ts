@@ -6567,16 +6567,25 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
       expect(afterRefusal.session.auditReasonCode).toBe('provider_unavailable')
 
       if (!treatment) {
-        const today = await owner.query(api.learnV2Today.getToday, {})
-        expect(today).toMatchObject({
+        const todayWhileDisabled = await owner.query(api.learnV2Today.getToday, {})
+        expect(todayWhileDisabled).toMatchObject({
+          status: 'blocked',
+          reason: 'provider_unavailable',
+          sessionId: ids.sessionId,
+          canRetryGeneration: false,
+        })
+      }
+
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      if (!treatment) {
+        const todayAfterRestore = await owner.query(api.learnV2Today.getToday, {})
+        expect(todayAfterRestore).toMatchObject({
           status: 'blocked',
           reason: 'provider_unavailable',
           sessionId: ids.sessionId,
           canRetryGeneration: true,
         })
       }
-
-      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
       const retryJobId = await invokePublicRetry(owner, ids.sessionId, afterRefusal.session.revision, `${tag}-retry-1`)
 
       control.generateCompletionMock.mockReset()
@@ -7714,6 +7723,1342 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
     finally {
       vi.useRealTimers()
     }
+  })
+
+  test.each([
+    { treatment: false },
+    { treatment: true },
+  ])('Issue #869 (Item 1): retrying during provider suspension rejects cleanly with zero mutation/attempt loss, Today hides retry until restored, and restored retry succeeds on the same frozen brief (treatment=$treatment)', async ({ treatment }) => {
+    const execAction = treatment
+      ? internal.learnV2Teaching.executeTreatmentSessionContentGeneration
+      : internal.learnV2SessionContent.executeSessionContentGeneration
+
+    const invokePublicRetry = async (
+      owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+      sessionId: Id<'studySessions'>,
+      expectedSessionRevision: number,
+      idempotencyKey: string,
+    ): Promise<Id<'learnJobs'>> => {
+      if (treatment) {
+        const retried = await owner.mutation(api.learnV2Teaching.retrySessionContentGeneration, {
+          contract,
+          studySessionId: sessionId,
+          expectedSessionRevision,
+          idempotencyKey,
+        })
+        if (retried.status !== 'ok') throw new Error(`Expected retry ok, got ${JSON.stringify(retried)}`)
+        return retried.result.jobId
+      }
+      const retried = await owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, {
+        studySessionId: sessionId,
+        expectedSessionRevision,
+        idempotencyKey,
+      })
+      return retried.jobId
+    }
+
+    // 1. Trigger a definitive pre-verifier refusal by disabling provider after Call 2.
+    control.generateCompletionMock.mockReset()
+    const tag = `i869-susp-${treatment ? 't' : 'o'}`
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+    simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+      onAfterHeldOutCall: () => {
+        vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+      },
+    })
+    const firstRun = await t.action(execAction, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+    })
+    expect(firstRun).toMatchObject({ status: 'blocked' })
+    expect(control.generateCompletionMock).toHaveBeenCalledTimes(2)
+
+    const beforeSuspendedRetry = await t.run(async (ctx) => {
+      const job = (await ctx.db.get(ids.jobId))!
+      const session = (await ctx.db.get(ids.sessionId))!
+      const brief = job.briefSnapshotId ? await ctx.db.get(job.briefSnapshotId) : null
+      const jobs = await ctx.db.query('learnJobs').collect()
+      const receipts = await ctx.db.query('learnPlanCommandReceipts').collect()
+      return { job, session, brief, jobCount: jobs.length, receiptCount: receipts.length }
+    })
+    expect(beforeSuspendedRetry.job.status).toBe('blocked')
+    expect(beforeSuspendedRetry.job.terminalReason).toBe('provider_unavailable')
+    expect(beforeSuspendedRetry.job.reconciliationState).toBe('not_required')
+    expect(beforeSuspendedRetry.job.attempts).toBe(1)
+    expect(beforeSuspendedRetry.brief?.status).toBe('frozen')
+    expect(beforeSuspendedRetry.jobCount).toBe(1)
+
+    // (b) Today MUST hide / NOT advertise retry while provider is suspended!
+    if (!treatment) {
+      const todaySuspended = await owner.query(api.learnV2Today.getToday, {})
+      expect(todaySuspended).toMatchObject({
+        status: 'blocked',
+        reason: 'provider_unavailable',
+        sessionId: ids.sessionId,
+        sessionRevision: beforeSuspendedRetry.session.revision,
+        canRetryGeneration: false,
+      })
+    }
+
+    // (a) Retrying while provider is disabled MUST reject cleanly with ZERO prior-job mutation,
+    //     ZERO session/brief mutation, ZERO attempt consumption, and ZERO replacement job creation!
+    await expect(
+      invokePublicRetry(owner, ids.sessionId, beforeSuspendedRetry.session.revision, `${tag}-retry-while-suspended`),
+    ).rejects.toThrow('provider_unavailable')
+
+    const afterSuspendedRetry = await t.run(async (ctx) => {
+      const job = (await ctx.db.get(ids.jobId))!
+      const session = (await ctx.db.get(ids.sessionId))!
+      const brief = job.briefSnapshotId ? await ctx.db.get(job.briefSnapshotId) : null
+      const jobs = await ctx.db.query('learnJobs').collect()
+      const receipts = await ctx.db.query('learnPlanCommandReceipts').collect()
+      return { job, session, brief, jobCount: jobs.length, receiptCount: receipts.length }
+    })
+    expect(afterSuspendedRetry.job).toEqual(beforeSuspendedRetry.job)
+    expect(afterSuspendedRetry.session).toEqual(beforeSuspendedRetry.session)
+    expect(afterSuspendedRetry.brief).toEqual(beforeSuspendedRetry.brief)
+    expect(afterSuspendedRetry.jobCount).toBe(1)
+    expect(afterSuspendedRetry.receiptCount).toBe(beforeSuspendedRetry.receiptCount)
+
+    // (c) Restore provider -> Today advertises retry AND retry succeeds cleanly on the EXACT SAME frozen brief!
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+    if (!treatment) {
+      const todayRestored = await owner.query(api.learnV2Today.getToday, {})
+      expect(todayRestored).toMatchObject({
+        status: 'blocked',
+        reason: 'provider_unavailable',
+        sessionId: ids.sessionId,
+        sessionRevision: beforeSuspendedRetry.session.revision,
+        canRetryGeneration: true,
+      })
+    }
+
+    const retryJobId = await invokePublicRetry(
+      owner,
+      ids.sessionId,
+      beforeSuspendedRetry.session.revision,
+      `${tag}-retry-after-restore`,
+    )
+    const afterRestoredRetry = await t.run(async (ctx) => {
+      const replacementJob = (await ctx.db.get(retryJobId))!
+      const brief = replacementJob.briefSnapshotId ? await ctx.db.get(replacementJob.briefSnapshotId) : null
+      return { replacementJob, brief }
+    })
+    expect(afterRestoredRetry.replacementJob.providerEnabled).toBe(true)
+    expect(afterRestoredRetry.replacementJob.attempts).toBe(1)
+    expect(afterRestoredRetry.replacementJob.briefSnapshotId).toBe(beforeSuspendedRetry.job.briefSnapshotId)
+    expect(afterRestoredRetry.brief?.status).toBe('frozen')
+    expect(afterRestoredRetry.brief?.generationJobId).toBe(retryJobId)
+
+    control.generateCompletionMock.mockReset()
+    simulateProviders(CONTRACT_V2, `${tag}-r2`, false)
+    const secondRun = await t.action(execAction, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: retryJobId, expectedRevision: 1,
+    })
+    expect(secondRun).toMatchObject({ status: 'ready' })
+    expect(control.generateCompletionMock).toHaveBeenCalledTimes(3)
+    const published = await t.run(ctx => ctx.db.query('sessionContent').first())
+    expect(published?.status).toBe('published')
+
+    // (d) Confirm 2-lease ceiling, ambiguity, and withdrawal blocks remain enforced even across suspension/restoration.
+    {
+      control.generateCompletionMock.mockReset()
+      const capTag = `i869-cap-${treatment ? 't' : 'o'}`
+      const cap = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag: capTag, treatment })
+      simulateProviders(CONTRACT_V2, capTag, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await cap.t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: cap.ids.jobId, expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const s1 = (await cap.t.run(ctx => ctx.db.get(cap.ids.sessionId)))!
+      // Multiple rejected retries during suspension MUST NOT consume budget!
+      await expect(invokePublicRetry(cap.owner, cap.ids.sessionId, s1.revision, `${capTag}-susp-1`)).rejects.toThrow('provider_unavailable')
+      await expect(invokePublicRetry(cap.owner, cap.ids.sessionId, s1.revision, `${capTag}-susp-2`)).rejects.toThrow('provider_unavailable')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const retry1 = await invokePublicRetry(cap.owner, cap.ids.sessionId, s1.revision, `${capTag}-ok-1`)
+      control.generateCompletionMock.mockReset()
+      simulateProviders(CONTRACT_V2, `${capTag}-r2`, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await cap.t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: retry1, expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const s2 = (await cap.t.run(ctx => ctx.db.get(cap.ids.sessionId)))!
+      // Even while suspended, an already-exhausted 2-lease ceiling still reports key_cannot_reset_budget!
+      await expect(invokePublicRetry(cap.owner, cap.ids.sessionId, s2.revision, `${capTag}-over-susp`)).rejects.toThrow('key_cannot_reset_budget')
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      await expect(invokePublicRetry(cap.owner, cap.ids.sessionId, s2.revision, `${capTag}-over-rest`)).rejects.toThrow('key_cannot_reset_budget')
+    }
+  })
+
+  test.each([
+    { treatment: false, routingEnabled: true },
+    { treatment: false, routingEnabled: false },
+    { treatment: true, routingEnabled: true },
+    { treatment: true, routingEnabled: false },
+  ])('Issue #869 (Item 2): dispatch markers enforce strict monotonic checkpoints and immutable request identities with exact-same-digest idempotent replay across all 8 combinations (treatment=$treatment, routingEnabled=$routingEnabled)', async ({ treatment, routingEnabled }) => {
+    const tag = `i869-mono-${treatment ? 't' : 'o'}-${routingEnabled ? 'r' : 'u'}`
+    const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      treatment,
+      routingEnabled,
+    })
+
+    let leaseToken: string
+    let runningRevision: number
+    let briefPayloadDigest: string
+    let r2ModelHint: string | null
+
+    if (treatment) {
+      const lease = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'lease',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        expectedRevision: 1,
+      })
+      if (lease.kind !== 'leased') throw new Error(`Expected lease, got ${JSON.stringify(lease)}`)
+      leaseToken = lease.leaseToken
+      const begun = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'begin',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: lease.revision,
+      })
+      if (begun.kind !== 'running') throw new Error(`Expected running, got ${JSON.stringify(begun)}`)
+      runningRevision = begun.revision
+      const genInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+      })
+      if (!genInput || genInput.kind !== 'provider' || !genInput.phaseDJson) throw new Error('Expected treatment phaseD')
+      const parsedPhaseD = JSON.parse(genInput.phaseDJson) as { briefPayloadDigest?: string, briefDigest?: string }
+      briefPayloadDigest = parsedPhaseD.briefPayloadDigest ?? parsedPhaseD.briefDigest ?? sha256LearnDigest(`brief-${tag}`)
+      r2ModelHint = genInput.model
+    }
+    else {
+      const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        expectedRevision: 1,
+      })
+      if (lease.kind !== 'leased') throw new Error(`Expected lease, got ${JSON.stringify(lease)}`)
+      leaseToken = lease.leaseToken
+      const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: lease.revision,
+      })
+      if (begun.status !== 'running') throw new Error(`Expected running, got ${JSON.stringify(begun)}`)
+      runningRevision = begun.revision
+      const genInput = await t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+      })
+      if (!('phaseD' in genInput) || !genInput.phaseD) throw new Error('Expected ordinary phaseD')
+      briefPayloadDigest = genInput.phaseD.briefPayloadDigest ?? sha256LearnDigest(`brief-${tag}`)
+      r2ModelHint = genInput.model
+    }
+
+    const r2Route = resolveLearnModelRoute('R2_session_content', {
+      legacyModel: r2ModelHint ?? 'openrouter/anthropic/claude-d11-gen',
+    })
+    const r2Snapshot = r2Route.mode === 'open_weight_default'
+      ? snapshotLearnModelRouteForDispatch(r2Route)
+      : undefined
+    const r4Route = resolveLearnModelRoute('R4_entailment_verifier', {
+      legacyModel: 'openrouter/anthropic/claude-d11-ver',
+    })
+    const r4Snapshot = r4Route.mode === 'open_weight_default'
+      ? snapshotLearnModelRouteForDispatch(r4Route)
+      : undefined
+
+    const providerRequestDigest = sha256LearnDigest(`req-c1-${tag}`)
+    const conflictingCall1Digest = sha256LearnDigest(`req-c1-spoof-${tag}`)
+    const conflictingBriefDigest = sha256LearnDigest(`brief-spoof-${tag}`)
+    const heldOutApplicationRequestDigest = sha256LearnDigest(`req-c2-${tag}`)
+    const conflictingCall2Digest = sha256LearnDigest(`req-c2-spoof-${tag}`)
+    const candidateDigest = sha256LearnDigest(`cand-${tag}`)
+    const conflictingCandidateDigest = sha256LearnDigest(`cand-spoof-${tag}`)
+    const verifierRequestDigest = sha256LearnDigest(`req-ver-${tag}`)
+    const conflictingVerifierDigest = sha256LearnDigest(`req-ver-spoof-${tag}`)
+    const call1ResponseId = `gen-c1-${tag}`
+    const call2ResponseId = `heldout-c2-${tag}`
+
+    const call1DispatchArgs = {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      leaseToken,
+      expectedRevision: runningRevision,
+      providerRequestDigest,
+      briefPayloadDigest,
+      providerRequestBytes: 512,
+      dispatchProtocolVersion: 2 as const,
+      ...(r2Snapshot !== undefined ? { providerModel: r2Route.model.trim(), dispatchRouteSnapshotR2: r2Snapshot } : {}),
+    }
+    const call2DispatchArgs = {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      leaseToken,
+      expectedRevision: runningRevision,
+      providerRequestDigest,
+      heldOutApplicationRequestDigest,
+      ...(r2Snapshot !== undefined ? { dispatchRouteSnapshotR2: r2Snapshot } : {}),
+    }
+    const verifierDispatchArgs = {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      leaseToken,
+      expectedRevision: runningRevision,
+      providerRequestDigest,
+      heldOutApplicationRequestDigest,
+      candidateDigest,
+      verifierRequestDigest,
+      verifierModel: r4Route.model.trim(),
+      dispatchProtocolVersion: 2 as const,
+      ...(r4Snapshot !== undefined ? { verifierRouted: true, dispatchRouteSnapshotR4: r4Snapshot } : {}),
+    }
+
+    const markCall1 = async (overrides: Partial<typeof call1DispatchArgs> = {}) => {
+      const payload = { ...call1DispatchArgs, ...overrides }
+      if (treatment) {
+        return await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'mark_dispatch',
+          ...payload,
+        })
+      }
+      return await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, payload)
+    }
+    const markCall2 = async (overrides: Partial<typeof call2DispatchArgs> = {}) => {
+      const payload = { ...call2DispatchArgs, ...overrides }
+      if (treatment) {
+        return await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'mark_held_out_dispatch',
+          ...payload,
+        })
+      }
+      return await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        dispatchStage: 'held_out_application',
+        ...payload,
+      })
+    }
+    const markVerifier = async (overrides: Partial<typeof verifierDispatchArgs> = {}) => {
+      const payload = { ...verifierDispatchArgs, ...overrides }
+      if (treatment) {
+        return await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'mark_verifier_dispatch',
+          ...payload,
+        })
+      }
+      return await t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, payload)
+    }
+    const expectOk = (res: unknown) => {
+      expect(res).toEqual(treatment ? { kind: 'ok' } : { status: 'ok' })
+    }
+
+    // 1. Call 1 dispatch -> exact-same-digest replay succeeds; conflicting wire/brief digest rejects without mutation!
+    expectOk(await markCall1())
+    const afterC1 = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterC1.checkpoint).toBe('provider_dispatch_started')
+    expect(afterC1.providerRequestDigest).toBe(providerRequestDigest)
+
+    expectOk(await markCall1())
+    await expect(markCall1({ providerRequestDigest: conflictingCall1Digest })).rejects.toThrow('Session-content lease unavailable')
+    await expect(markCall1({ briefPayloadDigest: conflictingBriefDigest })).rejects.toThrow('Session-content lease unavailable')
+    const afterC1Checks = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterC1Checks.checkpoint).toBe('provider_dispatch_started')
+    expect(afterC1Checks.providerRequestDigest).toBe(providerRequestDigest)
+    expect(afterC1Checks.status).toBe('running')
+
+    // Record Call 1 response.
+    if (treatment) {
+      expectOk(await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'record_response',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerResponseId: call1ResponseId,
+        providerResponseModel: r2Route.model.trim(),
+        providerRequestDigest,
+      }))
+    }
+    else {
+      await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerResponseId: call1ResponseId,
+        providerResponseModel: r2Route.model.trim(),
+        providerRequestDigest,
+      })
+    }
+
+    // 2. Call 2 dispatch -> exact-same-digest replay succeeds; conflicting digest rejects without mutation!
+    expectOk(await markCall2())
+    expectOk(await markCall2())
+    await expect(markCall2({ heldOutApplicationRequestDigest: conflictingCall2Digest })).rejects.toThrow('Session-content lease unavailable')
+    const afterC2Checks = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterC2Checks.checkpoint).toBe('held_out_dispatch_started')
+    expect(afterC2Checks.heldOutApplicationRequestDigest).toBe(heldOutApplicationRequestDigest)
+
+    // Verifier dispatch MUST NOT skip past Call 2 before held_out_response_received!
+    await expect(markVerifier()).rejects.toThrow('Session-content lease unavailable')
+    expect((await t.run(ctx => ctx.db.get(ids.jobId)))?.checkpoint).toBe('held_out_dispatch_started')
+
+    // Record Call 2 response.
+    if (treatment) {
+      expectOk(await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'record_held_out_response',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerResponseId: call2ResponseId,
+        providerResponseModel: r2Route.model.trim(),
+        providerRequestDigest,
+        heldOutApplicationRequestDigest,
+      }))
+    }
+    else {
+      await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        dispatchStage: 'held_out_application',
+        providerResponseId: call2ResponseId,
+        providerResponseModel: r2Route.model.trim(),
+        providerRequestDigest,
+        heldOutApplicationRequestDigest,
+      })
+    }
+
+    // 3. Verifier dispatch -> advances checkpoint to verifier_dispatch_started!
+    expectOk(await markVerifier())
+    const atVerifier = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(atVerifier.checkpoint).toBe('verifier_dispatch_started')
+    expect(atVerifier.verifierRequestDigest).toBe(verifierRequestDigest)
+    expect(atVerifier.candidateDigest).toBe(candidateDigest)
+
+    // (a) Repeating Call 1 dispatch (same OR different digest) after verifier_dispatch_started MUST reject with ZERO checkpoint rewind!
+    await expect(markCall1()).rejects.toThrow('Session-content lease unavailable')
+    await expect(markCall1({ providerRequestDigest: conflictingCall1Digest })).rejects.toThrow('Session-content lease unavailable')
+    // Repeating Call 2 dispatch after verifier_dispatch_started MUST also reject with ZERO checkpoint rewind!
+    await expect(markCall2()).rejects.toThrow('Session-content lease unavailable')
+    await expect(markCall2({ heldOutApplicationRequestDigest: conflictingCall2Digest })).rejects.toThrow('Session-content lease unavailable')
+
+    const afterRegressionAttempts = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterRegressionAttempts.checkpoint).toBe('verifier_dispatch_started')
+    expect(afterRegressionAttempts.providerRequestDigest).toBe(providerRequestDigest)
+    expect(afterRegressionAttempts.heldOutApplicationRequestDigest).toBe(heldOutApplicationRequestDigest)
+    expect(afterRegressionAttempts.verifierRequestDigest).toBe(verifierRequestDigest)
+    expect(afterRegressionAttempts.candidateDigest).toBe(candidateDigest)
+
+    // (b) Repeating Verifier dispatch with a DIFFERENT verifierRequestDigest (or candidateDigest) MUST reject with ZERO identity overwrite!
+    await expect(markVerifier({ verifierRequestDigest: conflictingVerifierDigest })).rejects.toThrow('Session-content lease unavailable')
+    await expect(markVerifier({ candidateDigest: conflictingCandidateDigest })).rejects.toThrow('Session-content lease unavailable')
+
+    const afterOverwriteAttempts = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterOverwriteAttempts.checkpoint).toBe('verifier_dispatch_started')
+    expect(afterOverwriteAttempts.verifierRequestDigest).toBe(verifierRequestDigest)
+    expect(afterOverwriteAttempts.candidateDigest).toBe(candidateDigest)
+
+    // (c) Exact-same-digest idempotent replay at verifier_dispatch_started continues working cleanly!
+    expectOk(await markVerifier())
+    const afterIdempotentVerifierReplay = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(afterIdempotentVerifierReplay.checkpoint).toBe('verifier_dispatch_started')
+    expect(afterIdempotentVerifierReplay.verifierRequestDigest).toBe(verifierRequestDigest)
+    expect(afterIdempotentVerifierReplay.candidateDigest).toBe(candidateDigest)
+
+    // (d) Expiry recovery retains the ORIGINAL verifierRequestDigest (neither rewound to Call 1 nor overwritten with spoof)!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.jobId, { leaseExpiresAt: Date.now() - 1_000 })
+    })
+    if (treatment) {
+      await t.mutation(internal.learnV2Teaching.recoverTreatmentSessionContentJob, {
+        userId: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+      })
+    }
+    else {
+      await t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    }
+    const recovered = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+    expect(recovered.status).toBe('blocked')
+    expect(recovered.terminalReason).toBe('reconciliation_required')
+    expect(recovered.reconciliationState).toBe('required')
+    expect(recovered.reconciliationRequestDigest).toBe(verifierRequestDigest)
+    expect(recovered.reconciliationRequestDigest).not.toBe(conflictingVerifierDigest)
+    expect(recovered.reconciliationRequestDigest).not.toBe(providerRequestDigest)
+  })
+
+  test.each([
+    { treatment: false, routingEnabled: true },
+    { treatment: false, routingEnabled: false },
+    { treatment: true, routingEnabled: true },
+    { treatment: true, routingEnabled: false },
+  ])('Issue #869 R1a+R1b Fix #2: verifier requires persisted predecessor receipt derived from frozen contract (v1 -> Call 1 receipt, v2 -> Call 2 receipt) on both lanes (treatment=$treatment, routingEnabled=$routingEnabled)', async ({ treatment, routingEnabled }) => {
+    const startLeaseAndCall1 = async (rubric: Rubric, tag: string) => {
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+        rubric,
+        tag,
+        treatment,
+        routingEnabled,
+      })
+      let leaseToken: string
+      let runningRevision: number
+      let briefPayloadDigest: string
+      let r2ModelHint: string | null
+      if (treatment) {
+        const lease = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'lease',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          expectedRevision: 1,
+        })
+        if (lease.kind !== 'leased') throw new Error('Expected lease')
+        leaseToken = lease.leaseToken
+        const begun = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'begin',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: lease.revision,
+        })
+        if (begun.kind !== 'running') throw new Error('Expected running')
+        runningRevision = begun.revision
+        const genInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+        })
+        if (!genInput || genInput.kind !== 'provider' || !genInput.phaseDJson) throw new Error('Expected treatment phaseD')
+        const parsed = JSON.parse(genInput.phaseDJson) as { briefPayloadDigest?: string, briefDigest?: string }
+        briefPayloadDigest = parsed.briefPayloadDigest ?? parsed.briefDigest ?? sha256LearnDigest(`brief-${tag}`)
+        r2ModelHint = genInput.model
+      }
+      else {
+        const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          expectedRevision: 1,
+        })
+        if (lease.kind !== 'leased') throw new Error('Expected lease')
+        leaseToken = lease.leaseToken
+        const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: lease.revision,
+        })
+        if (begun.status !== 'running') throw new Error('Expected running')
+        runningRevision = begun.revision
+        const genInput = await t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+        })
+        if (!('phaseD' in genInput) || !genInput.phaseD) throw new Error('Expected ordinary phaseD')
+        briefPayloadDigest = genInput.phaseD.briefPayloadDigest ?? sha256LearnDigest(`brief-${tag}`)
+        r2ModelHint = genInput.model
+      }
+      const r2Route = resolveLearnModelRoute('R2_session_content', {
+        legacyModel: r2ModelHint ?? 'openrouter/anthropic/claude-d11-gen',
+      })
+      const r2Snapshot = r2Route.mode === 'open_weight_default'
+        ? snapshotLearnModelRouteForDispatch(r2Route)
+        : undefined
+      const r4Route = resolveLearnModelRoute('R4_entailment_verifier', {
+        legacyModel: 'openrouter/anthropic/claude-d11-ver',
+      })
+      const r4Snapshot = r4Route.mode === 'open_weight_default'
+        ? snapshotLearnModelRouteForDispatch(r4Route)
+        : undefined
+      const providerRequestDigest = sha256LearnDigest(`fix2-c1-${tag}`)
+      const call1Args = {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerRequestDigest,
+        briefPayloadDigest,
+        providerRequestBytes: 512,
+        dispatchProtocolVersion: 2 as const,
+        ...(r2Snapshot !== undefined ? { providerModel: r2Route.model.trim(), dispatchRouteSnapshotR2: r2Snapshot } : {}),
+      }
+      if (treatment) {
+        expect(await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'mark_dispatch',
+          ...call1Args,
+        })).toEqual({ kind: 'ok' })
+      }
+      else {
+        expect(await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, call1Args)).toEqual({ status: 'ok' })
+      }
+      const markVer = async (extra: { heldOutApplicationRequestDigest?: string } = {}) => {
+        const payload = {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+          providerRequestDigest,
+          candidateDigest: sha256LearnDigest(`fix2-cand-${tag}`),
+          verifierRequestDigest: sha256LearnDigest(`fix2-ver-${tag}`),
+          verifierModel: r4Route.model.trim(),
+          dispatchProtocolVersion: 2 as const,
+          ...(r4Snapshot !== undefined ? { verifierRouted: true, dispatchRouteSnapshotR4: r4Snapshot } : {}),
+          ...extra,
+        }
+        if (treatment) {
+          return await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'mark_verifier_dispatch',
+            ...payload,
+          })
+        }
+        return await t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, payload)
+      }
+      const recordCall1 = async () => {
+        if (treatment) {
+          await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'record_response',
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerResponseId: `gen-fix2-c1-${tag}`,
+            providerResponseModel: r2Route.model.trim(),
+            providerRequestDigest,
+          })
+        }
+        else {
+          await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerResponseId: `gen-fix2-c1-${tag}`,
+            providerResponseModel: r2Route.model.trim(),
+            providerRequestDigest,
+          })
+        }
+      }
+      return { t, ids, leaseToken, runningRevision, providerRequestDigest, r2Route, r2Snapshot, markVer, recordCall1 }
+    }
+
+    // Part A (v2 contract): reject at provider_dispatch_started AND at provider_response_received; accept ONLY after held_out_response_received!
+    {
+      const tag = `fix2-v2-${treatment ? 't' : 'o'}-${routingEnabled ? 'r' : 'u'}`
+      const v2 = await startLeaseAndCall1(CONTRACT_V2, tag)
+      const heldOutDigest = sha256LearnDigest(`fix2-c2-${tag}`)
+
+      // Variant 1: at provider_dispatch_started (no Call 1 receipt) -> MUST reject!
+      await expect(v2.markVer()).rejects.toThrow('Session-content lease unavailable')
+      const afterEarlyVer = (await v2.t.run(ctx => ctx.db.get(v2.ids.jobId)))!
+      expect(afterEarlyVer.checkpoint).toBe('provider_dispatch_started')
+      expect(afterEarlyVer.verifierRequestDigest).toBeUndefined()
+
+      // Record Call 1 receipt -> checkpoint is now provider_response_received
+      await v2.recordCall1()
+      expect((await v2.t.run(ctx => ctx.db.get(v2.ids.jobId)))?.checkpoint).toBe('provider_response_received')
+
+      // Variant 2: on v2 job at provider_response_received (BEFORE Call 2 ran!) -> MUST reject!
+      await expect(v2.markVer()).rejects.toThrow('Session-content lease unavailable')
+      await expect(v2.markVer({ heldOutApplicationRequestDigest: heldOutDigest })).rejects.toThrow('Session-content lease unavailable')
+      const afterPreCall2Ver = (await v2.t.run(ctx => ctx.db.get(v2.ids.jobId)))!
+      expect(afterPreCall2Ver.checkpoint).toBe('provider_response_received')
+      expect(afterPreCall2Ver.verifierRequestDigest).toBeUndefined()
+
+      // Positive control: run Call 2 mark + Call 2 receipt -> Verifier advances cleanly!
+      if (treatment) {
+        await v2.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'mark_held_out_dispatch',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: v2.ids.jobId,
+          leaseToken: v2.leaseToken,
+          expectedRevision: v2.runningRevision,
+          providerRequestDigest: v2.providerRequestDigest,
+          heldOutApplicationRequestDigest: heldOutDigest,
+          ...(v2.r2Snapshot !== undefined ? { dispatchRouteSnapshotR2: v2.r2Snapshot } : {}),
+        })
+        await v2.t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'record_held_out_response',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: v2.ids.jobId,
+          leaseToken: v2.leaseToken,
+          expectedRevision: v2.runningRevision,
+          providerResponseId: `heldout-fix2-c2-${tag}`,
+          providerResponseModel: v2.r2Route.model.trim(),
+          providerRequestDigest: v2.providerRequestDigest,
+          heldOutApplicationRequestDigest: heldOutDigest,
+        })
+      }
+      else {
+        await v2.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+          dispatchStage: 'held_out_application',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: v2.ids.jobId,
+          leaseToken: v2.leaseToken,
+          expectedRevision: v2.runningRevision,
+          providerRequestDigest: v2.providerRequestDigest,
+          heldOutApplicationRequestDigest: heldOutDigest,
+          ...(v2.r2Snapshot !== undefined ? { dispatchRouteSnapshotR2: v2.r2Snapshot } : {}),
+        })
+        await v2.t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+          dispatchStage: 'held_out_application',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: v2.ids.jobId,
+          leaseToken: v2.leaseToken,
+          expectedRevision: v2.runningRevision,
+          providerResponseId: `heldout-fix2-c2-${tag}`,
+          providerResponseModel: v2.r2Route.model.trim(),
+          providerRequestDigest: v2.providerRequestDigest,
+          heldOutApplicationRequestDigest: heldOutDigest,
+        })
+      }
+      expect(await v2.markVer({ heldOutApplicationRequestDigest: heldOutDigest })).toEqual(treatment ? { kind: 'ok' } : { status: 'ok' })
+      expect((await v2.t.run(ctx => ctx.db.get(v2.ids.jobId)))?.checkpoint).toBe('verifier_dispatch_started')
+    }
+
+    // Part B (v1 single-call contract): reject at provider_dispatch_started; accept cleanly after Call 1 receipt (provider_response_received)!
+    {
+      const tag = `fix2-v1-${treatment ? 't' : 'o'}-${routingEnabled ? 'r' : 'u'}`
+      const v1 = await startLeaseAndCall1(CONTRACT_V1, tag)
+
+      // Variant: at provider_dispatch_started (no Call 1 receipt) -> MUST reject!
+      await expect(v1.markVer()).rejects.toThrow('Session-content lease unavailable')
+      expect((await v1.t.run(ctx => ctx.db.get(v1.ids.jobId)))?.checkpoint).toBe('provider_dispatch_started')
+      expect((await v1.t.run(ctx => ctx.db.get(v1.ids.jobId)))?.verifierRequestDigest).toBeUndefined()
+
+      // Control: after Call 1 receipt -> Verifier advances cleanly!
+      await v1.recordCall1()
+      expect(await v1.markVer()).toEqual(treatment ? { kind: 'ok' } : { status: 'ok' })
+      expect((await v1.t.run(ctx => ctx.db.get(v1.ids.jobId)))?.checkpoint).toBe('verifier_dispatch_started')
+    }
+  })
+
+  test.each([
+    { treatment: false },
+    { treatment: true },
+  ])('Issue #869 R1a+R1b Fix #3: in-flight Call 2 and Verifier replays during provider suspension preserve checkpoint/lease for expiry reconciliation while fresh pre-dispatch refusals still settle not_required (treatment=$treatment)', async ({ treatment }) => {
+    const setupToCheckpoint = async (target: 'provider_response_received' | 'held_out_dispatch_started' | 'held_out_response_received' | 'verifier_dispatch_started', tag: string) => {
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+        rubric: CONTRACT_V2,
+        tag,
+        treatment,
+        routingEnabled: false,
+      })
+      let leaseToken: string
+      let runningRevision: number
+      let briefPayloadDigest: string
+      let r2ModelHint: string | null
+      if (treatment) {
+        const lease = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'lease', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+        })
+        if (lease.kind !== 'leased') throw new Error('Expected lease')
+        leaseToken = lease.leaseToken
+        const begun = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'begin', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: lease.revision,
+        })
+        if (begun.kind !== 'running') throw new Error('Expected running')
+        runningRevision = begun.revision
+        const genInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision,
+        })
+        if (!genInput || genInput.kind !== 'provider' || !genInput.phaseDJson) throw new Error('Expected treatment phaseD')
+        const parsed = JSON.parse(genInput.phaseDJson) as { briefPayloadDigest?: string, briefDigest?: string }
+        briefPayloadDigest = parsed.briefPayloadDigest ?? parsed.briefDigest ?? sha256LearnDigest(`brief-${tag}`)
+        r2ModelHint = genInput.model
+      }
+      else {
+        const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+        })
+        if (lease.kind !== 'leased') throw new Error('Expected lease')
+        leaseToken = lease.leaseToken
+        const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: lease.revision,
+        })
+        if (begun.status !== 'running') throw new Error('Expected running')
+        runningRevision = begun.revision
+        const genInput = await t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision,
+        })
+        if (!('phaseD' in genInput) || !genInput.phaseD) throw new Error('Expected ordinary phaseD')
+        briefPayloadDigest = genInput.phaseD.briefPayloadDigest ?? sha256LearnDigest(`brief-${tag}`)
+        r2ModelHint = genInput.model
+      }
+      const r2Model = (r2ModelHint ?? 'openrouter/anthropic/claude-d11-gen').trim()
+      const providerRequestDigest = sha256LearnDigest(`fix3-c1-${tag}`)
+      const heldOutApplicationRequestDigest = sha256LearnDigest(`fix3-c2-${tag}`)
+      const candidateDigest = sha256LearnDigest(`fix3-cand-${tag}`)
+      const verifierRequestDigest = sha256LearnDigest(`fix3-ver-${tag}`)
+      const call2Args = {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerRequestDigest,
+        heldOutApplicationRequestDigest,
+      }
+      const verifierArgs = {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerRequestDigest,
+        heldOutApplicationRequestDigest,
+        candidateDigest,
+        verifierRequestDigest,
+        verifierModel: 'openrouter/anthropic/claude-d11-ver',
+        dispatchProtocolVersion: 2 as const,
+      }
+      const call1 = async () => treatment
+        ? await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'mark_dispatch',
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerRequestDigest,
+            briefPayloadDigest,
+            providerRequestBytes: 512,
+            dispatchProtocolVersion: 2,
+          })
+        : await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerRequestDigest,
+            briefPayloadDigest,
+            providerRequestBytes: 512,
+            dispatchProtocolVersion: 2,
+          })
+      const call2 = async () => treatment
+        ? await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, { action: 'mark_held_out_dispatch', ...call2Args })
+        : await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, { dispatchStage: 'held_out_application', ...call2Args })
+      const verifier = async () => treatment
+        ? await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, { action: 'mark_verifier_dispatch', ...verifierArgs })
+        : await t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, verifierArgs)
+
+      await call1()
+      if (treatment) {
+        await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'record_response',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+          providerResponseId: `gen-fix3-c1-${tag}`,
+          providerResponseModel: r2Model,
+          providerRequestDigest,
+        })
+      }
+      else {
+        await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+          providerResponseId: `gen-fix3-c1-${tag}`,
+          providerResponseModel: r2Model,
+          providerRequestDigest,
+        })
+      }
+      if (target !== 'provider_response_received') {
+        await call2()
+      }
+      if (target === 'held_out_response_received' || target === 'verifier_dispatch_started') {
+        if (treatment) {
+          await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'record_held_out_response',
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerResponseId: `heldout-fix3-c2-${tag}`,
+            providerResponseModel: r2Model,
+            providerRequestDigest,
+            heldOutApplicationRequestDigest,
+          })
+        }
+        else {
+          await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+            dispatchStage: 'held_out_application',
+            tokenIdentifier: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+            leaseToken,
+            expectedRevision: runningRevision,
+            providerResponseId: `heldout-fix3-c2-${tag}`,
+            providerResponseModel: r2Model,
+            providerRequestDigest,
+            heldOutApplicationRequestDigest,
+          })
+        }
+      }
+      if (target === 'verifier_dispatch_started') {
+        await verifier()
+      }
+      const expireAndRecover = async () => {
+        await t.run(ctx => ctx.db.patch(ids.jobId, { leaseExpiresAt: Date.now() - 1_000 }))
+        if (treatment) {
+          await t.mutation(internal.learnV2Teaching.recoverTreatmentSessionContentJob, {
+            userId: OWNER.tokenIdentifier,
+            jobId: ids.jobId,
+          })
+        }
+        else {
+          await t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+        }
+      }
+      return { t, ids, leaseToken, heldOutApplicationRequestDigest, verifierRequestDigest, call2, verifier, expireAndRecover }
+    }
+
+    // 1. Call 2 in-flight replay while suspended (variant) preserves exact job/checkpoint/lease -> expiry records reconciliation_required + heldOutApplicationRequestDigest
+    {
+      const c2Replay = await setupToCheckpoint('held_out_dispatch_started', `fix3-c2-replay-${treatment ? 't' : 'o'}`)
+      const beforeReplay = (await c2Replay.t.run(ctx => ctx.db.get(c2Replay.ids.jobId)))!
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+      expect(await c2Replay.call2()).toEqual(treatment
+        ? { kind: 'blocked', reason: 'provider_unavailable' }
+        : { status: 'blocked', reason: 'provider_unavailable' })
+      const preserved = (await c2Replay.t.run(ctx => ctx.db.get(c2Replay.ids.jobId)))!
+      expect(preserved).toEqual(beforeReplay)
+      expect(preserved.status).toBe('running')
+      expect(preserved.checkpoint).toBe('held_out_dispatch_started')
+      expect(preserved.leaseToken).toBe(c2Replay.leaseToken)
+      expect(preserved.heldOutApplicationRequestDigest).toBe(c2Replay.heldOutApplicationRequestDigest)
+      expect(preserved.terminalReason).toBeUndefined()
+
+      await c2Replay.expireAndRecover()
+      const recovered = (await c2Replay.t.run(ctx => ctx.db.get(c2Replay.ids.jobId)))!
+      expect(recovered.status).toBe('blocked')
+      expect(recovered.terminalReason).toBe('reconciliation_required')
+      expect(recovered.reconciliationState).toBe('required')
+      expect(recovered.reconciliationRequestDigest).toBe(c2Replay.heldOutApplicationRequestDigest)
+    }
+
+    // Control: fresh pre-Call-2 refusal while suspended still settles blocked + not_required cleanly
+    {
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const c2Fresh = await setupToCheckpoint('provider_response_received', `fix3-c2-fresh-${treatment ? 't' : 'o'}`)
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+      expect(await c2Fresh.call2()).toEqual(treatment
+        ? { kind: 'blocked', reason: 'provider_unavailable' }
+        : { status: 'blocked', reason: 'provider_unavailable' })
+      const settled = (await c2Fresh.t.run(ctx => ctx.db.get(c2Fresh.ids.jobId)))!
+      expect(settled.status).toBe('blocked')
+      expect(settled.terminalReason).toBe('provider_unavailable')
+      expect(settled.reconciliationState).toBe('not_required')
+      expect(settled.checkpoint).toBeUndefined()
+      expect(settled.leaseToken).toBeUndefined()
+    }
+
+    // 2. Verifier in-flight replay while suspended (variant) preserves exact job/checkpoint/lease -> expiry records reconciliation_required + verifierRequestDigest
+    {
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const verReplay = await setupToCheckpoint('verifier_dispatch_started', `fix3-ver-replay-${treatment ? 't' : 'o'}`)
+      const beforeReplay = (await verReplay.t.run(ctx => ctx.db.get(verReplay.ids.jobId)))!
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+      expect(await verReplay.verifier()).toEqual(treatment
+        ? { kind: 'blocked', reason: 'provider_unavailable' }
+        : { status: 'blocked', reason: 'provider_unavailable' })
+      const preserved = (await verReplay.t.run(ctx => ctx.db.get(verReplay.ids.jobId)))!
+      expect(preserved).toEqual(beforeReplay)
+      expect(preserved.status).toBe('running')
+      expect(preserved.checkpoint).toBe('verifier_dispatch_started')
+      expect(preserved.leaseToken).toBe(verReplay.leaseToken)
+      expect(preserved.verifierRequestDigest).toBe(verReplay.verifierRequestDigest)
+      expect(preserved.terminalReason).toBeUndefined()
+
+      await verReplay.expireAndRecover()
+      const recovered = (await verReplay.t.run(ctx => ctx.db.get(verReplay.ids.jobId)))!
+      expect(recovered.status).toBe('blocked')
+      expect(recovered.terminalReason).toBe('reconciliation_required')
+      expect(recovered.reconciliationState).toBe('required')
+      expect(recovered.reconciliationRequestDigest).toBe(verReplay.verifierRequestDigest)
+    }
+
+    // Control: fresh pre-Verifier refusal while suspended still settles blocked + not_required cleanly
+    {
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const verFresh = await setupToCheckpoint('held_out_response_received', `fix3-ver-fresh-${treatment ? 't' : 'o'}`)
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+      expect(await verFresh.verifier()).toEqual(treatment
+        ? { kind: 'blocked', reason: 'provider_unavailable' }
+        : { status: 'blocked', reason: 'provider_unavailable' })
+      const settled = (await verFresh.t.run(ctx => ctx.db.get(verFresh.ids.jobId)))!
+      expect(settled.status).toBe('blocked')
+      expect(settled.terminalReason).toBe('provider_unavailable')
+      expect(settled.reconciliationState).toBe('not_required')
+      expect(settled.checkpoint).toBeUndefined()
+      expect(settled.leaseToken).toBeUndefined()
+    }
+  })
+
+  test.each([
+    { treatment: false },
+    { treatment: true },
+  ])('Issue #869 R1a Fix #4: Today and versioned treatment session recovery align canRetryGeneration with retry mutation across eligible, suspended, ambiguity, withdrawal, and exhausted-lease states while preserving ordinary Today separation (treatment=$treatment)', async ({ treatment }) => {
+    const execAction = treatment
+      ? internal.learnV2Teaching.executeTreatmentSessionContentGeneration
+      : internal.learnV2SessionContent.executeSessionContentGeneration
+
+    const invokePublicRetry = async (
+      owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+      sessionId: Id<'studySessions'>,
+      expectedSessionRevision: number,
+      idempotencyKey: string,
+    ): Promise<Id<'learnJobs'>> => {
+      if (treatment) {
+        const retried = await owner.mutation(api.learnV2Teaching.retrySessionContentGeneration, {
+          contract,
+          studySessionId: sessionId,
+          expectedSessionRevision,
+          idempotencyKey,
+        })
+        if (retried.status !== 'ok') throw new Error(`Expected retry ok, got ${JSON.stringify(retried)}`)
+        return retried.result.jobId
+      }
+      const retried = await owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, {
+        studySessionId: sessionId,
+        expectedSessionRevision,
+        idempotencyKey,
+      })
+      return retried.jobId
+    }
+
+    const readRecoverySurface = async (
+      owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+      sessionId: Id<'studySessions'>,
+    ) => {
+      if (treatment) {
+        // Ordinary unversioned getToday MUST remain strictly separated (empty) for stamped treatment sessions!
+        expect(await owner.query(api.learnV2Today.getToday, {})).toMatchObject({ status: 'empty' })
+        // Versioned teaching read with wrong/unauthorized user MUST return unavailable!
+        return await owner.query(api.learnV2Teaching.getSessionContent, {
+          contract,
+          studySessionId: sessionId,
+        })
+      }
+      return await owner.query(api.learnV2Today.getToday, {})
+    }
+
+    const seedRefusedSession = async (tag: string) => {
+      control.generateCompletionMock.mockReset()
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const seeded = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+      simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await seeded.t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: seeded.ids.jobId,
+        expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const session = (await seeded.t.run(ctx => ctx.db.get(seeded.ids.sessionId)))!
+      const job = (await seeded.t.run(ctx => ctx.db.get(seeded.ids.jobId)))!
+      return { ...seeded, session, job }
+    }
+
+    // 1. Control (eligible after provider restore) vs Suspended variant:
+    {
+      const s = await seedRefusedSession(`fix4-elig-${treatment ? 't' : 'o'}`)
+      expect(await readRecoverySurface(s.owner, s.ids.sessionId)).toMatchObject({
+        status: 'blocked',
+        reason: 'provider_unavailable',
+        sessionId: s.ids.sessionId,
+        sessionRevision: s.session.revision,
+        canRetryGeneration: false,
+      })
+      if (treatment) {
+        const stranger = s.t.withIdentity({ tokenIdentifier: 'https://clerk.example|stranger-fix4', subject: 'stranger-fix4' })
+        expect(await stranger.query(api.learnV2Teaching.getSessionContent, {
+          contract,
+          studySessionId: s.ids.sessionId,
+        })).toEqual({ status: 'unavailable' })
+      }
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      expect(await readRecoverySurface(s.owner, s.ids.sessionId)).toMatchObject({
+        status: 'blocked',
+        reason: 'provider_unavailable',
+        sessionId: s.ids.sessionId,
+        sessionRevision: s.session.revision,
+        canRetryGeneration: true,
+      })
+      const retryJobId = await invokePublicRetry(s.owner, s.ids.sessionId, s.session.revision, `fix4-elig-retry-${treatment ? 't' : 'o'}`)
+      expect(retryJobId).toBeTruthy()
+    }
+
+    // 2. Ambiguity variant (provider restored, reconciliationState='required') -> canRetryGeneration: false (matches retry rejection!)
+    {
+      const s = await seedRefusedSession(`fix4-ambig-${treatment ? 't' : 'o'}`)
+      await s.t.run(ctx => ctx.db.patch(s.ids.jobId, {
+        reconciliationState: 'required',
+        reconciliationRequestDigest: s.job.heldOutApplicationRequestDigest,
+        terminalReason: 'reconciliation_required',
+      }))
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      expect(await readRecoverySurface(s.owner, s.ids.sessionId)).toMatchObject({
+        status: 'blocked',
+        sessionId: s.ids.sessionId,
+        canRetryGeneration: false,
+      })
+      await expect(
+        invokePublicRetry(s.owner, s.ids.sessionId, s.session.revision, `fix4-ambig-retry-${treatment ? 't' : 'o'}`),
+      ).rejects.toThrow(/shortcut_forbidden|reconciliation_required/)
+    }
+
+    // 3. Withdrawal variant (provider restored, source rights withdrawn) -> canRetryGeneration: false (matches retry rejection!)
+    {
+      const s = await seedRefusedSession(`fix4-withdraw-${treatment ? 't' : 'o'}`)
+      await s.t.run(ctx => ctx.db.patch(s.ids.sourceSnapshotId, {
+        rightsStatus: 'prohibited',
+        effectiveStatus: 'unavailable',
+        recordRevision: 2,
+      }))
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      expect(await readRecoverySurface(s.owner, s.ids.sessionId)).toMatchObject({
+        status: 'blocked',
+        sessionId: s.ids.sessionId,
+        canRetryGeneration: false,
+      })
+      await expect(
+        invokePublicRetry(s.owner, s.ids.sessionId, s.session.revision, `fix4-withdraw-retry-${treatment ? 't' : 'o'}`),
+      ).rejects.toThrow('stale_brief_input')
+    }
+
+    // 4. Exhausted-lease variant (provider restored, 2-lease ceiling reached) -> canRetryGeneration: false (matches retry rejection!)
+    {
+      const tag = `fix4-exhaust-${treatment ? 't' : 'o'}`
+      const s = await seedRefusedSession(tag)
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const retry1 = await invokePublicRetry(s.owner, s.ids.sessionId, s.session.revision, `${tag}-r1`)
+      control.generateCompletionMock.mockReset()
+      simulateProviders(CONTRACT_V2, `${tag}-r2`, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await s.t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: retry1,
+        expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const after2 = (await s.t.run(ctx => ctx.db.get(s.ids.sessionId)))!
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      expect(await readRecoverySurface(s.owner, s.ids.sessionId)).toMatchObject({
+        status: 'blocked',
+        sessionId: s.ids.sessionId,
+        sessionRevision: after2.revision,
+        canRetryGeneration: false,
+      })
+      await expect(
+        invokePublicRetry(s.owner, s.ids.sessionId, after2.revision, `${tag}-r2-over`),
+      ).rejects.toThrow('key_cannot_reset_budget')
+    }
+  })
+
+  test.each([
+    { treatment: false },
+    { treatment: true },
+  ])('Issue #869 R1a Fix #5 (P2): unrouted verifier replay rejects unexpected legacy_passthrough route snapshot while omitted-snapshot control replays cleanly (treatment=$treatment)', async ({ treatment }) => {
+    const tag = `fix5-unrouted-${treatment ? 't' : 'o'}`
+    const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      treatment,
+      routingEnabled: false,
+    })
+    let leaseToken: string
+    let runningRevision: number
+    let briefPayloadDigest: string
+    let r2ModelHint: string | null
+    if (treatment) {
+      const lease = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'lease', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+      })
+      if (lease.kind !== 'leased') throw new Error('Expected lease')
+      leaseToken = lease.leaseToken
+      const begun = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'begin', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: lease.revision,
+      })
+      if (begun.kind !== 'running') throw new Error('Expected running')
+      runningRevision = begun.revision
+      const genInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision,
+      })
+      if (!genInput || genInput.kind !== 'provider' || !genInput.phaseDJson) throw new Error('Expected treatment phaseD')
+      const parsed = JSON.parse(genInput.phaseDJson) as { briefPayloadDigest?: string, briefDigest?: string }
+      briefPayloadDigest = parsed.briefPayloadDigest ?? parsed.briefDigest ?? sha256LearnDigest(`brief-${tag}`)
+      r2ModelHint = genInput.model
+    }
+    else {
+      const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+      })
+      if (lease.kind !== 'leased') throw new Error('Expected lease')
+      leaseToken = lease.leaseToken
+      const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: lease.revision,
+      })
+      if (begun.status !== 'running') throw new Error('Expected running')
+      runningRevision = begun.revision
+      const genInput = await t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision,
+      })
+      if (!('phaseD' in genInput) || !genInput.phaseD) throw new Error('Expected ordinary phaseD')
+      briefPayloadDigest = genInput.phaseD.briefPayloadDigest ?? sha256LearnDigest(`brief-${tag}`)
+      r2ModelHint = genInput.model
+    }
+
+    const r2Model = (r2ModelHint ?? 'openrouter/anthropic/claude-d11-gen').trim()
+    const verifierModel = 'openrouter/anthropic/claude-d11-ver'
+    const providerRequestDigest = sha256LearnDigest(`fix5-c1-${tag}`)
+    const heldOutApplicationRequestDigest = sha256LearnDigest(`fix5-c2-${tag}`)
+    const candidateDigest = sha256LearnDigest(`fix5-cand-${tag}`)
+    const verifierRequestDigest = sha256LearnDigest(`fix5-ver-${tag}`)
+    const legacyR4Snapshot = snapshotLearnModelRouteForDispatch(
+      resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: verifierModel, enabled: false }),
+    )
+    expect(legacyR4Snapshot.mode).toBe('legacy_passthrough')
+
+    if (treatment) {
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_dispatch', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerRequestDigest, briefPayloadDigest, providerRequestBytes: 512, dispatchProtocolVersion: 2,
+      })
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'record_response', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerResponseId: `gen-fix5-c1-${tag}`, providerResponseModel: r2Model, providerRequestDigest,
+      })
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'mark_held_out_dispatch', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerRequestDigest, heldOutApplicationRequestDigest,
+      })
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'record_held_out_response', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerResponseId: `heldout-fix5-c2-${tag}`, providerResponseModel: r2Model, providerRequestDigest, heldOutApplicationRequestDigest,
+      })
+    }
+    else {
+      await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerRequestDigest, briefPayloadDigest, providerRequestBytes: 512, dispatchProtocolVersion: 2,
+      })
+      await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerResponseId: `gen-fix5-c1-${tag}`, providerResponseModel: r2Model, providerRequestDigest,
+      })
+      await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        dispatchStage: 'held_out_application', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerRequestDigest, heldOutApplicationRequestDigest,
+      })
+      await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        dispatchStage: 'held_out_application', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision, providerResponseId: `heldout-fix5-c2-${tag}`, providerResponseModel: r2Model, providerRequestDigest, heldOutApplicationRequestDigest,
+      })
+    }
+
+    const markVer = async (withLegacySnapshot: boolean) => {
+      const payload = {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: runningRevision,
+        providerRequestDigest,
+        heldOutApplicationRequestDigest,
+        candidateDigest,
+        verifierRequestDigest,
+        verifierModel,
+        dispatchProtocolVersion: 2 as const,
+        ...(withLegacySnapshot ? { dispatchRouteSnapshotR4: legacyR4Snapshot } : {}),
+      }
+      return treatment
+        ? await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, { action: 'mark_verifier_dispatch', ...payload })
+        : await t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, payload)
+    }
+
+    // Fresh unrouted verifier dispatch succeeds
+    expect(await markVer(false)).toEqual(treatment ? { kind: 'ok' } : { status: 'ok' })
+    // Control: omitted-snapshot exact replay succeeds cleanly
+    expect(await markVer(false)).toEqual(treatment ? { kind: 'ok' } : { status: 'ok' })
+    // Variant: supplying unexpected legacy_passthrough route snapshot on unrouted replay MUST reject!
+    await expect(markVer(true)).rejects.toThrow('Session-content lease unavailable')
+  })
+
+  test('Issue #869 R2 regression: Today matches retry mutation after Phase D admission rollback for pre-freeze lease exhaustion', async () => {
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+    const tag = '869-r2-prefreeze-rollback'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      treatment: false,
+    })
+
+    // Simulate a legacy-shaped studySession (no Phase D plan fields or activeBriefSnapshotId) whose job ran
+    // with stored Phase D commandIntentDigest and exhausted both leases before freezing a brief.
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.sessionId, {
+        teachingPurpose: undefined,
+        followUpReason: undefined,
+        workloadTreatment: undefined,
+        readinessSnapshotId: undefined,
+        activeBriefSnapshotId: undefined,
+        scheduledStartAt: BASE_NOW - 60_000,
+        scheduledEndAt: BASE_NOW + 3_600_000,
+      })
+      await ctx.db.patch(ids.jobId, {
+        status: 'leased',
+        attempts: 2,
+        leaseToken: 'expired-prefreeze-lease',
+        leaseExpiresAt: Date.now() - 1_000,
+        commandIntentDigest: sha256LearnDigest(`intent-${tag}`),
+        modelRoutingVersion: 'learn-model-routing.v1',
+        briefSnapshotId: undefined,
+      })
+    })
+
+    await t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    const settledSession = (await t.run(ctx => ctx.db.get(ids.sessionId)))!
+    expect(settledSession.status).toBe('generation_failed')
+    expect(settledSession.auditReasonCode).toBe('attempt_limit_exhausted')
+    expect(settledSession.activeBriefSnapshotId).toBeUndefined()
+
+    // Control: with Phase D admission enabled, Today reports canRetryGeneration: false.
+    control.phaseDAdmission = true
+    const todayEnabled = await owner.query(api.learnV2Today.getToday, {})
+    expect(todayEnabled).toMatchObject({
+      status: 'blocked',
+      sessionId: ids.sessionId,
+      reason: 'attempt_limit_exhausted',
+      canRetryGeneration: false,
+    })
+
+    // Variant: after Phase D admission rolls back, Today STILL reports canRetryGeneration: false,
+    // matching retrySessionContentGeneration rejecting with key_cannot_reset_budget.
+    control.phaseDAdmission = false
+    const todayRolledBack = await owner.query(api.learnV2Today.getToday, {})
+    expect(todayRolledBack).toMatchObject({
+      status: 'blocked',
+      sessionId: ids.sessionId,
+      reason: 'attempt_limit_exhausted',
+      canRetryGeneration: false,
+    })
+    await expect(owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: settledSession.revision,
+      idempotencyKey: `retry-after-rollback-${tag}`,
+    })).rejects.toThrow('key_cannot_reset_budget')
   })
 })
 

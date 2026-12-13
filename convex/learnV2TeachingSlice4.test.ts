@@ -2398,6 +2398,15 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
         dispatchProtocolVersion: 2,
       })).toEqual({ kind: 'ok' })
       expect(await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'record_response',
+        tokenIdentifier: LEARNER.tokenIdentifier,
+        jobId: persistedJobId.jobId,
+        leaseToken: 'real-tx-lease',
+        expectedRevision: 2,
+        providerResponseId: 'gen-treat-routed-c1-1',
+        providerResponseModel: liveR2Snap.model,
+      })).toEqual({ kind: 'ok' })
+      expect(await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
         action: 'mark_verifier_dispatch',
         tokenIdentifier: LEARNER.tokenIdentifier,
         jobId: persistedJobId.jobId,
