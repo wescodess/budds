@@ -6561,3 +6561,160 @@ test('#848 R3 M1: storeVerifiedSharedPublicSource and invalidateSharedPublicSour
     nowMs: 1797000000000.5,
   })).rejects.toThrow(/Invalid timestamp/u)
 })
+
+test('#863 Item 3: withdrawing /manual purges legacy 75f1cb91 percent-encoded /%6Danual shared-cache bytes while protecting replacement content', async () => {
+  vi.useFakeTimers()
+  try {
+    phaseGFlags.enabled = true
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 13, 2, 0, 0)
+    const canonicalUrl = 'https://legacy-cache-863.example.org/manual'
+    const encodedLegacyUrl = 'https://legacy-cache-863.example.org/%6Danual'
+    const unrelatedUrl = 'https://unrelated-cache-863.example.org/keep'
+
+    // 1. Seed a legacy 75f1cb91 shared-cache row with percent-encoded path and NO redirect markers / rightsRevision / rightsGrants,
+    //    plus an unrelated cached row that must stay untouched.
+    const { legacyId, unrelatedId } = await t.run(async (ctx) => {
+      const legacyId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: encodedLegacyUrl,
+        publicLocator: 'https://legacy-cache-863.example.org/',
+        title: 'Legacy Manual',
+        attribution: 'legacy-cache-863.example.org (CC0-1.0)',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'a'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'LEGACY_SECRET_EXCERPT_BYTES_863',
+        topicTokens: ['legacy', 'manual'],
+        searchText: 'Legacy Manual legacy manual',
+        verifiedAt: now - 10_000,
+        expiresAt: now + 86_400_000,
+      })
+      const unrelatedId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: unrelatedUrl,
+        publicLocator: 'https://unrelated-cache-863.example.org/',
+        title: 'Unrelated Manual',
+        attribution: 'unrelated-cache-863.example.org (CC0-1.0)',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'b'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'UNRELATED_KEEP_EXCERPT',
+        topicTokens: ['unrelated', 'manual'],
+        searchText: 'Unrelated Manual unrelated manual',
+        verifiedAt: now - 10_000,
+        expiresAt: now + 86_400_000,
+      })
+      return { legacyId, unrelatedId }
+    })
+
+    // 2. Withdraw canonical /manual and drain all scheduled continuations.
+    const withdrawn = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [canonicalUrl],
+      reason: 'rights_prohibited',
+      nowMs: now,
+    })
+    expect(withdrawn.kind).toBe('invalidated')
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // 3. Assert legacy /%6Danual cache row and its stored bytes are completely purged, while unrelated row stays intact.
+    expect(await t.run(ctx => ctx.db.get(legacyId))).toBeNull()
+    const remaining = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(JSON.stringify(remaining)).not.toContain('LEGACY_SECRET_EXCERPT_BYTES_863')
+    expect(await t.run(ctx => ctx.db.get(unrelatedId))).toMatchObject({
+      rightsStatus: 'permitted',
+      verifiedExcerpt: 'UNRELATED_KEEP_EXCERPT',
+    })
+
+    // 4. Replacement-content protection: seed a fresh legacy /%6Danual row behind >8 unrelated cache rows so withdrawal
+    //    defers shared_hops to a continuation, then regrant /manual with replacement content at the new revision BEFORE
+    //    draining continuations. After draining, stale legacy bytes are purged while the replacement cache row survives!
+    const regrantUrl = 'https://replacement-863.example.org/manual'
+    const regrantEncodedUrl = 'https://replacement-863.example.org/%6Danual'
+    const staleLegacyId = await t.run(async (ctx) => {
+      for (let i = 0; i < 10; i++) {
+        await ctx.db.insert('phaseGSharedPublicSources', {
+          storageVersion: 'learn-v2.phase-g-storage.v1',
+          canonicalUrl: `https://aaa-filler-${String(i).padStart(2, '0')}.example.org/doc`,
+          publicLocator: 'https://aaa-filler.example.org/',
+          title: `Filler ${i}`,
+          attribution: 'filler',
+          license: 'CC0-1.0',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          contentHash: 'c'.repeat(64),
+          contentType: 'text/html',
+          verifiedExcerpt: `Filler excerpt ${i}`,
+          topicTokens: ['filler'],
+          searchText: `Filler ${i}`,
+          verifiedAt: now - 10_000,
+          expiresAt: now + 86_400_000,
+        })
+      }
+      return await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: regrantEncodedUrl,
+        publicLocator: 'https://replacement-863.example.org/',
+        title: 'Stale Legacy Replacement Manual',
+        attribution: 'replacement-863.example.org (CC0-1.0)',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'd'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'STALE_PRE_REGRANT_BYTES',
+        topicTokens: ['stale'],
+        searchText: 'Stale Legacy Replacement Manual',
+        verifiedAt: now - 10_000,
+        expiresAt: now + 86_400_000,
+      })
+    })
+
+    const withdrawnRegrant = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [regrantUrl],
+      reason: 'robots_denied',
+      nowMs: now + 100,
+    })
+    expect(withdrawnRegrant).toMatchObject({ kind: 'invalidated', continuationScheduled: true })
+
+    // Regrant /manual with replacement content at revision 1 BEFORE continuation drains!
+    const storedReplacement = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: regrantUrl,
+      publicLocator: regrantUrl,
+      title: 'Replacement Permitted Manual',
+      attribution: 'replacement-863.example.org (CC0-1.0)',
+      license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license',
+      contentHash: 'e'.repeat(64),
+      contentType: 'text/html',
+      verifiedExcerpt: 'FRESH_REPLACEMENT_EXCERPT_BYTES',
+      expectedRightsRevision: 1,
+      nowMs: now + 200,
+    })
+    expect(storedReplacement).toMatchObject({ kind: 'updated', rightsRevision: 1 })
+
+    // Drain all scheduled continuations.
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // Stale legacy row (rev 0 < 1) MUST be deleted, while replacement cache row (rev 1) MUST survive!
+    expect(await t.run(ctx => ctx.db.get(staleLegacyId))).toBeNull()
+    const replacementRow = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources')
+      .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', regrantUrl))
+      .unique())
+    expect(replacementRow).toMatchObject({
+      rightsStatus: 'permitted',
+      rightsRevision: 1,
+      verifiedExcerpt: 'FRESH_REPLACEMENT_EXCERPT_BYTES',
+    })
+    const allAfter = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(JSON.stringify(allAfter)).not.toContain('STALE_PRE_REGRANT_BYTES')
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})

@@ -5,8 +5,10 @@ import { LEARN_PHASE_G_CLEANUP_BATCH_SIZE } from '../../shared/learn-phase-g-cap
 import { deriveCanonicalRepresentationUrl, deriveCanonicalRightsUrl } from '../../shared/learn-phase-g-discovery'
 import {
   hasPublicEvidence,
+  sourceContentKey,
   sourceRepresentationRightsKey,
   sourceRightsKey,
+  sourceRightsMetadataKey,
   type RightsSweep,
   type RightsSweepContinuation,
   type StoredRightsGrant,
@@ -164,6 +166,38 @@ export async function invalidateOwnerEvidenceForSweeps(
     invalidatedOwnerSources++
   }
 
+  const reprSweepMismatchesSnapshot = (sweep: RightsSweep | undefined, snapContentKey: string | undefined) =>
+    Boolean(sweep && !sweep.denied && sweep.contentKey && (!snapContentKey || snapContentKey !== sweep.contentKey))
+
+  const sharedCacheRowMatchesPending = async (row: Doc<'phaseGSharedPublicSources'>) => {
+    if (grantsMatchPending(row.rightsGrants, pending)) return true
+    const [pathKey, reprKey] = await Promise.all([
+      sourceRightsKey(row.canonicalUrl),
+      sourceRepresentationRightsKey(row.canonicalUrl),
+    ])
+    const rev = row.rightsRevision ?? 0
+    const pathSweep = pathKey ? pending.get(pathKey) : undefined
+    const reprSweep = reprKey ? pending.get(reprKey) : undefined
+    const hasStoredPathGrant = Boolean(pathKey && row.rightsGrants?.some(g => g.key === pathKey))
+    const hasStoredReprGrant = Boolean(reprKey && row.rightsGrants?.some(g => g.key === reprKey))
+    if (!hasStoredPathGrant && pathSweep && rev < pathSweep.revision) return true
+    if (!hasStoredReprGrant && reprSweep && rev < reprSweep.revision) return true
+    if (reprSweep && !reprSweep.denied) {
+      if (reprSweep.contentKey && row.contentHash.trim() && await sourceContentKey(row.contentHash) !== reprSweep.contentKey) {
+        return true
+      }
+      if (rev === 0 && !row.rightsGrants?.length && reprSweep.rightsMetadataHash) {
+        const rowMeta = await sourceRightsMetadataKey({
+          rightsProvenance: row.rightsProvenance,
+          license: row.license,
+          licenseUrl: row.licenseUrl,
+        })
+        if (rowMeta !== reprSweep.rightsMetadataHash) return true
+      }
+    }
+    return false
+  }
+
   const folderlessMatchesPending = async (source: Doc<'phaseGFolderlessSources'>) => {
     const url = source.canonicalUrl ?? source.publicLocator
     const pathKey = source.rightsKey ?? await sourceRightsKey(url)
@@ -175,9 +209,24 @@ export async function invalidateOwnerEvidenceForSweeps(
     const reprSweep = reprKey ? pending.get(reprKey) : undefined
     const hasStoredPathGrant = Boolean(pathKey && source.rightsGrants?.some(g => g.key === pathKey))
     const hasStoredReprGrant = Boolean(reprKey && source.rightsGrants?.some(g => g.key === reprKey))
+    let reprContentOrMetaMismatch = false
+    if (reprSweep && !reprSweep.denied) {
+      if (reprSweep.contentKey && await sourceContentKey(source.verifiedContentHash) !== reprSweep.contentKey) {
+        reprContentOrMetaMismatch = true
+      }
+      else if (rev === 0 && !source.rightsGrants?.length && reprSweep.rightsMetadataHash) {
+        const sourceMeta = await sourceRightsMetadataKey({
+          rightsProvenance: source.rightsProvenance,
+          license: source.license,
+          licenseUrl: source.licenseUrl,
+        })
+        if (sourceMeta !== reprSweep.rightsMetadataHash) reprContentOrMetaMismatch = true
+      }
+    }
     const matched = !pathKey
       || (!hasStoredPathGrant && Boolean(pathSweep) && rev < pathSweep!.revision)
       || (!hasStoredReprGrant && Boolean(reprSweep) && rev < reprSweep!.revision)
+      || reprContentOrMetaMismatch
       || grantsMatchPending(source.rightsGrants, pending)
     return { matched, pathKey }
   }
@@ -214,6 +263,12 @@ export async function invalidateOwnerEvidenceForSweeps(
     const hops = pins.hops ?? [pins.submitted, pins.fetched]
     const matchedHopKey = findMatchingGrantKey(hops, pending)
     if (matchedHopKey) return { matched: true, matchedKey: matchedHopKey, hops }
+    const snapContentKey = snapshot.contentHash ? await sourceContentKey(snapshot.contentHash) : undefined
+    for (const hop of hops) {
+      if (hop.key.startsWith('repr:') && reprSweepMismatchesSnapshot(pending.get(hop.key), snapContentKey)) {
+        return { matched: true, matchedKey: hop.key, hops }
+      }
+    }
     if (!hops.some(h => h.key.startsWith('repr:'))) {
       const identity = await ctx.db.get(snapshot.sourceIdentityId)
       const submittedUrl = identity?.canonicalUrl ?? identity?.privateLocator ?? identity?.publicLocator
@@ -224,7 +279,8 @@ export async function invalidateOwnerEvidenceForSweeps(
       ])).filter((k): k is string => Boolean(k)))]
       for (const reprKey of reprKeys) {
         const reprSweep = pending.get(reprKey)
-        if (reprSweep && storedSnapshotRevisionForKey(snapshot, reprKey) < reprSweep.revision) {
+        if (reprSweep && (storedSnapshotRevisionForKey(snapshot, reprKey) < reprSweep.revision
+          || reprSweepMismatchesSnapshot(reprSweep, snapContentKey))) {
           return { matched: true, matchedKey: reprKey, hops }
         }
       }
@@ -235,12 +291,14 @@ export async function invalidateOwnerEvidenceForSweeps(
   const unpinnedSnapshotMatchesPending = async (snapshot: Snapshot, identity: Identity) => {
     const { submittedKey, fetchedKey, submittedReprKey, fetchedReprKey } = await legacySnapshotKeys(snapshot, identity)
     const keys = [...new Set([submittedKey, fetchedKey, submittedReprKey, fetchedReprKey].filter((k): k is string => Boolean(k)))]
+    const snapContentKey = snapshot.contentHash ? await sourceContentKey(snapshot.contentHash) : undefined
     let matchedKey: string | undefined
     for (const k of keys) {
       const sweep = pending.get(k)
       // Compare each swept key against its OWN stored grant revision (never
       // compare a representation revision against an independent path sweep).
-      if (sweep && storedSnapshotRevisionForKey(snapshot, k) < sweep.revision) {
+      if (sweep && (storedSnapshotRevisionForKey(snapshot, k) < sweep.revision
+        || (k.startsWith('repr:') && reprSweepMismatchesSnapshot(sweep, snapContentKey)))) {
         matchedKey = k
         break
       }
@@ -362,7 +420,7 @@ export async function invalidateOwnerEvidenceForSweeps(
           remaining--
           await invalidateSnapshotRow(snapshot)
         }
-        else if (matchedKey && overflowMarked < TARGETED_OVERFLOW_MARK_CAP) {
+        else if (matchedKey && (pending.get(matchedKey)?.revision ?? 0) > 0 && overflowMarked < TARGETED_OVERFLOW_MARK_CAP) {
           overflowMarked++
           if (snapshot.publicRightsKey === undefined) {
             await ctx.db.patch(snapshot._id, {
@@ -509,7 +567,7 @@ export async function invalidateOwnerEvidenceForSweeps(
     else if (stage === 'shared_hops') {
       const batch = await readHopBatch(
         () => ctx.db.query('phaseGSharedPublicSources')
-          .withIndex('by_hasRedirectHops_and_rightsStatus', q => q.eq('hasRedirectHops', true).eq('rightsStatus', 'permitted')),
+          .withIndex('by_canonicalUrl', q => q.gte('canonicalUrl', 'https://').lt('canonicalUrl', 'https:/0')),
         cursor, remaining, paginationState,
       )
       if (batch.deferred) {
@@ -518,7 +576,8 @@ export async function invalidateOwnerEvidenceForSweeps(
       }
       for (const row of batch.page) {
         remaining = Math.max(0, remaining - 1)
-        if (grantsMatchPending(row.rightsGrants, pending)) await ctx.db.delete(row._id)
+        if (row.rightsStatus !== 'permitted') continue
+        if (await sharedCacheRowMatchesPending(row)) await ctx.db.delete(row._id)
       }
       if (!batch.done) {
         nextContinuation = { stage, cursor: batch.continueCursor }

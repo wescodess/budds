@@ -21,7 +21,7 @@ import {
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import {
   cacheRevision, canDeliverSource, commitVerifiedPublicAccess, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
-  readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, type RightsSweep, sourceRepresentationRightsKey, sourceRightsKey, type StoredRightsGrant, withdrawObservedPublicAccess,
+  loadPendingRightsSweeps, readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, type RightsSweep, sourceRepresentationRightsKey, sourceRightsKey, type StoredRightsGrant, withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
 import { getLiveFolder } from './lib/folderAncestry'
@@ -2034,6 +2034,21 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     const now = resolveNowMs(args.nowMs)
     const sanitizedLicenseUrl = args.licenseUrl ? canonicalizeSharedPublicSourceUrl(args.licenseUrl) : null
 
+    const drainCorrectionSweeps = async (sweeps: readonly RightsSweep[], observedUrls: readonly string[]) => {
+      const pending = await loadPendingRightsSweeps(ctx, sweeps)
+      if (!pending.size) return
+      const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, { observedUrls })
+      for (const { id } of pending.values()) {
+        await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
+      }
+      if (drained.hasMore) {
+        await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+          sweeps: [...pending.values()].map(({ id, revision }) => ({ id, revision })),
+          ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
+        })
+      }
+    }
+
     // Authenticated owner-fetch observation/correction path (e.g. when a concurrent
     // candidate removal refuses commitFetchResult). Validates the fetch lease strictly
     // in every mode, commits through the unified canonical authority engine using the
@@ -2076,44 +2091,9 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       })
       if (committed.kind !== 'ok') return { kind: committed.kind }
       if (committed.corrections.length) {
-        const pending = new Map<string, RightsSweep>()
-        for (const sweep of committed.corrections.slice(0, 32)) {
-          const row = await ctx.db.get(sweep.id)
-          if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
-        }
-        if (pending.size) {
-          const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, { observedUrls })
-          for (const { id } of pending.values()) {
-            await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
-          }
-          if (drained.hasMore) {
-            await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-              sweeps: [...pending.values()],
-              ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
-            })
-          }
-        }
+        await drainCorrectionSweeps(committed.corrections, observedUrls)
       }
       return { kind: 'observed' as const }
-    }
-
-    const drainCorrectionSweeps = async (sweeps: readonly RightsSweep[], observedUrls: readonly string[]) => {
-      const pending = new Map<string, RightsSweep>()
-      for (const sweep of sweeps.slice(0, 32)) {
-        const row = await ctx.db.get(sweep.id)
-        if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
-      }
-      if (!pending.size) return
-      const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, { observedUrls })
-      for (const { id } of pending.values()) {
-        await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
-      }
-      if (drained.hasMore) {
-        await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-          sweeps: [...pending.values()],
-          ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
-        })
-      }
     }
 
     // Mid-flight rollback: use the unified canonical authority engine in
@@ -2317,11 +2297,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     if (!canWithdrawUrls && !args.sweeps?.length) {
       return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
     }
-    const pending = new Map<string, RightsSweep>()
-    for (const sweep of args.sweeps?.slice(0, 32) ?? []) {
-      const row = await ctx.db.get(sweep.id)
-      if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
-    }
+    const pending = await loadPendingRightsSweeps(ctx, args.sweeps)
     const reason = args.reason === 'robots_denied' ? 'robots_denied'
       : args.reason === 'rights_unknown' ? 'rights_unknown' : 'noarchive'
     const withdrawn = canWithdrawUrls && args.urls?.length
@@ -2348,7 +2324,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     let continuationScheduled = false
     if (drained.hasMore) {
       await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-        sweeps: [...pending.values()],
+        sweeps: [...pending.values()].map(({ id, revision }) => ({ id, revision })),
         ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
       })
       continuationScheduled = true

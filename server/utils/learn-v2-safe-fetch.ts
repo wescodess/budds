@@ -34,6 +34,8 @@ export type SafeFetchReason =
   | 'http_status'
   | 'partial_content'
   | 'authentication_required'
+  | 'resource_gone'
+  | 'rights_prohibited'
   | 'unsupported_mime'
   | 'unsupported_charset'
   | 'unsupported_encoding'
@@ -57,6 +59,18 @@ export class SafeFetchError extends Error {
     this.retryable = code === 'deadline_exceeded' || retryable
     if (observedUrls?.length) this.observedUrls = observedUrls
   }
+}
+
+export function safeFetchWithdrawalReason(code: SafeFetchReason): 'robots_denied' | 'rights_prohibited' | null {
+  if (code === 'robots_denied') return 'robots_denied'
+  if (code === 'authentication_required' || code === 'resource_gone' || code === 'rights_prohibited') {
+    return 'rights_prohibited'
+  }
+  return null
+}
+
+function hasNoArchiveHeader(headers: IncomingHttpHeaders) {
+  return /\bnoarchive\b/i.test(header(headers, 'x-robots-tag') ?? '')
 }
 
 export type ResolvedAddress = { address: string, family: 4 | 6 }
@@ -693,14 +707,22 @@ async function requestBody(args: {
   const response = await args.transport(args.url, args.deadlineAt)
   try {
     assertDeadline(args.deadlineAt, args.now)
+    const observed = args.observedUrls?.length ? [...args.observedUrls] : undefined
     const status = response.statusCode ?? 0
-    if (status === 206 || header(response.headers, 'content-range') !== undefined) throw new SafeFetchError('partial_content')
+    const retryableStatus = status === 408 || status === 425 || status === 429 || status >= 500
     if (status === 401 || status === 403) {
-      throw new SafeFetchError('authentication_required', false, args.observedUrls?.length ? [...args.observedUrls] : undefined)
+      throw new SafeFetchError('authentication_required', false, observed)
     }
+    if (status === 410) {
+      throw new SafeFetchError('resource_gone', false, observed)
+    }
+    if (!retryableStatus && hasNoArchiveHeader(response.headers)) {
+      throw new SafeFetchError('rights_prohibited', false, observed)
+    }
+    if (status === 206 || header(response.headers, 'content-range') !== undefined) throw new SafeFetchError('partial_content')
     const declaredLength = Number(header(response.headers, 'content-length'))
     if (Number.isFinite(declaredLength) && declaredLength > args.maxWireBytes) throw new SafeFetchError('declared_size_overflow')
-    if (status !== 200) throw new SafeFetchError('http_status', status === 408 || status === 425 || status === 429 || status >= 500)
+    if (status !== 200) throw new SafeFetchError('http_status', retryableStatus)
     const { mediaType, charset } = mediaTypeAndCharset(header(response.headers, 'content-type'))
     if (args.acceptedMime && !args.acceptedMime.has(mediaType)) throw new SafeFetchError('unsupported_mime')
     const wire = await collectWireBody(response, args.maxWireBytes, args.deadlineAt, args.now)
@@ -821,6 +843,9 @@ export async function safeFetchSource(value: string, options: {
       assertDeadline(deadlineAt, now)
       const status = response.statusCode ?? 0
       if (redirectStatus(status)) {
+        if (hasNoArchiveHeader(response.headers)) {
+          throw new SafeFetchError('rights_prohibited', false, [...observedUrls])
+        }
         const location = header(response.headers, 'location')
         if (!location) throw new SafeFetchError('redirect_missing_location')
         if (redirects === MAX_REDIRECTS) throw new SafeFetchError('redirect_limit')

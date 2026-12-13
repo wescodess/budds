@@ -54,6 +54,7 @@ import {
   DEFAULT_DEADLINE_MS,
   SafeFetchError,
   safeFetchSource,
+  safeFetchWithdrawalReason,
   type SafeFetchResult,
 } from '../server/utils/learn-v2-safe-fetch'
 import { admitActionHelp } from './lib/learnV2HelpActions'
@@ -917,11 +918,7 @@ export async function orchestratePhaseGDiscovery(
       }
       const code = error instanceof SafeFetchError ? error.code : 'safe_fetch_failed'
       const retryable = error instanceof SafeFetchError ? error.retryable : true
-      const withdrawalReason = code === 'robots_denied'
-        ? 'robots_denied' as const
-        : code === 'authentication_required'
-          ? 'rights_prohibited' as const
-          : null
+      const withdrawalReason = error instanceof SafeFetchError ? safeFetchWithdrawalReason(error.code) : null
       const suppressionFailed = withdrawalReason !== null && !await suppress(withdrawalReason)
       await bestEffortSettle(ctx, {
         tokenIdentifier: identity.tokenIdentifier,

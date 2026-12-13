@@ -29,6 +29,9 @@ export type LiveRightsGrant = StoredRightsGrant & {
 export type RightsSweep = {
   id: Id<'phaseGSharedPublicSources'>
   revision: number
+  contentKey?: string
+  rightsMetadataHash?: string
+  denied?: true
 }
 
 export type RightsSweepContinuation = {
@@ -62,7 +65,7 @@ export function sourceContentKey(hash: string) {
   return privacyDigest(['phase-g.content.v1', hash.trim().toLowerCase().replace(/^sha256:/u, '')])
 }
 
-function sourceRightsMetadataKey(metadata: {
+export function sourceRightsMetadataKey(metadata: {
   rightsProvenance?: string
   license?: string
   licenseUrl?: string
@@ -202,6 +205,44 @@ async function writePathBarrierAuthority(
   return { id, key: entry.key, revision: entry.revision, pathOnly: true as const }
 }
 
+async function hasLegacyEvidenceToSweep(ctx: ReadCtx, pathKey: string): Promise<boolean> {
+  const [unkeyedSnapshot, unkeyedFolderless, keyedFolderless] = await Promise.all([
+    ctx.db.query('learnSourceSnapshots')
+      .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
+        q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted'))
+      .first(),
+    ctx.db.query('phaseGFolderlessSources')
+      .withIndex('by_rightsKey_and_rightsStatus_and_rightsRevision', q =>
+        q.eq('rightsKey', undefined).eq('rightsStatus', 'permitted'))
+      .first(),
+    ctx.db.query('phaseGFolderlessSources')
+      .withIndex('by_rightsKey_and_rightsStatus_and_rightsRevision', q =>
+        q.eq('rightsKey', pathKey).eq('rightsStatus', 'permitted'))
+      .first(),
+  ])
+  return unkeyedSnapshot !== null || unkeyedFolderless !== null || keyedFolderless !== null
+}
+
+export async function loadPendingRightsSweeps(
+  ctx: ReadCtx,
+  sweeps: ReadonlyArray<{ id: Id<'phaseGSharedPublicSources'>, revision: number }> | undefined,
+): Promise<Map<string, RightsSweep>> {
+  const pending = new Map<string, RightsSweep>()
+  for (const sweep of sweeps?.slice(0, 32) ?? []) {
+    const row = await ctx.db.get(sweep.id)
+    if (row?.sweepPending && row.rightsRevision === sweep.revision) {
+      pending.set(row.canonicalUrl, {
+        id: sweep.id,
+        revision: sweep.revision,
+        ...(row.rightsStatus === 'prohibited' ? { denied: true as const } : {}),
+        ...(row.contentHash.trim() ? { contentKey: row.contentHash } : {}),
+        ...(row.rightsMetadataHash ? { rightsMetadataHash: row.rightsMetadataHash } : {}),
+      })
+    }
+  }
+  return pending
+}
+
 async function writeAuthority(
   ctx: MutationCtx,
   entry: Authority,
@@ -211,6 +252,7 @@ async function writeAuthority(
   contentKey?: string,
   rightsMetadataHash?: string,
   minRevision = 0,
+  sweepOnFirstObservation = false,
 ) {
   const denied = !contentKey
   const contentChanged = !denied && Boolean(entry.contentKey && entry.contentKey !== contentKey)
@@ -229,7 +271,7 @@ async function writeAuthority(
     observationVersion,
     ...(denied || !rightsMetadataHash ? {} : { rightsMetadataHash }),
     rightsWithdrawnAt: denied ? now : entry.root?.rightsWithdrawnAt,
-    sweepPending: entry.root?.sweepPending || revision > entry.revision || undefined,
+    sweepPending: entry.root?.sweepPending || revision > entry.revision || sweepOnFirstObservation || undefined,
     contentHash: contentKey ?? '',
     contentType: 'text/html' as const,
     verifiedExcerpt: '',
@@ -321,8 +363,8 @@ export async function commitVerifiedPublicAccess(
   const failOnDenied = admit || args.failOnDenied !== false
 
   const pathPlans = new Map<string, { entry: Authority, needsBarrierWrite: boolean, legacyContent: boolean, skipped: boolean }>()
-  const reprPlans = new Map<string, { entry: Authority, pathRevision: number, needsWrite: boolean, skipped: boolean }>()
-  const correctionsOnlyWrites: Array<{ key: string, entry: Authority }> = []
+  const reprPlans = new Map<string, { entry: Authority, pathKey: string, pathRevision: number, needsWrite: boolean, firstObservation: boolean, skipped: boolean }>()
+  const correctionsOnlyWrites: Array<{ key: string, entry: Authority, pathKey: string, minRevision: number, firstObservation: boolean }> = []
   const seenCorrectionKeys = new Set<string>()
   let needsWrite = false
 
@@ -386,19 +428,34 @@ export async function commitVerifiedPublicAccess(
     if (reprBlocked && failOnDenied) return { kind: 'withdrawn' }
 
     if (admit) {
+      const firstObservation = !effectiveReprEntry.root && !effectiveReprEntry.cache && !effectiveReprEntry.contentKey
       const needsReprWrite = !effectiveReprEntry.root
         || effectiveReprEntry.denied
         || effectiveReprEntry.contentKey !== contentKey
         || effectiveReprEntry.rightsMetadataHash !== rightsMetadataHash
         || effectiveReprEntry.revision < pathEntry.revision
       if (needsReprWrite) needsWrite = true
-      reprPlans.set(reprUrl, { entry: effectiveReprEntry, pathRevision: pathEntry.revision, needsWrite: needsReprWrite, skipped: false })
+      reprPlans.set(reprUrl, {
+        entry: effectiveReprEntry,
+        pathKey: pathEntry.key,
+        pathRevision: pathEntry.revision,
+        needsWrite: needsReprWrite,
+        firstObservation,
+        skipped: false,
+      })
     }
     else {
       if (hasLegacyBare) pathPlan.legacyContent = true
       const hasExistingAuthority = Boolean(reprEntry.root || hasLegacyBare)
       if (!hasExistingAuthority && failOnDenied) return { kind: 'withdrawn' }
-      reprPlans.set(reprUrl, { entry: effectiveReprEntry, pathRevision: pathEntry.revision, needsWrite: false, skipped: reprBlocked })
+      reprPlans.set(reprUrl, {
+        entry: effectiveReprEntry,
+        pathKey: pathEntry.key,
+        pathRevision: pathEntry.revision,
+        needsWrite: false,
+        firstObservation: false,
+        skipped: reprBlocked,
+      })
       if (!reprBlocked) {
         const target = reprEntry.root ? reprEntry : (hasLegacyBare ? pathEntry : null)
         if (target && (target.root || target.cache) && !target.denied) {
@@ -407,9 +464,20 @@ export async function commitVerifiedPublicAccess(
           const metadataChanged = Boolean(target.rightsMetadataHash && target.rightsMetadataHash !== rightsMetadataHash)
           if (!targetStale && (contentChanged || metadataChanged) && !seenCorrectionKeys.has(target.key)) {
             seenCorrectionKeys.add(target.key)
-            correctionsOnlyWrites.push({ key: target.key, entry: target })
+            correctionsOnlyWrites.push({ key: target.key, entry: target, pathKey: pathEntry.key, minRevision: 0, firstObservation: false })
             needsWrite = true
           }
+        }
+        else if (!target && !effectiveReprEntry.denied && !seenCorrectionKeys.has(effectiveReprEntry.key)) {
+          seenCorrectionKeys.add(effectiveReprEntry.key)
+          correctionsOnlyWrites.push({
+            key: effectiveReprEntry.key,
+            entry: effectiveReprEntry,
+            pathKey: pathEntry.key,
+            minRevision: pathEntry.revision,
+            firstObservation: true,
+          })
+          needsWrite = true
         }
       }
     }
@@ -436,14 +504,17 @@ export async function commitVerifiedPublicAccess(
     }
     for (const [reprUrl, plan] of reprPlans) {
       if (plan.needsWrite) {
+        const sweepFirstObservation = plan.firstObservation && await hasLegacyEvidenceToSweep(ctx, plan.pathKey)
         const written = await writeAuthority(
           ctx, plan.entry, nextObservation, args.rightsProvenance, args.now,
-          contentKey, rightsMetadataHash, plan.pathRevision,
+          contentKey, rightsMetadataHash, plan.pathRevision, sweepFirstObservation,
         )
         reprGrants.set(reprUrl, { key: written.key, revision: written.revision })
         grants.push({ id: written.id, key: written.key, revision: written.revision })
         if (reprUrl === reprFetched) targetCacheEvicted = written.cacheEvicted
-        if (written.revision > plan.entry.revision) corrections.push({ id: written.id, revision: written.revision })
+        if (written.revision > plan.entry.revision || sweepFirstObservation) {
+          corrections.push({ id: written.id, revision: written.revision })
+        }
       }
       else {
         reprGrants.set(reprUrl, { key: plan.entry.key, revision: plan.entry.revision })
@@ -453,10 +524,16 @@ export async function commitVerifiedPublicAccess(
   }
   else {
     const updatedRevisions = new Map<string, number>()
-    for (const { key, entry } of correctionsOnlyWrites) {
-      const written = await writeAuthority(ctx, entry, nextObservation, args.rightsProvenance, args.now, contentKey, rightsMetadataHash)
+    for (const { key, entry, pathKey, minRevision, firstObservation } of correctionsOnlyWrites) {
+      const sweepFirstObservation = firstObservation && await hasLegacyEvidenceToSweep(ctx, pathKey)
+      const written = await writeAuthority(
+        ctx, entry, nextObservation, args.rightsProvenance, args.now,
+        contentKey, rightsMetadataHash, minRevision, sweepFirstObservation,
+      )
       updatedRevisions.set(key, written.revision)
-      if (written.revision > entry.revision) corrections.push({ id: written.id, revision: written.revision })
+      if (written.revision > entry.revision || sweepFirstObservation) {
+        corrections.push({ id: written.id, revision: written.revision })
+      }
     }
     for (const [pathUrl, plan] of pathPlans) {
       const revision = updatedRevisions.get(plan.entry.key) ?? plan.entry.revision
@@ -522,8 +599,8 @@ export async function withdrawObservedPublicAccess(
     const entry = await readAuthority(ctx, url)
     if (!entry) continue
     const grant = await writeAuthority(ctx, entry, observation, args.reason, args.now)
-    const sweep = { id: grant.id, revision: grant.revision }
-    sweeps.push(sweep)
+    const sweep = { id: grant.id, revision: grant.revision, denied: true as const }
+    sweeps.push({ id: grant.id, revision: grant.revision })
     byKey.set(grant.key, sweep)
     invalidatedShared++
   }
@@ -531,8 +608,8 @@ export async function withdrawObservedPublicAccess(
     const reprEntry = await readRepresentationAuthority(ctx, reprUrl, null)
     if (!reprEntry?.root) continue
     const grant = await writeAuthority(ctx, reprEntry, observation, args.reason, args.now)
-    const sweep = { id: grant.id, revision: grant.revision }
-    sweeps.push(sweep)
+    const sweep = { id: grant.id, revision: grant.revision, denied: true as const }
+    sweeps.push({ id: grant.id, revision: grant.revision })
     byKey.set(grant.key, sweep)
   }
   return { sweeps, byKey, invalidatedShared }
@@ -749,6 +826,49 @@ export function hasPublicEvidence(snapshot: Snapshot, identity?: Identity | null
   return snapshot.publicAccess !== undefined || snapshot.fetchPolicyVersion !== undefined
     || Boolean(snapshot.privateLocator?.startsWith('https:') || snapshot.publicLocator?.startsWith('https:'))
     || Boolean(identity?.canonicalUrl || identity?.privateLocator?.startsWith('https:') || identity?.publicLocator?.startsWith('https:'))
+}
+
+// Row-level public-web check using only already-loaded snapshot/identity fields so
+// folder-only and non-web ordinary parity rows incur zero extra DB reads.
+export function hasSnapshotPublicWebEvidence(snapshot: Snapshot, identity?: Identity | null): boolean {
+  if (snapshot.publicAccess !== undefined) return true
+  if (identity?.origin === 'folder_document') return false
+  if (snapshot.folderManifestId !== undefined || snapshot.objectKey !== undefined || snapshot.folderId !== undefined) return false
+  return snapshot.fetchPolicyVersion !== undefined
+    || Boolean(snapshot.privateLocator?.startsWith('https:') || snapshot.publicLocator?.startsWith('https:'))
+    || Boolean(identity && (identity.canonicalUrl || identity.privateLocator?.startsWith('https:') || identity.publicLocator?.startsWith('https:')))
+}
+
+// Live normalized canonical authority check for unkeyed ordinary public-web
+// snapshots during rollback (including >72 matches and percent-encoded paths).
+export async function isUnkeyedPublicSnapshotWithdrawn(
+  ctx: ReadCtx,
+  snapshot: Snapshot,
+  identity?: Identity | null,
+): Promise<boolean> {
+  if (snapshot.rightsStatus === 'prohibited') return true
+  if (!hasSnapshotPublicWebEvidence(snapshot, identity)) return false
+  const source = identity === undefined ? await ctx.db.get(snapshot.sourceIdentityId) : identity
+  if (!source || source.origin === 'folder_document') return false
+  const submitted = source.canonicalUrl ?? source.privateLocator ?? source.publicLocator
+  const fetched = snapshot.privateLocator ?? submitted ?? snapshot.publicLocator
+  const urls = [...new Set([submitted, fetched].filter((url): url is string => Boolean(url)))]
+  if (urls.length === 0) return false
+  const contentKey = snapshot.contentHash ? await sourceContentKey(snapshot.contentHash) : undefined
+  for (const url of urls) {
+    const pathOnly = hasRepresentationQuery(url)
+    const entry = await readAuthority(ctx, url)
+    if (entry && (entry.denied || entry.revision !== 0
+      || (!pathOnly && entry.contentKey && (!contentKey || entry.contentKey !== contentKey)))) {
+      return true
+    }
+    const reprEntry = await readRepresentationAuthority(ctx, url, pathOnly ? null : (entry?.cache ?? null))
+    if (reprEntry && (reprEntry.denied || (reprEntry.root && reprEntry.revision !== 0)
+      || (reprEntry.contentKey && (!contentKey || reprEntry.contentKey !== contentKey)))) {
+      return true
+    }
+  }
+  return false
 }
 
 // Single canonical snapshot withdrawal predicate. Checks explicit local snapshot

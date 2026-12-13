@@ -16,6 +16,7 @@ import {
   MAX_HTML_PARSE_BYTES,
   SafeFetchError,
   safeFetchSource,
+  safeFetchWithdrawalReason,
   type PinnedTransport,
 } from './learn-v2-safe-fetch'
 
@@ -575,4 +576,54 @@ it.each([401, 403] as const)('attaches observedUrls on HTTP %i authentication_re
     'https://example.com/start',
     'https://publisher.example.com/gated-chapter',
   ])
+})
+
+it.each([
+  ['401 + Content-Range', 401, { 'content-type': 'text/html', 'content-range': 'bytes 0-10/100' }, 'authentication_required'],
+  ['403 + Content-Range', 403, { 'content-type': 'text/html', 'content-range': 'bytes 0-10/100' }, 'authentication_required'],
+  ['410 Gone', 410, { 'content-type': 'application/json', 'content-range': 'bytes 0-10/100' }, 'resource_gone'],
+  ['200 application/json + noarchive', 200, { 'content-type': 'application/json', 'x-robots-tag': 'noarchive' }, 'rights_prohibited'],
+  ['200 oversized text/plain + noarchive', 200, { 'content-type': 'text/plain', 'content-length': '99999999', 'x-robots-tag': 'noindex, noarchive' }, 'rights_prohibited'],
+  ['206 partial + noarchive', 206, { 'content-type': 'text/plain', 'content-range': 'bytes 0-4/10', 'x-robots-tag': 'noarchive' }, 'rights_prohibited'],
+  ['404 + noarchive', 404, { 'content-type': 'text/html', 'x-robots-tag': 'noarchive' }, 'rights_prohibited'],
+] as const)('classifies definitive publisher withdrawal %s before body/MIME/size/range rejection with observedUrls', async (_label, statusCode, headers, expectedCode) => {
+  const transport = sequence(
+    response(404),
+    response(302, { location: 'https://publisher.example.com/withdrawn-chapter' }),
+    response(404),
+    response(statusCode, headers),
+  )
+  await expect(safeFetchSource('https://example.com/start', { transport })).rejects.toMatchObject({
+    code: expectedCode,
+    retryable: false,
+    observedUrls: [
+      'https://example.com/start',
+      'https://publisher.example.com/withdrawn-chapter',
+    ],
+  })
+  expect(safeFetchWithdrawalReason(expectedCode)).toBe('rights_prohibited')
+})
+
+it('classifies redirect hop carrying X-Robots-Tag: noarchive as definitive rights_prohibited', async () => {
+  const transport = sequence(
+    response(404),
+    response(302, { location: 'https://publisher.example.com/target', 'x-robots-tag': 'noarchive' }),
+  )
+  await expect(safeFetchSource('https://example.com/start', { transport })).rejects.toMatchObject({
+    code: 'rights_prohibited',
+    retryable: false,
+    observedUrls: ['https://example.com/start'],
+  })
+})
+
+it.each([408, 425, 429, 500, 503] as const)('preserves transient retryable classification for HTTP %i even with X-Robots-Tag: noarchive', async (statusCode) => {
+  const transport = sequence(
+    response(404),
+    response(statusCode, { 'content-type': 'text/plain', 'x-robots-tag': 'noarchive' }),
+  )
+  await expect(safeFetchSource('https://example.com/transient-noarchive', { transport })).rejects.toMatchObject({
+    code: 'http_status',
+    retryable: true,
+  })
+  expect(safeFetchWithdrawalReason('http_status')).toBeNull()
 })
