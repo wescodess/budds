@@ -7985,4 +7985,68 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
     // Variant: supplying unexpected legacy_passthrough route snapshot on unrouted replay MUST reject!
     await expect(markVer(true)).rejects.toThrow('Session-content lease unavailable')
   })
+
+  test('Issue #869 R2 regression: Today matches retry mutation after Phase D admission rollback for pre-freeze lease exhaustion', async () => {
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+    const tag = '869-r2-prefreeze-rollback'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      treatment: false,
+    })
+
+    // Simulate a legacy-shaped studySession (no Phase D plan fields or activeBriefSnapshotId) whose job ran
+    // with stored Phase D commandIntentDigest and exhausted both leases before freezing a brief.
+    await t.run(async (ctx) => {
+      await ctx.db.patch(ids.sessionId, {
+        teachingPurpose: undefined,
+        followUpReason: undefined,
+        workloadTreatment: undefined,
+        readinessSnapshotId: undefined,
+        activeBriefSnapshotId: undefined,
+        scheduledStartAt: BASE_NOW - 60_000,
+        scheduledEndAt: BASE_NOW + 3_600_000,
+      })
+      await ctx.db.patch(ids.jobId, {
+        status: 'leased',
+        attempts: 2,
+        leaseToken: 'expired-prefreeze-lease',
+        leaseExpiresAt: Date.now() - 1_000,
+        commandIntentDigest: sha256LearnDigest(`intent-${tag}`),
+        briefSnapshotId: undefined,
+      })
+    })
+
+    await t.mutation(internal.learnV2SessionContent.recoverExpiredSessionContentJobs, {})
+    const settledSession = (await t.run(ctx => ctx.db.get(ids.sessionId)))!
+    expect(settledSession.status).toBe('generation_failed')
+    expect(settledSession.auditReasonCode).toBe('attempt_limit_exhausted')
+    expect(settledSession.activeBriefSnapshotId).toBeUndefined()
+
+    // Control: with Phase D admission enabled, Today reports canRetryGeneration: false.
+    control.phaseDAdmission = true
+    const todayEnabled = await owner.query(api.learnV2Today.getToday, {})
+    expect(todayEnabled).toMatchObject({
+      status: 'blocked',
+      sessionId: ids.sessionId,
+      reason: 'attempt_limit_exhausted',
+      canRetryGeneration: false,
+    })
+
+    // Variant: after Phase D admission rolls back, Today STILL reports canRetryGeneration: false,
+    // matching retrySessionContentGeneration rejecting with key_cannot_reset_budget.
+    control.phaseDAdmission = false
+    const todayRolledBack = await owner.query(api.learnV2Today.getToday, {})
+    expect(todayRolledBack).toMatchObject({
+      status: 'blocked',
+      sessionId: ids.sessionId,
+      reason: 'attempt_limit_exhausted',
+      canRetryGeneration: false,
+    })
+    await expect(owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: settledSession.revision,
+      idempotencyKey: `retry-after-rollback-${tag}`,
+    })).rejects.toThrow('key_cannot_reset_budget')
+  })
 })

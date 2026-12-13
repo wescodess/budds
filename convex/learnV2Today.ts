@@ -1365,9 +1365,17 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     if (selected.status !== 'selected') return selected
     const { candidate, nextScheduledAt } = selected
     if (candidate.session.status === 'blocked' || candidate.session.status === 'generation_failed') {
+      const hasDurablePhaseDSessionEvidence = candidate.session.activeBriefSnapshotId !== undefined
+        || candidate.session.teachingPurpose !== undefined
+        || candidate.session.followUpReason !== undefined
+        || candidate.session.workloadTreatment !== undefined
+        || candidate.session.readinessSnapshotId !== undefined
+        || candidate.session.auditReasonCode === 'attempt_limit_exhausted'
+        || candidate.session.auditReasonCode === 'reconciliation_required'
+        || candidate.session.auditReasonCode === 'stale_brief_input'
       const phaseDBlockedRetryCheck = !candidate.pilot
         && !isTestOnlyMeasurementSession(candidate.session)
-        && (isPhaseDProgressionEnabled('today') || candidate.session.activeBriefSnapshotId !== undefined)
+        && (isPhaseDProgressionEnabled('today') || hasDurablePhaseDSessionEvidence)
       let canRetryGeneration = !candidate.pilot
         && !(LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(candidate.session))
       if (canRetryGeneration && phaseDBlockedRetryCheck) {
