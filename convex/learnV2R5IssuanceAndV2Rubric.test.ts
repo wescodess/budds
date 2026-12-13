@@ -76,7 +76,14 @@ import { openIndependentApplicationForOwner } from './lib/learnV2ApplicationAuth
 import { readSessionPrerequisiteReadiness } from './lib/learnV2PrerequisiteReadiness'
 import { createVersionedTeachingTxGuard } from './lib/learnV2TeachingSlice5Guards'
 import { getMasteryLadderStateForScope } from './lib/learnV2MasteryLadder'
-import { MEASUREMENT_HARNESS_VERSION, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
+import {
+  MEASUREMENT_HARNESS_VERSION,
+  MEASUREMENT_NOVELTY_VERSION,
+  MEASUREMENT_PUBLICATION_VERSION,
+  computeMeasurementCorpusDigest,
+  measurementDigest,
+  measurementItemAdapters,
+} from './lib/learnV2MeasurementItems'
 import { syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
 
 // Deliberately NO mock on ./lib/learnV2MeasurementScorerInventory:
@@ -95,6 +102,8 @@ const HOUR_MS = 3_600_000
 const control = vi.hoisted(() => ({
   hasPhaseE: false,
   measurement: true,
+  delivery: undefined as boolean | undefined,
+  enrollment: undefined as boolean | undefined,
   phaseDAdmission: true,
   phaseDCanvasAdmission: false,
   protocol: null as unknown,
@@ -134,10 +143,10 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
     ...actual,
     LEARN_MEASUREMENT_CAPABILITIES: {
       ...actual.LEARN_MEASUREMENT_CAPABILITIES,
-      get enrollment() { return control.measurement },
+      get enrollment() { return control.enrollment ?? control.measurement },
       get responses() { return control.measurement },
       get scoring() { return control.measurement },
-      get delivery() { return control.measurement },
+      get delivery() { return control.delivery ?? control.measurement },
     },
   }
 })
@@ -694,6 +703,7 @@ async function seedPhaseDSessionReadyForGeneration(opts: {
   tag: string
   treatment?: boolean
   routingEnabled?: boolean
+  catalogMeasurementEnabled?: boolean
 }) {
   const routed = opts.routingEnabled !== false
   vi.stubEnv('LEARN_V2_ENABLED', 'true')
@@ -766,7 +776,7 @@ async function seedPhaseDSessionReadyForGeneration(opts: {
       historyBasisVersion: 'learn-v2.history-basis.v1',
       historyCoverageWatermark: `wm-${opts.tag}`,
       instrumentationEpoch: `epoch-${opts.tag}`,
-      measurementCapability: { enabled: false },
+      measurementCapability: { enabled: opts.catalogMeasurementEnabled === true },
       createdAt: now - 10_000,
     })
 
@@ -1073,6 +1083,8 @@ beforeEach(() => {
   vi.setSystemTime(BASE_NOW)
   control.hasPhaseE = false
   control.measurement = true
+  control.delivery = undefined
+  control.enrollment = undefined
   control.phaseDAdmission = true
   control.phaseDCanvasAdmission = false
   control.protocol = null
@@ -6704,5 +6716,746 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
         invokePublicRetry(owner, ids.sessionId, after1.revision, `${tag}-retry-withdrawn`),
       ).rejects.toThrow('stale_brief_input')
     }
+  })
+})
+
+/**
+ * Completes ONLY pre-application formative practice tasks on a started session.
+ * Deliberately inserts ZERO learnAssessmentCases and ZERO learnMeasurementValidations
+ * so openIndependentApplication and sealPhaseDSubmissionAuthority must rely strictly on
+ * the real novelty validation committed by publishInstructionalSessionCases.
+ */
+async function seedFormativeTasksOnly(
+  t: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['t'],
+  ids: {
+    voidId: Id<'learningVoids'>
+    planId: Id<'studyPlans'>
+    sessionId: Id<'studySessions'>
+    planRevisionId: Id<'studyPlanRevisions'>
+    blueprintRevisionId: Id<'learnBlueprintRevisions'>
+    objectiveId: Id<'learnObjectives'>
+  },
+  contentId: Id<'sessionContent'>,
+) {
+  return await t.run(async (ctx) => {
+    const session = (await ctx.db.get(ids.sessionId))!
+    const content = (await ctx.db.get(contentId))!
+    const objective = (await ctx.db.get(ids.objectiveId))!
+    const blocks = await ctx.db.query('sessionContentBlocks')
+      .withIndex('by_userId_and_sessionContentId_and_order', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', contentId))
+      .take(16)
+    const appBlock = blocks.find(b => b.kind === 'independent_application' || b.kind === 'transfer_challenge')!
+    const now = Date.now()
+    const epoch = session.teachingExecutionRef ? { teachingExecutionRef: session.teachingExecutionRef } : {}
+    const hasRetrieval = blocks.some(b => b.surfaceRole === 'retrieval_prompt')
+    const nextRevision = session.status === 'in_progress' ? session.revision : session.revision + 1
+    await ctx.db.patch(ids.sessionId, {
+      status: 'in_progress',
+      revision: nextRevision,
+      startedSessionContentId: contentId,
+      startedSessionContentRevision: content.revision,
+      formativeStageState: {
+        stage: 'practice',
+        retrieval: hasRetrieval ? 'released' : 'na',
+        prediction: 'released',
+        practice: 'released',
+        teachBack: 'seal_wait',
+        sealed: false,
+      },
+    })
+    const contractDigest = await privacyDigest(objective.assessmentContract)
+    const contractVersion = typeof objective.assessmentContract === 'object' && objective.assessmentContract !== null
+      ? objective.assessmentContract.version
+      : 'learn-v2.assessment.v1'
+    const contextPins = {
+      kind: 'session' as const,
+      studyPlanId: ids.planId,
+      studyPlanRevisionId: ids.planRevisionId,
+      planRevision: 1,
+      planRecordRevision: 1,
+      studySessionId: ids.sessionId,
+      sessionRevision: nextRevision,
+      sessionContentId: contentId,
+      contentRevision: content.revision,
+      contentInputDigest: content.inputDigest!,
+      generatorVersion: content.generatorVersion!,
+    }
+    for (const stage of (hasRetrieval ? ['retrieval', 'prediction', 'practice'] : ['prediction', 'practice']) as ReadonlyArray<'retrieval' | 'prediction' | 'practice'>) {
+      const promptBlock = blocks.find(b => b.surfaceRole === `${stage}_prompt`)
+      if (!promptBlock) continue
+      const promptDigest = await privacyDigest(promptBlock.content ?? '')
+      const exposureId = await ctx.db.insert('learnAssessmentExposures', {
+        ...epoch,
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 5_000,
+        serverTime: now - 5_000,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        studySessionId: ids.sessionId,
+        purpose: 'practice',
+        status: 'granted',
+        projectionDigest: promptDigest,
+        deliveryReceiptHash: await privacyDigest([stage, ids.sessionId, now]),
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        provenanceVersion: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      })
+      const slotId = await ctx.db.insert('learnResponseSlots', {
+        ...epoch,
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 5_000,
+        evidenceStatus: 'available',
+        scopeKind: 'v2',
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: contractVersion,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins,
+        stage,
+        slotKey: `${stage}:${ids.sessionId}:1`,
+        blockId: promptBlock.surfaceId ?? `block:${stage}:1`,
+        promptDigest,
+        promptRevision: 1,
+        responseFormatVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        deliveryExposureId: exposureId,
+        revision: 2,
+        status: 'accepted',
+      })
+      const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+        ...epoch,
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 4_000,
+        learningVoidId: ids.voidId,
+        idempotencyKeyHash: await privacyDigest([stage, 'receipt', ids.sessionId]),
+        requestDigest: await privacyDigest([stage, 'submission', ids.sessionId]),
+        commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        target: { responseSlotId: slotId },
+        result: { kind: 'rejected', reasonCode: 'unavailable' },
+        expiresAt: now + 86_400_000,
+      })
+      const submissionId = await ctx.db.insert('learnResponses', {
+        ...epoch,
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 4_000,
+        evidenceStatus: 'available',
+        acceptedAt: now - 4_000,
+        payloadDigest: await privacyDigest(`Learner formative work for ${stage}`),
+        assistanceSnapshot: {
+          policyVersion: LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION,
+          state: 'unassisted',
+          assistanceRevision: 0,
+          substantiveHintUsedAt: null,
+          answerRevealedAt: null,
+          priorExposure: 'prospectively_unexposed',
+          outsideHelp: 'not_reported',
+          pasteObserved: false,
+          focusLossObserved: false,
+          instrumentationVersion: 'learn-v2.instrumentation.v1',
+          instrumentationProvenance: 'client_observation.v1',
+        },
+        validitySnapshot: {
+          policyVersion: LEARN_V2_VALIDITY_POLICY_VERSION,
+          status: 'excluded',
+          measurementEligible: false,
+          masteryEligible: false,
+          exclusionReasons: ['formative'],
+        },
+        bodyAvailability: 'available',
+        currentEligibility: 'excluded',
+        responseContractVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        disclosurePolicyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        receiptId,
+        scopeKind: 'v2',
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: contractVersion,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        contextPins,
+        responseSlotId: slotId,
+      })
+      await ctx.db.patch(slotId, { submissionId })
+    }
+    return {
+      sessionRevision: nextRevision,
+      contentRevision: content.revision,
+      candidateCaseRef: appBlock.caseAlias ?? `case:${contentId}:${content.revision}`,
+      applicationPrompt: appBlock.content!,
+    }
+  })
+}
+
+describe('Issue #850: Atomic instructional novelty proof bound to committed catalogue revision', () => {
+  beforeEach(() => {
+    control.delivery = false
+    control.enrollment = false
+  })
+
+  test.each([
+    { label: 'v1 ordinary', rubric: CONTRACT_V1, treatment: false },
+    { label: 'v2 ordinary', rubric: CONTRACT_V2, treatment: false },
+    { label: 'v2 treatment', rubric: CONTRACT_V2, treatment: true },
+  ])('registered $label publication binds validation & corpus evidence atomically to committed catalogue revision and opens/seals directly with ZERO synthetic validation', async ({ label, rubric, treatment }) => {
+    const tag = `850-direct-${label.replaceAll(' ', '-')}`
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric,
+      tag,
+      treatment,
+      catalogMeasurementEnabled: true,
+    })
+    simulateProviders(rubric, tag, false)
+
+    const genResult = await t.action(treatment
+      ? internal.learnV2Teaching.executeTreatmentSessionContentGeneration
+      : internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      expectedRevision: 1,
+    })
+    expect(genResult).toMatchObject({ status: 'ready' })
+
+    const published = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId)).unique()))!
+
+    const startArgs = {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: published.revision,
+      idempotencyKey: `start-${tag}`,
+    }
+    if (treatment) {
+      expect(await owner.mutation(api.learnV2Teaching.startStudySession, { ...startArgs, contract }))
+        .toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
+    }
+    else {
+      expect(await owner.mutation(api.learnV2SessionContent.startStudySession, startArgs))
+        .toMatchObject({ status: 'in_progress' })
+    }
+
+    // Complete ONLY formative tasks — ZERO synthetic learnAssessmentCases or learnMeasurementValidations!
+    const started = await seedFormativeTasksOnly(t, ids, published._id)
+
+    // Verify committed catalogue revision (1 -> 2) and atomic novelty validation + corpus evidence binding.
+    const audit = await t.run(async (ctx) => {
+      const catalog = (await ctx.db.get(ids.catalogId))!
+      const cases = await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+        .take(64)
+      const fp = await normalizedInstructionalCaseFingerprints(started.applicationPrompt, started.applicationPrompt)
+      const appCase = cases.find(row => row.scenarioFingerprint === fp.scenarioFingerprint && row.solutionFingerprint === fp.solutionFingerprint)!
+      const validation = (await ctx.db.get(appCase.identityValidationId!))!
+      const expectedCorpusDigest = await computeMeasurementCorpusDigest(catalog, cases)
+      const expectedHarnessDigest = await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: expectedCorpusDigest })
+      const expectedSubjectDigest = await measurementDigest(fp)
+      return { catalog, appCase, validation, expectedCorpusDigest, expectedHarnessDigest, expectedSubjectDigest }
+    })
+
+    expect(audit.catalog.catalogRevision).toBe(2)
+    expect(audit.appCase.usageClass).toBe('instructional')
+    expect(audit.validation).toMatchObject({
+      reasonCode: 'instructional_holdout_checked',
+      decision: 'pass',
+      check: 'same_case_novelty',
+      comparedCatalogRevision: 2,
+      corpusDigest: audit.expectedCorpusDigest,
+      harnessArtifactDigest: audit.expectedHarnessDigest,
+      subjectDigest: audit.expectedSubjectDigest,
+      coverageWatermark: audit.catalog.historyCoverageWatermark,
+      validatorVersion: measurementItemAdapters.version,
+      promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+    })
+
+    // Registered opening succeeds directly without any replacement validation!
+    const openRequest = {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag}`,
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: started.sessionRevision,
+      expectedContentRevision: started.contentRevision,
+      teachingEpisodeId: `episode-${tag}`,
+      candidateCaseRef: started.candidateCaseRef,
+      flow: 'today' as const,
+    }
+    const opened = treatment
+      ? await t.run(ctx => openIndependentApplicationForOwner(ctx, OWNER.tokenIdentifier, openRequest, createVersionedTeachingTxGuard(contract)))
+      : await owner.mutation(api.learnV2Mastery.openIndependentApplication, openRequest)
+    expect(opened).toMatchObject({ status: 'opened', phase: 'test_open' })
+    if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
+
+    // Registered seal also validates the committed novelty proof and preserves full mastery eligibility.
+    const submissionPayload = {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: `submit-${tag}`,
+      response: {
+        target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+        expectedRevision: opened.revision,
+        payload: { kind: 'text' as const, text: 'In an isolated collision with zero net external impulse, final velocity equals total initial momentum divided by combined mass.' },
+        confidence: 4,
+      },
+    }
+    let acceptedSubmissionId: Id<'learnResponses'>
+    if (treatment) {
+      const accepted = await owner.mutation(api.learnV2Teaching.acceptMasterySubmission, { contract, submission: submissionPayload })
+      expect(accepted).toMatchObject({ status: 'ok', receipt: { kind: 'accepted' } })
+      if (accepted.status !== 'ok' || accepted.receipt.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+      acceptedSubmissionId = accepted.receipt.submissionId
+    }
+    else {
+      const accepted = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: submissionPayload })
+      expect(accepted).toMatchObject({ kind: 'accepted' })
+      if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+      acceptedSubmissionId = accepted.submissionId
+    }
+    const sealed = (await t.run(ctx => ctx.db.get(acceptedSubmissionId)))!
+    expect(sealed.validitySnapshot).toMatchObject({ status: 'valid', masteryEligible: true })
+    expect(sealed.currentEligibility).toBe('eligible')
+  })
+
+  test.each([
+    'catalog_revision_advanced',
+    'watermark_changed',
+    'added_instructional_case_without_bump',
+    'mutated_instructional_case_without_bump',
+    'added_holdout_case_without_bump',
+    'tampered_corpus_digest',
+    'tampered_harness_digest',
+    'tampered_subject_digest',
+    'tampered_contract_digest',
+  ] as const)('paired negative control (%s): subsequent catalogue/corpus drift or tampered validation binding still fails closed at registered opening', async (mutationKind) => {
+    const tag = `850-neg-${mutationKind}`
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      catalogMeasurementEnabled: true,
+    })
+    simulateProviders(CONTRACT_V2, tag, false)
+
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+
+    const published = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId)).unique()))!
+
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: published.revision,
+      idempotencyKey: `start-${tag}`,
+    })).toMatchObject({ status: 'in_progress' })
+
+    const started = await seedFormativeTasksOnly(t, ids, published._id)
+
+    await t.run(async (ctx) => {
+      const cases = await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+        .take(64)
+      const fp = await normalizedInstructionalCaseFingerprints(started.applicationPrompt, started.applicationPrompt)
+      const appCase = cases.find(row => row.scenarioFingerprint === fp.scenarioFingerprint && row.solutionFingerprint === fp.solutionFingerprint)!
+      const otherCase = cases.find(row => row._id !== appCase._id)!
+      const validationId = appCase.identityValidationId!
+      const now = Date.now()
+
+      if (mutationKind === 'catalog_revision_advanced') {
+        await ctx.db.patch(ids.catalogId, { catalogRevision: 3 })
+      }
+      else if (mutationKind === 'watermark_changed') {
+        await ctx.db.patch(ids.catalogId, { historyCoverageWatermark: `wm-${tag}-advanced` })
+      }
+      else if (mutationKind === 'added_instructional_case_without_bump') {
+        const extraFp = await normalizedInstructionalCaseFingerprints('Unrelated added instructional case prompt.', 'Unrelated added instructional case prompt.')
+        const extraCaseId = await ctx.db.insert('learnAssessmentCases', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now,
+          caseKey: `extra:${tag}`,
+          ...extraFp,
+          identityPolicyVersion: 'learn-v2.case-identity.v1',
+          usageClass: 'unknown',
+        })
+        await ctx.db.patch(extraCaseId, { usageClass: 'instructional', identityValidationId: validationId })
+      }
+      else if (mutationKind === 'mutated_instructional_case_without_bump') {
+        const mutatedFp = await normalizedInstructionalCaseFingerprints('Mutated sibling instructional case.', 'Mutated sibling instructional case.')
+        await ctx.db.patch(otherCase._id, { scenarioFingerprint: mutatedFp.scenarioFingerprint })
+      }
+      else if (mutationKind === 'added_holdout_case_without_bump') {
+        const holdoutFp = await normalizedInstructionalCaseFingerprints('New holdout measurement check prompt.', 'New holdout measurement check solution.')
+        await ctx.db.insert('learnAssessmentCases', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now,
+          caseKey: `holdout:${tag}`,
+          ...holdoutFp,
+          identityPolicyVersion: 'learn-v2.case-identity.v1',
+          usageClass: 'measurement_reserved',
+          identityValidationId: validationId,
+          reservedAt: now,
+        })
+      }
+      else if (mutationKind === 'tampered_corpus_digest') {
+        await ctx.db.patch(validationId, { corpusDigest: `sha256:${'f'.repeat(64)}` })
+      }
+      else if (mutationKind === 'tampered_harness_digest') {
+        await ctx.db.patch(validationId, { harnessArtifactDigest: `sha256:${'e'.repeat(64)}` })
+      }
+      else if (mutationKind === 'tampered_subject_digest') {
+        await ctx.db.patch(validationId, { subjectDigest: `sha256:${'d'.repeat(64)}` })
+      }
+      else if (mutationKind === 'tampered_contract_digest') {
+        await ctx.db.patch(validationId, { assessmentContractDigest: `sha256:${'c'.repeat(64)}` })
+      }
+    })
+
+    const expectedReason = mutationKind === 'tampered_subject_digest' || mutationKind === 'tampered_contract_digest'
+      ? 'case_novelty_validation_mismatch'
+      : 'case_novelty_validation_stale'
+    const res = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag}`,
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: started.sessionRevision,
+      expectedContentRevision: started.contentRevision,
+      teachingEpisodeId: `episode-${tag}`,
+      candidateCaseRef: started.candidateCaseRef,
+      flow: 'today',
+    })
+    expect(res).toMatchObject({
+      status: 'blocked',
+      code: 'novelty_uncertain',
+      reasonCodes: [expectedReason],
+    })
+  })
+
+  test('post-open pre-seal corpus drift excludes sealed submission from mastery (#453 freshness at seal boundary)', async () => {
+    const tag = '850-post-open-seal-drift'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      catalogMeasurementEnabled: true,
+    })
+    simulateProviders(CONTRACT_V2, tag, false)
+
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+
+    const published = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId)).unique()))!
+
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: published.revision,
+      idempotencyKey: `start-${tag}`,
+    })).toMatchObject({ status: 'in_progress' })
+
+    const started = await seedFormativeTasksOnly(t, ids, published._id)
+    const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag}`,
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: started.sessionRevision,
+      expectedContentRevision: started.contentRevision,
+      teachingEpisodeId: `episode-${tag}`,
+      candidateCaseRef: started.candidateCaseRef,
+      flow: 'today',
+    })
+    if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
+
+    // Mutate corpus AFTER open and BEFORE seal (without bumping catalogRevision).
+    await t.run(async (ctx) => {
+      const extraFp = await normalizedInstructionalCaseFingerprints('Post-open corpus injection case.', 'Post-open corpus injection case.')
+      await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: Date.now(),
+        caseKey: `post-open:${tag}`,
+        ...extraFp,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+    })
+
+    const accepted = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: `submit-${tag}`,
+        response: {
+          target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+          expectedRevision: opened.revision,
+          payload: { kind: 'text', text: 'Isolated system momentum conservation response.' },
+          confidence: 4,
+        },
+      },
+    })
+    if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+    const sealed = (await t.run(ctx => ctx.db.get(accepted.submissionId)))!
+    expect(sealed.validitySnapshot).toMatchObject({ status: 'excluded', masteryEligible: false })
+  })
+
+  test('holdout overlap blocks registered v2 publication with ZERO partial cases, validations, or catalogue revision advance', async () => {
+    const tag = '850-holdout-atomic-reject'
+    const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      catalogMeasurementEnabled: true,
+    })
+
+    // Seed a measurement_reserved holdout case matching the held-out application prompt that Call 2 will generate.
+    const expectedApp = makeHeldOutApplicationCandidate({
+      primaryObjectiveAlias: 'obj-1',
+      primarySourceAlias: 'src-1',
+      purpose: 'first_lesson',
+      tag,
+    })
+    const holdoutPrompt = expectedApp.surface.canonicalText
+    // Inject the holdout reservation AFTER verifier completes so publishInstructionalSessionCases
+    // at atomic commit time MUST reject it with zero partial cases, validations, or catalog bump.
+    let holdoutIds: { caseId: Id<'learnAssessmentCases'>, valId: Id<'learnMeasurementValidations'> } | null = null
+    simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+      onAfterVerifierCall: async () => {
+        holdoutIds = await t.run(async (ctx) => {
+          const now = Date.now()
+          const fp = await normalizedInstructionalCaseFingerprints(holdoutPrompt, holdoutPrompt)
+          const caseId = await ctx.db.insert('learnAssessmentCases', {
+            userId: OWNER.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            createdAt: now,
+            caseKey: `holdout-reserved:${tag}`,
+            ...fp,
+            identityPolicyVersion: 'learn-v2.case-identity.v1',
+            usageClass: 'unknown',
+            reservedAt: now,
+          })
+          const valId = await ctx.db.insert('learnMeasurementValidations', {
+            userId: OWNER.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            createdAt: now,
+            learningVoidId: ids.voidId,
+            blueprintRevisionId: ids.blueprintRevisionId,
+            objectiveId: ids.objectiveId,
+            blueprintRecordRevision: 1,
+            assessmentContractVersion: CONTRACT_V2.version,
+            assessmentContractDigest: await privacyDigest(CONTRACT_V2),
+            depth: 'working',
+            subject: { kind: 'case', caseId },
+            subjectRevision: 1,
+            subjectDigest: await measurementDigest(fp),
+            check: 'same_case_novelty',
+            decision: 'pass',
+            reasonCode: 'validated_inventory',
+            validatorVersion: measurementItemAdapters.version,
+            validatorModel: null,
+            promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+            harnessArtifactDigest: `sha256:${'1'.repeat(64)}`,
+            comparedCatalogRevision: 1,
+            corpusDigest: `sha256:${'2'.repeat(64)}`,
+            coverageWatermark: `wm-${tag}`,
+            evidenceStatus: 'available',
+          })
+          await ctx.db.patch(caseId, { usageClass: 'measurement_reserved', identityValidationId: valId })
+          return { caseId, valId }
+        })
+      },
+    })
+    const genResult = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      expectedRevision: 1,
+    })
+    expect(genResult).toMatchObject({ status: 'generation_failed' })
+    expect(holdoutIds).not.toBeNull()
+
+    const after = await t.run(async ctx => ({
+      catalog: (await ctx.db.get(ids.catalogId))!,
+      session: (await ctx.db.get(ids.sessionId))!,
+      job: (await ctx.db.get(ids.jobId))!,
+      contents: await ctx.db.query('sessionContent').take(4),
+      cases: await ctx.db.query('learnAssessmentCases').take(32),
+      validations: await ctx.db.query('learnMeasurementValidations').take(32),
+    }))
+    expect(after.catalog.catalogRevision).toBe(1)
+    expect(after.session.status).toBe('generation_failed')
+    expect(after.job.terminalReason).toBe('candidate_invalid')
+    expect(after.contents).toEqual([])
+    expect(after.cases.map(row => row._id)).toEqual([holdoutIds!.caseId])
+    expect(after.validations.map(row => row._id)).toEqual([holdoutIds!.valId])
+  })
+
+  test('subsequent registered session publication invalidates prior session opening while opening its own fresh application, and never re-blesses a reused instructional prompt', async () => {
+    const tag1 = '850-multi-s1'
+    const tag2 = '850-multi-s2'
+    const tag3 = '850-multi-s3'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag: tag1,
+      catalogMeasurementEnabled: true,
+    })
+
+    // 1. Publish Session 1 (catalog 1 -> 2).
+    simulateProviders(CONTRACT_V2, tag1, false)
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const content1 = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId)).unique()))!
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: content1.revision,
+      idempotencyKey: `start-${tag1}`,
+    })).toMatchObject({ status: 'in_progress' })
+    const started1 = await seedFormativeTasksOnly(t, ids, content1._id)
+
+    // 2. Publish Session 2 with distinct prompts (catalog 2 -> 3).
+    const s2 = await t.run(async (ctx) => {
+      const now = Date.now()
+      const sessionId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: ids.planRevisionId,
+        primaryObjectiveId: ids.objectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: now + 3_600_000,
+        scheduledEndAt: now + 5_400_000,
+        timezone: 'UTC',
+        placementKind: 'learning',
+        teachingPurpose: 'first_lesson',
+        followUpReason: 'initial_sequence',
+        workloadTreatment: 'standard',
+        effectiveDurationMinutes: 30,
+        originalEstimatedMinutes: 30,
+      })
+      const jobId = await seedGenerationJob(ctx, { ...ids, sessionId }, tag2, { routingEnabled: true })
+      return { sessionId, jobId }
+    })
+    simulateProviders(CONTRACT_V2, tag2, false)
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: s2.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const content2 = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', s2.sessionId)).unique()))!
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: s2.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: content2.revision,
+      idempotencyKey: `start-${tag2}`,
+    })).toMatchObject({ status: 'in_progress' })
+    const started2 = await seedFormativeTasksOnly(t, { ...ids, sessionId: s2.sessionId }, content2._id)
+
+    expect((await t.run(ctx => ctx.db.get(ids.catalogId)))!.catalogRevision).toBe(3)
+
+    // Session 1's opening MUST now fail closed with case_novelty_validation_stale (rev 2 !== rev 3)!
+    expect(await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag1}-stale`,
+      studySessionId: ids.sessionId,
+      expectedSessionRevision: started1.sessionRevision,
+      expectedContentRevision: started1.contentRevision,
+      teachingEpisodeId: `episode-${tag1}`,
+      candidateCaseRef: started1.candidateCaseRef,
+      flow: 'today',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'novelty_uncertain',
+      reasonCodes: ['case_novelty_validation_stale'],
+    })
+
+    // Session 2's fresh independent application opens directly at committed revision 3!
+    expect(await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag2}-fresh`,
+      studySessionId: s2.sessionId,
+      expectedSessionRevision: started2.sessionRevision,
+      expectedContentRevision: started2.contentRevision,
+      teachingEpisodeId: `episode-${tag2}`,
+      candidateCaseRef: started2.candidateCaseRef,
+      flow: 'today',
+    })).toMatchObject({ status: 'opened', phase: 'test_open' })
+
+    // 3. Session 3 reuses Session 1's already-published instructional application prompt (catalog 3 -> 4).
+    //    publishInstructionalSessionCases MUST NOT re-bless the already-instructional case to rev 4!
+    const s3 = await t.run(async (ctx) => {
+      const now = Date.now()
+      const sessionId = await ctx.db.insert('studySessions', {
+        userId: OWNER.tokenIdentifier,
+        studyPlanRevisionId: ids.planRevisionId,
+        primaryObjectiveId: ids.objectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: now + 7_200_000,
+        scheduledEndAt: now + 9_000_000,
+        timezone: 'UTC',
+        placementKind: 'learning',
+        teachingPurpose: 'first_lesson',
+        followUpReason: 'initial_sequence',
+        workloadTreatment: 'standard',
+        effectiveDurationMinutes: 30,
+        originalEstimatedMinutes: 30,
+      })
+      const jobId = await seedGenerationJob(ctx, { ...ids, sessionId }, tag3, { routingEnabled: true })
+      return { sessionId, jobId }
+    })
+    simulateProviders(CONTRACT_V2, tag3, false, undefined, 'surface', {
+      mutateHeldOutApplication: (appCandidate) => {
+        appCandidate.surface.canonicalText = started1.applicationPrompt
+        appCandidate.surface.body = makeMarkdownBody(started1.applicationPrompt, [0])
+      },
+    })
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: s3.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const content3 = (await t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', s3.sessionId)).unique()))!
+    expect(await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: s3.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: content3.revision,
+      idempotencyKey: `start-${tag3}`,
+    })).toMatchObject({ status: 'in_progress' })
+    const started3 = await seedFormativeTasksOnly(t, { ...ids, sessionId: s3.sessionId }, content3._id)
+
+    expect((await t.run(ctx => ctx.db.get(ids.catalogId)))!.catalogRevision).toBe(4)
+    expect(await owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${tag3}-reused`,
+      studySessionId: s3.sessionId,
+      expectedSessionRevision: started3.sessionRevision,
+      expectedContentRevision: started3.contentRevision,
+      teachingEpisodeId: `episode-${tag3}`,
+      candidateCaseRef: started3.candidateCaseRef,
+      flow: 'today',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'novelty_uncertain',
+      reasonCodes: ['case_novelty_validation_stale'],
+    })
   })
 })
