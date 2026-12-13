@@ -3,6 +3,7 @@ import type { Id } from '../_generated/dataModel'
 import type { QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_ITEM_LIMITS as limits, MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS as storageLimits } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_V2_ASSESSMENT_V2_VERSION } from '../../shared/learn-v2-blueprint'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
 import { learnPrivateScoringPayloadSchema } from '../../shared/learn-v2-measurement'
 import type { LearnResponsePayload } from '../../shared/learn-v2-responses'
@@ -13,8 +14,12 @@ export function measurementLearnerResponse(payload: LearnResponsePayload) {
   return payload.kind === 'text' ? payload.text : payload.kind === 'source_comparison' ? payload.comparison : scorerCanonicalJson(payload)
 }
 
+export type MeasurementScoringRubricInput = BaselineMasteryScoringInput['rubric'] & {
+  essentialCriterionKeys?: readonly string[]
+}
+
 export async function readMeasurementScoringInput(ctx: Pick<QueryCtx, 'db'>, userId: string, itemId: Id<'learnMeasurementItems'>,
-  rubric: BaselineMasteryScoringInput['rubric'], learnerResponse: string, mode: 'publication' | 'acceptance' | 'recovery') {
+  rubric: MeasurementScoringRubricInput, learnerResponse: string, mode: 'publication' | 'acceptance' | 'recovery') {
   const item = await ctx.db.get(itemId)
   const spec = item?.scoringSpecId ? await ctx.db.get(item.scoringSpecId) : null
   if (!item || !spec || item.userId !== userId || spec.userId !== userId || spec.itemId !== item._id || !item.prompt) throw new LearnScoringInputError('Learn scoring item unavailable')
@@ -33,7 +38,28 @@ export async function readMeasurementScoringInput(ctx: Pick<QueryCtx, 'db'>, use
       evidence.push({ alias: `S${evidence.length + 1}`, claim: claim.claim ?? '', excerpt: excerpt.excerpt })
     }
   }
-  const input: BaselineMasteryScoringInput = { rubric: payload.kind === 'bounded_rubric' ? { version: rubric.version, criteria: payload.criteria } : rubric,
+  let resolvedRubric: MeasurementScoringRubricInput = rubric
+  if (payload.kind === 'bounded_rubric') {
+    if (rubric.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
+      const essentialKeys = rubric.essentialCriterionKeys
+      const payloadCriterionKeys = new Set(payload.criteria.map(criterion => criterion.key))
+      if (
+        !Array.isArray(essentialKeys)
+        || essentialKeys.length === 0
+        || essentialKeys.some(key => !payloadCriterionKeys.has(key))
+      ) {
+        throw new LearnScoringInputError('Learn scoring rubric unavailable')
+      }
+      resolvedRubric = {
+        version: rubric.version,
+        criteria: payload.criteria,
+        essentialCriterionKeys: [...essentialKeys],
+      }
+    } else {
+      resolvedRubric = { version: rubric.version, criteria: payload.criteria }
+    }
+  }
+  const input: BaselineMasteryScoringInput = { rubric: resolvedRubric,
     challenge: item.prompt, evidence, ...(payload.kind === 'bounded_rubric' ? { declaredStimulus: item.declaredStimulus ?? null } : {}), learnerResponse }
   if (mode === 'recovery') assertMeasurementScoringTransportContract(input, spec.scoringBinding)
   else assertMeasurementScoringContract(input, spec.scoringBinding, mode === 'acceptance')

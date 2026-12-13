@@ -2664,6 +2664,7 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
         surfaceManifestDigest: string
         entailmentPairs: Array<{ claimOrder: number, sourceAlias: string, excerptAlias: string, excerptDigest: string }>
         surfaces: Array<{ surfaceId: string, role: string, canonicalTextDigest: string }>
+        applicationSeparationCheck: { applicationSurfaceId: string, applicationCanonicalTextDigest: string } | null
       }
       return JSON.stringify({
         version: LEARN_V2_PROSE_COVERAGE_VERSION,
@@ -2689,6 +2690,16 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
         })),
         retrievalTargetVerdict: null,
         remediationChangeVerdict: null,
+        applicationSeparationVerdict: userPayload.applicationSeparationCheck
+          ? {
+              decision: 'pass',
+              applicationSurfaceId: userPayload.applicationSeparationCheck.applicationSurfaceId,
+              applicationCanonicalTextDigest: userPayload.applicationSeparationCheck.applicationCanonicalTextDigest,
+              holdsOutApplication: true,
+              confidence: 0.95,
+              reasonCodes: [],
+            }
+          : null,
       })
     }
 

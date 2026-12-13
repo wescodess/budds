@@ -1487,16 +1487,6 @@ export async function readSessionPrerequisiteReadiness(
         },
         ancestorId,
         objective,
-        (attempt, rawResponse) => inspectProofEvidence(
-          ctx,
-          memo,
-          userId,
-          args.learningVoidId,
-          args.blueprintRevisionId,
-          ancestorId,
-          attempt,
-          rawResponse,
-        ),
       )
       if (ladderResult.kind === 'record') {
         records.push(ladderResult.record)

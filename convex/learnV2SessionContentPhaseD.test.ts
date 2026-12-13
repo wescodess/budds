@@ -467,6 +467,10 @@ function buildPassingVerifierContentFromRequest(
       basisAlias: string
       predecessorContentDigest: string
     } | null
+    applicationSeparationCheck: {
+      applicationSurfaceId: string
+      applicationCanonicalTextDigest: string
+    } | null
   }
   const surfDec = overrides?.surfaceDecision ?? 'pass'
   const entDec = overrides?.entailmentDecision ?? 'entailed'
@@ -514,6 +518,16 @@ function buildPassingVerifierContentFromRequest(
           freshCasesVerified: remDec === 'pass',
           confidence: remDec === 'pass' ? 0.92 : 0.3,
           reasonCodes: remDec === 'pass' ? [] : ['trivial_rephrase'],
+        }
+      : null,
+    applicationSeparationVerdict: userPayload.applicationSeparationCheck
+      ? {
+          decision: 'pass',
+          applicationSurfaceId: userPayload.applicationSeparationCheck.applicationSurfaceId,
+          applicationCanonicalTextDigest: userPayload.applicationSeparationCheck.applicationCanonicalTextDigest,
+          holdsOutApplication: true,
+          confidence: 0.95,
+          reasonCodes: [],
         }
       : null,
   })

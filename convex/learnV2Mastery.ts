@@ -2522,12 +2522,23 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       if (scorerCanonicalJson(expected.verdict) !== scorerCanonicalJson(receipt.verdict)) throw new Error('Learn deterministic receipt mismatch')
     } else {
       if (scoreCriteria(input.scoringInput.rubric.criteria, receipt.verdict.criterionResults) !== scorePercent) throw new Error('Learn rubric receipt mismatch')
-      if (isR5SealedCommit
-        || response.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+      const isV2Rubric = response.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
         || (response.assessmentPins.kind === 'session_application'
-          && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)) {
+          && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
+      if (isR5SealedCommit || isV2Rubric) {
         const rubric = JSON.parse(input.rubricSnapshot) as Parameters<typeof toEssentialCriteriaSpecs>[0]
-        essentialEvaluation = evaluateEssentialMasteryPass(toEssentialCriteriaSpecs(rubric), receipt.verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
+        const specs = toEssentialCriteriaSpecs(rubric)
+        if (isV2Rubric && !specs.some(spec => spec.essential === true)) {
+          throw new Error('Learn scoring rubric essential criteria unavailable')
+        }
+        essentialEvaluation = evaluateEssentialMasteryPass(specs, receipt.verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
+        if (
+          isR5SealedCommit
+            ? execution.allEssentialCriteriaMet !== essentialEvaluation.allEssentialCriteriaMet
+            : execution.allEssentialCriteriaMet !== undefined && execution.allEssentialCriteriaMet !== essentialEvaluation.allEssentialCriteriaMet
+        ) {
+          throw new Error('Learn verified receipt required')
+        }
       }
     }
     const effectiveScorePercent = essentialEvaluation && !essentialEvaluation.passed
@@ -2709,7 +2720,13 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       })
     }
     await settleAdaptiveProductReservation(ctx, job, false, now)
-    await ctx.db.patch(execution._id, { authoritativeAttemptId: attemptId, committedAt: now })
+    await ctx.db.patch(execution._id, {
+      authoritativeAttemptId: attemptId,
+      committedAt: now,
+      ...(essentialEvaluation && execution.allEssentialCriteriaMet === undefined
+        ? { allEssentialCriteriaMet: essentialEvaluation.allEssentialCriteriaMet }
+        : {}),
+    })
     await ctx.db.patch(job._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: now })
     let opportunityPassed = essentialEvaluation ? essentialEvaluation.passed : scorePercent >= 80
     if (
@@ -4262,12 +4279,23 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       if (scorerCanonicalJson(expected.verdict) !== scorerCanonicalJson(receipt.verdict)) throw new Error('Learn deterministic receipt mismatch')
     } else {
       if (scoreCriteria(input.scoringInput.rubric.criteria, receipt.verdict.criterionResults) !== scorePercent) throw new Error('Learn rubric receipt mismatch')
-      if (isR5SealedCommit
-        || response.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+      const isV2Rubric = response.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
         || (response.assessmentPins.kind === 'session_application'
-          && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)) {
+          && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
+      if (isR5SealedCommit || isV2Rubric) {
         const rubric = JSON.parse(input.rubricSnapshot) as Parameters<typeof toEssentialCriteriaSpecs>[0]
-        essentialEvaluation = evaluateEssentialMasteryPass(toEssentialCriteriaSpecs(rubric), receipt.verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
+        const specs = toEssentialCriteriaSpecs(rubric)
+        if (isV2Rubric && !specs.some(spec => spec.essential === true)) {
+          throw new Error('Learn scoring rubric essential criteria unavailable')
+        }
+        essentialEvaluation = evaluateEssentialMasteryPass(specs, receipt.verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
+        if (
+          isR5SealedCommit
+            ? execution.allEssentialCriteriaMet !== essentialEvaluation.allEssentialCriteriaMet
+            : execution.allEssentialCriteriaMet !== undefined && execution.allEssentialCriteriaMet !== essentialEvaluation.allEssentialCriteriaMet
+        ) {
+          throw new Error('Learn verified receipt required')
+        }
       }
     }
     const effectiveScorePercent = essentialEvaluation && !essentialEvaluation.passed
@@ -4468,7 +4496,13 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       })
     }
     await settleAdaptiveProductReservation(ctx, job, false, now)
-    await ctx.db.patch(execution._id, { authoritativeAttemptId: attemptId, committedAt: now })
+    await ctx.db.patch(execution._id, {
+      authoritativeAttemptId: attemptId,
+      committedAt: now,
+      ...(essentialEvaluation && execution.allEssentialCriteriaMet === undefined
+        ? { allEssentialCriteriaMet: essentialEvaluation.allEssentialCriteriaMet }
+        : {}),
+    })
     await ctx.db.patch(job._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: now })
     let txOpportunityPassed = essentialEvaluation ? essentialEvaluation.passed : scorePercent >= 80
     if (

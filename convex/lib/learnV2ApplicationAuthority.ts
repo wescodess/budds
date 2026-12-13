@@ -28,7 +28,7 @@ import {
   type LearnTerminalDisposition,
 } from '../../shared/learn-v2-assistance'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
-import { isLearnV2StructuredAssessmentContract } from '../../shared/learn-v2-blueprint'
+import { LEARN_V2_ASSESSMENT_V2_VERSION, isLearnV2StructuredAssessmentContract } from '../../shared/learn-v2-blueprint'
 import { requiresApprovedBaselineMasteryScorer, resolveLearnBaselineMasteryScorerModel } from '../../server/utils/learn-model-router'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
@@ -76,7 +76,12 @@ import {
   normalizedInstructionalCaseFingerprints,
 } from './learnV2ArtifactLineage'
 import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
-import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
+import {
+  computeLearnV2SupportManifestDigest,
+  hasLearnV2VerificationPins,
+  readLearnV2ContentEvidence,
+  readLearnV2ContentEvidenceSources,
+} from './learnV2ContentEvidenceReady'
 import {
   isPhaseEMasteryLadderReadinessActive,
   isV2ApplicationProof,
@@ -1631,6 +1636,25 @@ export async function openIndependentApplicationForOwner(
   }
 
   // Single-pass verified T0 evidence & support manifest matching readLearnV2ContentEvidenceSources / bindSessionApplication.
+  const promptDigest = await canonicalDigest(applicationBlock.content)
+  const isV2Contract = typeof objective.assessmentContract === 'object'
+    && objective.assessmentContract !== null
+    && objective.assessmentContract.version === LEARN_V2_ASSESSMENT_V2_VERSION
+  if (hasLearnV2VerificationPins(content)) {
+    const verifiedEvidence = await readLearnV2ContentEvidence(
+      ctx,
+      userId,
+      content,
+      voidRow._id,
+      undefined,
+      true,
+      promptDigest,
+      isV2Contract,
+    )
+    if (!verifiedEvidence) {
+      return blocked('evidence_unavailable', ['t0_support_evidence_unavailable'], false)
+    }
+  }
   const claims = await ctx.db.query('sessionContentClaims')
     .withIndex('by_userId_and_sessionContentId_and_order', q =>
       q.eq('userId', userId).eq('sessionContentId', content._id))
@@ -1638,7 +1662,7 @@ export async function openIndependentApplicationForOwner(
   if (!claims.length || claims.length > 32) {
     return blocked('evidence_unavailable', ['t0_claims_unavailable'], false)
   }
-  const verifiedSupports: Doc<'learnClaimSupports'>[] = []
+  const verifiedSupportPairs: Array<{ support: Doc<'learnClaimSupports'>, excerpt: Doc<'learnSourceExcerpts'> }> = []
   const verifiedSourceIds = new Set<Id<'learnSourceSnapshots'>>()
   for (const claim of claims) {
     if (claim.userId !== userId || claim.sessionContentId !== content._id) {
@@ -1691,7 +1715,7 @@ export async function openIndependentApplicationForOwner(
         return blocked('evidence_unavailable', ['t0_source_snapshot_unavailable'], false)
       }
       verifiedSourceIds.add(source._id)
-      verifiedSupports.push(support)
+      verifiedSupportPairs.push({ support, excerpt })
       if (verifiedSourceIds.size > 64) {
         return blocked('evidence_unavailable', ['t0_source_scope_unavailable'], false)
       }
@@ -1705,9 +1729,8 @@ export async function openIndependentApplicationForOwner(
   if (!binding) return blocked('evidence_unavailable', ['baseline_scorer_unavailable'], false)
 
   const nextSessionRevision = session.revision + 1
-  const promptDigest = await canonicalDigest(applicationBlock.content)
   const rubricDigest = await canonicalDigest(rubric)
-  const supportManifestDigest = await privacyDigest(verifiedSupports)
+  const supportManifestDigest = await computeLearnV2SupportManifestDigest(content, claims, verifiedSupportPairs)
   const assessmentContractDigest = await canonicalDigest(objective.assessmentContract)
   const depth = objective.depth ?? 'working'
   const contentInputDigest = content.inputDigest

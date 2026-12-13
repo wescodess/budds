@@ -53,8 +53,11 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       if (separation === 'incomplete') throw new ConvexError(SEPARATION_VERIFICATION_INCOMPLETE)
       if (separation === 'unavailable') throw new LearnScoringInputError('Learn scoring evidence unavailable')
     }
+    const measuredRubric = contract.version === LEARN_V2_ASSESSMENT_V2_VERSION
+      ? { version: contract.version, criteria: contract.criteria, essentialCriterionKeys: contract.essentialCriterionKeys }
+      : { version: contract.version, criteria: contract.criteria }
     const measured = await readMeasurementScoringInput(ctx, userId, pins.itemId,
-      { version: contract.version, criteria: contract.criteria }, learnerResponse, mode)
+      measuredRubric, learnerResponse, mode)
     scoringSpec = measured.payload
     scoringInput = measured.input
     if (mode === 'recovery' && scoringSpec.kind === 'bounded_rubric') {

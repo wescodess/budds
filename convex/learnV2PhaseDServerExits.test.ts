@@ -540,6 +540,7 @@ function buildPassingVerifierContent(verifierParams: GenerateParams): string {
     surfaces: Array<{ surfaceId: string, role: string, canonicalTextDigest: string }>
     retrievalCheck: { targetObjectiveAlias: string } | null
     remediationCheck: { basisAlias: string, predecessorContentDigest: string } | null
+    applicationSeparationCheck: { applicationSurfaceId: string, applicationCanonicalTextDigest: string } | null
   }
   return JSON.stringify({
     version: LEARN_V2_PROSE_COVERAGE_VERSION,
@@ -581,6 +582,16 @@ function buildPassingVerifierContent(verifierParams: GenerateParams): string {
           changedReasoningVerified: true,
           freshCasesVerified: true,
           confidence: 0.93,
+          reasonCodes: [],
+        }
+      : null,
+    applicationSeparationVerdict: userPayload.applicationSeparationCheck
+      ? {
+          decision: 'pass' as const,
+          applicationSurfaceId: userPayload.applicationSeparationCheck.applicationSurfaceId,
+          applicationCanonicalTextDigest: userPayload.applicationSeparationCheck.applicationCanonicalTextDigest,
+          holdsOutApplication: true,
+          confidence: 0.95,
           reasonCodes: [],
         }
       : null,

@@ -9,7 +9,7 @@ import { LEARN_V2_PREREQUISITE_LIMITS, type LearnPrerequisiteReadinessInput } fr
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLiveFolder } from './folderAncestry'
-import { documentHasCurrentRevision } from './learnV2BackingSource'
+import { documentHasCurrentRevision, documentMatchesSnapshot } from './learnV2BackingSource'
 import { readLearnV2ContentEvidence } from './learnV2ContentEvidenceReady'
 import { getMasteryLadderStateForScope, isPhaseEMasteryLadderEpochRef } from './learnV2MasteryLadder'
 import { isQualifyingReadinessAttempt } from './learnV2MasteryScope'
@@ -31,7 +31,11 @@ type Proof = NonNullable<LearnPrerequisiteReadinessInput['records'][number]['pro
 
 export function isV2ApplicationProof(objective: Doc<'learnObjectives'> | undefined, attempt: Doc<'masteryAttempts'>, response: ScopedResponse | null) {
   const contract = objective?.assessmentContract
-  return (attempt.kind === 'independent_application' || attempt.kind === 'retained_transfer')
+  const isSessionApplication = attempt.kind === 'independent_application'
+    || attempt.kind === 'retained_transfer'
+    || (response !== null && 'assessmentPins' in response && response.assessmentPins.kind === 'session_application')
+    || attempt.assessmentPins?.kind === 'session_application'
+  return isSessionApplication
     && ((typeof contract === 'object' && contract.version === LEARN_V2_ASSESSMENT_V2_VERSION)
       || response?.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
       || attempt.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION
@@ -102,17 +106,20 @@ export function isPhaseEMasteryLadderReadinessActive(expectedTeachingExecutionRe
     && isPhaseEMasteryLadderEpochRef(expectedTeachingExecutionRef)
 }
 
-export type PhaseELadderNonV2EvidenceInspector = (
-  attempt: Doc<'masteryAttempts'>,
-  response: ScopedResponse,
-) => Promise<{
-  acceptedT0: boolean
-  contentEvidenceReady: boolean
-  evidenceAvailability: 'available' | 'unavailable' | 'purged' | 'tombstoned' | 'conflicting' | 'access_lost'
-  claimCount: number
-  maxSupportsPerClaim: number
-  sourceSnapshotIds: Id<'learnSourceSnapshots'>[]
-}>
+const ladderContentRevisionPinSchema = z.strictObject({
+  claimId: z.string().min(1),
+  supportId: z.string().min(1),
+  sourceExcerptId: z.string().min(1),
+  sourceSnapshotId: z.string().min(1),
+  sourceRevisionNumber: z.number().int().min(1),
+  sourceRecordRevision: z.number().int().min(1),
+  sourceRevision: z.string().nullable(),
+  excerptLocator: z.string(),
+  verifierVersion: z.string().min(1),
+})
+
+const MAX_LADDER_CONTENT_REVISION_PINS = LEARN_V2_PREREQUISITE_LIMITS.maximumClaimsPerProof
+  * LEARN_V2_PREREQUISITE_LIMITS.maximumSupportsPerClaim
 
 export type PhaseELadderAncestorReadinessResult =
   | { kind: 'missing' }
@@ -125,13 +132,84 @@ export type PhaseELadderAncestorReadinessResult =
     lastPerformanceAt: number | null
   }
 
-async function defaultInspectLadderNonV2Evidence(
+async function isLiveAcceptedSourceForLadder(
   ctx: DatabaseCtx,
   userId: string,
   learningVoidId: Id<'learningVoids'>,
+  sourceSnapshotId: Id<'learnSourceSnapshots'>,
+): Promise<{ ok: true, source: Doc<'learnSourceSnapshots'>, identity: Doc<'learnSourceIdentities'> } | { ok: false }> {
+  const source = await ctx.db.get(sourceSnapshotId)
+  if (
+    !source
+    || source.userId !== userId
+    || source.learningVoidId !== learningVoidId
+    || source.evidencePurgedAt !== undefined
+    || source.status !== 'user_accepted'
+    || (source.effectiveStatus ?? source.status) !== 'user_accepted'
+    || source.conflictStatus !== 'clear'
+    || source.rightsStatus === 'prohibited'
+  ) {
+    return { ok: false }
+  }
+  const identity = await ctx.db.get(source.sourceIdentityId)
+  if (!identity || identity.userId !== userId || identity.learningVoidId !== learningVoidId || identity.tombstonedAt !== undefined) {
+    return { ok: false }
+  }
+  if (identity.origin === 'folder_document' || identity.folderDocumentId) {
+    if (!identity.folderDocumentId) return { ok: false }
+    const doc = await ctx.db.get(identity.folderDocumentId)
+    if (
+      !doc
+      || doc.userId !== userId
+      || doc.status !== 'success'
+      || !documentMatchesSnapshot(doc, source)
+      || !await getLiveFolder(ctx, userId, doc.folderId)
+    ) {
+      return { ok: false }
+    }
+  }
+  if (!await sourceBodyAvailable(ctx, userId, source._id)) {
+    return { ok: false }
+  }
+  return { ok: true, source, identity }
+}
+
+function isExcerptLiveForLadderSource(
+  excerpt: Doc<'learnSourceExcerpts'>,
+  source: Doc<'learnSourceSnapshots'>,
+  identity: Doc<'learnSourceIdentities'>,
+): boolean {
+  if (excerpt.evidencePurgedAt !== undefined) return false
+  const storedEvidence = source.rightsStatus === 'permitted'
+    && excerpt.rightsStatus === 'permitted'
+    && Boolean(excerpt.excerpt?.trim())
+  const folderLocator = identity.origin === 'folder_document'
+    && Boolean(identity.folderDocumentId)
+    && source.rightsStatus !== 'prohibited'
+    && excerpt.rightsStatus !== 'prohibited'
+    && typeof source.contentHash === 'string'
+    && Boolean(source.contentHash.trim())
+    && typeof source.sourceRevision === 'string'
+    && Boolean(source.sourceRevision.trim())
+  return storedEvidence || folderLocator
+}
+
+async function inspectLadderNonV2Evidence(
+  ctx: DatabaseCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  objectiveId: Id<'learnObjectives'>,
   attempt: Doc<'masteryAttempts'>,
   response: ScopedResponse,
-): Promise<Awaited<ReturnType<PhaseELadderNonV2EvidenceInspector>>> {
+): Promise<{
+  acceptedT0: boolean
+  contentEvidenceReady: boolean
+  evidenceAvailability: 'available' | 'unavailable'
+  claimCount: number
+  maxSupportsPerClaim: number
+  sourceSnapshotIds: Id<'learnSourceSnapshots'>[]
+}> {
   const unavailable = {
     acceptedT0: false,
     contentEvidenceReady: false,
@@ -141,33 +219,115 @@ async function defaultInspectLadderNonV2Evidence(
     sourceSnapshotIds: [] as Id<'learnSourceSnapshots'>[],
   }
   const limit = LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof
+  let claimCount = 0
+  let maxSupportsPerClaim = 0
+  const combinedSourceIds = new Set<Id<'learnSourceSnapshots'>>()
+
+  // 1. Verify exact contentRevisionPinsJson when present.
+  const pinSourceIds = new Set<Id<'learnSourceSnapshots'>>()
+  if (attempt.contentRevisionPinsJson !== undefined) {
+    let rawPins: unknown
+    try {
+      rawPins = JSON.parse(attempt.contentRevisionPinsJson)
+    }
+    catch {
+      return unavailable
+    }
+    if (!Array.isArray(rawPins) || rawPins.length === 0 || rawPins.length > MAX_LADDER_CONTENT_REVISION_PINS) {
+      return unavailable
+    }
+    const parsedPins: Array<z.infer<typeof ladderContentRevisionPinSchema>> = []
+    const supportsByClaim = new Map<string, Set<string>>()
+    for (const rawPin of rawPins) {
+      const checked = ladderContentRevisionPinSchema.safeParse(rawPin)
+      if (!checked.success) return unavailable
+      parsedPins.push(checked.data)
+      const set = supportsByClaim.get(checked.data.claimId) ?? new Set<string>()
+      set.add(checked.data.supportId)
+      supportsByClaim.set(checked.data.claimId, set)
+    }
+    claimCount = Math.max(claimCount, supportsByClaim.size)
+    for (const set of supportsByClaim.values()) {
+      maxSupportsPerClaim = Math.max(maxSupportsPerClaim, set.size)
+    }
+    if (
+      claimCount > LEARN_V2_PREREQUISITE_LIMITS.maximumClaimsPerProof
+      || maxSupportsPerClaim > LEARN_V2_PREREQUISITE_LIMITS.maximumSupportsPerClaim
+    ) {
+      return unavailable
+    }
+    let pinnedContent: Doc<'sessionContent'> | null = null
+    if (attempt.sessionContentId !== undefined) {
+      pinnedContent = await ctx.db.get(attempt.sessionContentId)
+      if (
+        !pinnedContent
+        || pinnedContent.userId !== userId
+        || pinnedContent.status !== 'published'
+        || (pinnedContent.blueprintRevisionId !== undefined && pinnedContent.blueprintRevisionId !== blueprintRevisionId)
+        || (pinnedContent.objectiveId !== undefined && pinnedContent.objectiveId !== objectiveId)
+        || (attempt.contentRevision !== undefined && pinnedContent.revision !== attempt.contentRevision)
+      ) {
+        return unavailable
+      }
+    }
+    for (const pin of parsedPins) {
+      const claimId = ctx.db.normalizeId('sessionContentClaims', pin.claimId)
+      const supportId = ctx.db.normalizeId('learnClaimSupports', pin.supportId)
+      const excerptId = ctx.db.normalizeId('learnSourceExcerpts', pin.sourceExcerptId)
+      const sourceId = ctx.db.normalizeId('learnSourceSnapshots', pin.sourceSnapshotId)
+      if (!claimId || !supportId || !excerptId || !sourceId) return unavailable
+      const [claim, support, excerpt, live] = await Promise.all([
+        ctx.db.get(claimId),
+        ctx.db.get(supportId),
+        ctx.db.get(excerptId),
+        isLiveAcceptedSourceForLadder(ctx, userId, learningVoidId, sourceId),
+      ])
+      if (
+        !claim || claim.userId !== userId || (pinnedContent && claim.sessionContentId !== pinnedContent._id)
+        || !support || support.userId !== userId || support.sessionContentClaimId !== claim._id
+        || support.sourceExcerptId !== excerptId
+        || (support.sourceSnapshotId !== undefined && support.sourceSnapshotId !== sourceId)
+        || support.entailment !== 'entailed' || support.conflictStatus !== 'clear'
+        || support.evidenceStatus !== 'evidence_available' || support.verifierVersion !== pin.verifierVersion
+        || (support.confidence ?? 0) < 0.8
+        || !excerpt || excerpt.userId !== userId || excerpt.sourceSnapshotId !== sourceId
+        || excerpt.locator !== pin.excerptLocator
+        || !live.ok
+        || live.source.revision !== pin.sourceRevisionNumber
+        || (live.source.recordRevision ?? 1) !== pin.sourceRecordRevision
+        || (live.source.sourceRevision ?? null) !== pin.sourceRevision
+        || !isExcerptLiveForLadderSource(excerpt, live.source, live.identity)
+      ) {
+        return unavailable
+      }
+      pinSourceIds.add(sourceId)
+      combinedSourceIds.add(sourceId)
+      if (combinedSourceIds.size > limit) return unavailable
+    }
+  }
+
+  // 2. Verify canonical submission evidence links.
   const links = await ctx.db.query('learnResponseEvidenceLinks')
     .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id))
     .take(limit + 1)
   if (!links.length || links.length > limit) return unavailable
 
-  const sourceIds = new Set<Id<'learnSourceSnapshots'>>()
+  const linkSnapshotIds = new Set<Id<'learnSourceSnapshots'>>()
   for (const link of links) {
     if (link.userId !== userId || link.evidenceStatus !== 'available' || link.invalidatedAt !== undefined) return unavailable
     const dep = link.dependency
     if (dep.kind === 'snapshot') {
-      const source = await ctx.db.get(dep.sourceSnapshotId)
+      const live = await isLiveAcceptedSourceForLadder(ctx, userId, learningVoidId, dep.sourceSnapshotId)
       if (
-        !source
-        || source.userId !== userId
-        || source.learningVoidId !== learningVoidId
-        || source.evidencePurgedAt !== undefined
-        || source.status !== 'user_accepted'
-        || source.effectiveStatus !== 'user_accepted'
-        || source.conflictStatus !== 'clear'
-        || source.rightsStatus === 'prohibited'
-        || source.revision !== dep.sourceSnapshotRevision
-        || (source.recordRevision ?? 1) !== dep.sourceRecordRevision
-        || !await sourceBodyAvailable(ctx, userId, source._id)
+        !live.ok
+        || live.source.revision !== dep.sourceSnapshotRevision
+        || (live.source.recordRevision ?? 1) !== dep.sourceRecordRevision
       ) {
         return unavailable
       }
-      sourceIds.add(source._id)
+      linkSnapshotIds.add(live.source._id)
+      combinedSourceIds.add(live.source._id)
+      if (combinedSourceIds.size > limit) return unavailable
     }
     else if (dep.kind === 'document') {
       const doc = await ctx.db.get(dep.documentId)
@@ -179,26 +339,102 @@ async function defaultInspectLadderNonV2Evidence(
     }
   }
 
-  let claimCount = 0
-  let maxSupportsPerClaim = 0
-  if (response.contextPins.kind === 'session') {
-    const content = await ctx.db.get(response.contextPins.sessionContentId)
-    if (!content) return unavailable
+  // 3. Verify pinned sessionContent scope, revision, and live content evidence.
+  const sessionContentId = attempt.sessionContentId
+    ?? (response.contextPins.kind === 'session' ? response.contextPins.sessionContentId : undefined)
+  if (
+    attempt.sessionContentId !== undefined
+    && response.contextPins.kind === 'session'
+    && attempt.sessionContentId !== response.contextPins.sessionContentId
+  ) {
+    return unavailable
+  }
+  if (
+    attempt.contentRevision !== undefined
+    && response.contextPins.kind === 'session'
+    && attempt.contentRevision !== response.contextPins.contentRevision
+  ) {
+    return unavailable
+  }
+  if (
+    attempt.studySessionId !== undefined
+    && response.contextPins.kind === 'session'
+    && attempt.studySessionId !== response.contextPins.studySessionId
+  ) {
+    return unavailable
+  }
+  if (sessionContentId !== undefined) {
+    const content = await ctx.db.get(sessionContentId)
+    const expectedContentRevision = attempt.contentRevision
+      ?? (response.contextPins.kind === 'session' ? response.contextPins.contentRevision : undefined)
+    if (
+      !content
+      || content.userId !== userId
+      || content.status !== 'published'
+      || (content.blueprintRevisionId !== undefined && content.blueprintRevisionId !== blueprintRevisionId)
+      || (content.objectiveId !== undefined && content.objectiveId !== objectiveId)
+      || (expectedContentRevision !== undefined && content.revision !== expectedContentRevision)
+      || (response.contextPins.kind === 'session' && content.studySessionId !== response.contextPins.studySessionId)
+      || (response.contextPins.kind === 'session' && content.studyPlanRevisionId !== undefined && content.studyPlanRevisionId !== response.contextPins.studyPlanRevisionId)
+    ) {
+      return unavailable
+    }
     const evidence = await readLearnV2ContentEvidence(ctx, userId, content, learningVoidId, undefined, true)
     if (!evidence) return unavailable
-    claimCount = evidence.claimCount
-    maxSupportsPerClaim = evidence.maxSupportsPerClaim
-    for (const id of evidence.sourceIds) sourceIds.add(id)
+    claimCount = Math.max(claimCount, evidence.claimCount)
+    maxSupportsPerClaim = Math.max(maxSupportsPerClaim, evidence.maxSupportsPerClaim)
+    for (const id of evidence.sourceIds) {
+      const live = await isLiveAcceptedSourceForLadder(ctx, userId, learningVoidId, id)
+      if (!live.ok) return unavailable
+      combinedSourceIds.add(id)
+    }
+    if (combinedSourceIds.size > limit) return unavailable
   }
 
-  if (sourceIds.size === 0 || sourceIds.size > limit) return unavailable
+  // 4. Verify attempt.sourceSnapshotIdsJson pins against live accepted sources and link/pin sets.
+  if (attempt.sourceSnapshotIdsJson !== undefined) {
+    let parsedRaw: unknown
+    try {
+      parsedRaw = JSON.parse(attempt.sourceSnapshotIdsJson)
+    }
+    catch {
+      return unavailable
+    }
+    if (!Array.isArray(parsedRaw) || parsedRaw.length === 0 || parsedRaw.length > limit) {
+      return unavailable
+    }
+    const jsonSourceIds = new Set<Id<'learnSourceSnapshots'>>()
+    for (const entry of parsedRaw) {
+      if (typeof entry !== 'string') return unavailable
+      const normalized = ctx.db.normalizeId('learnSourceSnapshots', entry)
+      if (!normalized) return unavailable
+      const live = await isLiveAcceptedSourceForLadder(ctx, userId, learningVoidId, normalized)
+      if (!live.ok) return unavailable
+      jsonSourceIds.add(normalized)
+      combinedSourceIds.add(normalized)
+    }
+    if (
+      attempt.contentRevisionPinsJson !== undefined
+      && (jsonSourceIds.size !== pinSourceIds.size || [...jsonSourceIds].some(id => !pinSourceIds.has(id)))
+    ) {
+      return unavailable
+    }
+    if (
+      linkSnapshotIds.size > 0
+      && (jsonSourceIds.size !== linkSnapshotIds.size || [...jsonSourceIds].some(id => !linkSnapshotIds.has(id)))
+    ) {
+      return unavailable
+    }
+  }
+
+  if (combinedSourceIds.size === 0 || combinedSourceIds.size > limit) return unavailable
   return {
     acceptedT0: true,
     contentEvidenceReady: true,
     evidenceAvailability: 'available',
     claimCount,
     maxSupportsPerClaim,
-    sourceSnapshotIds: [...sourceIds].sort(),
+    sourceSnapshotIds: [...combinedSourceIds].sort((left, right) => (String(left) < String(right) ? -1 : String(left) > String(right) ? 1 : 0)),
   }
 }
 
@@ -238,7 +474,6 @@ export async function readPhaseEMasteryLadderAncestorProof(
   },
   ancestorId: Id<'learnObjectives'>,
   objective: Doc<'learnObjectives'> | undefined,
-  inspectNonV2Evidence?: PhaseELadderNonV2EvidenceInspector,
 ): Promise<PhaseELadderAncestorReadinessResult> {
   const scopeState = await getMasteryLadderStateForScope(ctx, userId, args.blueprintRevisionId, ancestorId)
   const ladderRecord = scopeState.record
@@ -365,11 +600,12 @@ export async function readPhaseEMasteryLadderAncestorProof(
     return false
   }
 
-  const fallbackInspector: PhaseELadderNonV2EvidenceInspector = inspectNonV2Evidence
-    ?? ((attempt, response) => defaultInspectLadderNonV2Evidence(ctx, userId, args.learningVoidId, attempt, response))
   const effectiveLadderRevision = Math.max(1, ladderRecord.recordRevision)
 
-  const verifyBasis = async (basis: Doc<'learnMasteryLadderRecords'>['independentBasis']) => {
+  const verifyBasis = async (
+    basis: Doc<'learnMasteryLadderRecords'>['independentBasis'],
+    requiredStage: 'independent' | 'retained',
+  ) => {
     if (basis.length < 3 || basis.length > 6) return null
     const seenCases = new Set<string>()
     const combinedSources = new Set<Id<'learnSourceSnapshots'>>()
@@ -377,18 +613,23 @@ export async function readPhaseEMasteryLadderAncestorProof(
     let maxSupports = 0
     let lastAttempt: Doc<'masteryAttempts'> | null = null
     let lastResponse: ScopedResponse | null = null
+    let lastPassingScorePercent: number = LEARN_V2_MASTERY_THRESHOLD
 
     for (const entry of basis) {
       if (seenCases.has(String(entry.caseId))) return null
       seenCases.add(String(entry.caseId))
 
-      const [submissionInvalidated, caseInvalidated, attempt, rawResponse] = await Promise.all([
+      const [submissionInvalidated, caseInvalidated, caseRow, attempt, rawResponse] = await Promise.all([
         isSubmissionInvalidated(entry.submissionId),
         isCaseInvalidated(entry.caseId),
+        ctx.db.get(entry.caseId),
         ctx.db.get(entry.attemptId),
         ctx.db.get(entry.submissionId),
       ])
       if (submissionInvalidated || caseInvalidated) return null
+      if (!caseRow || caseRow.userId !== userId) {
+        return null
+      }
       if (
         !attempt
         || attempt.userId !== userId
@@ -396,6 +637,15 @@ export async function readPhaseEMasteryLadderAncestorProof(
         || attempt.objectiveId !== ancestorId
         || attempt.submissionId !== entry.submissionId
         || !sameStoredTeachingRef(attempt.teachingExecutionRef, args.expectedTeachingExecutionRef)
+      ) {
+        return null
+      }
+      if (
+        (attempt.kind !== 'independent_application' && attempt.kind !== 'retained_transfer')
+        || (requiredStage === 'retained' && attempt.kind !== 'retained_transfer')
+        || !isQualifyingReadinessAttempt(attempt)
+        || typeof attempt.scorerVersion !== 'string'
+        || !attempt.scorerVersion.trim()
       ) {
         return null
       }
@@ -410,31 +660,95 @@ export async function readPhaseEMasteryLadderAncestorProof(
         || rawResponse.invalidatedAt !== undefined
         || rawResponse.currentEligibility !== 'eligible'
         || rawResponse.assistanceSnapshot.state !== 'unassisted'
+        || rawResponse.validitySnapshot.status !== 'valid'
+        || rawResponse.validitySnapshot.masteryEligible !== true
         || attempt.usedHint === true
         || attempt.usedReveal === true
       ) {
         return null
       }
       if ('assessmentPins' in rawResponse) {
-        if (rawResponse.assessmentPins.kind === 'session_application' && rawResponse.assessmentPins.caseId !== entry.caseId) {
+        if (rawResponse.assessmentPins.kind === 'session_application') {
+          if (
+            rawResponse.assessmentPins.caseId !== entry.caseId
+            || caseRow.usageClass === 'measurement_reserved'
+            || caseRow.reservedAt !== undefined
+          ) {
+            return null
+          }
+        }
+        else if (rawResponse.assessmentPins.kind === 'measurement') {
+          if (rawResponse.assessmentPins.itemPins.caseId !== entry.caseId) {
+            return null
+          }
+        }
+        else {
           return null
         }
-        if (rawResponse.assessmentPins.kind === 'measurement' && rawResponse.assessmentPins.itemPins.caseId !== entry.caseId) {
+      }
+      if (attempt.assessmentPins !== undefined) {
+        if (attempt.assessmentPins.kind === 'session_application' && attempt.assessmentPins.caseId !== entry.caseId) {
           return null
         }
+        if (attempt.assessmentPins.kind === 'measurement' && attempt.assessmentPins.itemPins.caseId !== entry.caseId) {
+          return null
+        }
+        if (attempt.assessmentPins.kind === 'calibration') {
+          return null
+        }
+      }
+
+      // Every basis entry must have a pinned rubric and meet its passing threshold.
+      let entryPassingScorePercent: number = LEARN_V2_MASTERY_THRESHOLD
+      let entryRubricPinned = false
+      if (attempt.rubricSnapshot !== undefined) {
+        const parsedRubric = parseLadderRubricSnapshotJson(attempt.rubricSnapshot)
+        if (
+          parsedRubric
+          && (attempt.rubricVersion === undefined || attempt.rubricVersion === parsedRubric.version)
+        ) {
+          entryRubricPinned = true
+          entryPassingScorePercent = parsedRubric.passingScorePercent
+        }
+      }
+      else if (
+        (rawResponse.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+          || rawResponse.assessmentContractVersion === 'learn-v2.assessment.v1')
+        && typeof rawResponse.assessmentContractDigest === 'string'
+        && rawResponse.assessmentContractDigest.trim().length > 0
+        && attempt.assessmentPins !== undefined
+      ) {
+        entryRubricPinned = true
+        entryPassingScorePercent = LEARN_V2_MASTERY_THRESHOLD
+      }
+      if (
+        !entryRubricPinned
+        || typeof attempt.serverScorePercent !== 'number'
+        || !Number.isFinite(attempt.serverScorePercent)
+        || attempt.serverScorePercent < entryPassingScorePercent
+      ) {
+        return null
       }
 
       // Historical ladder entries stored a rubric on the attempt and used v1 lesson content.
       // A missing execution alone must never downgrade a sealed v2 application to that path.
       const historicalLadder = attempt.rubricSnapshot !== undefined && !attempt.scoringExecutionId
-        && attempt.sessionContentId && rawResponse.contextPins.kind === 'session'
+        && attempt.sessionContentId !== undefined && rawResponse.contextPins.kind === 'session'
         && rawResponse.contextPins.sessionContentId === attempt.sessionContentId
         && (await ctx.db.get(attempt.sessionContentId))?.contentVersion === 'learn-v2.session-content.v1'
       const evidence = !historicalLadder && isV2ApplicationProof(objective, attempt, rawResponse)
         ? await readBoundV2ApplicationProof(ctx, args, objective, attempt, rawResponse, 'readiness_pointer', {
             ladderRecordRevision: effectiveLadderRevision,
           })
-        : await fallbackInspector(attempt, rawResponse)
+        : await inspectLadderNonV2Evidence(
+            ctx,
+            userId,
+            args.learningVoidId,
+            args.blueprintRevisionId,
+            ancestorId,
+            attempt,
+            rawResponse,
+          )
       if (
         !evidence
         || !evidence.acceptedT0
@@ -455,19 +769,21 @@ export async function readPhaseEMasteryLadderAncestorProof(
       for (const sourceId of evidence.sourceSnapshotIds) combinedSources.add(sourceId)
       lastAttempt = attempt
       lastResponse = rawResponse
+      lastPassingScorePercent = entryPassingScorePercent
     }
 
     if (!lastAttempt || !lastResponse) return null
     return {
       attempt: lastAttempt,
       response: lastResponse,
+      passingScorePercent: lastPassingScorePercent,
       sourceSnapshotIds: [...combinedSources].sort((left, right) => (String(left) < String(right) ? -1 : String(left) > String(right) ? 1 : 0)),
       claimCount: maxClaims,
       maxSupportsPerClaim: maxSupports,
     }
   }
 
-  const verifiedIndependent = await verifyBasis(ladderRecord.independentBasis)
+  const verifiedIndependent = await verifyBasis(ladderRecord.independentBasis, 'independent')
   if (!verifiedIndependent) {
     const lastEntryAttemptId = ladderRecord.independentBasis[ladderRecord.independentBasis.length - 1]!.attemptId
     return {
@@ -490,43 +806,14 @@ export async function readPhaseEMasteryLadderAncestorProof(
   }
 
   const verifiedRetained = ladderRecord.rung === 'retained'
-    ? await verifyBasis(ladderRecord.retainedBasis)
+    ? await verifyBasis(ladderRecord.retainedBasis, 'retained')
     : null
   const effectiveState: 'independent' | 'retained' = verifiedRetained ? 'retained' : 'independent'
   const chosen = verifiedRetained ?? verifiedIndependent
   const proofAttempt = chosen.attempt
-  const scopedResponse = chosen.response
 
-  const serverScored = typeof proofAttempt.serverScorePercent === 'number'
-    && Number.isFinite(proofAttempt.serverScorePercent)
-  const scorePercent = serverScored
-    ? Math.max(0, Math.min(100, Math.floor(proofAttempt.serverScorePercent!)))
-    : 0
-  const scorerPinned = typeof proofAttempt.scorerVersion === 'string' && proofAttempt.scorerVersion.trim().length > 0
-
-  let rubricPinned = false
-  let passingScorePercent: number = LEARN_V2_MASTERY_THRESHOLD
-  if (proofAttempt.rubricSnapshot !== undefined) {
-    const parsedRubric = parseLadderRubricSnapshotJson(proofAttempt.rubricSnapshot)
-    if (
-      parsedRubric
-      && (proofAttempt.rubricVersion === undefined || proofAttempt.rubricVersion === parsedRubric.version)
-    ) {
-      rubricPinned = true
-      passingScorePercent = parsedRubric.passingScorePercent
-    }
-  }
-  else if (
-    (scopedResponse.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
-      || scopedResponse.assessmentContractVersion === 'learn-v2.assessment.v1')
-    && typeof scopedResponse.assessmentContractDigest === 'string'
-    && scopedResponse.assessmentContractDigest.trim().length > 0
-    && proofAttempt.assessmentPins !== undefined
-  ) {
-    rubricPinned = true
-    passingScorePercent = LEARN_V2_MASTERY_THRESHOLD
-  }
-
+  const scorePercent = Math.max(0, Math.min(100, Math.floor(proofAttempt.serverScorePercent!)))
+  const passingScorePercent = chosen.passingScorePercent
   const attemptKind = proofAttempt.kind === 'retained_transfer'
     ? 'retained_transfer' as const
     : 'independent_application' as const
@@ -539,9 +826,9 @@ export async function readPhaseEMasteryLadderAncestorProof(
     scorePercent,
     passingScorePercent,
     assisted: false,
-    serverScored,
-    rubricPinned,
-    scorerPinned,
+    serverScored: true,
+    rubricPinned: true,
+    scorerPinned: true,
     acceptedT0: true,
     contentEvidenceReady: true,
     evidenceAvailability: 'available',

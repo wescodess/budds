@@ -14,7 +14,11 @@ import { LEARN_V2_ASSESSMENT_V2_VERSION, validateLearnV2AssessmentContractV2 } f
 import { sessionMeasurementScope } from './learnV2MeasurementItems'
 import { assessmentCasesForPair, normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
 import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
-import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
+import {
+  computeLearnV2SupportManifestDigest,
+  hasLearnV2VerificationPins,
+  readLearnV2ContentEvidenceSources,
+} from './learnV2ContentEvidenceReady'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 import { grantLearnAssessmentDeliveryForOwner } from './learnV2AssessmentDelivery'
@@ -136,8 +140,25 @@ export async function bindSessionApplication(
   const binding = await resolveApplicationScorerBinding(certifiedR5, providerModel)
   if (!binding) throw new Error('Learn application scorer unavailable')
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(33)
-  const supports = []
-  for (const claim of claims) supports.push(...await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(9))
+  const supports: Doc<'learnClaimSupports'>[] = []
+  const supportPairs: Array<{ support: Doc<'learnClaimSupports'>, excerpt: Doc<'learnSourceExcerpts'> }> = []
+  const pinFullManifest = hasLearnV2VerificationPins(content)
+  for (const claim of claims) {
+    const claimSupports = await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(9)
+    supports.push(...claimSupports)
+    if (pinFullManifest) {
+      for (const support of claimSupports) {
+        const excerpt = await ctx.db.get(support.sourceExcerptId)
+        if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined) {
+          throw new Error('Learn application evidence unavailable')
+        }
+        supportPairs.push({ support, excerpt })
+      }
+    }
+  }
+  const supportManifestDigest = pinFullManifest
+    ? await computeLearnV2SupportManifestDigest(content, claims, supportPairs)
+    : await privacyDigest(supports)
   const now = Date.now()
   if (pilotSpaceId) ctx = await withPilotMembership(ctx, userId, pilotSpaceId)
   const id = await insertLearnPinnedAssessment(ctx, { userId, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
@@ -147,7 +168,7 @@ export async function bindSessionApplication(
       sessionContentId: content._id, contentRevision: content.revision, contentInputDigest: content.inputDigest, generatorVersion: content.generatorVersion },
     delayedCheckId: await privacyDigest(['learn-v2.session-application.v1', session._id, content._id]), purpose: { kind: 'independent_application' },
     assessmentPins: { kind: 'session_application', caseId: caseRow._id, promptDigest: await privacyDigest(prompts[0]!.content),
-      rubricVersion: rubric.version, rubricDigest: await privacyDigest(rubric), supportManifestDigest: await privacyDigest(supports) },
+      rubricVersion: rubric.version, rubricDigest: await privacyDigest(rubric), supportManifestDigest },
     scoringBinding: binding, phase: 'ready', revision: 1, eligibilityPolicyVersion: 'learn-v2.session-application.v1', operationalEligibility: 'eligible',
     openAt: now, closeAt: Math.min(session.scheduledEndAt === undefined ? 8_640_000_000_000_000 : session.scheduledEndAt + 1, 8_640_000_000_000_000),
     checkSequence: 0, originalSlot: true, deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true },

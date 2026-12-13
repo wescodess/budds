@@ -13,7 +13,7 @@ import {
   ADAPTIVE_MISCONCEPTION_TAGS,
   ADAPTIVE_MISCONCEPTION_TAXONOMY_VERSION,
 } from '../../shared/adaptive-controlled-feedback'
-import { validateLearnLink } from '../../shared/learn-rich-content'
+import { learnRichContentToPlainText, validateLearnLink } from '../../shared/learn-rich-content'
 import { LEARN_ARTIFACT_CASE_IDENTITY_VERSION } from '../../shared/learn-v2-artifact-lineage'
 import { learnCasePromptsMatch, normalizeLearnCasePrompt } from '../../shared/learn-v2-case-prompt'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
@@ -102,6 +102,7 @@ export const LEARN_V2_VERIFIER_STATIC_SYSTEM_PROMPT = [
   'Check provenance tier compliance: T0 surfaces contain only T0-supported assertions; T1 surfaces faithfully represent their pinned fetched publisher content with attribution and never claim T0 verification; T2 surfaces remain explicitly illustrative and not source-checked without higher-authority claims; guides and assessment stay T0-only. If uncertain, return decision unknown.',
   '3. Retrieval check (when non-null): verify retrieval_prompt and retrieval_guide actually elicit and explain the chosen targetObjective capability using its own retrieval evidence group, not merely a matching alias attached to a primary-objective prompt.',
   '4. Remediation check (when non-null): compare candidate surfaces against predecessorSurfaces and documentedError. Reject identical prose, paraphrases, name-only swaps, generic encouragement wrappers, and failed-case reuse. Require changed relevant reasoning targeting the documented error and fresh teaching/application cases. If comparison coverage is insufficient, return decision unknown.',
+  '5. Held-out application separation (when applicationSeparationCheck is non-null): compare independent_application_prompt against EVERY pre-assessment teaching surface (retrieval, prediction, explanation, worked_example, practice_prompt, practice_guide, teach_back, including fadedPractice.finalStepSummary) and EVERY teaching claim. Reject any pre-assessment surface or claim that repeats, paraphrases, previews, or reveals the held-out application question, scenario, numeric setup, or worked solution/answer. Ordinary unrelated domain prose and distinct worked/practice cases are permitted. Return applicationSeparationVerdict with holdsOutApplication: true and decision: pass only when strict separation is confirmed; if uncertain, return decision: unknown.',
 ].join(' ')
 
 const REASON_CODE_RE = /^[a-z0-9_:-]{1,64}$/
@@ -134,6 +135,7 @@ export const LEARN_V2_PUBLICATION_VERIFICATION_JSON_SCHEMA: Record<string, unkno
     'surfaceVerdicts',
     'retrievalTargetVerdict',
     'remediationChangeVerdict',
+    'applicationSeparationVerdict',
   ],
   properties: {
     version: { type: 'string', const: LEARN_V2_PROSE_COVERAGE_VERSION },
@@ -248,6 +250,35 @@ export const LEARN_V2_PUBLICATION_VERIFICATION_JSON_SCHEMA: Record<string, unkno
             predecessorContentDigest: { type: 'string', minLength: 71, maxLength: 71 },
             changedReasoningVerified: { type: 'boolean' },
             freshCasesVerified: { type: 'boolean' },
+            confidence: { type: 'number', minimum: 0, maximum: 1 },
+            reasonCodes: {
+              type: 'array',
+              maxItems: 8,
+              items: { type: 'string', minLength: 1, maxLength: 64 },
+            },
+          },
+        },
+      ],
+    },
+    applicationSeparationVerdict: {
+      anyOf: [
+        { type: 'null' },
+        {
+          type: 'object',
+          additionalProperties: false,
+          required: [
+            'decision',
+            'applicationSurfaceId',
+            'applicationCanonicalTextDigest',
+            'holdsOutApplication',
+            'confidence',
+            'reasonCodes',
+          ],
+          properties: {
+            decision: { type: 'string', enum: ['pass', 'reject', 'unknown'] },
+            applicationSurfaceId: { type: 'string', minLength: 1, maxLength: 128 },
+            applicationCanonicalTextDigest: { type: 'string', minLength: 71, maxLength: 71 },
+            holdsOutApplication: { type: 'boolean' },
             confidence: { type: 'number', minimum: 0, maximum: 1 },
             reasonCodes: {
               type: 'array',
@@ -502,6 +533,15 @@ export type LearnV2ValidatedRemediationChangeVerdict = {
   reasonCodes: string[]
 }
 
+export type LearnV2ValidatedApplicationSeparationVerdict = {
+  decision: 'pass'
+  applicationSurfaceId: string
+  applicationCanonicalTextDigest: string
+  holdsOutApplication: true
+  confidence: number
+  reasonCodes: string[]
+}
+
 export type LearnV2PublicationVerificationSuccess = {
   ok: true
   receipt: LearnV2VerificationReceipt
@@ -512,6 +552,7 @@ export type LearnV2PublicationVerificationSuccess = {
   surfaceVerdicts: LearnV2SurfaceCoverageVerdict[]
   retrievalTargetVerdict: LearnV2ValidatedRetrievalTargetVerdict | null
   remediationChangeVerdict: LearnV2ValidatedRemediationChangeVerdict | null
+  applicationSeparationVerdict: LearnV2ValidatedApplicationSeparationVerdict | null
   teachingAvailability: LearnV2TeachingCandidateV2['teachingAvailability']
   assessmentEligibility: LearnV2TeachingCandidateV2['assessmentEligibility']
   canGrantMastery: boolean
@@ -644,6 +685,233 @@ function tokenizeReasoningWords(text: string): string[] {
 
 function extractNumericAndMathTokens(tokens: readonly string[]): string[] {
   return tokens.filter(token => /\d|[+*/=]/.test(token))
+}
+
+const SEPARATION_STOP_WORDS = new Set([
+  'about', 'after', 'before', 'being', 'between', 'both', 'check', 'compute',
+  'could', 'each', 'explain', 'first', 'from', 'given', 'have', 'into', 'just',
+  'more', 'must', 'only', 'other', 'problem', 'question', 'same', 'should',
+  'show', 'state', 'step', 'steps', 'that', 'their', 'them', 'then', 'there',
+  'these', 'they', 'this', 'under', 'using', 'value', 'what', 'when', 'where',
+  'which', 'while', 'will', 'with', 'work', 'worked', 'would', 'your',
+])
+
+function normalizeForSeparation(text: string): string {
+  return text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[×·]/gu, '*')
+    .replace(/÷/gu, '/')
+    .replace(/[−–—]/gu, '-')
+    .replace(/\s+/gu, ' ')
+    .trim()
+}
+
+function stripShortLeadingHeader(text: string): string {
+  const trimmed = text.trim()
+  const colonIdx = trimmed.indexOf(':')
+  if (colonIdx > 0 && colonIdx <= 80) {
+    const rest = trimmed.slice(colonIdx + 1).trim()
+    if (rest.length >= 20) return rest
+  }
+  return trimmed
+}
+
+function extractDistinctNumbers(text: string): Set<string> {
+  const normalized = normalizeForSeparation(text)
+  const matches = normalized.match(/(?<![a-z0-9_-])\d+(?:\.\d+)?(?![a-z0-9_-])/g) ?? []
+  const out = new Set<string>()
+  for (const raw of matches) {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed)) out.add(String(parsed))
+  }
+  return out
+}
+
+function extractDistinctiveWords(text: string): Set<string> {
+  const normalized = normalizeForSeparation(text)
+  const words = normalized.match(/[a-z]{4,}/g) ?? []
+  const out = new Set<string>()
+  for (const word of words) {
+    if (!SEPARATION_STOP_WORDS.has(word)) out.add(word)
+  }
+  return out
+}
+
+function hasArithmeticOrEquation(text: string): boolean {
+  const normalized = normalizeForSeparation(text)
+  return /(?:\d[\d.\s)]*[+\-*/]\s*[(\d]|=\s*-?\d)/.test(normalized)
+}
+
+function isHeldOutApplicationSurface(surface: LearnV2TeachingCandidateV2['surfaces'][number]): boolean {
+  const descriptor = LEARN_V2_SURFACE_REGISTRY[surface.role]
+  return surface.role === 'independent_application_prompt'
+    || descriptor.blockKind === 'independent_application'
+}
+
+/**
+ * Deterministically verifies strict separation between the held-out application
+ * surface (`independent_application_prompt`) and EVERY pre-assessment teaching
+ * surface (including `prediction_prompt`, `canonicalText`, rendered plain text,
+ * `fadedPractice.finalStepSummary`, `comparisonGuide.essentialPoints`) as well
+ * as EVERY teaching claim. Operates relationally against the candidate's own
+ * held-out application prompt — never a brittle prose blacklist.
+ */
+export function validatePreAssessmentApplicationSeparation(
+  candidate: LearnV2TeachingCandidateV2,
+): { ok: true } | { ok: false, failureReason: 'protected_payload_blocked', message: string } {
+  const application = candidate.surfaces.find(isHeldOutApplicationSurface)
+  if (!application) {
+    return { ok: true }
+  }
+
+  let appPlain: string
+  try {
+    appPlain = learnRichContentToPlainText(application.body)
+  }
+  catch {
+    appPlain = application.canonicalText
+  }
+  const appStrippedCanonical = stripShortLeadingHeader(application.canonicalText)
+  const appStrippedPlain = stripShortLeadingHeader(appPlain)
+
+  const appFullVariants = [...new Set([
+    application.canonicalText,
+    appPlain,
+    appStrippedCanonical,
+    appStrippedPlain,
+  ].map(normalizeForSeparation).filter(text => text.length > 0))]
+
+  const appRawVariants = [...new Set([
+    application.canonicalText,
+    appPlain,
+    appStrippedCanonical,
+    appStrippedPlain,
+  ].filter(text => text.trim().length > 0))]
+
+  const appClauses = new Set<string>()
+  for (const source of [appPlain, appStrippedPlain]) {
+    for (const part of source.split(/[.!?\n]+/u)) {
+      const cleaned = normalizeForSeparation(stripShortLeadingHeader(part))
+      const tokens = cleaned.match(/[a-z0-9]+(?:\.[0-9]+)?/g) ?? []
+      if (cleaned.length >= 24 && tokens.length >= 5) {
+        appClauses.add(cleaned)
+      }
+    }
+  }
+
+  const appNumbers = extractDistinctNumbers(appStrippedPlain)
+  const appDistinctiveWords = extractDistinctiveWords(appStrippedPlain)
+
+  const checkDisclosesApplication = (text: string, label: string): string | null => {
+    const trimmed = text.trim()
+    if (!trimmed) return null
+    const candNorm = normalizeForSeparation(trimmed)
+    const candStrippedNorm = normalizeForSeparation(stripShortLeadingHeader(trimmed))
+
+    for (const rawVariant of appRawVariants) {
+      if (
+        learnCasePromptsMatch(trimmed, rawVariant)
+        || learnCasePromptsMatch(stripShortLeadingHeader(trimmed), rawVariant)
+        || isTriviallyUnchangedRemediationText(rawVariant, trimmed).unchanged
+        || isTriviallyUnchangedRemediationText(rawVariant, stripShortLeadingHeader(trimmed)).unchanged
+      ) {
+        return `${label} repeats or trivially wraps the held-out independent application prompt`
+      }
+    }
+
+    for (const appNorm of appFullVariants) {
+      if (appNorm.length >= 20 && (candNorm.includes(appNorm) || candStrippedNorm.includes(appNorm))) {
+        return `${label} embeds the held-out independent application prompt`
+      }
+    }
+
+    for (const clause of appClauses) {
+      if (candNorm.includes(clause) || candStrippedNorm.includes(clause)) {
+        return `${label} discloses a substantive question or scenario clause from the held-out independent application prompt`
+      }
+    }
+
+    if (appNumbers.size >= 2) {
+      const candNumbers = extractDistinctNumbers(trimmed)
+      let matchedNumbers = 0
+      for (const num of appNumbers) {
+        if (candNumbers.has(num)) matchedNumbers++
+      }
+      if (matchedNumbers >= 2) {
+        const candWords = extractDistinctiveWords(trimmed)
+        let sharedWords = 0
+        for (const word of appDistinctiveWords) {
+          if (candWords.has(word)) sharedWords++
+        }
+        const hasMath = hasArithmeticOrEquation(trimmed)
+        if (appNumbers.size >= 3 && matchedNumbers === appNumbers.size) {
+          return `${label} discloses the exact numeric setup or worked computation of the held-out independent application`
+        }
+        if (appNumbers.size >= 3 && matchedNumbers >= 3 && (hasMath || sharedWords >= 2)) {
+          return `${label} discloses the numeric computation or scenario of the held-out independent application`
+        }
+        if (appNumbers.size === 2 && matchedNumbers === 2 && (hasMath || sharedWords >= 2)) {
+          return `${label} discloses the numeric scenario or worked computation of the held-out independent application`
+        }
+      }
+    }
+
+    return null
+  }
+
+  for (const surface of candidate.surfaces) {
+    if (isHeldOutApplicationSurface(surface)) continue
+    const textsToCheck: Array<{ text: string, label: string }> = [
+      { text: surface.canonicalText, label: `Pre-assessment surface '${surface.role}'` },
+    ]
+    try {
+      const plain = learnRichContentToPlainText(surface.body)
+      if (plain !== surface.canonicalText) {
+        textsToCheck.push({ text: plain, label: `Pre-assessment surface '${surface.role}' rendered body` })
+      }
+    }
+    catch {
+      // Rich body was already validated; canonicalText is still inspected above.
+    }
+    if (surface.fadedPractice?.finalStepSummary) {
+      textsToCheck.push({
+        text: surface.fadedPractice.finalStepSummary,
+        label: `Pre-assessment surface '${surface.role}' fadedPractice.finalStepSummary`,
+      })
+    }
+    if (surface.comparisonGuide?.essentialPoints) {
+      for (const point of surface.comparisonGuide.essentialPoints) {
+        textsToCheck.push({
+          text: point,
+          label: `Pre-assessment surface '${surface.role}' comparisonGuide.essentialPoints`,
+        })
+      }
+    }
+    for (const item of textsToCheck) {
+      const violation = checkDisclosesApplication(item.text, item.label)
+      if (violation) {
+        return {
+          ok: false,
+          failureReason: 'protected_payload_blocked',
+          message: violation,
+        }
+      }
+    }
+  }
+
+  for (const claim of candidate.claims) {
+    const violation = checkDisclosesApplication(claim.claim, `Teaching claim ${claim.order}`)
+    if (violation) {
+      return {
+        ok: false,
+        failureReason: 'protected_payload_blocked',
+        message: violation,
+      }
+    }
+  }
+
+  return { ok: true }
 }
 
 /**
@@ -1174,20 +1442,19 @@ function validateCatalogueAndRemediationGate(
   const practiceGuide = byRole.get('practice_guide')
   const application = byRole.get('independent_application_prompt')
 
-  // Distinct instructional case text across worked A, faded practice P, and application B.
-  const distinctCaseSurfaces = [worked, practicePrompt, application].filter(
-    (surface): surface is NonNullable<typeof surface> => surface !== undefined,
-  )
-  for (let i = 0; i < distinctCaseSurfaces.length; i++) {
-    for (let j = i + 1; j < distinctCaseSurfaces.length; j++) {
-      if (learnCasePromptsMatch(distinctCaseSurfaces[i]!.canonicalText, distinctCaseSurfaces[j]!.canonicalText)) {
-        return {
-          ok: false,
-          failureReason: candidate.purpose === 'remediation' ? 'remediation_change_unverified' : 'candidate_invalid',
-          message: `Case-bearing surfaces '${distinctCaseSurfaces[i]!.role}' and '${distinctCaseSurfaces[j]!.role}' overlap in prompt text`,
-        }
-      }
+  // Distinct instructional case text between worked A and faded practice P.
+  if (worked && practicePrompt && learnCasePromptsMatch(worked.canonicalText, practicePrompt.canonicalText)) {
+    return {
+      ok: false,
+      failureReason: candidate.purpose === 'remediation' ? 'remediation_change_unverified' : 'candidate_invalid',
+      message: `Case-bearing surfaces '${worked.role}' and '${practicePrompt.role}' overlap in prompt text`,
     }
+  }
+
+  // Strict pre-assessment separation across EVERY non-application surface & teaching claim.
+  const separationCheck = validatePreAssessmentApplicationSeparation(candidate)
+  if (!separationCheck.ok) {
+    return separationCheck
   }
 
   // Full catalogue gate checks (required for remediation; enforced whenever supplied for any purpose).
@@ -1921,6 +2188,7 @@ export function buildFrozenPublicationVerificationRequest(
             totalSteps: surface.fadedPractice.totalSteps,
             suppliedStepCount: surface.fadedPractice.suppliedStepCount,
             omittedStepIndexes: surface.fadedPractice.omittedStepIndexes,
+            finalStepSummary: surface.fadedPractice.finalStepSummary,
             ...(surface.role === 'practice_guide'
               ? { finalStepSummaryIncluded: true }
               : { finalStepOmitted: true }),
@@ -1930,6 +2198,15 @@ export function buildFrozenPublicationVerificationRequest(
     })),
     retrievalCheck: retrievalPayload,
     remediationCheck: remediationPayload,
+    applicationSeparationCheck: (() => {
+      const appSurface = candidate.surfaces.find(isHeldOutApplicationSurface)
+      return appSurface
+        ? {
+            applicationSurfaceId: appSurface.surfaceId,
+            applicationCanonicalTextDigest: appSurface.canonicalTextDigest,
+          }
+        : null
+    })(),
   }
 
   // Protect against PII, credentials, private paths, and raw internal IDs leaking to provider.
@@ -2322,6 +2599,7 @@ export function parseAndValidatePublicationVerificationResponse(input: {
     'surfaceVerdicts',
     'retrievalTargetVerdict',
     'remediationChangeVerdict',
+    'applicationSeparationVerdict',
   ])) {
     return failResult('prose_coverage_failed', 'Verifier response envelope has invalid or unexpected fields', {
       frozenRequest: frozen,
@@ -2727,6 +3005,80 @@ export function parseAndValidatePublicationVerificationResponse(input: {
     })
   }
 
+  // 4b. Validate mandatory held-out application separation verdict (fail closed on missing, negative, or uncertain).
+  let validatedApplicationSeparationVerdict: LearnV2ValidatedApplicationSeparationVerdict | null = null
+  const heldOutApplicationSurface = candidate.surfaces.find(isHeldOutApplicationSurface)
+  if (heldOutApplicationSurface) {
+    const rawSep = parsedRaw.applicationSeparationVerdict
+    if (!isPlainRecord(rawSep) || !hasExactKeys(rawSep, [
+      'decision',
+      'applicationSurfaceId',
+      'applicationCanonicalTextDigest',
+      'holdsOutApplication',
+      'confidence',
+      'reasonCodes',
+    ])) {
+      return failResult('protected_payload_blocked', 'Application separation verdict is missing or malformed', {
+        frozenRequest: frozen,
+        observedExecution,
+      })
+    }
+    const reasonCodes = validateReasonCodes(rawSep.reasonCodes, 8)
+    if (
+      !reasonCodes
+      || typeof rawSep.applicationSurfaceId !== 'string'
+      || typeof rawSep.applicationCanonicalTextDigest !== 'string'
+    ) {
+      return failResult('protected_payload_blocked', 'Application separation verdict fields are invalid', {
+        frozenRequest: frozen,
+        observedExecution,
+      })
+    }
+    if (
+      rawSep.applicationSurfaceId !== heldOutApplicationSurface.surfaceId
+      || rawSep.applicationCanonicalTextDigest !== heldOutApplicationSurface.canonicalTextDigest
+    ) {
+      return failResult('protected_payload_blocked', 'Application separation verdict does not match frozen held-out application surface', {
+        frozenRequest: frozen,
+        observedExecution,
+      })
+    }
+    if (rawSep.decision === 'unknown') {
+      return failResult('prose_coverage_unverified', 'Application separation verdict is uncertain (unknown)', {
+        frozenRequest: frozen,
+        observedExecution,
+      })
+    }
+    if (
+      rawSep.decision !== 'pass'
+      || rawSep.holdsOutApplication !== true
+      || typeof rawSep.confidence !== 'number'
+      || !Number.isFinite(rawSep.confidence)
+      || rawSep.confidence < LEARN_V2_CONTENT_V2_LIMITS.minCoverageConfidence
+      || rawSep.confidence > 1
+    ) {
+      return failResult(
+        'protected_payload_blocked',
+        'Application separation verdict failed held-out separation or 0.8 threshold verification',
+        { frozenRequest: frozen, observedExecution },
+      )
+    }
+    validatedApplicationSeparationVerdict = {
+      decision: 'pass',
+      applicationSurfaceId: heldOutApplicationSurface.surfaceId,
+      applicationCanonicalTextDigest: heldOutApplicationSurface.canonicalTextDigest,
+      holdsOutApplication: true,
+      confidence: rawSep.confidence,
+      reasonCodes,
+    }
+  }
+  else if (parsedRaw.applicationSeparationVerdict !== null) {
+    return failResult('protected_payload_blocked', 'Candidate without held-out application received unexpected applicationSeparationVerdict', {
+      frozenRequest: frozen,
+      observedExecution,
+    })
+  }
+
   // 5. Assemble canonical D3 envelope and run frozen D3 validateLearnV2PublicationVerification.
   const canonicalEnvelope: LearnV2PublicationVerificationEnvelope = {
     version: LEARN_V2_PROSE_COVERAGE_VERSION,
@@ -2776,6 +3128,7 @@ export function parseAndValidatePublicationVerificationResponse(input: {
     surfaceVerdicts,
     retrievalTargetVerdict: validatedRetrievalVerdict,
     remediationChangeVerdict: validatedRemediationVerdict,
+    applicationSeparationVerdict: validatedApplicationSeparationVerdict,
     teachingAvailability: candidate.teachingAvailability,
     assessmentEligibility: candidate.assessmentEligibility,
     canGrantMastery,

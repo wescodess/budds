@@ -170,6 +170,7 @@ import {
   loadConsumedEvidenceDictionaryForOwner,
   loadFullCatalogueGateForOwner,
   parseAndValidatePublicationVerificationResponse,
+  validatePreAssessmentApplicationSeparation,
   type LearnV2CatalogueGateInput,
   type LearnV2ConsumedEvidenceEntry,
   type LearnV2ObjectiveVerificationTarget,
@@ -1539,6 +1540,9 @@ async function loadPhaseDGenerationContextForOwner(
       serializedAssessmentRubric,
       brief: assembled.built.brief,
       retrievalObjectiveRubric,
+      selectedObservationIdentities: assembled.built.selectedObservationIdentities,
+      v2ProvenanceObservationIdentities: assembled.v2ProvenanceObservationIdentities,
+      hasHistoricalV2RemediationBasis: assembled.hasHistoricalV2RemediationBasis,
     });
   } catch (error) {
     const reason = mapPhaseDCandidateFailureReason(error);
@@ -1604,6 +1608,9 @@ function assertPhaseDV2GenerationBoundarySeparated(input: {
   serializedAssessmentRubric: LearnV2AssessmentContract | null;
   brief: LearnLearnerBrief;
   retrievalObjectiveRubric?: unknown;
+  selectedObservationIdentities?: readonly string[];
+  v2ProvenanceObservationIdentities?: readonly string[];
+  hasHistoricalV2RemediationBasis?: boolean;
 }): void {
   if (input.authoritativeRubric.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
     const validated = validateLearnV2AssessmentContractV2(input.authoritativeRubric, "rubric");
@@ -1639,6 +1646,11 @@ function assertPhaseDV2GenerationBoundarySeparated(input: {
         throw new LearnInputValidationError("protected_payload_blocked: Held-out v2 remediation must use server-issued opaque criterion IDs");
       }
     }
+  } else if (
+    input.hasHistoricalV2RemediationBasis
+    && (input.brief.remediationDirective?.failedCriterionKeys.length ?? 0) > 0
+  ) {
+    throw new LearnInputValidationError("protected_payload_blocked: Historical v2 failed criterion keys cannot cross into teaching generation brief after contract drift");
   }
   const isRetrievalV2 = typeof input.retrievalObjectiveRubric === "object"
     && input.retrievalObjectiveRubric !== null
@@ -1646,6 +1658,17 @@ function assertPhaseDV2GenerationBoundarySeparated(input: {
     && (input.retrievalObjectiveRubric as { version?: unknown }).version === LEARN_V2_ASSESSMENT_V2_VERSION;
   if (isRetrievalV2 && input.brief.recentObservations.some(obs => obs.targetRole === "retrieval" && obs.criterionOutcomes.length > 0)) {
     throw new LearnInputValidationError("protected_payload_blocked: Held-out v2 retrieval criterion outcomes cannot cross into teaching generation brief");
+  }
+  if (input.v2ProvenanceObservationIdentities && input.v2ProvenanceObservationIdentities.length > 0) {
+    const v2ObservationIds = new Set(input.v2ProvenanceObservationIdentities);
+    const identities = input.selectedObservationIdentities ?? [];
+    for (let i = 0; i < input.brief.recentObservations.length; i++) {
+      const obs = input.brief.recentObservations[i]!;
+      const identity = identities[i];
+      if (identity && v2ObservationIds.has(identity) && obs.criterionOutcomes.length > 0) {
+        throw new LearnInputValidationError("protected_payload_blocked: Historical v2 criterion outcomes cannot cross into teaching generation brief");
+      }
+    }
   }
 }
 
@@ -5398,10 +5421,22 @@ async function commitPhaseDV2SessionContentAtomically(
     );
   }
 
-  // 7b. Independently verify held-out assessment separation and bind server-owned rubric
+  // 7b. Independently verify held-out assessment separation (across every pre-assessment
+  //     surface & claim plus positive verifier separation verdict) and bind server-owned rubric
   //     directly from authoritative primaryObjective.assessmentContract before publication.
   let pinnedAssessmentRubric: LearnV2StructuredAssessmentContract | null = null;
   if (candidate.teachingAvailability === "t0_backed") {
+    const preAssessmentSeparation = validatePreAssessmentApplicationSeparation(candidate);
+    if (!preAssessmentSeparation.ok) {
+      return await failAndTerminalize(preAssessmentSeparation.failureReason, "blocked");
+    }
+    if (
+      !verification.applicationSeparationVerdict
+      || verification.applicationSeparationVerdict.decision !== "pass"
+      || verification.applicationSeparationVerdict.holdsOutApplication !== true
+    ) {
+      return await failAndTerminalize("protected_payload_blocked", "blocked");
+    }
     if (isV2Assessment) {
       if (candidate.assessmentRubric !== null) {
         return await failAndTerminalize("protected_payload_blocked", "blocked");

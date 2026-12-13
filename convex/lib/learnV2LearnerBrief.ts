@@ -3530,6 +3530,84 @@ function hasPrivateCriteria(objective: Doc<'learnObjectives'> | null) {
   return typeof rubric === 'object' && rubric?.version === LEARN_V2_ASSESSMENT_V2_VERSION
 }
 
+function hasV2RowProvenance(
+  attempt: Doc<'masteryAttempts'> | null | undefined,
+  submission?: Doc<'learnResponses'> | null,
+  opportunity?: Doc<'learnAssessmentOpportunities'> | null,
+): boolean {
+  if (attempt) {
+    if (attempt.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION) return true
+    if (
+      attempt.assessmentPins?.kind === 'session_application'
+      && attempt.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+    ) {
+      return true
+    }
+    if (attempt.rubricSnapshot !== undefined) {
+      try {
+        const parsed: unknown = JSON.parse(attempt.rubricSnapshot)
+        if (
+          parsed
+          && typeof parsed === 'object'
+          && !Array.isArray(parsed)
+          && (parsed as { version?: unknown }).version === LEARN_V2_ASSESSMENT_V2_VERSION
+        ) {
+          return true
+        }
+      }
+      catch {
+        // Malformed rubricSnapshot fails closed to private protection.
+        return true
+      }
+    }
+  }
+  if (submission && submission.scopeKind === 'v2') {
+    if (submission.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION) return true
+    if (
+      'assessmentPins' in submission
+      && submission.assessmentPins.kind === 'session_application'
+      && submission.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+    ) {
+      return true
+    }
+  }
+  if (opportunity) {
+    if (opportunity.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION) return true
+    if (
+      opportunity.assessmentPins.kind === 'session_application'
+      && opportunity.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function hasInconsistentRowContractProvenance(
+  attempt: Doc<'masteryAttempts'>,
+  submission?: Doc<'learnResponses'> | null,
+  opportunity?: Doc<'learnAssessmentOpportunities'> | null,
+): boolean {
+  const versions = new Set<string>()
+  if (attempt.rubricVersion) versions.add(attempt.rubricVersion)
+  if (attempt.assessmentPins?.kind === 'session_application') {
+    versions.add(attempt.assessmentPins.rubricVersion)
+  }
+  if (submission && submission.scopeKind === 'v2') {
+    versions.add(submission.assessmentContractVersion)
+    if ('assessmentPins' in submission && submission.assessmentPins.kind === 'session_application') {
+      versions.add(submission.assessmentPins.rubricVersion)
+    }
+  }
+  if (opportunity) {
+    versions.add(opportunity.assessmentContractVersion)
+    if (opportunity.assessmentPins.kind === 'session_application') {
+      versions.add(opportunity.assessmentPins.rubricVersion)
+    }
+  }
+  return versions.size > 1
+}
+
 function getPublicObjectiveCriteriaOrder(objective: Doc<'learnObjectives'>): string[] {
   if (!objective.assessmentContract || typeof objective.assessmentContract === 'string') return []
   return objective.assessmentContract.criteria.map(c => c.key)
@@ -3685,6 +3763,7 @@ type ResolvedRemediationContext =
     priorContent: Doc<'sessionContent'> | null
     priorContentDigest: string | null
     isMeasurementBasis: boolean
+    basisIsV2Provenance: boolean
     remediationInput: NonNullable<BuildLearnerBriefInput['remediation']>
     causalCase: { caseId: string, digest: string, exposedAt: number, usageClass: 'instructional' } | null
   }
@@ -3919,11 +3998,25 @@ async function resolveRemediationContextForOwner(
     }
   }
 
-  // For measurement bases, strip any private measurement criterion keys not present in the public objective contract.
+  // Reject inconsistent assessment contract provenance across attempt, submission, and opportunity.
+  if (hasInconsistentRowContractProvenance(basisAttempt, basisSubmission, basisOpportunity)) {
+    return {
+      ok: false,
+      errorCode: 'remediation_context_unavailable',
+      message: 'Remedial basis has inconsistent assessment contract provenance',
+    }
+  }
+
+  // For measurement bases or private v2 contracts (including historical v2 rows after v2->v1
+  // contract drift), never expose private criterion keys.
+  const objectiveHasPrivateCriteria = hasPrivateCriteria(args.primaryObjective)
+  const basisIsV2Provenance = hasV2RowProvenance(basisAttempt, basisSubmission, basisOpportunity)
   const publicCriteriaSet = new Set(publicCriteriaOrder)
-  const safeFailedCriterionKeys = hasPrivateCriteria(args.primaryObjective) || isMeasurementBasis
-    ? [...new Set(rawFailedKeys)].filter(key => publicCriteriaSet.has(key))
-    : [...new Set(rawFailedKeys)].filter(key => CRITERION_KEY_PATTERN.test(key))
+  const safeFailedCriterionKeys = (basisIsV2Provenance && !objectiveHasPrivateCriteria)
+    ? []
+    : objectiveHasPrivateCriteria || isMeasurementBasis
+      ? [...new Set(rawFailedKeys)].filter(key => publicCriteriaSet.has(key))
+      : [...new Set(rawFailedKeys)].filter(key => CRITERION_KEY_PATTERN.test(key))
   const uniqueTags = [...new Set(rawTags)]
 
   if (safeFailedCriterionKeys.length === 0 && uniqueTags.length === 0) {
@@ -4064,6 +4157,7 @@ async function resolveRemediationContextForOwner(
     priorContent,
     priorContentDigest,
     isMeasurementBasis,
+    basisIsV2Provenance,
     causalCase,
     remediationInput: {
       basisIdentity: basisSubmission ? String(basisSubmission._id) : String(basisAttempt._id),
@@ -4101,6 +4195,7 @@ async function readBriefObservationsForOwner(
 ): Promise<{
   observations: BuildLearnerBriefInput['observations'][number][]
   observationSubmissionIds: Id<'learnResponses'>[]
+  v2ProvenanceObservationIdentities: string[]
   windowLimitedHint: boolean
 }> {
   const limitPerTarget = LEARN_V2_LEARNER_BRIEF_LIMITS.maxResponseMetadataInspectionPerTarget
@@ -4142,6 +4237,7 @@ async function readBriefObservationsForOwner(
 
   const observations: BuildLearnerBriefInput['observations'][number][] = []
   const trackedSubmissionIds = new Set<Id<'learnResponses'>>()
+  const v2ProvenanceObservationIds = new Set<string>()
   const basisIdentity = args.basisSubmission
     ? String(args.basisSubmission._id)
     : (args.basisAttempt ? String(args.basisAttempt._id) : null)
@@ -4174,7 +4270,14 @@ async function readBriefObservationsForOwner(
     })
     const isMeasurement = Boolean(forceMeasurement) || detectedMeasurement
     const rawCriteria = parseCriterionOutcomesFromJson(attempt.criterionResultsJson)
-    const criterionOutcomes = hasPrivateCriteria(targetRole === 'primary' ? args.primaryObjective : args.retrievalObjective)
+    const targetObjective = targetRole === 'primary' ? args.primaryObjective : args.retrievalObjective
+    const rowHasV2Provenance = hasV2RowProvenance(attempt, validLinked)
+    const rowInconsistentProvenance = hasInconsistentRowContractProvenance(attempt, validLinked)
+    const identity = validLinked ? String(validLinked._id) : String(attempt._id)
+    if (rowHasV2Provenance || rowInconsistentProvenance) {
+      v2ProvenanceObservationIds.add(identity)
+    }
+    const criterionOutcomes = hasPrivateCriteria(targetObjective) || rowHasV2Provenance || rowInconsistentProvenance
       ? []
       : filterAndOrderCriteria(rawCriteria, criteriaOrder, isMeasurement)
     const gradingStatus = typeof attempt.serverScorePercent === 'number' ? 'scored' as const : 'pending_score' as const
@@ -4187,7 +4290,7 @@ async function readBriefObservationsForOwner(
     const confidence = validLinked?.confidence ?? attempt.confidence ?? null
 
     observations.push({
-      identity: validLinked ? String(validLinked._id) : String(attempt._id),
+      identity,
       targetRole,
       isRemedialBasis: isBasis,
       isMeasurementObservation: isMeasurement,
@@ -4346,6 +4449,7 @@ async function readBriefObservationsForOwner(
   return {
     observations,
     observationSubmissionIds: [...trackedSubmissionIds].sort((a, b) => binaryIdCompare(String(a), String(b))),
+    v2ProvenanceObservationIdentities: [...v2ProvenanceObservationIds].sort(binaryIdCompare),
     windowLimitedHint,
   }
 }
@@ -4473,6 +4577,8 @@ export type AssembleLearnerBriefResult =
     retrievalSources: AuthorizedObjectiveSource[]
     assessmentContract: LearnGenerationProviderPayload['assessmentContract']
     retrievalResolution: ResolvedRetrievalTargetForOwner
+    v2ProvenanceObservationIdentities: string[]
+    hasHistoricalV2RemediationBasis: boolean
   }
 
 function buildPublicAssessmentContract(
@@ -5028,6 +5134,8 @@ export async function assembleLearnerBriefForOwner(
     retrievalSources: retrievalResolution.retrievalSources,
     assessmentContract,
     retrievalResolution,
+    v2ProvenanceObservationIdentities: observationRes.v2ProvenanceObservationIdentities,
+    hasHistoricalV2RemediationBasis: remediationRes?.basisIsV2Provenance ?? false,
   }
 }
 
