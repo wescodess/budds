@@ -214,7 +214,7 @@ import {
   type SessionAdmissionEvaluation,
 } from './lib/learnV2PrerequisiteReadiness';
 import type { LearnSessionAdmissionBlock } from '../shared/learn-v2-prerequisites';
-import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement';
+import { isLivePhaseDSessionContentProviderEnabled, isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement';
 import { assessmentCasesForPair, createArtifactLineageReadContext, normalizedInstructionalCaseFingerprints, pilotLessonEvidenceStatus, readPilotSessionProofs, registerEqualGroupsSession } from './lib/learnV2ArtifactLineage';
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy';
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack';
@@ -325,7 +325,7 @@ function isPhaseDTrackedJob(job: Doc<"learnJobs">): boolean {
 function isLivePhaseDProviderEnabled(
   job: Pick<Doc<"learnJobs">, "providerEnabled">,
 ): boolean {
-  return job.providerEnabled === true && process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true";
+  return job.providerEnabled === true && isLivePhaseDSessionContentProviderEnabled();
 }
 
 function resolveOriginatingThreadPins(
@@ -4378,6 +4378,187 @@ export const getSessionContentGenerationInput = internalQuery({
   },
 });
 
+async function evaluateCall1DispatchTransition(
+  ctx: MutationCtx,
+  job: Doc<"learnJobs">,
+  args: {
+    providerRequestDigest?: string;
+    briefPayloadDigest?: string;
+    providerRequestBytes?: number;
+    providerMaxRequestBytes?: number;
+    providerMaxResponseBytes?: number;
+    providerTimeoutMs?: number;
+    providerPayloadPolicyVersion?: string;
+    providerModel?: string;
+    dispatchRouteSnapshotR2?: LearnDispatchSlotRouteSnapshot;
+  },
+): Promise<"fresh" | "replay"> {
+  if (job.briefSnapshotId !== undefined) {
+    const hasPostCall1State =
+      job.providerResponseId !== undefined
+      || job.heldOutApplicationRequestDigest !== undefined
+      || job.heldOutApplicationResponseId !== undefined
+      || job.verifierRequestDigest !== undefined
+      || job.candidateDigest !== undefined;
+    if (hasPostCall1State) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+    if (job.checkpoint === "preparing_input" && job.providerRequestDigest === undefined) {
+      return "fresh";
+    }
+    if (
+      job.checkpoint !== "provider_dispatch_started"
+      || job.providerRequestDigest === undefined
+      || args.providerRequestDigest === undefined
+      || args.providerRequestDigest !== job.providerRequestDigest
+      || !args.briefPayloadDigest
+      || args.providerRequestBytes === undefined
+      || (job.providerRequestBytes !== undefined && args.providerRequestBytes !== job.providerRequestBytes)
+      || (job.providerMaxRequestBytes !== undefined
+        && args.providerMaxRequestBytes !== undefined
+        && args.providerMaxRequestBytes !== job.providerMaxRequestBytes)
+      || (job.providerMaxResponseBytes !== undefined
+        && args.providerMaxResponseBytes !== undefined
+        && args.providerMaxResponseBytes !== job.providerMaxResponseBytes)
+      || (job.providerTimeoutMs !== undefined
+        && args.providerTimeoutMs !== undefined
+        && args.providerTimeoutMs !== job.providerTimeoutMs)
+      || (job.providerPayloadPolicyVersion !== undefined
+        && args.providerPayloadPolicyVersion !== undefined
+        && args.providerPayloadPolicyVersion !== job.providerPayloadPolicyVersion)
+    ) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+    const savedR2 = job.dispatchRouteSnapshot?.r2;
+    if (savedR2 !== undefined) {
+      if (
+        args.dispatchRouteSnapshotR2 === undefined
+        || !sameDispatchRouteSnapshot(savedR2, args.dispatchRouteSnapshotR2)
+      ) {
+        throw new LearnSessionContentInputError("Session-content lease unavailable");
+      }
+    } else if (args.dispatchRouteSnapshotR2?.mode === "open_weight_default") {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+    if (
+      args.providerModel !== undefined
+      && (job.providerModel === undefined || args.providerModel.trim() !== job.providerModel.trim())
+    ) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+    const snapshot = await ctx.db.get(job.briefSnapshotId);
+    if (!snapshot || snapshot.providerRequestDigest !== args.briefPayloadDigest) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+    return "replay";
+  }
+
+  if (
+    job.checkpoint === "provider_response_received"
+    || job.checkpoint === "held_out_dispatch_started"
+    || job.checkpoint === "held_out_response_received"
+    || job.checkpoint === "verifier_dispatch_started"
+  ) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
+  if (job.checkpoint === "provider_dispatch_started") {
+    if (
+      (job.providerRequestDigest !== undefined && args.providerRequestDigest !== job.providerRequestDigest)
+      || (job.dispatchRouteSnapshot?.r2 !== undefined
+        && (!args.dispatchRouteSnapshotR2 || !sameDispatchRouteSnapshot(job.dispatchRouteSnapshot.r2, args.dispatchRouteSnapshotR2)))
+      || (job.dispatchRouteSnapshot?.r2 === undefined && args.dispatchRouteSnapshotR2?.mode === "open_weight_default")
+      || (args.providerModel !== undefined
+        && (job.providerModel === undefined || args.providerModel.trim() !== job.providerModel.trim()))
+    ) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+    return "replay";
+  }
+  return "fresh";
+}
+
+function evaluateVerifierDispatchTransition(
+  job: Doc<"learnJobs">,
+  args: {
+    providerRequestDigest?: string;
+    heldOutApplicationRequestDigest?: string;
+    candidateDigest?: string;
+    verifierRequestDigest?: string;
+    verifierModel?: string;
+    verifierRouted?: boolean;
+    dispatchRouteSnapshotR4?: LearnDispatchSlotRouteSnapshot;
+  },
+): "fresh" | "replay" {
+  const alreadyDispatchedVerifier =
+    job.checkpoint === "verifier_dispatch_started"
+    || job.verifierRequestDigest !== undefined
+    || job.candidateDigest !== undefined;
+
+  if (job.briefSnapshotId !== undefined) {
+    if (alreadyDispatchedVerifier) {
+      const savedR4 = job.dispatchRouteSnapshot?.r4;
+      const r4SnapshotMatches = savedR4 !== undefined
+        ? (args.dispatchRouteSnapshotR4 !== undefined && sameDispatchRouteSnapshot(savedR4, args.dispatchRouteSnapshotR4))
+        : (args.dispatchRouteSnapshotR4?.mode !== "open_weight_default");
+      const verifierRoutedConsistent =
+        savedR4 !== undefined || args.verifierRouted !== true || Boolean(job.modelRoutingVersion);
+      if (
+        job.checkpoint !== "verifier_dispatch_started"
+        || !job.providerRequestDigest
+        || args.providerRequestDigest !== job.providerRequestDigest
+        || job.heldOutApplicationRequestDigest !== args.heldOutApplicationRequestDigest
+        || !job.candidateDigest
+        || args.candidateDigest !== job.candidateDigest
+        || !job.verifierRequestDigest
+        || args.verifierRequestDigest !== job.verifierRequestDigest
+        || (job.verifierModel?.trim() || undefined) !== (args.verifierModel?.trim() || undefined)
+        || !r4SnapshotMatches
+        || !verifierRoutedConsistent
+      ) {
+        throw new LearnSessionContentInputError("Session-content lease unavailable");
+      }
+      return "replay";
+    }
+
+    if (job.heldOutApplicationRequestDigest !== undefined) {
+      if (job.checkpoint !== "held_out_response_received") {
+        throw new LearnSessionContentInputError("Session-content lease unavailable");
+      }
+    } else {
+      if (args.heldOutApplicationRequestDigest !== undefined) {
+        throw new LearnSessionContentInputError("Session-content lease unavailable");
+      }
+      if (job.checkpoint !== "provider_response_received" && job.checkpoint !== "provider_dispatch_started") {
+        if (!job.providerRequestDigest || !args.candidateDigest || !args.verifierRequestDigest) {
+          throw new LearnSessionContentInputError("Frozen candidate and verifier request digests are required");
+        }
+        throw new LearnSessionContentInputError("Session-content lease unavailable");
+      }
+    }
+    return "fresh";
+  }
+
+  if (alreadyDispatchedVerifier) {
+    const savedR4 = job.dispatchRouteSnapshot?.r4;
+    const r4SnapshotMatches = savedR4 !== undefined
+      ? (args.dispatchRouteSnapshotR4 !== undefined && sameDispatchRouteSnapshot(savedR4, args.dispatchRouteSnapshotR4))
+      : (args.dispatchRouteSnapshotR4?.mode !== "open_weight_default");
+    if (
+      job.checkpoint !== "verifier_dispatch_started"
+      || (job.verifierRequestDigest !== undefined && args.verifierRequestDigest !== job.verifierRequestDigest)
+      || (job.candidateDigest !== undefined && args.candidateDigest !== job.candidateDigest)
+      || (job.verifierModel !== undefined && (args.verifierModel?.trim() || undefined) !== job.verifierModel.trim())
+      || (job.verifierModel === undefined && args.verifierModel !== undefined)
+      || !r4SnapshotMatches
+    ) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+    return "replay";
+  }
+
+  return "fresh";
+}
+
 export async function markSessionContentDispatchStartedInTx(
   ctx: MutationCtx,
   args: {
@@ -4411,6 +4592,7 @@ export async function markSessionContentDispatchStartedInTx(
     (job.leaseExpiresAt ?? 0) <= now
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  const call1Transition = await evaluateCall1DispatchTransition(ctx, job, args);
   const routingEnabled = isLearnOpenWeightRoutingEnabled();
   if (
     guard !== undefined
@@ -4560,6 +4742,9 @@ export async function markSessionContentDispatchStartedInTx(
       return { status: "stale" as const, reason: "stale_brief_input" as const };
     }
   }
+  if (call1Transition === "replay") {
+    return { status: "ok" as const };
+  }
   const persistR2Snapshot = args.dispatchRouteSnapshotR2?.mode === "open_weight_default"
     ? args.dispatchRouteSnapshotR2
     : undefined;
@@ -4617,10 +4802,24 @@ export async function markSessionContentHeldOutDispatchStartedInTx(
     || !job.providerRequestDigest
     || !job.providerResponseId
     || !job.providerResponseModel
-    || job.checkpoint !== "provider_response_received"
-    || job.heldOutApplicationRequestDigest !== undefined
     || !args.heldOutApplicationRequestDigest.trim()
   ) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
+  const isFreshHeldOutDispatch =
+    job.checkpoint === "provider_response_received"
+    && job.heldOutApplicationRequestDigest === undefined
+    && job.heldOutApplicationResponseId === undefined
+    && job.verifierRequestDigest === undefined
+    && job.candidateDigest === undefined;
+  const isHeldOutReplay =
+    job.checkpoint === "held_out_dispatch_started"
+    && job.heldOutApplicationRequestDigest !== undefined
+    && job.heldOutApplicationRequestDigest === args.heldOutApplicationRequestDigest
+    && job.heldOutApplicationResponseId === undefined
+    && job.verifierRequestDigest === undefined
+    && job.candidateDigest === undefined;
+  if (!isFreshHeldOutDispatch && !isHeldOutReplay) {
     throw new LearnSessionContentInputError("Session-content lease unavailable");
   }
   const fence = verifyProviderCallbackFence({
@@ -4635,6 +4834,17 @@ export async function markSessionContentHeldOutDispatchStartedInTx(
   });
   if (fence.fenced) {
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
+  if (isHeldOutReplay) {
+    const savedR2ForReplay = job.dispatchRouteSnapshot?.r2;
+    if (
+      (savedR2ForReplay !== undefined
+        && (args.dispatchRouteSnapshotR2 === undefined
+          || !sameDispatchRouteSnapshot(savedR2ForReplay, args.dispatchRouteSnapshotR2)))
+      || (savedR2ForReplay === undefined && args.dispatchRouteSnapshotR2?.mode === "open_weight_default")
+    ) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
   }
 
   // 1. Re-verify immediate account deletion tombstone & live cohort entitlement.
@@ -4763,11 +4973,13 @@ export async function markSessionContentHeldOutDispatchStartedInTx(
     }
   }
 
-  await ctx.db.patch(job._id, {
-    checkpoint: "held_out_dispatch_started",
-    heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest,
-    updatedAt: now,
-  });
+  if (!isHeldOutReplay) {
+    await ctx.db.patch(job._id, {
+      checkpoint: "held_out_dispatch_started",
+      heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest,
+      updatedAt: now,
+    });
+  }
   return { status: "ok" as const };
 }
 
@@ -4816,6 +5028,7 @@ export const markSessionContentDispatchStarted = internalMutation({
       (job.leaseExpiresAt ?? 0) <= now
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
+    const call1Transition = await evaluateCall1DispatchTransition(ctx, job, args);
     const routingEnabled = isLearnOpenWeightRoutingEnabled();
     if (
       job.teachingExecutionRef !== undefined
@@ -4964,6 +5177,9 @@ export const markSessionContentDispatchStarted = internalMutation({
         return { status: "stale" as const, reason: "stale_brief_input" as const };
       }
     }
+    if (call1Transition === "replay") {
+      return { status: "ok" as const };
+    }
     const persistR2Snapshot = args.dispatchRouteSnapshotR2?.mode === "open_weight_default"
       ? args.dispatchRouteSnapshotR2
       : undefined;
@@ -5016,6 +5232,7 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     (job.leaseExpiresAt ?? 0) <= now
   )
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  const verifierTransition = evaluateVerifierDispatchTransition(job, args);
   const routingEnabled = isLearnOpenWeightRoutingEnabled();
   if (
     guard !== undefined
@@ -5136,7 +5353,7 @@ export async function markSessionContentVerifierDispatchStartedInTx(
       return { status: "stale" as const, reason: "stale_brief_input" as const };
     }
   }
-  if (routingEnabled) {
+  if (routingEnabled && verifierTransition === "fresh") {
     const liveR4Route = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: "" });
     const liveR4Snapshot = snapshotLearnModelRouteForDispatch(liveR4Route);
     const submittedSnapshot = args.dispatchRouteSnapshotR4;
@@ -5153,6 +5370,9 @@ export async function markSessionContentVerifierDispatchStartedInTx(
       }
       throw new LearnSessionContentInputError("Session-content verifier routing changed");
     }
+  }
+  if (verifierTransition === "replay") {
+    return { status: "ok" as const };
   }
   const persistR4Snapshot = args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
     ? args.dispatchRouteSnapshotR4
@@ -5200,6 +5420,7 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
       (job.leaseExpiresAt ?? 0) <= now
     )
       throw new LearnSessionContentInputError("Session-content lease unavailable");
+    const verifierTransition = evaluateVerifierDispatchTransition(job, args);
     const routingEnabled = isLearnOpenWeightRoutingEnabled();
     if (
       job.teachingExecutionRef !== undefined
@@ -5319,7 +5540,7 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
         return { status: "stale" as const, reason: "stale_brief_input" as const };
       }
     }
-    if (routingEnabled) {
+    if (routingEnabled && verifierTransition === "fresh") {
       const liveR4Route = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: "" });
       const liveR4Snapshot = snapshotLearnModelRouteForDispatch(liveR4Route);
       const submittedSnapshot = args.dispatchRouteSnapshotR4;
@@ -5336,6 +5557,9 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
         }
         throw new LearnSessionContentInputError("Session-content verifier routing changed");
       }
+    }
+    if (verifierTransition === "replay") {
+      return { status: "ok" as const };
     }
     const persistR4Snapshot = args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
       ? args.dispatchRouteSnapshotR4
@@ -8928,6 +9152,10 @@ export const retrySessionContentGeneration = mutation({
       if (policyDecision.action !== "retry_same_frozen_input" && policyDecision.action !== "allow_linked_replacement") {
         throw new LearnSessionContentInputError(policyDecision.reasonCode);
       }
+      const replacementProviderEnabled = isLivePhaseDSessionContentProviderEnabled();
+      if (!isLivePhaseDProviderEnabled({ providerEnabled: replacementProviderEnabled })) {
+        throw new LearnSessionContentInputError("provider_unavailable");
+      }
 
       const primaryObjective = await ctx.db.get(session.primaryObjectiveId);
       if (!primaryObjective || primaryObjective.userId !== userId || primaryObjective.blueprintRevisionId !== blueprint._id) {
@@ -9078,7 +9306,7 @@ export const retrySessionContentGeneration = mutation({
         expectedSessionRevision: sessionRevision,
         attempts: attemptsUsed,
         dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
-        providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
+        providerEnabled: replacementProviderEnabled,
         providerModel: resolveLearnJobProviderModel(
           "R2_session_content",
           priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,
@@ -10285,6 +10513,10 @@ export async function retrySessionContentGenerationInTx(
     if (policyDecision.action !== "retry_same_frozen_input" && policyDecision.action !== "allow_linked_replacement") {
       throw new LearnSessionContentInputError(policyDecision.reasonCode);
     }
+    const replacementProviderEnabled = isLivePhaseDSessionContentProviderEnabled();
+    if (!isLivePhaseDProviderEnabled({ providerEnabled: replacementProviderEnabled })) {
+      throw new LearnSessionContentInputError("provider_unavailable");
+    }
     const primaryObjective = await ctx.db.get(session.primaryObjectiveId);
     if (!primaryObjective || primaryObjective.userId !== userId || primaryObjective.blueprintRevisionId !== blueprint._id) {
       throw new LearnSessionContentInputError("Study session is not current");
@@ -10428,7 +10660,7 @@ export async function retrySessionContentGenerationInTx(
       expectedSessionRevision: sessionRevision,
       attempts: attemptsUsed,
       dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
-      providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
+      providerEnabled: replacementProviderEnabled,
       providerModel: resolveLearnJobProviderModel(
         "R2_session_content",
         priorJob.providerModel?.trim() || process.env.LEARN_V2_SESSION_CONTENT_MODEL,

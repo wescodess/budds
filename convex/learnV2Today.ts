@@ -52,7 +52,7 @@ import {
   isMeasurementOnlyPurpose,
   resolveEffectiveSessionDurationMinutes,
 } from './lib/learnV2PrerequisiteReadiness'
-import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
+import { isLivePhaseDSessionContentProviderEnabled, isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 import { isPhaseDTeachingRuntimeActive } from './lib/learnV2PhaseDCanvasProjection'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
@@ -1364,13 +1364,21 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
     const selected = await selectTodayLesson(ctx, userId, { admissions, hasMeasurementHistory })
     if (selected.status !== 'selected') return selected
     const { candidate, nextScheduledAt } = selected
-    if (candidate.session.status === 'blocked' || candidate.session.status === 'generation_failed') return {
-      status: 'blocked' as const,
-      reason: candidate.session.auditReasonCode ?? 'session_generation_unavailable',
-      sessionId: candidate.session._id,
-      sessionRevision: candidate.session.revision,
-      canRetryGeneration: !candidate.pilot && !(LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(candidate.session)),
-      nextScheduledAt,
+    if (candidate.session.status === 'blocked' || candidate.session.status === 'generation_failed') {
+      const phaseDBlockedRetryCheck = !candidate.pilot
+        && !isTestOnlyMeasurementSession(candidate.session)
+        && (isPhaseDProgressionEnabled('today') || candidate.session.activeBriefSnapshotId !== undefined)
+      const providerRetryAvailable = !phaseDBlockedRetryCheck || isLivePhaseDSessionContentProviderEnabled()
+      return {
+        status: 'blocked' as const,
+        reason: candidate.session.auditReasonCode ?? 'session_generation_unavailable',
+        sessionId: candidate.session._id,
+        sessionRevision: candidate.session.revision,
+        canRetryGeneration: !candidate.pilot
+          && !(LEARN_MEASUREMENT_CAPABILITIES.responses && isTestOnlyMeasurementSession(candidate.session))
+          && providerRetryAvailable,
+        nextScheduledAt,
+      }
     }
     if (candidate.session.status === 'planned') return { status: 'pending' as const, sessionId: candidate.session._id, scheduledStartAt: candidate.session.scheduledStartAt, nextScheduledAt }
     const content = candidate.pilot?.content ?? await currentTodayContent(ctx, userId, candidate.session, candidate.plan, candidate.blueprint)
