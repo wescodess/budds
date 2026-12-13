@@ -197,7 +197,9 @@ export async function readSavedLearnScoringState(
       || attempt.requestFingerprint !== response.payloadDigest
       || typeof attempt.serverScorePercent !== 'number'
       || !Number.isFinite(attempt.serverScorePercent)
-      || (opportunity.phase !== 'scored_pass' && opportunity.phase !== 'scored_fail')
+      || (opportunity.phase !== 'scored_pass'
+        && opportunity.phase !== 'scored_fail'
+        && opportunity.phase !== 'retryable_failure')
     ) {
       throw new LearnScoringInputError('Learn scored result unavailable')
     }
@@ -227,7 +229,10 @@ export async function readSavedLearnScoringState(
     }
     const passed = attempt.serverScorePercent >= 80
       && (requiresEssentialEvidence ? attempt.allEssentialCriteriaMet === true : attempt.allEssentialCriteriaMet !== false)
-    if ((opportunity.phase === 'scored_pass') !== passed) {
+    if (
+      (opportunity.phase === 'scored_pass' && !passed)
+      || (opportunity.phase === 'scored_fail' && passed)
+    ) {
       throw new LearnScoringInputError('Learn scored result unavailable')
     }
     if (requiresEssentialEvidence || attempt.scoringExecutionId !== undefined) {

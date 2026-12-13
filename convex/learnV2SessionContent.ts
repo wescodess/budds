@@ -106,10 +106,15 @@ import {
   LEARN_V2_OBSOLETE_GENERATED_KINDS,
   LEARN_V2_PROSE_COVERAGE_VERSION,
   LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+  LEARN_V2_SAFE_CASE_ALIAS_RE,
+  LEARN_V2_SAFE_SURFACE_ID_RE,
   LEARN_V2_SURFACE_REGISTRY,
   canonicalLearnV2SurfaceText,
   computeSurfaceManifestDigest,
+  issueServerLearnV2CaseAlias,
+  issueServerLearnV2SurfaceId,
   learnV2SessionCandidateFailureReason,
+  normalizeAndValidateHeldOutApplicationOutput,
   normalizeLearnV2SessionContentProviderOutput,
   normalizeLearnV2SessionContentV2ProviderOutput,
   validateLearnV2EntailmentDecisions,
@@ -118,6 +123,7 @@ import {
   type LearnV2CaseRole,
   type LearnV2ComparisonGuideMetadata,
   type LearnV2FadedPracticeMetadata,
+  type LearnV2HeldOutApplicationCandidate,
   type LearnV2TeachingCandidateV2,
 } from "../shared/learn-v2-session-content";
 import { localDateAt } from "../shared/learn-v2-mastery";
@@ -161,6 +167,7 @@ import {
   LEARN_V2_GENERATOR_SCHEMA_VERSION,
   LEARN_V2_PROVIDER_DISPATCH_LIMITS,
   buildFrozenGenerationRequest,
+  buildFrozenHeldOutApplicationRequest,
   classifyProviderDispatchFailure,
   extractObservedProviderExecution,
   verifyProviderCallbackFence,
@@ -1691,18 +1698,74 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
   expectedBasisAlias: string | null;
   expectedRepairStrategy: Doc<"learnLearnerBriefSnapshots">["remediationRepairStrategy"] | null;
   failedCaseAlias: string | null;
+  forbidApplicationSurface?: boolean;
+  rejectNonServerIssuedIds?: boolean;
 }): { candidate: LearnV2TeachingCandidateV2; candidateDigest: string } {
   const assessmentRubricSeparated = input.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION;
   if (assessmentRubricSeparated && input.assessmentRubric !== null) {
     throw new LearnInputValidationError("protected_payload_blocked: Held-out v2 rubric must stay separated from teaching candidate");
   }
+  if (input.rejectNonServerIssuedIds && input.rawJson && typeof input.rawJson === "object" && !Array.isArray(input.rawJson)) {
+    const rawSurfaces = (input.rawJson as Record<string, unknown>).surfaces;
+    if (Array.isArray(rawSurfaces)) {
+      for (const rawSurface of rawSurfaces) {
+        if (!rawSurface || typeof rawSurface !== "object" || Array.isArray(rawSurface)) continue;
+        const surf = rawSurface as Record<string, unknown>;
+        const role = typeof surf.role === "string" && Object.prototype.hasOwnProperty.call(LEARN_V2_SURFACE_REGISTRY, surf.role)
+          ? surf.role as LearnTeachingSurfaceRole
+          : null;
+        if (!role) continue;
+        const descriptor = LEARN_V2_SURFACE_REGISTRY[role];
+        if (
+          typeof surf.surfaceId !== "string"
+          || !LEARN_V2_SAFE_SURFACE_ID_RE.test(surf.surfaceId)
+          || surf.surfaceId !== issueServerLearnV2SurfaceId(role)
+        ) {
+          throw new LearnInputValidationError(`protected_payload_blocked: Surface '${role}' surfaceId must be server-issued`);
+        }
+        if (descriptor.caseRole !== "none") {
+          const expectedPrefix = role === "worked_example_body"
+            ? "srv_case_w_"
+            : role === "practice_prompt" || role === "practice_guide"
+              ? "srv_case_p_"
+              : "srv_case_a_";
+          if (
+            typeof surf.caseAlias !== "string"
+            || !LEARN_V2_SAFE_CASE_ALIAS_RE.test(surf.caseAlias)
+            || !surf.caseAlias.startsWith(expectedPrefix)
+            || !/^srv_case_[wpa]_[0-9a-f]{12}$/.test(surf.caseAlias)
+          ) {
+            throw new LearnInputValidationError(`protected_payload_blocked: Surface '${role}' caseAlias must be server-issued`);
+          }
+        } else if (surf.caseAlias !== null) {
+          throw new LearnInputValidationError(`protected_payload_blocked: Surface '${role}' must have null caseAlias`);
+        }
+      }
+    }
+  }
   const sourceAliasMap = new Map(Object.entries(input.sourceAliases));
   const objectiveAliasMap = new Map(Object.entries(input.objectiveAliases));
   const normalized = normalizeLearnV2SessionContentV2ProviderOutput(
     input.rawJson,
-    { sourceAliases: sourceAliasMap, objectiveAliases: objectiveAliasMap },
+    {
+      sourceAliases: sourceAliasMap,
+      objectiveAliases: objectiveAliasMap,
+      failedCaseAlias: input.failedCaseAlias,
+      forbidApplicationSurface: input.forbidApplicationSurface === true,
+    },
     assessmentRubricSeparated ? null : input.assessmentRubric,
   );
+  if (
+    input.forbidApplicationSurface
+    && normalized.remediationManifest
+    && typeof normalized.remediationManifest === "object"
+    && !Array.isArray(normalized.remediationManifest)
+  ) {
+    const changed = (normalized.remediationManifest as Record<string, unknown>).changedSurfaceRoles;
+    if (Array.isArray(changed) && changed.includes("independent_application_prompt")) {
+      throw new LearnInputValidationError("protected_payload_blocked: Separated teaching generation must not reference independent_application_prompt");
+    }
+  }
 
   // Resolve server-owned retrieval exposureAlias -> real priorDeliveryExposureId so raw IDs stay off the wire.
   if (
@@ -1742,7 +1805,7 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
 
   // Canonicalize and syntax-validate every surface body BEFORE freezing canonicalTextDigest & surfaceManifestDigest.
   if (Array.isArray(normalized.surfaces)) {
-    normalized.surfaces = normalized.surfaces.map((rawSurface) => {
+    const canonicalizedSurfaces = normalized.surfaces.map((rawSurface) => {
       if (!rawSurface || typeof rawSurface !== "object" || Array.isArray(rawSurface)) return rawSurface;
       const surface = rawSurface as Record<string, unknown>;
       const role = typeof surface.role === "string" ? surface.role : "";
@@ -1769,6 +1832,35 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
         body: richRes.value,
         canonicalText,
         canonicalTextDigest,
+      };
+    });
+    const practicePromptEntry = canonicalizedSurfaces.find(
+      s => s && typeof s === "object" && !Array.isArray(s) && (s as Record<string, unknown>).role === "practice_prompt",
+    ) as Record<string, unknown> | undefined;
+    const practicePromptDigest = typeof practicePromptEntry?.canonicalTextDigest === "string"
+      ? practicePromptEntry.canonicalTextDigest
+      : null;
+    normalized.surfaces = canonicalizedSurfaces.map((rawSurface) => {
+      if (!rawSurface || typeof rawSurface !== "object" || Array.isArray(rawSurface)) return rawSurface;
+      const surface = rawSurface as Record<string, unknown>;
+      if (typeof surface.role !== "string" || !Object.prototype.hasOwnProperty.call(LEARN_V2_SURFACE_REGISTRY, surface.role)) {
+        return surface;
+      }
+      const role = surface.role as LearnTeachingSurfaceRole;
+      const descriptor = LEARN_V2_SURFACE_REGISTRY[role];
+      const serverSurfaceId = surface.surfaceId === undefined || (typeof surface.surfaceId === "string" && surface.surfaceId.trim().length > 0)
+        ? issueServerLearnV2SurfaceId(role)
+        : surface.surfaceId;
+      const serverCaseAlias = descriptor.caseRole === "none"
+        ? null
+        : typeof surface.canonicalTextDigest === "string"
+          && (surface.caseAlias === undefined || (typeof surface.caseAlias === "string" && surface.caseAlias.trim().length > 0))
+          ? issueServerLearnV2CaseAlias(role, surface.canonicalTextDigest, practicePromptDigest)
+          : surface.caseAlias;
+      return {
+        ...surface,
+        surfaceId: serverSurfaceId,
+        caseAlias: serverCaseAlias,
       };
     });
   }
@@ -1842,6 +1934,9 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
     retrievalTargetObjectiveId: input.retrievalTargetObjectiveId,
     allowTeachingOnlyLowerTiers: false,
     assessmentRubricSeparated,
+    forbidApplicationSurface: input.forbidApplicationSurface === true,
+    requireServerIssuedIds: true,
+    requireDisjointApplicationClaims: assessmentRubricSeparated && !input.forbidApplicationSurface,
     failedCaseAlias: input.failedCaseAlias,
   });
 
@@ -1892,6 +1987,101 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
   return {
     candidate,
     candidateDigest: sha256LearnDigest(candidate),
+  };
+}
+
+/**
+ * Deterministically merges the physically separated Call 1 teaching candidate
+ * (zero `independent_application_prompt`) and Call 2 held-out application
+ * (`independent_application_prompt` + its own T0 primary claims) into a single
+ * server-canonicalized `LearnV2TeachingCandidateV2` with strictly disjoint
+ * application claim orders and server-issued IDs.
+ */
+function mergeSeparatedTeachingAndHeldOutApplication(input: {
+  teachingCandidate: LearnV2TeachingCandidateV2;
+  heldOut: LearnV2HeldOutApplicationCandidate;
+  primaryObjectiveId: string;
+  acceptedPrimarySourceSnapshotIds: string[];
+  acceptedRetrievalSourceSnapshotIds: string[];
+  retrievalTargetObjectiveId: string | null;
+  failedCaseAlias: string | null;
+}): { candidate: LearnV2TeachingCandidateV2; candidateDigest: string } {
+  const { teachingCandidate, heldOut } = input;
+  const offset = teachingCandidate.claims.length;
+  if (offset + heldOut.claims.length > LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSession) {
+    throw new LearnInputValidationError("Combined teaching and held-out application claims exceed 32-claim ceiling");
+  }
+  const offsetAppClaims = heldOut.claims.map((claim, idx) => ({
+    ...claim,
+    order: offset + idx,
+  }));
+  const offsetBody: LearnRichContentBody = {
+    version: heldOut.surface.body.version,
+    segments: heldOut.surface.body.segments.map((segment) => ({
+      ...segment,
+      claimOrders: segment.claimOrders.map(order => order + offset),
+    })) as LearnRichContentBody["segments"],
+  };
+  const offsetAppSurface: LearnV2TeachingCandidateV2["surfaces"][number] = {
+    ...heldOut.surface,
+    surfaceId: issueServerLearnV2SurfaceId("independent_application_prompt"),
+    caseAlias: issueServerLearnV2CaseAlias("independent_application_prompt", heldOut.surface.canonicalTextDigest),
+    body: offsetBody,
+    ranges: heldOut.surface.ranges.map(range => ({
+      ...range,
+      claimOrders: range.claimOrders.map(order => order + offset),
+    })),
+    claimOrders: heldOut.surface.claimOrders.map(order => order + offset),
+  };
+
+  const teachBackIndex = teachingCandidate.surfaces.findIndex(s => s.role === "teach_back_prompt");
+  const mergedSurfaces = teachBackIndex >= 0
+    ? [
+        ...teachingCandidate.surfaces.slice(0, teachBackIndex),
+        offsetAppSurface,
+        ...teachingCandidate.surfaces.slice(teachBackIndex),
+      ]
+    : [...teachingCandidate.surfaces, offsetAppSurface];
+
+  const mergedClaims = [...teachingCandidate.claims, ...offsetAppClaims];
+  const mergedRemediationManifest = teachingCandidate.remediationManifest
+    ? {
+        ...teachingCandidate.remediationManifest,
+        changedSurfaceRoles: teachingCandidate.remediationManifest.changedSurfaceRoles.includes("independent_application_prompt")
+          ? [...teachingCandidate.remediationManifest.changedSurfaceRoles]
+          : [...teachingCandidate.remediationManifest.changedSurfaceRoles, "independent_application_prompt" as const],
+        changedClaimOrders: [...new Set([
+          ...teachingCandidate.remediationManifest.changedClaimOrders,
+          ...offsetAppClaims.map(c => c.order),
+        ])],
+      }
+    : null;
+
+  const rawMerged = {
+    ...teachingCandidate,
+    assessmentRubric: null,
+    surfaces: mergedSurfaces,
+    claims: mergedClaims,
+    remediationManifest: mergedRemediationManifest,
+    surfaceManifestDigest: computeSurfaceManifestDigest(mergedSurfaces),
+  };
+
+  const merged = validateLearnV2TeachingCandidateV2(rawMerged, {
+    primaryObjectiveId: input.primaryObjectiveId,
+    acceptedPrimarySourceSnapshotIds: input.acceptedPrimarySourceSnapshotIds,
+    acceptedRetrievalSourceSnapshotIds: input.acceptedRetrievalSourceSnapshotIds,
+    retrievalTargetObjectiveId: input.retrievalTargetObjectiveId,
+    allowTeachingOnlyLowerTiers: false,
+    assessmentRubricSeparated: true,
+    forbidApplicationSurface: false,
+    requireServerIssuedIds: true,
+    requireDisjointApplicationClaims: true,
+    failedCaseAlias: input.failedCaseAlias,
+  });
+
+  return {
+    candidate: merged,
+    candidateDigest: sha256LearnDigest(merged),
   };
 }
 
@@ -5261,6 +5451,7 @@ async function commitPhaseDV2SessionContentAtomically(
       expectedBasisAlias: initialCtx.serialized.remediation?.basisAlias ?? null,
       expectedRepairStrategy: initialCtx.snapshot.remediationRepairStrategy ?? null,
       failedCaseAlias: initialCtx.serialized.remediation?.predecessorTeaching.failedCaseAlias ?? null,
+      rejectNonServerIssuedIds: true,
     });
   } catch (error) {
     const reason = mapPhaseDCandidateFailureReason(error);
@@ -6661,6 +6852,7 @@ export async function executePhaseDSessionContentPipeline(input: {
   }
   briefPayloadDigest = briefPayloadDigest ?? payloadDecision.providerRequestDigest;
 
+  const isV2SeparatedGeneration = phaseD.assessmentContract.version === LEARN_V2_ASSESSMENT_V2_VERSION;
   let frozenGenResult: Extract<ReturnType<typeof buildFrozenGenerationRequest>, { ok: true }> | null = null;
   for (let routeAttempt = 0; routeAttempt < 4; routeAttempt++) {
     const providerModel = sessionContentRoute.model.trim();
@@ -6674,6 +6866,7 @@ export async function executePhaseDSessionContentPipeline(input: {
     }
     const frozenGenAttempt = buildFrozenGenerationRequest({
       teachingAvailability: "t0_backed",
+      separatedTeachingOnly: isV2SeparatedGeneration,
       requestedModel: providerModel,
       modelRoute: sessionContentRoute,
       payload: payloadDecision.payload,
@@ -6811,6 +7004,7 @@ export async function executePhaseDSessionContentPipeline(input: {
 
   let canonicalCandidate: LearnV2TeachingCandidateV2;
   let candidateDigest: string;
+  let observedAppGenResponseId: string | null = null;
   try {
     const rawJson = JSON.parse(genResponse.choices?.[0]?.message?.content ?? "") as unknown;
     const validated = canonicalizeAndValidatePhaseDCandidate({
@@ -6834,6 +7028,7 @@ export async function executePhaseDSessionContentPipeline(input: {
       expectedBasisAlias: phaseD.remediation?.basisAlias ?? null,
       expectedRepairStrategy: phaseD.remediation?.repairStrategy ?? null,
       failedCaseAlias: phaseD.remediation?.predecessorTeaching.failedCaseAlias ?? null,
+      forbidApplicationSurface: isV2SeparatedGeneration,
     });
     canonicalCandidate = validated.candidate;
     candidateDigest = validated.candidateDigest;
@@ -6851,6 +7046,158 @@ export async function executePhaseDSessionContentPipeline(input: {
       if (!checkLeaseUnavailable(termError)) throw termError;
     }
     return { status: sessionStatus };
+  }
+
+  // Call 2 (v2 ONLY): Physically isolated held-out independent application generation.
+  // Never passes Call 1 teaching surfaces/claims, worked answers, learner interests, or private rubric.
+  if (isV2SeparatedGeneration) {
+    if (sessionContentRoute.mode !== "legacy_passthrough" && !isLearnOpenWeightRoutingEnabled()) {
+      await bridge.terminalize({
+        reason: "provider_unavailable",
+        sessionStatus: "blocked",
+        reconciliationState: "not_required",
+        providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+      });
+      return { status: "blocked" };
+    }
+    const frozenAppGen = buildFrozenHeldOutApplicationRequest({
+      requestedModel: sessionContentRoute.model.trim(),
+      modelRoute: sessionContentRoute,
+      purpose: phaseD.purpose,
+      workload: phaseD.workload,
+      primaryObjective: {
+        alias: phaseD.brief.goal.primaryObjective.alias,
+        title: phaseD.primaryObjective.title,
+        capability: phaseD.primaryObjective.capability,
+        depth: phaseD.primaryObjective.depth,
+      },
+      assessmentContract: phaseD.assessmentContract,
+      primarySources: primarySources.map(src => ({
+        alias: src.alias,
+        excerpt: src.excerpt!,
+        excerptDigest: src.excerptDigest,
+      })),
+      remediationConstraint: phaseD.purpose === "remediation" && phaseD.remediation
+        ? {
+            failedCaseAlias: phaseD.remediation.predecessorTeaching.failedCaseAlias,
+            ...(!phaseD.remediation.measurementContextWithheld && phaseD.remediation.predecessorTeaching.failedCaseTexts?.length
+              ? { disallowedCaseExcerpts: phaseD.remediation.predecessorTeaching.failedCaseTexts }
+              : {}),
+          }
+        : null,
+      forbiddenRawIds: phaseD.forbiddenRawIds,
+      signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
+      requireZeroDataRetention: true,
+      denyProviderDataCollection: true,
+    });
+    if (!frozenAppGen.ok) {
+      const sessionStatus = isBlockingPhaseDFailureReason(frozenAppGen.failureReason) ? "blocked" : "generation_failed";
+      try {
+        await bridge.terminalize({
+          reason: frozenAppGen.failureReason,
+          sessionStatus,
+          reconciliationState: "not_required",
+          providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        });
+      } catch (termError) {
+        if (!checkLeaseUnavailable(termError)) throw termError;
+      }
+      return { status: sessionStatus };
+    }
+
+    let appGenResponse: GenerateResponse;
+    try {
+      appGenResponse = await generateCompletion(frozenAppGen.frozen.generateParams);
+      emitLearnModelCostTelemetry(sessionContentRoute, appGenResponse);
+    } catch (error) {
+      const classified = classifyProviderDispatchFailure({
+        stage: "generator_dispatched",
+        error,
+        frozenRequestDigest: frozenAppGen.frozen.requestDigest,
+        requestedExecution: frozenAppGen.frozen.requestedExecution,
+        attemptsUsed: phaseD.attemptsUsed,
+      });
+      const terminalReason = classified.gatewayFailureKind === "not_dispatched"
+        ? "provider_unavailable"
+        : classified.failureReason;
+      try {
+        await bridge.terminalize({
+          reason: terminalReason,
+          sessionStatus: classified.sessionStatus,
+          reconciliationState: classified.reconciliationState,
+          providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        });
+      } catch (termError) {
+        if (!checkLeaseUnavailable(termError)) throw termError;
+      }
+      return { status: classified.sessionStatus };
+    }
+
+    const observedAppGen = extractObservedProviderExecution("generator", appGenResponse, Date.now());
+    if (!observedAppGen.ok) {
+      try {
+        await bridge.terminalize({
+          reason: "reconciliation_required",
+          sessionStatus: "blocked",
+          reconciliationState: "required",
+          providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        });
+      } catch (termError) {
+        if (!checkLeaseUnavailable(termError)) throw termError;
+      }
+      return { status: "blocked" };
+    }
+    if (observedAppGen.observed.responseId === observedGen.observed.responseId) {
+      try {
+        await bridge.terminalize({
+          reason: "protected_payload_blocked",
+          sessionStatus: "blocked",
+          reconciliationState: "not_required",
+          providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        });
+      } catch (termError) {
+        if (!checkLeaseUnavailable(termError)) throw termError;
+      }
+      return { status: "blocked" };
+    }
+    observedAppGenResponseId = observedAppGen.observed.responseId;
+
+    try {
+      const rawAppJson = JSON.parse(appGenResponse.choices?.[0]?.message?.content ?? "") as unknown;
+      const heldOut = normalizeAndValidateHeldOutApplicationOutput(rawAppJson, {
+        primaryObjectiveId: phaseD.primaryObjective.objectiveId,
+        sourceAliases: new Map(Object.entries(phaseD.sourceAliases)),
+        objectiveAliases: new Map(Object.entries(phaseD.objectiveAliases)),
+        acceptedPrimarySourceSnapshotIds: primarySources.map(s => s.sourceSnapshotId),
+        expectedPurpose: phaseD.purpose,
+        failedCaseAlias: phaseD.remediation?.predecessorTeaching.failedCaseAlias ?? null,
+      });
+      const merged = mergeSeparatedTeachingAndHeldOutApplication({
+        teachingCandidate: canonicalCandidate,
+        heldOut,
+        primaryObjectiveId: phaseD.primaryObjective.objectiveId,
+        acceptedPrimarySourceSnapshotIds: primarySources.map(s => s.sourceSnapshotId),
+        acceptedRetrievalSourceSnapshotIds: retrievalSources.map(s => s.sourceSnapshotId),
+        retrievalTargetObjectiveId: phaseD.retrievalTarget?.objectiveId ?? null,
+        failedCaseAlias: phaseD.remediation?.predecessorTeaching.failedCaseAlias ?? null,
+      });
+      canonicalCandidate = merged.candidate;
+      candidateDigest = merged.candidateDigest;
+    } catch (error) {
+      const reason = mapPhaseDCandidateFailureReason(error);
+      const sessionStatus = isBlockingPhaseDFailureReason(reason) ? "blocked" : "generation_failed";
+      try {
+        await bridge.terminalize({
+          reason,
+          sessionStatus,
+          reconciliationState: "not_required",
+          providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        });
+      } catch (termError) {
+        if (!checkLeaseUnavailable(termError)) throw termError;
+      }
+      return { status: sessionStatus };
+    }
   }
 
   // Evaluate symmetric semantic separation decision in action if reserved cases exist in the catalogue.
@@ -6935,6 +7282,7 @@ export async function executePhaseDSessionContentPipeline(input: {
         generatorObservedModel: observedGen.observed.observedModel,
         generatorResponseId: observedGen.observed.responseId,
         generatorRequestDigest: frozenGen.frozen.providerRequestDigest,
+        ...(observedAppGenResponseId ? { additionalForbiddenGeneratorResponseIds: [observedAppGenResponseId] } : {}),
       },
       allowTeachingOnlyLowerTiers: false,
       assessmentRubricSeparated: phaseD.assessmentContract.version === LEARN_V2_ASSESSMENT_V2_VERSION,
@@ -7061,6 +7409,25 @@ export async function executePhaseDSessionContentPipeline(input: {
       if (!checkLeaseUnavailable(termError)) throw termError;
     }
     return { status: "blocked" };
+  }
+  if (
+    observedVerifier.observed.responseId === observedGen.observed.responseId
+    || (observedAppGenResponseId !== null && observedVerifier.observed.responseId === observedAppGenResponseId)
+  ) {
+    try {
+      await bridge.terminalize({
+        reason: "prose_coverage_unverified",
+        sessionStatus: "generation_failed",
+        reconciliationState: "not_required",
+        providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        verifierRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
+        candidateDigest,
+        verifierModel: frozenVerifier.frozen.requestedExecution.requestedModel,
+      });
+    } catch (termError) {
+      if (!checkLeaseUnavailable(termError)) throw termError;
+    }
+    return { status: "generation_failed" };
   }
 
   const verifierResponseEnvelopeJson = JSON.stringify({

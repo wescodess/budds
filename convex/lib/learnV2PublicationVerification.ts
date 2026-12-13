@@ -36,6 +36,8 @@ import {
   LEARN_V2_CONTENT_V2_LIMITS,
   LEARN_V2_ENTAILMENT_VERIFIER_VERSION,
   LEARN_V2_PROSE_COVERAGE_VERSION,
+  LEARN_V2_SAFE_CASE_ALIAS_RE,
+  LEARN_V2_SAFE_SURFACE_ID_RE,
   LEARN_V2_SURFACE_REGISTRY,
   LEARN_V2_SURFACE_ROLES,
   canonicalLearnV2SurfaceText,
@@ -390,6 +392,7 @@ export type LearnV2GeneratorExecutionPin = {
   generatorResponseId: string
   generatorObservedModel: string
   generatorRequestDigest: string
+  additionalForbiddenGeneratorResponseIds?: readonly string[]
 }
 
 export type BuildFrozenPublicationVerificationRequestInput = {
@@ -687,15 +690,6 @@ function extractNumericAndMathTokens(tokens: readonly string[]): string[] {
   return tokens.filter(token => /\d|[+*/=]/.test(token))
 }
 
-const SEPARATION_STOP_WORDS = new Set([
-  'about', 'after', 'before', 'being', 'between', 'both', 'check', 'compute',
-  'could', 'each', 'explain', 'first', 'from', 'given', 'have', 'into', 'just',
-  'more', 'must', 'only', 'other', 'problem', 'question', 'same', 'should',
-  'show', 'state', 'step', 'steps', 'that', 'their', 'them', 'then', 'there',
-  'these', 'they', 'this', 'under', 'using', 'value', 'what', 'when', 'where',
-  'which', 'while', 'will', 'with', 'work', 'worked', 'would', 'your',
-])
-
 function normalizeForSeparation(text: string): string {
   return text
     .normalize('NFKC')
@@ -717,32 +711,6 @@ function stripShortLeadingHeader(text: string): string {
   return trimmed
 }
 
-function extractDistinctNumbers(text: string): Set<string> {
-  const normalized = normalizeForSeparation(text)
-  const matches = normalized.match(/(?<![a-z0-9_-])\d+(?:\.\d+)?(?![a-z0-9_-])/g) ?? []
-  const out = new Set<string>()
-  for (const raw of matches) {
-    const parsed = Number(raw)
-    if (Number.isFinite(parsed)) out.add(String(parsed))
-  }
-  return out
-}
-
-function extractDistinctiveWords(text: string): Set<string> {
-  const normalized = normalizeForSeparation(text)
-  const words = normalized.match(/[a-z]{4,}/g) ?? []
-  const out = new Set<string>()
-  for (const word of words) {
-    if (!SEPARATION_STOP_WORDS.has(word)) out.add(word)
-  }
-  return out
-}
-
-function hasArithmeticOrEquation(text: string): boolean {
-  const normalized = normalizeForSeparation(text)
-  return /(?:\d[\d.\s)]*[+\-*/]\s*[(\d]|=\s*-?\d)/.test(normalized)
-}
-
 function isHeldOutApplicationSurface(surface: LearnV2TeachingCandidateV2['surfaces'][number]): boolean {
   const descriptor = LEARN_V2_SURFACE_REGISTRY[surface.role]
   return surface.role === 'independent_application_prompt'
@@ -750,20 +718,51 @@ function isHeldOutApplicationSurface(surface: LearnV2TeachingCandidateV2['surfac
 }
 
 /**
- * Deterministically verifies strict separation between the held-out application
- * surface (`independent_application_prompt`) and EVERY pre-assessment teaching
- * surface (including `prediction_prompt`, `canonicalText`, rendered plain text,
- * `fadedPractice.finalStepSummary`, `comparisonGuide.essentialPoints`) as well
- * as EVERY teaching claim. Operates relationally against the candidate's own
- * held-out application prompt — never a brittle prose blacklist.
+ * Verifies structural separation between the held-out application surface
+ * (`independent_application_prompt`) and pre-assessment teaching surfaces/claims:
+ * - At most one held-out application surface, with valid T0/boundary metadata and safe IDs.
+ * - Distinct `surfaceId` and `caseAlias` across held-out vs. pre-assessment surfaces.
+ * - On separated v2 candidates (`assessmentRubric === null`), strictly disjoint claim orders
+ *   between `independent_application_prompt` and all pre-assessment teaching surfaces.
+ * - Exact/canonical full-prompt non-duplication (never brittle clause or numeric heuristics;
+ *   semantic paraphrase/answer overlap is checked by physical two-call separation + the
+ *   mandatory independent verifier `applicationSeparationVerdict`).
  */
 export function validatePreAssessmentApplicationSeparation(
   candidate: LearnV2TeachingCandidateV2,
 ): { ok: true } | { ok: false, failureReason: 'protected_payload_blocked', message: string } {
-  const application = candidate.surfaces.find(isHeldOutApplicationSurface)
-  if (!application) {
+  const applications = candidate.surfaces.filter(isHeldOutApplicationSurface)
+  if (applications.length === 0) {
     return { ok: true }
   }
+  if (applications.length > 1) {
+    return {
+      ok: false,
+      failureReason: 'protected_payload_blocked',
+      message: 'Candidate must contain at most one held-out independent_application_prompt surface',
+    }
+  }
+
+  const application = applications[0]!
+  const appDescriptor = LEARN_V2_SURFACE_REGISTRY.independent_application_prompt
+  if (
+    application.role !== 'independent_application_prompt'
+    || application.path !== appDescriptor.path
+    || application.releaseBoundary !== appDescriptor.releaseBoundary
+    || application.provenanceTier !== 'T0_accepted_evidence'
+    || application.caseAlias === null
+    || !LEARN_V2_SAFE_SURFACE_ID_RE.test(application.surfaceId)
+    || !LEARN_V2_SAFE_CASE_ALIAS_RE.test(application.caseAlias)
+  ) {
+    return {
+      ok: false,
+      failureReason: 'protected_payload_blocked',
+      message: 'Held-out independent_application_prompt violates structural boundary or safe identifier invariants',
+    }
+  }
+
+  const isSeparatedV2 = candidate.assessmentRubric === null && candidate.teachingAvailability === 't0_backed'
+  const appClaimOrders = new Set(application.claimOrders)
 
   let appPlain: string
   try {
@@ -789,21 +788,7 @@ export function validatePreAssessmentApplicationSeparation(
     appStrippedPlain,
   ].filter(text => text.trim().length > 0))]
 
-  const appClauses = new Set<string>()
-  for (const source of [appPlain, appStrippedPlain]) {
-    for (const part of source.split(/[.!?\n]+/u)) {
-      const cleaned = normalizeForSeparation(stripShortLeadingHeader(part))
-      const tokens = cleaned.match(/[a-z0-9]+(?:\.[0-9]+)?/g) ?? []
-      if (cleaned.length >= 24 && tokens.length >= 5) {
-        appClauses.add(cleaned)
-      }
-    }
-  }
-
-  const appNumbers = extractDistinctNumbers(appStrippedPlain)
-  const appDistinctiveWords = extractDistinctiveWords(appStrippedPlain)
-
-  const checkDisclosesApplication = (text: string, label: string): string | null => {
+  const checkDisclosesFullPrompt = (text: string, label: string): string | null => {
     const trimmed = text.trim()
     if (!trimmed) return null
     const candNorm = normalizeForSeparation(trimmed)
@@ -826,42 +811,33 @@ export function validatePreAssessmentApplicationSeparation(
       }
     }
 
-    for (const clause of appClauses) {
-      if (candNorm.includes(clause) || candStrippedNorm.includes(clause)) {
-        return `${label} discloses a substantive question or scenario clause from the held-out independent application prompt`
-      }
-    }
-
-    if (appNumbers.size >= 2) {
-      const candNumbers = extractDistinctNumbers(trimmed)
-      let matchedNumbers = 0
-      for (const num of appNumbers) {
-        if (candNumbers.has(num)) matchedNumbers++
-      }
-      if (matchedNumbers >= 2) {
-        const candWords = extractDistinctiveWords(trimmed)
-        let sharedWords = 0
-        for (const word of appDistinctiveWords) {
-          if (candWords.has(word)) sharedWords++
-        }
-        const hasMath = hasArithmeticOrEquation(trimmed)
-        if (appNumbers.size >= 3 && matchedNumbers === appNumbers.size) {
-          return `${label} discloses the exact numeric setup or worked computation of the held-out independent application`
-        }
-        if (appNumbers.size >= 3 && matchedNumbers >= 3 && (hasMath || sharedWords >= 2)) {
-          return `${label} discloses the numeric computation or scenario of the held-out independent application`
-        }
-        if (appNumbers.size === 2 && matchedNumbers === 2 && (hasMath || sharedWords >= 2)) {
-          return `${label} discloses the numeric scenario or worked computation of the held-out independent application`
-        }
-      }
-    }
-
     return null
   }
 
+  const preAssessmentClaimOrders = new Set<number>()
   for (const surface of candidate.surfaces) {
     if (isHeldOutApplicationSurface(surface)) continue
+    if (
+      !LEARN_V2_SAFE_SURFACE_ID_RE.test(surface.surfaceId)
+      || surface.surfaceId === application.surfaceId
+      || (surface.caseAlias !== null && (!LEARN_V2_SAFE_CASE_ALIAS_RE.test(surface.caseAlias) || surface.caseAlias === application.caseAlias))
+    ) {
+      return {
+        ok: false,
+        failureReason: 'protected_payload_blocked',
+        message: `Pre-assessment surface '${surface.role}' violates safe identifier or held-out case alias separation`,
+      }
+    }
+    for (const order of surface.claimOrders) {
+      preAssessmentClaimOrders.add(order)
+      if (isSeparatedV2 && appClaimOrders.has(order)) {
+        return {
+          ok: false,
+          failureReason: 'protected_payload_blocked',
+          message: `Pre-assessment surface '${surface.role}' shares claim ${order} with the separated held-out independent application`,
+        }
+      }
+    }
     const textsToCheck: Array<{ text: string, label: string }> = [
       { text: surface.canonicalText, label: `Pre-assessment surface '${surface.role}'` },
     ]
@@ -889,7 +865,7 @@ export function validatePreAssessmentApplicationSeparation(
       }
     }
     for (const item of textsToCheck) {
-      const violation = checkDisclosesApplication(item.text, item.label)
+      const violation = checkDisclosesFullPrompt(item.text, item.label)
       if (violation) {
         return {
           ok: false,
@@ -901,7 +877,8 @@ export function validatePreAssessmentApplicationSeparation(
   }
 
   for (const claim of candidate.claims) {
-    const violation = checkDisclosesApplication(claim.claim, `Teaching claim ${claim.order}`)
+    if (isSeparatedV2 && !preAssessmentClaimOrders.has(claim.order)) continue
+    const violation = checkDisclosesFullPrompt(claim.claim, `Teaching claim ${claim.order}`)
     if (violation) {
       return {
         ok: false,
@@ -1871,7 +1848,7 @@ export function buildFrozenPublicationVerificationRequest(
     retrievalTargetObjectiveId: input.retrievalTarget?.objectiveId ?? null,
     fetchedT1SourceIds: evidenceResult.pinnedFetchedT1.map(entry => entry.fetchedSourceId),
     allowTeachingOnlyLowerTiers: input.allowTeachingOnlyLowerTiers === true,
-    ...(input.assessmentRubricSeparated ? { assessmentRubricSeparated: true } : {}),
+    ...(input.assessmentRubricSeparated ? { assessmentRubricSeparated: true, requireDisjointApplicationClaims: true } : {}),
     failedCaseAlias: input.remediation?.predecessorTeaching.failedCaseAlias ?? null,
     ...(input.forbiddenLinkOrigins ? { forbiddenLinkOrigins: input.forbiddenLinkOrigins } : {}),
   }
@@ -1884,6 +1861,7 @@ export function buildFrozenPublicationVerificationRequest(
           {
             sourceAliases: input.normalizeRawCandidate.sourceAliases,
             objectiveAliases: input.normalizeRawCandidate.objectiveAliases,
+            failedCaseAlias: input.remediation?.predecessorTeaching.failedCaseAlias ?? null,
           },
           input.normalizeRawCandidate.assessmentRubric,
         )
@@ -2542,8 +2520,12 @@ export function parseAndValidatePublicationVerificationResponse(input: {
   }
   const observedExecution = observedResult.observed
 
-  // Reject generator self-verdict (verifier must be a separate execution from generation).
-  if (generatorPin && observedExecution.responseId === generatorPin.generatorResponseId.trim()) {
+  // Reject generator self-verdict (verifier must be a separate execution from both teaching & held-out generation).
+  if (
+    generatorPin
+    && (observedExecution.responseId === generatorPin.generatorResponseId.trim()
+      || (generatorPin.additionalForbiddenGeneratorResponseIds ?? []).some(id => id.trim() === observedExecution.responseId))
+  ) {
     return failResult(
       'prose_coverage_unverified',
       'Verifier responseId cannot equal generatorResponseId (generator self-verdict is forbidden)',

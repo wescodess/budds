@@ -26,7 +26,7 @@ Mandatory pre-flight checklist and closed-loop anti-regression ledger for every 
 
 ### `G-03` Structural isolation over blacklists and regexes (`#847`, `#828`, `#833`, `#856`)
 
-- **Rule:** Never rely on post-hoc string blacklists or regex scrubbing to hide held-out answers, rubrics, or `criterionResults`. Use server-issued IDs, positive allowlist projections, physical separation of teaching vs. held-out assessment fields, and fail closed before publication.
+- **Rule:** Never rely on post-hoc string blacklists or regex scrubbing to hide held-out answers, rubrics, or `criterionResults`. Never co-author teaching surfaces and held-out assessment prompts in the same LLM call, and always server-issue every surfaced identifier (`surfaceId`, `caseAlias`, etc.) before freezing manifests or verifier inputs. Use positive allowlist projections, physical separation of teaching vs. held-out assessment fields, and fail closed before publication.
 - **Failure signature:** Learner payloads or serialized DTOs leak held-out fields, rubric text, or grading metadata through unprojected fields, alternate serialization paths, or bypassable string filters.
 - **Required pre-push proof:** Automated test asserting exact allowlisted keys on serialized learner/client responses and verifying fail-closed rejection before publication if isolation invariants cannot be proved.
 

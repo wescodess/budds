@@ -3543,6 +3543,9 @@ function hasV2RowProvenance(
     ) {
       return true
     }
+    if (attempt.measurementStorage?.scope.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION) {
+      return true
+    }
     if (attempt.rubricSnapshot !== undefined) {
       try {
         const parsed: unknown = JSON.parse(attempt.rubricSnapshot)
@@ -3584,28 +3587,87 @@ function hasV2RowProvenance(
 }
 
 function hasInconsistentRowContractProvenance(
-  attempt: Doc<'masteryAttempts'>,
+  attempt: Doc<'masteryAttempts'> | null | undefined,
   submission?: Doc<'learnResponses'> | null,
   opportunity?: Doc<'learnAssessmentOpportunities'> | null,
+  execution?: Doc<'learnScoringExecutions'> | null,
 ): boolean {
   const versions = new Set<string>()
-  if (attempt.rubricVersion) versions.add(attempt.rubricVersion)
-  if (attempt.assessmentPins?.kind === 'session_application') {
-    versions.add(attempt.assessmentPins.rubricVersion)
+  const digests = new Set<string>()
+  const addVersion = (value: unknown): boolean => {
+    if (typeof value !== 'string' || !value.trim()) return false
+    versions.add(value)
+    return true
+  }
+  const addDigest = (value: unknown): boolean => {
+    if (typeof value !== 'string' || !value.trim()) return false
+    digests.add(value)
+    return true
+  }
+  const collectPins = (
+    pins:
+      | Doc<'masteryAttempts'>['assessmentPins']
+      | Doc<'learnAssessmentOpportunities'>['assessmentPins']
+      | undefined,
+  ): boolean => {
+    if (!pins) return true
+    if (pins.kind === 'session_application') {
+      return addVersion(pins.rubricVersion) && addDigest(pins.rubricDigest)
+    }
+    if (pins.kind === 'calibration') {
+      return addVersion(pins.assessmentContractVersion) && addDigest(pins.assessmentContractDigest)
+    }
+    return true
+  }
+
+  if (attempt) {
+    if (attempt.rubricVersion !== undefined && !addVersion(attempt.rubricVersion)) return true
+    if (attempt.rubricSnapshot !== undefined) {
+      try {
+        const parsed: unknown = JSON.parse(attempt.rubricSnapshot)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true
+        if (!addVersion((parsed as { version?: unknown }).version)) return true
+        digests.add(sha256LearnDigest(parsed))
+      }
+      catch {
+        return true
+      }
+    }
+    if (!collectPins(attempt.assessmentPins)) return true
+    if (attempt.measurementStorage?.scope) {
+      if (
+        !addVersion(attempt.measurementStorage.scope.assessmentContractVersion)
+        || !addDigest(attempt.measurementStorage.scope.assessmentContractDigest)
+      ) {
+        return true
+      }
+    }
   }
   if (submission && submission.scopeKind === 'v2') {
-    versions.add(submission.assessmentContractVersion)
-    if ('assessmentPins' in submission && submission.assessmentPins.kind === 'session_application') {
-      versions.add(submission.assessmentPins.rubricVersion)
+    if (!addVersion(submission.assessmentContractVersion) || !addDigest(submission.assessmentContractDigest)) {
+      return true
+    }
+    if ('assessmentPins' in submission && !collectPins(submission.assessmentPins)) {
+      return true
     }
   }
   if (opportunity) {
-    versions.add(opportunity.assessmentContractVersion)
-    if (opportunity.assessmentPins.kind === 'session_application') {
-      versions.add(opportunity.assessmentPins.rubricVersion)
+    if (!addVersion(opportunity.assessmentContractVersion) || !addDigest(opportunity.assessmentContractDigest)) {
+      return true
+    }
+    if (!collectPins(opportunity.assessmentPins)) {
+      return true
     }
   }
-  return versions.size > 1
+  if (execution) {
+    if (!addVersion(execution.assessmentContractVersion) || !addDigest(execution.assessmentContractDigest)) {
+      return true
+    }
+    if (!collectPins(execution.assessmentPins)) {
+      return true
+    }
+  }
+  return versions.size > 1 || digests.size > 1
 }
 
 function getPublicObjectiveCriteriaOrder(objective: Doc<'learnObjectives'>): string[] {
@@ -3998,8 +4060,8 @@ async function resolveRemediationContextForOwner(
     }
   }
 
-  // Reject inconsistent assessment contract provenance across attempt, submission, and opportunity.
-  if (hasInconsistentRowContractProvenance(basisAttempt, basisSubmission, basisOpportunity)) {
+  // Reject inconsistent assessment contract provenance across attempt, submission, opportunity, and execution.
+  if (hasInconsistentRowContractProvenance(basisAttempt, basisSubmission, basisOpportunity, validatedExecution)) {
     return {
       ok: false,
       errorCode: 'remediation_context_unavailable',
@@ -4248,6 +4310,7 @@ async function readBriefObservationsForOwner(
     criteriaOrder: readonly string[],
     isBasis: boolean,
     forceMeasurement = false,
+    passedOpportunity?: Doc<'learnAssessmentOpportunities'> | null,
   ) => {
     const linkedResponse = attempt.submissionId ? await ctx.db.get(attempt.submissionId) : null
     const validLinked = linkedResponse
@@ -4261,23 +4324,41 @@ async function readBriefObservationsForOwner(
     if (attempt.submissionId !== undefined && !validLinked) {
       return
     }
+    const linkedOpportunityId = validLinked && 'assessmentOpportunityId' in validLinked
+      ? validLinked.assessmentOpportunityId
+      : attempt.assessmentOpportunityId
+    const linkedOpportunity = passedOpportunity !== undefined
+      ? passedOpportunity
+      : (linkedOpportunityId ? await ctx.db.get(linkedOpportunityId) : null)
+    if (
+      linkedOpportunityId !== undefined
+      && (!linkedOpportunity
+        || linkedOpportunity.userId !== userId
+        || linkedOpportunity.learningVoidId !== args.learningVoidId
+        || linkedOpportunity.blueprintRevisionId !== args.blueprintRevisionId)
+    ) {
+      return
+    }
+    if (hasInconsistentRowContractProvenance(attempt, validLinked, linkedOpportunity)) {
+      return
+    }
     if (validLinked) trackedSubmissionIds.add(validLinked._id)
 
     const stage = mapAttemptKindToObservationStage(attempt.kind)
     const { isMeasurement: detectedMeasurement } = await isMeasurementBoundAttemptOrOpportunity(ctx, userId, {
       attempt,
       submission: validLinked,
+      opportunity: linkedOpportunity,
     })
     const isMeasurement = Boolean(forceMeasurement) || detectedMeasurement
     const rawCriteria = parseCriterionOutcomesFromJson(attempt.criterionResultsJson)
     const targetObjective = targetRole === 'primary' ? args.primaryObjective : args.retrievalObjective
-    const rowHasV2Provenance = hasV2RowProvenance(attempt, validLinked)
-    const rowInconsistentProvenance = hasInconsistentRowContractProvenance(attempt, validLinked)
+    const rowHasV2Provenance = hasV2RowProvenance(attempt, validLinked, linkedOpportunity)
     const identity = validLinked ? String(validLinked._id) : String(attempt._id)
-    if (rowHasV2Provenance || rowInconsistentProvenance) {
+    if (rowHasV2Provenance) {
       v2ProvenanceObservationIds.add(identity)
     }
-    const criterionOutcomes = hasPrivateCriteria(targetObjective) || rowHasV2Provenance || rowInconsistentProvenance
+    const criterionOutcomes = hasPrivateCriteria(targetObjective) || rowHasV2Provenance
       ? []
       : filterAndOrderCriteria(rawCriteria, criteriaOrder, isMeasurement)
     const gradingStatus = typeof attempt.serverScorePercent === 'number' ? 'scored' as const : 'pending_score' as const
@@ -4412,14 +4493,17 @@ async function readBriefObservationsForOwner(
         continue
       }
 
-      trackedSubmissionIds.add(response._id)
-      const stage = mapOpportunityPurposeToObservationStage(opp.purpose.kind)
       const attempt = opp.authoritativeAttemptId
         ? await ctx.db.get(opp.authoritativeAttemptId)
         : await ctx.db.query('masteryAttempts')
             .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id))
             .first()
       const ownedAttempt = attempt && attempt.userId === userId ? attempt : null
+      if (hasInconsistentRowContractProvenance(ownedAttempt, response, opp)) {
+        continue
+      }
+      trackedSubmissionIds.add(response._id)
+      const stage = mapOpportunityPurposeToObservationStage(opp.purpose.kind)
       const { isMeasurement } = await isMeasurementBoundAttemptOrOpportunity(ctx, userId, {
         attempt: ownedAttempt,
         submission: response,
@@ -4427,7 +4511,7 @@ async function readBriefObservationsForOwner(
       })
       const isBasis = basisIdentity === String(response._id)
       if (ownedAttempt) {
-        await pushAttemptObservation(ownedAttempt, targetRole, criteriaOrder, isBasis, isMeasurement || (isBasis && args.basisIsMeasurement))
+        await pushAttemptObservation(ownedAttempt, targetRole, criteriaOrder, isBasis, isMeasurement || (isBasis && args.basisIsMeasurement), opp)
         continue
       }
       observations.push({

@@ -32,6 +32,8 @@ import {
   LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
   LEARN_V2_SURFACE_REGISTRY,
   canonicalLearnV2SurfaceText,
+  issueServerLearnV2CaseAlias,
+  issueServerLearnV2SurfaceId,
   type LearnV2ComparisonGuideMetadata,
   type LearnV2FadedPracticeMetadata,
 } from '../shared/learn-v2-session-content'
@@ -320,6 +322,7 @@ function makePhaseDCandidate(opts: {
   retrieval?: { objectiveAlias: string, sourceAliases: string[], priorDeliveryRef: { exposureAlias: string } }
   primarySourceAlias: string
   rubric: LearnV2AssessmentContractV2 | typeof CONTRACT_V1 | null
+  omitApplicationSurface?: boolean
   injectRubric?: unknown
   injectExtraTopLevel?: Record<string, unknown>
   injectExtraOnSurface?: Record<string, unknown>
@@ -426,13 +429,15 @@ function makePhaseDCandidate(opts: {
       },
       fadedPractice: { totalSteps: 3, suppliedStepCount: 2, omittedStepIndexes: [2], finalStepSummary },
     }),
-    buildSurface({
-      role: 'independent_application_prompt',
-      targetObjectiveAlias: opts.primaryObjectiveAlias,
-      caseAlias: `case_app_${tag}`,
-      claimOrders: [0],
-      body: makeMarkdownBody(`Independent Application B (${tag}): An orbital docking pod of 500 kg drifting at 1.6 m/s latches onto a 300 kg satellite initially at rest. Compute the coupled drift speed and state the boundary condition that justifies momentum conservation.`, [0]),
-    }),
+    ...(!opts.omitApplicationSurface ? [
+      buildSurface({
+        role: 'independent_application_prompt',
+        targetObjectiveAlias: opts.primaryObjectiveAlias,
+        caseAlias: `case_app_${tag}`,
+        claimOrders: [0],
+        body: makeMarkdownBody(`Independent Application B (${tag}): An orbital docking pod of 500 kg drifting at 1.6 m/s latches onto a 300 kg satellite initially at rest. Compute the coupled drift speed and state the boundary condition that justifies momentum conservation.`, [0]),
+      }),
+    ] : []),
     buildSurface({
       role: 'teach_back_prompt',
       targetObjectiveAlias: opts.primaryObjectiveAlias,
@@ -481,6 +486,47 @@ function makePhaseDCandidate(opts: {
     claims,
     remediationManifest: opts.remediationManifest ?? null,
     ...(opts.injectExtraTopLevel ?? {}),
+  }
+}
+
+function makeHeldOutApplicationCandidate(opts: {
+  primaryObjectiveAlias: string
+  primarySourceAlias: string
+  purpose?: 'first_lesson' | 'remediation' | 'review'
+  tag: string
+  promptText?: string
+  caseAlias?: string
+  surfaceId?: string
+}) {
+  const promptText = opts.promptText
+    ?? `Independent Application B (${opts.tag}): An orbital docking pod of 500 kg drifting at 1.6 m/s latches onto a 300 kg satellite initially at rest. Compute the coupled drift speed and state the boundary condition that justifies momentum conservation.`
+  const surface = buildSurface({
+    role: 'independent_application_prompt',
+    targetObjectiveAlias: opts.primaryObjectiveAlias,
+    caseAlias: opts.caseAlias ?? `case_app_${opts.tag}`,
+    claimOrders: [0],
+    body: makeMarkdownBody(promptText, [0]),
+  })
+  if (opts.surfaceId !== undefined) {
+    surface.surfaceId = opts.surfaceId
+  }
+  return {
+    version: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+    proseCoverageVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+    richContentVersion: LEARN_RICH_CONTENT_VERSION,
+    generatorVersion: 'learn-v2.session-content-generator.v2',
+    purpose: opts.purpose ?? ('first_lesson' as const),
+    primaryObjectiveId: opts.primaryObjectiveAlias,
+    surface,
+    claims: [{
+      order: 0,
+      claim: `Held-out application grounding: total linear momentum is conserved in an isolated system with zero net external force (${opts.tag}).`,
+      provenanceTier: 'T0_accepted_evidence' as const,
+      evidenceGroup: 'primary' as const,
+      targetObjectiveId: opts.primaryObjectiveAlias,
+      supportSourceSnapshotIds: [opts.primarySourceAlias],
+      t1Attribution: null,
+    }],
   }
 }
 
@@ -1009,12 +1055,17 @@ function simulateProviders(
     injectRubric?: unknown
     injectExtraTopLevel?: Record<string, unknown>
     injectExtraOnSurface?: Record<string, unknown>
+    includeApplicationInCall1?: boolean
     tagCounter?: { value: number }
     mutateCandidate?: (candidate: ReturnType<typeof makePhaseDCandidate>) => void
+    mutateHeldOutApplication?: (appCandidate: ReturnType<typeof makeHeldOutApplicationCandidate>) => void
+    mutateHeldOutResponse?: (response: GenerateResponse, lastTeachingResponseId: string | null) => void
     mutateVerifierEnvelope?: (envelope: Record<string, unknown>) => void
   },
 ) {
   let genIndex = 0
+  let lastEffectiveTag = tag
+  let lastTeachingResponseId: string | null = null
   control.generateCompletionMock.mockImplementation(async (params) => {
     const call = control.generateCompletionMock.mock.calls.length
     let parsed: Record<string, unknown> | null = null
@@ -1027,7 +1078,7 @@ function simulateProviders(
     catch {
       parsed = null
     }
-    if (!parsed || (!('brief' in parsed) && !('entailmentPairs' in parsed))) {
+    if (!parsed || (!('brief' in parsed) && !('entailmentPairs' in parsed) && parsed.callKind !== 'held_out_application')) {
       return makeScoringResponse(`score-${tag}-${call}`, params.model,
         rubric.criteria.map(({ key }) => ({ key, awarded: !missEssential || key !== 'system-boundary' })),
         missEssential ? ['missing_required_step'] : [])
@@ -1041,10 +1092,33 @@ function simulateProviders(
         usage: { prompt_tokens: 120, completion_tokens: 260, total_tokens: 380 },
       }
     }
+    if (parsed.callKind === 'held_out_application') {
+      const appPayload = parsed as {
+        purpose?: 'first_lesson' | 'remediation' | 'review'
+        primaryObjective: { alias: string }
+        primarySources: Array<{ alias: string }>
+      }
+      const appCandidate = makeHeldOutApplicationCandidate({
+        primaryObjectiveAlias: appPayload.primaryObjective.alias,
+        primarySourceAlias: appPayload.primarySources[0]!.alias,
+        purpose: appPayload.purpose ?? 'first_lesson',
+        tag: lastEffectiveTag,
+      })
+      options?.mutateHeldOutApplication?.(appCandidate)
+      const appResponse: GenerateResponse = {
+        id: `heldout-${lastEffectiveTag}-${call}`,
+        model: params.model,
+        choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(appCandidate) }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 90, completion_tokens: 140, total_tokens: 230 },
+      }
+      options?.mutateHeldOutResponse?.(appResponse, lastTeachingResponseId)
+      return appResponse
+    }
     genIndex += 1
     const effectiveTag = options?.tagCounter
       ? `${tag}-${++options.tagCounter.value}`
       : genIndex === 1 ? tag : `${tag}-${genIndex}`
+    lastEffectiveTag = effectiveTag
     const payload = parsed as {
       purpose?: 'first_lesson' | 'remediation' | 'review'
       brief: {
@@ -1052,9 +1126,10 @@ function simulateProviders(
         retrievalTarget: { status: 'selected', objectiveAlias: string, sourceAliases: string[], priorDeliveryRef: { exposureAlias: string } } | { status: string }
         remediationDirective?: { basisAlias: string, repairStrategy: string, priorInstructionRef?: { failedCaseAlias: string | null } | null } | null
       }
-      assessmentContract: { instructions: string, criteriaKeys?: string[] }
+      assessmentContract: { version?: string, instructions: string, criteriaKeys?: string[] }
       primarySources: Array<{ alias: string }>
     }
+    const isSeparatedV2 = payload.assessmentContract.version === LEARN_V2_ASSESSMENT_V2_VERSION
     const remediationDirective = payload.brief.remediationDirective ?? null
     const candidate = makePhaseDCandidate({
       primaryObjectiveAlias: payload.brief.goal.primaryObjective.alias,
@@ -1067,8 +1142,9 @@ function simulateProviders(
         : undefined,
       primarySourceAlias: payload.primarySources[0]!.alias,
       tag: effectiveTag,
-      // On v2, teaching generation physically separates the held-out assessment rubric (null).
-      rubric: rubric.version === LEARN_V2_ASSESSMENT_V2_VERSION ? null : rubric,
+      omitApplicationSurface: isSeparatedV2 && !options?.includeApplicationInCall1,
+      // On v2, teaching generation physically separates the held-out assessment rubric (null) and independent_application_prompt.
+      rubric: isSeparatedV2 ? null : rubric,
       injectRubric: options?.injectRubric,
       injectExtraTopLevel: options?.injectExtraTopLevel,
       injectExtraOnSurface: options?.injectExtraOnSurface,
@@ -1077,7 +1153,9 @@ function simulateProviders(
             basisAttemptId: remediationDirective.basisAlias,
             repairStrategy: remediationDirective.repairStrategy,
             failedCaseAlias: remediationDirective.priorInstructionRef?.failedCaseAlias ?? null,
-            changedSurfaceRoles: ['explanation_body', 'worked_example_body', 'practice_prompt', 'independent_application_prompt'],
+            changedSurfaceRoles: isSeparatedV2
+              ? ['explanation_body', 'worked_example_body', 'practice_prompt']
+              : ['explanation_body', 'worked_example_body', 'practice_prompt', 'independent_application_prompt'],
             changedClaimOrders: [0],
             changeSummary: `Rebuilt causal explanation and fresh transfer cases for ${effectiveTag}.`,
           }
@@ -1085,8 +1163,9 @@ function simulateProviders(
     })
     options?.mutateCandidate?.(candidate)
     const content = JSON.stringify(candidate)
+    lastTeachingResponseId = `generation-${effectiveTag}-${call}`
     return {
-      id: `generation-${effectiveTag}-${call}`, model: params.model,
+      id: lastTeachingResponseId, model: params.model,
       choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 120, completion_tokens: 260, total_tokens: 380 },
     }
@@ -1167,7 +1246,7 @@ describe('Certified R5 application issuance with the production scorer inventory
     else {
       await expect(owner.action(api.learnV2Mastery.submitMasteryAttempt, args)).rejects.toThrow('Saved submission and verified execution receipt required')
     }
-    expect(control.generateCompletionMock).toHaveBeenCalledTimes(2)
+    expect(control.generateCompletionMock).toHaveBeenCalledTimes(3)
     await t.run(async (ctx) => {
       expect(await ctx.db.query('learnAssessmentOpportunities').first()).toBeNull()
       expect(await ctx.db.query('learnResponses').first()).toBeNull()
@@ -1364,9 +1443,22 @@ describe('Certified R5 application issuance with the production scorer inventory
           usage: { prompt_tokens: 120, completion_tokens: 260, total_tokens: 380 },
         }
       }
+      if (parsed.callKind === 'held_out_application') {
+        const appContent = JSON.stringify(makeHeldOutApplicationCandidate({
+          primaryObjectiveAlias: parsed.primaryObjective.alias,
+          primarySourceAlias: parsed.primarySources[0].alias,
+          tag: 'drift',
+        }))
+        return {
+          id: 'heldout-drift', model: params.model,
+          choices: [{ index: 0, message: { role: 'assistant', content: appContent }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 90, completion_tokens: 140, total_tokens: 230 },
+        }
+      }
       const content = JSON.stringify(makePhaseDCandidate({
         primaryObjectiveAlias: parsed.brief.goal.primaryObjective.alias,
         primarySourceAlias: parsed.primarySources[0].alias,
+        omitApplicationSurface: true,
         rubric: null,
         tag: 'drift',
       }))
@@ -1539,10 +1631,12 @@ describe('Certified R5 application issuance with the production scorer inventory
       tokenIdentifier: OWNER.tokenIdentifier, jobId: remJobId, expectedRevision: 1,
     })
     expect(remResult, (await t.run(ctx => ctx.db.get(remJobId)))?.terminalReason).toMatchObject({ status: 'ready' })
-    expect(control.generateCompletionMock).toHaveBeenCalledTimes(2)
+    expect(control.generateCompletionMock).toHaveBeenCalledTimes(3)
 
     const genPayload = JSON.parse(control.generateCompletionMock.mock.calls[0]![0].messages[1]!.content)
-    const verPayload = JSON.parse(control.generateCompletionMock.mock.calls[1]![0].messages[1]!.content)
+    const heldOutPayload = JSON.parse(control.generateCompletionMock.mock.calls[1]![0].messages[1]!.content)
+    const verPayload = JSON.parse(control.generateCompletionMock.mock.calls[2]![0].messages[1]!.content)
+    expect(heldOutPayload.callKind).toBe('held_out_application')
     const expectedOpaqueId = deriveOpaqueAssessmentCriterionId({
       objectiveId: String(ids.objectiveId),
       assessmentContractDigest: sha256LearnDigest(CONTRACT_V2),
@@ -1556,7 +1650,7 @@ describe('Certified R5 application issuance with the production scorer inventory
     for (const obs of genPayload.brief.recentObservations) {
       if (obs.targetRole === 'primary') expect(obs.criterionOutcomes).toEqual([])
     }
-    for (const wirePayload of [genPayload, verPayload]) {
+    for (const wirePayload of [genPayload, heldOutPayload, verPayload]) {
       expect(JSON.stringify(wirePayload)).not.toContain(CONTRACT_V2.instructions)
       assertNoV2RubricDisclosure(wirePayload)
     }
@@ -1676,7 +1770,8 @@ describe('Certified R5 application issuance with the production scorer inventory
     expect(replay).toMatchObject({
       status: 'scored', result: { attemptId: attempt._id, feedbackCodes: [missEssential ? 'needs_review' : 'pass'] },
     })
-    expect(control.generateCompletionMock.mock.calls.slice(2).map(([p]) => p.model).sort())
+    const genCallsCount = rubric.version === LEARN_V2_ASSESSMENT_V2_VERSION ? 3 : 2
+    expect(control.generateCompletionMock.mock.calls.slice(genCallsCount).map(([p]) => p.model).sort())
       .toEqual(['deepseek/deepseek-v3.2', 'qwen/qwen3-32b'])
 
     // Synthetic dependent objective and session exercise the registered prerequisite read.
@@ -2053,113 +2148,328 @@ describe('Certified R5 application issuance with the production scorer inventory
     expect(depOpened).toMatchObject({ status: 'opened' })
   })
 
+  test('Option A1: physically isolates Call 1 (teaching) and Call 2 (held-out application), fails closed on rogue Call 1/Call 2 output, and strictly withholds application before assessment opens', async () => {
+    // 1. Clean separated v2 publication: verify exact physical boundaries on Call 1, Call 2, and Call 3 (verifier),
+    //    AND strict pre-assessment withholding in getSessionContent + getSessionContentDelivery with 0 opportunities.
+    const tag = 'a1-two-call-clean'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag })
+    simulateProviders(CONTRACT_V2, tag, false)
+    const cleanResult = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+    })
+    expect(cleanResult, (await t.run(ctx => ctx.db.get(ids.jobId)))?.terminalReason).toMatchObject({ status: 'ready' })
+    expect(control.generateCompletionMock).toHaveBeenCalledTimes(3)
+
+    // Call 1 (Teaching ONLY): ZERO independent_application_prompt in request payload, system prompt, OR jsonSchema, and ZERO private v2 rubric!
+    const call1Params = control.generateCompletionMock.mock.calls[0]![0]
+    const call1Serialized = JSON.stringify(call1Params)
+    expect(call1Serialized).not.toContain('independent_application_prompt')
+    expect(call1Serialized).not.toContain(CONTRACT_V2.instructions)
+    for (const c of CONTRACT_V2.criteria) {
+      expect(call1Serialized).not.toContain(c.key)
+      expect(call1Serialized).not.toContain(c.description)
+    }
+
+    // Call 2 (Held-Out Application ONLY): physically isolated call with callKind='held_out_application',
+    // ZERO Call 1 teaching content/worked example/modelContext/private v2 rubric!
+    const call2Params = control.generateCompletionMock.mock.calls[1]![0]
+    const call2Payload = JSON.parse(call2Params.messages[1]!.content) as Record<string, unknown>
+    expect(call2Payload.callKind).toBe('held_out_application')
+    expect(call2Payload).not.toHaveProperty('brief')
+    expect(call2Payload).not.toHaveProperty('teachingSurfaces')
+    expect(call2Payload).not.toHaveProperty('modelContext')
+    const call2Serialized = JSON.stringify(call2Params)
+    expect(call2Serialized).not.toContain('Worked Case A')
+    expect(call2Serialized).not.toContain('freight trolley')
+    expect(call2Serialized).not.toContain('harbor sled')
+    expect(call2Serialized).not.toContain(CONTRACT_V2.instructions)
+    for (const c of CONTRACT_V2.criteria) {
+      expect(call2Serialized).not.toContain(c.key)
+      expect(call2Serialized).not.toContain(c.description)
+    }
+
+    // Pre-assessment withholding with 0 assessment opportunities!
+    expect(await t.run(ctx => ctx.db.query('learnAssessmentOpportunities').first())).toBeNull()
+    const preQuery = await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })
+    const preDelivery = await owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+      studySessionId: ids.sessionId,
+      idempotencyKey: 'a1-pre-assessment-withholding',
+    })
+    expect(preQuery).not.toBeNull()
+    expect(preDelivery.value).not.toBeNull()
+    for (const projection of [preQuery, preDelivery.value]) {
+      const serialized = JSON.stringify(projection)
+      expect(serialized).not.toContain('orbital docking pod')
+      expect(serialized).not.toContain('300 kg satellite')
+      expect(serialized).not.toContain('Held-out application grounding')
+      const withheld = projection && typeof projection === 'object' && 'withheldSurfaces' in projection && Array.isArray(projection.withheldSurfaces)
+        ? projection.withheldSurfaces as Array<{ role?: string, reasonCode?: string }>
+        : []
+      expect(withheld).toContainEqual(expect.objectContaining({ role: 'independent_application_prompt', reasonCode: 'not_delivered' }))
+      if (projection && typeof projection === 'object' && 'blocks' in projection && Array.isArray(projection.blocks)) {
+        expect(projection.blocks.some((b: { kind?: string, surfaceRole?: string }) =>
+          b.kind === 'independent_application' || b.surfaceRole === 'independent_application_prompt')).toBe(false)
+      }
+    }
+
+    // 2. Rogue Call 1 emitting an independent_application_prompt surface MUST fail closed BEFORE Call 2 or Verifier!
+    const rogueCall1 = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag: 'a1-rogue-call1-app' })
+    control.generateCompletionMock.mockClear()
+    simulateProviders(CONTRACT_V2, 'a1-rogue-call1-app', false, undefined, 'surface', { includeApplicationInCall1: true })
+    const rogue1Res = await rogueCall1.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: rogueCall1.ids.jobId, expectedRevision: 1,
+    })
+    expect(rogue1Res).toMatchObject({ status: 'blocked' })
+    expect(control.generateCompletionMock).toHaveBeenCalledTimes(1)
+    expect(await rogueCall1.t.run(ctx => ctx.db.get(rogueCall1.ids.jobId))).toMatchObject({ terminalReason: 'protected_payload_blocked' })
+    expect(await rogueCall1.t.run(ctx => ctx.db.query('sessionContent').first())).toBeNull()
+    expect(await rogueCall1.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: rogueCall1.ids.sessionId })).toBeNull()
+
+    // 3. Rogue Call 2 injecting forbidden grading key, non-application role, OR reusing Call 1 responseId MUST fail closed BEFORE Verifier!
+    for (const badCall2 of [
+      {
+        label: 'forbidden grading key in Call 2',
+        opts: {
+          mutateHeldOutApplication: (app: ReturnType<typeof makeHeldOutApplicationCandidate>) => {
+            Object.assign(app, { assessmentRubric: CONTRACT_V2 })
+          },
+        },
+      },
+      {
+        label: 'teaching surface role in Call 2',
+        opts: {
+          mutateHeldOutApplication: (app: ReturnType<typeof makeHeldOutApplicationCandidate>) => {
+            ;(app.surface as { role: string }).role = 'worked_example_body'
+          },
+        },
+      },
+      {
+        label: 'Call 2 reuses Call 1 responseId',
+        opts: {
+          mutateHeldOutResponse: (resp: GenerateResponse, teachingRespId: string | null) => {
+            resp.id = teachingRespId ?? 'gen-collision'
+          },
+        },
+      },
+    ]) {
+      const seeded = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag: `a1-bad-c2-${badCall2.label.replace(/\W+/g, '-')}` })
+      control.generateCompletionMock.mockClear()
+      simulateProviders(CONTRACT_V2, 'a1-bad-c2', false, undefined, 'surface', badCall2.opts)
+      const res = await seeded.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: seeded.ids.jobId, expectedRevision: 1,
+      })
+      expect(['blocked', 'generation_failed'], badCall2.label).toContain(res.status)
+      expect(control.generateCompletionMock, badCall2.label).toHaveBeenCalledTimes(2)
+      expect(await seeded.t.run(ctx => ctx.db.query('sessionContent').first()), badCall2.label).toBeNull()
+      expect(await seeded.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: seeded.ids.sessionId }), badCall2.label).toBeNull()
+    }
+  })
+
+  test('Option A1: fails closed when pre-assessment surface or claim embeds the full held-out application prompt verbatim', async () => {
+    const tag = 'a1-full-embed'
+    const heldOutPrompt = `Independent Application B (${tag}): An orbital docking pod of 500 kg drifting at 1.6 m/s latches onto a 300 kg satellite initially at rest. Compute the coupled drift speed and state the boundary condition that justifies momentum conservation.`
+    for (const variant of ['prediction_prompt', 'teaching_claim'] as const) {
+      const seeded = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag: `${tag}-${variant}` })
+      simulateProviders(CONTRACT_V2, `${tag}-${variant}`, false, undefined, 'surface', {
+        mutateCandidate: (candidate) => {
+          if (variant === 'prediction_prompt') {
+            const pred = candidate.surfaces.find(s => s.role === 'prediction_prompt')!
+            const text = `Predict first: ${heldOutPrompt}`
+            pred.body = makeMarkdownBody(text, [0])
+            pred.canonicalText = text
+            pred.canonicalTextDigest = sha256LearnDigest(text)
+            pred.ranges = [{ startCodeUnit: 0, endCodeUnit: text.length, kind: 'assertion', claimOrders: [0] }]
+          }
+          else {
+            candidate.claims[0]!.claim = `Verbatim repeat: ${heldOutPrompt}`
+          }
+        },
+        mutateHeldOutApplication: (app) => {
+          app.surface.body = makeMarkdownBody(heldOutPrompt, [0])
+          app.surface.canonicalText = heldOutPrompt
+          app.surface.canonicalTextDigest = sha256LearnDigest(heldOutPrompt)
+          app.surface.ranges = [{ startCodeUnit: 0, endCodeUnit: heldOutPrompt.length, kind: 'assertion', claimOrders: [0] }]
+        },
+      })
+      const result = await seeded.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: seeded.ids.jobId, expectedRevision: 1,
+      })
+      expect(result, variant).toMatchObject({ status: 'blocked' })
+      expect(await seeded.t.run(ctx => ctx.db.get(seeded.ids.jobId)), variant).toMatchObject({ terminalReason: 'protected_payload_blocked' })
+      expect(await seeded.t.run(ctx => ctx.db.query('sessionContent').first()), variant).toBeNull()
+      expect(await seeded.owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: seeded.ids.sessionId }), variant).toBeNull()
+    }
+  })
+
   test.each([
     {
-      label: 'prediction_prompt with question and worked answer',
-      mutate: (candidate: ReturnType<typeof makePhaseDCandidate>) => {
-        const app = candidate.surfaces.find(s => s.role === 'independent_application_prompt')!
+      label: 'shared ordinary instruction boilerplate ("Explain your reasoning and include units.")',
+      mutateCandidate: (candidate: ReturnType<typeof makePhaseDCandidate>) => {
         const pred = candidate.surfaces.find(s => s.role === 'prediction_prompt')!
-        const text = `Predict first: ${app.canonicalText} Worked solution: (500 × 1.6) / (500 + 300) = 1 m/s.`
+        const text = 'Before reading the derivation, predict how two sliding freight cars behave after coupling. Explain your reasoning and include units.'
         pred.body = makeMarkdownBody(text, [0])
         pred.canonicalText = text
         pred.canonicalTextDigest = sha256LearnDigest(text)
         pred.ranges = [{ startCodeUnit: 0, endCodeUnit: text.length, kind: 'assertion', claimOrders: [0] }]
       },
-    },
-    {
-      label: 'prediction_prompt with worked equation only',
-      mutate: (candidate: ReturnType<typeof makePhaseDCandidate>) => {
-        const pred = candidate.surfaces.find(s => s.role === 'prediction_prompt')!
-        const text = 'Predict the docking speed using (500 × 1.6) / (500 + 300) = 1 m/s.'
-        pred.body = makeMarkdownBody(text, [0])
-        pred.canonicalText = text
-        pred.canonicalTextDigest = sha256LearnDigest(text)
-        pred.ranges = [{ startCodeUnit: 0, endCodeUnit: text.length, kind: 'assertion', claimOrders: [0] }]
+      mutateHeldOutApplication: (app: ReturnType<typeof makeHeldOutApplicationCandidate>) => {
+        const text = 'A 500 kg lunar lander moving at 1.6 m/s couples with a 300 kg supply module initially at rest. Compute the final velocity. Explain your reasoning and include units.'
+        app.surface.body = makeMarkdownBody(text, [0])
+        app.surface.canonicalText = text
+        app.surface.canonicalTextDigest = sha256LearnDigest(text)
+        app.surface.ranges = [{ startCodeUnit: 0, endCodeUnit: text.length, kind: 'assertion', claimOrders: [0] }]
       },
     },
     {
-      label: 'prediction_prompt with copied question only',
-      mutate: (candidate: ReturnType<typeof makePhaseDCandidate>) => {
-        const pred = candidate.surfaces.find(s => s.role === 'prediction_prompt')!
-        const text = 'Before reading: An orbital docking pod of 500 kg drifting at 1.6 m/s latches onto a 300 kg satellite initially at rest.'
-        pred.body = makeMarkdownBody(text, [0])
-        pred.canonicalText = text
-        pred.canonicalTextDigest = sha256LearnDigest(text)
-        pred.ranges = [{ startCodeUnit: 0, endCodeUnit: text.length, kind: 'assertion', claimOrders: [0] }]
-      },
-    },
-    {
-      label: 'explanation_body (concept explanation)',
-      mutate: (candidate: ReturnType<typeof makePhaseDCandidate>) => {
-        const exp = candidate.surfaces.find(s => s.role === 'explanation_body')!
-        const text = 'Concept overview: An orbital docking pod of 500 kg drifting at 1.6 m/s latches onto a 300 kg satellite initially at rest, giving (500 × 1.6) / (500 + 300) = 1 m/s.'
-        exp.body = makeMarkdownBody(text, [0])
-        exp.canonicalText = text
-        exp.canonicalTextDigest = sha256LearnDigest(text)
-        exp.ranges = [{ startCodeUnit: 0, endCodeUnit: text.length, kind: 'assertion', claimOrders: [0] }]
-      },
-    },
-    {
-      label: 'worked_example_body',
-      mutate: (candidate: ReturnType<typeof makePhaseDCandidate>) => {
+      label: 'distinct worked example sharing two incidental numbers (500 and 300) with held-out application',
+      mutateCandidate: (candidate: ReturnType<typeof makePhaseDCandidate>) => {
         const worked = candidate.surfaces.find(s => s.role === 'worked_example_body')!
-        const text = 'Worked example: An orbital docking pod of 500 kg drifting at 1.6 m/s latches onto a 300 kg satellite initially at rest. Compute (500 × 1.6) / (500 + 300) = 1 m/s.'
+        const text = 'Worked Case A: A 500 kg harbor crane barge moving at 4 m/s bumps a 300 kg floating pier bumper that moves along frictionless guide rails; total initial momentum is 2000 kg m/s across 800 kg total mass, yielding 2.5 m/s.'
         worked.body = makeMarkdownBody(text, [0])
         worked.canonicalText = text
         worked.canonicalTextDigest = sha256LearnDigest(text)
         worked.ranges = [{ startCodeUnit: 0, endCodeUnit: text.length, kind: 'assertion', claimOrders: [0] }]
       },
-    },
-    {
-      label: 'practice_prompt (faded practice)',
-      mutate: (candidate: ReturnType<typeof makePhaseDCandidate>) => {
-        const practice = candidate.surfaces.find(s => s.role === 'practice_prompt')!
-        const text = 'Faded practice: An orbital docking pod of 500 kg drifting at 1.6 m/s latches onto a 300 kg satellite initially at rest. Step 1: 500 * 1.6 = 800.'
-        practice.body = makeMarkdownBody(text, [0])
-        practice.canonicalText = text
-        practice.canonicalTextDigest = sha256LearnDigest(text)
-        practice.ranges = [{ startCodeUnit: 0, endCodeUnit: text.length, kind: 'assertion', claimOrders: [0] }]
+      mutateHeldOutApplication: (app: ReturnType<typeof makeHeldOutApplicationCandidate>) => {
+        const text = 'Independent Application B: An orbital docking pod of 500 kg drifting at 1.6 m/s latches onto a 300 kg satellite initially at rest. Compute the coupled drift speed and state the boundary condition that justifies momentum conservation.'
+        app.surface.body = makeMarkdownBody(text, [0])
+        app.surface.canonicalText = text
+        app.surface.canonicalTextDigest = sha256LearnDigest(text)
+        app.surface.ranges = [{ startCodeUnit: 0, endCodeUnit: text.length, kind: 'assertion', claimOrders: [0] }]
       },
     },
-    {
-      label: 'fadedPractice.finalStepSummary',
-      mutate: (candidate: ReturnType<typeof makePhaseDCandidate>) => {
-        const leakedFinal = 'Divide (500 × 1.6) by (500 + 300) to obtain 1 m/s.'
-        const practice = candidate.surfaces.find(s => s.role === 'practice_prompt')!
-        const guide = candidate.surfaces.find(s => s.role === 'practice_guide')!
-        practice.fadedPractice = { ...practice.fadedPractice!, finalStepSummary: leakedFinal }
-        guide.fadedPractice = { ...guide.fadedPractice!, finalStepSummary: leakedFinal }
-        guide.comparisonGuide = { ...guide.comparisonGuide!, essentialPoints: [leakedFinal] }
-        guide.body = makeMarkdownBody(`Practice Comparison Guide: ${leakedFinal}`, [1])
-        const guideCanonical = canonicalLearnV2SurfaceText(guide.body, guide.comparisonGuide)
-        guide.canonicalText = guideCanonical
-        guide.canonicalTextDigest = sha256LearnDigest(guideCanonical)
-        guide.ranges = [{ startCodeUnit: 0, endCodeUnit: guideCanonical.length, kind: 'assertion', claimOrders: [1] }]
-      },
-    },
-    {
-      label: 'teaching claim',
-      mutate: (candidate: ReturnType<typeof makePhaseDCandidate>) => {
-        candidate.claims[0]!.claim = 'An orbital docking pod of 500 kg drifting at 1.6 m/s latches onto a 300 kg satellite initially at rest giving (500 × 1.6) / (500 + 300) = 1 m/s.'
-      },
-    },
-  ])('R1a #1 regression: fails closed before publication when pre-assessment surface or claim leaks application question or worked answer ($label)', async ({ label, mutate }) => {
-    const tag = `leak-sep-${label.replace(/[^a-z0-9]+/gi, '-')}`
+  ])('R2a #4 positive control: publishes cleanly as ready without false heuristic block ($label)', async ({ label, mutateCandidate, mutateHeldOutApplication }) => {
+    const tag = `r2a4-pos-${label.slice(0, 20).replace(/[^a-z0-9]+/gi, '-')}`
     const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag })
-    simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', { mutateCandidate: mutate })
+    simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', { mutateCandidate, mutateHeldOutApplication })
     const result = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
       tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
     })
-    expect(result).toMatchObject({ status: 'blocked' })
-    expect(await t.run(ctx => ctx.db.get(ids.jobId))).toMatchObject({ terminalReason: 'protected_payload_blocked' })
-    expect(await t.run(ctx => ctx.db.get(ids.sessionId))).toMatchObject({ status: 'blocked' })
-    expect(await t.run(ctx => ctx.db.query('sessionContent').first())).toBeNull()
-    expect(await t.run(ctx => ctx.db.query('learnAssessmentOpportunities').first())).toBeNull()
-    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).toBeNull()
-    expect(await owner.query(api.learnV2Journey.getSessionCandidate, { studySessionId: ids.sessionId, learningVoidId: ids.voidId })).toMatchObject({
-      status: 'blocked',
-      content: null,
+    expect(result, (await t.run(ctx => ctx.db.get(ids.jobId)))?.terminalReason).toMatchObject({ status: 'ready' })
+    expect(await t.run(ctx => ctx.db.query('sessionContent').first())).not.toBeNull()
+    expect(await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })).not.toBeNull()
+  })
+
+  test('R2a #2 regression: strictly server-issues surfaceId and caseAlias so ZERO provider-controlled identifier strings reach manifests, verifier, DB, or learner projections', async () => {
+    const tag = 'r2a2-srv-ids'
+    const leakedSurfaceId = 'docking speed (500 × 1.6) / (500 + 300) = 1 m/s'
+    const leakedWorkedAlias = 'worked leak (500 × 1.6) / (500 + 300) = 1 m/s'
+    const leakedAppAlias = 'app leak (500 × 1.6) / (500 + 300) = 1 m/s'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag })
+    simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+      mutateCandidate: (candidate) => {
+        const pred = candidate.surfaces.find(s => s.role === 'prediction_prompt')!
+        pred.surfaceId = leakedSurfaceId
+        const worked = candidate.surfaces.find(s => s.role === 'worked_example_body')!
+        worked.caseAlias = leakedWorkedAlias
+      },
+      mutateHeldOutApplication: (app) => {
+        app.surface.surfaceId = leakedSurfaceId
+        app.surface.caseAlias = leakedAppAlias
+      },
     })
+    const result = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+    })
+    expect(result, (await t.run(ctx => ctx.db.get(ids.jobId)))?.terminalReason).toMatchObject({ status: 'ready' })
+    expect(control.generateCompletionMock).toHaveBeenCalledTimes(3)
+
+    // Verifier request payload MUST use ONLY server-issued IDs and contain ZERO trace of provider IDs!
+    const verifierPayloadText = control.generateCompletionMock.mock.calls[2]![0].messages[1]!.content
+    for (const leaked of [leakedSurfaceId, leakedWorkedAlias, leakedAppAlias]) {
+      expect(verifierPayloadText).not.toContain(leaked)
+    }
+
+    // Stored sessionContent + sessionContentBlocks MUST carry ONLY server-issued IDs!
+    const content = (await t.run(ctx => ctx.db.query('sessionContent').first()))!
+    const blocks = await t.run(ctx => ctx.db.query('sessionContentBlocks')
+      .withIndex('by_userId_and_sessionContentId_and_order', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', content._id))
+      .take(32))
+    expect(blocks.length).toBeGreaterThan(0)
+    const serializedBlocks = JSON.stringify(blocks)
+    for (const leaked of [leakedSurfaceId, leakedWorkedAlias, leakedAppAlias]) {
+      expect(serializedBlocks).not.toContain(leaked)
+    }
+    const practicePromptBlock = blocks.find(b => b.surfaceRole === 'practice_prompt')
+    for (const block of blocks) {
+      expect(block.surfaceRole).toBeTruthy()
+      expect(block.surfaceId).toBe(issueServerLearnV2SurfaceId(block.surfaceRole!))
+      if (block.caseAlias !== undefined) {
+        expect(block.caseAlias).toMatch(/^srv_case_[wpa]_[0-9a-f]{12}$/)
+        if (block.canonicalTextDigest) {
+          expect(block.caseAlias).toBe(issueServerLearnV2CaseAlias(
+            block.surfaceRole!,
+            block.canonicalTextDigest,
+            practicePromptBlock?.canonicalTextDigest ?? null,
+          ))
+        }
+      }
+    }
+
+    // Learner-facing getSessionContent AND getSessionContentDelivery (with 0 opportunities!) MUST contain ZERO trace of provider IDs!
+    expect(await t.run(ctx => ctx.db.query('learnAssessmentOpportunities').first())).toBeNull()
+    const queryProjection = await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })
+    const deliveryProjection = await owner.mutation(api.learnV2SessionContent.getSessionContentDelivery, {
+      studySessionId: ids.sessionId,
+      idempotencyKey: 'r2a2-srv-ids-delivery',
+    })
+    expect(queryProjection).not.toBeNull()
+    expect(deliveryProjection.value).not.toBeNull()
+    for (const serialized of [JSON.stringify(queryProjection), JSON.stringify(deliveryProjection.value)]) {
+      for (const leaked of [leakedSurfaceId, leakedWorkedAlias, leakedAppAlias]) {
+        expect(serialized).not.toContain(leaked)
+      }
+      expect(serialized).toContain('srv_surface_prediction_prompt')
+    }
+
+    // Direct commitSessionContentCandidate with a raw provider surfaceId MUST fail closed!
+    const direct = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag: 'r2a2-direct-raw-id' })
+    const lease = await direct.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: direct.ids.jobId, expectedRevision: 1,
+    })
+    if (lease.kind !== 'leased') throw new Error(JSON.stringify(lease))
+    const begun = await direct.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: direct.ids.jobId, leaseToken: lease.leaseToken, expectedRevision: lease.revision,
+    })
+    if (begun.status !== 'running') throw new Error(JSON.stringify(begun))
+    const genInput = await direct.t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: direct.ids.jobId, leaseToken: lease.leaseToken, expectedRevision: begun.revision,
+    })
+    if (!genInput || !('phaseD' in genInput) || !genInput.phaseD) throw new Error('Expected Phase D input')
+    const rawIdCandidate = makePhaseDCandidate({
+      primaryObjectiveAlias: genInput.phaseD.brief.goal.primaryObjective.alias,
+      primarySourceAlias: genInput.phaseD.primarySources[0]!.alias,
+      rubric: null,
+      tag: 'r2a2-direct-raw-id',
+    })
+    rawIdCandidate.surfaces.find(s => s.role === 'prediction_prompt')!.surfaceId = leakedSurfaceId
+    const providerRequestDigest = sha256LearnDigest('r2a2-direct-req')
+    const candidateDigest = sha256LearnDigest(rawIdCandidate)
+    const verifierRequestDigest = sha256LearnDigest('r2a2-direct-ver')
+    await direct.t.run(ctx => ctx.db.patch(direct.ids.jobId, {
+      checkpoint: 'verifier_dispatched',
+      providerResponseId: 'gen-r2a2-direct',
+      providerResponseModel: 'mistralai/mistral-small-2603',
+      providerRequestDigest,
+      candidateDigest,
+      verifierRequestDigest,
+      verifierModel: 'mistralai/mistral-small-2603',
+    }))
+    const directCommit = await direct.t.mutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: direct.ids.jobId,
+      leaseToken: lease.leaseToken,
+      expectedRevision: begun.revision,
+      providerRequestDigest,
+      candidateDigest,
+      verifierRequestDigest,
+      candidateJson: JSON.stringify(rawIdCandidate),
+      verifierDecisionsJson: '{}',
+    })
+    expect(directCommit).toMatchObject({ status: 'blocked' })
+    expect(await direct.t.run(ctx => ctx.db.get(direct.ids.jobId))).toMatchObject({ terminalReason: 'protected_payload_blocked' })
+    expect(await direct.t.run(ctx => ctx.db.query('sessionContent').first())).toBeNull()
   })
 
   test.each([
@@ -2188,8 +2498,29 @@ describe('Certified R5 application issuance with the production scorer inventory
         sep.decision = 'unknown'
       },
     },
+    {
+      label: 'low confidence (0.5)',
+      mutate: (env: Record<string, unknown>) => {
+        const sep = env.applicationSeparationVerdict as Record<string, unknown>
+        sep.confidence = 0.5
+      },
+    },
+    {
+      label: 'mismatched applicationCanonicalTextDigest',
+      mutate: (env: Record<string, unknown>) => {
+        const sep = env.applicationSeparationVerdict as Record<string, unknown>
+        sep.applicationCanonicalTextDigest = sha256LearnDigest('mismatched-app-digest')
+      },
+    },
+    {
+      label: 'mismatched applicationSurfaceId',
+      mutate: (env: Record<string, unknown>) => {
+        const sep = env.applicationSeparationVerdict as Record<string, unknown>
+        sep.applicationSurfaceId = 'srv_surface_prediction_prompt'
+      },
+    },
   ])('R1a #1 regression: fails closed when verifier applicationSeparationVerdict is missing, negative, or uncertain ($label)', async ({ label, mutate }) => {
-    const tag = `sep-verdict-${label.replace(/\s+/g, '-')}`
+    const tag = `sep-verdict-${label.replace(/[^a-z0-9]+/gi, '-')}`
     const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag })
     simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', { mutateVerifierEnvelope: mutate })
     const result = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
@@ -2354,6 +2685,250 @@ describe('Certified R5 application issuance with the production scorer inventory
     for (const privateKey of CONTRACT_V2.criteria.map(c => c.key)) {
       expect(serializedRetPayload).not.toContain(privateKey)
     }
+  })
+
+  test('R2a #3 regression: reconciles all historical provenance digest and version pins across remediation and cross-objective retrieval after v2->v1 drift', async () => {
+    const { t, owner, ids, request } = await publish(CONTRACT_V2, 'r2a3-prov-drift', { missEssential: true })
+    const opened = await owner.mutation(api.learnV2Mastery.openIndependentApplication, request)
+    if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
+    const submitted = await owner.action(api.learnV2Mastery.submitMasteryAttempt, {
+      studySessionId: ids.sessionId, expectedSessionRevision: request.expectedSessionRevision + 1,
+      expectedContentRevision: request.expectedContentRevision, expectedPlanRecordRevision: 1,
+      expectedBlueprintRecordRevision: 1, assessmentOpportunityId: opened.assessmentOpportunityId,
+      idempotencyKey: 'submit-r2a3-basis', response: 'The speed is 1 m/s.', confidence: 4,
+    })
+    if (submitted.status !== 'completed') throw new Error(JSON.stringify(submitted))
+    expect(submitted.state).toBe('needs_review')
+
+    // Drift Objective A's contract from v2 -> v1 AFTER the historical 90% (essential missed) v2 failure was committed.
+    const rows = await t.run(async (ctx) => {
+      await ctx.db.patch(ids.objectiveId, { assessmentContract: CONTRACT_V1 })
+      await ctx.db.patch(ids.sessionId, { status: 'completed' })
+      const attempt = (await ctx.db.get(submitted.attemptId))!
+      const opportunity = (await ctx.db.get(opened.assessmentOpportunityId))!
+      const submission = (await ctx.db.get(attempt.submissionId!))!
+      return { attempt, opportunity, submission }
+    })
+
+    // Helper: create a fresh remediation job for Objective A with basisAttemptId = submitted.attemptId.
+    let stepCounter = 0
+    const runRemediationAttempt = async (label: string) => {
+      stepCounter += 1
+      const rem = await t.run(async (ctx) => {
+        const now = Date.now() + stepCounter * HOUR_MS
+        await ctx.db.patch(ids.catalogId, { historyCoverageWatermark: `wm-r2a3-rem-${stepCounter}` })
+        const remSessionId = await ctx.db.insert('studySessions', {
+          userId: OWNER.tokenIdentifier,
+          studyPlanRevisionId: ids.planRevisionId,
+          primaryObjectiveId: ids.objectiveId,
+          status: 'planned',
+          revision: 1,
+          scheduledStartAt: now + 60_000,
+          scheduledEndAt: now + 60_000 + 30 * 60_000,
+          timezone: 'UTC',
+          placementKind: 'learning',
+          teachingPurpose: 'remediation',
+          followUpReason: 'scored_remediation',
+          workloadTreatment: 'standard',
+          effectiveDurationMinutes: 30,
+          originalEstimatedMinutes: 30,
+          basisAttemptId: submitted.attemptId,
+        })
+        const remJobId = await seedGenerationJob(ctx, { ...ids, sessionId: remSessionId }, `r2a3-rem-${stepCounter}`, {
+          purpose: 'remediation',
+          followUpReason: 'scored_remediation',
+          basisAttemptId: submitted.attemptId,
+        })
+        return { remSessionId, remJobId }
+      })
+      control.generateCompletionMock.mockClear()
+      simulateProviders(CONTRACT_V1, `r2a3-rem-gen-${stepCounter}`, false)
+      const res = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: rem.remJobId, expectedRevision: 1,
+      })
+      const job = await t.run(ctx => ctx.db.get(rem.remJobId))
+      const content = await t.run(ctx => ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', rem.remSessionId))
+        .first())
+      return { res, job, content, label }
+    }
+
+    // (a) Contradictory attempt rubric snapshot, attempt rubric digest, submission contract digest,
+    //     or opportunity contract digest MUST all fail closed in remediation (remediation_context_unavailable)!
+    const contradictoryDigest = sha256LearnDigest('contradictory-contract-digest')
+    const remediationMutations: Array<{ label: string, apply: () => Promise<void>, restore: () => Promise<void> }> = [
+      {
+        label: 'contradictory attempt.rubricSnapshot (v1 snapshot on v2 attempt)',
+        apply: () => t.run(ctx => ctx.db.patch(rows.attempt._id, { rubricSnapshot: JSON.stringify(CONTRACT_V1) })),
+        restore: () => t.run(ctx => ctx.db.patch(rows.attempt._id, { rubricSnapshot: rows.attempt.rubricSnapshot })),
+      },
+      {
+        label: 'contradictory attempt.rubricSnapshot (mutated v2 snapshot digest)',
+        apply: () => t.run(ctx => ctx.db.patch(rows.attempt._id, {
+          rubricSnapshot: JSON.stringify({ ...CONTRACT_V2, essentialCriterionKeys: ['numeric-result'] }),
+        })),
+        restore: () => t.run(ctx => ctx.db.patch(rows.attempt._id, { rubricSnapshot: rows.attempt.rubricSnapshot })),
+      },
+      {
+        label: 'contradictory attempt.assessmentPins.rubricDigest',
+        apply: () => t.run(ctx => ctx.db.patch(rows.attempt._id, {
+          assessmentPins: rows.attempt.assessmentPins && rows.attempt.assessmentPins.kind === 'session_application'
+            ? { ...rows.attempt.assessmentPins, rubricDigest: contradictoryDigest }
+            : rows.attempt.assessmentPins,
+        })),
+        restore: () => t.run(ctx => ctx.db.patch(rows.attempt._id, { assessmentPins: rows.attempt.assessmentPins })),
+      },
+      {
+        label: 'contradictory submission.assessmentContractDigest',
+        apply: () => t.run(ctx => ctx.db.patch(rows.submission._id, { assessmentContractDigest: contradictoryDigest })),
+        restore: () => t.run(ctx => ctx.db.patch(rows.submission._id, {
+          assessmentContractDigest: 'assessmentContractDigest' in rows.submission ? rows.submission.assessmentContractDigest : undefined,
+        })),
+      },
+      {
+        label: 'contradictory opportunity.assessmentContractDigest',
+        apply: () => t.run(ctx => ctx.db.patch(rows.opportunity._id, { assessmentContractDigest: contradictoryDigest })),
+        restore: () => t.run(ctx => ctx.db.patch(rows.opportunity._id, { assessmentContractDigest: rows.opportunity.assessmentContractDigest })),
+      },
+    ]
+
+    for (const mut of remediationMutations) {
+      await mut.apply()
+      const outcome = await runRemediationAttempt(mut.label)
+      expect(outcome.res, mut.label).toMatchObject({ status: 'blocked' })
+      expect(outcome.job, mut.label).toMatchObject({ terminalReason: 'remediation_context_unavailable' })
+      expect(outcome.content, mut.label).toBeNull()
+      expect(control.generateCompletionMock, mut.label).not.toHaveBeenCalled()
+      await mut.restore()
+    }
+
+    // (b) Contradictory attempt.rubricVersion or opportunity.assessmentContractVersion MUST exclude
+    //     the observation from cross-objective retrieval (never carried as application/scored/valid)!
+    const retrievalSetup = await t.run(async (ctx) => {
+      const now = Date.now() + 10 * HOUR_MS
+      const objBId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER.tokenIdentifier,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        order: 1,
+        title: 'Momentum Transfer Synthesis',
+        capability: 'Analyze impulse in open systems',
+        depth: 'working',
+        estimatedMinutes: 30,
+        assessmentContract: CONTRACT_V1,
+      })
+      await ctx.db.insert('learnObjectiveSources', {
+        userId: OWNER.tokenIdentifier,
+        objectiveId: objBId,
+        sourceSnapshotId: ids.sourceSnapshotId,
+        coverage: 'strong',
+      })
+      const priorExpId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 3 * HOUR_MS,
+        serverTime: now - 3 * HOUR_MS,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        studySessionId: ids.sessionId,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: sha256LearnDigest('r2a3-prior-exp'),
+        deliveryReceiptHash: sha256LearnDigest('r2a3-prior-exp-receipt'),
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        provenanceVersion: 'learn-v2.provenance.v1',
+      })
+      return { objBId, priorExpId }
+    })
+
+    const runCrossObjectiveRetrieval = async (label: string) => {
+      stepCounter += 1
+      const retJobId = await t.run(async (ctx) => {
+        const now = Date.now() + (10 + stepCounter) * HOUR_MS
+        await ctx.db.patch(ids.catalogId, { historyCoverageWatermark: `wm-r2a3-ret-${stepCounter}` })
+        const retSessionId = await ctx.db.insert('studySessions', {
+          userId: OWNER.tokenIdentifier,
+          studyPlanRevisionId: ids.planRevisionId,
+          primaryObjectiveId: retrievalSetup.objBId,
+          status: 'planned',
+          revision: 1,
+          scheduledStartAt: now + 60_000,
+          scheduledEndAt: now + 60_000 + 30 * 60_000,
+          timezone: 'UTC',
+          placementKind: 'learning',
+          teachingPurpose: 'first_lesson',
+          followUpReason: 'initial_sequence',
+          workloadTreatment: 'standard',
+          effectiveDurationMinutes: 30,
+          originalEstimatedMinutes: 30,
+        })
+        await ctx.db.insert('studySessionRetrievalObjectives', {
+          userId: OWNER.tokenIdentifier,
+          studySessionId: retSessionId,
+          blueprintRevisionId: ids.blueprintRevisionId,
+          objectiveId: ids.objectiveId,
+          order: 0,
+          priorDeliveryExposureId: retrievalSetup.priorExpId,
+        })
+        return await seedGenerationJob(ctx, { ...ids, objectiveId: retrievalSetup.objBId, sessionId: retSessionId }, `r2a3-ret-${stepCounter}`)
+      })
+      control.generateCompletionMock.mockClear()
+      simulateProviders(CONTRACT_V1, `r2a3-ret-gen-${stepCounter}`, false)
+      const res = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: retJobId, expectedRevision: 1,
+      })
+      expect(res, `${label}: ${(await t.run(ctx => ctx.db.get(retJobId)))?.terminalReason}`).toMatchObject({ status: 'ready' })
+      const payload = JSON.parse(control.generateCompletionMock.mock.calls[0]![0].messages[1]!.content) as {
+        brief: {
+          recentObservations: Array<{
+            targetRole: string
+            stage: string
+            gradingStatus: string
+            validityStatus: string
+            criterionOutcomes: Array<{ key: string, awarded: boolean }>
+          }>
+        }
+      }
+      return payload.brief.recentObservations.filter(o => o.targetRole === 'retrieval')
+    }
+
+    const retrievalMutations: Array<{ label: string, apply: () => Promise<void>, restore: () => Promise<void> }> = [
+      {
+        label: 'contradictory attempt.rubricVersion',
+        apply: () => t.run(ctx => ctx.db.patch(rows.attempt._id, { rubricVersion: 'learn-v2.assessment.v1' })),
+        restore: () => t.run(ctx => ctx.db.patch(rows.attempt._id, { rubricVersion: rows.attempt.rubricVersion })),
+      },
+      {
+        label: 'contradictory opportunity.assessmentContractVersion',
+        apply: () => t.run(ctx => ctx.db.patch(rows.opportunity._id, { assessmentContractVersion: 'learn-v2.assessment.v1' })),
+        restore: () => t.run(ctx => ctx.db.patch(rows.opportunity._id, { assessmentContractVersion: rows.opportunity.assessmentContractVersion })),
+      },
+    ]
+
+    for (const mut of retrievalMutations) {
+      await mut.apply()
+      const retrievalObs = await runCrossObjectiveRetrieval(mut.label)
+      expect(
+        retrievalObs.filter(o => o.stage === 'application'),
+        mut.label,
+      ).toEqual([])
+      expect(
+        retrievalObs.filter(o => o.stage === 'application' && o.gradingStatus === 'scored' && o.validityStatus === 'valid'),
+        mut.label,
+      ).toEqual([])
+      await mut.restore()
+    }
+
+    // Restoring original consistent provenance restores BOTH retrieval application observation (with stripped criterionOutcomes) and ready remediation!
+    const restoredRetrievalObs = await runCrossObjectiveRetrieval('restored-consistent')
+    const restoredAppObs = restoredRetrievalObs.filter(o => o.stage === 'application' && o.gradingStatus === 'scored' && o.validityStatus === 'valid')
+    expect(restoredAppObs).toHaveLength(1)
+    for (const obs of restoredRetrievalObs) {
+      expect(obs.criterionOutcomes).toEqual([])
+    }
+    const restoredRem = await runRemediationAttempt('restored-consistent')
+    expect(restoredRem.res, restoredRem.job?.terminalReason).toMatchObject({ status: 'ready' })
   })
 
   test('R1b #1 regression: preserves and enforces essential criteria on v2 cold measurement items scored with production R5 binding (90% missing essential fails)', async () => {

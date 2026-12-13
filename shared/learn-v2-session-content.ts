@@ -28,6 +28,7 @@ import {
   LEARN_V2_LEARNER_BRIEF_LIMITS,
   LEARN_V2_TEACHING_PURPOSES,
   sha256LearnDigest,
+  sha256LearnHex,
   type LearnV2TeachingPurpose,
 } from './learn-v2-learner-brief'
 import type { LearnWorkloadTreatment } from './learn-v2-scheduling'
@@ -430,6 +431,43 @@ export const LEARN_V2_SURFACE_ROLES = [
   'teach_back_guide',
 ] as const satisfies readonly LearnTeachingSurfaceRole[]
 
+export const LEARN_V2_TEACHING_ONLY_SURFACE_ROLES = [
+  'retrieval_prompt',
+  'retrieval_guide',
+  'prediction_prompt',
+  'prediction_guide',
+  'explanation_body',
+  'worked_example_body',
+  'practice_prompt',
+  'practice_guide',
+  'teach_back_prompt',
+  'teach_back_guide',
+] as const satisfies readonly LearnTeachingSurfaceRole[]
+
+export const LEARN_V2_SAFE_SURFACE_ID_RE = /^[a-z][a-z0-9_:-]{1,63}$/
+export const LEARN_V2_SAFE_CASE_ALIAS_RE = /^[a-z][a-z0-9_:-]{1,63}$/
+
+export function issueServerLearnV2SurfaceId(role: LearnTeachingSurfaceRole): string {
+  return `srv_surface_${role}`
+}
+
+export function issueServerLearnV2CaseAlias(
+  role: LearnTeachingSurfaceRole,
+  canonicalTextDigest: string,
+  practicePromptCanonicalTextDigest?: string | null,
+): string | null {
+  const descriptor = LEARN_V2_SURFACE_REGISTRY[role]
+  if (descriptor.caseRole === 'none') return null
+  if (role === 'worked_example_body') {
+    return `srv_case_w_${sha256LearnHex(`worked_example_body:${canonicalTextDigest}`).slice(0, 12)}`
+  }
+  if (role === 'practice_prompt' || role === 'practice_guide') {
+    const digest = practicePromptCanonicalTextDigest ?? canonicalTextDigest
+    return `srv_case_p_${sha256LearnHex(`faded_practice_p:${digest}`).slice(0, 12)}`
+  }
+  return `srv_case_a_${sha256LearnHex(`independent_application_prompt:${canonicalTextDigest}`).slice(0, 12)}`
+}
+
 export type LearnV2ProseRangeKind = 'assertion' | 'nonfactual_instruction' | 'hypothetical_given'
 
 export type LearnV2ProseRange = {
@@ -529,8 +567,22 @@ export type LearnV2TeachingCandidateValidationContext = {
   fetchedT1SourceIds?: readonly string[]
   allowTeachingOnlyLowerTiers?: boolean
   assessmentRubricSeparated?: boolean
+  forbidApplicationSurface?: boolean
+  requireServerIssuedIds?: boolean
+  requireDisjointApplicationClaims?: boolean
   failedCaseAlias?: string | null
   forbiddenLinkOrigins?: readonly string[]
+}
+
+export type LearnV2HeldOutApplicationCandidate = {
+  version: typeof LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+  proseCoverageVersion: typeof LEARN_V2_PROSE_COVERAGE_VERSION
+  richContentVersion: typeof LEARN_RICH_CONTENT_VERSION
+  generatorVersion: string
+  purpose: LearnV2TeachingPurpose
+  primaryObjectiveId: string
+  surface: LearnV2TeachingSurfaceV2
+  claims: LearnV2TeachingClaimV2[]
 }
 
 function isHighSurrogateCodeUnit(code: number): boolean {
@@ -721,7 +773,7 @@ const FORBIDDEN_SEPARATED_CANDIDATE_KEYS = new Set([
   'scoringBinding',
 ])
 
-function assertNoForbiddenSeparatedGradingKeys(value: unknown, depth = 0): void {
+export function assertNoForbiddenSeparatedGradingKeys(value: unknown, depth = 0): void {
   if (depth > 12 || value === null || typeof value !== 'object') return
   if (Array.isArray(value)) {
     for (const item of value) assertNoForbiddenSeparatedGradingKeys(item, depth + 1)
@@ -741,11 +793,47 @@ function assertNoForbiddenSeparatedGradingKeys(value: unknown, depth = 0): void 
   }
 }
 
+function tryComputePreManifestDigest(rawSurfaces: readonly RecordValue[]): string | null {
+  const entries: Parameters<typeof computeSurfaceManifestDigest>[0][number][] = []
+  for (const s of rawSurfaces) {
+    const role = s.role as LearnTeachingSurfaceRole
+    if (typeof s.role !== 'string' || !Object.hasOwn(LEARN_V2_SURFACE_REGISTRY, role)) return null
+    const descriptor = LEARN_V2_SURFACE_REGISTRY[role]
+    if (
+      typeof s.surfaceId !== 'string'
+      || typeof s.targetObjectiveId !== 'string'
+      || typeof s.canonicalTextDigest !== 'string'
+      || !Array.isArray(s.ranges)
+      || !Array.isArray(s.claimOrders)
+    ) {
+      return null
+    }
+    entries.push({
+      surfaceId: s.surfaceId,
+      role,
+      path: typeof s.path === 'string' ? s.path : descriptor.path,
+      targetObjectiveId: s.targetObjectiveId,
+      caseRole: (typeof s.caseRole === 'string' ? s.caseRole : descriptor.caseRole) as LearnV2CaseRole,
+      caseAlias: typeof s.caseAlias === 'string' ? s.caseAlias : null,
+      releaseBoundary: (typeof s.releaseBoundary === 'string' ? s.releaseBoundary : descriptor.releaseBoundary) as LearnV2SurfaceReleaseBoundary,
+      provenanceTier: (typeof s.provenanceTier === 'string' ? s.provenanceTier : 'T0_accepted_evidence') as LearnV2ProvenanceTier,
+      canonicalTextDigest: s.canonicalTextDigest,
+      ranges: s.ranges as LearnV2ProseRange[],
+      claimOrders: s.claimOrders as number[],
+      comparisonGuide: (s.comparisonGuide ?? null) as LearnV2ComparisonGuideMetadata | null,
+      fadedPractice: (s.fadedPractice ?? null) as LearnV2FadedPracticeMetadata | null,
+    })
+  }
+  return entries.length > 0 ? computeSurfaceManifestDigest(entries) : null
+}
+
 export function normalizeLearnV2SessionContentV2ProviderOutput(
   input: unknown,
   aliases: {
     sourceAliases?: ReadonlyMap<string, string>
     objectiveAliases?: ReadonlyMap<string, string>
+    failedCaseAlias?: string | null
+    forbidApplicationSurface?: boolean
   },
   assessmentRubric: LearnV2AssessmentContract | null,
 ): RecordValue {
@@ -798,29 +886,372 @@ export function normalizeLearnV2SessionContentV2ProviderOutput(
   }
 
   if (Array.isArray(normalized.surfaces)) {
-    normalized.surfaces = normalized.surfaces.map((raw) => {
+    const preNormalizedSurfaces: RecordValue[] = normalized.surfaces.map((raw) => {
       const surface = object(raw, 'Session content v2 surface')
       if (typeof surface.role === 'string' && (LEARN_V2_OBSOLETE_GENERATED_KINDS as readonly string[]).includes(surface.role)) {
         throw new LearnInputValidationError(`Obsolete generated kind '${surface.role}' is forbidden in session-content.v2`)
       }
+      if (
+        aliases.forbidApplicationSurface
+        && (surface.role === 'independent_application_prompt' || surface.caseRole === 'independent_application_b')
+      ) {
+        throw new LearnInputValidationError('protected_payload_blocked: Separated teaching generation must not emit independent_application_prompt')
+      }
       const resolvedTarget = typeof surface.targetObjectiveId === 'string'
         ? (objectiveAliases.get(surface.targetObjectiveId) ?? surface.targetObjectiveId)
         : surface.targetObjectiveId
-      const canonicalText = typeof surface.canonicalText === 'string'
+      let body = surface.body
+      let canonicalText = typeof surface.canonicalText === 'string'
         ? surface.canonicalText.replace(/\r\n?/g, '\n')
         : surface.canonicalText
+      if (typeof canonicalText !== 'string' && body && typeof body === 'object' && !Array.isArray(body)) {
+        const richRes = validateLearnRichContent(body, {
+          maxCodeUnits: LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits,
+        })
+        if (richRes.ok) {
+          body = richRes.value
+          const rawGuide = surface.comparisonGuide && typeof surface.comparisonGuide === 'object' && !Array.isArray(surface.comparisonGuide)
+            ? surface.comparisonGuide as LearnV2ComparisonGuideMetadata
+            : null
+          canonicalText = canonicalLearnV2SurfaceText(richRes.value, rawGuide)
+        }
+      }
+      const canonicalTextDigest = typeof canonicalText === 'string' && typeof surface.canonicalTextDigest !== 'string'
+        ? sha256LearnDigest(canonicalText)
+        : surface.canonicalTextDigest
       return {
         ...surface,
+        body,
         targetObjectiveId: resolvedTarget,
         canonicalText,
-        canonicalTextDigest: typeof canonicalText === 'string' && typeof surface.canonicalTextDigest !== 'string'
-          ? sha256LearnDigest(canonicalText)
-          : surface.canonicalTextDigest,
+        canonicalTextDigest,
       }
     })
+
+    // Enforce raw provider caseAlias invariants BEFORE overwriting with deterministic server-issued IDs
+    // so failed-case alias reuse or intra-session alias collisions still fail closed.
+    let rawWorkedAlias: string | null = null
+    let rawPracticePromptAlias: string | null = null
+    let rawPracticeGuideAlias: string | null = null
+    let rawAppAlias: string | null = null
+    let practicePromptDigest: string | null = null
+
+    for (const surface of preNormalizedSurfaces) {
+      const role = surface.role as LearnTeachingSurfaceRole
+      if (typeof surface.role !== 'string' || !Object.hasOwn(LEARN_V2_SURFACE_REGISTRY, role)) continue
+      const descriptor = LEARN_V2_SURFACE_REGISTRY[role]
+      if (role === 'practice_prompt' && typeof surface.canonicalTextDigest === 'string') {
+        practicePromptDigest = surface.canonicalTextDigest
+      }
+      if (descriptor.caseRole === 'none') {
+        if (surface.caseAlias !== null && surface.caseAlias !== undefined) {
+          throw new LearnInputValidationError(`Surface '${role}' must have null caseAlias`)
+        }
+      }
+      else if (typeof surface.caseAlias === 'string' && surface.caseAlias.trim().length > 0) {
+        const trimmedAlias = surface.caseAlias.trim()
+        if (aliases.failedCaseAlias && trimmedAlias === aliases.failedCaseAlias) {
+          throw new LearnInputValidationError('Remediation must not reuse the failed case alias in worked example, practice, or application')
+        }
+        if (role === 'worked_example_body') rawWorkedAlias = trimmedAlias
+        else if (role === 'practice_prompt') rawPracticePromptAlias = trimmedAlias
+        else if (role === 'practice_guide') rawPracticeGuideAlias = trimmedAlias
+        else if (role === 'independent_application_prompt') rawAppAlias = trimmedAlias
+      }
+    }
+    if (rawPracticePromptAlias !== null && rawPracticeGuideAlias !== null && rawPracticePromptAlias !== rawPracticeGuideAlias) {
+      throw new LearnInputValidationError('practice_prompt and practice_guide must share the same faded practice caseAlias')
+    }
+    const rawDistinctCaseAliases = [rawWorkedAlias, rawPracticePromptAlias, rawAppAlias].filter((value): value is string => value !== null)
+    if (new Set(rawDistinctCaseAliases).size !== rawDistinctCaseAliases.length) {
+      throw new LearnInputValidationError('Worked example, faded practice, and independent application must use distinct case aliases')
+    }
+
+    const rawManifestDigest = typeof normalized.surfaceManifestDigest === 'string'
+      ? tryComputePreManifestDigest(preNormalizedSurfaces)
+      : null
+    const rawManifestMatched = rawManifestDigest !== null && normalized.surfaceManifestDigest === rawManifestDigest
+
+    const serverIssuedSurfaces = preNormalizedSurfaces.map((surface) => {
+      const role = surface.role as LearnTeachingSurfaceRole
+      if (typeof surface.role !== 'string' || !Object.hasOwn(LEARN_V2_SURFACE_REGISTRY, role)) {
+        return surface
+      }
+      const descriptor = LEARN_V2_SURFACE_REGISTRY[role]
+      const nextSurfaceId = surface.surfaceId === undefined || (typeof surface.surfaceId === 'string' && surface.surfaceId.trim().length > 0)
+        ? issueServerLearnV2SurfaceId(role)
+        : surface.surfaceId
+      let nextCaseAlias = surface.caseAlias
+      if (descriptor.caseRole === 'none') {
+        nextCaseAlias = null
+      }
+      else if (
+        typeof surface.canonicalTextDigest === 'string'
+        && (surface.caseAlias === undefined || (typeof surface.caseAlias === 'string' && surface.caseAlias.trim().length > 0))
+      ) {
+        nextCaseAlias = issueServerLearnV2CaseAlias(role, surface.canonicalTextDigest, practicePromptDigest)
+      }
+      return {
+        ...surface,
+        surfaceId: nextSurfaceId,
+        caseAlias: nextCaseAlias,
+      }
+    })
+
+    normalized.surfaces = serverIssuedSurfaces
+    if (rawManifestMatched) {
+      const recomputed = tryComputePreManifestDigest(serverIssuedSurfaces)
+      if (recomputed) {
+        normalized.surfaceManifestDigest = recomputed
+      }
+    }
   }
 
   return normalized
+}
+
+export function normalizeAndValidateHeldOutApplicationOutput(
+  input: unknown,
+  context: {
+    primaryObjectiveId: string
+    sourceAliases?: ReadonlyMap<string, string>
+    objectiveAliases?: ReadonlyMap<string, string>
+    acceptedPrimarySourceSnapshotIds: readonly string[]
+    expectedPurpose: LearnV2TeachingPurpose
+    failedCaseAlias?: string | null
+    forbiddenLinkOrigins?: readonly string[]
+  },
+): LearnV2HeldOutApplicationCandidate {
+  const raw = object(input, 'Held-out application candidate')
+  if ('blocks' in raw || 'surfaces' in raw) {
+    throw new LearnInputValidationError('protected_payload_blocked: Held-out application call must emit only a single independent_application_prompt surface')
+  }
+  assertNoForbiddenSeparatedGradingKeys(raw, 0)
+  exact(raw, [
+    'version',
+    'proseCoverageVersion',
+    'richContentVersion',
+    'generatorVersion',
+    'purpose',
+    'primaryObjectiveId',
+    'surface',
+    'claims',
+  ], 'Held-out application candidate')
+
+  if (raw.version !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+    throw new LearnInputValidationError('Held-out application candidate has an unsupported version')
+  }
+  if (raw.proseCoverageVersion !== LEARN_V2_PROSE_COVERAGE_VERSION) {
+    throw new LearnInputValidationError('Held-out application candidate has an unsupported prose coverage version')
+  }
+  if (raw.richContentVersion !== LEARN_RICH_CONTENT_VERSION) {
+    throw new LearnInputValidationError('Held-out application candidate has an unsupported rich content version')
+  }
+  const generatorVersion = string(raw.generatorVersion, 'Held-out application generatorVersion', 200)
+  if (raw.purpose !== context.expectedPurpose) {
+    throw new LearnInputValidationError('Held-out application candidate purpose does not match session purpose')
+  }
+
+  const sourceAliases = context.sourceAliases ?? new Map<string, string>()
+  const objectiveAliases = context.objectiveAliases ?? new Map<string, string>()
+  const rawObjId = string(raw.primaryObjectiveId, 'Held-out application primaryObjectiveId', 200)
+  const primaryObjectiveId = objectiveAliases.get(rawObjId) ?? rawObjId
+  if (primaryObjectiveId !== context.primaryObjectiveId) {
+    throw new LearnInputValidationError('Held-out application primaryObjectiveId does not match session target')
+  }
+
+  const acceptedPrimary = new Set(context.acceptedPrimarySourceSnapshotIds)
+  if (acceptedPrimary.size === 0 || acceptedPrimary.size > LEARN_V2_CONTENT_V2_LIMITS.maxSourcesPerSession) {
+    throw new LearnInputValidationError('Held-out application requires bounded accepted primary sources')
+  }
+
+  if (!Array.isArray(raw.claims) || raw.claims.length < 1 || raw.claims.length > LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSurface) {
+    throw new LearnInputValidationError(`Held-out application requires 1 to ${LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSurface} T0 primary claims`)
+  }
+  const claims: LearnV2TeachingClaimV2[] = raw.claims.map((rawClaim, index) => {
+    const claim = object(rawClaim, `Held-out application claim ${index}`)
+    exact(claim, [
+      'order',
+      'claim',
+      'provenanceTier',
+      'evidenceGroup',
+      'targetObjectiveId',
+      'supportSourceSnapshotIds',
+      't1Attribution',
+    ], `Held-out application claim ${index}`)
+    const claimOrder = order(claim.order, `Held-out application claim ${index}`, LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSurface - 1)
+    if (claimOrder !== index) {
+      throw new LearnInputValidationError('Held-out application claims must be densely ordered from 0')
+    }
+    const claimText = string(typeof claim.claim === 'string' ? claim.claim.replace(/\r\n?/g, '\n') : claim.claim, `Held-out application claim ${index}`, 1_000)
+    if (claim.provenanceTier !== 'T0_accepted_evidence') {
+      throw new LearnInputValidationError(`tier_policy_failed: Held-out application claim ${index} must be T0_accepted_evidence`)
+    }
+    if (claim.evidenceGroup !== 'primary') {
+      throw new LearnInputValidationError(`Held-out application claim ${index} must use primary evidenceGroup`)
+    }
+    const rawClaimTarget = string(claim.targetObjectiveId, `Held-out application claim ${index} targetObjectiveId`, 200)
+    const targetObjectiveId = objectiveAliases.get(rawClaimTarget) ?? rawClaimTarget
+    if (targetObjectiveId !== primaryObjectiveId) {
+      throw new LearnInputValidationError(`Held-out application claim ${index} must target primaryObjectiveId`)
+    }
+    if (!Array.isArray(claim.supportSourceSnapshotIds) || claim.supportSourceSnapshotIds.length < 1 || claim.supportSourceSnapshotIds.length > LEARN_V2_CONTENT_V2_LIMITS.maxSupportsPerClaim) {
+      throw new LearnInputValidationError(`Held-out application claim ${index} requires 1 to ${LEARN_V2_CONTENT_V2_LIMITS.maxSupportsPerClaim} accepted primary supports`)
+    }
+    const supportIds = claim.supportSourceSnapshotIds.map((id, sIdx) => {
+      const rawId = string(id, `Held-out application claim ${index} support ${sIdx}`, 200)
+      return sourceAliases.get(rawId) ?? rawId
+    })
+    if (new Set(supportIds).size !== supportIds.length || supportIds.some(id => !acceptedPrimary.has(id))) {
+      throw new LearnInputValidationError(`Held-out application claim ${index} cites an unauthorized or duplicate primary source`)
+    }
+    if (claim.t1Attribution !== null) {
+      throw new LearnInputValidationError(`tier_policy_failed: Held-out application T0 claim ${index} must have null t1Attribution`)
+    }
+    return {
+      order: claimOrder,
+      claim: claimText,
+      provenanceTier: 'T0_accepted_evidence' as const,
+      evidenceGroup: 'primary' as const,
+      targetObjectiveId,
+      supportSourceSnapshotIds: supportIds,
+      t1Attribution: null,
+    }
+  })
+
+  const rawSurface = object(raw.surface, 'Held-out application surface')
+  if (rawSurface.role !== 'independent_application_prompt') {
+    throw new LearnInputValidationError('protected_payload_blocked: Held-out application call must emit only independent_application_prompt')
+  }
+  exact(rawSurface, [
+    'surfaceId',
+    'role',
+    'path',
+    'targetObjectiveId',
+    'evidenceGroup',
+    'caseRole',
+    'caseAlias',
+    'releaseBoundary',
+    'provenanceTier',
+    'provenanceLabel',
+    't1Attribution',
+    'body',
+    'canonicalText',
+    'canonicalTextDigest',
+    'ranges',
+    'claimOrders',
+    'comparisonGuide',
+    'fadedPractice',
+  ], 'Held-out application surface')
+
+  const descriptor = LEARN_V2_SURFACE_REGISTRY.independent_application_prompt
+  if (rawSurface.path !== descriptor.path) {
+    throw new LearnInputValidationError(`Held-out application surface path must be '${descriptor.path}'`)
+  }
+  if (rawSurface.releaseBoundary !== descriptor.releaseBoundary) {
+    throw new LearnInputValidationError(`Held-out application surface releaseBoundary must be '${descriptor.releaseBoundary}'`)
+  }
+  if (rawSurface.evidenceGroup !== descriptor.evidenceGroup) {
+    throw new LearnInputValidationError(`Held-out application surface evidenceGroup must be '${descriptor.evidenceGroup}'`)
+  }
+  const expectedCaseRoles: readonly LearnV2CaseRole[] = context.expectedPurpose === 'remediation'
+    ? ['independent_application_b', 'remediation_replacement']
+    : ['independent_application_b']
+  if (typeof rawSurface.caseRole !== 'string' || !expectedCaseRoles.includes(rawSurface.caseRole as LearnV2CaseRole)) {
+    throw new LearnInputValidationError(`Held-out application surface caseRole is invalid for purpose '${context.expectedPurpose}'`)
+  }
+  const rawCaseAlias = string(rawSurface.caseAlias, 'Held-out application surface caseAlias', 128)
+  if (context.failedCaseAlias && rawCaseAlias === context.failedCaseAlias) {
+    throw new LearnInputValidationError('Remediation must not reuse the failed case alias in worked example, practice, or application')
+  }
+  // Validate raw surfaceId presence before overwriting with deterministic server-issued ID.
+  string(rawSurface.surfaceId, 'Held-out application surfaceId', 128)
+
+  const rawSurfaceTarget = string(rawSurface.targetObjectiveId, 'Held-out application surface targetObjectiveId', 200)
+  const surfaceTargetObjectiveId = objectiveAliases.get(rawSurfaceTarget) ?? rawSurfaceTarget
+  if (surfaceTargetObjectiveId !== primaryObjectiveId) {
+    throw new LearnInputValidationError('Held-out application surface must target primaryObjectiveId')
+  }
+  if (rawSurface.provenanceTier !== 'T0_accepted_evidence' || rawSurface.provenanceLabel !== 'source_checked') {
+    throw new LearnInputValidationError('tier_policy_failed: Held-out application surface must be T0_accepted_evidence / source_checked')
+  }
+  if (rawSurface.t1Attribution !== null || rawSurface.comparisonGuide !== null || rawSurface.fadedPractice !== null) {
+    throw new LearnInputValidationError('Held-out application surface must have null t1Attribution, comparisonGuide, and fadedPractice')
+  }
+
+  const richResult = validateLearnRichContent(rawSurface.body, {
+    maxCodeUnits: LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits,
+    allowedClaimOrders: claims.map(c => c.order),
+    forbiddenOrigins: context.forbiddenLinkOrigins,
+    existingSessionDiagramCount: 0,
+  })
+  if (!richResult.ok) {
+    throw new LearnInputValidationError(`Held-out application surface rich content invalid (${richResult.code}): ${richResult.message}`)
+  }
+  const linkOpts: LearnLinkValidationOptions | undefined = context.forbiddenLinkOrigins
+    ? { forbiddenOrigins: context.forbiddenLinkOrigins }
+    : undefined
+  const expectedCanonical = canonicalLearnV2SurfaceText(richResult.value, null, linkOpts)
+  if (typeof rawSurface.canonicalText === 'string' && rawSurface.canonicalText.replace(/\r\n?/g, '\n') !== expectedCanonical) {
+    throw new LearnInputValidationError('Held-out application surface canonicalText must exactly equal deterministic surface canonical text')
+  }
+  const expectedDigest = sha256LearnDigest(expectedCanonical)
+  if (typeof rawSurface.canonicalTextDigest === 'string' && rawSurface.canonicalTextDigest !== expectedDigest) {
+    throw new LearnInputValidationError('Held-out application surface canonicalTextDigest does not match canonicalText')
+  }
+  const ranges = validateLearnV2Utf16RangePartition(expectedCanonical, rawSurface.ranges, {
+    maxClaimOrder: claims.length - 1,
+    label: 'Surface \'independent_application_prompt\'',
+  })
+  if (!Array.isArray(rawSurface.claimOrders) || rawSurface.claimOrders.length < 1 || rawSurface.claimOrders.length > LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSurface) {
+    throw new LearnInputValidationError('Held-out application surface requires 1 to 8 claim links')
+  }
+  const claimOrders = rawSurface.claimOrders.map((item, cIdx) => order(item, `Held-out application surface claim ${cIdx}`, claims.length - 1))
+  if (new Set(claimOrders).size !== claimOrders.length) {
+    throw new LearnInputValidationError('Held-out application surface claim links must be unique')
+  }
+  const rangeClaimSet = new Set(ranges.flatMap(r => r.claimOrders))
+  const segmentClaimSet = new Set(richResult.stats.claimOrdersUnion)
+  const surfaceClaimSet = new Set(claimOrders)
+  if (rangeClaimSet.size !== surfaceClaimSet.size || [...rangeClaimSet].some(id => !surfaceClaimSet.has(id))) {
+    throw new LearnInputValidationError('Held-out application surface range claim links must match surface claimOrders exactly')
+  }
+  if (segmentClaimSet.size !== surfaceClaimSet.size || [...segmentClaimSet].some(id => !surfaceClaimSet.has(id))) {
+    throw new LearnInputValidationError('Held-out application surface rich-body segment claim links must match surface claimOrders exactly')
+  }
+  if (surfaceClaimSet.size !== claims.length) {
+    throw new LearnInputValidationError('Every held-out application claim must be referenced by independent_application_prompt')
+  }
+
+  return {
+    version: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+    proseCoverageVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+    richContentVersion: LEARN_RICH_CONTENT_VERSION,
+    generatorVersion,
+    purpose: context.expectedPurpose,
+    primaryObjectiveId,
+    surface: {
+      surfaceId: issueServerLearnV2SurfaceId('independent_application_prompt'),
+      role: 'independent_application_prompt',
+      path: descriptor.path,
+      targetObjectiveId: surfaceTargetObjectiveId,
+      evidenceGroup: descriptor.evidenceGroup,
+      caseRole: rawSurface.caseRole as LearnV2CaseRole,
+      caseAlias: issueServerLearnV2CaseAlias('independent_application_prompt', expectedDigest),
+      releaseBoundary: descriptor.releaseBoundary,
+      provenanceTier: 'T0_accepted_evidence',
+      provenanceLabel: 'source_checked',
+      t1Attribution: null,
+      body: richResult.value,
+      canonicalText: expectedCanonical,
+      canonicalTextDigest: expectedDigest,
+      ranges,
+      claimOrders,
+      comparisonGuide: null,
+      fadedPractice: null,
+    },
+    claims,
+  }
 }
 
 export function validateLearnV2TeachingCandidateV2(
@@ -1096,6 +1527,9 @@ export function validateLearnV2TeachingCandidateV2(
     ], `Surface ${index}`)
 
     const surfaceId = string(surface.surfaceId, `Surface ${index} surfaceId`, 128)
+    if (!LEARN_V2_SAFE_SURFACE_ID_RE.test(surfaceId)) {
+      throw new LearnInputValidationError(`protected_payload_blocked: Surface ${index} surfaceId must be a safe server-issued identifier`)
+    }
     if (seenSurfaceIds.has(surfaceId)) {
       throw new LearnInputValidationError(`Duplicate surfaceId '${surfaceId}'`)
     }
@@ -1104,6 +1538,9 @@ export function validateLearnV2TeachingCandidateV2(
     const role = surface.role as LearnTeachingSurfaceRole
     if (typeof surface.role !== 'string' || !Object.hasOwn(LEARN_V2_SURFACE_REGISTRY, surface.role)) {
       throw new LearnInputValidationError(`Surface ${index} has unregistered role '${String(surface.role)}'`)
+    }
+    if (context.forbidApplicationSurface && (role === 'independent_application_prompt' || surface.caseRole === 'independent_application_b')) {
+      throw new LearnInputValidationError('protected_payload_blocked: Separated teaching generation must not emit independent_application_prompt')
     }
     if (seenRoles.has(role)) {
       throw new LearnInputValidationError(`Duplicate surface role '${role}'`)
@@ -1128,6 +1565,9 @@ export function validateLearnV2TeachingCandidateV2(
     }
     const caseRole = surface.caseRole as LearnV2CaseRole
     const caseAlias = surface.caseAlias === null ? null : string(surface.caseAlias, `Surface '${role}' caseAlias`, 128)
+    if (caseAlias !== null && !LEARN_V2_SAFE_CASE_ALIAS_RE.test(caseAlias)) {
+      throw new LearnInputValidationError(`protected_payload_blocked: Surface '${role}' caseAlias must be a safe server-issued identifier`)
+    }
     if (descriptor.caseRole !== 'none' && caseAlias === null) {
       throw new LearnInputValidationError(`Surface '${role}' requires a non-null caseAlias`)
     }
@@ -1374,7 +1814,7 @@ export function validateLearnV2TeachingCandidateV2(
       'worked_example_body',
       'practice_prompt',
       'practice_guide',
-      'independent_application_prompt',
+      ...(context.forbidApplicationSurface ? [] : ['independent_application_prompt' as const]),
       'teach_back_prompt',
       'teach_back_guide',
     ]
@@ -1396,9 +1836,39 @@ export function validateLearnV2TeachingCandidateV2(
 
   // Enforce distinct case aliases between worked example A, faded practice P, and independent application B
   const byRole = new Map(surfaces.map(surface => [surface.role, surface]))
+  const practicePromptSurface = byRole.get('practice_prompt')
+  const practiceGuideSurface = byRole.get('practice_guide')
+  if (context.requireServerIssuedIds) {
+    for (const surface of surfaces) {
+      const expectedSurfaceId = issueServerLearnV2SurfaceId(surface.role)
+      if (surface.surfaceId !== expectedSurfaceId) {
+        throw new LearnInputValidationError(`protected_payload_blocked: Surface '${surface.role}' surfaceId must match server-issued identifier`)
+      }
+      const expectedCaseAlias = issueServerLearnV2CaseAlias(
+        surface.role,
+        surface.canonicalTextDigest,
+        practicePromptSurface?.canonicalTextDigest ?? null,
+      )
+      if (surface.caseAlias !== expectedCaseAlias) {
+        throw new LearnInputValidationError(`protected_payload_blocked: Surface '${surface.role}' caseAlias must match server-issued identifier`)
+      }
+    }
+  }
+  if (context.requireDisjointApplicationClaims) {
+    const appSurface = byRole.get('independent_application_prompt')
+    if (appSurface) {
+      const appClaimSet = new Set(appSurface.claimOrders)
+      for (const surface of surfaces) {
+        if (surface.role === 'independent_application_prompt') continue
+        if (surface.claimOrders.some(claimOrder => appClaimSet.has(claimOrder))) {
+          throw new LearnInputValidationError('protected_payload_blocked: Held-out independent application claims must stay disjoint from pre-assessment teaching surfaces')
+        }
+      }
+    }
+  }
   const workedAlias = byRole.get('worked_example_body')?.caseAlias ?? null
-  const practicePromptAlias = byRole.get('practice_prompt')?.caseAlias ?? null
-  const practiceGuideAlias = byRole.get('practice_guide')?.caseAlias ?? null
+  const practicePromptAlias = practicePromptSurface?.caseAlias ?? null
+  const practiceGuideAlias = practiceGuideSurface?.caseAlias ?? null
   const appAlias = byRole.get('independent_application_prompt')?.caseAlias ?? null
 
   if (practicePromptAlias !== null && practiceGuideAlias !== null && practicePromptAlias !== practiceGuideAlias) {
@@ -1410,8 +1880,6 @@ export function validateLearnV2TeachingCandidateV2(
   }
 
   // Validate practice_prompt and practice_guide share identical fadedPractice metadata
-  const practicePromptSurface = byRole.get('practice_prompt')
-  const practiceGuideSurface = byRole.get('practice_guide')
   if (practicePromptSurface?.fadedPractice && practiceGuideSurface?.fadedPractice) {
     const a = practicePromptSurface.fadedPractice
     const b = practiceGuideSurface.fadedPractice
