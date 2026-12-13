@@ -15,9 +15,13 @@ type Identity = Doc<'learnSourceIdentities'>
 
 const DEFAULT_RIGHTS_POLICY_VERSION = 'learn-v2.rights.v2'
 const MAX_STORED_GRANTS = 12
-const IDENTITY_SNAPSHOT_SAMPLE_LIMIT = 4
+const AMBIGUOUS_EVIDENCE_SCAN_LIMIT = 128
+const IDENTITY_SNAPSHOT_SCAN_LIMIT = 64
 export const PHASE_G_INLINE_BACKFILL_LIMIT = 16
 export const PHASE_G_BACKFILL_BATCH_SIZE = 32
+export const PHASE_G_RIGHTS_SWEEP_FORMAT_VERSION = 2 as const
+export const PHASE_G_PERMIT_BRIDGE_USER_ID = '__learn_phase_g_permit_bridge__'
+export const PHASE_G_PERMIT_BRIDGE_KEY_HASH = 'phase-g:publisher-permit-bridge'
 
 export function isPhaseGMetaKey(canonicalUrl: string): boolean {
   return canonicalUrl.startsWith('meta:')
@@ -77,15 +81,18 @@ export type LiveRightsGrant = StoredRightsGrant & {
 export type RightsSweep = {
   id: Id<'phaseGSharedPublicSources'>
   revision: number
+  pathKey?: string
   contentKey?: string
   rightsMetadataHash?: string
   denied?: true
 }
 
 export type RightsSweepContinuation = {
-  stage: 'unkeyed_snapshots' | 'unkeyed_identities' | 'shared_hops' | 'shared_hops_v2' | 'shared_redirect_hops' | 'folderless_hops' | 'snapshot_hops'
+  sweepFormatVersion?: typeof PHASE_G_RIGHTS_SWEEP_FORMAT_VERSION
+  stage: 'unkeyed_snapshots' | 'unkeyed_identities' | 'shared_hops' | 'shared_hops_v2' | 'shared_redirect_hops' | 'folderless_hops' | 'snapshot_rights_keys' | 'snapshot_hops'
   cursor: string | null
   originIndex?: number
+  keyIndex?: number
   snapshotMinRevision?: number
   snapshotMinCreationTime?: number
   snapshotIdentityDigest?: string
@@ -135,6 +142,140 @@ function sharedRow(ctx: ReadCtx, key: string) {
   return ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', key)).unique()
 }
 
+const SNAPSHOT_RIGHTS_SENTINEL_KEYS = new Set(['local', 'purged', 'denied'])
+
+export function extractSnapshotRightsKeys(
+  publicAccess: Snapshot['publicAccess'] | undefined,
+  primaryRightsKey?: string,
+  extraKeys?: readonly (string | null | undefined)[],
+): string[] {
+  const keys = new Set<string>()
+  const add = (key: string | null | undefined) => {
+    if (!key || SNAPSHOT_RIGHTS_SENTINEL_KEYS.has(key)) return
+    keys.add(key)
+  }
+  if (publicAccess) {
+    add(publicAccess.submitted.key)
+    add(publicAccess.fetched.key)
+    for (const hop of publicAccess.hops ?? []) add(hop.key)
+  }
+  add(primaryRightsKey)
+  for (const key of extraKeys ?? []) add(key)
+  return [...keys]
+}
+
+export function hasSnapshotRightsKeys(
+  snapshot: Pick<Snapshot, 'publicAccess' | 'publicRightsKey'>,
+): boolean {
+  return extractSnapshotRightsKeys(snapshot.publicAccess, snapshot.publicRightsKey).length > 0
+}
+
+export async function syncSnapshotRightsKeys(
+  ctx: MutationCtx,
+  args: {
+    userId: string
+    sourceSnapshotId: Id<'learnSourceSnapshots'>
+    publicAccess?: Snapshot['publicAccess']
+    primaryRightsKey?: string
+    extraKeys?: readonly (string | null | undefined)[]
+    rightsStatus: 'permitted' | 'prohibited' | 'unknown'
+    now: number
+    alreadyMarkedIndexed?: boolean
+  },
+) {
+  const desired = new Set(extractSnapshotRightsKeys(args.publicAccess, args.primaryRightsKey, args.extraKeys))
+  const existing = await ctx.db.query('phaseGSnapshotRightsKeys')
+    .withIndex('by_sourceSnapshotId', q => q.eq('sourceSnapshotId', args.sourceSnapshotId))
+    .take(32)
+  const kept = new Set<string>()
+  for (const row of existing) {
+    if (!desired.has(row.rightsKey) || kept.has(row.rightsKey)) {
+      await ctx.db.delete(row._id)
+      continue
+    }
+    kept.add(row.rightsKey)
+    if (row.rightsStatus !== args.rightsStatus || row.userId !== args.userId) {
+      await ctx.db.patch(row._id, {
+        rightsStatus: args.rightsStatus,
+        userId: args.userId,
+      })
+    }
+  }
+  for (const rightsKey of desired) {
+    if (kept.has(rightsKey)) continue
+    await ctx.db.insert('phaseGSnapshotRightsKeys', {
+      userId: args.userId,
+      sourceSnapshotId: args.sourceSnapshotId,
+      rightsKey,
+      rightsStatus: args.rightsStatus,
+      createdAt: args.now,
+    })
+  }
+  if (!args.alreadyMarkedIndexed) {
+    const snapshot = await ctx.db.get(args.sourceSnapshotId)
+    if (snapshot && snapshot.rightsKeysIndexed !== true) {
+      await ctx.db.patch(snapshot._id, { rightsKeysIndexed: true as const })
+    }
+  }
+}
+
+export async function deleteSnapshotRightsKeys(
+  ctx: MutationCtx,
+  sourceSnapshotId: Id<'learnSourceSnapshots'>,
+) {
+  while (true) {
+    const batch = await ctx.db.query('phaseGSnapshotRightsKeys')
+      .withIndex('by_sourceSnapshotId', q => q.eq('sourceSnapshotId', sourceSnapshotId))
+      .take(32)
+    if (batch.length === 0) break
+    for (const row of batch) await ctx.db.delete(row._id)
+    if (batch.length < 32) break
+  }
+}
+
+export async function backfillSharedPublicSourceRow(
+  ctx: MutationCtx,
+  row: Shared,
+): Promise<'backfilled_cache' | 'marked_authority' | 'marked_meta' | 'skipped'> {
+  if (row.normalizedPathKey !== undefined) return 'skipped'
+  if (isPhaseGMetaKey(row.canonicalUrl)) {
+    await ctx.db.patch(row._id, { normalizedPathKey: 'meta' })
+    return 'marked_meta'
+  }
+  if (row.canonicalUrl.startsWith('sha256:') || row.canonicalUrl.startsWith('repr:')) {
+    await ctx.db.patch(row._id, { normalizedPathKey: 'authority' })
+    return 'marked_authority'
+  }
+  const pathKey = await sourceRightsKey(row.canonicalUrl)
+  await ctx.db.patch(row._id, { normalizedPathKey: pathKey ?? 'invalid' })
+  return 'backfilled_cache'
+}
+
+// Enabled-mode handoff: stamps any active ordinary fetch leases acquired BEFORE
+// Phase G enablement with the negative rollback-provenance sentinel so if Phase
+// G enables and rolls back before those leases commit, commitFetchResult still
+// pins every visited hop into publicAccess and phaseGSnapshotRightsKeys.
+export async function stampActivePreEnablementFetchLeases(
+  ctx: MutationCtx,
+  now = Date.now(),
+): Promise<number> {
+  if (!HAS_PHASE_G_CAPABILITIES) return 0
+  const cutoff = Math.min(now, Date.now())
+  const activeLeases = await ctx.db.query('learnSourceFetchLeases')
+    .withIndex('by_expiresAt', q => q.gt('expiresAt', cutoff))
+    .take(32)
+  const unversioned = activeLeases.filter(
+    lease => lease.observationVersion === undefined && lease.permitBridge !== true,
+  )
+  if (!unversioned.length) return 0
+  const obs = await latestObservation(ctx)
+  const sentinel = -(obs + 1)
+  for (const lease of unversioned) {
+    await ctx.db.patch(lease._id, { observationVersion: sentinel })
+  }
+  return unversioned.length
+}
+
 // Pre-activation migration helper: stamps normalized canonical provenance onto a
 // single unkeyed permitted snapshot (and tracks its live excerpts) so Phase G
 // rollback suppresses every pre-existing web snapshot immediately pre-drain with
@@ -142,34 +283,109 @@ function sharedRow(ctx: ReadCtx, key: string) {
 export async function backfillSnapshotProvenanceRow(
   ctx: MutationCtx,
   snapshot: Snapshot,
+  loadedIdentity?: Identity | null,
 ): Promise<'backfilled_web' | 'marked_non_web' | 'marked_purged' | 'skipped'> {
-  if (snapshot.publicRightsKey !== undefined || snapshot.publicAccess !== undefined) {
+  if (snapshot.rightsKeysIndexed === true && (snapshot.publicRightsKey !== undefined || snapshot.publicAccess !== undefined)) {
     return 'skipped'
   }
   const eff = snapshot.effectiveStatus ?? snapshot.status
   if (snapshot.evidencePurgedAt !== undefined
     || snapshot.status === 'rejected' || snapshot.status === 'unavailable'
     || eff === 'rejected' || eff === 'unavailable') {
+    if (hasSnapshotRightsKeys(snapshot)) {
+      await deleteSnapshotRightsKeys(ctx, snapshot._id)
+    }
     await ctx.db.patch(snapshot._id, {
       publicRightsKey: 'purged',
+      rightsKeysIndexed: true as const,
       ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
     })
     return 'marked_purged'
   }
+  if (snapshot.publicAccess !== undefined || snapshot.publicRightsKey !== undefined) {
+    if (!hasSnapshotRightsKeys(snapshot)) {
+      await ctx.db.patch(snapshot._id, { rightsKeysIndexed: true as const })
+      return snapshot.publicRightsKey === 'purged' ? 'marked_purged' : 'marked_non_web'
+    }
+    const identity = loadedIdentity !== undefined ? loadedIdentity : await ctx.db.get(snapshot.sourceIdentityId)
+    const submittedUrl = identity ? (identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator) : undefined
+    const fetchedUrl = snapshot.privateLocator ?? snapshot.publicLocator ?? submittedUrl
+    const [submittedPathKey, fetchedPathKey, submittedReprKey, fetchedReprKey] = await Promise.all([
+      sourceRightsKey(submittedUrl),
+      sourceRightsKey(fetchedUrl),
+      sourceRepresentationRightsKey(submittedUrl),
+      sourceRepresentationRightsKey(fetchedUrl),
+    ])
+    let upgradedPublicAccess = snapshot.publicAccess
+    let publicAccessChanged = false
+    if (upgradedPublicAccess) {
+      const hopsMap = new Map<string, StoredRightsGrant>()
+      for (const hop of upgradedPublicAccess.hops ?? [upgradedPublicAccess.submitted, upgradedPublicAccess.fetched]) {
+        hopsMap.set(hop.key, hop)
+      }
+      if (!hopsMap.has(upgradedPublicAccess.submitted.key)) {
+        hopsMap.set(upgradedPublicAccess.submitted.key, upgradedPublicAccess.submitted)
+        publicAccessChanged = true
+      }
+      if (!hopsMap.has(upgradedPublicAccess.fetched.key)) {
+        hopsMap.set(upgradedPublicAccess.fetched.key, upgradedPublicAccess.fetched)
+        publicAccessChanged = true
+      }
+      if (fetchedReprKey && !hopsMap.has(fetchedReprKey)) {
+        hopsMap.set(fetchedReprKey, { key: fetchedReprKey, revision: upgradedPublicAccess.fetched.revision })
+        publicAccessChanged = true
+      }
+      if (submittedReprKey && !hopsMap.has(submittedReprKey)) {
+        hopsMap.set(submittedReprKey, { key: submittedReprKey, revision: upgradedPublicAccess.submitted.revision })
+        publicAccessChanged = true
+      }
+      if (publicAccessChanged) {
+        upgradedPublicAccess = {
+          ...upgradedPublicAccess,
+          hops: [...hopsMap.values()],
+        }
+      }
+    }
+    await ctx.db.patch(snapshot._id, {
+      ...(publicAccessChanged && upgradedPublicAccess ? { publicAccess: upgradedPublicAccess } : {}),
+      rightsKeysIndexed: true as const,
+    })
+    await syncSnapshotRightsKeys(ctx, {
+      userId: snapshot.userId,
+      sourceSnapshotId: snapshot._id,
+      publicAccess: upgradedPublicAccess,
+      primaryRightsKey: snapshot.publicRightsKey,
+      extraKeys: [submittedPathKey, fetchedPathKey, submittedReprKey, fetchedReprKey],
+      rightsStatus: snapshot.rightsStatus ?? 'permitted',
+      now: snapshot.updatedAt ?? snapshot.createdAt,
+      alreadyMarkedIndexed: true,
+    })
+    const excerpts = await ctx.db.query('learnSourceExcerpts')
+      .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
+        q.eq('userId', snapshot.userId).eq('sourceSnapshotId', snapshot._id).eq('evidencePurgedAt', undefined))
+      .take(4)
+    for (const excerpt of excerpts) {
+      if (excerpt.rightsStatus === 'permitted' && excerpt.publicRightsTracked !== true) {
+        await ctx.db.patch(excerpt._id, { publicRightsTracked: true as const })
+      }
+    }
+    return 'backfilled_web'
+  }
   if (snapshot.status === 'candidate' && !snapshot.contentHash) {
-    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local' })
+    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local', rightsKeysIndexed: true as const })
     return 'marked_non_web'
   }
-  const identity = await ctx.db.get(snapshot.sourceIdentityId)
+  const identity = loadedIdentity !== undefined ? loadedIdentity : await ctx.db.get(snapshot.sourceIdentityId)
   if (!identity || identity.tombstonedAt !== undefined) {
     await ctx.db.patch(snapshot._id, {
       publicRightsKey: 'purged',
+      rightsKeysIndexed: true as const,
       ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
     })
     return 'marked_purged'
   }
   if (identity.origin === 'folder_document' || !hasSnapshotPublicWebEvidence(snapshot, identity)) {
-    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local' })
+    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local', rightsKeysIndexed: true as const })
     return 'marked_non_web'
   }
   const submittedUrl = identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator
@@ -181,7 +397,7 @@ export async function backfillSnapshotProvenanceRow(
     sourceRepresentationRightsKey(fetchedUrl),
   ])
   if (!fetchedPathKey || !fetchedReprKey) {
-    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local' })
+    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local', rightsKeysIndexed: true as const })
     return 'marked_non_web'
   }
   const submittedGrant: StoredRightsGrant = {
@@ -201,20 +417,33 @@ export async function backfillSnapshotProvenanceRow(
   if (submittedReprKey && !hopsMap.has(submittedReprKey)) {
     hopsMap.set(submittedReprKey, { key: submittedReprKey, revision: 0 })
   }
-  const isRedirected = Boolean(
+  const needsHopIndex = Boolean(
     (submittedPathKey && submittedPathKey !== fetchedPathKey)
-    || (submittedReprKey && submittedReprKey !== fetchedReprKey),
+    || (submittedReprKey && submittedReprKey !== fetchedReprKey)
+    || hasRepresentationQuery(submittedUrl)
+    || hasRepresentationQuery(fetchedUrl),
   )
+  const publicAccess = {
+    submitted: submittedGrant,
+    fetched: fetchedGrant,
+    hops: [...hopsMap.values()],
+    backfilled: true as const,
+  }
   await ctx.db.patch(snapshot._id, {
-    publicAccess: {
-      submitted: submittedGrant,
-      fetched: fetchedGrant,
-      hops: [...hopsMap.values()],
-      backfilled: true as const,
-    },
+    publicAccess,
     publicRightsKey: fetchedReprKey,
     publicRightsRevision: 0,
-    ...(isRedirected ? { hasRedirectHops: true as const } : {}),
+    rightsKeysIndexed: true as const,
+    ...(needsHopIndex ? { hasRedirectHops: true as const } : {}),
+  })
+  await syncSnapshotRightsKeys(ctx, {
+    userId: snapshot.userId,
+    sourceSnapshotId: snapshot._id,
+    publicAccess,
+    primaryRightsKey: fetchedReprKey,
+    rightsStatus: 'permitted',
+    now: snapshot.updatedAt ?? snapshot.createdAt,
+    alreadyMarkedIndexed: true,
   })
   const excerpts = await ctx.db.query('learnSourceExcerpts')
     .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
@@ -229,33 +458,55 @@ export async function backfillSnapshotProvenanceRow(
 }
 
 // Read-only bounded probe used by enabled-mode Phase G query gates to fail closed
-// whenever more than PHASE_G_INLINE_BACKFILL_LIMIT unkeyed permitted snapshots remain.
+// whenever more than PHASE_G_INLINE_BACKFILL_LIMIT unindexed permitted snapshots
+// or unnormalized permitted shared-cache rows remain.
 export async function hasPendingPhaseGProvenanceBackfillOverflow(ctx: ReadCtx): Promise<boolean> {
-  const probe = await ctx.db.query('learnSourceSnapshots')
-    .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
-      q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted'))
-    .take(PHASE_G_INLINE_BACKFILL_LIMIT + 1)
-  return probe.length > PHASE_G_INLINE_BACKFILL_LIMIT
+  const [snapProbe, sharedProbe] = await Promise.all([
+    ctx.db.query('learnSourceSnapshots')
+      .withIndex('by_rightsKeysIndexed_and_rightsStatus', q =>
+        q.eq('rightsKeysIndexed', undefined).eq('rightsStatus', 'permitted'))
+      .take(PHASE_G_INLINE_BACKFILL_LIMIT + 1),
+    ctx.db.query('phaseGSharedPublicSources')
+      .withIndex('by_normalizedPathKey_and_rightsStatus', q =>
+        q.eq('normalizedPathKey', undefined).eq('rightsStatus', 'permitted'))
+      .take(PHASE_G_INLINE_BACKFILL_LIMIT + 1),
+  ])
+  return snapProbe.length + sharedProbe.length > PHASE_G_INLINE_BACKFILL_LIMIT
 }
 
-// Enabled-mode Phase G admission gate: transparently backfills 1..16 unkeyed
-// permitted snapshots in-transaction and fails closed when >16 remain so no live
-// Phase G discovery or fetch lease can run while legacy web snapshots are unkeyed.
+// Enabled-mode Phase G admission gate: transparently backfills 1..16 unindexed
+// permitted snapshots (both legacy unkeyed and prior-format already-keyed rows
+// missing phaseGSnapshotRightsKeys) and unnormalized shared-cache rows
+// in-transaction, stamps any active pre-enablement ordinary fetch leases, and
+// fails closed when >16 legacy rows remain so no live Phase G discovery or fetch
+// lease can run while legacy web snapshots or encoded cache rows are unindexed.
 export async function ensurePhaseGProvenanceBackfilled(
   ctx: MutationCtx,
 ): Promise<{ ok: true, backfilled: number } | { ok: false, reason: 'provenance_backfill_required' }> {
-  const probe = await ctx.db.query('learnSourceSnapshots')
-    .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
-      q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted'))
-    .take(PHASE_G_INLINE_BACKFILL_LIMIT + 1)
-  if (probe.length === 0) return { ok: true, backfilled: 0 }
-  if (probe.length > PHASE_G_INLINE_BACKFILL_LIMIT) {
+  const [snapProbe, sharedProbe] = await Promise.all([
+    ctx.db.query('learnSourceSnapshots')
+      .withIndex('by_rightsKeysIndexed_and_rightsStatus', q =>
+        q.eq('rightsKeysIndexed', undefined).eq('rightsStatus', 'permitted'))
+      .take(PHASE_G_INLINE_BACKFILL_LIMIT + 1),
+    ctx.db.query('phaseGSharedPublicSources')
+      .withIndex('by_normalizedPathKey_and_rightsStatus', q =>
+        q.eq('normalizedPathKey', undefined).eq('rightsStatus', 'permitted'))
+      .take(PHASE_G_INLINE_BACKFILL_LIMIT + 1),
+  ])
+  if (snapProbe.length + sharedProbe.length > PHASE_G_INLINE_BACKFILL_LIMIT) {
     return { ok: false, reason: 'provenance_backfill_required' }
   }
   let backfilled = 0
-  for (const snapshot of probe) {
+  for (const snapshot of snapProbe) {
     const outcome = await backfillSnapshotProvenanceRow(ctx, snapshot)
     if (outcome === 'backfilled_web') backfilled++
+  }
+  for (const shared of sharedProbe) {
+    const outcome = await backfillSharedPublicSourceRow(ctx, shared)
+    if (outcome === 'backfilled_cache') backfilled++
+  }
+  if (HAS_PHASE_G_CAPABILITIES) {
+    await stampActivePreEnablementFetchLeases(ctx)
   }
   return { ok: true, backfilled }
 }
@@ -265,26 +516,51 @@ export async function runPhaseGProvenanceBackfillBatch(
   batchSize = PHASE_G_BACKFILL_BATCH_SIZE,
 ) {
   const clamped = Math.max(1, Math.min(64, Math.floor(batchSize)))
-  const probe = await ctx.db.query('learnSourceSnapshots')
-    .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
-      q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted'))
+  const snapProbe = await ctx.db.query('learnSourceSnapshots')
+    .withIndex('by_rightsKeysIndexed_and_rightsStatus', q =>
+      q.eq('rightsKeysIndexed', undefined).eq('rightsStatus', 'permitted'))
     .take(clamped + 1)
-  const page = probe.slice(0, clamped)
+  const snapPage = snapProbe.slice(0, clamped)
   let backfilledWeb = 0
   let markedNonWeb = 0
   let markedPurged = 0
-  for (const snapshot of page) {
+  for (const snapshot of snapPage) {
     const outcome = await backfillSnapshotProvenanceRow(ctx, snapshot)
     if (outcome === 'backfilled_web') backfilledWeb++
     else if (outcome === 'marked_non_web') markedNonWeb++
     else if (outcome === 'marked_purged') markedPurged++
   }
+  const sharedBudget = clamped - snapPage.length
+  let sharedProcessed = 0
+  let moreShared: boolean
+  if (sharedBudget > 0) {
+    const sharedProbe = await ctx.db.query('phaseGSharedPublicSources')
+      .withIndex('by_normalizedPathKey_and_rightsStatus', q =>
+        q.eq('normalizedPathKey', undefined).eq('rightsStatus', 'permitted'))
+      .take(sharedBudget + 1)
+    const sharedPage = sharedProbe.slice(0, sharedBudget)
+    for (const shared of sharedPage) {
+      const outcome = await backfillSharedPublicSourceRow(ctx, shared)
+      if (outcome === 'backfilled_cache') backfilledWeb++
+    }
+    sharedProcessed = sharedPage.length
+    moreShared = sharedProbe.length > sharedBudget
+  }
+  else {
+    moreShared = (await ctx.db.query('phaseGSharedPublicSources')
+      .withIndex('by_normalizedPathKey_and_rightsStatus', q =>
+        q.eq('normalizedPathKey', undefined).eq('rightsStatus', 'permitted'))
+      .first()) !== null
+  }
+  if (HAS_PHASE_G_CAPABILITIES) {
+    await stampActivePreEnablementFetchLeases(ctx)
+  }
   return {
-    processed: page.length,
+    processed: snapPage.length + sharedProcessed,
     backfilledWeb,
     markedNonWeb,
     markedPurged,
-    hasMore: probe.length > clamped,
+    hasMore: snapProbe.length > clamped || moreShared,
   }
 }
 
@@ -410,6 +686,7 @@ async function writePathBarrierAuthority(
   const row = {
     storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
     canonicalUrl: entry.key,
+    normalizedPathKey: 'authority',
     publicLocator: '',
     title: '',
     attribution: '',
@@ -437,11 +714,11 @@ async function writePathBarrierAuthority(
 async function snapshotNeedsAmbiguousOrMismatchSweep(
   snapshot: Snapshot,
   reprUrl: string,
-  pathUrl: string,
   pathKey: string,
   reprKey: string,
   contentKey: string,
   rightsMetadataHash: string,
+  identity?: Identity | null,
 ): Promise<boolean> {
   if (snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) return false
   const eff = snapshot.effectiveStatus ?? snapshot.status
@@ -451,16 +728,19 @@ async function snapshotNeedsAmbiguousOrMismatchSweep(
   }
   const isKeyedToTarget = snapshot.publicRightsKey === reprKey
     || snapshot.publicRightsKey === pathKey
-    || Boolean(snapshot.publicAccess?.hops?.some(h => h.key === reprKey || h.key === pathKey))
+    || Boolean(snapshot.publicAccess?.hops?.some(h => h.key === reprKey || (!h.pathOnly && h.key === pathKey)))
+    || Boolean(snapshot.publicAccess && !snapshot.publicAccess.hops && (
+      (!snapshot.publicAccess.submitted.pathOnly && snapshot.publicAccess.submitted.key === pathKey)
+      || (!snapshot.publicAccess.fetched.pathOnly && snapshot.publicAccess.fetched.key === pathKey)
+    ))
+  const identityUrl = identity ? (identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator) : undefined
   const locatorMatches = Boolean(
-    snapshot.privateLocator
-    && (deriveCanonicalRepresentationUrl(snapshot.privateLocator) === reprUrl
-      || (!hasRepresentationQuery(reprUrl) && deriveCanonicalRightsUrl(snapshot.privateLocator) === pathUrl)),
+    (snapshot.privateLocator && deriveCanonicalRepresentationUrl(snapshot.privateLocator) === reprUrl)
+    || (identityUrl && deriveCanonicalRepresentationUrl(identityUrl) === reprUrl),
   )
-  const isUnkeyed = snapshot.publicRightsKey === undefined
-  if (!isKeyedToTarget && !locatorMatches && !isUnkeyed) return false
-  if (isUnkeyed) return true
-  if (snapshot.publicAccess?.rightsMetadataHash === undefined || snapshot.publicAccess?.backfilled === true) {
+  if (!isKeyedToTarget && !locatorMatches) return false
+  if (snapshot.publicRightsKey === undefined) return true
+  if (snapshot.publicAccess?.rightsMetadataHash === undefined) {
     return true
   }
   if (snapshot.publicAccess.rightsMetadataHash !== rightsMetadataHash) return true
@@ -477,36 +757,68 @@ async function hasAmbiguousLegacyEvidenceToSweep(
   contentKey: string,
   rightsMetadataHash: string,
 ): Promise<boolean> {
-  const [unkeyedFolderless, keyedFolderless, keyedReprSnaps, keyedPathSnaps] = await Promise.all([
+  const queryBearing = hasRepresentationQuery(reprUrl)
+  const [
+    unkeyedFolderless,
+    keyedFolderless,
+    keyedReprSnaps,
+    keyedPathSnaps,
+    unkeyedSnaps,
+    snapshotRightsKeyRows,
+    normalizedSharedRows,
+    unnormalizedSharedRows,
+  ] = await Promise.all([
     ctx.db.query('phaseGFolderlessSources')
       .withIndex('by_rightsKey_and_rightsStatus_and_rightsRevision', q =>
         q.eq('rightsKey', undefined).eq('rightsStatus', 'permitted'))
-      .take(4),
+      .take(IDENTITY_SNAPSHOT_SCAN_LIMIT),
     ctx.db.query('phaseGFolderlessSources')
       .withIndex('by_rightsKey_and_rightsStatus_and_rightsRevision', q =>
         q.eq('rightsKey', pathKey).eq('rightsStatus', 'permitted'))
-      .take(8),
+      .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
     ctx.db.query('learnSourceSnapshots')
       .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
         q.eq('publicRightsKey', reprKey).eq('rightsStatus', 'permitted'))
-      .take(16),
+      .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
     pathKey !== reprKey
       ? ctx.db.query('learnSourceSnapshots')
           .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
             q.eq('publicRightsKey', pathKey).eq('rightsStatus', 'permitted'))
-          .take(16)
+          .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT)
       : Promise.resolve([]),
+    ctx.db.query('learnSourceSnapshots')
+      .withIndex('by_rightsKeysIndexed_and_rightsStatus', q =>
+        q.eq('rightsKeysIndexed', undefined).eq('rightsStatus', 'permitted'))
+      .order('desc')
+      .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
+    ctx.db.query('phaseGSnapshotRightsKeys')
+      .withIndex('by_rightsKey_and_rightsStatus', q =>
+        q.eq('rightsKey', reprKey).eq('rightsStatus', 'permitted'))
+      .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
+    ctx.db.query('phaseGSharedPublicSources')
+      .withIndex('by_normalizedPathKey_and_rightsStatus', q =>
+        q.eq('normalizedPathKey', pathKey).eq('rightsStatus', 'permitted'))
+      .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
+    ctx.db.query('phaseGSharedPublicSources')
+      .withIndex('by_normalizedPathKey_and_rightsStatus', q =>
+        q.eq('normalizedPathKey', undefined).eq('rightsStatus', 'permitted'))
+      .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
   ])
 
-  if (unkeyedFolderless.length === 4) return true
   for (const row of unkeyedFolderless) {
     const url = row.canonicalUrl ?? row.publicLocator
-    if (deriveCanonicalRepresentationUrl(url) === reprUrl || deriveCanonicalRightsUrl(url) === pathUrl) {
+    if (deriveCanonicalRepresentationUrl(url) === reprUrl || (!queryBearing && deriveCanonicalRightsUrl(url) === pathUrl)) {
       return true
     }
   }
-  if (keyedFolderless.length === 8) return true
+  if (unkeyedFolderless.length === IDENTITY_SNAPSHOT_SCAN_LIMIT) return true
+
   for (const row of keyedFolderless) {
+    const rowUrl = row.canonicalUrl ?? row.publicLocator
+    const rowReprKey = row.representationKey
+      ?? row.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
+      ?? await sourceRepresentationRightsKey(rowUrl)
+    if (rowReprKey && rowReprKey !== reprKey) continue
     if (await sourceContentKey(row.verifiedContentHash) !== contentKey) return true
     if ((row.rightsRevision ?? 0) === 0 && !row.rightsGrants?.length) {
       const rowMeta = await sourceRightsMetadataKey({
@@ -517,84 +829,96 @@ async function hasAmbiguousLegacyEvidenceToSweep(
       if (rowMeta !== rightsMetadataHash) return true
     }
   }
+  if (keyedFolderless.length === AMBIGUOUS_EVIDENCE_SCAN_LIMIT) return true
 
-  if (keyedReprSnaps.length === 16 || keyedPathSnaps.length === 16) return true
+  const checkedSnapshotIds = new Set<string>()
   for (const snap of [...keyedReprSnaps, ...keyedPathSnaps]) {
-    if (await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathUrl, pathKey, reprKey, contentKey, rightsMetadataHash)) {
+    checkedSnapshotIds.add(String(snap._id))
+    if (await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathKey, reprKey, contentKey, rightsMetadataHash)) {
       return true
     }
   }
+  if (keyedReprSnaps.length === AMBIGUOUS_EVIDENCE_SCAN_LIMIT || keyedPathSnaps.length === AMBIGUOUS_EVIDENCE_SCAN_LIMIT) {
+    return true
+  }
 
-  const range = deriveOriginRange(reprUrl)
-  if (!range) return false
+  const identityCache = new Map<string, Identity | null>()
+  const loadIdentity = async (id: Id<'learnSourceIdentities'>) => {
+    const key = String(id)
+    if (!identityCache.has(key)) {
+      identityCache.set(key, await ctx.db.get(id))
+    }
+    return identityCache.get(key) ?? null
+  }
 
-  const [exactSnapshots, exactIdentities, originSnapshots, originShared, originIdentities] = await Promise.all([
-    ctx.db.query('learnSourceSnapshots')
-      .withIndex('by_rightsStatus_and_privateLocator', q =>
-        q.eq('rightsStatus', 'permitted').eq('privateLocator', reprUrl))
-      .take(8),
-    ctx.db.query('learnSourceIdentities')
-      .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', reprUrl))
-      .take(4),
-    ctx.db.query('learnSourceSnapshots')
-      .withIndex('by_rightsStatus_and_privateLocator', q =>
-        q.eq('rightsStatus', 'permitted').gte('privateLocator', range.prefix).lt('privateLocator', range.upperBound))
-      .take(8),
-    ctx.db.query('phaseGSharedPublicSources')
-      .withIndex('by_canonicalUrl', q =>
-        q.gte('canonicalUrl', range.prefix).lt('canonicalUrl', range.upperBound))
-      .take(8),
-    ctx.db.query('learnSourceIdentities')
-      .withIndex('by_canonicalUrl', q =>
-        q.gte('canonicalUrl', range.prefix).lt('canonicalUrl', range.upperBound))
-      .take(4),
-  ])
-
-  if (exactSnapshots.length === 8 || originSnapshots.length === 8) return true
-  for (const snap of [...exactSnapshots, ...originSnapshots]) {
-    if (await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathUrl, pathKey, reprKey, contentKey, rightsMetadataHash)) {
+  // Exact indexed lookup across all normalized hop keys (submitted, intermediate
+  // redirect hops, and fetched representations) without percent-prefix scans.
+  for (const keyRow of snapshotRightsKeyRows) {
+    const snapIdStr = String(keyRow.sourceSnapshotId)
+    if (checkedSnapshotIds.has(snapIdStr)) continue
+    checkedSnapshotIds.add(snapIdStr)
+    const snap = await ctx.db.get(keyRow.sourceSnapshotId)
+    if (!snap) continue
+    if (await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathKey, reprKey, contentKey, rightsMetadataHash)) {
       return true
     }
-  }
-
-  if (originShared.length === 8) return true
-  for (const row of originShared) {
-    if (row.rightsStatus !== 'permitted' || isPhaseGMetaKey(row.canonicalUrl)) continue
-    if (deriveCanonicalRightsUrl(row.canonicalUrl) !== pathUrl) continue
-    if (!row.rightsGrants?.length || row.canonicalUrl !== pathUrl) return true
-    if (row.contentHash.trim() && await sourceContentKey(row.contentHash) !== contentKey) return true
-    const rowMeta = row.rightsMetadataHash ?? await sourceRightsMetadataKey({
-      rightsProvenance: row.rightsProvenance,
-      license: row.license,
-      licenseUrl: row.licenseUrl,
-    })
-    if (rowMeta !== rightsMetadataHash) return true
-  }
-
-  const seenIdentities = new Set<string>()
-  const identitiesToCheck: Identity[] = []
-  for (const identity of [...exactIdentities, ...originIdentities]) {
-    const idKey = String(identity._id)
-    if (seenIdentities.has(idKey)) continue
-    seenIdentities.add(idKey)
-    identitiesToCheck.push(identity)
-  }
-  for (const identity of identitiesToCheck) {
-    if (identity.origin === 'folder_document' || identity.tombstonedAt !== undefined) continue
-    const snaps = await ctx.db.query('learnSourceSnapshots')
-      .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q =>
-        q.eq('userId', identity.userId).eq('sourceIdentityId', identity._id).eq('evidencePurgedAt', undefined))
-      .take(IDENTITY_SNAPSHOT_SAMPLE_LIMIT)
-    // Treat hitting the bounded sample limit as incomplete so 4+ earlier candidate
-    // revisions can never hide a redirected permitted snapshot behind them.
-    if (snaps.length >= IDENTITY_SNAPSHOT_SAMPLE_LIMIT) return true
-    for (const snap of snaps) {
-      if (await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathUrl, pathKey, reprKey, contentKey, rightsMetadataHash)) {
+    if (!snap.publicAccess) {
+      const identity = await loadIdentity(snap.sourceIdentityId)
+      if (identity && identity.origin !== 'folder_document' && identity.tombstonedAt === undefined
+        && await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathKey, reprKey, contentKey, rightsMetadataHash, identity)) {
         return true
       }
     }
   }
-  return exactIdentities.length === 4 || originIdentities.length === 4
+  if (snapshotRightsKeyRows.length === AMBIGUOUS_EVIDENCE_SCAN_LIMIT) return true
+
+  for (const snap of unkeyedSnaps) {
+    const eff = snap.effectiveStatus ?? snap.status
+    if (snap.evidencePurgedAt !== undefined
+      || snap.status === 'candidate' || snap.status === 'rejected' || snap.status === 'unavailable'
+      || eff === 'rejected' || eff === 'unavailable') {
+      continue
+    }
+    if (await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathKey, reprKey, contentKey, rightsMetadataHash)) {
+      return true
+    }
+    const identity = await loadIdentity(snap.sourceIdentityId)
+    if (identity && identity.origin !== 'folder_document' && identity.tombstonedAt === undefined
+      && await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathKey, reprKey, contentKey, rightsMetadataHash, identity)) {
+      return true
+    }
+  }
+  if (unkeyedSnaps.length === AMBIGUOUS_EVIDENCE_SCAN_LIMIT) return true
+
+  // Exact normalized path key lookup on phaseGSharedPublicSources (plus
+  // unnormalized legacy cache rows before backfill completes): catches every
+  // mid-segment and deep percent-encoded alias (/ma%6Eual, /a/b/c/d/%6Danual)
+  // while matching 0 unrelated same-origin neighbors at arbitrary cardinality.
+  for (const batch of [normalizedSharedRows, unnormalizedSharedRows]) {
+    for (const row of batch) {
+      if (row.rightsStatus !== 'permitted' || isPhaseGMetaKey(row.canonicalUrl)
+        || row.canonicalUrl.startsWith('sha256:') || row.canonicalUrl.startsWith('repr:')) {
+        continue
+      }
+      if (queryBearing) {
+        if (deriveCanonicalRepresentationUrl(row.canonicalUrl) !== reprUrl) continue
+        if (row.canonicalUrl !== reprUrl) return true
+      }
+      else {
+        if (deriveCanonicalRightsUrl(row.canonicalUrl) !== pathUrl) continue
+        if (row.canonicalUrl !== pathUrl) return true
+      }
+      if (row.contentHash.trim() && await sourceContentKey(row.contentHash) !== contentKey) return true
+      const rowMeta = row.rightsMetadataHash ?? await sourceRightsMetadataKey({
+        rightsProvenance: row.rightsProvenance,
+        license: row.license,
+        licenseUrl: row.licenseUrl,
+      })
+      if (rowMeta !== rightsMetadataHash) return true
+    }
+    if (batch.length === AMBIGUOUS_EVIDENCE_SCAN_LIMIT) return true
+  }
+  return false
 }
 
 export async function loadPendingRightsSweeps(
@@ -605,9 +929,12 @@ export async function loadPendingRightsSweeps(
   for (const sweep of sweeps?.slice(0, 32) ?? []) {
     const row = await ctx.db.get(sweep.id)
     if (row?.sweepPending && (row.rightsRevision ?? 0) === sweep.revision) {
+      const resolvedPathKey = row.authorityPathKey
+        ?? (!row.canonicalUrl.startsWith('repr:') && row.canonicalUrl.startsWith('sha256:') ? row.canonicalUrl : undefined)
       pending.set(row.canonicalUrl, {
         id: sweep.id,
         revision: sweep.revision,
+        ...(resolvedPathKey ? { pathKey: resolvedPathKey } : {}),
         ...(row.rightsStatus === 'prohibited' ? { denied: true as const } : {}),
         ...(row.contentHash.trim() ? { contentKey: row.contentHash } : {}),
         ...(row.rightsMetadataHash ? { rightsMetadataHash: row.rightsMetadataHash } : {}),
@@ -627,15 +954,19 @@ async function writeAuthority(
   rightsMetadataHash?: string,
   minRevision = 0,
   sweepOnFirstObservation = false,
+  authorityPathKey?: string,
 ) {
   const denied = !contentKey
   const contentChanged = !denied && Boolean(entry.contentKey && entry.contentKey !== contentKey)
   const metadataChanged = !denied && Boolean(entry.rightsMetadataHash && rightsMetadataHash && entry.rightsMetadataHash !== rightsMetadataHash)
   const baseRevision = Math.max(entry.revision, minRevision)
   const revision = baseRevision + Number(denied || contentChanged || metadataChanged)
+  const resolvedAuthorityPathKey = authorityPathKey ?? entry.root?.authorityPathKey
   const row = {
     storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
     canonicalUrl: entry.key,
+    normalizedPathKey: 'authority',
+    ...(resolvedAuthorityPathKey ? { authorityPathKey: resolvedAuthorityPathKey } : {}),
     publicLocator: '',
     title: '',
     attribution: '',
@@ -843,7 +1174,7 @@ export async function commitVerifiedPublicAccess(
             correctionsOnlyWrites.push({ key: target.key, entry: target, pathKey: pathEntry.key, reprUrl, pathUrl, minRevision: 0, firstObservation: false })
             needsWrite = true
           }
-          else if (!targetStale && !seenCorrectionKeys.has(effectiveReprEntry.key)) {
+          else if ((!targetStale || unchangedReprEpoch0) && !seenCorrectionKeys.has(effectiveReprEntry.key)) {
             correctionsOnlyAmbiguousChecks.push({
               entry: target,
               reprEntry: effectiveReprEntry,
@@ -906,7 +1237,7 @@ export async function commitVerifiedPublicAccess(
           && await hasAmbiguousLegacyEvidenceToSweep(ctx, plan.pathKey, plan.entry.key, reprUrl, plan.pathUrl, contentKey, rightsMetadataHash)
         const written = await writeAuthority(
           ctx, plan.entry, nextObservation, args.rightsProvenance, args.now,
-          contentKey, rightsMetadataHash, plan.pathRevision, sweepAmbiguousLegacy,
+          contentKey, rightsMetadataHash, plan.pathRevision, sweepAmbiguousLegacy, plan.pathKey,
         )
         reprGrants.set(reprUrl, { key: written.key, revision: written.revision })
         grants.push({ id: written.id, key: written.key, revision: written.revision })
@@ -948,7 +1279,7 @@ export async function commitVerifiedPublicAccess(
         && await hasAmbiguousLegacyEvidenceToSweep(ctx, pathKey, entry.key, reprUrl, pathUrl, contentKey, rightsMetadataHash)
       const written = await writeAuthority(
         ctx, entry, await ensureRollbackObservation(), args.rightsProvenance, args.now,
-        contentKey, rightsMetadataHash, minRevision, sweepAmbiguousLegacy,
+        contentKey, rightsMetadataHash, minRevision, sweepAmbiguousLegacy, pathKey,
       )
       updatedRevisions.set(key, written.revision)
       if (written.revision > entry.revision || sweepAmbiguousLegacy) {
@@ -972,7 +1303,7 @@ export async function commitVerifiedPublicAccess(
       else if (check.hasLegacyBare) {
         const written = await writeAuthority(
           ctx, check.reprEntry, await ensureRollbackObservation(), args.rightsProvenance, args.now,
-          contentKey, rightsMetadataHash, check.minRevision, true,
+          contentKey, rightsMetadataHash, check.minRevision, true, check.pathKey,
         )
         updatedRevisions.set(check.reprEntry.key, written.revision)
         corrections.push({ id: written.id, revision: written.revision })
@@ -1021,6 +1352,105 @@ export async function commitVerifiedPublicAccess(
   }
 }
 
+// Read-only rollback-transition provenance pinner used ONLY when Phase G is
+// rolled back (`HAS_PHASE_G_CAPABILITIES === false`) while an active Phase G
+// fetch lease (`observationVersion >= 0`) is still in flight. Fails closed if
+// any visited hop is already `prohibited` and pins normalized `publicAccess`
+// against existing `rightsRevision ?? 0` WITHOUT inserting any new
+// `phaseGSharedPublicSources` rows, so arbitrary-cardinality rollback fetches
+// immediately enforce live suppression pre-drain with zero numerical caps.
+export async function pinRollbackTransitionPublicAccess(
+  ctx: ReadCtx,
+  args: {
+    submitted: string
+    fetched: string
+    observedUrls?: readonly string[]
+    hash: string
+    rightsProvenance: 'link_license' | 'html_license'
+    license?: string
+    licenseUrl?: string
+    rightsPolicyVersion?: string
+  },
+): Promise<
+  | { kind: 'rejected' | 'withdrawn' }
+  | {
+      kind: 'ok'
+      publicAccess: {
+        submitted: StoredRightsGrant
+        fetched: StoredRightsGrant
+        hops: StoredRightsGrant[]
+        rightsMetadataHash: string
+        backfilled: true
+      }
+      primaryRightsKey: string
+      primaryRightsRevision: number
+    }
+> {
+  const reprFetched = deriveCanonicalRepresentationUrl(args.fetched)
+  const canonicalFetched = deriveCanonicalRightsUrl(args.fetched)
+  const reprSubmitted = deriveCanonicalRepresentationUrl(args.submitted)
+  const canonicalSubmitted = deriveCanonicalRightsUrl(args.submitted)
+  if (!reprFetched || !canonicalFetched || !reprSubmitted || !canonicalSubmitted || !args.hash.trim()) {
+    return { kind: 'rejected' }
+  }
+  const reprUrlList = [...new Set([
+    reprFetched,
+    reprSubmitted,
+    ...(args.observedUrls ?? []).map(deriveCanonicalRepresentationUrl).filter((url): url is string => url !== null),
+  ])]
+  if (reprUrlList.length > 6) return { kind: 'rejected' }
+
+  const rightsMetadataHash = await sourceRightsMetadataKey({
+    rightsProvenance: args.rightsProvenance,
+    license: args.license,
+    licenseUrl: args.licenseUrl,
+    rightsPolicyVersion: args.rightsPolicyVersion,
+  })
+
+  const pathEntries = new Map<string, Authority>()
+  const pathGrants = new Map<string, StoredRightsGrant>()
+  const reprGrants = new Map<string, StoredRightsGrant>()
+
+  for (const reprUrl of reprUrlList) {
+    const pathUrl = deriveCanonicalRightsUrl(reprUrl)
+    if (!pathUrl) return { kind: 'rejected' }
+    const isBarePath = reprUrl === pathUrl
+
+    let pathEntry = pathEntries.get(pathUrl)
+    if (!pathEntry) {
+      const loaded = await readAuthority(ctx, pathUrl)
+      if (!loaded || loaded.denied) return { kind: 'withdrawn' }
+      pathEntry = loaded
+      pathEntries.set(pathUrl, pathEntry)
+      pathGrants.set(pathUrl, { key: pathEntry.key, revision: pathEntry.revision, pathOnly: true })
+    }
+
+    const reprEntry = await readRepresentationAuthority(ctx, reprUrl, isBarePath ? (pathEntry.cache ?? null) : null)
+    if (!reprEntry || reprEntry.denied) return { kind: 'withdrawn' }
+    reprGrants.set(reprUrl, { key: reprEntry.key, revision: reprEntry.revision })
+  }
+
+  const hopsMap = new Map<string, StoredRightsGrant>()
+  for (const grant of pathGrants.values()) hopsMap.set(grant.key, grant)
+  for (const grant of reprGrants.values()) hopsMap.set(grant.key, grant)
+  const submittedGrant = pathGrants.get(canonicalSubmitted)!
+  const fetchedPathGrant = pathGrants.get(canonicalFetched)!
+  const primaryGrant = reprGrants.get(reprFetched) ?? fetchedPathGrant
+
+  return {
+    kind: 'ok',
+    publicAccess: {
+      submitted: submittedGrant,
+      fetched: fetchedPathGrant,
+      hops: [...hopsMap.values()],
+      rightsMetadataHash,
+      backfilled: true as const,
+    },
+    primaryRightsKey: primaryGrant.key,
+    primaryRightsRevision: primaryGrant.revision,
+  }
+}
+
 export async function withdrawObservedPublicAccess(
   ctx: MutationCtx,
   args: {
@@ -1043,7 +1473,7 @@ export async function withdrawObservedPublicAccess(
     const entry = await readAuthority(ctx, url)
     if (!entry) continue
     const grant = await writeAuthority(ctx, entry, observation, args.reason, args.now)
-    const sweep = { id: grant.id, revision: grant.revision, denied: true as const }
+    const sweep = { id: grant.id, revision: grant.revision, pathKey: grant.key, denied: true as const }
     sweeps.push({ id: grant.id, revision: grant.revision })
     byKey.set(grant.key, sweep)
     invalidatedShared++
@@ -1051,8 +1481,9 @@ export async function withdrawObservedPublicAccess(
   for (const reprUrl of reprUrlList) {
     const reprEntry = await readRepresentationAuthority(ctx, reprUrl, null)
     if (!reprEntry?.root) continue
-    const grant = await writeAuthority(ctx, reprEntry, observation, args.reason, args.now)
-    const sweep = { id: grant.id, revision: grant.revision, denied: true as const }
+    const pathKey = await sourceRightsKey(reprUrl)
+    const grant = await writeAuthority(ctx, reprEntry, observation, args.reason, args.now, undefined, undefined, 0, false, pathKey ?? undefined)
+    const sweep = { id: grant.id, revision: grant.revision, ...(pathKey ? { pathKey } : {}), denied: true as const }
     sweeps.push({ id: grant.id, revision: grant.revision })
     byKey.set(grant.key, sweep)
   }
@@ -1394,7 +1825,10 @@ export async function isPhaseGSnapshotWithdrawn(
     if (!reprKey || checkedReprKeys.has(reprKey)) continue
     checkedReprKeys.add(reprKey)
     const reprEntry = await readRepresentationAuthority(ctx, url)
-    const expectedReprRev = (!pins || pins.backfilled) && snapshot.publicRightsKey === reprKey ? (snapshot.publicRightsRevision ?? 0) : 0
+    const matchingReprHop = pins?.hops?.find(h => h.key === reprKey)
+    const expectedReprRev = matchingReprHop
+      ? matchingReprHop.revision
+      : ((!pins || pins.backfilled) && snapshot.publicRightsKey === reprKey ? (snapshot.publicRightsRevision ?? 0) : 0)
     if (reprEntry && (reprEntry.denied || (reprEntry.root && reprEntry.revision !== expectedReprRev)
       || (reprEntry.contentKey && reprEntry.contentKey !== contentKey)
       || (reprEntry.rightsMetadataHash && !ordinarySnapshotMatchesObservedRightsMetadata(snapshot, reprEntry.rightsMetadataHash)))) {
@@ -1402,7 +1836,8 @@ export async function isPhaseGSnapshotWithdrawn(
     }
     if ((!pins || pins.backfilled) && !hasRepresentationQuery(url) && !reprEntry?.root) {
       const pathEntry = await readAuthority(ctx, url)
-      if (pathEntry?.rightsMetadataHash && !ordinarySnapshotMatchesObservedRightsMetadata(snapshot, pathEntry.rightsMetadataHash)) {
+      if (pathEntry && ((pathEntry.contentKey && pathEntry.contentKey !== contentKey)
+        || (pathEntry.rightsMetadataHash && !ordinarySnapshotMatchesObservedRightsMetadata(snapshot, pathEntry.rightsMetadataHash)))) {
         return true
       }
     }
