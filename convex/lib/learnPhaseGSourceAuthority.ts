@@ -507,7 +507,6 @@ export async function withdrawObservedPublicAccess(
     reason: 'noarchive' | 'robots_denied' | 'rights_unknown'
     now: number
     maxUrls?: number
-    onlySweepPendingCache?: boolean
   },
 ) {
   const limit = args.maxUrls ?? 6
@@ -522,7 +521,6 @@ export async function withdrawObservedPublicAccess(
   for (const url of pathUrlList) {
     const entry = await readAuthority(ctx, url)
     if (!entry) continue
-    if (args.onlySweepPendingCache && !entry.cache?.sweepPending) continue
     const grant = await writeAuthority(ctx, entry, observation, args.reason, args.now)
     const sweep = { id: grant.id, revision: grant.revision }
     sweeps.push(sweep)

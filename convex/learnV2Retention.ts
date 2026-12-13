@@ -1100,7 +1100,7 @@ export const purgeSourceEvidence = internalMutation({
         folderId: undefined,
         filename: undefined,
         privateLocator: undefined,
-        ...(snapshot.publicRightsKey !== undefined ? { publicRightsKey: 'purged' } : {}),
+        ...(isPublisherWithdrawal || snapshot.publicRightsKey !== undefined ? { publicRightsKey: 'purged' } : {}),
         ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
         evidencePurgedAt: Date.now(),
       })

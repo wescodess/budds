@@ -2055,6 +2055,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       if (!args.contentHash.trim()) {
         return { kind: 'rejected' as const }
       }
+      const observedUrls = [args.canonicalUrl, ...(args.submittedUrl ? [args.submittedUrl] : []), ...(args.fetch?.urls ?? [])]
       const committed = await commitVerifiedPublicAccess(ctx, {
         submitted: args.submittedUrl ?? args.fetch?.urls[0] ?? args.canonicalUrl,
         fetched: args.canonicalUrl,
@@ -2066,19 +2067,19 @@ export const storeVerifiedSharedPublicSource = internalMutation({
         licenseUrl: sanitizedLicenseUrl ?? args.licenseUrl,
         rightsPolicyVersion: args.rightsPolicyVersion,
         now,
-        mode: HAS_PHASE_G_CAPABILITIES ? 'admit' : 'corrections_only',
+        mode: (HAS_PHASE_G_CAPABILITIES || fetchLease.observationVersion !== undefined) ? 'admit' : 'corrections_only',
         allowRegrantFromDenied: false,
-        failOnDenied: HAS_PHASE_G_CAPABILITIES,
+        failOnDenied: HAS_PHASE_G_CAPABILITIES || fetchLease.observationVersion !== undefined,
       })
       if (committed.kind !== 'ok') return { kind: committed.kind }
       if (committed.corrections.length) {
         const pending = new Map<string, RightsSweep>()
-        for (const sweep of committed.corrections.slice(0, 8)) {
+        for (const sweep of committed.corrections.slice(0, 32)) {
           const row = await ctx.db.get(sweep.id)
           if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
         }
         if (pending.size) {
-          const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now)
+          const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, { observedUrls })
           for (const { id } of pending.values()) {
             await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
           }
@@ -2091,6 +2092,25 @@ export const storeVerifiedSharedPublicSource = internalMutation({
         }
       }
       return { kind: 'observed' as const }
+    }
+
+    const drainCorrectionSweeps = async (sweeps: readonly RightsSweep[], observedUrls: readonly string[]) => {
+      const pending = new Map<string, RightsSweep>()
+      for (const sweep of sweeps.slice(0, 32)) {
+        const row = await ctx.db.get(sweep.id)
+        if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
+      }
+      if (!pending.size) return
+      const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, { observedUrls })
+      for (const { id } of pending.values()) {
+        await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
+      }
+      if (drained.hasMore) {
+        await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+          sweeps: [...pending.values()],
+          ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
+        })
+      }
     }
 
     // Mid-flight rollback: use the unified canonical authority engine in
@@ -2117,9 +2137,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
         failOnDenied: false,
       })
       if (committed.kind === 'ok' && committed.corrections.length) {
-        await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-          sweeps: committed.corrections,
-        })
+        await drainCorrectionSweeps(committed.corrections, [args.canonicalUrl, ...args.fetch.urls])
       }
       return { kind: 'disabled' as const }
     }
@@ -2167,8 +2185,9 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       ? entry.cache
       : null
     const kind = entry.root || entry.cache || targetReprPlan.root ? 'updated' as const : 'stored' as const
+    const representationKey = committed.targetReprEntry.key
     if (!LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache || !canonicalUrl || !publicLocator) {
-      return { kind, sourceId: committed.grants[0]!.id, rightsRevision, grants: committed.grants }
+      return { kind, sourceId: committed.grants[0]!.id, rightsRevision, representationKey, grants: committed.grants }
     }
     const topicTokens = extractObjectiveGapTerms([title, verifiedExcerpt]).slice(0, 32)
     const searchText = [title, ...topicTokens].join(' ').slice(0, 1_500)
@@ -2211,7 +2230,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
 
     if (existing) await ctx.db.replace(existing._id, doc)
     const sourceId = existing?._id ?? await ctx.db.insert('phaseGSharedPublicSources', doc)
-    return { kind, sourceId, rightsRevision, grants: committed.grants }
+    return { kind, sourceId, rightsRevision, representationKey, grants: committed.grants }
   },
 })
 
@@ -2286,25 +2305,25 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     if (args.publisherReservationId !== undefined && !validPublisherDispatch) {
       return { kind: 'rejected' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
     }
-    if (!HAS_PHASE_G_CAPABILITIES && !args.continuationDepth && !args.sweeps) {
-      if (!validPublisherDispatch && !(validFetchLease && fetchLease?.observationVersion !== undefined)) {
-        return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
-      }
+    const canWithdrawUrls = HAS_PHASE_G_CAPABILITIES
+      || validPublisherDispatch
+      || Boolean(validFetchLease && fetchLease?.observationVersion !== undefined)
+    if (!canWithdrawUrls && !args.sweeps?.length) {
+      return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
     }
     const pending = new Map<string, RightsSweep>()
-    for (const sweep of args.sweeps?.slice(0, 8) ?? []) {
+    for (const sweep of args.sweeps?.slice(0, 32) ?? []) {
       const row = await ctx.db.get(sweep.id)
       if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
     }
     const reason = args.reason === 'robots_denied' ? 'robots_denied'
       : args.reason === 'rights_unknown' ? 'rights_unknown' : 'noarchive'
-    const withdrawn = args.urls?.length
+    const withdrawn = canWithdrawUrls && args.urls?.length
       ? await withdrawObservedPublicAccess(ctx, {
           urls: args.urls,
           reason,
           now,
-          maxUrls: 8,
-          onlySweepPendingCache: Boolean(args.continuationDepth),
+          maxUrls: args.continuationDepth ? 16 : 8,
         })
       : { byKey: new Map<string, RightsSweep>(), invalidatedShared: 0 }
     for (const [key, sweep] of withdrawn.byKey) pending.set(key, sweep)
@@ -2315,6 +2334,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, {
       tokenIdentifier: args.tokenIdentifier,
       folderlessVoidId: args.folderlessVoidId,
+      observedUrls: canWithdrawUrls ? args.urls : undefined,
       continuation: args.continuation,
     })
     for (const { id } of pending.values()) await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
@@ -2411,6 +2431,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         coverageThreshold: 3,
         existingAcceptedCandidates: [] as DiscoveryCandidate[],
         existingAcceptedExcludeUrls: [] as string[],
+        existingAcceptedExcludeRepresentationKeys: [] as string[],
         acceptedSnapshotPins: [] as AcceptedSnapshotPin[],
         sharedPublicCandidates: [] as DiscoveryCandidate[],
       }
@@ -2448,6 +2469,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
     let coverageThreshold: number
     const existingAcceptedCandidates: DiscoveryCandidate[] = []
     const existingAcceptedExcludeUrls: string[] = []
+    const existingAcceptedExcludeRepresentationKeys: string[] = []
     const acceptedSnapshotPins: AcceptedSnapshotPin[] = []
 
     if (scope.kind === 'folderless_first_lesson') {
@@ -2478,10 +2500,15 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         const safePublicLocator = deriveCanonicalRightsUrl(source.publicLocator) ?? canonical
         const liveGrants = await readLiveFolderlessSourceGrants(ctx, source)
         if (!liveGrants) continue
+        const bareReprKey = await sourceRepresentationRightsKey(canonical)
+        const reprKey = source.representationKey
+          ?? source.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
+          ?? bareReprKey
         const candidate: DiscoveryCandidate = {
           id: `accepted:folderless:${String(source._id)}`,
           folderlessSourceId: String(source._id),
           ...(source.publicSourceId ? { publicSourceId: source.publicSourceId } : {}),
+          ...(reprKey ? { representationKey: reprKey } : {}),
           ...(liveGrants.length ? { grants: liveGrants } : {}),
           title: source.title,
           verifiedTitle: source.title,
@@ -2505,7 +2532,10 @@ export const prepareDiscoveryContext = pilotInternalQuery({
           ...(source.rightsProvenance ? { verifiedRightsProvenance: source.rightsProvenance } : {}),
         }
         if (!matchesObjectiveGapRelevance(candidate, gapTerms)) continue
-        existingAcceptedExcludeUrls.push(canonical)
+        if (reprKey) existingAcceptedExcludeRepresentationKeys.push(reprKey)
+        if (!reprKey || reprKey === bareReprKey) {
+          existingAcceptedExcludeUrls.push(canonical)
+        }
         existingAcceptedCandidates.push(candidate)
       }
     }
@@ -2549,6 +2579,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
           coverageThreshold: 0,
           existingAcceptedCandidates: [] as DiscoveryCandidate[],
           existingAcceptedExcludeUrls: [] as string[],
+          existingAcceptedExcludeRepresentationKeys: [] as string[],
           acceptedSnapshotPins: [] as AcceptedSnapshotPin[],
           sharedPublicCandidates: [] as DiscoveryCandidate[],
         }
@@ -2723,10 +2754,13 @@ export const prepareDiscoveryContext = pilotInternalQuery({
           const canonicalFull = canonicalizeDiscoveryUrl(sourceIdentity.canonicalUrl)
           if (canonicalFull) existingAcceptedExcludeUrls.push(canonicalFull)
         }
+        const snapReprKey = await sourceRepresentationRightsKey(sourceIdentity.canonicalUrl ?? snapshot.privateLocator ?? canonicalPublic)
+        if (snapReprKey) existingAcceptedExcludeRepresentationKeys.push(snapReprKey)
         const hostname = parsedPublic.hostname
         const title = snapshot.filename?.trim() || sourceIdentity.title?.trim() || hostname
         const webCandidate: DiscoveryCandidate = {
           id: `accepted:${String(snapshot.sourceIdentityId)}`,
+          ...(snapReprKey ? { representationKey: snapReprKey } : {}),
           title,
           url: originOnlyUrl,
           sourceKind: 'web',
@@ -2794,8 +2828,10 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         const rightsProvenance = row.rightsProvenance === 'link_license' || row.rightsProvenance === 'html_license'
           ? row.rightsProvenance
           : 'none'
+        const sharedReprKey = await sourceRepresentationRightsKey(row.canonicalUrl)
         const candidate: DiscoveryCandidate = {
           id: `shared:${String(row._id)}`,
+          ...(sharedReprKey ? { representationKey: sharedReprKey } : {}),
           cachePin: await cacheRevision(row),
           ...(liveGrants.length ? { grants: liveGrants } : {}),
           title: row.title,
@@ -2837,6 +2873,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       coverageThreshold,
       existingAcceptedCandidates,
       existingAcceptedExcludeUrls,
+      existingAcceptedExcludeRepresentationKeys,
       acceptedSnapshotPins,
       sharedPublicCandidates,
     }
@@ -2939,6 +2976,7 @@ export const verifyDiscoveryDeliveryAuthority = pilotInternalQuery({
 
 const candidateAuthorityFields = {
   canonicalUrl: v.string(),
+  representationKey: v.optional(v.string()),
   rightsRevision: v.optional(v.number()),
   cachePin: v.optional(v.string()),
   grants: v.optional(v.array(v.object({ key: v.string(), revision: v.number(), id: v.string(), pathOnly: v.optional(v.literal(true)) }))),
@@ -3067,19 +3105,28 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
     // Decide what the caller may actually return before committing practice
     // exposure. A denied assessment still journals the attempted request.
     const suppressedCanonicalUrlsSet = new Set<string>()
+    const suppressedRepresentationKeysSet = new Set<string>()
+    const suppressedFolderlessSourceIdsSet = new Set<string>()
     const pins = [...(args.candidatePins ?? []), ...(args.folderlessDelivery?.candidates ?? [])]
-    const liveUrls = new Set<string>()
+    const liveEntries: Array<{ url: string, reprKey?: string, folderlessSourceId?: string }> = []
     for (const pin of pins) {
       const url = deriveCanonicalRepresentationUrl(pin.canonicalUrl)
       if (!url) continue
+      const derivedUrlReprKey = await sourceRepresentationRightsKey(url)
       let ownerSourceWithdrawn = false
       let expectedReprKey: string | undefined
+      let folderlessSourceId: string | undefined
       if ('folderlessSourceId' in pin && pin.folderlessSourceId) {
+        folderlessSourceId = String(pin.folderlessSourceId)
         const ownerSource = scope.kind === 'folderless_first_lesson' && folderlessVoid
           ? await ctx.db.get(pin.folderlessSourceId)
           : null
         expectedReprKey = ownerSource?.representationKey
           ?? ownerSource?.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
+          ?? pin.representationKey
+          ?? pin.grants?.find(g => g.key.startsWith('repr:'))?.key
+          ?? derivedUrlReprKey
+          ?? undefined
         ownerSourceWithdrawn = !ownerSource
           || ownerSource.userId !== args.tokenIdentifier
           || ownerSource.folderlessVoidId !== folderlessVoid?._id
@@ -3088,14 +3135,32 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           || (pin.verifiedContentHash !== undefined && ownerSource.verifiedContentHash !== pin.verifiedContentHash)
           || await isFolderlessSourceWithdrawn(ctx, ownerSource)
       }
+      else {
+        expectedReprKey = pin.representationKey ?? derivedUrlReprKey ?? undefined
+      }
       if (ownerSourceWithdrawn || ('rightsStatus' in pin && pin.rightsStatus !== 'permitted')
         || !await canDeliverSource(ctx, { ...pin, ...(expectedReprKey ? { expectedReprKey } : {}) }, now)) {
-        suppressedCanonicalUrlsSet.add(url)
+        if (folderlessSourceId) suppressedFolderlessSourceIdsSet.add(folderlessSourceId)
+        if (expectedReprKey) suppressedRepresentationKeysSet.add(expectedReprKey)
+        // Preserve query-stripped canonical URL suppression ONLY when the pin actually
+        // targets that exact representation (never let one query sibling poison bare /path or another sibling).
+        if (!expectedReprKey || !derivedUrlReprKey || expectedReprKey === derivedUrlReprKey) {
+          suppressedCanonicalUrlsSet.add(url)
+        }
       }
-      else liveUrls.add(url)
+      else {
+        liveEntries.push({
+          url,
+          ...(expectedReprKey ? { reprKey: expectedReprKey } : {}),
+          ...(folderlessSourceId ? { folderlessSourceId } : {}),
+        })
+      }
     }
     const hasSurvivor = (scope.kind === 'blueprint' && args.acceptedSnapshotPins.length > 0)
-      || [...liveUrls].some(url => !suppressedCanonicalUrlsSet.has(url))
+      || liveEntries.some(entry =>
+        !(entry.folderlessSourceId && suppressedFolderlessSourceIdsSet.has(entry.folderlessSourceId))
+        && !(entry.reprKey && suppressedRepresentationKeysSet.has(entry.reprKey))
+        && (entry.reprKey ? true : !suppressedCanonicalUrlsSet.has(entry.url)))
 
     const openAssessment = await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)
 
@@ -3126,6 +3191,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
     // verified content hash, bound to intentRevision, with stable opaque `cand:...` IDs.
     const persistedFolderlessSources: Array<{
       canonicalUrl: string
+      representationKey: string
       publicSourceId: string
       sourceId: Id<'phaseGFolderlessSources'>
       revision: number
@@ -3174,7 +3240,9 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         // Refuse/suppress any candidate whose canonical representation is withdrawn.
         const sharedReprUrl = deriveCanonicalRepresentationUrl(canonical)
         const reprKey = await sourceRepresentationRightsKey(canonical)
-        if (!sharedReprUrl || !reprKey || candidate.rightsStatus !== 'permitted' || suppressedCanonicalUrlsSet.has(sharedReprUrl)) {
+        if (!sharedReprUrl || !reprKey || candidate.rightsStatus !== 'permitted'
+          || suppressedRepresentationKeysSet.has(reprKey)
+          || suppressedCanonicalUrlsSet.has(sharedReprUrl)) {
           continue
         }
 
@@ -3255,6 +3323,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             refreshed++
             persistedFolderlessSources.push({
               canonicalUrl: canonical,
+              representationKey: reprKey,
               publicSourceId,
               sourceId: existingMatch._id,
               revision: nextRevision,
@@ -3267,6 +3336,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           hasActiveSource = true
           persistedFolderlessSources.push({
             canonicalUrl: canonical,
+            representationKey: reprKey,
             publicSourceId,
             sourceId: existingMatch._id,
             revision: existingMatch.revision,
@@ -3317,6 +3387,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         recorded++
         persistedFolderlessSources.push({
           canonicalUrl: canonical,
+          representationKey: reprKey,
           publicSourceId,
           sourceId,
           revision: 1,
@@ -3355,11 +3426,15 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
     }
 
     const suppressedCanonicalUrls = [...suppressedCanonicalUrlsSet]
+    const suppressedRepresentationKeys = [...suppressedRepresentationKeysSet]
+    const suppressedFolderlessSourceIds = [...suppressedFolderlessSourceIdsSet]
     return {
       admitted: true as const,
       ...(folderlessVoidRevision !== undefined ? { folderlessVoidRevision } : {}),
       ...(persistedFolderlessSources.length > 0 ? { persistedFolderlessSources } : {}),
       ...(suppressedCanonicalUrls.length > 0 ? { suppressedCanonicalUrls } : {}),
+      ...(suppressedRepresentationKeys.length > 0 ? { suppressedRepresentationKeys } : {}),
+      ...(suppressedFolderlessSourceIds.length > 0 ? { suppressedFolderlessSourceIds } : {}),
     }
   },
 })
@@ -4440,10 +4515,6 @@ export const settleReservation = pilotInternalMutation({
       }
     }
 
-    if (!isV2Reservation && args.estimatedChargeMicroUsd !== undefined) {
-      throw new Error('Estimated charge is not supported for legacy Phase G reservations')
-    }
-
     // ADR-0014: Once in `ambiguous_hold`, a subsequent settlement call with a
     // different key cannot release the hold or overwrite the idempotency record.
     // Only `reconcileAmbiguousHold` with verified billing evidence may resolve it.
@@ -4466,6 +4537,10 @@ export const settleReservation = pilotInternalMutation({
         kind: 'already_settled' as const,
         ...reservationSummary(reservation, !isV2Reservation),
       }
+    }
+
+    if (!isV2Reservation && args.estimatedChargeMicroUsd !== undefined) {
+      throw new Error('Estimated charge is not supported for legacy Phase G reservations')
     }
 
     const now = resolveNowMs(args.nowMs)
@@ -4904,6 +4979,22 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       return { kind: 'replayed' as const, ...reservationSummary(reservation, !isV2PhaseGReservation(reservation)) }
     }
 
+    const isV2Reservation = isV2PhaseGReservation(reservation)
+    const isPendingRolloverSettlement = reservation.status === 'settled_charged'
+      && reservation.billingAttributionStatus === 'estimated_pending_rollover_reconciliation'
+
+    // Legacy d57f7910 parity: already-settled legacy reservations return `already_settled`
+    // without requiring newer v2 billing-evidence arguments.
+    if (
+      !isV2Reservation
+      && !isPendingRolloverSettlement
+      && (reservation.status === 'settled_charged'
+        || reservation.status === 'settled_no_charge'
+        || reservation.status === 'released_undispatched')
+    ) {
+      return { kind: 'already_settled' as const, ...reservationSummary(reservation, true) }
+    }
+
     // M7: Brand-new reconciliations STRICTLY require billingEvidenceId & explicit providerAccountKey.
     if (!normalizedBillingEvidenceId || normalizedBillingEvidenceId.length > 128) {
       throw new Error('Invalid verified billing evidence ID')
@@ -4912,16 +5003,13 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       throw new Error('Reconciliation requires explicit providerAccountKey')
     }
 
-    const isPendingRolloverSettlement = reservation.status === 'settled_charged'
-      && reservation.billingAttributionStatus === 'estimated_pending_rollover_reconciliation'
-
     if (
       !isPendingRolloverSettlement
       && (reservation.status === 'settled_charged'
         || reservation.status === 'settled_no_charge'
         || reservation.status === 'released_undispatched')
     ) {
-      return { kind: 'already_settled' as const, ...reservationSummary(reservation, !isV2PhaseGReservation(reservation)) }
+      return { kind: 'already_settled' as const, ...reservationSummary(reservation, false) }
     }
 
     if (!isPendingRolloverSettlement && reservation.status !== 'ambiguous_hold' && reservation.status !== 'dispatched') {

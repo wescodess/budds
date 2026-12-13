@@ -477,7 +477,7 @@ learnPhaseGEmptyKb
 
 learnPhaseGSearch
   cancelUndispatchedReservation [specific authority]: permitToken -> identifier or key, reservationId -> phaseGSearchReservations
-  commitDiscoveryDeliveryAuthority [specific authority]: acceptedSnapshotPins.sourceSnapshotId -> learnSourceSnapshots, folderlessDelivery.candidates.publicLocator -> identifier or key, idempotencyKey -> identifier or key, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
+  commitDiscoveryDeliveryAuthority [specific authority]: acceptedSnapshotPins.sourceSnapshotId -> learnSourceSnapshots, candidatePins.representationKey -> identifier or key, folderlessDelivery.candidates.publicLocator -> identifier or key, folderlessDelivery.candidates.representationKey -> identifier or key, idempotencyKey -> identifier or key, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   expireUndispatchedReservations [shared guard]
   expireUndispatchedReservationsCron [shared guard]
   getBudgetLedgerStatus [shared guard]: productMonthKey -> identifier or key

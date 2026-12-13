@@ -572,6 +572,7 @@ export async function orchestratePhaseGDiscovery(
     coverageThreshold?: number
     existingAcceptedCandidates: DiscoveryCandidate[]
     existingAcceptedExcludeUrls?: string[]
+    existingAcceptedExcludeRepresentationKeys?: string[]
     acceptedSnapshotPins?: AcceptedSnapshotPin[]
     sharedPublicCandidates?: DiscoveryCandidate[]
   }
@@ -845,7 +846,7 @@ export async function orchestratePhaseGDiscovery(
       const citationUrls = hasExcerpt ? extractInlineCitationUrlsFromExcerpt(fetched.excerpt!) : []
       let stored:
         | { kind: 'disabled' | 'rejected' | 'withdrawn' | 'observed' }
-        | { kind: 'stored' | 'updated', sourceId: string, rightsRevision: number, grants: Array<{ id: string, key: string, revision: number, pathOnly?: true }> }
+        | { kind: 'stored' | 'updated', sourceId: string, rightsRevision: number, representationKey?: string, grants: Array<{ id: string, key: string, revision: number, pathOnly?: true }> }
         | null = null
       if (typeof dispatch.observationVersion === 'number'
         && (fetched.rights.provenance === 'link_license' || fetched.rights.provenance === 'html_license')) {
@@ -868,6 +869,7 @@ export async function orchestratePhaseGDiscovery(
       }
 
       const storedRightsRevision = stored && 'rightsRevision' in stored ? stored.rightsRevision : undefined
+      const storedRepresentationKey = stored && 'representationKey' in stored ? stored.representationKey : undefined
       const storedGrants = stored && 'grants' in stored ? stored.grants : undefined
       const eligibleCandidate = hasExcerpt && storedRightsRevision !== undefined
 
@@ -894,6 +896,7 @@ export async function orchestratePhaseGDiscovery(
       return {
         verified: true,
         finalUrl: fetched.finalUrl,
+        ...(storedRepresentationKey ? { representationKey: storedRepresentationKey } : {}),
         rightsRevision: storedRightsRevision,
         grants: storedGrants,
         publicLocator: fetched.publicLocator,
@@ -1539,6 +1542,7 @@ export async function orchestratePhaseGDiscovery(
       subjectArea: args.subjectArea,
       verifyPublisherCandidate,
       initialExcludeUrls: context.existingAcceptedExcludeUrls,
+      initialExcludeRepresentationKeys: context.existingAcceptedExcludeRepresentationKeys,
       maxPublisherFetchesPerStage: PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE,
       maxPublisherFetchAttempts: PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
       runDeadlineAt,
@@ -1580,6 +1584,7 @@ export async function orchestratePhaseGDiscovery(
           && candidate.verifiedContentType !== undefined)
         .map(candidate => ({
           canonicalUrl: candidate.url,
+          ...(candidate.representationKey ? { representationKey: candidate.representationKey } : {}),
           rightsRevision: candidate.rightsRevision,
           grants: candidate.grants, cachePin: candidate.cachePin,
           publicLocator: candidate.publicLocator ?? candidate.url,
@@ -1599,13 +1604,20 @@ export async function orchestratePhaseGDiscovery(
     : undefined
 
   // Check every web candidate not already covered by a snapshot or a pending write.
+  const pendingReprKeys = new Set(
+    persistableFolderlessT1
+      ?.map(row => row.representationKey)
+      .filter((key): key is string => typeof key === 'string'),
+  )
   const pendingUrls = new Set(persistableFolderlessT1?.map(row => row.canonicalUrl))
   const candidatePins = waterfall.candidates
     .filter(candidate => candidate.sourceKind !== 'folder_document'
       && !(scope.kind === 'blueprint' && candidate.lane === 'existing_accepted')
-      && (candidate.folderlessSourceId !== undefined || !pendingUrls.has(candidate.url)))
+      && (candidate.folderlessSourceId !== undefined
+        || (candidate.representationKey ? !pendingReprKeys.has(candidate.representationKey) : !pendingUrls.has(candidate.url))))
     .map(candidate => ({
       canonicalUrl: candidate.url,
+      ...(candidate.representationKey ? { representationKey: candidate.representationKey } : {}),
       rightsRevision: candidate.rightsRevision,
       verifiedContentHash: candidate.verifiedContentHash,
       grants: candidate.grants,
@@ -1636,8 +1648,10 @@ export async function orchestratePhaseGDiscovery(
   }) as {
     admitted: boolean
     reason?: string
-    persistedFolderlessSources?: Array<{ canonicalUrl: string, publicSourceId: string }>
+    persistedFolderlessSources?: Array<{ canonicalUrl: string, representationKey?: string, publicSourceId: string }>
     suppressedCanonicalUrls?: string[]
+    suppressedRepresentationKeys?: string[]
+    suppressedFolderlessSourceIds?: string[]
   }
 
   if (!deliveryAuthority.admitted && deliveryAuthority.reason !== 'run_deadline_exceeded') {
@@ -1679,21 +1693,34 @@ export async function orchestratePhaseGDiscovery(
   }
 
   // A withdrawal can land after verification but before the delivery transaction.
-  const suppressed = new Set(deliveryAuthority.suppressedCanonicalUrls ?? [])
-  const allowed = suppressed.size === 0 ? waterfall.candidates : waterfall.candidates.filter((candidate) => {
+  const suppressedUrls = new Set(deliveryAuthority.suppressedCanonicalUrls ?? [])
+  const suppressedReprKeys = new Set(deliveryAuthority.suppressedRepresentationKeys ?? [])
+  const suppressedFolderlessIds = new Set(deliveryAuthority.suppressedFolderlessSourceIds ?? [])
+  const hasSuppressions = suppressedUrls.size > 0 || suppressedReprKeys.size > 0 || suppressedFolderlessIds.size > 0
+  const allowed = !hasSuppressions ? waterfall.candidates : waterfall.candidates.filter((candidate) => {
     if (candidate.sourceKind === 'folder_document') return true
+    if (candidate.folderlessSourceId && suppressedFolderlessIds.has(candidate.folderlessSourceId)) return false
+    if (candidate.representationKey) return !suppressedReprKeys.has(candidate.representationKey)
     const url = deriveCanonicalRepresentationUrl(candidate.url)
-    return !url || !suppressed.has(url)
+    return !url || !suppressedUrls.has(url)
   })
-  // Attach persisted opaque publicSourceId handles onto candidates for exact A9 parity.
+  // Attach persisted opaque publicSourceId handles onto candidates for exact A9 parity,
+  // keyed by opaque representationKey so query siblings never overwrite each other's handle.
+  const persistedPublicIdByReprKey = new Map(
+    (deliveryAuthority.persistedFolderlessSources ?? [])
+      .filter((row): row is { canonicalUrl: string, representationKey: string, publicSourceId: string } => typeof row.representationKey === 'string')
+      .map(row => [row.representationKey, row.publicSourceId]),
+  )
   const persistedPublicIdByUrl = new Map(
     (deliveryAuthority.persistedFolderlessSources ?? []).map(row => [row.canonicalUrl, row.publicSourceId]),
   )
-  const finalCandidates = persistedPublicIdByUrl.size > 0
-    ? allowed.map(candidate => ({
-        ...candidate,
-        ...(persistedPublicIdByUrl.get(candidate.url) ? { publicSourceId: persistedPublicIdByUrl.get(candidate.url) } : {}),
-      }))
+  const finalCandidates = (persistedPublicIdByReprKey.size > 0 || persistedPublicIdByUrl.size > 0)
+    ? allowed.map((candidate) => {
+        if (candidate.folderlessSourceId !== undefined && candidate.publicSourceId) return candidate
+        const persistedId = (candidate.representationKey ? persistedPublicIdByReprKey.get(candidate.representationKey) : undefined)
+          ?? persistedPublicIdByUrl.get(candidate.url)
+        return persistedId ? { ...candidate, publicSourceId: persistedId } : candidate
+      })
     : allowed
 
   const coveredGapIds = [...new Set(allowed.flatMap(candidate => candidate.coveredGapIds ?? []))]

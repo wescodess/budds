@@ -2,6 +2,7 @@ import { makeFunctionReference, type PaginationResult } from 'convex/server'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 import { LEARN_PHASE_G_CLEANUP_BATCH_SIZE } from '../../shared/learn-phase-g-capabilities'
+import { deriveCanonicalRepresentationUrl, deriveCanonicalRightsUrl } from '../../shared/learn-phase-g-discovery'
 import {
   hasPublicEvidence,
   sourceRepresentationRightsKey,
@@ -20,12 +21,31 @@ type Identity = Doc<'learnSourceIdentities'>
 const purgeContentCopiesRef = makeFunctionReference<'mutation'>('learnV2Retention:purgeContentCopies')
 const purgeSourceEvidenceRef = makeFunctionReference<'mutation'>('learnV2Retention:purgeSourceEvidence')
 
-function grantsMatchPending(grants: readonly StoredRightsGrant[] | undefined, pending: ReadonlyMap<string, RightsSweep>) {
-  if (!grants?.length) return false
-  return grants.some((grant) => {
+const TARGETED_OVERFLOW_MARK_CAP = 64
+
+function findMatchingGrantKey(grants: readonly StoredRightsGrant[] | undefined, pending: ReadonlyMap<string, RightsSweep>) {
+  if (!grants?.length) return undefined
+  for (const grant of grants) {
     const sweep = pending.get(grant.key)
-    return !!sweep && grant.revision < sweep.revision
-  })
+    if (sweep && grant.revision < sweep.revision) return grant.key
+  }
+  return undefined
+}
+
+function grantsMatchPending(grants: readonly StoredRightsGrant[] | undefined, pending: ReadonlyMap<string, RightsSweep>) {
+  return findMatchingGrantKey(grants, pending) !== undefined
+}
+
+function normalizeExactLocatorUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) return null
+    parsed.hash = ''
+    return parsed.toString()
+  }
+  catch {
+    return null
+  }
 }
 
 export function storedSnapshotRevisionForKey(snapshot: Snapshot, key: string): number {
@@ -60,6 +80,7 @@ export async function invalidateOwnerEvidenceForSweeps(
   options: {
     tokenIdentifier?: string
     folderlessVoidId?: Id<'phaseGFolderlessVoids'>
+    observedUrls?: readonly string[]
     continuation?: RightsSweepContinuation
     batchSize?: number
   } = {},
@@ -91,6 +112,7 @@ export async function invalidateOwnerEvidenceForSweeps(
       status: ['user_accepted', 'rejected'].includes(snapshot.status) ? snapshot.status : 'unavailable',
       effectiveStatus: 'unavailable',
       rightsStatus: 'prohibited',
+      publicRightsKey: 'denied',
       unavailableReason: snapshot.unavailableReason ?? 'policy_denied',
       privateLocator: undefined,
       publicLocator: sanitizePublicSourceLocator(snapshot.publicLocator),
@@ -190,7 +212,8 @@ export async function invalidateOwnerEvidenceForSweeps(
   const pinnedSnapshotMatchesPending = async (snapshot: Snapshot) => {
     const pins = snapshot.publicAccess!
     const hops = pins.hops ?? [pins.submitted, pins.fetched]
-    if (grantsMatchPending(hops, pending)) return { matched: true, hops }
+    const matchedHopKey = findMatchingGrantKey(hops, pending)
+    if (matchedHopKey) return { matched: true, matchedKey: matchedHopKey, hops }
     if (!hops.some(h => h.key.startsWith('repr:'))) {
       const identity = await ctx.db.get(snapshot.sourceIdentityId)
       const submittedUrl = identity?.canonicalUrl ?? identity?.privateLocator ?? identity?.publicLocator
@@ -202,23 +225,27 @@ export async function invalidateOwnerEvidenceForSweeps(
       for (const reprKey of reprKeys) {
         const reprSweep = pending.get(reprKey)
         if (reprSweep && storedSnapshotRevisionForKey(snapshot, reprKey) < reprSweep.revision) {
-          return { matched: true, hops }
+          return { matched: true, matchedKey: reprKey, hops }
         }
       }
     }
-    return { matched: false, hops }
+    return { matched: false, matchedKey: undefined, hops }
   }
 
   const unpinnedSnapshotMatchesPending = async (snapshot: Snapshot, identity: Identity) => {
     const { submittedKey, fetchedKey, submittedReprKey, fetchedReprKey } = await legacySnapshotKeys(snapshot, identity)
     const keys = [...new Set([submittedKey, fetchedKey, submittedReprKey, fetchedReprKey].filter((k): k is string => Boolean(k)))]
-    const matched = keys.some((k) => {
+    let matchedKey: string | undefined
+    for (const k of keys) {
       const sweep = pending.get(k)
       // Compare each swept key against its OWN stored grant revision (never
       // compare a representation revision against an independent path sweep).
-      return Boolean(sweep && storedSnapshotRevisionForKey(snapshot, k) < sweep.revision)
-    })
-    return { matched, keys, submittedKey, fetchedKey, submittedReprKey, fetchedReprKey }
+      if (sweep && storedSnapshotRevisionForKey(snapshot, k) < sweep.revision) {
+        matchedKey = k
+        break
+      }
+    }
+    return { matched: matchedKey !== undefined, matchedKey, keys, submittedKey, fetchedKey, submittedReprKey, fetchedReprKey }
   }
 
   const visitSnapshot = async (snapshot: Snapshot, queriedKey?: string) => {
@@ -286,6 +313,130 @@ export async function invalidateOwnerEvidenceForSweeps(
           q.eq('userId', options.tokenIdentifier!).eq('folderlessVoidId', options.folderlessVoidId!))
         .take(remaining)
       for (const source of active) await visitFolderless(source)
+    }
+
+    // Targeted O(1) snapshot invalidation for observed URLs so matching unkeyed
+    // snapshots behind pages of unrelated rows fail closed immediately in
+    // transaction 1 without adding any reads to ordinary off-mode getSource/listSources.
+    if (options.observedUrls?.length) {
+      const exactUrls = new Set<string>()
+      const pathUrls = new Set<string>()
+      for (const raw of options.observedUrls.slice(0, 16)) {
+        const exact = normalizeExactLocatorUrl(raw)
+        if (exact) exactUrls.add(exact)
+        const repr = deriveCanonicalRepresentationUrl(raw)
+        if (repr) exactUrls.add(repr)
+        const path = deriveCanonicalRightsUrl(raw)
+        if (path) {
+          pathUrls.add(path)
+          exactUrls.add(path)
+          if (!path.endsWith('/')) exactUrls.add(`${path}/`)
+        }
+      }
+      const seenTargetedSnapshotIds = new Set<string>()
+      const seenTargetedIdentityIds = new Set<string>()
+      let overflowMarked = 0
+      const targetedTakeLimit = () => Math.max(0, remaining + (TARGETED_OVERFLOW_MARK_CAP - overflowMarked))
+
+      const handleTargetedSnapshot = async (snapshot: Snapshot, identityArg?: Identity | null) => {
+        const snapshotIdStr = String(snapshot._id)
+        if (seenTargetedSnapshotIds.has(snapshotIdStr)) return
+        seenTargetedSnapshotIds.add(snapshotIdStr)
+        if (snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) return
+        let matched: boolean
+        let matchedKey: string | undefined
+        if (snapshot.publicAccess) {
+          const pinned = await pinnedSnapshotMatchesPending(snapshot)
+          matched = pinned.matched
+          matchedKey = pinned.matchedKey
+        }
+        else {
+          const identity = identityArg !== undefined ? identityArg : await ctx.db.get(snapshot.sourceIdentityId)
+          if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) return
+          const unpinned = await unpinnedSnapshotMatchesPending(snapshot, identity)
+          matched = unpinned.matched
+          matchedKey = unpinned.matchedKey
+        }
+        if (!matched) return
+        if (remaining > 0) {
+          remaining--
+          await invalidateSnapshotRow(snapshot)
+        }
+        else if (matchedKey && overflowMarked < TARGETED_OVERFLOW_MARK_CAP) {
+          overflowMarked++
+          if (snapshot.publicRightsKey === undefined) {
+            await ctx.db.patch(snapshot._id, {
+              publicRightsKey: matchedKey,
+              publicRightsRevision: 0,
+            })
+          }
+        }
+      }
+
+      const handleTargetedIdentity = async (identity: Identity) => {
+        const identityIdStr = String(identity._id)
+        if (seenTargetedIdentityIds.has(identityIdStr)) return
+        seenTargetedIdentityIds.add(identityIdStr)
+        if (identity.origin === 'folder_document' || identity.tombstonedAt !== undefined) return
+        const limit = targetedTakeLimit()
+        if (!limit) return
+        const snapshots = await ctx.db.query('learnSourceSnapshots')
+          .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q =>
+            q.eq('userId', identity.userId).eq('sourceIdentityId', identity._id).eq('evidencePurgedAt', undefined))
+          .take(limit)
+        for (const snapshot of snapshots) {
+          if (!targetedTakeLimit()) break
+          await handleTargetedSnapshot(snapshot, identity)
+        }
+      }
+
+      for (const exactUrl of exactUrls) {
+        const snapLimit = targetedTakeLimit()
+        if (!snapLimit) break
+        const byLocator = await ctx.db.query('learnSourceSnapshots')
+          .withIndex('by_rightsStatus_and_privateLocator', q =>
+            q.eq('rightsStatus', 'permitted').eq('privateLocator', exactUrl))
+          .take(snapLimit)
+        for (const snapshot of byLocator) {
+          if (!targetedTakeLimit()) break
+          await handleTargetedSnapshot(snapshot)
+        }
+        const idLimit = targetedTakeLimit()
+        if (!idLimit) break
+        const byCanonical = await ctx.db.query('learnSourceIdentities')
+          .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', exactUrl))
+          .take(idLimit)
+        for (const identity of byCanonical) {
+          if (!targetedTakeLimit()) break
+          await handleTargetedIdentity(identity)
+        }
+      }
+
+      for (const pathUrl of pathUrls) {
+        const queryPrefixes = pathUrl.endsWith('/') ? [`${pathUrl}?`] : [`${pathUrl}?`, `${pathUrl}/?`]
+        for (const prefix of queryPrefixes) {
+          const upperBound = `${prefix.slice(0, -1)}@`
+          const snapLimit = targetedTakeLimit()
+          if (!snapLimit) break
+          const byLocator = await ctx.db.query('learnSourceSnapshots')
+            .withIndex('by_rightsStatus_and_privateLocator', q =>
+              q.eq('rightsStatus', 'permitted').gte('privateLocator', prefix).lt('privateLocator', upperBound))
+            .take(snapLimit)
+          for (const snapshot of byLocator) {
+            if (!targetedTakeLimit()) break
+            await handleTargetedSnapshot(snapshot)
+          }
+          const idLimit = targetedTakeLimit()
+          if (!idLimit) break
+          const byCanonical = await ctx.db.query('learnSourceIdentities')
+            .withIndex('by_canonicalUrl', q => q.gte('canonicalUrl', prefix).lt('canonicalUrl', upperBound))
+            .take(idLimit)
+          for (const identity of byCanonical) {
+            if (!targetedTakeLimit()) break
+            await handleTargetedIdentity(identity)
+          }
+        }
+      }
     }
 
     for (const key of [undefined, ...pending.keys()]) {

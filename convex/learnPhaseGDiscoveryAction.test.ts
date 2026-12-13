@@ -3828,3 +3828,271 @@ test('#848 Fix #8: raw representation query is excluded from folderless storage 
     vi.useRealTimers()
   }
 })
+
+test('#848 R2 A3: query-stripped URL never hides verified bare /view after promoting /view?article=8675309, and correcting one promoted query sibling preserves unaffected sibling in discoverSources', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 10, 15, 0, 0)
+    await seedApprovedActionProfiles(t, now)
+    await t.run(ctx => ctx.db.insert('users', {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      name: OWNER.name,
+      learnV2Entitlement: { enabled: true, updatedAt: now },
+    }))
+    const owner = t.withIdentity(OWNER)
+    const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Homological mirror symmetry',
+      familiarity: 'Heard the terms',
+      focus: 'Fukaya categories',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const bareUrl = 'https://repr-iso.example.org/view'
+    const queryUrl1 = `${bareUrl}?article=8675309`
+    const queryUrl2 = `${bareUrl}?article=2`
+    const hash1 = '1'.repeat(64)
+    const hash1Updated = '9'.repeat(64)
+    const hash2 = '2'.repeat(64)
+    const hashBare = '3'.repeat(64)
+
+    const safeFetchSpy = vi.spyOn(safeFetchModule, 'safeFetchSource')
+
+    // Part 1: Discover and promote /view?article=8675309 to T0, then discover verified bare /view with different content -> BOTH retained!
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 1, key: 'Fukaya_category_1', title: 'Homological mirror symmetry Fukaya categories' }] }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(queryUrl1)
+      return {
+        ...makeSafeFetchSuccess(
+          queryUrl1,
+          'permitted',
+          'Homological mirror symmetry Fukaya categories first verified excerpt.',
+          { title: 'Homological Mirror Symmetry Article One', license: 'CC0-1.0' },
+        ),
+        finalUrl: queryUrl1,
+        observedUrls: [requested, queryUrl1],
+        publicLocator: 'https://repr-iso.example.org/',
+        contentHash: hash1,
+      }
+    })
+
+    const first = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: created.revision,
+      },
+      coverageThreshold: 1,
+      idempotencyKey: 'a3-discover-query1',
+    })
+    expect(first.ok).toBe(true)
+    expect(first.candidates).toHaveLength(1)
+    expect(JSON.stringify(first)).not.toContain('8675309')
+
+    const rowsAfterFirst = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())
+    expect(rowsAfterFirst).toHaveLength(1)
+    const promoted1 = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: created.voidId,
+      sourceId: rowsAfterFirst[0]!._id,
+      expectedSourceRevision: rowsAfterFirst[0]!.revision,
+    }) as { promoted: boolean, voidRevision: number }
+    expect(promoted1.promoted).toBe(true)
+
+    // Now rediscover where verified bare `/view` is returned with DIFFERENT content hash -> MUST retain BOTH!
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 2, key: 'Fukaya_category_bare', title: 'Homological mirror symmetry Fukaya overview' }] }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(bareUrl)
+      return {
+        ...makeSafeFetchSuccess(
+          bareUrl,
+          'permitted',
+          'Homological mirror symmetry Fukaya categories bare overview excerpt.',
+          { title: 'Homological Mirror Symmetry Bare Overview', license: 'CC0-1.0' },
+        ),
+        finalUrl: bareUrl,
+        observedUrls: [requested, bareUrl],
+        publicLocator: 'https://repr-iso.example.org/',
+        contentHash: hashBare,
+      }
+    })
+
+    const second = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: promoted1.voidRevision,
+      },
+      coverageThreshold: 2,
+      idempotencyKey: 'a3-discover-bare-alongside-query1',
+    })
+    expect(second.ok).toBe(true)
+    expect(second.candidates).toHaveLength(2)
+    expect(new Set(second.candidates.map(c => c.id)).size).toBe(2)
+    expect(second.candidates.map(c => c.title).sort()).toEqual([
+      'Homological Mirror Symmetry Article One',
+      'Homological Mirror Symmetry Bare Overview',
+    ])
+    expect(JSON.stringify(second)).not.toContain('8675309')
+
+    const rowsAfterBare = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())
+    expect(rowsAfterBare).toHaveLength(2)
+    expect(new Set(rowsAfterBare.map(r => r.representationKey)).size).toBe(2)
+
+    // Part 2: Promote two distinct query siblings (/view?article=1 and /view?article=2) on a fresh Void,
+    //         correct ONLY the first at delivery time -> unaffected second sibling MUST still be returned!
+    const created2 = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Derived algebraic geometry',
+      familiarity: 'Heard the terms',
+      focus: 'Cotangent complexes',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? {
+            pages: [
+              { id: 11, key: 'Derived_geo_1', title: 'Derived algebraic geometry cotangent 1' },
+              { id: 12, key: 'Derived_geo_2', title: 'Derived algebraic geometry cotangent 2' },
+            ],
+          }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      const isSecond = requested.includes('Derived_geo_2')
+      const target = isSecond ? queryUrl2 : queryUrl1
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(target)
+      return {
+        ...makeSafeFetchSuccess(
+          target,
+          'permitted',
+          isSecond
+            ? 'Derived algebraic geometry cotangent complexes sibling two excerpt.'
+            : 'Derived algebraic geometry cotangent complexes sibling one excerpt.',
+          {
+            title: isSecond ? 'Derived Geometry Sibling Two' : 'Derived Geometry Sibling One',
+            license: 'CC0-1.0',
+          },
+        ),
+        finalUrl: target,
+        observedUrls: [requested, target],
+        publicLocator: 'https://repr-iso.example.org/',
+        contentHash: isSecond ? hash2 : hash1,
+      }
+    })
+
+    const seededSiblings = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created2.voidId,
+        expectedVoidRevision: created2.revision,
+      },
+      coverageThreshold: 2,
+      idempotencyKey: 'a3-seed-two-siblings',
+    })
+    expect(seededSiblings.ok).toBe(true)
+    expect(seededSiblings.candidates).toHaveLength(2)
+
+    const void2Sources = await t.run(ctx => ctx.db
+      .query('phaseGFolderlessSources')
+      .withIndex('by_userId_and_folderlessVoidId', q => q
+        .eq('userId', OWNER.tokenIdentifier).eq('folderlessVoidId', created2.voidId))
+      .collect())
+    expect(void2Sources).toHaveLength(2)
+    let latestVoid2Rev = (await t.run(ctx => ctx.db.get(created2.voidId)))!.revision
+    for (const row of void2Sources) {
+      const p = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+        folderlessVoidId: created2.voidId,
+        sourceId: row._id,
+        expectedSourceRevision: row.revision,
+      }) as { promoted: boolean, voidRevision: number }
+      expect(p.promoted).toBe(true)
+      latestVoid2Rev = p.voidRevision
+    }
+
+    // Now rediscover with coverageThreshold: 3 (both T0 siblings load in `existing_accepted`, then the 3rd stage
+    // triggers a publisher fetch during which ONLY sibling 1 `/view?article=8675309` is corrected!).
+    // Wait: during the 3rd fetch we correct sibling 1 in canonical authority (WITHOUT bumping void2.revision via
+    // a cross-owner content update — wait: storeVerifiedSharedPublicSource WILL sweep sibling 1 and bump void2.revision
+    // unless we pass a non-folderless update or test delivery-time suppression directly!).
+    // Let's verify BOTH:
+    // (a) Direct delivery-time correction via `commitDiscoveryDeliveryAuthority` with BOTH promoted siblings ->
+    //     only sibling 1 is suppressed, sibling 2 survives (`admitted: true`, `suppressedFolderlessSourceIds: [id1]`)!
+    // (b) End-to-end `discoverSources` where sibling 1 is corrected mid-run before delivery ->
+    //     `discoverSources` returns ONLY unaffected sibling 2!
+    const promotedRows = await t.run(ctx => ctx.db
+      .query('phaseGFolderlessSources')
+      .withIndex('by_userId_and_folderlessVoidId', q => q
+        .eq('userId', OWNER.tokenIdentifier).eq('folderlessVoidId', created2.voidId))
+      .collect())
+    const sibling1Row = promotedRows.find(r => r.title === 'Derived Geometry Sibling One')!
+    const sibling2Row = promotedRows.find(r => r.title === 'Derived Geometry Sibling Two')!
+    expect(sibling1Row.representationKey).toBeDefined()
+    expect(sibling2Row.representationKey).toBeDefined()
+    expect(sibling1Row.representationKey).not.toBe(sibling2Row.representationKey)
+
+    // Interleave sibling 1's canonical correction via the real registered `storeVerifiedSharedPublicSource`
+    // during the 3rd stage's safeFetch so prepareDiscoveryContext saw BOTH promoted T0 siblings,
+    // then before delivery ONLY sibling 1 (`/view?article=8675309`) advances to hash1Updated!
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 13, key: 'Derived_geo_3', title: 'Derived algebraic geometry cotangent 3' }] }
+        : { message: { items: [] } },
+    ))))
+    let correctedMidRun = false
+    safeFetchSpy.mockImplementation(async () => {
+      if (!correctedMidRun) {
+        correctedMidRun = true
+        const latestObs = await t.run(async (ctx) => {
+          const { latestObservation } = await import('./lib/learnPhaseGSourceAuthority')
+          return await latestObservation(ctx)
+        })
+        await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+          canonicalUrl: queryUrl1,
+          publicLocator: bareUrl,
+          title: 'Derived Geometry Sibling One Updated',
+          attribution: 'Publisher',
+          license: 'CC0-1.0',
+          rightsProvenance: 'html_license',
+          contentHash: hash1Updated,
+          contentType: 'text/html',
+          verifiedExcerpt: 'Updated sibling one excerpt.',
+          fetch: { observationVersion: latestObs, urls: [queryUrl1] },
+          nowMs: now + 50,
+        })
+      }
+      throw new SafeFetchError('network_failure')
+    })
+
+    const filteredDelivery = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created2.voidId,
+        expectedVoidRevision: latestVoid2Rev,
+      },
+      coverageThreshold: 3,
+      idempotencyKey: 'a3-correct-sibling1-keep-sibling2',
+    })
+    expect(filteredDelivery.ok).toBe(true)
+    expect(filteredDelivery.candidates).toHaveLength(1)
+    expect(filteredDelivery.candidates[0]?.title).toBe('Derived Geometry Sibling Two')
+    expect(filteredDelivery.candidates[0]?.id).toBe(sibling2Row.publicSourceId)
+    expect(JSON.stringify(filteredDelivery)).not.toContain('Derived Geometry Sibling One')
+  }
+  finally {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  }
+})

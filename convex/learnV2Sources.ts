@@ -477,6 +477,7 @@ async function sourcePublicAccessAllowed(
   identity?: Doc<'learnSourceIdentities'> | null,
 ) {
   if (!HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(source)) return true
+  if (source.rightsStatus === 'prohibited') return false
   if (source.status === 'candidate' || !hasPublicEvidence(source, identity)) return true
   return !(await isPhaseGSnapshotWithdrawn(ctx, source, identity))
 }
@@ -628,9 +629,11 @@ const listSourceReviewRead = defineTeachingRead({
         async scoped => teachingAllowed && await sourceBodyAvailable(scoped, userId, source._id, { allowUnaccepted: true }))
       const phaseGAccessAllowed = !HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(source)
         ? true
-        : identity.origin === 'folder_document' || !hasPublicEvidence(source, identity)
-          ? true
-          : !await isPhaseGSnapshotWithdrawn(ctx, source, identity)
+        : source.rightsStatus === 'prohibited'
+          ? false
+          : identity.origin === 'folder_document' || !hasPublicEvidence(source, identity)
+            ? true
+            : !await isPhaseGSnapshotWithdrawn(ctx, source, identity)
       const available = baseAvailable && phaseGAccessAllowed
       const excerpt = available ? await retainedSourceExcerpt(ctx, userId, source._id, { allowUnaccepted: true }) : null
       const hasContent = available && source.rightsStatus === 'permitted' && excerpt?.rightsStatus === 'permitted'
@@ -823,14 +826,14 @@ export const commitFetchResult = internalMutation({
     const identity = await ctx.db.get(source.sourceIdentityId)
     if (!identity || identity.userId !== userId || identity.tombstonedAt || !identity.canonicalUrl) throw new Error('Source identity unavailable')
     const now = Date.now()
-    const applySweeps = async (sweeps: readonly RightsSweep[]) => {
+    const applySweeps = async (sweeps: readonly RightsSweep[], observedUrls?: readonly string[]) => {
       const pending = new Map<string, RightsSweep>()
-      for (const sweep of sweeps.slice(0, 8)) {
+      for (const sweep of sweeps.slice(0, 32)) {
         const row = await ctx.db.get(sweep.id)
         if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
       }
       if (!pending.size) return
-      const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now)
+      const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, { observedUrls })
       for (const { id } of pending.values()) {
         await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
       }
@@ -893,7 +896,7 @@ export const commitFetchResult = internalMutation({
           primaryRightsKey = committedAccess.primaryRightsKey
           primaryRightsRevision = committedAccess.primaryRightsRevision
           if (committedAccess.corrections.length) {
-            await applySweeps(committedAccess.corrections)
+            await applySweeps(committedAccess.corrections, [identity.canonicalUrl, finalUrl, ...(args.result.observedUrls ?? [])])
           }
         }
         else {
@@ -901,12 +904,13 @@ export const commitFetchResult = internalMutation({
           // getSource/listSources/listSourceReview/acceptSource remain fail-closed.
           primaryRightsKey = 'denied'
           if (lease.withdrawalRecordedAt === undefined) {
+            const withdrawalUrls = [identity.canonicalUrl, finalUrl, ...(args.result.observedUrls ?? [])]
             const { sweeps } = await withdrawObservedPublicAccess(ctx, {
-              urls: [identity.canonicalUrl, finalUrl, ...(args.result.observedUrls ?? [])],
+              urls: withdrawalUrls,
               reason: args.result.rightsStatus === 'prohibited' ? 'noarchive' : 'rights_unknown',
               now,
             })
-            if (sweeps.length) await applySweeps(sweeps)
+            if (sweeps.length) await applySweeps(sweeps, withdrawalUrls)
           }
         }
       }
@@ -964,12 +968,13 @@ export const commitFetchResult = internalMutation({
       const trackPhaseGFailure = (args.result.reason === 'robots_denied' || args.result.reason === 'authentication_required')
         && (HAS_PHASE_G_CAPABILITIES || lease.observationVersion !== undefined)
       if (trackPhaseGFailure && lease.withdrawalRecordedAt === undefined) {
+        const failureUrls = [identity.canonicalUrl, ...(args.result.observedUrls ?? [])]
         const { sweeps } = await withdrawObservedPublicAccess(ctx, {
-          urls: [identity.canonicalUrl, ...(args.result.observedUrls ?? [])],
+          urls: failureUrls,
           reason: args.result.reason === 'robots_denied' ? 'robots_denied' : 'noarchive',
           now,
         })
-        if (sweeps.length) await applySweeps(sweeps)
+        if (sweeps.length) await applySweeps(sweeps, failureUrls)
       }
       const nextRevision = incrementRecordRevision(source.recordRevision)
       await ctx.db.patch(source._id, {

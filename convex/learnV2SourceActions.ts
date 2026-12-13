@@ -135,14 +135,14 @@ export async function orchestrateSourceFetch(
       }
       catch (commitError) {
         // Persist authenticated permitted publisher corrections even when a
-        // concurrent candidate removal/revision conflict refuses commitFetchResult
-        // (whose throw rolls back its transaction while leaving the lease intact).
+        // concurrent candidate removal, revision conflict, or mid-fetch owner
+        // entitlement withdrawal refuses commitFetchResult (whose throw rolls
+        // back its transaction while leaving the server-issued lease intact).
         const commitMessage = commitError instanceof Error ? commitError.message : ''
         if (fetched.rights.status === 'permitted'
           && commitMessage !== 'Source evidence unavailable'
           && commitMessage !== 'Fetch lease unavailable'
-          && commitMessage !== 'Fetch lease expired'
-          && commitMessage !== 'Learn V2 access denied') {
+          && commitMessage !== 'Fetch lease expired') {
           try {
             await persistObservedPermittedCorrection(fetched)
           }

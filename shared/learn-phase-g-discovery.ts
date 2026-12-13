@@ -242,6 +242,7 @@ export type DiscoveryCandidate = {
   id: string
   publicSourceId?: string
   folderlessSourceId?: string
+  representationKey?: string
   rightsRevision?: number
   grants?: SourceGrant[]
   cachePin?: string
@@ -276,6 +277,7 @@ export type VerifiedPublisherCoverage =
   | {
       verified: true
       finalUrl: string
+      representationKey?: string
       rightsRevision?: number
       grants?: SourceGrant[]
       publicLocator?: string
@@ -991,6 +993,7 @@ export async function runDiscoveryWaterfall(
     subjectArea?: CuratedOerSubjectArea
     verifyPublisherCandidate?: PublisherCoverageVerifier
     initialExcludeUrls?: readonly string[]
+    initialExcludeRepresentationKeys?: readonly string[]
     maxPublisherFetchesPerStage?: number
     maxPublisherFetchAttempts?: number
     runDeadlineAt?: number
@@ -1037,6 +1040,7 @@ export async function runDiscoveryWaterfall(
     const canonical = canonicalizeDiscoveryUrl(rawUrl)
     if (canonical) seenUrls.add(canonical)
   }
+  const seenRepresentationKeys = new Set<string>(input.initialExcludeRepresentationKeys ?? [])
   const seenAcceptedIds = new Set<string>()
   const seenContentHashes = new Set<string>()
   const seenDois = new Set<string>()
@@ -1279,8 +1283,11 @@ export async function runDiscoveryWaterfall(
         if (normalizedHash) seenContentHashes.add(normalizedHash)
         if (normalizedDoi) seenDois.add(normalizedDoi)
         if (!folderDoc) {
+          if (candidate.representationKey) {
+            seenRepresentationKeys.add(candidate.representationKey)
+          }
           const parsed = new URL(canonical)
-          if (parsed.pathname !== '/' || parsed.search !== '') {
+          if (!candidate.representationKey && (parsed.pathname !== '/' || parsed.search !== '')) {
             seenUrls.add(canonical)
           }
         }
@@ -1290,7 +1297,7 @@ export async function runDiscoveryWaterfall(
         continue
       }
 
-      if (seenUrls.has(canonical)) continue
+      if (seenUrls.has(canonical) || (candidate.representationKey && seenRepresentationKeys.has(candidate.representationKey))) continue
       const candidateDoi = candidate.doi?.trim().toLowerCase()
       if (candidateDoi && seenDois.has(candidateDoi)) {
         rejectedUnverified++
@@ -1352,10 +1359,12 @@ export async function runDiscoveryWaterfall(
           continue
         }
         const verifiedUrl = canonicalizeDiscoveryUrl(verification.finalUrl)
+        const verifiedRepresentationKey = verification.representationKey
         const normalizedContentHash = verification.contentHash.trim().toLowerCase()
         if (
           !verifiedUrl
           || seenUrls.has(verifiedUrl)
+          || (verifiedRepresentationKey && seenRepresentationKeys.has(verifiedRepresentationKey))
           || !normalizedContentHash
           || seenContentHashes.has(normalizedContentHash)
         ) {
@@ -1366,6 +1375,7 @@ export async function runDiscoveryWaterfall(
         const candidateWithVerification: DiscoveryCandidate = {
           ...resolvedCandidate,
           url: verifiedUrl,
+          ...(verifiedRepresentationKey ? { representationKey: verifiedRepresentationKey } : {}),
           ...(publisherTitle ? { title: publisherTitle, verifiedTitle: publisherTitle } : {}),
           ...(verification.publicLocator ? { publicLocator: verification.publicLocator } : {}),
           ...(verification.license ? { license: verification.license } : {}),
@@ -1388,6 +1398,7 @@ export async function runDiscoveryWaterfall(
         newlyCoveredForCandidate = coverageEval.newlyCovered
         seenUrls.add(canonical)
         seenUrls.add(verifiedUrl)
+        if (verifiedRepresentationKey) seenRepresentationKeys.add(verifiedRepresentationKey)
         seenContentHashes.add(normalizedContentHash)
         if (candidateDoi) seenDois.add(candidateDoi)
         resolvedCandidate = candidateWithVerification
@@ -1405,6 +1416,7 @@ export async function runDiscoveryWaterfall(
           continue
         }
         seenUrls.add(canonical)
+        if (resolvedCandidate.representationKey) seenRepresentationKeys.add(resolvedCandidate.representationKey)
         if (preVerifiedHash) seenContentHashes.add(preVerifiedHash)
         if (candidateDoi) seenDois.add(candidateDoi)
       }
