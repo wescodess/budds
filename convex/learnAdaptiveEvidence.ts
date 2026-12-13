@@ -288,9 +288,10 @@ async function readActivityEvidence(
         return blockedResult('unavailable')
       }
       if (
-        isContentPublicSourceAuthorityRequired(content, blueprint)
+        isContentPublicSourceAuthorityRequired(content, blueprint, learningVoid)
         && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id, {
           blueprint,
+          learningVoid,
         })).ok
       ) {
         return blockedResult('unavailable')
@@ -299,6 +300,7 @@ async function readActivityEvidence(
         userId,
         historical,
         learningVoidId: learningVoid._id,
+        learningVoid,
         sessionContentId: content._id,
         sessionContentRevision: content.revision,
         primaryObjectiveId: session.primaryObjectiveId,

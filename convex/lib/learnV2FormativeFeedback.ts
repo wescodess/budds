@@ -1582,9 +1582,10 @@ async function validateFormativeSlotAndBlocks(
   }
 
   if (
-    isContentPublicSourceAuthorityRequired(content, blueprint)
+    isContentPublicSourceAuthorityRequired(content, blueprint, voidRow)
     && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id, {
       blueprint,
+      learningVoid: voidRow,
     })).ok
   ) {
     return { ok: false, reasonCode: stage === 'retrieval' ? 'retrieval_evidence_unavailable' : 'evidence_unavailable' }
@@ -2860,9 +2861,10 @@ export async function readFormativeStageStateForOwner(
   }
 
   if (
-    isContentPublicSourceAuthorityRequired(content, blueprint)
+    isContentPublicSourceAuthorityRequired(content, blueprint, voidRow)
     && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id, {
       blueprint,
+      learningVoid: voidRow,
     })).ok
   ) {
     return unavailable('evidence_unavailable')

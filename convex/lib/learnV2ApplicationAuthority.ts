@@ -1459,6 +1459,7 @@ export async function openIndependentApplicationForOwner(
   if (
     !await areContentManifestPublicSourcesLive(ctx, userId, content, voidRow._id, {
       blueprint,
+      learningVoid: voidRow,
     })
   ) {
     return blocked('evidence_unavailable', ['t0_source_snapshot_unavailable'], false)
@@ -1478,6 +1479,7 @@ export async function openIndependentApplicationForOwner(
       promptDigest,
       isV2Contract,
       blueprint,
+      voidRow,
     )
     if (!verifiedEvidence) {
       return blocked('evidence_unavailable', ['t0_support_evidence_unavailable'], false)
@@ -1535,7 +1537,7 @@ export async function openIndependentApplicationForOwner(
       if (!identity || identity.userId !== userId || identity.learningVoidId !== voidRow._id || identity.tombstonedAt !== undefined) {
         return blocked('evidence_unavailable', ['t0_source_identity_unavailable'], false)
       }
-      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { learningVoid: voidRow })) {
         return blocked('evidence_unavailable', ['t0_source_snapshot_unavailable'], false)
       }
       const storedEvidence = source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && Boolean(excerpt.excerpt?.trim())
@@ -1895,7 +1897,7 @@ export async function readIndependentApplicationPromptForOwner(
     }
   }
 
-  const sources = await readLearnV2ContentEvidenceSources(ctx, userId, content, voidRow._id)
+  const sources = await readLearnV2ContentEvidenceSources(ctx, userId, content, voidRow._id, undefined, false, undefined, false, undefined, voidRow)
   if (!sources) {
     return {
       status: 'withheld',
@@ -2154,9 +2156,10 @@ export async function deliverOpportunityAssistanceWithMeta(
 
   const now = Date.now()
   if (
-    isContentPublicSourceAuthorityRequired(content, blueprint)
+    isContentPublicSourceAuthorityRequired(content, blueprint, voidRow)
     && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id, {
       blueprint,
+      learningVoid: voidRow,
     })).ok
   ) {
     if (targetOpportunity) {
@@ -2357,7 +2360,7 @@ export async function deliverOpportunityAssistanceWithMeta(
     throw new Error('Study session revision conflict')
   }
 
-  const evidenceSources = await readLearnV2ContentEvidenceSources(ctx, userId, content, voidRow._id)
+  const evidenceSources = await readLearnV2ContentEvidenceSources(ctx, userId, content, voidRow._id, undefined, false, undefined, false, undefined, voidRow)
   if (!evidenceSources) {
     return {
       result: await recordOpportunityAssistanceDenial(ctx, userId, {

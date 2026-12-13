@@ -25,7 +25,11 @@ import {
   retrySessionContentGenerationInTx,
   startStudySessionInTx,
 } from './learnV2SessionContent'
-import { hasPendingPhaseGDownstreamBackfillOverflow } from './lib/learnPhaseGDownstreamAuthority'
+import {
+  hasPendingPhaseGDownstreamBackfillOverflow,
+  PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS,
+  protectWithdrawnSnapshotDownstreamRows,
+} from './lib/learnPhaseGDownstreamAuthority'
 import { EQUAL_GROUPS_SOURCE } from './lib/learnV2EqualGroupsPack'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 
@@ -5681,6 +5685,755 @@ describe('Phase G live public-source rights enforcement across downstream teachi
     const commitSourceAfter = await sourceBlocked.t.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, sourceBlocked.deliveryArgs)
     expect(commitSourceAfter).toMatchObject({ admitted: true, folderlessVoidRevision: 2 })
     expect(await sourceBlocked.inspectPersisted()).toEqual({ revision: 2, stage: 'lesson', sourceCount: 1 })
+    vi.clearAllTimers()
+  }, 60_000)
+
+  test('Stage B R3 Probe 1: cross-owner withdrawal with 26 started lessons suppresses 9th..26th owners immediately on rollback pre-drain across immediate, deferred commit, and deferred lease release', async () => {
+    const now = 1_800_000_200_000
+    vi.setSystemTime(now)
+
+    const assertReplayRefused = async (
+      ownerClient: SeededGraph['owner'],
+      studySessionId: Id<'studySessions'>,
+      expectedSessionRevision: number,
+      idempotencyKey: string,
+      label: string,
+    ) => {
+      try {
+        const res = await ownerClient.mutation(api.learnV2SessionContent.startStudySession, {
+          studySessionId,
+          expectedSessionRevision,
+          expectedContentRevision: 1,
+          idempotencyKey,
+        })
+        expect(res, `${label} must never return in_progress`).toMatchObject({
+          status: 'unavailable',
+          reasonCode: 'evidence_unavailable',
+        })
+      }
+      catch (error) {
+        expect(String(error), `${label} refusal error`).toMatch(/Study session is not ready|evidence is unavailable/iu)
+      }
+    }
+
+    for (const withdrawalPath of ['immediate_orchestrated', 'deferred_commit_orchestrated', 'deferred_release_lease'] as const) {
+      vi.setSystemTime(now)
+      phaseGFlags.enabled = false
+      const t = convexTest({ schema, modules, transactionLimits: true })
+
+      // Positive control: pure folder-only started lesson stays readable & replayable throughout.
+      const folderControl = await seedFolderOnlyGraph(t)
+
+      // Seed 26 distinct web owners, each with a published & started legacy unmarked lesson
+      // citing S1 with uncited input S2 (SECOND_URL), so owners #9..#26 sit well past
+      // LEARN_PHASE_G_CLEANUP_BATCH_SIZE (= 8).
+      const webOwners: Array<{
+        graph: SeededGraph
+        contentId: Id<'sessionContent'>
+        readyRev: number
+        startKey: string
+      }> = []
+      for (let i = 0; i < 26; i++) {
+        const graph = await seedPublicWebGraph({
+          runtime: t,
+          identity: {
+            tokenIdentifier: `https://auth.example.com|r3-p1-web-${withdrawalPath}-${i}`,
+            name: `Web Owner ${i}`,
+          },
+          submittedUrl: `https://submitted-${i}.example.org/thermo-entry`,
+          fetchedUrl: `https://cdn-${i}.example.org/articles/thermo?v=1`,
+          legacyUnmarked: true,
+          includeSecondUnmarkedWebSource: true,
+          sourcePolicy: 'folder_plus_web',
+        })
+        const contentId = await publishLessonThroughRegisteredPipeline(graph)
+        const readyRev = (await t.run(ctx => ctx.db.get(graph.sessionId)))!.revision
+        const startKey = `r3-p1-start-${withdrawalPath}-${i}`
+        await startLesson(graph, startKey)
+        webOwners.push({ graph, contentId, readyRev, startKey })
+      }
+
+      // Seed Owner B with a candidate for SECOND_URL (carried off-mode fetch).
+      const ownerB = t.withIdentity(OWNER_B)
+      await ownerB.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: OWNER_B.tokenIdentifier, enabled: true })
+      const bFolderId = await ownerB.mutation(api.folders.createFolder, { name: `Owner B ${withdrawalPath}` })
+      const bVoid = await ownerB.mutation(api.learnV2Lifecycle.createLearningVoid, {
+        folderId: bFolderId,
+        title: `Owner B Void ${withdrawalPath}`,
+        idempotencyKey: `r3-p1-bvoid-${withdrawalPath}`,
+      })
+      const bBp = await ownerB.mutation(api.learnV2Lifecycle.createBlueprintDraft, {
+        learningVoidId: bVoid!._id,
+        expectedVoidRevision: 1,
+        idempotencyKey: `r3-p1-bbp-${withdrawalPath}`,
+      })
+      const bCand = await ownerB.mutation(api.learnV2Sources.registerCandidate, {
+        learningVoidId: bVoid!._id,
+        blueprintRevisionId: bBp!._id,
+        url: SECOND_URL,
+        expectedVoidRevision: 2,
+        expectedBlueprintRecordRevision: 1,
+        idempotencyKey: `r3-p1-bcand-${withdrawalPath}`,
+      }) as { sourceSnapshotId: Id<'learnSourceSnapshots'> }
+
+      const activateWithInterruptedMigration = async () => {
+        phaseGFlags.enabled = true
+        await t.mutation(internal.learnPhaseGSearch.backfillPhaseGSourceProvenance, {})
+        await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+        // Source migration stamped phaseGDownstreamAuditPending: true on ALL 26 web voids
+        // and left the pure folder-only control void untouched.
+        const voidFlags = await t.run(async (ctx) => ({
+          folderFlag: (await ctx.db.get(folderControl.voidId))?.phaseGDownstreamAuditPending ?? null,
+          webFlags: await Promise.all(webOwners.map(async w => (await ctx.db.get(w.graph.voidId))?.phaseGDownstreamAuditPending ?? null)),
+        }))
+        expect(voidFlags.folderFlag).toBeNull()
+        expect(voidFlags.webFlags.every(flag => flag === true)).toBe(true)
+
+        // Interrupt downstream migration after 1 row globally (leaving all 26 web lessons & receipts unmarked).
+        const step = await t.mutation(internal.learnV2SessionContent.backfillPhaseGDownstreamLessonProvenance, {
+          batchSize: 1,
+          scheduleContinuation: true,
+        })
+        expect(step).toMatchObject({ ok: true, enabled: true, processed: 1, hasMore: true, continuationScheduled: true })
+      }
+
+      let activated = false
+      let sawImmediate = false
+      let sawDeferredCommit = false
+      let sawDeferredRelease = false
+      const actionCtx = {
+        auth: { getUserIdentity: async () => OWNER_B },
+        runQuery: (ref: Parameters<typeof ownerB.query>[0], args: Record<string, unknown>) =>
+          ownerB.query(ref, args as never),
+        runMutation: async (ref: Parameters<typeof ownerB.mutation>[0], args: Record<string, unknown>) => {
+          const fnName = getFunctionName(ref as never)
+          if (fnName === 'learnPhaseGSearch:invalidateSharedPublicSourceRights') {
+            sawImmediate = true
+          }
+          if (withdrawalPath === 'deferred_commit_orchestrated' && fnName === 'learnV2Sources:commitFetchResult' && !activated) {
+            activated = true
+            sawDeferredCommit = true
+            await activateWithInterruptedMigration()
+          }
+          if (withdrawalPath === 'deferred_release_lease' && fnName === 'learnV2Sources:releaseFetchLease' && !activated) {
+            activated = true
+            sawDeferredRelease = true
+            await activateWithInterruptedMigration()
+          }
+          return await ownerB.mutation(ref, args as never)
+        },
+      }
+
+      await orchestrateSourceFetch(actionCtx as never, {
+        sourceSnapshotId: bCand.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `r3-p1-fetch-${withdrawalPath}`,
+      }, async () => {
+        if (withdrawalPath === 'immediate_orchestrated') {
+          activated = true
+          await activateWithInterruptedMigration()
+          throw new SafeFetchError('robots_denied', false, [SECOND_URL])
+        }
+        if (withdrawalPath === 'deferred_commit_orchestrated') {
+          throw new SafeFetchError('robots_denied', false, [SECOND_URL])
+        }
+        throw new SafeFetchError('network_failure', true, [SECOND_URL], 'robots_denied', [SECOND_URL])
+      })
+
+      if (withdrawalPath === 'immediate_orchestrated') expect(sawImmediate).toBe(true)
+      else if (withdrawalPath === 'deferred_commit_orchestrated') expect(sawDeferredCommit).toBe(true)
+      else expect(sawDeferredRelease).toBe(true)
+
+      // Confirm 9th..26th owners genuinely remain unmarked pre-drain (proving O(1) void guard is active!).
+      const tailUnmarked = await t.run(async (ctx) => {
+        const statuses = []
+        for (const w of webOwners.slice(8)) {
+          const content = await ctx.db.get(w.contentId)
+          const receipt = await ctx.db.query('learnPlanCommandReceipts')
+            .withIndex('by_userId_and_idempotencyKey', q =>
+              q.eq('userId', w.graph.userId).eq('idempotencyKey', w.startKey))
+            .unique()
+          statuses.push({
+            contentStatus: content?.publicSourceAuditStatus ?? null,
+            receiptStatus: receipt?.publicSourceAuditStatus ?? null,
+          })
+        }
+        return statuses
+      })
+      expect(tailUnmarked.filter(s => s.contentStatus === null && s.receiptStatus === null).length).toBeGreaterThanOrEqual(18)
+
+      // IMMEDIATELY roll back Phase G BEFORE scheduled cleanup drains!
+      phaseGFlags.enabled = false
+
+      // ALL 26 owners (specifically including 9th..26th!) MUST receive 0 blocks & refused replay immediately pre-drain!
+      for (const [idx, w] of webOwners.entries()) {
+        const dto = await w.graph.owner.query(api.learnV2SessionContent.getSessionContent, {
+          studySessionId: w.graph.sessionId,
+        })
+        expect(dto?.blocks.length ?? 0, `${withdrawalPath} pre-drain owner #${idx + 1} blocks`).toBe(0)
+        await assertReplayRefused(w.graph.owner, w.graph.sessionId, w.readyRev, w.startKey, `${withdrawalPath} pre-drain owner #${idx + 1} replay`)
+      }
+      // Folder-only control stays readable immediately pre-drain!
+      expect((await folderControl.owner.query(api.learnV2SessionContent.getSessionContent, {
+        studySessionId: folderControl.sessionId,
+      }))?.blocks.length).toBe(8)
+
+      // After scheduled cleanup drains under rollback, ALL 26 owners remain suppressed!
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+      for (const idx of [0, 8, 17, 25]) {
+        const w = webOwners[idx]!
+        expect((await w.graph.owner.query(api.learnV2SessionContent.getSessionContent, {
+          studySessionId: w.graph.sessionId,
+        }))?.blocks.length ?? 0, `${withdrawalPath} post-cleanup owner #${idx + 1} blocks`).toBe(0)
+        await assertReplayRefused(w.graph.owner, w.graph.sessionId, w.readyRev, w.startKey, `${withdrawalPath} post-cleanup owner #${idx + 1} replay`)
+      }
+
+      // When Phase G re-activates and global downstream migration completes, phaseGDownstreamAuditPending
+      // clears cleanly across all 26 voids while row-level provenance keeps rollback fail-closed!
+      if (withdrawalPath === 'immediate_orchestrated') {
+        phaseGFlags.enabled = true
+        await t.mutation(internal.learnV2SessionContent.backfillPhaseGDownstreamLessonProvenance, {})
+        await t.finishAllScheduledFunctions(vi.runAllTimers)
+        const clearedFlags = await t.run(async ctx =>
+          await Promise.all(webOwners.map(async w => (await ctx.db.get(w.graph.voidId))?.phaseGDownstreamAuditPending ?? null)),
+        )
+        expect(clearedFlags.every(flag => flag === null)).toBe(true)
+        const idempotent = await t.mutation(internal.learnV2SessionContent.backfillPhaseGDownstreamLessonProvenance, {})
+        expect(idempotent).toMatchObject({ ok: true, enabled: true, processed: 0, hasMore: false })
+
+        phaseGFlags.enabled = false
+        for (const idx of [0, 8, 25]) {
+          const w = webOwners[idx]!
+          expect((await w.graph.owner.query(api.learnV2SessionContent.getSessionContent, {
+            studySessionId: w.graph.sessionId,
+          }))?.blocks.length ?? 0, `post-clear rollback owner #${idx + 1}`).toBe(0)
+          await assertReplayRefused(w.graph.owner, w.graph.sessionId, w.readyRev, w.startKey, `post-clear rollback owner #${idx + 1} replay`)
+        }
+      }
+      vi.clearAllTimers()
+    }
+  }, 120_000)
+
+  test('Stage B R3 Probe 2: two matching owners with 13 superseded plans stay suppressed immediately on rollback pre-drain despite prohibited snapshot and zero unrelated backlog', async () => {
+    const now = 1_800_000_250_000
+    vi.setSystemTime(now)
+    phaseGFlags.enabled = false
+    const t = convexTest({ schema, modules, transactionLimits: true })
+
+    // Seed Owner 0 first, then its 13 older superseded plans (no unrelated backlog — only Owner 0 + Owner 1!),
+    // then Owner 1's active lesson & start receipt. Each superseded plan carries 64 sessions with 1 dense
+    // unmarked published lesson on session 0 (13 superseded + 2 active = 15 total lessons <= 16 inline limit,
+    // exhausting BOTH the 600-range inline scan budget on Owner 0 and the remaining 200-range global inline
+    // backfill budget before reaching Owner 1!).
+    const owners: Array<{
+      graph: SeededGraph
+      contentId: Id<'sessionContent'>
+      readyRev: number
+      startKey: string
+    }> = []
+    const owner0Graph = await seedPublicWebGraph({
+      runtime: t,
+      identity: {
+        tokenIdentifier: 'https://auth.example.com|r3-p2-owner-0',
+        name: 'Superseded Plan Owner 0',
+      },
+      submittedUrl: 'https://p2-submitted-0.example.org/thermo',
+      fetchedUrl: 'https://p2-cdn-0.example.org/thermo?v=1',
+      legacyUnmarked: true,
+      includeSecondUnmarkedWebSource: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    const owner0ContentId = await publishLessonThroughRegisteredPipeline(owner0Graph)
+    const owner0ReadyRev = (await t.run(ctx => ctx.db.get(owner0Graph.sessionId)))!.revision
+    const owner0StartKey = 'r3-p2-start-0'
+    await startLesson(owner0Graph, owner0StartKey)
+    owners.push({ graph: owner0Graph, contentId: owner0ContentId, readyRev: owner0ReadyRev, startKey: owner0StartKey })
+
+    await t.run(async (ctx) => {
+      const first = owner0Graph
+      for (let p = 0; p < 13; p++) {
+        const supPlanRevId = await ctx.db.insert('studyPlanRevisions', {
+          userId: first.userId,
+          studyPlanId: first.planId,
+          learningVoidId: first.voidId,
+          revision: 10 + p,
+          recordRevision: 1,
+          status: 'superseded',
+          blueprintRevisionId: first.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          timezone: 'America/Toronto',
+          createdAt: now - 10_000 + p,
+          updatedAt: now - 10_000 + p,
+        })
+        let firstSessionId: Id<'studySessions'> | null = null
+        for (let s = 0; s < 64; s++) {
+          const sid = await ctx.db.insert('studySessions', {
+            userId: first.userId,
+            studyPlanRevisionId: supPlanRevId,
+            primaryObjectiveId: first.objectiveId,
+            status: 'planned',
+            revision: 1,
+            scheduledStartAt: now - 5_000 + s,
+            timezone: 'America/Toronto',
+          })
+          if (s === 63) firstSessionId = sid
+        }
+        const supContentId = await ctx.db.insert('sessionContent', {
+          userId: first.userId,
+          studySessionId: firstSessionId!,
+          studyPlanRevisionId: supPlanRevId,
+          blueprintRevisionId: first.blueprintRevisionId,
+          objectiveId: first.objectiveId,
+          revision: 1,
+          status: 'published',
+          createdAt: now - 5_000 + p,
+          publishedAt: now - 5_000 + p,
+        })
+        // 32 claims × 1 support each (~36 DB ops per superseded lesson) on the last session of each
+        // superseded plan so 13 superseded plans exhaust BOTH the 600-range inline scan budget and
+        // the remaining 200-range global inline backfill budget before reaching Owner 1!
+        for (let c = 0; c < 32; c++) {
+          const claimId = await ctx.db.insert('sessionContentClaims', {
+            userId: first.userId,
+            sessionContentId: supContentId,
+            order: c,
+            claim: `Superseded plan ${p} claim ${c}`,
+            verifierVersion: 'learn-v2.entailment.v2',
+            confidence: 0.92,
+          })
+          await ctx.db.insert('learnClaimSupports', {
+            userId: first.userId,
+            sessionContentClaimId: claimId,
+            sourceExcerptId: first.excerptId,
+            sourceSnapshotId: first.snapshotId,
+            entailment: 'entailed',
+            verifierVersion: 'learn-v2.entailment.v2',
+            confidence: 0.92,
+            conflictStatus: 'clear',
+            evidenceStatus: 'evidence_available',
+          })
+        }
+      }
+    })
+
+    const owner1Graph = await seedPublicWebGraph({
+      runtime: t,
+      identity: {
+        tokenIdentifier: 'https://auth.example.com|r3-p2-owner-1',
+        name: 'Superseded Plan Owner 1',
+      },
+      submittedUrl: 'https://p2-submitted-1.example.org/thermo',
+      fetchedUrl: 'https://p2-cdn-1.example.org/thermo?v=1',
+      legacyUnmarked: true,
+      includeSecondUnmarkedWebSource: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    const owner1ContentId = await publishLessonThroughRegisteredPipeline(owner1Graph)
+    const owner1ReadyRev = (await t.run(ctx => ctx.db.get(owner1Graph.sessionId)))!.revision
+    const owner1StartKey = 'r3-p2-start-1'
+    await startLesson(owner1Graph, owner1StartKey)
+    owners.push({ graph: owner1Graph, contentId: owner1ContentId, readyRev: owner1ReadyRev, startKey: owner1StartKey })
+
+    // Enable Phase G, run source migration (stamping phaseGDownstreamAuditPending: true on both voids),
+    // and withdraw SECOND_URL WITHOUT draining downstream migration first.
+    phaseGFlags.enabled = true
+    await t.mutation(internal.learnPhaseGSearch.backfillPhaseGSourceProvenance, {})
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [SECOND_URL],
+      reason: 'robots_denied',
+      nowMs: now + 500,
+    })
+
+    // Confirm BOTH owners' S2 snapshots are prohibited while Owner 1's downstream rows stayed unmarked pre-drain.
+    const preDrainState = await t.run(async (ctx) => {
+      const owner1Receipt = await ctx.db.query('learnPlanCommandReceipts')
+        .withIndex('by_userId_and_idempotencyKey', q =>
+          q.eq('userId', owners[1]!.graph.userId).eq('idempotencyKey', owners[1]!.startKey))
+        .unique()
+      return {
+        s2Statuses: await Promise.all(owners.map(async o => (await ctx.db.get(o.graph.secondSnapshotId!))?.rightsStatus ?? null)),
+        owner1ContentStatus: (await ctx.db.get(owners[1]!.contentId))?.publicSourceAuditStatus ?? null,
+        owner1ReceiptStatus: owner1Receipt?.publicSourceAuditStatus ?? null,
+        voidFlags: await Promise.all(owners.map(async o => (await ctx.db.get(o.graph.voidId))?.phaseGDownstreamAuditPending ?? null)),
+      }
+    })
+    expect(preDrainState.s2Statuses).toEqual(['prohibited', 'prohibited'])
+    expect(preDrainState.owner1ContentStatus).toBeNull()
+    expect(preDrainState.owner1ReceiptStatus).toBeNull()
+    expect(preDrainState.voidFlags).toEqual([true, true])
+
+    // IMMEDIATELY roll back Phase G BEFORE scheduled cleanup drains!
+    phaseGFlags.enabled = false
+
+    for (const [idx, o] of owners.entries()) {
+      const dto = await o.graph.owner.query(api.learnV2SessionContent.getSessionContent, {
+        studySessionId: o.graph.sessionId,
+      })
+      expect(dto?.blocks.length ?? 0, `Probe 2 pre-drain owner ${idx} blocks`).toBe(0)
+      await expect(o.graph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+        studySessionId: o.graph.sessionId,
+        expectedSessionRevision: o.readyRev,
+        expectedContentRevision: 1,
+        idempotencyKey: o.startKey,
+      }), `Probe 2 pre-drain owner ${idx} replay`).rejects.toThrow(/Study session is not ready|evidence is unavailable/iu)
+    }
+
+    // Scheduled cleanup drains cleanly under rollback and both owners stay suppressed.
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    for (const [idx, o] of owners.entries()) {
+      expect((await o.graph.owner.query(api.learnV2SessionContent.getSessionContent, {
+        studySessionId: o.graph.sessionId,
+      }))?.blocks.length ?? 0, `Probe 2 post-cleanup owner ${idx} blocks`).toBe(0)
+      try {
+        const res = await o.graph.owner.mutation(api.learnV2SessionContent.startStudySession, {
+          studySessionId: o.graph.sessionId,
+          expectedSessionRevision: o.readyRev,
+          expectedContentRevision: 1,
+          idempotencyKey: o.startKey,
+        })
+        expect(res, `Probe 2 post-cleanup owner ${idx} replay`).toMatchObject({
+          status: 'unavailable',
+          reasonCode: 'evidence_unavailable',
+        })
+      }
+      catch (error) {
+        expect(String(error), `Probe 2 post-cleanup owner ${idx} replay error`).toMatch(/Study session is not ready|evidence is unavailable/iu)
+      }
+    }
+    vi.clearAllTimers()
+  }, 60_000)
+
+  test('Stage B R3 Probe 3: 17 unrelated pending lessons with 65 start receipts refuse receipt #65 immediately on rollback pre-drain AND empty-history inline scan stays strictly <= 600 ranges', async () => {
+    const now = 1_800_000_300_000
+    vi.setSystemTime(now)
+    phaseGFlags.enabled = false
+    const t = convexTest({ schema, modules, transactionLimits: true })
+
+    // Part A: Owner A with 65 start/plan receipts + 17 unrelated pending lessons in Owner B's void!
+    const ownerA = await seedPublicWebGraph({
+      runtime: t,
+      legacyUnmarked: true,
+      includeSecondUnmarkedWebSource: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    const ownerAContentId = await publishLessonThroughRegisteredPipeline(ownerA)
+    const ownerAReadyRev = (await t.run(ctx => ctx.db.get(ownerA.sessionId)))!.revision
+
+    // Insert 64 prior receipts in Owner A's void so the real startStudySession receipt is receipt #65 (> INLINE_RECEIPT_LIMIT=64)!
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 64; i++) {
+        await ctx.db.insert('learnPlanCommandReceipts', {
+          userId: ownerA.userId,
+          learningVoidId: ownerA.voidId,
+          idempotencyKey: `r3-p3-prior-receipt-${i}`,
+          command: 'generateStudyPlan',
+          requestFingerprint: `r3-p3-fp-${i}`,
+          response: JSON.stringify({ status: 'ok' }),
+          createdAt: now + i,
+        })
+      }
+    })
+    const receipt65Key = 'r3-p3-receipt-65-start'
+    await startLesson(ownerA, receipt65Key)
+
+    // Seed Owner B with 17 unrelated pending unmarked published lessons (blocking global inline backfill!).
+    const ownerB = t.withIdentity(OWNER_B)
+    await ownerB.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: OWNER_B.tokenIdentifier, enabled: true })
+    const bFolderId = await ownerB.mutation(api.folders.createFolder, { name: 'R3 P3 Owner B' })
+    const bVoid = await ownerB.mutation(api.learnV2Lifecycle.createLearningVoid, {
+      folderId: bFolderId,
+      title: 'R3 P3 Owner B Void',
+      idempotencyKey: 'r3-p3-bvoid',
+    })
+    const bBp = await ownerB.mutation(api.learnV2Lifecycle.createBlueprintDraft, {
+      learningVoidId: bVoid!._id,
+      expectedVoidRevision: 1,
+      idempotencyKey: 'r3-p3-bbp',
+    })
+    await t.run(async (ctx) => {
+      const objId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_B.tokenIdentifier,
+        blueprintRevisionId: bBp!._id,
+        order: 0,
+        title: 'Filler Objective',
+        depth: 'working',
+        assessmentContract,
+      })
+      const planId = await ctx.db.insert('studyPlans', {
+        userId: OWNER_B.tokenIdentifier,
+        learningVoidId: bVoid!._id,
+        revision: 1,
+        createdAt: now,
+      })
+      const planRevId = await ctx.db.insert('studyPlanRevisions', {
+        userId: OWNER_B.tokenIdentifier,
+        studyPlanId: planId,
+        learningVoidId: bVoid!._id,
+        revision: 1,
+        recordRevision: 1,
+        status: 'accepted',
+        blueprintRevisionId: bBp!._id,
+        blueprintRecordRevision: 1,
+        timezone: 'America/Toronto',
+        createdAt: now,
+        updatedAt: now,
+      })
+      const sessionId = await ctx.db.insert('studySessions', {
+        userId: OWNER_B.tokenIdentifier,
+        studyPlanRevisionId: planRevId,
+        primaryObjectiveId: objId,
+        status: 'ready',
+        revision: 1,
+        scheduledStartAt: now,
+        timezone: 'America/Toronto',
+      })
+      for (let i = 0; i < 17; i++) {
+        await ctx.db.insert('sessionContent', {
+          userId: OWNER_B.tokenIdentifier,
+          studySessionId: sessionId,
+          studyPlanRevisionId: planRevId,
+          blueprintRevisionId: bBp!._id,
+          objectiveId: objId,
+          revision: 900 + i,
+          status: 'published',
+          createdAt: now + i,
+          publishedAt: now + i,
+        })
+      }
+    })
+
+    // Enable Phase G -> source migration stamps phaseGDownstreamAuditPending: true on Owner A's void.
+    phaseGFlags.enabled = true
+    await t.mutation(internal.learnPhaseGSearch.backfillPhaseGSourceProvenance, {})
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // Backfill ONLY Owner A's sessionContent (batchSize: 1) so Owner A's content is marked
+    // web_tracked (0 visible blocks) while 17 unrelated lessons remain AND receipt #65 stays unmarked!
+    const step1 = await t.mutation(internal.learnV2SessionContent.backfillPhaseGDownstreamLessonProvenance, {
+      batchSize: 1,
+      scheduleContinuation: false,
+    })
+    expect(step1).toMatchObject({ ok: true, enabled: true, processed: 1, hasMore: true })
+    expect(await t.run(ctx => hasPendingPhaseGDownstreamBackfillOverflow(ctx))).toBe(true)
+
+    // Withdraw SECOND_URL -> receipt #65 sits past INLINE_RECEIPT_LIMIT=64, so it stays unmarked pre-drain!
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [SECOND_URL],
+      reason: 'robots_denied',
+      nowMs: now + 500,
+    })
+
+    const preDrainReceiptState = await t.run(async (ctx) => {
+      const receipt = await ctx.db.query('learnPlanCommandReceipts')
+        .withIndex('by_userId_and_idempotencyKey', q =>
+          q.eq('userId', ownerA.userId).eq('idempotencyKey', receipt65Key))
+        .unique()
+      const content = await ctx.db.get(ownerAContentId)
+      const voidRow = await ctx.db.get(ownerA.voidId)
+      return {
+        receiptStatus: receipt?.publicSourceAuditStatus,
+        contentStatus: content?.publicSourceAuditStatus,
+        voidPending: voidRow?.phaseGDownstreamAuditPending,
+      }
+    })
+    expect(preDrainReceiptState.contentStatus).toBe('web_tracked')
+    expect(preDrainReceiptState.receiptStatus).toBeUndefined()
+    expect(preDrainReceiptState.voidPending).toBe(true)
+
+    // IMMEDIATELY roll back Phase G BEFORE scheduled cleanup drains!
+    phaseGFlags.enabled = false
+    expect((await ownerA.owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: ownerA.sessionId,
+    }))?.blocks.length ?? 0).toBe(0)
+    await expect(ownerA.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: ownerA.sessionId,
+      expectedSessionRevision: ownerAReadyRev,
+      expectedContentRevision: 1,
+      idempotencyKey: receipt65Key,
+    }), 'Receipt #65 MUST be refused immediately on rollback pre-drain').rejects.toThrow(/Study session is not ready|evidence is unavailable/iu)
+
+    // Part B: Empty-history inline scan MUST charge every `.take()` and stay strictly <= 600 ranges!
+    const emptyT = convexTest({ schema, modules, transactionLimits: true })
+    const emptyGraph = await seedPublicWebGraph({
+      runtime: emptyT,
+      legacyUnmarked: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    await emptyT.run(async (ctx) => {
+      // 16 superseded plans × 64 empty sessions = 1,024 empty sessions with ZERO sessionContent rows!
+      for (let p = 0; p < 16; p++) {
+        const supPlanRevId = await ctx.db.insert('studyPlanRevisions', {
+          userId: emptyGraph.userId,
+          studyPlanId: emptyGraph.planId,
+          learningVoidId: emptyGraph.voidId,
+          revision: 50 + p,
+          recordRevision: 1,
+          status: 'superseded',
+          blueprintRevisionId: emptyGraph.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          timezone: 'America/Toronto',
+          createdAt: now - 20_000 + p,
+          updatedAt: now - 20_000 + p,
+        })
+        for (let s = 0; s < 64; s++) {
+          await ctx.db.insert('studySessions', {
+            userId: emptyGraph.userId,
+            studyPlanRevisionId: supPlanRevId,
+            primaryObjectiveId: emptyGraph.objectiveId,
+            status: 'planned',
+            revision: 1,
+            scheduledStartAt: now - 10_000 + s,
+            timezone: 'America/Toronto',
+          })
+        }
+      }
+      // Mark the single seeded job as not_web so processed stays strictly 0 on the empty history!
+      await ctx.db.patch(emptyGraph.jobId, { publicSourceAuditStatus: 'not_web' })
+    })
+
+    const emptyScanMetrics = await emptyT.mutation(async (ctx) => {
+      const budget = { used: 0, limit: PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS }
+      const result = await protectWithdrawnSnapshotDownstreamRows(ctx, {
+        userId: emptyGraph.userId,
+        learningVoidId: emptyGraph.voidId,
+        sourceSnapshotId: emptyGraph.snapshotId,
+      }, budget)
+      const m = await ctx.meta.getTransactionMetrics()
+      return {
+        result,
+        budgetUsed: budget.used,
+        databaseQueriesUsed: m.databaseQueries.used,
+      }
+    })
+    expect(emptyScanMetrics.result.processed).toBe(0)
+    expect(emptyScanMetrics.databaseQueriesUsed).toBeLessThanOrEqual(PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS)
+    expect(emptyScanMetrics.budgetUsed).toBeLessThanOrEqual(PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS)
+    expect(emptyScanMetrics.result.hasMore).toBe(true)
+    vi.clearAllTimers()
+  }, 60_000)
+
+  test('Stage B R3 Probe 4: dataExport redacts learningVoids.phaseGDownstreamAuditPending AND ordinary all-off deployment keeps exact 0/0/0/0/0 parity', async () => {
+    const now = 1_800_000_350_000
+    vi.setSystemTime(now)
+
+    // Part A: Export redaction of learningVoids.phaseGDownstreamAuditPending (both off-mode and enabled-mode!)
+    phaseGFlags.enabled = false
+    const exportT = convexTest({ schema, modules, transactionLimits: true })
+    const exportGraph = await seedPublicWebGraph({
+      runtime: exportT,
+      legacyUnmarked: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    await exportT.run(async (ctx) => {
+      await ctx.db.patch(exportGraph.voidId, { phaseGDownstreamAuditPending: true })
+    })
+    expect((await exportT.run(ctx => ctx.db.get(exportGraph.voidId)))?.phaseGDownstreamAuditPending).toBe(true)
+
+    for (const enabled of [false, true]) {
+      phaseGFlags.enabled = enabled
+      const authorizationId = await authorizeExport(exportGraph.owner)
+      const page = await exportGraph.owner.query(api.dataExport.getUserDataPage, {
+        collection: 'learningVoids',
+        paginationOpts: { cursor: null, numItems: 8 },
+        authorizationId,
+      })
+      const exportedVoid = page.page.find(row => row._id === exportGraph.voidId)
+      expect(exportedVoid, `exported void present (enabled=${String(enabled)})`).toBeDefined()
+      expect(Object.prototype.hasOwnProperty.call(exportedVoid, 'phaseGDownstreamAuditPending')).toBe(false)
+      expect(JSON.stringify(page)).not.toContain('phaseGDownstreamAuditPending')
+    }
+
+    // Part B: Ordinary all-off deployment (`phaseGDownstreamAuditPending === undefined`) holds exact 0/0/0/0/0 parity!
+    const measureOrdinaryAllOff = async (withUnrelatedPhaseGState: boolean) => {
+      phaseGFlags.enabled = false
+      const offT = convexTest({ schema, modules, transactionLimits: true })
+      const graph = await seedPublicWebGraph({
+        runtime: offT,
+        legacyUnmarked: true,
+        includeSecondUnmarkedWebSource: true,
+        sourcePolicy: 'folder_plus_web',
+      })
+      await publishLessonThroughRegisteredPipeline(graph)
+      const readyRev = (await offT.run(ctx => ctx.db.get(graph.sessionId)))!.revision
+      await startLesson(graph, 'r3-p4-all-off-start')
+      if (withUnrelatedPhaseGState) {
+        const otherGraph = await seedPublicWebGraph({
+          runtime: offT,
+          identity: OWNER_B,
+          submittedUrl: 'https://other-unrelated.example.org/doc',
+          fetchedUrl: 'https://other-unrelated.example.org/doc',
+          legacyUnmarked: true,
+          sourcePolicy: 'folder_plus_web',
+        })
+        await offT.run(async (ctx) => {
+          await ctx.db.patch(otherGraph.voidId, { phaseGDownstreamAuditPending: true })
+          await withdrawObservedPublicAccess(ctx, { urls: ['https://other-unrelated.example.org/doc'], reason: 'robots_denied', now })
+        })
+      }
+      expect((await offT.run(ctx => ctx.db.get(graph.voidId)))?.phaseGDownstreamAuditPending).toBeUndefined()
+      const readMetrics = await graph.owner.query(async (ctx) => {
+        const dto = await ctx.runQuery(api.learnV2SessionContent.getSessionContent, { studySessionId: graph.sessionId })
+        const m = await ctx.meta.getTransactionMetrics()
+        return {
+          blocks: dto?.blocks.length ?? 0,
+          ranges: m.databaseQueries.used,
+          docs: m.documentsRead.used,
+          bytes: m.bytesRead.used,
+          writes: m.documentsWritten.used,
+        }
+      })
+      const replayMetrics = await graph.owner.mutation(async (ctx) => {
+        const res = await ctx.runMutation(api.learnV2SessionContent.startStudySession, {
+          studySessionId: graph.sessionId,
+          expectedSessionRevision: readyRev,
+          expectedContentRevision: 1,
+          idempotencyKey: 'r3-p4-all-off-start',
+        })
+        const m = await ctx.meta.getTransactionMetrics()
+        return {
+          status: res.status,
+          ranges: m.databaseQueries.used,
+          docs: m.documentsRead.used,
+          bytes: m.bytesRead.used,
+          writes: m.documentsWritten.used,
+        }
+      })
+      const todayMetrics = await graph.owner.query(async (ctx) => {
+        const today = await ctx.runQuery(api.learnV2Today.getToday, {})
+        const m = await ctx.meta.getTransactionMetrics()
+        return {
+          status: today.status,
+          ranges: m.databaseQueries.used,
+          docs: m.documentsRead.used,
+          bytes: m.bytesRead.used,
+          writes: m.documentsWritten.used,
+        }
+      })
+      const missionMetrics = await graph.owner.query(async (ctx) => {
+        const mission = await ctx.runQuery(api.learnV2Journey.getMission, { learningVoidId: graph.voidId })
+        const m = await ctx.meta.getTransactionMetrics()
+        return {
+          hasMission: mission !== null,
+          ranges: m.databaseQueries.used,
+          docs: m.documentsRead.used,
+          bytes: m.bytesRead.used,
+          writes: m.documentsWritten.used,
+        }
+      })
+      return { readMetrics, replayMetrics, todayMetrics, missionMetrics }
+    }
+
+    const cleanOff = await measureOrdinaryAllOff(false)
+    const offWithUnrelatedPendingVoid = await measureOrdinaryAllOff(true)
+    expect(cleanOff.readMetrics.blocks).toBe(8)
+    expect(cleanOff.replayMetrics.status).toBe('in_progress')
+    expect(cleanOff.missionMetrics.hasMission).toBe(true)
+    expect(offWithUnrelatedPendingVoid).toEqual(cleanOff)
     vi.clearAllTimers()
   }, 60_000)
 })

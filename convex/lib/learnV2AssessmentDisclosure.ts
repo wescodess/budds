@@ -180,7 +180,7 @@ export async function sourceEvidenceAvailableToOwner(
     if (!document || document.userId !== userId || !(await getLiveFolder(ctx, userId, document.folderId))
       || source.contentHash !== document.contentHash || source.sourceRevision !== document.sourceRevision) return false
   }
-  if (!options?.publicAccessPreverified && await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) return false
+  if (!options?.publicAccessPreverified && await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { learningVoid: voidRow })) return false
   return true
 }
 
@@ -343,9 +343,10 @@ export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, u
         && content.revision === contextPins.contentRevision && content.inputDigest === contextPins.contentInputDigest
         && content.generatorVersion === contextPins.generatorVersion
         && (postSeal ? await postSealSessionRevisionMatches(ctx, row, session, submission, teachingGuard) : session.revision === contextPins.sessionRevision))
-      if (content && isContentPublicSourceAuthorityRequired(content, blueprint)) {
+      if (content && isContentPublicSourceAuthorityRequired(content, blueprint, voidRow)) {
         evidenceAvailable &&= (await verifySessionContentPublicSourcesLive(ctx, userId, content, row.learningVoidId, {
           blueprint,
+          learningVoid: voidRow,
         })).ok
       }
       if (contextPins.canvas) {

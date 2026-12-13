@@ -19,7 +19,7 @@ import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { hasStoredPublicSourceProvenance } from './lib/learnPhaseGSourceAuthority'
-import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
+import { isDownstreamPublicSourceWithdrawn, isVoidDownstreamAuditPending } from './lib/learnPhaseGDownstreamAuthority'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import {
   attemptSummary, blueprintSummary, canReadAssessmentTeaching, disclosureLiterals, mapSummary, masterySummary,
@@ -121,7 +121,7 @@ async function mapProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[0
   return { blueprint: projectFields(blueprintSummary.fields, blueprint), milestones: milestones.map(row => projectFields(milestoneSummary.fields, row)), objectives: objectiveViews }
 }
 
-async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, blueprint: BlueprintRow | null, summaryOnly = false) {
+async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, blueprint: BlueprintRow | null, summaryOnly = false, learningVoid?: Pick<VoidRow, 'phaseGDownstreamAuditPending'> | null) {
   if (!blueprint) return { items: [], counts: { total: 0, accepted: 0, evaluated: 0, rejected: 0, unavailable: 0, pending: 0 } }
   const teachingAllowed = summaryOnly && LEARN_MEASUREMENT_CAPABILITIES.responses ? false : await canReadAssessmentTeaching(ctx, blueprint.learningVoidId)
   const rows = await ctx.db.query('learnSourceSnapshots')
@@ -134,8 +134,8 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
     const rawStatus = source.effectiveStatus ?? source.status
     const withdrawn = (rawStatus === 'user_accepted' || rawStatus === 'evaluated')
       && source.rightsStatus === 'permitted'
-      && (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source))
-      && await isDownstreamPublicSourceWithdrawn(ctx, source)
+      && (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source) || isVoidDownstreamAuditPending(learningVoid))
+      && await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { learningVoid })
     if (withdrawn) withdrawnIds.add(String(source._id))
     const status = withdrawn ? 'unavailable' : rawStatus
     if (status === 'user_accepted') counts.accepted += 1
@@ -273,7 +273,7 @@ async function journey(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], use
   const { brokenCarries, ...plan } = projection
   const metadataOnly = brokenCarries || plan.incomplete
   if (requireBrokenCarry && !metadataOnly) return null
-  const sources = await sourceProjection(ctx, userId, blueprint, metadataOnly)
+  const sources = await sourceProjection(ctx, userId, blueprint, metadataOnly, voidRow)
   const generation = await blueprintGenerationProjection(ctx, userId, blueprint)
   const metadata = { folder: { _id: folder._id, name: folder.name }, learningVoid: projectFields(voidSummary.fields, voidRow),
     currentBlueprint: blueprint ? projectFields(blueprintSummary.fields, blueprint) : null, generation,
@@ -363,7 +363,7 @@ export const listHub = query({
         if (!owned) continue
         const blueprint = await currentBlueprint(ctx, userId, row)
         if (blueprint && !isLegacyTeachingAllowed([row.teachingExecutionRef, blueprint.teachingExecutionRef])) continue
-        const sources = await sourceProjection(ctx, userId, LEARN_MEASUREMENT_CAPABILITIES.responses && row.status !== 'source_review' ? null : blueprint, true)
+        const sources = await sourceProjection(ctx, userId, LEARN_MEASUREMENT_CAPABILITIES.responses && row.status !== 'source_review' ? null : blueprint, true, row)
         const plan = await planProjection(ctx, userId, row, true)
         incomplete ||= !!plan.incomplete
         const scheduled = [...plan.sessions, ...(plan.fixedChecks ?? [])]

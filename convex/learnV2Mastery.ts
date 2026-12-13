@@ -63,6 +63,7 @@ import {
   hasStoredDownstreamLessonProvenance,
   isContentPublicSourceAuthorityRequired,
   isDownstreamPublicSourceWithdrawn,
+  isVoidDownstreamAuditPending,
   verifySessionContentPublicSourcesLive,
 } from './lib/learnPhaseGDownstreamAuthority'
 import {
@@ -811,10 +812,12 @@ async function exactContentEvidence(
   content: Doc<'sessionContent'>,
   learningVoidId: Id<'learningVoids'>,
   blueprint?: Pick<Doc<'learnBlueprintRevisions'>, 'sourcePolicy'> | null,
+  learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null,
 ) {
   if (
     !await areContentManifestPublicSourcesLive(ctx, userId, content, learningVoidId, {
       blueprint,
+      learningVoid,
     })
   ) {
     throw new Error('Started session evidence is unavailable')
@@ -850,7 +853,7 @@ async function exactContentEvidence(
       if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined
         || !source || source.userId !== userId || source.evidencePurgedAt !== undefined || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'
         || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8
-        || await isDownstreamPublicSourceWithdrawn(ctx, source)) throw new Error('Started session evidence is unavailable')
+        || await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { learningVoid })) throw new Error('Started session evidence is unavailable')
       sourceIds.set(String(source._id), source._id)
       verifierVersions.add(support.verifierVersion)
       contentRevisionPins.push({ claimId: String(claim._id), supportId: String(support._id), sourceExcerptId: String(excerpt._id), sourceSnapshotId: String(source._id), sourceRevisionNumber: source.revision, sourceRecordRevision: source.recordRevision ?? 1, sourceRevision: source.sourceRevision ?? null, excerptLocator: excerpt.locator, verifierVersion: support.verifierVersion })
@@ -929,7 +932,7 @@ async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: 
   const inputDigest = await digest({ attemptId: String(input.attemptId), planRevisionId: String(plan._id), sessionId: String(sessionId), objectiveId: String(input.scope.objective._id), sourceIds: input.sourceIds.map(String).sort() })
   const followUpPublicSourceAuditStatus =
     (input.scope.content !== undefined && hasStoredDownstreamLessonProvenance(input.scope.content))
-    || (HAS_PHASE_G_CAPABILITIES && input.scope.blueprint.sourcePolicy !== 'folder_only')
+    || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(input.scope.voidRow)) && input.scope.blueprint.sourcePolicy !== 'folder_only')
       ? ('web_tracked' as const)
       : HAS_PHASE_G_CAPABILITIES
         ? ('not_web' as const)
@@ -986,8 +989,8 @@ async function schedulePhaseDFollowUpContentGeneration(
     expectedSessionRevision: 1,
     attempts: 0,
     dispatchSupportingSourceSnapshotIds: input.sourceIds,
-    ...(HAS_PHASE_G_CAPABILITIES
-      ? { publicSourceAuditStatus: input.blueprint.sourcePolicy !== 'folder_only' ? ('web_tracked' as const) : ('not_web' as const) }
+    ...((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(input.voidRow))
+      ? { publicSourceAuditStatus: input.blueprint.sourcePolicy !== 'folder_only' ? ('web_tracked' as const) : (HAS_PHASE_G_CAPABILITIES ? ('not_web' as const) : undefined) }
       : {}),
     providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
     providerModel: isLearnOpenWeightRoutingEnabled()
@@ -1064,9 +1067,10 @@ const recordAssistanceUseTeaching = defineTeachingMutation({
       || !row.submissionId && ['retained_transfer', 'measurement_cold', 'measurement_delayed'].includes(row.purpose.kind)))
       throw new Error('Assessment assistance is unavailable before sealing')
     if (
-      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint)
+      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow)
       && !(await verifySessionContentPublicSourcesLive(ctx, userId, scope.content, scope.voidRow._id, {
         blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
       })).ok
     ) {
       throw new Error('Requested assistance is unavailable')
@@ -1256,9 +1260,10 @@ export const beginMasteryScoring = internalMutation({
       const { scope } = resolved
       if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
       if (
-        (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint) || existing.publicSourceAuditStatus === 'web_tracked')
+        (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow) || existing.publicSourceAuditStatus === 'web_tracked')
         && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
           blueprint: scope.blueprint,
+          learningVoid: scope.voidRow,
           forceCanonicalCheck: existing.publicSourceAuditStatus === 'web_tracked',
         })).ok
       ) {
@@ -1313,7 +1318,7 @@ export const beginMasteryScoring = internalMutation({
         : {}
       const retryScoringPublicSourceAuditStatus =
         existing.publicSourceAuditStatus !== 'web_tracked'
-        && (hasStoredDownstreamLessonProvenance(scope.content) || (HAS_PHASE_G_CAPABILITIES && scope.blueprint.sourcePolicy !== 'folder_only'))
+        && (hasStoredDownstreamLessonProvenance(scope.content) || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(scope.voidRow)) && scope.blueprint.sourcePolicy !== 'folder_only'))
           ? ('web_tracked' as const)
           : existing.publicSourceAuditStatus === undefined && HAS_PHASE_G_CAPABILITIES
             ? ('not_web' as const)
@@ -1333,9 +1338,10 @@ export const beginMasteryScoring = internalMutation({
     const { scope } = resolved
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
     if (
-      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint)
+      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow)
       && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
         blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
       })).ok
     ) {
       throw new Error('Started session evidence is unavailable')
@@ -1367,7 +1373,7 @@ export const beginMasteryScoring = internalMutation({
       : {}
     const scoringPublicSourceAuditStatus =
       hasStoredDownstreamLessonProvenance(scope.content)
-      || (HAS_PHASE_G_CAPABILITIES && scope.blueprint.sourcePolicy !== 'folder_only')
+      || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(scope.voidRow)) && scope.blueprint.sourcePolicy !== 'folder_only')
         ? ('web_tracked' as const)
         : HAS_PHASE_G_CAPABILITIES
           ? ('not_web' as const)
@@ -1393,9 +1399,10 @@ export const markMasteryScoringDispatched = internalMutation({
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId)
     if (scope.blueprint._id !== job.blueprintRevisionId) throw new Error('Active Blueprint pointer is unavailable')
     if (
-      (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint) || job.publicSourceAuditStatus === 'web_tracked')
+      (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow) || job.publicSourceAuditStatus === 'web_tracked')
       && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
         blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
         forceCanonicalCheck: job.publicSourceAuditStatus === 'web_tracked',
       })).ok
     ) {
@@ -1480,9 +1487,10 @@ export const authorizeMasteryScoringIo = internalMutation({
         }
       }
       if (
-        (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint) || job.publicSourceAuditStatus === 'web_tracked')
+        (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow) || job.publicSourceAuditStatus === 'web_tracked')
         && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
           blueprint: scope.blueprint,
+          learningVoid: scope.voidRow,
           forceCanonicalCheck: job.publicSourceAuditStatus === 'web_tracked',
         })).ok
       ) {
@@ -1774,7 +1782,7 @@ export const getMasteryScoringInput = internalQuery({
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint, scope.voidRow)
     const certifiedR5 = resolveCertifiedOpenWeightR5Pair()
     const openWeightR5Mode = certifiedR5 !== null
     const requireApprovedBaseline = !openWeightR5Mode
@@ -3129,7 +3137,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
     const publicFeedback = LEARN_MEASUREMENT_CAPABILITIES.responses
       ? storedControlledFeedback
       : projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: args.scorerVerdict.misconceptionTags })
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint, scope.voidRow)
     if (canonicalJson([...args.scorerVerdict.verifierVersions].sort()) !== canonicalJson(evidence.verifierVersions)) throw new Error('Server scorer verifier pins do not match the published content')
     const scoredSourceSnapshotIds = scoringJob ? args.scoredSourceSnapshotIds! : evidence.sourceSnapshotIds
     const scoredContentRevisionPins = scoringJob ? args.scoredContentRevisionPins! : evidence.contentRevisionPins
@@ -3233,9 +3241,10 @@ export async function recordAssistanceUseInTx(
       throw new Error('Assessment assistance is unavailable before sealing')
     }
     if (
-      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint)
+      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow)
       && !(await verifySessionContentPublicSourcesLive(ctx, userId, scope.content, scope.voidRow._id, {
         blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
       })).ok
     ) {
       throw new Error('Requested assistance is unavailable')
@@ -3412,9 +3421,10 @@ export async function beginTreatmentMasteryScoringInTx(
       })
       if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
       if (
-        (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint) || existing.publicSourceAuditStatus === 'web_tracked')
+        (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow) || existing.publicSourceAuditStatus === 'web_tracked')
         && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
           blueprint: scope.blueprint,
+          learningVoid: scope.voidRow,
           forceCanonicalCheck: existing.publicSourceAuditStatus === 'web_tracked',
         })).ok
       ) {
@@ -3458,7 +3468,7 @@ export async function beginTreatmentMasteryScoringInTx(
         : {}
       const retryTreatmentPublicSourceAuditStatus =
         existing.publicSourceAuditStatus !== 'web_tracked'
-        && (hasStoredDownstreamLessonProvenance(scope.content) || (HAS_PHASE_G_CAPABILITIES && scope.blueprint.sourcePolicy !== 'folder_only'))
+        && (hasStoredDownstreamLessonProvenance(scope.content) || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(scope.voidRow)) && scope.blueprint.sourcePolicy !== 'folder_only'))
           ? ('web_tracked' as const)
           : existing.publicSourceAuditStatus === undefined && HAS_PHASE_G_CAPABILITIES
             ? ('not_web' as const)
@@ -3471,9 +3481,10 @@ export async function beginTreatmentMasteryScoringInTx(
     if (!teachingRef) return { kind: 'unavailable' as const }
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
     if (
-      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint)
+      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow)
       && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
         blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
       })).ok
     ) {
       throw new Error('Started session evidence is unavailable')
@@ -3491,7 +3502,7 @@ export async function beginTreatmentMasteryScoringInTx(
       : {}
     const treatmentScoringPublicSourceAuditStatus =
       hasStoredDownstreamLessonProvenance(scope.content)
-      || (HAS_PHASE_G_CAPABILITIES && scope.blueprint.sourcePolicy !== 'folder_only')
+      || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(scope.voidRow)) && scope.blueprint.sourcePolicy !== 'folder_only')
         ? ('web_tracked' as const)
         : HAS_PHASE_G_CAPABILITIES
           ? ('not_web' as const)
@@ -3554,7 +3565,7 @@ export async function getTreatmentMasteryScoringInputInTx(
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint, scope.voidRow)
     const certifiedR5 = resolveCertifiedOpenWeightR5Pair()
     const openWeightR5Mode = certifiedR5 !== null
     const requireApprovedTreatmentBaseline = !openWeightR5Mode
@@ -3698,9 +3709,10 @@ export async function transitionTreatmentMasteryScoringJobInTx(
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId, guard)
     if (scope.blueprint._id !== job.blueprintRevisionId) throw new Error('Active Blueprint pointer is unavailable')
     if (
-      (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint) || job.publicSourceAuditStatus === 'web_tracked')
+      (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow) || job.publicSourceAuditStatus === 'web_tracked')
       && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
         blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
         forceCanonicalCheck: job.publicSourceAuditStatus === 'web_tracked',
       })).ok
     ) {
@@ -3819,7 +3831,7 @@ export async function recordTreatmentMasteryAttemptInTx(
     const publicFeedback = LEARN_MEASUREMENT_CAPABILITIES.responses
       ? storedControlledFeedback
       : projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: args.scorerVerdict.misconceptionTags })
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint, scope.voidRow)
     if (canonicalJson([...args.scorerVerdict.verifierVersions].sort()) !== canonicalJson(evidence.verifierVersions)) throw new Error('Server scorer verifier pins do not match the published content')
     const scoredSourceSnapshotIds = args.scoredSourceSnapshotIds
     const scoredContentRevisionPins = args.scoredContentRevisionPins

@@ -428,7 +428,7 @@ export const getUserDataPage = pilotQuery({
       // provider identifiers, quota details, and job internals out of export.
       case 'learningVoids': {
         const result = await ordinaryPage('learningVoids')
-        const sanitized = result.page.map(({ hasWorkPlanPins: _pinned, ...row }) => row)
+        const sanitized = result.page.map(({ hasWorkPlanPins: _pinned, phaseGDownstreamAuditPending: _phaseGDownstreamAuditPending, ...row }) => row)
         if (!(await hasActiveFolderDeletion(ctx, userId))) {
           return { ...result, page: sanitized }
         }

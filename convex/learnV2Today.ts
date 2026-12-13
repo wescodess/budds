@@ -1483,6 +1483,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
       if (
         !await areContentManifestPublicSourcesLive(ctx, userId, content, candidate.voidRow._id, {
           blueprint: candidate.blueprint,
+          learningVoid: candidate.voidRow,
         })
       ) {
         return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
@@ -1504,7 +1505,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
           const folderLocator = identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId
             && typeof source.contentHash === 'string' && typeof source.sourceRevision === 'string'
           if (!storedEvidence && !folderLocator) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
-          if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity ?? undefined)) {
+          if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity ?? undefined, { learningVoid: candidate.voidRow })) {
             return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
           }
         }

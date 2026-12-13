@@ -293,6 +293,23 @@ export async function stampActivePreEnablementFetchLeases(
   return unversioned.length
 }
 
+// O(1) void-level rollback guard: stamps `phaseGDownstreamAuditPending: true`
+// onto a Learning Void whenever Phase G source migration or a carried-fetch
+// withdrawal touches a web snapshot in that void, so interrupted downstream
+// migrations stay fail-closed across rollback with zero extra reads on
+// ordinary all-off voids (`phaseGDownstreamAuditPending === undefined`).
+export async function markLearningVoidDownstreamAuditPending(
+  ctx: MutationCtx,
+  learningVoidId: Id<'learningVoids'>,
+): Promise<boolean> {
+  const learningVoid = await ctx.db.get(learningVoidId)
+  if (!learningVoid || learningVoid.phaseGDownstreamAuditPending === true) {
+    return false
+  }
+  await ctx.db.patch(learningVoid._id, { phaseGDownstreamAuditPending: true as const })
+  return true
+}
+
 // Pre-activation migration helper: stamps normalized canonical provenance onto a
 // single unkeyed permitted snapshot (and tracks its live excerpts) so Phase G
 // rollback suppresses every pre-existing web snapshot immediately pre-drain with
@@ -386,6 +403,7 @@ export async function backfillSnapshotProvenanceRow(
         await ctx.db.patch(excerpt._id, { publicRightsTracked: true as const })
       }
     }
+    await markLearningVoidDownstreamAuditPending(ctx, snapshot.learningVoidId)
     return 'backfilled_web'
   }
   if (snapshot.status === 'candidate' && !snapshot.contentHash) {
@@ -471,6 +489,7 @@ export async function backfillSnapshotProvenanceRow(
       await ctx.db.patch(excerpt._id, { publicRightsTracked: true as const })
     }
   }
+  await markLearningVoidDownstreamAuditPending(ctx, snapshot.learningVoidId)
   return 'backfilled_web'
 }
 

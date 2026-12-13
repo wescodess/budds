@@ -35,7 +35,7 @@ import {
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { hasStoredPublicSourceProvenance } from './lib/learnPhaseGSourceAuthority'
-import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
+import { isDownstreamPublicSourceWithdrawn, isVoidDownstreamAuditPending } from './lib/learnPhaseGDownstreamAuthority'
 import { bindCommittedBlueprintConceptLineageInTx } from './lib/learnConceptLineage'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 import { classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
@@ -769,7 +769,7 @@ export async function startBlueprintGenerationInTx(
     : undefined
   const blueprintJobPublicSourceAuditStatus =
     sources.some(source => hasStoredPublicSourceProvenance(source))
-    || (HAS_PHASE_G_CAPABILITIES && blueprint.sourcePolicy !== 'folder_only')
+    || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(learningVoid)) && blueprint.sourcePolicy !== 'folder_only')
       ? ('web_tracked' as const)
       : HAS_PHASE_G_CAPABILITIES
         ? ('not_web' as const)
@@ -884,7 +884,7 @@ export const startBlueprintGeneration = mutation({
       : undefined
     const blueprintJobPublicSourceAuditStatus =
       sources.some(source => hasStoredPublicSourceProvenance(source))
-      || (HAS_PHASE_G_CAPABILITIES && blueprint.sourcePolicy !== 'folder_only')
+      || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(learningVoid)) && blueprint.sourcePolicy !== 'folder_only')
         ? ('web_tracked' as const)
         : HAS_PHASE_G_CAPABILITIES
           ? ('not_web' as const)
@@ -1034,7 +1034,7 @@ export const beginBlueprintGeneration = internalMutation({
       job.publicSourceAuditStatus !== 'web_tracked'
       && (
         sources.some(source => hasStoredPublicSourceProvenance(source))
-        || (HAS_PHASE_G_CAPABILITIES && blueprint.sourcePolicy !== 'folder_only')
+        || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(learningVoid)) && blueprint.sourcePolicy !== 'folder_only')
       )
         ? ('web_tracked' as const)
         : job.publicSourceAuditStatus === undefined && HAS_PHASE_G_CAPABILITIES

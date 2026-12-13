@@ -11,6 +11,7 @@ import {
   hasRedirectHopGrants,
   hasSnapshotRightsKeys,
   isPhaseGMetaKey,
+  markLearningVoidDownstreamAuditPending,
   ordinarySnapshotMatchesObservedRightsMetadata,
   originRangeFromPrefix,
   PHASE_G_RIGHTS_SWEEP_FORMAT_VERSION,
@@ -112,8 +113,14 @@ export async function invalidateOwnerEvidenceForSweeps(
   const affectedVoids = new Map<Id<'phaseGFolderlessVoids'>, string>()
   let nextContinuation: RightsSweepContinuation | undefined
   const downstreamWorkBudget: WorkBudget = { used: 0, limit: PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS }
+  const stampedAuditPendingVoidKeys = new Set<string>()
   const fullyProtectedVoidKeys = new Set<string>()
   const scheduledDownstreamVoidKeys = new Set<string>()
+  const ensureVoidAuditPending = async (voidKey: string, learningVoidId: Id<'learningVoids'>) => {
+    if (stampedAuditPendingVoidKeys.has(voidKey)) return
+    stampedAuditPendingVoidKeys.add(voidKey)
+    await markLearningVoidDownstreamAuditPending(ctx, learningVoidId)
+  }
 
   const invalidateFolderlessRow = async (source: Doc<'phaseGFolderlessSources'>) => {
     await ctx.db.patch(source._id, {
@@ -132,6 +139,7 @@ export async function invalidateOwnerEvidenceForSweeps(
   }
 
   const invalidateSnapshotRow = async (snapshot: Snapshot) => {
+    const wasUnkeyed = snapshot.publicAccess === undefined && snapshot.publicRightsKey === undefined
     const nextRecordRevision = (snapshot.recordRevision ?? 1) + 1
     await ctx.db.patch(snapshot._id, {
       status: ['user_accepted', 'rejected'].includes(snapshot.status) ? snapshot.status : 'unavailable',
@@ -190,6 +198,9 @@ export async function invalidateOwnerEvidenceForSweeps(
     // migration incomplete (covering cited + uncited inputs, immediate +
     // deferred withdrawals, and rollback continuations).
     const voidKey = `${snapshot.userId}:${String(snapshot.learningVoidId)}`
+    if (wasUnkeyed) {
+      await ensureVoidAuditPending(voidKey, snapshot.learningVoidId)
+    }
     if (!fullyProtectedVoidKeys.has(voidKey) || affectedContentIds.length > 0) {
       const protectedDownstream = await protectWithdrawnSnapshotDownstreamRows(ctx, {
         userId: snapshot.userId,
@@ -198,6 +209,7 @@ export async function invalidateOwnerEvidenceForSweeps(
         ...(affectedContentIds.length > 0 ? { extraContentIds: affectedContentIds } : {}),
       }, downstreamWorkBudget)
       if (protectedDownstream.hasMore) {
+        await ensureVoidAuditPending(voidKey, snapshot.learningVoidId)
         if (!scheduledDownstreamVoidKeys.has(voidKey)) {
           scheduledDownstreamVoidKeys.add(voidKey)
           await ctx.scheduler.runAfter(0, purgeLegacySourceCopiesRef, {
@@ -532,28 +544,35 @@ export async function invalidateOwnerEvidenceForSweeps(
         }
       }
       const seenTargetedIdentityIds = new Set<string>()
-      const targetedTakeLimit = () => Math.max(0, remaining)
+      const targetedTakeLimit = () => Math.max(remaining, Math.max(0, MAX_INLINE_UNKEYED_PROVENANCE_STAMPS - stampedUnkeyedCount))
 
       const handleTargetedSnapshot = async (snapshot: Snapshot, identityArg?: Identity | null) => {
-        if (!remaining) return
+        if (!remaining && (snapshot.publicAccess !== undefined || stampedUnkeyedCount >= MAX_INLINE_UNKEYED_PROVENANCE_STAMPS)) return
         const snapshotIdStr = String(snapshot._id)
         if (seenTargetedSnapshotIds.has(snapshotIdStr)) return
         seenTargetedSnapshotIds.add(snapshotIdStr)
         if (snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) return
         let matched: boolean
+        let resolvedIdentity: Identity | null | undefined = identityArg
         if (snapshot.publicAccess) {
           const pinned = await pinnedSnapshotMatchesPending(snapshot)
           matched = pinned.matched
         }
         else {
-          const identity = identityArg !== undefined ? identityArg : await ctx.db.get(snapshot.sourceIdentityId)
-          if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) return
-          const unpinned = await unpinnedSnapshotMatchesPending(snapshot, identity)
+          resolvedIdentity = identityArg !== undefined ? identityArg : await ctx.db.get(snapshot.sourceIdentityId)
+          if (!resolvedIdentity || resolvedIdentity.origin === 'folder_document' || !hasPublicEvidence(snapshot, resolvedIdentity)) return
+          const unpinned = await unpinnedSnapshotMatchesPending(snapshot, resolvedIdentity)
           matched = unpinned.matched
         }
         if (!matched) return
-        remaining--
-        await invalidateSnapshotRow(snapshot)
+        if (remaining > 0) {
+          remaining--
+          await invalidateSnapshotRow(snapshot)
+        }
+        else if (snapshot.publicAccess === undefined && stampedUnkeyedCount < MAX_INLINE_UNKEYED_PROVENANCE_STAMPS) {
+          await backfillSnapshotProvenanceRow(ctx, snapshot, resolvedIdentity)
+          stampedUnkeyedCount++
+        }
       }
 
       const handleTargetedIdentity = async (identity: Identity) => {

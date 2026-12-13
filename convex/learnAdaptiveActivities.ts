@@ -54,15 +54,16 @@ async function requireEvidenceAuthority(ctx: MutationCtx, userId: string, args: 
   const loaded = await loadAdaptiveClaimGraph(ctx, args.evidenceReferences)
   if (
     content
-    && isContentPublicSourceAuthorityRequired(content, blueprint)
+    && isContentPublicSourceAuthorityRequired(content, blueprint, learningVoid)
     && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id, {
       blueprint,
+      learningVoid,
     })).ok
   ) {
     throw new Error('Factual activity evidence rights are unavailable')
   }
   for (const entry of loaded) {
-    if (entry.snapshot && await isDownstreamPublicSourceWithdrawn(ctx, entry.snapshot, entry.identity)) {
+    if (entry.snapshot && await isDownstreamPublicSourceWithdrawn(ctx, entry.snapshot, entry.identity, { learningVoid })) {
       throw new Error('Factual activity evidence rights are unavailable')
     }
   }

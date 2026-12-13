@@ -25,6 +25,7 @@ import {
   areContentManifestPublicSourcesLive,
   isContentPublicSourceAuthorityRequired,
   isDownstreamPublicSourceWithdrawn,
+  isVoidDownstreamAuditPending,
 } from './learnPhaseGDownstreamAuthority'
 
 export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCtx, userId: string,
@@ -103,6 +104,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       if (
         !await areContentManifestPublicSourcesLive(ctx, userId, content, opportunity.learningVoidId, {
           blueprint,
+          learningVoid,
         })
       ) {
         throw new LearnScoringInputError('Learn scoring evidence unavailable')
@@ -157,6 +159,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
           opportunity.assessmentPins.promptDigest,
           isV2Contract && isV2Content,
           blueprint,
+          learningVoid,
         )
         if (!verifiedEvidence) throw new LearnScoringInputError('Learn scoring evidence unavailable')
       }
@@ -166,7 +169,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       challenge = prompts[0]!.content!
       const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(storage.maxClaims + 1)
       if (!claims.length || claims.length > storage.maxClaims) throw new LearnScoringInputError('Learn scoring evidence unavailable')
-      const checkSessionSupportSources = isContentPublicSourceAuthorityRequired(content, blueprint)
+      const checkSessionSupportSources = isContentPublicSourceAuthorityRequired(content, blueprint, learningVoid)
       for (const claim of claims) {
         const supports = await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id)).take(storage.maxSupportsPerClaim + 1)
         if (!supports.length || supports.length > storage.maxSupportsPerClaim) throw new LearnScoringInputError('Learn scoring evidence unavailable')
@@ -176,7 +179,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
             || !excerpt?.excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined) throw new LearnScoringInputError('Learn scoring evidence unavailable')
           if (checkSessionSupportSources || excerpt.publicRightsTracked === true) {
             const source = await ctx.db.get(support.sourceSnapshotId ?? excerpt.sourceSnapshotId)
-            if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source)) {
+            if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { learningVoid })) {
               throw new LearnScoringInputError('Learn scoring evidence unavailable')
             }
           }
@@ -184,7 +187,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
         }
       }
     } else {
-      const checkCalibrationWebSources = HAS_PHASE_G_CAPABILITIES
+      const checkCalibrationWebSources = (HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(learningVoid))
         && blueprint.sourcePolicy !== 'folder_only'
       const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objective._id)).take(9)
       if (!links.length || links.length > 8) throw new LearnScoringInputError('Learn scoring evidence unavailable')
@@ -193,7 +196,7 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
         if (!excerpts[0]?.excerpt) throw new LearnScoringInputError('Learn scoring evidence unavailable')
         if (checkCalibrationWebSources || excerpts[0].publicRightsTracked === true) {
           const source = await ctx.db.get(link.sourceSnapshotId)
-          if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source)) {
+          if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { learningVoid })) {
             throw new LearnScoringInputError('Learn scoring evidence unavailable')
           }
         }

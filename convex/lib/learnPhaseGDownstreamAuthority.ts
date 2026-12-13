@@ -72,6 +72,19 @@ function chargeWork(budget: WorkBudget | undefined, ops = 1): void {
 }
 
 /**
+ * Pure O(1) void-level rollback guard read directly from an already-loaded
+ * `learningVoids` document: `undefined` on all ordinary off-mode voids
+ * (exact +0 DB ops), `true` whenever Phase G source migration or a withdrawal
+ * touched a web snapshot in this void and global downstream provenance
+ * migration has not yet finished clearing it.
+ */
+export function isVoidDownstreamAuditPending(
+  learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null,
+): boolean {
+  return learningVoid?.phaseGDownstreamAuditPending === true
+}
+
+/**
  * Pure row-level gate: returns true only when Phase G is active OR the snapshot
  * itself carries stored Phase G / backfilled public-source provenance.
  */
@@ -286,12 +299,16 @@ export async function isDownstreamPublicSourceWithdrawn(
   ctx: ReadCtx,
   snapshot: Snapshot,
   identity?: Identity | null,
-  options: { forceCanonicalCheck?: boolean } = {},
+  options: {
+    forceCanonicalCheck?: boolean
+    learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null
+  } = {},
 ): Promise<boolean> {
   if (identity?.origin === 'folder_document') {
     return snapshot.publicAccess !== undefined
   }
-  if (!options.forceCanonicalCheck && !needsDownstreamPublicSourceCheck(snapshot)) {
+  const forceCanonical = options.forceCanonicalCheck === true || isVoidDownstreamAuditPending(options.learningVoid)
+  if (!forceCanonical && !needsDownstreamPublicSourceCheck(snapshot)) {
     return false
   }
   const resolvedIdentity = identity === undefined
@@ -369,11 +386,12 @@ export async function isDownstreamPublicSourceWithdrawn(
 export function isContentPublicSourceAuthorityRequired(
   content: Pick<SessionContent, 'publicSourceSnapshotIds' | 'publicSourceAuditStatus'>,
   blueprint?: Pick<BlueprintRevision, 'sourcePolicy'> | null,
+  learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null,
 ): boolean {
   if (hasStoredDownstreamLessonProvenance(content)) {
     return true
   }
-  if (!HAS_PHASE_G_CAPABILITIES) {
+  if (!HAS_PHASE_G_CAPABILITIES && !isVoidDownstreamAuditPending(learningVoid)) {
     return false
   }
   if (content.publicSourceAuditStatus === 'folder_only') {
@@ -654,12 +672,13 @@ export async function areContentManifestPublicSourcesLive(
   learningVoidId: Id<'learningVoids'>,
   options: {
     blueprint?: Pick<BlueprintRevision, 'sourcePolicy'> | null
+    learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null
   } = {},
 ): Promise<boolean> {
   if (content.publicSourceAuditStatus === 'incomplete_lineage') {
     return false
   }
-  if (!isContentPublicSourceAuthorityRequired(content, options.blueprint)) {
+  if (!isContentPublicSourceAuthorityRequired(content, options.blueprint, options.learningVoid)) {
     return true
   }
   if (content.userId !== userId) {
@@ -676,6 +695,7 @@ export async function areContentManifestPublicSourcesLive(
     if (lineage.kind === 'missing_lineage') {
       return (await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoidId, {
         blueprint: options.blueprint,
+        learningVoid: options.learningVoid,
       })).ok
     }
     const seen = new Set<string>()
@@ -733,13 +753,14 @@ export async function verifySessionContentPublicSourcesLive(
   options: {
     preloadedSupports?: readonly ClaimSupport[]
     blueprint?: Pick<BlueprintRevision, 'sourcePolicy'> | null
+    learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null
     forceCanonicalCheck?: boolean
   } = {},
 ): Promise<{ ok: true, publicSourceSnapshotIds: Id<'learnSourceSnapshots'>[] } | { ok: false }> {
   if (content.publicSourceAuditStatus === 'incomplete_lineage') {
     return { ok: false }
   }
-  if (!options.forceCanonicalCheck && !isContentPublicSourceAuthorityRequired(content, options.blueprint)) {
+  if (!options.forceCanonicalCheck && !isContentPublicSourceAuthorityRequired(content, options.blueprint, options.learningVoid)) {
     return { ok: true, publicSourceSnapshotIds: [] }
   }
   if (content.userId !== userId) {
@@ -947,7 +968,7 @@ async function backfillValidWebSnapshotProvenanceIfNeeded(
   // keeping them unkeyed while pinning them in `publicSourceSnapshotIds` ensures
   // `resolveCompletePublicWebLocators` continues to fail closed on them.
   if (!resolveCompletePublicWebLocators(snapshot, identity).ok) return
-  chargeWork(budget, 2)
+  chargeWork(budget, 3)
   await backfillSnapshotProvenanceRow(ctx, snapshot)
 }
 
@@ -1404,7 +1425,11 @@ async function hasAnyRemainingUnmarkedDownstreamRow(ctx: ReadCtx): Promise<boole
       .first()
     if (job !== null) return true
   }
-  return false
+  const pendingVoid = await ctx.db.query('learningVoids')
+    .withIndex('by_phaseGDownstreamAuditPending', q =>
+      q.eq('phaseGDownstreamAuditPending', true))
+    .first()
+  return pendingVoid !== null
 }
 
 /**
@@ -1496,6 +1521,20 @@ export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
     const outcome = await backfillDownstreamJobRow(ctx, job, budget)
     if (outcome !== 'skipped') backfilledJobs++
   }
+  // Global downstream provenance is now 100% drained (0 unmarked published
+  // lessons, start receipts, or migratable jobs remain). Best-effort clear
+  // pending void-level rollback guards within remaining budget.
+  if (budget.used < budget.limit) {
+    chargeWork(budget)
+    const pendingVoids = await ctx.db.query('learningVoids')
+      .withIndex('by_phaseGDownstreamAuditPending', q =>
+        q.eq('phaseGDownstreamAuditPending', true))
+      .take(PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT)
+    for (const voidRow of pendingVoids) {
+      if (budget.used >= budget.limit) break
+      await ctx.db.patch(voidRow._id, { phaseGDownstreamAuditPending: undefined })
+    }
+  }
   return { ok: true, backfilledContent, backfilledReceipts, backfilledJobs }
 }
 
@@ -1551,27 +1590,42 @@ export async function protectWithdrawnSnapshotDownstreamRows(
   let hasMore = false
   let stoppedForBudget = false
 
-  // 1. Protect unmarked startStudySession receipts first (also backfills their
-  //    started published sessionContent before marking the receipt).
-  chargeWork(budget)
-  const receipts = await ctx.db.query('learnPlanCommandReceipts')
-    .withIndex('by_userId_and_learningVoidId', q =>
-      q.eq('userId', target.userId).eq('learningVoidId', target.learningVoidId))
-    .take(INLINE_RECEIPT_LIMIT + 1)
-  if (receipts.length > INLINE_RECEIPT_LIMIT) {
-    hasMore = true
-  }
-  for (const receipt of receipts.slice(0, INLINE_RECEIPT_LIMIT)) {
-    if (receipt.command !== 'startStudySession' || receipt.publicSourceAuditStatus !== undefined) continue
-    if (processed > 0 && budget.used >= budget.limit) {
+  const consumeBudget = (ops = 1): boolean => {
+    if (budget.used + ops > budget.limit) {
       hasMore = true
       stoppedForBudget = true
-      break
+      return false
     }
-    const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt, budget)
-    if (outcome !== 'skipped') {
-      backfilledReceipts++
-      processed++
+    chargeWork(budget, ops)
+    return true
+  }
+  const hasRemainingBudget = (): boolean => {
+    if (budget.used >= budget.limit) {
+      hasMore = true
+      stoppedForBudget = true
+      return false
+    }
+    return true
+  }
+
+  // 1. Protect unmarked startStudySession receipts first (also backfills their
+  //    started published sessionContent before marking the receipt).
+  if (consumeBudget()) {
+    const receipts = await ctx.db.query('learnPlanCommandReceipts')
+      .withIndex('by_userId_and_learningVoidId', q =>
+        q.eq('userId', target.userId).eq('learningVoidId', target.learningVoidId))
+      .take(INLINE_RECEIPT_LIMIT + 1)
+    if (receipts.length > INLINE_RECEIPT_LIMIT) {
+      hasMore = true
+    }
+    for (const receipt of receipts.slice(0, INLINE_RECEIPT_LIMIT)) {
+      if (receipt.command !== 'startStudySession' || receipt.publicSourceAuditStatus !== undefined) continue
+      if (!hasRemainingBudget()) break
+      const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt, budget)
+      if (outcome !== 'skipped') {
+        backfilledReceipts++
+        processed++
+      }
     }
   }
 
@@ -1586,11 +1640,7 @@ export async function protectWithdrawnSnapshotDownstreamRows(
     if (checkedContentIds.has(key)) return
     checkedContentIds.add(key)
     if (content.status !== 'published' || content.publicSourceAuditStatus !== undefined) return
-    if (processed > 0 && budget.used >= budget.limit) {
-      hasMore = true
-      stoppedForBudget = true
-      return
-    }
+    if (!hasRemainingBudget()) return
     const outcome = await backfillDownstreamSessionContentRow(ctx, content, budget)
     if (outcome !== 'skipped') {
       backfilledContent++
@@ -1602,18 +1652,12 @@ export async function protectWithdrawnSnapshotDownstreamRows(
     for (const contentId of target.extraContentIds) {
       if (stoppedForBudget) break
       if (checkedContentIds.has(String(contentId))) continue
-      if (processed > 0 && budget.used >= budget.limit) {
-        hasMore = true
-        stoppedForBudget = true
-        break
-      }
-      chargeWork(budget)
+      if (!consumeBudget()) break
       await backfillPublishedContentIfNeeded(await ctx.db.get(contentId))
     }
   }
 
-  if (!stoppedForBudget) {
-    chargeWork(budget)
+  if (!stoppedForBudget && consumeBudget()) {
     const briefDeps = await ctx.db.query('learnLearnerBriefDependencies')
       .withIndex('by_userId_and_sourceSnapshotId_and_invalidatedAt', q =>
         q.eq('userId', target.userId).eq('sourceSnapshotId', target.sourceSnapshotId))
@@ -1627,16 +1671,11 @@ export async function protectWithdrawnSnapshotDownstreamRows(
       const briefKey = String(dep.briefSnapshotId)
       if (seenBriefIds.has(briefKey)) continue
       seenBriefIds.add(briefKey)
-      if (processed > 0 && budget.used >= budget.limit) {
-        hasMore = true
-        stoppedForBudget = true
-        break
-      }
-      chargeWork(budget)
+      if (!consumeBudget()) break
       const brief = await ctx.db.get(dep.briefSnapshotId)
       if (!brief || brief.userId !== target.userId || brief.learningVoidId !== target.learningVoidId) continue
       if (brief.sessionContentId !== undefined) {
-        chargeWork(budget)
+        if (!consumeBudget()) break
         await backfillPublishedContentIfNeeded(await ctx.db.get(brief.sessionContentId))
       }
       if (brief.studySessionId !== undefined) {
@@ -1646,8 +1685,7 @@ export async function protectWithdrawnSnapshotDownstreamRows(
   }
 
   let voidJobs: LearnJob[] = []
-  if (!stoppedForBudget) {
-    chargeWork(budget)
+  if (!stoppedForBudget && consumeBudget()) {
     const jobsProbe = await ctx.db.query('learnJobs')
       .withIndex('by_userId_and_learningVoidId_and_type', q =>
         q.eq('userId', target.userId).eq('learningVoidId', target.learningVoidId))
@@ -1665,8 +1703,7 @@ export async function protectWithdrawnSnapshotDownstreamRows(
 
   if (!stoppedForBudget) {
     for (const status of WITHDRAWN_VOID_PLAN_STATUSES) {
-      if (stoppedForBudget) break
-      chargeWork(budget)
+      if (stoppedForBudget || !consumeBudget()) break
       const plansProbe = await ctx.db.query('studyPlanRevisions')
         .withIndex('by_userId_and_learningVoidId_and_status', q =>
           q.eq('userId', target.userId).eq('learningVoidId', target.learningVoidId).eq('status', status))
@@ -1675,13 +1712,7 @@ export async function protectWithdrawnSnapshotDownstreamRows(
         hasMore = true
       }
       for (const plan of plansProbe.slice(0, INLINE_PLAN_LIMIT)) {
-        if (stoppedForBudget) break
-        if (processed > 0 && budget.used >= budget.limit) {
-          hasMore = true
-          stoppedForBudget = true
-          break
-        }
-        chargeWork(budget)
+        if (stoppedForBudget || !consumeBudget()) break
         const sessionsProbe = await ctx.db.query('studySessions')
           .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
             q.eq('userId', target.userId).eq('studyPlanRevisionId', plan._id))
@@ -1698,13 +1729,7 @@ export async function protectWithdrawnSnapshotDownstreamRows(
 
   if (!stoppedForBudget) {
     for (const sessionId of sessionIdsToCheck.values()) {
-      if (stoppedForBudget) break
-      if (processed > 0 && budget.used >= budget.limit) {
-        hasMore = true
-        stoppedForBudget = true
-        break
-      }
-      chargeWork(budget)
+      if (stoppedForBudget || !consumeBudget()) break
       const contentsProbe = await ctx.db.query('sessionContent')
         .withIndex('by_userId_and_studySessionId_and_revision', q =>
           q.eq('userId', target.userId).eq('studySessionId', sessionId))
@@ -1723,10 +1748,7 @@ export async function protectWithdrawnSnapshotDownstreamRows(
   if (!stoppedForBudget) {
     for (const job of voidJobs) {
       if (job.publicSourceAuditStatus !== undefined || !MIGRATABLE_JOB_STATUS_SET.has(job.status)) continue
-      if (processed > 0 && budget.used >= budget.limit) {
-        hasMore = true
-        break
-      }
+      if (!hasRemainingBudget()) break
       const outcome = await backfillDownstreamJobRow(ctx, job, budget)
       if (outcome !== 'skipped') {
         backfilledJobs++
@@ -1990,7 +2012,7 @@ export async function runWithdrawnVoidDownstreamProtectionStep(
   const sessionsPage = await ctx.db.query('studySessions')
     .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
       q.eq('userId', args.userId).eq('studyPlanRevisionId', currentPlan._id))
-    .paginate({ cursor, numItems: 8 })
+    .paginate({ cursor, numItems: 16 })
   for (const session of sessionsPage.page) {
     if (stoppedForBudget) break
     await backfillSessionContents(session._id)
@@ -2136,6 +2158,33 @@ export async function runPhaseGDownstreamLessonProvenanceBackfillBatch(
         }
         const outcome = await backfillDownstreamJobRow(ctx, job, budget)
         if (outcome !== 'skipped') backfilledJobs++
+        processed++
+        remaining--
+      }
+    }
+  }
+
+  // 4. Clear void-level `phaseGDownstreamAuditPending` markers ONLY once global
+  //    downstream tables (`sessionContent`, `startStudySession` receipts, and
+  //    active/retryable `learnJobs`) have zero remaining unmarked rows.
+  if (!hasMore && !stoppedForBudget && remaining > 0) {
+    if (processed > 0 && budget.used >= budget.limit) {
+      stoppedForBudget = true
+    }
+    else {
+      chargeWork(budget)
+      const pendingVoids = await ctx.db.query('learningVoids')
+        .withIndex('by_phaseGDownstreamAuditPending', q =>
+          q.eq('phaseGDownstreamAuditPending', true))
+        .take(remaining + 1)
+      if (pendingVoids.length > remaining) hasMore = true
+      for (const voidRow of pendingVoids.slice(0, remaining)) {
+        if (processed > 0 && budget.used >= budget.limit) {
+          hasMore = true
+          stoppedForBudget = true
+          break
+        }
+        await ctx.db.patch(voidRow._id, { phaseGDownstreamAuditPending: undefined })
         processed++
         remaining--
       }
