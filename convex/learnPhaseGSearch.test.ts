@@ -25,6 +25,7 @@ import {
   utcMonthStartMs,
 } from './learnPhaseGSearch'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import { sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
 
 const phaseGFlags = vi.hoisted(() => ({
   enabled: true,
@@ -6561,3 +6562,497 @@ test('#848 R3 M1: storeVerifiedSharedPublicSource and invalidateSharedPublicSour
     nowMs: 1797000000000.5,
   })).rejects.toThrow(/Invalid timestamp/u)
 })
+
+test('#863 Item 3: withdrawing /manual purges legacy 75f1cb91 percent-encoded /%6Danual shared-cache bytes while protecting replacement content', async () => {
+  vi.useFakeTimers()
+  try {
+    phaseGFlags.enabled = true
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 13, 2, 0, 0)
+    const canonicalUrl = 'https://legacy-cache-863.example.org/manual'
+    const encodedLegacyUrl = 'https://legacy-cache-863.example.org/%6Danual'
+    const unrelatedUrl = 'https://unrelated-cache-863.example.org/keep'
+
+    // 1. Seed a legacy 75f1cb91 shared-cache row with percent-encoded path and NO redirect markers / rightsRevision / rightsGrants,
+    //    plus an unrelated cached row that must stay untouched.
+    const { legacyId, unrelatedId } = await t.run(async (ctx) => {
+      const legacyId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: encodedLegacyUrl,
+        publicLocator: 'https://legacy-cache-863.example.org/',
+        title: 'Legacy Manual',
+        attribution: 'legacy-cache-863.example.org (CC0-1.0)',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'a'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'LEGACY_SECRET_EXCERPT_BYTES_863',
+        topicTokens: ['legacy', 'manual'],
+        searchText: 'Legacy Manual legacy manual',
+        verifiedAt: now - 10_000,
+        expiresAt: now + 86_400_000,
+      })
+      const unrelatedId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: unrelatedUrl,
+        publicLocator: 'https://unrelated-cache-863.example.org/',
+        title: 'Unrelated Manual',
+        attribution: 'unrelated-cache-863.example.org (CC0-1.0)',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'b'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'UNRELATED_KEEP_EXCERPT',
+        topicTokens: ['unrelated', 'manual'],
+        searchText: 'Unrelated Manual unrelated manual',
+        verifiedAt: now - 10_000,
+        expiresAt: now + 86_400_000,
+      })
+      return { legacyId, unrelatedId }
+    })
+
+    // 2. Withdraw canonical /manual and drain all scheduled continuations.
+    const withdrawn = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [canonicalUrl],
+      reason: 'rights_prohibited',
+      nowMs: now,
+    })
+    expect(withdrawn.kind).toBe('invalidated')
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // 3. Assert legacy /%6Danual cache row and its stored bytes are completely purged, while unrelated row stays intact.
+    expect(await t.run(ctx => ctx.db.get(legacyId))).toBeNull()
+    const remaining = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(JSON.stringify(remaining)).not.toContain('LEGACY_SECRET_EXCERPT_BYTES_863')
+    expect(await t.run(ctx => ctx.db.get(unrelatedId))).toMatchObject({
+      rightsStatus: 'permitted',
+      verifiedExcerpt: 'UNRELATED_KEEP_EXCERPT',
+    })
+
+    // 4. Replacement-content protection: seed a fresh legacy /%6Danual row behind >8 same-origin cache rows so withdrawal
+    //    defers shared_hops_v2 to a continuation, then regrant /manual with replacement content at the new revision BEFORE
+    //    draining continuations. After draining, stale legacy bytes are purged while the replacement cache row survives!
+    const regrantUrl = 'https://replacement-863.example.org/manual'
+    const regrantEncodedUrl = 'https://replacement-863.example.org/%6Danual'
+    const staleLegacyId = await t.run(async (ctx) => {
+      for (let i = 0; i < 10; i++) {
+        await ctx.db.insert('phaseGSharedPublicSources', {
+          storageVersion: 'learn-v2.phase-g-storage.v1',
+          canonicalUrl: `https://replacement-863.example.org/!filler-${String(i).padStart(2, '0')}`,
+          publicLocator: 'https://replacement-863.example.org/',
+          title: `Filler ${i}`,
+          attribution: 'filler',
+          license: 'CC0-1.0',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          contentHash: 'c'.repeat(64),
+          contentType: 'text/html',
+          verifiedExcerpt: `Filler excerpt ${i}`,
+          topicTokens: ['filler'],
+          searchText: `Filler ${i}`,
+          verifiedAt: now - 10_000,
+          expiresAt: now + 86_400_000,
+        })
+      }
+      return await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: regrantEncodedUrl,
+        publicLocator: 'https://replacement-863.example.org/',
+        title: 'Stale Legacy Replacement Manual',
+        attribution: 'replacement-863.example.org (CC0-1.0)',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'd'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'STALE_PRE_REGRANT_BYTES',
+        topicTokens: ['stale'],
+        searchText: 'Stale Legacy Replacement Manual',
+        verifiedAt: now - 10_000,
+        expiresAt: now + 86_400_000,
+      })
+    })
+
+    const withdrawnRegrant = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [regrantUrl],
+      reason: 'robots_denied',
+      nowMs: now + 100,
+    })
+    expect(withdrawnRegrant).toMatchObject({ kind: 'invalidated', continuationScheduled: true })
+
+    // Regrant /manual with replacement content at revision 1 BEFORE continuation drains!
+    const storedReplacement = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: regrantUrl,
+      publicLocator: regrantUrl,
+      title: 'Replacement Permitted Manual',
+      attribution: 'replacement-863.example.org (CC0-1.0)',
+      license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license',
+      contentHash: 'e'.repeat(64),
+      contentType: 'text/html',
+      verifiedExcerpt: 'FRESH_REPLACEMENT_EXCERPT_BYTES',
+      expectedRightsRevision: 1,
+      nowMs: now + 200,
+    })
+    expect(storedReplacement).toMatchObject({ kind: 'updated', rightsRevision: 1 })
+
+    // Drain all scheduled continuations.
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // Stale legacy row (rev 0 < 1) MUST be deleted, while replacement cache row (rev 1) MUST survive!
+    expect(await t.run(ctx => ctx.db.get(staleLegacyId))).toBeNull()
+    const replacementRow = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources')
+      .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', regrantUrl))
+      .unique())
+    expect(replacementRow).toMatchObject({
+      rightsStatus: 'permitted',
+      rightsRevision: 1,
+      verifiedExcerpt: 'FRESH_REPLACEMENT_EXCERPT_BYTES',
+    })
+    const allAfter = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(JSON.stringify(allAfter)).not.toContain('STALE_PRE_REGRANT_BYTES')
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test('R1b #3: legacy 0618dda5 shared_hops continuation cursor (by_hasRedirectHops_and_rightsStatus) restarts cleanly at shared_hops_v2 without cursor rejection', async () => {
+  vi.useFakeTimers()
+  try {
+    phaseGFlags.enabled = true
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 13, 2, 10, 0)
+    const targetUrl = 'https://legacy-cursor-864.example.org/manual'
+    const encodedLegacyUrl = 'https://legacy-cursor-864.example.org/%6Danual'
+    const redirectedUrl = 'https://redirect-target-864.example.org/article'
+
+    // 1. Seed a canonical withdrawal sweep row (rev 1, sweepPending: true), a legacy /%6Danual cache row,
+    //    and multi-hop redirected cache rows so we can mint a REAL by_hasRedirectHops_and_rightsStatus cursor.
+    const { sweepId, legacyEncodedId, redirectedCacheId, legacyCursor } = await t.run(async (ctx) => {
+      const targetKey = await sourceRightsKey(targetUrl)
+      if (!targetKey) throw new Error('Expected targetKey')
+      const sweepId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: targetKey,
+        publicLocator: '',
+        title: '',
+        attribution: '',
+        rightsStatus: 'prohibited',
+        rightsProvenance: 'robots_denied',
+        rightsRevision: 1,
+        observationVersion: 1,
+        rightsWithdrawnAt: now,
+        sweepPending: true,
+        contentHash: '',
+        contentType: 'text/html',
+        verifiedExcerpt: '',
+        topicTokens: [],
+        searchText: '',
+        verifiedAt: now,
+        expiresAt: Number.MAX_SAFE_INTEGER,
+      })
+      const legacyEncodedId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: encodedLegacyUrl,
+        publicLocator: 'https://legacy-cursor-864.example.org/',
+        title: 'Legacy Encoded Manual',
+        attribution: 'legacy-cursor-864.example.org',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'a'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'LEGACY_CURSOR_SECRET_EXCERPT',
+        topicTokens: ['legacy'],
+        searchText: 'Legacy Encoded Manual',
+        verifiedAt: now - 5_000,
+        expiresAt: now + 86_400_000,
+      })
+      // Seed 2 rows with hasRedirectHops: true so paginating numItems: 1 issues a genuine non-null cursor!
+      await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: 'https://unrelated-hop-864.example.org/keep',
+        publicLocator: 'https://unrelated-hop-864.example.org/',
+        title: 'Unrelated Hop',
+        attribution: 'unrelated',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        hasRedirectHops: true,
+        rightsGrants: [{ key: 'unrelated-key', revision: 0 }],
+        contentHash: 'b'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'Keep unrelated hop.',
+        topicTokens: ['unrelated'],
+        searchText: 'Unrelated Hop',
+        verifiedAt: now - 5_000,
+        expiresAt: now + 86_400_000,
+      })
+      const redirectedCacheId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: redirectedUrl,
+        publicLocator: 'https://redirect-target-864.example.org/',
+        title: 'Redirected Matching Hop',
+        attribution: 'redirected',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        hasRedirectHops: true,
+        rightsGrants: [{ key: targetKey, revision: 0, pathOnly: true }],
+        contentHash: 'c'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'REDIRECTED_HOP_SECRET_EXCERPT',
+        topicTokens: ['redirected'],
+        searchText: 'Redirected Matching Hop',
+        verifiedAt: now - 5_000,
+        expiresAt: now + 86_400_000,
+      })
+      const page1 = await ctx.db.query('phaseGSharedPublicSources')
+        .withIndex('by_hasRedirectHops_and_rightsStatus', q => q.eq('hasRedirectHops', true).eq('rightsStatus', 'permitted'))
+        .paginate({ cursor: null, numItems: 1 })
+      if (page1.isDone || !page1.continueCursor) throw new Error('Expected non-null legacy cursor')
+      return { sweepId, legacyEncodedId, redirectedCacheId, legacyCursor: page1.continueCursor }
+    })
+
+    // 2. Deliver an already-queued 0618dda5 legacy continuation job with an opaque production-format
+    //    by_hasRedirectHops_and_rightsStatus cursor AND >8 cache rows so shared_hops_v2 must itself paginate!
+    //    Also confirm a live convex-test by_hasRedirectHops_and_rightsStatus cursor is accepted cleanly.
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 9; i++) {
+        await ctx.db.insert('phaseGSharedPublicSources', {
+          storageVersion: 'learn-v2.phase-g-storage.v1',
+          canonicalUrl: `https://aaa-cursor-filler-${String(i).padStart(2, '0')}.example.org/doc`,
+          publicLocator: 'https://aaa-cursor-filler.example.org/',
+          title: `Cursor Filler ${i}`,
+          attribution: 'filler',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          contentHash: 'd'.repeat(64),
+          contentType: 'text/html',
+          verifiedExcerpt: `Cursor filler ${i}`,
+          topicTokens: ['filler'],
+          searchText: `Cursor Filler ${i}`,
+          verifiedAt: now - 5_000,
+          expiresAt: now + 86_400_000,
+        })
+      }
+    })
+    const resumedOpaque = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      sweeps: [{ id: sweepId, revision: 1 }],
+      continuation: { stage: 'shared_hops', cursor: 'opaque-0618dda5-by_hasRedirectHops_and_rightsStatus-cursor' },
+      nowMs: now + 100,
+    })
+    expect(resumedOpaque).toMatchObject({ kind: 'invalidated', continuationScheduled: true })
+    const scheduledAfterReset = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+    const nextJobArgs = scheduledAfterReset
+      .filter(j => j.name === 'learnPhaseGSearch:invalidateSharedPublicSourceRights')
+      .map(j => j.args[0] as { continuation?: { stage?: string } })
+    expect(nextJobArgs.some(a => a.continuation?.stage === 'shared_hops_v2')).toBe(true)
+    expect(nextJobArgs.every(a => a.continuation?.stage !== 'shared_hops')).toBe(true)
+
+    const resumedLiveCursor = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      sweeps: [{ id: sweepId, revision: 1 }],
+      continuation: { stage: 'shared_hops', cursor: legacyCursor },
+      nowMs: now + 110,
+    })
+    expect(resumedLiveCursor.kind).toBe('invalidated')
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // 3. Both the legacy /%6Danual row AND the cross-origin multi-hop row MUST be purged cleanly, sweepPending cleared!
+    expect(await t.run(ctx => ctx.db.get(legacyEncodedId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.get(redirectedCacheId))).toBeNull()
+    expect((await t.run(ctx => ctx.db.get(sweepId)))?.sweepPending).toBeUndefined()
+    const remaining = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(JSON.stringify(remaining)).not.toContain('LEGACY_CURSOR_SECRET_EXCERPT')
+    expect(JSON.stringify(remaining)).not.toContain('REDIRECTED_HOP_SECRET_EXCERPT')
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test.each([
+  ['changed_bytes', 'admit'],
+  ['identical_bytes_pdm', 'admit'],
+  ['changed_bytes', 'corrections_only'],
+  ['identical_bytes_pdm', 'corrections_only'],
+] as const)(
+  'R1a A3: cache-only legacy /%6Danual row (0 owner snapshots) triggers cleanup on %s (%s) and never duplicates in prepareDiscoveryContext',
+  async (variant, mode) => {
+    vi.useFakeTimers()
+    try {
+      phaseGFlags.enabled = true
+      const t = convexTest(schema, modules)
+      const now = Date.UTC(2026, 11, 13, 2, 20, 0)
+      const ownerIdentity = { tokenIdentifier: `https://auth.example.com|a3-owner-${variant}-${mode}`, name: 'A3 Owner' }
+      const owner = t.withIdentity(ownerIdentity)
+      await owner.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: ownerIdentity.tokenIdentifier, enabled: true })
+      const voidRes = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Topology manifolds',
+        familiarity: 'Heard the terms',
+        focus: 'Compact manifolds handbook',
+      })
+      if (!voidRes.enabled) throw new Error('Expected enabled folderless void')
+
+      const canonicalUrl = `https://cache-only-a3-${variant}-${mode}.example.org/manual`
+      const encodedLegacyUrl = `https://cache-only-a3-${variant}-${mode}.example.org/%6Danual`
+      const h1 = '1'.repeat(64)
+      const h2 = '2'.repeat(64)
+
+      // 1. Seed ONLY a legacy permitted /%6Danual cache row (ZERO owner snapshots, ZERO folderless sources).
+      const legacyCacheId = await t.run(ctx => ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        canonicalUrl: encodedLegacyUrl,
+        publicLocator: `https://cache-only-a3-${variant}-${mode}.example.org/`,
+        title: 'Topology Manifolds Legacy Handbook',
+        attribution: 'cache-only-a3 (CC0-1.0)',
+        license: 'CC0-1.0',
+        licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: h1,
+        contentType: 'text/html',
+        verifiedExcerpt: 'STALE_LEGACY_CC0_TOPOLOGY_MANIFOLDS_EXCERPT',
+        topicTokens: ['topology', 'manifolds', 'compact', 'handbook'],
+        searchText: 'Topology Manifolds Legacy Handbook topology manifolds compact handbook',
+        verifiedAt: now - 10_000,
+        expiresAt: now + 86_400_000,
+      }))
+      expect(await t.run(ctx => ctx.db.query('learnSourceSnapshots').collect())).toHaveLength(0)
+      expect(await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())).toHaveLength(0)
+
+      // 2. Observe /manual with changed bytes or identical bytes + PDM.
+      const newHash = variant === 'changed_bytes' ? h2 : h1
+      const newLicense = variant === 'identical_bytes_pdm' ? 'PDM-1.0' : 'CC0-1.0'
+      const newLicenseUrl = variant === 'identical_bytes_pdm'
+        ? 'https://creativecommons.org/publicdomain/mark/1.0/'
+        : 'https://creativecommons.org/publicdomain/zero/1.0/'
+      const newExcerpt = variant === 'changed_bytes'
+        ? 'FRESH_UPDATED_TOPOLOGY_MANIFOLDS_EXCERPT'
+        : 'FRESH_PDM_TOPOLOGY_MANIFOLDS_EXCERPT'
+
+      if (mode === 'admit') {
+        const stored = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+          canonicalUrl,
+          publicLocator: canonicalUrl,
+          title: 'Topology Manifolds Fresh Handbook',
+          attribution: `cache-only-a3 (${newLicense})`,
+          license: newLicense,
+          licenseUrl: newLicenseUrl,
+          rightsProvenance: 'html_license',
+          contentHash: newHash,
+          contentType: 'text/html',
+          verifiedExcerpt: newExcerpt,
+          fetch: { observationVersion: 0, urls: [canonicalUrl] },
+          nowMs: now,
+        })
+        expect(stored.kind).toMatch(/stored|updated/u)
+
+        // Cleanup MUST have been scheduled even with ZERO owner snapshots!
+        const scheduled = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+        expect(scheduled.length).toBeGreaterThanOrEqual(1)
+
+        // PRE-DRAIN: prepareDiscoveryContext MUST return ONLY the new canonical candidate (NEVER the stale /%6Danual duplicate!).
+        const preDrainCtx = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, {
+          tokenIdentifier: ownerIdentity.tokenIdentifier,
+          teachingScope: {
+            kind: 'folderless_first_lesson',
+            folderlessVoidId: voidRes.voidId,
+            expectedVoidRevision: voidRes.revision,
+          },
+          nowMs: now + 50,
+        })
+        expect(preDrainCtx.admitted).toBe(true)
+        const matchingPre = (preDrainCtx.sharedPublicCandidates ?? []).filter(c => c.url.includes(`cache-only-a3-${variant}-${mode}`))
+        expect(matchingPre).toHaveLength(1)
+        expect(matchingPre[0]).toMatchObject({
+          url: canonicalUrl,
+          license: newLicense,
+          verifiedExcerpt: newExcerpt,
+        })
+        expect(JSON.stringify(preDrainCtx)).not.toContain('STALE_LEGACY_CC0_TOPOLOGY_MANIFOLDS_EXCERPT')
+      }
+      else {
+        // Reserve and dispatch a REAL publisher_safe_fetch permit through registered mutations, then flip Phase G OFF (corrections_only).
+        await seedApprovedProfiles(t, { now })
+        const monthKey = utcMonthKeyFromTimestamp(now)
+        const reserved = await t.mutation(reserveAndSealDispatchPermitRef, {
+          tokenIdentifier: ownerIdentity.tokenIdentifier,
+          teachingScope: {
+            kind: 'folderless_first_lesson',
+            folderlessVoidId: voidRes.voidId,
+            expectedVoidRevision: voidRes.revision,
+          },
+          provider: 'publisher_safe_fetch',
+          discoveryRunKey: hexHash(`a3run${variant === 'changed_bytes' ? '01' : '02'}`),
+          idempotencyKeyHash: hexHash(`a3id${variant === 'changed_bytes' ? '01' : '02'}`),
+          requestFingerprint: hexHash(`a3fp${variant === 'changed_bytes' ? '01' : '02'}`),
+          queryFingerprint: keyedFingerprint(`a3qf${variant === 'changed_bytes' ? '01' : '02'}`),
+          nowMs: now - 500,
+        }) as { kind: string, reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+        expect(reserved.kind).toBe('admitted')
+        const dispatched = await t.mutation(internal.learnPhaseGSearch.markPermitDispatched, {
+          tokenIdentifier: ownerIdentity.tokenIdentifier,
+          reservationId: reserved.reservationId,
+          permitToken: reserved.permitToken,
+          expectedRevision: reserved.revision,
+          publisherUrl: canonicalUrl,
+          nowMs: now - 100,
+        }) as { kind: string, observationVersion?: number }
+        expect(dispatched.kind).toBe('dispatched')
+        void monthKey
+        phaseGFlags.enabled = false
+        await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+          canonicalUrl,
+          publicLocator: canonicalUrl,
+          title: 'Topology Manifolds Fresh Handbook',
+          attribution: `cache-only-a3 (${newLicense})`,
+          license: newLicense,
+          licenseUrl: newLicenseUrl,
+          rightsProvenance: 'html_license',
+          contentHash: newHash,
+          contentType: 'text/html',
+          verifiedExcerpt: newExcerpt,
+          publisherReservationId: reserved.reservationId,
+          tokenIdentifier: ownerIdentity.tokenIdentifier,
+          fetch: { observationVersion: dispatched.observationVersion ?? 0, urls: [canonicalUrl] },
+          nowMs: now,
+        })
+      }
+
+      // 3. Drain all scheduled functions -> stale legacy /%6Danual row & excerpt MUST be completely deleted!
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+      expect(await t.run(ctx => ctx.db.get(legacyCacheId))).toBeNull()
+      const allShared = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+      expect(JSON.stringify(allShared)).not.toContain('STALE_LEGACY_CC0_TOPOLOGY_MANIFOLDS_EXCERPT')
+      if (mode === 'admit') {
+        const canonicalRow = allShared.find(r => r.canonicalUrl === canonicalUrl)
+        expect(canonicalRow).toMatchObject({
+          rightsStatus: 'permitted',
+          license: newLicense,
+          verifiedExcerpt: newExcerpt,
+        })
+      }
+      else {
+        // Re-enable and verify prepareDiscoveryContext never returns the purged legacy row.
+        phaseGFlags.enabled = true
+        const postCtx = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, {
+          tokenIdentifier: ownerIdentity.tokenIdentifier,
+          teachingScope: {
+            kind: 'folderless_first_lesson',
+            folderlessVoidId: voidRes.voidId,
+            expectedVoidRevision: voidRes.revision,
+          },
+          nowMs: now + 200,
+        })
+        expect(JSON.stringify(postCtx)).not.toContain('STALE_LEGACY_CC0_TOPOLOGY_MANIFOLDS_EXCERPT')
+      }
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  },
+)

@@ -8,6 +8,7 @@ import {
   LEARN_V2_FETCH_POLICY_VERSION,
   SafeFetchError,
   safeFetchSource,
+  safeFetchWithdrawalReason,
   type SafeFetchResult,
 } from '../server/utils/learn-v2-safe-fetch'
 import { deterministicLearnV2Source } from '../server/utils/learn-v2-e2e-fixtures'
@@ -26,6 +27,7 @@ export async function orchestrateSourceFetch(
   fetcher: (url: string, options?: {
     onSourceUrl?: (url: string) => void
     onRobotsDenied?: (url: string) => void
+    phaseGWithdrawalClassification?: boolean
   }) => Promise<SafeFetchResult> = safeFetchSource,
 ): Promise<Record<string, unknown>> {
     const identity = await ctx.auth.getUserIdentity()
@@ -94,6 +96,7 @@ export async function orchestrateSourceFetch(
       const fetched = await fetcher(String(admission.url), {
         onSourceUrl: observeUrl,
         onRobotsDenied: observeUrl,
+        ...(trackPublicAccess ? { phaseGWithdrawalClassification: true } : {}),
       })
       for (const url of fetched.observedUrls ?? []) observeUrl(url)
       observeUrl(fetched.finalUrl)
@@ -156,10 +159,9 @@ export async function orchestrateSourceFetch(
     catch (error) {
       if (error instanceof SafeFetchError && !error.retryable) {
         for (const url of error.observedUrls ?? []) observeUrl(url)
-        if (error.code === 'robots_denied' || error.code === 'authentication_required') {
-          await persistObservedWithdrawal(
-            error.code === 'robots_denied' ? 'robots_denied' : 'rights_prohibited',
-          )
+        const withdrawalReason = trackPublicAccess ? safeFetchWithdrawalReason(error.code) : null
+        if (withdrawalReason) {
+          await persistObservedWithdrawal(withdrawalReason)
         }
         const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
           tokenIdentifier: identity.tokenIdentifier,

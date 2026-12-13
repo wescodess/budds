@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { Readable } from 'node:stream'
 import { convexTest } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { getFunctionName } from 'convex/server'
@@ -4215,3 +4216,293 @@ test('#848 R3 A3: legacy base-format promoted T0 /view?article=8675309 without r
     vi.useRealTimers()
   }
 })
+
+function makeHttpStream(statusCode: number, headers: Record<string, string> = {}, body = Buffer.alloc(0)) {
+  const stream = Readable.from([body]) as Readable & {
+    statusCode: number
+    headers: Record<string, string>
+    complete: boolean
+  }
+  stream.statusCode = statusCode
+  stream.headers = headers
+  stream.complete = true
+  return stream
+}
+
+test.each([
+  ['json_noarchive', 200, { 'content-type': 'application/json', 'x-robots-tag': 'noarchive' }, true],
+  ['oversized_text_noarchive', 200, { 'content-type': 'text/plain', 'content-length': '99999999', 'x-robots-tag': 'noarchive' }, true],
+  ['401_content_range', 401, { 'content-type': 'text/html', 'content-range': 'bytes 0-10/100' }, true],
+  ['403_content_range', 403, { 'content-type': 'text/html', 'content-range': 'bytes 0-10/100' }, true],
+  ['410_gone', 410, { 'content-type': 'text/html' }, true],
+  ['503_transient', 503, { 'content-type': 'text/plain' }, false],
+] as const)(
+  '#863 Item 1: real safeFetchSource via discoverSources handles %s (HTTP %i) across workspace, T0 promotion, and rollback export',
+  async (scenario, statusCode, responseHeaders, shouldWithdraw) => {
+    vi.useFakeTimers()
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-phase-g-export-secret')
+    try {
+      const actualSafeFetch = (await vi.importActual<typeof import('../server/utils/learn-v2-safe-fetch')>('../server/utils/learn-v2-safe-fetch')).safeFetchSource
+      const t = convexTest(schema, modules)
+      const { run, reload, owner, folderlessVoidId, record } = await folderlessActionFixture(t)
+      const url = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+      const redirected = `https://publisher.example.org/item1-${scenario}`
+      await record([url, redirected])
+
+      vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+        String(input).includes('wikipedia.org')
+          ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+          : { message: { items: [] } },
+      ))))
+      vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested, options) => {
+        const responses = [
+          makeHttpStream(404),
+          makeHttpStream(302, { location: redirected }),
+          makeHttpStream(404),
+          makeHttpStream(statusCode, responseHeaders),
+        ]
+        return await actualSafeFetch(requested, {
+          ...options,
+          transport: async () => {
+            const next = responses.shift()
+            if (!next) throw new Error('Unexpected transport call')
+            return next as never
+          },
+        })
+      })
+
+      const result = await run(2)
+      expect(result).toMatchObject({ candidates: [], verifiedCoverageCount: 0, coverageMet: false })
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+      const workspace = (await reload()).workspace!
+      expect(workspace.sources).toHaveLength(2)
+      if (shouldWithdraw) {
+        expect(workspace.sources.every(row => row.rightsWithdrawn && !row.verifiedExcerpt)).toBe(true)
+        const row = workspace.sources[0]!
+        await expect(owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+          folderlessVoidId, publicSourceId: row.publicSourceId, expectedSourceRevision: row.revision,
+        })).rejects.toThrow(/prohibited/u)
+
+        phaseGFlags.enabled = false
+        let auth = await owner.mutation(api.dataExport.authorizePersonalExport, {})
+        while (!auth.done) {
+          auth = await owner.mutation(api.dataExport.authorizePersonalExport, {
+            authorizationId: auth.authorizationId, cursor: auth.cursor ?? undefined,
+          })
+        }
+        const exported = await owner.query(api.dataExport.getUserDataPage, {
+          collection: 'phaseGFolderlessSources',
+          paginationOpts: { numItems: 8, cursor: null },
+          authorizationId: auth.authorizationId,
+        })
+        expect(exported.page.every(item => 'rightsStatus' in item && item.rightsStatus === 'prohibited' && !('verifiedExcerpt' in item))).toBe(true)
+      }
+      else {
+        expect(workspace.sources.every(row => !row.rightsWithdrawn && Boolean(row.verifiedExcerpt))).toBe(true)
+        const row = workspace.sources[0]!
+        const promoted = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+          folderlessVoidId, publicSourceId: row.publicSourceId, expectedSourceRevision: row.revision,
+        })
+        expect(promoted).toMatchObject({ promoted: true })
+      }
+    }
+    finally {
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  },
+)
+
+test.each(['changed_bytes', 'same_bytes_cc0_to_pdm', 'unchanged_cc0_control'] as const)(
+  '#862: corrections_only rollback persists absent canonical authority for legacy CC0 T1 source (%s) across export, workspace, and T0 promotion',
+  async (variant) => {
+    vi.useFakeTimers()
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-phase-g-export-secret')
+    try {
+      const t = convexTest(schema, modules)
+      const now = Date.UTC(2026, 11, 13, 2, 30, 0)
+      const ownerA = await folderlessActionFixture(t)
+      const ownerBIdentity = { tokenIdentifier: `https://auth.example.com|legacy-862-${variant}`, name: 'Legacy Owner B' }
+      const ownerB = t.withIdentity(ownerBIdentity)
+      await ownerB.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: ownerBIdentity.tokenIdentifier, enabled: true })
+      const voidB = await ownerB.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Quantum harmonic oscillator', focus: 'Ladder operators', familiarity: 'Heard the terms',
+      })
+      if (!voidB.enabled) throw new Error('Expected enabled folderless workspace for Owner B')
+
+      const targetUrl = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+      const h1 = '1'.repeat(64)
+      const h2 = '2'.repeat(64)
+      const legacyExcerpt = 'Owner B pre-PR legacy CC0 quantum harmonic oscillator excerpt.'
+
+      // 1. Seed Owner B's pre-PR legacy permitted CC0 T1 record with ZERO canonical authority rows in phaseGSharedPublicSources.
+      const legacySourceId = await t.run(async (ctx) => {
+        const userB = await ctx.db
+          .query('users')
+          .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', ownerBIdentity.tokenIdentifier))
+          .unique()
+        if (userB) await ctx.db.patch(userB._id, { hasPhaseGFolderlessRecords: true })
+        return await ctx.db.insert('phaseGFolderlessSources', {
+          storageVersion: 'learn-v2.phase-g-storage.v1',
+          userId: ownerBIdentity.tokenIdentifier,
+          folderlessVoidId: voidB.voidId,
+          sourceKey: `cand:legacy862-${variant}`,
+          publicSourceId: `cand:legacy862-${variant}`,
+          canonicalUrl: targetUrl,
+          intentRevision: 1,
+          tier: 'T1',
+          originalTier: 'T1',
+          title: 'Legacy Quantum Harmonic Oscillator',
+          displayHost: 'en.wikipedia.org',
+          publicLocator: targetUrl,
+          attribution: 'en.wikipedia.org (CC0-1.0)',
+          license: 'CC0-1.0',
+          licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          verifiedContentHash: h1,
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: legacyExcerpt,
+          hasEntailmentVerifiedT0Block: false,
+          revision: 1,
+          createdAt: now - 10_000,
+          updatedAt: now - 10_000,
+        })
+      })
+      expect(await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())).toHaveLength(0)
+
+      // 2. Owner A dispatches discovery; Phase G rolls back mid-fetch (entering corrections_only!).
+      vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+        String(input).includes('wikipedia.org')
+          ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+          : { message: { items: [] } },
+      ))))
+      vi.mocked(safeFetchModule.safeFetchSource).mockImplementationOnce(async () => {
+        phaseGFlags.enabled = false
+        phaseGFlags.sharedPublicSourceCache = false
+        if (variant === 'changed_bytes') {
+          return {
+            ...makeSafeFetchSuccess(targetUrl, 'permitted', 'Updated quantum harmonic oscillator text.'),
+            license: 'CC0-1.0',
+            licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+            contentHash: h2,
+          }
+        }
+        if (variant === 'same_bytes_cc0_to_pdm') {
+          return {
+            ...makeSafeFetchSuccess(targetUrl, 'permitted', legacyExcerpt),
+            license: 'PDM-1.0',
+            licenseUrl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+            contentHash: h1,
+          }
+        }
+        return {
+          ...makeSafeFetchSuccess(targetUrl, 'permitted', legacyExcerpt),
+          license: 'CC0-1.0',
+          licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+          contentHash: h1,
+        }
+      })
+
+      const resA = await ownerA.run(1)
+      expect(resA.candidates).toEqual([])
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+      // Shared table must contain ONLY an opaque `repr:` authority row (no HTTPS cache row, no raw URL/excerpt).
+      const sharedRows = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+      expect(sharedRows.length).toBeGreaterThanOrEqual(1)
+      expect(sharedRows.every(row => row.canonicalUrl.startsWith('repr:') && row.verifiedExcerpt === '')).toBe(true)
+
+      // 3. Rollback personal export for Owner B (Phase G still OFF).
+      let auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {})
+      while (!auth.done) {
+        auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {
+          authorizationId: auth.authorizationId, cursor: auth.cursor ?? undefined,
+        })
+      }
+      const exported = await ownerB.query(api.dataExport.getUserDataPage, {
+        collection: 'phaseGFolderlessSources',
+        paginationOpts: { numItems: 8, cursor: null },
+        authorizationId: auth.authorizationId,
+      })
+      const exportedRow = exported.page.find(r => '_id' in r && r._id === legacySourceId) as Record<string, unknown> | undefined
+      expect(exportedRow).toBeDefined()
+
+      // 4. Re-enable Phase G and verify workspace & T0 promotion.
+      phaseGFlags.enabled = true
+      const workspace = await ownerB.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+        folderlessVoidId: voidB.voidId,
+      })
+      if (!workspace.enabled || !workspace.workspace) throw new Error('Expected re-enabled workspace')
+      const wsRow = workspace.workspace.sources.find(s => s.id === legacySourceId)!
+
+      if (variant === 'unchanged_cc0_control') {
+        expect(exportedRow).toMatchObject({ rightsStatus: 'permitted', verifiedExcerpt: legacyExcerpt })
+        expect(wsRow.rightsWithdrawn).toBeUndefined()
+        expect(wsRow.verifiedExcerpt).toBe(legacyExcerpt)
+        const promoted = await ownerB.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+          folderlessVoidId: voidB.voidId,
+          publicSourceId: wsRow.publicSourceId,
+          expectedSourceRevision: wsRow.revision,
+        })
+        expect(promoted).toMatchObject({ promoted: true })
+      }
+      else {
+        expect(exportedRow).toMatchObject({ rightsStatus: 'prohibited' })
+        expect('verifiedExcerpt' in exportedRow!).toBe(false)
+        expect(wsRow.rightsWithdrawn).toBe(true)
+        expect(wsRow.verifiedExcerpt).toBe('')
+        await expect(ownerB.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+          folderlessVoidId: voidB.voidId,
+          publicSourceId: wsRow.publicSourceId,
+          expectedSourceRevision: wsRow.revision,
+        })).rejects.toThrow(/prohibited/u)
+
+        // Observation ordering: a stale rollback observation (observationVersion: 0) MUST NOT overwrite
+        // the persisted repr authority row written at observationVersion >= 1!
+        const reprBeforeStale = sharedRows.find(r => r.canonicalUrl.startsWith('repr:'))!
+        phaseGFlags.enabled = false
+        const staleReservationId = await t.run(async (ctx) => {
+          const existingRes = (await ctx.db.query('phaseGSearchReservations').collect()).find(r => r.provider === 'publisher_safe_fetch')!
+          const { _id: _omitId, _creationTime: _omitTime, ...rest } = existingRes
+          return await ctx.db.insert('phaseGSearchReservations', {
+            ...rest,
+            idempotencyKeyHash: `stale-862-${variant}`,
+            requestFingerprint: `stale-fp-${variant}`,
+            queryFingerprint: `stale-qf-${variant}`,
+            dispatchState: 'dispatched',
+            status: 'reserved',
+          })
+        })
+        await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+          canonicalUrl: targetUrl,
+          publicLocator: targetUrl,
+          title: 'Stale Observation',
+          attribution: 'Publisher (CC0-1.0)',
+          license: 'CC0-1.0',
+          licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+          rightsProvenance: 'html_license',
+          contentHash: h1,
+          contentType: 'text/html',
+          verifiedExcerpt: legacyExcerpt,
+          publisherReservationId: staleReservationId,
+          tokenIdentifier: OWNER.tokenIdentifier,
+          fetch: { observationVersion: 0, urls: [targetUrl] },
+          nowMs: now + 500,
+        })
+        const reprAfterStale = await t.run(ctx => ctx.db.get(reprBeforeStale._id))
+        expect(reprAfterStale?.contentHash).toBe(reprBeforeStale.contentHash)
+        expect(reprAfterStale?.rightsMetadataHash).toBe(reprBeforeStale.rightsMetadataHash)
+        expect(reprAfterStale?.observationVersion).toBe(reprBeforeStale.observationVersion)
+      }
+    }
+    finally {
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  },
+)

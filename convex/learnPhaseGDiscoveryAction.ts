@@ -54,6 +54,7 @@ import {
   DEFAULT_DEADLINE_MS,
   SafeFetchError,
   safeFetchSource,
+  safeFetchWithdrawalReason,
   type SafeFetchResult,
 } from '../server/utils/learn-v2-safe-fetch'
 import { admitActionHelp } from './lib/learnV2HelpActions'
@@ -230,6 +231,7 @@ const NO_T2_FALLBACK_REASONS = new Set([
   'assessment_help_denied',
   'suppression_failed',
   'phase_g_disabled',
+  'provenance_backfill_required',
   'account_deletion_active',
   'learn_v2_access_denied',
   'privacy_screen_rejected',
@@ -813,6 +815,7 @@ export async function orchestratePhaseGDiscovery(
       const fetched = await (adapters.safeFetch ?? safeFetchSource)(candidate.url, {
         deadlineMs: Math.min(DEFAULT_DEADLINE_MS, remainingForFetch), now: getNowMs,
         onSourceUrl: observe, onRobotsDenied: observe,
+        phaseGWithdrawalClassification: true,
       })
       for (const url of fetched.observedUrls ?? []) observe(url)
       observe(fetched.finalUrl)
@@ -917,11 +920,7 @@ export async function orchestratePhaseGDiscovery(
       }
       const code = error instanceof SafeFetchError ? error.code : 'safe_fetch_failed'
       const retryable = error instanceof SafeFetchError ? error.retryable : true
-      const withdrawalReason = code === 'robots_denied'
-        ? 'robots_denied' as const
-        : code === 'authentication_required'
-          ? 'rights_prohibited' as const
-          : null
+      const withdrawalReason = error instanceof SafeFetchError ? safeFetchWithdrawalReason(error.code) : null
       const suppressionFailed = withdrawalReason !== null && !await suppress(withdrawalReason)
       await bestEffortSettle(ctx, {
         tokenIdentifier: identity.tokenIdentifier,
