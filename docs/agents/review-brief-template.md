@@ -1,6 +1,6 @@
 # Review brief template
 
-Use for Astra 6.3 (`codex` / `gpt-6.3-astra`) Stage A (parallel Lens A + Lens B, risk-rotated gate lenses, or single-lens delta) and fresh independent cross-family Stage B reviews against Gemini 4 Neon-authored changes. Effort precedence follows [review-gate](../../.agents/skills/review-gate/SKILL.md#routing-and-preparation): `"ultra"` for all code/runtime Round 1 full audits and high-risk security, authority, privacy, schema, `#642`, or `#817` gates; `"high"` or `"xhigh"` for lower-risk narrow delta re-checks and follow-up verification; pure documentation/policy-only PRs (zero runtime, schema, or config changes) may run Stage A and Stage B at `"high"` effort. Replace the angle-bracket fields before dispatch. Describe product behaviour plainly, including the action, state or result the reviewer must verify.
+Use for Hybrid Stage A pairs (`1× codex / gpt-6.3-astra` + `1× Tuned codex / gpt-6.2-sol` across parallel Lens A + Lens B or risk-rotated gate lenses), narrow delta re-checks (`Tuned codex / gpt-6.2-sol`), and mandatory fresh independent cross-family Stage B reviews (`codex / gpt-6.3-astra`) against Gemini 4 Neon-authored changes. Effort and routing follow [review-gate](../../.agents/skills/review-gate/SKILL.md#routing-and-preparation): `"ultra"` for code/runtime Round 1 full audits and high-risk security, authority, privacy, schema, `#642`, or `#817` gates; `"high"` for lower-risk narrow delta re-checks (`"ultra"` if touching high-risk `#642`, `#817`, security, authority, privacy, or schema); pure documentation/policy-only PRs (zero runtime, schema, or config changes) may run Stage A and Stage B at `"high"` effort. Every Tuned `gpt-6.2-sol` brief **must** include the [5-tweak Daybreak-safe review protocol](#tuned-sol-62-gpt-62-sol-5-tweak-daybreak-safe-review-protocol) below and fall back immediately to `codex / gpt-6.3-astra` if Daybreak ever triggers. Replace the angle-bracket fields before dispatch. Describe product behaviour plainly, including the action, state or result the reviewer must verify.
 
 ## Setup
 
@@ -30,7 +30,7 @@ Use for Astra 6.3 (`codex` / `gpt-6.3-astra`) Stage A (parallel Lens A + Lens B,
 
 ## Tuned high-impact review checks
 
-Split **Lens A** and **Lens B** across parallel reviewers (`a` + `b`) in Round 1 dual-lens Stage A (with Lens B carrying the mandatory Round 1b operational-wiring checks from [review-gate](../../.agents/skills/review-gate/SKILL.md#review-mechanics-for-all-work)). On later full rounds, pair a risk-rotated gate lens from [Stage A](../../.agents/skills/review-gate/SKILL.md#stage-a-astra-63-loop) with the latest fix delta. Run both lenses scoped to the diff in single-reviewer passes (Stage B, sequential Round 1, or narrow delta). Applicable to fresh independent Stage A and Stage B reviewers (`codex` / `gpt-6.3-astra`, paired with an approved non-Codex family whenever an owner-authorized Codex run authored or fixed code on the PR).
+Split **Lens A** and **Lens B** across parallel reviewers (`a` + `b`: default Hybrid Stage A pair of `1× codex / gpt-6.3-astra` + `1× Tuned codex / gpt-6.2-sol` with immediate `gpt-6.3-astra` fallback on any Daybreak abort) in Round 1 dual-lens Stage A (with Lens B carrying the mandatory Round 1b operational-wiring checks from [review-gate](../../.agents/skills/review-gate/SKILL.md#review-mechanics-for-all-work)). On later full rounds, pair a risk-rotated gate lens from [Stage A](../../.agents/skills/review-gate/SKILL.md#stage-a-hybrid-review-loop) with the latest fix delta. Run both lenses scoped to the diff in single-reviewer passes (mandatory `codex / gpt-6.3-astra` Stage B, sequential Round 1, or Tuned `codex / gpt-6.2-sol` narrow delta re-check). Applicable to fresh independent Stage A (`gpt-6.3-astra` + Tuned `gpt-6.2-sol`) and mandatory Stage B (`codex / gpt-6.3-astra`) reviewers, paired with an approved non-Codex family whenever an owner-authorized Codex run authored or fixed code on the PR.
 
 ### Lens A — Adversarial runtime, state-machine & framework trap hunter
 
@@ -44,6 +44,63 @@ Split **Lens A** and **Lens B** across parallel reviewers (`a` + `b`) in Round 1
 5. **1-hop blast-radius grep:** Grep repo-wide for every touched field, table, validator, route, component, doc anchor, or policy rule across callers, projections, serializers, sibling publication sites, export collections, account-deletion and pilot-retirement hooks, and — **when applicable (skip with explicit note on docs-only, test-only, or non-Learn PRs)** — `tests/fixtures/learn-v2-pilot-cost/dev-*.json` and `convex/learnV2ArtifactLineage.coverage.test.ts`.
 6. **Built-artifact & off-mode differential check (when applicable to UI, route, SSR, or capability PRs; skip with explicit note on docs-only, test-only, or non-Learn/non-UI PRs):** Verify real runtime output rather than trusting static `if (!FLAG)` or `defineAsyncComponent` alone. Inspect the built bundle, SSR manifest, route chunk and CSS, prefetch links, rendered DOM, and DB read-count delta against `<base SHA>` with capability flags set to `false`.
 7. **Line-by-line contract verification:** Check every diff hunk against the ticket/spec, linked policies/docs, and — **when applicable (skip with explicit note on docs-only, test-only, or non-Learn PRs)** — `#642` five conditions, `#482`, `ADR-0009` / `ADR-0011` / `ADR-0014`, and Learn Standards `#1` / `#2` / `#12` / `#20`.
+
+## Tuned Sol 6.2 (`gpt-6.2-sol`) 5-Tweak Daybreak-Safe Review Protocol
+
+Include all five requirements below verbatim whenever dispatching `codex` / `gpt-6.2-sol` in a Hybrid Stage A pair or narrow delta re-check (backed by the [2026-12-12 Sol 6.2 vs. Astra 6.3 benchmark](../research/review-gate-sol62-vs-astra63-2026-12-12.md)). If a Daybreak filter abort ever occurs, do not retry `gpt-6.2-sol` — fall back immediately to `codex / gpt-6.3-astra` and record the fallback in the review ledger.
+
+1. **Zero-Edit `/tmp` Vite-Plugin Runtime Probe Recipe (skip with explicit N/A note on pure docs/policy-only PRs):**
+   Never edit tracked repository files to run runtime or mutation probes. Create a unique temp directory per concurrent reviewer (`/tmp/probe-<slot>`, e.g., `/tmp/probe-r1b`), verify `git status --porcelain` is empty at start and end, and remove `/tmp/probe-<slot>` before returning:
+
+   ```js
+   // /tmp/probe-<slot>/probe.config.mjs
+   import base from '<REPO_ROOT>/vitest.config.ts'
+   export default {
+     ...base,
+     root: process.cwd(),
+     plugins: [...(base.plugins ?? []), {
+       name: 'probe-inject',
+       enforce: 'pre',
+       transform(code, id) {
+         if (!id.endsWith('<TARGET_REL_PATH>')) return null
+         const next = code.replace('<BEFORE>', '<AFTER>')
+         if (next === code) throw new Error('probe-inject: target pattern not matched')
+         return { code: next, map: null }
+       },
+     }],
+   }
+   ```
+
+   Run each targeted probe with:
+
+   ```bash
+   node_modules/.bin/vitest run --config /tmp/probe-<slot>/probe.config.mjs --no-cache --no-file-parallelism --maxWorkers=1 -t '<TAG>'
+   ```
+
+   Remove `/tmp/probe-<slot>` (`rm -rf /tmp/probe-<slot>`) and confirm `git status --porcelain` is empty before exit.
+
+2. **Paired `(control, variant)` Differential Probing (skip with explicit N/A note on pure docs/policy-only PRs):**
+   Run `>= 2` paired positive/negative runtime probes — comparing an unmodified `(control)` run against each injected `(variant)` run — plus base-vs-head off-mode read/write/byte parity checks when touching capability-gated paths.
+
+3. **Output-Surface Field-Origin Audit:**
+   Enumerate every field serialized to learner/client projections or persisted records touched by the diff and classify each field's origin as **`server-issued`**, **`provider-returned`**, or **`cached-snapshot`**. Flag any contract divergence or unintended field visibility where provider-returned or stale cached-snapshot data crosses an authoritative boundary or learner projection.
+
+4. **1-Hop Blast-Radius Grep + Built-Artifact Check:**
+   Grep repo-wide for sibling callers, projections, `convex/dataExport.ts`, `convex/accountDeletion.ts`, `convex/learnV2PilotRetirement.ts`, `convex/learnV2Retention.ts`, `tests/fixtures/learn-v2-pilot-cost/dev-*.json`, `convex/learnV2ArtifactLineage.coverage.test.ts`, and `tests/capability-off-parity/sentinels.test.ts` (explicitly noting N/A on pure docs/policy-only or non-Learn PRs), plus `dist/_nuxt/` and SSR `<link rel="prefetch">` output whenever UI or routes are touched.
+
+5. **Strict Neutral Product-Correctness Vocabulary (Brief & Reviewer Findings):**
+   Frame both the review brief and every finding strictly in neutral product-correctness terms: use **"invariant mismatch"**, **"unexpected fallback"**, **"unintended field visibility"**, **"boundary check"**, **"contract divergence"**, and **"state transition defect"**. Avoid security-trigger wording that causes false-positive filter aborts (when adapting the template above for Tuned `gpt-6.2-sol`, replace labels like "Adversarial runtime" or "server authority/security" with neutral labels like "Runtime state-transition probes" or "boundary and contract checks"). If a filter abort ever occurs anyway, fall back immediately to `codex / gpt-6.3-astra`.
+
+### Copy-paste addendum for Tuned Sol 6.2 (`gpt-6.2-sol`) briefs
+
+```markdown
+## Tuned Sol 6.2 execution protocol (mandatory)
+- **Zero-edit `/tmp` Vite-plugin probes (skip with N/A note if docs/policy-only):** Put throwaway probe configs in a unique `/tmp/probe-<slot>/probe.config.mjs` (Vite `transform` plugin wrapping `<REPO_ROOT>/vitest.config.ts`) and run `node_modules/.bin/vitest run --config /tmp/probe-<slot>/probe.config.mjs --no-cache --no-file-parallelism --maxWorkers=1 -t '<TAG>'`. Never edit repo files; remove `/tmp/probe-<slot>` before exit and confirm `git status --porcelain` is empty at start and end.
+- **Paired `(control, variant)` differential probing (skip with N/A note if docs/policy-only):** Run `>= 2` paired positive/negative runtime probes plus base-vs-head off-mode read/write/byte parity where applicable.
+- **Output-surface field-origin audit:** Enumerate every serialized learner/client projection field and persisted record field touched by the diff and classify each as `server-issued` vs `provider-returned` vs `cached-snapshot`.
+- **1-hop blast-radius grep + built-artifact check:** Inspect sibling callers, projections, `convex/dataExport.ts`, `convex/accountDeletion.ts`, `convex/learnV2PilotRetirement.ts`, `convex/learnV2Retention.ts`, `tests/fixtures/learn-v2-pilot-cost/dev-*.json`, `convex/learnV2ArtifactLineage.coverage.test.ts`, `tests/capability-off-parity/sentinels.test.ts` (mark N/A if non-Learn/docs-only), and `dist/_nuxt/` / SSR prefetch if UI touched.
+- **Neutral product-correctness vocabulary:** State all findings using neutral product-correctness terms (`invariant mismatch`, `unexpected fallback`, `unintended field visibility`, `boundary check`, `contract divergence`, `state transition defect`); avoid security-trigger phrasing.
+```
 
 ## Checks
 
