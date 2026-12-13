@@ -2472,6 +2472,7 @@ describe('D1 Slice 4: Round 1 deep-review hardening regressions (P0-1..P1-5, P2-
   })
 
   test('carries Phase D context, frozen providerRequestDigest, byte limits, route snapshot, and R4 model identity checks end-to-end through treatment entrypoint and preserves off-mode parity (#829)', async () => {
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
     vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
     vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', '')
     vi.stubEnv('LEARN_V2_SESSION_CONTENT_VERIFIER_MODEL', '')

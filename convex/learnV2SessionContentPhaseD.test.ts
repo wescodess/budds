@@ -5523,10 +5523,46 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
     expect(routedExhaustedSession.status).toBe('generation_failed')
     expect(routedExhaustedSession.auditReasonCode).toBe('attempt_limit_exhausted')
 
-    // 4. Finding 4B: Routing-off ordinary Phase D begin/mark_dispatch/mark_verifier_dispatch perform ZERO extra hasLearnV2Access reads!
-    //    Prove this directly by comparing transaction metrics against a routed-evidence job AND confirming
-    //    routing-off ordinary begin/mark_dispatch/mark_verifier_dispatch do not perform the extra entitlement lookup.
+    // 4. Finding 4B (#836) + F2 (#844):
+    //    - Legacy non-Phase-D ordinary begin/mark_dispatch/mark_verifier_dispatch with routing off perform ZERO extra hasLearnV2Access reads (exact #642 parity).
+    //    - Unrouted Phase D jobs (with briefSnapshotId) enforce live cohort entitlement & deletion-tombstone checks at every external dispatch
+    //      independently of LEARN_OPEN_WEIGHT_ROUTING_ENABLED, while preserving routing-off begin parity.
     vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+    phaseDControl.enabled = false
+    const legacyOffSeed = await seedPhaseDGraph({ cost: { ranges: 0, rows: 0, writes: 0 } })
+    const lLegacyOff = await legacyOffSeed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: legacyOffSeed.graph.jobId,
+      expectedRevision: 1,
+    })
+    if (lLegacyOff.kind !== 'leased') throw new Error('Expected legacy lease')
+    await legacyOffSeed.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique()
+      if (user) await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: false, updatedAt: Date.now() } })
+    })
+    const bLegacyOff = await legacyOffSeed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: legacyOffSeed.graph.jobId,
+      leaseToken: lLegacyOff.leaseToken,
+      expectedRevision: lLegacyOff.revision,
+    })
+    expect(bLegacyOff.status).toBe('running')
+    expect(await legacyOffSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: legacyOffSeed.graph.jobId,
+      leaseToken: lLegacyOff.leaseToken,
+      expectedRevision: bLegacyOff.revision,
+      dispatchProtocolVersion: 2,
+    })).toEqual({ status: 'ok' })
+    expect(await legacyOffSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: legacyOffSeed.graph.jobId,
+      leaseToken: lLegacyOff.leaseToken,
+      expectedRevision: bLegacyOff.revision,
+      dispatchProtocolVersion: 2,
+    })).toEqual({ status: 'ok' })
+
+    phaseDControl.enabled = true
     const offPubSeed = await seedPhaseDGraph({ cost: { ranges: 0, rows: 0, writes: 0 } })
     const lOffPub = await offPubSeed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
       tokenIdentifier: OWNER.tokenIdentifier,
@@ -5534,12 +5570,6 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       expectedRevision: 1,
     })
     if (lOffPub.kind !== 'leased') throw new Error('Expected lease')
-    // Flip entitlement off AFTER lease (simulating post-lease check): routing-off ordinary begin/mark_dispatch/mark_verifier_dispatch
-    // must NOT execute the new routed/treatment-only hasLearnV2Access queries (preserving exact base #642 read/range parity).
-    await offPubSeed.t.run(async (ctx) => {
-      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique()
-      if (user) await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: false, updatedAt: Date.now() } })
-    })
     const bOffPub = await offPubSeed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
       tokenIdentifier: OWNER.tokenIdentifier,
       jobId: offPubSeed.graph.jobId,
@@ -5547,6 +5577,11 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       expectedRevision: lOffPub.revision,
     })
     expect(bOffPub.status).toBe('running')
+    // Revoking entitlement after begin MUST block unrouted Phase D mark_dispatch cleanly!
+    await offPubSeed.t.run(async (ctx) => {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER.tokenIdentifier)).unique()
+      if (user) await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: false, updatedAt: Date.now() } })
+    })
     const offR2Wire = sha256LearnDigest('off-pub-r2-wire')
     expect(await offPubSeed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
       tokenIdentifier: OWNER.tokenIdentifier,
@@ -5557,18 +5592,7 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       briefPayloadDigest: sha256LearnDigest('off-pub-brief'),
       providerRequestBytes: 512,
       dispatchProtocolVersion: 2,
-    })).toEqual({ status: 'ok' })
-    expect(await offPubSeed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
-      tokenIdentifier: OWNER.tokenIdentifier,
-      jobId: offPubSeed.graph.jobId,
-      leaseToken: lOffPub.leaseToken,
-      expectedRevision: bOffPub.revision,
-      providerRequestDigest: offR2Wire,
-      candidateDigest: sha256LearnDigest('off-pub-cand'),
-      verifierRequestDigest: sha256LearnDigest('off-pub-r4-wire'),
-      verifierModel: 'openrouter/anthropic/claude-d11-ver',
-      dispatchProtocolVersion: 2,
-    })).toEqual({ status: 'ok' })
+    })).toEqual({ status: 'blocked', reason: 'access_revoked' })
 
     // 5. Finding 5: Routing turns ON after Phase D begin (brief frozen for legacy openai/gpt-4o) ->
     //    mark_dispatch ALWAYS verifies unsent brief executionInputDigest against live R2 model even when submitted snapshot matches live R2,

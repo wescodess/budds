@@ -8,6 +8,7 @@ import {
   LEARN_V2_SURFACE_REGISTRY,
   canonicalLearnV2SurfaceText,
   computeSurfaceManifestDigest,
+  hasExactServerIssuedLearnV2SurfaceIds,
   type LearnV2ComparisonGuideMetadata,
   type LearnV2FadedPracticeMetadata,
   type LearnV2ProseRange,
@@ -194,6 +195,8 @@ export async function readLearnV2ContentEvidence(
         if (prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== promptDigest) return null
       }
       verifyFullManifest = requireVerificationPins || content.candidateDigest !== undefined
+      const practicePromptBlock = blocks.find(block => block.surfaceRole === 'practice_prompt')
+      const practicePromptCanonicalDigest = practicePromptBlock?.canonicalTextDigest?.trim() || null
       for (const block of blocks) {
         if (
           block.userId !== userId
@@ -226,6 +229,17 @@ export async function readLearnV2ContentEvidence(
           return null
         }
         if (expectedCanonicalText !== block.content) return null
+        if (block.surfaceRole && Object.hasOwn(LEARN_V2_SURFACE_REGISTRY, block.surfaceRole)) {
+          if (!hasExactServerIssuedLearnV2SurfaceIds({
+            role: block.surfaceRole,
+            surfaceId: block.surfaceId,
+            caseAlias: block.caseAlias,
+            canonicalTextDigest: block.canonicalTextDigest,
+            practicePromptCanonicalTextDigest: practicePromptCanonicalDigest,
+          })) {
+            return null
+          }
+        }
         if (parsedBinding && Array.isArray(parsedBinding.ranges)) {
           verifyFullManifest = true
         }
@@ -241,6 +255,13 @@ export async function readLearnV2ContentEvidence(
             || !block.releaseBoundary
             || !parsedBinding
             || !Array.isArray(parsedBinding.ranges)
+            || !hasExactServerIssuedLearnV2SurfaceIds({
+              role,
+              surfaceId: block.surfaceId,
+              caseAlias: block.caseAlias,
+              canonicalTextDigest: block.canonicalTextDigest,
+              practicePromptCanonicalTextDigest: practicePromptCanonicalDigest,
+            })
           ) {
             return null
           }
