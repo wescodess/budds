@@ -22,6 +22,11 @@ import {
   type RightsSweepContinuation,
   type StoredRightsGrant,
 } from './learnPhaseGSourceAuthority'
+import {
+  PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS,
+  protectWithdrawnSnapshotDownstreamRows,
+  type WorkBudget,
+} from './learnPhaseGDownstreamAuthority'
 import { privacyDigest } from './learnPrivacyDigest'
 import { sanitizePublicSourceLocator } from './learnV2SourceSanitization'
 
@@ -32,6 +37,7 @@ type Identity = Doc<'learnSourceIdentities'>
 // static import edge from shared authority helpers into convex/learnV2Retention.ts.
 const purgeContentCopiesRef = makeFunctionReference<'mutation'>('learnV2Retention:purgeContentCopies')
 const purgeSourceEvidenceRef = makeFunctionReference<'mutation'>('learnV2Retention:purgeSourceEvidence')
+const purgeLegacySourceCopiesRef = makeFunctionReference<'mutation'>('learnV2Retention:purgeLegacySourceCopies')
 
 async function identityContinuationDigest(id: Id<'learnSourceIdentities'>): Promise<string> {
   const digest = await privacyDigest(['phase-g.identity-cursor.v1', String(id)])
@@ -105,6 +111,9 @@ export async function invalidateOwnerEvidenceForSweeps(
   let remaining = options.batchSize ?? LEARN_PHASE_G_CLEANUP_BATCH_SIZE
   const affectedVoids = new Map<Id<'phaseGFolderlessVoids'>, string>()
   let nextContinuation: RightsSweepContinuation | undefined
+  const downstreamWorkBudget: WorkBudget = { used: 0, limit: PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS }
+  const fullyProtectedVoidKeys = new Set<string>()
+  const scheduledDownstreamVoidKeys = new Set<string>()
 
   const invalidateFolderlessRow = async (source: Doc<'phaseGFolderlessSources'>) => {
     await ctx.db.patch(source._id, {
@@ -143,6 +152,7 @@ export async function invalidateOwnerEvidenceForSweeps(
       .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
         q.eq('userId', snapshot.userId).eq('sourceSnapshotId', snapshot._id).eq('evidencePurgedAt', undefined))
       .take(2)
+    const affectedContentIds: Id<'sessionContent'>[] = []
     for (const excerpt of excerpts) {
       await ctx.db.patch(excerpt._id, {
         locator: sanitizePublicSourceLocator(excerpt.locator) ?? 'source-unavailable',
@@ -163,6 +173,7 @@ export async function invalidateOwnerEvidenceForSweeps(
       for (const support of [...availableSupports, ...legacySupports]) {
         const claim = await ctx.db.get(support.sessionContentClaimId)
         if (claim?.userId === snapshot.userId) {
+          affectedContentIds.push(claim.sessionContentId)
           await ctx.db.patch(claim._id, { claim: '[purged]' })
           await ctx.scheduler.runAfter(0, purgeContentCopiesRef, {
             userId: snapshot.userId,
@@ -171,6 +182,34 @@ export async function invalidateOwnerEvidenceForSweeps(
           })
         }
         await ctx.db.patch(support._id, { evidenceStatus: 'evidence_unavailable' })
+      }
+    }
+    // Establish durable row-level rollback protection for affected unmarked
+    // legacy lessons, startStudySession receipts, and active/retryable jobs in
+    // this Learning Void synchronously before rollback can leave downstream
+    // migration incomplete (covering cited + uncited inputs, immediate +
+    // deferred withdrawals, and rollback continuations).
+    const voidKey = `${snapshot.userId}:${String(snapshot.learningVoidId)}`
+    if (!fullyProtectedVoidKeys.has(voidKey) || affectedContentIds.length > 0) {
+      const protectedDownstream = await protectWithdrawnSnapshotDownstreamRows(ctx, {
+        userId: snapshot.userId,
+        learningVoidId: snapshot.learningVoidId,
+        sourceSnapshotId: snapshot._id,
+        ...(affectedContentIds.length > 0 ? { extraContentIds: affectedContentIds } : {}),
+      }, downstreamWorkBudget)
+      if (protectedDownstream.hasMore) {
+        if (!scheduledDownstreamVoidKeys.has(voidKey)) {
+          scheduledDownstreamVoidKeys.add(voidKey)
+          await ctx.scheduler.runAfter(0, purgeLegacySourceCopiesRef, {
+            userId: snapshot.userId,
+            sourceSnapshotId: snapshot._id,
+            phase: 'downstream_receipts',
+            purgeClaims: true,
+          })
+        }
+      }
+      else {
+        fullyProtectedVoidKeys.add(voidKey)
       }
     }
     await ctx.scheduler.runAfter(0, purgeSourceEvidenceRef, {
@@ -412,7 +451,7 @@ export async function invalidateOwnerEvidenceForSweeps(
   }
 
   if (pending.size === 0) {
-    return { invalidatedOwnerSources: 0, hasMore: false, nextContinuation: undefined }
+    return { invalidatedOwnerSources: 0, hasMore: false, nextContinuation: undefined, downstreamWorkUsed: 0 }
   }
 
   if (!options.continuation) {
@@ -1153,5 +1192,6 @@ export async function invalidateOwnerEvidenceForSweeps(
     invalidatedOwnerSources,
     hasMore,
     nextContinuation: versionedNextContinuation,
+    downstreamWorkUsed: downstreamWorkBudget.used,
   }
 }

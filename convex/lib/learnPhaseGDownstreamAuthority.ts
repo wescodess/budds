@@ -50,6 +50,8 @@ const MAX_SUPPORTS_PER_CLAIM = 8
 const MAX_SUCCEEDED_GENERATION_JOBS = 16
 const SESSION_CONTENT_JOB_TYPE = 'session_content_generation'
 const MIGRATABLE_JOB_STATUSES = ['queued', 'leased', 'running', 'blocked', 'failed'] as const
+const MIGRATABLE_JOB_STATUS_SET = new Set<string>(MIGRATABLE_JOB_STATUSES)
+const WITHDRAWN_VOID_PLAN_STATUSES = ['accepted', 'active', 'superseded'] as const
 const PUBLIC_SOURCE_JOB_TYPES = new Set<string>([
   'blueprint_generation',
   'session_content_generation',
@@ -60,8 +62,10 @@ export const PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT = 16
 export const PHASE_G_DOWNSTREAM_BACKFILL_BATCH_SIZE = 16
 export const PHASE_G_DOWNSTREAM_BACKFILL_MAX_RANGE_OPS = 1_200
 export const PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS = 800
+export const PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS = 600
 
-type WorkBudget = { used: number, limit: number }
+export type WorkBudget = { used: number, limit: number }
+export type WithdrawnVoidDownstreamStage = 'receipts' | 'brief_deps' | 'jobs' | 'plans'
 
 function chargeWork(budget: WorkBudget | undefined, ops = 1): void {
   if (budget) budget.used += ops
@@ -1435,12 +1439,18 @@ export async function hasPendingPhaseGDownstreamBackfillOverflow(ctx: ReadCtx): 
  */
 export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
   ctx: MutationCtx,
+  options: { maxRangeOps?: number } = {},
 ): Promise<
   | { ok: true, backfilledContent: number, backfilledReceipts: number, backfilledJobs: number }
   | { ok: false, reason: 'downstream_provenance_backfill_required' }
 > {
   if (!HAS_PHASE_G_CAPABILITIES) {
     return { ok: true, backfilledContent: 0, backfilledReceipts: 0, backfilledJobs: 0 }
+  }
+  const probeCost = 2 + MIGRATABLE_JOB_STATUSES.length
+  const maxRangeOps = options.maxRangeOps ?? PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS
+  if (maxRangeOps <= probeCost) {
+    return { ok: false, reason: 'downstream_provenance_backfill_required' }
   }
   const contentProbe = await ctx.db.query('sessionContent')
     .withIndex('by_status_and_publicSourceAuditStatus', q =>
@@ -1461,7 +1471,7 @@ export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
     return { ok: false, reason: 'downstream_provenance_backfill_required' }
   }
 
-  const budget: WorkBudget = { used: 2 + MIGRATABLE_JOB_STATUSES.length, limit: PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS }
+  const budget: WorkBudget = { used: probeCost, limit: maxRangeOps }
   let backfilledContent = 0
   for (const content of contentProbe) {
     if (budget.used >= budget.limit) {
@@ -1487,6 +1497,555 @@ export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
     if (outcome !== 'skipped') backfilledJobs++
   }
   return { ok: true, backfilledContent, backfilledReceipts, backfilledJobs }
+}
+
+/**
+ * Targeted, inline-bounded rollback protection for an owner's Learning Void
+ * whose public-web snapshot was just withdrawn (immediate OR deferred path,
+ * including during interrupted downstream migration or mid-rollback sweeps).
+ *
+ * Uses ONLY bounded `.take()` queries (never `.paginate()`, so it composes
+ * safely inside `invalidateOwnerEvidenceForSweeps`), stamps row-level
+ * provenance onto affected unmarked `startStudySession` receipts, published
+ * `sessionContent` rows (including lessons with uncited withdrawn inputs), and
+ * active/retryable `learnJobs`, and reports `hasMore: true` if a high-cardinality
+ * void requires a rollback-safe paginated continuation.
+ */
+export async function protectWithdrawnSnapshotDownstreamRows(
+  ctx: MutationCtx,
+  target: {
+    userId: string
+    learningVoidId: Id<'learningVoids'>
+    sourceSnapshotId: Id<'learnSourceSnapshots'>
+    extraContentIds?: readonly Id<'sessionContent'>[]
+  },
+  budget: WorkBudget = { used: 0, limit: PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS },
+): Promise<{
+  processed: number
+  backfilledContent: number
+  backfilledReceipts: number
+  backfilledJobs: number
+  hasMore: boolean
+}> {
+  if (budget.used >= budget.limit) {
+    return {
+      processed: 0,
+      backfilledContent: 0,
+      backfilledReceipts: 0,
+      backfilledJobs: 0,
+      hasMore: true,
+    }
+  }
+
+  const INLINE_RECEIPT_LIMIT = 64
+  const INLINE_BRIEF_DEP_LIMIT = 32
+  const INLINE_JOB_LIMIT = 64
+  const INLINE_PLAN_LIMIT = 16
+  const INLINE_SESSION_LIMIT = 64
+  const INLINE_SESSION_CONTENT_LIMIT = 16
+
+  let processed = 0
+  let backfilledContent = 0
+  let backfilledReceipts = 0
+  let backfilledJobs = 0
+  let hasMore = false
+  let stoppedForBudget = false
+
+  // 1. Protect unmarked startStudySession receipts first (also backfills their
+  //    started published sessionContent before marking the receipt).
+  chargeWork(budget)
+  const receipts = await ctx.db.query('learnPlanCommandReceipts')
+    .withIndex('by_userId_and_learningVoidId', q =>
+      q.eq('userId', target.userId).eq('learningVoidId', target.learningVoidId))
+    .take(INLINE_RECEIPT_LIMIT + 1)
+  if (receipts.length > INLINE_RECEIPT_LIMIT) {
+    hasMore = true
+  }
+  for (const receipt of receipts.slice(0, INLINE_RECEIPT_LIMIT)) {
+    if (receipt.command !== 'startStudySession' || receipt.publicSourceAuditStatus !== undefined) continue
+    if (processed > 0 && budget.used >= budget.limit) {
+      hasMore = true
+      stoppedForBudget = true
+      break
+    }
+    const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt, budget)
+    if (outcome !== 'skipped') {
+      backfilledReceipts++
+      processed++
+    }
+  }
+
+  // 2. Protect unmarked published sessionContent rows in this Learning Void
+  //    (capturing cited claims, uncited generation job inputs, frozen briefs,
+  //    and orphan/shell lessons across studyPlanRevisions -> studySessions).
+  const checkedContentIds = new Set<string>()
+  const sessionIdsToCheck = new Map<string, Id<'studySessions'>>()
+  const backfillPublishedContentIfNeeded = async (content: SessionContent | null) => {
+    if (!content || content.userId !== target.userId) return
+    const key = String(content._id)
+    if (checkedContentIds.has(key)) return
+    checkedContentIds.add(key)
+    if (content.status !== 'published' || content.publicSourceAuditStatus !== undefined) return
+    if (processed > 0 && budget.used >= budget.limit) {
+      hasMore = true
+      stoppedForBudget = true
+      return
+    }
+    const outcome = await backfillDownstreamSessionContentRow(ctx, content, budget)
+    if (outcome !== 'skipped') {
+      backfilledContent++
+      processed++
+    }
+  }
+
+  if (!stoppedForBudget && target.extraContentIds?.length) {
+    for (const contentId of target.extraContentIds) {
+      if (stoppedForBudget) break
+      if (checkedContentIds.has(String(contentId))) continue
+      if (processed > 0 && budget.used >= budget.limit) {
+        hasMore = true
+        stoppedForBudget = true
+        break
+      }
+      chargeWork(budget)
+      await backfillPublishedContentIfNeeded(await ctx.db.get(contentId))
+    }
+  }
+
+  if (!stoppedForBudget) {
+    chargeWork(budget)
+    const briefDeps = await ctx.db.query('learnLearnerBriefDependencies')
+      .withIndex('by_userId_and_sourceSnapshotId_and_invalidatedAt', q =>
+        q.eq('userId', target.userId).eq('sourceSnapshotId', target.sourceSnapshotId))
+      .take(INLINE_BRIEF_DEP_LIMIT + 1)
+    if (briefDeps.length > INLINE_BRIEF_DEP_LIMIT) {
+      hasMore = true
+    }
+    const seenBriefIds = new Set<string>()
+    for (const dep of briefDeps.slice(0, INLINE_BRIEF_DEP_LIMIT)) {
+      if (stoppedForBudget) break
+      const briefKey = String(dep.briefSnapshotId)
+      if (seenBriefIds.has(briefKey)) continue
+      seenBriefIds.add(briefKey)
+      if (processed > 0 && budget.used >= budget.limit) {
+        hasMore = true
+        stoppedForBudget = true
+        break
+      }
+      chargeWork(budget)
+      const brief = await ctx.db.get(dep.briefSnapshotId)
+      if (!brief || brief.userId !== target.userId || brief.learningVoidId !== target.learningVoidId) continue
+      if (brief.sessionContentId !== undefined) {
+        chargeWork(budget)
+        await backfillPublishedContentIfNeeded(await ctx.db.get(brief.sessionContentId))
+      }
+      if (brief.studySessionId !== undefined) {
+        sessionIdsToCheck.set(String(brief.studySessionId), brief.studySessionId)
+      }
+    }
+  }
+
+  let voidJobs: LearnJob[] = []
+  if (!stoppedForBudget) {
+    chargeWork(budget)
+    const jobsProbe = await ctx.db.query('learnJobs')
+      .withIndex('by_userId_and_learningVoidId_and_type', q =>
+        q.eq('userId', target.userId).eq('learningVoidId', target.learningVoidId))
+      .take(INLINE_JOB_LIMIT + 1)
+    if (jobsProbe.length > INLINE_JOB_LIMIT) {
+      hasMore = true
+    }
+    voidJobs = jobsProbe.slice(0, INLINE_JOB_LIMIT)
+    for (const job of voidJobs) {
+      if (job.studySessionId !== undefined) {
+        sessionIdsToCheck.set(String(job.studySessionId), job.studySessionId)
+      }
+    }
+  }
+
+  if (!stoppedForBudget) {
+    for (const status of WITHDRAWN_VOID_PLAN_STATUSES) {
+      if (stoppedForBudget) break
+      chargeWork(budget)
+      const plansProbe = await ctx.db.query('studyPlanRevisions')
+        .withIndex('by_userId_and_learningVoidId_and_status', q =>
+          q.eq('userId', target.userId).eq('learningVoidId', target.learningVoidId).eq('status', status))
+        .take(INLINE_PLAN_LIMIT + 1)
+      if (plansProbe.length > INLINE_PLAN_LIMIT) {
+        hasMore = true
+      }
+      for (const plan of plansProbe.slice(0, INLINE_PLAN_LIMIT)) {
+        if (stoppedForBudget) break
+        if (processed > 0 && budget.used >= budget.limit) {
+          hasMore = true
+          stoppedForBudget = true
+          break
+        }
+        chargeWork(budget)
+        const sessionsProbe = await ctx.db.query('studySessions')
+          .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+            q.eq('userId', target.userId).eq('studyPlanRevisionId', plan._id))
+          .take(INLINE_SESSION_LIMIT + 1)
+        if (sessionsProbe.length > INLINE_SESSION_LIMIT) {
+          hasMore = true
+        }
+        for (const session of sessionsProbe.slice(0, INLINE_SESSION_LIMIT)) {
+          sessionIdsToCheck.set(String(session._id), session._id)
+        }
+      }
+    }
+  }
+
+  if (!stoppedForBudget) {
+    for (const sessionId of sessionIdsToCheck.values()) {
+      if (stoppedForBudget) break
+      if (processed > 0 && budget.used >= budget.limit) {
+        hasMore = true
+        stoppedForBudget = true
+        break
+      }
+      chargeWork(budget)
+      const contentsProbe = await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q =>
+          q.eq('userId', target.userId).eq('studySessionId', sessionId))
+        .take(INLINE_SESSION_CONTENT_LIMIT + 1)
+      if (contentsProbe.length > INLINE_SESSION_CONTENT_LIMIT) {
+        hasMore = true
+      }
+      for (const content of contentsProbe.slice(0, INLINE_SESSION_CONTENT_LIMIT)) {
+        if (stoppedForBudget) break
+        await backfillPublishedContentIfNeeded(content)
+      }
+    }
+  }
+
+  // 3. Protect unmarked active/retryable learnJobs in this Learning Void.
+  if (!stoppedForBudget) {
+    for (const job of voidJobs) {
+      if (job.publicSourceAuditStatus !== undefined || !MIGRATABLE_JOB_STATUS_SET.has(job.status)) continue
+      if (processed > 0 && budget.used >= budget.limit) {
+        hasMore = true
+        break
+      }
+      const outcome = await backfillDownstreamJobRow(ctx, job, budget)
+      if (outcome !== 'skipped') {
+        backfilledJobs++
+        processed++
+      }
+    }
+  }
+
+  return {
+    processed,
+    backfilledContent,
+    backfilledReceipts,
+    backfilledJobs,
+    hasMore,
+  }
+}
+
+/**
+ * Bounded, rollback-safe paginated continuation step for a single already-withdrawn
+ * snapshot's Learning Void when inline protection hit its per-transaction budget
+ * or cardinality limit. Uses at most ONE `.paginate()` call per transaction and
+ * guarantees forward progress on every step without touching ordinary off-mode
+ * voids.
+ */
+export async function runWithdrawnVoidDownstreamProtectionStep(
+  ctx: MutationCtx,
+  args: {
+    userId: string
+    learningVoidId: Id<'learningVoids'>
+    sourceSnapshotId: Id<'learnSourceSnapshots'>
+    stage?: WithdrawnVoidDownstreamStage
+    cursor?: string | null
+    planIndex?: number
+  },
+): Promise<{
+  processed: number
+  backfilledWebContent: number
+  markedFolderOnlyContent: number
+  markedIncompleteContent: number
+  backfilledReceipts: number
+  backfilledJobs: number
+  hasMore: boolean
+  nextStage?: WithdrawnVoidDownstreamStage
+  nextCursor?: string | null
+  nextPlanIndex?: number
+}> {
+  const stage: WithdrawnVoidDownstreamStage = args.stage ?? 'receipts'
+  const cursor = args.cursor ?? null
+  const planIndex = Math.max(0, Math.floor(args.planIndex ?? 0))
+  const budget: WorkBudget = { used: 0, limit: PHASE_G_DOWNSTREAM_BACKFILL_MAX_RANGE_OPS }
+
+  let processed = 0
+  let backfilledWebContent = 0
+  let markedFolderOnlyContent = 0
+  let markedIncompleteContent = 0
+  let backfilledReceipts = 0
+  let backfilledJobs = 0
+  let stoppedForBudget = false
+
+  const recordContentOutcome = (outcome: 'backfilled_web' | 'marked_folder_only' | 'marked_incomplete' | 'skipped') => {
+    if (outcome === 'skipped') return
+    if (outcome === 'backfilled_web') backfilledWebContent++
+    else if (outcome === 'marked_folder_only') markedFolderOnlyContent++
+    else if (outcome === 'marked_incomplete') markedIncompleteContent++
+    processed++
+  }
+
+  const backfillSessionContents = async (sessionId: Id<'studySessions'>) => {
+    chargeWork(budget)
+    const contents = await ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', args.userId).eq('studySessionId', sessionId))
+      .take(32)
+    for (const content of contents) {
+      if (content.status !== 'published' || content.publicSourceAuditStatus !== undefined) continue
+      if (processed > 0 && budget.used >= budget.limit) {
+        stoppedForBudget = true
+        return
+      }
+      recordContentOutcome(await backfillDownstreamSessionContentRow(ctx, content, budget))
+    }
+  }
+
+  if (stage === 'receipts') {
+    chargeWork(budget)
+    const page = await ctx.db.query('learnPlanCommandReceipts')
+      .withIndex('by_userId_and_learningVoidId', q =>
+        q.eq('userId', args.userId).eq('learningVoidId', args.learningVoidId))
+      .paginate({ cursor, numItems: 16 })
+    for (const receipt of page.page) {
+      if (receipt.command !== 'startStudySession' || receipt.publicSourceAuditStatus !== undefined) continue
+      if (processed > 0 && budget.used >= budget.limit) {
+        stoppedForBudget = true
+        break
+      }
+      const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt, budget)
+      if (outcome !== 'skipped') {
+        backfilledReceipts++
+        processed++
+      }
+    }
+    if (stoppedForBudget) {
+      return {
+        processed,
+        backfilledWebContent,
+        markedFolderOnlyContent,
+        markedIncompleteContent,
+        backfilledReceipts,
+        backfilledJobs,
+        hasMore: true,
+        nextStage: 'receipts',
+        nextCursor: cursor,
+      }
+    }
+    return {
+      processed,
+      backfilledWebContent,
+      markedFolderOnlyContent,
+      markedIncompleteContent,
+      backfilledReceipts,
+      backfilledJobs,
+      hasMore: true,
+      nextStage: page.isDone ? 'brief_deps' : 'receipts',
+      nextCursor: page.isDone ? null : page.continueCursor,
+    }
+  }
+
+  if (stage === 'brief_deps') {
+    chargeWork(budget)
+    const page = await ctx.db.query('learnLearnerBriefDependencies')
+      .withIndex('by_userId_and_sourceSnapshotId_and_invalidatedAt', q =>
+        q.eq('userId', args.userId).eq('sourceSnapshotId', args.sourceSnapshotId))
+      .paginate({ cursor, numItems: 16 })
+    for (const dep of page.page) {
+      if (stoppedForBudget) break
+      if (processed > 0 && budget.used >= budget.limit) {
+        stoppedForBudget = true
+        break
+      }
+      chargeWork(budget)
+      const brief = await ctx.db.get(dep.briefSnapshotId)
+      if (!brief || brief.userId !== args.userId || brief.learningVoidId !== args.learningVoidId) continue
+      if (brief.sessionContentId !== undefined) {
+        chargeWork(budget)
+        const content = await ctx.db.get(brief.sessionContentId)
+        if (content && content.userId === args.userId && content.status === 'published' && content.publicSourceAuditStatus === undefined) {
+          if (processed > 0 && budget.used >= budget.limit) {
+            stoppedForBudget = true
+            break
+          }
+          recordContentOutcome(await backfillDownstreamSessionContentRow(ctx, content, budget))
+        }
+      }
+      if (!stoppedForBudget && brief.studySessionId !== undefined) {
+        await backfillSessionContents(brief.studySessionId)
+      }
+    }
+    if (stoppedForBudget) {
+      return {
+        processed,
+        backfilledWebContent,
+        markedFolderOnlyContent,
+        markedIncompleteContent,
+        backfilledReceipts,
+        backfilledJobs,
+        hasMore: true,
+        nextStage: 'brief_deps',
+        nextCursor: cursor,
+      }
+    }
+    return {
+      processed,
+      backfilledWebContent,
+      markedFolderOnlyContent,
+      markedIncompleteContent,
+      backfilledReceipts,
+      backfilledJobs,
+      hasMore: true,
+      nextStage: page.isDone ? 'jobs' : 'brief_deps',
+      nextCursor: page.isDone ? null : page.continueCursor,
+    }
+  }
+
+  if (stage === 'jobs') {
+    chargeWork(budget)
+    const page = await ctx.db.query('learnJobs')
+      .withIndex('by_userId_and_learningVoidId_and_type', q =>
+        q.eq('userId', args.userId).eq('learningVoidId', args.learningVoidId))
+      .paginate({ cursor, numItems: 16 })
+    const seenSessionIds = new Set<string>()
+    for (const job of page.page) {
+      if (stoppedForBudget) break
+      if (job.studySessionId !== undefined && !seenSessionIds.has(String(job.studySessionId))) {
+        seenSessionIds.add(String(job.studySessionId))
+        await backfillSessionContents(job.studySessionId)
+      }
+      if (stoppedForBudget) break
+      if (job.publicSourceAuditStatus === undefined && MIGRATABLE_JOB_STATUS_SET.has(job.status)) {
+        if (processed > 0 && budget.used >= budget.limit) {
+          stoppedForBudget = true
+          break
+        }
+        const outcome = await backfillDownstreamJobRow(ctx, job, budget)
+        if (outcome !== 'skipped') {
+          backfilledJobs++
+          processed++
+        }
+      }
+    }
+    if (stoppedForBudget) {
+      return {
+        processed,
+        backfilledWebContent,
+        markedFolderOnlyContent,
+        markedIncompleteContent,
+        backfilledReceipts,
+        backfilledJobs,
+        hasMore: true,
+        nextStage: 'jobs',
+        nextCursor: cursor,
+      }
+    }
+    return {
+      processed,
+      backfilledWebContent,
+      markedFolderOnlyContent,
+      markedIncompleteContent,
+      backfilledReceipts,
+      backfilledJobs,
+      hasMore: true,
+      nextStage: page.isDone ? 'plans' : 'jobs',
+      nextCursor: page.isDone ? null : page.continueCursor,
+      ...(page.isDone ? { nextPlanIndex: 0 } : {}),
+    }
+  }
+
+  // stage === 'plans'
+  const plans: Doc<'studyPlanRevisions'>[] = []
+  for (const status of WITHDRAWN_VOID_PLAN_STATUSES) {
+    chargeWork(budget)
+    const rows = await ctx.db.query('studyPlanRevisions')
+      .withIndex('by_userId_and_learningVoidId_and_status', q =>
+        q.eq('userId', args.userId).eq('learningVoidId', args.learningVoidId).eq('status', status))
+      .take(32)
+    plans.push(...rows)
+  }
+  plans.sort((a, b) => String(a._id).localeCompare(String(b._id)))
+  const currentPlan = plans[planIndex]
+  if (!currentPlan) {
+    return {
+      processed,
+      backfilledWebContent,
+      markedFolderOnlyContent,
+      markedIncompleteContent,
+      backfilledReceipts,
+      backfilledJobs,
+      hasMore: false,
+    }
+  }
+  chargeWork(budget)
+  const sessionsPage = await ctx.db.query('studySessions')
+    .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+      q.eq('userId', args.userId).eq('studyPlanRevisionId', currentPlan._id))
+    .paginate({ cursor, numItems: 8 })
+  for (const session of sessionsPage.page) {
+    if (stoppedForBudget) break
+    await backfillSessionContents(session._id)
+  }
+  if (stoppedForBudget) {
+    return {
+      processed,
+      backfilledWebContent,
+      markedFolderOnlyContent,
+      markedIncompleteContent,
+      backfilledReceipts,
+      backfilledJobs,
+      hasMore: true,
+      nextStage: 'plans',
+      nextCursor: cursor,
+      nextPlanIndex: planIndex,
+    }
+  }
+  if (!sessionsPage.isDone) {
+    return {
+      processed,
+      backfilledWebContent,
+      markedFolderOnlyContent,
+      markedIncompleteContent,
+      backfilledReceipts,
+      backfilledJobs,
+      hasMore: true,
+      nextStage: 'plans',
+      nextCursor: sessionsPage.continueCursor,
+      nextPlanIndex: planIndex,
+    }
+  }
+  if (planIndex + 1 < plans.length) {
+    return {
+      processed,
+      backfilledWebContent,
+      markedFolderOnlyContent,
+      markedIncompleteContent,
+      backfilledReceipts,
+      backfilledJobs,
+      hasMore: true,
+      nextStage: 'plans',
+      nextCursor: null,
+      nextPlanIndex: planIndex + 1,
+    }
+  }
+  return {
+    processed,
+    backfilledWebContent,
+    markedFolderOnlyContent,
+    markedIncompleteContent,
+    backfilledReceipts,
+    backfilledJobs,
+    hasMore: false,
+  }
 }
 
 /**

@@ -15,7 +15,10 @@ import {
   syncSnapshotRightsKeys,
   withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
-import { ensurePhaseGDownstreamLessonProvenanceBackfilled } from './lib/learnPhaseGDownstreamAuthority'
+import {
+  ensurePhaseGDownstreamLessonProvenanceBackfilled,
+  PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS,
+} from './lib/learnPhaseGDownstreamAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
@@ -823,6 +826,9 @@ async function applyPhaseGSweeps(
 ) {
   const pending = await loadPendingRightsSweeps(ctx, sweeps)
   if (!pending.size) return
+  if (HAS_PHASE_G_CAPABILITIES) {
+    await stampActivePreEnablementFetchLeases(ctx, now)
+  }
   const originPrefixes = observedUrls?.length ? deriveOriginPrefixes(observedUrls) : undefined
   const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, {
     observedUrls,
@@ -837,6 +843,11 @@ async function applyPhaseGSweeps(
       sweeps: sweepRefs,
       ...(originPrefixes?.length ? { originPrefixes } : {}),
       ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
+    })
+  }
+  if (HAS_PHASE_G_CAPABILITIES) {
+    await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx, {
+      maxRangeOps: Math.max(0, PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS - drained.downstreamWorkUsed),
     })
   }
 }

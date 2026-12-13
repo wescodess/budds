@@ -27,6 +27,7 @@ import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalid
 import {
   ensurePhaseGDownstreamLessonProvenanceBackfilled,
   hasPendingPhaseGDownstreamBackfillOverflow,
+  PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS,
 } from './lib/learnPhaseGDownstreamAuthority'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
@@ -2521,6 +2522,12 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       continuationScheduled = true
     }
 
+    if (HAS_PHASE_G_CAPABILITIES && (withdrawn.invalidatedShared > 0 || (args.sweeps?.length ?? 0) > 0)) {
+      await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx, {
+        maxRangeOps: Math.max(0, PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS - drained.downstreamWorkUsed),
+      })
+    }
+
     return {
       kind: 'invalidated' as const,
       invalidatedShared: withdrawn.invalidatedShared,
@@ -3248,6 +3255,12 @@ export const verifyDiscoveryDeliveryAuthority = pilotInternalQuery({
     if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)) {
       return { admitted: false as const, reason: 'assessment_help_denied' as const }
     }
+    if (await hasPendingPhaseGProvenanceBackfillOverflow(ctx)) {
+      return { admitted: false as const, reason: 'provenance_backfill_required' as const }
+    }
+    if (await hasPendingPhaseGDownstreamBackfillOverflow(ctx)) {
+      return { admitted: false as const, reason: 'downstream_provenance_backfill_required' as const }
+    }
     if (scope.kind === 'blueprint' && args.acceptedSnapshotPins && args.acceptedSnapshotPins.length > 0) {
       const pinsValid = await verifyAcceptedSnapshotPins(ctx, args.tokenIdentifier, scope.learningVoidId, args.acceptedSnapshotPins)
       if (!pinsValid) {
@@ -3379,6 +3392,17 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       }
     }
     const now = resolveNowMs(args.nowMs)
+    // Revalidate BOTH source & downstream provenance migration gates before
+    // help admission or folderless candidate persistence so carried discovery
+    // deliveries cannot bypass incomplete pre-activation migration (#855 / #817).
+    const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+    if (!backfillReady.ok) {
+      return { admitted: false as const, reason: backfillReady.reason }
+    }
+    const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+    if (!downstreamBackfillReady.ok) {
+      return { admitted: false as const, reason: downstreamBackfillReady.reason }
+    }
     if (scope.kind === 'blueprint' && args.acceptedSnapshotPins.length > 0) {
       const pinsValid = await verifyAcceptedSnapshotPins(ctx, args.tokenIdentifier, scope.learningVoidId, args.acceptedSnapshotPins)
       if (!pinsValid) {
