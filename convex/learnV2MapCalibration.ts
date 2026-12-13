@@ -7,7 +7,13 @@ import type { Doc, Id } from './_generated/dataModel'
 import { action, internalMutation, internalQuery, mutation, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { internal } from './_generated/api'
 import { hasLearnV2Access, requireLearnV2MutationAccess } from './lib/learnV2Access'
-import { LEARN_V2_BLUEPRINT_LIMITS } from '../shared/learn-v2-blueprint'
+import {
+  LEARN_V2_ASSESSMENT_V2_VERSION,
+  LEARN_V2_BLUEPRINT_LIMITS,
+  validateLearnV2AssessmentContractV2,
+  type LearnV2BlueprintAssessmentContractVersion,
+} from '../shared/learn-v2-blueprint'
+import { resolveProspectiveBlueprintAssessmentContractVersion } from './lib/learnV2BlueprintAssessmentPolicy'
 import { mapEditCandidateValidator, rejectStaleMapEdit, requireServerAssessmentContract, resolveMapEditCandidate } from './lib/learnV2MapEdit'
 import { deriveMastery } from '../shared/learn-v2-mastery'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
@@ -295,7 +301,19 @@ export async function replaceDraftMapInTx(
   const supportingSourceIds = []
   for (const source of sources) if (await sourceCanSupport(ctx, userId, blueprint, source)) supportingSourceIds.push(String(source._id))
   const gapSourceIds = sources.filter(source => source.evidencePurgedAt === undefined && source.status !== 'rejected').map(source => String(source._id))
-  const candidate = await resolveMapEditCandidate(ctx, userId, blueprint._id, args.candidate, supportingSourceIds, gapSourceIds)
+  const expectedContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
+    blueprint.teachingExecutionRef,
+    learningVoid.teachingExecutionRef,
+  ])
+  const candidate = await resolveMapEditCandidate(
+    ctx,
+    userId,
+    blueprint._id,
+    args.candidate,
+    supportingSourceIds,
+    gapSourceIds,
+    expectedContractVersion,
+  )
   if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity) {
     await invalidateDraftBlueprintConceptMappingsInTx(ctx, userId, {
       blueprintRevisionId: blueprint._id,
@@ -350,7 +368,12 @@ export const replaceDraftMap = mutation({
   },
 })
 
-async function validateStoredMap(ctx: MutationCtx, userId: string, blueprint: Doc<'learnBlueprintRevisions'>) {
+async function validateStoredMap(
+  ctx: MutationCtx,
+  userId: string,
+  blueprint: Doc<'learnBlueprintRevisions'>,
+  expectedContractVersion: LearnV2BlueprintAssessmentContractVersion,
+) {
   const milestones = await ctx.db.query('learnMilestones').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id)).take(7)
   const objectives = await ctx.db.query('learnObjectives').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id)).take(16)
   if (milestones.length < 3 || milestones.length > 6 || objectives.length < 6 || objectives.length > 15) throw new Error('Blueprint map is incomplete')
@@ -363,7 +386,7 @@ async function validateStoredMap(ctx: MutationCtx, userId: string, blueprint: Do
   for (const objective of objectives) {
     if (!objective.milestoneId || !milestoneIds.has(String(objective.milestoneId))) throw new Error('Blueprint objective milestone scope mismatch')
     usedMilestoneIds.add(String(objective.milestoneId))
-    requireServerAssessmentContract(objective.assessmentContract)
+    requireServerAssessmentContract(objective.assessmentContract, expectedContractVersion)
     const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objective._id)).take(LEARN_V2_BLUEPRINT_LIMITS.maximumSourcesPerObjective + 1)
     if (links.length > LEARN_V2_BLUEPRINT_LIMITS.maximumSourcesPerObjective) throw new Error('Blueprint objective source set exceeds its bounded contract')
     sourceLinkCount += links.length
@@ -486,7 +509,11 @@ export async function acceptBlueprintMapInTx(
     && ['calibration', 'plan_review', 'scheduled', 'active'].includes(learningVoid.status)
   if (blueprint.status !== 'map_review' || (learningVoid.status !== 'map_review' && !canAcceptReplacementFromVoidStatus)) throw new Error('Blueprint map is not ready for acceptance')
   if (blueprint.recordRevision !== args.expectedRecordRevision || learningVoid.revision !== args.expectedVoidRevision) throw new Error('Blueprint revision conflict')
-  await validateStoredMap(ctx, userId, blueprint)
+  const expectedContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
+    blueprint.teachingExecutionRef,
+    learningVoid.teachingExecutionRef,
+  ])
+  await validateStoredMap(ctx, userId, blueprint, expectedContractVersion)
   const now = Date.now()
   const recordRevision = blueprint.recordRevision + 1
   const voidRevision = learningVoid.revision + 1
@@ -1273,6 +1300,11 @@ export async function getTreatmentCalibrationScoringInputInTx(
       pilotAllows: !guard.hasPilotScope(job),
     })
     if (blueprint.status !== 'accepted' || learningVoid.status !== 'calibration') throw new Error('Blueprint is not in calibration')
+    const expectedContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
+      teachingRef,
+      blueprint.teachingExecutionRef,
+      learningVoid.teachingExecutionRef,
+    ])
     const objective = await ctx.db.get(args.objectiveId)
     if (
       !objective
@@ -1280,9 +1312,17 @@ export async function getTreatmentCalibrationScoringInputInTx(
       || objective.blueprintRevisionId !== blueprint._id
       || !objective.assessmentContract
       || typeof objective.assessmentContract !== 'object'
-      || objective.assessmentContract.version !== 'learn-v2.assessment.v1'
+      || objective.assessmentContract.version !== expectedContractVersion
     ) {
       throw new Error('Calibration objective not found')
+    }
+    if (expectedContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION) {
+      try {
+        validateLearnV2AssessmentContractV2(objective.assessmentContract, 'calibration')
+      }
+      catch {
+        throw new Error('Calibration objective not found')
+      }
     }
     const pins = await calibrationEvidence(ctx, args.tokenIdentifier, objective._id)
     const model = process.env.LEARN_V2_CALIBRATION_MODEL?.trim() || process.env.LEARN_V2_MASTERY_MODEL?.trim()

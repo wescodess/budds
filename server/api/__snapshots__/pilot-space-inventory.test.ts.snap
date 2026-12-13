@@ -531,7 +531,7 @@ learnV2Assistance
 learnV2Blueprints
   beginBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   blockBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
-  commitBlueprintCandidate [shared guard]: candidate.objectives.gapSourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.milestoneKey -> identifier or key, candidate.objectives.prerequisiteObjectiveKeys -> identifier or key, candidate.objectives.sourceSnapshotIds -> learnSourceSnapshots, jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key
+  commitBlueprintCandidate [shared guard]: candidate.objectives.assessmentContract.essentialCriterionKeys -> identifier or key, candidate.objectives.gapSourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.milestoneKey -> identifier or key, candidate.objectives.prerequisiteObjectiveKeys -> identifier or key, candidate.objectives.sourceSnapshotIds -> learnSourceSnapshots, jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key
   configureBlueprintIntent [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
   executeBlueprintGeneration [specific authority]: jobId -> learnJobs
   failBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key

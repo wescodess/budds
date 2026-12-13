@@ -1093,7 +1093,11 @@ export const getTreatmentSessionContentInput = pilotInternalQuery({
       providerEnabled: input.providerEnabled,
       model: input.model,
       ...('modelRoutingVersion' in input && input.modelRoutingVersion ? { modelRoutingVersion: input.modelRoutingVersion } : {}),
-      ...('phaseD' in input && input.phaseD ? { phaseDJson: JSON.stringify(input.phaseD) } : {}),
+      ...('phaseD' in input && input.phaseD
+        ? { phaseDJson: JSON.stringify(input.phaseD) }
+        : 'phaseEDelayed' in input && input.phaseEDelayed
+          ? { phaseDJson: JSON.stringify(input.phaseEDelayed) }
+          : {}),
       objective: {
         title: input.objective.title,
         capability: input.objective.capability,

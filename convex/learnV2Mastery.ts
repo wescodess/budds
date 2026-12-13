@@ -126,6 +126,7 @@ import {
 import { evaluateLearnV2AssessmentV2Pass } from '../shared/learn-v2-blueprint'
 import { dispatchPhaseEMasteryAttemptPostCommit } from './lib/learnPhaseEPostCommit'
 import { isPhaseEMasteryLadderEpochRef } from './lib/learnV2MasteryLadder'
+import { schedulePhaseEMasteryLadderDelayedFollowUpInTx } from './lib/learnV2PhaseEDelayedCheck'
 import { disabledLearnV2Result, LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, learnTimezoneSchema } from '../shared/learn-v2-responses'
 import { isLearnRetainedPromotionTimeEligible } from '../shared/learn-v2-delayed-check'
@@ -926,6 +927,8 @@ async function schedulePhaseDFollowUpContentGeneration(
     voidRow: Doc<'learningVoids'>
     attemptId: Id<'masteryAttempts'>
     sessionId: Id<'studySessions'>
+    expectedSessionRevision?: number
+    assessmentPurpose?: 'retained_transfer'
     idempotencyKey?: string
     sourceIds: Id<'learnSourceSnapshots'>[]
     now: number
@@ -939,6 +942,7 @@ async function schedulePhaseDFollowUpContentGeneration(
     sessionId: String(input.sessionId),
     objectiveId: String(input.objective._id),
     sourceIds: input.sourceIds.map(String).sort(),
+    ...(input.assessmentPurpose ? { assessmentPurpose: input.assessmentPurpose } : {}),
   })
   const jobId = await ctx.db.insert('learnJobs', {
     userId: input.userId,
@@ -946,6 +950,7 @@ async function schedulePhaseDFollowUpContentGeneration(
     blueprintRevisionId: input.blueprint._id,
     studyPlanRevisionId: input.plan._id,
     studySessionId: input.sessionId,
+    ...(input.assessmentPurpose ? { assessmentPurpose: input.assessmentPurpose } : {}),
     type: FOLLOW_UP_JOB_TYPE,
     status: 'queued',
     revision: 1,
@@ -954,7 +959,7 @@ async function schedulePhaseDFollowUpContentGeneration(
     inputDigest,
     expectedVoidRevision: input.voidRow.revision,
     expectedBlueprintRecordRevision: input.blueprint.recordRevision,
-    expectedSessionRevision: 1,
+    expectedSessionRevision: input.expectedSessionRevision ?? 1,
     attempts: 0,
     dispatchSupportingSourceSnapshotIds: input.sourceIds,
     providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
@@ -4531,6 +4536,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
     await ctx.db.patch(opportunity._id, { authoritativeAttemptId: attemptId, phase: txOpportunityPassed ? 'scored_pass' : 'scored_fail', revision: opportunity.revision + 1 })
     if (LEARN_MEASUREMENT_CAPABILITIES.responses) await stampPostSealTeachingAttempt(ctx, opportunity, attemptId, teachingRef)
     let followUp: { sessionId: Id<'studySessions'>, scheduledStartAt: number } | null = null
+    let txFollowUpSourceIds: Id<'learnSourceSnapshots'>[] | null = null
     if (outcome && kind !== 'calibration' && pins.kind !== 'calibration') {
       const plan = await ctx.db.get(pins.studyPlanRevisionId)
       const objective = txPhaseDObjective ?? await ctx.db.get(response.objectiveId)
@@ -4539,6 +4545,7 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       const links = await ctx.db.query('learnResponseEvidenceLinks').withIndex('by_userId_and_submissionId', q => q.eq('userId', args.tokenIdentifier).eq('submissionId', response._id)).take(65)
       if (!plan || !objective || !blueprint || !voidRow || links.length > 64) throw new Error('Learn follow-up scope unavailable')
       const sourceIds = links.flatMap(row => row.dependency.kind === 'snapshot' ? [row.dependency.sourceSnapshotId] : [])
+      txFollowUpSourceIds = sourceIds
       if (txPhaseDActive && txPhaseDOutcome && txCalibrationRevocation) {
         const activePlan = await requireLearnActiveWorkPlan(ctx, args.tokenIdentifier, plan, opportunity)
         const reflowedStudyPlan = activePlan._id !== plan._id ? await ctx.db.get(activePlan.studyPlanId) : null
@@ -4671,6 +4678,54 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
         passed: txOpportunityPassed,
         timezone: attemptTimezone,
       })
+      if (
+        LEARN_PHASE_E_CAPABILITIES.masteryLadder
+        && txOpportunityPassed
+        && kind !== 'calibration'
+        && pins.kind !== 'calibration'
+      ) {
+        let ladderSourceIds = txFollowUpSourceIds
+        if (!ladderSourceIds) {
+          const links = await ctx.db.query('learnResponseEvidenceLinks')
+            .withIndex('by_userId_and_submissionId', q => q.eq('userId', args.tokenIdentifier).eq('submissionId', response._id))
+            .take(65)
+          ladderSourceIds = links.length <= 64
+            ? links.flatMap(row => row.dependency.kind === 'snapshot' ? [row.dependency.sourceSnapshotId] : [])
+            : []
+        }
+        if (ladderSourceIds.length > 0) {
+          await schedulePhaseEMasteryLadderDelayedFollowUpInTx(ctx, {
+            userId: args.tokenIdentifier,
+            learningVoidId: response.learningVoidId,
+            blueprintRevisionId: response.blueprintRevisionId,
+            objectiveId: response.objectiveId,
+            studyPlanRevisionId: pins.studyPlanRevisionId,
+            opportunity,
+            attemptId,
+            sourceIds: ladderSourceIds,
+            now,
+            timezone: attemptTimezone,
+            teachingRef,
+            scheduleContentGeneration: async ({ sessionId, expectedSessionRevision, idempotencyKey, plan, objective, blueprint, voidRow }) => {
+              await schedulePhaseDFollowUpContentGeneration(ctx, {
+                userId: args.tokenIdentifier,
+                plan,
+                objective,
+                blueprint,
+                voidRow,
+                attemptId,
+                sessionId,
+                expectedSessionRevision,
+                assessmentPurpose: 'retained_transfer',
+                idempotencyKey,
+                sourceIds: ladderSourceIds,
+                now,
+                teachingRef,
+              })
+            },
+          })
+        }
+      }
     }
     return { kind: 'committed' as const, attemptId }
   }

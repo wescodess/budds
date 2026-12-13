@@ -28,11 +28,16 @@ import {
   type LearnTeachingRegistrationMode,
 } from './lib/learnV2TeachingExecution'
 import {
+  LEARN_V2_ASSESSMENT_V2_VERSION,
+  LEARN_V2_ASSESSMENT_VERSION,
   LEARN_V2_BLUEPRINT_LIMITS,
   parseLearnV2BlueprintAliasCandidate,
   validateLearnV2BlueprintCandidate,
+  type LearnV2BlueprintAssessmentContractVersion,
 } from '../shared/learn-v2-blueprint'
+import { learnV2AssessmentContractV2Validator } from '../shared/learn-v2-mastery-ladder'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
+import { resolveProspectiveBlueprintAssessmentContractVersion } from './lib/learnV2BlueprintAssessmentPolicy'
 import { bindCommittedBlueprintConceptLineageInTx } from './lib/learnConceptLineage'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 import { classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
@@ -76,7 +81,7 @@ function sourcePolicyAllowsOrigin(intent: BlueprintIntent, origin: Doc<'learnSou
   return true
 }
 
-const assessmentContractValidator = v.object({
+const assessmentContractV1Validator = v.object({
   version: v.literal('learn-v2.assessment.v1'),
   kind: v.union(v.literal('machine_checkable'), v.literal('bounded_rubric')),
   responseFormat: v.union(v.literal('short_text'), v.literal('structured')),
@@ -88,6 +93,11 @@ const assessmentContractValidator = v.object({
     weightPercent: v.number(),
   })),
 })
+
+const assessmentContractValidator = v.union(
+  assessmentContractV1Validator,
+  learnV2AssessmentContractV2Validator,
+)
 
 const blueprintCandidateValidator = v.object({
   version: v.literal('learn-v2.blueprint-candidate.v1'),
@@ -253,6 +263,120 @@ const BLUEPRINT_PROVIDER_JSON_SCHEMA = {
                       weightPercent: { type: 'integer', minimum: 1, maximum: 100 },
                     },
                   },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+} as const
+
+const BLUEPRINT_PROVIDER_OPEN_WEIGHT_V2_JSON_SCHEMA = {
+  name: 'learn_v2_blueprint_candidate_v1_assessment_v2',
+  strict: true,
+  schema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['version', 'milestones', 'objectives'],
+    properties: {
+      version: { type: 'string', enum: ['learn-v2.blueprint-candidate.v1'] },
+      milestones: BLUEPRINT_PROVIDER_OPEN_WEIGHT_JSON_SCHEMA.schema.properties.milestones,
+      objectives: {
+        type: 'array',
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['key', 'milestoneKey', 'order', 'title', 'capability', 'estimatedMinutes', 'coverage', 'gapReason', 'sourceAliases', 'gapSourceAliases', 'prerequisiteObjectiveKeys', 'assessmentContract'],
+          properties: {
+            ...BLUEPRINT_PROVIDER_OPEN_WEIGHT_JSON_SCHEMA.schema.properties.objectives.items.properties,
+            assessmentContract: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['version', 'kind', 'responseFormat', 'instructions', 'passingScorePercent', 'criteria', 'essentialCriterionKeys'],
+              properties: {
+                version: { type: 'string', enum: [LEARN_V2_ASSESSMENT_V2_VERSION] },
+                kind: { type: 'string', enum: ['machine_checkable', 'bounded_rubric'] },
+                responseFormat: { type: 'string', enum: ['short_text', 'structured'] },
+                instructions: { type: 'string' },
+                passingScorePercent: { type: 'integer', enum: [80] },
+                criteria: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    required: ['key', 'description', 'weightPercent'],
+                    properties: {
+                      key: { type: 'string' },
+                      description: { type: 'string' },
+                      weightPercent: { type: 'integer' },
+                    },
+                  },
+                },
+                essentialCriterionKeys: {
+                  type: 'array',
+                  items: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+}
+
+const BLUEPRINT_PROVIDER_V2_JSON_SCHEMA = {
+  name: 'learn_v2_blueprint_candidate_v1_assessment_v2',
+  strict: true,
+  schema: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['version', 'milestones', 'objectives'],
+    properties: {
+      version: { type: 'string', const: 'learn-v2.blueprint-candidate.v1' },
+      milestones: BLUEPRINT_PROVIDER_JSON_SCHEMA.schema.properties.milestones,
+      objectives: {
+        type: 'array',
+        minItems: 6,
+        maxItems: 15,
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['key', 'milestoneKey', 'order', 'title', 'capability', 'estimatedMinutes', 'coverage', 'gapReason', 'sourceAliases', 'gapSourceAliases', 'prerequisiteObjectiveKeys', 'assessmentContract'],
+          properties: {
+            ...BLUEPRINT_PROVIDER_JSON_SCHEMA.schema.properties.objectives.items.properties,
+            assessmentContract: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['version', 'kind', 'responseFormat', 'instructions', 'passingScorePercent', 'criteria', 'essentialCriterionKeys'],
+              properties: {
+                version: { type: 'string', const: LEARN_V2_ASSESSMENT_V2_VERSION },
+                kind: { type: 'string', enum: ['machine_checkable', 'bounded_rubric'] },
+                responseFormat: { type: 'string', enum: ['short_text', 'structured'] },
+                instructions: { type: 'string', minLength: 1, maxLength: 1000 },
+                passingScorePercent: { type: 'integer', const: 80 },
+                criteria: {
+                  type: 'array',
+                  minItems: 1,
+                  maxItems: 8,
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    required: ['key', 'description', 'weightPercent'],
+                    properties: {
+                      key: { type: 'string', pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$', maxLength: 64 },
+                      description: { type: 'string', minLength: 1, maxLength: 300 },
+                      weightPercent: { type: 'integer', minimum: 1, maximum: 100 },
+                    },
+                  },
+                },
+                essentialCriterionKeys: {
+                  type: 'array',
+                  minItems: 1,
+                  maxItems: 8,
+                  items: { type: 'string', pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$', maxLength: 64 },
                 },
               },
             },
@@ -1288,9 +1412,15 @@ export const getBlueprintGenerationInput = internalQuery({
         accepted: acceptedIds.has(String(source._id)),
       })
     }
+    const assessmentContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
+      job.teachingExecutionRef,
+      blueprint.teachingExecutionRef,
+      learningVoid.teachingExecutionRef,
+    ])
     return {
       intent,
       sources,
+      ...(assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION ? { assessmentContractVersion } : {}),
       provider: {
         enabled: job.providerEnabled === true,
         model: job.providerModel ?? null,
@@ -1331,6 +1461,7 @@ export const executeBlueprintGeneration = internalAction({
     }
     let input: {
       intent: BlueprintIntent
+      assessmentContractVersion?: LearnV2BlueprintAssessmentContractVersion
       provider: { enabled: boolean, model: string | null, modelRoutingVersion?: string, policyVersion: string }
       sources: Array<{
         alias: string
@@ -1397,6 +1528,11 @@ export const executeBlueprintGeneration = internalAction({
     const model = blueprintRoute.model.trim()
     if (!model) return await block('provider_unavailable')
     const useOpenWeightBlueprint = blueprintRoute.mode !== 'legacy_passthrough'
+    const expectedAssessmentContractVersion: LearnV2BlueprintAssessmentContractVersion
+      = input.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        ? LEARN_V2_ASSESSMENT_V2_VERSION
+        : LEARN_V2_ASSESSMENT_VERSION
+    const useV2AssessmentSchema = expectedAssessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
     await ctx.runMutation(internal.learnV2Blueprints.markBlueprintProviderDispatchStarted, {
       tokenIdentifier: args.tokenIdentifier,
       jobId: args.jobId,
@@ -1419,7 +1555,9 @@ export const executeBlueprintGeneration = internalAction({
         max_tokens: useOpenWeightBlueprint ? (blueprintRoute.maxOutputTokens ?? 6_144) : 8_000,
         maxAttempts: 1,
         allowProviderFallbacks: false,
-        jsonSchema: useOpenWeightBlueprint ? BLUEPRINT_PROVIDER_OPEN_WEIGHT_JSON_SCHEMA : BLUEPRINT_PROVIDER_JSON_SCHEMA,
+        jsonSchema: useV2AssessmentSchema
+          ? (useOpenWeightBlueprint ? BLUEPRINT_PROVIDER_OPEN_WEIGHT_V2_JSON_SCHEMA : BLUEPRINT_PROVIDER_V2_JSON_SCHEMA)
+          : (useOpenWeightBlueprint ? BLUEPRINT_PROVIDER_OPEN_WEIGHT_JSON_SCHEMA : BLUEPRINT_PROVIDER_JSON_SCHEMA),
         signal: providerAbort.signal,
         messages: [
           {
@@ -1430,6 +1568,7 @@ export const executeBlueprintGeneration = internalAction({
             role: 'user',
             content: JSON.stringify({
               contract: 'learn-v2.blueprint-candidate.v1',
+              ...(useV2AssessmentSchema ? { assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION } : {}),
               milestoneCount: '3-6',
               objectiveCount: '6-15',
               intent: input.intent,
@@ -1464,7 +1603,12 @@ export const executeBlueprintGeneration = internalAction({
         .filter(source => source.accepted && source.availability === 'available')
         .map(source => source.alias)
       const gapAliases = providerSources.map(source => source.alias)
-      candidate = parseLearnV2BlueprintAliasCandidate(responseText, supportingAliases, gapAliases)
+      candidate = parseLearnV2BlueprintAliasCandidate(
+        responseText,
+        supportingAliases,
+        gapAliases,
+        useV2AssessmentSchema ? { assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION } : undefined,
+      )
     }
     catch (error) {
       console.warn('Learn V2 Blueprint candidate validation failed', {
@@ -1576,10 +1720,16 @@ export const commitBlueprintCandidate = internalMutation({
         }
       }
     }
+    const expectedAssessmentContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
+      job.teachingExecutionRef,
+      blueprint.teachingExecutionRef,
+      learningVoid.teachingExecutionRef,
+    ])
     const candidate = validateLearnV2BlueprintCandidate(
       args.candidate,
       supportingSourceIds,
       reviewed.map(source => String(source._id)),
+      { assessmentContractVersion: expectedAssessmentContractVersion },
     )
     const prior = await existingMap(ctx, args.tokenIdentifier, blueprint._id)
     if (prior.milestones.length > 0 || prior.objectives.length > 0) throw new Error('Blueprint revision already has map content')
@@ -1596,6 +1746,12 @@ export const commitBlueprintCandidate = internalMutation({
       })
       milestoneIds.set(milestone.key, milestoneId)
     }
+    const fallbackV2Depth: 'foundational' | 'working' | 'advanced' =
+      blueprint.desiredDepth === 'overview'
+        ? 'foundational'
+        : blueprint.desiredDepth === 'deep'
+          ? 'advanced'
+          : 'working'
     const objectiveIds = new Map<string, Id<'learnObjectives'>>()
     for (const objective of candidate.objectives) {
       const milestoneId = milestoneIds.get(objective.milestoneKey)
@@ -1609,7 +1765,7 @@ export const commitBlueprintCandidate = internalMutation({
         title: objective.title,
         capability: objective.capability,
         estimatedMinutes: objective.estimatedMinutes,
-        depth: objective.depth,
+        depth: objective.depth ?? (expectedAssessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION ? fallbackV2Depth : undefined),
         coverage: objective.coverage,
         gapReason: objective.gapReason,
         assessmentContract: objective.assessmentContract,

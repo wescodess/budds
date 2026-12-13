@@ -90,6 +90,8 @@ export function isPhaseEMasteryLadderEpochRef(rawRef: unknown): boolean {
   return resolvePhaseEMasteryLadderEpoch([rawRef]).active
 }
 
+export { resolveProspectiveBlueprintAssessmentContractVersion } from './learnV2BlueprintAssessmentPolicy'
+
 export type MasteryLadderScopeStateResult =
   | { readonly status: 'disabled', readonly record: null, readonly scopeKey: null }
   | { readonly status: 'ok', readonly record: Doc<'learnMasteryLadderRecords'> | null, readonly scopeKey: string }

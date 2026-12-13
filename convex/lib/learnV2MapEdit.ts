@@ -2,7 +2,16 @@ import { LearnInputValidationError } from '../../shared/learn-v2-errors'
 import { ConvexError, v, type Infer } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
-import { LEARN_V2_BLUEPRINT_LIMITS, validateLearnV2AssessmentContract, validateLearnV2BlueprintCandidate, type LearnV2AssessmentContract } from '../../shared/learn-v2-blueprint'
+import {
+  LEARN_V2_ASSESSMENT_V2_VERSION,
+  LEARN_V2_ASSESSMENT_VERSION,
+  LEARN_V2_BLUEPRINT_LIMITS,
+  validateLearnV2AssessmentContract,
+  validateLearnV2AssessmentContractV2,
+  validateLearnV2BlueprintCandidate,
+  type LearnV2BlueprintAssessmentContractVersion,
+  type LearnV2StructuredAssessmentContract,
+} from '../../shared/learn-v2-blueprint'
 
 export const mapEditCandidateValidator = v.object({
   version: v.literal('learn-v2.blueprint-candidate.v1'),
@@ -17,7 +26,20 @@ export const mapEditCandidateValidator = v.object({
   })),
 })
 
-export function defaultMapObjectiveContract(): LearnV2AssessmentContract {
+export function defaultMapObjectiveContract(
+  version: LearnV2BlueprintAssessmentContractVersion = LEARN_V2_ASSESSMENT_VERSION,
+): LearnV2StructuredAssessmentContract {
+  if (version === LEARN_V2_ASSESSMENT_V2_VERSION) {
+    return {
+      version: LEARN_V2_ASSESSMENT_V2_VERSION,
+      kind: 'bounded_rubric',
+      responseFormat: 'short_text',
+      instructions: 'Demonstrate the capability using the accepted evidence.',
+      passingScorePercent: 80,
+      criteria: [{ key: 'correct', description: 'The response is correct and supported by the accepted evidence.', weightPercent: 100 }],
+      essentialCriterionKeys: ['correct'],
+    }
+  }
   return { version: 'learn-v2.assessment.v1', kind: 'bounded_rubric', responseFormat: 'short_text',
     instructions: 'Demonstrate the capability using the accepted evidence.', passingScorePercent: 80,
     criteria: [{ key: 'correct', description: 'The response is correct and supported by the accepted evidence.', weightPercent: 100 }] }
@@ -31,20 +53,37 @@ export function rejectStaleMapEdit(): never {
   rejectMapEdit('revision_conflict')
 }
 
-export function requireServerAssessmentContract(value: unknown): asserts value is LearnV2AssessmentContract {
-  try { validateLearnV2AssessmentContract(value, 'objective') }
+export function requireServerAssessmentContract(
+  value: unknown,
+  expectedVersion: LearnV2BlueprintAssessmentContractVersion = LEARN_V2_ASSESSMENT_VERSION,
+): asserts value is LearnV2StructuredAssessmentContract {
+  try {
+    if (expectedVersion === LEARN_V2_ASSESSMENT_V2_VERSION) {
+      validateLearnV2AssessmentContractV2(value, 'objective')
+    }
+    else {
+      validateLearnV2AssessmentContract(value, 'objective')
+    }
+  }
   catch (error) {
     if (!(error instanceof LearnInputValidationError)) throw error
     rejectMapEdit('assessment_contract_unavailable')
   }
 }
 
-export async function resolveMapEditCandidate(ctx: MutationCtx, userId: string, blueprintRevisionId: Id<'learnBlueprintRevisions'>,
-  input: Infer<typeof mapEditCandidateValidator>, supportingSourceIds: string[], gapSourceIds: string[]) {
+export async function resolveMapEditCandidate(
+  ctx: MutationCtx,
+  userId: string,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  input: Infer<typeof mapEditCandidateValidator>,
+  supportingSourceIds: string[],
+  gapSourceIds: string[],
+  expectedContractVersion: LearnV2BlueprintAssessmentContractVersion = LEARN_V2_ASSESSMENT_VERSION,
+) {
   // Validate editable fields without normalizing or replacing stored contracts.
   const candidate = validateLearnV2BlueprintCandidate({ ...input, objectives: input.objectives.map(({ splitFromObjectiveKey: _parent, ...objective }) => ({
-    ...objective, assessmentContract: defaultMapObjectiveContract(),
-  })) }, supportingSourceIds, gapSourceIds)
+    ...objective, assessmentContract: defaultMapObjectiveContract(expectedContractVersion),
+  })) }, supportingSourceIds, gapSourceIds, { assessmentContractVersion: expectedContractVersion })
   const rows = await ctx.db.query('learnObjectives').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q
     .eq('userId', userId).eq('blueprintRevisionId', blueprintRevisionId)).take(LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives + 1)
   if (rows.length > LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives) rejectMapEdit('objective_identity_unavailable')
@@ -66,10 +105,10 @@ export async function resolveMapEditCandidate(ctx: MutationCtx, userId: string, 
     else if (parentKey !== undefined) {
       const parent = existing.get(parentKey)
       if (!parent || !retained.has(parentKey)) rejectMapEdit('invalid_split_parent')
-      requireServerAssessmentContract(parent.assessmentContract)
+      requireServerAssessmentContract(parent.assessmentContract, expectedContractVersion)
       contract = parent.assessmentContract
     }
-    else contract = defaultMapObjectiveContract()
+    else contract = defaultMapObjectiveContract(expectedContractVersion)
     return { ...objective, assessmentContract: contract }
   }) }
 }
