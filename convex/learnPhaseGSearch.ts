@@ -20,8 +20,8 @@ import {
 } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import {
-  activateUnkeyedRollbackBarrier, cacheRevision, canDeliverSource, collectBarrierOriginHashes, commitVerifiedPublicAccess, deriveOriginPrefixes, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, isUnkeyedRollbackBarrierKey, latestObservation,
-  loadPendingRightsSweeps, originRangeFromPrefix, readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, reconcileUnkeyedRollbackBarrier, type RightsSweep, sourceRepresentationRightsKey, sourceRightsKey, type StoredRightsGrant, withdrawObservedPublicAccess,
+  cacheRevision, canDeliverSource, commitVerifiedPublicAccess, deriveOriginPrefixes, ensurePhaseGProvenanceBackfilled, hasPendingPhaseGProvenanceBackfillOverflow, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGMetaKey, isPhaseGSnapshotWithdrawn, latestObservation,
+  loadPendingRightsSweeps, originRangeFromPrefix, PHASE_G_BACKFILL_BATCH_SIZE, readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, type RightsSweep, runPhaseGProvenanceBackfillBatch, sourceRepresentationRightsKey, sourceRightsKey, type StoredRightsGrant, withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
 import { getLiveFolder } from './lib/folderAncestry'
@@ -2047,25 +2047,11 @@ export const storeVerifiedSharedPublicSource = internalMutation({
         await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
       }
       if (drained.hasMore) {
-        const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
-          observedUrls,
-          originPrefixes: [...originPrefixes, ...drained.discoveredBarrierOrigins],
-          discoverRedirected: true,
-        })
-        await activateUnkeyedRollbackBarrier(ctx, sweepRefs, barrierOriginHashes, now)
         await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
           sweeps: sweepRefs,
           ...(originPrefixes.length ? { originPrefixes } : {}),
-          ...(barrierOriginHashes.length ? { barrierOriginHashes } : {}),
           ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
         })
-      }
-      else {
-        const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
-          observedUrls,
-          originPrefixes,
-        })
-        await reconcileUnkeyedRollbackBarrier(ctx, sweepRefs, barrierOriginHashes)
       }
     }
 
@@ -2153,6 +2139,11 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       return { kind: 'rejected' as const }
     }
 
+    const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+    if (!backfillReady.ok) {
+      return { kind: 'rejected' as const, reason: backfillReady.reason }
+    }
+
     const committed = await commitVerifiedPublicAccess(ctx, {
       fetched: args.canonicalUrl,
       observedUrls: args.fetch?.urls,
@@ -2171,16 +2162,9 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     if (committed.corrections.length) {
       const correctionUrls = [args.canonicalUrl, ...(args.fetch?.urls ?? [])]
       const originPrefixes = deriveOriginPrefixes(correctionUrls)
-      const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
-        observedUrls: correctionUrls,
-        originPrefixes,
-        discoverRedirected: true,
-      })
-      await activateUnkeyedRollbackBarrier(ctx, committed.corrections, barrierOriginHashes, now)
       await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
         sweeps: committed.corrections,
         ...(originPrefixes.length ? { originPrefixes } : {}),
-        ...(barrierOriginHashes.length ? { barrierOriginHashes } : {}),
       })
     }
     // Excerptless replacements (e.g. permitted PDFs) still record canonical authority
@@ -2272,7 +2256,6 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     urls: v.optional(v.array(v.string())),
     sweeps: v.optional(v.array(v.object({ id: v.id('phaseGSharedPublicSources'), revision: v.number() }))),
     originPrefixes: v.optional(v.array(v.string())),
-    barrierOriginHashes: v.optional(v.array(v.string())),
     continuation: v.optional(v.object({
       stage: v.union(
         v.literal('unkeyed_snapshots'),
@@ -2371,34 +2354,83 @@ export const invalidateSharedPublicSourceRights = internalMutation({
 
     let continuationScheduled = false
     if (drained.hasMore) {
-      const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
-        observedUrls: canWithdrawUrls ? args.urls : undefined,
-        originPrefixes: [...normalizedOriginPrefixes, ...drained.discoveredBarrierOrigins],
-        extraOriginHashes: args.barrierOriginHashes,
-        discoverRedirected: !args.continuation,
-      })
-      await activateUnkeyedRollbackBarrier(ctx, sweepRefs, barrierOriginHashes, now)
       await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
         sweeps: sweepRefs,
         ...(normalizedOriginPrefixes.length ? { originPrefixes: normalizedOriginPrefixes } : {}),
-        ...(barrierOriginHashes.length ? { barrierOriginHashes } : {}),
         ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
       })
       continuationScheduled = true
-    }
-    else {
-      const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
-        observedUrls: canWithdrawUrls ? args.urls : undefined,
-        originPrefixes: normalizedOriginPrefixes,
-        extraOriginHashes: args.barrierOriginHashes,
-      })
-      await reconcileUnkeyedRollbackBarrier(ctx, [...(args.sweeps ?? []), ...sweepRefs], barrierOriginHashes)
     }
 
     return {
       kind: 'invalidated' as const,
       invalidatedShared: withdrawn.invalidatedShared,
       invalidatedOwnerSources: drained.invalidatedOwnerSources,
+      ...(continuationScheduled ? { continuationScheduled: true } : {}),
+    }
+  },
+})
+
+type BackfillPhaseGSourceProvenanceResult =
+  | {
+    ok: false
+    enabled: false
+    reason: 'phase_g_disabled'
+  }
+  | {
+    ok: true
+    enabled: true
+    processed: number
+    backfilledWeb: number
+    markedNonWeb: number
+    markedPurged: number
+    hasMore: boolean
+    continuationScheduled?: boolean
+  }
+
+const MAX_BACKFILL_CONTINUATION_DEPTH = 64
+
+/**
+ * Bounded, idempotent pre-activation provenance migration for Phase G.
+ * - When Phase G is OFF: fails closed immediately with 0 DB reads, 0 writes,
+ *   and 0 scheduled jobs (`#642` Dark-Merge Bar & Learn Standard #1).
+ * - When Phase G is ON: stamps normalized canonical provenance (`publicAccess`
+ *   with `backfilled: true`, `publicRightsKey`, `publicRightsRevision: 0`,
+ *   `hasRedirectHops` when redirected, and `learnSourceExcerpts.publicRightsTracked`)
+ *   onto pre-existing unkeyed permitted web snapshots in bounded batches so
+ *   rollback suppresses all legacy snapshots pre-drain with zero runtime barrier
+ *   table and exact +0 off-mode ordinary read parity.
+ */
+export const backfillPhaseGSourceProvenance = internalMutation({
+  args: {
+    batchSize: v.optional(v.number()),
+    scheduleContinuation: v.optional(v.boolean()),
+    continuationDepth: v.optional(v.number()),
+  },
+  handler: async (ctx, args): Promise<BackfillPhaseGSourceProvenanceResult> => {
+    if (!HAS_PHASE_G_CAPABILITIES) {
+      return { ok: false as const, enabled: false as const, reason: 'phase_g_disabled' as const }
+    }
+    const batchSize = typeof args.batchSize === 'number' && Number.isSafeInteger(args.batchSize)
+      ? args.batchSize
+      : PHASE_G_BACKFILL_BATCH_SIZE
+    const result = await runPhaseGProvenanceBackfillBatch(ctx, batchSize)
+    const depth = typeof args.continuationDepth === 'number' && Number.isSafeInteger(args.continuationDepth) && args.continuationDepth >= 0
+      ? args.continuationDepth
+      : 0
+    let continuationScheduled = false
+    if (result.hasMore && args.scheduleContinuation !== false && depth < MAX_BACKFILL_CONTINUATION_DEPTH) {
+      await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.backfillPhaseGSourceProvenance, {
+        batchSize,
+        scheduleContinuation: true,
+        continuationDepth: depth + 1,
+      })
+      continuationScheduled = true
+    }
+    return {
+      ok: true as const,
+      enabled: true as const,
+      ...result,
       ...(continuationScheduled ? { continuationScheduled: true } : {}),
     }
   },
@@ -2472,6 +2504,23 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         enabled: true as const,
         admitted: false as const,
         reason: 'assessment_help_denied' as const,
+        derivedSearchQuery: '',
+        gapTerms: [] as string[],
+        gapSpecs: [] as ObjectiveGapSpec[],
+        coverageThreshold: 3,
+        existingAcceptedCandidates: [] as DiscoveryCandidate[],
+        existingAcceptedExcludeUrls: [] as string[],
+        existingAcceptedExcludeRepresentationKeys: [] as string[],
+        acceptedSnapshotPins: [] as AcceptedSnapshotPin[],
+        sharedPublicCandidates: [] as DiscoveryCandidate[],
+      }
+    }
+
+    if (await hasPendingPhaseGProvenanceBackfillOverflow(ctx)) {
+      return {
+        enabled: true as const,
+        admitted: false as const,
+        reason: 'provenance_backfill_required' as const,
         derivedSearchQuery: '',
         gapTerms: [] as string[],
         gapSpecs: [] as ObjectiveGapSpec[],
@@ -2872,7 +2921,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       }
       const sharedCandidateIndexByReprKey = new Map<string, { index: number, canonical: boolean }>()
       for (const row of cachedRows) {
-        if (isUnkeyedRollbackBarrierKey(row.canonicalUrl) || row.rightsStatus !== 'permitted' || row.expiresAt <= now || !row.verifiedExcerpt.trim()) continue
+        if (isPhaseGMetaKey(row.canonicalUrl) || row.rightsStatus !== 'permitted' || row.expiresAt <= now || !row.verifiedExcerpt.trim()) continue
         const liveGrants = await readLiveSharedCacheGrants(ctx, row)
         if (!liveGrants) continue
         const rightsProvenance = row.rightsProvenance === 'link_license' || row.rightsProvenance === 'html_license'
@@ -3647,6 +3696,14 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
       return {
         kind: 'denied' as const,
         ...blockedHelpEnvelope('assessment_help_denied'),
+      }
+    }
+
+    const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+    if (!backfillReady.ok) {
+      return {
+        kind: 'denied' as const,
+        ...blockedHelpEnvelope(backfillReady.reason),
       }
     }
 
@@ -5616,8 +5673,8 @@ async function runExpireUndispatchedReservations(
     .withIndex('by_expiresAt', q => q.lte('expiresAt', now))
     .take(EXPIRY_CLEANUP_BATCH)
   for (const source of expiredSharedSources) {
-    // Never delete canonical rights-withdrawal tombstones or per-origin rollback barriers during cache TTL cleanup.
-    if (isUnkeyedRollbackBarrierKey(source.canonicalUrl)) continue
+    // Never delete canonical rights-withdrawal tombstones or internal metadata rows during cache TTL cleanup.
+    if (isPhaseGMetaKey(source.canonicalUrl)) continue
     if (source.rightsStatus === 'prohibited') continue
     if (source.observationVersion !== undefined) continue
     if (source.rightsRevision && !(await readAuthority(ctx, source.canonicalUrl))?.root) {

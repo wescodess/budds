@@ -7,7 +7,7 @@ import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
 import { exportPhaseEPage } from './lib/learnPhaseEExport'
 import { hasOpenAssessmentTest, isFolderlessSourceWithdrawn, projectPhaseGReservationForOwnerExport } from './learnPhaseGSearch'
-import { createUnkeyedRollbackBarrierMemo, hasActiveUnkeyedRollbackBarrierForUrls, isSnapshotWithdrawnForExport, type UnkeyedRollbackBarrierMemo } from './lib/learnPhaseGSourceAuthority'
+import { isSnapshotWithdrawnForExport } from './lib/learnPhaseGSourceAuthority'
 import { projectFolderlessSourceForOwnerExport, projectFolderlessVoidForOwnerExport } from './learnPhaseGEmptyKb'
 import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportPersonalSourceExcerpt, exportPersonalSourceSnapshot, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
@@ -60,19 +60,15 @@ async function isSourceExcerptWithdrawnForExport(
   ctx: QueryCtx,
   userId: string,
   excerpt: Doc<'learnSourceExcerpts'>,
-  unkeyedBarrier: UnkeyedRollbackBarrierMemo,
 ): Promise<boolean> {
   if (excerpt.rightsStatus !== 'permitted') return false
+  if (!HAS_PHASE_G_CAPABILITIES && excerpt.publicRightsTracked !== true) return false
   const hasWebLocator = Boolean(excerpt.privateLocator?.startsWith('https:'))
     || (excerpt.locator.startsWith('https:') && excerpt.trustClassification === 'untrusted_source_data')
   if (!hasWebLocator) return false
-  if (!HAS_PHASE_G_CAPABILITIES
-    && !(await hasActiveUnkeyedRollbackBarrierForUrls(ctx, [excerpt.privateLocator, excerpt.locator], unkeyedBarrier))) {
-    return false
-  }
   const snapshot = await ctx.db.get(excerpt.sourceSnapshotId)
   if (!snapshot || snapshot.userId !== userId) return false
-  return await isSnapshotWithdrawnForExport(ctx, snapshot, unkeyedBarrier)
+  return await isSnapshotWithdrawnForExport(ctx, snapshot)
 }
 
 async function hasActiveFolderDeletion(ctx: QueryCtx, userId: string): Promise<boolean> {
@@ -242,23 +238,21 @@ export const getUserDataPage = pilotQuery({
         rows = liveRows
       }
       if (collection === 'learnSourceSnapshots') {
-        const unkeyedBarrier = createUnkeyedRollbackBarrierMemo()
         return {
           ...result,
           page: await Promise.all(rows.map(async (row) => {
             const snapshot = row as Doc<'learnSourceSnapshots'>
-            const withdrawn = await isSnapshotWithdrawnForExport(ctx, snapshot, unkeyedBarrier)
+            const withdrawn = await isSnapshotWithdrawnForExport(ctx, snapshot)
             return exportPersonalSourceSnapshot(snapshot, withdrawn)
           })),
         }
       }
       if (collection === 'learnSourceExcerpts') {
-        const unkeyedBarrier = createUnkeyedRollbackBarrierMemo()
         return {
           ...result,
           page: await Promise.all(rows.map(async (row) => {
             const excerpt = row as Doc<'learnSourceExcerpts'>
-            const withdrawn = await isSourceExcerptWithdrawnForExport(ctx, userId, excerpt, unkeyedBarrier)
+            const withdrawn = await isSourceExcerptWithdrawnForExport(ctx, userId, excerpt)
             return exportPersonalSourceExcerpt(excerpt, withdrawn)
           })),
         }

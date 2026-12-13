@@ -5,7 +5,6 @@ import { LEARN_PHASE_G_CLEANUP_BATCH_SIZE } from '../../shared/learn-phase-g-cap
 import { deriveCanonicalRepresentationUrl, deriveCanonicalRightsUrl } from '../../shared/learn-phase-g-discovery'
 import {
   deriveOriginPrefixes,
-  deriveOriginRange,
   hasPublicEvidence,
   ordinarySnapshotMatchesObservedRightsMetadata,
   originRangeFromPrefix,
@@ -27,8 +26,6 @@ type Identity = Doc<'learnSourceIdentities'>
 // static import edge from shared authority helpers into convex/learnV2Retention.ts.
 const purgeContentCopiesRef = makeFunctionReference<'mutation'>('learnV2Retention:purgeContentCopies')
 const purgeSourceEvidenceRef = makeFunctionReference<'mutation'>('learnV2Retention:purgeSourceEvidence')
-
-const TARGETED_OVERFLOW_MARK_CAP = 64
 
 async function identityContinuationDigest(id: Id<'learnSourceIdentities'>): Promise<string> {
   const digest = await privacyDigest(['phase-g.identity-cursor.v1', String(id)])
@@ -101,15 +98,7 @@ export async function invalidateOwnerEvidenceForSweeps(
   let invalidatedOwnerSources = 0
   let remaining = options.batchSize ?? LEARN_PHASE_G_CLEANUP_BATCH_SIZE
   const affectedVoids = new Map<Id<'phaseGFolderlessVoids'>, string>()
-  const discoveredBarrierOrigins = new Set<string>()
   let nextContinuation: RightsSweepContinuation | undefined
-
-  const recordBarrierOrigins = (snapshot: Snapshot) => {
-    for (const url of [snapshot.privateLocator, snapshot.publicLocator]) {
-      const range = deriveOriginRange(url)
-      if (range) discoveredBarrierOrigins.add(range.prefix)
-    }
-  }
 
   const invalidateFolderlessRow = async (source: Doc<'phaseGFolderlessSources'>) => {
     await ctx.db.patch(source._id, {
@@ -194,8 +183,9 @@ export async function invalidateOwnerEvidenceForSweeps(
     if (sweep.contentKey && (!snapContentKey || snapContentKey !== sweep.contentKey)) return true
     if (sweep.rightsMetadataHash) {
       const hasStoredRightsMetadataHash = snapshot.publicAccess?.rightsMetadataHash !== undefined
+      const isBackfilledAmbiguous = snapshot.publicAccess?.backfilled === true
       const hasPinnedReprHop = Boolean(snapshot.publicAccess?.hops?.some(h => h.key.startsWith('repr:')))
-      if ((hasStoredRightsMetadataHash || !hasPinnedReprHop)
+      if ((hasStoredRightsMetadataHash || isBackfilledAmbiguous || !hasPinnedReprHop)
         && !ordinarySnapshotMatchesObservedRightsMetadata(snapshot, sweep.rightsMetadataHash)) {
         return true
       }
@@ -395,7 +385,7 @@ export async function invalidateOwnerEvidenceForSweeps(
   }
 
   if (pending.size === 0) {
-    return { invalidatedOwnerSources: 0, hasMore: false, nextContinuation: undefined, discoveredBarrierOrigins: [] as string[] }
+    return { invalidatedOwnerSources: 0, hasMore: false, nextContinuation: undefined }
   }
 
   if (!options.continuation) {
@@ -427,45 +417,28 @@ export async function invalidateOwnerEvidenceForSweeps(
       }
       const seenTargetedSnapshotIds = new Set<string>()
       const seenTargetedIdentityIds = new Set<string>()
-      let overflowMarked = 0
-      const targetedTakeLimit = () => Math.max(0, remaining + (TARGETED_OVERFLOW_MARK_CAP - overflowMarked))
+      const targetedTakeLimit = () => Math.max(0, remaining)
 
       const handleTargetedSnapshot = async (snapshot: Snapshot, identityArg?: Identity | null) => {
+        if (!remaining) return
         const snapshotIdStr = String(snapshot._id)
         if (seenTargetedSnapshotIds.has(snapshotIdStr)) return
         seenTargetedSnapshotIds.add(snapshotIdStr)
         if (snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) return
         let matched: boolean
-        let matchedKey: string | undefined
         if (snapshot.publicAccess) {
           const pinned = await pinnedSnapshotMatchesPending(snapshot)
           matched = pinned.matched
-          matchedKey = pinned.matchedKey
         }
         else {
           const identity = identityArg !== undefined ? identityArg : await ctx.db.get(snapshot.sourceIdentityId)
           if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) return
           const unpinned = await unpinnedSnapshotMatchesPending(snapshot, identity)
           matched = unpinned.matched
-          matchedKey = unpinned.matchedKey
         }
         if (!matched) return
-        if (remaining > 0) {
-          remaining--
-          await invalidateSnapshotRow(snapshot)
-        }
-        else {
-          recordBarrierOrigins(snapshot)
-          if (matchedKey && (pending.get(matchedKey)?.revision ?? 0) > 0 && overflowMarked < TARGETED_OVERFLOW_MARK_CAP) {
-            overflowMarked++
-            if (snapshot.publicRightsKey === undefined) {
-              await ctx.db.patch(snapshot._id, {
-                publicRightsKey: matchedKey,
-                publicRightsRevision: 0,
-              })
-            }
-          }
-        }
+        remaining--
+        await invalidateSnapshotRow(snapshot)
       }
 
       const handleTargetedIdentity = async (identity: Identity) => {
@@ -830,19 +803,6 @@ export async function invalidateOwnerEvidenceForSweeps(
             if (hasMoreForIdentity) {
               const lastSnap = snaps[snaps.length - 1]!
               const peekSnap = probe[snapLimit]!
-              if (peekSnap.rightsStatus === 'permitted' && peekSnap.evidencePurgedAt === undefined) {
-                recordBarrierOrigins(peekSnap)
-              }
-              const latestSnaps = await ctx.db.query('learnSourceSnapshots')
-                .withIndex('by_userId_and_sourceIdentityId_and_revision', q =>
-                  q.eq('userId', identity.userId).eq('sourceIdentityId', identity._id))
-                .order('desc')
-                .take(4)
-              for (const latestSnap of latestSnaps) {
-                if (latestSnap.rightsStatus === 'permitted' && latestSnap.evidencePurgedAt === undefined) {
-                  recordBarrierOrigins(latestSnap)
-                }
-              }
               nextContinuation = {
                 stage,
                 cursor: originCursor,
@@ -1004,6 +964,5 @@ export async function invalidateOwnerEvidenceForSweeps(
     invalidatedOwnerSources,
     hasMore,
     nextContinuation,
-    discoveredBarrierOrigins: [...discoveredBarrierOrigins].sort(),
   }
 }
