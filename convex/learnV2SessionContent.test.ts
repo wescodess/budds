@@ -1408,7 +1408,14 @@ describe('Learn V2 session-content publication contract', () => {
       const routedAfterC1Repeat = (await routed.t.run(ctx => ctx.db.get(routed.graph.jobId)))!
       expect(routedAfterC1Repeat.updatedAt).toBe(routedAfterC1First.updatedAt)
 
-      await routed.t.run(ctx => ctx.db.patch(routed.graph.jobId, { checkpoint: 'provider_response_received' }))
+      await routed.t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: routed.graph.jobId,
+        leaseToken: routedLease.leaseToken,
+        expectedRevision: routedBegin.revision,
+        providerResponseId: 'gen-routed-c1-receipt-1',
+        providerResponseModel: liveR2Snap.model,
+      })
       await expect(routed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
         tokenIdentifier: identity.tokenIdentifier,
         jobId: routed.graph.jobId,
