@@ -142,11 +142,16 @@ import { hasAdaptiveExperienceAccess } from "./lib/adaptiveLearnAccess";
 import { loadAdaptiveClaimProjection } from "./lib/adaptiveClaimProjection";
 import { matchesLegacyFingerprint, privacyDigest } from "./lib/learnV2ResponsePrivacy";
 import {
+  MEASUREMENT_NOVELTY_VERSION,
+  MEASUREMENT_PUBLICATION_VERSION,
   MeasurementValidationError,
+  computeMeasurementCorpusDigest,
   isTestOnlyMeasurementSession,
   measurementCanonical,
+  measurementDigest,
   measurementItemAdapters,
   publishInstructionalSessionCases,
+  readMeasurementCorpusDigestForCatalog,
   sessionMeasurementScope,
   validatedSessionMeasurement,
 } from "./lib/learnV2MeasurementItems";
@@ -177,6 +182,7 @@ import {
   verifyProviderCallbackFence,
 } from "./lib/learnV2GenerationPayload";
 import {
+  LEARN_V2_CATALOGUE_CORPUS_LIMIT,
   buildFrozenPublicationVerificationRequest,
   loadConsumedEvidenceDictionaryForOwner,
   loadFullCatalogueGateForOwner,
@@ -191,7 +197,7 @@ import {
   type PinnedConsumedExcerptReadRequest,
 } from "./lib/learnV2PublicationVerification";
 import { provisionPhaseDFormativeSlotsForSession, readFormativeStageStateForOwner } from "./lib/learnV2FormativeFeedback";
-import { advanceOpenSessionResponseSlotPins } from "./lib/learnV2ApplicationAuthority";
+import { advanceOpenSessionResponseSlotPins, computeFormativePromptScenarioReceiptHash } from "./lib/learnV2ApplicationAuthority";
 import {
   buildTodayTeachingProjection,
   isPhaseDTeachingRuntimeActive,
@@ -215,7 +221,8 @@ import {
 } from './lib/learnV2PrerequisiteReadiness';
 import type { LearnSessionAdmissionBlock } from '../shared/learn-v2-prerequisites';
 import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement';
-import { assessmentCasesForPair, createArtifactLineageReadContext, normalizedInstructionalCaseFingerprints, pilotLessonEvidenceStatus, readPilotSessionProofs, registerEqualGroupsSession } from './lib/learnV2ArtifactLineage';
+import { LEARN_ARTIFACT_CASE_IDENTITY_VERSION } from "../shared/learn-v2-artifact-lineage";
+import { assessmentCasesForPair, createArtifactLineageReadContext, normalizedInstructionalCaseFingerprints, pilotLessonEvidenceStatus, publicationCatalog, readPilotSessionProofs, registerEqualGroupsSession } from './lib/learnV2ArtifactLineage';
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './lib/learnV2SeparationPolicy';
 import { EQUAL_GROUPS_RENDERER, equalGroupsTeachingSolution, renderEqualGroupsSession } from './lib/learnV2EqualGroupsPack';
 import { assertPilotGenerationAllowed, assertStoredOrdinaryScope, hasStoredPilotScope, isRetiringPilot, isRetiringPilotTarget, pilotWriteContext, readPilotSpace, registerPilotMember, withPilotMembership } from './lib/learnV2PilotBoundary';
@@ -6587,74 +6594,176 @@ async function commitPhaseDV2SessionContentAtomically(
     auditReasonCode: undefined,
   });
 
-  // Register the D9-verified held-out independent_application_prompt case in learnAssessmentCases
-  // when the owner has a prospective_complete catalogue, so registered openIndependentApplication
-  // succeeds without any synthetic case or novelty-validation fixture.
+  // Register and/or freshly validate the D9-verified held-out independent_application_prompt case
+  // in learnAssessmentCases against the FINAL committed catalogue revision and real live corpus digest,
+  // staying strictly bounded within LEARN_V2_CATALOGUE_CORPUS_LIMIT (256).
   // NOTE: Formative learnResponseSlots and prompt delivery learnAssessmentExposures are provisioned
   // atomically on session start (startStudySession / startStudySessionInTx) AFTER cold-measurement
   // enrollment checks so an unstarted ready session never creates premature teaching exposures.
   if (candidate.teachingAvailability === "t0_backed" && pinnedAssessmentRubric && gateRes.catalog) {
     const publishedContent = (await ctx.db.get(contentId))!;
     const appSurface = candidate.surfaces.find((surface) => surface.role === "independent_application_prompt");
-    const liveCatalog = await ctx.db.get(gateRes.catalog._id);
+    const ownerCatalog = await ctx.db.get(gateRes.catalog._id);
+    const liveCatalog = ownerCatalog
+      ? (publishedContent.pilotSpaceId ? publicationCatalog(ownerCatalog, input.learningVoid) : ownerCatalog)
+      : null;
     if (
       appSurface?.caseAlias
       && liveCatalog
       && liveCatalog.historyCompleteness === "prospective_complete"
       && liveCatalog.historyCoverageWatermark
+      && liveCatalog.instrumentationEpoch
+      && liveCatalog.historyBasisVersion
     ) {
-      const fp = await normalizedInstructionalCaseFingerprints(
-        appSurface.canonicalText,
-        equalGroupsTeachingSolution(LEARN_V2_GENERATOR_VERSION_V2, appSurface.canonicalText),
+      const corpusRes = await readMeasurementCorpusDigestForCatalog(
+        ctx,
+        args.tokenIdentifier,
+        liveCatalog,
+        publishedContent.pilotSpaceId,
       );
-      const existingByKey = await ctx.db
-        .query("learnAssessmentCases")
-        .withIndex("by_userId_and_caseKey", (q) =>
-          q.eq("userId", args.tokenIdentifier).eq("caseKey", appSurface.caseAlias!),
-        )
-        .unique();
-      const existingByPair = existingByKey
-        ? [existingByKey]
-        : await assessmentCasesForPair(ctx, args.tokenIdentifier, fp, publishedContent.pilotSpaceId);
-      if (existingByPair.length === 0) {
-        const primaryObjective = await ctx.db.get(input.session.primaryObjectiveId);
-        const assessmentContractDigest = await privacyDigest(pinnedAssessmentRubric);
-        const caseId = await ctx.db.insert("learnAssessmentCases", {
-          userId: args.tokenIdentifier,
-          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-          createdAt: now,
-          caseKey: appSurface.caseAlias,
-          ...fp,
-          identityPolicyVersion: "learn-v2.case-identity.v1",
-          usageClass: "unknown",
-        });
-        const identityValidationId = await ctx.db.insert("learnMeasurementValidations", {
-          userId: args.tokenIdentifier,
-          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-          createdAt: now,
-          learningVoidId: input.learningVoid._id,
-          blueprintRevisionId: input.blueprint._id,
-          objectiveId: input.session.primaryObjectiveId,
-          blueprintRecordRevision: input.blueprint.recordRevision,
-          assessmentContractVersion: pinnedAssessmentRubric.version,
-          assessmentContractDigest,
-          depth: primaryObjective?.depth ?? "working",
-          subject: { kind: "case", caseId },
-          subjectRevision: 1,
-          subjectDigest: fp.scenarioFingerprint,
-          check: "same_case_novelty",
-          decision: "pass",
-          reasonCode: "novel_verified",
-          validatorVersion: verification.receipt.verifierVersion,
-          validatorModel: verification.observedExecution.observedModel,
-          promptVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
-          harnessArtifactDigest: verification.frozenRequest.verifierRequestDigest,
-          comparedCatalogRevision: liveCatalog.catalogRevision,
-          corpusDigest: candidate.surfaceManifestDigest,
-          coverageWatermark: liveCatalog.historyCoverageWatermark,
-          evidenceStatus: "available",
-        });
-        await ctx.db.patch(caseId, { identityValidationId, usageClass: "instructional" });
+      if (corpusRes.ok) {
+        const fp = await normalizedInstructionalCaseFingerprints(
+          appSurface.canonicalText,
+          equalGroupsTeachingSolution(LEARN_V2_GENERATOR_VERSION_V2, appSurface.canonicalText),
+        );
+        const scenarioReceiptHash = !publishedContent.pilotSpaceId
+          ? await computeFormativePromptScenarioReceiptHash(fp.scenarioFingerprint)
+          : null;
+        const priorFormativeExposures = scenarioReceiptHash
+          ? await ctx.db
+              .query("learnAssessmentExposures")
+              .withIndex("by_userId_and_deliveryReceiptHash", (q) =>
+                q.eq("userId", args.tokenIdentifier).eq("deliveryReceiptHash", scenarioReceiptHash),
+              )
+              .take(65)
+          : [];
+        const hasPriorFormativeExposure =
+          priorFormativeExposures.length > 64
+          || priorFormativeExposures.some(
+            (exposure) =>
+              exposure.status !== "requested_denied"
+              && exposure.purpose !== "assistance_requested_denied",
+          );
+
+        const existingByKey = await ctx.db
+          .query("learnAssessmentCases")
+          .withIndex("by_userId_and_caseKey", (q) =>
+            q.eq("userId", args.tokenIdentifier).eq("caseKey", appSurface.caseAlias!),
+          )
+          .unique();
+        const existingByPair = existingByKey
+          ? [existingByKey]
+          : await assessmentCasesForPair(ctx, args.tokenIdentifier, fp, publishedContent.pilotSpaceId);
+
+        let targetCaseId: Id<"learnAssessmentCases"> | null = null;
+        let comparedCorpusDigest: string | null = null;
+        let needsValidation = false;
+
+        if (existingByPair.length === 1) {
+          const existingCase = existingByPair[0]!;
+          const eligibleExisting =
+            existingCase.pilotSpaceId === publishedContent.pilotSpaceId
+            && existingCase.scenarioFingerprint === fp.scenarioFingerprint
+            && existingCase.solutionFingerprint === fp.solutionFingerprint
+            && existingCase.usageClass !== "measurement_reserved"
+            && existingCase.reservedAt === undefined
+            && !hasPriorFormativeExposure;
+          if (eligibleExisting) {
+            const caseExposures = await ctx.db
+              .query("learnAssessmentExposures")
+              .withIndex("by_userId_and_caseId_and_serverTime", (q) =>
+                q.eq("userId", args.tokenIdentifier).eq("caseId", existingCase._id),
+              )
+              .take(65);
+            const hasPriorCaseExposure =
+              caseExposures.length > 64
+              || caseExposures.some(
+                (exposure) =>
+                  exposure.status !== "requested_denied"
+                  && exposure.purpose !== "assistance_requested_denied",
+              );
+            if (!hasPriorCaseExposure) {
+              comparedCorpusDigest = await computeMeasurementCorpusDigest(
+                liveCatalog,
+                corpusRes.cases.filter((row) => row._id !== existingCase._id),
+              );
+              const existingValidation = existingCase.identityValidationId
+                ? await ctx.db.get(existingCase.identityValidationId)
+                : null;
+              const validationAlreadyFresh =
+                existingCase.usageClass === "instructional"
+                && Boolean(existingValidation)
+                && existingValidation!.userId === args.tokenIdentifier
+                && existingValidation!.evidenceStatus === "available"
+                && existingValidation!.invalidatedAt === undefined
+                && existingValidation!.subject.kind === "case"
+                && existingValidation!.subject.caseId === existingCase._id
+                && existingValidation!.check === "same_case_novelty"
+                && existingValidation!.decision === "pass"
+                && existingValidation!.comparedCatalogRevision === liveCatalog.catalogRevision
+                && existingValidation!.coverageWatermark === liveCatalog.historyCoverageWatermark
+                && existingValidation!.corpusDigest === comparedCorpusDigest;
+              if (!validationAlreadyFresh) {
+                targetCaseId = existingCase._id;
+                needsValidation = true;
+              }
+            }
+          }
+        } else if (
+          existingByPair.length === 0
+          && !hasPriorFormativeExposure
+          && corpusRes.cases.length < LEARN_V2_CATALOGUE_CORPUS_LIMIT
+        ) {
+          comparedCorpusDigest = corpusRes.digest;
+          targetCaseId = await ctx.db.insert("learnAssessmentCases", {
+            userId: args.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            createdAt: now,
+            ...(publishedContent.pilotSpaceId ? { pilotSpaceId: publishedContent.pilotSpaceId } : {}),
+            caseKey: appSurface.caseAlias,
+            ...fp,
+            identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
+            usageClass: "unknown",
+          });
+          needsValidation = true;
+        }
+
+        if (needsValidation && targetCaseId && comparedCorpusDigest) {
+          const primaryObjective = await ctx.db.get(input.session.primaryObjectiveId);
+          const assessmentContractDigest = await measurementDigest(pinnedAssessmentRubric);
+          const subjectDigest = await measurementDigest(fp);
+          const harnessArtifactDigest = await measurementDigest({
+            policy: MEASUREMENT_NOVELTY_VERSION,
+            corpus: comparedCorpusDigest,
+          });
+          const identityValidationId = await ctx.db.insert("learnMeasurementValidations", {
+            userId: args.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            createdAt: now,
+            learningVoidId: input.learningVoid._id,
+            blueprintRevisionId: input.blueprint._id,
+            objectiveId: input.session.primaryObjectiveId,
+            blueprintRecordRevision: input.blueprint.recordRevision,
+            assessmentContractVersion: pinnedAssessmentRubric.version,
+            assessmentContractDigest,
+            depth: primaryObjective?.depth ?? "working",
+            subject: { kind: "case", caseId: targetCaseId },
+            subjectRevision: 1,
+            subjectDigest,
+            check: "same_case_novelty",
+            decision: "pass",
+            reasonCode: "instructional_holdout_checked",
+            validatorVersion: measurementItemAdapters.version,
+            validatorModel: null,
+            promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+            harnessArtifactDigest,
+            comparedCatalogRevision: liveCatalog.catalogRevision,
+            corpusDigest: comparedCorpusDigest,
+            coverageWatermark: liveCatalog.historyCoverageWatermark,
+            evidenceStatus: "available",
+          });
+          await ctx.db.patch(targetCaseId, { identityValidationId, usageClass: "instructional" });
+        }
       }
     }
   }

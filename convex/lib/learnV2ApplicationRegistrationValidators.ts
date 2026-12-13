@@ -8,12 +8,7 @@ import {
   learnTerminalDispositionValidator,
 } from '../../shared/learn-v2-assistance'
 
-import { LEARN_TEACHING_CONTRACTS } from './learnV2TeachingEpochContract'
-
-const learnTeachingContractArgValidator = v.literal(LEARN_TEACHING_CONTRACTS[0])
-
 export const openIndependentApplicationArgs = {
-  contract: v.optional(learnTeachingContractArgValidator),
   version: v.literal(LEARN_V2_OPEN_APPLICATION_VERSION),
   idempotencyKey: v.string(),
   studySessionId: v.id('studySessions'),
@@ -70,7 +65,6 @@ export const openIndependentApplicationResultValidator = v.union(
 )
 
 export const deliverOpportunityAssistanceArgs = {
-  contract: v.optional(learnTeachingContractArgValidator),
   version: v.literal(LEARN_V2_ASSISTANCE_DELIVERY_VERSION),
   idempotencyKey: v.string(),
   studySessionId: v.id('studySessions'),
@@ -139,7 +133,6 @@ export const deliverOpportunityAssistanceResultValidator = v.union(
 )
 
 export const getIndependentApplicationPromptArgs = {
-  contract: v.optional(learnTeachingContractArgValidator),
   studySessionId: v.id('studySessions'),
   assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
   flow: v.union(v.literal('today'), v.literal('canvas')),
@@ -179,7 +172,6 @@ export const getIndependentApplicationPromptResultValidator = v.union(
 )
 
 export const terminalizeOpportunityAuthorityArgs = {
-  contract: v.optional(learnTeachingContractArgValidator),
   assessmentOpportunityId: v.id('learnAssessmentOpportunities'),
   expectedRevision: v.number(),
   disposition: v.union(

@@ -25,7 +25,6 @@ import {
   readFormativeFeedbackForOwner,
   readFormativeStageStateForOwner,
 } from './lib/learnV2FormativeFeedback'
-import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
 import type { AnyTeachingTxGuard } from './lib/learnV2TeachingSlice5Guards'
 
 export async function acceptResponseForOwner(
@@ -85,20 +84,7 @@ export const deliverFormativeFeedback = mutation({
         reasonCode: 'phase_d_teaching_disabled' as const,
       }
     }
-    const { contract, ...rest } = args
-    if (contract !== undefined) {
-      if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
-        return {
-          status: 'denied' as const,
-          version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
-          responseSlotId: args.responseSlotId,
-          reasonCode: 'unauthorized' as const,
-        }
-      }
-      const { createVersionedTeachingTxGuard } = await import('./lib/learnV2TeachingSlice5Guards')
-      return await grantFormativeFeedbackForOwner(ctx, await requireAuth(ctx), rest, createVersionedTeachingTxGuard(contract))
-    }
-    return await grantFormativeFeedbackForOwner(ctx, await requireAuth(ctx), rest)
+    return await grantFormativeFeedbackForOwner(ctx, await requireAuth(ctx), args)
   },
 })
 
@@ -115,21 +101,7 @@ export const getFormativeFeedback = query({
         retainedWork: null,
       }
     }
-    const { contract, ...rest } = args
-    if (contract !== undefined) {
-      if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
-        return {
-          status: 'withheld' as const,
-          version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
-          responseSlotId: args.responseSlotId,
-          reasonCode: 'unauthorized' as const,
-          retainedWork: null,
-        }
-      }
-      const { createVersionedTeachingTxGuard } = await import('./lib/learnV2TeachingSlice5Guards')
-      return await readFormativeFeedbackForOwner(ctx, await requireAuth(ctx), rest, createVersionedTeachingTxGuard(contract))
-    }
-    return await readFormativeFeedbackForOwner(ctx, await requireAuth(ctx), rest)
+    return await readFormativeFeedbackForOwner(ctx, await requireAuth(ctx), args)
   },
 })
 
@@ -145,19 +117,6 @@ export const getFormativeStageState = query({
         reasonCode: 'phase_d_teaching_disabled' as const,
       }
     }
-    const { contract, ...rest } = args
-    if (contract !== undefined) {
-      if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
-        return {
-          status: 'unavailable' as const,
-          version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
-          studySessionId: args.studySessionId,
-          reasonCode: 'session_unavailable' as const,
-        }
-      }
-      const { createVersionedTeachingTxGuard } = await import('./lib/learnV2TeachingSlice5Guards')
-      return await readFormativeStageStateForOwner(ctx, await requireAuth(ctx), rest, createVersionedTeachingTxGuard(contract))
-    }
-    return await readFormativeStageStateForOwner(ctx, await requireAuth(ctx), rest)
+    return await readFormativeStageStateForOwner(ctx, await requireAuth(ctx), args)
   },
 })

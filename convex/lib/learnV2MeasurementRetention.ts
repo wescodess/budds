@@ -375,6 +375,30 @@ export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: strin
       if (await deleteLearnCheckBatch(ctx, userId, opportunities, 'void_deleted')) return true
       continue
     }
+    if (table === 'learnMeasurementValidations') {
+      const validations = await ctx.db.query('learnMeasurementValidations').withIndex('by_userId_and_learningVoidId', q =>
+        q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
+      for (const validation of validations) {
+        if (validation.subject.kind === 'case') {
+          const caseRow = await ctx.db.get(validation.subject.caseId)
+          if (
+            caseRow
+            && caseRow.userId === userId
+            && caseRow.usageClass !== 'measurement_reserved'
+            && caseRow.reservedAt === undefined
+            && caseRow.identityValidationId === validation._id
+          ) {
+            await ctx.db.patch(caseRow._id, {
+              usageClass: 'unknown',
+              identityValidationId: undefined,
+            })
+          }
+        }
+        await ctx.db.delete(validation._id)
+      }
+      if (validations.length) return true
+      continue
+    }
     const rows = await readMeasurementVoidDescendants(ctx, userId, learningVoidId, table)
     for (const row of rows) await ctx.db.delete(row.id)
     if (rows.length) return true
