@@ -730,7 +730,7 @@ export async function seedD15PhaseDGraph(
       userId: D15_OWNER.tokenIdentifier,
       storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       caseKey: serverCaseAliasByRole.get('worked_example_body')!,
-      usageClass: 'instructional',
+      usageClass: 'unknown',
       scenarioFingerprint: fpA.scenarioFingerprint,
       solutionFingerprint: fpA.solutionFingerprint,
       identityPolicyVersion: 'learn-v2.case-identity.v1',
@@ -740,7 +740,7 @@ export async function seedD15PhaseDGraph(
       userId: D15_OWNER.tokenIdentifier,
       storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
       caseKey: serverCaseAliasByRole.get('independent_application_prompt')!,
-      usageClass: 'instructional',
+      usageClass: 'unknown',
       scenarioFingerprint: fpB.scenarioFingerprint,
       solutionFingerprint: fpB.solutionFingerprint,
       identityPolicyVersion: 'learn-v2.case-identity.v1',
@@ -749,7 +749,10 @@ export async function seedD15PhaseDGraph(
     const existingCases = await ctx.db.query('learnAssessmentCases')
       .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', D15_OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
       .take(64)
-    const corpusDigest = await computeMeasurementCorpusDigest(catalog, existingCases)
+    const corpusDigest = await computeMeasurementCorpusDigest(
+      catalog,
+      existingCases.map(row => (row._id === caseAId || row._id === caseBId) ? { ...row, usageClass: 'instructional' as const } : row),
+    )
     const harnessArtifactDigest = await measurementDigest({
       policy: MEASUREMENT_NOVELTY_VERSION,
       corpus: corpusDigest,
@@ -780,7 +783,7 @@ export async function seedD15PhaseDGraph(
       evidenceStatus: 'available',
       createdAt: now - 12_000,
     })
-    await ctx.db.patch(caseAId, { identityValidationId: validationAId })
+    await ctx.db.patch(caseAId, { identityValidationId: validationAId, usageClass: 'instructional' })
 
     const validationBId = await ctx.db.insert('learnMeasurementValidations', {
       userId: D15_OWNER.tokenIdentifier,
@@ -808,7 +811,7 @@ export async function seedD15PhaseDGraph(
       evidenceStatus: 'available',
       createdAt: now - 12_000,
     })
-    await ctx.db.patch(caseBId, { identityValidationId: validationBId })
+    await ctx.db.patch(caseBId, { identityValidationId: validationBId, usageClass: 'instructional' })
 
     const surfaceManifestDigest = sha256LearnDigest(`manifest-${contentId}`)
     const verifierRequestDigest = sha256LearnDigest(`ver-req-${contentId}`)
