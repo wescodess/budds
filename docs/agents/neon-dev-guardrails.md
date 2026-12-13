@@ -12,11 +12,11 @@ Mandatory pre-flight checklist and closed-loop anti-regression ledger for every 
 
 ## Recurring defect families (`G-01`..`G-08`)
 
-### `G-01` Live canonical authority over cached snapshots (`#845`, `#848`, `#855`, `#846`)
+### `G-01` Live canonical authority over cached snapshots (`#845`, `#848`, `#855`, `#846`, `#847`)
 
-- **Rule:** Never trust cached `permitted` or `T0` flags, and never delete a cache row to withdraw rights. Persist a canonical tombstone or revision, enforce live suppression at *every* read, generation, publication, start, promotion, export, and rollback boundary, validate **both** submitted and redirected fetched URL/hash identities, and immediately wipe hydrated client state on `{ enabled: false }` or pilot refusal.
-- **Failure signature:** Revoked/suppressed sources or retired pilots keep passing cached flag checks, survive a redirect to a suppressed target, or linger in hydrated UI state after disablement/refusal.
-- **Required pre-push proof:** Automated test revoking/suppressing a previously permitted or `T0` item (including redirected URL/hash identity) asserting live denial at every touched boundary, plus a client test confirming hydrated state is wiped immediately on `{ enabled: false }` or refusal.
+- **Rule:** Never trust cached `permitted` or `T0` flags, and never delete a cache row to withdraw rights. Persist a canonical tombstone or revision, enforce live suppression at *every* read, generation, publication, start, promotion, export, and rollback boundary, re-check live authority, cohort entitlement, capability flags, source rights, frozen evidence, lease ownership, and account deletion state transactionally immediately before **every** external call in a multi-call pipeline (Call 2+ never inherits Call 1's pre-dispatch authorization), validate **both** submitted and redirected fetched URL/hash identities, and immediately wipe hydrated client state on `{ enabled: false }` or pilot refusal.
+- **Failure signature:** Revoked/suppressed sources, retired pilots, deleted accounts, or mutated excerpts keep passing cached flag checks, dispatch Call 2+ on stale Call 1 authorization, survive a redirect to a suppressed target, or linger in hydrated UI state after disablement/refusal.
+- **Required pre-push proof:** Automated test revoking/suppressing a previously permitted or `T0` item, entitlement, excerpt, or account (including mid-pipeline before Call 2+ and redirected URL/hash identity) asserting live denial and zero unauthorized downstream provider calls at every touched boundary, plus a client test confirming hydrated state is wiped immediately on `{ enabled: false }` or refusal.
 
 ### `G-02` End-to-end registered proof, not stubbed helpers (`#844`, `#845`, `#820`, `#826`)
 
@@ -26,9 +26,9 @@ Mandatory pre-flight checklist and closed-loop anti-regression ledger for every 
 
 ### `G-03` Structural isolation over blacklists and regexes (`#847`, `#828`, `#833`, `#856`)
 
-- **Rule:** Never rely on post-hoc string blacklists or regex scrubbing to hide held-out answers, rubrics, or `criterionResults`. Never co-author teaching surfaces and held-out assessment prompts in the same LLM call, and always server-issue every surfaced identifier (`surfaceId`, `caseAlias`, etc.) before freezing manifests or verifier inputs. Use positive allowlist projections, physical separation of teaching vs. held-out assessment fields, and fail closed before publication.
-- **Failure signature:** Learner payloads or serialized DTOs leak held-out fields, rubric text, or grading metadata through unprojected fields, alternate serialization paths, or bypassable string filters.
-- **Required pre-push proof:** Automated test asserting exact allowlisted keys on serialized learner/client responses and verifying fail-closed rejection before publication if isolation invariants cannot be proved.
+- **Rule:** Never rely on post-hoc string blacklists or regex scrubbing to hide held-out answers, rubrics, or `criterionResults`. Never co-author teaching surfaces and held-out assessment prompts in the same LLM call, always server-issue every surfaced identifier (`surfaceId`, `caseAlias`, `generatorVersion`, etc.) before freezing manifests or verifier inputs, and never require an LLM provider wire schema to compute cryptographic hashes/digests (compute SHA-256 deterministically server-side after canonicalization). Audit every learner-projected field (live, historical, and post-rollback reads) against a strict server-issued allowlist so zero provider-controlled metadata (`generatorVersion`, raw `model`, provider response IDs) can leak, use physical separation of teaching vs. held-out assessment fields, and fail closed before publication.
+- **Failure signature:** Learner payloads or serialized DTOs leak held-out fields, rubric text, grading metadata, or provider-controlled strings (`generatorVersion`, raw `model`, IDs) through unprojected fields, historical/rollback reads, alternate serialization paths, or bypassable string filters; or strict provider wire schemas fail realistic LLM outputs by requiring model-computed cryptographic hashes.
+- **Required pre-push proof:** Automated test asserting exact allowlisted keys on serialized learner/client responses (live and historical/rollback reads with adversarial provider metadata), confirming realistic provider outputs without model-computed digests publish cleanly, and verifying fail-closed rejection before publication if isolation invariants cannot be proved.
 
 ### `G-04` Row-level provenance & dual-gate flag-flip / rollback parity (`#845`, `#824`, `#825`)
 

@@ -3534,6 +3534,7 @@ function hasV2RowProvenance(
   attempt: Doc<'masteryAttempts'> | null | undefined,
   submission?: Doc<'learnResponses'> | null,
   opportunity?: Doc<'learnAssessmentOpportunities'> | null,
+  execution?: Doc<'learnScoringExecutions'> | null,
 ): boolean {
   if (attempt) {
     if (attempt.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION) return true
@@ -3583,7 +3584,49 @@ function hasV2RowProvenance(
       return true
     }
   }
+  if (execution) {
+    if (execution.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION) return true
+    if (
+      execution.assessmentPins.kind === 'session_application'
+      && execution.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+    ) {
+      return true
+    }
+  }
   return false
+}
+
+async function resolveAssociatedValidatedScoringExecution(
+  ctx: DatabaseCtx,
+  userId: string,
+  attempt: Doc<'masteryAttempts'> | null | undefined,
+  submission?: Doc<'learnResponses'> | null,
+): Promise<Doc<'learnScoringExecutions'> | null> {
+  const pinnedExecutionId = attempt?.scoringExecutionId ?? attempt?.measurementStorage?.executionId
+  if (pinnedExecutionId) {
+    const exec = await ctx.db.get(pinnedExecutionId)
+    if (
+      exec
+      && exec.userId === userId
+      && exec.outcome === 'validated'
+      && exec.verdict !== undefined
+      && (!submission || exec.submissionId === submission._id)
+      && (!attempt || exec.authoritativeAttemptId === undefined || exec.authoritativeAttemptId === attempt._id)
+    ) {
+      return exec
+    }
+  }
+  if (submission) {
+    const scoringExecutions = await ctx.db.query('learnScoringExecutions')
+      .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', submission._id))
+      .take(4)
+    return scoringExecutions.find(e =>
+      e.outcome === 'validated'
+      && e.verdict !== undefined
+      && (!attempt || e.authoritativeAttemptId === undefined || e.authoritativeAttemptId === attempt._id),
+    ) ?? null
+  }
+  return null
 }
 
 function hasInconsistentRowContractProvenance(
@@ -3970,31 +4013,12 @@ async function resolveRemediationContextForOwner(
   )
 
   // Resolve structured remedial cause (typed remedialCause preferred, falling back to scored execution/attempt fields).
-  const pinnedExecutionId = basisAttempt.scoringExecutionId ?? basisAttempt.measurementStorage?.executionId
-  let validatedExecution: Doc<'learnScoringExecutions'> | null = null
-  if (pinnedExecutionId) {
-    const exec = await ctx.db.get(pinnedExecutionId)
-    if (
-      exec
-      && exec.userId === userId
-      && exec.outcome === 'validated'
-      && exec.verdict !== undefined
-      && (!basisSubmission || exec.submissionId === basisSubmission._id)
-      && (exec.authoritativeAttemptId === undefined || exec.authoritativeAttemptId === basisAttempt._id)
-    ) {
-      validatedExecution = exec
-    }
-  }
-  else if (basisSubmission) {
-    const scoringExecutions = await ctx.db.query('learnScoringExecutions')
-      .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', basisSubmission._id))
-      .take(4)
-    validatedExecution = scoringExecutions.find(e =>
-      e.outcome === 'validated'
-      && e.verdict !== undefined
-      && (e.authoritativeAttemptId === undefined || e.authoritativeAttemptId === basisAttempt._id),
-    ) ?? null
-  }
+  const validatedExecution = await resolveAssociatedValidatedScoringExecution(
+    ctx,
+    userId,
+    basisAttempt,
+    basisSubmission,
+  )
 
   const publicCriteriaOrder = getPublicObjectiveCriteriaOrder(args.primaryObjective)
   const storedCause = basisAttempt.remedialCause
@@ -4072,7 +4096,7 @@ async function resolveRemediationContextForOwner(
   // For measurement bases or private v2 contracts (including historical v2 rows after v2->v1
   // contract drift), never expose private criterion keys.
   const objectiveHasPrivateCriteria = hasPrivateCriteria(args.primaryObjective)
-  const basisIsV2Provenance = hasV2RowProvenance(basisAttempt, basisSubmission, basisOpportunity)
+  const basisIsV2Provenance = hasV2RowProvenance(basisAttempt, basisSubmission, basisOpportunity, validatedExecution)
   const publicCriteriaSet = new Set(publicCriteriaOrder)
   const safeFailedCriterionKeys = (basisIsV2Provenance && !objectiveHasPrivateCriteria)
     ? []
@@ -4339,7 +4363,8 @@ async function readBriefObservationsForOwner(
     ) {
       return
     }
-    if (hasInconsistentRowContractProvenance(attempt, validLinked, linkedOpportunity)) {
+    const validatedExecution = await resolveAssociatedValidatedScoringExecution(ctx, userId, attempt, validLinked)
+    if (hasInconsistentRowContractProvenance(attempt, validLinked, linkedOpportunity, validatedExecution)) {
       return
     }
     if (validLinked) trackedSubmissionIds.add(validLinked._id)
@@ -4353,7 +4378,7 @@ async function readBriefObservationsForOwner(
     const isMeasurement = Boolean(forceMeasurement) || detectedMeasurement
     const rawCriteria = parseCriterionOutcomesFromJson(attempt.criterionResultsJson)
     const targetObjective = targetRole === 'primary' ? args.primaryObjective : args.retrievalObjective
-    const rowHasV2Provenance = hasV2RowProvenance(attempt, validLinked, linkedOpportunity)
+    const rowHasV2Provenance = hasV2RowProvenance(attempt, validLinked, linkedOpportunity, validatedExecution)
     const identity = validLinked ? String(validLinked._id) : String(attempt._id)
     if (rowHasV2Provenance) {
       v2ProvenanceObservationIds.add(identity)
@@ -4499,7 +4524,8 @@ async function readBriefObservationsForOwner(
             .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id))
             .first()
       const ownedAttempt = attempt && attempt.userId === userId ? attempt : null
-      if (hasInconsistentRowContractProvenance(ownedAttempt, response, opp)) {
+      const validatedExecution = await resolveAssociatedValidatedScoringExecution(ctx, userId, ownedAttempt, response)
+      if (hasInconsistentRowContractProvenance(ownedAttempt, response, opp, validatedExecution)) {
         continue
       }
       trackedSubmissionIds.add(response._id)

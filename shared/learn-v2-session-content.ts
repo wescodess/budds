@@ -156,6 +156,12 @@ function object(value: unknown, label: string): RecordValue { if (!value || type
 function string(value: unknown, label: string, maximum = 4_000) { if (typeof value !== 'string' || !value.trim() || value.trim().length > maximum) throw new LearnInputValidationError(`${label} must be bounded nonblank text`); return value.trim() }
 function order(value: unknown, label: string, maximum: number) { if (!Number.isSafeInteger(value) || (value as number) < 0 || (value as number) > maximum) throw new LearnInputValidationError(`${label} must be a bounded order`); return value as number }
 function exact(value: RecordValue, keys: string[], label: string) { if (Object.keys(value).length !== keys.length || keys.some(key => !(key in value))) throw new LearnInputValidationError(`${label} has an invalid shape`) }
+function exactWithOptional(value: RecordValue, requiredKeys: string[], optionalKeys: string[], label: string) {
+  const allowed = new Set([...requiredKeys, ...optionalKeys])
+  if (requiredKeys.some(key => !(key in value)) || Object.keys(value).some(key => !allowed.has(key))) {
+    throw new LearnInputValidationError(`${label} has an invalid shape`)
+  }
+}
 function assessment(value: unknown): LearnV2AssessmentContract {
   const input = object(value, 'Assessment rubric'); exact(input, ['version', 'kind', 'responseFormat', 'instructions', 'passingScorePercent', 'criteria'], 'Assessment rubric')
   if (input.version !== 'learn-v2.assessment.v1' || (input.kind !== 'machine_checkable' && input.kind !== 'bounded_rubric') || (input.responseFormat !== 'short_text' && input.responseFormat !== 'structured') || input.passingScorePercent !== 80 || !Array.isArray(input.criteria) || input.criteria.length < 1 || input.criteria.length > 8) throw new LearnInputValidationError('Assessment rubric is invalid')
@@ -227,6 +233,7 @@ export function validateLearnV2EntailmentDecisions(
 // ============================================================================
 
 export const LEARN_V2_PROSE_COVERAGE_VERSION = 'learn-v2.prose-coverage.v1' as const
+export const LEARN_V2_GENERATOR_VERSION_V2 = 'learn-v2.session-content-generator.v2' as const
 
 export const LEARN_V2_OBSOLETE_GENERATED_KINDS = [
   'objective',
@@ -834,6 +841,8 @@ export function normalizeLearnV2SessionContentV2ProviderOutput(
     objectiveAliases?: ReadonlyMap<string, string>
     failedCaseAlias?: string | null
     forbidApplicationSurface?: boolean
+    serverGeneratorVersion?: string
+    preserveServerIssuedIds?: boolean
   },
   assessmentRubric: LearnV2AssessmentContract | null,
 ): RecordValue {
@@ -852,6 +861,15 @@ export function normalizeLearnV2SessionContentV2ProviderOutput(
     assertNoForbiddenSeparatedGradingKeys(candidate, 0)
   }
   const normalized: RecordValue = { ...candidate, assessmentRubric }
+  if (aliases.serverGeneratorVersion !== undefined && !aliases.preserveServerIssuedIds) {
+    if (
+      candidate.generatorVersion !== undefined
+      && candidate.generatorVersion !== aliases.serverGeneratorVersion
+    ) {
+      throw new LearnInputValidationError('protected_payload_blocked: Provider must not supply untrusted generatorVersion')
+    }
+    normalized.generatorVersion = aliases.serverGeneratorVersion
+  }
   const sourceAliases = aliases.sourceAliases ?? new Map<string, string>()
   const objectiveAliases = aliases.objectiveAliases ?? new Map<string, string>()
 
@@ -916,7 +934,7 @@ export function normalizeLearnV2SessionContentV2ProviderOutput(
           canonicalText = canonicalLearnV2SurfaceText(richRes.value, rawGuide)
         }
       }
-      const canonicalTextDigest = typeof canonicalText === 'string' && typeof surface.canonicalTextDigest !== 'string'
+      const canonicalTextDigest = !aliases.preserveServerIssuedIds && typeof canonicalText === 'string' && surface.canonicalTextDigest === undefined
         ? sha256LearnDigest(canonicalText)
         : surface.canonicalTextDigest
       return {
@@ -967,42 +985,47 @@ export function normalizeLearnV2SessionContentV2ProviderOutput(
       throw new LearnInputValidationError('Worked example, faded practice, and independent application must use distinct case aliases')
     }
 
-    const rawManifestDigest = typeof normalized.surfaceManifestDigest === 'string'
-      ? tryComputePreManifestDigest(preNormalizedSurfaces)
-      : null
-    const rawManifestMatched = rawManifestDigest !== null && normalized.surfaceManifestDigest === rawManifestDigest
+    if (aliases.preserveServerIssuedIds) {
+      normalized.surfaces = preNormalizedSurfaces
+    }
+    else {
+      const rawManifestDigest = typeof normalized.surfaceManifestDigest === 'string'
+        ? tryComputePreManifestDigest(preNormalizedSurfaces)
+        : null
+      const rawManifestMatched = rawManifestDigest !== null && normalized.surfaceManifestDigest === rawManifestDigest
 
-    const serverIssuedSurfaces = preNormalizedSurfaces.map((surface) => {
-      const role = surface.role as LearnTeachingSurfaceRole
-      if (typeof surface.role !== 'string' || !Object.hasOwn(LEARN_V2_SURFACE_REGISTRY, role)) {
-        return surface
-      }
-      const descriptor = LEARN_V2_SURFACE_REGISTRY[role]
-      const nextSurfaceId = surface.surfaceId === undefined || (typeof surface.surfaceId === 'string' && surface.surfaceId.trim().length > 0)
-        ? issueServerLearnV2SurfaceId(role)
-        : surface.surfaceId
-      let nextCaseAlias = surface.caseAlias
-      if (descriptor.caseRole === 'none') {
-        nextCaseAlias = null
-      }
-      else if (
-        typeof surface.canonicalTextDigest === 'string'
-        && (surface.caseAlias === undefined || (typeof surface.caseAlias === 'string' && surface.caseAlias.trim().length > 0))
-      ) {
-        nextCaseAlias = issueServerLearnV2CaseAlias(role, surface.canonicalTextDigest, practicePromptDigest)
-      }
-      return {
-        ...surface,
-        surfaceId: nextSurfaceId,
-        caseAlias: nextCaseAlias,
-      }
-    })
+      const serverIssuedSurfaces = preNormalizedSurfaces.map((surface) => {
+        const role = surface.role as LearnTeachingSurfaceRole
+        if (typeof surface.role !== 'string' || !Object.hasOwn(LEARN_V2_SURFACE_REGISTRY, role)) {
+          return surface
+        }
+        const descriptor = LEARN_V2_SURFACE_REGISTRY[role]
+        const nextSurfaceId = surface.surfaceId === undefined || (typeof surface.surfaceId === 'string' && surface.surfaceId.trim().length > 0)
+          ? issueServerLearnV2SurfaceId(role)
+          : surface.surfaceId
+        let nextCaseAlias = surface.caseAlias
+        if (descriptor.caseRole === 'none') {
+          nextCaseAlias = null
+        }
+        else if (
+          typeof surface.canonicalTextDigest === 'string'
+          && (surface.caseAlias === undefined || (typeof surface.caseAlias === 'string' && surface.caseAlias.trim().length > 0))
+        ) {
+          nextCaseAlias = issueServerLearnV2CaseAlias(role, surface.canonicalTextDigest, practicePromptDigest)
+        }
+        return {
+          ...surface,
+          surfaceId: nextSurfaceId,
+          caseAlias: nextCaseAlias,
+        }
+      })
 
-    normalized.surfaces = serverIssuedSurfaces
-    if (rawManifestMatched) {
-      const recomputed = tryComputePreManifestDigest(serverIssuedSurfaces)
-      if (recomputed) {
-        normalized.surfaceManifestDigest = recomputed
+      normalized.surfaces = serverIssuedSurfaces
+      if (rawManifestMatched) {
+        const recomputed = tryComputePreManifestDigest(serverIssuedSurfaces)
+        if (recomputed) {
+          normalized.surfaceManifestDigest = recomputed
+        }
       }
     }
   }
@@ -1027,16 +1050,15 @@ export function normalizeAndValidateHeldOutApplicationOutput(
     throw new LearnInputValidationError('protected_payload_blocked: Held-out application call must emit only a single independent_application_prompt surface')
   }
   assertNoForbiddenSeparatedGradingKeys(raw, 0)
-  exact(raw, [
+  exactWithOptional(raw, [
     'version',
     'proseCoverageVersion',
     'richContentVersion',
-    'generatorVersion',
     'purpose',
     'primaryObjectiveId',
     'surface',
     'claims',
-  ], 'Held-out application candidate')
+  ], ['generatorVersion'], 'Held-out application candidate')
 
   if (raw.version !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
     throw new LearnInputValidationError('Held-out application candidate has an unsupported version')
@@ -1047,7 +1069,10 @@ export function normalizeAndValidateHeldOutApplicationOutput(
   if (raw.richContentVersion !== LEARN_RICH_CONTENT_VERSION) {
     throw new LearnInputValidationError('Held-out application candidate has an unsupported rich content version')
   }
-  const generatorVersion = string(raw.generatorVersion, 'Held-out application generatorVersion', 200)
+  if (raw.generatorVersion !== undefined && raw.generatorVersion !== LEARN_V2_GENERATOR_VERSION_V2) {
+    throw new LearnInputValidationError('protected_payload_blocked: Provider must not supply untrusted generatorVersion')
+  }
+  const generatorVersion = LEARN_V2_GENERATOR_VERSION_V2
   if (raw.purpose !== context.expectedPurpose) {
     throw new LearnInputValidationError('Held-out application candidate purpose does not match session purpose')
   }
@@ -1123,7 +1148,7 @@ export function normalizeAndValidateHeldOutApplicationOutput(
   if (rawSurface.role !== 'independent_application_prompt') {
     throw new LearnInputValidationError('protected_payload_blocked: Held-out application call must emit only independent_application_prompt')
   }
-  exact(rawSurface, [
+  exactWithOptional(rawSurface, [
     'surfaceId',
     'role',
     'path',
@@ -1137,12 +1162,11 @@ export function normalizeAndValidateHeldOutApplicationOutput(
     't1Attribution',
     'body',
     'canonicalText',
-    'canonicalTextDigest',
     'ranges',
     'claimOrders',
     'comparisonGuide',
     'fadedPractice',
-  ], 'Held-out application surface')
+  ], ['canonicalTextDigest'], 'Held-out application surface')
 
   const descriptor = LEARN_V2_SURFACE_REGISTRY.independent_application_prompt
   if (rawSurface.path !== descriptor.path) {
@@ -1196,7 +1220,7 @@ export function normalizeAndValidateHeldOutApplicationOutput(
     throw new LearnInputValidationError('Held-out application surface canonicalText must exactly equal deterministic surface canonical text')
   }
   const expectedDigest = sha256LearnDigest(expectedCanonical)
-  if (typeof rawSurface.canonicalTextDigest === 'string' && rawSurface.canonicalTextDigest !== expectedDigest) {
+  if (rawSurface.canonicalTextDigest !== undefined && rawSurface.canonicalTextDigest !== expectedDigest) {
     throw new LearnInputValidationError('Held-out application surface canonicalTextDigest does not match canonicalText')
   }
   const ranges = validateLearnV2Utf16RangePartition(expectedCanonical, rawSurface.ranges, {

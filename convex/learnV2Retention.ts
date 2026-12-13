@@ -321,6 +321,7 @@ export const purgeContentCopies = internalMutation({
     await ctx.db.patch(content._id, {
       assessmentRubricSnapshot: undefined,
       verificationReceipt: undefined,
+      remediationManifestJson: undefined,
       surfaceManifestDigest: undefined,
       verifierRequestDigest: undefined,
     })

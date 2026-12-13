@@ -390,7 +390,7 @@ export async function readLearnV2ContentEvidence(
       if (supportManifestDigest !== undefined) manifestPairs.push({ support, excerpt })
       if (sourceIds.size > 64) return null
     }
-    if (verifyFullManifest && briefSnapshot && briefSnapshot.purpose !== 'remediation') {
+    if (verifyFullManifest && briefSnapshot) {
       if (
         claim.provenanceTier !== 'T0_accepted_evidence'
         || !claim.evidenceGroup
@@ -413,7 +413,6 @@ export async function readLearnV2ContentEvidence(
     verifyFullManifest
     && content.candidateDigest !== undefined
     && briefSnapshot
-    && briefSnapshot.purpose !== 'remediation'
   ) {
     if (!content.generatorVersion?.trim() || !content.objectiveId) return null
     let retrievalState:
@@ -438,6 +437,23 @@ export async function readLearnV2ContentEvidence(
     else {
       retrievalState = { status: 'retrieval_target_unknown' }
     }
+    let remediationManifest: Record<string, unknown> | null = null
+    if (briefSnapshot.purpose === 'remediation') {
+      const parsedRemediation = parseJsonObjectSafe(content.remediationManifestJson)
+      if (!parsedRemediation) return null
+      if (
+        !briefSnapshot.basisAttemptId
+        || parsedRemediation.basisAttemptId !== String(briefSnapshot.basisAttemptId)
+        || (briefSnapshot.remediationRepairStrategy !== undefined
+          && parsedRemediation.repairStrategy !== briefSnapshot.remediationRepairStrategy)
+      ) {
+        return null
+      }
+      remediationManifest = parsedRemediation
+    }
+    else if (content.remediationManifestJson !== undefined) {
+      return null
+    }
     const parsedRubric = parseJsonObjectSafe(content.assessmentRubricSnapshot)
     if (!parsedRubric) return null
     const candidateAssessmentRubric = parsedRubric.version === LEARN_V2_ASSESSMENT_V2_VERSION
@@ -457,7 +473,7 @@ export async function readLearnV2ContentEvidence(
       assessmentRubric: candidateAssessmentRubric,
       surfaces: reconstructedSurfaces,
       claims: reconstructedClaims,
-      remediationManifest: null,
+      remediationManifest,
       surfaceManifestDigest: content.surfaceManifestDigest,
     }
     if (sha256LearnDigest(reconstructedCandidate) !== content.candidateDigest) {

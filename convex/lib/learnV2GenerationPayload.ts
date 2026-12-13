@@ -103,7 +103,6 @@ export const LEARN_V2_TEACHING_ONLY_GENERATOR_JSON_SCHEMA: Record<string, unknow
     'version',
     'proseCoverageVersion',
     'richContentVersion',
-    'generatorVersion',
     'purpose',
     'workload',
     'primaryObjectiveId',
@@ -119,7 +118,6 @@ export const LEARN_V2_TEACHING_ONLY_GENERATOR_JSON_SCHEMA: Record<string, unknow
     version: { type: 'string', const: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION },
     proseCoverageVersion: { type: 'string', const: LEARN_V2_PROSE_COVERAGE_VERSION },
     richContentVersion: { type: 'string', const: LEARN_RICH_CONTENT_VERSION },
-    generatorVersion: { type: 'string', minLength: 1, maxLength: 200 },
     purpose: { type: 'string', enum: [...LEARN_V2_TEACHING_PURPOSES] },
     workload: { type: 'string', enum: ['standard', 'calibration_compact'] },
     primaryObjectiveId: { type: 'string', minLength: 1, maxLength: 200 },
@@ -137,7 +135,7 @@ export const LEARN_V2_TEACHING_ONLY_GENERATOR_JSON_SCHEMA: Record<string, unknow
         required: [
           'surfaceId', 'role', 'path', 'targetObjectiveId', 'evidenceGroup', 'caseRole',
           'caseAlias', 'releaseBoundary', 'provenanceTier', 'provenanceLabel', 't1Attribution',
-          'body', 'canonicalText', 'canonicalTextDigest', 'ranges', 'claimOrders',
+          'body', 'canonicalText', 'ranges', 'claimOrders',
           'comparisonGuide', 'fadedPractice',
         ],
         properties: {
@@ -154,7 +152,6 @@ export const LEARN_V2_TEACHING_ONLY_GENERATOR_JSON_SCHEMA: Record<string, unknow
           t1Attribution: { type: 'null' },
           body: { type: 'object' },
           canonicalText: { type: 'string', minLength: 1, maxLength: LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits },
-          canonicalTextDigest: { type: 'string', minLength: 71, maxLength: 71 },
           ranges: { type: 'array', minItems: 1, maxItems: LEARN_V2_CONTENT_V2_LIMITS.maxRangesPerSurface },
           claimOrders: { type: 'array', minItems: 0, maxItems: LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSurface },
           comparisonGuide: { anyOf: [{ type: 'null' }, { type: 'object' }] },
@@ -195,7 +192,6 @@ export const LEARN_V2_HELD_OUT_APPLICATION_JSON_SCHEMA: Record<string, unknown> 
     'version',
     'proseCoverageVersion',
     'richContentVersion',
-    'generatorVersion',
     'purpose',
     'primaryObjectiveId',
     'surface',
@@ -205,7 +201,6 @@ export const LEARN_V2_HELD_OUT_APPLICATION_JSON_SCHEMA: Record<string, unknown> 
     version: { type: 'string', const: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION },
     proseCoverageVersion: { type: 'string', const: LEARN_V2_PROSE_COVERAGE_VERSION },
     richContentVersion: { type: 'string', const: LEARN_RICH_CONTENT_VERSION },
-    generatorVersion: { type: 'string', minLength: 1, maxLength: 200 },
     purpose: { type: 'string', enum: [...LEARN_V2_TEACHING_PURPOSES] },
     primaryObjectiveId: { type: 'string', minLength: 1, maxLength: 200 },
     surface: {
@@ -214,7 +209,7 @@ export const LEARN_V2_HELD_OUT_APPLICATION_JSON_SCHEMA: Record<string, unknown> 
       required: [
         'surfaceId', 'role', 'path', 'targetObjectiveId', 'evidenceGroup', 'caseRole',
         'caseAlias', 'releaseBoundary', 'provenanceTier', 'provenanceLabel', 't1Attribution',
-        'body', 'canonicalText', 'canonicalTextDigest', 'ranges', 'claimOrders',
+        'body', 'canonicalText', 'ranges', 'claimOrders',
         'comparisonGuide', 'fadedPractice',
       ],
       properties: {
@@ -231,7 +226,6 @@ export const LEARN_V2_HELD_OUT_APPLICATION_JSON_SCHEMA: Record<string, unknown> 
         t1Attribution: { type: 'null' },
         body: { type: 'object' },
         canonicalText: { type: 'string', minLength: 1, maxLength: LEARN_V2_CONTENT_V2_LIMITS.maxSurfaceCodeUnits },
-        canonicalTextDigest: { type: 'string', minLength: 71, maxLength: 71 },
         ranges: { type: 'array', minItems: 1, maxItems: LEARN_V2_CONTENT_V2_LIMITS.maxRangesPerSurface },
         claimOrders: { type: 'array', minItems: 1, maxItems: LEARN_V2_CONTENT_V2_LIMITS.maxClaimsPerSurface },
         comparisonGuide: { type: 'null' },

@@ -102,6 +102,7 @@ import { requireActiveBlueprint } from "./lib/learnV2BlueprintAuthority";
 import {
   LEARN_V2_CONTENT_V2_LIMITS,
   LEARN_V2_ENTAILMENT_VERIFIER_VERSION,
+  LEARN_V2_GENERATOR_VERSION_V2,
   LEARN_V2_MASTERY_LOOP_BLOCKS,
   LEARN_V2_OBSOLETE_GENERATED_KINDS,
   LEARN_V2_PROSE_COVERAGE_VERSION,
@@ -126,6 +127,7 @@ import {
   type LearnV2HeldOutApplicationCandidate,
   type LearnV2TeachingCandidateV2,
 } from "../shared/learn-v2-session-content";
+import { hasAccountDeletionTombstone } from "./lib/accountDeletionTombstone";
 import { localDateAt } from "../shared/learn-v2-mastery";
 import {
   LEARN_V2_ASSESSMENT_V2_VERSION,
@@ -156,6 +158,7 @@ import {
   assembleLearnerBriefForOwner,
   assertLearnerBriefCurrent,
   computeLearnerBriefContentDigest,
+  computeLearnerBriefExcerptDigest,
   computeScopedHistoryWatermarkForOwner,
   freezeAssembledLearnerBriefForOwner,
   isPhaseDTeachingEnabled,
@@ -234,8 +237,9 @@ const TYPE = "session_content_generation";
 const LEASE_MS = 5 * 60_000;
 const PROVIDER_TIMEOUT_MS = 90_000;
 const MAX_ATTEMPTS = 2;
-const LEARN_V2_GENERATOR_VERSION_V2 = "learn-v2.session-content-generator.v2" as const;
 const OBSOLETE_V2_BLOCK_KIND_SET = new Set<string>(LEARN_V2_OBSOLETE_GENERATED_KINDS);
+const SAFE_LEGACY_GENERATOR_VERSION_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/;
+const SAFE_LEGACY_PROVIDER_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$/;
 const LEGACY_V1_BLOCK_TO_SURFACE_ROLE: Readonly<Record<string, LearnTeachingSurfaceRole>> = {
   retrieval: "retrieval_prompt",
   cold_attempt: "prediction_prompt",
@@ -1706,8 +1710,25 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
     throw new LearnInputValidationError("protected_payload_blocked: Held-out v2 rubric must stay separated from teaching candidate");
   }
   if (input.rejectNonServerIssuedIds && input.rawJson && typeof input.rawJson === "object" && !Array.isArray(input.rawJson)) {
-    const rawSurfaces = (input.rawJson as Record<string, unknown>).surfaces;
+    const rawObj = input.rawJson as Record<string, unknown>;
+    if (rawObj.generatorVersion !== LEARN_V2_GENERATOR_VERSION_V2) {
+      throw new LearnInputValidationError("protected_payload_blocked: Session content generatorVersion must be server-issued");
+    }
+    const rawSurfaces = rawObj.surfaces;
     if (Array.isArray(rawSurfaces)) {
+      let practicePromptDigest: string | null = null;
+      for (const rawSurface of rawSurfaces) {
+        if (!rawSurface || typeof rawSurface !== "object" || Array.isArray(rawSurface)) continue;
+        const surf = rawSurface as Record<string, unknown>;
+        if (surf.role === "practice_prompt" && typeof surf.canonicalText === "string") {
+          const expectedPracticeDigest = sha256LearnDigest(surf.canonicalText.replace(/\r\n?/g, "\n"));
+          if (typeof surf.canonicalTextDigest !== "string" || surf.canonicalTextDigest !== expectedPracticeDigest) {
+            throw new LearnInputValidationError("Surface 'practice_prompt' canonicalTextDigest does not match canonicalText");
+          }
+          practicePromptDigest = expectedPracticeDigest;
+          break;
+        }
+      }
       for (const rawSurface of rawSurfaces) {
         if (!rawSurface || typeof rawSurface !== "object" || Array.isArray(rawSurface)) continue;
         const surf = rawSurface as Record<string, unknown>;
@@ -1723,17 +1744,24 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
         ) {
           throw new LearnInputValidationError(`protected_payload_blocked: Surface '${role}' surfaceId must be server-issued`);
         }
+        if (typeof surf.canonicalText !== "string" || typeof surf.canonicalTextDigest !== "string") {
+          throw new LearnInputValidationError(`Surface '${role}' canonicalTextDigest does not match canonicalText`);
+        }
+        const expectedCanonicalDigest = sha256LearnDigest(surf.canonicalText.replace(/\r\n?/g, "\n"));
+        if (surf.canonicalTextDigest !== expectedCanonicalDigest) {
+          throw new LearnInputValidationError(`Surface '${role}' canonicalTextDigest does not match canonicalText`);
+        }
         if (descriptor.caseRole !== "none") {
-          const expectedPrefix = role === "worked_example_body"
-            ? "srv_case_w_"
-            : role === "practice_prompt" || role === "practice_guide"
-              ? "srv_case_p_"
-              : "srv_case_a_";
+          const expectedCaseAlias = issueServerLearnV2CaseAlias(
+            role,
+            expectedCanonicalDigest,
+            practicePromptDigest,
+          );
           if (
             typeof surf.caseAlias !== "string"
             || !LEARN_V2_SAFE_CASE_ALIAS_RE.test(surf.caseAlias)
-            || !surf.caseAlias.startsWith(expectedPrefix)
-            || !/^srv_case_[wpa]_[0-9a-f]{12}$/.test(surf.caseAlias)
+            || expectedCaseAlias === null
+            || surf.caseAlias !== expectedCaseAlias
           ) {
             throw new LearnInputValidationError(`protected_payload_blocked: Surface '${role}' caseAlias must be server-issued`);
           }
@@ -1752,6 +1780,8 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
       objectiveAliases: objectiveAliasMap,
       failedCaseAlias: input.failedCaseAlias,
       forbidApplicationSurface: input.forbidApplicationSurface === true,
+      serverGeneratorVersion: LEARN_V2_GENERATOR_VERSION_V2,
+      preserveServerIssuedIds: input.rejectNonServerIssuedIds === true,
     },
     assessmentRubricSeparated ? null : input.assessmentRubric,
   );
@@ -1824,9 +1854,9 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
       const canonicalText = typeof surface.canonicalText === "string"
         ? surface.canonicalText
         : canonicalLearnV2SurfaceText(richRes.value, rawGuide);
-      const canonicalTextDigest = typeof surface.canonicalTextDigest === "string"
-        ? surface.canonicalTextDigest
-        : sha256LearnDigest(canonicalText);
+      const canonicalTextDigest = !input.rejectNonServerIssuedIds && surface.canonicalTextDigest === undefined
+        ? sha256LearnDigest(canonicalText)
+        : surface.canonicalTextDigest;
       return {
         ...surface,
         body: richRes.value,
@@ -1834,35 +1864,39 @@ function canonicalizeAndValidatePhaseDCandidate(input: {
         canonicalTextDigest,
       };
     });
-    const practicePromptEntry = canonicalizedSurfaces.find(
-      s => s && typeof s === "object" && !Array.isArray(s) && (s as Record<string, unknown>).role === "practice_prompt",
-    ) as Record<string, unknown> | undefined;
-    const practicePromptDigest = typeof practicePromptEntry?.canonicalTextDigest === "string"
-      ? practicePromptEntry.canonicalTextDigest
-      : null;
-    normalized.surfaces = canonicalizedSurfaces.map((rawSurface) => {
-      if (!rawSurface || typeof rawSurface !== "object" || Array.isArray(rawSurface)) return rawSurface;
-      const surface = rawSurface as Record<string, unknown>;
-      if (typeof surface.role !== "string" || !Object.prototype.hasOwnProperty.call(LEARN_V2_SURFACE_REGISTRY, surface.role)) {
-        return surface;
-      }
-      const role = surface.role as LearnTeachingSurfaceRole;
-      const descriptor = LEARN_V2_SURFACE_REGISTRY[role];
-      const serverSurfaceId = surface.surfaceId === undefined || (typeof surface.surfaceId === "string" && surface.surfaceId.trim().length > 0)
-        ? issueServerLearnV2SurfaceId(role)
-        : surface.surfaceId;
-      const serverCaseAlias = descriptor.caseRole === "none"
-        ? null
-        : typeof surface.canonicalTextDigest === "string"
-          && (surface.caseAlias === undefined || (typeof surface.caseAlias === "string" && surface.caseAlias.trim().length > 0))
-          ? issueServerLearnV2CaseAlias(role, surface.canonicalTextDigest, practicePromptDigest)
-          : surface.caseAlias;
-      return {
-        ...surface,
-        surfaceId: serverSurfaceId,
-        caseAlias: serverCaseAlias,
-      };
-    });
+    if (input.rejectNonServerIssuedIds) {
+      normalized.surfaces = canonicalizedSurfaces;
+    } else {
+      const practicePromptEntry = canonicalizedSurfaces.find(
+        s => s && typeof s === "object" && !Array.isArray(s) && (s as Record<string, unknown>).role === "practice_prompt",
+      ) as Record<string, unknown> | undefined;
+      const practicePromptDigest = typeof practicePromptEntry?.canonicalTextDigest === "string"
+        ? practicePromptEntry.canonicalTextDigest
+        : null;
+      normalized.surfaces = canonicalizedSurfaces.map((rawSurface) => {
+        if (!rawSurface || typeof rawSurface !== "object" || Array.isArray(rawSurface)) return rawSurface;
+        const surface = rawSurface as Record<string, unknown>;
+        if (typeof surface.role !== "string" || !Object.prototype.hasOwnProperty.call(LEARN_V2_SURFACE_REGISTRY, surface.role)) {
+          return surface;
+        }
+        const role = surface.role as LearnTeachingSurfaceRole;
+        const descriptor = LEARN_V2_SURFACE_REGISTRY[role];
+        const serverSurfaceId = surface.surfaceId === undefined || (typeof surface.surfaceId === "string" && surface.surfaceId.trim().length > 0)
+          ? issueServerLearnV2SurfaceId(role)
+          : surface.surfaceId;
+        const serverCaseAlias = descriptor.caseRole === "none"
+          ? null
+          : typeof surface.canonicalTextDigest === "string"
+            && (surface.caseAlias === undefined || (typeof surface.caseAlias === "string" && surface.caseAlias.trim().length > 0))
+            ? issueServerLearnV2CaseAlias(role, surface.canonicalTextDigest, practicePromptDigest)
+            : surface.caseAlias;
+        return {
+          ...surface,
+          surfaceId: serverSurfaceId,
+          caseAlias: serverCaseAlias,
+        };
+      });
+    }
   }
 
   // If provider omitted surfaceManifestDigest, compute it deterministically from canonicalized surfaces.
@@ -2522,25 +2556,56 @@ export async function projectPhaseDV2SessionContentForOwner(
     .filter(block => block.surfaceRole !== undefined && releasedSurfaceByRole.has(block.surfaceRole))
     .map((block) => {
       const projected = releasedSurfaceByRole.get(block.surfaceRole!)!;
-      // Never leak comparisonGuide or finalStepSummary through raw block JSON on ungranted surfaces.
+      // Explicit field-by-field allowlist: never spread raw DB rows or leak comparisonGuide/finalStepSummary.
       const safeFadedJson = projected.fadedPracticePrompt
         ? JSON.stringify(projected.fadedPracticePrompt)
         : projected.fadedPracticeGuide
           ? JSON.stringify(projected.fadedPracticeGuide)
           : undefined;
       return {
-        ...block,
+        _id: block._id,
+        _creationTime: block._creationTime,
+        userId: block.userId,
+        sessionContentId: block.sessionContentId,
+        order: block.order,
+        kind: block.kind,
         content: projected.plainText,
-        richBodyJson: JSON.stringify(projected.body),
         claimOrdersJson: JSON.stringify(projected.claimOrders),
-        ...(safeFadedJson !== undefined ? { fadedPracticeJson: safeFadedJson } : { fadedPracticeJson: undefined }),
-        ...(projected.comparisonGuide === null ? { bindingManifestJson: undefined } : {}),
+        ...(block.surfaceId !== undefined ? { surfaceId: block.surfaceId } : {}),
+        ...(block.surfaceRole !== undefined ? { surfaceRole: block.surfaceRole } : {}),
+        ...(block.surfacePath !== undefined ? { surfacePath: block.surfacePath } : {}),
+        ...(block.targetObjectiveId !== undefined ? { targetObjectiveId: block.targetObjectiveId } : {}),
+        ...(block.caseRole !== undefined ? { caseRole: block.caseRole } : {}),
+        ...(block.caseAlias !== undefined ? { caseAlias: block.caseAlias } : {}),
+        ...(block.releaseBoundary !== undefined ? { releaseBoundary: block.releaseBoundary } : {}),
+        ...(block.provenanceTier !== undefined ? { provenanceTier: block.provenanceTier } : {}),
+        richBodyJson: JSON.stringify(projected.body),
+        ...(block.canonicalTextDigest !== undefined ? { canonicalTextDigest: block.canonicalTextDigest } : {}),
+        ...(projected.comparisonGuide !== null && block.bindingManifestJson !== undefined ? { bindingManifestJson: block.bindingManifestJson } : {}),
+        ...(safeFadedJson !== undefined ? { fadedPracticeJson: safeFadedJson } : {}),
+        ...(block.feedbackMode !== undefined ? { feedbackMode: block.feedbackMode } : {}),
+        ...(block.evaluationStatus !== undefined ? { evaluationStatus: block.evaluationStatus } : {}),
       };
     });
 
-  // Only expose claims and supports referenced by actually released surfaces!
-  const visibleClaims = rawClaims.filter(claim => releasedClaimOrderSet.has(claim.order));
-  const supports: Array<Omit<Doc<"learnClaimSupports">, "sourceExcerptId">> = [];
+  // Only expose allowlisted claim and support fields referenced by actually released surfaces!
+  const visibleClaims = rawClaims
+    .filter(claim => releasedClaimOrderSet.has(claim.order))
+    .map(claim => ({
+      _id: claim._id,
+      _creationTime: claim._creationTime,
+      userId: claim.userId,
+      sessionContentId: claim.sessionContentId,
+      order: claim.order,
+      claim: claim.claim,
+      ...(claim.verifierVersion !== undefined ? { verifierVersion: claim.verifierVersion } : {}),
+      ...(claim.confidence !== undefined ? { confidence: claim.confidence } : {}),
+      ...(claim.provenanceTier !== undefined ? { provenanceTier: claim.provenanceTier } : {}),
+      ...(claim.evidenceGroup !== undefined ? { evidenceGroup: claim.evidenceGroup } : {}),
+      ...(claim.targetObjectiveId !== undefined ? { targetObjectiveId: claim.targetObjectiveId } : {}),
+      ...(claim.t1AttributionDigest !== undefined ? { t1AttributionDigest: claim.t1AttributionDigest } : {}),
+    }));
+  const supports: Array<Omit<Doc<"learnClaimSupports">, "sourceExcerptId" | "pilotScoped">> = [];
   const rawSupportsByClaimId = new Map<string, Doc<"learnClaimSupports">[]>();
   for (const claim of visibleClaims) {
     if (claim.provenanceTier === "T0_accepted_evidence" || claim.provenanceTier === undefined) {
@@ -2553,7 +2618,18 @@ export async function projectPhaseDV2SessionContentForOwner(
       if (onProjectionInternals) {
         rawSupportsByClaimId.set(String(claim._id), rows);
       }
-      supports.push(...rows.map(({ sourceExcerptId: _private, ...row }) => row));
+      supports.push(...rows.map(row => ({
+        _id: row._id,
+        _creationTime: row._creationTime,
+        userId: row.userId,
+        sessionContentClaimId: row.sessionContentClaimId,
+        ...(row.sourceSnapshotId !== undefined ? { sourceSnapshotId: row.sourceSnapshotId } : {}),
+        entailment: row.entailment,
+        verifierVersion: row.verifierVersion,
+        confidence: row.confidence,
+        conflictStatus: row.conflictStatus,
+        ...(row.evidenceStatus !== undefined ? { evidenceStatus: row.evidenceStatus } : {}),
+      })));
     }
   }
   if (onProjectionInternals) {
@@ -3198,6 +3274,7 @@ async function blockGuarded(
   job: Doc<"learnJobs">,
   reason: string,
   guard?: InternalTeachingContinuationGuard,
+  reconciliationState?: "not_required" | "required",
 ) {
   const now = Date.now();
   if (job.briefSnapshotId !== undefined || isPhaseDTrackedJob(job)) {
@@ -3216,6 +3293,7 @@ async function blockGuarded(
   await ctx.db.patch(job._id, {
     status: "blocked",
     terminalReason: reason,
+    ...(reconciliationState !== undefined ? { reconciliationState } : {}),
     revision: job.revision + 1,
     ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
     ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
@@ -3231,6 +3309,7 @@ async function settleRevokedSessionContentJob(
   ctx: MutationCtx,
   job: Doc<"learnJobs">,
   guard?: InternalTeachingContinuationGuard,
+  reconciliationState?: "not_required" | "required",
 ) {
   const now = Date.now();
   await invalidateStaleBriefOnTerminalFailure(ctx, job.userId, job.briefSnapshotId, "access_revoked", now);
@@ -3247,6 +3326,7 @@ async function settleRevokedSessionContentJob(
   await ctx.db.patch(job._id, {
     status: "blocked",
     terminalReason: "access_revoked",
+    ...(reconciliationState !== undefined ? { reconciliationState } : {}),
     revision: job.revision + 1,
     ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
     ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
@@ -3260,6 +3340,110 @@ async function settleRevokedSessionContentJob(
   } else {
     await dispatchFollowUpSessionContentJob(ctx, job);
   }
+}
+
+function expectedFrozenR2ModelForJob(
+  job: Pick<Doc<"learnJobs">, "dispatchRouteSnapshot" | "providerModel">,
+  fallbackModel?: string | null,
+): string {
+  return job.dispatchRouteSnapshot?.r2?.model.trim()
+    || job.providerModel?.trim()
+    || fallbackModel?.trim()
+    || "";
+}
+
+function isPostDispatchSessionContentCheckpoint(checkpoint: string | undefined): boolean {
+  return checkpoint === "provider_dispatch_started"
+    || checkpoint === "provider_response_received"
+    || checkpoint === "held_out_dispatch_started"
+    || checkpoint === "held_out_response_received"
+    || checkpoint === "verifier_dispatch_started";
+}
+
+function resolveReconciliationRequestDigestForJob(
+  job: Pick<Doc<"learnJobs">, "checkpoint" | "verifierRequestDigest" | "heldOutApplicationRequestDigest" | "providerRequestDigest">,
+): string | undefined {
+  if (job.checkpoint === "verifier_dispatch_started" && job.verifierRequestDigest) {
+    return job.verifierRequestDigest;
+  }
+  if (
+    (job.checkpoint === "held_out_dispatch_started" || job.checkpoint === "held_out_response_received")
+    && job.heldOutApplicationRequestDigest
+  ) {
+    return job.heldOutApplicationRequestDigest;
+  }
+  return job.verifierRequestDigest ?? job.heldOutApplicationRequestDigest ?? job.providerRequestDigest;
+}
+
+function evaluatePhaseDJobRetryPolicy(
+  priorJob: Doc<"learnJobs">,
+  attemptsUsed: number,
+) {
+  const isAmbiguousFailure =
+    priorJob.reconciliationState === "required"
+    || Boolean(priorJob.reconciliationRequestDigest)
+    || priorJob.terminalReason === "reconciliation_required"
+    || priorJob.terminalReason === "provider_outcome_unknown"
+    || priorJob.terminalReason === "verifier_outcome_unknown";
+
+  const isDefiniteCall1PreDispatchFailure =
+    priorJob.status === "failed"
+    && priorJob.reconciliationState === "not_required"
+    && !isAmbiguousFailure
+    && !priorJob.verifierRequestDigest
+    && !priorJob.heldOutApplicationRequestDigest
+    && !priorJob.providerResponseId
+    && (priorJob.terminalReason === "provider_unavailable" || !priorJob.providerRequestDigest);
+
+  const isDefiniteCall2PreDispatchFailure =
+    priorJob.status === "failed"
+    && priorJob.reconciliationState === "not_required"
+    && !isAmbiguousFailure
+    && !priorJob.verifierRequestDigest
+    && Boolean(priorJob.heldOutApplicationRequestDigest)
+    && !priorJob.heldOutApplicationResponseId
+    && priorJob.terminalReason === "provider_unavailable";
+
+  const isDefiniteMalformedGeneratorOutput =
+    priorJob.status === "failed"
+    && priorJob.reconciliationState === "not_required"
+    && !isAmbiguousFailure
+    && !priorJob.verifierRequestDigest
+    && (Boolean(priorJob.heldOutApplicationResponseId)
+      || (Boolean(priorJob.providerResponseId) && !priorJob.heldOutApplicationRequestDigest));
+
+  const isRetryableDefiniteFailure =
+    isDefiniteCall1PreDispatchFailure
+    || isDefiniteCall2PreDispatchFailure
+    || isDefiniteMalformedGeneratorOutput;
+
+  const stage = isRetryableDefiniteFailure
+    ? "pre_dispatch" as const
+    : priorJob.verifierRequestDigest
+      ? "verifier_dispatched" as const
+      : (priorJob.heldOutApplicationRequestDigest || priorJob.providerRequestDigest)
+        ? "generator_dispatched" as const
+        : "pre_dispatch" as const;
+
+  const outcome = priorJob.reconciliationState === "reconciled_candidate"
+    ? "reconciled_candidate" as const
+    : priorJob.reconciliationState === "reconciled_no_candidate"
+      ? "reconciled_no_candidate" as const
+      : isAmbiguousFailure
+          || (priorJob.status === "blocked" && stage !== "pre_dispatch")
+        ? "unknown_outcome" as const
+        : "definitive_failure" as const;
+
+  return evaluateGenerationReconciliationPolicy({
+    stage,
+    outcome,
+    attemptsUsed,
+    reconciliationRecordDigest: priorJob.reconciliationRecordDigest ?? null,
+    requestedNewIdempotencyKey: true,
+    requestedShortcutReason: stage !== "pre_dispatch" && priorJob.status === "blocked" && !priorJob.reconciliationRecordDigest
+      ? "provider_outcome_reviewed_no_candidate"
+      : null,
+  });
 }
 
 async function settleExhaustedPlannedSessionIfTracked(
@@ -3488,10 +3672,12 @@ export async function leaseSessionContentGenerationInTx(
           auditReasonCode: "reconciliation_required",
         });
       }
+      const reconciliationDigest = resolveReconciliationRequestDigestForJob(job);
       await ctx.db.patch(job._id, {
         status: "blocked",
         terminalReason: "reconciliation_required",
         reconciliationState: "required",
+        ...(reconciliationDigest !== undefined ? { reconciliationRequestDigest: reconciliationDigest } : {}),
         revision: job.revision + 1,
         ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
         ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
@@ -3573,10 +3759,12 @@ export const leaseSessionContentGeneration = internalMutation({
             auditReasonCode: "reconciliation_required",
           });
         }
+        const reconciliationDigest = resolveReconciliationRequestDigestForJob(job);
         await ctx.db.patch(job._id, {
           status: "blocked",
           terminalReason: "reconciliation_required",
           reconciliationState: "required",
+          ...(reconciliationDigest !== undefined ? { reconciliationRequestDigest: reconciliationDigest } : {}),
           revision: job.revision + 1,
           ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
           ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
@@ -4289,13 +4477,202 @@ export async function markSessionContentDispatchStartedInTx(
   return { status: "ok" as const };
 }
 
+export async function markSessionContentHeldOutDispatchStartedInTx(
+  ctx: MutationCtx,
+  args: {
+    tokenIdentifier: string;
+    jobId: Id<"learnJobs">;
+    leaseToken: string;
+    expectedRevision: number;
+    providerRequestDigest: string;
+    heldOutApplicationRequestDigest: string;
+    dispatchRouteSnapshotR2?: LearnDispatchSlotRouteSnapshot;
+    transientFolderEvidenceJson?: string;
+  },
+  guard?: InternalTeachingContinuationGuard,
+): Promise<
+  | { status: "ok" }
+  | { status: "stale"; reason: "stale_brief_input" }
+  | { status: "blocked"; reason: string }
+> {
+  const job = await ctx.db.get(args.jobId);
+  if (!job || job.userId !== args.tokenIdentifier || job.type !== TYPE)
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  if ((await resolveSessionContentJobTeaching(ctx, job, undefined, guard)).kind === "unavailable")
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  const now = Date.now();
+  if (
+    job.status !== "running"
+    || job.leaseToken !== args.leaseToken
+    || job.revision !== args.expectedRevision
+    || (job.leaseExpiresAt ?? 0) <= now
+  ) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
+  if (
+    !job.briefSnapshotId
+    || !job.providerRequestDigest
+    || !job.providerResponseId
+    || !job.providerResponseModel
+    || job.heldOutApplicationRequestDigest !== undefined
+    || !args.heldOutApplicationRequestDigest.trim()
+  ) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
+  const fence = verifyProviderCallbackFence({
+    expectedJobRevision: job.revision,
+    observedJobRevision: args.expectedRevision,
+    expectedLeaseToken: job.leaseToken ?? "",
+    observedLeaseToken: args.leaseToken,
+    expectedRequestDigest: job.providerRequestDigest,
+    observedRequestDigest: args.providerRequestDigest,
+    leaseExpiresAt: job.leaseExpiresAt ?? 0,
+    now,
+  });
+  if (fence.fenced) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
+
+  // 1. Re-verify immediate account deletion tombstone & live cohort entitlement.
+  if (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier)) {
+    await settleRevokedSessionContentJob(ctx, job, guard, "not_required");
+    return { status: "blocked" as const, reason: "access_revoked" };
+  }
+  if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
+    await settleRevokedSessionContentJob(ctx, job, guard, "not_required");
+    return { status: "blocked" as const, reason: "access_revoked" };
+  }
+
+  // 2. Re-verify capability flags, frozen R2 route, and Call 1 observed model identity.
+  const routingEnabled = isLearnOpenWeightRoutingEnabled();
+  const savedR2Snapshot = job.dispatchRouteSnapshot?.r2;
+  if (args.dispatchRouteSnapshotR2 !== undefined) {
+    if (
+      args.dispatchRouteSnapshotR2.slot !== "R2_session_content"
+      || !args.dispatchRouteSnapshotR2.model.trim()
+    ) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+  }
+  if (
+    !routingEnabled
+    && (args.dispatchRouteSnapshotR2?.mode === "open_weight_default"
+      || savedR2Snapshot?.mode === "open_weight_default"
+      || Boolean(job.modelRoutingVersion))
+  ) {
+    await blockGuarded(ctx, job, "provider_unavailable", guard, "not_required");
+    return { status: "blocked" as const, reason: "provider_unavailable" };
+  }
+  if (
+    savedR2Snapshot !== undefined
+    && args.dispatchRouteSnapshotR2 !== undefined
+    && !sameDispatchRouteSnapshot(savedR2Snapshot, args.dispatchRouteSnapshotR2)
+  ) {
+    await blockGuarded(ctx, job, "stale_brief_input", guard, "not_required");
+    return { status: "stale" as const, reason: "stale_brief_input" };
+  }
+  if (routingEnabled && savedR2Snapshot?.mode === "open_weight_default") {
+    const liveR2Snapshot = snapshotLearnModelRouteForDispatch(
+      resolveLearnModelRoute("R2_session_content", { legacyModel: "" }),
+    );
+    if (!sameDispatchRouteSnapshot(savedR2Snapshot, liveR2Snapshot)) {
+      await blockGuarded(ctx, job, "stale_brief_input", guard, "not_required");
+      return { status: "stale" as const, reason: "stale_brief_input" };
+    }
+  }
+  const expectedR2Model = expectedFrozenR2ModelForJob(job, args.dispatchRouteSnapshotR2?.model);
+  if (!expectedR2Model || !isObservedLearnModelCompatibleWithRequested(expectedR2Model, job.providerResponseModel)) {
+    await blockGuarded(ctx, job, "protected_payload_blocked", guard, "not_required");
+    return { status: "blocked" as const, reason: "protected_payload_blocked" };
+  }
+
+  // 3. Re-verify live graph authority (void, live folder, blueprint, plan, session).
+  let input: Awaited<ReturnType<typeof inputsGuarded>>;
+  try {
+    input = await inputsGuarded(ctx, args.tokenIdentifier, job, guard);
+  } catch (error) {
+    if (error instanceof LearnSessionContentInputError && error.message === "teaching_execution_unavailable") {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnSessionContentInputError || error instanceof LearnBlueprintAuthorityError)) {
+      throw error;
+    }
+    await blockGuarded(ctx, job, "stale_brief_input", guard, "not_required");
+    return { status: "stale" as const, reason: "stale_brief_input" };
+  }
+  if (input.assessment) {
+    await blockGuarded(ctx, job, "stale_brief_input", guard, "not_required");
+    return { status: "stale" as const, reason: "stale_brief_input" };
+  }
+
+  // 4. Re-verify live frozen Brief freshness, source snapshot authority/rights, and exact excerpt digests.
+  const transientFolderExcerpts = parseTransientFolderEvidenceJson(args.transientFolderEvidenceJson);
+  const liveCtx = await loadPhaseDGenerationContextForOwner(ctx, args.tokenIdentifier, input, job, {
+    nowUtcMs: now,
+    ...(transientFolderExcerpts ? { transientFolderExcerpts } : {}),
+  });
+  if (!liveCtx.ok) {
+    await blockGuarded(ctx, job, liveCtx.reason, guard, "not_required");
+    if (liveCtx.reason === "stale_brief_input") {
+      return { status: "stale" as const, reason: "stale_brief_input" };
+    }
+    return { status: "blocked" as const, reason: liveCtx.reason };
+  }
+  if (liveCtx.serialized.folderSources.length > 0) {
+    await blockGuarded(ctx, job, "evidence_unavailable", guard, "not_required");
+    return { status: "blocked" as const, reason: "evidence_unavailable" };
+  }
+  if (liveCtx.authoritativeAssessmentRubric.version !== LEARN_V2_ASSESSMENT_V2_VERSION) {
+    await blockGuarded(ctx, job, "stale_brief_input", guard, "not_required");
+    return { status: "stale" as const, reason: "stale_brief_input" };
+  }
+
+  const evidenceBySnapshotAndExcerpt = new Map(
+    liveCtx.serialized.consumedEvidence.map(entry => [`${entry.sourceSnapshotId}:${entry.sourceExcerptId}`, entry]),
+  );
+  for (const pin of liveCtx.snapshot.selectedPins.sourceSnapshotPins) {
+    const liveEntry = evidenceBySnapshotAndExcerpt.get(`${String(pin.sourceSnapshotId)}:${String(pin.excerptId)}`);
+    const dbExcerpt = await ctx.db.get(pin.excerptId);
+    if (
+      !liveEntry
+      || !dbExcerpt
+      || dbExcerpt.userId !== args.tokenIdentifier
+      || dbExcerpt.sourceSnapshotId !== pin.sourceSnapshotId
+      || Boolean(dbExcerpt.evidencePurgedAt)
+      || dbExcerpt.rightsStatus === "prohibited"
+      || computeLearnerBriefExcerptDigest(dbExcerpt) !== pin.excerptDigest
+      || liveEntry.purged
+      || liveEntry.rightsStatus !== "permitted"
+      || liveEntry.status !== "user_accepted"
+      || liveEntry.effectiveStatus !== "user_accepted"
+      || liveEntry.conflictStatus !== "clear"
+      || liveEntry.sourceSnapshotRevision !== pin.sourceSnapshotRevision
+      || liveEntry.sourceRecordRevision !== pin.sourceRecordRevision
+      || !liveEntry.excerptText.trim()
+    ) {
+      await blockGuarded(ctx, job, "stale_brief_input", guard, "not_required");
+      return { status: "stale" as const, reason: "stale_brief_input" };
+    }
+  }
+
+  await ctx.db.patch(job._id, {
+    checkpoint: "held_out_dispatch_started",
+    heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest,
+    updatedAt: now,
+  });
+  return { status: "ok" as const };
+}
+
 export const markSessionContentDispatchStarted = internalMutation({
   args: {
     tokenIdentifier: v.string(),
     jobId: v.id("learnJobs"),
     leaseToken: v.string(),
     expectedRevision: v.number(),
+    dispatchStage: v.optional(v.union(v.literal("teaching"), v.literal("held_out_application"))),
     providerRequestDigest: v.optional(v.string()),
+    heldOutApplicationRequestDigest: v.optional(v.string()),
+    transientFolderEvidenceJson: v.optional(v.string()),
     briefPayloadDigest: v.optional(v.string()),
     providerRequestBytes: v.optional(v.number()),
     providerMaxRequestBytes: v.optional(v.number()),
@@ -4307,6 +4684,18 @@ export const markSessionContentDispatchStarted = internalMutation({
     dispatchProtocolVersion: v.optional(v.literal(2)),
   },
   handler: async (ctx, args) => {
+    if (args.dispatchStage === "held_out_application") {
+      return await markSessionContentHeldOutDispatchStartedInTx(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        jobId: args.jobId,
+        leaseToken: args.leaseToken,
+        expectedRevision: args.expectedRevision,
+        providerRequestDigest: args.providerRequestDigest ?? "",
+        heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest ?? "",
+        ...(args.dispatchRouteSnapshotR2 !== undefined ? { dispatchRouteSnapshotR2: args.dispatchRouteSnapshotR2 } : {}),
+        ...(args.transientFolderEvidenceJson !== undefined ? { transientFolderEvidenceJson: args.transientFolderEvidenceJson } : {}),
+      });
+    }
     const job = await ctx.db.get(args.jobId);
     const now = Date.now();
     if (
@@ -4487,6 +4876,7 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     leaseToken: string;
     expectedRevision: number;
     providerRequestDigest?: string;
+    heldOutApplicationRequestDigest?: string;
     candidateDigest?: string;
     verifierRequestDigest?: string;
     verifierModel?: string;
@@ -4564,6 +4954,15 @@ export async function markSessionContentVerifierDispatchStartedInTx(
       now,
     });
     if (fence.fenced) {
+      throw new LearnSessionContentInputError("Session-content lease unavailable");
+    }
+    if (
+      job.heldOutApplicationRequestDigest !== undefined
+      && (args.heldOutApplicationRequestDigest !== job.heldOutApplicationRequestDigest
+        || !job.heldOutApplicationResponseId
+        || !job.heldOutApplicationResponseModel
+        || job.heldOutApplicationResponseId === job.providerResponseId)
+    ) {
       throw new LearnSessionContentInputError("Session-content lease unavailable");
     }
     const snapshot = await ctx.db.get(job.briefSnapshotId);
@@ -4654,6 +5053,7 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
     leaseToken: v.string(),
     expectedRevision: v.number(),
     providerRequestDigest: v.optional(v.string()),
+    heldOutApplicationRequestDigest: v.optional(v.string()),
     candidateDigest: v.optional(v.string()),
     verifierRequestDigest: v.optional(v.string()),
     verifierModel: v.optional(v.string()),
@@ -4728,6 +5128,15 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
         now,
       });
       if (fence.fenced) {
+        throw new LearnSessionContentInputError("Session-content lease unavailable");
+      }
+      if (
+        job.heldOutApplicationRequestDigest !== undefined
+        && (args.heldOutApplicationRequestDigest !== job.heldOutApplicationRequestDigest
+          || !job.heldOutApplicationResponseId
+          || !job.heldOutApplicationResponseModel
+          || job.heldOutApplicationResponseId === job.providerResponseId)
+      ) {
         throw new LearnSessionContentInputError("Session-content lease unavailable");
       }
       const snapshot = await ctx.db.get(job.briefSnapshotId);
@@ -4858,10 +5267,83 @@ export async function recordSessionContentProviderResponseInTx(
   }
   if (!args.providerResponseId.trim() || !args.providerResponseModel.trim())
     throw new LearnSessionContentInputError("Provider response identity is required");
+  if (job.briefSnapshotId) {
+    const expectedR2Model = expectedFrozenR2ModelForJob(job);
+    if (expectedR2Model && !isObservedLearnModelCompatibleWithRequested(expectedR2Model, args.providerResponseModel)) {
+      throw new LearnSessionContentInputError("Provider response model is incompatible");
+    }
+  }
   await ctx.db.patch(job._id, {
     providerResponseId: args.providerResponseId,
     providerResponseModel: args.providerResponseModel,
     checkpoint: "provider_response_received",
+    updatedAt: now,
+  });
+  return null;
+}
+
+export async function recordSessionContentHeldOutResponseInTx(
+  ctx: MutationCtx,
+  args: {
+    tokenIdentifier: string;
+    jobId: Id<"learnJobs">;
+    leaseToken: string;
+    expectedRevision: number;
+    providerResponseId: string;
+    providerResponseModel: string;
+    providerRequestDigest?: string;
+    heldOutApplicationRequestDigest?: string;
+  },
+  guard?: InternalTeachingContinuationGuard,
+) {
+  const job = await ctx.db.get(args.jobId);
+  if (!job || job.userId !== args.tokenIdentifier || job.type !== TYPE)
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  if ((await resolveSessionContentJobTeaching(ctx, job, undefined, guard)).kind === "unavailable")
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  const now = Date.now();
+  if (
+    job.status !== "running" ||
+    job.leaseToken !== args.leaseToken ||
+    job.revision !== args.expectedRevision ||
+    (job.leaseExpiresAt ?? 0) <= now
+  )
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  if (
+    !job.briefSnapshotId
+    || !job.providerRequestDigest
+    || !job.providerResponseId
+    || !job.heldOutApplicationRequestDigest
+  ) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
+  const fence = verifyProviderCallbackFence({
+    expectedJobRevision: job.revision,
+    observedJobRevision: args.expectedRevision,
+    expectedLeaseToken: job.leaseToken ?? "",
+    observedLeaseToken: args.leaseToken,
+    expectedRequestDigest: job.providerRequestDigest,
+    observedRequestDigest: args.providerRequestDigest ?? "",
+    leaseExpiresAt: job.leaseExpiresAt ?? 0,
+    now,
+  });
+  if (fence.fenced || args.heldOutApplicationRequestDigest !== job.heldOutApplicationRequestDigest) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
+  const trimmedResponseId = args.providerResponseId.trim();
+  const trimmedModel = args.providerResponseModel.trim();
+  if (!trimmedResponseId || !trimmedModel)
+    throw new LearnSessionContentInputError("Provider response identity is required");
+  if (trimmedResponseId === job.providerResponseId.trim())
+    throw new LearnSessionContentInputError("Held-out response identity cannot equal teaching response identity");
+  const expectedR2Model = expectedFrozenR2ModelForJob(job);
+  if (!expectedR2Model || !isObservedLearnModelCompatibleWithRequested(expectedR2Model, trimmedModel)) {
+    throw new LearnSessionContentInputError("Provider response model is incompatible");
+  }
+  await ctx.db.patch(job._id, {
+    heldOutApplicationResponseId: trimmedResponseId,
+    heldOutApplicationResponseModel: trimmedModel,
+    checkpoint: "held_out_response_received",
     updatedAt: now,
   });
   return null;
@@ -4873,11 +5355,27 @@ export const recordSessionContentProviderResponse = internalMutation({
     jobId: v.id("learnJobs"),
     leaseToken: v.string(),
     expectedRevision: v.number(),
+    dispatchStage: v.optional(v.union(v.literal("teaching"), v.literal("held_out_application"))),
     providerResponseId: v.string(),
     providerResponseModel: v.string(),
     providerRequestDigest: v.optional(v.string()),
+    heldOutApplicationRequestDigest: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    if (args.dispatchStage === "held_out_application") {
+      return await recordSessionContentHeldOutResponseInTx(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        jobId: args.jobId,
+        leaseToken: args.leaseToken,
+        expectedRevision: args.expectedRevision,
+        providerResponseId: args.providerResponseId,
+        providerResponseModel: args.providerResponseModel,
+        ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+        ...(args.heldOutApplicationRequestDigest !== undefined
+          ? { heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest }
+          : {}),
+      });
+    }
     const job = await ctx.db.get(args.jobId);
     const now = Date.now();
     if (
@@ -4910,6 +5408,12 @@ export const recordSessionContentProviderResponse = internalMutation({
     }
     if (!args.providerResponseId.trim() || !args.providerResponseModel.trim())
       throw new LearnSessionContentInputError("Provider response identity is required");
+    if (job.briefSnapshotId) {
+      const expectedR2Model = expectedFrozenR2ModelForJob(job);
+      if (expectedR2Model && !isObservedLearnModelCompatibleWithRequested(expectedR2Model, args.providerResponseModel)) {
+        throw new LearnSessionContentInputError("Provider response model is incompatible");
+      }
+    }
     await ctx.db.patch(job._id, {
       providerResponseId: args.providerResponseId,
       providerResponseModel: args.providerResponseModel,
@@ -4931,6 +5435,8 @@ export async function terminalizeSessionContentGenerationInTx(
     sessionStatus: "blocked" | "generation_failed";
     reconciliationState?: "not_required" | "required";
     providerRequestDigest?: string;
+    heldOutApplicationRequestDigest?: string;
+    reconciliationRequestDigest?: string;
     verifierRequestDigest?: string;
     candidateDigest?: string;
     verifierModel?: string;
@@ -4968,6 +5474,12 @@ export async function terminalizeSessionContentGenerationInTx(
     revision: job.revision + 1,
     ...(effectiveReconciliation !== undefined ? { reconciliationState: effectiveReconciliation } : {}),
     ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+    ...(args.heldOutApplicationRequestDigest !== undefined
+      ? { heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest }
+      : {}),
+    ...(args.reconciliationRequestDigest !== undefined
+      ? { reconciliationRequestDigest: args.reconciliationRequestDigest }
+      : {}),
     ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
     ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
     ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
@@ -4995,6 +5507,8 @@ export const terminalizeSessionContentGeneration = internalMutation({
     ),
     reconciliationState: v.optional(v.union(v.literal("not_required"), v.literal("required"))),
     providerRequestDigest: v.optional(v.string()),
+    heldOutApplicationRequestDigest: v.optional(v.string()),
+    reconciliationRequestDigest: v.optional(v.string()),
     verifierRequestDigest: v.optional(v.string()),
     candidateDigest: v.optional(v.string()),
     verifierModel: v.optional(v.string()),
@@ -5028,6 +5542,12 @@ export const terminalizeSessionContentGeneration = internalMutation({
       revision: job.revision + 1,
       ...(effectiveReconciliation !== undefined ? { reconciliationState: effectiveReconciliation } : {}),
       ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+      ...(args.heldOutApplicationRequestDigest !== undefined
+        ? { heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest }
+        : {}),
+      ...(args.reconciliationRequestDigest !== undefined
+        ? { reconciliationRequestDigest: args.reconciliationRequestDigest }
+        : {}),
       ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
       ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
       ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
@@ -5056,7 +5576,7 @@ export async function recoverTreatmentSessionContentJobInTx(
   if (job.status !== "leased" && job.status !== "running") return { status: "skipped" };
   const continuation = await resolveSessionContentJobTeaching(ctx, job, undefined, guard);
   if (continuation.kind !== "treatment") return { status: "skipped" };
-  if (job.status === "leased" || (job.checkpoint !== "provider_dispatch_started" && job.checkpoint !== "provider_response_received" && job.checkpoint !== "verifier_dispatch_started")) {
+  if (job.status === "leased" || !isPostDispatchSessionContentCheckpoint(job.checkpoint)) {
     if ((job.attempts ?? 0) >= MAX_ATTEMPTS) {
       await settleExhaustedPlannedSessionIfTracked(ctx, job);
       await ctx.db.patch(job._id, {
@@ -5101,10 +5621,12 @@ export async function recoverTreatmentSessionContentJobInTx(
       auditReasonCode: blockReason,
     });
   }
+  const reconciliationDigest = phaseDReconcile ? resolveReconciliationRequestDigestForJob(job) : undefined;
   await ctx.db.patch(job._id, {
     status: "blocked",
     terminalReason: blockReason,
     ...(phaseDReconcile ? { reconciliationState: "required" as const } : {}),
+    ...(reconciliationDigest !== undefined ? { reconciliationRequestDigest: reconciliationDigest } : {}),
     revision: job.revision + 1,
     ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
     ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
@@ -5210,7 +5732,7 @@ export const recoverExpiredSessionContentJobs = internalMutation({
         }
         return;
       }
-      if (job.checkpoint !== "provider_dispatch_started" && job.checkpoint !== "provider_response_received" && job.checkpoint !== "verifier_dispatch_started") {
+      if (!isPostDispatchSessionContentCheckpoint(job.checkpoint)) {
         if ((job.attempts ?? 0) >= MAX_ATTEMPTS) {
           await settleExhaustedPlannedSessionIfTracked(ctx, job, preloadedSession);
           await ctx.db.patch(job._id, {
@@ -5250,10 +5772,12 @@ export const recoverExpiredSessionContentJobs = internalMutation({
           auditReasonCode: blockReason,
         });
       blocked++;
+      const reconciliationDigest = phaseDReconcile ? resolveReconciliationRequestDigestForJob(job) : undefined;
       await ctx.db.patch(job._id, {
         status: "blocked",
         terminalReason: blockReason,
         ...(phaseDReconcile ? { reconciliationState: "required" as const } : {}),
+        ...(reconciliationDigest !== undefined ? { reconciliationRequestDigest: reconciliationDigest } : {}),
         revision: job.revision + 1,
         ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
         ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
@@ -5308,6 +5832,7 @@ async function commitPhaseDV2SessionContentAtomically(
     candidateJson: string;
     verifierDecisionsJson: string;
     providerRequestDigest?: string;
+    heldOutApplicationRequestDigest?: string;
     candidateDigest?: string;
     verifierRequestDigest?: string;
     verifierResponseEnvelopeJson?: string;
@@ -5377,6 +5902,12 @@ async function commitPhaseDV2SessionContentAtomically(
     now,
   });
   if (fence.fenced || args.verifierRequestDigest !== job.verifierRequestDigest) {
+    throw new LearnSessionContentInputError("Session-content lease unavailable");
+  }
+  if (
+    job.heldOutApplicationRequestDigest !== undefined
+    && args.heldOutApplicationRequestDigest !== job.heldOutApplicationRequestDigest
+  ) {
     throw new LearnSessionContentInputError("Session-content lease unavailable");
   }
 
@@ -5489,14 +6020,39 @@ async function commitPhaseDV2SessionContentAtomically(
   ) {
     return await failAndTerminalize("stale_brief_input", "blocked");
   }
-  const generatorPin = job.providerResponseId && job.providerResponseModel
-    ? {
-        generatorObservedModel: job.providerResponseModel,
-        generatorResponseId: job.providerResponseId,
-        generatorRequestDigest: job.providerRequestDigest,
-      }
-    : null;
   const isV2Assessment = initialCtx.authoritativeAssessmentRubric.version === LEARN_V2_ASSESSMENT_V2_VERSION;
+  const expectedR2Model = expectedFrozenR2ModelForJob(
+    job,
+    initialCtx.serialized.r2RouteSnapshot?.model ?? process.env.LEARN_V2_SESSION_CONTENT_MODEL,
+  );
+  if (
+    !job.providerResponseId
+    || !job.providerResponseModel
+    || !expectedR2Model
+    || !isObservedLearnModelCompatibleWithRequested(expectedR2Model, job.providerResponseModel)
+  ) {
+    return await failAndTerminalize("protected_payload_blocked", "blocked", "not_required");
+  }
+  if (isV2Assessment) {
+    if (
+      !job.heldOutApplicationRequestDigest
+      || args.heldOutApplicationRequestDigest !== job.heldOutApplicationRequestDigest
+      || !job.heldOutApplicationResponseId
+      || !job.heldOutApplicationResponseModel
+      || job.heldOutApplicationResponseId.trim() === job.providerResponseId.trim()
+      || !isObservedLearnModelCompatibleWithRequested(expectedR2Model, job.heldOutApplicationResponseModel)
+    ) {
+      return await failAndTerminalize("protected_payload_blocked", "blocked", "not_required");
+    }
+  }
+  const generatorPin = {
+    generatorObservedModel: job.providerResponseModel,
+    generatorResponseId: job.providerResponseId,
+    generatorRequestDigest: job.providerRequestDigest,
+    ...(isV2Assessment && job.heldOutApplicationResponseId
+      ? { additionalForbiddenGeneratorResponseIds: [job.heldOutApplicationResponseId] }
+      : {}),
+  };
   const buildFrozenForRoute = (route: ResolvedLearnModelRoute) =>
     buildFrozenPublicationVerificationRequest({
       requestedModel: route.model.trim() || verifierRequestedModel,
@@ -5748,7 +6304,8 @@ async function commitPhaseDV2SessionContentAtomically(
     ...(effectiveModelRoutingVersion ? { modelRoutingVersion: effectiveModelRoutingVersion } : {}),
     providerRequestId: job.providerResponseId,
     ...(pinnedAssessmentRubric ? { assessmentRubricSnapshot: JSON.stringify(pinnedAssessmentRubric) } : {}),
-    generatorVersion: candidate.generatorVersion,
+    ...(candidate.remediationManifest ? { remediationManifestJson: JSON.stringify(candidate.remediationManifest) } : {}),
+    generatorVersion: LEARN_V2_GENERATOR_VERSION_V2,
     ...(args.teachingPatch ?? {}),
     createdAt: now,
     publishedAt: now,
@@ -5922,6 +6479,7 @@ export async function commitTreatmentSessionContentCandidateInTx(
     candidateJson: string;
     verifierDecisionsJson: string;
     providerRequestDigest?: string;
+    heldOutApplicationRequestDigest?: string;
     candidateDigest?: string;
     verifierRequestDigest?: string;
     verifierResponseEnvelopeJson?: string;
@@ -5977,6 +6535,9 @@ export async function commitTreatmentSessionContentCandidateInTx(
       candidateJson: args.candidateJson,
       verifierDecisionsJson: args.verifierDecisionsJson,
       providerRequestDigest: args.providerRequestDigest,
+      ...(args.heldOutApplicationRequestDigest !== undefined
+        ? { heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest }
+        : {}),
       candidateDigest: args.candidateDigest,
       verifierRequestDigest: args.verifierRequestDigest,
       verifierResponseEnvelopeJson: args.verifierResponseEnvelopeJson,
@@ -6228,6 +6789,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
     candidateJson: v.string(),
     verifierDecisionsJson: v.string(),
     providerRequestDigest: v.optional(v.string()),
+    heldOutApplicationRequestDigest: v.optional(v.string()),
     candidateDigest: v.optional(v.string()),
     verifierRequestDigest: v.optional(v.string()),
     verifierResponseEnvelopeJson: v.optional(v.string()),
@@ -6305,6 +6867,9 @@ export const commitSessionContentCandidate = pilotInternalMutation({
         candidateJson: args.candidateJson,
         verifierDecisionsJson: args.verifierDecisionsJson,
         providerRequestDigest: args.providerRequestDigest,
+        ...(args.heldOutApplicationRequestDigest !== undefined
+          ? { heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest }
+          : {}),
         candidateDigest: args.candidateDigest,
         verifierRequestDigest: args.verifierRequestDigest,
         verifierResponseEnvelopeJson: args.verifierResponseEnvelopeJson,
@@ -6661,8 +7226,26 @@ export interface PhaseDSessionContentMutationBridge {
     providerResponseModel: string;
     providerRequestDigest: string;
   }) => Promise<{ status: "ok" | "blocked" | "unavailable" }>;
+  markHeldOutApplicationDispatch?: (args: {
+    providerRequestDigest: string;
+    heldOutApplicationRequestDigest: string;
+    dispatchRouteSnapshotR2?: LearnDispatchSlotRouteSnapshot;
+    transientFolderEvidenceJson?: string;
+  }) => Promise<
+    | { status: "ok" }
+    | { status: "stale"; reason: "stale_brief_input" }
+    | { status: "blocked"; reason?: string }
+    | { status: "unavailable" }
+  >;
+  recordHeldOutApplicationResponse?: (args: {
+    providerResponseId: string;
+    providerResponseModel: string;
+    providerRequestDigest: string;
+    heldOutApplicationRequestDigest: string;
+  }) => Promise<{ status: "ok" | "blocked" | "unavailable" }>;
   markVerifierDispatch: (args: {
     providerRequestDigest: string;
+    heldOutApplicationRequestDigest?: string;
     candidateDigest: string;
     verifierRequestDigest: string;
     verifierModel: string;
@@ -6680,6 +7263,7 @@ export interface PhaseDSessionContentMutationBridge {
     candidateJson: string;
     verifierDecisionsJson: string;
     providerRequestDigest: string;
+    heldOutApplicationRequestDigest?: string;
     candidateDigest: string;
     verifierRequestDigest: string;
     verifierResponseEnvelopeJson: string;
@@ -6690,6 +7274,8 @@ export interface PhaseDSessionContentMutationBridge {
     sessionStatus: "blocked" | "generation_failed";
     reconciliationState: "not_required" | "required";
     providerRequestDigest?: string;
+    heldOutApplicationRequestDigest?: string;
+    reconciliationRequestDigest?: string;
     verifierRequestDigest?: string;
     candidateDigest?: string;
     verifierModel?: string;
@@ -6966,6 +7552,9 @@ export async function executePhaseDSessionContentPipeline(input: {
         sessionStatus: classified.sessionStatus,
         reconciliationState: classified.reconciliationState,
         providerRequestDigest: classified.preservedRequestDigest,
+        ...(classified.reconciliationState === "required"
+          ? { reconciliationRequestDigest: classified.preservedRequestDigest }
+          : {}),
       });
     } catch (termError) {
       if (!checkLeaseUnavailable(termError)) throw termError;
@@ -6980,6 +7569,20 @@ export async function executePhaseDSessionContentPipeline(input: {
         reason: "reconciliation_required",
         sessionStatus: "blocked",
         reconciliationState: "required",
+        providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        reconciliationRequestDigest: frozenGen.frozen.providerRequestDigest,
+      });
+    } catch (termError) {
+      if (!checkLeaseUnavailable(termError)) throw termError;
+    }
+    return { status: "blocked" };
+  }
+  if (!isObservedLearnModelCompatibleWithRequested(sessionContentRoute.model.trim(), observedGen.observed.observedModel)) {
+    try {
+      await bridge.terminalize({
+        reason: "protected_payload_blocked",
+        sessionStatus: "blocked",
+        reconciliationState: "not_required",
         providerRequestDigest: frozenGen.frozen.providerRequestDigest,
       });
     } catch (termError) {
@@ -7005,6 +7608,7 @@ export async function executePhaseDSessionContentPipeline(input: {
   let canonicalCandidate: LearnV2TeachingCandidateV2;
   let candidateDigest: string;
   let observedAppGenResponseId: string | null = null;
+  let heldOutApplicationRequestDigest: string | undefined;
   try {
     const rawJson = JSON.parse(genResponse.choices?.[0]?.message?.content ?? "") as unknown;
     const validated = canonicalizeAndValidatePhaseDCandidate({
@@ -7105,6 +7709,43 @@ export async function executePhaseDSessionContentPipeline(input: {
       return { status: sessionStatus };
     }
 
+    if (!bridge.markHeldOutApplicationDispatch || !bridge.recordHeldOutApplicationResponse) {
+      try {
+        await bridge.terminalize({
+          reason: "stale_brief_input",
+          sessionStatus: "blocked",
+          reconciliationState: "not_required",
+          providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        });
+      } catch (termError) {
+        if (!checkLeaseUnavailable(termError)) throw termError;
+      }
+      return { status: "blocked" };
+    }
+
+    const r2DispatchSnapshot = sessionContentRoute.mode === "open_weight_default"
+      ? snapshotLearnModelRouteForDispatch(sessionContentRoute)
+      : undefined;
+    let heldOutDispatchMark: Awaited<ReturnType<NonNullable<PhaseDSessionContentMutationBridge["markHeldOutApplicationDispatch"]>>>;
+    try {
+      heldOutDispatchMark = await bridge.markHeldOutApplicationDispatch({
+        providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        heldOutApplicationRequestDigest: frozenAppGen.frozen.requestDigest,
+        ...(r2DispatchSnapshot !== undefined ? { dispatchRouteSnapshotR2: r2DispatchSnapshot } : {}),
+        ...(transientFolderEvidenceJson !== undefined ? { transientFolderEvidenceJson } : {}),
+      });
+    } catch (error) {
+      if (checkLeaseUnavailable(error)) return { status: leaseUnavailableStatus };
+      throw error;
+    }
+    if (heldOutDispatchMark.status !== "ok") {
+      if (heldOutDispatchMark.status === "unavailable") {
+        return { status: "unavailable" };
+      }
+      return { status: "blocked" };
+    }
+    heldOutApplicationRequestDigest = frozenAppGen.frozen.requestDigest;
+
     let appGenResponse: GenerateResponse;
     try {
       appGenResponse = await generateCompletion(frozenAppGen.frozen.generateParams);
@@ -7126,6 +7767,10 @@ export async function executePhaseDSessionContentPipeline(input: {
           sessionStatus: classified.sessionStatus,
           reconciliationState: classified.reconciliationState,
           providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+          heldOutApplicationRequestDigest,
+          ...(classified.reconciliationState === "required"
+            ? { reconciliationRequestDigest: frozenAppGen.frozen.requestDigest }
+            : {}),
         });
       } catch (termError) {
         if (!checkLeaseUnavailable(termError)) throw termError;
@@ -7141,19 +7786,25 @@ export async function executePhaseDSessionContentPipeline(input: {
           sessionStatus: "blocked",
           reconciliationState: "required",
           providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+          heldOutApplicationRequestDigest,
+          reconciliationRequestDigest: frozenAppGen.frozen.requestDigest,
         });
       } catch (termError) {
         if (!checkLeaseUnavailable(termError)) throw termError;
       }
       return { status: "blocked" };
     }
-    if (observedAppGen.observed.responseId === observedGen.observed.responseId) {
+    if (
+      observedAppGen.observed.responseId === observedGen.observed.responseId
+      || !isObservedLearnModelCompatibleWithRequested(sessionContentRoute.model.trim(), observedAppGen.observed.observedModel)
+    ) {
       try {
         await bridge.terminalize({
           reason: "protected_payload_blocked",
           sessionStatus: "blocked",
           reconciliationState: "not_required",
           providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+          heldOutApplicationRequestDigest,
         });
       } catch (termError) {
         if (!checkLeaseUnavailable(termError)) throw termError;
@@ -7161,6 +7812,21 @@ export async function executePhaseDSessionContentPipeline(input: {
       return { status: "blocked" };
     }
     observedAppGenResponseId = observedAppGen.observed.responseId;
+
+    try {
+      const recordHeldOutOutcome = await bridge.recordHeldOutApplicationResponse({
+        providerResponseId: observedAppGen.observed.responseId,
+        providerResponseModel: observedAppGen.observed.observedModel,
+        providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        heldOutApplicationRequestDigest,
+      });
+      if (recordHeldOutOutcome && recordHeldOutOutcome.status !== "ok") {
+        return { status: recordHeldOutOutcome.status };
+      }
+    } catch (error) {
+      if (checkLeaseUnavailable(error)) return { status: leaseUnavailableStatus };
+      throw error;
+    }
 
     try {
       const rawAppJson = JSON.parse(appGenResponse.choices?.[0]?.message?.content ?? "") as unknown;
@@ -7192,6 +7858,7 @@ export async function executePhaseDSessionContentPipeline(input: {
           sessionStatus,
           reconciliationState: "not_required",
           providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+          heldOutApplicationRequestDigest,
         });
       } catch (termError) {
         if (!checkLeaseUnavailable(termError)) throw termError;
@@ -7312,6 +7979,7 @@ export async function executePhaseDSessionContentPipeline(input: {
     try {
       verifierMark = await bridge.markVerifierDispatch({
         providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        ...(heldOutApplicationRequestDigest !== undefined ? { heldOutApplicationRequestDigest } : {}),
         candidateDigest,
         verifierRequestDigest: frozenVerifierAttempt.frozen.verifierRequestDigest,
         verifierModel: frozenVerifierAttempt.frozen.requestedExecution.requestedModel,
@@ -7382,6 +8050,10 @@ export async function executePhaseDSessionContentPipeline(input: {
         sessionStatus: classified.sessionStatus,
         reconciliationState: classified.reconciliationState,
         providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        ...(heldOutApplicationRequestDigest !== undefined ? { heldOutApplicationRequestDigest } : {}),
+        ...(classified.reconciliationState === "required"
+          ? { reconciliationRequestDigest: frozenVerifier.frozen.verifierRequestDigest }
+          : {}),
         verifierRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
         candidateDigest,
         verifierModel: frozenVerifier.frozen.requestedExecution.requestedModel,
@@ -7401,6 +8073,8 @@ export async function executePhaseDSessionContentPipeline(input: {
         sessionStatus: "blocked",
         reconciliationState: "required",
         providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        ...(heldOutApplicationRequestDigest !== undefined ? { heldOutApplicationRequestDigest } : {}),
+        reconciliationRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
         verifierRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
         candidateDigest,
         verifierModel: frozenVerifier.frozen.requestedExecution.requestedModel,
@@ -7443,6 +8117,7 @@ export async function executePhaseDSessionContentPipeline(input: {
       candidateJson: JSON.stringify(canonicalCandidate),
       verifierDecisionsJson: verifierContent,
       providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+      ...(heldOutApplicationRequestDigest !== undefined ? { heldOutApplicationRequestDigest } : {}),
       candidateDigest,
       verifierRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
       verifierResponseEnvelopeJson,
@@ -7458,6 +8133,7 @@ export async function executePhaseDSessionContentPipeline(input: {
         sessionStatus: "generation_failed",
         reconciliationState: "not_required",
         providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+        ...(heldOutApplicationRequestDigest !== undefined ? { heldOutApplicationRequestDigest } : {}),
         verifierRequestDigest: frozenVerifier.frozen.verifierRequestDigest,
         candidateDigest,
         verifierModel: frozenVerifier.frozen.requestedExecution.requestedModel,
@@ -7579,6 +8255,34 @@ export const executeSessionContentGeneration = internalAction({
             });
             return { status: "ok" as const };
           },
+          markHeldOutApplicationDispatch: async (heldOutDispatchArgs) => {
+            const res = await ctx.runMutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+              ...workArgs,
+              leaseToken: lease.leaseToken,
+              expectedRevision: begun.revision,
+              dispatchStage: "held_out_application",
+              ...heldOutDispatchArgs,
+            });
+            if (res.status === "ok") return { status: "ok" as const };
+            if (res.status === "stale") return { status: "stale" as const, reason: res.reason };
+            if (res.status === "blocked") {
+              return {
+                status: "blocked" as const,
+                ...("reason" in res && res.reason ? { reason: res.reason } : {}),
+              };
+            }
+            return { status: "blocked" as const };
+          },
+          recordHeldOutApplicationResponse: async (heldOutResponseArgs) => {
+            await ctx.runMutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+              ...workArgs,
+              leaseToken: lease.leaseToken,
+              expectedRevision: begun.revision,
+              dispatchStage: "held_out_application",
+              ...heldOutResponseArgs,
+            });
+            return { status: "ok" as const };
+          },
           markVerifierDispatch: async (verifierArgs) =>
             await ctx.runMutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
               ...workArgs,
@@ -7651,7 +8355,7 @@ export const executeSessionContentGeneration = internalAction({
       let dispatchMark:
         | { status: "ok" }
         | { status: "stale"; reason: "stale_brief_input" }
-        | { status: "blocked"; reason: "access_revoked" }
+        | { status: "blocked"; reason: string }
         | { status: "route_changed"; r2RouteSnapshot: LearnDispatchSlotRouteSnapshot; executionInputDigest?: string };
       try {
         dispatchMark = await ctx.runMutation(
@@ -7865,7 +8569,7 @@ export const executeSessionContentGeneration = internalAction({
       let verifierMark:
         | { status: "ok" }
         | { status: "stale"; reason: "stale_brief_input" }
-        | { status: "blocked"; reason: "access_revoked" }
+        | { status: "blocked"; reason: string }
         | { status: "route_changed"; r4RouteSnapshot: LearnDispatchSlotRouteSnapshot };
       try {
         verifierMark = await ctx.runMutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
@@ -8049,40 +8753,7 @@ export const retrySessionContentGeneration = mutation({
       && (isPhaseDTrackedJob(priorJob) || priorJob.commandIntentDigest !== undefined || isPhaseDTeachingEnabled("today"));
     if (isPhaseDRetry) {
       const attemptsUsed = Math.max(priorJob.attempts ?? 0, terminalJobs.length);
-      const isDefinitePreDispatchFailure =
-        priorJob.status === "failed"
-        && priorJob.reconciliationState === "not_required"
-        && !priorJob.verifierRequestDigest
-        && !priorJob.providerResponseId
-        && (priorJob.terminalReason === "provider_unavailable" || !priorJob.providerRequestDigest);
-      const stage = isDefinitePreDispatchFailure
-        ? "pre_dispatch" as const
-        : priorJob.verifierRequestDigest
-          ? "verifier_dispatched" as const
-          : priorJob.providerRequestDigest
-            ? "generator_dispatched" as const
-            : "pre_dispatch" as const;
-      const outcome = priorJob.reconciliationState === "reconciled_candidate"
-        ? "reconciled_candidate" as const
-        : priorJob.reconciliationState === "reconciled_no_candidate"
-          ? "reconciled_no_candidate" as const
-          : priorJob.reconciliationState === "required"
-              || priorJob.terminalReason === "reconciliation_required"
-              || priorJob.terminalReason === "provider_outcome_unknown"
-              || priorJob.terminalReason === "verifier_outcome_unknown"
-              || (priorJob.status === "blocked" && stage !== "pre_dispatch")
-            ? "unknown_outcome" as const
-            : "definitive_failure" as const;
-      const policyDecision = evaluateGenerationReconciliationPolicy({
-        stage,
-        outcome,
-        attemptsUsed,
-        reconciliationRecordDigest: priorJob.reconciliationRecordDigest ?? null,
-        requestedNewIdempotencyKey: true,
-        requestedShortcutReason: stage !== "pre_dispatch" && priorJob.status === "blocked" && !priorJob.reconciliationRecordDigest
-          ? "provider_outcome_reviewed_no_candidate"
-          : null,
-      });
+      const policyDecision = evaluatePhaseDJobRetryPolicy(priorJob, attemptsUsed);
       if (policyDecision.action !== "retry_same_frozen_input" && policyDecision.action !== "allow_linked_replacement") {
         throw new LearnSessionContentInputError(policyDecision.reasonCode);
       }
@@ -8974,6 +9645,18 @@ export const recordMeaningfulActivityStarted = pilotMutation({
 const pilotDeliveryRefusals = new WeakMap<QueryCtx['meta'], string>();
 
 function projectPublicSessionContent(content: Doc<'sessionContent'>, pilot: boolean) {
+  const isV2Content = content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION;
+  const safeLegacyGeneratorVersion = !isV2Content
+    && typeof content.generatorVersion === "string"
+    && SAFE_LEGACY_GENERATOR_VERSION_RE.test(content.generatorVersion)
+    ? content.generatorVersion
+    : undefined;
+  const safeLegacyProviderModel = !isV2Content
+    && !pilot
+    && typeof content.providerModel === "string"
+    && SAFE_LEGACY_PROVIDER_MODEL_RE.test(content.providerModel)
+    ? content.providerModel
+    : undefined;
   return {
     _id: content._id,
     _creationTime: content._creationTime,
@@ -8992,10 +9675,10 @@ function projectPublicSessionContent(content: Doc<'sessionContent'>, pilot: bool
     ...(content.retrievalApplicability !== undefined ? { retrievalApplicability: content.retrievalApplicability } : {}),
     ...(content.inputDigest !== undefined ? { inputDigest: content.inputDigest } : {}),
     ...(content.candidateDigest !== undefined ? { candidateDigest: content.candidateDigest } : {}),
-    ...(content.generatorVersion !== undefined ? { generatorVersion: content.generatorVersion } : {}),
+    ...(safeLegacyGeneratorVersion !== undefined ? { generatorVersion: safeLegacyGeneratorVersion } : {}),
     ...(content.assessmentOpportunityId !== undefined ? { assessmentOpportunityId: content.assessmentOpportunityId } : {}),
     ...(content.assessmentPurpose !== undefined ? { assessmentPurpose: content.assessmentPurpose } : {}),
-    ...(!pilot && content.providerModel !== undefined ? { providerModel: content.providerModel } : {}),
+    ...(safeLegacyProviderModel !== undefined ? { providerModel: safeLegacyProviderModel } : {}),
     createdAt: content.createdAt,
     ...(content.publishedAt !== undefined ? { publishedAt: content.publishedAt } : {}),
   };
@@ -9438,40 +10121,7 @@ export async function retrySessionContentGenerationInTx(
     && (isPhaseDTrackedJob(priorJob) || priorJob.commandIntentDigest !== undefined || isPhaseDTeachingEnabled("today"));
   if (isPhaseDRetry) {
     const attemptsUsed = Math.max(priorJob.attempts ?? 0, terminalJobs.length);
-    const isDefinitePreDispatchFailure =
-      priorJob.status === "failed"
-      && priorJob.reconciliationState === "not_required"
-      && !priorJob.verifierRequestDigest
-      && !priorJob.providerResponseId
-      && (priorJob.terminalReason === "provider_unavailable" || !priorJob.providerRequestDigest);
-    const stage = isDefinitePreDispatchFailure
-      ? "pre_dispatch" as const
-      : priorJob.verifierRequestDigest
-        ? "verifier_dispatched" as const
-        : priorJob.providerRequestDigest
-          ? "generator_dispatched" as const
-          : "pre_dispatch" as const;
-    const outcome = priorJob.reconciliationState === "reconciled_candidate"
-      ? "reconciled_candidate" as const
-      : priorJob.reconciliationState === "reconciled_no_candidate"
-        ? "reconciled_no_candidate" as const
-        : priorJob.reconciliationState === "required"
-            || priorJob.terminalReason === "reconciliation_required"
-            || priorJob.terminalReason === "provider_outcome_unknown"
-            || priorJob.terminalReason === "verifier_outcome_unknown"
-            || (priorJob.status === "blocked" && stage !== "pre_dispatch")
-          ? "unknown_outcome" as const
-          : "definitive_failure" as const;
-    const policyDecision = evaluateGenerationReconciliationPolicy({
-      stage,
-      outcome,
-      attemptsUsed,
-      reconciliationRecordDigest: priorJob.reconciliationRecordDigest ?? null,
-      requestedNewIdempotencyKey: true,
-      requestedShortcutReason: stage !== "pre_dispatch" && priorJob.status === "blocked" && !priorJob.reconciliationRecordDigest
-        ? "provider_outcome_reviewed_no_candidate"
-        : null,
-    });
+    const policyDecision = evaluatePhaseDJobRetryPolicy(priorJob, attemptsUsed);
     if (policyDecision.action !== "retry_same_frozen_input" && policyDecision.action !== "allow_linked_replacement") {
       throw new LearnSessionContentInputError(policyDecision.reasonCode);
     }

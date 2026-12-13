@@ -1112,6 +1112,8 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
       v.literal('begin'),
       v.literal('mark_dispatch'),
       v.literal('record_response'),
+      v.literal('mark_held_out_dispatch'),
+      v.literal('record_held_out_response'),
       v.literal('mark_verifier_dispatch'),
       v.literal('commit'),
       v.literal('terminalize'),
@@ -1123,6 +1125,8 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
     leaseToken: v.optional(v.string()),
     providerModel: v.optional(v.string()),
     providerRequestDigest: v.optional(v.string()),
+    heldOutApplicationRequestDigest: v.optional(v.string()),
+    reconciliationRequestDigest: v.optional(v.string()),
     briefPayloadDigest: v.optional(v.string()),
     providerRequestBytes: v.optional(v.number()),
     providerMaxRequestBytes: v.optional(v.number()),
@@ -1203,6 +1207,36 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
       }
       return { kind: 'ok' as const }
     }
+    if (args.action === 'mark_held_out_dispatch') {
+      const res = await sc.markSessionContentHeldOutDispatchStartedInTx(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        jobId: args.jobId,
+        leaseToken: args.leaseToken,
+        expectedRevision: args.expectedRevision,
+        providerRequestDigest: args.providerRequestDigest ?? '',
+        heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest ?? '',
+        ...(args.dispatchRouteSnapshotR2 !== undefined ? { dispatchRouteSnapshotR2: args.dispatchRouteSnapshotR2 } : {}),
+        ...(args.transientFolderEvidenceJson !== undefined ? { transientFolderEvidenceJson: args.transientFolderEvidenceJson } : {}),
+      }, guard)
+      if (res.status === 'stale') return { kind: 'stale' as const, reason: res.reason }
+      if (res.status === 'blocked') return { kind: 'blocked' as const, reason: res.reason }
+      return { kind: 'ok' as const }
+    }
+    if (args.action === 'record_held_out_response') {
+      await sc.recordSessionContentHeldOutResponseInTx(ctx, {
+        tokenIdentifier: args.tokenIdentifier,
+        jobId: args.jobId,
+        leaseToken: args.leaseToken,
+        expectedRevision: args.expectedRevision,
+        providerResponseId: args.providerResponseId ?? '',
+        providerResponseModel: args.providerResponseModel ?? '',
+        ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+        ...(args.heldOutApplicationRequestDigest !== undefined
+          ? { heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest }
+          : {}),
+      }, guard)
+      return { kind: 'ok' as const }
+    }
     if (args.action === 'mark_verifier_dispatch') {
       const res = await sc.markSessionContentVerifierDispatchStartedInTx(ctx, {
         tokenIdentifier: args.tokenIdentifier,
@@ -1210,6 +1244,9 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         leaseToken: args.leaseToken,
         expectedRevision: args.expectedRevision,
         ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+        ...(args.heldOutApplicationRequestDigest !== undefined
+          ? { heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest }
+          : {}),
         ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
         ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
         ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
@@ -1245,6 +1282,9 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
         candidateJson: args.candidateJson ?? '',
         verifierDecisionsJson: args.verifierDecisionsJson ?? '',
         ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+        ...(args.heldOutApplicationRequestDigest !== undefined
+          ? { heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest }
+          : {}),
         ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
         ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
         ...(args.verifierResponseEnvelopeJson !== undefined ? { verifierResponseEnvelopeJson: args.verifierResponseEnvelopeJson } : {}),
@@ -1264,6 +1304,12 @@ export const transitionTreatmentSessionContentJob = pilotInternalMutation({
       sessionStatus: args.sessionStatus ?? 'generation_failed',
       ...(args.reconciliationState !== undefined ? { reconciliationState: args.reconciliationState } : {}),
       ...(args.providerRequestDigest !== undefined ? { providerRequestDigest: args.providerRequestDigest } : {}),
+      ...(args.heldOutApplicationRequestDigest !== undefined
+        ? { heldOutApplicationRequestDigest: args.heldOutApplicationRequestDigest }
+        : {}),
+      ...(args.reconciliationRequestDigest !== undefined
+        ? { reconciliationRequestDigest: args.reconciliationRequestDigest }
+        : {}),
       ...(args.verifierRequestDigest !== undefined ? { verifierRequestDigest: args.verifierRequestDigest } : {}),
       ...(args.candidateDigest !== undefined ? { candidateDigest: args.candidateDigest } : {}),
       ...(args.verifierModel !== undefined ? { verifierModel: args.verifierModel } : {}),
