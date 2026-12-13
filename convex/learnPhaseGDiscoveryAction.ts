@@ -813,60 +813,89 @@ export async function orchestratePhaseGDiscovery(
         deadlineMs: Math.min(DEFAULT_DEADLINE_MS, remainingForFetch), now: getNowMs,
         onSourceUrl: observe, onRobotsDenied: observe,
       })
+      for (const url of fetched.observedUrls ?? []) observe(url)
       observe(fetched.finalUrl)
 
       const rightsBlocked = fetched.rights.status === 'prohibited' || fetched.rights.status === 'unknown'
       const invalidationReason = fetched.rights.status === 'prohibited'
         ? 'rights_prohibited' as const
         : 'rights_unknown' as const
-      const suppressed = rightsBlocked && await suppress(invalidationReason)
+      if (rightsBlocked) {
+        const suppressed = await suppress(invalidationReason)
+        await bestEffortSettle(ctx, {
+          tokenIdentifier: identity.tokenIdentifier,
+          reservationId,
+          permitToken,
+          settlementIdempotencyKey: settlementKey,
+          outcome: 'definitive_no_charge',
+          actualChargeMicroUsd: 0,
+          resultCount: 0,
+          outcomeCode: invalidationReason,
+          ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
+        })
+        return suppressed
+          ? { verified: false, reasonCode: invalidationReason }
+          : { verified: false, reasonCode: 'suppression_failed', fatalDenial: true }
+      }
+
+      // Record definitive publisher observations (including excerptless replacements
+      // like permitted PDFs and mid-flight rollback corrections) against the live
+      // dispatched reservation BEFORE settling or deciding cache/candidate eligibility.
+      const hasExcerpt = Boolean(fetched.excerpt?.trim())
+      const citationUrls = hasExcerpt ? extractInlineCitationUrlsFromExcerpt(fetched.excerpt!) : []
+      let stored:
+        | { kind: 'disabled' | 'rejected' | 'withdrawn' | 'observed' }
+        | { kind: 'stored' | 'updated', sourceId: string, rightsRevision: number, grants: Array<{ id: string, key: string, revision: number, pathOnly?: true }> }
+        | null = null
+      if (typeof dispatch.observationVersion === 'number'
+        && (fetched.rights.provenance === 'link_license' || fetched.rights.provenance === 'html_license')) {
+        const publisher = new URL(fetched.finalUrl).hostname
+        stored = await ctx.runMutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+          canonicalUrl: fetched.finalUrl,
+          fetch: { observationVersion: dispatch.observationVersion, urls: [...observedUrls] },
+          publisherReservationId: reservationId,
+          tokenIdentifier: identity.tokenIdentifier,
+          publicLocator: fetched.publicLocator,
+          title: fetched.title?.trim() || deriveNeutralPublisherTitleFromUrl(fetched.finalUrl),
+          publisher,
+          attribution: fetched.license ? `${publisher} (${fetched.license})` : publisher,
+          license: fetched.license, licenseUrl: fetched.licenseUrl,
+          rightsProvenance: fetched.rights.provenance,
+          rightsPolicyVersion: fetched.rights.policyVersion,
+          contentHash: fetched.contentHash, contentType: fetched.contentType, verifiedExcerpt: fetched.excerpt ?? '',
+          citationUrls, nowMs: resolveNow(),
+        })
+      }
+
+      const storedRightsRevision = stored && 'rightsRevision' in stored ? stored.rightsRevision : undefined
+      const storedGrants = stored && 'grants' in stored ? stored.grants : undefined
+      const eligibleCandidate = hasExcerpt && storedRightsRevision !== undefined
 
       await bestEffortSettle(ctx, {
         tokenIdentifier: identity.tokenIdentifier,
         reservationId,
         permitToken,
         settlementIdempotencyKey: settlementKey,
-        outcome: rightsBlocked ? 'definitive_no_charge' : 'charged',
+        outcome: 'charged',
         actualChargeMicroUsd: 0,
-        resultCount: rightsBlocked ? 0 : 1,
-        outcomeCode: rightsBlocked ? invalidationReason : 'publisher_fetch_verified',
+        resultCount: eligibleCandidate ? 1 : 0,
+        outcomeCode: eligibleCandidate ? 'publisher_fetch_verified' : 'publisher_unverified',
         ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
       })
 
-      if (rightsBlocked) {
-        return suppressed
-          ? { verified: false, reasonCode: invalidationReason }
-          : { verified: false, reasonCode: 'suppression_failed', fatalDenial: true }
-      }
-
-      // The mutation checks every visited hop against the pre-I/O observation
-      // sequence, even when query parameters or rollback preclude caching.
-      if (typeof dispatch.observationVersion !== 'number' || !fetched.excerpt?.trim()
+      if (typeof dispatch.observationVersion !== 'number' || !hasExcerpt
         || (fetched.rights.provenance !== 'link_license' && fetched.rights.provenance !== 'html_license')) {
         return { verified: false, reasonCode: 'publisher_unverified' }
       }
-      const citationUrls = extractInlineCitationUrlsFromExcerpt(fetched.excerpt)
-      const publisher = new URL(fetched.finalUrl).hostname
-      const stored = await ctx.runMutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
-        canonicalUrl: fetched.finalUrl,
-        fetch: { observationVersion: dispatch.observationVersion, urls: [...observedUrls] },
-        publicLocator: fetched.publicLocator,
-        title: fetched.title?.trim() || deriveNeutralPublisherTitleFromUrl(fetched.finalUrl),
-        publisher,
-        attribution: fetched.license ? `${publisher} (${fetched.license})` : publisher,
-        license: fetched.license, licenseUrl: fetched.licenseUrl,
-        rightsProvenance: fetched.rights.provenance,
-        rightsPolicyVersion: fetched.rights.policyVersion,
-        contentHash: fetched.contentHash, contentType: fetched.contentType, verifiedExcerpt: fetched.excerpt,
-        citationUrls, nowMs: resolveNow(),
-      })
-      if (stored.rightsRevision === undefined) return { verified: false, reasonCode: 'rights_prohibited' }
+      if (storedRightsRevision === undefined) {
+        return { verified: false, reasonCode: stored?.kind === 'disabled' ? 'phase_g_disabled' : 'rights_prohibited' }
+      }
 
       return {
         verified: true,
         finalUrl: fetched.finalUrl,
-        rightsRevision: stored.rightsRevision,
-        grants: stored.grants,
+        rightsRevision: storedRightsRevision,
+        grants: storedGrants,
         publicLocator: fetched.publicLocator,
         ...(fetched.title ? { title: fetched.title } : {}),
         ...(fetched.license ? { license: fetched.license } : {}),
@@ -880,9 +909,17 @@ export async function orchestratePhaseGDiscovery(
       }
     }
     catch (error) {
+      if (error instanceof SafeFetchError) {
+        for (const url of error.observedUrls ?? []) observedUrls.add(url)
+      }
       const code = error instanceof SafeFetchError ? error.code : 'safe_fetch_failed'
       const retryable = error instanceof SafeFetchError ? error.retryable : true
-      const suppressionFailed = code === 'robots_denied' && !await suppress('robots_denied')
+      const withdrawalReason = code === 'robots_denied'
+        ? 'robots_denied' as const
+        : code === 'authentication_required'
+          ? 'rights_prohibited' as const
+          : null
+      const suppressionFailed = withdrawalReason !== null && !await suppress(withdrawalReason)
       await bestEffortSettle(ctx, {
         tokenIdentifier: identity.tokenIdentifier,
         reservationId,
@@ -1566,10 +1603,16 @@ export async function orchestratePhaseGDiscovery(
   const candidatePins = waterfall.candidates
     .filter(candidate => candidate.sourceKind !== 'folder_document'
       && !(scope.kind === 'blueprint' && candidate.lane === 'existing_accepted')
-      && !pendingUrls.has(candidate.url))
+      && (candidate.folderlessSourceId !== undefined || !pendingUrls.has(candidate.url)))
     .map(candidate => ({
-      canonicalUrl: candidate.url, rightsRevision: candidate.rightsRevision, verifiedContentHash: candidate.verifiedContentHash,
-      grants: candidate.grants, cachePin: candidate.cachePin,
+      canonicalUrl: candidate.url,
+      rightsRevision: candidate.rightsRevision,
+      verifiedContentHash: candidate.verifiedContentHash,
+      grants: candidate.grants,
+      cachePin: candidate.cachePin,
+      ...(candidate.folderlessSourceId
+        ? { folderlessSourceId: candidate.folderlessSourceId as Id<'phaseGFolderlessSources'> }
+        : {}),
     }))
   const deliveredSnapshots = new Set(waterfall.candidates.map(candidate => candidate.sourceSnapshotId))
 

@@ -554,3 +554,25 @@ it('records every redirect hop in SafeFetchResult.observedUrls on success', asyn
     'https://publisher.example.com/final-c',
   ])
 })
+
+it.each([401, 403] as const)('attaches observedUrls on HTTP %i authentication_required across redirects', async (statusCode) => {
+  const onSourceUrl = vi.fn()
+  const transport = sequence(
+    response(404),
+    response(302, { location: 'https://publisher.example.com/gated-chapter' }),
+    response(404),
+    response(statusCode, { 'content-type': 'text/html' }),
+  )
+  await expect(safeFetchSource('https://example.com/start', { transport, onSourceUrl })).rejects.toMatchObject({
+    code: 'authentication_required',
+    retryable: false,
+    observedUrls: [
+      'https://example.com/start',
+      'https://publisher.example.com/gated-chapter',
+    ],
+  })
+  expect(onSourceUrl.mock.calls.flat()).toEqual([
+    'https://example.com/start',
+    'https://publisher.example.com/gated-chapter',
+  ])
+})

@@ -1,4 +1,4 @@
-import { isPublicEvidenceWithdrawn, sessionPublicEvidenceAvailable, sessionPublicEvidenceIds } from './lib/learnPhaseGSourceAuthority'
+import { hasStoredPublicSourceProvenance, isPublicEvidenceWithdrawn, sessionPublicEvidenceAvailable, sessionPublicEvidenceIds } from './lib/learnPhaseGSourceAuthority'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { hasStoredPilotScope, isRetiringPilot, pilotMarkerForMember, withStoredPilotMembership } from './lib/learnV2PilotBoundary'
 import { patchLearnCheckProgress } from './lib/learnV2PilotCheckDisposition'
@@ -430,6 +430,7 @@ async function sessionScope(
   userId: string,
   target: Id<'studySessions'> | Doc<'studySessions'> | null,
   teachingGuard?: AnyTeachingTxGuard,
+  requirePublicEvidenceManifest = false,
 ) {
   const session = typeof target === 'string' ? await getLearnSession(ctx, target) : target
   if (!session || session.userId !== userId) {
@@ -465,7 +466,7 @@ async function sessionScope(
     || blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision || objective.blueprintRevisionId !== blueprint._id
     || content.status !== 'published' || content.studySessionId !== session._id || content.blueprintRevisionId !== blueprint._id || content.objectiveId !== objective._id || content.studyPlanRevisionId !== plan._id
     || session.startedSessionContentRevision !== content.revision) throw new Error('Started session pin is no longer current')
-  if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint)) throw new Error('Started session evidence is unavailable')
+  if (!await sessionPublicEvidenceAvailable(ctx, content, blueprint, requirePublicEvidenceManifest, requirePublicEvidenceManifest)) throw new Error('Started session evidence is unavailable')
   return { session, plan, root, content, blueprint, objective, voidRow,
     planRecordRevision: authority.recordRevision, teachingRef }
 }
@@ -475,8 +476,9 @@ async function legacyScoringScope(
   userId: string,
   target: Id<'studySessions'> | Doc<'studySessions'> | null,
   teachingGuard?: AnyTeachingTxGuard,
+  requirePublicEvidenceManifest = false,
 ) {
-  const scope = await sessionScope(ctx, userId, target, teachingGuard)
+  const scope = await sessionScope(ctx, userId, target, teachingGuard, requirePublicEvidenceManifest)
   const work = await resolveStoredMeasurementWork(ctx, { userId, session: scope.session })
   if (work)
     throw new Error('Saved submission and verified execution receipt required')
@@ -790,7 +792,7 @@ async function exactContentEvidence(ctx: MutationCtx | QueryCtx, userId: string,
       const source = sourceId && await ctx.db.get(sourceId)
       if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined
         || !source || source.userId !== userId || source.evidencePurgedAt !== undefined || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'
-        || source._id !== excerpt.sourceSnapshotId || !sourceIds.has(String(source._id)) && (HAS_PHASE_G_CAPABILITIES || source.publicAccess !== undefined) && await isPublicEvidenceWithdrawn(ctx, source)
+        || source._id !== excerpt.sourceSnapshotId || !sourceIds.has(String(source._id)) && (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source)) && await isPublicEvidenceWithdrawn(ctx, source)
         || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8) throw new Error('Started session evidence is unavailable')
       sourceIds.set(String(source._id), source._id)
       verifierVersions.add(support.verifierVersion)
@@ -1286,7 +1288,7 @@ export const markMasteryScoringDispatched = internalMutation({
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.status !== 'leased' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Mastery scoring lease unavailable')
     if (!job.studySessionId || !job.blueprintRevisionId) throw new Error('Mastery scoring authority is unavailable')
-    const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId)
+    const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId, undefined, job.hasPublicEvidence === true)
     if (scope.blueprint._id !== job.blueprintRevisionId) throw new Error('Active Blueprint pointer is unavailable')
     if (!job.providerRequestDigest || !job.providerRequestBytes || !job.providerRequestVersion || !job.providerPolicyVersion || !job.providerJobVersion
       || !job.providerPayloadPolicyVersion || !job.providerLogPolicyVersion || !job.providerRetentionPolicyVersion || !job.providerDeletionPolicyVersion
@@ -1346,11 +1348,11 @@ export const authorizeMasteryScoringIo = internalMutation({
       }
       // Folder retrieval can itself transmit the prompt of a mixed-source lesson.
       if (!job.studySessionId) throw new Error('Mastery scoring authority is unavailable')
-      await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId)
+      await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId, undefined, job.hasPublicEvidence === true)
       return { kind: 'allowed' as const }
     }
     if (!job.studySessionId || job.providerPilotManifestVersion !== args.adaptiveAdmission.manifestVersion) return { kind: 'denied' as const, code: 'adaptive_activity_authority_unavailable', retryable: false }
-    const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId)
+    const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId, undefined, job.hasPublicEvidence === true)
     const authority = await adaptiveScoringAuthority(ctx, args.tokenIdentifier, scope, args.adaptiveAdmission, undefined, job)
     if (!authority.allowed) return { kind: authority.kind, code: authority.code, retryable: false }
     if (job.adaptiveThreadId !== args.adaptiveAdmission.threadId || job.adaptiveActivityId !== authority.activity._id || authority.activity.scoringJobId !== job._id) return { kind: 'denied' as const, code: 'adaptive_activity_authority_unavailable', retryable: false }

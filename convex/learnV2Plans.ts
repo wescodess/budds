@@ -2,6 +2,8 @@ import { makeFunctionReference } from 'convex/server'
 import { getLiveFolder, isFolderAncestryLive } from './lib/folderAncestry'
 import { getLearnSession, legacyLearnSessionReads, patchLearnSession, promoteLearnSession, promoteReadLearnLegacySessions } from './lib/learnV2SessionStates'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
+import { hasPublicEvidence, hasStoredPublicSourceProvenance } from './lib/learnPhaseGSourceAuthority'
 import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
@@ -429,11 +431,16 @@ async function supportedSourceIds(ctx: MutationCtx, userId: string, objectiveId:
   const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objectiveId)).take(65)
   if (links.length > 64) throw new Error('Session content source scope is outside the bounded contract')
   const sourceIds: Id<'learnSourceSnapshots'>[] = []
+  let hasPublicSource = false
   for (const link of links) {
-    if (link.coverage !== 'gap' && await sourceSupportsGeneration(ctx, userId, link.sourceSnapshotId)) sourceIds.push(link.sourceSnapshotId)
+    if (link.coverage !== 'gap' && await sourceSupportsGeneration(ctx, userId, link.sourceSnapshotId, (source) => {
+      if (hasStoredPublicSourceProvenance(source) || (HAS_PHASE_G_CAPABILITIES && hasPublicEvidence(source))) {
+        hasPublicSource = true
+      }
+    })) sourceIds.push(link.sourceSnapshotId)
   }
   const unique = [...new Map(sourceIds.map(id => [String(id), id])).values()].sort((a, b) => String(a).localeCompare(String(b)))
-  return unique
+  return { sourceIds: unique, hasPublicSource }
 }
 
 async function scheduleOrderedSessionContentJobs(
@@ -458,7 +465,7 @@ async function scheduleOrderedSessionContentJobs(
 ) {
   const created: Id<'learnJobs'>[] = []
   for (const session of params.sessions) {
-    const supportIds = await supportedSourceIds(ctx, params.userId, session.objectiveId)
+    const { sourceIds: supportIds, hasPublicSource } = await supportedSourceIds(ctx, params.userId, session.objectiveId)
     let inputDigest: string
     let commandIntentDigest: string | undefined
     if (session.workloadBinding) {
@@ -508,6 +515,7 @@ async function scheduleOrderedSessionContentJobs(
       expectedBlueprintRecordRevision: params.expectedBlueprintRecordRevision,
       expectedSessionRevision: session.revision,
       attempts: 0,
+      ...(hasPublicSource ? { hasPublicEvidence: true as const } : {}),
       dispatchSupportingSourceSnapshotIds: supportIds,
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
       providerModel: isLearnOpenWeightRoutingEnabled()

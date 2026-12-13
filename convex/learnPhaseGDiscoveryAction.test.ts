@@ -3001,3 +3001,404 @@ test.each(['A', 'B', 'C'] as const)('registered A -> B -> C discovery withdraws 
     vi.useRealTimers()
   }
 })
+
+test.each(['withdraw_A', 'withdraw_B', 'regrant_B_same_bytes', 'license_correction_B'] as const)(
+  'promoted T0 A -> B -> C rediscovery suppresses withdrawn/corrected hop (%s) before delayed cleanup reaches owner',
+  async (scenario) => {
+    vi.useFakeTimers()
+    try {
+      const t = convexTest(schema, modules)
+      const learner = await folderlessActionFixture(t)
+      phaseGFlags.sharedPublicSourceCache = true
+      const hopA = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+      const hopB = 'https://cdn.example.org/t0-hop-b'
+      const hopC = 'https://publisher.example.org/t0-final-c'
+      const contentHash = 'a'.repeat(64)
+      const excerpt = 'Quantum harmonic oscillator ladder operator derivation for T0 rediscovery.'
+
+      vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+        String(input).includes('wikipedia.org')
+          ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+          : { message: { items: [] } },
+      ))))
+      vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested, options) => {
+        if (requested !== hopA) throw new SafeFetchError('network_failure')
+        options?.onSourceUrl?.(hopA)
+        options?.onSourceUrl?.(hopB)
+        options?.onSourceUrl?.(hopC)
+        return {
+          ...makeSafeFetchSuccess(hopC, 'permitted', excerpt),
+          observedUrls: [hopA, hopB, hopC],
+          license: 'CC0-1.0',
+          licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+          contentHash,
+        }
+      })
+
+      // 1. Discover and promote T1 -> T0 with full A -> B -> C stored hop grants.
+      const first = await learner.run(1)
+      expect(first.verifiedCoverageCount).toBe(1)
+      const storedRow = (await t.run(ctx => ctx.db.query('phaseGFolderlessSources').first()))!
+      expect(storedRow.rightsGrants).toHaveLength(3)
+      const owner = t.withIdentity(OWNER)
+      await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+        folderlessVoidId: learner.folderlessVoidId,
+        sourceId: storedRow._id,
+        expectedSourceRevision: storedRow.revision,
+      })
+
+      // 2. Seed 8 earlier recipients sharing hopA/hopB/hopC so the first cleanup batch
+      //    is completely consumed before reaching our T0 owner!
+      const { sourceRightsKey } = await import('./lib/learnPhaseGSourceAuthority')
+      const [keyA, keyB, keyC] = await Promise.all([sourceRightsKey(hopA), sourceRightsKey(hopB), sourceRightsKey(hopC)])
+      await t.run(async (ctx) => {
+        const now = Date.now()
+        for (let i = 0; i < 8; i++) {
+          const otherUser = `https://auth.example.com|delay-recipient-${i}`
+          const otherVoid = await ctx.db.insert('phaseGFolderlessVoids', {
+            storageVersion: 'learn-v2.phase-g-storage.v1',
+            userId: otherUser,
+            title: `Other ${i}`,
+            familiarity: 'First time seeing this',
+            focus: 'Quantum harmonic oscillator',
+            stage: 'discovery',
+            status: 'active',
+            revision: 1,
+            createdAt: now - 10_000 + i,
+            updatedAt: now - 10_000 + i,
+          })
+          await ctx.db.insert('phaseGFolderlessSources', {
+            storageVersion: 'learn-v2.phase-g-storage.v1',
+            userId: otherUser,
+            folderlessVoidId: otherVoid,
+            sourceKey: `delay-${i}`,
+            canonicalUrl: hopC,
+            rightsRevision: 0,
+            rightsKey: keyC!,
+            rightsGrants: [
+              { key: keyC!, revision: 0 },
+              { key: keyA!, revision: 0 },
+              { key: keyB!, revision: 0 },
+            ],
+            hasRedirectHops: true,
+            tier: 'T1',
+            originalTier: 'T1',
+            title: 'Other recipient',
+            displayHost: 'publisher.example.org',
+            publicLocator: hopC,
+            attribution: 'Publisher',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'html_license',
+            verifiedContentHash: contentHash,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: excerpt,
+            hasEntailmentVerifiedT0Block: false,
+            revision: 1,
+            createdAt: now - 10_000 + i,
+            updatedAt: now - 10_000 + i,
+          })
+        }
+      })
+
+      // 3. Prepare T0 rediscovery BEFORE the hop change, then mutate hop A or B AFTER
+      //    preparation (before delivery commit) — simulating the exact TOCTOU race while
+      //    8 earlier recipients consume the first cleanup batch!
+      const wsBefore = (await learner.reload()).workspace!
+      const prep = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: learner.folderlessVoidId,
+          expectedVoidRevision: wsBefore.revision,
+        },
+        nowMs: learner.now,
+      })
+      expect(prep.existingAcceptedCandidates).toHaveLength(1)
+      expect(prep.existingAcceptedCandidates[0]?.grants).toHaveLength(3)
+      expect(prep.existingAcceptedCandidates[0]?.folderlessSourceId).toBe(String(storedRow._id))
+
+      // Trigger the hop change between prepareDiscoveryContext and commitDiscoveryDeliveryAuthority
+      // (without running scheduled continuations, so our owner's row is still untouched in DB!).
+      const targetHop = scenario === 'withdraw_A' ? hopA : hopB
+      const mutateTargetHop = async () => {
+        if (scenario === 'withdraw_A' || scenario === 'withdraw_B') {
+          await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+            urls: [targetHop],
+            reason: 'robots_denied',
+            nowMs: learner.now + 100,
+          })
+        }
+        else if (scenario === 'regrant_B_same_bytes') {
+          await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+            urls: [hopB],
+            reason: 'rights_prohibited',
+            nowMs: learner.now + 100,
+          })
+          await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+            canonicalUrl: hopB,
+            publicLocator: hopB,
+            title: 'Quantum harmonic oscillator',
+            attribution: 'Publisher',
+            license: 'CC0-1.0',
+            licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+            rightsProvenance: 'html_license',
+            contentHash,
+            contentType: 'text/html',
+            verifiedExcerpt: excerpt,
+            expectedRightsRevision: 1,
+            nowMs: learner.now + 120,
+          })
+        }
+        else {
+          await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+            canonicalUrl: hopB,
+            publicLocator: hopB,
+            title: 'Quantum harmonic oscillator',
+            attribution: 'Publisher',
+            license: 'PDM-1.0',
+            licenseUrl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+            rightsProvenance: 'html_license',
+            contentHash,
+            contentType: 'text/html',
+            verifiedExcerpt: excerpt,
+            expectedRightsRevision: 0,
+            nowMs: learner.now + 100,
+          })
+        }
+      }
+
+      // Hook into the real registered orchestratePhaseGDiscovery pipeline right after
+      // prepareDiscoveryContext and before commitDiscoveryDeliveryAuthority!
+      let mutated = false
+      const originalRunQuery = t.query.bind(t)
+      const hookedCtx = {
+        auth: { getUserIdentity: async () => OWNER },
+        runQuery: async (ref: Parameters<typeof t.query>[0], qArgs: Record<string, unknown>) => {
+          const res = await originalRunQuery(ref, qArgs as never)
+          if (!mutated && typeof res === 'object' && res !== null && 'existingAcceptedCandidates' in res) {
+            mutated = true
+            await mutateTargetHop()
+          }
+          return res
+        },
+        runMutation: t.mutation.bind(t),
+      }
+      // Make external providers return empty so only existing T0 could satisfy coverage.
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ pages: [], message: { items: [] } }))))
+
+      const rediscovery = await orchestratePhaseGDiscovery(hookedCtx as never, {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: learner.folderlessVoidId,
+          expectedVoidRevision: wsBefore.revision,
+        },
+        idempotencyKey: `t0-rediscovery-${scenario}`,
+      }, { nowMs: () => learner.now + 200 })
+
+      expect(mutated).toBe(true)
+      expect(rediscovery.verifiedCoverageCount).toBe(0)
+      expect(rediscovery.coverageMet).toBe(false)
+      expect(rediscovery.candidates).toEqual([])
+      expect(JSON.stringify(rediscovery)).not.toContain(excerpt)
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  },
+)
+
+test.each([401, 403] as const)('discovery HTTP %i authentication_required withdraws prior grant across promotion, workspace, and rollback export', async (statusCode) => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const { run, reload, owner, folderlessVoidId, record } = await folderlessActionFixture(t)
+    const url = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+    const redirected = `https://publisher.example.org/gated-${statusCode}`
+    await record([url, redirected])
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+        : { message: { items: [] } },
+    ))))
+    vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested, options) => {
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(redirected)
+      throw new SafeFetchError('authentication_required', false, [requested, redirected])
+    })
+
+    const result = await run(2)
+    expect(result).toMatchObject({ candidates: [], verifiedCoverageCount: 0, coverageMet: false })
+
+    const workspace = (await reload()).workspace!
+    expect(workspace.sources).toHaveLength(2)
+    expect(workspace.sources.every(row => row.rightsWithdrawn && !row.verifiedExcerpt)).toBe(true)
+    const row = workspace.sources[0]!
+    await expect(owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId, publicSourceId: row.publicSourceId, expectedSourceRevision: row.revision,
+    })).rejects.toThrow(/prohibited/u)
+
+    // Rollback export must also withhold withdrawn excerpt.
+    phaseGFlags.enabled = false
+    let auth = await owner.mutation(api.dataExport.authorizePersonalExport, {})
+    while (!auth.done) {
+      auth = await owner.mutation(api.dataExport.authorizePersonalExport, {
+        authorizationId: auth.authorizationId, cursor: auth.cursor ?? undefined,
+      })
+    }
+    const exported = await owner.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessSources',
+      paginationOpts: { numItems: 8, cursor: null },
+      authorizationId: auth.authorizationId,
+    })
+    expect(exported.page.every(item => 'rightsStatus' in item && item.rightsStatus === 'prohibited' && !('verifiedExcerpt' in item))).toBe(true)
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test.each(['excerptless_pdf_content_change', 'rollback_content_change', 'rollback_cc0_to_pdm_same_bytes'] as const)(
+  'discovery records definitive correction (%s) so prior revision advances, rollback export withholds excerpt, and re-enabled T0 promotion is rejected',
+  async (scenario) => {
+    vi.useFakeTimers()
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-phase-g-export-secret')
+    try {
+      const t = convexTest(schema, modules)
+      const learner1 = await folderlessActionFixture(t)
+      const learner2Identity = { tokenIdentifier: `https://auth.example.com|observer-${scenario}`, name: 'Observer' }
+      const owner2 = t.withIdentity(learner2Identity)
+      await owner2.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: learner2Identity.tokenIdentifier, enabled: true })
+      const created2 = await owner2.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Quantum harmonic oscillator', focus: 'Ladder operators', familiarity: 'Heard the terms',
+      })
+      if (!created2.enabled) throw new Error('missing workspace')
+      const learner2 = {
+        folderlessVoidId: created2.voidId,
+        run: (expectedVoidRevision = 1) => owner2.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+          teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId: created2.voidId, expectedVoidRevision },
+          idempotencyKey: `observer-discovery-${scenario}`,
+        }),
+      }
+      phaseGFlags.sharedPublicSourceCache = true
+
+      const url = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+      const h1 = '1'.repeat(64)
+      const h2 = '2'.repeat(64)
+      const excerpt1 = 'Original quantum harmonic oscillator permitted passage.'
+
+      vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+        String(input).includes('wikipedia.org')
+          ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+          : { message: { items: [] } },
+      ))))
+
+      // 1. Learner 1 acquires permitted HTML page at rightsRevision 0 (h1, CC0-1.0).
+      vi.mocked(safeFetchModule.safeFetchSource).mockImplementationOnce(async () => ({
+        ...makeSafeFetchSuccess(url, 'permitted', excerpt1),
+        license: 'CC0-1.0',
+        licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+        contentHash: h1,
+      }))
+      expect((await learner1.run(1)).verifiedCoverageCount).toBe(1)
+      const learner1RowBefore = (await t.run(ctx => ctx.db.query('phaseGFolderlessSources').first()))!
+      expect(learner1RowBefore.rightsRevision).toBe(0)
+
+      // 2. Evict shared cache so Learner 2 performs a live publisher fetch observing the replacement.
+      await t.run(async (ctx) => {
+        const cacheRow = await ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', url)).unique()
+        if (cacheRow) await ctx.db.delete(cacheRow._id)
+      })
+
+      vi.mocked(safeFetchModule.safeFetchSource).mockImplementationOnce(async () => {
+        if (scenario === 'excerptless_pdf_content_change') {
+          return {
+            finalUrl: url,
+            observedUrls: [url],
+            publicLocator: url,
+            title: 'Quantum harmonic oscillator PDF',
+            license: 'CC0-1.0',
+            licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+            contentHash: h2,
+            contentType: 'application/pdf',
+            wireBytes: 256,
+            decodedBytes: 256,
+            excerpt: undefined,
+            trustClassification: 'untrusted_source_data',
+            rights: { status: 'permitted', provenance: 'link_license', policyVersion: 'learn-v2.rights.v2' },
+            fetchPolicyVersion: 'learn-v2.fetch.v2',
+          }
+        }
+        // Mid-flight rollback occurs while the publisher fetch is executing!
+        phaseGFlags.enabled = false
+        phaseGFlags.sharedPublicSourceCache = false
+        if (scenario === 'rollback_content_change') {
+          return {
+            ...makeSafeFetchSuccess(url, 'permitted', 'Updated replacement quantum oscillator passage.'),
+            license: 'CC0-1.0',
+            licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+            contentHash: h2,
+          }
+        }
+        return {
+          ...makeSafeFetchSuccess(url, 'permitted', excerpt1),
+          license: 'PDM-1.0',
+          licenseUrl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+          contentHash: h1,
+        }
+      })
+
+      const res2 = await learner2.run(1)
+      expect(res2.candidates).toEqual([])
+      expect(res2.verifiedCoverageCount).toBe(0)
+
+      // Canonical authority revision MUST have advanced from 0 -> 1!
+      const { readAuthority } = await import('./lib/learnPhaseGSourceAuthority')
+      const authorityAfter = await t.run(ctx => readAuthority(ctx, url))
+      expect(authorityAfter?.revision).toBe(1)
+
+      // During rollback: Learner 1's export MUST omit the old excerpt, and no new cache/grant was admitted for Learner 2!
+      phaseGFlags.enabled = false
+      phaseGFlags.sharedPublicSourceCache = false
+      const owner1 = t.withIdentity(OWNER)
+      let auth = await owner1.mutation(api.dataExport.authorizePersonalExport, {})
+      while (!auth.done) {
+        auth = await owner1.mutation(api.dataExport.authorizePersonalExport, {
+          authorizationId: auth.authorizationId, cursor: auth.cursor ?? undefined,
+        })
+      }
+      const exported1 = await owner1.query(api.dataExport.getUserDataPage, {
+        collection: 'phaseGFolderlessSources',
+        paginationOpts: { numItems: 8, cursor: null },
+        authorizationId: auth.authorizationId,
+      })
+      expect(exported1.page[0]).toMatchObject({ rightsStatus: 'prohibited' })
+      expect(JSON.stringify(exported1)).not.toContain(excerpt1)
+
+      const learner2Rows = await t.run(ctx =>
+        ctx.db.query('phaseGFolderlessSources')
+          .withIndex('by_userId_and_folderlessVoidId', q => q.eq('userId', learner2Identity.tokenIdentifier).eq('folderlessVoidId', learner2.folderlessVoidId))
+          .collect(),
+      )
+      expect(learner2Rows).toEqual([])
+
+      // After re-enabling: Learner 1 MUST NOT be able to promote the stale revision-0 source!
+      phaseGFlags.enabled = true
+      const currentRow1 = (await t.run(ctx => ctx.db.get(learner1RowBefore._id)))!
+      await expect(owner1.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+        folderlessVoidId: learner1.folderlessVoidId,
+        sourceId: currentRow1._id,
+        expectedSourceRevision: currentRow1.revision,
+      })).rejects.toThrow(/prohibited/u)
+
+      // Bounded scheduled cleanup drains Learner 1's stale row cleanly.
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+      const drainedRow1 = await t.run(ctx => ctx.db.get(learner1RowBefore._id))
+      expect(drainedRow1).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  },
+)

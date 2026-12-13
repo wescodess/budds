@@ -1,11 +1,13 @@
 import {
   commitVerifiedPublicAccess,
+  hasStoredPublicSourceProvenance,
   invalidateOwnerEvidenceForSweeps,
   isPublicEvidenceWithdrawn,
   latestObservation,
   type RightsSweep,
   withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { getLiveFolder } from './lib/folderAncestry'
 import { invalidateTodayAuthority } from './lib/learnV2TodayAdmission'
@@ -240,7 +242,9 @@ const sourceSummary = v.object({
 })
 
 function sourceView(source: Doc<'learnSourceSnapshots'>, teachingAllowed = true) {
-  teachingAllowed ||= !LEARN_MEASUREMENT_CAPABILITIES.responses && !source.publicAccess && !source.fetchPolicyVersion
+  teachingAllowed ||= !LEARN_MEASUREMENT_CAPABILITIES.responses
+    && !HAS_PHASE_G_CAPABILITIES
+    && !hasStoredPublicSourceProvenance(source)
   return {
     _id: source._id,
     sourceIdentityId: source.sourceIdentityId,
@@ -700,7 +704,7 @@ export const replayOrAcquireFetch = internalMutation({
     if (recent.length >= LEARN_V2_FETCH_ADMISSION_POLICY.ownerRateLimit) return { kind: 'retryable_denial' as const, reason: 'rate_limited' as const }
     const leaseToken = crypto.randomUUID()
     const leaseId = await ctx.db.insert('learnSourceFetchLeases', {
-      observationVersion: await latestObservation(ctx),
+      ...(HAS_PHASE_G_CAPABILITIES ? { observationVersion: await latestObservation(ctx) } : {}),
       userId,
       learningVoidId: source.learningVoidId,
       sourceSnapshotId: source._id,
@@ -828,27 +832,33 @@ export const commitFetchResult = internalMutation({
       const retainPrivateLocator = args.result.rightsStatus === 'permitted'
       let publicAccess:
         | {
-            submitted: { key: string, revision: number }
-            fetched: { key: string, revision: number }
-            hops: Array<{ key: string, revision: number }>
+            submitted: { key: string, revision: number, pathOnly?: true }
+            fetched: { key: string, revision: number, pathOnly?: true }
+            hops: Array<{ key: string, revision: number, pathOnly?: true }>
           }
         | undefined
+      let primaryRightsKey: string | undefined
+      let primaryRightsRevision: number | undefined
       if (retainPrivateLocator) {
-        const committedAccess = await commitVerifiedPublicAccess(ctx, {
-          submitted: identity.canonicalUrl,
-          fetched: finalUrl,
-          observedUrls: args.result.observedUrls,
-          hash: args.result.contentHash,
-          observation: lease.observationVersion,
-          rightsProvenance: args.result.rightsProvenance as 'link_license' | 'html_license',
-          license: args.result.license,
-          licenseUrl: args.result.licenseUrl,
-          rightsPolicyVersion: args.result.rightsPolicyVersion,
-          now,
-        })
-        publicAccess = committedAccess.publicAccess
-        if (committedAccess.corrections.length) {
-          await applySweeps(committedAccess.corrections)
+        if (HAS_PHASE_G_CAPABILITIES || lease.observationVersion !== undefined) {
+          const committedAccess = await commitVerifiedPublicAccess(ctx, {
+            submitted: identity.canonicalUrl,
+            fetched: finalUrl,
+            observedUrls: args.result.observedUrls,
+            hash: args.result.contentHash,
+            observation: lease.observationVersion,
+            rightsProvenance: args.result.rightsProvenance as 'link_license' | 'html_license',
+            license: args.result.license,
+            licenseUrl: args.result.licenseUrl,
+            rightsPolicyVersion: args.result.rightsPolicyVersion,
+            now,
+          })
+          publicAccess = committedAccess.publicAccess
+          primaryRightsKey = committedAccess.primaryRightsKey
+          primaryRightsRevision = committedAccess.primaryRightsRevision
+          if (committedAccess.corrections.length) {
+            await applySweeps(committedAccess.corrections)
+          }
         }
       }
       else {
@@ -867,11 +877,11 @@ export const commitFetchResult = internalMutation({
         sourceRevision: `sha256:${args.result.contentHash}`,
         publicLocator: finalPublicLocator,
         privateLocator: retainPrivateLocator ? finalUrl : undefined,
-        publicAccess,
         ...(publicAccess
           ? {
-              publicRightsKey: publicAccess.fetched.key,
-              publicRightsRevision: publicAccess.fetched.revision,
+              publicAccess,
+              publicRightsKey: primaryRightsKey,
+              publicRightsRevision: primaryRightsRevision,
               ...(publicAccess.hops.length > 1 ? { hasRedirectHops: true as const } : {}),
             }
           : {}),
@@ -908,10 +918,10 @@ export const commitFetchResult = internalMutation({
     }
     else {
       requireSourceTransition(source.status, 'unavailable')
-      if (args.result.reason === 'robots_denied') {
+      if (args.result.reason === 'robots_denied' || args.result.reason === 'authentication_required') {
         const { sweeps } = await withdrawObservedPublicAccess(ctx, {
           urls: [identity.canonicalUrl, ...(args.result.observedUrls ?? [])],
-          reason: 'robots_denied',
+          reason: args.result.reason === 'robots_denied' ? 'robots_denied' : 'noarchive',
           now,
         })
         if (sweeps.length) await applySweeps(sweeps)
@@ -1181,7 +1191,7 @@ async function terminalCommand(ctx: MutationCtx, args: {
   if (args.command === 'accept_source') {
     requireSourceTransition(source.status, 'user_accepted')
     if (effectiveStatus(source) !== 'evaluated' || source.conflictStatus !== 'clear' || source.rightsStatus === 'prohibited'
-      || (source.publicAccess || source.privateLocator) && await isPublicEvidenceWithdrawn(ctx, source)) throw new Error('Source cannot be accepted')
+      || (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source)) && await isPublicEvidenceWithdrawn(ctx, source)) throw new Error('Source cannot be accepted')
     if (!source.blueprintRevisionId) throw new Error('Blueprint revision not found')
     const currentAccepted = await ctx.db.query('learnSourceSnapshots')
       .withIndex('by_userId_and_blueprintRevisionId_and_effectiveStatus', q => q
@@ -1209,6 +1219,8 @@ async function terminalCommand(ctx: MutationCtx, args: {
       rejectedAt: now,
       publicLocator: sanitizePublicSourceLocator(source.publicLocator),
       privateLocator: undefined,
+      ...(source.publicRightsKey !== undefined ? { publicRightsKey: 'purged' } : {}),
+      ...(source.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
       recordRevision,
       updatedAt: now,
     })

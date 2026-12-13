@@ -688,13 +688,16 @@ async function requestBody(args: {
   maxWireBytes: number
   maxDecodedBytes: number
   acceptedMime?: Set<string>
+  observedUrls?: readonly string[]
 }) {
   const response = await args.transport(args.url, args.deadlineAt)
   try {
     assertDeadline(args.deadlineAt, args.now)
     const status = response.statusCode ?? 0
     if (status === 206 || header(response.headers, 'content-range') !== undefined) throw new SafeFetchError('partial_content')
-    if (status === 401 || status === 403) throw new SafeFetchError('authentication_required')
+    if (status === 401 || status === 403) {
+      throw new SafeFetchError('authentication_required', false, args.observedUrls?.length ? [...args.observedUrls] : undefined)
+    }
     const declaredLength = Number(header(response.headers, 'content-length'))
     if (Number.isFinite(declaredLength) && declaredLength > args.maxWireBytes) throw new SafeFetchError('declared_size_overflow')
     if (status !== 200) throw new SafeFetchError('http_status', status === 408 || status === 425 || status === 429 || status >= 500)
@@ -834,6 +837,7 @@ export async function safeFetchSource(value: string, options: {
         maxWireBytes: options.maxWireBytes ?? MAX_WIRE_BYTES,
         maxDecodedBytes: options.maxDecodedBytes ?? MAX_DECODED_BYTES,
         acceptedMime,
+        observedUrls,
       })
       validateContentSignature(result.body, result.mediaType)
       assertDeadline(deadlineAt, now)

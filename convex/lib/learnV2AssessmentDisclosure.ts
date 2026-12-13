@@ -1,4 +1,5 @@
-import { hasPublicEvidence, isPublicEvidenceWithdrawn, sessionPublicEvidenceAvailable } from './learnPhaseGSourceAuthority'
+import { hasPublicEvidence, hasStoredPublicSourceProvenance, isPublicEvidenceWithdrawn, sessionPublicEvidenceAvailable } from './learnPhaseGSourceAuthority'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 import { getLearnSession } from './learnV2SessionStates'
 import { getLiveFolder } from './folderAncestry'
 import { z } from 'zod'
@@ -151,8 +152,12 @@ export async function canReadSourceEvidence(ctx: ReadCtx, source: Doc<'learnSour
 export async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: string, source: Doc<'learnSourceSnapshots'>) {
   if (source.userId !== userId) return false
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    if (source.publicAccess !== undefined && (source.rightsStatus === 'prohibited' || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable')) {
+    const hasStoredProvenance = hasStoredPublicSourceProvenance(source)
+    if (hasStoredProvenance && (source.rightsStatus === 'prohibited' || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable')) {
       return false
+    }
+    if (!HAS_PHASE_G_CAPABILITIES && !hasStoredProvenance) {
+      return true
     }
     return source.rightsStatus !== 'permitted' || !hasPublicEvidence(source) || !await isPublicEvidenceWithdrawn(ctx, source)
   }

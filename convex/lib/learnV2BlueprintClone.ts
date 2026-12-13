@@ -4,7 +4,7 @@ import { LEARN_V2_BLUEPRINT_LIMITS } from '../../shared/learn-v2-blueprint'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../../shared/learn-phase-e-capabilities'
 import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 import { inheritConceptMappingsForClonedObjectiveInTx } from './learnConceptLineage'
-import { hasPublicEvidence, isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
+import { hasStoredPublicSourceProvenance, isIdentityOnlyLegacyPublicSnapshot, isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
 import { sanitizePublicSourceLocator } from './learnV2SourceSanitization'
 
 function stored<T extends { _id: unknown, _creationTime: unknown }>(row: T) {
@@ -73,11 +73,13 @@ export async function cloneBlueprintChildren(
     const { folderManifestId: _folderManifestId, ...sourceValue } = stored(sourceSnapshot)
     const { hasPhaseEDependencies: _hasPhaseEDependencies, ...cleanSourceValue } = sourceValue
     const cloneNow = options?.now ?? Date.now()
+    const needsCanonicalRightsCheck = HAS_PHASE_G_CAPABILITIES
+      || hasStoredPublicSourceProvenance(sourceSnapshot)
+      || isIdentityOnlyLegacyPublicSnapshot(sourceSnapshot)
     const isWithdrawn = sourceSnapshot.evidencePurgedAt !== undefined
       || sourceSnapshot.rightsStatus === 'prohibited'
       || (sourceSnapshot.effectiveStatus ?? sourceSnapshot.status) === 'unavailable'
-      || ((sourceSnapshot.publicAccess !== undefined || hasPublicEvidence(sourceSnapshot) || HAS_PHASE_G_CAPABILITIES)
-        && await isPublicEvidenceWithdrawn(ctx, sourceSnapshot))
+      || (needsCanonicalRightsCheck && await isPublicEvidenceWithdrawn(ctx, sourceSnapshot))
     if (isWithdrawn) {
       const cloneId = await ctx.db.insert('learnSourceSnapshots', {
         ...(conceptIdentityEnabled ? cleanSourceValue : sourceValue),
@@ -88,6 +90,8 @@ export async function cloneBlueprintChildren(
         unavailableReason: sourceSnapshot.unavailableReason ?? 'policy_denied',
         privateLocator: undefined,
         publicLocator: sanitizePublicSourceLocator(sourceSnapshot.publicLocator),
+        ...(sourceSnapshot.publicRightsKey !== undefined ? { publicRightsKey: 'purged' } : {}),
+        ...(sourceSnapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
         objectKey: undefined,
         folderId: undefined,
         filename: undefined,

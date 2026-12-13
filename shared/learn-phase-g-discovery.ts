@@ -236,11 +236,12 @@ export type DiscoveryWaterfallStage = typeof DISCOVERY_WATERFALL_STAGES[number]
 
 export type DiscoveryRightsStatus = 'permitted' | 'unknown' | 'prohibited'
 
-export type SourceGrant = { id: string, key: string, revision: number }
+export type SourceGrant = { id: string, key: string, revision: number, pathOnly?: true }
 
 export type DiscoveryCandidate = {
   id: string
   publicSourceId?: string
+  folderlessSourceId?: string
   rightsRevision?: number
   grants?: SourceGrant[]
   cachePin?: string
@@ -801,6 +802,32 @@ export function deriveCanonicalRightsUrl(rawUrl: string | undefined): string | n
     parsed.search = ''
     parsed.hash = ''
     return canonicalizeSharedPublicSourceUrl(parsed.toString())
+  }
+  catch {
+    return null
+  }
+}
+
+/**
+ * Derives the normalized representation URL preserving normalized query
+ * parameters (sorted by key/value). Used ONLY to compute an opaque SHA-256
+ * representation digest for content/licence change detection; NEVER persisted
+ * in shared records.
+ */
+export function deriveCanonicalRepresentationUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null
+  const canonical = canonicalizeDiscoveryUrl(rawUrl)
+  if (!canonical) return null
+  try {
+    const parsed = new URL(canonical)
+    parsed.hash = ''
+    const base = canonicalizeSharedPublicSourceUrl(`${parsed.origin}${parsed.pathname}`)
+    if (!base) return null
+    const entries = [...parsed.searchParams.entries()]
+    if (entries.length === 0) return base
+    entries.sort(([ka, va], [kb, vb]) => (ka < kb ? -1 : ka > kb ? 1 : va < vb ? -1 : va > vb ? 1 : 0))
+    const normalizedSearch = new URLSearchParams(entries).toString()
+    return normalizedSearch ? `${base}?${normalizedSearch}` : base
   }
   catch {
     return null

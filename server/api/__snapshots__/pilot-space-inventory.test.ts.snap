@@ -489,7 +489,7 @@ learnPhaseGSearch
   reserveAndSealDispatchPermit [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, discoveryRunKey -> identifier or key, learningVoidId -> learningVoids, providerAccountKey -> identifier or key, providerWindowKey -> identifier or key, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives, voidScopeKey -> identifier or key
   setBudgetPeriodStatus [shared guard]: productMonthKey -> identifier or key
   settleReservation [specific authority]: permitToken -> identifier or key, providerRequestId -> identifier or key, reservationId -> phaseGSearchReservations, settlementIdempotencyKey -> identifier or key
-  storeVerifiedSharedPublicSource [shared guard]: publicLocator -> identifier or key
+  storeVerifiedSharedPublicSource [shared guard]: publicLocator -> identifier or key, publisherReservationId -> phaseGSearchReservations
   upsertApprovedProviderProfile [shared guard]: providerAccountKey -> identifier or key, providerWindowKey -> identifier or key
   verifyDiscoveryDeliveryAuthority [specific authority]: acceptedSnapshotPins.sourceSnapshotId -> learnSourceSnapshots, blueprintRevisionId -> learnBlueprintRevisions, learningVoidId -> learningVoids, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
 

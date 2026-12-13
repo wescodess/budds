@@ -20,6 +20,7 @@ import { activityResponseTargets, digestLegacyFingerprint, legacySourceIds, priv
 import { sourceSupportsGeneration } from './lib/learnV2BackingSource'
 import { appendLearnMeasurementFact, nextLearnMeasurementSourceSequence } from './lib/learnV2MeasurementFacts'
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { LEARN_PROGRESSION_COLLECTIONS } from '../shared/learn-v2-progression-storage-manifest'
 import { LEARN_TEACHING_BRIEF_COLLECTIONS } from '../shared/learn-v2-teaching-storage-manifest'
 import { invalidateLearnerBriefDependenciesBatch } from './lib/learnV2LearnerBriefInvalidation'
@@ -228,6 +229,8 @@ async function startedContentUsesSource(ctx: MutationCtx, job: Doc<'learnJobs'>,
   const session = job.studySessionId && await getLearnSession(ctx, job.studySessionId)
   if (!session || session.userId !== job.userId || !session.startedSessionContentId) return true
   const contentId = session.startedSessionContentId
+  const content = await ctx.db.get(contentId)
+  if (content?.publicEvidenceIds?.includes(sourceSnapshotId)) return true
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', job.userId).eq('sessionContentId', contentId)).take(33)
   if (!claims.length || claims.length > 32) return true
   for (const claim of claims) {
@@ -288,7 +291,24 @@ export const purgeLegacySourceCopies = internalMutation({
     }
     if (args.phase === 'jobs') {
       const page = await ctx.db.query('learnJobs').withIndex('by_userId_and_learningVoidId_and_type', q => q.eq('userId', args.userId).eq('learningVoidId', snapshot.learningVoidId)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
-      for (const job of page.page) if (await jobDependsOnSource(ctx, job, snapshot._id)) await purgeDependentJob(ctx, job, snapshot._id)
+      for (const job of page.page) {
+        if (!await jobDependsOnSource(ctx, job, snapshot._id)) continue
+        await purgeDependentJob(ctx, job, snapshot._id)
+        // Purge sessionContent produced from this generation job even if the
+        // withdrawn source snapshot was an uncited generation input.
+        if (job.type === 'session_content_generation' && job.studySessionId) {
+          const contents = await ctx.db.query('sessionContent')
+            .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', args.userId).eq('studySessionId', job.studySessionId!))
+            .take(BATCH_SIZE)
+          for (const content of contents) {
+            if (content.blueprintRevisionId !== undefined && job.blueprintRevisionId !== undefined && content.blueprintRevisionId !== job.blueprintRevisionId) continue
+            await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, {
+              userId: args.userId,
+              sessionContentId: content._id,
+            })
+          }
+        }
+      }
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeLegacySourceCopies, { ...args, phase: page.isDone ? 'lifecycle' : 'jobs', cursor: page.isDone ? undefined : page.continueCursor })
       return
     }
@@ -309,7 +329,7 @@ export const purgeLegacySourceCopies = internalMutation({
 })
 
 export const purgeContentCopies = internalMutation({
-  args: { userId: v.string(), sessionContentId: v.id('sessionContent'), phase: v.optional(v.literal('activities')), cursor: v.optional(v.string()) },
+  args: { userId: v.string(), sessionContentId: v.id('sessionContent'), phase: v.optional(v.union(v.literal('claims'), v.literal('activities'))), cursor: v.optional(v.string()) },
   handler: async (ctx, args) => {
     const content = await ctx.db.get(args.sessionContentId)
     if (!content || content.userId !== args.userId) return
@@ -330,6 +350,18 @@ export const purgeContentCopies = internalMutation({
         return
       }
     }
+    if (args.phase === 'claims') {
+      const page = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.userId).eq('sessionContentId', content._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
+      for (const claim of page.page) {
+        if (claim.claim !== '[purged]') await ctx.db.patch(claim._id, { claim: '[purged]' })
+        const supports = await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', args.userId).eq('sessionContentClaimId', claim._id)).take(16)
+        for (const support of supports) {
+          if (support.evidenceStatus !== 'evidence_unavailable') await ctx.db.patch(support._id, { evidenceStatus: 'evidence_unavailable' })
+        }
+      }
+      await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, { ...args, phase: page.isDone ? 'activities' : 'claims', cursor: page.isDone ? undefined : page.continueCursor })
+      return
+    }
     if (args.phase === 'activities') {
       const page = await ctx.db.query('learningThreadActivities').withIndex('by_userId_and_sessionContentId_and_updatedAt', q => q.eq('userId', args.userId).eq('sessionContentId', content._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
       for (const activity of page.page) await redactActivityCopies(ctx, activity)
@@ -345,7 +377,8 @@ export const purgeContentCopies = internalMutation({
       fadedPracticeJson: undefined,
       canonicalTextDigest: undefined,
     })
-    await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, { ...args, phase: page.isDone ? 'activities' : undefined, cursor: page.isDone ? undefined : page.continueCursor })
+    const nextPhase = HAS_PHASE_G_CAPABILITIES || Boolean(content.publicEvidenceIds?.length) ? 'claims' as const : 'activities' as const
+    await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, { ...args, phase: page.isDone ? nextPhase : undefined, cursor: page.isDone ? undefined : page.continueCursor })
   },
 })
 
@@ -1026,6 +1059,8 @@ export const purgeSourceEvidence = internalMutation({
         folderId: undefined,
         filename: undefined,
         privateLocator: undefined,
+        ...(snapshot.publicRightsKey !== undefined ? { publicRightsKey: 'purged' } : {}),
+        ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
         evidencePurgedAt: Date.now(),
       })
       if (targetedSnapshot) return { pending: false }

@@ -20,8 +20,8 @@ import {
 } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import {
-  cacheRevision, canDeliverSource, invalidateOwnerEvidenceForSweeps, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
-  readAuthority, readLiveSharedCacheGrants, type RightsSweep, sourceContentKey, sourceRightsKey, sourceRightsMetadataKey, type StoredRightsGrant, writeAuthority,
+  cacheRevision, canDeliverSource, hasRepresentationQuery, invalidateOwnerEvidenceForSweeps, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
+  readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, readRepresentationAuthority, type RightsSweep, sourceContentKey, sourceRightsKey, sourceRightsMetadataKey, type StoredRightsGrant, writeAuthority, writePathBarrierAuthority,
 } from './lib/learnPhaseGSourceAuthority'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
@@ -51,6 +51,7 @@ import {
   ALLOWED_T2_TEACHING_USES,
   canonicalizeDiscoveryUrl,
   canonicalizeSharedPublicSourceUrl,
+  deriveCanonicalRepresentationUrl,
   deriveCanonicalRightsUrl,
   extractObjectiveGapTerms,
   matchesObjectiveGapRelevance,
@@ -2016,35 +2017,111 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     doi: v.optional(v.string()),
     citationUrls: v.optional(v.array(v.string())),
     expectedRightsRevision: v.optional(v.number()),
+    publisherReservationId: v.optional(v.id('phaseGSearchReservations')),
+    tokenIdentifier: v.optional(v.string()),
     fetch: v.optional(v.object({ observationVersion: v.number(), urls: v.array(v.string()) })),
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
+    const now = resolveNowMs(args.nowMs)
+    const targetRepr = deriveCanonicalRepresentationUrl(args.canonicalUrl)
+    const targetPath = deriveCanonicalRightsUrl(args.canonicalUrl)
+    const sanitizedLicenseUrl = args.licenseUrl ? canonicalizeSharedPublicSourceUrl(args.licenseUrl) : null
+
+    // Mid-flight rollback: still advance canonical rightsRevision and schedule bounded
+    // cleanup for existing grants whose content or licence changed against a live
+    // dispatched publisher fetch reservation, while refusing to admit new grants/cache.
     if (!HAS_PHASE_G_CAPABILITIES) {
+      const dispatch = args.publisherReservationId ? await ctx.db.get(args.publisherReservationId) : null
+      if (!args.fetch || dispatch?.provider !== 'publisher_safe_fetch' || dispatch.dispatchState !== 'dispatched'
+        || !args.tokenIdentifier || !ownsSettlementRight(dispatch, args.tokenIdentifier)
+        || !targetRepr || !targetPath || !args.contentHash.trim()) {
+        return { kind: 'disabled' as const }
+      }
+      const reprUrls = [...new Set([
+        targetRepr,
+        ...args.fetch.urls.map(deriveCanonicalRepresentationUrl).filter((url): url is string => url !== null),
+      ])]
+      if (reprUrls.length > 6) return { kind: 'disabled' as const }
+      const observation = await latestObservation(ctx) + 1
+      if (!Number.isSafeInteger(args.fetch.observationVersion) || args.fetch.observationVersion >= observation) {
+        return { kind: 'disabled' as const }
+      }
+      const contentKey = await sourceContentKey(args.contentHash)
+      const rightsMetadataHash = await sourceRightsMetadataKey({
+        rightsProvenance: args.rightsProvenance,
+        license: args.license,
+        licenseUrl: sanitizedLicenseUrl ?? args.licenseUrl,
+        rightsPolicyVersion: args.rightsPolicyVersion,
+      })
+      const corrections: RightsSweep[] = []
+      const seenKeys = new Set<string>()
+      for (const reprUrl of reprUrls) {
+        const pathUrl = deriveCanonicalRightsUrl(reprUrl)
+        if (!pathUrl) continue
+        const entry = reprUrl !== pathUrl
+          ? await readRepresentationAuthority(ctx, reprUrl)
+          : await readAuthority(ctx, pathUrl)
+        if (!entry || seenKeys.has(entry.key)) continue
+        seenKeys.add(entry.key)
+        if ((!entry.root && !entry.cache) || entry.denied) continue
+        if ((entry.root?.observationVersion ?? 0) > args.fetch.observationVersion) continue
+        const contentChanged = Boolean(entry.contentKey && entry.contentKey !== contentKey)
+        const metadataChanged = Boolean(entry.rightsMetadataHash && entry.rightsMetadataHash !== rightsMetadataHash)
+        if (contentChanged || metadataChanged) {
+          const grant = await writeAuthority(ctx, entry, observation, args.rightsProvenance, now, contentKey, rightsMetadataHash)
+          if (grant.revision > entry.revision) corrections.push({ id: grant.id, revision: grant.revision })
+        }
+      }
+      if (corrections.length) {
+        await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { sweeps: corrections })
+      }
       return { kind: 'disabled' as const }
     }
-    // A query-bearing publisher response can update its opaque authority only.
+
+    // A query-bearing publisher response updates its path barrier + opaque representation authority only.
     const canonicalUrl = canonicalizeSharedPublicSourceUrl(args.canonicalUrl)
     const publicLocator = canonicalizeSharedPublicSourceUrl(args.publicLocator)
     const title = args.title.normalize('NFKC').replace(/\s+/gu, ' ').trim().slice(0, 300)
     const verifiedExcerpt = args.verifiedExcerpt.trim().slice(0, 2_000)
-    const target = deriveCanonicalRightsUrl(args.canonicalUrl)
-    if (!target || !title || !verifiedExcerpt || !args.contentHash.trim() || (!args.fetch && (!canonicalUrl || !publicLocator))) {
+    if (!targetRepr || !targetPath || !args.contentHash.trim()
+      || (!args.fetch && (!title || !verifiedExcerpt || !canonicalUrl || !publicLocator))) {
       return { kind: 'rejected' as const }
     }
-    const now = resolveNowMs(args.nowMs)
-    const urls = new Set([target, ...(args.fetch?.urls ?? []).map(deriveCanonicalRightsUrl)])
-    if (urls.size > 6) return { kind: 'rejected' as const }
-    const entries = []
-    for (const url of urls) {
-      const entry = await readAuthority(ctx, url ?? undefined)
-      if (!entry || (args.fetch
-        ? (entry.root?.observationVersion ?? 0) > args.fetch.observationVersion
-        : entry.revision !== (args.expectedRightsRevision ?? 0))) return { kind: 'withdrawn' as const }
-      entries.push(entry)
+    const reprUrls = [...new Set([
+      targetRepr,
+      ...(args.fetch?.urls ?? []).map(deriveCanonicalRepresentationUrl).filter((url): url is string => url !== null),
+    ])]
+    if (reprUrls.length > 6) return { kind: 'rejected' as const }
+
+    const pathPlans = new Map<string, { entry: NonNullable<Awaited<ReturnType<typeof readAuthority>>>, contentChecked: boolean }>()
+    const reprPlans = new Map<string, NonNullable<Awaited<ReturnType<typeof readRepresentationAuthority>>>>()
+    for (const reprUrl of reprUrls) {
+      const pathUrl = deriveCanonicalRightsUrl(reprUrl)
+      if (!pathUrl) return { kind: 'rejected' as const }
+      const hasQuery = reprUrl !== pathUrl
+      let pathPlan = pathPlans.get(pathUrl)
+      if (!pathPlan) {
+        const entry = await readAuthority(ctx, pathUrl)
+        if (!entry || (args.fetch
+          ? (entry.root?.observationVersion ?? 0) > args.fetch.observationVersion
+          : entry.revision !== (args.expectedRightsRevision ?? 0))) return { kind: 'withdrawn' as const }
+        pathPlan = { entry, contentChecked: false }
+        pathPlans.set(pathUrl, pathPlan)
+      }
+      if (!hasQuery) {
+        pathPlan.contentChecked = true
+      }
+      else {
+        const reprEntry = await readRepresentationAuthority(ctx, reprUrl)
+        if (!reprEntry || (args.fetch
+          ? (reprEntry.root?.observationVersion ?? 0) > args.fetch.observationVersion
+          : reprEntry.revision !== (args.expectedRightsRevision ?? 0))) return { kind: 'withdrawn' as const }
+        reprPlans.set(reprUrl, reprEntry)
+      }
     }
+
     const contentKey = await sourceContentKey(args.contentHash)
-    const sanitizedLicenseUrl = args.licenseUrl ? canonicalizeSharedPublicSourceUrl(args.licenseUrl) : null
     const rightsMetadataHash = await sourceRightsMetadataKey({
       rightsProvenance: args.rightsProvenance,
       license: args.license,
@@ -2055,18 +2132,38 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     if (args.fetch && (!Number.isSafeInteger(args.fetch.observationVersion) || args.fetch.observationVersion >= observation)) {
       return { kind: 'rejected' as const }
     }
-    const grants = []
+
+    const grants: Array<{ id: Id<'phaseGSharedPublicSources'>, key: string, revision: number, pathOnly?: true }> = []
     const corrections: RightsSweep[] = []
-    for (const entry of entries) {
-      const grant = await writeAuthority(ctx, entry, observation, args.rightsProvenance, now, contentKey, rightsMetadataHash)
+    for (const [, plan] of pathPlans) {
+      if (plan.contentChecked) {
+        const grant = await writeAuthority(ctx, plan.entry, observation, args.rightsProvenance, now, contentKey, rightsMetadataHash)
+        grants.push(grant)
+        if (grant.revision > plan.entry.revision) corrections.push({ id: grant.id, revision: grant.revision })
+      }
+      else if (!plan.entry.root || plan.entry.denied) {
+        const grant = await writePathBarrierAuthority(ctx, plan.entry, observation, args.rightsProvenance, now)
+        grants.push(grant)
+      }
+      else {
+        grants.push({ id: plan.entry.root._id, key: plan.entry.key, revision: plan.entry.revision, pathOnly: true })
+      }
+    }
+    for (const reprEntry of reprPlans.values()) {
+      const grant = await writeAuthority(ctx, reprEntry, observation, args.rightsProvenance, now, contentKey, rightsMetadataHash)
       grants.push(grant)
-      if (grant.revision > entry.revision) corrections.push({ id: grant.id, revision: grant.revision })
+      if (grant.revision > reprEntry.revision) corrections.push({ id: grant.id, revision: grant.revision })
     }
     if (corrections.length) {
       await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { sweeps: corrections })
     }
+    // Excerptless replacements (e.g. permitted PDFs) still record canonical authority
+    // revisions and schedule cleanup above, but are never admitted as candidates or cached.
+    if (!verifiedExcerpt || !title) {
+      return { kind: 'observed' as const }
+    }
     const rightsRevision = grants[0]!.revision
-    const entry = entries[0]!
+    const entry = pathPlans.get(targetPath)!.entry
     const existing = entry.cache && !entry.denied && entry.contentKey === contentKey
       && (!entry.rightsMetadataHash || entry.rightsMetadataHash === rightsMetadataHash)
       ? entry.cache
@@ -2081,7 +2178,11 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       .map(url => canonicalizeSharedPublicSourceUrl(url))
       .filter((url): url is string => url !== null)
       .slice(0, 8)
-    const storedGrants: StoredRightsGrant[] = grants.map(({ key, revision }) => ({ key, revision }))
+    const storedGrants: StoredRightsGrant[] = grants.map(({ key, revision, pathOnly }) => ({
+      key,
+      revision,
+      ...(pathOnly ? { pathOnly } : {}),
+    }))
 
     const doc = {
       storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
@@ -2166,7 +2267,12 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
     }
     const urls = new Set(args.urls?.slice(0, 8).map(deriveCanonicalRightsUrl))
-    const observation = urls.size ? await latestObservation(ctx) + 1 : 0
+    const queryReprUrls = new Set(
+      (args.urls?.slice(0, 8) ?? [])
+        .map(deriveCanonicalRepresentationUrl)
+        .filter((url): url is string => url !== null && hasRepresentationQuery(url)),
+    )
+    const observation = (urls.size || queryReprUrls.size) ? await latestObservation(ctx) + 1 : 0
     for (const url of urls) {
       const entry = url && await readAuthority(ctx, url)
       if (!entry) continue
@@ -2176,6 +2282,14 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       const { id, key, revision } = await writeAuthority(ctx, entry, observation, reason, now)
       pending.set(key, { id, revision })
       invalidatedShared++
+    }
+    for (const reprUrl of queryReprUrls) {
+      const reprEntry = await readRepresentationAuthority(ctx, reprUrl)
+      if (!reprEntry?.root) continue
+      const reason = args.reason === 'robots_denied' ? 'robots_denied'
+        : args.reason === 'rights_unknown' ? 'rights_unknown' : 'noarchive'
+      const { id, key, revision } = await writeAuthority(ctx, reprEntry, observation, reason, now)
+      pending.set(key, { id, revision })
     }
 
     const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, {
@@ -2341,10 +2455,13 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         if (source.tier !== 'T0' || source.rightsStatus === 'prohibited' || !source.verifiedExcerpt.trim()) continue
         const canonical = canonicalizeDiscoveryUrl(source.canonicalUrl ?? source.publicLocator)
         if (!canonical) continue
-        if (await isFolderlessSourceWithdrawn(ctx, source)) continue
+        const liveGrants = await readLiveFolderlessSourceGrants(ctx, source)
+        if (!liveGrants) continue
         const candidate: DiscoveryCandidate = {
           id: `accepted:folderless:${String(source._id)}`,
+          folderlessSourceId: String(source._id),
           ...(source.publicSourceId ? { publicSourceId: source.publicSourceId } : {}),
+          ...(liveGrants.length ? { grants: liveGrants } : {}),
           title: source.title,
           verifiedTitle: source.title,
           url: canonical,
@@ -2803,7 +2920,7 @@ const candidateAuthorityFields = {
   canonicalUrl: v.string(),
   rightsRevision: v.optional(v.number()),
   cachePin: v.optional(v.string()),
-  grants: v.optional(v.array(v.object({ key: v.string(), revision: v.number(), id: v.string() }))),
+  grants: v.optional(v.array(v.object({ key: v.string(), revision: v.number(), id: v.string(), pathOnly: v.optional(v.literal(true)) }))),
 }
 
 /**
@@ -2819,7 +2936,11 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
     teachingScope: phaseGTeachingScopeValidator,
     idempotencyKey: v.string(),
     acceptedSnapshotPins: v.array(acceptedSnapshotPinValidator),
-    candidatePins: v.optional(v.array(v.object({ ...candidateAuthorityFields, verifiedContentHash: v.optional(v.string()) }))),
+    candidatePins: v.optional(v.array(v.object({
+      ...candidateAuthorityFields,
+      verifiedContentHash: v.optional(v.string()),
+      folderlessSourceId: v.optional(v.id('phaseGFolderlessSources')),
+    }))),
     deliverHelp: v.boolean(),
     folderlessDelivery: v.optional(v.object({
       stage: v.union(
@@ -2930,7 +3051,20 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
     for (const pin of pins) {
       const url = deriveCanonicalRightsUrl(pin.canonicalUrl)
       if (!url) continue
-      if (('rightsStatus' in pin && pin.rightsStatus !== 'permitted') || !await canDeliverSource(ctx, pin, now)) {
+      let ownerSourceWithdrawn = false
+      if ('folderlessSourceId' in pin && pin.folderlessSourceId) {
+        const ownerSource = scope.kind === 'folderless_first_lesson' && folderlessVoid
+          ? await ctx.db.get(pin.folderlessSourceId)
+          : null
+        ownerSourceWithdrawn = !ownerSource
+          || ownerSource.userId !== args.tokenIdentifier
+          || ownerSource.folderlessVoidId !== folderlessVoid?._id
+          || ownerSource.tier !== 'T0'
+          || ownerSource.rightsStatus !== 'permitted'
+          || (pin.verifiedContentHash !== undefined && ownerSource.verifiedContentHash !== pin.verifiedContentHash)
+          || await isFolderlessSourceWithdrawn(ctx, ownerSource)
+      }
+      if (ownerSourceWithdrawn || ('rightsStatus' in pin && pin.rightsStatus !== 'permitted') || !await canDeliverSource(ctx, pin, now)) {
         suppressedCanonicalUrlsSet.add(url)
       }
       else liveUrls.add(url)
@@ -3017,12 +3151,19 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
 
         const rightsKey = await sourceRightsKey(canonical) ?? undefined
         const storedGrants: StoredRightsGrant[] | undefined = candidate.grants?.length
-          ? candidate.grants.slice(0, 6).map(({ key, revision }) => ({ key, revision }))
+          ? candidate.grants.slice(0, 12).map(({ key, revision, pathOnly }) => ({
+              key,
+              revision,
+              ...(pathOnly ? { pathOnly } : {}),
+            }))
           : undefined
         const grantsMatchExisting = (existingGrants: readonly StoredRightsGrant[] | undefined) => {
           const left = existingGrants ?? []
           const right = storedGrants ?? []
-          return left.length === right.length && left.every((grant, idx) => grant.key === right[idx]?.key && grant.revision === right[idx]?.revision)
+          return left.length === right.length && left.every((grant, idx) =>
+            grant.key === right[idx]?.key
+            && grant.revision === right[idx]?.revision
+            && Boolean(grant.pathOnly) === Boolean(right[idx]?.pathOnly))
         }
         const normalizedCandidateLicense = candidate.license?.trim() ? candidate.license.trim().slice(0, 80) : undefined
         const dedupKey = `${canonical}|${contentHash.toLowerCase()}`

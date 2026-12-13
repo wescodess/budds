@@ -185,7 +185,7 @@ import { closeUnplayableTodayChecks, canEnrollTodayMeasurementColdCheck, prepare
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner } from './lib/learnV2AssessmentDelivery';
 import { recordLearnMeasurementInstructionForOwner } from './lib/learnV2Measurement';
 import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
-import { hasPublicEvidence, isPublicEvidenceWithdrawn, publicEvidenceAvailable, sessionPublicEvidenceAvailable, sessionPublicEvidenceIds } from './lib/learnPhaseGSourceAuthority';
+import { hasPublicEvidence, hasStoredPublicSourceProvenance, isPublicEvidenceWithdrawn, publicEvidenceAvailable, sessionPublicEvidenceAvailable, sessionPublicEvidenceIds } from './lib/learnPhaseGSourceAuthority';
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady';
 import {
   evaluateSessionAdmissionForOwner,
@@ -1350,11 +1350,10 @@ async function loadPhaseDGenerationContextForOwner(
   }
 
   const publicEvidenceIds = new Set(
-    HAS_PHASE_G_CAPABILITIES
-      ? [...assembled.primarySources, ...assembled.retrievalSources]
-          .filter(source => !source.folderEvidence)
-          .map(source => source.snapshot._id)
-      : [],
+    [...assembled.primarySources, ...assembled.retrievalSources]
+      .filter(source => !source.folderEvidence
+        && (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source.snapshot)))
+      .map(source => source.snapshot._id),
   );
   let remediation: LearnV2RemediationVerificationContext | null = null;
   let exposedCaseAliases: string[] | undefined;
@@ -3626,7 +3625,7 @@ export async function getSessionContentGenerationInputInTx(
         .first();
       if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== learningVoid._id
         || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt
-        || ((HAS_PHASE_G_CAPABILITIES || source.publicAccess !== undefined) && await isPublicEvidenceWithdrawn(ctx, source)))
+        || ((HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source)) && await isPublicEvidenceWithdrawn(ctx, source)))
         throw new LearnSessionContentInputError("evidence_unavailable");
       const base = {
         alias: `source-${String(sources.length + 1).padStart(3, "0")}`,
@@ -3764,7 +3763,7 @@ export const getSessionContentGenerationInput = internalQuery({
         .first();
       if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== learningVoid._id
         || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt
-        || ((HAS_PHASE_G_CAPABILITIES || source.publicAccess !== undefined) && await isPublicEvidenceWithdrawn(ctx, source)))
+        || ((HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source)) && await isPublicEvidenceWithdrawn(ctx, source)))
         throw new LearnSessionContentInputError("evidence_unavailable");
       const base = {
         alias: `source-${String(sources.length + 1).padStart(3, "0")}`,
@@ -3800,6 +3799,7 @@ async function checkDispatchEvidence(
   protocol: 2 | undefined,
   guard?: InternalTeachingContinuationGuard,
 ) {
+  if (!HAS_PHASE_G_CAPABILITIES && job.hasPublicEvidence !== true) return null;
   const ids = job.dispatchSupportingSourceSnapshotIds;
   if (!ids?.length || await publicEvidenceAvailable(ctx, job.userId, ids, job.learningVoidId)) return null;
   // Older actions ignore a returned block and would still send the payload.
@@ -5717,12 +5717,13 @@ export async function commitTreatmentSessionContentCandidateInTx(
     const storedEvidence = excerpt?.rightsStatus === "permitted" && !!excerpt.excerpt?.trim() && source.rightsStatus === "permitted";
     const folderLocator = !!excerpt && identity?.userId === args.tokenIdentifier && identity.learningVoidId === job.learningVoidId
       && identity.origin === "folder_document" && !!identity.folderDocumentId && typeof source.contentHash === "string" && typeof source.sourceRevision === "string";
+    const hasStoredProvenance = hasStoredPublicSourceProvenance(source);
     if (!excerpt || (!storedEvidence && !folderLocator)
-      || ((HAS_PHASE_G_CAPABILITIES || source.publicAccess !== undefined) && await isPublicEvidenceWithdrawn(ctx, source, identity))) {
+      || ((HAS_PHASE_G_CAPABILITIES || hasStoredProvenance) && await isPublicEvidenceWithdrawn(ctx, source, identity))) {
       await blockGuarded(ctx, job, "evidence_unavailable", guard);
       return { status: "blocked" as const };
     }
-    if (HAS_PHASE_G_CAPABILITIES && hasPublicEvidence(source, identity)) publicEvidenceIds.push(source._id);
+    if ((HAS_PHASE_G_CAPABILITIES && hasPublicEvidence(source, identity)) || hasStoredProvenance) publicEvidenceIds.push(source._id);
     sourceToExcerpt.set(String(source._id), excerpt._id);
     scoringExcerpts.set(String(source._id), excerpt.excerpt ?? '');
     sourceEvidence.set(String(source._id), {
@@ -6058,12 +6059,13 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       const storedEvidence = excerpt?.rightsStatus === "permitted" && !!excerpt.excerpt?.trim() && source.rightsStatus === "permitted";
       const folderLocator = !!excerpt && identity?.userId === args.tokenIdentifier && identity.learningVoidId === job.learningVoidId
         && identity.origin === "folder_document" && !!identity.folderDocumentId && typeof source.contentHash === "string" && typeof source.sourceRevision === "string";
+      const hasStoredProvenance = hasStoredPublicSourceProvenance(source);
       if (!excerpt || (!storedEvidence && !folderLocator)
-        || ((HAS_PHASE_G_CAPABILITIES || source.publicAccess !== undefined) && await isPublicEvidenceWithdrawn(ctx, source, identity))) {
+        || ((HAS_PHASE_G_CAPABILITIES || hasStoredProvenance) && await isPublicEvidenceWithdrawn(ctx, source, identity))) {
         await block(ctx, job, "evidence_unavailable");
         return { status: "blocked" as const };
       }
-      if (HAS_PHASE_G_CAPABILITIES && hasPublicEvidence(source, identity)) publicEvidenceIds.push(source._id);
+      if ((HAS_PHASE_G_CAPABILITIES && hasPublicEvidence(source, identity)) || hasStoredProvenance) publicEvidenceIds.push(source._id);
       sourceToExcerpt.set(String(source._id), excerpt._id);
       scoringExcerpts.set(String(source._id), excerpt.excerpt ?? '');
       sourceEvidence.set(String(source._id), {
@@ -7736,6 +7738,7 @@ export const retrySessionContentGeneration = mutation({
         expectedBlueprintRecordRevision: blueprint.recordRevision,
         expectedSessionRevision: sessionRevision,
         attempts: attemptsUsed,
+        ...(priorJob.hasPublicEvidence ? { hasPublicEvidence: true as const } : {}),
         dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
         providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
         providerModel: resolveLearnJobProviderModel(
@@ -7853,6 +7856,7 @@ export const retrySessionContentGeneration = mutation({
       expectedBlueprintRecordRevision: blueprint.recordRevision,
       expectedSessionRevision: sessionRevision,
       attempts: 0,
+      ...(priorJob.hasPublicEvidence ? { hasPublicEvidence: true as const } : {}),
       dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
       providerModel: isLearnOpenWeightRoutingEnabled()
@@ -9121,6 +9125,7 @@ export async function retrySessionContentGenerationInTx(
       expectedBlueprintRecordRevision: blueprint.recordRevision,
       expectedSessionRevision: sessionRevision,
       attempts: attemptsUsed,
+      ...(priorJob.hasPublicEvidence ? { hasPublicEvidence: true as const } : {}),
       dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
       providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
       providerModel: resolveLearnJobProviderModel(
@@ -9238,6 +9243,7 @@ export async function retrySessionContentGenerationInTx(
     expectedBlueprintRecordRevision: blueprint.recordRevision,
     expectedSessionRevision: sessionRevision,
     attempts: 0,
+    ...(priorJob.hasPublicEvidence ? { hasPublicEvidence: true as const } : {}),
     dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
     providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
     providerModel: isLearnOpenWeightRoutingEnabled()

@@ -1,7 +1,7 @@
 import { makeFunctionReference } from 'convex/server'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { deriveCanonicalRightsUrl, type SourceGrant } from '../../shared/learn-phase-g-discovery'
+import { deriveCanonicalRepresentationUrl, deriveCanonicalRightsUrl, type SourceGrant } from '../../shared/learn-phase-g-discovery'
 import {
   HAS_PHASE_G_CAPABILITIES,
   LEARN_PHASE_G_CAPABILITIES,
@@ -15,12 +15,14 @@ type ReadCtx = Pick<QueryCtx, 'db'>
 type Shared = Doc<'phaseGSharedPublicSources'>
 
 const DEFAULT_RIGHTS_POLICY_VERSION = 'learn-v2.rights.v2'
+const MAX_STORED_GRANTS = 12
 const purgeContentCopiesRef = makeFunctionReference<'mutation'>('learnV2Retention:purgeContentCopies')
 const purgeSourceEvidenceRef = makeFunctionReference<'mutation'>('learnV2Retention:purgeSourceEvidence')
 
 export type StoredRightsGrant = {
   key: string
   revision: number
+  pathOnly?: true
 }
 
 export type RightsSweep = {
@@ -38,6 +40,22 @@ export type RightsSweepContinuation = {
 export async function sourceRightsKey(url: string | undefined) {
   const canonical = deriveCanonicalRightsUrl(url)
   return canonical ? privacyDigest(['phase-g.access.v1', canonical]) : null
+}
+
+export function hasRepresentationQuery(url: string | undefined): boolean {
+  const repr = deriveCanonicalRepresentationUrl(url)
+  const path = deriveCanonicalRightsUrl(url)
+  return Boolean(repr && path && repr !== path)
+}
+
+// Opaque representation digest including normalized query parameters so
+// distinct resources such as /view?article=1 and /view?article=2 never collide
+// on content/licence corrections while NEVER persisting raw query strings.
+export async function sourceRepresentationRightsKey(url: string | undefined) {
+  const repr = deriveCanonicalRepresentationUrl(url)
+  const path = deriveCanonicalRightsUrl(url)
+  if (!repr || !path || repr === path) return null
+  return `repr:${await privacyDigest(['phase-g.repr.v1', repr])}`
 }
 
 export function sourceContentKey(hash: string) {
@@ -100,6 +118,54 @@ export async function readAuthority(ctx: ReadCtx, url: string | undefined) {
 
 type Authority = NonNullable<Awaited<ReturnType<typeof readAuthority>>>
 
+export async function readRepresentationAuthority(ctx: ReadCtx, url: string | undefined): Promise<Authority | null> {
+  const key = await sourceRepresentationRightsKey(url)
+  if (!key) return null
+  const root = await sharedRow(ctx, key)
+  const rightsMetadataHash = root?.rightsMetadataHash
+    ?? (root && root.rightsStatus === 'permitted'
+      && (root.rightsProvenance === 'link_license' || root.rightsProvenance === 'html_license')
+      ? await sourceRightsMetadataKey({
+          rightsProvenance: root.rightsProvenance,
+          license: root.license,
+          licenseUrl: root.licenseUrl,
+        })
+      : undefined)
+  return {
+    key,
+    root,
+    cache: null,
+    revision: root?.rightsRevision ?? 0,
+    denied: root?.rightsStatus === 'prohibited',
+    contentKey: root?.contentHash || undefined,
+    rightsMetadataHash,
+  }
+}
+
+export async function writePathBarrierAuthority(
+  ctx: MutationCtx,
+  entry: Authority,
+  observationVersion: number,
+  rightsProvenance: Shared['rightsProvenance'],
+  now: number,
+) {
+  const row = {
+    storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+    canonicalUrl: entry.key, publicLocator: '', title: '', attribution: '',
+    rightsStatus: 'permitted' as const,
+    rightsProvenance, rightsRevision: entry.revision, observationVersion,
+    rightsWithdrawnAt: entry.root?.rightsWithdrawnAt,
+    sweepPending: entry.root?.sweepPending,
+    contentHash: '', contentType: 'text/html' as const,
+    verifiedExcerpt: '', topicTokens: [], searchText: '', verifiedAt: now,
+    expiresAt: Number.MAX_SAFE_INTEGER,
+  }
+  if (entry.cache && entry.denied) await ctx.db.delete(entry.cache._id)
+  if (entry.root) await ctx.db.replace(entry.root._id, row)
+  const id = entry.root?._id ?? await ctx.db.insert('phaseGSharedPublicSources', row)
+  return { id, key: entry.key, revision: entry.revision, pathOnly: true as const }
+}
+
 export async function writeAuthority(
   ctx: MutationCtx,
   entry: Authority,
@@ -141,7 +207,7 @@ export async function isRightsGrantWithdrawn(ctx: ReadCtx, grant: StoredRightsGr
   if (!root) return grant.revision !== 0
   return root.rightsStatus !== 'permitted'
     || (root.rightsRevision ?? 0) !== grant.revision
-    || (contentKey !== undefined && !!root.contentHash && root.contentHash !== contentKey)
+    || (!grant.pathOnly && contentKey !== undefined && !!root.contentHash && root.contentHash !== contentKey)
 }
 
 export async function isCanonicalSharedSourceWithdrawn(ctx: ReadCtx, url: string | undefined,
@@ -153,17 +219,89 @@ export async function isCanonicalSharedSourceWithdrawn(ctx: ReadCtx, url: string
 
 export async function isFolderlessSourceWithdrawn(ctx: ReadCtx, source: Doc<'phaseGFolderlessSources'>) {
   if (source.rightsStatus !== 'permitted') return true
-  if (await isCanonicalSharedSourceWithdrawn(ctx, source.canonicalUrl ?? source.publicLocator,
-    source.rightsRevision, source.verifiedContentHash, source.rightsKey)) return true
-  if (!source.rightsGrants) return false
-  if (source.rightsGrants.length > 6) return true
+  const url = source.canonicalUrl ?? source.publicLocator
+  const hasQuery = hasRepresentationQuery(url)
+  if (await isCanonicalSharedSourceWithdrawn(ctx, url,
+    source.rightsRevision, hasQuery ? undefined : source.verifiedContentHash, source.rightsKey)) return true
+  if (!source.rightsGrants) {
+    if (hasQuery) {
+      const reprEntry = await readRepresentationAuthority(ctx, url)
+      const contentKey = await sourceContentKey(source.verifiedContentHash)
+      if (reprEntry && (reprEntry.denied || (reprEntry.contentKey && reprEntry.contentKey !== contentKey))) return true
+    }
+    return false
+  }
+  if (source.rightsGrants.length > MAX_STORED_GRANTS) return true
   const contentKey = await sourceContentKey(source.verifiedContentHash)
-  const primaryKey = source.rightsKey ?? await sourceRightsKey(source.canonicalUrl ?? source.publicLocator)
+  const primaryKey = source.rightsKey ?? await sourceRightsKey(url)
   for (const grant of source.rightsGrants) {
-    if (grant.key === primaryKey && grant.revision === (source.rightsRevision ?? 0)) continue
-    if (await isRightsGrantWithdrawn(ctx, grant, contentKey)) return true
+    if (grant.key === primaryKey && grant.revision === (source.rightsRevision ?? 0) && Boolean(grant.pathOnly) === hasQuery) continue
+    if (await isRightsGrantWithdrawn(ctx, grant, grant.pathOnly ? undefined : contentKey)) return true
   }
   return false
+}
+
+export async function readLiveFolderlessSourceGrants(
+  ctx: ReadCtx,
+  source: Doc<'phaseGFolderlessSources'>,
+): Promise<SourceGrant[] | null> {
+  if (source.rightsStatus !== 'permitted') return null
+  const url = source.canonicalUrl ?? source.publicLocator
+  const hasQuery = hasRepresentationQuery(url)
+  const primary = await readAuthority(ctx, url)
+  const contentKey = await sourceContentKey(source.verifiedContentHash)
+  if (!permits(primary, source.rightsRevision, hasQuery ? undefined : contentKey)
+    || (source.rightsKey !== undefined && source.rightsKey !== primary.key)) {
+    return null
+  }
+  if (source.rightsGrants?.length) {
+    if (source.rightsGrants.length > MAX_STORED_GRANTS) return null
+    const ordered = [
+      ...source.rightsGrants.filter(grant => grant.key === primary.key),
+      ...source.rightsGrants.filter(grant => grant.key !== primary.key),
+    ]
+    const grants: SourceGrant[] = []
+    let missingRoot = false
+    for (const storedGrant of ordered) {
+      const root = storedGrant.key === primary.key ? primary.root : await sharedRow(ctx, storedGrant.key)
+      if (!root) {
+        if (storedGrant.revision !== 0) return null
+        missingRoot = true
+        continue
+      }
+      if (root.rightsStatus !== 'permitted'
+        || (root.rightsRevision ?? 0) !== storedGrant.revision
+        || (!storedGrant.pathOnly && !!root.contentHash && root.contentHash !== contentKey)) {
+        return null
+      }
+      grants.push({
+        id: root._id,
+        key: storedGrant.key,
+        revision: storedGrant.revision,
+        ...(storedGrant.pathOnly ? { pathOnly: true as const } : {}),
+      })
+    }
+    if (missingRoot) return []
+    if (grants[0]?.key !== primary.key) {
+      if (!primary.root) return []
+      grants.unshift({
+        id: primary.root._id,
+        key: primary.key,
+        revision: primary.revision,
+        ...(hasQuery ? { pathOnly: true as const } : {}),
+      })
+    }
+    return grants
+  }
+  if (hasQuery) {
+    const reprEntry = await readRepresentationAuthority(ctx, url)
+    if (reprEntry && (reprEntry.denied || (reprEntry.contentKey && reprEntry.contentKey !== contentKey))) {
+      return null
+    }
+  }
+  return primary.root
+    ? [{ id: primary.root._id, key: primary.key, revision: primary.revision, ...(hasQuery ? { pathOnly: true as const } : {}) }]
+    : []
 }
 
 export async function readLiveSharedCacheGrants(ctx: ReadCtx, row: Shared): Promise<SourceGrant[] | null> {
@@ -171,13 +309,18 @@ export async function readLiveSharedCacheGrants(ctx: ReadCtx, row: Shared): Prom
   const contentKey = await sourceContentKey(row.contentHash)
   if (!permits(primary, row.rightsRevision, contentKey)) return null
   if (row.rightsGrants?.length) {
-    if (row.rightsGrants.length > 6 || row.rightsGrants[0]?.key !== primary.key) return null
+    if (row.rightsGrants.length > MAX_STORED_GRANTS || row.rightsGrants[0]?.key !== primary.key) return null
     const grants: SourceGrant[] = []
     for (const storedGrant of row.rightsGrants) {
       const root = storedGrant.key === primary.key ? primary.root : await sharedRow(ctx, storedGrant.key)
       if (!root || root.rightsStatus !== 'permitted' || (root.rightsRevision ?? 0) !== storedGrant.revision
-        || (root.contentHash && root.contentHash !== contentKey)) return null
-      grants.push({ id: root._id, key: storedGrant.key, revision: storedGrant.revision })
+        || (!storedGrant.pathOnly && root.contentHash && root.contentHash !== contentKey)) return null
+      grants.push({
+        id: root._id,
+        key: storedGrant.key,
+        revision: storedGrant.revision,
+        ...(storedGrant.pathOnly ? { pathOnly: true as const } : {}),
+      })
     }
     return grants
   }
@@ -201,15 +344,17 @@ export async function commitVerifiedPublicAccess(
     now: number
   },
 ) {
+  const reprSubmitted = deriveCanonicalRepresentationUrl(args.submitted)
+  const reprFetched = deriveCanonicalRepresentationUrl(args.fetched)
   const canonicalSubmitted = deriveCanonicalRightsUrl(args.submitted)
   const canonicalFetched = deriveCanonicalRightsUrl(args.fetched)
-  if (!canonicalSubmitted || !canonicalFetched) throw new Error('Source evidence unavailable')
-  const urlList = [...new Set([
-    canonicalSubmitted,
-    canonicalFetched,
-    ...(args.observedUrls ?? []).map(deriveCanonicalRightsUrl).filter((url): url is string => url !== null),
+  if (!reprSubmitted || !reprFetched || !canonicalSubmitted || !canonicalFetched) throw new Error('Source evidence unavailable')
+  const reprUrlList = [...new Set([
+    reprSubmitted,
+    reprFetched,
+    ...(args.observedUrls ?? []).map(deriveCanonicalRepresentationUrl).filter((url): url is string => url !== null),
   ])]
-  if (urlList.length > 6) throw new Error('Source evidence unavailable')
+  if (reprUrlList.length > 6) throw new Error('Source evidence unavailable')
 
   const contentKey = await sourceContentKey(args.hash)
   const rightsMetadataHash = await sourceRightsMetadataKey({
@@ -218,46 +363,119 @@ export async function commitVerifiedPublicAccess(
     licenseUrl: args.licenseUrl,
     rightsPolicyVersion: args.rightsPolicyVersion,
   })
-  const entries = new Map<string, Authority>()
+  const pathPlans = new Map<string, { entry: Authority, contentChecked: boolean, needsContentWrite: boolean, needsPathBarrierWrite: boolean }>()
+  const reprPlans = new Map<string, { entry: Authority, needsWrite: boolean }>()
   let needsWrite = false
-  for (const url of urlList) {
-    const entry = await readAuthority(ctx, url)
-    if (!entry || entry.denied) throw new Error('Source evidence unavailable')
-    const contentMatches = !entry.contentKey || entry.contentKey === contentKey
-    const metadataMatches = !entry.rightsMetadataHash || entry.rightsMetadataHash === rightsMetadataHash
-    const unchangedEpoch0 = entry.revision === 0 && contentMatches && metadataMatches
-    if (args.observation === undefined) {
-      if (entry.revision !== 0 || !contentMatches || !metadataMatches) throw new Error('Source evidence unavailable')
+
+  for (const reprUrl of reprUrlList) {
+    const pathUrl = deriveCanonicalRightsUrl(reprUrl)
+    if (!pathUrl) throw new Error('Source evidence unavailable')
+    const hasQuery = reprUrl !== pathUrl
+    let pathPlan = pathPlans.get(pathUrl)
+    if (!pathPlan) {
+      const entry = await readAuthority(ctx, pathUrl)
+      if (!entry || entry.denied) throw new Error('Source evidence unavailable')
+      pathPlan = { entry, contentChecked: false, needsContentWrite: false, needsPathBarrierWrite: false }
+      pathPlans.set(pathUrl, pathPlan)
     }
-    else if ((entry.root?.observationVersion ?? 0) > args.observation && !unchangedEpoch0) {
-      throw new Error('Source evidence unavailable')
+    const pathEntry = pathPlan.entry
+    if (!hasQuery) {
+      const contentMatches = !pathEntry.contentKey || pathEntry.contentKey === contentKey
+      const metadataMatches = !pathEntry.rightsMetadataHash || pathEntry.rightsMetadataHash === rightsMetadataHash
+      const unchangedEpoch0 = pathEntry.revision === 0 && contentMatches && metadataMatches
+      if (args.observation === undefined) {
+        if (pathEntry.revision !== 0 || !contentMatches || !metadataMatches) throw new Error('Source evidence unavailable')
+      }
+      else if ((pathEntry.root?.observationVersion ?? 0) > args.observation && !unchangedEpoch0) {
+        throw new Error('Source evidence unavailable')
+      }
+      pathPlan.contentChecked = true
+      if (!pathEntry.root || pathEntry.contentKey !== contentKey || pathEntry.rightsMetadataHash !== rightsMetadataHash) {
+        pathPlan.needsContentWrite = true
+        needsWrite = true
+      }
     }
-    if (!entry.root || entry.contentKey !== contentKey || entry.rightsMetadataHash !== rightsMetadataHash) {
-      needsWrite = true
+    else {
+      const unchangedEpoch0 = pathEntry.revision === 0 && !pathEntry.denied
+      if (args.observation === undefined) {
+        if (pathEntry.revision !== 0) throw new Error('Source evidence unavailable')
+      }
+      else if ((pathEntry.root?.observationVersion ?? 0) > args.observation && !unchangedEpoch0) {
+        throw new Error('Source evidence unavailable')
+      }
+      if (!pathEntry.root) {
+        pathPlan.needsPathBarrierWrite = true
+        needsWrite = true
+      }
+      const reprEntry = await readRepresentationAuthority(ctx, reprUrl)
+      if (!reprEntry || reprEntry.denied) throw new Error('Source evidence unavailable')
+      const contentMatches = !reprEntry.contentKey || reprEntry.contentKey === contentKey
+      const metadataMatches = !reprEntry.rightsMetadataHash || reprEntry.rightsMetadataHash === rightsMetadataHash
+      const unchangedReprEpoch0 = reprEntry.revision === 0 && contentMatches && metadataMatches
+      if (args.observation === undefined) {
+        if (reprEntry.revision !== 0 || !contentMatches || !metadataMatches) throw new Error('Source evidence unavailable')
+      }
+      else if ((reprEntry.root?.observationVersion ?? 0) > args.observation && !unchangedReprEpoch0) {
+        throw new Error('Source evidence unavailable')
+      }
+      const needsReprWrite = !reprEntry.root || reprEntry.contentKey !== contentKey || reprEntry.rightsMetadataHash !== rightsMetadataHash
+      if (needsReprWrite) needsWrite = true
+      reprPlans.set(reprUrl, { entry: reprEntry, needsWrite: needsReprWrite })
     }
-    entries.set(url, entry)
   }
 
   const nextObservation = needsWrite ? await latestObservation(ctx) + 1 : 0
-  const hopGrants = new Map<string, StoredRightsGrant>()
+  const pathGrants = new Map<string, StoredRightsGrant>()
+  const reprGrants = new Map<string, StoredRightsGrant>()
   const corrections: RightsSweep[] = []
-  for (const [url, entry] of entries) {
-    if (!entry.root || entry.contentKey !== contentKey || entry.rightsMetadataHash !== rightsMetadataHash) {
-      const grant = await writeAuthority(ctx, entry, nextObservation, args.rightsProvenance, args.now, contentKey, rightsMetadataHash)
-      hopGrants.set(url, { key: grant.key, revision: grant.revision })
-      if (grant.revision > entry.revision) corrections.push({ id: grant.id, revision: grant.revision })
+
+  for (const [pathUrl, plan] of pathPlans) {
+    if (plan.contentChecked) {
+      if (plan.needsContentWrite) {
+        const grant = await writeAuthority(ctx, plan.entry, nextObservation, args.rightsProvenance, args.now, contentKey, rightsMetadataHash)
+        pathGrants.set(pathUrl, { key: grant.key, revision: grant.revision })
+        if (grant.revision > plan.entry.revision) corrections.push({ id: grant.id, revision: grant.revision })
+      }
+      else {
+        pathGrants.set(pathUrl, { key: plan.entry.key, revision: plan.entry.revision })
+      }
+    }
+    else if (plan.needsPathBarrierWrite) {
+      const grant = await writePathBarrierAuthority(ctx, plan.entry, nextObservation, args.rightsProvenance, args.now)
+      pathGrants.set(pathUrl, { key: grant.key, revision: grant.revision, pathOnly: true })
     }
     else {
-      hopGrants.set(url, { key: entry.key, revision: entry.revision })
+      pathGrants.set(pathUrl, { key: plan.entry.key, revision: plan.entry.revision, pathOnly: true })
     }
   }
-  const hops = [...hopGrants.values()]
+
+  for (const [reprUrl, plan] of reprPlans) {
+    if (plan.needsWrite) {
+      const grant = await writeAuthority(ctx, plan.entry, nextObservation, args.rightsProvenance, args.now, contentKey, rightsMetadataHash)
+      reprGrants.set(reprUrl, { key: grant.key, revision: grant.revision })
+      if (grant.revision > plan.entry.revision) corrections.push({ id: grant.id, revision: grant.revision })
+    }
+    else {
+      reprGrants.set(reprUrl, { key: plan.entry.key, revision: plan.entry.revision })
+    }
+  }
+
+  const hopsMap = new Map<string, StoredRightsGrant>()
+  for (const grant of pathGrants.values()) hopsMap.set(grant.key, grant)
+  for (const grant of reprGrants.values()) hopsMap.set(grant.key, grant)
+  const hops = [...hopsMap.values()]
+  const submittedGrant = pathGrants.get(canonicalSubmitted)!
+  const fetchedPathGrant = pathGrants.get(canonicalFetched)!
+  const fetchedReprGrant = reprGrants.get(reprFetched)
+  const primaryGrant = fetchedReprGrant ?? fetchedPathGrant
   return {
     publicAccess: {
-      submitted: hopGrants.get(canonicalSubmitted)!,
-      fetched: hopGrants.get(canonicalFetched)!,
+      submitted: submittedGrant,
+      fetched: fetchedPathGrant,
       hops,
     },
+    primaryRightsKey: primaryGrant.key,
+    primaryRightsRevision: primaryGrant.revision,
     corrections,
   }
 }
@@ -270,14 +488,25 @@ export async function withdrawObservedPublicAccess(
     now: number
   },
 ) {
-  const urlList = [...new Set(args.urls.map(deriveCanonicalRightsUrl).filter((url): url is string => url !== null))].slice(0, 6)
+  const pathUrlList = [...new Set(args.urls.map(deriveCanonicalRightsUrl).filter((url): url is string => url !== null))].slice(0, 6)
+  const queryReprList = [...new Set(
+    args.urls
+      .map(deriveCanonicalRepresentationUrl)
+      .filter((url): url is string => url !== null && hasRepresentationQuery(url)),
+  )].slice(0, 6)
   const sweeps: RightsSweep[] = []
-  if (!urlList.length) return { sweeps }
+  if (!pathUrlList.length && !queryReprList.length) return { sweeps }
   const observation = await latestObservation(ctx) + 1
-  for (const url of urlList) {
+  for (const url of pathUrlList) {
     const entry = await readAuthority(ctx, url)
     if (!entry) continue
     const grant = await writeAuthority(ctx, entry, observation, args.reason, args.now)
+    sweeps.push({ id: grant.id, revision: grant.revision })
+  }
+  for (const reprUrl of queryReprList) {
+    const reprEntry = await readRepresentationAuthority(ctx, reprUrl)
+    if (!reprEntry?.root) continue
+    const grant = await writeAuthority(ctx, reprEntry, observation, args.reason, args.now)
     sweeps.push({ id: grant.id, revision: grant.revision })
   }
   return { sweeps }
@@ -285,6 +514,22 @@ export async function withdrawObservedPublicAccess(
 
 type Snapshot = Doc<'learnSourceSnapshots'>
 type Identity = Doc<'learnSourceIdentities'>
+
+// Row-level provenance carried on snapshots acquired/migrated under Phase G.
+export function hasStoredPublicSourceProvenance(snapshot: Snapshot): boolean {
+  return snapshot.publicAccess !== undefined
+    || (snapshot.publicRightsKey !== undefined && snapshot.publicRightsKey !== 'local')
+}
+
+// Digest-bearing legacy snapshots whose URL exists only on learnSourceIdentities.
+export function isIdentityOnlyLegacyPublicSnapshot(snapshot: Snapshot): boolean {
+  return Boolean(
+    snapshot.contentHash
+    && !hasPublicEvidence(snapshot)
+    && snapshot.rightsStatus === 'permitted'
+    && !snapshot.objectKey,
+  )
+}
 
 // Folder files and locally authored evidence have no publisher. Legacy web
 // fetches stored a locator before publicAccess existed. Never gate on flags.
@@ -296,8 +541,7 @@ export function hasPublicEvidence(snapshot: Snapshot, identity?: Identity | null
 
 export async function isPublicEvidenceWithdrawn(ctx: ReadCtx, snapshot: Snapshot, identity?: Identity | null) {
   // Older digest-bearing snapshots can carry the URL on the identity alone.
-  if (identity === undefined && snapshot.contentHash && !hasPublicEvidence(snapshot)
-    && snapshot.rightsStatus === 'permitted' && !snapshot.objectKey) {
+  if (identity === undefined && isIdentityOnlyLegacyPublicSnapshot(snapshot)) {
     identity = await ctx.db.get(snapshot.sourceIdentityId)
     if (!identity) return true
   }
@@ -329,17 +573,18 @@ export async function isPhaseGSnapshotWithdrawn(ctx: ReadCtx, snapshot: Snapshot
   const pins = snapshot.publicAccess
   if (pins && (!source.canonicalUrl || !snapshot.privateLocator)) return true
   for (const [url, pin] of [[submitted, pins?.submitted], [fetched, pins?.fetched]] as const) {
-    if (await isCanonicalSharedSourceWithdrawn(ctx, url, pin?.revision, snapshot.contentHash, pin?.key)) return true
+    if (await isCanonicalSharedSourceWithdrawn(ctx, url, pin?.revision, pin?.pathOnly ? undefined : snapshot.contentHash, pin?.key)) return true
     if (submitted === fetched && pins?.submitted.key === pins?.fetched.key
-      && pins?.submitted.revision === pins?.fetched.revision) break
+      && pins?.submitted.revision === pins?.fetched.revision
+      && pins?.submitted.pathOnly === pins?.fetched.pathOnly) break
   }
   if (pins?.hops) {
-    if (pins.hops.length > 6) return true
+    if (pins.hops.length > MAX_STORED_GRANTS) return true
     const contentKey = await sourceContentKey(snapshot.contentHash)
     for (const hop of pins.hops) {
-      if ((hop.key === pins.submitted.key && hop.revision === pins.submitted.revision)
-        || (hop.key === pins.fetched.key && hop.revision === pins.fetched.revision)) continue
-      if (await isRightsGrantWithdrawn(ctx, hop, contentKey)) return true
+      if ((hop.key === pins.submitted.key && hop.revision === pins.submitted.revision && hop.pathOnly === pins.submitted.pathOnly)
+        || (hop.key === pins.fetched.key && hop.revision === pins.fetched.revision && hop.pathOnly === pins.fetched.pathOnly)) continue
+      if (await isRightsGrantWithdrawn(ctx, hop, hop.pathOnly ? undefined : contentKey)) return true
     }
   }
   return false
@@ -364,13 +609,14 @@ export async function sessionPublicEvidenceIds(
   content: Doc<'sessionContent'>,
   blueprint: Doc<'learnBlueprintRevisions'>,
   allowLegacyLookup = false,
+  requireManifest = false,
 ): Promise<Id<'learnSourceSnapshots'>[] | null> {
   if (content.publicEvidenceIds !== undefined) {
     return content.publicEvidenceIds
   }
-  if (!HAS_PHASE_G_CAPABILITIES && !allowLegacyLookup) return []
-  if (blueprint.sourcePolicy === 'folder_only' || content.assessmentPurpose) return []
-  if (!content.candidateDigest && !blueprint.generationSupportingSourceSnapshotIds && !blueprint.sourcePolicy) return []
+  if (!HAS_PHASE_G_CAPABILITIES && !allowLegacyLookup && !requireManifest) return []
+  if (!requireManifest && (blueprint.sourcePolicy === 'folder_only' || content.assessmentPurpose)) return []
+  if (!requireManifest && !content.candidateDigest && !blueprint.generationSupportingSourceSnapshotIds && !blueprint.sourcePolicy) return []
   const jobs = await ctx.db.query('learnJobs').withIndex('by_userId_and_studySessionId_and_type_and_status', q =>
     q.eq('userId', content.userId).eq('studySessionId', content.studySessionId)
       .eq('type', 'session_content_generation').eq('status', 'succeeded')).take(2)
@@ -379,14 +625,36 @@ export async function sessionPublicEvidenceIds(
   if (job && job.blueprintRevisionId !== blueprint._id) return null
   const ids = job?.dispatchSupportingSourceSnapshotIds ?? blueprint.generationSupportingSourceSnapshotIds
   if (ids?.length) return ids
-  if (job || blueprint.sourcePolicy || !content.objectiveId) return null
-  // Earlier lessons without a generation job or a Blueprint source policy
-  // can still have a pinned objective. Check its entire supporting set.
-  const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId',
-    q => q.eq('userId', content.userId).eq('objectiveId', content.objectiveId!)).take(65)
-  if (links.length > 64) return null
-  const supporting = links.filter(link => link.coverage !== 'gap').map(link => link.sourceSnapshotId)
-  return supporting.length ? supporting : null
+  if (!requireManifest && (job || blueprint.sourcePolicy || !content.objectiveId)) return null
+  if (content.objectiveId) {
+    // Earlier lessons without a generation job or a Blueprint source policy
+    // can still have a pinned objective. Check its entire supporting set.
+    const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId',
+      q => q.eq('userId', content.userId).eq('objectiveId', content.objectiveId!)).take(65)
+    if (links.length > 64) return null
+    const supporting = links.filter(link => link.coverage !== 'gap').map(link => link.sourceSnapshotId)
+    if (supporting.length) return supporting
+  }
+  if (requireManifest) {
+    const claims = await ctx.db.query('sessionContentClaims')
+      .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', content.userId).eq('sessionContentId', content._id))
+      .take(33)
+    if (claims.length > 32) return null
+    const supportIds = new Set<Id<'learnSourceSnapshots'>>()
+    for (const claim of claims) {
+      const supports = await ctx.db.query('learnClaimSupports')
+        .withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', content.userId).eq('sessionContentClaimId', claim._id))
+        .take(9)
+      if (supports.length > 8) return null
+      for (const support of supports) {
+        const snapshotId = support.sourceSnapshotId ?? (await ctx.db.get(support.sourceExcerptId))?.sourceSnapshotId
+        if (!snapshotId) return null
+        supportIds.add(snapshotId)
+      }
+    }
+    return supportIds.size > 0 ? [...supportIds] : null
+  }
+  return null
 }
 
 export async function sessionPublicEvidenceAvailable(
@@ -394,9 +662,10 @@ export async function sessionPublicEvidenceAvailable(
   content: Doc<'sessionContent'>,
   blueprint: Doc<'learnBlueprintRevisions'>,
   allowLegacyLookup = false,
+  requireManifest = false,
 ) {
-  if (content.publicEvidenceIds === undefined && !HAS_PHASE_G_CAPABILITIES && !allowLegacyLookup) return true
-  const ids = await sessionPublicEvidenceIds(ctx, content, blueprint, allowLegacyLookup)
+  if (content.publicEvidenceIds === undefined && !HAS_PHASE_G_CAPABILITIES && !allowLegacyLookup && !requireManifest) return true
+  const ids = await sessionPublicEvidenceIds(ctx, content, blueprint, allowLegacyLookup, requireManifest)
   return ids !== null && publicEvidenceAvailable(ctx, content.userId, ids, blueprint.learningVoidId)
 }
 
@@ -412,14 +681,22 @@ export async function canDeliverSource(ctx: ReadCtx, pin: {
   cachePin?: string
 }, now: number) {
   const entry = await readAuthority(ctx, pin.canonicalUrl)
+  const hasQuery = hasRepresentationQuery(pin.canonicalUrl)
   const contentKey = pin.verifiedContentHash && await sourceContentKey(pin.verifiedContentHash)
-  if (!permits(entry, pin.rightsRevision, contentKey) || (entry.contentKey && !contentKey)) return false
+  if (!permits(entry, pin.rightsRevision, hasQuery ? undefined : contentKey) || (!hasQuery && entry.contentKey && !contentKey)) return false
+  if (hasQuery) {
+    const reprEntry = await readRepresentationAuthority(ctx, pin.canonicalUrl)
+    if (reprEntry && (reprEntry.denied || (reprEntry.contentKey && (!contentKey || reprEntry.contentKey !== contentKey)))) {
+      return false
+    }
+  }
   if (pin.grants) {
-    if (pin.grants.length > 6 || pin.grants[0]?.key !== entry.key) return false
+    if (pin.grants.length > MAX_STORED_GRANTS || pin.grants[0]?.key !== entry.key) return false
     for (const grant of pin.grants) {
       const root = entry.key === grant.key ? entry.root : await sharedRow(ctx, grant.key)
       if (!root || root._id !== grant.id || root.rightsStatus !== 'permitted'
-        || root.rightsRevision !== grant.revision || root.contentHash !== contentKey) return false
+        || root.rightsRevision !== grant.revision
+        || (!grant.pathOnly && root.contentHash !== contentKey)) return false
     }
   }
   if (pin.cachePin !== undefined) {
@@ -480,6 +757,7 @@ export async function invalidateOwnerEvidenceForSweeps(
       unavailableReason: snapshot.unavailableReason ?? 'policy_denied',
       privateLocator: undefined,
       publicLocator: sanitizePublicSourceLocator(snapshot.publicLocator),
+      ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
       recordRevision: nextRecordRevision,
       updatedAt: now,
     })
@@ -516,6 +794,27 @@ export async function invalidateOwnerEvidenceForSweeps(
           })
         }
         await ctx.db.patch(support._id, { evidenceStatus: 'evidence_unavailable' })
+      }
+    }
+    // Also discover dependent sessionContent where this snapshot was an uncited generation input.
+    const genJobs = await ctx.db.query('learnJobs')
+      .withIndex('by_userId_and_learningVoidId_and_type', q =>
+        q.eq('userId', snapshot.userId).eq('learningVoidId', snapshot.learningVoidId).eq('type', 'session_content_generation'))
+      .take(8)
+    for (const genJob of genJobs) {
+      if (!genJob.studySessionId || !genJob.dispatchSupportingSourceSnapshotIds?.includes(snapshot._id)) continue
+      const contents = await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q =>
+          q.eq('userId', snapshot.userId).eq('studySessionId', genJob.studySessionId!))
+        .take(4)
+      for (const content of contents) {
+        if (!touchedContentIds.has(content._id)) {
+          touchedContentIds.add(content._id)
+          await ctx.scheduler.runAfter(0, purgeContentCopiesRef, {
+            userId: snapshot.userId,
+            sessionContentId: content._id,
+          })
+        }
       }
     }
     for (const sessionContentId of touchedContentIds) {
@@ -560,11 +859,16 @@ export async function invalidateOwnerEvidenceForSweeps(
     }
   }
 
-  const visitSnapshot = async (snapshot: Snapshot) => {
+  const visitSnapshot = async (snapshot: Snapshot, queriedKey?: string) => {
     remaining--
     if (snapshot.rightsStatus !== 'permitted') return
     if (snapshot.evidencePurgedAt !== undefined) {
-      if (snapshot.publicRightsKey === undefined) await ctx.db.patch(snapshot._id, { publicRightsKey: 'purged' })
+      if (snapshot.publicRightsKey !== 'purged' || snapshot.hasRedirectHops !== undefined) {
+        await ctx.db.patch(snapshot._id, {
+          publicRightsKey: 'purged',
+          ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
+        })
+      }
       return
     }
     if (snapshot.publicAccess) {
@@ -572,18 +876,23 @@ export async function invalidateOwnerEvidenceForSweeps(
       if (grantsMatchPending(hops, pending)) {
         await invalidateSnapshotRow(snapshot)
       }
-      else if (snapshot.publicRightsKey === undefined) {
-        await ctx.db.patch(snapshot._id, {
-          publicRightsKey: snapshot.publicAccess.fetched.key,
-          publicRightsRevision: snapshot.publicAccess.fetched.revision,
-          ...(hops.length > 1 ? { hasRedirectHops: true as const } : {}),
-        })
+      else {
+        const sweepFloor = queriedKey ? (pending.get(queriedKey)?.revision ?? 0) : 0
+        const nextKey = snapshot.publicAccess.fetched.key
+        const nextRev = Math.max(snapshot.publicAccess.fetched.revision, snapshot.publicRightsKey === queriedKey ? sweepFloor : 0)
+        if (snapshot.publicRightsKey === undefined || (queriedKey !== undefined && snapshot.publicRightsKey === queriedKey && (snapshot.publicRightsRevision ?? 0) < sweepFloor)) {
+          await ctx.db.patch(snapshot._id, {
+            publicRightsKey: nextKey,
+            publicRightsRevision: nextRev,
+            ...(hops.length > 1 ? { hasRedirectHops: true as const } : {}),
+          })
+        }
       }
       return
     }
     const identity = await ctx.db.get(snapshot.sourceIdentityId)
     if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) {
-      if (snapshot.publicRightsKey === undefined) await ctx.db.patch(snapshot._id, { publicRightsKey: 'local' })
+      if (snapshot.publicRightsKey !== 'local') await ctx.db.patch(snapshot._id, { publicRightsKey: 'local' })
       return
     }
     const submitted = identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator
@@ -596,10 +905,13 @@ export async function invalidateOwnerEvidenceForSweeps(
       await invalidateSnapshotRow(snapshot)
       return
     }
-    if (snapshot.publicRightsKey === undefined) {
+    const sweepFloor = queriedKey ? (pending.get(queriedKey)?.revision ?? 0) : 0
+    const nextKey = fetchedKey ?? submittedKey ?? 'local'
+    const nextRev = Math.max(revision, queriedKey !== undefined && nextKey === queriedKey ? sweepFloor : 0)
+    if (snapshot.publicRightsKey === undefined || (queriedKey !== undefined && snapshot.publicRightsKey === queriedKey && revision < sweepFloor)) {
       await ctx.db.patch(snapshot._id, {
-        publicRightsKey: fetchedKey ?? submittedKey ?? 'local',
-        publicRightsRevision: revision,
+        publicRightsKey: nextKey,
+        publicRightsRevision: nextRev,
         ...(submittedKey && fetchedKey && submittedKey !== fetchedKey ? { hasRedirectHops: true as const } : {}),
       })
     }
@@ -636,7 +948,7 @@ export async function invalidateOwnerEvidenceForSweeps(
             const live = q.eq('publicRightsKey', key).eq('rightsStatus', 'permitted')
             return key ? live.lt('publicRightsRevision', pending.get(key)!.revision) : live
           }).take(remaining)
-        for (const snapshot of rows) await visitSnapshot(snapshot)
+        for (const snapshot of rows) await visitSnapshot(snapshot, key)
       }
     }
 

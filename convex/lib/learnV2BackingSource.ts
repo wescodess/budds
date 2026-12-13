@@ -1,4 +1,5 @@
-import { isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
+import { hasStoredPublicSourceProvenance, isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 
@@ -20,12 +21,24 @@ export function documentHasCurrentRevision(document: BackingDocument, pinnedRevi
   return pinnedRevision === undefined || revision === pinnedRevision
 }
 
-export async function sourceSupportsGeneration(ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnSourceSnapshots'>) {
+export async function sourceSupportsGeneration(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  id: Id<'learnSourceSnapshots'>,
+  observeSource?: (source: Doc<'learnSourceSnapshots'>) => void,
+) {
   const source = await ctx.db.get(id)
   if (!source || source.userId !== userId || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'
     || source.conflictStatus !== 'clear' || source.evidencePurgedAt !== undefined) return false
-  if (source.rightsStatus === 'permitted') return !await isPublicEvidenceWithdrawn(ctx, source)
+  if (source.rightsStatus === 'permitted') {
+    const needsCheck = HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source)
+    if (needsCheck && await isPublicEvidenceWithdrawn(ctx, source)) return false
+    observeSource?.(source)
+    return true
+  }
   const identity = await ctx.db.get(source.sourceIdentityId)
-  return identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId
+  const allowed = identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId
     && typeof source.contentHash === 'string' && typeof source.sourceRevision === 'string'
+  if (allowed) observeSource?.(source)
+  return allowed
 }
