@@ -14,7 +14,7 @@ import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../../shared/learn-v2-
 import { calibrationEvidence } from '../learnV2MapCalibration'
 import { readLearnV2ContentEvidence } from './learnV2ContentEvidenceReady'
 import { learnCalibrationScoringProtocol } from './learnV2MeasurementCalibrationScorer'
-import { measurementItemReason, measurementScopeReason } from './learnV2Measurement'
+import { measurementItemReason, measurementPromptMatches, measurementScopeReason } from './learnV2Measurement'
 import { readMeasurementScoringInput } from './learnV2MeasurementItemContract'
 import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
@@ -47,14 +47,24 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
     const pins = opportunity.assessmentPins.itemPins
     if (mode === 'acceptance' || mode === 'recovery') {
       const parsedPins = learnMeasurementItemPinsSchema.parse(pins)
-      const reason = (mode === 'recovery'
+      const scopeReason = mode === 'recovery'
         ? await measurementScopeReason(ctx, userId, opportunity, undefined, false, teachingGuard)
-        : null)
-        ?? await measurementItemReason(ctx, userId, parsedPins, opportunity, opportunity.scoringBinding, {
-          checkContents: true,
-          checkDeliverySettings: mode === 'recovery',
-        })
-      if (reason) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+        : null
+      if (scopeReason) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      const itemReason = await measurementItemReason(ctx, userId, parsedPins, opportunity, opportunity.scoringBinding, {
+        checkContents: true,
+        checkDeliverySettings: mode === 'recovery',
+      })
+      if (itemReason) {
+        if (mode === 'recovery' && itemReason === 'pins_mismatch') {
+          const item = await ctx.db.get(parsedPins.itemId)
+          if (item && item.userId === userId && item.responseSpec.kind === 'bounded_rubric'
+            && !await measurementPromptMatches(item, parsedPins.promptDigest)) {
+            throw new LearnScoringInputError('Learn scoring stimulus pins mismatch')
+          }
+        }
+        throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      }
       if (mode === 'recovery') {
         const separation = await pilotCheckSeparationStatus(ctx, userId, opportunity)
         if (separation === 'incomplete') throw new ConvexError(SEPARATION_VERIFICATION_INCOMPLETE)

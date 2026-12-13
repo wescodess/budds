@@ -277,6 +277,13 @@ export async function readSavedLearnScoringState(
         execution,
         job: input.job,
         binding: response.scoringBinding,
+        deterministic: response.scoringBinding.kind === 'deterministic'
+          ? {
+              scoringSpec: input.scoringSpec,
+              payload: input.payload,
+              responseDigest: response.payloadDigest,
+            }
+          : undefined,
       })
       if (!receiptVerified) {
         throw new LearnScoringInputError('Learn scored result unavailable')
@@ -413,24 +420,41 @@ export async function prepareSavedLearnModelScoring(
   return { service, prepared }
 }
 
-export async function deterministicLearnScoringReceipt(input: SavedLearnScoringInput, context: Pick<LearnScoringExecutionReceipt, 'dispatchedAt' | 'dispatchOrdinal' | 'leaseIdentityHash'>) {
-  const spec = input.scoringSpec
-  const payload = input.payload
-  const binding = input.response.scoringBinding
-  if (!spec || spec.kind === 'bounded_rubric' || binding.kind !== 'deterministic') throw new LearnScoringInputError('Learn deterministic scoring unavailable')
+export async function deterministicLearnScoringVerdict(args: {
+  scoringSpec: SavedLearnScoringInput['scoringSpec']
+  payload: SavedLearnScoringInput['payload']
+  responseDigest: string
+}) {
+  const { scoringSpec: spec, payload, responseDigest } = args
+  if (!spec || spec.kind === 'bounded_rubric') throw new LearnScoringInputError('Learn deterministic scoring unavailable')
   let correct: boolean
   if (spec.kind === 'keyed' && payload.kind === 'keyed') correct = spec.acceptedSets.some(set => scorerCanonicalJson([...set].sort()) === scorerCanonicalJson([...payload.keys].sort()))
   else if (spec.kind === 'ordered' && payload.kind === 'ordered') correct = scorerCanonicalJson(spec.expected) === scorerCanonicalJson(payload.entries)
   else if (spec.kind === 'numeric' && payload.kind === 'numeric') correct = payload.unit === spec.unit && Math.abs(payload.value - spec.expected) <= Math.max(spec.absoluteTolerance, Math.abs(spec.expected) * spec.relativeTolerance)
   else throw new LearnScoringInputError('Learn response format mismatch')
-  const verdict = { criterionResults: [{ key: 'answer', awarded: correct }], misconceptionTags: [], scorePercent: correct ? 100 : 0,
-    responseDigest: input.response.payloadDigest, verdictDigest: await privacyDigest([spec.kind, correct]) }
+  return {
+    criterionResults: [{ key: 'answer', awarded: correct }],
+    misconceptionTags: [] as string[],
+    scorePercent: correct ? 100 : 0,
+    responseDigest,
+    verdictDigest: await privacyDigest([spec.kind, correct]),
+  }
+}
+
+export async function deterministicLearnScoringReceipt(input: SavedLearnScoringInput, context: Pick<LearnScoringExecutionReceipt, 'dispatchedAt' | 'dispatchOrdinal' | 'leaseIdentityHash'>) {
+  const binding = input.response.scoringBinding
+  if (binding.kind !== 'deterministic') throw new LearnScoringInputError('Learn deterministic scoring unavailable')
+  const verdict = await deterministicLearnScoringVerdict({
+    scoringSpec: input.scoringSpec,
+    payload: input.payload,
+    responseDigest: input.response.payloadDigest,
+  })
   const snapshot = scorerCanonicalJson(binding)
   return learnScoringExecutionReceiptSchema.parse({ ...context, assessmentOpportunityId: input.opportunity._id,
     submissionId: input.response._id, jobId: input.job._id, responseDigest: input.response.payloadDigest,
     assessmentPins: input.opportunity.assessmentPins, scoringBinding: binding,
     frozenConfiguration: { digest: await privacyDigest(binding), snapshot }, requestDigest: await privacyDigest([input.response.payloadDigest, input.opportunity.assessmentPins]),
-    requestBytes: new TextEncoder().encode(scorerCanonicalJson(payload)).byteLength, transportSettingsDigest: await privacyDigest(binding),
+    requestBytes: new TextEncoder().encode(scorerCanonicalJson(input.payload)).byteLength, transportSettingsDigest: await privacyDigest(binding),
     observedIdentity: { status: 'deterministic', engineVersion: binding.engineVersion }, outcome: 'validated', verdict, usage: null, integrityResult: 'verified' })
 }
 
@@ -720,6 +744,11 @@ export async function verifyCommittedLearnScoringReceipt(args: {
   execution: Doc<'learnScoringExecutions'>
   job: Doc<'learnJobs'>
   binding: Doc<'learnAssessmentOpportunities'>['scoringBinding']
+  deterministic?: {
+    scoringSpec: SavedLearnScoringInput['scoringSpec']
+    payload: SavedLearnScoringInput['payload']
+    responseDigest: string
+  }
 }): Promise<boolean> {
   const { attempt, execution, job, binding } = args
   if (
@@ -745,11 +774,21 @@ export async function verifyCommittedLearnScoringReceipt(args: {
   if (!receipt.verdict) return false
 
   if (binding.kind === 'deterministic') {
+    if (!args.deterministic) return false
     const snapshot = scorerCanonicalJson(binding)
     const digest = await privacyDigest(binding)
+    let expectedVerdict: Awaited<ReturnType<typeof deterministicLearnScoringVerdict>>
+    try {
+      expectedVerdict = await deterministicLearnScoringVerdict(args.deterministic)
+    }
+    catch (error) {
+      if (error instanceof LearnScoringInputError || error instanceof z.ZodError) return false
+      throw error
+    }
     return attempt.scorerVersion === binding.engineVersion
       && receipt.frozenConfiguration.snapshot === snapshot
       && receipt.frozenConfiguration.digest === digest
+      && scorerCanonicalJson(expectedVerdict) === scorerCanonicalJson(receipt.verdict)
       && isLearnScoringReceiptCommittable(receipt, {
         version: LEARN_V2_SCORER_IDENTITY_POLICY_VERSION,
         verifiedModelAliases: [],

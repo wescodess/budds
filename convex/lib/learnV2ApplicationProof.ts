@@ -10,7 +10,9 @@ import {
   type LearnV2AssessmentContractV2,
 } from '../../shared/learn-v2-blueprint'
 import { LEARN_V2_MASTERY_THRESHOLD } from '../../shared/learn-v2-mastery'
+import { learnPrivateScoringPayloadSchema } from '../../shared/learn-v2-measurement'
 import { LEARN_V2_PREREQUISITE_LIMITS, type LearnPrerequisiteReadinessInput } from '../../shared/learn-v2-prerequisites'
+import { learnResponsePayloadSchema } from '../../shared/learn-v2-responses'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLiveFolder } from './folderAncestry'
@@ -510,6 +512,7 @@ function parseLadderRubricSnapshotJson(raw: string):
     const record = parsed as Record<string, unknown>
     if (record.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
       const validated = validateLearnV2AssessmentContractV2(record, 'readiness')
+      if (canonicalPrivacyJson(record) !== canonicalPrivacyJson(validated)) return null
       return { version: validated.version, passingScorePercent: validated.passingScorePercent, contract: validated }
     }
     if (record.version === 'learn-v2.assessment.v1' && record.passingScorePercent === LEARN_V2_MASTERY_THRESHOLD) {
@@ -792,6 +795,33 @@ export async function readPhaseEMasteryLadderAncestorProof(
           parsedRubric
           && (attempt.rubricVersion === undefined || attempt.rubricVersion === parsedRubric.version)
         ) {
+          if (parsedRubric.contract !== null) {
+            const snapshotDigest = await privacyDigest(parsedRubric.contract)
+            const responseRubricDigest = 'assessmentPins' in rawResponse && rawResponse.assessmentPins.kind === 'session_application'
+              ? rawResponse.assessmentPins.rubricDigest
+              : undefined
+            const attemptRubricDigest = attempt.assessmentPins?.kind === 'session_application'
+              ? attempt.assessmentPins.rubricDigest
+              : undefined
+            const expectedRubricDigest = responseRubricDigest ?? rawResponse.assessmentContractDigest
+            const responseRubricVersion = 'assessmentPins' in rawResponse && rawResponse.assessmentPins.kind === 'session_application'
+              ? rawResponse.assessmentPins.rubricVersion
+              : undefined
+            const attemptRubricVersion = attempt.assessmentPins?.kind === 'session_application'
+              ? attempt.assessmentPins.rubricVersion
+              : undefined
+            if (
+              !expectedRubricDigest?.trim()
+              || snapshotDigest !== expectedRubricDigest
+              || (responseRubricDigest !== undefined && responseRubricDigest !== rawResponse.assessmentContractDigest)
+              || (attemptRubricDigest !== undefined && attemptRubricDigest !== snapshotDigest)
+              || rawResponse.assessmentContractVersion !== parsedRubric.version
+              || (responseRubricVersion !== undefined && responseRubricVersion !== parsedRubric.version)
+              || (attemptRubricVersion !== undefined && attemptRubricVersion !== parsedRubric.version)
+            ) {
+              return null
+            }
+          }
           entryRubricPinned = true
           entryPassingScorePercent = parsedRubric.passingScorePercent
           entryV2Contract = parsedRubric.contract
@@ -864,13 +894,91 @@ export async function readPhaseEMasteryLadderAncestorProof(
         }
       }
 
+      let verifiedDeterministicReceipt = false
+      if (isDeterministicBinding && attempt.scoringExecutionId !== undefined) {
+        if (
+          !('assessmentOpportunityId' in rawResponse)
+          || rawResponse.assessmentPins.kind !== 'measurement'
+          || rawResponse.scoringBinding.kind !== 'deterministic'
+          || attempt.assessmentOpportunityId !== rawResponse.assessmentOpportunityId
+          || attempt.requestFingerprint !== rawResponse.payloadDigest
+        ) {
+          return null
+        }
+        const [execution, spec, body] = await Promise.all([
+          ctx.db.get(attempt.scoringExecutionId),
+          ctx.db.get(rawResponse.assessmentPins.itemPins.scoringSpecId),
+          ctx.db.query('learnResponseBodies')
+            .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', rawResponse._id))
+            .unique(),
+        ])
+        const job = execution ? await ctx.db.get(execution.jobId) : null
+        if (
+          !execution
+          || !job
+          || !spec
+          || !body
+          || execution.userId !== userId
+          || job.userId !== userId
+          || spec.userId !== userId
+          || execution.submissionId !== rawResponse._id
+          || execution.assessmentOpportunityId !== rawResponse.assessmentOpportunityId
+          || execution.authoritativeAttemptId !== attempt._id
+          || execution.committedAt === undefined
+          || execution.committedAt !== attempt.scoreCommittedAt
+          || execution.outcome !== 'validated'
+          || execution.evidenceStatus !== 'available'
+          || execution.invalidatedAt !== undefined
+          || execution.responseDigest !== rawResponse.payloadDigest
+          || execution.verdict?.scorePercent !== attempt.serverScorePercent
+          || canonicalPrivacyJson(execution.assessmentPins) !== canonicalPrivacyJson(rawResponse.assessmentPins)
+          || spec.evidenceStatus !== 'available'
+          || spec.invalidatedAt !== undefined
+          || spec.itemId !== rawResponse.assessmentPins.itemPins.itemId
+          || spec.revision !== rawResponse.assessmentPins.itemPins.scoringSpecRevision
+          || spec.digest !== rawResponse.assessmentPins.itemPins.scoringSpecDigest
+          || await privacyDigest({
+            payload: spec.payload,
+            referenceSolution: spec.referenceSolution,
+            derivation: spec.derivation,
+            scoringBinding: spec.scoringBinding,
+          }) !== rawResponse.assessmentPins.itemPins.scoringSpecDigest
+          || body.payloadDigest !== rawResponse.payloadDigest
+          || await privacyDigest(body.payload) !== rawResponse.payloadDigest
+        ) {
+          return null
+        }
+        let parsedSpec: ReturnType<typeof learnPrivateScoringPayloadSchema.parse>
+        let parsedBodyPayload: ReturnType<typeof learnResponsePayloadSchema.parse>
+        try {
+          parsedSpec = learnPrivateScoringPayloadSchema.parse(spec.payload)
+          parsedBodyPayload = learnResponsePayloadSchema.parse(body.payload)
+        }
+        catch {
+          return null
+        }
+        const verifiedDeterministic = await verifyCommittedLearnScoringReceipt({
+          attempt,
+          execution,
+          job,
+          binding: rawResponse.scoringBinding,
+          deterministic: {
+            scoringSpec: parsedSpec,
+            payload: parsedBodyPayload,
+            responseDigest: rawResponse.payloadDigest,
+          },
+        })
+        if (!verifiedDeterministic) return null
+        verifiedDeterministicReceipt = true
+      }
+
       // Historical ladder entries stored a rubric on the attempt and used v1 lesson content.
       // A missing execution alone must never downgrade a sealed v2 application to that path.
       const historicalLadder = attempt.rubricSnapshot !== undefined && !attempt.scoringExecutionId
         && attempt.sessionContentId !== undefined && rawResponse.contextPins.kind === 'session'
         && rawResponse.contextPins.sessionContentId === attempt.sessionContentId
         && (await ctx.db.get(attempt.sessionContentId))?.contentVersion === 'learn-v2.session-content.v1'
-      const evidence = !historicalLadder && isV2ApplicationProof(objective, attempt, rawResponse)
+      const evidence = !historicalLadder && !verifiedDeterministicReceipt && isV2ApplicationProof(objective, attempt, rawResponse)
         ? await readBoundV2ApplicationProof(ctx, args, objective, attempt, rawResponse, 'readiness_pointer', {
             ladderRecordRevision: effectiveLadderRevision,
           })

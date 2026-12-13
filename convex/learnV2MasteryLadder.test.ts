@@ -576,6 +576,7 @@ async function seedScoredAssessment(
   })
   const supportRow = (await ctx.db.get(supportId))!
   const supportManifestDigest = await privacyDigest([supportRow])
+  const rubricDigest = await privacyDigest(CONTRACT_V2)
 
   const caseId = params.reuseCaseId ?? await insertValidatedCase(ctx, scope, params.label, params.grantedAtUtcMs, true)
 
@@ -604,7 +605,7 @@ async function seedScoredAssessment(
     caseId,
     promptDigest: DIGEST_64,
     rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
-    rubricDigest: DIGEST_64,
+    rubricDigest,
     supportManifestDigest,
   }
   const scoringBinding = {
@@ -650,7 +651,7 @@ async function seedScoredAssessment(
     objectiveId: scope.prereqObjectiveId,
     blueprintRecordRevision: 1,
     assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
-    assessmentContractDigest: DIGEST_64,
+    assessmentContractDigest: rubricDigest,
     depth: 'working',
     contextPins,
     purpose,
@@ -732,7 +733,7 @@ async function seedScoredAssessment(
     objectiveId: scope.prereqObjectiveId,
     blueprintRecordRevision: 1,
     assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
-    assessmentContractDigest: DIGEST_64,
+    assessmentContractDigest: rubricDigest,
     depth: 'working',
     contextPins,
     assessmentOpportunityId: opportunityId,

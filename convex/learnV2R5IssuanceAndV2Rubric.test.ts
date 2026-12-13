@@ -75,11 +75,12 @@ import { privacyDigest } from './lib/learnV2ResponsePrivacy'
 import { openIndependentApplicationForOwner } from './lib/learnV2ApplicationAuthority'
 import { readSessionPrerequisiteReadiness } from './lib/learnV2PrerequisiteReadiness'
 import { readBoundV2ApplicationProof } from './lib/learnV2ApplicationProof'
-import { prepareSavedLearnModelScoring } from './lib/learnV2MeasurementScoring'
+import { prepareSavedLearnModelScoring, verifyCommittedLearnScoringReceipt } from './lib/learnV2MeasurementScoring'
 import { createVersionedTeachingTxGuard } from './lib/learnV2TeachingSlice5Guards'
 import { getMasteryLadderStateForScope } from './lib/learnV2MasteryLadder'
 import { MEASUREMENT_HARNESS_VERSION, measurementDigest, measurementItemAdapters } from './lib/learnV2MeasurementItems'
 import { syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment-delivery'
+import { canonicalizeMeasurementItemPins } from '../tests/fixtures/learn-v2-measurement-storage'
 
 // Deliberately NO mock on ./lib/learnV2MeasurementScorerInventory:
 // all tests execute against the real production empty baseline inventory.
@@ -7540,5 +7541,499 @@ describe('Issue #858 regressions: cold measurement scoring pins, historical ladd
         version: 'learn-v2.public-api.v1', submissionId: accepted.submissionId, idempotencyKey: `858-4-restored-${rollback}`,
       })).toMatchObject({ status: 'scored', result: { attemptId: rows.attempt._id, scorePercent: 100, feedbackCodes: ['pass'] } })
     }
+  })
+
+  test('#858-3b: historical v2 rubric snapshot digest is authenticated against sealed rubric pins across registered Admission, Brief, and treatment Open', async () => {
+    const f = await seedThreePassPhaseELadderWithDependent('ladder-rubric-digest')
+
+    // Create a real server-generated ready dependent session to exercise registered Admission (`api.learnV2Teaching.startStudySession`).
+    const readyDep = await f.t.run(async (ctx) => {
+      const now = Date.now()
+      const readySessionId = await ctx.db.insert('studySessions', {
+        userId: f.userId,
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+        studyPlanRevisionId: f.ids.planRevisionId,
+        primaryObjectiveId: f.dep.depObjectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: now,
+        scheduledEndAt: now + HOUR_MS,
+        timezone: 'UTC',
+        placementKind: 'learning',
+        teachingPurpose: 'first_lesson',
+        followUpReason: 'initial_sequence',
+        workloadTreatment: 'standard',
+        effectiveDurationMinutes: 30,
+        originalEstimatedMinutes: 30,
+      })
+      const readyJobId = await seedGenerationJob(ctx, {
+        ...f.ids,
+        objectiveId: f.dep.depObjectiveId,
+        sessionId: readySessionId,
+      }, 'dep-858-3b-ready', { teachingExecutionRef: PHASE_E_EPOCH.ref })
+      return { readySessionId, readyJobId }
+    })
+    simulateProviders(CONTRACT_V2, 'dep-858-3b-ready', false, undefined, 'surface', { tagCounter: { value: 99 } })
+    expect(await f.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+      tokenIdentifier: f.userId,
+      jobId: readyDep.readyJobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+
+    const unawardedEssential90 = JSON.stringify([
+      { key: 'system-boundary', awarded: false },
+      { key: 'equation-setup', awarded: true },
+      { key: 'numeric-result', awarded: true },
+    ])
+    const unawardedEssential40 = JSON.stringify([
+      { key: 'system-boundary', awarded: false },
+      { key: 'equation-setup', awarded: true },
+      { key: 'numeric-result', awarded: false },
+    ])
+
+    // Variant 1: Mutating ONLY essentialCriterionKeys on stored rubricSnapshot fails closed across registered Admission, Brief, and treatment Open.
+    await f.t.run(ctx => ctx.db.patch(f.middleAttempt._id, {
+      serverScorePercent: 90,
+      allEssentialCriteriaMet: true,
+      criterionResultsJson: unawardedEssential90,
+      rubricSnapshot: JSON.stringify({
+        ...CONTRACT_V2,
+        essentialCriterionKeys: ['equation-setup'],
+      }),
+    }))
+    expect(await f.owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract: f.contract,
+      studySessionId: readyDep.readySessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: '858-3b-start-mutated-keys',
+    })).toEqual({ status: 'unavailable' })
+    await f.assertAllThreeBlocked('hist-v2-mutated-essential-keys-only')
+
+    // Variant 2: Mutating BOTH essentialCriterionKeys AND criterion weights on stored rubricSnapshot fails closed across registered Admission, Brief, and treatment Open.
+    await f.t.run(ctx => ctx.db.patch(f.middleAttempt._id, {
+      serverScorePercent: 90,
+      allEssentialCriteriaMet: true,
+      criterionResultsJson: unawardedEssential40,
+      rubricSnapshot: JSON.stringify({
+        ...CONTRACT_V2,
+        criteria: [
+          { ...CONTRACT_V2.criteria[0]!, weightPercent: 5 },
+          { ...CONTRACT_V2.criteria[1]!, weightPercent: 90 },
+          { ...CONTRACT_V2.criteria[2]!, weightPercent: 5 },
+        ],
+        essentialCriterionKeys: ['equation-setup'],
+      }),
+    }))
+    expect(await f.owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract: f.contract,
+      studySessionId: readyDep.readySessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: '858-3b-start-mutated-keys-weights',
+    })).toEqual({ status: 'unavailable' })
+    await f.assertAllThreeBlocked('hist-v2-mutated-keys-and-weights')
+
+    // Positive control: intact historical v2 rubric snapshot matching sealed rubric digest succeeds across registered Admission, Brief, and treatment Open!
+    await f.t.run(ctx => ctx.db.patch(f.middleAttempt._id, {
+      serverScorePercent: 100,
+      allEssentialCriteriaMet: undefined,
+      criterionResultsJson: f.middleAttempt.criterionResultsJson,
+      rubricSnapshot: JSON.stringify(CONTRACT_V2),
+    }))
+    expect(await f.owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract: f.contract,
+      studySessionId: readyDep.readySessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: 1,
+      idempotencyKey: '858-3b-start-intact-control',
+    })).toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
+    await f.assertAdmissionAndBriefReady('hist-v2-intact-rubric-digest-control')
+    expect(await f.openDependentApplication('hist-v2-intact-rubric-digest-control')).toMatchObject({ status: 'opened' })
+  })
+
+  test('#858-4b: deterministic saved receipt verifies verdictDigest during replay (live and rollback) and readiness proof', async () => {
+    // Part A: Saved replay (live and post-rollback) on a real deterministic measurement submission.
+    const run = await seedColdMeasurementR5Fixture('det-verdict-digest')
+    const detBinding = {
+      kind: 'deterministic' as const,
+      engineVersion: 'learn-v2.det.v1',
+      thresholdVersion: 'threshold.v1',
+      thresholdPercent: 80 as const,
+      transitionVersion: 'learn-v2.mastery-transition.v1' as const,
+    }
+    const detResponseSpec = { kind: 'numeric' as const, version: 'learn-v2.response-spec.v1', unit: 'm/s' }
+    const detPayload = {
+      kind: 'numeric' as const,
+      expected: 1.5,
+      unit: 'm/s',
+      absoluteTolerance: 0.01,
+      relativeTolerance: 0,
+      normalizationVersion: 'normalization.v1',
+    }
+    await run.t.run(async (ctx) => {
+      const opp = (await ctx.db.get(run.coldOpp._id))!
+      const assignment = (await ctx.db.get(opp.assignmentId!))!
+      if (assignment.status !== 'admitted' || assignment.allocation.kind !== 'three_case') {
+        throw new Error('Expected admitted three-case assignment')
+      }
+      const detPin = await canonicalizeMeasurementItemPins(ctx, run.userId, assignment.allocation.cold, {
+        scoringBinding: detBinding,
+        responseSpec: detResponseSpec,
+        payload: detPayload,
+      })
+      await ctx.db.patch(assignment._id, {
+        scoringBinding: detBinding,
+        responseKind: 'numeric',
+        allocation: { ...assignment.allocation, cold: detPin },
+      })
+      await ctx.db.patch(opp._id, {
+        scoringBinding: detBinding,
+        assessmentPins: { kind: 'measurement', itemPins: detPin },
+      })
+      if (opp.deliveryGrantId) {
+        await ctx.db.patch(opp.deliveryGrantId, { projectionDigest: detPin.promptDigest })
+      }
+    })
+
+    const accepted = await run.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: '858-4b-det-accept-0001',
+        response: {
+          target: { assessmentOpportunityId: run.coldOpp._id },
+          expectedRevision: run.coldOpp.revision,
+          payload: { kind: 'numeric', value: 1.5, unit: 'm/s' },
+        },
+      },
+    })
+    if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+
+    const scored = await run.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+      version: 'learn-v2.public-api.v1',
+      submissionId: accepted.submissionId,
+      idempotencyKey: '858-4b-det-score-0001',
+    })
+    expect(scored).toMatchObject({ status: 'scored', result: { scorePercent: 100, feedbackCodes: ['pass'] } })
+
+    const detRows = await run.t.run(async (ctx) => {
+      const opp = (await ctx.db.get(run.coldOpp._id))!
+      const attempt = (await ctx.db.get(opp.authoritativeAttemptId!))!
+      const execution = (await ctx.db.get(attempt.scoringExecutionId!))!
+      const response = (await ctx.db.get(accepted.submissionId))!
+      const job = (await ctx.db.get(execution.jobId))!
+      return { opp, attempt, execution, response, job }
+    })
+    expect(detRows.execution.verdict?.verdictDigest).toBe(await privacyDigest(['numeric', true]))
+
+    // Positive control: intact deterministic receipt replays cleanly both live and after measurement rollback.
+    for (const rollback of [false, true]) {
+      control.measurement = !rollback
+      expect(await run.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: 'learn-v2.public-api.v1',
+        submissionId: accepted.submissionId,
+        idempotencyKey: `858-4b-det-replay-ok-${rollback}`,
+      })).toMatchObject({ status: 'scored', result: { attemptId: detRows.attempt._id, scorePercent: 100, feedbackCodes: ['pass'] } })
+    }
+    control.measurement = true
+
+    // Tamper ONLY verdictDigest on the deterministic saved receipt -> fails closed on live & rollback replay!
+    await run.t.run(ctx => ctx.db.patch(detRows.execution._id, {
+      verdict: { ...detRows.execution.verdict!, verdictDigest: `sha256:${'d'.repeat(64)}` },
+    }))
+    for (const rollback of [false, true]) {
+      control.measurement = !rollback
+      await expect(run.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: 'learn-v2.public-api.v1',
+        submissionId: accepted.submissionId,
+        idempotencyKey: `858-4b-det-replay-bad-${rollback}`,
+      }), `det replay rollback=${rollback}`).rejects.toThrow(/Learn scored result unavailable/)
+    }
+    control.measurement = true
+    expect(await run.t.run(async (ctx) => {
+      const execution = (await ctx.db.get(detRows.execution._id))!
+      return await verifyCommittedLearnScoringReceipt({
+        attempt: detRows.attempt,
+        execution,
+        job: detRows.job,
+        binding: detBinding,
+        deterministic: {
+          scoringSpec: detPayload,
+          payload: { kind: 'numeric', value: 1.5, unit: 'm/s' },
+          responseDigest: detRows.response.payloadDigest,
+        },
+      })
+    })).toBe(false)
+
+    // Restore -> replays cleanly again!
+    await run.t.run(ctx => ctx.db.patch(detRows.execution._id, { verdict: detRows.execution.verdict }))
+    for (const rollback of [false, true]) {
+      control.measurement = !rollback
+      expect(await run.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: 'learn-v2.public-api.v1',
+        submissionId: accepted.submissionId,
+        idempotencyKey: `858-4b-det-replay-restored-${rollback}`,
+      })).toMatchObject({ status: 'scored', result: { attemptId: detRows.attempt._id, scorePercent: 100, feedbackCodes: ['pass'] } })
+    }
+    control.measurement = true
+
+    // Part B: Deterministic saved receipt in Phase E mastery ladder readiness proof across Admission, Brief, and treatment Open.
+    const ladder = await seedThreePassPhaseELadderWithDependent('det-readiness-verdict')
+    const detLadder = await ladder.t.run(async (ctx) => {
+      const now = Date.now()
+      const origMiddleResp = (await ctx.db.get(ladder.middleResponse._id))!
+      const origMiddleAttempt = (await ctx.db.get(ladder.middleAttempt._id))!
+      if (!('assessmentOpportunityId' in origMiddleResp) || origMiddleResp.assessmentPins.kind !== 'session_application') {
+        throw new Error('Expected middle session application response')
+      }
+      const detContractDigest = await privacyDigest(CONTRACT_V1)
+      const caseId = origMiddleResp.assessmentPins.caseId
+      const familyId = await ctx.db.insert('learnMeasurementFamilies', {
+        userId: ladder.userId,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ladder.ids.voidId,
+        blueprintRevisionId: ladder.ids.blueprintRevisionId,
+        objectiveId: ladder.ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V1.version,
+        assessmentContractDigest: detContractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        familyKey: 'det-readiness-family',
+        revision: 1,
+        recordRevision: 1,
+        equivalenceVersion: 'equivalence.v1',
+        equivalenceDescriptor: {
+          operation: 'compute', contentCoverage: 'momentum', transferDemand: 'near',
+          responseModality: 'numeric', scoreScale: 'percent_0_100', criteriaDigest: detContractDigest,
+          thresholdVersion: 'threshold.v1', rationale: 'Deterministic ladder readiness fixture', difficultyPrior: 'medium',
+        },
+        coreFormCount: 3,
+        totalFormCount: 3,
+        validationArtifactDigest: detContractDigest,
+        status: 'quarantined',
+        reasonCode: 'fixture',
+      })
+      const detJobId = await ctx.db.insert('learnJobs', {
+        userId: ladder.userId,
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+        learningVoidId: ladder.ids.voidId,
+        blueprintRevisionId: ladder.ids.blueprintRevisionId,
+        type: 'sealed_response_scoring',
+        status: 'succeeded',
+        revision: 2,
+        idempotencyKey: '858-4b-det-ladder-job',
+        submissionId: origMiddleResp._id,
+        assessmentOpportunityId: origMiddleResp.assessmentOpportunityId,
+        requestFingerprint: origMiddleResp.payloadDigest,
+        scoringBinding: detBinding,
+        attempts: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const promptDigest = await privacyDigest({ prompt: 'Compute coupled speed in m/s.', declaredStimulus: null, responseSpec: detResponseSpec })
+      const scoringSpecDigest = await privacyDigest({
+        payload: detPayload,
+        referenceSolution: '1.5 m/s',
+        derivation: 'Conservation of momentum',
+        scoringBinding: detBinding,
+      })
+      const itemId = await ctx.db.insert('learnMeasurementItems', {
+        userId: ladder.userId,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ladder.ids.voidId,
+        blueprintRevisionId: ladder.ids.blueprintRevisionId,
+        objectiveId: ladder.ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V1.version,
+        assessmentContractDigest: detContractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        familyId,
+        familyRevision: 1,
+        itemKey: 'det-readiness-item',
+        revision: 1,
+        caseId,
+        formLabel: 'A',
+        reserve: false,
+        prompt: 'Compute coupled speed in m/s.',
+        promptDigest,
+        responseSpec: detResponseSpec,
+        scoringSpecRevision: 1,
+        scoringSpecDigest,
+        generatorVersion: 'fixture.v1',
+        generationJobId: detJobId,
+        inputDigest: detContractDigest,
+        catalogRevision: 1,
+        supportManifestDigest: ladder.histSupportManifestDigest,
+        status: 'candidate',
+      })
+      const scoringSpecId = await ctx.db.insert('learnMeasurementScoringSpecs', {
+        userId: ladder.userId,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ladder.ids.voidId,
+        blueprintRevisionId: ladder.ids.blueprintRevisionId,
+        objectiveId: ladder.ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V1.version,
+        assessmentContractDigest: detContractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        itemId,
+        revision: 1,
+        digest: scoringSpecDigest,
+        payload: detPayload,
+        referenceSolution: '1.5 m/s',
+        derivation: 'Conservation of momentum',
+        scoringBinding: detBinding,
+      })
+      const validationId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: ladder.userId,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ladder.ids.voidId,
+        blueprintRevisionId: ladder.ids.blueprintRevisionId,
+        objectiveId: ladder.ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V1.version,
+        assessmentContractDigest: detContractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        subject: { kind: 'item', itemId },
+        subjectRevision: 1,
+        subjectDigest: promptDigest,
+        check: 'publication',
+        decision: 'pass',
+        reasonCode: 'fixture',
+        validatorVersion: 'validator.v1',
+        validatorModel: null,
+        promptVersion: 'validation.v1',
+        harnessArtifactDigest: detContractDigest,
+        comparedCatalogRevision: 1,
+        corpusDigest: detContractDigest,
+        coverageWatermark: 'coverage',
+      })
+      await ctx.db.patch(familyId, { validationId, status: 'provisional_equivalent' })
+      await ctx.db.patch(itemId, { scoringSpecId, publicationValidationId: validationId, status: 'published' })
+      const detAssessmentPins = {
+        kind: 'measurement' as const,
+        itemPins: {
+          itemId,
+          itemRevision: 1,
+          promptDigest,
+          caseId,
+          familyId,
+          familyRevision: 1,
+          formLabel: 'A',
+          equivalenceVersion: 'equivalence.v1',
+          noveltyPolicyVersion: 'novelty.v1',
+          scoringSpecId,
+          scoringSpecRevision: 1,
+          scoringSpecDigest,
+          supportManifestDigest: ladder.histSupportManifestDigest,
+          publicationValidationId: validationId,
+        },
+      }
+      const detAnswerPayload = { kind: 'numeric' as const, value: 1.5, unit: 'm/s' }
+      const detAnswerDigest = await privacyDigest(detAnswerPayload)
+      const body = (await ctx.db.query('learnResponseBodies')
+        .withIndex('by_userId_and_submissionId', q => q.eq('userId', ladder.userId).eq('submissionId', origMiddleResp._id))
+        .unique())!
+      await ctx.db.patch(body._id, {
+        payload: detAnswerPayload,
+        payloadDigest: detAnswerDigest,
+        payloadBytes: new TextEncoder().encode(JSON.stringify(detAnswerPayload)).byteLength,
+      })
+      await ctx.db.patch(detJobId, { requestFingerprint: detAnswerDigest })
+      const detVerdict = {
+        criterionResults: [{ key: 'answer', awarded: true }],
+        misconceptionTags: [],
+        scorePercent: 100,
+        responseDigest: detAnswerDigest,
+        verdictDigest: await privacyDigest(['numeric', true]),
+      }
+      const detBindingDigest = await privacyDigest(detBinding)
+      const detBindingSnapshot = JSON.stringify({
+        engineVersion: detBinding.engineVersion,
+        kind: detBinding.kind,
+        thresholdPercent: detBinding.thresholdPercent,
+        thresholdVersion: detBinding.thresholdVersion,
+        transitionVersion: detBinding.transitionVersion,
+      })
+      const committedAt = origMiddleAttempt.scoreCommittedAt ?? now
+      const dispatchedAt = Math.min(now, committedAt)
+      const detExecId = await ctx.db.insert('learnScoringExecutions', {
+        userId: ladder.userId,
+        teachingExecutionRef: PHASE_E_EPOCH.ref,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: dispatchedAt,
+        learningVoidId: ladder.ids.voidId,
+        blueprintRevisionId: ladder.ids.blueprintRevisionId,
+        objectiveId: ladder.ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V1.version,
+        assessmentContractDigest: detContractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        assessmentOpportunityId: origMiddleResp.assessmentOpportunityId,
+        submissionId: origMiddleResp._id,
+        jobId: detJobId,
+        dispatchOrdinal: 1,
+        leaseIdentityHash: detBindingDigest,
+        dispatchedAt,
+        responseDigest: detAnswerDigest,
+        assessmentPins: detAssessmentPins,
+        scoringBinding: detBinding,
+        frozenConfiguration: { digest: detBindingDigest, snapshot: detBindingSnapshot },
+        requestDigest: await privacyDigest([detAnswerDigest, detAssessmentPins]),
+        requestBytes: 24,
+        transportSettingsDigest: detBindingDigest,
+        observedIdentity: { status: 'deterministic', engineVersion: detBinding.engineVersion },
+        outcome: 'validated',
+        verdict: detVerdict,
+        usage: null,
+        integrityResult: 'verified',
+        authoritativeAttemptId: origMiddleAttempt._id,
+        committedAt,
+      })
+      await ctx.db.patch(origMiddleResp._id, {
+        assessmentContractVersion: CONTRACT_V1.version,
+        assessmentContractDigest: detContractDigest,
+        assessmentPins: detAssessmentPins,
+        scoringBinding: detBinding,
+        payloadDigest: detAnswerDigest,
+      })
+      await ctx.db.patch(origMiddleAttempt._id, {
+        rubricSnapshot: undefined,
+        rubricVersion: undefined,
+        assessmentPins: detAssessmentPins,
+        scoringBinding: detBinding,
+        scoringExecutionId: detExecId,
+        scorerVersion: detBinding.engineVersion,
+        requestFingerprint: detAnswerDigest,
+        serverScorePercent: 100,
+        allEssentialCriteriaMet: undefined,
+        criterionResultsJson: JSON.stringify(detVerdict.criterionResults),
+        scoreCommittedAt: origMiddleAttempt.scoreCommittedAt ?? now,
+      })
+      return { detExecId, detVerdict }
+    })
+
+    // Positive control: intact deterministic receipt passes Admission & Brief!
+    await ladder.assertAdmissionAndBriefReady('det-readiness-intact-control')
+
+    // Mutate ONLY verdictDigest on the deterministic saved receipt -> fails closed across Admission, Brief, and treatment Open!
+    await ladder.t.run(ctx => ctx.db.patch(detLadder.detExecId, {
+      verdict: { ...detLadder.detVerdict, verdictDigest: `sha256:${'d'.repeat(64)}` },
+    }))
+    await ladder.assertAllThreeBlocked('det-readiness-tampered-verdict-digest')
+
+    // Restore -> passes Admission, Brief, AND treatment Open!
+    await ladder.t.run(ctx => ctx.db.patch(detLadder.detExecId, { verdict: detLadder.detVerdict }))
+    await ladder.assertAdmissionAndBriefReady('det-readiness-restored-control')
+    expect(await ladder.openDependentApplication('det-readiness-restored-control')).toMatchObject({ status: 'opened' })
   })
 })
