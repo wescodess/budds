@@ -3643,6 +3643,53 @@ const sessionContentWorkArgs = {
   fallback: v.optional(v.boolean()),
 };
 
+async function reconcileExpiredTrackedPostDispatchJobOnLeaseReentry(
+  ctx: MutationCtx,
+  job: Doc<"learnJobs">,
+  options?: {
+    guard?: InternalTeachingContinuationGuard;
+    useGuardedDispatch?: boolean;
+  },
+): Promise<boolean> {
+  if (
+    job.status !== "running"
+    || (job.leaseExpiresAt ?? 0) > Date.now()
+    || !isPhaseDTrackedJob(job)
+    || !isPostDispatchSessionContentCheckpoint(job.checkpoint)
+  ) {
+    return false;
+  }
+  const now = Date.now();
+  const session = job.studySessionId ? await getLearnSession(ctx, job.studySessionId) : null;
+  if (session?.status === "planned") {
+    await patchLearnSession(ctx, session._id, {
+      status: "blocked",
+      revision: session.revision + 1,
+      auditReasonCode: "reconciliation_required",
+    });
+  }
+  const reconciliationDigest = resolveReconciliationRequestDigestForJob(job);
+  await ctx.db.patch(job._id, {
+    status: "blocked",
+    terminalReason: "reconciliation_required",
+    reconciliationState: "required",
+    ...(reconciliationDigest !== undefined ? { reconciliationRequestDigest: reconciliationDigest } : {}),
+    revision: job.revision + 1,
+    ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
+    ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
+    leaseToken: undefined,
+    leaseExpiresAt: undefined,
+    checkpoint: undefined,
+    updatedAt: now,
+  });
+  if (options?.useGuardedDispatch) {
+    await dispatchFollowUpSessionContentJobGuarded(ctx, job, options.guard);
+  } else {
+    await dispatchFollowUpSessionContentJob(ctx, job);
+  }
+  return true;
+}
+
 export async function leaseSessionContentGenerationInTx(
   ctx: MutationCtx,
   args: {
@@ -3665,6 +3712,9 @@ export async function leaseSessionContentGenerationInTx(
     return { kind: "skipped" as const };
   if (job.revision !== args.expectedRevision)
     throw new LearnSessionContentInputError("Session-content job not found");
+  if (await reconcileExpiredTrackedPostDispatchJobOnLeaseReentry(ctx, job, { guard, useGuardedDispatch: true })) {
+    return { kind: "blocked" as const };
+  }
   if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
     await blockGuarded(ctx, job, "access_revoked", guard);
     return { kind: "blocked" as const };
@@ -3754,6 +3804,9 @@ export const leaseSessionContentGeneration = internalMutation({
       return { kind: "skipped" as const };
     if (job.revision !== args.expectedRevision)
       throw new LearnSessionContentInputError("Session-content job not found");
+    if (await reconcileExpiredTrackedPostDispatchJobOnLeaseReentry(ctx, job)) {
+      return { kind: "blocked" as const };
+    }
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) {
       await block(ctx, job, "access_revoked");
       return { kind: "blocked" as const };
