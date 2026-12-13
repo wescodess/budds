@@ -47,6 +47,14 @@ import {
 } from './lib/learnV2ApplicationAuthority'
 import { createInternalTeachingContinuationGuard } from './lib/learnV2TeachingSlice5Guards'
 import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
+import {
+  MEASUREMENT_NOVELTY_VERSION,
+  MEASUREMENT_PUBLICATION_VERSION,
+  computeMeasurementCorpusDigest,
+  measurementDigest,
+  measurementItemAdapters,
+  readMeasurementCorpusDigestForCatalog,
+} from './lib/learnV2MeasurementItems'
 import { getLearnMeasurementScorer } from './lib/learnV2MeasurementScorerInventory'
 import { prepareSavedLearnModelScoring } from './lib/learnV2MeasurementScoring'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
@@ -715,6 +723,7 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       createdAt: NOW,
     })
 
+    const catalog = (await ctx.db.get(catalogId))!
     const contractDigest = await canonicalDigest(ASSESSMENT_CONTRACT)
     const fpA = await normalizedInstructionalCaseFingerprints(WORKED_EXAMPLE_A, WORKED_EXAMPLE_A)
     const caseAId = await ctx.db.insert('learnAssessmentCases', {
@@ -727,33 +736,6 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       identityPolicyVersion: 'learn-v2.case-identity.v1',
       createdAt: NOW,
     })
-    const validationAId = await ctx.db.insert('learnMeasurementValidations', {
-      userId: OWNER.tokenIdentifier,
-      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-      learningVoidId: voidId,
-      blueprintRevisionId,
-      objectiveId,
-      blueprintRecordRevision: 2,
-      assessmentContractVersion: ASSESSMENT_CONTRACT.version,
-      assessmentContractDigest: contractDigest,
-      depth: 'working',
-      subject: { kind: 'case', caseId: caseAId },
-      subjectRevision: 1,
-      subjectDigest: fpA.scenarioFingerprint,
-      check: 'same_case_novelty',
-      decision: 'pass',
-      reasonCode: 'novel_verified',
-      validatorVersion: 'novelty-verifier.v1',
-      validatorModel: null,
-      promptVersion: 'novelty-prompt.v1',
-      harnessArtifactDigest: fpA.solutionFingerprint,
-      comparedCatalogRevision: 1,
-      corpusDigest: fpA.scenarioFingerprint,
-      coverageWatermark: 'watermark:d4:v1',
-      evidenceStatus: 'available',
-      createdAt: NOW,
-    })
-    await ctx.db.patch(caseAId, { identityValidationId: validationAId, usageClass: 'instructional' })
 
     const fpB = await normalizedInstructionalCaseFingerprints(applicationPrompt, applicationPrompt)
     const caseBId = await ctx.db.insert('learnAssessmentCases', {
@@ -766,6 +748,48 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
       identityPolicyVersion: 'learn-v2.case-identity.v1',
       createdAt: NOW,
     })
+
+    const existingCases = await ctx.db.query('learnAssessmentCases')
+      .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+      .take(64)
+    const finalCorpusCases = existingCases.map(row =>
+      row._id === caseAId || (row._id === caseBId && options.noveltyDecision !== 'missing')
+        ? { ...row, usageClass: 'instructional' as const }
+        : row,
+    )
+    const corpusDigest = await computeMeasurementCorpusDigest(catalog, finalCorpusCases)
+    const harnessArtifactDigest = await measurementDigest({
+      policy: MEASUREMENT_NOVELTY_VERSION,
+      corpus: corpusDigest,
+    })
+
+    const validationAId = await ctx.db.insert('learnMeasurementValidations', {
+      userId: OWNER.tokenIdentifier,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      learningVoidId: voidId,
+      blueprintRevisionId,
+      objectiveId,
+      blueprintRecordRevision: 2,
+      assessmentContractVersion: ASSESSMENT_CONTRACT.version,
+      assessmentContractDigest: contractDigest,
+      depth: 'working',
+      subject: { kind: 'case', caseId: caseAId },
+      subjectRevision: 1,
+      subjectDigest: await measurementDigest(fpA),
+      check: 'same_case_novelty',
+      decision: 'pass',
+      reasonCode: 'instructional_holdout_checked',
+      validatorVersion: measurementItemAdapters.version,
+      validatorModel: null,
+      promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+      harnessArtifactDigest,
+      comparedCatalogRevision: 1,
+      corpusDigest,
+      coverageWatermark: 'watermark:d4:v1',
+      evidenceStatus: 'available',
+      createdAt: NOW,
+    })
+    await ctx.db.patch(caseAId, { identityValidationId: validationAId, usageClass: 'instructional' })
 
     if (options.noveltyDecision !== 'missing') {
       const validationId = await ctx.db.insert('learnMeasurementValidations', {
@@ -780,16 +804,16 @@ async function seedPhaseDFixture(options: SeedOptions = {}) {
         depth: 'working',
         subject: { kind: 'case', caseId: caseBId },
         subjectRevision: 1,
-        subjectDigest: fpB.scenarioFingerprint,
+        subjectDigest: await measurementDigest(fpB),
         check: 'same_case_novelty',
         decision: options.noveltyDecision ?? 'pass',
-        reasonCode: options.noveltyDecision === 'reject' ? 'paraphrase_collision' : 'novel_verified',
-        validatorVersion: 'novelty-verifier.v1',
+        reasonCode: options.noveltyDecision === 'reject' ? 'paraphrase_collision' : 'instructional_holdout_checked',
+        validatorVersion: measurementItemAdapters.version,
         validatorModel: null,
-        promptVersion: 'novelty-prompt.v1',
-        harnessArtifactDigest: fpB.solutionFingerprint,
+        promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+        harnessArtifactDigest,
         comparedCatalogRevision: 1,
-        corpusDigest: fpA.scenarioFingerprint,
+        corpusDigest,
         coverageWatermark: 'watermark:d4:v1',
         evidenceStatus: 'available',
         createdAt: NOW,
@@ -2478,6 +2502,18 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
         identityPolicyVersion: 'learn-v2.case-identity.v1',
         createdAt: NOW + 10_000,
       })
+      const recovCatalog = (await ctx.db.get(recoverySetup.ids.catalogId))!
+      const recovCases = await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+        .take(64)
+      const recovCorpusDigest = await computeMeasurementCorpusDigest(
+        recovCatalog,
+        recovCases.map(row => row._id === caseCId ? { ...row, usageClass: 'instructional' as const } : row),
+      )
+      const recovHarness = await measurementDigest({
+        policy: MEASUREMENT_NOVELTY_VERSION,
+        corpus: recovCorpusDigest,
+      })
       const valC = await ctx.db.insert('learnMeasurementValidations', {
         userId: OWNER.tokenIdentifier,
         storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -2490,17 +2526,17 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
         depth: 'working',
         subject: { kind: 'case', caseId: caseCId },
         subjectRevision: 1,
-        subjectDigest: fpC.scenarioFingerprint,
+        subjectDigest: await measurementDigest(fpC),
         check: 'same_case_novelty',
         decision: 'pass',
-        reasonCode: 'novel_verified',
-        validatorVersion: 'novelty-verifier.v1',
+        reasonCode: 'instructional_holdout_checked',
+        validatorVersion: measurementItemAdapters.version,
         validatorModel: null,
-        promptVersion: 'novelty-prompt.v1',
-        harnessArtifactDigest: fpC.solutionFingerprint,
-        comparedCatalogRevision: 1,
-        corpusDigest: fpC.scenarioFingerprint,
-        coverageWatermark: 'watermark:d4:v1',
+        promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+        harnessArtifactDigest: recovHarness,
+        comparedCatalogRevision: recovCatalog.catalogRevision,
+        corpusDigest: recovCorpusDigest,
+        coverageWatermark: recovCatalog.historyCoverageWatermark,
         evidenceStatus: 'available',
         createdAt: NOW + 10_000,
       })
@@ -3034,6 +3070,14 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
       await ctx.db.patch(pilotSetup.ids.sessionId, { pilotScoped: true })
       await ctx.db.patch(pilotSetup.ids.contentId, { pilotSpaceId: pilotSetup.ids.voidId })
       await ctx.db.patch(pilotSetup.ids.caseBId, { pilotSpaceId: pilotSetup.ids.voidId })
+      const pilotCatalog = (await ctx.db.get(pilotSetup.ids.catalogId))!
+      const pilotCorpus = await readMeasurementCorpusDigestForCatalog(ctx, OWNER.tokenIdentifier, pilotCatalog, pilotSetup.ids.voidId)
+      if (pilotCorpus.status !== 'ok') throw new Error('Expected ok pilot corpus digest')
+      const pilotCaseB = (await ctx.db.get(pilotSetup.ids.caseBId))!
+      await ctx.db.patch(pilotCaseB.identityValidationId!, {
+        corpusDigest: pilotCorpus.digest,
+        harnessArtifactDigest: await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: pilotCorpus.digest }),
+      })
     })
 
     const pilotOpen = await pilotSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
@@ -3491,6 +3535,14 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
         identityPolicyVersion: 'learn-v2.case-identity.v1',
         createdAt: NOW,
       })
+      const delCatalog = (await ctx.db.get(ids.catalogId))!
+      const delCases = await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+        .take(64)
+      const delCorpusDigest = await computeMeasurementCorpusDigest(
+        delCatalog,
+        delCases.map(row => row._id === delayedCaseId ? { ...row, usageClass: 'instructional' as const } : row),
+      )
       const delayedValId = await ctx.db.insert('learnMeasurementValidations', {
         userId: OWNER.tokenIdentifier,
         storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -3503,17 +3555,17 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
         depth: 'working',
         subject: { kind: 'case', caseId: delayedCaseId },
         subjectRevision: 1,
-        subjectDigest: fpDel.scenarioFingerprint,
+        subjectDigest: await measurementDigest(fpDel),
         check: 'same_case_novelty',
         decision: 'pass',
-        reasonCode: 'novel',
-        validatorVersion: 'novelty.v1',
+        reasonCode: 'instructional_holdout_checked',
+        validatorVersion: measurementItemAdapters.version,
         validatorModel: null,
-        promptVersion: 'novelty-prompt.v1',
-        harnessArtifactDigest: fpDel.solutionFingerprint,
-        comparedCatalogRevision: 1,
-        corpusDigest: fpDel.scenarioFingerprint,
-        coverageWatermark: 'watermark:d4:v1',
+        promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+        harnessArtifactDigest: await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: delCorpusDigest }),
+        comparedCatalogRevision: delCatalog.catalogRevision,
+        corpusDigest: delCorpusDigest,
+        coverageWatermark: delCatalog.historyCoverageWatermark,
         evidenceStatus: 'available',
         createdAt: NOW,
       })
@@ -4049,6 +4101,14 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
           provenanceVersion: `hist:${i}`,
         })
       }
+      const hiCatalog = (await ctx.db.get(highHistory.ids.catalogId))!
+      const hiCorpus = await readMeasurementCorpusDigestForCatalog(ctx, OWNER.tokenIdentifier, hiCatalog, undefined)
+      if (hiCorpus.status !== 'ok') throw new Error('Expected ok corpus digest')
+      const hiCaseB = (await ctx.db.get(highHistory.ids.caseBId))!
+      await ctx.db.patch(hiCaseB.identityValidationId!, {
+        corpusDigest: hiCorpus.digest,
+        harnessArtifactDigest: await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: hiCorpus.digest }),
+      })
     })
 
     const openedHigh = await highHistory.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
@@ -4627,6 +4687,14 @@ describe('D4: Application assistance and mastery-proof authority (#453)', () => 
       await ctx.db.patch(pilotSettle.ids.sessionId, { pilotScoped: true })
       await ctx.db.patch(pilotSettle.ids.contentId, { pilotSpaceId: pilotSettle.ids.voidId })
       await ctx.db.patch(pilotSettle.ids.caseBId, { pilotSpaceId: pilotSettle.ids.voidId })
+      const settleCatalog = (await ctx.db.get(pilotSettle.ids.catalogId))!
+      const settleCorpus = await readMeasurementCorpusDigestForCatalog(ctx, OWNER.tokenIdentifier, settleCatalog, pilotSettle.ids.voidId)
+      if (settleCorpus.status !== 'ok') throw new Error('Expected ok pilot corpus digest')
+      const settleCaseB = (await ctx.db.get(pilotSettle.ids.caseBId))!
+      await ctx.db.patch(settleCaseB.identityValidationId!, {
+        corpusDigest: settleCorpus.digest,
+        harnessArtifactDigest: await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: settleCorpus.digest }),
+      })
     })
     const pilotOpen = await pilotSettle.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
       version: LEARN_V2_OPEN_APPLICATION_VERSION,

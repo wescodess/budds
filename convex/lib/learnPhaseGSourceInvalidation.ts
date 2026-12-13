@@ -4,10 +4,15 @@ import type { MutationCtx } from '../_generated/server'
 import { LEARN_PHASE_G_CLEANUP_BATCH_SIZE } from '../../shared/learn-phase-g-capabilities'
 import { deriveCanonicalRepresentationUrl, deriveCanonicalRightsUrl } from '../../shared/learn-phase-g-discovery'
 import {
+  backfillSnapshotProvenanceRow,
+  deleteSnapshotRightsKeys,
   deriveOriginPrefixes,
   hasPublicEvidence,
+  hasSnapshotRightsKeys,
+  isPhaseGMetaKey,
   ordinarySnapshotMatchesObservedRightsMetadata,
   originRangeFromPrefix,
+  PHASE_G_RIGHTS_SWEEP_FORMAT_VERSION,
   sourceContentKey,
   sourceRepresentationRightsKey,
   sourceRightsKey,
@@ -130,6 +135,9 @@ export async function invalidateOwnerEvidenceForSweeps(
       recordRevision: nextRecordRevision,
       updatedAt: now,
     })
+    if (hasSnapshotRightsKeys(snapshot)) {
+      await deleteSnapshotRightsKeys(ctx, snapshot._id)
+    }
     const excerpts = await ctx.db.query('learnSourceExcerpts')
       .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
         q.eq('userId', snapshot.userId).eq('sourceSnapshotId', snapshot._id).eq('evidencePurgedAt', undefined))
@@ -207,6 +215,9 @@ export async function invalidateOwnerEvidenceForSweeps(
     if (!hasStoredPathGrant && pathSweep && rev < pathSweep.revision) return true
     if (!hasStoredReprGrant && reprSweep && rev < reprSweep.revision) return true
     if (reprSweep && !reprSweep.denied) {
+      if (rev <= reprSweep.revision && row.canonicalUrl !== deriveCanonicalRightsUrl(row.canonicalUrl)) {
+        return true
+      }
       if (reprSweep.contentKey && row.contentHash.trim() && await sourceContentKey(row.contentHash) !== reprSweep.contentKey) {
         return true
       }
@@ -315,16 +326,27 @@ export async function invalidateOwnerEvidenceForSweeps(
   const unpinnedSnapshotMatchesPending = async (snapshot: Snapshot, identity: Identity) => {
     const { submittedKey, fetchedKey, submittedReprKey, fetchedReprKey } = await legacySnapshotKeys(snapshot, identity)
     const keys = [...new Set([submittedKey, fetchedKey, submittedReprKey, fetchedReprKey].filter((k): k is string => Boolean(k)))]
-    const snapContentKey = snapshot.contentHash ? await sourceContentKey(snapshot.contentHash) : undefined
+    let snapContentKey: string | undefined
+    let contentKeyComputed = false
     let matchedKey: string | undefined
     for (const k of keys) {
       const sweep = pending.get(k)
+      if (!sweep) continue
       // Compare each swept key against its OWN stored grant revision (never
       // compare a representation revision against an independent path sweep).
-      if (sweep && (storedSnapshotRevisionForKey(snapshot, k) < sweep.revision
-        || (k.startsWith('repr:') && reprSweepMismatchesSnapshot(sweep, snapshot, snapContentKey)))) {
+      if (storedSnapshotRevisionForKey(snapshot, k) < sweep.revision) {
         matchedKey = k
         break
+      }
+      if (k.startsWith('repr:')) {
+        if (!contentKeyComputed) {
+          snapContentKey = snapshot.contentHash ? await sourceContentKey(snapshot.contentHash) : undefined
+          contentKeyComputed = true
+        }
+        if (reprSweepMismatchesSnapshot(sweep, snapshot, snapContentKey)) {
+          matchedKey = k
+          break
+        }
       }
     }
     return { matched: matchedKey !== undefined, matchedKey, keys, submittedKey, fetchedKey, submittedReprKey, fetchedReprKey }
@@ -397,6 +419,56 @@ export async function invalidateOwnerEvidenceForSweeps(
       for (const source of active) await visitFolderless(source)
     }
 
+    // Synchronously suppress rollback-created unkeyed permitted snapshots
+    // (`publicRightsKey === undefined`) matching `pending` (direct URL,
+    // percent-encoded `/%6Danual`, query variants, and redirected submitted URLs)
+    // before already-keyed matches can exhaust `remaining`, while leaving
+    // unrelated ordinary snapshots 100% untouched (`Δ 0/0/0/0/0` off-mode parity).
+    const seenTargetedSnapshotIds = new Set<string>()
+    const identityCache = new Map<string, Identity | null>()
+    const loadCachedIdentity = async (id: Id<'learnSourceIdentities'>) => {
+      const key = String(id)
+      if (!identityCache.has(key)) {
+        identityCache.set(key, await ctx.db.get(id))
+      }
+      return identityCache.get(key) ?? null
+    }
+    const UNKEYED_SYNC_SCAN_LIMIT = 128
+    const MAX_INLINE_UNKEYED_PROVENANCE_STAMPS = 64
+    const unkeyedDesc = await ctx.db.query('learnSourceSnapshots')
+      .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
+        q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted'))
+      .order('desc')
+      .take(UNKEYED_SYNC_SCAN_LIMIT)
+    let unkeyedToScan = unkeyedDesc
+    if (unkeyedDesc.length === UNKEYED_SYNC_SCAN_LIMIT) {
+      const seenScanIds = new Set(unkeyedDesc.map(row => String(row._id)))
+      const unkeyedAsc = await ctx.db.query('learnSourceSnapshots')
+        .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
+          q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted'))
+        .order('asc')
+        .take(UNKEYED_SYNC_SCAN_LIMIT)
+      unkeyedToScan = [...unkeyedDesc, ...unkeyedAsc.filter(row => !seenScanIds.has(String(row._id)))]
+    }
+    let stampedUnkeyedCount = 0
+    for (const snapshot of unkeyedToScan) {
+      if (snapshot.evidencePurgedAt !== undefined || snapshot.publicAccess !== undefined) continue
+      if (snapshot.status === 'candidate' && !snapshot.contentHash) continue
+      const identity = await loadCachedIdentity(snapshot.sourceIdentityId)
+      if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) continue
+      const { matched } = await unpinnedSnapshotMatchesPending(snapshot, identity)
+      if (!matched) continue
+      seenTargetedSnapshotIds.add(String(snapshot._id))
+      if (remaining > 0) {
+        remaining--
+        await invalidateSnapshotRow(snapshot)
+      }
+      else if (stampedUnkeyedCount < MAX_INLINE_UNKEYED_PROVENANCE_STAMPS) {
+        await backfillSnapshotProvenanceRow(ctx, snapshot, identity)
+        stampedUnkeyedCount++
+      }
+    }
+
     // Targeted O(1) snapshot invalidation for observed URLs so matching unkeyed
     // snapshots behind pages of unrelated rows fail closed immediately in
     // transaction 1 without adding any reads to ordinary off-mode getSource/listSources.
@@ -415,7 +487,6 @@ export async function invalidateOwnerEvidenceForSweeps(
           if (!path.endsWith('/')) exactUrls.add(`${path}/`)
         }
       }
-      const seenTargetedSnapshotIds = new Set<string>()
       const seenTargetedIdentityIds = new Set<string>()
       const targetedTakeLimit = () => Math.max(0, remaining)
 
@@ -519,13 +590,66 @@ export async function invalidateOwnerEvidenceForSweeps(
       }
     }
 
+    // Exact O(1) normalized-path cleanup for legacy/encoded shared cache rows
+    // (including mid-segment /ma%6Eual and deep /a/b/c/d/%6Danual aliases).
+    const normalizedPathKeys = new Set<string>()
+    for (const [key, sweep] of pending) {
+      if (sweep.pathKey) normalizedPathKeys.add(sweep.pathKey)
+      else if (key.startsWith('sha256:')) normalizedPathKeys.add(key)
+    }
+    for (const raw of options.observedUrls?.slice(0, 16) ?? []) {
+      const pathKey = await sourceRightsKey(raw)
+      if (pathKey) normalizedPathKeys.add(pathKey)
+    }
+    for (const pathKey of normalizedPathKeys) {
+      if (!remaining) break
+      const rows = await ctx.db.query('phaseGSharedPublicSources')
+        .withIndex('by_normalizedPathKey_and_rightsStatus', q =>
+          q.eq('normalizedPathKey', pathKey).eq('rightsStatus', 'permitted'))
+        .take(remaining)
+      for (const row of rows) {
+        if (!remaining) break
+        if (isPhaseGMetaKey(row.canonicalUrl) || row.canonicalUrl.startsWith('sha256:') || row.canonicalUrl.startsWith('repr:')) continue
+        if (await sharedCacheRowMatchesPending(row)) {
+          remaining--
+          await ctx.db.delete(row._id)
+        }
+      }
+    }
+
     for (const key of pending.keys()) {
       if (!remaining) break
       const rows = await ctx.db.query('learnSourceSnapshots')
         .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
           q.eq('publicRightsKey', key).eq('rightsStatus', 'permitted').lt('publicRightsRevision', pending.get(key)!.revision))
         .take(remaining)
-      for (const snapshot of rows) await visitSnapshot(snapshot, key)
+      for (const snapshot of rows) {
+        seenTargetedSnapshotIds.add(String(snapshot._id))
+        await visitSnapshot(snapshot, key)
+      }
+    }
+
+    // Exact indexed hop-key cleanup via phaseGSnapshotRightsKeys: catches
+    // direct, submitted, intermediate-hop, and final-hop matches (including
+    // revision-0 license mismatches and 3-hop redirects) in O(1).
+    for (const key of pending.keys()) {
+      if (!remaining) break
+      const keyRows = await ctx.db.query('phaseGSnapshotRightsKeys')
+        .withIndex('by_rightsKey_and_rightsStatus', q =>
+          q.eq('rightsKey', key).eq('rightsStatus', 'permitted'))
+        .take(remaining)
+      for (const keyRow of keyRows) {
+        if (!remaining) break
+        const snapIdStr = String(keyRow.sourceSnapshotId)
+        if (seenTargetedSnapshotIds.has(snapIdStr)) continue
+        seenTargetedSnapshotIds.add(snapIdStr)
+        const snapshot = await ctx.db.get(keyRow.sourceSnapshotId)
+        if (!snapshot || snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) {
+          await ctx.db.delete(keyRow._id)
+          continue
+        }
+        await visitSnapshot(snapshot, key)
+      }
     }
   }
 
@@ -548,18 +672,31 @@ export async function invalidateOwnerEvidenceForSweeps(
     'shared_hops_v2',
     'shared_redirect_hops',
     'folderless_hops',
+    'snapshot_rights_keys',
     'snapshot_hops',
   ]
-  // Legacy `0618dda5` continuations queued `stage: 'shared_hops'` with a cursor
-  // issued by `by_hasRedirectHops_and_rightsStatus`, which Convex rejects on
-  // `by_canonicalUrl`. Ignore that legacy cursor and restart cleanly at
-  // `shared_hops_v2` with `cursor: null`.
+  const pendingKeys = [...pending.keys()].sort()
+  // Legacy unversioned `0618dda5` continuations either queued `stage: 'shared_hops'`
+  // (using a `by_hasRedirectHops_and_rightsStatus` cursor that Convex rejects on
+  // `by_canonicalUrl`) OR had already advanced past `shared_hops` into
+  // `folderless_hops` / `snapshot_hops` without scanning legacy `/%6Danual`
+  // shared-cache rows. Restart any unversioned later-stage continuation ONCE at
+  // `shared_hops_v2` with `cursor: null`, while stamping `sweepFormatVersion: 2`
+  // on every continuation emitted by head so bounded progress never loops.
   const normalizedContinuation = options.continuation
-    ? options.continuation.stage === 'shared_hops'
+    ? (
+        options.continuation.stage === 'shared_hops'
+        || (
+          options.continuation.sweepFormatVersion !== PHASE_G_RIGHTS_SWEEP_FORMAT_VERSION
+          && options.continuation.stage !== 'unkeyed_snapshots'
+          && options.continuation.stage !== 'unkeyed_identities'
+        )
+      )
       ? {
           stage: 'shared_hops_v2' as const,
           cursor: null,
           originIndex: 0,
+          keyIndex: 0,
           snapshotMinRevision: undefined,
           snapshotMinCreationTime: undefined,
           snapshotIdentityDigest: undefined,
@@ -568,6 +705,7 @@ export async function invalidateOwnerEvidenceForSweeps(
           stage: options.continuation.stage,
           cursor: options.continuation.cursor,
           originIndex: Math.max(0, options.continuation.originIndex ?? 0),
+          keyIndex: Math.max(0, options.continuation.keyIndex ?? 0),
           snapshotMinRevision: options.continuation.snapshotMinRevision,
           snapshotMinCreationTime: options.continuation.snapshotMinCreationTime,
           snapshotIdentityDigest: options.continuation.snapshotIdentityDigest,
@@ -580,6 +718,7 @@ export async function invalidateOwnerEvidenceForSweeps(
     const stage = stages[idx]!
     const stageCursor = normalizedContinuation && idx === startIdx ? normalizedContinuation.cursor : null
     const startOriginIdx = normalizedContinuation && idx === startIdx ? normalizedContinuation.originIndex : 0
+    const startKeyIdx = normalizedContinuation && idx === startIdx ? normalizedContinuation.keyIndex : 0
     let resumeMinRevision = normalizedContinuation && idx === startIdx ? normalizedContinuation.snapshotMinRevision : undefined
     let resumeMinCreationTime = normalizedContinuation && idx === startIdx ? normalizedContinuation.snapshotMinCreationTime : undefined
     let resumeIdentityDigest = normalizedContinuation && idx === startIdx ? normalizedContinuation.snapshotIdentityDigest : undefined
@@ -588,6 +727,7 @@ export async function invalidateOwnerEvidenceForSweeps(
         stage,
         cursor: stageCursor,
         ...(startOriginIdx > 0 ? { originIndex: startOriginIdx } : {}),
+        ...(startKeyIdx > 0 ? { keyIndex: startKeyIdx } : {}),
         ...(resumeMinRevision !== undefined ? { snapshotMinRevision: resumeMinRevision } : {}),
         ...(resumeMinCreationTime !== undefined ? { snapshotMinCreationTime: resumeMinCreationTime } : {}),
         ...(resumeIdentityDigest ? { snapshotIdentityDigest: resumeIdentityDigest } : {}),
@@ -919,6 +1059,47 @@ export async function invalidateOwnerEvidenceForSweeps(
         break
       }
     }
+    else if (stage === 'snapshot_rights_keys') {
+      let keyCursor = stageCursor
+      for (let keyIdx = startKeyIdx; keyIdx < pendingKeys.length; keyIdx++) {
+        if (!remaining) {
+          nextContinuation = { stage, cursor: keyCursor, ...(keyIdx > 0 ? { keyIndex: keyIdx } : {}) }
+          break
+        }
+        const key = pendingKeys[keyIdx]!
+        const batch = await readHopBatch(
+          () => ctx.db.query('phaseGSnapshotRightsKeys')
+            .withIndex('by_rightsKey_and_rightsStatus', q => q.eq('rightsKey', key).eq('rightsStatus', 'permitted')),
+          keyCursor, remaining, paginationState,
+        )
+        if (batch.deferred) {
+          nextContinuation = { stage, cursor: batch.cursor, ...(keyIdx > 0 ? { keyIndex: keyIdx } : {}) }
+          break
+        }
+        for (const keyRow of batch.page) {
+          remaining = Math.max(0, remaining - 1)
+          const snapshot = await ctx.db.get(keyRow.sourceSnapshotId)
+          if (!snapshot || snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) {
+            await ctx.db.delete(keyRow._id)
+            continue
+          }
+          if (snapshot.publicAccess) {
+            if ((await pinnedSnapshotMatchesPending(snapshot)).matched) await invalidateSnapshotRow(snapshot)
+          }
+          else {
+            const identity = await ctx.db.get(snapshot.sourceIdentityId)
+            if (!identity || identity.origin === 'folder_document') continue
+            if ((await unpinnedSnapshotMatchesPending(snapshot, identity)).matched) await invalidateSnapshotRow(snapshot)
+          }
+        }
+        if (!batch.done) {
+          nextContinuation = { stage, cursor: batch.continueCursor, ...(keyIdx > 0 ? { keyIndex: keyIdx } : {}) }
+          break
+        }
+        keyCursor = null
+      }
+      if (nextContinuation) break
+    }
     else {
       const batch = await readHopBatch(
         () => ctx.db.query('learnSourceSnapshots')
@@ -959,10 +1140,13 @@ export async function invalidateOwnerEvidenceForSweeps(
     }
   }
 
-  const hasMore = enteredPhase4 ? nextContinuation !== undefined : !remaining
+  const versionedNextContinuation: RightsSweepContinuation | undefined = nextContinuation
+    ? { sweepFormatVersion: PHASE_G_RIGHTS_SWEEP_FORMAT_VERSION, ...nextContinuation }
+    : undefined
+  const hasMore = enteredPhase4 ? versionedNextContinuation !== undefined : !remaining
   return {
     invalidatedOwnerSources,
     hasMore,
-    nextContinuation,
+    nextContinuation: versionedNextContinuation,
   }
 }

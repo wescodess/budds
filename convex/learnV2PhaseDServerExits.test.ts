@@ -68,6 +68,13 @@ import type { LearnMeasurementProtocol } from './lib/learnV2MeasurementAssignmen
 import { computeScopedHistoryWatermarkForOwner } from './lib/learnV2LearnerBrief'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import { normalizedInstructionalCaseFingerprints } from './lib/learnV2ArtifactLineage'
+import {
+  MEASUREMENT_NOVELTY_VERSION,
+  MEASUREMENT_PUBLICATION_VERSION,
+  computeMeasurementCorpusDigest,
+  measurementDigest,
+  measurementItemAdapters,
+} from './lib/learnV2MeasurementItems'
 import * as measurementScorerInventory from './lib/learnV2MeasurementScorerInventory'
 import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/learnV2ScorerConfig'
 import {
@@ -5356,12 +5363,10 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
           q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', ids.contentId))
         .take(16)
       const appBlock = blocks.find(b => b.surfaceRole === 'independent_application_prompt')!
-      const workedBlock = blocks.find(b => b.surfaceRole === 'worked_example_body')!
       const caseAlias = appBlock.caseAlias ?? 'case_app_bug45'
       if (!appBlock.caseAlias) {
         await ctx.db.patch(appBlock._id, { caseAlias })
       }
-      const fpA = await normalizedInstructionalCaseFingerprints(workedBlock.content!, workedBlock.content!)
       const fpB = await normalizedInstructionalCaseFingerprints(appBlock.content!, appBlock.content!)
       const caseBId = await ctx.db.insert('learnAssessmentCases', {
         userId: OWNER.tokenIdentifier,
@@ -5372,6 +5377,17 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
         solutionFingerprint: fpB.solutionFingerprint,
         identityPolicyVersion: 'learn-v2.case-identity.v1',
         usageClass: 'unknown',
+      })
+      const existingCases = await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+        .take(64)
+      const corpusDigest = await computeMeasurementCorpusDigest(
+        catalogs[0]!,
+        existingCases.map(row => row._id === caseBId ? { ...row, usageClass: 'instructional' as const } : row),
+      )
+      const harnessArtifactDigest = await measurementDigest({
+        policy: MEASUREMENT_NOVELTY_VERSION,
+        corpus: corpusDigest,
       })
       const validationId = await ctx.db.insert('learnMeasurementValidations', {
         userId: OWNER.tokenIdentifier,
@@ -5385,16 +5401,16 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
         depth: 'working',
         subject: { kind: 'case', caseId: caseBId },
         subjectRevision: 1,
-        subjectDigest: fpB.scenarioFingerprint,
+        subjectDigest: await measurementDigest(fpB),
         check: 'same_case_novelty',
         decision: 'pass',
-        reasonCode: 'novel_verified',
-        validatorVersion: 'novelty-verifier.v1',
+        reasonCode: 'instructional_holdout_checked',
+        validatorVersion: measurementItemAdapters.version,
         validatorModel: null,
-        promptVersion: 'novelty-prompt.v1',
-        harnessArtifactDigest: fpB.solutionFingerprint,
-        comparedCatalogRevision: 1,
-        corpusDigest: fpA.scenarioFingerprint,
+        promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+        harnessArtifactDigest,
+        comparedCatalogRevision: catalogs[0]!.catalogRevision,
+        corpusDigest,
         coverageWatermark: catalogs[0]!.historyCoverageWatermark ?? 'wm:d12:v1',
         evidenceStatus: 'available',
         createdAt: BASE_NOW,
@@ -5760,7 +5776,6 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
             q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', ids.contentId))
           .take(16)
         const appBlock = blocks.find(b => b.surfaceRole === 'independent_application_prompt')!
-        const workedBlock = blocks.find(b => b.surfaceRole === 'worked_example_body')!
         let appContent = appBlock.content!
         if (options.richMultiLinePrompt) {
           const richAppBody = makeMarkdownBody(
@@ -5798,7 +5813,6 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
           await ctx.db.patch(appBlock._id, { caseAlias })
         }
         const catalogs = await ctx.db.query('learnAssessmentCatalogs').collect()
-        const fpA = await normalizedInstructionalCaseFingerprints(workedBlock.content!, workedBlock.content!)
         const fpB = await normalizedInstructionalCaseFingerprints(appContent, appContent)
         const caseBId = await ctx.db.insert('learnAssessmentCases', {
           userId: OWNER.tokenIdentifier,
@@ -5809,6 +5823,17 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
           solutionFingerprint: fpB.solutionFingerprint,
           identityPolicyVersion: 'learn-v2.case-identity.v1',
           usageClass: 'unknown',
+        })
+        const existingCases = await ctx.db.query('learnAssessmentCases')
+          .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+          .take(64)
+        const corpusDigest = await computeMeasurementCorpusDigest(
+          catalogs[0]!,
+          existingCases.map(row => row._id === caseBId ? { ...row, usageClass: 'instructional' as const } : row),
+        )
+        const harnessArtifactDigest = await measurementDigest({
+          policy: MEASUREMENT_NOVELTY_VERSION,
+          corpus: corpusDigest,
         })
         const validationId = await ctx.db.insert('learnMeasurementValidations', {
           userId: OWNER.tokenIdentifier,
@@ -5822,16 +5847,16 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
           depth: 'working',
           subject: { kind: 'case', caseId: caseBId },
           subjectRevision: 1,
-          subjectDigest: fpB.scenarioFingerprint,
+          subjectDigest: await measurementDigest(fpB),
           check: 'same_case_novelty',
           decision: 'pass',
-          reasonCode: 'novel_verified',
-          validatorVersion: 'novelty-verifier.v1',
+          reasonCode: 'instructional_holdout_checked',
+          validatorVersion: measurementItemAdapters.version,
           validatorModel: null,
-          promptVersion: 'novelty-prompt.v1',
-          harnessArtifactDigest: fpB.solutionFingerprint,
-          comparedCatalogRevision: 1,
-          corpusDigest: fpA.scenarioFingerprint,
+          promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+          harnessArtifactDigest,
+          comparedCatalogRevision: catalogs[0]!.catalogRevision,
+          corpusDigest,
           coverageWatermark: catalogs[0]!.historyCoverageWatermark ?? 'wm:d15:v1',
           evidenceStatus: 'available',
           createdAt: BASE_NOW,

@@ -1,13 +1,18 @@
 import {
   commitVerifiedPublicAccess,
+  deleteSnapshotRightsKeys,
   deriveOriginPrefixes,
   ensurePhaseGProvenanceBackfilled,
   hasPublicEvidence,
+  hasSnapshotRightsKeys,
   hasStoredPublicSourceProvenance,
   isPhaseGSnapshotWithdrawn,
   latestObservation,
   loadPendingRightsSweeps,
+  pinRollbackTransitionPublicAccess,
   type RightsSweep,
+  stampActivePreEnablementFetchLeases,
+  syncSnapshotRightsKeys,
   withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
@@ -731,8 +736,10 @@ export const replayOrAcquireFetch = internalMutation({
       .withIndex('by_userId_and_expiresAt', q => q.eq('userId', userId).gt('expiresAt', now)).take(LEARN_V2_FETCH_ADMISSION_POLICY.ownerConcurrencyLimit)
     if (ownerLeases.length >= LEARN_V2_FETCH_ADMISSION_POLICY.ownerConcurrencyLimit) return { kind: 'retryable_denial' as const, reason: 'owner_capacity' as const }
     const globalLeases = await ctx.db.query('learnSourceFetchLeases')
-      .withIndex('by_expiresAt', q => q.gt('expiresAt', now)).take(LEARN_V2_FETCH_ADMISSION_POLICY.globalConcurrencyLimit)
-    if (globalLeases.length >= LEARN_V2_FETCH_ADMISSION_POLICY.globalConcurrencyLimit) return { kind: 'retryable_denial' as const, reason: 'global_capacity' as const }
+      .withIndex('by_expiresAt', q => q.gt('expiresAt', now))
+      .take(LEARN_V2_FETCH_ADMISSION_POLICY.globalConcurrencyLimit + 1)
+    const activeGlobalFetchCount = globalLeases.filter(lease => !lease.permitBridge).length
+    if (activeGlobalFetchCount >= LEARN_V2_FETCH_ADMISSION_POLICY.globalConcurrencyLimit) return { kind: 'retryable_denial' as const, reason: 'global_capacity' as const }
     const recent = await ctx.db.query('learnSourceFetchRateEvents')
       .withIndex('by_userId_and_expiresAt', q => q.eq('userId', userId).gt('expiresAt', now)).take(LEARN_V2_FETCH_ADMISSION_POLICY.ownerRateLimit)
     if (recent.length >= LEARN_V2_FETCH_ADMISSION_POLICY.ownerRateLimit) return { kind: 'retryable_denial' as const, reason: 'rate_limited' as const }
@@ -743,6 +750,19 @@ export const replayOrAcquireFetch = internalMutation({
         return { kind: 'retryable_denial' as const, reason: backfillReady.reason }
       }
       observationVersion = await latestObservation(ctx)
+    }
+    else {
+      // Zero-cost rollback-transition check on the already-fetched globalLeases:
+      // when any active Phase G-enabled lease (`observationVersion >= 0`) is still
+      // in flight during rollback, stamp a strictly negative sentinel onto this
+      // lease so commitFetchResult persists normalized provenance directly on
+      // every rollback-created snapshot without chaining once real leases finish.
+      const activePhaseGLease = globalLeases.find(
+        lease => lease.observationVersion !== undefined && lease.observationVersion >= 0,
+      )
+      if (activePhaseGLease) {
+        observationVersion = -(activePhaseGLease.observationVersion! + 1)
+      }
     }
     const leaseToken = crypto.randomUUID()
     const leaseId = await ctx.db.insert('learnSourceFetchLeases', {
@@ -769,10 +789,73 @@ export const replayOrAcquireFetch = internalMutation({
       leaseToken,
       url: identity.canonicalUrl,
       requestFingerprint,
-      ...(observationVersion !== undefined ? { observationVersion } : {}),
+      ...(observationVersion !== undefined && observationVersion >= 0 ? { observationVersion } : {}),
     }
   },
 })
+
+const deferredWithdrawalValidator = v.object({
+  reason: v.union(
+    v.literal('rights_prohibited'),
+    v.literal('robots_denied'),
+    v.literal('rights_unknown'),
+    v.literal('resource_gone'),
+    v.literal('authentication_required'),
+  ),
+  urls: v.array(v.string()),
+})
+
+type DeferredWithdrawalInput = {
+  reason: 'rights_prohibited' | 'robots_denied' | 'rights_unknown' | 'resource_gone' | 'authentication_required'
+  urls: string[]
+}
+
+async function applyPhaseGSweeps(
+  ctx: MutationCtx,
+  sweeps: readonly RightsSweep[],
+  now: number,
+  observedUrls?: readonly string[],
+) {
+  const pending = await loadPendingRightsSweeps(ctx, sweeps)
+  if (!pending.size) return
+  const originPrefixes = observedUrls?.length ? deriveOriginPrefixes(observedUrls) : undefined
+  const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, {
+    observedUrls,
+    ...(originPrefixes?.length ? { originPrefixes } : {}),
+  })
+  const sweepRefs = [...pending.values()].map(({ id, revision }) => ({ id, revision }))
+  for (const { id } of pending.values()) {
+    await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
+  }
+  if (drained.hasMore) {
+    await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      sweeps: sweepRefs,
+      ...(originPrefixes?.length ? { originPrefixes } : {}),
+      ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
+    })
+  }
+}
+
+async function applyDeferredWithdrawal(
+  ctx: MutationCtx,
+  deferred: DeferredWithdrawalInput,
+  now: number,
+) {
+  if (HAS_PHASE_G_CAPABILITIES) {
+    await stampActivePreEnablementFetchLeases(ctx, now)
+  }
+  const withdrawReason = deferred.reason === 'robots_denied'
+    ? 'robots_denied' as const
+    : deferred.reason === 'rights_unknown'
+      ? 'rights_unknown' as const
+      : 'noarchive' as const
+  const { sweeps } = await withdrawObservedPublicAccess(ctx, {
+    urls: deferred.urls,
+    reason: withdrawReason,
+    now,
+  })
+  if (sweeps.length) await applyPhaseGSweeps(ctx, sweeps, now, deferred.urls)
+}
 
 const fetchResult = v.union(
   v.object({
@@ -792,12 +875,14 @@ const fetchResult = v.union(
     rightsProvenance,
     rightsPolicyVersion,
     fetchPolicyVersion,
+    deferredWithdrawal: v.optional(deferredWithdrawalValidator),
   }),
   v.object({
     kind: v.literal('failure'),
     reason: safeFetchFailureReason,
     observedUrls: v.optional(v.array(v.string())),
     fetchPolicyVersion,
+    deferredWithdrawal: v.optional(deferredWithdrawalValidator),
   }),
 )
 
@@ -821,7 +906,7 @@ export const commitFetchResult = internalMutation({
     if (prior) return replayReceipt(prior, 'fetch_source', args.requestFingerprint)
     const lease = await ctx.db.get(args.leaseId)
     const keyHash = await idempotencyKeyHash(args.idempotencyKey)
-    if (!lease || lease.userId !== userId || lease.sourceSnapshotId !== args.sourceSnapshotId
+    if (!lease || lease.permitBridge || lease.userId !== userId || lease.sourceSnapshotId !== args.sourceSnapshotId
       || lease.idempotencyKeyHash !== keyHash || lease.requestFingerprint !== args.requestFingerprint
       || lease.leaseToken !== args.leaseToken) throw new Error('Fetch lease unavailable')
     if (lease.expiresAt <= Date.now()) {
@@ -835,26 +920,8 @@ export const commitFetchResult = internalMutation({
     const identity = await ctx.db.get(source.sourceIdentityId)
     if (!identity || identity.userId !== userId || identity.tombstonedAt || !identity.canonicalUrl) throw new Error('Source identity unavailable')
     const now = Date.now()
-    const applySweeps = async (sweeps: readonly RightsSweep[], observedUrls?: readonly string[]) => {
-      const pending = await loadPendingRightsSweeps(ctx, sweeps)
-      if (!pending.size) return
-      const originPrefixes = observedUrls?.length ? deriveOriginPrefixes(observedUrls) : undefined
-      const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, {
-        observedUrls,
-        ...(originPrefixes?.length ? { originPrefixes } : {}),
-      })
-      const sweepRefs = [...pending.values()].map(({ id, revision }) => ({ id, revision }))
-      for (const { id } of pending.values()) {
-        await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
-      }
-      if (drained.hasMore) {
-        await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-          sweeps: sweepRefs,
-          ...(originPrefixes?.length ? { originPrefixes } : {}),
-          ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
-        })
-      }
-    }
+    const applySweeps = (sweeps: readonly RightsSweep[], observedUrls?: readonly string[]) =>
+      applyPhaseGSweeps(ctx, sweeps, now, observedUrls)
     let response: Record<string, unknown>
     if (args.result.kind === 'success') {
       requireSourceTransition(source.status, 'fetched')
@@ -875,25 +942,62 @@ export const commitFetchResult = internalMutation({
       }
       const nextRevision = incrementRecordRevision(source.recordRevision)
       const retainPrivateLocator = args.result.rightsStatus === 'permitted'
-      const trackPhaseG = HAS_PHASE_G_CAPABILITIES || lease.observationVersion !== undefined
+      const fullPhaseGLease = lease.observationVersion !== undefined && lease.observationVersion >= 0
+      const rollbackTransitionLease = !HAS_PHASE_G_CAPABILITIES && lease.observationVersion !== undefined && lease.observationVersion < 0
+      const trackPhaseG = HAS_PHASE_G_CAPABILITIES || fullPhaseGLease
+      // Late activation boundary: if Phase G was OFF during fetch (so the action
+      // carried a deferred withdrawal signal) and flipped ON before commitFetchResult,
+      // apply ONLY the authoritative deferred withdrawal URLs and fail closed to
+      // unavailable matching continuously enabled Phase G.
+      if (trackPhaseG && args.result.deferredWithdrawal && args.result.deferredWithdrawal.urls.length > 0) {
+        const deferred = args.result.deferredWithdrawal
+        if (lease.withdrawalRecordedAt === undefined) {
+          await applyDeferredWithdrawal(ctx, deferred, now)
+        }
+        const unavailableReason = deferred.reason.slice(0, 96)
+        await ctx.db.patch(source._id, {
+          status: 'unavailable',
+          effectiveStatus: 'unavailable',
+          recordRevision: nextRevision,
+          unavailableReason,
+          privateLocator: undefined,
+          publicRightsKey: 'denied',
+          fetchPolicyVersion: args.result.fetchPolicyVersion,
+          updatedAt: now,
+        })
+        await ctx.db.patch(identity._id, {
+          externalKey: await tombstonedIdentityKey(identity),
+          canonicalUrl: undefined,
+          privateLocator: undefined,
+          publicLocator: sanitizePublicSourceLocator(identity.publicLocator),
+          tombstonedAt: identity.tombstonedAt ?? now,
+        })
+        response = { sourceSnapshotId: source._id, status: 'unavailable', effectiveStatus: 'unavailable', recordRevision: nextRevision, unavailableReason }
+      }
+      else {
       let publicAccess:
         | {
             submitted: { key: string, revision: number, pathOnly?: true }
             fetched: { key: string, revision: number, pathOnly?: true }
             hops: Array<{ key: string, revision: number, pathOnly?: true }>
             rightsMetadataHash: string
+            backfilled?: true
           }
         | undefined
       let primaryRightsKey: string | undefined
       let primaryRightsRevision: number | undefined
       if (trackPhaseG) {
         if (retainPrivateLocator) {
+          if (HAS_PHASE_G_CAPABILITIES) {
+            const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+            if (!backfillReady.ok) throw new Error('Phase G provenance backfill required')
+          }
           const committedAccess = await commitVerifiedPublicAccess(ctx, {
             submitted: identity.canonicalUrl,
             fetched: finalUrl,
             observedUrls: args.result.observedUrls,
             hash: args.result.contentHash,
-            observation: lease.observationVersion,
+            observation: fullPhaseGLease ? lease.observationVersion : undefined,
             rightsProvenance: args.result.rightsProvenance as 'link_license' | 'html_license',
             license: args.result.license,
             licenseUrl: args.result.licenseUrl,
@@ -926,6 +1030,22 @@ export const commitFetchResult = internalMutation({
           }
         }
       }
+      else if (rollbackTransitionLease && retainPrivateLocator) {
+        const pinnedAccess = await pinRollbackTransitionPublicAccess(ctx, {
+          submitted: identity.canonicalUrl,
+          fetched: finalUrl,
+          observedUrls: args.result.observedUrls,
+          hash: args.result.contentHash,
+          rightsProvenance: args.result.rightsProvenance as 'link_license' | 'html_license',
+          license: args.result.license,
+          licenseUrl: args.result.licenseUrl,
+          rightsPolicyVersion: args.result.rightsPolicyVersion,
+        })
+        if (pinnedAccess.kind !== 'ok') throw new Error('Source evidence unavailable')
+        publicAccess = pinnedAccess.publicAccess
+        primaryRightsKey = pinnedAccess.primaryRightsKey
+        primaryRightsRevision = pinnedAccess.primaryRightsRevision
+      }
       await ctx.db.patch(source._id, {
         status: 'fetched',
         effectiveStatus: 'fetched',
@@ -939,6 +1059,7 @@ export const commitFetchResult = internalMutation({
               publicAccess,
               publicRightsKey: primaryRightsKey,
               publicRightsRevision: primaryRightsRevision,
+              rightsKeysIndexed: true as const,
               ...(publicAccess.hops.length > 1 ? { hasRedirectHops: true as const } : {}),
             }
           : primaryRightsKey !== undefined
@@ -955,6 +1076,17 @@ export const commitFetchResult = internalMutation({
         fetchedAt: now,
         updatedAt: now,
       })
+      if (publicAccess) {
+        await syncSnapshotRightsKeys(ctx, {
+          userId,
+          sourceSnapshotId: source._id,
+          publicAccess,
+          primaryRightsKey,
+          rightsStatus: args.result.rightsStatus,
+          now,
+          alreadyMarkedIndexed: true,
+        })
+      }
       await ctx.db.insert('learnSourceExcerpts', {
         userId,
         sourceSnapshotId: source._id,
@@ -975,32 +1107,44 @@ export const commitFetchResult = internalMutation({
         })
       }
       response = { sourceSnapshotId: source._id, status: 'fetched', effectiveStatus: 'fetched', recordRevision: nextRevision }
+      }
     }
     else {
       requireSourceTransition(source.status, 'unavailable')
+      const fullPhaseGLease = lease.observationVersion !== undefined && lease.observationVersion >= 0
+      const trackPhaseG = HAS_PHASE_G_CAPABILITIES || fullPhaseGLease
+      const deferred = args.result.deferredWithdrawal
       const trackPhaseGFailure = (
         args.result.reason === 'robots_denied'
         || args.result.reason === 'authentication_required'
         || args.result.reason === 'resource_gone'
         || args.result.reason === 'rights_prohibited'
-      ) && (HAS_PHASE_G_CAPABILITIES || lease.observationVersion !== undefined)
-      if (trackPhaseGFailure && lease.withdrawalRecordedAt === undefined) {
-        const failureUrls = [identity.canonicalUrl, ...(args.result.observedUrls ?? [])]
-        const { sweeps } = await withdrawObservedPublicAccess(ctx, {
-          urls: failureUrls,
-          reason: args.result.reason === 'robots_denied' ? 'robots_denied' : 'noarchive',
-          now,
-        })
-        if (sweeps.length) await applySweeps(sweeps, failureUrls)
+      ) && trackPhaseG
+      const shouldWithdrawDeferred = Boolean(trackPhaseG && deferred && deferred.urls.length > 0)
+      if ((trackPhaseGFailure || shouldWithdrawDeferred) && lease.withdrawalRecordedAt === undefined) {
+        if (shouldWithdrawDeferred) {
+          await applyDeferredWithdrawal(ctx, deferred!, now)
+        }
+        else {
+          const failureUrls = [identity.canonicalUrl, ...(args.result.observedUrls ?? [])]
+          const withdrawReason = args.result.reason === 'robots_denied' ? 'robots_denied' as const : 'noarchive' as const
+          const { sweeps } = await withdrawObservedPublicAccess(ctx, {
+            urls: failureUrls,
+            reason: withdrawReason,
+            now,
+          })
+          if (sweeps.length) await applySweeps(sweeps, failureUrls)
+        }
       }
       const nextRevision = incrementRecordRevision(source.recordRevision)
+      const unavailableReason = (shouldWithdrawDeferred ? deferred!.reason : args.result.reason).slice(0, 96)
       await ctx.db.patch(source._id, {
         status: 'unavailable',
         effectiveStatus: 'unavailable',
         recordRevision: nextRevision,
-        unavailableReason: args.result.reason.slice(0, 96),
+        unavailableReason,
         privateLocator: undefined,
-        ...(trackPhaseGFailure ? { publicRightsKey: 'denied' } : {}),
+        ...(trackPhaseGFailure || shouldWithdrawDeferred ? { publicRightsKey: 'denied' } : {}),
         fetchPolicyVersion: args.result.fetchPolicyVersion,
         updatedAt: now,
       })
@@ -1011,7 +1155,7 @@ export const commitFetchResult = internalMutation({
         publicLocator: sanitizePublicSourceLocator(identity.publicLocator),
         tombstonedAt: identity.tombstonedAt ?? now,
       })
-      response = { sourceSnapshotId: source._id, status: 'unavailable', effectiveStatus: 'unavailable', recordRevision: nextRevision, unavailableReason: args.result.reason.slice(0, 96) }
+      response = { sourceSnapshotId: source._id, status: 'unavailable', effectiveStatus: 'unavailable', recordRevision: nextRevision, unavailableReason }
     }
     await ctx.db.delete(lease._id)
     return await saveReceipt(ctx, {
@@ -1031,10 +1175,20 @@ export const releaseFetchLease = internalMutation({
     tokenIdentifier: v.string(),
     leaseId: v.id('learnSourceFetchLeases'),
     leaseToken: v.string(),
+    deferredWithdrawal: v.optional(deferredWithdrawalValidator),
   },
   handler: async (ctx, args) => {
     const lease = await ctx.db.get(args.leaseId)
-    if (lease && lease.userId === args.tokenIdentifier && lease.leaseToken === args.leaseToken) {
+    if (lease && !lease.permitBridge && lease.userId === args.tokenIdentifier && lease.leaseToken === args.leaseToken) {
+      if ((HAS_PHASE_G_CAPABILITIES || (lease.observationVersion !== undefined && lease.observationVersion >= 0))
+        && args.deferredWithdrawal
+        && args.deferredWithdrawal.urls.length > 0
+        && lease.withdrawalRecordedAt === undefined) {
+        const now = Date.now()
+        if (lease.expiresAt > now) {
+          await applyDeferredWithdrawal(ctx, args.deferredWithdrawal, now)
+        }
+      }
       await ctx.db.delete(lease._id)
       return true
     }
@@ -1292,6 +1446,9 @@ async function terminalCommand(ctx: MutationCtx, args: {
       recordRevision,
       updatedAt: now,
     })
+    if (hasSnapshotRightsKeys(source)) {
+      await deleteSnapshotRightsKeys(ctx, source._id)
+    }
     const excerpt = await ctx.db.query('learnSourceExcerpts')
       .withIndex('by_userId_and_sourceSnapshotId', q => q
         .eq('userId', args.userId).eq('sourceSnapshotId', source._id))
@@ -1338,6 +1495,9 @@ async function terminalCommand(ctx: MutationCtx, args: {
         recordRevision,
         updatedAt: now,
       })
+    }
+    if (hasSnapshotRightsKeys(source)) {
+      await deleteSnapshotRightsKeys(ctx, source._id)
     }
     const identity = await ctx.db.get(source.sourceIdentityId)
     if (identity && identity.userId === args.userId) {

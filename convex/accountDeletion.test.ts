@@ -1982,4 +1982,146 @@ describe('accountDeletion.drainPendingCleanup', () => {
     }))
     expect(remainingFolderless).toEqual({ voids: [], sources: [] })
   })
+
+  test('#866 account deletion purges phaseGSnapshotRightsKeys for Phase G-tracked snapshots even when Phase G is off', async () => {
+    const t = convexTest(schema, modules)
+    const userId = 'https://auth.example.com|rights-keys-del-owner'
+    const now = Date.now()
+    const rightsKeyId = await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: userId, name: 'Rights Keys Owner' })
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Folder', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Void', status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+      const identityId = await ctx.db.insert('learnSourceIdentities', {
+        userId, learningVoidId, origin: 'user_url', externalKey: 'rights-key-ext',
+        canonicalUrl: 'https://example.org/tracked-doc',
+      })
+      const snapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId, learningVoidId, sourceIdentityId: identityId, revision: 1, recordRevision: 1,
+        status: 'fetched', effectiveStatus: 'fetched', rightsStatus: 'permitted',
+        publicRightsKey: 'repr:sha256:tracked-doc', publicRightsRevision: 0, createdAt: now,
+      })
+      const rkId = await ctx.db.insert('phaseGSnapshotRightsKeys', {
+        userId, sourceSnapshotId: snapshotId, rightsKey: 'repr:sha256:tracked-doc',
+        rightsStatus: 'permitted', createdAt: now,
+      })
+      await ctx.db.insert('accountDeletionJobs', {
+        userId, status: 'active', phase: 'learnV2', startedAt: now, updatedAt: now,
+      })
+      return rkId
+    })
+    for (let i = 0; i < 12; i++) {
+      const state = await t.query(internal.accountDeletion.getDeletionTombstone, { userId })
+      if (!state || state.phase === 'waitingExternal' || state.phase === 'complete') break
+      await t.mutation(internal.accountDeletion.runDeletionBatch, { userId })
+    }
+    expect(await t.run(ctx => ctx.db.get(rightsKeyId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.query('phaseGSnapshotRightsKeys').withIndex('by_userId', q => q.eq('userId', userId)).collect())).toEqual([])
+  })
+
+  test('#866 R3b: account deletion issues 0 phaseGSnapshotRightsKeys queries for 8 publicRightsKey=local or denied snapshots while still deleting real web snapshot rights keys', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.now()
+    const seedOwnerWithEightSnapshots = async (
+      userId: string,
+      marker?: { publicRightsKey: 'local' | 'denied', rightsKeysIndexed?: true },
+    ) => {
+      await t.run(async (ctx) => {
+        await ctx.db.insert('users', { tokenIdentifier: userId, name: userId })
+        const folderId = await ctx.db.insert('folders', { userId, name: 'Folder', documentCount: 0 })
+        const learningVoidId = await ctx.db.insert('learningVoids', {
+          userId, folderId, title: 'Void', status: 'draft', revision: 1, createdAt: now, updatedAt: now,
+        })
+        for (let i = 0; i < 8; i++) {
+          const identityId = await ctx.db.insert('learnSourceIdentities', {
+            userId, learningVoidId, origin: 'folder_document', externalKey: `local-ext-${i}`,
+          })
+          await ctx.db.insert('learnSourceSnapshots', {
+            userId, learningVoidId, sourceIdentityId: identityId, revision: 1, recordRevision: 1,
+            status: 'fetched', effectiveStatus: 'fetched', rightsStatus: 'permitted',
+            ...(marker ?? {}),
+            createdAt: now + i,
+          })
+        }
+        await ctx.db.insert('accountDeletionJobs', {
+          userId, status: 'active', phase: 'learnV2', startedAt: now, updatedAt: now,
+        })
+      })
+    }
+
+    const baseUser = 'https://auth.example.com|r3b-base-8'
+    const localUser = 'https://auth.example.com|r3b-local-8'
+    const deniedUser = 'https://auth.example.com|r3b-denied-8'
+    await seedOwnerWithEightSnapshots(baseUser)
+    await seedOwnerWithEightSnapshots(localUser, { publicRightsKey: 'local', rightsKeysIndexed: true })
+    await seedOwnerWithEightSnapshots(deniedUser, { publicRightsKey: 'denied' })
+
+    const measureLearnV2Drain = async (userId: string) => {
+      let totalQueries = 0
+      let totalRowsRead = 0
+      let totalWrites = 0
+      for (let i = 0; i < 20; i++) {
+        const state = await t.query(internal.accountDeletion.getDeletionTombstone, { userId })
+        if (!state || state.phase !== 'learnV2') break
+        const metrics = await t.mutation(async (ctx) => {
+          await ctx.runMutation(internal.accountDeletion.runDeletionBatch, { userId })
+          const m = await ctx.meta.getTransactionMetrics()
+          return {
+            queries: m.databaseQueries.used,
+            rowsRead: m.documentsRead.used,
+            writes: m.documentsWritten.used,
+          }
+        })
+        totalQueries += metrics.queries
+        totalRowsRead += metrics.rowsRead
+        totalWrites += metrics.writes
+      }
+      return { totalQueries, totalRowsRead, totalWrites }
+    }
+
+    const [baseMetrics, localMetrics, deniedMetrics] = await Promise.all([
+      measureLearnV2Drain(baseUser),
+      measureLearnV2Drain(localUser),
+      measureLearnV2Drain(deniedUser),
+    ])
+    expect(localMetrics.totalQueries).toBe(baseMetrics.totalQueries)
+    expect(localMetrics.totalRowsRead).toBe(baseMetrics.totalRowsRead)
+    expect(localMetrics.totalWrites).toBe(baseMetrics.totalWrites)
+    expect(deniedMetrics.totalQueries).toBe(baseMetrics.totalQueries)
+    expect(deniedMetrics.totalRowsRead).toBe(baseMetrics.totalRowsRead)
+    expect(deniedMetrics.totalWrites).toBe(baseMetrics.totalWrites)
+
+    // Meanwhile, a web snapshot with real phaseGSnapshotRightsKeys still deletes all child rows cleanly.
+    const webUser = 'https://auth.example.com|r3b-web-tracked'
+    const webKeyIds = await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: webUser, name: 'Web Tracked' })
+      const folderId = await ctx.db.insert('folders', { userId: webUser, name: 'Folder', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', {
+        userId: webUser, folderId, title: 'Void', status: 'draft', revision: 1, createdAt: now, updatedAt: now,
+      })
+      const identityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: webUser, learningVoidId, origin: 'user_url', externalKey: 'web-ext',
+        canonicalUrl: 'https://r3b.example.org/doc',
+      })
+      const snapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: webUser, learningVoidId, sourceIdentityId: identityId, revision: 1, recordRevision: 1,
+        status: 'fetched', effectiveStatus: 'fetched', rightsStatus: 'permitted',
+        publicRightsKey: 'repr:sha256:r3b-web-doc', publicRightsRevision: 0, rightsKeysIndexed: true,
+        createdAt: now,
+      })
+      const k1 = await ctx.db.insert('phaseGSnapshotRightsKeys', {
+        userId: webUser, sourceSnapshotId: snapId, rightsKey: 'repr:sha256:r3b-web-doc',
+        rightsStatus: 'permitted', createdAt: now,
+      })
+      const k2 = await ctx.db.insert('phaseGSnapshotRightsKeys', {
+        userId: webUser, sourceSnapshotId: snapId, rightsKey: 'sha256:r3b-web-path',
+        rightsStatus: 'permitted', createdAt: now,
+      })
+      await ctx.db.insert('accountDeletionJobs', {
+        userId: webUser, status: 'active', phase: 'learnV2', startedAt: now, updatedAt: now,
+      })
+      return [k1, k2]
+    })
+    await measureLearnV2Drain(webUser)
+    expect(await t.run(async ctx => Promise.all(webKeyIds.map(id => ctx.db.get(id))))).toEqual([null, null])
+  })
 })

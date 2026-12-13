@@ -146,6 +146,7 @@ import {
   measurementCanonical,
   measurementItemAdapters,
   publishInstructionalSessionCases,
+  rebindInstructionalNoveltyValidations,
   sessionMeasurementScope,
   validatedSessionMeasurement,
 } from "./lib/learnV2MeasurementItems";
@@ -7075,6 +7076,12 @@ export async function commitTreatmentSessionContentCandidateInTx(
       await blockGuarded(ctx, job, error.code, guard);
       return { status: 'blocked' as const };
     }
+    const catalogs = await ctx.db.query("learnAssessmentCatalogs").withIndex("by_userId", q => q.eq("userId", args.tokenIdentifier)).take(2);
+    if (catalogs.length) {
+      const scope = catalogs[0]?.measurementCapability?.enabled === true
+        ? (await sessionMeasurementScope(ctx, args.tokenIdentifier, input.session)).scope : null;
+      await publishInstructionalSessionCases(ctx, args.tokenIdentifier, scope, candidate);
+    }
   }
   const now = Date.now();
   const effectiveTreatmentV1RoutingVersion = job.modelRoutingVersion
@@ -7504,8 +7511,9 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       const bounded = createArtifactLineageReadContext(ctx).ctx;
       const content = requireSeparation(await bounded.db.get(contentId));
       const session = requireSeparation(await readSeparationSession(bounded, args.tokenIdentifier, content));
-      await publishInstructionalSessionCases(bounded, args.tokenIdentifier, packScope, candidate, session.projection);
+      const createdValidationIds = await publishInstructionalSessionCases(bounded, args.tokenIdentifier, packScope, candidate, session.projection);
       await registerEqualGroupsSession(bounded, job, session);
+      await rebindInstructionalNoveltyValidations(bounded, args.tokenIdentifier, createdValidationIds, packScope.learningVoidId);
       const checks = await bounded.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_pilotDeliverySessionId', q =>
         q.eq('userId', args.tokenIdentifier).eq('pilotDeliverySessionId', input.session._id)).take(2);
       const cold = checks[0];
