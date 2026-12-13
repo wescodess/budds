@@ -29,7 +29,7 @@ Google OAuth redirect URI must point to `${CONVEX_SITE_URL}/api/auth/callback/go
 
 ## Agent skills
 
-Before an implementation PR is ready or merged, have the orchestrator run [review-gate](.agents/skills/review-gate/SKILL.md) (Stage A on `codex`/`gpt-6.2-astra`, cross-family Stage B on `antigravity`/`gemini-4-neon` returning to `claudeAgent`/`claude-opus-5-5` when billing is active) and record its review ledger at the final PR head. Follow its model routing, stop rules, and escalation requirements.
+Before an implementation PR is ready or merged, have the orchestrator run [review-gate](.agents/skills/review-gate/SKILL.md) (development/fixes on `antigravity`/`gemini-4-neon` subject to `ui-design-gate`, with fresh independent Stage A and cross-family Stage B reviews on `codex`/`gpt-6.3-astra`) and record its review ledger at the final PR head. Every `gemini-4-neon` development or fix task must read [docs/agents/neon-dev-guardrails.md](docs/agents/neon-dev-guardrails.md) pre-flight and include a `G-01`..`G-08` Guardrail Self-Audit before invoking Astra 6.3 review; promote confirmed Astra findings into automated tests/lint/ratchet/build-artifact assertions first, then update the ledger for genuinely new error classes. Follow its model routing, stop rules, and escalation requirements.
 
 ### UI design and routing
 
@@ -54,5 +54,6 @@ The repository uses a single-context domain-doc layout. See `docs/agents/domain.
 
 ### Learn standards and review briefs
 
+- [Neon dev guardrails](docs/agents/neon-dev-guardrails.md) for pre-flight anti-regression checks (`G-01`..`G-08`) and pre-push self-audits on every `gemini-4-neon` development or fix task.
 - [Learn standards](docs/agents/learn-standards.md) for implementing or reviewing Learn measurement and the Void. Cite rules by number.
-- [Stage A review brief template](docs/agents/review-brief-template.md) for dispatching a review.
+- [Review brief template](docs/agents/review-brief-template.md) for dispatching a review.
