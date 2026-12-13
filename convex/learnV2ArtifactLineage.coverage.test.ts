@@ -52,6 +52,7 @@ const coverage = {
       surfaceManifestDigest: 'Phase D3 v2 surface manifest digest is an internal integrity hash outside B1 v1 teaching projection.',
       verifierRequestDigest: 'Phase D3 v2 verifier request digest is internal verification provenance outside B1 v1 teaching projection.',
       hasLearnerBriefDependencies: 'Internal reverse-invalidation presence flag tracks Brief dependency rows outside B1 v1 teaching projection.',
+      publicEvidenceIds: 'Internal public-source provenance snapshot IDs enforce live rights suppression and rollback cleanup outside B1 v1 teaching projection.',
     },
   },
   sessionContentClaims: {
