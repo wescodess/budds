@@ -1399,73 +1399,16 @@ describe('Phase D11: frozen, verified, stage-safe teaching publication', () => {
       sessionContentRevision: 1,
     })
 
-    // Accept prediction response & grant prediction_guide via real D10 public endpoints -> explanation (with Mermaid description), worked A, and practice_prompt (with finalStepSummary stripped!) unlock!
-    const predSlotId = await t.run(async (ctx) => {
-      const predBlock = persisted.blocks.find(b => b.surfaceRole === 'prediction_prompt')!
-      const predGuideBlock = persisted.blocks.find(b => b.surfaceRole === 'prediction_guide')!
-      const deliveryExposureId = await ctx.db.insert('learnAssessmentExposures', {
-        userId: OWNER.tokenIdentifier,
-        storageVersion: 'learn-v2.measurement-storage.v1',
-        createdAt: Date.now() - 1_000,
-        learningVoidId: graph.voidId,
-        blueprintRevisionId: graph.blueprintRevisionId,
-        objectiveId: graph.primaryObjectiveId,
-        studySessionId: graph.sessionId,
-        purpose: 'teaching',
-        status: 'granted',
-        projectionDigest: predBlock.canonicalTextDigest!,
-        deliveryReceiptHash: sha256LearnDigest({ predDeliver: '1' }),
-        serverTime: Date.now() - 1_000,
-        policyVersion: 'learn-v2.assessment-disclosure.v1',
-        provenanceVersion: 'learn-v2.slot-prompt-delivery.v1',
-      })
-      return await ctx.db.insert('learnResponseSlots', {
-        userId: OWNER.tokenIdentifier,
-        storageVersion: 'learn-v2.measurement-storage.v1',
-        createdAt: Date.now(),
-        scopeKind: 'v2',
-        learningVoidId: graph.voidId,
-        blueprintRevisionId: graph.blueprintRevisionId,
-        objectiveId: graph.primaryObjectiveId,
-        blueprintRecordRevision: 1,
-        assessmentContractVersion: STANDARD_RUBRIC.version,
-        assessmentContractDigest: sha256LearnDigest(STANDARD_RUBRIC),
-        depth: 'working',
-        contextPins: {
-          kind: 'session',
-          studyPlanId: graph.planId,
-          studyPlanRevisionId: graph.planRevisionId,
-          planRevision: 1,
-          planRecordRevision: 1,
-          studySessionId: graph.sessionId,
-          sessionRevision: persisted.session.revision + 1,
-          sessionContentId: persisted.content._id,
-          contentRevision: 1,
-          contentInputDigest: persisted.content.inputDigest!,
-          generatorVersion: persisted.content.generatorVersion!,
-        },
-        stage: 'prediction',
-        slotKey: 'formative:prediction:1',
-        blockId: predBlock.surfaceId!,
-        targetObjectiveId: graph.primaryObjectiveId,
-        targetRole: 'primary_objective',
-        formativePolicyVersion: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
-        promptDigest: predBlock.canonicalTextDigest!,
-        promptRevision: 1,
-        guideDigest: predGuideBlock.canonicalTextDigest!,
-        guideRevision: 1,
-        deliveryExposureId,
-        revision: 1,
-        status: 'open',
-        confidenceRequested: false,
-        feedbackMode: 'reference_comparison',
-        evaluationStatus: 'not_evaluated',
-        promptSurfaceRole: 'prediction_prompt',
-        guideSurfaceRole: 'prediction_guide',
-        responseFormatVersion: 'learn-v2.short-text.v1',
-        evidenceStatus: 'available',
-      })
+    // Accept prediction response & grant prediction_guide via real D10 public endpoints on the real provisioned slot -> explanation (with Mermaid description), worked A, and practice_prompt (with finalStepSummary stripped!) unlock!
+    const initialStageState = await owner.query(api.learnV2Responses.getFormativeStageState, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: graph.sessionId,
+      flow: 'today',
     })
+    expect(initialStageState.status).toBe('available')
+    if (initialStageState.status !== 'available') throw new Error('Expected available formative stage state')
+    const predSlotId = initialStageState.formativeSlots.find(s => s.stage === 'prediction')!.responseSlotId
+    expect(predSlotId).toBeDefined()
     const acceptRes = await owner.mutation(api.learnV2Responses.acceptResponse, {
       version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
       idempotencyKey: 'd11-pred-accept-0001',

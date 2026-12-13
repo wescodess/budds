@@ -763,6 +763,7 @@ async function verifyPreApplicationFormativeTasks(
   }
   const slotsByStage = new Map<string, Doc<'learnResponseSlots'>[]>()
   for (const slot of slots) {
+    if (slot.slotKey.startsWith('post-seal:')) continue
     const list = slotsByStage.get(slot.stage) ?? []
     list.push(slot)
     slotsByStage.set(slot.stage, list)
@@ -791,12 +792,27 @@ async function verifyPreApplicationFormativeTasks(
   for (const stage of preApplicationStages) {
     const stageSlots = slotsByStage.get(stage) ?? []
     for (const slot of stageSlots) {
-      if (slot.status !== 'accepted' || !slot.submissionId) {
+      if (
+        !sameStoredTeachingRef(session.teachingExecutionRef, slot.teachingExecutionRef)
+        || slot.evidenceStatus !== 'available'
+        || slot.invalidatedAt !== undefined
+        || (slot.scopeKind === 'v2' && slot.contextPins.kind === 'session'
+          && (slot.contextPins.sessionContentId !== content._id || slot.contextPins.contentRevision !== content.revision))
+      ) {
+        reasonCodes.push(`formative_submission_unavailable_${stage}`)
+      }
+      else if (slot.status !== 'accepted' || !slot.submissionId) {
         reasonCodes.push(`formative_slot_uncommitted_${stage}`)
       }
       else {
         const committed = await ctx.db.get(slot.submissionId)
-        if (!committed || committed.userId !== userId || committed.evidenceStatus !== 'available') {
+        if (
+          !committed
+          || committed.userId !== userId
+          || committed.evidenceStatus !== 'available'
+          || committed.invalidatedAt !== undefined
+          || !sameStoredTeachingRef(session.teachingExecutionRef, committed.teachingExecutionRef)
+        ) {
           reasonCodes.push(`formative_submission_unavailable_${stage}`)
         }
       }
@@ -1070,7 +1086,8 @@ export async function openIndependentApplicationForOwner(
   input: ObjectType<typeof openIndependentApplicationArgs>,
   teachingGuard?: AnyTeachingTxGuard,
 ): Promise<LearnOpenIndependentApplicationResult> {
-  const request = parseLearnContract(learnOpenIndependentApplicationRequestSchema, input)
+  const { contract: _contract, ...openInput } = input
+  const request = parseLearnContract(learnOpenIndependentApplicationRequestSchema, openInput)
   const gate = resolvePhaseDCleanApplicationGate(request.studySessionId, request.flow)
   if (gate.status !== 'enabled') {
     return gate
@@ -2035,7 +2052,16 @@ export async function deliverOpportunityAssistanceWithMeta(
     throw new Error('Learn V2 access denied')
   }
 
-  const scope = await verifySessionAuthorityChain(ctx, userId, args.studySessionId, args.flow, teachingGuard)
+  let scope: Awaited<ReturnType<typeof verifySessionAuthorityChain>>
+  try {
+    scope = await verifySessionAuthorityChain(ctx, userId, args.studySessionId, args.flow, teachingGuard)
+  }
+  catch (error) {
+    if (error instanceof LearnTeachingUnavailableError) {
+      throw new Error('Study session not found', { cause: error })
+    }
+    throw error
+  }
   if (!scope) {
     throw new Error('Study session not found')
   }

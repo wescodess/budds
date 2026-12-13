@@ -190,7 +190,7 @@ import {
   type LearnV2RetrievalVerificationContext,
   type PinnedConsumedExcerptReadRequest,
 } from "./lib/learnV2PublicationVerification";
-import { readFormativeStageStateForOwner } from "./lib/learnV2FormativeFeedback";
+import { provisionPhaseDFormativeSlotsForSession, readFormativeStageStateForOwner } from "./lib/learnV2FormativeFeedback";
 import { advanceOpenSessionResponseSlotPins } from "./lib/learnV2ApplicationAuthority";
 import {
   buildTodayTeachingProjection,
@@ -199,7 +199,7 @@ import {
   shouldFailClosedOnPhaseDRecord,
 } from "./lib/learnV2PhaseDCanvasProjection";
 import type { LearnTodayTeachingProjection } from "../shared/learn-v2-teaching-api";
-import { LEARN_MEASUREMENT_CAPABILITIES } from "../shared/learn-v2-measurement-storage-manifest";
+import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from "../shared/learn-v2-measurement-storage-manifest";
 import { isFrozenTodayCanvasAssignment, todayCanvasChecksEnabled } from "../shared/learn-v2-today-check";
 import { closeUnplayableTodayChecks, canEnrollTodayMeasurementColdCheck, prepareTodayLesson, resolveTodayAssessment, resolveTodayLesson, todayAssessmentSummary, type TodayAssessment, type TodayLesson } from './learnV2Today';
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner } from './lib/learnV2AssessmentDelivery';
@@ -6587,6 +6587,78 @@ async function commitPhaseDV2SessionContentAtomically(
     auditReasonCode: undefined,
   });
 
+  // Register the D9-verified held-out independent_application_prompt case in learnAssessmentCases
+  // when the owner has a prospective_complete catalogue, so registered openIndependentApplication
+  // succeeds without any synthetic case or novelty-validation fixture.
+  // NOTE: Formative learnResponseSlots and prompt delivery learnAssessmentExposures are provisioned
+  // atomically on session start (startStudySession / startStudySessionInTx) AFTER cold-measurement
+  // enrollment checks so an unstarted ready session never creates premature teaching exposures.
+  if (candidate.teachingAvailability === "t0_backed" && pinnedAssessmentRubric && gateRes.catalog) {
+    const publishedContent = (await ctx.db.get(contentId))!;
+    const appSurface = candidate.surfaces.find((surface) => surface.role === "independent_application_prompt");
+    const liveCatalog = await ctx.db.get(gateRes.catalog._id);
+    if (
+      appSurface?.caseAlias
+      && liveCatalog
+      && liveCatalog.historyCompleteness === "prospective_complete"
+      && liveCatalog.historyCoverageWatermark
+    ) {
+      const fp = await normalizedInstructionalCaseFingerprints(
+        appSurface.canonicalText,
+        equalGroupsTeachingSolution(LEARN_V2_GENERATOR_VERSION_V2, appSurface.canonicalText),
+      );
+      const existingByKey = await ctx.db
+        .query("learnAssessmentCases")
+        .withIndex("by_userId_and_caseKey", (q) =>
+          q.eq("userId", args.tokenIdentifier).eq("caseKey", appSurface.caseAlias!),
+        )
+        .unique();
+      const existingByPair = existingByKey
+        ? [existingByKey]
+        : await assessmentCasesForPair(ctx, args.tokenIdentifier, fp, publishedContent.pilotSpaceId);
+      if (existingByPair.length === 0) {
+        const primaryObjective = await ctx.db.get(input.session.primaryObjectiveId);
+        const assessmentContractDigest = await privacyDigest(pinnedAssessmentRubric);
+        const caseId = await ctx.db.insert("learnAssessmentCases", {
+          userId: args.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now,
+          caseKey: appSurface.caseAlias,
+          ...fp,
+          identityPolicyVersion: "learn-v2.case-identity.v1",
+          usageClass: "unknown",
+        });
+        const identityValidationId = await ctx.db.insert("learnMeasurementValidations", {
+          userId: args.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now,
+          learningVoidId: input.learningVoid._id,
+          blueprintRevisionId: input.blueprint._id,
+          objectiveId: input.session.primaryObjectiveId,
+          blueprintRecordRevision: input.blueprint.recordRevision,
+          assessmentContractVersion: pinnedAssessmentRubric.version,
+          assessmentContractDigest,
+          depth: primaryObjective?.depth ?? "working",
+          subject: { kind: "case", caseId },
+          subjectRevision: 1,
+          subjectDigest: fp.scenarioFingerprint,
+          check: "same_case_novelty",
+          decision: "pass",
+          reasonCode: "novel_verified",
+          validatorVersion: verification.receipt.verifierVersion,
+          validatorModel: verification.observedExecution.observedModel,
+          promptVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+          harnessArtifactDigest: verification.frozenRequest.verifierRequestDigest,
+          comparedCatalogRevision: liveCatalog.catalogRevision,
+          corpusDigest: candidate.surfaceManifestDigest,
+          coverageWatermark: liveCatalog.historyCoverageWatermark,
+          evidenceStatus: "available",
+        });
+        await ctx.db.patch(caseId, { identityValidationId, usageClass: "instructional" });
+      }
+    }
+  }
+
   // Mark frozen Brief consumed with post-publish watermark (capturing our session revision + any catalog bump from this commit).
   const postPublishWatermark = await computeScopedHistoryWatermarkForOwner(ctx, args.tokenIdentifier, {
     learningVoidId: initialCtx.snapshot.learningVoidId,
@@ -9676,6 +9748,23 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         fromSessionRevision: session.revision,
         toSessionRevision: session.revision + 1,
       });
+      const sessionBlocks = await ctx.db
+        .query("sessionContentBlocks")
+        .withIndex("by_userId_and_sessionContentId_and_order", (q) =>
+          q.eq("userId", userId).eq("sessionContentId", content._id),
+        )
+        .take(16);
+      await provisionPhaseDFormativeSlotsForSession(ctx, userId, {
+        learningVoid,
+        blueprint,
+        plan,
+        session,
+        sessionRevision: session.revision + 1,
+        content,
+        blocks: sessionBlocks,
+        ...(session.teachingExecutionRef ? { teachingExecutionRef: session.teachingExecutionRef } : {}),
+        now,
+      });
     }
     if (!inPilot) await observePilotTodayRouteLoss(ctx, userId);
     if (!isPhaseDV2Session && (!inPilot || resolved?.kind === 'teach')) await bindSessionApplication(ctx, userId, (await getLearnSession(ctx, session._id))!, content);
@@ -10763,6 +10852,23 @@ export async function startStudySessionInTx(
       contentRevision: content.revision,
       fromSessionRevision: session.revision,
       toSessionRevision: session.revision + 1,
+    });
+    const sessionBlocks = await ctx.db
+      .query("sessionContentBlocks")
+      .withIndex("by_userId_and_sessionContentId_and_order", (q) =>
+        q.eq("userId", userId).eq("sessionContentId", content._id),
+      )
+      .take(16);
+    await provisionPhaseDFormativeSlotsForSession(ctx, userId, {
+      learningVoid,
+      blueprint,
+      plan,
+      session,
+      sessionRevision: session.revision + 1,
+      content,
+      blocks: sessionBlocks,
+      teachingExecutionRef,
+      now,
     });
   }
   if (!isPhaseDV2Session && LEARN_MEASUREMENT_CAPABILITIES.responses && LEARN_MEASUREMENT_CAPABILITIES.delivery && LEARN_MEASUREMENT_CAPABILITIES.enrollment) {

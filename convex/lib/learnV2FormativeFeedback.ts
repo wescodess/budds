@@ -9,6 +9,7 @@ import {
   validateLearnRichContent,
   type LearnRichContentBody,
 } from '../../shared/learn-rich-content'
+import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
 import { learnCasePromptsMatch, normalizeLearnCasePrompt } from '../../shared/learn-v2-case-prompt'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
@@ -97,6 +98,7 @@ import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './learnV2TeachingEpochFlag'
 import { isAnyPhaseDProgressionEnabled, isPhaseDProgressionEnabled } from './learnV2RevisionReplacement'
 import { getLearnSession, patchLearnSession } from './learnV2SessionStates'
 import { LearnTeachingUnavailableError, requireTreatmentTeachingRef, sameStoredTeachingRef } from './learnV2TeachingErrors'
+import { LEARN_TEACHING_CONTRACTS } from './learnV2TeachingEpochContract'
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
@@ -181,7 +183,10 @@ const retainedWorkValidator = v.object({
   submittedText: v.optional(v.string()),
 })
 
+const learnTeachingContractArgValidator = v.literal(LEARN_TEACHING_CONTRACTS[0])
+
 export const deliverFormativeFeedbackArgs = {
+  contract: v.optional(learnTeachingContractArgValidator),
   version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
   idempotencyKey: v.string(),
   responseSlotId: v.id('learnResponseSlots'),
@@ -251,6 +256,7 @@ export const deliverFormativeFeedbackResultValidator = v.union(
 export type DeliverFormativeFeedbackResult = Infer<typeof deliverFormativeFeedbackResultValidator>
 
 export const getFormativeFeedbackArgs = {
+  contract: v.optional(learnTeachingContractArgValidator),
   version: v.literal(LEARN_V2_FORMATIVE_FEEDBACK_VERSION),
   responseSlotId: v.id('learnResponseSlots'),
   flow: v.union(v.literal('today'), v.literal('canvas')),
@@ -319,6 +325,7 @@ export const getFormativeFeedbackResultValidator = v.union(
 export type GetFormativeFeedbackResult = Infer<typeof getFormativeFeedbackResultValidator>
 
 export const getFormativeStageStateArgs = {
+  contract: v.optional(learnTeachingContractArgValidator),
   version: v.literal(LEARN_V2_FORMATIVE_PRACTICE_VERSION),
   studySessionId: v.id('studySessions'),
   flow: v.union(v.literal('today'), v.literal('canvas')),
@@ -353,6 +360,13 @@ const withheldFormativeSurfaceValidator = v.object({
   ),
 })
 
+const projectedFormativeSlotSummaryValidator = v.object({
+  stage: learnFormativeStageNameValidator,
+  responseSlotId: v.id('learnResponseSlots'),
+  revision: v.number(),
+  status: v.union(v.literal('open'), v.literal('accepted'), v.literal('terminal')),
+})
+
 export const getFormativeStageStateResultValidator = v.union(
   v.object({
     status: v.literal('available'),
@@ -382,6 +396,7 @@ export const getFormativeStageStateResultValidator = v.union(
       practice: learnCompactFormativeStageStatusValidator,
       teachBack: learnCompactFormativeStageStatusValidator,
     }),
+    formativeSlots: v.array(projectedFormativeSlotSummaryValidator),
     surfaces: v.array(projectedFormativeSurfaceValidator),
     withheldSurfaces: v.array(withheldFormativeSurfaceValidator),
     claims: v.array(safeGuideClaimValidator),
@@ -1612,6 +1627,240 @@ async function validateFormativeSlotAndBlocks(
   }
 }
 
+/**
+ * Atomically provisions real server-pinned formative `learnResponseSlots` and
+ * prompt-delivery `learnAssessmentExposures` for a published Phase D v2 lesson.
+ *
+ * Idempotently skips any formative stage that already has a live slot bound to
+ * the same `(sessionContentId, contentRevision, teachingExecutionRef)`.
+ * Strictly enforces server-issued `srv_surface_*` / `srv_case_*` IDs, exact
+ * canonical prompt/guide digests, and T0 reference-comparison pins.
+ */
+export async function provisionPhaseDFormativeSlotsForSession(
+  ctx: MutationCtx,
+  userId: string,
+  params: {
+    learningVoid: Doc<'learningVoids'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    plan: Doc<'studyPlanRevisions'>
+    session: Doc<'studySessions'>
+    sessionRevision: number
+    content: Doc<'sessionContent'>
+    blocks: readonly Doc<'sessionContentBlocks'>[]
+    teachingExecutionRef?: StoredLearnTeachingExecutionRef
+    now: number
+  },
+): Promise<{ provisionedStageSlots: Partial<Record<LearnV2FormativeStage, Id<'learnResponseSlots'>>> }> {
+  const provisionedStageSlots: Partial<Record<LearnV2FormativeStage, Id<'learnResponseSlots'>>> = {}
+  const { learningVoid, blueprint, plan, session, sessionRevision, content, blocks, teachingExecutionRef, now } = params
+  if (content.contentVersion !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+    return { provisionedStageSlots }
+  }
+  if (hasStoredPilotScope(learningVoid) || hasStoredPilotScope(session) || hasStoredPilotScope(content)) {
+    return { provisionedStageSlots }
+  }
+  const contentInputDigest = content.inputDigest?.trim()
+  const generatorVersion = content.generatorVersion?.trim()
+  if (!contentInputDigest || !generatorVersion) {
+    return { provisionedStageSlots }
+  }
+
+  const existingSlots = await loadSessionFormativeSlots(ctx, userId, session._id)
+  if (!existingSlots) {
+    return { provisionedStageSlots }
+  }
+  const existingStageSet = new Set<LearnV2FormativeStage>()
+  for (const slot of existingSlots) {
+    if (
+      slot.scopeKind === 'v2'
+      && isFormativeStage(slot.stage)
+      && slot.contextPins.kind === 'session'
+      && slot.contextPins.sessionContentId === content._id
+      && slot.contextPins.contentRevision === content.revision
+      && sameStoredTeachingRef(teachingExecutionRef, slot.teachingExecutionRef)
+    ) {
+      existingStageSet.add(slot.stage)
+    }
+  }
+
+  const practicePromptBlock = findBlockByRole(blocks, 'practice_prompt')
+  const practicePromptBody = practicePromptBlock ? parseBlockRichBody(practicePromptBlock) : null
+  const practicePromptDigest = practicePromptBody
+    ? sha256LearnDigest(canonicalLearnV2SurfaceText(practicePromptBody, null))
+    : null
+
+  for (const stage of LEARN_V2_FORMATIVE_STAGES) {
+    if (existingStageSet.has(stage)) continue
+    if (stage === 'retrieval' && content.retrievalApplicability !== 'selected') continue
+
+    const expectedSurfaces = LEARN_V2_FORMATIVE_STAGE_SURFACES[stage]
+    const promptBlock = findBlockByRole(blocks, expectedSurfaces.prompt)
+    const guideBlock = findBlockByRole(blocks, expectedSurfaces.guide)
+    if (!promptBlock || !guideBlock) continue
+
+    const promptBody = parseBlockRichBody(promptBlock)
+    const guideBody = parseBlockRichBody(guideBlock)
+    const guideComparison = parseBlockComparisonGuide(guideBlock)
+    if (!promptBody || !guideBody || !guideComparison) continue
+
+    const promptDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(promptBody, null))
+    const guideDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(guideBody, guideComparison))
+    if (
+      promptBlock.canonicalTextDigest !== promptDigest
+      || guideBlock.canonicalTextDigest !== guideDigest
+      || !promptBlock.surfaceId
+      || !guideBlock.surfaceId
+      || guideBlock.provenanceTier !== 'T0_accepted_evidence'
+      || guideBlock.feedbackMode !== 'reference_comparison'
+      || guideBlock.evaluationStatus !== 'not_evaluated'
+    ) {
+      continue
+    }
+
+    const stagePracticeDigest = stage === 'practice' ? promptDigest : practicePromptDigest
+    if (
+      !hasExactServerIssuedLearnV2SurfaceIds({
+        role: expectedSurfaces.prompt,
+        surfaceId: promptBlock.surfaceId,
+        caseAlias: promptBlock.caseAlias,
+        canonicalTextDigest: promptDigest,
+        practicePromptCanonicalTextDigest: stagePracticeDigest,
+      })
+      || !hasExactServerIssuedLearnV2SurfaceIds({
+        role: expectedSurfaces.guide,
+        surfaceId: guideBlock.surfaceId,
+        caseAlias: guideBlock.caseAlias,
+        canonicalTextDigest: guideDigest,
+        practicePromptCanonicalTextDigest: stagePracticeDigest,
+      })
+    ) {
+      continue
+    }
+
+    const targetObjectiveId = promptBlock.targetObjectiveId
+    if (!targetObjectiveId || guideBlock.targetObjectiveId !== targetObjectiveId) continue
+    if (stage !== 'retrieval' && targetObjectiveId !== session.primaryObjectiveId) continue
+
+    const targetObjective = await ctx.db.get(targetObjectiveId)
+    if (
+      !targetObjective
+      || targetObjective.userId !== userId
+      || targetObjective.blueprintRevisionId !== blueprint._id
+      || !targetObjective.depth
+      || typeof targetObjective.assessmentContract !== 'object'
+      || targetObjective.assessmentContract === null
+    ) {
+      continue
+    }
+
+    const assessmentContractDigest = await privacyDigest(targetObjective.assessmentContract)
+    const targetRole = stage === 'retrieval'
+      ? (targetObjective._id === session.primaryObjectiveId ? 'primary_objective' as const : 'prior_objective' as const)
+      : 'primary_objective' as const
+    const slotKey = `formative:${stage}:r${content.revision}`
+    const deliveryReceiptHash = await privacyDigest([
+      'phase-d-formative-slot-prompt.v1',
+      session._id,
+      content._id,
+      content.revision,
+      stage,
+      promptBlock.surfaceId,
+      promptDigest,
+    ])
+
+    const promptDeliveryExposureId = await ctx.db.insert('learnAssessmentExposures', {
+      userId,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      createdAt: now,
+      serverTime: now,
+      learningVoidId: learningVoid._id,
+      blueprintRevisionId: blueprint._id,
+      objectiveId: targetObjective._id,
+      studySessionId: session._id,
+      purpose: stage === 'practice' ? 'practice' : 'teaching',
+      status: 'granted',
+      projectionDigest: promptDigest,
+      deliveryReceiptHash,
+      policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+      provenanceVersion: 'learn-v2.slot-prompt-delivery.v1',
+      ...(teachingExecutionRef ? { teachingExecutionRef } : {}),
+    })
+
+    learnFormativeSlotTargetPinsSchema.parse({
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      stage,
+      slotKey,
+      blockId: promptBlock.surfaceId,
+      targetObjectiveId: targetObjective._id,
+      targetRole,
+      promptSurfaceRole: expectedSurfaces.prompt,
+      guideSurfaceRole: expectedSurfaces.guide,
+      promptDigest,
+      promptRevision: content.revision,
+      guideDigest,
+      guideRevision: content.revision,
+      responseFormatVersion: 'learn-v2.short-text.v1',
+      deliveryExposureId: promptDeliveryExposureId,
+      revision: 1,
+      feedbackMode: 'reference_comparison',
+      evaluationStatus: 'not_evaluated',
+      confidenceRequested: false,
+      requiresApplicationSealedBeforeGuide: stage === 'teach_back',
+    })
+
+    const slotId = await ctx.db.insert('learnResponseSlots', {
+      userId,
+      storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+      createdAt: now,
+      evidenceStatus: 'available',
+      scopeKind: 'v2',
+      learningVoidId: learningVoid._id,
+      blueprintRevisionId: blueprint._id,
+      objectiveId: targetObjective._id,
+      blueprintRecordRevision: blueprint.recordRevision,
+      assessmentContractVersion: targetObjective.assessmentContract.version,
+      assessmentContractDigest,
+      depth: targetObjective.depth,
+      contextPins: {
+        kind: 'session',
+        studyPlanId: plan.studyPlanId,
+        studyPlanRevisionId: plan._id,
+        planRevision: plan.revision,
+        planRecordRevision: plan.recordRevision ?? 1,
+        studySessionId: session._id,
+        sessionRevision,
+        sessionContentId: content._id,
+        contentRevision: content.revision,
+        contentInputDigest,
+        generatorVersion,
+      },
+      stage,
+      slotKey,
+      blockId: promptBlock.surfaceId,
+      promptDigest,
+      promptRevision: content.revision,
+      responseFormatVersion: 'learn-v2.short-text.v1',
+      deliveryExposureId: promptDeliveryExposureId,
+      revision: 1,
+      status: 'open',
+      confidenceRequested: false,
+      targetObjectiveId: targetObjective._id,
+      targetRole,
+      promptSurfaceRole: expectedSurfaces.prompt,
+      guideSurfaceRole: expectedSurfaces.guide,
+      guideDigest,
+      guideRevision: content.revision,
+      feedbackMode: 'reference_comparison',
+      evaluationStatus: 'not_evaluated',
+      formativePolicyVersion: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      ...(teachingExecutionRef ? { teachingExecutionRef } : {}),
+    })
+    provisionedStageSlots[stage] = slotId
+  }
+
+  return { provisionedStageSlots }
+}
+
 async function isPhaseDFormativeSlotRow(
   ctx: ReadCtx,
   slot: Doc<'learnResponseSlots'> | null,
@@ -2126,7 +2375,8 @@ export async function grantFormativeFeedbackForOwner(
     }
   }
 
-  const request = parseLearnContract(deliverFormativeFeedbackRequestSchema, input)
+  const { contract: _contract, ...feedbackInput } = input
+  const request = parseLearnContract(deliverFormativeFeedbackRequestSchema, feedbackInput)
   const deny = (
     reasonCode: Extract<DeliverFormativeFeedbackResult, { status: 'denied' }>['reasonCode'],
   ): DeliverFormativeFeedbackResult => ({
@@ -3275,6 +3525,30 @@ export async function readFormativeStageStateForOwner(
     }
   }
 
+  const formativeSlots: Infer<typeof projectedFormativeSlotSummaryValidator>[] = []
+  for (const stage of LEARN_V2_FORMATIVE_STAGES) {
+    if (stage === 'retrieval' && content.retrievalApplicability !== 'selected') continue
+    for (const slot of readiness.slotsByStage.get(stage) ?? []) {
+      if (
+        slot.scopeKind !== 'v2'
+        || slot.evidenceStatus !== 'available'
+        || slot.invalidatedAt !== undefined
+        || slot.contextPins.kind !== 'session'
+        || slot.contextPins.sessionContentId !== content._id
+        || slot.contextPins.contentRevision !== content.revision
+        || !sameStoredTeachingRef(teachingRef, slot.teachingExecutionRef)
+      ) {
+        continue
+      }
+      formativeSlots.push({
+        stage,
+        responseSlotId: slot._id,
+        revision: slot.revision,
+        status: slot.status,
+      })
+    }
+  }
+
   return {
     status: 'available',
     version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
@@ -3289,6 +3563,7 @@ export async function readFormativeStageStateForOwner(
     applicationSealed,
     activeTestOpen: activeTestOnly.blocked,
     compactStageState: compact,
+    formativeSlots,
     surfaces,
     withheldSurfaces,
     claims: safeClaims,

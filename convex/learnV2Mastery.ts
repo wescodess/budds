@@ -4693,7 +4693,22 @@ export const openIndependentApplication = pilotMutation({
         reasonCodes: ['phase_d_progression_disabled'],
       }
     }
-    return await openIndependentApplicationForOwner(ctx, await requireAuth(ctx), args)
+    const { contract, ...rest } = args
+    if (contract !== undefined) {
+      if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+        return {
+          status: 'blocked' as const,
+          version: 'learn-v2.open-independent-application.v1' as const,
+          studySessionId: args.studySessionId,
+          code: 'evidence_unavailable' as const,
+          reasonCodes: ['teaching_cohort_unavailable'],
+          canRetryCleanApplication: false,
+        }
+      }
+      const { createVersionedTeachingTxGuard } = await import('./lib/learnV2TeachingSlice5Guards')
+      return await openIndependentApplicationForOwner(ctx, await requireAuth(ctx), rest, createVersionedTeachingTxGuard(contract))
+    }
+    return await openIndependentApplicationForOwner(ctx, await requireAuth(ctx), rest)
   },
 })
 
@@ -4708,7 +4723,15 @@ export const deliverOpportunityAssistance = pilotMutation({
         reasonCode: 'phase_d_progression_disabled' as const,
       }
     }
-    return await deliverOpportunityAssistanceForOwner(ctx, await requireAuth(ctx), args)
+    const { contract, ...rest } = args
+    if (contract !== undefined) {
+      if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+        throw new Error('Study session not found')
+      }
+      const { createVersionedTeachingTxGuard } = await import('./lib/learnV2TeachingSlice5Guards')
+      return await deliverOpportunityAssistanceForOwner(ctx, await requireAuth(ctx), rest, createVersionedTeachingTxGuard(contract))
+    }
+    return await deliverOpportunityAssistanceForOwner(ctx, await requireAuth(ctx), rest)
   },
 })
 
@@ -4723,7 +4746,19 @@ export const getIndependentApplicationPrompt = pilotQuery({
         reasonCode: 'phase_d_progression_disabled' as const,
       }
     }
-    return await readIndependentApplicationPromptForOwner(ctx, await requireAuth(ctx), args)
+    const { contract, ...rest } = args
+    if (contract !== undefined) {
+      if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+        return {
+          status: 'unavailable' as const,
+          studySessionId: args.studySessionId,
+          reasonCode: 'session_unavailable' as const,
+        }
+      }
+      const { createVersionedTeachingTxGuard } = await import('./lib/learnV2TeachingSlice5Guards')
+      return await readIndependentApplicationPromptForOwner(ctx, await requireAuth(ctx), rest, createVersionedTeachingTxGuard(contract))
+    }
+    return await readIndependentApplicationPromptForOwner(ctx, await requireAuth(ctx), rest)
   },
 })
 
@@ -4738,7 +4773,21 @@ export const terminalizeOpportunityAuthority = pilotMutation({
         reasonCode: 'phase_d_progression_disabled' as const,
       }
     }
-    return await terminalizeOpportunityForOwner(ctx, await requireAuth(ctx), args, undefined, {
+    const { contract, ...rest } = args
+    if (contract !== undefined) {
+      if (!HAS_APPROVED_LEARN_TEACHING_EPOCHS) {
+        return {
+          status: 'rejected' as const,
+          assessmentOpportunityId: args.assessmentOpportunityId,
+          reasonCode: 'opportunity_unavailable' as const,
+        }
+      }
+      const { createVersionedTeachingTxGuard } = await import('./lib/learnV2TeachingSlice5Guards')
+      return await terminalizeOpportunityForOwner(ctx, await requireAuth(ctx), rest, createVersionedTeachingTxGuard(contract), {
+        settleJobReservation: settleAdaptiveProductReservation,
+      })
+    }
+    return await terminalizeOpportunityForOwner(ctx, await requireAuth(ctx), rest, undefined, {
       settleJobReservation: settleAdaptiveProductReservation,
     })
   },

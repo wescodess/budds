@@ -13,6 +13,7 @@ import {
   readLearnAssessmentForOwner,
   readLearnAssessmentStateForOwner,
 } from './learnV2AssessmentDelivery'
+import { acceptPhaseDFormativeResponseForOwner } from './learnV2FormativeFeedback'
 import {
   acceptLearnResponseForOwner,
   getLearnResponseStateForOwner,
@@ -257,7 +258,7 @@ export async function acceptTreatmentResponseInTx(
     throw new Error('Invalid Learn request')
   }
   try {
-    return await acceptLearnResponseForOwner(ctx, userId, submission, guard)
+    return await acceptPhaseDFormativeResponseForOwner(ctx, userId, submission, acceptLearnResponseForOwner, guard)
   }
   catch (error) {
     if (error instanceof LearnTeachingUnavailableError) return null
