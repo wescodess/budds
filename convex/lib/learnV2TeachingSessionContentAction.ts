@@ -42,7 +42,7 @@ type TreatmentProviderInput = {
   model: string | null
   modelRoutingVersion?: string
   phaseDJson?: string
-  objective: { title: string, capability: string, assessmentRubric: LearnV2AssessmentContract }
+  objective: { title: string, capability: string, assessmentRubric: LearnV2AssessmentContract | null }
   sources: Array<{
     alias: string
     sourceSnapshotId: Id<'learnSourceSnapshots'>
@@ -197,6 +197,8 @@ export async function runTreatmentSessionContentGeneration(
     extra?: {
       reconciliationState?: 'not_required' | 'required'
       providerRequestDigest?: string
+      heldOutApplicationRequestDigest?: string
+      reconciliationRequestDigest?: string
       verifierRequestDigest?: string
       candidateDigest?: string
       verifierModel?: string
@@ -318,6 +320,36 @@ export async function runTreatmentSessionContentGeneration(
           if (res.kind === 'blocked') return { status: 'blocked' as const }
           return { status: 'unavailable' as const }
         },
+        markHeldOutApplicationDispatch: async (heldOutDispatchArgs) => {
+          const res = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'mark_held_out_dispatch',
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            ...heldOutDispatchArgs,
+          })
+          if (res.kind === 'ok') return { status: 'ok' as const }
+          if (res.kind === 'stale') return { status: 'stale' as const, reason: res.reason }
+          if (res.kind === 'blocked') {
+            return {
+              status: 'blocked' as const,
+              ...('reason' in res && res.reason ? { reason: res.reason } : {}),
+            }
+          }
+          return { status: 'unavailable' as const }
+        },
+        recordHeldOutApplicationResponse: async (heldOutResponseArgs) => {
+          const res = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+            action: 'record_held_out_response',
+            ...workArgs,
+            leaseToken: lease.leaseToken,
+            expectedRevision: begun.revision,
+            ...heldOutResponseArgs,
+          })
+          if (res.kind === 'ok') return { status: 'ok' as const }
+          if (res.kind === 'blocked') return { status: 'blocked' as const }
+          return { status: 'unavailable' as const }
+        },
         markVerifierDispatch: async (verifierArgs) => {
           const res = await ctx.runMutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
             action: 'mark_verifier_dispatch',
@@ -355,6 +387,12 @@ export async function runTreatmentSessionContentGeneration(
           await terminalize(termArgs.reason, termArgs.sessionStatus, {
             reconciliationState: termArgs.reconciliationState,
             ...(termArgs.providerRequestDigest !== undefined ? { providerRequestDigest: termArgs.providerRequestDigest } : {}),
+            ...(termArgs.heldOutApplicationRequestDigest !== undefined
+              ? { heldOutApplicationRequestDigest: termArgs.heldOutApplicationRequestDigest }
+              : {}),
+            ...(termArgs.reconciliationRequestDigest !== undefined
+              ? { reconciliationRequestDigest: termArgs.reconciliationRequestDigest }
+              : {}),
             ...(termArgs.verifierRequestDigest !== undefined ? { verifierRequestDigest: termArgs.verifierRequestDigest } : {}),
             ...(termArgs.candidateDigest !== undefined ? { candidateDigest: termArgs.candidateDigest } : {}),
             ...(termArgs.verifierModel !== undefined ? { verifierModel: termArgs.verifierModel } : {}),
@@ -364,6 +402,12 @@ export async function runTreatmentSessionContentGeneration(
     })
     return { status: outcome.status }
   }
+
+  if (!input.objective.assessmentRubric) {
+    await terminalize('objective_rubric_unavailable', 'blocked')
+    return { status: 'blocked' }
+  }
+  const legacyAssessmentRubric = input.objective.assessmentRubric
 
   const folderSources = input.sources.flatMap(source => source.folderEvidence
     ? [{ alias: source.alias, ...source.folderEvidence }]
@@ -517,7 +561,7 @@ export async function runTreatmentSessionContentGeneration(
     raw = normalizeLearnV2SessionContentProviderOutput(
       JSON.parse(response.choices[0]!.message.content),
       aliases,
-      input.objective.assessmentRubric,
+      legacyAssessmentRubric,
     ) as typeof raw
     generated = validateLearnV2SessionContentCandidate(
       raw,

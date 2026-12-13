@@ -2036,6 +2036,38 @@ export const learnGenerationSourceEnvelopeEntrySchema = z.strictObject({
   excerptDigest: learnDigestSchema,
 })
 
+export const GENERATION_RESPONSE_INSTRUCTIONS = {
+  short_text: 'Respond in a short text answer.',
+  structured: 'Respond using the requested structured fields.',
+} as const
+
+export const OPAQUE_V2_CRITERION_ID_PREFIX = 'rc_' as const
+export const OPAQUE_V2_CRITERION_ID_RE = /^rc_[0-9a-f]{12}$/
+
+/**
+ * Derives a deterministic, server-issued opaque criterion slot identifier for
+ * `learn-v2.assessment.v2` objectives so remediation correlation never exposes
+ * private criterion keys, descriptions, weights, essential flags, or indices.
+ */
+export function deriveOpaqueAssessmentCriterionId(input: {
+  objectiveId: string
+  assessmentContractDigest: string
+  criterionKey: string
+}): string {
+  const digest = sha256LearnDigest([
+    'learn-v2.assessment.v2.opaque-criterion-id.v1',
+    input.objectiveId,
+    input.assessmentContractDigest,
+    input.criterionKey,
+  ])
+  return `${OPAQUE_V2_CRITERION_ID_PREFIX}${digest.slice(7, 19)}`
+}
+
+const generationAssessmentFields = {
+  kind: z.enum(['machine_checkable', 'bounded_rubric']),
+  responseFormat: z.enum(['short_text', 'structured']),
+}
+
 export const learnGenerationProviderPayloadSchema = z.strictObject({
   policyVersion: z.literal(LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION),
   purpose: z.enum(LEARN_V2_TEACHING_PURPOSES),
@@ -2043,14 +2075,20 @@ export const learnGenerationProviderPayloadSchema = z.strictObject({
   brief: learnLearnerBriefSchema,
   primarySources: z.array(learnGenerationSourceEnvelopeEntrySchema).min(1).max(LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources),
   retrievalSources: z.array(learnGenerationSourceEnvelopeEntrySchema).max(LEARN_V2_LEARNER_BRIEF_LIMITS.maxSources),
-  assessmentContract: z.strictObject({
-    version: z.literal('learn-v2.assessment.v1'),
-    kind: z.enum(['machine_checkable', 'bounded_rubric']),
-    responseFormat: z.enum(['short_text', 'structured']),
-    instructions: learnTextSchema(1_000),
-    passingScorePercent: z.literal(80),
-    criteriaKeys: z.array(z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,63}$/)).min(1).max(8),
-  }),
+  assessmentContract: z.discriminatedUnion('version', [
+    z.strictObject({
+      version: z.literal('learn-v2.assessment.v1'),
+      ...generationAssessmentFields,
+      instructions: learnTextSchema(1_000),
+      passingScorePercent: z.literal(80),
+      criteriaKeys: z.array(z.string().regex(/^[a-z0-9][a-z0-9._:-]{0,63}$/)).min(1).max(8),
+    }),
+    z.strictObject({
+      version: z.literal('learn-v2.assessment.v2'),
+      ...generationAssessmentFields,
+      instructions: z.enum(GENERATION_RESPONSE_INSTRUCTIONS),
+    }).refine(value => value.instructions === GENERATION_RESPONSE_INSTRUCTIONS[value.responseFormat]),
+  ]),
 })
 
 export type LearnGenerationProviderPayload = z.infer<typeof learnGenerationProviderPayloadSchema>
@@ -2154,6 +2192,29 @@ export function validateLearnGenerationProviderPayload(
   }
   if (hasProtectedString(payload.brief) || hasProtectedString(payload.assessmentContract)) {
     return { allowed: false, code: 'protected_payload_blocked', message: 'Generation payload contains protected content' }
+  }
+
+  // Structural separation check for held-out v2 rubrics: primary observations must
+  // never carry criterionOutcomes, and remediation failedCriterionKeys must use
+  // server-issued opaque criterion slot IDs rather than raw private criterion keys.
+  if (payload.assessmentContract.version === 'learn-v2.assessment.v2') {
+    if (payload.brief.recentObservations.some(obs => obs.targetRole === 'primary' && obs.criterionOutcomes.length > 0)) {
+      return {
+        allowed: false,
+        code: 'protected_payload_blocked',
+        message: 'Held-out v2 assessment criterion outcomes cannot cross the teaching generation boundary',
+      }
+    }
+    if (
+      payload.brief.remediationDirective
+      && payload.brief.remediationDirective.failedCriterionKeys.some(key => !OPAQUE_V2_CRITERION_ID_RE.test(key))
+    ) {
+      return {
+        allowed: false,
+        code: 'protected_payload_blocked',
+        message: 'Held-out v2 remediation must use server-issued opaque criterion identifiers',
+      }
+    }
   }
 
   const canonical = canonicalLearnJson(payload)

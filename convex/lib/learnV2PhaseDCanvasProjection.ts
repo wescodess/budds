@@ -19,6 +19,8 @@ import { sha256LearnDigest } from '../../shared/learn-v2-learner-brief'
 import {
   LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
   LEARN_V2_SURFACE_REGISTRY,
+  canonicalLearnV2SurfaceText,
+  hasExactServerIssuedLearnV2SurfaceIds,
   type LearnV2CaseRole,
   type LearnV2ComparisonGuideMetadata,
   type LearnV2FadedPracticeMetadata,
@@ -1120,9 +1122,42 @@ export async function loadPhaseDSessionProjectionForOwner(
       }
     }
 
+    const readyPracticePromptBlock = precomputed?.internals.rawBlocks.find(block => block.surfaceRole === 'practice_prompt')
+    const readyPracticePromptSurface = readyProjection.surfaces.find(surface => surface.role === 'practice_prompt')
+    let readyPracticePromptDigest: string | null = readyPracticePromptBlock?.canonicalTextDigest?.trim()
+      || (readyPracticePromptBlock?.content ? sha256LearnDigest(readyPracticePromptBlock.content) : null)
+    if (!readyPracticePromptDigest && readyPracticePromptSurface) {
+      try {
+        readyPracticePromptDigest = sha256LearnDigest(
+          canonicalLearnV2SurfaceText(readyPracticePromptSurface.body, readyPracticePromptSurface.comparisonGuide),
+        )
+      }
+      catch {
+        return null
+      }
+    }
+
     const parsedT1ByRole = new Map<LearnTeachingSurfaceRole, ParsedBlockT1Attribution>()
     const surfaces: PhaseDProjectedSurface[] = []
     for (const surface of readyProjection.surfaces) {
+      let surfaceCanonicalDigest: string
+      try {
+        surfaceCanonicalDigest = sha256LearnDigest(
+          canonicalLearnV2SurfaceText(surface.body, surface.comparisonGuide),
+        )
+      }
+      catch {
+        return null
+      }
+      if (!hasExactServerIssuedLearnV2SurfaceIds({
+        role: surface.role,
+        surfaceId: surface.surfaceId,
+        caseAlias: surface.caseAlias,
+        canonicalTextDigest: surfaceCanonicalDigest,
+        practicePromptCanonicalTextDigest: readyPracticePromptDigest,
+      })) {
+        return null
+      }
       let t1Attribution: PhaseDPublicT1Attribution | null = null
       if (surface.provenanceTier === 'T1_fetched_attributed') {
         const parsedT1 = parseBlockT1Attribution(blockByRole.get(surface.role))
@@ -1256,7 +1291,7 @@ export async function loadPhaseDSessionProjectionForOwner(
       return null
     }
     if (content.teachingAvailability !== 'teaching_only_t1_t2') {
-      const evidenceReady = await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true, blueprint)
+      const evidenceReady = await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true, undefined, false, blueprint)
       if (!evidenceReady) return null
     }
     else if (
@@ -1308,10 +1343,45 @@ export async function loadPhaseDSessionProjectionForOwner(
     }
   }
 
+  const practicePromptBlock = blockByRole.get('practice_prompt')
+  const practicePromptCanonicalDigest = practicePromptBlock?.canonicalTextDigest?.trim()
+    || (practicePromptBlock?.content ? sha256LearnDigest(practicePromptBlock.content) : null)
+  for (const [role, block] of blockByRole.entries()) {
+    const descriptor = LEARN_V2_SURFACE_REGISTRY[role]
+    const tier = block.provenanceTier ?? 'T0_accepted_evidence'
+    if (!(descriptor.allowedTiers as readonly string[]).includes(tier)) continue
+    const blockDigest = block.canonicalTextDigest?.trim()
+      || (block.content ? sha256LearnDigest(block.content) : null)
+    if (!hasExactServerIssuedLearnV2SurfaceIds({
+      role,
+      surfaceId: block.surfaceId,
+      caseAlias: block.caseAlias,
+      canonicalTextDigest: blockDigest,
+      practicePromptCanonicalTextDigest: practicePromptCanonicalDigest,
+    })) {
+      return null
+    }
+  }
+
   const parsedT1ByRole = new Map<LearnTeachingSurfaceRole, ParsedBlockT1Attribution>()
   const surfaces: PhaseDProjectedSurface[] = []
   for (const surface of stageState.surfaces) {
     const sourceBlock = blockByRole.get(surface.role)
+    const blockDigest = sourceBlock?.canonicalTextDigest?.trim()
+      || (sourceBlock?.content ? sha256LearnDigest(sourceBlock.content) : null)
+    if (
+      !sourceBlock
+      || surface.surfaceId !== sourceBlock.surfaceId
+      || !hasExactServerIssuedLearnV2SurfaceIds({
+        role: surface.role,
+        surfaceId: surface.surfaceId,
+        caseAlias: sourceBlock.caseAlias,
+        canonicalTextDigest: blockDigest,
+        practicePromptCanonicalTextDigest: practicePromptCanonicalDigest,
+      })
+    ) {
+      return null
+    }
     let t1Attribution: PhaseDPublicT1Attribution | null = null
     if (surface.provenanceTier === 'T1_fetched_attributed') {
       const parsedT1 = parseBlockT1Attribution(sourceBlock)

@@ -1,6 +1,13 @@
 import { describe, expect, test } from 'vitest'
 import { serializeCompletionRequest } from '../server/utils/ai-gateway'
+import { LEARN_RICH_CONTENT_VERSION } from '../shared/learn-rich-content'
 import { LEARN_V2_CALIBRATION_WORKLOAD_VERSION } from '../shared/learn-v2-scheduling'
+import {
+  LEARN_V2_GENERATOR_VERSION_V2,
+  LEARN_V2_PROSE_COVERAGE_VERSION,
+  LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+  normalizeAndValidateHeldOutApplicationOutput,
+} from '../shared/learn-v2-session-content'
 import {
   LEARN_V2_GENERATION_PAYLOAD_POLICY_VERSION,
   LEARN_V2_GENERATION_RECONCILIATION_VERSION,
@@ -511,5 +518,66 @@ describe('Phase D9 learnV2GenerationPayload: policy, freezing, wire bounds, lowe
     })
     expect(disableDenyCollection.ok).toBe(false)
     if (!disableDenyCollection.ok) expect(disableDenyCollection.failureReason).toBe('candidate_invalid')
+  })
+
+  test('F8 wire-parser alignment: held-out application strict parser rejects matching provider-supplied generatorVersion and canonicalTextDigest to match JSON schema', () => {
+    const promptText = 'A 4 kg glider at 3 m/s couples with a 2 kg glider at rest. Compute the final velocity.'
+    const baseOutput = {
+      version: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+      proseCoverageVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+      richContentVersion: LEARN_RICH_CONTENT_VERSION,
+      purpose: 'first_lesson',
+      primaryObjectiveId: 'obj_01',
+      surface: {
+        surfaceId: 'provider_app',
+        role: 'independent_application_prompt',
+        path: 'surfaces.independent_application_prompt',
+        targetObjectiveId: 'obj_01',
+        evidenceGroup: 'primary',
+        caseRole: 'independent_application_b',
+        caseAlias: 'case_b',
+        releaseBoundary: 'after_practice_response',
+        provenanceTier: 'T0_accepted_evidence',
+        provenanceLabel: 'source_checked',
+        t1Attribution: null,
+        body: {
+          version: LEARN_RICH_CONTENT_VERSION,
+          segments: [{ kind: 'markdown', source: promptText, claimOrders: [0] }],
+        },
+        canonicalText: promptText,
+        ranges: [{ startCodeUnit: 0, endCodeUnit: promptText.length, kind: 'assertion', claimOrders: [0] }],
+        claimOrders: [0],
+        comparisonGuide: null,
+        fadedPractice: null,
+      },
+      claims: [{
+        order: 0,
+        claim: 'Total linear momentum is conserved in isolated collisions.',
+        provenanceTier: 'T0_accepted_evidence',
+        evidenceGroup: 'primary',
+        targetObjectiveId: 'obj_01',
+        supportSourceSnapshotIds: ['src_01'],
+        t1Attribution: null,
+      }],
+    }
+    const ctx = {
+      primaryObjectiveId: 'obj-1',
+      sourceAliases: new Map([['src_01', 'snap-1']]),
+      objectiveAliases: new Map([['obj_01', 'obj-1']]),
+      acceptedPrimarySourceSnapshotIds: ['snap-1'],
+      expectedPurpose: 'first_lesson' as const,
+    }
+    expect(() => normalizeAndValidateHeldOutApplicationOutput(baseOutput, ctx)).not.toThrow()
+    expect(() => normalizeAndValidateHeldOutApplicationOutput({
+      ...baseOutput,
+      generatorVersion: LEARN_V2_GENERATOR_VERSION_V2,
+    }, ctx)).toThrow('protected_payload_blocked')
+    expect(() => normalizeAndValidateHeldOutApplicationOutput({
+      ...baseOutput,
+      surface: {
+        ...baseOutput.surface,
+        canonicalTextDigest: sha256LearnDigest(promptText),
+      },
+    }, ctx)).toThrow('protected_payload_blocked')
   })
 })

@@ -18,6 +18,8 @@ import {
   LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
   LEARN_V2_SURFACE_REGISTRY,
   canonicalLearnV2SurfaceText,
+  issueServerLearnV2CaseAlias,
+  issueServerLearnV2SurfaceId,
   type LearnV2ComparisonGuideMetadata,
   type LearnV2FadedPracticeMetadata,
 } from '../../../../shared/learn-v2-session-content'
@@ -574,7 +576,6 @@ export async function seedD15PhaseDGraph(
       targetObjectiveId: Id<'learnObjectives'>
       body: LearnRichContentBody
       claimOrders: number[]
-      caseAlias?: string
       guide?: LearnV2ComparisonGuideMetadata
       faded?: LearnV2FadedPracticeMetadata
     }> = [
@@ -583,17 +584,22 @@ export async function seedD15PhaseDGraph(
       { order: 2, kind: 'cold_attempt', role: 'prediction_prompt', targetObjectiveId, body: predictionPromptBody, claimOrders: [2] },
       { order: 3, kind: 'cold_attempt', role: 'prediction_guide', targetObjectiveId, body: predictionGuideBody, claimOrders: [3], guide: predictionGuideMeta },
       { order: 4, kind: 'explanation', role: 'explanation_body', targetObjectiveId, body: explanationBody, claimOrders: [4] },
-      { order: 5, kind: 'worked_example', role: 'worked_example_body', targetObjectiveId, body: workedExampleBody, claimOrders: [5], caseAlias: 'case_d15_worked_a' },
-      { order: 6, kind: 'faded_example', role: 'practice_prompt', targetObjectiveId, body: practicePromptBody, claimOrders: [6], caseAlias: 'case_d15_practice_p', faded: practiceFaded },
-      { order: 7, kind: 'faded_example', role: 'practice_guide', targetObjectiveId, body: practiceGuideBody, claimOrders: [7], caseAlias: 'case_d15_practice_p', guide: practiceGuideMeta, faded: practiceFaded },
-      { order: 8, kind: 'independent_application', role: 'independent_application_prompt', targetObjectiveId, body: applicationBody, claimOrders: [8], caseAlias: 'case_d15_application_b' },
+      { order: 5, kind: 'worked_example', role: 'worked_example_body', targetObjectiveId, body: workedExampleBody, claimOrders: [5] },
+      { order: 6, kind: 'faded_example', role: 'practice_prompt', targetObjectiveId, body: practicePromptBody, claimOrders: [6], faded: practiceFaded },
+      { order: 7, kind: 'faded_example', role: 'practice_guide', targetObjectiveId, body: practiceGuideBody, claimOrders: [7], guide: practiceGuideMeta, faded: practiceFaded },
+      { order: 8, kind: 'independent_application', role: 'independent_application_prompt', targetObjectiveId, body: applicationBody, claimOrders: [8] },
       { order: 9, kind: 'confidence_teach_back', role: 'teach_back_prompt', targetObjectiveId, body: teachBackPromptBody, claimOrders: [9] },
       { order: 10, kind: 'confidence_teach_back', role: 'teach_back_guide', targetObjectiveId, body: teachBackGuideBody, claimOrders: [10], guide: teachBackGuideMeta },
     ]
 
+    const practicePromptDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(practicePromptBody, null))
+    const serverCaseAliasByRole = new Map<LearnTeachingSurfaceRole, string>()
     for (const def of blockDefs) {
       const descriptor = LEARN_V2_SURFACE_REGISTRY[def.role]
       const canonicalText = canonicalLearnV2SurfaceText(def.body, def.guide ?? null)
+      const canonicalDigest = sha256LearnDigest(canonicalText)
+      const serverCaseAlias = issueServerLearnV2CaseAlias(def.role, canonicalDigest, practicePromptDigest)
+      if (serverCaseAlias) serverCaseAliasByRole.set(def.role, serverCaseAlias)
       await ctx.db.insert('sessionContentBlocks', {
         userId: D15_OWNER.tokenIdentifier,
         sessionContentId: contentId,
@@ -601,16 +607,16 @@ export async function seedD15PhaseDGraph(
         kind: def.kind,
         content: canonicalText,
         claimOrdersJson: JSON.stringify(def.claimOrders),
-        surfaceId: `surface_${def.role}`,
+        surfaceId: issueServerLearnV2SurfaceId(def.role),
         surfaceRole: def.role,
         surfacePath: descriptor.path,
         targetObjectiveId: def.targetObjectiveId,
         caseRole: descriptor.caseRole,
-        ...(def.caseAlias ? { caseAlias: def.caseAlias } : {}),
+        ...(serverCaseAlias ? { caseAlias: serverCaseAlias } : {}),
         releaseBoundary: descriptor.releaseBoundary,
         provenanceTier: 'T0_accepted_evidence',
         richBodyJson: JSON.stringify(def.body),
-        canonicalTextDigest: sha256LearnDigest(canonicalText),
+        canonicalTextDigest: canonicalDigest,
         ...(def.guide ? { feedbackMode: def.guide.feedbackMode, evaluationStatus: def.guide.evaluationStatus, bindingManifestJson: JSON.stringify({ comparisonGuide: def.guide }) } : {}),
         ...(def.faded ? { fadedPracticeJson: JSON.stringify(def.faded) } : {}),
       })
@@ -681,7 +687,7 @@ export async function seedD15PhaseDGraph(
         },
         stage,
         slotKey: `formative:${sessionId}:${stage}`,
-        blockId: `surface_${promptRole}`,
+        blockId: issueServerLearnV2SurfaceId(promptRole),
         promptDigest,
         promptRevision: 1,
         responseFormatVersion: 'learn-v2.short-text.v1',
@@ -715,7 +721,7 @@ export async function seedD15PhaseDGraph(
     const caseAId = await ctx.db.insert('learnAssessmentCases', {
       userId: D15_OWNER.tokenIdentifier,
       storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-      caseKey: 'case_d15_worked_a',
+      caseKey: serverCaseAliasByRole.get('worked_example_body')!,
       usageClass: 'unknown',
       scenarioFingerprint: fpA.scenarioFingerprint,
       solutionFingerprint: fpA.solutionFingerprint,
@@ -753,7 +759,7 @@ export async function seedD15PhaseDGraph(
     const caseBId = await ctx.db.insert('learnAssessmentCases', {
       userId: D15_OWNER.tokenIdentifier,
       storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
-      caseKey: 'case_d15_application_b',
+      caseKey: serverCaseAliasByRole.get('independent_application_prompt')!,
       usageClass: 'unknown',
       scenarioFingerprint: fpB.scenarioFingerprint,
       solutionFingerprint: fpB.solutionFingerprint,

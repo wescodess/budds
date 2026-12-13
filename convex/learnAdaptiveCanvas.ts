@@ -1725,7 +1725,7 @@ async function attachReadySessionLegacyCore(
   const isTeachingOnlyPhaseDV2 = isPhaseDV2Content
     && phaseDCanvasEnabled
     && content.teachingAvailability === 'teaching_only_t1_t2'
-  if (!isTeachingOnlyPhaseDV2 && !(await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, false, blueprint))) throw new Error('Ready Canvas evidence is unavailable')
+  if (!isTeachingOnlyPhaseDV2 && !(await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, false, undefined, false, blueprint))) throw new Error('Ready Canvas evidence is unavailable')
   if (
     isTeachingOnlyPhaseDV2
     && isContentPublicSourceAuthorityRequired(content, blueprint)

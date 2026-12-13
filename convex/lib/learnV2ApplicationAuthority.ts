@@ -1,4 +1,4 @@
-import { v, type Infer, type ObjectType } from 'convex/values'
+import type { Infer, ObjectType } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import {
@@ -19,15 +19,24 @@ import {
   learnOpenIndependentApplicationRequestSchema,
   learnOpenIndependentApplicationResultSchema,
   learnOpportunityAssistanceResultSchema,
-  learnSubstantiveSupportKindValidator,
-  learnTerminalDispositionValidator,
   type LearnAssistancePolicyVersion,
   type LearnOpenIndependentApplicationResult,
   type LearnOpportunityAssistanceResult,
   type LearnSubstantiveSupportKind,
   type LearnTerminalDisposition,
 } from '../../shared/learn-v2-assistance'
+import {
+  deliverOpportunityAssistanceArgs,
+  deliverOpportunityAssistanceResultValidator,
+  getIndependentApplicationPromptArgs,
+  getIndependentApplicationPromptResultValidator,
+  openIndependentApplicationArgs,
+  openIndependentApplicationResultValidator,
+  terminalizeOpportunityAuthorityArgs,
+  terminalizeOpportunityAuthorityResultValidator,
+} from './learnV2ApplicationRegistrationValidators'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../../shared/learn-v2-assessment-disclosure'
+import { LEARN_V2_ASSESSMENT_V2_VERSION, isLearnV2StructuredAssessmentContract } from '../../shared/learn-v2-blueprint'
 import { requiresApprovedBaselineMasteryScorer, resolveLearnBaselineMasteryScorerModel } from '../../server/utils/learn-model-router'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { isLearnAssessmentTestOnly } from '../../shared/learn-v2-delayed-check'
@@ -70,7 +79,8 @@ import {
   studyPlanSchedulingInputV2Schema,
 } from '../../shared/learn-v2-scheduling'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../../shared/learn-v2-session-content'
-import { baselineMasteryScoringArtifacts } from '../../server/utils/learn-v2-mastery-scorer'
+import { resolveCertifiedOpenWeightR5Pair } from '../../server/utils/learn-open-weight-scorer'
+import { resolveApplicationScorerBinding } from './learnV2SessionApplication'
 import { getLiveFolder } from './folderAncestry'
 import { hasAdaptiveExperienceAccess } from './adaptiveLearnAccess'
 import { findCurrentAdaptiveActivityForSessionContent, writeLearnActivityEvent } from './learnAdaptiveEvents'
@@ -80,12 +90,22 @@ import {
   normalizedInstructionalCaseFingerprints,
 } from './learnV2ArtifactLineage'
 import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
-import { readLearnV2ContentEvidenceSources } from './learnV2ContentEvidenceReady'
+import {
+  computeLearnV2SupportManifestDigest,
+  hasLearnV2VerificationPins,
+  readLearnV2ContentEvidence,
+  readLearnV2ContentEvidenceSources,
+} from './learnV2ContentEvidenceReady'
+import {
+  isPhaseEMasteryLadderReadinessActive,
+  isV2ApplicationProof,
+  readBoundV2ApplicationProof,
+  readPhaseEMasteryLadderAncestorProof,
+} from './learnV2ApplicationProof'
 import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import { readLearnDedicatedCheckCapacity, readLearnSessionPlanAuthority } from './learnV2FixedChecks'
 import { invalidateLearnerBriefDependenciesBatch } from './learnV2LearnerBriefInvalidation'
 import { readScopedMasteryProofStatus } from './learnV2MasteryScope'
-import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { documentHasCurrentRevision } from './learnV2BackingSource'
 import { hasStoredPilotScope, isRetiringPilot, withStoredPilotMembership } from './learnV2PilotBoundary'
 import { patchOrdinaryLearnCheckClosure, writePilotCheckDisposition } from './learnV2PilotCheckDisposition'
@@ -110,6 +130,7 @@ import {
   requireTreatmentTeachingRef,
   sameStoredTeachingRef,
 } from './learnV2TeachingErrors'
+import type { LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
@@ -141,210 +162,16 @@ const MAX_SESSION_OPPORTUNITIES_READ = 8
 const MAX_CASE_COLLISIONS_READ = 16
 const KEY_PATTERN = /^[a-z0-9][a-z0-9._:-]{0,95}$/
 
-export const openIndependentApplicationArgs = {
-  version: v.literal(LEARN_V2_OPEN_APPLICATION_VERSION),
-  idempotencyKey: v.string(),
-  studySessionId: v.id('studySessions'),
-  expectedSessionRevision: v.number(),
-  expectedContentRevision: v.number(),
-  teachingEpisodeId: v.string(),
-  candidateCaseRef: v.string(),
-  flow: v.union(v.literal('today'), v.literal('canvas')),
+export {
+  deliverOpportunityAssistanceArgs,
+  deliverOpportunityAssistanceResultValidator,
+  getIndependentApplicationPromptArgs,
+  getIndependentApplicationPromptResultValidator,
+  openIndependentApplicationArgs,
+  openIndependentApplicationResultValidator,
+  terminalizeOpportunityAuthorityArgs,
+  terminalizeOpportunityAuthorityResultValidator,
 }
-
-export const openIndependentApplicationResultValidator = v.union(
-  v.object({
-    status: v.literal('opened'),
-    version: v.literal(LEARN_V2_OPEN_APPLICATION_VERSION),
-    policyVersion: v.literal(LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION),
-    studySessionId: v.id('studySessions'),
-    assessmentOpportunityId: v.id('learnAssessmentOpportunities'),
-    deliveryGrantId: v.id('learnAssessmentExposures'),
-    phase: v.literal('test_open'),
-    openedAt: v.number(),
-    revision: v.number(),
-    priorTeachingExposureIds: v.array(v.id('learnAssessmentExposures')),
-    replayed: v.boolean(),
-  }),
-  v.object({
-    status: v.literal('blocked'),
-    version: v.literal(LEARN_V2_OPEN_APPLICATION_VERSION),
-    studySessionId: v.id('studySessions'),
-    code: v.union(
-      v.literal('case_exposed'),
-      v.literal('case_paraphrase_exposed'),
-      v.literal('novelty_uncertain'),
-      v.literal('prerequisites_not_ready'),
-      v.literal('evidence_unavailable'),
-      v.literal('teaching_not_closed'),
-      v.literal('stale_revision'),
-      v.literal('already_sealed'),
-      v.literal('test_only_prohibited'),
-    ),
-    reasonCodes: v.array(v.string()),
-    canRetryCleanApplication: v.boolean(),
-  }),
-  v.object({
-    status: v.literal('unavailable'),
-    version: v.literal(LEARN_V2_OPEN_APPLICATION_VERSION),
-    studySessionId: v.id('studySessions'),
-    code: v.union(
-      v.literal('phase_d_progression_disabled'),
-      v.literal('novel_case_unavailable'),
-      v.literal('legacy_session_frozen'),
-    ),
-    reasonCodes: v.array(v.string()),
-  }),
-)
-
-export const deliverOpportunityAssistanceArgs = {
-  version: v.literal(LEARN_V2_ASSISTANCE_DELIVERY_VERSION),
-  idempotencyKey: v.string(),
-  studySessionId: v.id('studySessions'),
-  expectedSessionRevision: v.number(),
-  assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
-  supportKind: learnSubstantiveSupportKindValidator,
-  caseRef: v.optional(v.string()),
-  flow: v.union(v.literal('today'), v.literal('canvas')),
-}
-
-export const deliverOpportunityAssistanceResultValidator = v.union(
-  v.object({
-    status: v.literal('delivered'),
-    version: v.literal(LEARN_V2_ASSISTANCE_DELIVERY_VERSION),
-    policyVersion: v.union(
-      v.literal(LEARN_V2_ASSISTANCE_LEGACY_POLICY_VERSION),
-      v.literal(LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION),
-    ),
-    assessmentOpportunityId: v.id('learnAssessmentOpportunities'),
-    deliveryExposureId: v.id('learnAssessmentExposures'),
-    supportKind: learnSubstantiveSupportKindValidator,
-    assistanceState: v.literal('assisted'),
-    assistanceRevision: v.number(),
-    deliveredAt: v.number(),
-    contaminated: v.boolean(),
-    replayed: v.boolean(),
-  }),
-  v.object({
-    status: v.literal('denied'),
-    version: v.literal(LEARN_V2_ASSISTANCE_DELIVERY_VERSION),
-    policyVersion: v.union(
-      v.literal(LEARN_V2_ASSISTANCE_LEGACY_POLICY_VERSION),
-      v.literal(LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION),
-    ),
-    assessmentOpportunityId: v.id('learnAssessmentOpportunities'),
-    kind: v.literal('requested_denied'),
-    reasonCode: v.union(
-      v.literal('test_only_check'),
-      v.literal('already_sealed'),
-      v.literal('phase_not_open'),
-      v.literal('evidence_unavailable'),
-      v.literal('phase_d_progression_disabled'),
-    ),
-    assistancePenaltyApplied: v.literal(false),
-    requestedAt: v.number(),
-  }),
-  v.object({
-    status: v.literal('teaching_exposure_only'),
-    version: v.literal(LEARN_V2_ASSISTANCE_DELIVERY_VERSION),
-    policyVersion: v.literal(LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION),
-    studySessionId: v.id('studySessions'),
-    teachingExposureId: v.id('learnAssessmentExposures'),
-    caseRef: v.string(),
-    deliveredAt: v.number(),
-    affectsLaterDistinctApplication: v.literal(false),
-  }),
-  v.object({
-    status: v.literal('unavailable'),
-    version: v.literal(LEARN_V2_ASSISTANCE_DELIVERY_VERSION),
-    reasonCode: v.union(
-      v.literal('phase_d_progression_disabled'),
-      v.literal('legacy_session_frozen'),
-      v.literal('assistance_history_unknown'),
-    ),
-  }),
-)
-
-export const getIndependentApplicationPromptArgs = {
-  studySessionId: v.id('studySessions'),
-  assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
-  flow: v.union(v.literal('today'), v.literal('canvas')),
-}
-
-export const getIndependentApplicationPromptResultValidator = v.union(
-  v.object({
-    status: v.literal('available'),
-    studySessionId: v.id('studySessions'),
-    assessmentOpportunityId: v.id('learnAssessmentOpportunities'),
-    deliveryGrantId: v.id('learnAssessmentExposures'),
-    policyVersion: v.literal(LEARN_V2_ASSISTANCE_OPPORTUNITY_POLICY_VERSION),
-    phase: v.string(),
-    revision: v.number(),
-    caseId: v.id('learnAssessmentCases'),
-    prompt: v.string(),
-    promptDigest: v.string(),
-    assistanceState: v.optional(v.union(v.literal('unassisted'), v.literal('assisted'), v.literal('unknown'))),
-  }),
-  v.object({
-    status: v.literal('withheld'),
-    studySessionId: v.id('studySessions'),
-    reasonCode: v.union(
-      v.literal('delivery_grant_required'),
-      v.literal('evidence_unavailable'),
-      v.literal('legacy_session_frozen'),
-    ),
-  }),
-  v.object({
-    status: v.literal('unavailable'),
-    studySessionId: v.id('studySessions'),
-    reasonCode: v.union(
-      v.literal('phase_d_progression_disabled'),
-      v.literal('session_unavailable'),
-    ),
-  }),
-)
-
-export const terminalizeOpportunityAuthorityArgs = {
-  assessmentOpportunityId: v.id('learnAssessmentOpportunities'),
-  expectedRevision: v.number(),
-  disposition: v.union(
-    v.literal('final_unscored_excluded'),
-    v.literal('invalid'),
-    v.literal('cancelled'),
-    v.literal('abandoned'),
-  ),
-  reasonCode: v.string(),
-  idempotencyKey: v.string(),
-  flow: v.union(v.literal('today'), v.literal('canvas')),
-}
-
-export const terminalizeOpportunityAuthorityResultValidator = v.union(
-  v.object({
-    status: v.literal('terminalized'),
-    assessmentOpportunityId: v.id('learnAssessmentOpportunities'),
-    disposition: learnTerminalDispositionValidator,
-    phase: v.string(),
-    revision: v.number(),
-    callbacksFenced: v.boolean(),
-    settledProtectedLinks: v.number(),
-    replayed: v.boolean(),
-  }),
-  v.object({
-    status: v.literal('rejected'),
-    assessmentOpportunityId: v.id('learnAssessmentOpportunities'),
-    reasonCode: v.union(
-      v.literal('already_scored'),
-      v.literal('stale_revision'),
-      v.literal('idempotency_conflict'),
-      v.literal('opportunity_unavailable'),
-    ),
-  }),
-  v.object({
-    status: v.literal('unavailable'),
-    assessmentOpportunityId: v.id('learnAssessmentOpportunities'),
-    reasonCode: v.literal('phase_d_progression_disabled'),
-  }),
-)
 
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
@@ -718,6 +545,7 @@ async function checkPrerequisitesReady(
   learningVoidId: Id<'learningVoids'>,
   blueprintRevisionId: Id<'learnBlueprintRevisions'>,
   objectiveId: Id<'learnObjectives'>,
+  expectedTeachingExecutionRef?: LearnTeachingExecutionRef,
 ): Promise<{ ready: boolean, missingObjectiveIds: Id<'learnObjectives'>[], reasonCodes: string[] }> {
   const objectives = await ctx.db.query('learnObjectives')
     .withIndex('by_userId_and_blueprintRevisionId_and_order', q =>
@@ -808,11 +636,60 @@ async function checkPrerequisitesReady(
 
   const missingObjectiveIds: Id<'learnObjectives'>[] = []
   const reasonCodes: string[] = []
+  const objectiveById = new Map(objectives.map(node => [node._id, node]))
+  const phaseELadderActive = isPhaseEMasteryLadderReadinessActive(expectedTeachingExecutionRef)
+  if (phaseELadderActive) {
+    for (const ancestorId of ancestors) {
+      const ladderResult = await readPhaseEMasteryLadderAncestorProof(
+        ctx,
+        userId,
+        { learningVoidId, blueprintRevisionId, expectedTeachingExecutionRef },
+        ancestorId,
+        objectiveById.get(ancestorId),
+      )
+      if (ladderResult.kind !== 'record' || ladderResult.proofAvailability !== 'available' || !ladderResult.record.proof) {
+        missingObjectiveIds.push(ancestorId)
+        reasonCodes.push('prerequisite_mastery_unverified')
+      }
+    }
+    return {
+      ready: missingObjectiveIds.length === 0,
+      missingObjectiveIds,
+      reasonCodes: [...new Set(reasonCodes)],
+    }
+  }
   for (const ancestorId of ancestors) {
     const proofStatus = await readScopedMasteryProofStatus(ctx, userId, blueprintRevisionId, ancestorId)
     if (!proofStatus.satisfied || !proofStatus.proofAttempt) {
       missingObjectiveIds.push(ancestorId)
       reasonCodes.push('prerequisite_mastery_unverified')
+      continue
+    }
+    const rawResponse = proofStatus.proofAttempt.submissionId
+      ? await ctx.db.get(proofStatus.proofAttempt.submissionId)
+      : null
+    const scopedResponse = rawResponse
+      && rawResponse.userId === userId
+      && rawResponse.scopeKind === 'v2'
+      && rawResponse.learningVoidId === learningVoidId
+      && rawResponse.blueprintRevisionId === blueprintRevisionId
+      && rawResponse.objectiveId === ancestorId
+      ? rawResponse
+      : null
+    const ancestorObjective = objectiveById.get(ancestorId)
+    if (isV2ApplicationProof(ancestorObjective, proofStatus.proofAttempt, scopedResponse)) {
+      const boundProof = await readBoundV2ApplicationProof(
+        ctx,
+        { learningVoidId, expectedTeachingExecutionRef },
+        ancestorObjective,
+        proofStatus.proofAttempt,
+        scopedResponse,
+        'readiness_pointer',
+      )
+      if (!boundProof) {
+        missingObjectiveIds.push(ancestorId)
+        reasonCodes.push('prerequisite_proof_evidence_unavailable')
+      }
       continue
     }
     const evidenceLive = await verifyProofAttemptLiveT0Evidence(
@@ -1381,7 +1258,14 @@ export async function openIndependentApplicationForOwner(
     return blocked('evidence_unavailable', ['assessment_ineligible_no_t0'], false)
   }
 
-  const prerequisiteCheck = await checkPrerequisitesReady(ctx, userId, voidRow._id, blueprint._id, objective._id)
+  const prerequisiteCheck = await checkPrerequisitesReady(
+    ctx,
+    userId,
+    voidRow._id,
+    blueprint._id,
+    objective._id,
+    teachingRef ?? session.teachingExecutionRef,
+  )
   if (!prerequisiteCheck.ready) {
     return blocked(
       'prerequisites_not_ready',
@@ -1402,7 +1286,7 @@ export async function openIndependentApplicationForOwner(
   }
   if (
     !rubric
-    || rubric.version !== 'learn-v2.assessment.v1'
+    || !isLearnV2StructuredAssessmentContract(rubric)
     || !objective.assessmentContract
     || typeof objective.assessmentContract !== 'object'
     || canonicalJson(rubric) !== canonicalJson(objective.assessmentContract)
@@ -1504,11 +1388,14 @@ export async function openIndependentApplicationForOwner(
     return blocked('evidence_unavailable', ['content_pins_unavailable'], false)
   }
 
-  const resolvedBaselineScorerModel = resolveLearnBaselineMasteryScorerModel(content.providerModel, undefined, content.modelRoutingVersion)
-  if (requiresApprovedBaselineMasteryScorer(content.providerModel, undefined, content.modelRoutingVersion) && !resolvedBaselineScorerModel?.trim()) {
+  const isPilotScope = hasStoredPilotScope(voidRow) || hasStoredPilotScope(session) || hasStoredPilotScope(content)
+  const certifiedR5 = isPilotScope ? null : resolveCertifiedOpenWeightR5Pair()
+  const resolvedModel = certifiedR5?.primaryModel
+    ?? resolveLearnBaselineMasteryScorerModel(content.providerModel, undefined, content.modelRoutingVersion)
+  if (!certifiedR5 && requiresApprovedBaselineMasteryScorer(content.providerModel, undefined, content.modelRoutingVersion) && !resolvedModel?.trim()) {
     return blocked('evidence_unavailable', ['baseline_scorer_unavailable'], false)
   }
-  const providerModel = resolvedBaselineScorerModel?.trim() || 'openai/gpt-4o-mini'
+  const providerModel = resolvedModel?.trim() || 'openai/gpt-4o-mini'
   const now = Date.now()
 
   // Resolve and validate mandatory Canvas pins + active Adaptive pilot manifest when opened from Canvas.
@@ -1538,15 +1425,21 @@ export async function openIndependentApplicationForOwner(
       ? ADAPTIVE_V2_PILOT_MANIFEST.version
       : process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST?.trim()
     if (!hasStoredPilotScope(voidRow)) {
-      const pilotDecision = adaptiveV2PilotDecision(configuredVersion, {
-        model: providerModel,
-        now,
-        activityContractVersion: linked.activity.contractVersion,
-        evaluationContractVersion: linked.activity.evaluationContract.version,
-        learnerHash: await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId]),
-      })
-      if (!pilotDecision.allowed || !configuredVersion) {
-        return blocked('evidence_unavailable', [pilotDecision.allowed ? 'pilot_manifest_missing' : pilotDecision.code], false)
+      const modelsToAuthorize = certifiedR5
+        ? [certifiedR5.primaryModel, certifiedR5.guardModel, ...(certifiedR5.tieBreakerModel ? [certifiedR5.tieBreakerModel] : [])]
+        : [providerModel]
+      const learnerHash = await privacyDigest(['adaptive-v2-pilot-cohort.v1', userId])
+      for (const model of modelsToAuthorize) {
+        const pilotDecision = adaptiveV2PilotDecision(configuredVersion, {
+          model,
+          now,
+          activityContractVersion: linked.activity.contractVersion,
+          evaluationContractVersion: linked.activity.evaluationContract.version,
+          learnerHash,
+        })
+        if (!pilotDecision.allowed || !configuredVersion) {
+          return blocked('evidence_unavailable', [pilotDecision.allowed ? 'pilot_manifest_missing' : pilotDecision.code], false)
+        }
       }
     }
     canvasPins = {
@@ -1570,6 +1463,26 @@ export async function openIndependentApplicationForOwner(
   ) {
     return blocked('evidence_unavailable', ['t0_source_snapshot_unavailable'], false)
   }
+  const promptDigest = await canonicalDigest(applicationBlock.content)
+  const isV2Contract = typeof objective.assessmentContract === 'object'
+    && objective.assessmentContract !== null
+    && objective.assessmentContract.version === LEARN_V2_ASSESSMENT_V2_VERSION
+  if (hasLearnV2VerificationPins(content)) {
+    const verifiedEvidence = await readLearnV2ContentEvidence(
+      ctx,
+      userId,
+      content,
+      voidRow._id,
+      undefined,
+      true,
+      promptDigest,
+      isV2Contract,
+      blueprint,
+    )
+    if (!verifiedEvidence) {
+      return blocked('evidence_unavailable', ['t0_support_evidence_unavailable'], false)
+    }
+  }
   const claims = await ctx.db.query('sessionContentClaims')
     .withIndex('by_userId_and_sessionContentId_and_order', q =>
       q.eq('userId', userId).eq('sessionContentId', content._id))
@@ -1577,7 +1490,7 @@ export async function openIndependentApplicationForOwner(
   if (!claims.length || claims.length > 32) {
     return blocked('evidence_unavailable', ['t0_claims_unavailable'], false)
   }
-  const verifiedSupports: Doc<'learnClaimSupports'>[] = []
+  const verifiedSupportPairs: Array<{ support: Doc<'learnClaimSupports'>, excerpt: Doc<'learnSourceExcerpts'> }> = []
   const verifiedSourceIds = new Set<Id<'learnSourceSnapshots'>>()
   for (const claim of claims) {
     if (claim.userId !== userId || claim.sessionContentId !== content._id) {
@@ -1633,7 +1546,7 @@ export async function openIndependentApplicationForOwner(
         return blocked('evidence_unavailable', ['t0_source_snapshot_unavailable'], false)
       }
       verifiedSourceIds.add(source._id)
-      verifiedSupports.push(support)
+      verifiedSupportPairs.push({ support, excerpt })
       if (verifiedSourceIds.size > 64) {
         return blocked('evidence_unavailable', ['t0_source_scope_unavailable'], false)
       }
@@ -1643,19 +1556,12 @@ export async function openIndependentApplicationForOwner(
     return blocked('evidence_unavailable', ['t0_source_scope_unavailable'], false)
   }
 
-  const { registry } = await getLearnMeasurementScorer()
-  const { binding } = registry.resolveNew({
-    kind: 'legacy_published',
-    publishedContent: {
-      providerModel,
-      requestSettingsDigest: (await baselineMasteryScoringArtifacts()).requestSettingsDigest,
-    },
-  })
+  const binding = await resolveApplicationScorerBinding(certifiedR5, providerModel)
+  if (!binding) return blocked('evidence_unavailable', ['baseline_scorer_unavailable'], false)
 
   const nextSessionRevision = session.revision + 1
-  const promptDigest = await canonicalDigest(applicationBlock.content)
   const rubricDigest = await canonicalDigest(rubric)
-  const supportManifestDigest = await privacyDigest(verifiedSupports)
+  const supportManifestDigest = await computeLearnV2SupportManifestDigest(content, claims, verifiedSupportPairs)
   const assessmentContractDigest = await canonicalDigest(objective.assessmentContract)
   const depth = objective.depth ?? 'working'
   const contentInputDigest = content.inputDigest

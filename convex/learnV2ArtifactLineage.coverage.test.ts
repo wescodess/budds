@@ -49,6 +49,7 @@ const coverage = {
       assessmentEligibility: 'Phase D3 v2 assessment eligibility classification is policy metadata outside B1 v1 teaching projection.',
       retrievalApplicability: 'Phase D3 v2 retrieval applicability classification is policy metadata outside B1 v1 teaching projection.',
       verificationReceipt: 'Phase D3 v2 publication verification receipt is internal verification metadata outside B1 v1 projection.',
+      remediationManifestJson: 'Phase D3 v2 remediation manifest snapshot is internal digest-verification provenance outside B1 v1 projection.',
       surfaceManifestDigest: 'Phase D3 v2 surface manifest digest is an internal integrity hash outside B1 v1 teaching projection.',
       verifierRequestDigest: 'Phase D3 v2 verifier request digest is internal verification provenance outside B1 v1 teaching projection.',
       hasLearnerBriefDependencies: 'Internal reverse-invalidation presence flag tracks Brief dependency rows outside B1 v1 teaching projection.',

@@ -22,6 +22,8 @@ import { LEARN_V2_RESPONSE_CONTRACT_VERSION } from '../shared/learn-v2-responses
 import {
   LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
   canonicalLearnV2SurfaceText,
+  issueServerLearnV2CaseAlias,
+  issueServerLearnV2SurfaceId,
   type LearnV2ComparisonGuideMetadata,
   type LearnV2FadedPracticeMetadata,
 } from '../shared/learn-v2-session-content'
@@ -269,9 +271,6 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
     criteria: [{ key: 'momentum_rule', description: CANARY_RUBRIC_CRITERION, weightPercent: 100 }],
   }
   const contractDigest = await privacyDigest(contract)
-  const caseAliasA = 'case_worked_a_01'
-  const caseAliasP = 'case_faded_p_01'
-  const caseAliasB = 'case_app_b_01'
   const applicationPromptText = `${CANARY_APPLICATION_PROMPT}: Two carts of masses 3 kg and 5 kg collide inelastically on a frictionless track. Find the final velocity.`
   const fadedPromptText = 'Case P: A 2 kg puck moving at 6 m/s hits a stationary 4 kg puck.\nStep 1: Compute initial momentum p = 2 * 6 = 12 kg*m/s.\nStep 2: Sum the combined mass M = 2 + 4 = 6 kg.\nStep 3 (missing): Supply the final step and its reason.'
   const fadedPracticeMeta: LearnV2FadedPracticeMetadata = {
@@ -283,6 +282,16 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
   const practicePromptBodyText = options.leakFinalStepInPracticePrompt
     ? `${fadedPromptText} Answer hint: ${CANARY_PRACTICE_FINAL_STEP}`
     : fadedPromptText
+  const workedExampleText = 'Worked Example A: A 1 kg glider at 4 m/s joins a 1 kg glider at rest, yielding 2 m/s.'
+  const workedBody = makeRichBody(workedExampleText, [1])
+  const workedDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(workedBody, null))
+  const practicePromptBody = makeRichBody(practicePromptBodyText, [1])
+  const practicePromptDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(practicePromptBody, null))
+  const appBody = makeRichBody(applicationPromptText, [1])
+  const appDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(appBody, null))
+  const caseAliasA = issueServerLearnV2CaseAlias('worked_example_body', workedDigest)!
+  const caseAliasP = issueServerLearnV2CaseAlias('practice_prompt', practicePromptDigest, practicePromptDigest)!
+  const caseAliasB = issueServerLearnV2CaseAlias('independent_application_prompt', appDigest)!
 
   const result = await t.run(async (ctx) => {
     const folderId = await ctx.db.insert('folders', {
@@ -842,11 +851,11 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
     }) => {
       const promptBody = makeRichBody(spec.promptText, spec.promptClaims)
       const promptDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(promptBody, null))
-      const promptSurfaceId = `surf_${spec.promptRole}`
+      const promptSurfaceId = issueServerLearnV2SurfaceId(spec.promptRole)
       const guideBody = makeRichBody(spec.guideText, spec.guideClaims)
       const guideComparison = makeGuideMeta(spec.guidePoints)
       const guideDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(guideBody, guideComparison))
-      const guideSurfaceId = `surf_${spec.guideRole}`
+      const guideSurfaceId = issueServerLearnV2SurfaceId(spec.guideRole)
 
       const promptReleaseBoundary = spec.stage === 'retrieval'
         ? 'immediate' as const
@@ -1002,7 +1011,7 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
         kind: 'explanation',
         content: 'Explanation: In an isolated system, internal forces cancel in pairs so total momentum is conserved.',
         claimOrdersJson: JSON.stringify([1]),
-        surfaceId: 'surf_explanation_body',
+        surfaceId: issueServerLearnV2SurfaceId('explanation_body'),
         surfaceRole: 'explanation_body',
         surfacePath: 'surfaces.explanation_body',
         targetObjectiveId: primaryObjectiveId,
@@ -1013,15 +1022,14 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
         canonicalTextDigest: sha256LearnDigest(canonicalLearnV2SurfaceText(explanationBody, null)),
       })
 
-      const workedBody = makeRichBody('Worked Example A: A 1 kg glider at 4 m/s joins a 1 kg glider at rest, yielding 2 m/s.', [1])
       await ctx.db.insert('sessionContentBlocks', {
         userId,
         sessionContentId,
         order: blockOrder++,
         kind: 'worked_example',
-        content: 'Worked Example A: A 1 kg glider at 4 m/s joins a 1 kg glider at rest, yielding 2 m/s.',
+        content: workedExampleText,
         claimOrdersJson: JSON.stringify([1]),
-        surfaceId: 'surf_worked_example_body',
+        surfaceId: issueServerLearnV2SurfaceId('worked_example_body'),
         surfaceRole: 'worked_example_body',
         surfacePath: 'surfaces.worked_example_body',
         targetObjectiveId: primaryObjectiveId,
@@ -1030,7 +1038,7 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
         releaseBoundary: 'after_prediction_response',
         provenanceTier: 'T0_accepted_evidence',
         richBodyJson: JSON.stringify(workedBody),
-        canonicalTextDigest: sha256LearnDigest(canonicalLearnV2SurfaceText(workedBody, null)),
+        canonicalTextDigest: workedDigest,
       })
 
       await insertSurfaceAndSlot({
@@ -1066,7 +1074,6 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
       })
     }
 
-    const appBody = makeRichBody(applicationPromptText, [1])
     await ctx.db.insert('sessionContentBlocks', {
       userId,
       sessionContentId,
@@ -1074,7 +1081,7 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
       kind: 'independent_application',
       content: applicationPromptText,
       claimOrdersJson: JSON.stringify([1]),
-      surfaceId: 'surf_independent_application_prompt',
+      surfaceId: issueServerLearnV2SurfaceId('independent_application_prompt'),
       surfaceRole: 'independent_application_prompt',
       surfacePath: 'surfaces.independent_application_prompt',
       targetObjectiveId: primaryObjectiveId,
@@ -1083,7 +1090,7 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
       releaseBoundary: 'after_practice_response',
       provenanceTier: 'T0_accepted_evidence',
       richBodyJson: JSON.stringify(appBody),
-      canonicalTextDigest: sha256LearnDigest(canonicalLearnV2SurfaceText(appBody, null)),
+      canonicalTextDigest: appDigest,
     })
 
     return {
@@ -2828,9 +2835,7 @@ describe('Phase D10 formative response commit and reference-comparison feedback'
           q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', f.sessionContentId))
         .take(24)
 
-      await ctx.db.patch(f.caseIdB, { usageClass: 'measurement_reserved', reservedAt: NOW })
-      const workedBlock = blocks.find(b => b.surfaceRole === 'worked_example_body')!
-      await ctx.db.patch(workedBlock._id, { caseAlias: f.caseAliasB })
+      await ctx.db.patch(f.caseIdB, { caseKey: f.caseAliasA, usageClass: 'measurement_reserved', reservedAt: NOW })
 
       const explBlock = blocks.find(b => b.surfaceRole === 'explanation_body')!
       await ctx.db.patch(explBlock._id, {
