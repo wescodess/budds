@@ -10,9 +10,11 @@ import {
   type LearnV2AssessmentContractV2,
 } from '../../shared/learn-v2-blueprint'
 import { LEARN_V2_MASTERY_THRESHOLD } from '../../shared/learn-v2-mastery'
-import { learnPrivateScoringPayloadSchema } from '../../shared/learn-v2-measurement'
+import { LEARN_MEASUREMENT_STORAGE_LIMITS as storageLimits } from '../../shared/learn-v2-measurement-storage-manifest'
+import { learnMeasurementItemPinsSchema, learnPrivateScoringPayloadSchema } from '../../shared/learn-v2-measurement'
 import { LEARN_V2_PREREQUISITE_LIMITS, type LearnPrerequisiteReadinessInput } from '../../shared/learn-v2-prerequisites'
 import { learnResponsePayloadSchema } from '../../shared/learn-v2-responses'
+import type { BaselineMasteryScoringInput } from '../../server/utils/learn-v2-mastery-scorer'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLiveFolder } from './folderAncestry'
@@ -20,6 +22,9 @@ import { documentHasCurrentRevision, documentMatchesSnapshot } from './learnV2Ba
 import { readLearnV2ContentEvidence } from './learnV2ContentEvidenceReady'
 import { getMasteryLadderStateForScope, isPhaseEMasteryLadderEpochRef } from './learnV2MasteryLadder'
 import { isQualifyingReadinessAttempt } from './learnV2MasteryScope'
+import { measurementItemReason } from './learnV2MeasurementChecks'
+import { readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
+import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { canonicalPrivacyJson, privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import type { LearnTeachingExecutionRef } from './learnV2TeachingEpochContract'
 import { sameStoredTeachingRef } from './learnV2TeachingErrors'
@@ -437,9 +442,8 @@ async function inspectLadderNonV2Evidence(
     }
     const isMeasurementPinned = ('assessmentPins' in response && response.assessmentPins.kind === 'measurement')
       || attempt.assessmentPins?.kind === 'measurement'
-    const contentManifestDigest = isMeasurementPinned
-      ? undefined
-      : (expectedSupportManifestDigest ?? [...linkManifestDigests][0])
+    if (isMeasurementPinned) return unavailable
+    const contentManifestDigest = expectedSupportManifestDigest ?? [...linkManifestDigests][0]
     const evidence = await readLearnV2ContentEvidence(ctx, userId, content, learningVoidId, contentManifestDigest, true)
     if (!evidence) return unavailable
     claimCount = Math.max(claimCount, evidence.claimCount)
@@ -499,6 +503,230 @@ async function inspectLadderNonV2Evidence(
     claimCount,
     maxSupportsPerClaim,
     sourceSnapshotIds: [...combinedSourceIds].sort((left, right) => (String(left) < String(right) ? -1 : String(left) > String(right) ? 1 : 0)),
+  }
+}
+
+async function inspectLadderMeasurementEvidence(
+  ctx: DatabaseCtx,
+  userId: string,
+  learningVoidId: Id<'learningVoids'>,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  objectiveId: Id<'learnObjectives'>,
+  attempt: Doc<'masteryAttempts'>,
+  response: ScopedResponse,
+  isSourceExcerptInvalidated: (sourceExcerptId: Id<'learnSourceExcerpts'>) => Promise<boolean>,
+): Promise<{
+  acceptedT0: boolean
+  contentEvidenceReady: boolean
+  evidenceAvailability: 'available' | 'unavailable'
+  claimCount: number
+  maxSupportsPerClaim: number
+  sourceSnapshotIds: Id<'learnSourceSnapshots'>[]
+}> {
+  const unavailable = {
+    acceptedT0: false,
+    contentEvidenceReady: false,
+    evidenceAvailability: 'unavailable' as const,
+    claimCount: 0,
+    maxSupportsPerClaim: 0,
+    sourceSnapshotIds: [] as Id<'learnSourceSnapshots'>[],
+  }
+  if (
+    !('assessmentOpportunityId' in response)
+    || response.assessmentPins.kind !== 'measurement'
+    || attempt.assessmentPins?.kind !== 'measurement'
+    || canonicalPrivacyJson(attempt.assessmentPins) !== canonicalPrivacyJson(response.assessmentPins)
+  ) {
+    return unavailable
+  }
+  let itemPins: ReturnType<typeof learnMeasurementItemPinsSchema.parse>
+  try {
+    itemPins = learnMeasurementItemPinsSchema.parse(response.assessmentPins.itemPins)
+  }
+  catch {
+    return unavailable
+  }
+  const [item, family, spec] = await Promise.all([
+    ctx.db.get(itemPins.itemId),
+    ctx.db.get(itemPins.familyId),
+    ctx.db.get(itemPins.scoringSpecId),
+  ])
+  if (
+    !item
+    || !family
+    || !spec
+    || item.assessmentContractVersion !== response.assessmentContractVersion
+    || family.assessmentContractVersion !== response.assessmentContractVersion
+    || spec.assessmentContractVersion !== response.assessmentContractVersion
+    || spec.assessmentContractDigest !== response.assessmentContractDigest
+  ) {
+    return unavailable
+  }
+  const measurementSourceIds = new Set<Id<'learnSourceSnapshots'>>()
+  const reason = await measurementItemReason(
+    ctx,
+    userId,
+    itemPins,
+    {
+      _id: response.assessmentOpportunityId,
+      userId,
+      learningVoidId,
+      blueprintRevisionId,
+      objectiveId,
+      blueprintRecordRevision: response.blueprintRecordRevision,
+      assessmentContractVersion: response.assessmentContractVersion,
+      assessmentContractDigest: response.assessmentContractDigest,
+      depth: response.depth,
+      contextPins: response.contextPins,
+      submissionId: response._id,
+    },
+    response.scoringBinding,
+    {
+      checkContents: true,
+      checkDeliverySettings: false,
+      sourceSnapshotIds: measurementSourceIds,
+    },
+  )
+  const limit = LEARN_V2_PREREQUISITE_LIMITS.maximumSourceSnapshotsPerProof
+  if (reason !== null || measurementSourceIds.size === 0 || measurementSourceIds.size > limit) {
+    return unavailable
+  }
+  for (const sourceId of measurementSourceIds) {
+    const live = await isLiveAcceptedSourceForLadder(ctx, userId, learningVoidId, sourceId)
+    if (!live.ok) return unavailable
+  }
+
+  const claims = await readMeasurementClaims(ctx, userId, item._id, storageLimits.maxClaims)
+  if (
+    !claims.length
+    || claims.length > storageLimits.maxClaims
+    || claims.length > LEARN_V2_PREREQUISITE_LIMITS.maximumClaimsPerProof
+  ) {
+    return unavailable
+  }
+  let maxSupportsPerClaim = 0
+  for (const claim of claims) {
+    const supports = await readMeasurementSupports(ctx, userId, claim._id, storageLimits.maxSupportsPerClaim)
+    if (
+      !supports.length
+      || supports.length > storageLimits.maxSupportsPerClaim
+      || supports.length > LEARN_V2_PREREQUISITE_LIMITS.maximumSupportsPerClaim
+    ) {
+      return unavailable
+    }
+    maxSupportsPerClaim = Math.max(maxSupportsPerClaim, supports.length)
+    for (const support of supports) {
+      if (await isSourceExcerptInvalidated(support.sourceExcerptId)) {
+        return unavailable
+      }
+    }
+  }
+
+  // Verify canonical submission evidence links match the live measurement support manifest & sources.
+  const links = await ctx.db.query('learnResponseEvidenceLinks')
+    .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id))
+    .take(limit + 1)
+  if (!links.length || links.length > limit) return unavailable
+  const linkSnapshotIds = new Set<Id<'learnSourceSnapshots'>>()
+  for (const link of links) {
+    if (link.userId !== userId || link.evidenceStatus !== 'available' || link.invalidatedAt !== undefined) return unavailable
+    const dep = link.dependency
+    if (dep.kind === 'snapshot') {
+      if (dep.supportManifestDigest !== itemPins.supportManifestDigest) return unavailable
+      const live = await isLiveAcceptedSourceForLadder(ctx, userId, learningVoidId, dep.sourceSnapshotId)
+      if (
+        !live.ok
+        || live.source.revision !== dep.sourceSnapshotRevision
+        || (live.source.recordRevision ?? 1) !== dep.sourceRecordRevision
+      ) {
+        return unavailable
+      }
+      linkSnapshotIds.add(live.source._id)
+    }
+    else if (dep.kind === 'document') {
+      const doc = await ctx.db.get(dep.documentId)
+      if (!doc || doc.userId !== userId || doc.status !== 'success' || !documentHasCurrentRevision(doc, dep.sourceRevision)
+        || !await getLiveFolder(ctx, userId, doc.folderId)) return unavailable
+    }
+    else if (!await getLiveFolder(ctx, userId, dep.folderId)) {
+      return unavailable
+    }
+  }
+  if (!sameSnapshotIdSet(linkSnapshotIds, measurementSourceIds)) return unavailable
+
+  // Verify session scope pins when the measurement submission carries session context pins.
+  if (
+    attempt.sessionContentId !== undefined
+    && response.contextPins.kind === 'session'
+    && attempt.sessionContentId !== response.contextPins.sessionContentId
+  ) {
+    return unavailable
+  }
+  if (
+    attempt.contentRevision !== undefined
+    && response.contextPins.kind === 'session'
+    && attempt.contentRevision !== response.contextPins.contentRevision
+  ) {
+    return unavailable
+  }
+  if (
+    attempt.studySessionId !== undefined
+    && response.contextPins.kind === 'session'
+    && attempt.studySessionId !== response.contextPins.studySessionId
+  ) {
+    return unavailable
+  }
+  const sessionContentId = attempt.sessionContentId
+    ?? (response.contextPins.kind === 'session' ? response.contextPins.sessionContentId : undefined)
+  if (sessionContentId !== undefined) {
+    const content = await ctx.db.get(sessionContentId)
+    const expectedContentRevision = attempt.contentRevision
+      ?? (response.contextPins.kind === 'session' ? response.contextPins.contentRevision : undefined)
+    if (
+      !content
+      || content.userId !== userId
+      || content.status !== 'published'
+      || (content.blueprintRevisionId !== undefined && content.blueprintRevisionId !== blueprintRevisionId)
+      || (content.objectiveId !== undefined && content.objectiveId !== objectiveId)
+      || (expectedContentRevision !== undefined && content.revision !== expectedContentRevision)
+      || (response.contextPins.kind === 'session' && content.studySessionId !== response.contextPins.studySessionId)
+      || (response.contextPins.kind === 'session' && content.studyPlanRevisionId !== undefined && content.studyPlanRevisionId !== response.contextPins.studyPlanRevisionId)
+    ) {
+      return unavailable
+    }
+  }
+
+  // Verify attempt.sourceSnapshotIdsJson when present.
+  if (attempt.sourceSnapshotIdsJson !== undefined) {
+    let parsedRaw: unknown
+    try {
+      parsedRaw = JSON.parse(attempt.sourceSnapshotIdsJson)
+    }
+    catch {
+      return unavailable
+    }
+    if (!Array.isArray(parsedRaw) || parsedRaw.length === 0 || parsedRaw.length > limit) {
+      return unavailable
+    }
+    const jsonSourceIds = new Set<Id<'learnSourceSnapshots'>>()
+    for (const entry of parsedRaw) {
+      if (typeof entry !== 'string') return unavailable
+      const normalized = ctx.db.normalizeId('learnSourceSnapshots', entry)
+      if (!normalized) return unavailable
+      jsonSourceIds.add(normalized)
+    }
+    if (!sameSnapshotIdSet(jsonSourceIds, measurementSourceIds)) {
+      return unavailable
+    }
+  }
+
+  return {
+    acceptedT0: true,
+    contentEvidenceReady: true,
+    evidenceAvailability: 'available',
+    claimCount: claims.length,
+    maxSupportsPerClaim,
+    sourceSnapshotIds: [...measurementSourceIds].sort((left, right) => (String(left) < String(right) ? -1 : String(left) > String(right) ? 1 : 0)),
   }
 }
 
@@ -861,8 +1089,130 @@ export async function readPhaseEMasteryLadderAncestorProof(
       ) {
         return null
       }
-      const isDeterministicBinding = 'scoringBinding' in rawResponse && rawResponse.scoringBinding.kind === 'deterministic'
-      const expectsV2EssentialCheck = !isDeterministicBinding && (
+      if (
+        'scoringBinding' in rawResponse
+        && attempt.scoringBinding !== undefined
+        && canonicalPrivacyJson(attempt.scoringBinding) !== canonicalPrivacyJson(rawResponse.scoringBinding)
+      ) {
+        return null
+      }
+      if (
+        'assessmentPins' in rawResponse
+        && attempt.assessmentPins !== undefined
+        && canonicalPrivacyJson(attempt.assessmentPins) !== canonicalPrivacyJson(rawResponse.assessmentPins)
+      ) {
+        return null
+      }
+      const hasDeterministicBinding = ('scoringBinding' in rawResponse && rawResponse.scoringBinding.kind === 'deterministic')
+        || attempt.scoringBinding?.kind === 'deterministic'
+      const isMeasurementEntry = ('assessmentPins' in rawResponse && rawResponse.assessmentPins.kind === 'measurement')
+        || attempt.assessmentPins?.kind === 'measurement'
+
+      let verifiedDeterministicReceipt = false
+      if (hasDeterministicBinding || isMeasurementEntry) {
+        if (
+          !('assessmentOpportunityId' in rawResponse)
+          || rawResponse.assessmentPins.kind !== 'measurement'
+          || attempt.assessmentPins?.kind !== 'measurement'
+          || canonicalPrivacyJson(attempt.assessmentPins) !== canonicalPrivacyJson(rawResponse.assessmentPins)
+          || !attempt.scoringBinding
+          || canonicalPrivacyJson(attempt.scoringBinding) !== canonicalPrivacyJson(rawResponse.scoringBinding)
+          || attempt.rubricSnapshot !== undefined
+          || attempt.scoringExecutionId === undefined
+          || attempt.assessmentOpportunityId !== rawResponse.assessmentOpportunityId
+          || attempt.requestFingerprint !== rawResponse.payloadDigest
+        ) {
+          return null
+        }
+        if (hasDeterministicBinding && rawResponse.scoringBinding.kind !== 'deterministic') {
+          return null
+        }
+        const [opportunity, execution, spec, body] = await Promise.all([
+          ctx.db.get(rawResponse.assessmentOpportunityId),
+          ctx.db.get(attempt.scoringExecutionId),
+          ctx.db.get(rawResponse.assessmentPins.itemPins.scoringSpecId),
+          ctx.db.query('learnResponseBodies')
+            .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', rawResponse._id))
+            .unique(),
+        ])
+        const job = execution ? await ctx.db.get(execution.jobId) : null
+        if (
+          !opportunity
+          || !execution
+          || !job
+          || !spec
+          || opportunity.userId !== userId
+          || opportunity.phase !== 'scored_pass'
+          || !sameStoredTeachingRef(opportunity.teachingExecutionRef, args.expectedTeachingExecutionRef)
+          || !sameStoredTeachingRef(execution.teachingExecutionRef, args.expectedTeachingExecutionRef)
+          || !sameStoredTeachingRef(job.teachingExecutionRef, args.expectedTeachingExecutionRef)
+          || spec.userId !== userId
+          || spec.evidenceStatus !== 'available'
+          || spec.invalidatedAt !== undefined
+          || spec.itemId !== rawResponse.assessmentPins.itemPins.itemId
+          || spec.revision !== rawResponse.assessmentPins.itemPins.scoringSpecRevision
+          || spec.digest !== rawResponse.assessmentPins.itemPins.scoringSpecDigest
+          || await privacyDigest({
+            payload: spec.payload,
+            referenceSolution: spec.referenceSolution,
+            derivation: spec.derivation,
+            scoringBinding: spec.scoringBinding,
+          }) !== rawResponse.assessmentPins.itemPins.scoringSpecDigest
+        ) {
+          return null
+        }
+        let parsedSpec: ReturnType<typeof learnPrivateScoringPayloadSchema.parse>
+        let parsedBodyPayload: ReturnType<typeof learnResponsePayloadSchema.parse> | null = null
+        try {
+          parsedSpec = learnPrivateScoringPayloadSchema.parse(spec.payload)
+          if (body !== null) {
+            if (
+              body.payloadDigest !== rawResponse.payloadDigest
+              || await privacyDigest(body.payload) !== rawResponse.payloadDigest
+            ) {
+              return null
+            }
+            parsedBodyPayload = learnResponsePayloadSchema.parse(body.payload)
+          }
+        }
+        catch {
+          return null
+        }
+        if (rawResponse.scoringBinding.kind === 'deterministic') {
+          const verifiedDeterministic = await verifyCommittedLearnScoringReceipt({
+            attempt,
+            execution,
+            job,
+            binding: rawResponse.scoringBinding,
+            response: rawResponse,
+            opportunity,
+            deterministic: {
+              scoringSpec: parsedSpec,
+              payload: parsedBodyPayload,
+              responseDigest: rawResponse.payloadDigest,
+            },
+          })
+          if (!verifiedDeterministic) return null
+          verifiedDeterministicReceipt = true
+        }
+        else {
+          const verifiedMeasurementModel = await verifyCommittedLearnScoringReceipt({
+            attempt,
+            execution,
+            job,
+            binding: rawResponse.scoringBinding,
+            response: rawResponse,
+            opportunity,
+            modelRequest: {
+              scoringSpec: parsedSpec,
+              rubricSnapshot: entryV2Contract ? JSON.stringify(entryV2Contract) : undefined,
+            },
+          })
+          if (!verifiedMeasurementModel) return null
+        }
+      }
+
+      const expectsV2EssentialCheck = !verifiedDeterministicReceipt && (
         entryV2Contract !== null
         || attempt.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION
         || rawResponse.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
@@ -894,95 +1244,14 @@ export async function readPhaseEMasteryLadderAncestorProof(
         }
       }
 
-      let verifiedDeterministicReceipt = false
-      if (isDeterministicBinding && attempt.scoringExecutionId !== undefined) {
-        if (
-          !('assessmentOpportunityId' in rawResponse)
-          || rawResponse.assessmentPins.kind !== 'measurement'
-          || rawResponse.scoringBinding.kind !== 'deterministic'
-          || attempt.assessmentOpportunityId !== rawResponse.assessmentOpportunityId
-          || attempt.requestFingerprint !== rawResponse.payloadDigest
-        ) {
-          return null
-        }
-        const [execution, spec, body] = await Promise.all([
-          ctx.db.get(attempt.scoringExecutionId),
-          ctx.db.get(rawResponse.assessmentPins.itemPins.scoringSpecId),
-          ctx.db.query('learnResponseBodies')
-            .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', rawResponse._id))
-            .unique(),
-        ])
-        const job = execution ? await ctx.db.get(execution.jobId) : null
-        if (
-          !execution
-          || !job
-          || !spec
-          || !body
-          || execution.userId !== userId
-          || job.userId !== userId
-          || spec.userId !== userId
-          || execution.submissionId !== rawResponse._id
-          || execution.assessmentOpportunityId !== rawResponse.assessmentOpportunityId
-          || execution.authoritativeAttemptId !== attempt._id
-          || execution.committedAt === undefined
-          || execution.committedAt !== attempt.scoreCommittedAt
-          || execution.outcome !== 'validated'
-          || execution.evidenceStatus !== 'available'
-          || execution.invalidatedAt !== undefined
-          || execution.responseDigest !== rawResponse.payloadDigest
-          || execution.verdict?.scorePercent !== attempt.serverScorePercent
-          || canonicalPrivacyJson(execution.assessmentPins) !== canonicalPrivacyJson(rawResponse.assessmentPins)
-          || spec.evidenceStatus !== 'available'
-          || spec.invalidatedAt !== undefined
-          || spec.itemId !== rawResponse.assessmentPins.itemPins.itemId
-          || spec.revision !== rawResponse.assessmentPins.itemPins.scoringSpecRevision
-          || spec.digest !== rawResponse.assessmentPins.itemPins.scoringSpecDigest
-          || await privacyDigest({
-            payload: spec.payload,
-            referenceSolution: spec.referenceSolution,
-            derivation: spec.derivation,
-            scoringBinding: spec.scoringBinding,
-          }) !== rawResponse.assessmentPins.itemPins.scoringSpecDigest
-          || body.payloadDigest !== rawResponse.payloadDigest
-          || await privacyDigest(body.payload) !== rawResponse.payloadDigest
-        ) {
-          return null
-        }
-        let parsedSpec: ReturnType<typeof learnPrivateScoringPayloadSchema.parse>
-        let parsedBodyPayload: ReturnType<typeof learnResponsePayloadSchema.parse>
-        try {
-          parsedSpec = learnPrivateScoringPayloadSchema.parse(spec.payload)
-          parsedBodyPayload = learnResponsePayloadSchema.parse(body.payload)
-        }
-        catch {
-          return null
-        }
-        const verifiedDeterministic = await verifyCommittedLearnScoringReceipt({
-          attempt,
-          execution,
-          job,
-          binding: rawResponse.scoringBinding,
-          deterministic: {
-            scoringSpec: parsedSpec,
-            payload: parsedBodyPayload,
-            responseDigest: rawResponse.payloadDigest,
-          },
-        })
-        if (!verifiedDeterministic) return null
-        verifiedDeterministicReceipt = true
-      }
-
       // Historical ladder entries stored a rubric on the attempt and used v1 lesson content.
       // A missing execution alone must never downgrade a sealed v2 application to that path.
       const historicalLadder = attempt.rubricSnapshot !== undefined && !attempt.scoringExecutionId
         && attempt.sessionContentId !== undefined && rawResponse.contextPins.kind === 'session'
         && rawResponse.contextPins.sessionContentId === attempt.sessionContentId
         && (await ctx.db.get(attempt.sessionContentId))?.contentVersion === 'learn-v2.session-content.v1'
-      const evidence = !historicalLadder && !verifiedDeterministicReceipt && isV2ApplicationProof(objective, attempt, rawResponse)
-        ? await readBoundV2ApplicationProof(ctx, args, objective, attempt, rawResponse, 'readiness_pointer', {
-            ladderRecordRevision: effectiveLadderRevision,
-          })
-        : await inspectLadderNonV2Evidence(
+      const evidence = isMeasurementEntry
+        ? await inspectLadderMeasurementEvidence(
             ctx,
             userId,
             args.learningVoidId,
@@ -990,7 +1259,21 @@ export async function readPhaseEMasteryLadderAncestorProof(
             ancestorId,
             attempt,
             rawResponse,
+            isSourceExcerptInvalidated,
           )
+        : !historicalLadder && isV2ApplicationProof(objective, attempt, rawResponse)
+            ? await readBoundV2ApplicationProof(ctx, args, objective, attempt, rawResponse, 'readiness_pointer', {
+                ladderRecordRevision: effectiveLadderRevision,
+              })
+            : await inspectLadderNonV2Evidence(
+                ctx,
+                userId,
+                args.learningVoidId,
+                args.blueprintRevisionId,
+                ancestorId,
+                attempt,
+                rawResponse,
+              )
       if (
         !evidence
         || !evidence.acceptedT0
@@ -1169,7 +1452,70 @@ async function verifiedV2ApplicationPass(
         contract: rubric, scorePercent: execution.verdict.scorePercent, criterionResults: execution.verdict.criterionResults,
       }).passed) return false
 
-    return await verifyCommittedLearnScoringReceipt({ attempt, execution, job, binding })
+    let scoringInput: BaselineMasteryScoringInput | undefined
+    const body = await ctx.db.query('learnResponseBodies')
+      .withIndex('by_userId_and_submissionId', q => q.eq('userId', response.userId).eq('submissionId', response._id))
+      .unique()
+    if (body !== null) {
+      if (
+        body.payloadDigest !== response.payloadDigest
+        || await privacyDigest(body.payload) !== response.payloadDigest
+      ) {
+        return false
+      }
+      const parsedBody = learnResponsePayloadSchema.parse(body.payload)
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', response.userId).eq('sessionContentId', content._id))
+        .take(17)
+      const prompts = blocks.filter(row => (row.kind === 'independent_application' || row.kind === 'transfer_challenge') && row.content)
+      if (blocks.length > 16 || prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== response.assessmentPins.promptDigest) {
+        return false
+      }
+      const claims = await ctx.db.query('sessionContentClaims')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', response.userId).eq('sessionContentId', content._id))
+        .take(storageLimits.maxClaims + 1)
+      if (!claims.length || claims.length > storageLimits.maxClaims) return false
+      const evidence: BaselineMasteryScoringInput['evidence'] = []
+      for (const claim of claims) {
+        const supports = await ctx.db.query('learnClaimSupports')
+          .withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', response.userId).eq('sessionContentClaimId', claim._id))
+          .take(storageLimits.maxSupportsPerClaim + 1)
+        if (!supports.length || supports.length > storageLimits.maxSupportsPerClaim) return false
+        for (const support of supports) {
+          const excerpt = await ctx.db.get(support.sourceExcerptId)
+          if (
+            support.entailment !== 'entailed'
+            || support.conflictStatus !== 'clear'
+            || support.evidenceStatus !== 'evidence_available'
+            || !excerpt?.excerpt
+            || excerpt.userId !== response.userId
+            || excerpt.evidencePurgedAt !== undefined
+          ) {
+            return false
+          }
+          evidence.push({ alias: `S${evidence.length + 1}`, claim: claim.claim, excerpt: excerpt.excerpt })
+        }
+      }
+      scoringInput = {
+        rubric,
+        challenge: prompts[0]!.content!,
+        evidence,
+        learnerResponse: measurementLearnerResponse(parsedBody),
+      }
+    }
+
+    return await verifyCommittedLearnScoringReceipt({
+      attempt,
+      execution,
+      job,
+      binding,
+      response,
+      opportunity,
+      modelRequest: {
+        scoringInput,
+        rubricSnapshot: content.assessmentRubricSnapshot,
+      },
+    })
   }
   catch (error) {
     if (error instanceof SyntaxError || error instanceof z.ZodError
