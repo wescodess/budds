@@ -141,7 +141,8 @@ import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssig
 import { appendLearnMeasurementFact, writeLearnResponseAcceptanceFact } from './lib/learnV2MeasurementFacts'
 import { stampPostSealTeachingAttempt } from './lib/learnV2PostSealStamp'
 import { requireSavedLearnScoringInput, reserveSavedLearnScoring, readSavedLearnScoringState, prepareSavedLearnModelScoring,
-  deterministicLearnScoringReceipt, saveLearnScoringExecution, saveLearnModelScoringResult, receiptFields, getLearnMeasurementScorer } from './lib/learnV2MeasurementScoring'
+  deterministicLearnScoringReceipt, saveLearnScoringExecution, saveLearnModelScoringResult, receiptFields, getLearnMeasurementScorer,
+  verifyUncommittedLearnScoringReceipt } from './lib/learnV2MeasurementScoring'
 import type { LearnScoringExecutionResult } from '../server/utils/learn-v2-mastery-scorer'
 
 const MAX_RESPONSE = 12_000
@@ -2517,6 +2518,9 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
     if (isR5SealedCommit && response.scoringBinding.kind === 'model') {
       assertSealedR5ExecutionProvenance(response.scoringBinding.requestedModel, job, execution, receipt)
     }
+    if (!await verifyUncommittedLearnScoringReceipt({ input, execution })) {
+      throw new Error('Learn verified receipt required')
+    }
     const scorePercent = receipt.verdict.scorePercent
     let essentialEvaluation: ReturnType<typeof evaluateEssentialMasteryPass> | null = null
     if (response.scoringBinding.kind === 'deterministic') {
@@ -4273,6 +4277,9 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       || !job.leaseToken || receipt.leaseIdentityHash !== await privacyDigest(job.leaseToken)) throw new Error('Learn verified receipt required')
     if (isR5SealedCommit && response.scoringBinding.kind === 'model') {
       assertSealedR5ExecutionProvenance(response.scoringBinding.requestedModel, job, execution, receipt)
+    }
+    if (!await verifyUncommittedLearnScoringReceipt({ input, execution })) {
+      throw new Error('Learn verified receipt required')
     }
     const scorePercent = receipt.verdict.scorePercent
     let essentialEvaluation: ReturnType<typeof evaluateEssentialMasteryPass> | null = null

@@ -98,6 +98,22 @@ export function measurementDeliveryProviderAvailable(binding: Doc<'learnAssessme
     && process.env.CLOUDFLARE_AI_GATEWAY_ID?.trim())
 }
 
+function matchesMeasurementCapabilityScope(
+  row: Pick<
+    Doc<'learnMeasurementItems'>,
+    'learningVoidId' | 'blueprintRevisionId' | 'objectiveId' | 'blueprintRecordRevision' | 'assessmentContractVersion' | 'assessmentContractDigest' | 'depth'
+  >,
+  scope: MeasurementScope,
+): boolean {
+  return row.learningVoidId === scope.learningVoidId
+    && row.blueprintRevisionId === scope.blueprintRevisionId
+    && row.objectiveId === scope.objectiveId
+    && row.blueprintRecordRevision === scope.blueprintRecordRevision
+    && row.assessmentContractVersion === scope.assessmentContractVersion
+    && row.assessmentContractDigest === scope.assessmentContractDigest
+    && row.depth === scope.depth
+}
+
 export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: LearnMeasurementItemPins, scope: MeasurementScope,
   scoringBinding: Doc<'learnAssessmentOpportunities'>['scoringBinding'], options: {
     dependencies?: Set<string>, checkContents?: boolean, canvasReference?: AdaptiveAssessmentReference, checkDeliverySettings?: boolean,
@@ -124,10 +140,8 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
   if (item.evidenceStatus !== 'available' || family.evidenceStatus !== 'available' || spec.evidenceStatus !== 'available'
     || validation.evidenceStatus !== 'available' || item.invalidatedAt !== undefined || family.invalidatedAt !== undefined
     || spec.invalidatedAt !== undefined || validation.invalidatedAt !== undefined || !spec.payload || !spec.referenceSolution || !item.prompt) return 'evidence_unavailable'
-  if (item.learningVoidId !== scope.learningVoidId || item.blueprintRevisionId !== scope.blueprintRevisionId || item.objectiveId !== scope.objectiveId
-    || family.learningVoidId !== scope.learningVoidId || family.blueprintRevisionId !== scope.blueprintRevisionId || family.objectiveId !== scope.objectiveId
-    || item.assessmentContractDigest !== scope.assessmentContractDigest || family.assessmentContractDigest !== scope.assessmentContractDigest
-    || item.depth !== scope.depth || family.depth !== scope.depth || item.revision !== pins.itemRevision || item.caseId !== pins.caseId
+  if ([item, family, spec, validation].some(row => !matchesMeasurementCapabilityScope(row, scope))
+    || item.revision !== pins.itemRevision || item.caseId !== pins.caseId
     || item.familyId !== pins.familyId || item.familyRevision !== pins.familyRevision || family.revision !== pins.familyRevision
     || item.formLabel !== pins.formLabel || item.promptDigest !== pins.promptDigest || item.scoringSpecId !== spec._id
     || spec.itemId !== item._id || spec.revision !== pins.scoringSpecRevision || item.scoringSpecRevision !== spec.revision
@@ -157,6 +171,7 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
   const sources = new Set<Id<'learnSourceSnapshots'>>()
   const manifest = []
   for (const claim of claims) {
+    if (!matchesMeasurementCapabilityScope(claim, scope)) return 'pins_mismatch'
     if (claim.evidenceStatus !== 'available' || claim.invalidatedAt !== undefined || claim.scoringSpecId !== spec._id
       || checkContents && (!claim.claim || await privacyDigest(claim.claim) !== claim.claimDigest)) return 'evidence_unavailable'
     const supportsRange = () => ctx.db.query('learnMeasurementSupports')
@@ -175,6 +190,7 @@ export async function measurementItemReason(ctx: ReadCtx, userId: string, pins: 
     for (const support of supports) {
       if (checkContents) await requireLearnAuthorityReadRoom(ctx, 8)
       if (dependencies && !await hasTodayReadRoom(ctx, 8)) throwLearnReadBudgetExceeded()
+      if (!matchesMeasurementCapabilityScope(support, scope)) return 'pins_mismatch'
       const [source, excerpt] = await Promise.all([ctx.db.get(support.sourceSnapshotId), ctx.db.get(support.sourceExcerptId)])
       if (!source || !excerpt || source.userId !== userId || excerpt.userId !== userId || source.learningVoidId !== scope.learningVoidId
         || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'

@@ -557,6 +557,15 @@ async function seedScoredAssessment(
     ...refPatch,
     createdAt: params.grantedAtUtcMs,
   })
+  const promptContent = `Independent application prompt for ${params.label}: compute final velocity and explain momentum conservation.`
+  const promptDigest = await privacyDigest(promptContent)
+  await ctx.db.insert('sessionContentBlocks', {
+    userId: USER_ID,
+    sessionContentId: contentId,
+    order: 0,
+    kind: params.testOnly ? 'transfer_challenge' : 'independent_application',
+    content: promptContent,
+  })
   const claimId = await ctx.db.insert('sessionContentClaims', {
     userId: USER_ID,
     sessionContentId: contentId,
@@ -603,7 +612,7 @@ async function seedScoredAssessment(
   const assessmentPins = {
     kind: 'session_application' as const,
     caseId,
-    promptDigest: DIGEST_64,
+    promptDigest,
     rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
     rubricDigest,
     supportManifestDigest,
@@ -677,7 +686,7 @@ async function seedScoredAssessment(
     assessmentOpportunityId: opportunityId,
     studySessionId: sessionId,
     caseId,
-    projectionDigest: DIGEST_64,
+    projectionDigest: promptDigest,
     purpose: params.testOnly ? 'retained_check' : 'practice',
     status: 'granted',
     serverTime: params.grantedAtUtcMs,
@@ -2100,6 +2109,10 @@ describe('Convex Mastery Ladder transactional engine & gates (#476, #782)', () =
         inputDigest: contentInputDigest,
         generatorVersion: 'learn-v2.gen.v1',
       })
+      const existingBlocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', USER_ID).eq('sessionContentId', p3.contentId))
+        .collect()
+      for (const block of existingBlocks) await ctx.db.delete(block._id)
       await ctx.db.insert('sessionContentBlocks', {
         userId: USER_ID,
         sessionContentId: p3.contentId,

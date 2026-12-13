@@ -50,7 +50,7 @@ import {
   learnAssessmentPurposeSchema, doesLearnAssessmentPurposeMatchPins, evaluateLearnAssessmentEligibility, isLearnAssessmentTestOnly,
 } from '../../shared/learn-v2-delayed-check'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, learnAttemptHistorySchema } from '../../shared/learn-v2-assessment-disclosure'
-import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS, LEARN_MEASUREMENT_STORAGE_VERSION } from '../../shared/learn-v2-measurement-storage-manifest'
 import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
@@ -383,7 +383,10 @@ async function assessmentValidity(ctx: ReadCtx, userId: string, row: Doc<'learnA
     ])
     if (!item || !family || !spec || !validation || [item, family, spec, validation].some(value => value.userId !== userId
       || value.learningVoidId !== row.learningVoidId || value.blueprintRevisionId !== row.blueprintRevisionId
-      || value.objectiveId !== row.objectiveId || value.assessmentContractDigest !== row.assessmentContractDigest)) reject('pins_mismatch')
+      || value.objectiveId !== row.objectiveId || value.blueprintRecordRevision !== row.blueprintRecordRevision
+      || value.assessmentContractVersion !== row.assessmentContractVersion
+      || value.assessmentContractDigest !== row.assessmentContractDigest
+      || value.depth !== row.depth)) reject('pins_mismatch')
     for (const value of [item, family, spec, validation]) requireAvailable(value)
     if (item.status !== 'published' || !item.prompt || family.status === 'quarantined' || family.status === 'retired'
       || validation.decision !== 'pass' || validation.subject.kind !== 'item' || validation.subject.itemId !== item._id
@@ -749,6 +752,41 @@ export async function acceptLearnResponseForOwner(
     if (receipt.commandVersion !== LEARN_V2_RESPONSE_CONTRACT_VERSION || receipt.requestDigest !== requestDigest) return rejected('idempotency_conflict')
     if (receipt.result.kind === 'rejected') return learnResponseReceiptSchema.parse({ kind: 'rejected', version: LEARN_V2_RESPONSE_CONTRACT_VERSION, reasonCode: receipt.result.reasonCode })
     if (receipt.result.kind !== 'accepted' || canonical(receipt.target) !== canonical(targetReference(main))) return rejected('idempotency_conflict')
+    if (!main.submissionId || main.submissionId !== receipt.result.submissionId) return rejected('idempotency_conflict')
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index]!
+      const entry = entries[index]!
+      if (!row.submissionId) return rejected('idempotency_conflict')
+      const submission = await ctx.db.get(row.submissionId)
+      if (!submission || submission.userId !== userId || submission.receiptId !== receipt._id) return rejected('idempotency_conflict')
+      if (!teachingGuard) {
+        if (!isLegacyTeachingAllowed([submission.teachingExecutionRef])) return rejected('unavailable')
+      } else {
+        requireTreatmentTeachingRef(teachingGuard, {
+          rawRefs: [teachingRef, row.teachingExecutionRef, submission.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(row) && !hasStoredPilotScope(submission),
+          surface: targetSurface,
+        })
+      }
+      const targetBound = 'stage' in row
+        ? ('responseSlotId' in submission && submission.responseSlotId === row._id)
+        : ('assessmentOpportunityId' in submission && submission.assessmentOpportunityId === row._id)
+      const scopeBound = row.scopeKind === 'v2'
+        ? (submission.scopeKind === 'v2'
+          && submission.learningVoidId === row.learningVoidId
+          && submission.blueprintRevisionId === row.blueprintRevisionId
+          && submission.objectiveId === row.objectiveId)
+        : (submission.scopeKind === 'standalone'
+          && submission.threadId === row.threadId
+          && submission.activityId === row.activityId)
+      if (!targetBound || !scopeBound || submission.acceptedAt !== receipt.result.acceptedAt
+        || submission.payloadDigest !== await digest(entry.payload)) return rejected('idempotency_conflict')
+      const body = await ctx.db.query('learnResponseBodies')
+        .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', submission._id)).unique()
+      if (body && (body.payloadDigest !== submission.payloadDigest || await digest(body.payload) !== submission.payloadDigest)) {
+        return rejected('idempotency_conflict')
+      }
+    }
     return learnResponseReceiptSchema.parse({ kind: 'accepted', version: LEARN_V2_RESPONSE_CONTRACT_VERSION, target: targetReference(main),
       submissionId: receipt.result.submissionId, acceptedAt: receipt.result.acceptedAt,
       revision: entries[entries.length - 1]!.expectedRevision + 1, phase: 'stage' in main ? 'accepted' : 'submitted_sealed', bodyAvailability: 'available' })
@@ -854,6 +892,124 @@ export async function acceptLearnResponseForOwner(
     submissionId, acceptedAt: now, revision: main.revision + 1, phase: 'stage' in main ? 'accepted' : 'submitted_sealed', bodyAvailability: 'available' })
 }
 
+async function expectedResponseSnapshotBinding(
+  ctx: ReadCtx,
+  userId: string,
+  response: Doc<'learnResponses'>,
+): Promise<
+  | { kind: 'none' }
+  | { kind: 'unavailable' }
+  | { kind: 'bound', expectedManifestDigest: string, expectedSourceIds: Set<Id<'learnSourceSnapshots'>> | null }
+> {
+  if (response.scopeKind !== 'v2') return { kind: 'none' }
+  const expectedSourceIds = new Set<Id<'learnSourceSnapshots'>>()
+  if ('assessmentPins' in response) {
+    const expectedManifestDigest = response.assessmentPins.kind === 'measurement'
+      ? response.assessmentPins.itemPins.supportManifestDigest
+      : response.assessmentPins.supportManifestDigest
+    if (!expectedManifestDigest.trim()) return { kind: 'unavailable' }
+    if (response.assessmentPins.kind === 'measurement') {
+      const itemPins = response.assessmentPins.itemPins
+      const claims = await ctx.db.query('learnMeasurementClaims')
+        .withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', itemPins.itemId))
+        .take(LEARN_MEASUREMENT_STORAGE_LIMITS.maxClaims + 1)
+      if (!claims.length || claims.length > LEARN_MEASUREMENT_STORAGE_LIMITS.maxClaims) return { kind: 'unavailable' }
+      for (const claim of claims) {
+        if (claim.evidenceStatus !== 'available' || claim.invalidatedAt !== undefined || claim.scoringSpecId !== itemPins.scoringSpecId) {
+          return { kind: 'unavailable' }
+        }
+        const supports = await ctx.db.query('learnMeasurementSupports')
+          .withIndex('by_userId_and_claimId', q => q.eq('userId', userId).eq('claimId', claim._id))
+          .take(LEARN_MEASUREMENT_STORAGE_LIMITS.maxSupportsPerClaim + 1)
+        if (!supports.length || supports.length > LEARN_MEASUREMENT_STORAGE_LIMITS.maxSupportsPerClaim) return { kind: 'unavailable' }
+        for (const support of supports) {
+          if (support.evidenceStatus !== 'available' || support.invalidatedAt !== undefined
+            || support.itemId !== itemPins.itemId || support.scoringSpecId !== itemPins.scoringSpecId
+            || support.entailment !== 'entailed') return { kind: 'unavailable' }
+          expectedSourceIds.add(support.sourceSnapshotId)
+          if (expectedSourceIds.size > 64) return { kind: 'unavailable' }
+        }
+      }
+    } else if (response.assessmentPins.kind === 'session_application') {
+      if (response.contextPins.kind !== 'session') return { kind: 'unavailable' }
+      const { sessionContentId } = response.contextPins
+      const claims = await ctx.db.query('sessionContentClaims')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', sessionContentId))
+        .take(33)
+      if (!claims.length || claims.length > 32) return { kind: 'unavailable' }
+      for (const claim of claims) {
+        const supports = await ctx.db.query('learnClaimSupports')
+          .withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id))
+          .take(9)
+        if (!supports.length || supports.length > 8) return { kind: 'unavailable' }
+        for (const support of supports) {
+          const excerpt = await ctx.db.get(support.sourceExcerptId)
+          const sourceId = support.sourceSnapshotId ?? excerpt?.sourceSnapshotId
+          if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined || !sourceId || excerpt.sourceSnapshotId !== sourceId
+            || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available'
+            || !support.verifierVersion || (support.confidence ?? 0) < 0.8) return { kind: 'unavailable' }
+          expectedSourceIds.add(sourceId)
+          if (expectedSourceIds.size > 64) return { kind: 'unavailable' }
+        }
+      }
+    } else {
+      const objLinks = await ctx.db.query('learnObjectiveSources')
+        .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', response.objectiveId))
+        .take(65)
+      if (objLinks.length > 64) return { kind: 'unavailable' }
+      for (const objLink of objLinks) {
+        if (objLink.coverage !== 'gap') expectedSourceIds.add(objLink.sourceSnapshotId)
+      }
+    }
+    if (!expectedSourceIds.size || expectedSourceIds.size > 64) return { kind: 'unavailable' }
+    return { kind: 'bound', expectedManifestDigest, expectedSourceIds }
+  }
+  const slot = await ctx.db.get(response.responseSlotId)
+  if (!slot || slot.userId !== userId) return { kind: 'unavailable' }
+  if (slot.stage === 'practice' && slot.slotKey.startsWith('post-seal:')) {
+    const bindings = await ctx.db.query('learnPostSealPracticeBindings')
+      .withIndex('by_userId_and_responseSlotId', q => q.eq('userId', userId).eq('responseSlotId', slot._id))
+      .take(2)
+    if (bindings.length !== 1 || bindings[0]!.content.status !== 'available'
+      || !bindings[0]!.content.publication.sourceManifestDigest.trim()) return { kind: 'unavailable' }
+    return { kind: 'bound', expectedManifestDigest: bindings[0]!.content.publication.sourceManifestDigest, expectedSourceIds: null }
+  }
+  const supportPins: unknown[] = []
+  if (response.contextPins.kind === 'session') {
+    const { sessionContentId } = response.contextPins
+    const claims = await ctx.db.query('sessionContentClaims')
+      .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', sessionContentId))
+      .take(33)
+    if (!claims.length || claims.length > 32) return { kind: 'unavailable' }
+    for (const claim of claims) {
+      const supports = await ctx.db.query('learnClaimSupports')
+        .withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', userId).eq('sessionContentClaimId', claim._id))
+        .take(9)
+      if (!supports.length || supports.length > 8) return { kind: 'unavailable' }
+      for (const support of supports) {
+        const excerpt = await ctx.db.get(support.sourceExcerptId)
+        const sourceId = support.sourceSnapshotId ?? excerpt?.sourceSnapshotId
+        if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined || !sourceId || excerpt.sourceSnapshotId !== sourceId
+          || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available'
+          || !support.verifierVersion || (support.confidence ?? 0) < 0.8) return { kind: 'unavailable' }
+        expectedSourceIds.add(sourceId)
+        supportPins.push([support._id, sourceId, support.verifierVersion])
+        if (expectedSourceIds.size > 64) return { kind: 'unavailable' }
+      }
+    }
+  } else {
+    const objLinks = await ctx.db.query('learnObjectiveSources')
+      .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', response.objectiveId))
+      .take(65)
+    if (objLinks.length > 64) return { kind: 'unavailable' }
+    for (const objLink of objLinks) {
+      if (objLink.coverage !== 'gap') expectedSourceIds.add(objLink.sourceSnapshotId)
+    }
+  }
+  if (!expectedSourceIds.size || expectedSourceIds.size > 64) return { kind: 'unavailable' }
+  return { kind: 'bound', expectedManifestDigest: await digest(supportPins), expectedSourceIds }
+}
+
 async function retainedBody(ctx: ReadCtx, userId: string, response: Doc<'learnResponses'>) {
   return await privacyRead(ctx, userId, ['response-state-body', response._id], { bodyAvailability: 'unavailable' as const, reasonCode: 'evidence_unavailable' as const }, async ctx => {
     if (response.bodyAvailability === 'purged') return { bodyAvailability: 'purged' as const, reasonCode: 'evidence_unavailable' as const, purgedAt: response.bodyPurgedAt ?? response.invalidatedAt ?? response.acceptedAt }
@@ -865,20 +1021,26 @@ async function retainedBody(ctx: ReadCtx, userId: string, response: Doc<'learnRe
       const thread = await ctx.db.get(response.contextPins.canvas.threadId)
       if (thread && !await threadSourceAvailable(ctx, userId, thread)) return unavailable
     }
+    const expectedBinding = await expectedResponseSnapshotBinding(ctx, userId, response)
+    if (expectedBinding.kind === 'unavailable') return unavailable
     const links = await ctx.db.query('learnResponseEvidenceLinks')
       .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id)).take(65)
     if (links.length > 64 || (response.scopeKind === 'v2' && !links.length)) return unavailable
+    const seenSnapshotIds = new Set<Id<'learnSourceSnapshots'>>()
     for (const link of links) {
       if (link.invalidatedAt !== undefined || link.evidenceStatus !== 'available') return unavailable
       const dependency = link.dependency
       if (dependency.kind === 'snapshot') {
+        if (expectedBinding.kind !== 'bound' || seenSnapshotIds.has(dependency.sourceSnapshotId)) return unavailable
+        if (expectedBinding.expectedSourceIds !== null && !expectedBinding.expectedSourceIds.has(dependency.sourceSnapshotId)) return unavailable
         try {
-          const current = await snapshotDependency(ctx, userId, response.scopeKind === 'v2' ? response.learningVoidId : link.learningVoidId!, dependency.sourceSnapshotId, dependency.supportManifestDigest)
+          const current = await snapshotDependency(ctx, userId, response.scopeKind === 'v2' ? response.learningVoidId : link.learningVoidId!, dependency.sourceSnapshotId, expectedBinding.expectedManifestDigest)
           if (canonical(current) !== canonical(dependency)) return unavailable
         } catch (error) {
           if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof ResponseRejection)) throw error
           return unavailable
         }
+        seenSnapshotIds.add(dependency.sourceSnapshotId)
       } else if (dependency.kind === 'document') {
         const document = await ctx.db.get(dependency.documentId)
         const folder = document && await getLiveFolder(ctx, userId, document.folderId)
@@ -888,6 +1050,14 @@ async function retainedBody(ctx: ReadCtx, userId: string, response: Doc<'learnRe
         const folder = await getLiveFolder(ctx, userId, dependency.folderId)
         if (!folder) return unavailable
       }
+    }
+    if (expectedBinding.kind === 'bound') {
+      if (expectedBinding.expectedSourceIds !== null) {
+        if (seenSnapshotIds.size !== expectedBinding.expectedSourceIds.size) return unavailable
+        for (const id of expectedBinding.expectedSourceIds) {
+          if (!seenSnapshotIds.has(id)) return unavailable
+        }
+      } else if (seenSnapshotIds.size === 0) return unavailable
     }
     const body = await ctx.db.query('learnResponseBodies')
       .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', response._id)).unique()

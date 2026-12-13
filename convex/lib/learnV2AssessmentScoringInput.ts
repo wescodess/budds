@@ -76,6 +76,18 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       : { version: contract.version, criteria: contract.criteria }
     const measured = await readMeasurementScoringInput(ctx, userId, pins.itemId,
       measuredRubric, learnerResponse, mode)
+    if (
+      [measured.item, measured.spec].some(row =>
+        row.learningVoidId !== opportunity.learningVoidId
+        || row.blueprintRevisionId !== opportunity.blueprintRevisionId
+        || row.objectiveId !== opportunity.objectiveId
+        || row.blueprintRecordRevision !== opportunity.blueprintRecordRevision
+        || row.assessmentContractVersion !== opportunity.assessmentContractVersion
+        || row.assessmentContractDigest !== opportunity.assessmentContractDigest
+        || row.depth !== opportunity.depth)
+    ) {
+      throw new LearnScoringInputError('Learn scoring evidence unavailable')
+    }
     scoringSpec = measured.payload
     scoringInput = measured.input
     if (mode === 'recovery' && scoringSpec.kind === 'bounded_rubric') {

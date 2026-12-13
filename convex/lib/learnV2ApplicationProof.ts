@@ -10,6 +10,7 @@ import {
   type LearnV2AssessmentContractV2,
 } from '../../shared/learn-v2-blueprint'
 import { LEARN_V2_MASTERY_THRESHOLD } from '../../shared/learn-v2-mastery'
+import { LEARN_V2_MASTERY_LADDER_LIMITS } from '../../shared/learn-v2-mastery-ladder'
 import { LEARN_MEASUREMENT_STORAGE_LIMITS as storageLimits } from '../../shared/learn-v2-measurement-storage-manifest'
 import { learnMeasurementItemPinsSchema, learnPrivateScoringPayloadSchema } from '../../shared/learn-v2-measurement'
 import { LEARN_V2_PREREQUISITE_LIMITS, type LearnPrerequisiteReadinessInput } from '../../shared/learn-v2-prerequisites'
@@ -233,6 +234,7 @@ async function inspectLadderNonV2Evidence(
   objectiveId: Id<'learnObjectives'>,
   attempt: Doc<'masteryAttempts'>,
   response: ScopedResponse,
+  expectedTeachingExecutionRef?: LearnTeachingExecutionRef,
 ): Promise<{
   acceptedT0: boolean
   contentEvidenceReady: boolean
@@ -294,6 +296,7 @@ async function inspectLadderNonV2Evidence(
         !pinnedContent
         || pinnedContent.userId !== userId
         || pinnedContent.status !== 'published'
+        || !sameStoredTeachingRef(pinnedContent.teachingExecutionRef, expectedTeachingExecutionRef)
         || (pinnedContent.blueprintRevisionId !== undefined && pinnedContent.blueprintRevisionId !== blueprintRevisionId)
         || (pinnedContent.objectiveId !== undefined && pinnedContent.objectiveId !== objectiveId)
         || (attempt.contentRevision !== undefined && pinnedContent.revision !== attempt.contentRevision)
@@ -423,6 +426,27 @@ async function inspectLadderNonV2Evidence(
   ) {
     return unavailable
   }
+  const responsePromptDigest = 'assessmentPins' in response && response.assessmentPins.kind !== 'measurement'
+    ? response.assessmentPins.promptDigest
+    : undefined
+  const attemptPromptDigest = attempt.assessmentPins && attempt.assessmentPins.kind !== 'measurement'
+    ? attempt.assessmentPins.promptDigest
+    : undefined
+  if (
+    responsePromptDigest !== undefined
+    && attemptPromptDigest !== undefined
+    && responsePromptDigest !== attemptPromptDigest
+  ) {
+    return unavailable
+  }
+  const expectedPromptDigest = responsePromptDigest ?? attemptPromptDigest
+  if (expectedPromptDigest !== undefined && !expectedPromptDigest.trim()) {
+    return unavailable
+  }
+  if ('assessmentPins' in response && response.assessmentPins.kind === 'session_application' && sessionContentId === undefined) {
+    return unavailable
+  }
+
   let contentSourceIds: Set<Id<'learnSourceSnapshots'>> | null = null
   if (sessionContentId !== undefined) {
     const content = await ctx.db.get(sessionContentId)
@@ -432,11 +456,14 @@ async function inspectLadderNonV2Evidence(
       !content
       || content.userId !== userId
       || content.status !== 'published'
+      || !sameStoredTeachingRef(content.teachingExecutionRef, expectedTeachingExecutionRef)
       || (content.blueprintRevisionId !== undefined && content.blueprintRevisionId !== blueprintRevisionId)
       || (content.objectiveId !== undefined && content.objectiveId !== objectiveId)
       || (expectedContentRevision !== undefined && content.revision !== expectedContentRevision)
       || (response.contextPins.kind === 'session' && content.studySessionId !== response.contextPins.studySessionId)
       || (response.contextPins.kind === 'session' && content.studyPlanRevisionId !== undefined && content.studyPlanRevisionId !== response.contextPins.studyPlanRevisionId)
+      || (response.contextPins.kind === 'session' && content.inputDigest !== undefined && content.inputDigest !== response.contextPins.contentInputDigest)
+      || (response.contextPins.kind === 'session' && content.generatorVersion !== undefined && content.generatorVersion !== response.contextPins.generatorVersion)
     ) {
       return unavailable
     }
@@ -444,8 +471,25 @@ async function inspectLadderNonV2Evidence(
       || attempt.assessmentPins?.kind === 'measurement'
     if (isMeasurementPinned) return unavailable
     const contentManifestDigest = expectedSupportManifestDigest ?? [...linkManifestDigests][0]
-    const evidence = await readLearnV2ContentEvidence(ctx, userId, content, learningVoidId, contentManifestDigest, true)
+    const evidence = await readLearnV2ContentEvidence(
+      ctx,
+      userId,
+      content,
+      learningVoidId,
+      contentManifestDigest,
+      true,
+      expectedPromptDigest,
+    )
     if (!evidence) return unavailable
+    if (expectedPromptDigest !== undefined) {
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id))
+        .take(17)
+      const prompts = blocks.filter(row => (row.kind === 'independent_application' || row.kind === 'transfer_challenge') && row.content)
+      if (blocks.length > 16 || prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== expectedPromptDigest) {
+        return unavailable
+      }
+    }
     claimCount = Math.max(claimCount, evidence.claimCount)
     maxSupportsPerClaim = Math.max(maxSupportsPerClaim, evidence.maxSupportsPerClaim)
     contentSourceIds = new Set<Id<'learnSourceSnapshots'>>()
@@ -515,6 +559,7 @@ async function inspectLadderMeasurementEvidence(
   attempt: Doc<'masteryAttempts'>,
   response: ScopedResponse,
   isSourceExcerptInvalidated: (sourceExcerptId: Id<'learnSourceExcerpts'>) => Promise<boolean>,
+  expectedTeachingExecutionRef?: LearnTeachingExecutionRef,
 ): Promise<{
   acceptedT0: boolean
   contentEvidenceReady: boolean
@@ -555,10 +600,14 @@ async function inspectLadderMeasurementEvidence(
     !item
     || !family
     || !spec
-    || item.assessmentContractVersion !== response.assessmentContractVersion
-    || family.assessmentContractVersion !== response.assessmentContractVersion
-    || spec.assessmentContractVersion !== response.assessmentContractVersion
-    || spec.assessmentContractDigest !== response.assessmentContractDigest
+    || [item, family, spec].some(row =>
+      row.learningVoidId !== learningVoidId
+      || row.blueprintRevisionId !== blueprintRevisionId
+      || row.objectiveId !== objectiveId
+      || row.blueprintRecordRevision !== response.blueprintRecordRevision
+      || row.assessmentContractVersion !== response.assessmentContractVersion
+      || row.assessmentContractDigest !== response.assessmentContractDigest
+      || row.depth !== response.depth)
   ) {
     return unavailable
   }
@@ -686,11 +735,14 @@ async function inspectLadderMeasurementEvidence(
       !content
       || content.userId !== userId
       || content.status !== 'published'
+      || !sameStoredTeachingRef(content.teachingExecutionRef, expectedTeachingExecutionRef)
       || (content.blueprintRevisionId !== undefined && content.blueprintRevisionId !== blueprintRevisionId)
       || (content.objectiveId !== undefined && content.objectiveId !== objectiveId)
       || (expectedContentRevision !== undefined && content.revision !== expectedContentRevision)
       || (response.contextPins.kind === 'session' && content.studySessionId !== response.contextPins.studySessionId)
       || (response.contextPins.kind === 'session' && content.studyPlanRevisionId !== undefined && content.studyPlanRevisionId !== response.contextPins.studyPlanRevisionId)
+      || (response.contextPins.kind === 'session' && content.inputDigest !== undefined && content.inputDigest !== response.contextPins.contentInputDigest)
+      || (response.contextPins.kind === 'session' && content.generatorVersion !== undefined && content.generatorVersion !== response.contextPins.generatorVersion)
     ) {
       return unavailable
     }
@@ -915,23 +967,88 @@ export async function readPhaseEMasteryLadderAncestorProof(
   }
 
   const effectiveLadderRevision = Math.max(1, ladderRecord.recordRevision)
+  const [learningVoid, blueprint] = await Promise.all([
+    ctx.db.get(args.learningVoidId),
+    ctx.db.get(args.blueprintRevisionId),
+  ])
+  if (
+    !learningVoid
+    || !blueprint
+    || !objective
+    || learningVoid.userId !== userId
+    || blueprint.userId !== userId
+    || objective.userId !== userId
+    || learningVoid.status === 'archived'
+    || learningVoid.activeBlueprintRevisionId !== blueprint._id
+    || blueprint.learningVoidId !== learningVoid._id
+    || objective.blueprintRevisionId !== blueprint._id
+    || !sameStoredTeachingRef(learningVoid.teachingExecutionRef, args.expectedTeachingExecutionRef)
+    || !sameStoredTeachingRef(blueprint.teachingExecutionRef, args.expectedTeachingExecutionRef)
+  ) {
+    const lastEntryAttemptId = ladderRecord.independentBasis[ladderRecord.independentBasis.length - 1]!.attemptId
+    return {
+      kind: 'record',
+      record: {
+        objectiveId: ancestorId,
+        blueprintRevisionId: args.blueprintRevisionId,
+        recordRevision: effectiveLadderRevision,
+        state: ladderRecord.rung,
+        readinessAttemptId: lastEntryAttemptId,
+        lastAttemptId: lastEntryAttemptId,
+        reviewDue: false,
+        proof: null,
+      },
+      state: ladderRecord.rung,
+      proofAvailability: 'unavailable',
+      proofRevision: null,
+      lastPerformanceAt: fallbackPerformanceAt,
+    }
+  }
 
   const verifyBasis = async (
     basis: Doc<'learnMasteryLadderRecords'>['independentBasis'],
     requiredStage: 'independent' | 'retained',
+    independentAttainedAt?: number,
   ) => {
     if (basis.length < 3 || basis.length > 6) return null
     const seenCases = new Set<string>()
+    const seenSubmissions = new Set<string>()
+    const seenAttempts = new Set<string>()
     const combinedSources = new Set<Id<'learnSourceSnapshots'>>()
     let maxClaims = 0
     let maxSupports = 0
+    let prevEntry: Doc<'learnMasteryLadderRecords'>['independentBasis'][number] | null = null
     let lastAttempt: Doc<'masteryAttempts'> | null = null
     let lastResponse: ScopedResponse | null = null
     let lastPassingScorePercent: number = LEARN_V2_MASTERY_THRESHOLD
 
     for (const entry of basis) {
-      if (seenCases.has(String(entry.caseId))) return null
+      if (
+        !Number.isFinite(entry.acceptedAtUtcMs)
+        || !Number.isFinite(entry.scoreCommittedAtUtcMs)
+        || !Number.isSafeInteger(entry.sequence)
+        || entry.scoreCommittedAtUtcMs < entry.acceptedAtUtcMs
+      ) {
+        return null
+      }
+      if (
+        prevEntry !== null
+        && (entry.acceptedAtUtcMs < prevEntry.acceptedAtUtcMs
+          || (entry.acceptedAtUtcMs === prevEntry.acceptedAtUtcMs && entry.sequence <= prevEntry.sequence))
+      ) {
+        return null
+      }
+      if (
+        seenCases.has(String(entry.caseId))
+        || seenSubmissions.has(String(entry.submissionId))
+        || seenAttempts.has(String(entry.attemptId))
+      ) {
+        return null
+      }
       seenCases.add(String(entry.caseId))
+      seenSubmissions.add(String(entry.submissionId))
+      seenAttempts.add(String(entry.attemptId))
+      prevEntry = entry
 
       const [submissionInvalidated, caseInvalidated, caseRow, attempt, rawResponse] = await Promise.all([
         isSubmissionInvalidated(entry.submissionId),
@@ -970,16 +1087,65 @@ export async function readPhaseEMasteryLadderAncestorProof(
         || rawResponse.learningVoidId !== args.learningVoidId
         || rawResponse.blueprintRevisionId !== args.blueprintRevisionId
         || rawResponse.objectiveId !== ancestorId
+        || rawResponse.blueprintRecordRevision !== blueprint.recordRevision
+        || (objective.depth !== undefined && rawResponse.depth !== objective.depth)
+        || !sameStoredTeachingRef(rawResponse.teachingExecutionRef, args.expectedTeachingExecutionRef)
         || rawResponse.evidenceStatus !== 'available'
         || rawResponse.invalidatedAt !== undefined
+        || rawResponse.bodyAvailability === 'purged'
         || rawResponse.currentEligibility !== 'eligible'
         || rawResponse.assistanceSnapshot.state !== 'unassisted'
         || rawResponse.validitySnapshot.status !== 'valid'
         || rawResponse.validitySnapshot.masteryEligible !== true
+        || rawResponse.acceptedAt !== entry.acceptedAtUtcMs
+        || (attempt.acceptedAt !== undefined && attempt.acceptedAt !== rawResponse.acceptedAt)
+        || (attempt.scoreCommittedAt !== undefined
+          ? attempt.scoreCommittedAt !== entry.scoreCommittedAtUtcMs
+          : entry.scoreCommittedAtUtcMs !== rawResponse.acceptedAt)
+        || attempt.requestFingerprint !== rawResponse.payloadDigest
+        || (attempt.assistanceSnapshot !== undefined
+          && canonicalPrivacyJson(attempt.assistanceSnapshot) !== canonicalPrivacyJson(rawResponse.assistanceSnapshot))
+        || (attempt.validitySnapshot !== undefined
+          && canonicalPrivacyJson(attempt.validitySnapshot) !== canonicalPrivacyJson(rawResponse.validitySnapshot))
         || attempt.usedHint === true
         || attempt.usedReveal === true
       ) {
         return null
+      }
+      if (attempt.assessmentOpportunityId !== undefined && !('assessmentOpportunityId' in rawResponse)) {
+        return null
+      }
+      const responseOpportunity = 'assessmentOpportunityId' in rawResponse
+        ? await ctx.db.get(rawResponse.assessmentOpportunityId)
+        : null
+      if ('assessmentOpportunityId' in rawResponse) {
+        if (
+          !responseOpportunity
+          || responseOpportunity.userId !== userId
+          || (attempt.assessmentOpportunityId !== undefined
+            && attempt.assessmentOpportunityId !== responseOpportunity._id)
+          || responseOpportunity.evidenceStatus !== 'available'
+          || responseOpportunity.invalidatedAt !== undefined
+          || responseOpportunity.phase !== 'scored_pass'
+          || (responseOpportunity.purpose.kind !== 'independent_application'
+            && responseOpportunity.purpose.kind !== 'retained_transfer')
+          || (requiredStage === 'retained' && responseOpportunity.purpose.kind !== 'retained_transfer')
+          || responseOpportunity.submissionId !== rawResponse._id
+          || responseOpportunity.authoritativeAttemptId !== attempt._id
+          || responseOpportunity.learningVoidId !== args.learningVoidId
+          || responseOpportunity.blueprintRevisionId !== args.blueprintRevisionId
+          || responseOpportunity.objectiveId !== ancestorId
+          || responseOpportunity.blueprintRecordRevision !== rawResponse.blueprintRecordRevision
+          || responseOpportunity.depth !== rawResponse.depth
+          || responseOpportunity.assessmentContractVersion !== rawResponse.assessmentContractVersion
+          || responseOpportunity.assessmentContractDigest !== rawResponse.assessmentContractDigest
+          || canonicalPrivacyJson(responseOpportunity.assessmentPins) !== canonicalPrivacyJson(rawResponse.assessmentPins)
+          || canonicalPrivacyJson(responseOpportunity.scoringBinding) !== canonicalPrivacyJson(rawResponse.scoringBinding)
+          || canonicalPrivacyJson(responseOpportunity.contextPins) !== canonicalPrivacyJson(rawResponse.contextPins)
+          || !sameStoredTeachingRef(responseOpportunity.teachingExecutionRef, args.expectedTeachingExecutionRef)
+        ) {
+          return null
+        }
       }
       if ('assessmentPins' in rawResponse) {
         if (rawResponse.assessmentPins.kind === 'session_application') {
@@ -1127,8 +1293,8 @@ export async function readPhaseEMasteryLadderAncestorProof(
         if (hasDeterministicBinding && rawResponse.scoringBinding.kind !== 'deterministic') {
           return null
         }
-        const [opportunity, execution, spec, body] = await Promise.all([
-          ctx.db.get(rawResponse.assessmentOpportunityId),
+        const opportunity = responseOpportunity
+        const [execution, spec, body] = await Promise.all([
           ctx.db.get(attempt.scoringExecutionId),
           ctx.db.get(rawResponse.assessmentPins.itemPins.scoringSpecId),
           ctx.db.query('learnResponseBodies')
@@ -1147,6 +1313,13 @@ export async function readPhaseEMasteryLadderAncestorProof(
           || !sameStoredTeachingRef(execution.teachingExecutionRef, args.expectedTeachingExecutionRef)
           || !sameStoredTeachingRef(job.teachingExecutionRef, args.expectedTeachingExecutionRef)
           || spec.userId !== userId
+          || spec.learningVoidId !== args.learningVoidId
+          || spec.blueprintRevisionId !== args.blueprintRevisionId
+          || spec.objectiveId !== ancestorId
+          || spec.blueprintRecordRevision !== rawResponse.blueprintRecordRevision
+          || spec.assessmentContractVersion !== rawResponse.assessmentContractVersion
+          || spec.assessmentContractDigest !== rawResponse.assessmentContractDigest
+          || spec.depth !== rawResponse.depth
           || spec.evidenceStatus !== 'available'
           || spec.invalidatedAt !== undefined
           || spec.itemId !== rawResponse.assessmentPins.itemPins.itemId
@@ -1250,6 +1423,14 @@ export async function readPhaseEMasteryLadderAncestorProof(
         && attempt.sessionContentId !== undefined && rawResponse.contextPins.kind === 'session'
         && rawResponse.contextPins.sessionContentId === attempt.sessionContentId
         && (await ctx.db.get(attempt.sessionContentId))?.contentVersion === 'learn-v2.session-content.v1'
+      if (!isMeasurementEntry && (historicalLadder || !isV2ApplicationProof(objective, attempt, rawResponse))) {
+        const body = await ctx.db.query('learnResponseBodies')
+          .withIndex('by_userId_and_submissionId', q => q.eq('userId', userId).eq('submissionId', rawResponse._id))
+          .unique()
+        if (body !== null && (body.payloadDigest !== rawResponse.payloadDigest || await privacyDigest(body.payload) !== rawResponse.payloadDigest)) {
+          return null
+        }
+      }
       const evidence = isMeasurementEntry
         ? await inspectLadderMeasurementEvidence(
             ctx,
@@ -1260,6 +1441,7 @@ export async function readPhaseEMasteryLadderAncestorProof(
             attempt,
             rawResponse,
             isSourceExcerptInvalidated,
+            args.expectedTeachingExecutionRef,
           )
         : !historicalLadder && isV2ApplicationProof(objective, attempt, rawResponse)
             ? await readBoundV2ApplicationProof(ctx, args, objective, attempt, rawResponse, 'readiness_pointer', {
@@ -1273,6 +1455,7 @@ export async function readPhaseEMasteryLadderAncestorProof(
                 ancestorId,
                 attempt,
                 rawResponse,
+                args.expectedTeachingExecutionRef,
               )
       if (
         !evidence
@@ -1298,6 +1481,30 @@ export async function readPhaseEMasteryLadderAncestorProof(
     }
 
     if (!lastAttempt || !lastResponse) return null
+    if (requiredStage === 'independent') {
+      if (basis[2]!.acceptedAtUtcMs - basis[1]!.acceptedAtUtcMs < LEARN_V2_MASTERY_LADDER_LIMITS.independentDelayMs) {
+        return null
+      }
+      if (
+        ladderRecord.independentAttainedAtUtcMs !== undefined
+        && ladderRecord.independentAttainedAtUtcMs !== basis[basis.length - 1]!.acceptedAtUtcMs
+      ) {
+        return null
+      }
+    }
+    else {
+      if (
+        independentAttainedAt === undefined
+        || basis[0]!.acceptedAtUtcMs - independentAttainedAt < LEARN_V2_MASTERY_LADDER_LIMITS.retainedStepMinGapMs
+        || basis[1]!.acceptedAtUtcMs - basis[0]!.acceptedAtUtcMs < LEARN_V2_MASTERY_LADDER_LIMITS.retainedStepMinGapMs
+        || basis[2]!.acceptedAtUtcMs - basis[1]!.acceptedAtUtcMs < LEARN_V2_MASTERY_LADDER_LIMITS.retainedStepMinGapMs
+        || basis[2]!.acceptedAtUtcMs - basis[0]!.acceptedAtUtcMs < LEARN_V2_MASTERY_LADDER_LIMITS.retainedTotalSpanMinMs
+        || (ladderRecord.retainedAttainedAtUtcMs !== undefined
+          && ladderRecord.retainedAttainedAtUtcMs !== basis[basis.length - 1]!.acceptedAtUtcMs)
+      ) {
+        return null
+      }
+    }
     return {
       attempt: lastAttempt,
       response: lastResponse,
@@ -1331,7 +1538,11 @@ export async function readPhaseEMasteryLadderAncestorProof(
   }
 
   const verifiedRetained = ladderRecord.rung === 'retained'
-    ? await verifyBasis(ladderRecord.retainedBasis, 'retained')
+    ? await verifyBasis(
+        ladderRecord.retainedBasis,
+        'retained',
+        ladderRecord.independentBasis[ladderRecord.independentBasis.length - 1]!.acceptedAtUtcMs,
+      )
     : null
   const effectiveState: 'independent' | 'retained' = verifiedRetained ? 'retained' : 'independent'
   const chosen = verifiedRetained ?? verifiedIndependent

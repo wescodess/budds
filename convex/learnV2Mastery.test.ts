@@ -4034,7 +4034,11 @@ describe('LA2-12 server-scored mastery attempts', () => {
       const manifest = []
       for (const claim of claims) {
         const claimDigest = await privacyDigest(claim.claim ?? '')
-        await ctx.db.patch(claim._id, { claimDigest })
+        await ctx.db.patch(claim._id, {
+          assessmentContractVersion: contract.version,
+          assessmentContractDigest: contractDigest,
+          claimDigest,
+        })
         const supports = await ctx.db.query('learnMeasurementSupports')
           .withIndex('by_userId_and_claimId', q => q.eq('userId', OWNER.tokenIdentifier).eq('claimId', claim._id))
           .collect()
@@ -4043,7 +4047,12 @@ describe('LA2-12 server-scored mastery attempts', () => {
           const excerpt = (await ctx.db.get(support.sourceExcerptId))!
           const excerptDigest = await privacyDigest(excerpt.excerpt)
           const locatorDigest = await privacyDigest(excerpt.locator)
-          await ctx.db.patch(support._id, { excerptDigest, locatorDigest })
+          await ctx.db.patch(support._id, {
+            assessmentContractVersion: contract.version,
+            assessmentContractDigest: contractDigest,
+            excerptDigest,
+            locatorDigest,
+          })
           pinnedSupports.push(measurementSupportPins((await ctx.db.get(support._id))!))
         }
         manifest.push({ order: claim.order, part: claim.part, claim: claim.claim, claimDigest, revision: claim.revision, supports: pinnedSupports })
@@ -4059,6 +4068,10 @@ describe('LA2-12 server-scored mastery attempts', () => {
         blueprintRecordRevision: 1,
       })
       await ctx.db.patch(seeded.scope.objectiveId, { depth: 'working', assessmentContract: contract })
+      await ctx.db.patch(seeded.rows.learnMeasurementValidations, {
+        assessmentContractVersion: contract.version,
+        assessmentContractDigest: contractDigest,
+      })
       await ctx.db.patch(seeded.rows.learnMeasurementFamilies, {
         assessmentContractVersion: contract.version,
         assessmentContractDigest: contractDigest,
