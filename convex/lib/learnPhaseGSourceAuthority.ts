@@ -576,6 +576,7 @@ async function evaluateSourceGrants(
     primary: Authority
     revision: number
     contentKey: string | undefined
+    rightsMetadataHash?: string
     expectedReprKey?: string
     grants?: ReadonlyArray<StoredRightsGrant & { id?: string }>
     allowMissingRoot: boolean
@@ -584,13 +585,15 @@ async function evaluateSourceGrants(
     requireContentKey: boolean
   },
 ): Promise<SourceGrant[] | null> {
-  const { url, primary, revision, contentKey } = args
+  const { url, primary, revision, contentKey, rightsMetadataHash } = args
   const derivedReprKey = await sourceRepresentationRightsKey(url)
   const expectedReprKey = args.expectedReprKey ?? derivedReprKey
   const hasQuery = hasRepresentationQuery(url)
     || Boolean(args.expectedReprKey && derivedReprKey && args.expectedReprKey !== derivedReprKey)
   const badContent = (storedHash: string | undefined) =>
     Boolean(storedHash && (args.requireContentKey ? (!contentKey || storedHash !== contentKey) : (contentKey !== undefined && storedHash !== contentKey)))
+  const badMetadata = (storedHash: string | undefined) =>
+    Boolean(rightsMetadataHash && storedHash && storedHash !== rightsMetadataHash)
   const readExpectedRepr = async (): Promise<Authority | null> => {
     if (!expectedReprKey) return null
     if (expectedReprKey === derivedReprKey) {
@@ -641,7 +644,7 @@ async function evaluateSourceGrants(
     }
     if (!checkedRepr && expectedReprKey) {
       const reprEntry = await readExpectedRepr()
-      if (reprEntry && (reprEntry.denied || (reprEntry.root && reprEntry.revision !== revision) || badContent(reprEntry.contentKey))) {
+      if (reprEntry && (reprEntry.denied || (reprEntry.root && reprEntry.revision !== revision) || badContent(reprEntry.contentKey) || badMetadata(reprEntry.rightsMetadataHash))) {
         return null
       }
     }
@@ -655,7 +658,11 @@ async function evaluateSourceGrants(
 
   const reprEntry = await readExpectedRepr()
   if (reprEntry?.root) {
-    if (!permitsPath(primary, revision) || reprEntry.denied || reprEntry.revision !== revision || badContent(reprEntry.contentKey)) {
+    if (!permitsPath(primary, revision)
+      || reprEntry.denied
+      || reprEntry.revision !== revision
+      || badContent(reprEntry.contentKey)
+      || badMetadata(reprEntry.rightsMetadataHash)) {
       return null
     }
     return primary.root
@@ -666,10 +673,11 @@ async function evaluateSourceGrants(
       : []
   }
   if (!permits(primary, revision, hasQuery ? undefined : contentKey)
+    || (!hasQuery && badMetadata(primary.rightsMetadataHash))
     || (args.requireContentKey && !hasQuery && primary.contentKey && !contentKey)) {
     return null
   }
-  if (reprEntry && (reprEntry.denied || badContent(reprEntry.contentKey))) return null
+  if (reprEntry && (reprEntry.denied || badContent(reprEntry.contentKey) || badMetadata(reprEntry.rightsMetadataHash))) return null
   return primary.root
     ? [{ id: primary.root._id, key: primary.key, revision: primary.revision, ...(hasQuery ? { pathOnly: true as const } : {}) }]
     : []
@@ -689,13 +697,22 @@ export async function readLiveFolderlessSourceGrants(
   if (!primary || primary.denied || (source.rightsKey !== undefined && source.rightsKey !== primary.key)) {
     return null
   }
+  const revision = source.rightsRevision ?? 0
   const expectedReprKey = source.representationKey
     ?? source.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
+  const rightsMetadataHash = revision === 0 && !source.rightsGrants?.length
+    ? await sourceRightsMetadataKey({
+        rightsProvenance: source.rightsProvenance,
+        license: source.license,
+        licenseUrl: source.licenseUrl,
+      })
+    : undefined
   return await evaluateSourceGrants(ctx, {
     url,
     primary,
-    revision: source.rightsRevision ?? 0,
+    revision,
     contentKey: await sourceContentKey(source.verifiedContentHash),
+    ...(rightsMetadataHash ? { rightsMetadataHash } : {}),
     ...(expectedReprKey ? { expectedReprKey } : {}),
     grants: source.rightsGrants,
     allowMissingRoot: true,

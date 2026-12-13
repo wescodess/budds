@@ -4096,3 +4096,122 @@ test('#848 R2 A3: query-stripped URL never hides verified bare /view after promo
     vi.useRealTimers()
   }
 })
+
+test('#848 R3 A3: legacy base-format promoted T0 /view?article=8675309 without representationKey retains both legacy T0 and verified bare /view with zero raw query leak', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 10, 16, 0, 0)
+    await seedApprovedActionProfiles(t, now)
+    await t.run(ctx => ctx.db.insert('users', {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      name: OWNER.name,
+      learnV2Entitlement: { enabled: true, updatedAt: now },
+    }))
+    const owner = t.withIdentity(OWNER)
+    const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Homological mirror symmetry',
+      familiarity: 'Heard the terms',
+      focus: 'Fukaya categories',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const bareUrl = 'https://example.org/view'
+    const legacyQueryUrl = `${bareUrl}?article=8675309`
+    const legacyHash = '4'.repeat(64)
+    const bareHash = '5'.repeat(64)
+
+    // Seed a base-format promoted T0 row with query-bearing canonicalUrl and NO representationKey/rightsGrants.
+    await t.run(ctx => ctx.db.insert('phaseGFolderlessSources', {
+      storageVersion: 'learn-v2.phase-g-storage.v1',
+      userId: OWNER.tokenIdentifier,
+      folderlessVoidId: created.voidId,
+      sourceKey: 'cand:legacyt0opaque0001',
+      publicSourceId: 'cand:legacyt0opaque0001',
+      canonicalUrl: legacyQueryUrl,
+      intentRevision: 1,
+      tier: 'T0',
+      originalTier: 'T1',
+      title: 'Legacy Homological Mirror Symmetry Article',
+      displayHost: 'example.org',
+      publicLocator: legacyQueryUrl,
+      attribution: 'Example Publisher (CC0-1.0)',
+      license: 'CC0-1.0',
+      rightsStatus: 'permitted',
+      rightsProvenance: 'html_license',
+      verifiedContentHash: legacyHash,
+      verifiedContentType: 'text/html',
+      verifiedExcerpt: 'Homological mirror symmetry Fukaya categories legacy promoted T0 excerpt.',
+      hasEntailmentVerifiedT0Block: true,
+      verifiedTeachingBlockId: 'blk-legacy-t0',
+      verifiedBlockAt: now - 5_000,
+      promotedAt: now - 5_000,
+      revision: 2,
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+    }))
+
+    const safeFetchSpy = vi.spyOn(safeFetchModule, 'safeFetchSource')
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 21, key: 'Fukaya_category_bare_r3', title: 'Homological mirror symmetry Fukaya overview' }] }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(bareUrl)
+      return {
+        ...makeSafeFetchSuccess(
+          bareUrl,
+          'permitted',
+          'Homological mirror symmetry Fukaya categories verified bare view excerpt.',
+          { title: 'Verified Bare View Overview', license: 'CC0-1.0' },
+        ),
+        finalUrl: bareUrl,
+        observedUrls: [requested, bareUrl],
+        publicLocator: bareUrl,
+        contentHash: bareHash,
+      }
+    })
+
+    const rediscovered = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: created.revision,
+      },
+      coverageThreshold: 2,
+      idempotencyKey: 'r3-a3-legacy-t0-plus-bare-view',
+    })
+    expect(rediscovered.ok).toBe(true)
+    expect(rediscovered.candidates).toHaveLength(2)
+    expect(rediscovered.candidates.map(c => c.title).sort()).toEqual([
+      'Legacy Homological Mirror Symmetry Article',
+      'Verified Bare View Overview',
+    ])
+    // Projected candidates and locators must NEVER leak the raw query string!
+    expect(JSON.stringify(rediscovered)).not.toContain('8675309')
+    expect(JSON.stringify(rediscovered)).not.toContain('article=')
+
+    const persistedRows = await t.run(ctx => ctx.db
+      .query('phaseGFolderlessSources')
+      .withIndex('by_userId_and_folderlessVoidId', q => q
+        .eq('userId', OWNER.tokenIdentifier)
+        .eq('folderlessVoidId', created.voidId))
+      .collect())
+    expect(persistedRows).toHaveLength(2)
+    const bareRow = persistedRows.find(r => r.title === 'Verified Bare View Overview')
+    expect(bareRow).toMatchObject({
+      canonicalUrl: bareUrl,
+      publicLocator: bareUrl,
+      verifiedContentHash: bareHash,
+      rightsStatus: 'permitted',
+    })
+    expect(bareRow?.representationKey).toBeDefined()
+  }
+  finally {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  }
+})

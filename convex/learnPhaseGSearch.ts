@@ -2027,6 +2027,10 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
+    const fetchLeaseSupplied = args.fetchLeaseId !== undefined || args.fetchLeaseToken !== undefined
+    if (!HAS_PHASE_G_CAPABILITIES && !fetchLeaseSupplied && !args.publisherReservationId) {
+      return { kind: 'disabled' as const }
+    }
     const now = resolveNowMs(args.nowMs)
     const sanitizedLicenseUrl = args.licenseUrl ? canonicalizeSharedPublicSourceUrl(args.licenseUrl) : null
 
@@ -2035,7 +2039,6 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     // in every mode, commits through the unified canonical authority engine using the
     // server-side lease observationVersion, sweeps superseded owner evidence, and never
     // inserts owner-fetched URLs into the shared discovery cache.
-    const fetchLeaseSupplied = args.fetchLeaseId !== undefined || args.fetchLeaseToken !== undefined
     if (fetchLeaseSupplied) {
       const fetchLease = args.fetchLeaseId ? await ctx.db.get(args.fetchLeaseId) : null
       const validFetchLease = Boolean(
@@ -2281,8 +2284,11 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     nowMs: v.optional(v.number()),
   },
   handler: async (ctx, args): Promise<InvalidateSharedPublicSourceRightsResult> => {
-    const now = resolveNowMs(args.nowMs)
     const fetchLeaseSupplied = args.fetchLeaseId !== undefined || args.fetchLeaseToken !== undefined
+    if (!HAS_PHASE_G_CAPABILITIES && !fetchLeaseSupplied && !args.publisherReservationId && !args.sweeps?.length) {
+      return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
+    }
+    const now = resolveNowMs(args.nowMs)
     const fetchLease = args.fetchLeaseId ? await ctx.db.get(args.fetchLeaseId) : null
     const validFetchLease = Boolean(
       fetchLease
@@ -2495,7 +2501,8 @@ export const prepareDiscoveryContext = pilotInternalQuery({
 
       for (const source of folderlessSources) {
         if (source.tier !== 'T0' || source.rightsStatus === 'prohibited' || !source.verifiedExcerpt.trim()) continue
-        const canonical = deriveCanonicalRightsUrl(source.canonicalUrl ?? source.publicLocator)
+        const rawUrl = source.canonicalUrl ?? source.publicLocator
+        const canonical = deriveCanonicalRightsUrl(rawUrl)
         if (!canonical) continue
         const safePublicLocator = deriveCanonicalRightsUrl(source.publicLocator) ?? canonical
         const liveGrants = await readLiveFolderlessSourceGrants(ctx, source)
@@ -2503,6 +2510,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         const bareReprKey = await sourceRepresentationRightsKey(canonical)
         const reprKey = source.representationKey
           ?? source.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
+          ?? await sourceRepresentationRightsKey(rawUrl)
           ?? bareReprKey
         const candidate: DiscoveryCandidate = {
           id: `accepted:folderless:${String(source._id)}`,
@@ -3125,6 +3133,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           ?? ownerSource?.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
           ?? pin.representationKey
           ?? pin.grants?.find(g => g.key.startsWith('repr:'))?.key
+          ?? (ownerSource ? await sourceRepresentationRightsKey(ownerSource.canonicalUrl ?? ownerSource.publicLocator) : null)
           ?? derivedUrlReprKey
           ?? undefined
         ownerSourceWithdrawn = !ownerSource
@@ -4515,17 +4524,6 @@ export const settleReservation = pilotInternalMutation({
       }
     }
 
-    // ADR-0014: Once in `ambiguous_hold`, a subsequent settlement call with a
-    // different key cannot release the hold or overwrite the idempotency record.
-    // Only `reconcileAmbiguousHold` with verified billing evidence may resolve it.
-    if (reservation.status === 'ambiguous_hold') {
-      return {
-        kind: 'already_held_for_reconciliation' as const,
-        ...t2FallbackEnvelope(reservation.outcomeCode ?? 'ambiguous_hold'),
-        ...reservationSummary(reservation, !isV2Reservation),
-      }
-    }
-
     // Already settled in a terminal state: idempotently return current state
     // with zero double-charging or double-release.
     if (
@@ -4541,6 +4539,17 @@ export const settleReservation = pilotInternalMutation({
 
     if (!isV2Reservation && args.estimatedChargeMicroUsd !== undefined) {
       throw new Error('Estimated charge is not supported for legacy Phase G reservations')
+    }
+
+    // ADR-0014: Once in `ambiguous_hold`, a subsequent settlement call with a
+    // different key cannot release the hold or overwrite the idempotency record.
+    // Only `reconcileAmbiguousHold` with verified billing evidence may resolve it.
+    if (reservation.status === 'ambiguous_hold') {
+      return {
+        kind: 'already_held_for_reconciliation' as const,
+        ...t2FallbackEnvelope(reservation.outcomeCode ?? 'ambiguous_hold'),
+        ...reservationSummary(reservation, !isV2Reservation),
+      }
     }
 
     const now = resolveNowMs(args.nowMs)

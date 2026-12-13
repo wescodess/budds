@@ -3182,6 +3182,143 @@ describe('Learn V2 source lifecycle', () => {
     },
   )
 
+  test('#848 R3 A2: base-format permitted legacy CC0 T1 record is suppressed across workspace, T0 promotion, and rollback export when mid-fetch entitlement-revoked fetch returns identical bytes with PDM', async () => {
+    vi.useFakeTimers()
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = true
+    const setupResult = await setup()
+    const { t, owner } = setupResult
+    const now = Date.now()
+
+    const ownerBIdentity = { tokenIdentifier: 'https://auth.example.com|owner-b-r3-a2-legacy', name: 'Owner B Legacy' }
+    const ownerB = t.withIdentity(ownerBIdentity)
+    await ownerB.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: ownerBIdentity.tokenIdentifier, enabled: true })
+
+    const targetUrl = 'https://entitlement-revoke.example.org/r3-a2-legacy-cc0'
+    const h1 = 'c'.repeat(64)
+    const excerptB = 'Owner B legacy base-format CC0 T1 excerpt.'
+
+    // 1. Seed a base-format permitted CC0 T1 record for Owner B (no rightsGrants, rightsKey,
+    //    representationKey, or rightsRevision, and ZERO canonical authority rows yet).
+    const voidB = await ownerB.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Galois theory',
+      familiarity: 'Heard the terms',
+      focus: 'Splitting fields',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+    const legacySourceId = await t.run(async (ctx) => {
+      const userB = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', ownerBIdentity.tokenIdentifier))
+        .unique()
+      if (userB) await ctx.db.patch(userB._id, { hasPhaseGFolderlessRecords: true })
+      return await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        userId: ownerBIdentity.tokenIdentifier,
+        folderlessVoidId: voidB.voidId,
+        sourceKey: 'cand:legacycc0r3a20001',
+        publicSourceId: 'cand:legacycc0r3a20001',
+        canonicalUrl: targetUrl,
+        intentRevision: 1,
+        tier: 'T1',
+        originalTier: 'T1',
+        title: 'Galois Theory Legacy Notes',
+        displayHost: 'entitlement-revoke.example.org',
+        publicLocator: targetUrl,
+        attribution: 'Publisher (CC0-1.0)',
+        license: 'CC0-1.0',
+        licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        verifiedContentHash: h1,
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: excerptB,
+        hasEntailmentVerifiedT0Block: false,
+        revision: 1,
+        createdAt: now - 10_000,
+        updatedAt: now - 10_000,
+      })
+    })
+
+    // Sanity check: before the PDM fetch, Owner B can read the legacy CC0 T1 record cleanly.
+    const wsBefore = await ownerB.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: voidB.voidId,
+    }) as { workspace: { sources: Array<{ id: Id<'phaseGFolderlessSources'>, rightsStatus: string, verifiedExcerpt: string, revision: number }> } }
+    expect(wsBefore.workspace.sources.find(s => s.id === legacySourceId)).toMatchObject({
+      rightsStatus: 'permitted',
+      verifiedExcerpt: excerptB,
+    })
+
+    // 2. Owner A starts registered fetch -> loses cohort entitlement mid-I/O -> publisher returns
+    //    IDENTICAL bytes (h1) with PDM licence! Both newly minted authority rows stay at rightsRevision 0.
+    const registeredA = await register(setupResult, 'reg-a-r3-a2-legacy', targetUrl)
+    const actionCtx = {
+      auth: { getUserIdentity: async () => identity },
+      runQuery: (ref: Parameters<typeof owner.query>[0], args: Record<string, unknown>) => owner.query(ref, args as never),
+      runMutation: (ref: Parameters<typeof owner.mutation>[0], args: Record<string, unknown>) => owner.mutation(ref, args as never),
+    }
+    await expect(orchestrateSourceFetch(actionCtx as never, {
+      sourceSnapshotId: registeredA.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'fetch-a-r3-a2-legacy',
+    }, async (_url, options) => {
+      options?.onSourceUrl?.(targetUrl)
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, {
+        tokenIdentifier: identity.tokenIdentifier,
+        enabled: false,
+      })
+      return {
+        finalUrl: targetUrl,
+        observedUrls: [targetUrl],
+        publicLocator: targetUrl,
+        license: 'PDM',
+        licenseUrl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+        contentHash: h1,
+        contentType: 'text/html' as const,
+        wireBytes: 256,
+        decodedBytes: 256,
+        excerpt: excerptB,
+        trustClassification: 'untrusted_source_data' as const,
+        rights: { status: 'permitted' as const, provenance: 'html_license' as const, policyVersion: 'learn-v2.rights.v2' },
+        fetchPolicyVersion: 'learn-v2.fetch.v2',
+      }
+    })).rejects.toThrow(/Learn V2 access denied/u)
+
+    // Confirm both new canonical authority rows stayed at rightsRevision 0 (the exact A2 hazard!).
+    const authorityRows = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(authorityRows.length).toBeGreaterThanOrEqual(2)
+    expect(authorityRows.every(row => (row.rightsRevision ?? 0) === 0)).toBe(true)
+
+    // 3. Owner B's stale CC0 T1 record MUST be suppressed across workspace read, T0 promotion, AND rollback export!
+    const wsAfter = await ownerB.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: voidB.voidId,
+    }) as { workspace: { sources: Array<{ id: Id<'phaseGFolderlessSources'>, rightsStatus: string, verifiedExcerpt: string, revision: number }> } }
+    const wsSourceB = wsAfter.workspace.sources.find(s => s.id === legacySourceId)!
+    expect(wsSourceB).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+
+    await expect(ownerB.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: voidB.voidId,
+      sourceId: legacySourceId,
+      expectedSourceRevision: wsSourceB.revision,
+    })).rejects.toThrow(/prohibited/u)
+
+    phaseGFlags.enabled = false
+    let auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {})
+    while (!auth.done) {
+      auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {
+        authorizationId: auth.authorizationId,
+        cursor: auth.cursor ?? undefined,
+      })
+    }
+    const exportedB = await ownerB.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessSources',
+      paginationOpts: { numItems: 8, cursor: null },
+      authorizationId: auth.authorizationId,
+    })
+    expect(exportedB.page[0]).toMatchObject({ rightsStatus: 'prohibited', hasEntailmentVerifiedT0Block: false })
+    expect(JSON.stringify(exportedB)).not.toContain(excerptB)
+  })
+
   test('#848 R2 A4: rollback withdrawal immediately withholds hash, locator, and excerpt for unkeyed snapshot on page 4 (and overflow pages) before AND after sweep while preserving exact base cost on unrelated rows', async () => {
     vi.useFakeTimers()
     vi.stubEnv('LEARN_V2_ENABLED', 'true')

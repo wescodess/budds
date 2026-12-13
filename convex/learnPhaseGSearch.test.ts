@@ -6440,4 +6440,124 @@ test('#848 R2 M2 & A5: legacy terminal settleReservation (with estimatedChargeMi
     evidenceSource: 'exa_invoice_2026_12',
     nowMs: now + 300,
   })).rejects.toThrow(/Invalid verified billing evidence ID/u)
+
+  // R3 P2-low: Non-terminal legacy `ambiguous_hold` rejects `estimatedChargeMicroUsd` on a different-key retry
+  // just like `dispatched`, while without an estimate it still returns `already_held_for_reconciliation` cleanly.
+  await expect(t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: openHold._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-ambiguous-hold-with-estimate',
+    outcome: 'charged',
+    actualChargeMicroUsd: 4000,
+    estimatedChargeMicroUsd: 3200,
+    resultCount: 1,
+    nowMs: now + 310,
+  })).rejects.toThrow(/Estimated charge is not supported for legacy Phase G reservations/u)
+
+  const holdWithoutEstimate = await t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: openHold._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-ambiguous-hold-no-estimate',
+    outcome: 'charged',
+    actualChargeMicroUsd: 4000,
+    resultCount: 1,
+    nowMs: now + 320,
+  }) as Record<string, unknown>
+  expect(holdWithoutEstimate.kind).toBe('already_held_for_reconciliation')
+  expect('providerAccountKey' in holdWithoutEstimate).toBe(false)
+})
+
+test('#848 R3 M1: storeVerifiedSharedPublicSource and invalidateSharedPublicSourceRights return disabled with 0 DB queries/reads/writes even for nowMs 0 or fractional when Phase G is off without authenticated rollback work', async () => {
+  const t = convexTest(schema, modules)
+  phaseGFlags.enabled = false
+
+  for (const badNowMs of [0, 1797000000000.5]) {
+    const storeProbe = await t.mutation(async (ctx) => {
+      const result = await ctx.runMutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+        canonicalUrl: 'https://openstax.org/books/off-mode-m1',
+        publicLocator: 'https://openstax.org/books/off-mode-m1',
+        title: 'Off-mode M1 Probe',
+        attribution: 'OpenStax',
+        rightsProvenance: 'html_license',
+        contentHash: 'a'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'Off-mode probe excerpt.',
+        nowMs: badNowMs,
+      })
+      const m = await ctx.meta.getTransactionMetrics()
+      return {
+        result,
+        queries: m.databaseQueries.used,
+        reads: m.documentsRead.used,
+        writes: m.documentsWritten.used,
+      }
+    })
+    expect(storeProbe).toEqual({
+      result: { kind: 'disabled' },
+      queries: 0,
+      reads: 0,
+      writes: 0,
+    })
+
+    const invalidateProbe = await t.mutation(async (ctx) => {
+      const result = await ctx.runMutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+        urls: ['https://openstax.org/books/off-mode-m1'],
+        nowMs: badNowMs,
+      })
+      const m = await ctx.meta.getTransactionMetrics()
+      return {
+        result,
+        queries: m.databaseQueries.used,
+        reads: m.documentsRead.used,
+        writes: m.documentsWritten.used,
+      }
+    })
+    expect(invalidateProbe).toEqual({
+      result: { kind: 'disabled', invalidatedShared: 0, invalidatedOwnerSources: 0 },
+      queries: 0,
+      reads: 0,
+      writes: 0,
+    })
+  }
+
+  // Strict timestamp validation remains enforced when authenticated rollback work is supplied while off...
+  await expect(t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+    canonicalUrl: 'https://openstax.org/books/off-mode-m1',
+    publicLocator: 'https://openstax.org/books/off-mode-m1',
+    title: 'Off-mode M1 Probe',
+    attribution: 'OpenStax',
+    rightsProvenance: 'html_license',
+    contentHash: 'a'.repeat(64),
+    contentType: 'text/html',
+    verifiedExcerpt: 'Off-mode probe excerpt.',
+    fetchLeaseToken: 'rollback-lease-token',
+    nowMs: 0,
+  })).rejects.toThrow(/Invalid timestamp/u)
+
+  await expect(t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+    urls: ['https://openstax.org/books/off-mode-m1'],
+    fetchLeaseToken: 'rollback-lease-token',
+    nowMs: 1797000000000.5,
+  })).rejects.toThrow(/Invalid timestamp/u)
+
+  // ...and when Phase G capabilities are enabled.
+  phaseGFlags.enabled = true
+  await expect(t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+    canonicalUrl: 'https://openstax.org/books/off-mode-m1',
+    publicLocator: 'https://openstax.org/books/off-mode-m1',
+    title: 'Active M1 Probe',
+    attribution: 'OpenStax',
+    rightsProvenance: 'html_license',
+    contentHash: 'a'.repeat(64),
+    contentType: 'text/html',
+    verifiedExcerpt: 'Active probe excerpt.',
+    nowMs: 0,
+  })).rejects.toThrow(/Invalid timestamp/u)
+
+  await expect(t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+    urls: ['https://openstax.org/books/off-mode-m1'],
+    nowMs: 1797000000000.5,
+  })).rejects.toThrow(/Invalid timestamp/u)
 })
