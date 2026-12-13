@@ -236,6 +236,7 @@ test('schema scope references have a pilot retirement policy', () => {
   }
   expect(policies.sort().join('\n')).toMatchSnapshot()
   expect(activationInventoryTables).not.toContain('phaseGSearchReservations')
+  expect(activationInventoryTables).not.toContain('phaseGSnapshotRightsKeys')
 })
 
 const modules = import.meta.glob('../../convex/**/*.{ts,js,mjs}')
@@ -382,6 +383,7 @@ const retirementFixtures = {
   messages: ['conversationId', 'conversations'],
   pendingCleanup: ['documentId', 'documents'],
   phaseGSearchReservations: ['learningVoidId', 'learningVoids'],
+  phaseGSnapshotRightsKeys: ['sourceSnapshotId', 'learnSourceSnapshots'],
   quizAnswerAssessments: ['questionSnapshot.sourceDocumentId', 'documents'],
   quizAttempts: ['quizId', 'quizzes'],
   quizQuestions: ['quizId', 'quizzes'],
@@ -1479,7 +1481,7 @@ test('phase G pilot retirement preserves dev verify-to-finish parity when off an
   try {
     const t = convexTest({ schema, modules: registrations, transactionLimits: true })
     const baseOwnerTableCount = Object.entries(retirementTablePolicy)
-      .filter(([table, policy]) => policy.kind === 'owner' && table !== 'phaseGSearchReservations')
+      .filter(([table, policy]) => policy.kind === 'owner' && table !== 'phaseGSearchReservations' && table !== 'phaseGSnapshotRightsKeys')
       .length
 
     // 1. With Phase G off, resuming verify at the final 24 base tables transitions straight to finish in 1 batch.

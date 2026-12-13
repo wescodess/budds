@@ -15,6 +15,8 @@ import { scheduleAudioOverviewDeletion } from './audioOverviews'
 import { isAccountDeletionActive } from './lib/accountDeletionTombstone'
 import { prepareSearchReservationForAccountDeletion } from './learnV2Search'
 import { drainPhaseGFolderlessForAccountDeletion, drainPhaseGReservationsForAccountDeletion } from './learnPhaseGSearch'
+import { deleteSnapshotRightsKeys, hasSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { preserveAdaptiveProductReservationOnDeletion } from './learnV2Mastery'
 import { LEARN_MEASUREMENT_COLLECTIONS } from '../shared/learn-v2-measurement-storage-manifest'
 import { deleteLearnCheckBatch } from './lib/learnV2DelayedDelivery'
@@ -604,6 +606,17 @@ async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationC
     }
     return rows.length
   }
+  if (table === 'learnSourceSnapshots') {
+    const snapshots = await ctx.db.query('learnSourceSnapshots')
+      .withIndex('by_userId', q => q.eq('userId', userId))
+      .take(DELETE_BATCH_SIZE)
+    for (const snapshot of snapshots) {
+      if (hasSnapshotRightsKeys(snapshot)) {
+        await deleteSnapshotRightsKeys(ctx, snapshot._id)
+      }
+    }
+    return await deleteRows(ctx, snapshots)
+  }
   const rows = await ctx.db.query(table).withIndex('by_userId', q => q.eq('userId', userId as never)).take(DELETE_BATCH_SIZE)
   return await deleteRows(ctx, rows)
 }
@@ -908,6 +921,16 @@ async function deleteUserRow(ctx: MutationCtx, job: AccountDeletionJob) {
   if (userRow?.hasPhaseGFolderlessRecords === true) {
     const drainedFolderless = await drainPhaseGFolderlessForAccountDeletion(ctx, job.userId, DELETE_BATCH_SIZE)
     if (drainedFolderless > 0) {
+      await continuePhase(ctx, job)
+      return
+    }
+  }
+  if (HAS_PHASE_G_CAPABILITIES) {
+    const orphanRightsKeys = await ctx.db.query('phaseGSnapshotRightsKeys')
+      .withIndex('by_userId', q => q.eq('userId', job.userId))
+      .take(DELETE_BATCH_SIZE)
+    if (orphanRightsKeys.length > 0) {
+      await deleteRows(ctx, orphanRightsKeys)
       await continuePhase(ctx, job)
       return
     }

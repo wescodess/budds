@@ -77,6 +77,7 @@ export const LEARN_PHASE_G_COLLECTIONS = Object.freeze([
   'phaseGSearchRateEvents',
   'phaseGSearchAlerts',
   'phaseGSharedPublicSources',
+  'phaseGSnapshotRightsKeys',
   'phaseGFolderlessVoids',
   'phaseGFolderlessSources',
 ] as const)

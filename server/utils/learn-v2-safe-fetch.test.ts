@@ -657,18 +657,136 @@ it('preserves exact base 0618dda5 safeFetchSource classification across all 5 pu
     excerpt: 'Redirected permitted text.',
   })
 
-  // 3. 410 -> http_status (non-retryable)
+  // 3. 410 -> http_status (non-retryable) with definitiveWithdrawalReason metadata preserved
   await expect(safeFetchSource('https://example.com/gone', {
     transport: sequence(response(404), response(410, { 'content-type': 'text/html' })),
-  })).rejects.toMatchObject({ code: 'http_status', retryable: false })
+  })).rejects.toMatchObject({
+    code: 'http_status',
+    retryable: false,
+    definitiveWithdrawalReason: 'resource_gone',
+    observedUrls: ['https://example.com/gone'],
+  })
 
-  // 4. 401 + Content-Range -> partial_content
+  // 4. 401 + Content-Range -> partial_content with definitiveWithdrawalReason metadata preserved
   await expect(safeFetchSource('https://example.com/partial-auth', {
     transport: sequence(response(404), response(401, { 'content-type': 'text/html', 'content-range': 'bytes 0-10/100' })),
-  })).rejects.toMatchObject({ code: 'partial_content', retryable: false })
+  })).rejects.toMatchObject({
+    code: 'partial_content',
+    retryable: false,
+    definitiveWithdrawalReason: 'authentication_required',
+    observedUrls: ['https://example.com/partial-auth'],
+  })
 
-  // 5. 200 application/json + noarchive -> unsupported_mime
+  // 5. 200 application/json + noarchive -> unsupported_mime with definitiveWithdrawalReason metadata preserved
   await expect(safeFetchSource('https://example.com/api.json', {
     transport: sequence(response(404), response(200, { 'content-type': 'application/json', 'x-robots-tag': 'noarchive' }, '{}')),
-  })).rejects.toMatchObject({ code: 'unsupported_mime', retryable: false })
+  })).rejects.toMatchObject({
+    code: 'unsupported_mime',
+    retryable: false,
+    definitiveWithdrawalReason: 'rights_prohibited',
+    observedUrls: ['https://example.com/api.json'],
+  })
+
+  // 6. Transient 503 + noarchive stays retryable with NO definitiveWithdrawalReason
+  const err503 = await safeFetchSource('https://example.com/retryable-noarchive', {
+    transport: sequence(response(404), response(503, { 'content-type': 'text/plain', 'x-robots-tag': 'noarchive' })),
+  }).catch((e: unknown) => e)
+  expect(err503).toMatchObject({ code: 'http_status', retryable: true })
+  expect((err503 as SafeFetchError).definitiveWithdrawalReason).toBeUndefined()
+})
+
+it('#866 A2a+A2b: preserves exact authoritative definitiveWithdrawalUrls on retryable/non-retryable downstream errors and incomplete noarchive bodies without over-withdrawing downstream destinations', async () => {
+  // 1. 302 noarchive -> destination 503 (retryable): keeps code/retryable AND attaches redirect-only withdrawal scope!
+  const redir503 = await safeFetchSource('https://example.com/redir-503', {
+    transport: sequence(
+      response(404),
+      response(302, { location: 'https://dest.example.com/down', 'x-robots-tag': 'noarchive' }),
+      response(404),
+      response(503, { 'content-type': 'text/plain' }, 'Temporary outage'),
+    ),
+  }).catch((e: unknown) => e)
+  expect(redir503).toMatchObject({
+    code: 'http_status',
+    retryable: true,
+    definitiveWithdrawalReason: 'rights_prohibited',
+    definitiveWithdrawalUrls: ['https://example.com/redir-503'],
+  })
+
+  // 2. 302 noarchive -> destination robots.txt 503 (retryable): attaches redirect-only withdrawal scope!
+  const redirRobots503 = await safeFetchSource('https://example.com/redir-robots-503', {
+    transport: sequence(
+      response(404),
+      response(302, { location: 'https://dest.example.com/robots-down', 'x-robots-tag': 'noarchive' }),
+      response(503, { 'content-type': 'text/plain' }, 'Robots outage'),
+    ),
+  }).catch((e: unknown) => e)
+  expect(redirRobots503).toMatchObject({
+    code: 'robots_unavailable',
+    retryable: true,
+    definitiveWithdrawalReason: 'rights_prohibited',
+    definitiveWithdrawalUrls: ['https://example.com/redir-robots-503'],
+  })
+
+  // 3. 200 X-Robots-Tag: noarchive -> incomplete body stream (retryable network_failure): preserves withdrawal!
+  const incompleteHeaderStream = Object.assign(
+    new Readable({
+      read() {
+        this.push(Buffer.from('Partial body before drop'))
+        this.push(null)
+      },
+    }),
+    { statusCode: 200, headers: { 'content-type': 'text/plain', 'x-robots-tag': 'noarchive' }, complete: false },
+  )
+  const incompleteHeaderErr = await safeFetchSource('https://example.com/incomplete-header-noarchive', {
+    transport: sequence(response(404), incompleteHeaderStream as never),
+  }).catch((e: unknown) => e)
+  expect(incompleteHeaderErr).toMatchObject({
+    code: 'network_failure',
+    retryable: true,
+    definitiveWithdrawalReason: 'rights_prohibited',
+    definitiveWithdrawalUrls: ['https://example.com/incomplete-header-noarchive'],
+  })
+
+  // 4. 200 HTML <meta name="robots" content="noarchive"> -> incomplete body stream: preserves withdrawal!
+  const incompleteHtmlStream = Object.assign(
+    new Readable({
+      read() {
+        this.push(Buffer.from('<html><head><meta name="robots" content="noarchive"></head><body>truncated'))
+        this.push(null)
+      },
+    }),
+    { statusCode: 200, headers: { 'content-type': 'text/html' }, complete: false },
+  )
+  const incompleteHtmlErr = await safeFetchSource('https://example.com/incomplete-html-noarchive', {
+    transport: sequence(response(404), incompleteHtmlStream as never),
+  }).catch((e: unknown) => e)
+  expect(incompleteHtmlErr).toMatchObject({
+    code: 'network_failure',
+    retryable: true,
+    definitiveWithdrawalReason: 'rights_prohibited',
+    definitiveWithdrawalUrls: ['https://example.com/incomplete-html-noarchive'],
+  })
+
+  // 5. A2b: 302 noarchive -> destination 404 / JSON / unsupported_charset NEVER includes destination in definitiveWithdrawalUrls!
+  for (const [label, destResponse, expectedCode] of [
+    ['404', response(404, { 'content-type': 'text/plain' }, 'Not found'), 'http_status'],
+    ['json', response(200, { 'content-type': 'application/json' }, '{"ok":true}'), 'unsupported_mime'],
+    ['charset', response(200, { 'content-type': 'text/html; charset=windows-1252' }, '<html><body>Hi</body></html>'), 'unsupported_charset'],
+  ] as const) {
+    const err = await safeFetchSource(`https://example.com/redir-${label}`, {
+      transport: sequence(
+        response(404),
+        response(302, { location: `https://dest.example.com/target-${label}`, 'x-robots-tag': 'noarchive' }),
+        response(404),
+        destResponse,
+      ),
+    }).catch((e: unknown) => e)
+    expect(err, label).toMatchObject({
+      code: expectedCode,
+      retryable: false,
+      definitiveWithdrawalReason: 'rights_prohibited',
+      definitiveWithdrawalUrls: [`https://example.com/redir-${label}`],
+    })
+    expect((err as SafeFetchError).definitiveWithdrawalUrls, `${label} excludes dest`).not.toContain(`https://dest.example.com/target-${label}`)
+  }
 })
