@@ -152,6 +152,7 @@ import {
   measurementItemAdapters,
   publishInstructionalSessionCases,
   readMeasurementCorpusDigestForCatalog,
+  rebindInstructionalNoveltyValidations,
   sessionMeasurementScope,
   validatedSessionMeasurement,
 } from "./lib/learnV2MeasurementItems";
@@ -6621,7 +6622,7 @@ async function commitPhaseDV2SessionContentAtomically(
         liveCatalog,
         publishedContent.pilotSpaceId,
       );
-      if (corpusRes.ok) {
+      if (corpusRes.status === "ok") {
         const fp = await normalizedInstructionalCaseFingerprints(
           appSurface.canonicalText,
           equalGroupsTeachingSolution(LEARN_V2_GENERATOR_VERSION_V2, appSurface.canonicalText),
@@ -6667,6 +6668,7 @@ async function commitPhaseDV2SessionContentAtomically(
             && existingCase.solutionFingerprint === fp.solutionFingerprint
             && existingCase.usageClass !== "measurement_reserved"
             && existingCase.reservedAt === undefined
+            && !(existingCase.usageClass === "instructional" && existingCase.identityValidationId)
             && !hasPriorFormativeExposure;
           if (eligibleExisting) {
             const caseExposures = await ctx.db
@@ -6685,7 +6687,9 @@ async function commitPhaseDV2SessionContentAtomically(
             if (!hasPriorCaseExposure) {
               comparedCorpusDigest = await computeMeasurementCorpusDigest(
                 liveCatalog,
-                corpusRes.cases.filter((row) => row._id !== existingCase._id),
+                corpusRes.cases.map((row) =>
+                  row._id === existingCase._id ? { ...row, usageClass: "instructional" as const } : row,
+                ),
               );
               const existingValidation = existingCase.identityValidationId
                 ? await ctx.db.get(existingCase.identityValidationId)
@@ -6700,6 +6704,7 @@ async function commitPhaseDV2SessionContentAtomically(
                 && existingValidation!.subject.caseId === existingCase._id
                 && existingValidation!.check === "same_case_novelty"
                 && existingValidation!.decision === "pass"
+                && existingValidation!.reasonCode === "instructional_holdout_checked"
                 && existingValidation!.comparedCatalogRevision === liveCatalog.catalogRevision
                 && existingValidation!.coverageWatermark === liveCatalog.historyCoverageWatermark
                 && existingValidation!.corpusDigest === comparedCorpusDigest;
@@ -6714,7 +6719,6 @@ async function commitPhaseDV2SessionContentAtomically(
           && !hasPriorFormativeExposure
           && corpusRes.cases.length < LEARN_V2_CATALOGUE_CORPUS_LIMIT
         ) {
-          comparedCorpusDigest = corpusRes.digest;
           targetCaseId = await ctx.db.insert("learnAssessmentCases", {
             userId: args.tokenIdentifier,
             storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
@@ -6725,6 +6729,17 @@ async function commitPhaseDV2SessionContentAtomically(
             identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
             usageClass: "unknown",
           });
+          comparedCorpusDigest = await computeMeasurementCorpusDigest(liveCatalog, [
+            ...corpusRes.cases,
+            {
+              _id: targetCaseId,
+              scenarioFingerprint: fp.scenarioFingerprint,
+              solutionFingerprint: fp.solutionFingerprint,
+              identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
+              usageClass: "instructional" as const,
+              reservedAt: undefined,
+            },
+          ]);
           needsValidation = true;
         }
 
@@ -7041,6 +7056,12 @@ export async function commitTreatmentSessionContentCandidateInTx(
       if (!(error instanceof MeasurementItemBoundsError)) throw error;
       await blockGuarded(ctx, job, error.code, guard);
       return { status: 'blocked' as const };
+    }
+    const catalogs = await ctx.db.query("learnAssessmentCatalogs").withIndex("by_userId", q => q.eq("userId", args.tokenIdentifier)).take(2);
+    if (catalogs.length) {
+      const scope = catalogs[0]?.measurementCapability?.enabled === true
+        ? (await sessionMeasurementScope(ctx, args.tokenIdentifier, input.session)).scope : null;
+      await publishInstructionalSessionCases(ctx, args.tokenIdentifier, scope, candidate);
     }
   }
   const now = Date.now();
@@ -7471,8 +7492,9 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       const bounded = createArtifactLineageReadContext(ctx).ctx;
       const content = requireSeparation(await bounded.db.get(contentId));
       const session = requireSeparation(await readSeparationSession(bounded, args.tokenIdentifier, content));
-      await publishInstructionalSessionCases(bounded, args.tokenIdentifier, packScope, candidate, session.projection);
+      const createdValidationIds = await publishInstructionalSessionCases(bounded, args.tokenIdentifier, packScope, candidate, session.projection);
       await registerEqualGroupsSession(bounded, job, session);
+      await rebindInstructionalNoveltyValidations(bounded, args.tokenIdentifier, createdValidationIds, packScope.learningVoidId);
       const checks = await bounded.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_pilotDeliverySessionId', q =>
         q.eq('userId', args.tokenIdentifier).eq('pilotDeliverySessionId', input.session._id)).take(2);
       const cold = checks[0];
