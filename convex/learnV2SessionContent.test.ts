@@ -1296,4 +1296,164 @@ describe('Learn V2 session-content publication contract', () => {
     expect(legacyV1MarkedJob?.checkpoint).toBe('verifier_dispatch_started')
     expect(legacyV1MarkedJob?.verifierModel).toBeUndefined()
   })
+
+  test('Issue #869 / #642 Fix #1: legacy default-off marker repeats preserve base updatedAt patches and late Call 1 ok while routed control stays write-free and monotonic', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-04-01T12:00:00.000Z'))
+    try {
+      // Variant (legacy default-off: capabilities off, no briefSnapshotId, no route snapshot, no commandIntentDigest)
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'false')
+      const legacy = await seedGenerationGraph()
+      const legacyLease = await legacy.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: legacy.graph.jobId,
+        expectedRevision: 1,
+      })
+      if (legacyLease.kind !== 'leased') throw new Error('Expected lease')
+      const legacyBegin = await legacy.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: legacy.graph.jobId,
+        leaseToken: legacyLease.leaseToken,
+        expectedRevision: legacyLease.revision,
+      })
+      expect(await legacy.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: legacy.graph.jobId,
+        leaseToken: legacyLease.leaseToken,
+        expectedRevision: legacyBegin.revision,
+      })).toEqual({ status: 'ok' })
+      const legacyAfterC1First = (await legacy.t.run(ctx => ctx.db.get(legacy.graph.jobId)))!
+
+      vi.setSystemTime(Date.now() + 5_000)
+      expect(await legacy.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: legacy.graph.jobId,
+        leaseToken: legacyLease.leaseToken,
+        expectedRevision: legacyBegin.revision,
+      })).toEqual({ status: 'ok' })
+      const legacyAfterC1Repeat = (await legacy.t.run(ctx => ctx.db.get(legacy.graph.jobId)))!
+      expect(legacyAfterC1First.updatedAt).toBeDefined()
+      expect(legacyAfterC1Repeat.updatedAt).toBeGreaterThan(legacyAfterC1First.updatedAt!)
+
+      // Late ordinary Call 1 after provider_response_received still returns { status: 'ok' } on legacy default-off job
+      await legacy.t.run(ctx => ctx.db.patch(legacy.graph.jobId, { checkpoint: 'provider_response_received' }))
+      expect(await legacy.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: legacy.graph.jobId,
+        leaseToken: legacyLease.leaseToken,
+        expectedRevision: legacyBegin.revision,
+      })).toEqual({ status: 'ok' })
+
+      // Exact Verifier repeat on legacy default-off job also preserves base updatedAt patch
+      expect(await legacy.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: legacy.graph.jobId,
+        leaseToken: legacyLease.leaseToken,
+        expectedRevision: legacyBegin.revision,
+      })).toEqual({ status: 'ok' })
+      const legacyAfterVerFirst = (await legacy.t.run(ctx => ctx.db.get(legacy.graph.jobId)))!
+
+      vi.setSystemTime(Date.now() + 5_000)
+      expect(await legacy.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: legacy.graph.jobId,
+        leaseToken: legacyLease.leaseToken,
+        expectedRevision: legacyBegin.revision,
+      })).toEqual({ status: 'ok' })
+      const legacyAfterVerRepeat = (await legacy.t.run(ctx => ctx.db.get(legacy.graph.jobId)))!
+      expect(legacyAfterVerFirst.updatedAt).toBeDefined()
+      expect(legacyAfterVerRepeat.updatedAt).toBeGreaterThan(legacyAfterVerFirst.updatedAt!)
+
+      // Control (routed job with open_weight_default route snapshot): exact repeats are write-free AND late Call 1 rejects!
+      vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+      vi.stubEnv('LEARN_MODEL_SLOT_R2_SESSION_CONTENT', '')
+      vi.stubEnv('LEARN_MODEL_SLOT_R4_ENTAILMENT_VERIFIER', '')
+      const { resolveLearnModelRoute, snapshotLearnModelRouteForDispatch } = await import('../server/utils/learn-model-router')
+      const liveR2Snap = snapshotLearnModelRouteForDispatch(resolveLearnModelRoute('R2_session_content', { legacyModel: '', enabled: true }))
+      const liveR4Snap = snapshotLearnModelRouteForDispatch(resolveLearnModelRoute('R4_entailment_verifier', { legacyModel: '', enabled: true }))
+      const routed = await seedGenerationGraph()
+      const routedLease = await routed.t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: routed.graph.jobId,
+        expectedRevision: 1,
+      })
+      if (routedLease.kind !== 'leased') throw new Error('Expected lease')
+      const routedBegin = await routed.t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: routed.graph.jobId,
+        leaseToken: routedLease.leaseToken,
+        expectedRevision: routedLease.revision,
+      })
+      expect(await routed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: routed.graph.jobId,
+        leaseToken: routedLease.leaseToken,
+        expectedRevision: routedBegin.revision,
+        providerModel: liveR2Snap.model,
+        dispatchRouteSnapshotR2: liveR2Snap,
+        dispatchProtocolVersion: 2,
+      })).toEqual({ status: 'ok' })
+      const routedAfterC1First = (await routed.t.run(ctx => ctx.db.get(routed.graph.jobId)))!
+
+      vi.setSystemTime(Date.now() + 5_000)
+      expect(await routed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: routed.graph.jobId,
+        leaseToken: routedLease.leaseToken,
+        expectedRevision: routedBegin.revision,
+        providerModel: liveR2Snap.model,
+        dispatchRouteSnapshotR2: liveR2Snap,
+        dispatchProtocolVersion: 2,
+      })).toEqual({ status: 'ok' })
+      const routedAfterC1Repeat = (await routed.t.run(ctx => ctx.db.get(routed.graph.jobId)))!
+      expect(routedAfterC1Repeat.updatedAt).toBe(routedAfterC1First.updatedAt)
+
+      await routed.t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: routed.graph.jobId,
+        leaseToken: routedLease.leaseToken,
+        expectedRevision: routedBegin.revision,
+        providerResponseId: 'gen-routed-c1-receipt-1',
+        providerResponseModel: liveR2Snap.model,
+      })
+      await expect(routed.t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: routed.graph.jobId,
+        leaseToken: routedLease.leaseToken,
+        expectedRevision: routedBegin.revision,
+        providerModel: liveR2Snap.model,
+        dispatchRouteSnapshotR2: liveR2Snap,
+        dispatchProtocolVersion: 2,
+      })).rejects.toThrow('Session-content lease unavailable')
+
+      expect(await routed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: routed.graph.jobId,
+        leaseToken: routedLease.leaseToken,
+        expectedRevision: routedBegin.revision,
+        verifierModel: liveR4Snap.model,
+        verifierRouted: true,
+        dispatchRouteSnapshotR4: liveR4Snap,
+        dispatchProtocolVersion: 2,
+      })).toEqual({ status: 'ok' })
+      const routedAfterVerFirst = (await routed.t.run(ctx => ctx.db.get(routed.graph.jobId)))!
+
+      vi.setSystemTime(Date.now() + 5_000)
+      expect(await routed.t.mutation(internal.learnV2SessionContent.markSessionContentVerifierDispatchStarted, {
+        tokenIdentifier: identity.tokenIdentifier,
+        jobId: routed.graph.jobId,
+        leaseToken: routedLease.leaseToken,
+        expectedRevision: routedBegin.revision,
+        verifierModel: liveR4Snap.model,
+        verifierRouted: true,
+        dispatchRouteSnapshotR4: liveR4Snap,
+        dispatchProtocolVersion: 2,
+      })).toEqual({ status: 'ok' })
+      const routedAfterVerRepeat = (await routed.t.run(ctx => ctx.db.get(routed.graph.jobId)))!
+      expect(routedAfterVerRepeat.updatedAt).toBe(routedAfterVerFirst.updatedAt)
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
 })

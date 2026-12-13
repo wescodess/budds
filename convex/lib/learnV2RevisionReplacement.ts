@@ -174,6 +174,10 @@ export function isAnyPhaseDProgressionEnabled(): boolean {
   return isPhaseDProgressionEnabled('today') || isPhaseDProgressionEnabled('canvas')
 }
 
+export function isLivePhaseDSessionContentProviderEnabled(): boolean {
+  return process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true'
+}
+
 // Guard activation is sticky for any Void that already recorded Phase D progression state
 // so rollback (disabling phaseDAdmission) never exposes in-flight work to unguarded swaps,
 // while leaving baseline default-off Voids with zero extra reads or writes.
