@@ -1,5 +1,7 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
+import { hasPublicEvidence, hasStoredPublicSourceProvenance } from './learnPhaseGSourceAuthority'
 import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 
 type BackingDocument = Pick<Doc<'documents'>, 'sourceRevision' | 'contentHash' | 'r2Key'>
@@ -20,12 +22,29 @@ export function documentHasCurrentRevision(document: BackingDocument, pinnedRevi
   return pinnedRevision === undefined || revision === pinnedRevision
 }
 
-export async function sourceSupportsGeneration(ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnSourceSnapshots'>) {
+export async function inspectSourceForGeneration(ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnSourceSnapshots'>): Promise<{
+  supported: boolean
+  trackedPublicSource: boolean
+}> {
   const source = await ctx.db.get(id)
   if (!source || source.userId !== userId || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'
-    || source.conflictStatus !== 'clear' || source.evidencePurgedAt !== undefined) return false
-  if (source.rightsStatus === 'permitted') return !(await isDownstreamPublicSourceWithdrawn(ctx, source))
+    || source.conflictStatus !== 'clear' || source.evidencePurgedAt !== undefined) {
+    return { supported: false, trackedPublicSource: false }
+  }
+  if (source.rightsStatus === 'permitted') {
+    if (await isDownstreamPublicSourceWithdrawn(ctx, source)) {
+      return { supported: false, trackedPublicSource: false }
+    }
+    const trackedPublicSource = hasStoredPublicSourceProvenance(source)
+      || (HAS_PHASE_G_CAPABILITIES && hasPublicEvidence(source))
+    return { supported: true, trackedPublicSource }
+  }
   const identity = await ctx.db.get(source.sourceIdentityId)
-  return identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId
+  const supported = identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId
     && typeof source.contentHash === 'string' && typeof source.sourceRevision === 'string'
+  return { supported, trackedPublicSource: false }
+}
+
+export async function sourceSupportsGeneration(ctx: QueryCtx | MutationCtx, userId: string, id: Id<'learnSourceSnapshots'>) {
+  return (await inspectSourceForGeneration(ctx, userId, id)).supported
 }

@@ -834,6 +834,7 @@ learnV2SearchActions
   searchPublicWeb [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids
 
 learnV2SessionContent
+  backfillPhaseGDownstreamLessonProvenance [shared guard]
   beginSessionContentGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   commitSessionContentCandidate [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key
   deliverStudyWithinBudget [specific authority]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, orchestrationToken -> identifier or key, studySessionId -> studySessions

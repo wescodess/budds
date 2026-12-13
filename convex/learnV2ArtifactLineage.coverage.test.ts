@@ -53,6 +53,7 @@ const coverage = {
       verifierRequestDigest: 'Phase D3 v2 verifier request digest is internal verification provenance outside B1 v1 teaching projection.',
       hasLearnerBriefDependencies: 'Internal reverse-invalidation presence flag tracks Brief dependency rows outside B1 v1 teaching projection.',
       publicSourceSnapshotIds: 'Internal public web source dependency manifest enforces live downstream rights authority and rollback fail-closed reads outside B1 v1 teaching projection.',
+      publicSourceAuditStatus: 'Internal downstream public-source provenance audit marker tracks enabled-mode backfill state outside B1 v1 teaching projection.',
     },
   },
   sessionContentClaims: {

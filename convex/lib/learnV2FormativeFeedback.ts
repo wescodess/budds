@@ -102,7 +102,6 @@ import {
   isContentPublicSourceAuthorityRequired,
   isDownstreamPublicSourceWithdrawn,
   verifySessionContentPublicSourcesLive,
-  type DownstreamAuthorityMemo,
 } from './learnPhaseGDownstreamAuthority'
 
 type ReadCtx = QueryCtx | MutationCtx
@@ -636,7 +635,6 @@ async function verifyLiveT0SourceForClaims(
     expectedEvidenceGroup?: 'primary' | 'retrieval'
     expectedTargetObjectiveId?: Id<'learnObjectives'>
     requireObjectiveSourceLink?: boolean
-    authorityMemo?: DownstreamAuthorityMemo
   } = {},
 ): Promise<{
   ok: true
@@ -763,7 +761,7 @@ async function verifyLiveT0SourceForClaims(
           return { ok: false, reasonCode: failEvidence }
         }
       }
-      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { memo: options.authorityMemo })) {
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
         return { ok: false, reasonCode: failEvidence }
       }
       if (!await sourceBodyAvailable(ctx, userId, source._id)) {
@@ -1380,7 +1378,6 @@ async function validateFormativeSlotAndBlocks(
     content: Doc<'sessionContent'>
     blocks: readonly Doc<'sessionContentBlocks'>[]
     teachingRef: StoredLearnTeachingExecutionRef | undefined
-    authorityMemo?: DownstreamAuthorityMemo
   },
 ): Promise<{
   ok: true
@@ -1560,12 +1557,10 @@ async function validateFormativeSlotAndBlocks(
     return { ok: false, reasonCode: 'guide_pins_mismatch' }
   }
 
-  const authorityMemo: DownstreamAuthorityMemo = input.authorityMemo ?? {}
   if (
     isContentPublicSourceAuthorityRequired(content, blueprint)
     && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id, {
       blueprint,
-      memo: authorityMemo,
     })).ok
   ) {
     return { ok: false, reasonCode: stage === 'retrieval' ? 'retrieval_evidence_unavailable' : 'evidence_unavailable' }
@@ -1580,7 +1575,6 @@ async function validateFormativeSlotAndBlocks(
       expectedEvidenceGroup: 'retrieval',
       expectedTargetObjectiveId: slot.targetObjectiveId,
       requireObjectiveSourceLink: true,
-      authorityMemo,
     })
     if (!promptEvidence.ok) return promptEvidence
   }
@@ -1589,7 +1583,6 @@ async function validateFormativeSlotAndBlocks(
     expectedEvidenceGroup: evidenceGroup,
     expectedTargetObjectiveId: slot.targetObjectiveId,
     requireObjectiveSourceLink: stage === 'retrieval',
-    authorityMemo,
   })
   if (!guideEvidence.ok) return guideEvidence
 
@@ -2842,12 +2835,10 @@ export async function readFormativeStageStateForOwner(
     return unavailable('session_unavailable')
   }
 
-  const authorityMemo: DownstreamAuthorityMemo = {}
   if (
     isContentPublicSourceAuthorityRequired(content, blueprint)
     && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id, {
       blueprint,
-      memo: authorityMemo,
     })).ok
   ) {
     return unavailable('evidence_unavailable')
@@ -3040,7 +3031,6 @@ export async function readFormativeStageStateForOwner(
         content,
         blocks,
         teachingRef,
-        authorityMemo,
       })
       if (!validated.ok) {
         withheldSurfaces.push({
@@ -3154,7 +3144,6 @@ export async function readFormativeStageStateForOwner(
         expectedEvidenceGroup: descriptor.evidenceGroup,
         expectedTargetObjectiveId: block.targetObjectiveId,
         requireObjectiveSourceLink: descriptor.evidenceGroup === 'retrieval',
-        authorityMemo,
       })
       if (!evidenceCheck.ok) {
         withheldSurfaces.push({

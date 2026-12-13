@@ -33,6 +33,8 @@ import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import { requireTreatmentTeachingRef, sameStoredTeachingRef } from './learnV2TeachingErrors'
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
+import { hasStoredPublicSourceProvenance } from './learnPhaseGSourceAuthority'
 import {
   isContentPublicSourceAuthorityRequired,
   isDownstreamPublicSourceWithdrawn,
@@ -154,7 +156,9 @@ export async function canReadSourceEvidence(ctx: ReadCtx, source: Doc<'learnSour
 
 export async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: string, source: Doc<'learnSourceSnapshots'>) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
-    return source.userId === userId && !(await isDownstreamPublicSourceWithdrawn(ctx, source))
+    if (source.userId !== userId) return false
+    if (!HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(source)) return true
+    return !(await isDownstreamPublicSourceWithdrawn(ctx, source))
   }
   if (source.userId !== userId || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable') return false
   const voidRow = await ctx.db.get(source.learningVoidId)

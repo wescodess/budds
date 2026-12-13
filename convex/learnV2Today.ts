@@ -41,7 +41,6 @@ import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activit
 import {
   areContentManifestPublicSourcesLive,
   isDownstreamPublicSourceWithdrawn,
-  type DownstreamAuthorityMemo,
 } from './lib/learnPhaseGDownstreamAuthority'
 import { evaluateLearnMeasurementAdmission, LEARN_CHECK_SURFACE_VERSION, learnMeasurementItemPinsSchema } from '../shared/learn-v2-measurement'
 import { learnTimezoneSchema } from '../shared/learn-v2-responses'
@@ -1481,11 +1480,9 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
         assessment: todayAssessmentSummary(assessment), nextScheduledAt }
     }
     if (!candidate.pilot) {
-      const todayAuthorityMemo: DownstreamAuthorityMemo = {}
       if (
         !await areContentManifestPublicSourcesLive(ctx, userId, content, candidate.voidRow._id, {
           blueprint: candidate.blueprint,
-          memo: todayAuthorityMemo,
         })
       ) {
         return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
@@ -1507,7 +1504,7 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
           const folderLocator = identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId
             && typeof source.contentHash === 'string' && typeof source.sourceRevision === 'string'
           if (!storedEvidence && !folderLocator) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
-          if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity ?? undefined, { memo: todayAuthorityMemo })) {
+          if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity ?? undefined)) {
             return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
           }
         }

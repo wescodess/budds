@@ -188,12 +188,14 @@ import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities';
 import {
   buildPublicSourceManifestIds,
-  hasPotentialUnmarkedWebContent,
-  hasUnmarkedPublicWebSnapshotProvenance,
+  ensurePhaseGDownstreamLessonProvenanceBackfilled,
+  hasPendingPhaseGDownstreamBackfillOverflow,
+  hasStoredDownstreamLessonProvenance,
   isContentPublicSourceAuthorityRequired,
   isDownstreamPublicSourceWithdrawn,
+  PHASE_G_DOWNSTREAM_BACKFILL_BATCH_SIZE,
+  runPhaseGDownstreamLessonProvenanceBackfillBatch,
   verifySessionContentPublicSourcesLive,
-  type DownstreamAuthorityMemo,
 } from './lib/learnPhaseGDownstreamAuthority';
 import {
   evaluateSessionAdmissionForOwner,
@@ -1230,7 +1232,6 @@ async function loadPhaseDGenerationContextForOwner(
   }
 
   // Inspect whether any primary/retrieval source needs transient folder retrieval.
-  const phaseDAuthorityMemo: DownstreamAuthorityMemo = {};
   const folderSources: PhaseDFolderSourceDescriptor[] = [];
   const collectFolderSources = async (
     list: typeof assembled.primarySources,
@@ -1239,7 +1240,7 @@ async function loadPhaseDGenerationContextForOwner(
   ) => {
     const out: PhaseDSerializedGenerationInput["primarySources"] = [];
     for (const src of list) {
-      if (await isDownstreamPublicSourceWithdrawn(ctx, src.snapshot, undefined, { memo: phaseDAuthorityMemo })) {
+      if (await isDownstreamPublicSourceWithdrawn(ctx, src.snapshot, undefined, { forceCanonicalCheck: job.publicSourceAuditStatus === "web_tracked" })) {
         return { ok: false as const, reason: group === "retrieval" ? "retrieval_evidence_unavailable" as const : "source_unavailable" as const };
       }
       const alias = assembled.built.sourceAliases[String(src.snapshot._id)];
@@ -2343,7 +2344,6 @@ async function isAuthoritativeReadyAdaptiveSessionActivity(
   options?: {
     learningVoidId?: Id<"learningVoids">;
     blueprint?: Pick<Doc<"learnBlueprintRevisions">, "sourcePolicy"> | null;
-    memo?: DownstreamAuthorityMemo;
   },
 ) {
   if (!isMeaningfulAdaptiveSessionActivity(activity, content)
@@ -2358,7 +2358,6 @@ async function isAuthoritativeReadyAdaptiveSessionActivity(
     preloadedSessionContent: content,
     ...(learningVoidId ? { learningVoidId } : {}),
     ...(options?.blueprint !== undefined ? { blueprint: options.blueprint } : {}),
-    ...(options?.memo ? { authorityMemo: options.memo } : {}),
   });
   return projection.integrityState === "accepted";
 }
@@ -2380,7 +2379,6 @@ type ProviderInput = {
   providerEnabled: boolean;
   model: string | null;
   modelRoutingVersion?: string;
-  hasPublicWebSources?: true;
   objective: { title: string; capability: string; assessmentRubric: LearnV2AssessmentContract };
   sources: Array<{
     alias: string;
@@ -3383,6 +3381,15 @@ export async function beginSessionContentGenerationInTx(
     return { status: "blocked" as const, revision: job.revision + 1 };
   }
   const now = Date.now();
+  if (HAS_PHASE_G_CAPABILITIES) {
+    const backfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx);
+    if (!backfillReady.ok) {
+      throw new LearnSessionContentInputError("downstream_provenance_backfill_required");
+    }
+  }
+  const trackJobPublicSources = job.publicSourceAuditStatus !== "web_tracked"
+    && HAS_PHASE_G_CAPABILITIES
+    && loadedInput.blueprint.sourcePolicy !== "folder_only";
   if (
     !loadedInput.assessment
     && !isTestOnlyMeasurementSession(loadedInput.session)
@@ -3411,6 +3418,7 @@ export async function beginSessionContentGenerationInTx(
       commandIntentDigest: phaseD.commandIntentDigest,
       inputDigest: phaseD.executionInputDigest,
       dispatchSupportingSourceSnapshotIds: phaseD.combinedSourceIds,
+      ...(trackJobPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
       ...(phaseD.providerModelPatch !== undefined
         ? { providerModel: phaseD.providerModelPatch ?? undefined }
         : {}),
@@ -3430,6 +3438,7 @@ export async function beginSessionContentGenerationInTx(
     status: "running",
     checkpoint: "preparing_input",
     revision: job.revision + 1,
+    ...(trackJobPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
     updatedAt: now,
   });
   return { status: "running" as const, revision: job.revision + 1 };
@@ -3478,6 +3487,15 @@ export const beginSessionContentGeneration = internalMutation({
       }
     }
     const now = Date.now();
+    if (HAS_PHASE_G_CAPABILITIES) {
+      const backfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx);
+      if (!backfillReady.ok) {
+        throw new LearnSessionContentInputError("downstream_provenance_backfill_required");
+      }
+    }
+    const trackJobPublicSources = job.publicSourceAuditStatus !== "web_tracked"
+      && HAS_PHASE_G_CAPABILITIES
+      && loadedInput.blueprint.sourcePolicy !== "folder_only";
     if (isPhaseDBegin) {
       const phaseD = await preparePhaseDBeginForJob(ctx, args.tokenIdentifier, loadedInput, job, now);
       if (!phaseD.ok) {
@@ -3500,6 +3518,7 @@ export const beginSessionContentGeneration = internalMutation({
         commandIntentDigest: phaseD.commandIntentDigest,
         inputDigest: phaseD.executionInputDigest,
         dispatchSupportingSourceSnapshotIds: phaseD.combinedSourceIds,
+        ...(trackJobPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
         ...(phaseD.providerModelPatch !== undefined
           ? { providerModel: phaseD.providerModelPatch ?? undefined }
           : {}),
@@ -3519,6 +3538,7 @@ export const beginSessionContentGeneration = internalMutation({
       status: "running",
       checkpoint: "preparing_input",
       revision: job.revision + 1,
+      ...(trackJobPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
       updatedAt: now,
     });
     return { status: "running" as const, revision: job.revision + 1 };
@@ -3617,12 +3637,13 @@ export async function getSessionContentGenerationInputInTx(
       excerpt?: string;
       folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
     }>;
+    if (HAS_PHASE_G_CAPABILITIES && await hasPendingPhaseGDownstreamBackfillOverflow(ctx)) {
+      throw new LearnSessionContentInputError("downstream_provenance_backfill_required");
+    }
     const sourceIds = job.dispatchSupportingSourceSnapshotIds ?? [];
     if (!sourceIds.length || sourceIds.length > 64 || new Set(sourceIds.map(String)).size !== sourceIds.length)
       throw new LearnSessionContentInputError("evidence_unavailable");
-    const generationAuthorityMemo: DownstreamAuthorityMemo = {};
-    let hasPublicWebSources = input.blueprint.sourcePolicy === "folder_plus_web"
-      || input.blueprint.sourcePolicy === "web_only";
+    const forceCanonicalCheck = job.publicSourceAuditStatus === "web_tracked";
     for (const sourceId of sourceIds) {
       const source = await ctx.db.get(sourceId);
       const linked = await ctx.db
@@ -3646,16 +3667,13 @@ export async function getSessionContentGenerationInputInTx(
       if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== learningVoid._id
         || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt)
         throw new LearnSessionContentInputError("evidence_unavailable");
-      if (!hasPublicWebSources && hasUnmarkedPublicWebSnapshotProvenance(source)) {
-        hasPublicWebSources = true;
-      }
       const base = {
         alias: `source-${String(sources.length + 1).padStart(3, "0")}`,
         sourceSnapshotId: sourceId,
         sourceExcerptId: excerpt._id,
       };
       if (source.rightsStatus === "permitted" && excerpt.rightsStatus === "permitted" && excerpt.excerpt?.trim()) {
-        if (await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { memo: generationAuthorityMemo })) {
+        if (await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { forceCanonicalCheck })) {
           throw new LearnSessionContentInputError("evidence_unavailable");
         }
         sources.push({ ...base, excerpt: excerpt.excerpt });
@@ -3670,7 +3688,6 @@ export async function getSessionContentGenerationInputInTx(
       providerEnabled: job.providerEnabled === true,
       model: job.providerModel ?? null,
       ...(job.modelRoutingVersion ? { modelRoutingVersion: job.modelRoutingVersion } : {}),
-      ...(hasPublicWebSources ? { hasPublicWebSources: true as const } : {}),
       objective: {
         title: objective.title,
         capability: objective.capability ?? "",
@@ -3702,6 +3719,9 @@ export const getSessionContentGenerationInput = internalQuery({
       throw new LearnSessionContentInputError("Session-content job unavailable");
     if (!(await hasLearnV2Access(ctx, args.tokenIdentifier)))
       throw new LearnSessionContentInputError("access_revoked");
+    if (HAS_PHASE_G_CAPABILITIES && await hasPendingPhaseGDownstreamBackfillOverflow(ctx)) {
+      throw new LearnSessionContentInputError("downstream_provenance_backfill_required");
+    }
     const input = await inputs(ctx, args.tokenIdentifier, job);
     if (input.assessment) {
       assertNoModelContextOrInterestsInRestrictedPayload("assessment_generation", input.assessment);
@@ -3772,9 +3792,7 @@ export const getSessionContentGenerationInput = internalQuery({
     const sourceIds = job.dispatchSupportingSourceSnapshotIds ?? [];
     if (!sourceIds.length || sourceIds.length > 64 || new Set(sourceIds.map(String)).size !== sourceIds.length)
       throw new LearnSessionContentInputError("evidence_unavailable");
-    const generationAuthorityMemo: DownstreamAuthorityMemo = {};
-    let hasPublicWebSources = input.blueprint.sourcePolicy === "folder_plus_web"
-      || input.blueprint.sourcePolicy === "web_only";
+    const forceCanonicalCheck = job.publicSourceAuditStatus === "web_tracked";
     for (const sourceId of sourceIds) {
       const source = await ctx.db.get(sourceId);
       const linked = await ctx.db
@@ -3798,16 +3816,13 @@ export const getSessionContentGenerationInput = internalQuery({
       if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== learningVoid._id
         || !linked || linked.coverage === "gap" || source.status !== "user_accepted" || source.effectiveStatus !== "user_accepted" || source.conflictStatus !== "clear" || source.evidencePurgedAt || !excerpt)
         throw new LearnSessionContentInputError("evidence_unavailable");
-      if (!hasPublicWebSources && hasUnmarkedPublicWebSnapshotProvenance(source)) {
-        hasPublicWebSources = true;
-      }
       const base = {
         alias: `source-${String(sources.length + 1).padStart(3, "0")}`,
         sourceSnapshotId: sourceId,
         sourceExcerptId: excerpt._id,
       };
       if (source.rightsStatus === "permitted" && excerpt.rightsStatus === "permitted" && excerpt.excerpt?.trim()) {
-        if (await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { memo: generationAuthorityMemo })) {
+        if (await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { forceCanonicalCheck })) {
           throw new LearnSessionContentInputError("evidence_unavailable");
         }
         sources.push({ ...base, excerpt: excerpt.excerpt });
@@ -3822,7 +3837,6 @@ export const getSessionContentGenerationInput = internalQuery({
       providerEnabled: job.providerEnabled === true,
       model: job.providerModel ?? null,
       ...(job.modelRoutingVersion ? { modelRoutingVersion: job.modelRoutingVersion } : {}),
-      ...(hasPublicWebSources ? { hasPublicWebSources: true as const } : {}),
       objective: {
         title: objective.title,
         capability: objective.capability ?? "",
@@ -3837,9 +3851,14 @@ async function verifySessionContentJobPublicSourcesLive(
   ctx: QueryCtx | MutationCtx,
   tokenIdentifier: string,
   job: Doc<"learnJobs">,
-  memo?: DownstreamAuthorityMemo,
 ): Promise<boolean> {
-  const authorityMemo = memo ?? {};
+  const forceCanonicalCheck = job.publicSourceAuditStatus === "web_tracked";
+  if (!forceCanonicalCheck && job.blueprintRevisionId !== undefined) {
+    const blueprint = await ctx.db.get(job.blueprintRevisionId);
+    if (blueprint?.sourcePolicy === "folder_only") {
+      return true;
+    }
+  }
   const uniqueIds = new Map<string, Id<"learnSourceSnapshots">>();
   for (const sourceId of job.dispatchSupportingSourceSnapshotIds ?? []) {
     uniqueIds.set(String(sourceId), sourceId);
@@ -3885,7 +3904,7 @@ async function verifySessionContentJobPublicSourcesLive(
     if (!identity || identity.userId !== tokenIdentifier || identity.learningVoidId !== job.learningVoidId) {
       return false;
     }
-    if (await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { memo: authorityMemo })) {
+    if (await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { forceCanonicalCheck })) {
       return false;
     }
   }
@@ -4064,7 +4083,10 @@ export async function markSessionContentDispatchStartedInTx(
       throw new LearnSessionContentInputError("Session-content provider routing changed");
     }
   }
-  if (!(await verifySessionContentJobPublicSourcesLive(ctx, args.tokenIdentifier, job))) {
+  if (
+    (HAS_PHASE_G_CAPABILITIES || job.publicSourceAuditStatus === "web_tracked")
+    && !(await verifySessionContentJobPublicSourcesLive(ctx, args.tokenIdentifier, job))
+  ) {
     if (args.dispatchProtocolVersion === 2) {
       await settleEvidenceUnavailableSessionContentJob(ctx, job, guard);
       return { status: "blocked" as const, reason: "evidence_unavailable" as const };
@@ -4134,7 +4156,6 @@ export const markSessionContentDispatchStarted = internalMutation({
     providerModel: v.optional(v.string()),
     dispatchRouteSnapshotR2: v.optional(learnDispatchSlotRouteSnapshotValidator),
     dispatchProtocolVersion: v.optional(v.literal(2)),
-    skipOffModePublicSourceCheck: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
@@ -4262,7 +4283,7 @@ export const markSessionContentDispatchStarted = internalMutation({
       }
     }
     if (
-      (HAS_PHASE_G_CAPABILITIES || args.skipOffModePublicSourceCheck !== true)
+      (HAS_PHASE_G_CAPABILITIES || job.publicSourceAuditStatus === "web_tracked")
       && !(await verifySessionContentJobPublicSourcesLive(ctx, args.tokenIdentifier, job))
     ) {
       if (args.dispatchProtocolVersion === 2) {
@@ -4469,7 +4490,10 @@ export async function markSessionContentVerifierDispatchStartedInTx(
       throw new LearnSessionContentInputError("Session-content verifier routing changed");
     }
   }
-  if (!(await verifySessionContentJobPublicSourcesLive(ctx, args.tokenIdentifier, job))) {
+  if (
+    (HAS_PHASE_G_CAPABILITIES || job.publicSourceAuditStatus === "web_tracked")
+    && !(await verifySessionContentJobPublicSourcesLive(ctx, args.tokenIdentifier, job))
+  ) {
     if (args.dispatchProtocolVersion === 2) {
       await settleEvidenceUnavailableSessionContentJob(ctx, job, guard);
       return { status: "blocked" as const, reason: "evidence_unavailable" as const };
@@ -4507,7 +4531,6 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
     verifierRouted: v.optional(v.boolean()),
     dispatchRouteSnapshotR4: v.optional(learnDispatchSlotRouteSnapshotValidator),
     dispatchProtocolVersion: v.optional(v.literal(2)),
-    skipOffModePublicSourceCheck: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
@@ -4642,7 +4665,7 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
       }
     }
     if (
-      (HAS_PHASE_G_CAPABILITIES || args.skipOffModePublicSourceCheck !== true)
+      (HAS_PHASE_G_CAPABILITIES || job.publicSourceAuditStatus === "web_tracked")
       && !(await verifySessionContentJobPublicSourcesLive(ctx, args.tokenIdentifier, job))
     ) {
       if (args.dispatchProtocolVersion === 2) {
@@ -5538,6 +5561,12 @@ async function commitPhaseDV2SessionContentAtomically(
   }
 
   // 10. ALL pins, freshness, D9 verdicts, scoring contract, and holdout gate PASSED — publish atomically!
+  if (HAS_PHASE_G_CAPABILITIES) {
+    const backfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx);
+    if (!backfillReady.ok) {
+      throw new LearnSessionContentInputError("downstream_provenance_backfill_required");
+    }
+  }
   const phaseDManifestCandidates = new Map<string, Id<"learnSourceSnapshots">>();
   for (const src of [...initialCtx.serialized.primarySources, ...initialCtx.serialized.retrievalSources]) {
     phaseDManifestCandidates.set(src.sourceSnapshotId, src.sourceSnapshotId as Id<"learnSourceSnapshots">);
@@ -5546,17 +5575,17 @@ async function commitPhaseDV2SessionContentAtomically(
     phaseDManifestCandidates.set(pinned.sourceSnapshotId, pinned.sourceSnapshotId as Id<"learnSourceSnapshots">);
   }
   const phaseDManifestPairs: Array<{ snapshot: Doc<"learnSourceSnapshots">; identity: Doc<"learnSourceIdentities"> | null }> = [];
-  const phaseDCommitMemo: DownstreamAuthorityMemo = {};
+  const forcePhaseDCanonical = job.publicSourceAuditStatus === "web_tracked";
   for (const snapshotId of phaseDManifestCandidates.values()) {
     const snapshot = await ctx.db.get(snapshotId);
     const identity = snapshot ? await ctx.db.get(snapshot.sourceIdentityId) : null;
-    if (!snapshot || !identity || await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { memo: phaseDCommitMemo })) {
+    if (!snapshot || !identity || await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { forceCanonicalCheck: forcePhaseDCanonical })) {
       return await failAndTerminalize("source_unavailable", "blocked");
     }
     phaseDManifestPairs.push({ snapshot, identity });
   }
   const phaseDPublicSourceIds = buildPublicSourceManifestIds(phaseDManifestPairs, {
-    includeUnmarkedWeb: HAS_PHASE_G_CAPABILITIES || phaseDCommitMemo.hasPhaseGAuthority === true,
+    includeUnmarkedWeb: HAS_PHASE_G_CAPABILITIES || forcePhaseDCanonical,
   });
   const effectiveModelRoutingVersion = job.modelRoutingVersion
     ?? (jobWasRouted ? LEARN_MODEL_ROUTING_VERSION : undefined);
@@ -5578,7 +5607,11 @@ async function commitPhaseDV2SessionContentAtomically(
     teachingAvailability: candidate.teachingAvailability,
     assessmentEligibility: candidate.assessmentEligibility,
     retrievalApplicability: candidate.retrievalState.status,
-    ...(phaseDPublicSourceIds.length > 0 ? { publicSourceSnapshotIds: phaseDPublicSourceIds } : {}),
+    ...(phaseDPublicSourceIds.length > 0
+      ? { publicSourceSnapshotIds: phaseDPublicSourceIds, publicSourceAuditStatus: "web_tracked" as const }
+      : HAS_PHASE_G_CAPABILITIES
+        ? { publicSourceAuditStatus: "folder_only" as const }
+        : {}),
     inputDigest: initialCtx.snapshot.executionInputDigest,
     candidateDigest,
     providerModel: job.providerResponseModel,
@@ -5851,11 +5884,17 @@ export async function commitTreatmentSessionContentCandidateInTx(
     await dispatchFollowUpSessionContentJobGuarded(ctx, job, guard);
     return { status: "generation_failed" as const };
   }
+  if (HAS_PHASE_G_CAPABILITIES) {
+    const backfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx);
+    if (!backfillReady.ok) {
+      throw new LearnSessionContentInputError("downstream_provenance_backfill_required");
+    }
+  }
   const sourceToExcerpt = new Map<string, Id<"learnSourceExcerpts">>();
   const sourceEvidence = new Map<string, { sourceExcerptId: string }>();
   const scoringExcerpts = new Map<string, string>();
   const treatmentManifestPairs: Array<{ snapshot: Doc<"learnSourceSnapshots">; identity: Doc<"learnSourceIdentities"> | null }> = [];
-  const treatmentCommitMemo: DownstreamAuthorityMemo = {};
+  const forceTreatmentCanonical = job.publicSourceAuditStatus === "web_tracked";
   for (const sourceId of job.dispatchSupportingSourceSnapshotIds ?? []) {
     const source = await ctx.db.get(sourceId);
     if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== job.learningVoidId
@@ -5876,7 +5915,7 @@ export async function commitTreatmentSessionContentCandidateInTx(
     const storedEvidence = excerpt?.rightsStatus === "permitted" && !!excerpt.excerpt?.trim() && source.rightsStatus === "permitted";
     const folderLocator = !!excerpt && identity?.userId === args.tokenIdentifier && identity.learningVoidId === job.learningVoidId
       && identity.origin === "folder_document" && !!identity.folderDocumentId && typeof source.contentHash === "string" && typeof source.sourceRevision === "string";
-    if (!excerpt || (!storedEvidence && !folderLocator) || await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { memo: treatmentCommitMemo })) {
+    if (!excerpt || (!storedEvidence && !folderLocator) || await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { forceCanonicalCheck: forceTreatmentCanonical })) {
       await blockGuarded(ctx, job, "evidence_unavailable", guard);
       return { status: "blocked" as const };
     }
@@ -5978,7 +6017,7 @@ export async function commitTreatmentSessionContentCandidateInTx(
   const effectiveTreatmentV1RoutingVersion = job.modelRoutingVersion
     ?? (isRoutedTreatmentV1Job ? LEARN_MODEL_ROUTING_VERSION : undefined);
   const treatmentPublicSourceIds = buildPublicSourceManifestIds(treatmentManifestPairs, {
-    includeUnmarkedWeb: HAS_PHASE_G_CAPABILITIES || treatmentCommitMemo.hasPhaseGAuthority === true,
+    includeUnmarkedWeb: HAS_PHASE_G_CAPABILITIES || forceTreatmentCanonical,
   });
   const contentId = await insertPublishedSessionContentRow(ctx, {
     userId: args.tokenIdentifier,
@@ -5988,7 +6027,11 @@ export async function commitTreatmentSessionContentCandidateInTx(
     objectiveId: input.session.primaryObjectiveId,
     revision: 1,
     status: "published",
-    ...(treatmentPublicSourceIds.length > 0 ? { publicSourceSnapshotIds: treatmentPublicSourceIds } : {}),
+    ...(treatmentPublicSourceIds.length > 0
+      ? { publicSourceSnapshotIds: treatmentPublicSourceIds, publicSourceAuditStatus: "web_tracked" as const }
+      : HAS_PHASE_G_CAPABILITIES
+        ? { publicSourceAuditStatus: "folder_only" as const }
+        : {}),
     inputDigest: job.inputDigest,
     candidateDigest: await digest(candidate),
     providerModel: job.providerResponseModel,
@@ -6118,6 +6161,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       const contentId = await ctx.db.insert("sessionContent", {
         userId: args.tokenIdentifier, studySessionId: input.session._id, studyPlanRevisionId: input.plan._id,
         blueprintRevisionId: input.blueprint._id, objectiveId: input.session.primaryObjectiveId, revision: 1, status: "published",
+        ...(HAS_PHASE_G_CAPABILITIES ? { publicSourceAuditStatus: "folder_only" as const } : {}),
         assessmentPurpose: input.session.assessmentPurpose, assessmentOpportunityId: input.assessment.assessmentOpportunityId,
         inputDigest: job.inputDigest, candidateDigest: await digest(input.assessment.itemPins), generatorVersion: "learn-v2.validated-item.v1",
         createdAt: now, publishedAt: now,
@@ -6195,11 +6239,17 @@ export const commitSessionContentCandidate = pilotInternalMutation({
     }
     if (inPilot && candidate.generatorVersion !== EQUAL_GROUPS_RENDERER) assertStoredOrdinaryScope(scopeRow);
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && candidate.generatorVersion === EQUAL_GROUPS_RENDERER && !pilot) requireSeparation(false);
+    if (HAS_PHASE_G_CAPABILITIES) {
+      const backfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx);
+      if (!backfillReady.ok) {
+        throw new LearnSessionContentInputError("downstream_provenance_backfill_required");
+      }
+    }
     const sourceToExcerpt = new Map<string, Id<"learnSourceExcerpts">>();
     const sourceEvidence = new Map<string, { sourceExcerptId: string }>();
     const scoringExcerpts = new Map<string, string>();
     const publicManifestPairs: Array<{ snapshot: Doc<"learnSourceSnapshots">; identity: Doc<"learnSourceIdentities"> | null }> = [];
-    const legacyCommitMemo: DownstreamAuthorityMemo = {};
+    const forceLegacyCanonical = job.publicSourceAuditStatus === "web_tracked";
     for (const sourceId of job.dispatchSupportingSourceSnapshotIds ?? []) {
       const source = await ctx.db.get(sourceId);
       if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== job.learningVoidId
@@ -6220,7 +6270,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       const storedEvidence = excerpt?.rightsStatus === "permitted" && !!excerpt.excerpt?.trim() && source.rightsStatus === "permitted";
       const folderLocator = !!excerpt && identity?.userId === args.tokenIdentifier && identity.learningVoidId === job.learningVoidId
         && identity.origin === "folder_document" && !!identity.folderDocumentId && typeof source.contentHash === "string" && typeof source.sourceRevision === "string";
-      if (!excerpt || (!storedEvidence && !folderLocator) || await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { memo: legacyCommitMemo })) {
+      if (!excerpt || (!storedEvidence && !folderLocator) || await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { forceCanonicalCheck: forceLegacyCanonical })) {
         await block(ctx, job, "evidence_unavailable");
         return { status: "blocked" as const };
       }
@@ -6339,7 +6389,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
     const effectiveLegacyV1RoutingVersion = job.modelRoutingVersion
       ?? (isRoutedLegacyV1Job ? LEARN_MODEL_ROUTING_VERSION : undefined);
     const publicSourceSnapshotIds = buildPublicSourceManifestIds(publicManifestPairs, {
-      includeUnmarkedWeb: HAS_PHASE_G_CAPABILITIES || legacyCommitMemo.hasPhaseGAuthority === true,
+      includeUnmarkedWeb: HAS_PHASE_G_CAPABILITIES || forceLegacyCanonical,
     });
     const contentId = await ctx.db.insert("sessionContent", {
       userId: args.tokenIdentifier,
@@ -6349,7 +6399,11 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       objectiveId: input.session.primaryObjectiveId,
       revision: 1,
       status: "published",
-      ...(publicSourceSnapshotIds.length > 0 ? { publicSourceSnapshotIds } : {}),
+      ...(publicSourceSnapshotIds.length > 0
+        ? { publicSourceSnapshotIds, publicSourceAuditStatus: "web_tracked" as const }
+        : HAS_PHASE_G_CAPABILITIES
+          ? { publicSourceAuditStatus: "folder_only" as const }
+          : {}),
       inputDigest: job.inputDigest,
       candidateDigest: await digest(candidate),
       providerModel: job.providerResponseModel,
@@ -7326,7 +7380,6 @@ export const executeSessionContentGeneration = internalAction({
             leaseToken: lease.leaseToken,
             expectedRevision: begun.revision,
             dispatchProtocolVersion: 2,
-            ...(!HAS_PHASE_G_CAPABILITIES && !input.hasPublicWebSources ? { skipOffModePublicSourceCheck: true } : {}),
             ...(activeSessionContentRoute.mode !== "legacy_passthrough"
               ? {
                   providerModel: activeProviderModel,
@@ -7539,7 +7592,6 @@ export const executeSessionContentGeneration = internalAction({
           leaseToken: lease.leaseToken,
           expectedRevision: begun.revision,
           dispatchProtocolVersion: 2,
-          ...(!HAS_PHASE_G_CAPABILITIES && !input.hasPublicWebSources ? { skipOffModePublicSourceCheck: true } : {}),
           ...(entailmentRoute.mode !== "legacy_passthrough"
             ? {
                 verifierModel: entailmentRoute.model,
@@ -7703,11 +7755,13 @@ export const retrySessionContentGeneration = mutation({
     const priorJob = terminalJobs[0];
     if (!priorJob || !isLegacyTeachingAllowed([priorJob.teachingExecutionRef]) || priorJob.studyPlanRevisionId !== plan._id || priorJob.blueprintRevisionId !== blueprint._id || !priorJob.dispatchSupportingSourceSnapshotIds?.length)
       throw new LearnSessionContentInputError("Session generation cannot be retried safely");
-    if (HAS_PHASE_G_CAPABILITIES || blueprint.sourcePolicy !== "folder_only") {
-      const retryMemo: DownstreamAuthorityMemo = {};
+    const trackRetryPublicSources = priorJob.publicSourceAuditStatus === "web_tracked"
+      || (HAS_PHASE_G_CAPABILITIES && blueprint.sourcePolicy !== "folder_only");
+    if (trackRetryPublicSources) {
+      const forceRetryCanonical = priorJob.publicSourceAuditStatus === "web_tracked";
       for (const sourceId of priorJob.dispatchSupportingSourceSnapshotIds) {
         const snapshot = await ctx.db.get(sourceId);
-        if (!snapshot || await isDownstreamPublicSourceWithdrawn(ctx, snapshot, undefined, { memo: retryMemo })) {
+        if (!snapshot || await isDownstreamPublicSourceWithdrawn(ctx, snapshot, undefined, { forceCanonicalCheck: forceRetryCanonical })) {
           throw new LearnSessionContentInputError("Session generation cannot be retried safely");
         }
       }
@@ -7912,6 +7966,7 @@ export const retrySessionContentGeneration = mutation({
         expectedSessionRevision: sessionRevision,
         attempts: attemptsUsed,
         dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
+        ...(trackRetryPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
         providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
         providerModel: resolveLearnJobProviderModel(
           "R2_session_content",
@@ -8029,6 +8084,7 @@ export const retrySessionContentGeneration = mutation({
       expectedSessionRevision: sessionRevision,
       attempts: 0,
       dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
+      ...(trackRetryPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
       providerModel: isLearnOpenWeightRoutingEnabled()
         ? resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
@@ -8366,8 +8422,14 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         assessment: todayAssessmentSummary({ kind: 'blocked', reasonCode: SEPARATION_VERIFICATION_INCOMPLETE, opportunity: null, state: null }), deliveryGrant: null };
       if (!proofs) await assertPilotGenerationAllowed(ctx, pilotTargets, userId);
     }
+    if (HAS_PHASE_G_CAPABILITIES) {
+      const backfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx);
+      if (!backfillReady.ok) {
+        throw new LearnSessionContentInputError("Downstream public-source provenance backfill is required");
+      }
+    }
     const prior = precheckedPrior !== undefined
-      ? precheckedPrior
+      ? (HAS_PHASE_G_CAPABILITIES && precheckedPrior ? await ctx.db.get(precheckedPrior._id) : precheckedPrior)
       : await ctx.db
           .query("learnPlanCommandReceipts")
           .withIndex("by_userId_and_idempotencyKey", (q) =>
@@ -8384,25 +8446,23 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         throw new LearnSessionContentInputError(
           "Idempotency key was already used for a different request",
         );
-      const { checkPublicSourcesOnReplay, ...publicSaved } = JSON.parse(prior.response) as {
+      const saved = JSON.parse(prior.response) as {
         status: "in_progress";
         sessionContentId: Id<"sessionContent">;
         sessionContentRevision: number;
-        checkPublicSourcesOnReplay?: boolean;
       };
       const mustCheckReplayPublicSources =
-        publicSaved.status === "in_progress"
+        saved.status === "in_progress"
         && (
           phaseDEnabled
           || HAS_PHASE_G_CAPABILITIES
-          || checkPublicSourcesOnReplay === true
-          || (blueprint.sourcePolicy !== undefined && blueprint.sourcePolicy !== "folder_only")
+          || prior.publicSourceAuditStatus === "web_tracked"
         );
       if (mustCheckReplayPublicSources) {
-        const replayContent = await ctx.db.get(publicSaved.sessionContentId);
+        const replayContent = await ctx.db.get(saved.sessionContentId);
         if (
           !replayContent
-          || publicSaved.sessionContentRevision !== args.expectedContentRevision
+          || saved.sessionContentRevision !== args.expectedContentRevision
           || (phaseDEnabled && !await isAdmittedSessionContinuationValid(ctx, userId, {
             learningVoid,
             blueprintRevision: blueprint,
@@ -8410,18 +8470,19 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
             studyPlanRevision: plan,
             studySession: session,
             sessionContent: replayContent,
-            expectedContentId: publicSaved.sessionContentId,
-            expectedContentRevision: publicSaved.sessionContentRevision,
+            expectedContentId: saved.sessionContentId,
+            expectedContentRevision: saved.sessionContentRevision,
           }))
-          || (isContentPublicSourceAuthorityRequired(replayContent, blueprint)
+          || ((isContentPublicSourceAuthorityRequired(replayContent, blueprint) || prior.publicSourceAuditStatus === "web_tracked")
             && !(await verifySessionContentPublicSourcesLive(ctx, userId, replayContent, learningVoid._id, {
               blueprint,
+              forceCanonicalCheck: prior.publicSourceAuditStatus === "web_tracked",
             })).ok)
         ) {
           throw new LearnSessionContentInputError("Study session is not ready");
         }
       }
-      return publicSaved;
+      return saved;
     }
     if (
       session.status !== "ready" ||
@@ -8457,12 +8518,10 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         throw new LearnSessionContentInputError("Published session content evidence is unavailable");
       }
     }
-    const startAuthorityMemo: DownstreamAuthorityMemo = {};
     let verifiedPublicSourceIds: Id<"learnSourceSnapshots">[] = [];
     if (isContentPublicSourceAuthorityRequired(content, blueprint)) {
       const livePublic = await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id, {
         blueprint,
-        memo: startAuthorityMemo,
       });
       if (!livePublic.ok) {
         throw new LearnSessionContentInputError("Published session content evidence is unavailable");
@@ -8520,8 +8579,11 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       admittedSnapshotId = persisted.snapshotId;
     }
     const isPhaseDV2Session = phaseDEnabled && content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION;
-    if (content.publicSourceSnapshotIds === undefined && verifiedPublicSourceIds.length > 0) {
-      await ctx.db.patch(content._id, { publicSourceSnapshotIds: verifiedPublicSourceIds });
+    if (HAS_PHASE_G_CAPABILITIES && content.publicSourceSnapshotIds === undefined && verifiedPublicSourceIds.length > 0) {
+      await ctx.db.patch(content._id, {
+        publicSourceSnapshotIds: verifiedPublicSourceIds,
+        publicSourceAuditStatus: "web_tracked",
+      });
     }
     await patchLearnSession(ctx, session, {
       status: "in_progress",
@@ -8545,7 +8607,6 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content, {
         learningVoidId: learningVoid._id,
         blueprint,
-        memo: startAuthorityMemo,
       }) ? adaptive : null;
     if (adaptive?.activity.boundaryOrdinal === 1) {
       const firstValueEligibility = meaningfulAdaptive ? "ready_factual_content" as const : "excluded" as const;
@@ -8602,17 +8663,20 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         metadata,
       });
     }
-    const recordPublicReplayCheck =
-      content.publicSourceSnapshotIds !== undefined
-      || verifiedPublicSourceIds.length > 0
-      || hasPotentialUnmarkedWebContent(content, blueprint);
+    const receiptPublicSourceAuditStatus =
+      hasStoredDownstreamLessonProvenance(content) || verifiedPublicSourceIds.length > 0
+        ? ("web_tracked" as const)
+        : HAS_PHASE_G_CAPABILITIES
+          ? ("not_web" as const)
+          : undefined;
     await ctx.db.insert("learnPlanCommandReceipts", {
       userId,
       learningVoidId: plan.learningVoidId,
       idempotencyKey: args.idempotencyKey,
       command: "startStudySession",
       requestFingerprint: fingerprint,
-      response: JSON.stringify(recordPublicReplayCheck ? { ...response, checkPublicSourcesOnReplay: true } : response),
+      response: JSON.stringify(response),
+      ...(receiptPublicSourceAuditStatus ? { publicSourceAuditStatus: receiptPublicSourceAuditStatus } : {}),
       createdAt: Date.now(),
     });
     return response;
@@ -8664,8 +8728,10 @@ export const recordMeaningfulActivityStarted = pilotMutation({
       throw new LearnSessionContentInputError("Adaptive activity is not ready");
     }
     const meaningfulLearningVoidId = adaptive.activity.learningVoidId ?? adaptive.thread.learningVoidId;
-    const meaningfulAuthorityMemo: DownstreamAuthorityMemo = {};
-    const meaningfulBlueprint = content.blueprintRevisionId && isContentPublicSourceAuthorityRequired(content)
+    const meaningfulBlueprint = HAS_PHASE_G_CAPABILITIES
+      && !hasStoredDownstreamLessonProvenance(content)
+      && content.publicSourceAuditStatus !== "folder_only"
+      && content.blueprintRevisionId
       ? await ctx.db.get(content.blueprintRevisionId)
       : null;
     if (
@@ -8673,7 +8739,6 @@ export const recordMeaningfulActivityStarted = pilotMutation({
       && isContentPublicSourceAuthorityRequired(content, meaningfulBlueprint)
       && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, meaningfulLearningVoidId, {
         blueprint: meaningfulBlueprint,
-        memo: meaningfulAuthorityMemo,
       })).ok
     ) {
       throw new LearnSessionContentInputError("Adaptive activity is not ready");
@@ -8681,7 +8746,6 @@ export const recordMeaningfulActivityStarted = pilotMutation({
     if (!(await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content, {
       ...(meaningfulLearningVoidId ? { learningVoidId: meaningfulLearningVoidId } : {}),
       blueprint: meaningfulBlueprint,
-      memo: meaningfulAuthorityMemo,
     }))) {
       throw new LearnSessionContentInputError("Adaptive activity is not ready");
     }
@@ -8956,12 +9020,10 @@ const getSessionContentRead = defineTeachingRead({
         ...rows.map(({ sourceExcerptId: _private, ...row }) => row),
       );
     }
-    const contentAuthorityMemo: DownstreamAuthorityMemo = {};
     if (checkContentPublicAuthority) {
       const livePublic = await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id, {
         preloadedSupports: rawSupports,
         blueprint,
-        memo: contentAuthorityMemo,
       });
       if (!livePublic.ok) return null;
     }
@@ -8976,7 +9038,6 @@ const getSessionContentRead = defineTeachingRead({
       && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content, {
         learningVoidId: learningVoid._id,
         blueprint,
-        memo: contentAuthorityMemo,
       })
       ? {
           purpose: adaptive.activity.purpose,
@@ -9026,6 +9087,9 @@ function todayTeachingProjection(value: Awaited<ReturnType<typeof getSessionCont
 export const getSessionContent = pilotQuery({
   args: getSessionContentRead.query.args,
   handler: (ctx, args) => withLearnReadBudget(ctx, async ctx => {
+    if (HAS_PHASE_G_CAPABILITIES && await hasPendingPhaseGDownstreamBackfillOverflow(ctx)) {
+      return null;
+    }
     const target = { surface: 'today' as const, sessionId: args.studySessionId, opportunityId: args.assessmentOpportunityId };
     let gate: TodayContentGate;
     try { gate = await todayContentGate(ctx, args.studySessionId, false); }
@@ -9059,6 +9123,12 @@ export const getSessionContent = pilotQuery({
 const studyDelivery = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFunctionReference<'mutation'>('learnV2SessionContent:deliverStudyWithinBudget'), args), {
   args: getSessionContentRead.delivery.args,
   handler: async (ctx, args) => {
+    if (HAS_PHASE_G_CAPABILITIES) {
+      const backfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx);
+      if (!backfillReady.ok) {
+        return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied' as const, reasonCode: 'unavailable' as const }, value: null };
+      }
+    }
     const gate = await todayContentGate(ctx, args.studySessionId, true);
     if (gate.kind === 'withheld') return { admission: { version: LEARN_HELP_ADMISSION_VERSION, status: 'ordinary' as const }, value: gate.value };
     const phaseDEnabled = isPhaseDProgressionEnabled('today');
@@ -9173,11 +9243,13 @@ export async function retrySessionContentGenerationInTx(
   const priorJob = terminalJobs[0];
   if (!priorJob || priorJob.studyPlanRevisionId !== plan._id || priorJob.blueprintRevisionId !== blueprint._id || !priorJob.dispatchSupportingSourceSnapshotIds?.length)
     throw new LearnSessionContentInputError("Session generation cannot be retried safely");
-  if (HAS_PHASE_G_CAPABILITIES || blueprint.sourcePolicy !== "folder_only") {
-    const retryInTxMemo: DownstreamAuthorityMemo = {};
+  const trackRetryInTxPublicSources = priorJob.publicSourceAuditStatus === "web_tracked"
+    || (HAS_PHASE_G_CAPABILITIES && blueprint.sourcePolicy !== "folder_only");
+  if (trackRetryInTxPublicSources) {
+    const forceRetryInTxCanonical = priorJob.publicSourceAuditStatus === "web_tracked";
     for (const sourceId of priorJob.dispatchSupportingSourceSnapshotIds) {
       const snapshot = await ctx.db.get(sourceId);
-      if (!snapshot || await isDownstreamPublicSourceWithdrawn(ctx, snapshot, undefined, { memo: retryInTxMemo })) {
+      if (!snapshot || await isDownstreamPublicSourceWithdrawn(ctx, snapshot, undefined, { forceCanonicalCheck: forceRetryInTxCanonical })) {
         throw new LearnSessionContentInputError("Session generation cannot be retried safely");
       }
     }
@@ -9378,6 +9450,7 @@ export async function retrySessionContentGenerationInTx(
       expectedSessionRevision: sessionRevision,
       attempts: attemptsUsed,
       dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
+      ...(trackRetryInTxPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
       providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
       providerModel: resolveLearnJobProviderModel(
         "R2_session_content",
@@ -9495,6 +9568,7 @@ export async function retrySessionContentGenerationInTx(
     expectedSessionRevision: sessionRevision,
     attempts: 0,
     dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
+    ...(trackRetryInTxPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
     providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
     providerModel: isLearnOpenWeightRoutingEnabled()
       ? resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
@@ -9533,6 +9607,12 @@ export async function startStudySessionInTx(
 ): Promise<{ status: "in_progress"; sessionContentId: Id<"sessionContent">; sessionContentRevision: number } | null> {
   if (!args.idempotencyKey.trim() || args.idempotencyKey.length > 128)
     throw new LearnSessionContentInputError("Idempotency key is invalid");
+  if (HAS_PHASE_G_CAPABILITIES) {
+    const backfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx);
+    if (!backfillReady.ok) {
+      throw new LearnSessionContentInputError("Downstream public-source provenance backfill is required");
+    }
+  }
   const fingerprint = sessionStartFingerprint(args);
   const prior = await ctx.db.query("learnPlanCommandReceipts")
     .withIndex("by_userId_and_idempotencyKey", (q) => q.eq("userId", userId).eq("idempotencyKey", args.idempotencyKey))
@@ -9553,39 +9633,29 @@ export async function startStudySessionInTx(
       pilotAllows: !hasStoredPilotScope(prior) && !hasStoredPilotScope(replayVoid) && !hasStoredPilotScope(replayFolder),
     });
     if (!replayDecision.allowed) return null;
-    const { checkPublicSourcesOnReplay, ...publicSaved } = JSON.parse(prior.response) as {
+    const saved = JSON.parse(prior.response) as {
       status: "in_progress";
       sessionContentId: Id<"sessionContent">;
       sessionContentRevision: number;
-      checkPublicSourcesOnReplay?: boolean;
     };
-    const replayContent = publicSaved.status === "in_progress"
-      ? await ctx.db.get(publicSaved.sessionContentId)
-      : null;
-    const replayBlueprint = replayContent?.blueprintRevisionId
-      ? await ctx.db.get(replayContent.blueprintRevisionId)
-      : null;
     const mustCheckTreatmentReplay =
-      publicSaved.status === "in_progress"
+      saved.status === "in_progress"
       && (
         isPhaseDProgressionEnabled('today')
         || HAS_PHASE_G_CAPABILITIES
-        || checkPublicSourcesOnReplay === true
-        || !replayContent
-        || isContentPublicSourceAuthorityRequired(replayContent, replayBlueprint)
+        || prior.publicSourceAuditStatus === "web_tracked"
       );
     if (mustCheckTreatmentReplay) {
       const replaySession = await getLearnSession(ctx, args.studySessionId);
+      const replayContent = await ctx.db.get(saved.sessionContentId);
       const replayPlan = replaySession ? await ctx.db.get(replaySession.studyPlanRevisionId) : null;
       const replayStable = replayPlan ? await ctx.db.get(replayPlan.studyPlanId) : null;
       const effectiveReplayBlueprint = replayPlan?.blueprintRevisionId
-        ? (replayBlueprint && replayBlueprint._id === replayPlan.blueprintRevisionId
-          ? replayBlueprint
-          : await ctx.db.get(replayPlan.blueprintRevisionId))
+        ? await ctx.db.get(replayPlan.blueprintRevisionId)
         : null;
       if (
         !replaySession || !replayContent || !replayPlan || !replayStable || !effectiveReplayBlueprint
-        || publicSaved.sessionContentRevision !== args.expectedContentRevision
+        || saved.sessionContentRevision !== args.expectedContentRevision
         || (isPhaseDProgressionEnabled('today') && !await isAdmittedSessionContinuationValid(ctx, userId, {
           learningVoid: replayVoid,
           blueprintRevision: effectiveReplayBlueprint,
@@ -9593,18 +9663,19 @@ export async function startStudySessionInTx(
           studyPlanRevision: replayPlan,
           studySession: replaySession,
           sessionContent: replayContent,
-          expectedContentId: publicSaved.sessionContentId,
-          expectedContentRevision: publicSaved.sessionContentRevision,
+          expectedContentId: saved.sessionContentId,
+          expectedContentRevision: saved.sessionContentRevision,
         }))
-        || (isContentPublicSourceAuthorityRequired(replayContent, effectiveReplayBlueprint)
+        || ((isContentPublicSourceAuthorityRequired(replayContent, effectiveReplayBlueprint) || prior.publicSourceAuditStatus === "web_tracked")
           && !(await verifySessionContentPublicSourcesLive(ctx, userId, replayContent, replayVoid._id, {
             blueprint: effectiveReplayBlueprint,
+            forceCanonicalCheck: prior.publicSourceAuditStatus === "web_tracked",
           })).ok)
       ) {
         return null;
       }
     }
-    return publicSaved;
+    return saved;
   }
   const session = await getLearnSession(ctx, args.studySessionId);
   if (!session || session.userId !== userId) return null;
@@ -9659,12 +9730,10 @@ export async function startStudySessionInTx(
       return null;
     }
   }
-  const treatmentStartMemo: DownstreamAuthorityMemo = {};
   let verifiedTreatmentPublicSourceIds: Id<"learnSourceSnapshots">[] = [];
   if (isContentPublicSourceAuthorityRequired(content, blueprint)) {
     const livePublic = await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id, {
       blueprint,
-      memo: treatmentStartMemo,
     });
     if (!livePublic.ok) {
       throw new LearnSessionContentInputError("Published session content evidence is unavailable");
@@ -9738,8 +9807,11 @@ export async function startStudySessionInTx(
     admittedSnapshotId = persisted.snapshotId;
   }
   const isPhaseDV2Session = isPhaseDProgressionEnabled('today') && content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION;
-  if (content.publicSourceSnapshotIds === undefined && verifiedTreatmentPublicSourceIds.length > 0) {
-    await ctx.db.patch(content._id, { publicSourceSnapshotIds: verifiedTreatmentPublicSourceIds });
+  if (HAS_PHASE_G_CAPABILITIES && content.publicSourceSnapshotIds === undefined && verifiedTreatmentPublicSourceIds.length > 0) {
+    await ctx.db.patch(content._id, {
+      publicSourceSnapshotIds: verifiedTreatmentPublicSourceIds,
+      publicSourceAuditStatus: "web_tracked",
+    });
   }
   await patchLearnSession(ctx, session, {
     status: "in_progress",
@@ -9764,7 +9836,6 @@ export async function startStudySessionInTx(
     && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content, {
       learningVoidId: learningVoid._id,
       blueprint,
-      memo: treatmentStartMemo,
     }) ? adaptive : null;
   if (adaptive?.activity.boundaryOrdinal === 1) {
     const firstValueEligibility = meaningfulAdaptive ? "ready_factual_content" as const : "excluded" as const;
@@ -9826,17 +9897,20 @@ export async function startStudySessionInTx(
     sessionContentId: content._id,
     sessionContentRevision: content.revision,
   };
-  const recordTreatmentPublicReplayCheck =
-    content.publicSourceSnapshotIds !== undefined
-    || verifiedTreatmentPublicSourceIds.length > 0
-    || hasPotentialUnmarkedWebContent(content, blueprint);
+  const treatmentReceiptPublicSourceAuditStatus =
+    hasStoredDownstreamLessonProvenance(content) || verifiedTreatmentPublicSourceIds.length > 0
+      ? ("web_tracked" as const)
+      : HAS_PHASE_G_CAPABILITIES
+        ? ("not_web" as const)
+        : undefined;
   await ctx.db.insert("learnPlanCommandReceipts", {
     userId,
     learningVoidId: plan.learningVoidId,
     idempotencyKey: args.idempotencyKey,
     command: "startStudySession",
     requestFingerprint: fingerprint,
-    response: JSON.stringify(recordTreatmentPublicReplayCheck ? { ...response, checkPublicSourcesOnReplay: true } : response),
+    response: JSON.stringify(response),
+    ...(treatmentReceiptPublicSourceAuditStatus ? { publicSourceAuditStatus: treatmentReceiptPublicSourceAuditStatus } : {}),
     teachingExecutionRef,
     createdAt: now,
   });
@@ -9849,6 +9923,9 @@ export async function getSessionContentInTx(
   userId: string,
   guard: VersionedTeachingTxGuard,
 ) {
+  if (HAS_PHASE_G_CAPABILITIES && await hasPendingPhaseGDownstreamBackfillOverflow(ctx)) {
+    return null;
+  }
   const session = await getLearnSession(ctx, studySessionId);
   if (!session || session.userId !== userId || isTestOnlyMeasurementSession(session)) return null;
   if (session.status !== "ready" && session.status !== "in_progress") return null;
@@ -10013,3 +10090,68 @@ export async function getSessionContentInTx(
     supports,
   };
 }
+
+const MAX_DOWNSTREAM_BACKFILL_CONTINUATION_DEPTH = 64;
+
+type BackfillPhaseGDownstreamLessonProvenanceResult =
+  | { ok: false; enabled: false; reason: "phase_g_disabled" }
+  | {
+      ok: true;
+      enabled: true;
+      processed: number;
+      backfilledWebContent: number;
+      markedFolderOnlyContent: number;
+      markedIncompleteContent: number;
+      backfilledReceipts: number;
+      backfilledJobs: number;
+      hasMore: boolean;
+      continuationScheduled?: true;
+    };
+
+/**
+ * Pre-activation / enabled-mode bounded idempotent migration for Phase G
+ * downstream lesson provenance (`#855`):
+ * - When Phase G is OFF: fails closed immediately with 0 DB reads, 0 writes,
+ *   and 0 scheduled jobs (`#642` Dark-Merge Bar & Learn Standard #1).
+ * - When Phase G is ON: audits unmarked published `sessionContent` rows
+ *   (including legacy V1 lessons lacking `candidateDigest` and
+ *   `blueprint.sourcePolicy`), `startStudySession` receipts, and active
+ *   `learnJobs` in bounded batches, persisting complete sorted
+ *   `publicSourceSnapshotIds` manifests and row-level audit markers so rollback
+ *   keeps all downstream surfaces suppressed while ordinary off-mode and
+ *   `folder_only` paths preserve exact +0 parity.
+ */
+export const backfillPhaseGDownstreamLessonProvenance = internalMutation({
+  args: {
+    batchSize: v.optional(v.number()),
+    scheduleContinuation: v.optional(v.boolean()),
+    continuationDepth: v.optional(v.number()),
+  },
+  handler: async (ctx, args): Promise<BackfillPhaseGDownstreamLessonProvenanceResult> => {
+    if (!HAS_PHASE_G_CAPABILITIES) {
+      return { ok: false as const, enabled: false as const, reason: "phase_g_disabled" as const };
+    }
+    const batchSize = typeof args.batchSize === "number" && Number.isSafeInteger(args.batchSize)
+      ? args.batchSize
+      : PHASE_G_DOWNSTREAM_BACKFILL_BATCH_SIZE;
+    const result = await runPhaseGDownstreamLessonProvenanceBackfillBatch(ctx, batchSize);
+    const depth = typeof args.continuationDepth === "number" && Number.isSafeInteger(args.continuationDepth) && args.continuationDepth >= 0
+      ? args.continuationDepth
+      : 0;
+    let continuationScheduled = false;
+    if (result.hasMore && args.scheduleContinuation !== false && depth < MAX_DOWNSTREAM_BACKFILL_CONTINUATION_DEPTH) {
+      await ctx.scheduler.runAfter(0, internal.learnV2SessionContent.backfillPhaseGDownstreamLessonProvenance, {
+        batchSize,
+        scheduleContinuation: true,
+        continuationDepth: depth + 1,
+      });
+      continuationScheduled = true;
+    }
+    return {
+      ok: true as const,
+      enabled: true as const,
+      ...result,
+      ...(continuationScheduled ? { continuationScheduled: true as const } : {}),
+    };
+  },
+});

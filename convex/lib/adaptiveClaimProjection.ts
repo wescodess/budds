@@ -10,10 +10,10 @@ import { getLiveFolder } from './folderAncestry'
 import { documentMatchesSnapshot } from './learnV2BackingSource'
 import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 import {
+  hasStoredDownstreamLessonProvenance,
   isContentPublicSourceAuthorityRequired,
   isDownstreamPublicSourceWithdrawn,
   verifySessionContentPublicSourcesLive,
-  type DownstreamAuthorityMemo,
 } from './learnPhaseGDownstreamAuthority'
 
 const MAX_ACTIVITY_EVIDENCE_REFERENCES = 16
@@ -78,19 +78,20 @@ export async function loadAdaptiveClaimProjection(
     learningVoidId?: Id<'learningVoids'>
     blueprint?: (Pick<Doc<'learnBlueprintRevisions'>, 'sourcePolicy'> & Partial<Pick<Doc<'learnBlueprintRevisions'>, 'learningVoidId'>>) | null
     preloadedSessionContent?: Doc<'sessionContent'> | null
-    authorityMemo?: DownstreamAuthorityMemo
   },
 ): Promise<LoadedAdaptiveClaimProjection> {
   const sessionContent = input.preloadedSessionContent !== undefined
     ? input.preloadedSessionContent
     : await ctx.db.get(input.sessionContentId)
   const graph = await loadAdaptiveClaimGraph(ctx, input.evidenceReferences)
-  const memo: DownstreamAuthorityMemo = input.authorityMemo ?? {}
   let manifestWithdrawn = false
   if (sessionContent && isContentPublicSourceAuthorityRequired(sessionContent, input.blueprint)) {
     const resolvedBlueprint = input.blueprint !== undefined
       ? input.blueprint
-      : sessionContent.publicSourceSnapshotIds === undefined && sessionContent.blueprintRevisionId
+      : HAS_PHASE_G_CAPABILITIES
+        && !hasStoredDownstreamLessonProvenance(sessionContent)
+        && sessionContent.publicSourceAuditStatus !== 'folder_only'
+        && sessionContent.blueprintRevisionId
         ? await ctx.db.get(sessionContent.blueprintRevisionId)
         : null
     if (isContentPublicSourceAuthorityRequired(sessionContent, resolvedBlueprint)) {
@@ -109,7 +110,7 @@ export async function loadAdaptiveClaimProjection(
           input.userId,
           sessionContent,
           resolvedVoidId,
-          { blueprint: resolvedBlueprint, memo },
+          { blueprint: resolvedBlueprint },
         )
         if (!livePublic.ok) {
           manifestWithdrawn = true
@@ -157,7 +158,7 @@ export async function loadAdaptiveClaimProjection(
           : null,
       },
     })
-    if (manifestWithdrawn || (snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { memo }))) {
+    if (manifestWithdrawn || (snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity))) {
       return {
         ...projected,
         claimText: null,
@@ -204,7 +205,6 @@ export async function loadPhaseDAdaptiveClaimProjection(
     surfaceRolesByOrder: ReadonlyMap<number, LearnTeachingSurfaceRole[]>
     blueprint?: Pick<Doc<'learnBlueprintRevisions'>, 'sourcePolicy'> | null
     preloadedSessionContent?: Doc<'sessionContent'> | null
-    authorityMemo?: DownstreamAuthorityMemo
   },
 ): Promise<LoadedPhaseDAdaptiveClaimProjection> {
   if (input.releasedClaimOrders.length === 0) {
@@ -222,12 +222,10 @@ export async function loadPhaseDAdaptiveClaimProjection(
   ) {
     return { claims: [], integrityState: 'unavailable' }
   }
-  const memo: DownstreamAuthorityMemo = input.authorityMemo ?? {}
   if (
     isContentPublicSourceAuthorityRequired(sessionContent, input.blueprint)
     && !(await verifySessionContentPublicSourcesLive(ctx, input.userId, sessionContent, input.learningVoidId, {
       blueprint: input.blueprint,
-      memo,
     })).ok
   ) {
     return { claims: [], integrityState: 'unavailable' }
@@ -391,7 +389,7 @@ export async function loadPhaseDAdaptiveClaimProjection(
         },
       })
 
-      const publicSourceWithdrawn = snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { memo })
+      const publicSourceWithdrawn = snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity)
       const normalized = folderDocumentMissing
         ? {
             ...candidate,
@@ -416,7 +414,7 @@ export async function loadPhaseDAdaptiveClaimProjection(
       }
       if (normalized.integrityState === 'accepted') {
         bestProjection = normalized
-        if (!HAS_PHASE_G_CAPABILITIES && sessionContent.publicSourceSnapshotIds === undefined) {
+        if (!HAS_PHASE_G_CAPABILITIES && !hasStoredDownstreamLessonProvenance(sessionContent)) {
           break
         }
         continue

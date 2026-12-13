@@ -11,11 +11,11 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { readLearnAuthorityRows, requireLearnAuthorityReadRoom } from './learnV2AuthorityReads'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 import {
   areContentManifestPublicSourcesLive,
-  isContentPublicSourceAuthorityRequired,
+  hasStoredDownstreamLessonProvenance,
   isDownstreamPublicSourceWithdrawn,
-  type DownstreamAuthorityMemo,
 } from './learnPhaseGDownstreamAuthority'
 
 const CARRY_EVIDENCE_BYTES = 512 * 1024
@@ -35,18 +35,17 @@ export async function readLearnV2ContentEvidenceSources(
 ): Promise<Set<Id<'learnSourceSnapshots'>> | null> {
   if (content.userId !== userId || content.status !== 'published'
     || hasStoredPilotScope(content) && await isRetiringPilot(ctx, { learningVoidId }, userId)) return null
-  const authorityMemo: DownstreamAuthorityMemo = {}
   const manifestBlueprint = blueprint !== undefined
     ? blueprint
     : content.blueprintRevisionId
-        && content.publicSourceSnapshotIds === undefined
-        && isContentPublicSourceAuthorityRequired(content)
+        && HAS_PHASE_G_CAPABILITIES
+        && !hasStoredDownstreamLessonProvenance(content)
+        && content.publicSourceAuditStatus !== 'folder_only'
       ? await ctx.db.get(content.blueprintRevisionId)
       : null
   if (
     !await areContentManifestPublicSourcesLive(ctx, userId, content, learningVoidId, {
       blueprint: manifestBlueprint,
-      memo: authorityMemo,
     })
   ) {
     return null
@@ -176,7 +175,7 @@ export async function readLearnV2ContentEvidenceSources(
         && typeof source.contentHash === 'string' && !!source.contentHash.trim()
         && typeof source.sourceRevision === 'string' && !!source.sourceRevision.trim()
       if (!storedEvidence && !folderLocator) return null
-      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { memo: authorityMemo })) return null
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) return null
       if ((bound || isV2) && !sourceIds.has(source._id) && !await sourceBodyAvailable(ctx, userId, source._id)) return null
       sourceIds.add(source._id)
       if (sourceIds.size > 64) return null

@@ -55,7 +55,7 @@ import type { LearnV2FollowUpReason, LearnV2TeachingPurpose } from '../shared/le
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { matchesLegacyFingerprint } from './lib/learnV2ResponsePrivacy'
-import { sourceSupportsGeneration } from './lib/learnV2BackingSource'
+import { inspectSourceForGeneration } from './lib/learnV2BackingSource'
 import { disclosureLiterals, planSummary, projectFields, projectPlan } from './lib/learnV2AssessmentDisclosure'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { HAS_APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochFlag'
@@ -425,15 +425,20 @@ async function digest(value: unknown) {
   return `sha256:${[...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
 }
 
-async function supportedSourceIds(ctx: MutationCtx, userId: string, objectiveId: Id<'learnObjectives'>) {
+async function supportedSourceIdsWithProvenance(ctx: MutationCtx, userId: string, objectiveId: Id<'learnObjectives'>) {
   const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objectiveId)).take(65)
   if (links.length > 64) throw new Error('Session content source scope is outside the bounded contract')
   const sourceIds: Id<'learnSourceSnapshots'>[] = []
+  let hasTrackedPublicSource = false
   for (const link of links) {
-    if (link.coverage !== 'gap' && await sourceSupportsGeneration(ctx, userId, link.sourceSnapshotId)) sourceIds.push(link.sourceSnapshotId)
+    if (link.coverage === 'gap') continue
+    const inspected = await inspectSourceForGeneration(ctx, userId, link.sourceSnapshotId)
+    if (!inspected.supported) continue
+    sourceIds.push(link.sourceSnapshotId)
+    if (inspected.trackedPublicSource) hasTrackedPublicSource = true
   }
   const unique = [...new Map(sourceIds.map(id => [String(id), id])).values()].sort((a, b) => String(a).localeCompare(String(b)))
-  return unique
+  return { sourceIds: unique, hasTrackedPublicSource }
 }
 
 async function scheduleOrderedSessionContentJobs(
@@ -458,7 +463,7 @@ async function scheduleOrderedSessionContentJobs(
 ) {
   const created: Id<'learnJobs'>[] = []
   for (const session of params.sessions) {
-    const supportIds = await supportedSourceIds(ctx, params.userId, session.objectiveId)
+    const { sourceIds: supportIds, hasTrackedPublicSource } = await supportedSourceIdsWithProvenance(ctx, params.userId, session.objectiveId)
     let inputDigest: string
     let commandIntentDigest: string | undefined
     if (session.workloadBinding) {
@@ -509,6 +514,7 @@ async function scheduleOrderedSessionContentJobs(
       expectedSessionRevision: session.revision,
       attempts: 0,
       dispatchSupportingSourceSnapshotIds: supportIds,
+      ...(hasTrackedPublicSource ? { publicSourceAuditStatus: 'web_tracked' as const } : {}),
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
       providerModel: isLearnOpenWeightRoutingEnabled()
         ? resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL)

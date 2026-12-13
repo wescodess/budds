@@ -22,7 +22,6 @@ import {
   areContentManifestPublicSourcesLive,
   isContentPublicSourceAuthorityRequired,
   isDownstreamPublicSourceWithdrawn,
-  type DownstreamAuthorityMemo,
 } from './learnPhaseGDownstreamAuthority'
 
 export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCtx, userId: string,
@@ -73,11 +72,9 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       const session = await getLearnSession(ctx, pins.studySessionId)
       if (!content || content.userId !== userId || content.revision !== pins.contentRevision || content.status !== 'published'
         || session?.userId !== userId || mode !== 'publication' && session.startedSessionContentId !== content._id) throw new LearnScoringInputError('Learn scoring pins mismatch')
-      const scoringAuthorityMemo: DownstreamAuthorityMemo = {}
       if (
         !await areContentManifestPublicSourcesLive(ctx, userId, content, opportunity.learningVoidId, {
           blueprint,
-          memo: scoringAuthorityMemo,
         })
       ) {
         throw new LearnScoringInputError('Learn scoring evidence unavailable')
@@ -99,14 +96,9 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
           const excerpt = await ctx.db.get(support.sourceExcerptId)
           if (support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available'
             || !excerpt?.excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined) throw new LearnScoringInputError('Learn scoring evidence unavailable')
-          if (
-            HAS_PHASE_G_CAPABILITIES
-            || checkSessionSupportSources
-            || excerpt.trustClassification === 'untrusted_source_data'
-            || excerpt.privateLocator?.startsWith('https:')
-          ) {
+          if (checkSessionSupportSources || excerpt.publicRightsTracked === true) {
             const source = await ctx.db.get(support.sourceSnapshotId ?? excerpt.sourceSnapshotId)
-            if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { memo: scoringAuthorityMemo })) {
+            if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source)) {
               throw new LearnScoringInputError('Learn scoring evidence unavailable')
             }
           }
@@ -114,22 +106,16 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
         }
       }
     } else {
-      const calibrationAuthorityMemo: DownstreamAuthorityMemo = {}
       const checkCalibrationWebSources = HAS_PHASE_G_CAPABILITIES
-        || blueprint.sourcePolicy === 'folder_plus_web'
-        || blueprint.sourcePolicy === 'web_only'
+        && blueprint.sourcePolicy !== 'folder_only'
       const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objective._id)).take(9)
       if (!links.length || links.length > 8) throw new LearnScoringInputError('Learn scoring evidence unavailable')
       for (const link of links) {
         const excerpts = await ctx.db.query('learnSourceExcerpts').withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('sourceSnapshotId', link.sourceSnapshotId)).take(1)
         if (!excerpts[0]?.excerpt) throw new LearnScoringInputError('Learn scoring evidence unavailable')
-        if (
-          checkCalibrationWebSources
-          || excerpts[0].trustClassification === 'untrusted_source_data'
-          || excerpts[0].privateLocator?.startsWith('https:')
-        ) {
+        if (checkCalibrationWebSources || excerpts[0].publicRightsTracked === true) {
           const source = await ctx.db.get(link.sourceSnapshotId)
-          if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { memo: calibrationAuthorityMemo })) {
+          if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source)) {
             throw new LearnScoringInputError('Learn scoring evidence unavailable')
           }
         }

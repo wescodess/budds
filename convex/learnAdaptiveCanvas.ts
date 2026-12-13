@@ -301,6 +301,7 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
     placementKind: 'review', schedulingPriority: 'due_review', schedulerVersion: LEARN_DELAYED_DELIVERY_VERSION })
   const sessionContentId = await ctx.db.insert('sessionContent', { userId, studySessionId: checkSessionId, studyPlanRevisionId: revision._id,
     blueprintRevisionId: blueprint._id, objectiveId: objective._id, revision: content.revision + 1, status: 'published',
+    ...(content.publicSourceSnapshotIds?.length ? { publicSourceSnapshotIds: content.publicSourceSnapshotIds, publicSourceAuditStatus: 'web_tracked' as const } : {}),
     inputDigest: await privacyDigest(['learn-v2.canvas-preparation.v1', content._id, content.inputDigest]), generatorVersion: 'learn-v2.canvas-preparation.v1',
     providerModel, assessmentPurpose: 'measurement_cold', createdAt: now, publishedAt: now })
   const evidenceReferences: Doc<'learningThreadActivities'>['evidenceReferences'] = []
