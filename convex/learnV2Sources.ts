@@ -497,7 +497,7 @@ export const getSource = query({
     const source = await requireOwnedSource(ctx, userId, args.sourceSnapshotId)
     const teachingAllowed = await canReadAssessmentTeaching(ctx, source.learningVoidId)
     const publicAllowed = await sourcePublicAccessAllowed(ctx, source)
-    return sourceView(source, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, source), publicAllowed)
+    return sourceView(source, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, source, { publicAccessPreverified: true }), publicAllowed)
   },
 })
 
@@ -553,7 +553,7 @@ export const listSources = query({
       return {
         page: await Promise.all(result.page.map(async (row) => {
           const publicAllowed = await sourcePublicAccessAllowed(ctx, row)
-          return sourceView(row, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, row), publicAllowed)
+          return sourceView(row, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, row, { publicAccessPreverified: true }), publicAllowed)
         })),
         isDone: result.isDone && nextSegment === null,
         continueCursor: result.isDone
@@ -567,7 +567,7 @@ export const listSources = query({
     return {
       page: await Promise.all(result.page.map(async (row) => {
         const publicAllowed = await sourcePublicAccessAllowed(ctx, row)
-        return sourceView(row, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, row), publicAllowed)
+        return sourceView(row, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, row, { publicAccessPreverified: true }), publicAllowed)
       })),
       isDone: result.isDone,
       continueCursor: result.continueCursor,

@@ -46,7 +46,7 @@ const MAX_CONTENT_CLAIMS = 32
 const MAX_SUPPORTS_PER_CLAIM = 8
 const MAX_SUCCEEDED_GENERATION_JOBS = 16
 const SESSION_CONTENT_JOB_TYPE = 'session_content_generation'
-const ACTIVE_JOB_STATUSES = ['queued', 'leased', 'running'] as const
+const MIGRATABLE_JOB_STATUSES = ['queued', 'leased', 'running', 'blocked', 'failed'] as const
 const PUBLIC_SOURCE_JOB_TYPES = new Set<string>([
   'blueprint_generation',
   'session_content_generation',
@@ -388,6 +388,33 @@ type LegacyLineageResult =
   | { kind: 'incomplete' }
 
 /**
+ * Single authoritative predicate shared by live verification and provenance
+ * migration: returns `true` ONLY when positive proof exists that the complete
+ * original generation input set contained exclusively local folder documents
+ * (no uncited web inputs could have been present).
+ *
+ * Folder-only citations alone (`lineageKind === 'missing_lineage'`) NEVER
+ * establish `folder_only` when `blueprintSourcePolicy !== 'folder_only'`,
+ * because an uncited web input may have contributed to generation without
+ * appearing in `learnClaimSupports`.
+ */
+export function hasCompleteFolderOnlyInputProof(input: {
+  blueprintSourcePolicy?: BlueprintRevision['sourcePolicy']
+  lineageKind: LegacyLineageResult['kind']
+  webSnapshotCount: number
+  verifiedSnapshotCount: number
+  allPositiveFolderDocuments: boolean
+}): boolean {
+  if (input.webSnapshotCount > 0) return false
+  if (input.blueprintSourcePolicy === 'folder_only') return true
+  return (
+    input.lineageKind === 'established'
+    && input.verifiedSnapshotCount > 0
+    && input.allPositiveFolderDocuments
+  )
+}
+
+/**
  * Reconstructs the complete revision-bound generation and verification source
  * dependency set for an unmarked legacy `sessionContent` record from its
  * originating frozen Learner Brief (`briefSnapshotId`) and/or `succeeded`
@@ -543,12 +570,26 @@ export async function areContentManifestPublicSourcesLive(
       })).ok
     }
     const seen = new Set<string>()
+    let webCount = 0
     for (const snapshotId of lineage.snapshotIds) {
       const key = String(snapshotId)
       if (seen.has(key)) continue
       seen.add(key)
       const verified = await verifyAcceptedSnapshotLive(ctx, userId, learningVoidId, snapshotId, false, true)
       if (!verified.ok) return false
+      if (verified.isPublicWeb) webCount++
+    }
+    if (seen.size === 0) {
+      const effectiveBlueprint = options.blueprint !== undefined
+        ? options.blueprint
+        : (content.blueprintRevisionId ? await ctx.db.get(content.blueprintRevisionId) : null)
+      return hasCompleteFolderOnlyInputProof({
+        blueprintSourcePolicy: effectiveBlueprint?.sourcePolicy,
+        lineageKind: lineage.kind,
+        webSnapshotCount: webCount,
+        verifiedSnapshotCount: seen.size,
+        allPositiveFolderDocuments: false,
+      })
     }
     return true
   }
@@ -689,19 +730,27 @@ export async function verifySessionContentPublicSourcesLive(
     }
   }
 
-  // Fail closed when an unmarked legacy lesson lacks generation lineage unless
-  // positive `folder_only` proof exists (at least one verified supporting
-  // snapshot, all positively `folder_document`, and non-web blueprint policy).
-  if (
-    legacyLineage?.kind === 'missing_lineage'
-    && (
-      verifiedPublicIds.length > 0
-      || checkedIds.size === 0
-      || options.blueprint?.sourcePolicy === 'folder_plus_web'
-      || options.blueprint?.sourcePolicy === 'web_only'
-    )
-  ) {
-    return { ok: false }
+  // Share the single authoritative positive-proof predicate with provenance
+  // migration: when generation lineage is missing (`missing_lineage`), citations
+  // alone NEVER prove uncited web inputs were absent unless explicit
+  // `blueprint.sourcePolicy === 'folder_only'` holds.
+  if (legacyLineage !== null) {
+    const effectiveBlueprint = options.blueprint !== undefined
+      ? options.blueprint
+      : (content.blueprintRevisionId ? await ctx.db.get(content.blueprintRevisionId) : null)
+    const folderOnlyProved = hasCompleteFolderOnlyInputProof({
+      blueprintSourcePolicy: effectiveBlueprint?.sourcePolicy,
+      lineageKind: legacyLineage.kind,
+      webSnapshotCount: verifiedPublicIds.length,
+      verifiedSnapshotCount: checkedIds.size,
+      allPositiveFolderDocuments: checkedIds.size > 0 && verifiedPublicIds.length === 0,
+    })
+    if (legacyLineage.kind === 'missing_lineage' && !folderOnlyProved) {
+      return { ok: false }
+    }
+    if (verifiedPublicIds.length === 0 && !folderOnlyProved) {
+      return { ok: false }
+    }
   }
 
   verifiedPublicIds.sort((a, b) => String(a).localeCompare(String(b)))
@@ -888,20 +937,19 @@ export async function backfillDownstreamSessionContentRow(
   }
 
   const sortedWebIds = [...webSnapshotIds.values()].sort((a, b) => String(a).localeCompare(String(b)))
+  const folderOnlyProved = hasCompleteFolderOnlyInputProof({
+    blueprintSourcePolicy: blueprint?.sourcePolicy,
+    lineageKind: lineage.kind,
+    webSnapshotCount: sortedWebIds.length,
+    verifiedSnapshotCount: collected.size,
+    allPositiveFolderDocuments,
+  })
   if (
     lineage.kind === 'incomplete'
     || overflow
     || missingSupportSnapshot
     || hasInvalidReference
-    || (
-      lineage.kind === 'missing_lineage'
-      && (
-        sortedWebIds.length > 0
-        || !allPositiveFolderDocuments
-        || blueprint?.sourcePolicy === 'folder_plus_web'
-        || blueprint?.sourcePolicy === 'web_only'
-      )
-    )
+    || (lineage.kind === 'missing_lineage' && !folderOnlyProved)
   ) {
     await ctx.db.patch(content._id, {
       publicSourceAuditStatus: 'incomplete_lineage',
@@ -918,7 +966,7 @@ export async function backfillDownstreamSessionContentRow(
     return 'backfilled_web'
   }
 
-  if (allPositiveFolderDocuments) {
+  if (folderOnlyProved) {
     await ctx.db.patch(content._id, { publicSourceAuditStatus: 'folder_only' })
     return 'marked_folder_only'
   }
@@ -970,12 +1018,13 @@ export async function backfillDownstreamStartReceiptRow(
 }
 
 /**
- * Stamps `publicSourceAuditStatus` onto an unmarked active (`queued` / `leased`
- * / `running`) `learnJobs` row and backfills valid unkeyed web snapshots pinned
- * on in-flight generation jobs so rollback dispatch/commit checkpoints stay
- * fail-closed while ordinary off-mode dispatch paths remain at exact +0 reads.
+ * Stamps `publicSourceAuditStatus` onto an unmarked active or retryable
+ * (`queued` / `leased` / `running` / `blocked` / `failed`) `learnJobs` row and
+ * backfills valid unkeyed web snapshots pinned on generation jobs so rollback
+ * dispatch/retry/commit checkpoints stay fail-closed while ordinary off-mode
+ * dispatch and retry paths remain at exact +0 reads.
  */
-export async function backfillDownstreamActiveJobRow(
+export async function backfillDownstreamJobRow(
   ctx: MutationCtx,
   job: LearnJob,
 ): Promise<'web_tracked' | 'not_web' | 'skipped'> {
@@ -1022,23 +1071,40 @@ export async function backfillDownstreamActiveJobRow(
 
   // session_content_generation
   const jobSnapshotIds = new Map<string, Id<'learnSourceSnapshots'>>()
+  let jobOverflow = false
   for (const snapshotId of job.dispatchSupportingSourceSnapshotIds ?? []) {
-    if (jobSnapshotIds.size >= MAX_PUBLIC_SOURCE_DEPENDENCIES) break
+    if (jobSnapshotIds.size >= MAX_PUBLIC_SOURCE_DEPENDENCIES) {
+      jobOverflow = true
+      break
+    }
     jobSnapshotIds.set(String(snapshotId), snapshotId)
   }
   if (job.briefSnapshotId !== undefined) {
     const brief = await ctx.db.get(job.briefSnapshotId)
-    if (brief && brief.userId === job.userId && brief.learningVoidId === job.learningVoidId) {
+    if (!brief || brief.userId !== job.userId || brief.learningVoidId !== job.learningVoidId) {
+      jobOverflow = true
+    }
+    else {
       for (const pin of brief.selectedPins.sourceSnapshotPins) {
-        if (jobSnapshotIds.size >= MAX_PUBLIC_SOURCE_DEPENDENCIES) break
+        if (jobSnapshotIds.size >= MAX_PUBLIC_SOURCE_DEPENDENCIES) {
+          jobOverflow = true
+          break
+        }
         jobSnapshotIds.set(String(pin.sourceSnapshotId), pin.sourceSnapshotId)
       }
       const briefDeps = await ctx.db.query('learnLearnerBriefDependencies')
         .withIndex('by_userId_and_briefSnapshotId', q =>
           q.eq('userId', job.userId).eq('briefSnapshotId', brief._id))
-        .take(MAX_PUBLIC_SOURCE_DEPENDENCIES)
-      for (const dep of briefDeps) {
-        if (dep.sourceSnapshotId !== undefined && jobSnapshotIds.size < MAX_PUBLIC_SOURCE_DEPENDENCIES) {
+        .take(MAX_PUBLIC_SOURCE_DEPENDENCIES + 1)
+      if (briefDeps.length > MAX_PUBLIC_SOURCE_DEPENDENCIES) {
+        jobOverflow = true
+      }
+      for (const dep of briefDeps.slice(0, MAX_PUBLIC_SOURCE_DEPENDENCIES)) {
+        if (dep.sourceSnapshotId !== undefined) {
+          if (jobSnapshotIds.size >= MAX_PUBLIC_SOURCE_DEPENDENCIES) {
+            jobOverflow = true
+            break
+          }
           jobSnapshotIds.set(String(dep.sourceSnapshotId), dep.sourceSnapshotId)
         }
       }
@@ -1046,7 +1112,7 @@ export async function backfillDownstreamActiveJobRow(
   }
   const dispatchIds = [...jobSnapshotIds.values()]
   let sawWeb = false
-  let allFolder = dispatchIds.length > 0
+  let allFolder = !jobOverflow && dispatchIds.length > 0
   for (const snapshotId of dispatchIds) {
     const snapshot = await ctx.db.get(snapshotId)
     const identity = snapshot ? await ctx.db.get(snapshot.sourceIdentityId) : null
@@ -1061,7 +1127,7 @@ export async function backfillDownstreamActiveJobRow(
     sawWeb = true
     await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity)
   }
-  if (!sawWeb && (blueprint?.sourcePolicy === 'folder_only' || allFolder)) {
+  if (!sawWeb && !jobOverflow && (blueprint?.sourcePolicy === 'folder_only' || allFolder)) {
     await ctx.db.patch(job._id, { publicSourceAuditStatus: 'not_web' })
     return 'not_web'
   }
@@ -1069,13 +1135,13 @@ export async function backfillDownstreamActiveJobRow(
   return 'web_tracked'
 }
 
-async function probeUnmarkedActiveJobs(
+async function probeUnmarkedMigratableJobs(
   ctx: ReadCtx,
   limit: number,
 ): Promise<{ rows: LearnJob[], hasMore: boolean }> {
   const rows: LearnJob[] = []
   let hasMore = false
-  for (const status of ACTIVE_JOB_STATUSES) {
+  for (const status of MIGRATABLE_JOB_STATUSES) {
     const remaining = limit - rows.length
     if (remaining <= 0) {
       const extra = await ctx.db.query('learnJobs')
@@ -1111,7 +1177,7 @@ async function hasAnyRemainingUnmarkedDownstreamRow(ctx: ReadCtx): Promise<boole
       q.eq('command', 'startStudySession').eq('publicSourceAuditStatus', undefined))
     .first()
   if (receipt !== null) return true
-  for (const status of ACTIVE_JOB_STATUSES) {
+  for (const status of MIGRATABLE_JOB_STATUSES) {
     const job = await ctx.db.query('learnJobs')
       .withIndex('by_status_and_publicSourceAuditStatus', q =>
         q.eq('status', status).eq('publicSourceAuditStatus', undefined))
@@ -1124,8 +1190,8 @@ async function hasAnyRemainingUnmarkedDownstreamRow(ctx: ReadCtx): Promise<boole
 /**
  * Read-only bounded probe used by enabled-mode Phase G query gates to fail
  * closed whenever more than `PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT` unmarked
- * published lessons, start receipts, or active jobs remain. Always returns
- * `false` with exact 0 DB reads when `!HAS_PHASE_G_CAPABILITIES`.
+ * published lessons, start receipts, or active/retryable jobs remain. Always
+ * returns `false` with exact 0 DB reads when `!HAS_PHASE_G_CAPABILITIES`.
  */
 export async function hasPendingPhaseGDownstreamBackfillOverflow(ctx: ReadCtx): Promise<boolean> {
   if (!HAS_PHASE_G_CAPABILITIES) return false
@@ -1141,14 +1207,14 @@ export async function hasPendingPhaseGDownstreamBackfillOverflow(ctx: ReadCtx): 
     .take(PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT + 1)
   if (receiptProbe.length > PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT) return true
 
-  const jobProbe = await probeUnmarkedActiveJobs(ctx, PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT)
+  const jobProbe = await probeUnmarkedMigratableJobs(ctx, PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT)
   return jobProbe.hasMore
 }
 
 /**
  * Enabled-mode Phase G downstream readiness gate: transparently backfills up to
- * `<= 16` unmarked published lessons, start receipts, and active jobs inline
- * in-transaction, and fails closed if `> 16` remain until
+ * `<= 16` unmarked published lessons, start receipts, and active/retryable jobs
+ * inline in-transaction, and fails closed if `> 16` remain until
  * `backfillPhaseGDownstreamLessonProvenance` drains. Zero cost when Phase G is off.
  */
 export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
@@ -1174,7 +1240,7 @@ export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
   if (receiptProbe.length > PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT) {
     return { ok: false, reason: 'downstream_provenance_backfill_required' }
   }
-  const jobProbe = await probeUnmarkedActiveJobs(ctx, PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT)
+  const jobProbe = await probeUnmarkedMigratableJobs(ctx, PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT)
   if (jobProbe.hasMore) {
     return { ok: false, reason: 'downstream_provenance_backfill_required' }
   }
@@ -1191,7 +1257,7 @@ export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
   }
   let backfilledJobs = 0
   for (const job of jobProbe.rows) {
-    const outcome = await backfillDownstreamActiveJobRow(ctx, job)
+    const outcome = await backfillDownstreamJobRow(ctx, job)
     if (outcome !== 'skipped') backfilledJobs++
   }
   return { ok: true, backfilledContent, backfilledReceipts, backfilledJobs }
@@ -1199,7 +1265,7 @@ export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
 
 /**
  * Executes a single bounded batch of downstream lesson, start-receipt, and
- * active-job provenance backfill. Idempotent across repeated calls.
+ * active/retryable-job provenance backfill. Idempotent across repeated calls.
  */
 export async function runPhaseGDownstreamLessonProvenanceBackfillBatch(
   ctx: MutationCtx,
@@ -1248,10 +1314,10 @@ export async function runPhaseGDownstreamLessonProvenanceBackfillBatch(
   }
 
   if (remaining > 0) {
-    const jobProbe = await probeUnmarkedActiveJobs(ctx, remaining)
+    const jobProbe = await probeUnmarkedMigratableJobs(ctx, remaining)
     if (jobProbe.hasMore) hasMore = true
     for (const job of jobProbe.rows) {
-      const outcome = await backfillDownstreamActiveJobRow(ctx, job)
+      const outcome = await backfillDownstreamJobRow(ctx, job)
       if (outcome !== 'skipped') backfilledJobs++
       processed++
     }

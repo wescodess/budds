@@ -6,6 +6,7 @@ import {
   HAS_PHASE_E_CAPABILITIES,
   LEARN_PHASE_E_CAPABILITIES,
 } from '../shared/learn-phase-e-capabilities'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import {
   getMasteryLadderStateForScope,
   isPhaseEMasteryLadderEpochRef,
@@ -496,6 +497,17 @@ async function scheduleOrderedSessionContentJobs(
         sourceIds: supportIds.map(String).sort(),
       })
     }
+    const jobPublicSourceAuditStatus = hasTrackedPublicSource
+      ? ('web_tracked' as const)
+      : HAS_PHASE_G_CAPABILITIES
+        ? (
+            supportIds.length > 0
+              ? ('not_web' as const)
+              : ((await ctx.db.get(params.blueprintRevisionId))?.sourcePolicy === 'folder_only'
+                  ? ('not_web' as const)
+                  : ('web_tracked' as const))
+          )
+        : undefined
     const jobId = await ctx.db.insert('learnJobs', {
       userId: params.userId,
       learningVoidId: params.learningVoidId,
@@ -514,7 +526,7 @@ async function scheduleOrderedSessionContentJobs(
       expectedSessionRevision: session.revision,
       attempts: 0,
       dispatchSupportingSourceSnapshotIds: supportIds,
-      ...(hasTrackedPublicSource ? { publicSourceAuditStatus: 'web_tracked' as const } : {}),
+      ...(jobPublicSourceAuditStatus ? { publicSourceAuditStatus: jobPublicSourceAuditStatus } : {}),
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
       providerModel: isLearnOpenWeightRoutingEnabled()
         ? resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL)

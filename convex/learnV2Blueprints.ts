@@ -767,8 +767,13 @@ export async function startBlueprintGenerationInTx(
         ? resolveLearnJobProviderModel('R1_blueprint', process.env.LEARN_V2_BLUEPRINT_MODEL)
         : process.env.LEARN_V2_BLUEPRINT_MODEL?.trim())
     : undefined
-  const trackBlueprintPublicSources = sources.some(source => hasStoredPublicSourceProvenance(source))
+  const blueprintJobPublicSourceAuditStatus =
+    sources.some(source => hasStoredPublicSourceProvenance(source))
     || (HAS_PHASE_G_CAPABILITIES && blueprint.sourcePolicy !== 'folder_only')
+      ? ('web_tracked' as const)
+      : HAS_PHASE_G_CAPABILITIES
+        ? ('not_web' as const)
+        : undefined
   const now = Date.now()
   const jobId = await ctx.db.insert('learnJobs', {
     userId,
@@ -787,7 +792,7 @@ export async function startBlueprintGenerationInTx(
     providerModel: providerModel || undefined,
     ...(providerEnabled && isLearnOpenWeightRoutingEnabled() ? { modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}),
     providerPolicyVersion: BLUEPRINT_PROVIDER_POLICY_VERSION,
-    ...(trackBlueprintPublicSources ? { publicSourceAuditStatus: 'web_tracked' as const } : {}),
+    ...(blueprintJobPublicSourceAuditStatus ? { publicSourceAuditStatus: blueprintJobPublicSourceAuditStatus } : {}),
     ...optionalTeachingExecutionRef(decision),
     createdAt: now,
     updatedAt: now,
@@ -877,8 +882,13 @@ export const startBlueprintGeneration = mutation({
           ? resolveLearnJobProviderModel('R1_blueprint', process.env.LEARN_V2_BLUEPRINT_MODEL)
           : process.env.LEARN_V2_BLUEPRINT_MODEL?.trim())
       : undefined
-    const trackBlueprintPublicSources = sources.some(source => hasStoredPublicSourceProvenance(source))
+    const blueprintJobPublicSourceAuditStatus =
+      sources.some(source => hasStoredPublicSourceProvenance(source))
       || (HAS_PHASE_G_CAPABILITIES && blueprint.sourcePolicy !== 'folder_only')
+        ? ('web_tracked' as const)
+        : HAS_PHASE_G_CAPABILITIES
+          ? ('not_web' as const)
+          : undefined
     const now = Date.now()
     const jobId = await ctx.db.insert('learnJobs', {
       userId,
@@ -897,7 +907,7 @@ export const startBlueprintGeneration = mutation({
       providerModel: providerModel || undefined,
       ...(providerEnabled && isLearnOpenWeightRoutingEnabled() ? { modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}),
       providerPolicyVersion: BLUEPRINT_PROVIDER_POLICY_VERSION,
-      ...(trackBlueprintPublicSources ? { publicSourceAuditStatus: 'web_tracked' as const } : {}),
+      ...(blueprintJobPublicSourceAuditStatus ? { publicSourceAuditStatus: blueprintJobPublicSourceAuditStatus } : {}),
       createdAt: now,
       updatedAt: now,
     })
@@ -1020,17 +1030,22 @@ export const beginBlueprintGeneration = internalMutation({
       await ctx.db.patch(job._id, { status: 'blocked', terminalReason: 'source_set_changed', revision: job.revision + 1, leaseToken: undefined, leaseExpiresAt: undefined, updatedAt: Date.now() })
       return { jobId: job._id, status: 'blocked' as const, revision: job.revision + 1, reason: 'source_set_changed' as const }
     }
-    const trackBlueprintPublicSources = job.publicSourceAuditStatus !== 'web_tracked'
+    const blueprintBeginAuditStatus =
+      job.publicSourceAuditStatus !== 'web_tracked'
       && (
         sources.some(source => hasStoredPublicSourceProvenance(source))
         || (HAS_PHASE_G_CAPABILITIES && blueprint.sourcePolicy !== 'folder_only')
       )
+        ? ('web_tracked' as const)
+        : job.publicSourceAuditStatus === undefined && HAS_PHASE_G_CAPABILITIES
+          ? ('not_web' as const)
+          : undefined
     const revision = job.revision + 1
     await ctx.db.patch(job._id, {
       status: 'running',
       revision,
       checkpoint: 'preparing_input',
-      ...(trackBlueprintPublicSources ? { publicSourceAuditStatus: 'web_tracked' as const } : {}),
+      ...(blueprintBeginAuditStatus ? { publicSourceAuditStatus: blueprintBeginAuditStatus } : {}),
       updatedAt: Date.now(),
     })
     return { jobId: job._id, status: 'running' as const, revision }

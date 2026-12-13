@@ -26,6 +26,7 @@ import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 import { getScopedMasteryRecord } from './learnV2MasteryScope'
 import { liveResponseAggregate, responseActivityWithinBound, sourceBodyAvailable, threadSourceAvailable } from './learnV2ResponsePrivacy'
 import { documentHasCurrentRevision, documentMatchesSnapshot } from './learnV2BackingSource'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 import {
   acceptResponseCommandSchema, disabledResponseReceipt, disabledLearnV2Result, LEARN_V2_PUBLIC_API_VERSION,
   validateLearnMasterySubmission, parsePublicLearnRequest, terminalizeResponseSchema, authorizeAssistanceSchema,
@@ -806,7 +807,9 @@ export async function acceptLearnResponseForOwner(
       const jobId = await ctx.db.insert('learnJobs', { userId, learningVoidId: value.row.learningVoidId, blueprintRevisionId: value.row.blueprintRevisionId,
         assessmentOpportunityId: value.row._id, assessmentPurpose: value.row.purpose.kind, submissionId,
         scoringBinding: value.row.scoringBinding, type: 'sealed_response_scoring', status: 'queued', revision: 1,
-        idempotencyKey: `submission:${submissionId}`, requestFingerprint: value.payloadDigest, providerEnabled: false, attempts: 0, createdAt: now, updatedAt: now, ...teachingPatch })
+        idempotencyKey: `submission:${submissionId}`, requestFingerprint: value.payloadDigest, providerEnabled: false, attempts: 0,
+        ...(HAS_PHASE_G_CAPABILITIES ? { publicSourceAuditStatus: 'not_web' as const } : {}),
+        createdAt: now, updatedAt: now, ...teachingPatch })
       await ctx.db.patch(value.row._id, { phase: 'submitted_sealed', submissionId, scoringJobId: jobId, revision: value.row.revision + 1 })
       if (value.row.purpose.kind === 'measurement_delayed' || value.row.purpose.kind === 'measurement_cold')
         await finalizeLearnDelayedCheckSession(ctx, userId, (await ctx.db.get(value.row._id))!)

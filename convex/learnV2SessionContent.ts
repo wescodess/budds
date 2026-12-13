@@ -3387,9 +3387,14 @@ export async function beginSessionContentGenerationInTx(
       throw new LearnSessionContentInputError("downstream_provenance_backfill_required");
     }
   }
-  const trackJobPublicSources = job.publicSourceAuditStatus !== "web_tracked"
+  const jobBeginAuditStatus =
+    job.publicSourceAuditStatus !== "web_tracked"
     && HAS_PHASE_G_CAPABILITIES
-    && loadedInput.blueprint.sourcePolicy !== "folder_only";
+    && loadedInput.blueprint.sourcePolicy !== "folder_only"
+      ? ("web_tracked" as const)
+      : job.publicSourceAuditStatus === undefined && HAS_PHASE_G_CAPABILITIES
+        ? ("not_web" as const)
+        : undefined;
   if (
     !loadedInput.assessment
     && !isTestOnlyMeasurementSession(loadedInput.session)
@@ -3418,7 +3423,7 @@ export async function beginSessionContentGenerationInTx(
       commandIntentDigest: phaseD.commandIntentDigest,
       inputDigest: phaseD.executionInputDigest,
       dispatchSupportingSourceSnapshotIds: phaseD.combinedSourceIds,
-      ...(trackJobPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
+      ...(jobBeginAuditStatus ? { publicSourceAuditStatus: jobBeginAuditStatus } : {}),
       ...(phaseD.providerModelPatch !== undefined
         ? { providerModel: phaseD.providerModelPatch ?? undefined }
         : {}),
@@ -3438,7 +3443,7 @@ export async function beginSessionContentGenerationInTx(
     status: "running",
     checkpoint: "preparing_input",
     revision: job.revision + 1,
-    ...(trackJobPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
+    ...(jobBeginAuditStatus ? { publicSourceAuditStatus: jobBeginAuditStatus } : {}),
     updatedAt: now,
   });
   return { status: "running" as const, revision: job.revision + 1 };
@@ -3493,9 +3498,14 @@ export const beginSessionContentGeneration = internalMutation({
         throw new LearnSessionContentInputError("downstream_provenance_backfill_required");
       }
     }
-    const trackJobPublicSources = job.publicSourceAuditStatus !== "web_tracked"
+    const jobBeginAuditStatus =
+      job.publicSourceAuditStatus !== "web_tracked"
       && HAS_PHASE_G_CAPABILITIES
-      && loadedInput.blueprint.sourcePolicy !== "folder_only";
+      && loadedInput.blueprint.sourcePolicy !== "folder_only"
+        ? ("web_tracked" as const)
+        : job.publicSourceAuditStatus === undefined && HAS_PHASE_G_CAPABILITIES
+          ? ("not_web" as const)
+          : undefined;
     if (isPhaseDBegin) {
       const phaseD = await preparePhaseDBeginForJob(ctx, args.tokenIdentifier, loadedInput, job, now);
       if (!phaseD.ok) {
@@ -3518,7 +3528,7 @@ export const beginSessionContentGeneration = internalMutation({
         commandIntentDigest: phaseD.commandIntentDigest,
         inputDigest: phaseD.executionInputDigest,
         dispatchSupportingSourceSnapshotIds: phaseD.combinedSourceIds,
-        ...(trackJobPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
+        ...(jobBeginAuditStatus ? { publicSourceAuditStatus: jobBeginAuditStatus } : {}),
         ...(phaseD.providerModelPatch !== undefined
           ? { providerModel: phaseD.providerModelPatch ?? undefined }
           : {}),
@@ -3538,7 +3548,7 @@ export const beginSessionContentGeneration = internalMutation({
       status: "running",
       checkpoint: "preparing_input",
       revision: job.revision + 1,
-      ...(trackJobPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
+      ...(jobBeginAuditStatus ? { publicSourceAuditStatus: jobBeginAuditStatus } : {}),
       updatedAt: now,
     });
     return { status: "running" as const, revision: job.revision + 1 };
@@ -6529,7 +6539,8 @@ export const publishPilotLesson = pilotInternalMutation({
       studyPlanRevisionId: plan._id, studySessionId: session._id, type: TYPE, status: 'running', revision: 1, attempts: 1,
       idempotencyKey: `pilot-lesson:${session._id}`, inputDigest, expectedVoidRevision: pilot.space.revision,
       expectedBlueprintRecordRevision: scope.blueprintRecordRevision, expectedSessionRevision: session.revision,
-      leaseToken, leaseExpiresAt: Date.now() + 60_000, providerEnabled: false, dispatchSupportingSourceSnapshotIds: [source.snapshot._id] });
+      leaseToken, leaseExpiresAt: Date.now() + 60_000, providerEnabled: false, dispatchSupportingSourceSnapshotIds: [source.snapshot._id],
+      ...(HAS_PHASE_G_CAPABILITIES ? { publicSourceAuditStatus: "not_web" as const } : {}) });
     const published = await ctx.runMutation(internal.learnV2SessionContent.commitSessionContentCandidate, {
       tokenIdentifier: userId, jobId, leaseToken, expectedRevision: 1, candidateJson: JSON.stringify(candidate),
       verifierDecisionsJson: JSON.stringify({ version: LEARN_V2_ENTAILMENT_VERIFIER_VERSION, decisions: [{
@@ -7757,15 +7768,14 @@ export const retrySessionContentGeneration = mutation({
       throw new LearnSessionContentInputError("Session generation cannot be retried safely");
     const trackRetryPublicSources = priorJob.publicSourceAuditStatus === "web_tracked"
       || (HAS_PHASE_G_CAPABILITIES && blueprint.sourcePolicy !== "folder_only");
-    if (trackRetryPublicSources) {
-      const forceRetryCanonical = priorJob.publicSourceAuditStatus === "web_tracked";
-      for (const sourceId of priorJob.dispatchSupportingSourceSnapshotIds) {
-        const snapshot = await ctx.db.get(sourceId);
-        if (!snapshot || await isDownstreamPublicSourceWithdrawn(ctx, snapshot, undefined, { forceCanonicalCheck: forceRetryCanonical })) {
-          throw new LearnSessionContentInputError("Session generation cannot be retried safely");
-        }
-      }
+    if (trackRetryPublicSources && !(await verifySessionContentJobPublicSourcesLive(ctx, userId, priorJob))) {
+      throw new LearnSessionContentInputError("Session generation cannot be retried safely");
     }
+    const retryJobPublicSourceAuditStatus = trackRetryPublicSources
+      ? ("web_tracked" as const)
+      : HAS_PHASE_G_CAPABILITIES
+        ? ("not_web" as const)
+        : priorJob.publicSourceAuditStatus;
     const activeJobs = (await Promise.all((["queued", "leased", "running"] as const).map((status) => ctx.db.query("learnJobs")
       .withIndex("by_userId_and_studySessionId_and_type_and_status", (q) => q.eq("userId", userId).eq("studySessionId", session._id).eq("type", TYPE).eq("status", status))
       .take(1)))).flat();
@@ -7966,7 +7976,7 @@ export const retrySessionContentGeneration = mutation({
         expectedSessionRevision: sessionRevision,
         attempts: attemptsUsed,
         dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
-        ...(trackRetryPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
+        ...(retryJobPublicSourceAuditStatus ? { publicSourceAuditStatus: retryJobPublicSourceAuditStatus } : {}),
         providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
         providerModel: resolveLearnJobProviderModel(
           "R2_session_content",
@@ -8084,7 +8094,7 @@ export const retrySessionContentGeneration = mutation({
       expectedSessionRevision: sessionRevision,
       attempts: 0,
       dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
-      ...(trackRetryPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
+      ...(retryJobPublicSourceAuditStatus ? { publicSourceAuditStatus: retryJobPublicSourceAuditStatus } : {}),
       providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
       providerModel: isLearnOpenWeightRoutingEnabled()
         ? resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)
@@ -9245,15 +9255,14 @@ export async function retrySessionContentGenerationInTx(
     throw new LearnSessionContentInputError("Session generation cannot be retried safely");
   const trackRetryInTxPublicSources = priorJob.publicSourceAuditStatus === "web_tracked"
     || (HAS_PHASE_G_CAPABILITIES && blueprint.sourcePolicy !== "folder_only");
-  if (trackRetryInTxPublicSources) {
-    const forceRetryInTxCanonical = priorJob.publicSourceAuditStatus === "web_tracked";
-    for (const sourceId of priorJob.dispatchSupportingSourceSnapshotIds) {
-      const snapshot = await ctx.db.get(sourceId);
-      if (!snapshot || await isDownstreamPublicSourceWithdrawn(ctx, snapshot, undefined, { forceCanonicalCheck: forceRetryInTxCanonical })) {
-        throw new LearnSessionContentInputError("Session generation cannot be retried safely");
-      }
-    }
+  if (trackRetryInTxPublicSources && !(await verifySessionContentJobPublicSourcesLive(ctx, userId, priorJob))) {
+    throw new LearnSessionContentInputError("Session generation cannot be retried safely");
   }
+  const retryInTxJobPublicSourceAuditStatus = trackRetryInTxPublicSources
+    ? ("web_tracked" as const)
+    : HAS_PHASE_G_CAPABILITIES
+      ? ("not_web" as const)
+      : priorJob.publicSourceAuditStatus;
   const priorJobDecision = guard.resolveContinue({
     rawRefs: [session.teachingExecutionRef, priorJob.teachingExecutionRef],
     pilotAllows: !hasStoredPilotScope(priorJob),
@@ -9450,7 +9459,7 @@ export async function retrySessionContentGenerationInTx(
       expectedSessionRevision: sessionRevision,
       attempts: attemptsUsed,
       dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
-      ...(trackRetryInTxPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
+      ...(retryInTxJobPublicSourceAuditStatus ? { publicSourceAuditStatus: retryInTxJobPublicSourceAuditStatus } : {}),
       providerEnabled: priorJob.providerEnabled ?? (process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true"),
       providerModel: resolveLearnJobProviderModel(
         "R2_session_content",
@@ -9568,7 +9577,7 @@ export async function retrySessionContentGenerationInTx(
     expectedSessionRevision: sessionRevision,
     attempts: 0,
     dispatchSupportingSourceSnapshotIds: priorJob.dispatchSupportingSourceSnapshotIds,
-    ...(trackRetryInTxPublicSources ? { publicSourceAuditStatus: "web_tracked" as const } : {}),
+    ...(retryInTxJobPublicSourceAuditStatus ? { publicSourceAuditStatus: retryInTxJobPublicSourceAuditStatus } : {}),
     providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === "true",
     providerModel: isLearnOpenWeightRoutingEnabled()
       ? resolveLearnJobProviderModel("R2_session_content", process.env.LEARN_V2_SESSION_CONTENT_MODEL)

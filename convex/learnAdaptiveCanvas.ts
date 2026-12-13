@@ -33,6 +33,7 @@ import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, wr
 import { loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
 import { isLearnV2ContentEvidenceReady, readLearnV2ContentEvidenceSources } from './lib/learnV2ContentEvidenceReady'
 import { isContentPublicSourceAuthorityRequired, verifySessionContentPublicSourcesLive } from './lib/learnPhaseGDownstreamAuthority'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { validateLearnRichContent } from '../shared/learn-rich-content'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION, ADAPTIVE_ACTIVITY_REPLAY_VERSION, ADAPTIVE_ASSESSMENT_PLAN_VERSION, canonicalAdaptiveActivityJson, composeAdaptiveActivityPlan, readAdaptiveAssessmentReference, replayAdaptiveActivityPlan, type AdaptiveEvidenceState, type ComposedAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
@@ -301,7 +302,13 @@ export async function prepareCanvasSessionForOwner(ctx: MutationCtx, args: Canva
     placementKind: 'review', schedulingPriority: 'due_review', schedulerVersion: LEARN_DELAYED_DELIVERY_VERSION })
   const sessionContentId = await ctx.db.insert('sessionContent', { userId, studySessionId: checkSessionId, studyPlanRevisionId: revision._id,
     blueprintRevisionId: blueprint._id, objectiveId: objective._id, revision: content.revision + 1, status: 'published',
-    ...(content.publicSourceSnapshotIds?.length ? { publicSourceSnapshotIds: content.publicSourceSnapshotIds, publicSourceAuditStatus: 'web_tracked' as const } : {}),
+    ...(content.publicSourceSnapshotIds?.length
+      ? { publicSourceSnapshotIds: content.publicSourceSnapshotIds, publicSourceAuditStatus: 'web_tracked' as const }
+      : content.publicSourceAuditStatus === 'incomplete_lineage'
+        ? { publicSourceAuditStatus: 'incomplete_lineage' as const }
+        : HAS_PHASE_G_CAPABILITIES
+          ? { publicSourceAuditStatus: 'folder_only' as const }
+          : {}),
     inputDigest: await privacyDigest(['learn-v2.canvas-preparation.v1', content._id, content.inputDigest]), generatorVersion: 'learn-v2.canvas-preparation.v1',
     providerModel, assessmentPurpose: 'measurement_cold', createdAt: now, publishedAt: now })
   const evidenceReferences: Doc<'learningThreadActivities'>['evidenceReferences'] = []

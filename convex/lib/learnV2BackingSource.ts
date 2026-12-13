@@ -1,7 +1,7 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
-import { hasPublicEvidence, hasStoredPublicSourceProvenance } from './learnPhaseGSourceAuthority'
+import { hasStoredPublicSourceProvenance } from './learnPhaseGSourceAuthority'
 import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 
 type BackingDocument = Pick<Doc<'documents'>, 'sourceRevision' | 'contentHash' | 'r2Key'>
@@ -32,12 +32,15 @@ export async function inspectSourceForGeneration(ctx: QueryCtx | MutationCtx, us
     return { supported: false, trackedPublicSource: false }
   }
   if (source.rightsStatus === 'permitted') {
-    if (await isDownstreamPublicSourceWithdrawn(ctx, source)) {
-      return { supported: false, trackedPublicSource: false }
+    if (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source)) {
+      const identity = await ctx.db.get(source.sourceIdentityId)
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
+        return { supported: false, trackedPublicSource: false }
+      }
+      const isFolderDoc = identity?.origin === 'folder_document' && source.publicAccess === undefined
+      return { supported: true, trackedPublicSource: !isFolderDoc }
     }
-    const trackedPublicSource = hasStoredPublicSourceProvenance(source)
-      || (HAS_PHASE_G_CAPABILITIES && hasPublicEvidence(source))
-    return { supported: true, trackedPublicSource }
+    return { supported: true, trackedPublicSource: false }
   }
   const identity = await ctx.db.get(source.sourceIdentityId)
   const supported = identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId

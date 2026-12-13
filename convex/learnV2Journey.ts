@@ -17,6 +17,8 @@ import { hasObservedPilotAuthority, hasStoredPilotScope } from './lib/learnV2Pil
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
+import { hasStoredPublicSourceProvenance } from './lib/learnPhaseGSourceAuthority'
 import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import {
@@ -130,8 +132,9 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
   const withdrawnIds = new Set<string>()
   for (const source of rows) {
     const rawStatus = source.effectiveStatus ?? source.status
-    const withdrawn = rawStatus === 'user_accepted'
+    const withdrawn = (rawStatus === 'user_accepted' || rawStatus === 'evaluated')
       && source.rightsStatus === 'permitted'
+      && (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source))
       && await isDownstreamPublicSourceWithdrawn(ctx, source)
     if (withdrawn) withdrawnIds.add(String(source._id))
     const status = withdrawn ? 'unavailable' : rawStatus

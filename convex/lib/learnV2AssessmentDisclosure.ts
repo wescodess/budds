@@ -150,13 +150,23 @@ export const attemptSummary = v.object({
   masteryStateBefore: v.optional(masteryStateValidator), masteryStateAfter: v.optional(masteryStateValidator),
 })
 
-export async function canReadSourceEvidence(ctx: ReadCtx, source: Doc<'learnSourceSnapshots'>) {
-  return await sourceEvidenceAvailableToOwner(ctx, await requireAuth(ctx), source)
+export async function canReadSourceEvidence(
+  ctx: ReadCtx,
+  source: Doc<'learnSourceSnapshots'>,
+  options?: { publicAccessPreverified?: boolean },
+) {
+  return await sourceEvidenceAvailableToOwner(ctx, await requireAuth(ctx), source, options)
 }
 
-export async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: string, source: Doc<'learnSourceSnapshots'>) {
+export async function sourceEvidenceAvailableToOwner(
+  ctx: ReadCtx,
+  userId: string,
+  source: Doc<'learnSourceSnapshots'>,
+  options?: { publicAccessPreverified?: boolean },
+) {
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
     if (source.userId !== userId) return false
+    if (options?.publicAccessPreverified) return true
     if (!HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(source)) return true
     return !(await isDownstreamPublicSourceWithdrawn(ctx, source))
   }
@@ -170,7 +180,7 @@ export async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: strin
     if (!document || document.userId !== userId || !(await getLiveFolder(ctx, userId, document.folderId))
       || source.contentHash !== document.contentHash || source.sourceRevision !== document.sourceRevision) return false
   }
-  if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) return false
+  if (!options?.publicAccessPreverified && await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) return false
   return true
 }
 
