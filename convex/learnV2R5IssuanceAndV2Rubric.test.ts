@@ -7601,6 +7601,120 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
       flow: 'today',
     }, true)).toMatchObject({ status: 'opened', phase: 'test_open' })
   })
+
+  test('Stage A R2 Finding #2 (#851/#817): same-key learnV2Teaching:acceptResponse replay succeeds while T0 source is intact and fails closed after T0 source withdrawal', async () => {
+    const seeded = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag: 'r2-f2-accept-replay',
+      treatment: true,
+    })
+    simulateProviders(CONTRACT_V2, 'r2-f2-accept-replay', false)
+    expect(await seeded.t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: seeded.ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+
+    const content = await seeded.t.run(async ctx => (await ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', seeded.ids.sessionId)).unique())!)
+
+    expect(await seeded.owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract,
+      studySessionId: seeded.ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: content.revision,
+      idempotencyKey: 'start-r2-f2-accept-replay',
+    })).toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
+
+    const stageState = await invokeGetFormativeStageState(seeded.owner, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: seeded.ids.sessionId,
+      flow: 'today',
+    }, true)
+    expect(stageState.status).toBe('available')
+    if (stageState.status !== 'available') throw new Error('expected available formative stage state')
+    const predictionSlot = stageState.formativeSlots.find(s => s.stage === 'prediction')
+    expect(predictionSlot).toBeDefined()
+    if (!predictionSlot) throw new Error('expected prediction slot')
+
+    const submission = {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: 'r2-f2-same-key-accept-replay',
+      response: {
+        target: { responseSlotId: predictionSlot.responseSlotId },
+        expectedRevision: 1,
+        payload: { kind: 'text' as const, text: 'Initial valid prediction response backed by T0 source.' },
+      },
+    }
+
+    // Initial acceptance succeeds.
+    const initial = await seeded.owner.mutation(api.learnV2Teaching.acceptResponse, { contract, submission })
+    expect(initial).toMatchObject({
+      status: 'ok',
+      receipt: { kind: 'accepted', revision: 2, bodyAvailability: 'available' },
+    })
+
+    // Control: intact T0 source -> same-key replay succeeds with identical accepted receipt.
+    const controlReplay = await seeded.owner.mutation(api.learnV2Teaching.acceptResponse, { contract, submission })
+    expect(controlReplay).toMatchObject({
+      status: 'ok',
+      receipt: { kind: 'accepted', revision: 2, bodyAvailability: 'available' },
+    })
+
+    // Variant: withdraw T0 source rights -> same-key replay MUST fail closed!
+    await seeded.t.run(ctx => ctx.db.patch(seeded.ids.sourceSnapshotId, {
+      rightsStatus: 'prohibited',
+      effectiveStatus: 'unavailable',
+    }))
+    const variantReplay = await seeded.owner.mutation(api.learnV2Teaching.acceptResponse, { contract, submission })
+    expect(variantReplay).toMatchObject({
+      status: 'ok',
+      receipt: { kind: 'rejected', reasonCode: 'evidence_unavailable' },
+    })
+  })
+
+  test('Stage A R2 Finding #3 (#851/#817): same-key openIndependentApplication replay succeeds at closeAt - 1 ms and fails closed at closeAt and closeAt + 1 ms', async () => {
+    const run = await publish(CONTRACT_V2, 'r2-f3-close-at-replay', { treatment: true })
+    const opened = await invokeOpenIndependentApplication(run.owner, run.request, true)
+    expect(opened).toMatchObject({ status: 'opened', phase: 'test_open', replayed: false })
+    if (opened.status !== 'opened') throw new Error('expected opened')
+
+    const opportunity = await run.t.run(ctx => ctx.db.get(opened.assessmentOpportunityId))
+    expect(opportunity).not.toBeNull()
+    const closeAt = opportunity!.closeAt
+
+    vi.useFakeTimers()
+    try {
+      // Control: closeAt - 1 ms -> same-key replay succeeds.
+      vi.setSystemTime(closeAt - 1)
+      expect(await invokeOpenIndependentApplication(run.owner, run.request, true)).toMatchObject({
+        status: 'opened',
+        phase: 'test_open',
+        replayed: true,
+        assessmentOpportunityId: opened.assessmentOpportunityId,
+      })
+
+      // Variant 1: exact closeAt (exclusive boundary) -> fails closed.
+      vi.setSystemTime(closeAt)
+      expect(await invokeOpenIndependentApplication(run.owner, run.request, true)).toMatchObject({
+        status: 'blocked',
+        code: 'already_sealed',
+        reasonCodes: ['application_window_closed'],
+      })
+
+      // Variant 2: closeAt + 1 ms -> fails closed.
+      vi.setSystemTime(closeAt + 1)
+      expect(await invokeOpenIndependentApplication(run.owner, run.request, true)).toMatchObject({
+        status: 'blocked',
+        code: 'already_sealed',
+        reasonCodes: ['application_window_closed'],
+      })
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 /**

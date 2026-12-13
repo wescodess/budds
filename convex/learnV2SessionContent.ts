@@ -143,7 +143,7 @@ import { loadAdaptiveClaimProjection } from "./lib/adaptiveClaimProjection";
 import { matchesLegacyFingerprint, privacyDigest } from "./lib/learnV2ResponsePrivacy";
 import {
   MEASUREMENT_NOVELTY_VERSION,
-  MEASUREMENT_PUBLICATION_VERSION,
+  PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION,
   MeasurementValidationError,
   computeMeasurementCorpusDigest,
   isTestOnlyMeasurementSession,
@@ -6770,7 +6770,7 @@ async function commitPhaseDV2SessionContentAtomically(
             reasonCode: "instructional_holdout_checked",
             validatorVersion: measurementItemAdapters.version,
             validatorModel: null,
-            promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+            promptVersion: PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION,
             harnessArtifactDigest,
             comparedCatalogRevision: liveCatalog.catalogRevision,
             corpusDigest: comparedCorpusDigest,

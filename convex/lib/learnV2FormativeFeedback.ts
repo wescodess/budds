@@ -1964,6 +1964,62 @@ export async function acceptPhaseDFormativeResponseForOwner(
       if (textError) {
         return rejectedReceipt('idempotency_conflict')
       }
+      if (
+        liveReceipt.commandVersion !== LEARN_V2_RESPONSE_CONTRACT_VERSION
+        || liveReceipt.requestDigest !== requestDigest
+      ) {
+        return rejectedReceipt('idempotency_conflict')
+      }
+      if (slot.evidenceStatus !== 'available' || slot.invalidatedAt !== undefined) {
+        return rejectedReceipt('evidence_unavailable')
+      }
+      const replayDeliveryExposure = await ctx.db.get(slot.deliveryExposureId)
+      if (
+        !replayDeliveryExposure
+        || replayDeliveryExposure.userId !== tokenIdentifier
+        || !['granted', 'acknowledged', 'known'].includes(replayDeliveryExposure.status)
+        || replayDeliveryExposure.purpose === 'assistance_requested_denied'
+        || replayDeliveryExposure.learningVoidId !== voidRow._id
+        || replayDeliveryExposure.blueprintRevisionId !== blueprint._id
+        || replayDeliveryExposure.objectiveId !== slot.objectiveId
+        || replayDeliveryExposure.projectionDigest !== slot.promptDigest
+        || replayDeliveryExposure.assessmentOpportunityId !== undefined
+        || !sameStoredTeachingRef(teachingRef, replayDeliveryExposure.teachingExecutionRef)
+      ) {
+        return rejectedReceipt('evidence_unavailable')
+      }
+      if (slot.submissionId !== undefined) {
+        const replayResponse = await ctx.db.get(slot.submissionId)
+        if (
+          !replayResponse
+          || replayResponse.userId !== tokenIdentifier
+          || replayResponse.evidenceStatus !== 'available'
+          || replayResponse.invalidatedAt !== undefined
+          || replayResponse.bodyAvailability !== 'available'
+          || !sameStoredTeachingRef(teachingRef, replayResponse.teachingExecutionRef)
+        ) {
+          return rejectedReceipt('evidence_unavailable')
+        }
+      }
+      const replayBlocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', tokenIdentifier).eq('sessionContentId', content._id))
+        .take(MAX_SESSION_BLOCKS_READ + 1)
+      if (!replayBlocks.length || replayBlocks.length > MAX_SESSION_BLOCKS_READ) {
+        return rejectedReceipt('evidence_unavailable')
+      }
+      const replayValidated = await validateFormativeSlotAndBlocks(ctx, tokenIdentifier, {
+        slot,
+        session,
+        blueprint,
+        voidRow,
+        content,
+        blocks: replayBlocks,
+        teachingRef,
+      })
+      if (!replayValidated.ok) {
+        return rejectedReceipt(mapFormativeReasonToResponseRejection(replayValidated.reasonCode))
+      }
       return await baseAccept(ctx, tokenIdentifier, input, teachingGuard)
     }
   }

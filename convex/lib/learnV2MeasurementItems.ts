@@ -33,6 +33,7 @@ import { hasStoredPilotScope, pilotSessionSpace, readPilotSpace, withPilotMember
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
 
 export const MEASUREMENT_PUBLICATION_VERSION = 'learn-v2.measurement-publication.v1'
+export const PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION = 'learn-v2.phase-d-instructional-case-validation.v1' as const
 export const MEASUREMENT_NOVELTY_VERSION = 'learn-v2.measurement-novelty.v1'
 export const MEASUREMENT_HARNESS_VERSION = 'learn-v2.measurement-harness.v1'
 export const MEASUREMENT_JOB_TYPE = 'measurement_family_generation'

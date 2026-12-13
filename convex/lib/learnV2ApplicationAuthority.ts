@@ -87,6 +87,7 @@ import {
 import {
   MEASUREMENT_NOVELTY_VERSION,
   MEASUREMENT_PUBLICATION_VERSION,
+  PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION,
   measurementDigest,
   measurementItemAdapters,
   readMeasurementCorpusDigestForCatalog,
@@ -1019,7 +1020,8 @@ async function verifyInstructionalNoveltyBinding(
     || validation.depth !== scope.depth
     || validation.subjectDigest !== expectedSubjectDigest
     || validation.validatorVersion !== measurementItemAdapters.version
-    || validation.promptVersion !== MEASUREMENT_PUBLICATION_VERSION
+    || (validation.promptVersion !== MEASUREMENT_PUBLICATION_VERSION
+      && validation.promptVersion !== PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION)
   ) {
     return { ok: false, reasonCode: 'case_novelty_validation_mismatch' }
   }
@@ -1437,6 +1439,10 @@ export async function openIndependentApplicationForOwner(
     }
     if (existingOpportunity.phase !== 'test_open') {
       return blocked('already_sealed', ['application_no_longer_open'], false)
+    }
+    const replayNow = Date.now()
+    if (replayNow < existingOpportunity.openAt || replayNow >= existingOpportunity.closeAt) {
+      return blocked('already_sealed', ['application_window_closed'], false)
     }
     const replayLiveCheck = await verifyLiveApplicationContentGrantAndSources(ctx, userId, {
       content,
