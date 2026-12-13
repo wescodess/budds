@@ -49,12 +49,43 @@ export async function orchestrateSourceFetch(
     const observeUrl = (url: string) => { observedUrls.add(url) }
     const persistObservedWithdrawal = async (reason: 'rights_prohibited' | 'rights_unknown' | 'robots_denied') => {
       if (!trackPublicAccess && !HAS_PHASE_G_CAPABILITIES) return
-      await ctx.runMutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      const result = await ctx.runMutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
         urls: [...observedUrls],
         tokenIdentifier: identity.tokenIdentifier,
         fetchLeaseId: leaseId,
         fetchLeaseToken: leaseToken,
         reason,
+      }) as { kind?: string } | null
+      if (result?.kind !== 'invalidated') {
+        throw new Error('Failed to record canonical source rights withdrawal')
+      }
+    }
+    const persistObservedPermittedCorrection = async (fetched: SafeFetchResult) => {
+      if (!trackPublicAccess && !HAS_PHASE_G_CAPABILITIES) return
+      if (fetched.rights.status !== 'permitted'
+        || (fetched.rights.provenance !== 'link_license' && fetched.rights.provenance !== 'html_license')) {
+        return
+      }
+      await ctx.runMutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+        canonicalUrl: fetched.finalUrl,
+        submittedUrl: String(admission.url),
+        publicLocator: fetched.publicLocator,
+        title: '',
+        attribution: '',
+        ...(fetched.license ? { license: fetched.license } : {}),
+        ...(fetched.licenseUrl ? { licenseUrl: fetched.licenseUrl } : {}),
+        rightsProvenance: fetched.rights.provenance,
+        rightsPolicyVersion: fetched.rights.policyVersion,
+        contentHash: fetched.contentHash,
+        contentType: fetched.contentType,
+        verifiedExcerpt: '',
+        tokenIdentifier: identity.tokenIdentifier,
+        fetchLeaseId: leaseId,
+        fetchLeaseToken: leaseToken,
+        fetch: {
+          observationVersion: typeof admission.observationVersion === 'number' ? admission.observationVersion : 0,
+          urls: [...observedUrls],
+        },
       })
     }
     try {
@@ -73,33 +104,54 @@ export async function orchestrateSourceFetch(
           fetched.rights.status === 'prohibited' ? 'rights_prohibited' : 'rights_unknown',
         )
       }
-      const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
-        tokenIdentifier: identity.tokenIdentifier,
-        ...args,
-        leaseId,
-        leaseToken,
-        requestFingerprint: String(admission.requestFingerprint),
-        result: {
-          kind: 'success',
-          finalUrl: fetched.finalUrl,
-          observedUrls: [...observedUrls],
-          publicLocator: fetched.publicLocator,
-          ...(fetched.license ? { license: fetched.license } : {}),
-          ...(fetched.licenseUrl ? { licenseUrl: fetched.licenseUrl } : {}),
-          contentHash: fetched.contentHash,
-          contentType: fetched.contentType,
-          wireBytes: fetched.wireBytes,
-          decodedBytes: fetched.decodedBytes,
-          excerpt: fetched.excerpt,
-          trustClassification: fetched.trustClassification,
-          rightsStatus: fetched.rights.status,
-          rightsProvenance: fetched.rights.provenance,
-          rightsPolicyVersion: fetched.rights.policyVersion,
-          fetchPolicyVersion: fetched.fetchPolicyVersion,
-        },
-      })
-      leaseSettled = true
-      return committed
+      try {
+        const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
+          tokenIdentifier: identity.tokenIdentifier,
+          ...args,
+          leaseId,
+          leaseToken,
+          requestFingerprint: String(admission.requestFingerprint),
+          result: {
+            kind: 'success',
+            finalUrl: fetched.finalUrl,
+            observedUrls: [...observedUrls],
+            publicLocator: fetched.publicLocator,
+            ...(fetched.license ? { license: fetched.license } : {}),
+            ...(fetched.licenseUrl ? { licenseUrl: fetched.licenseUrl } : {}),
+            contentHash: fetched.contentHash,
+            contentType: fetched.contentType,
+            wireBytes: fetched.wireBytes,
+            decodedBytes: fetched.decodedBytes,
+            excerpt: fetched.excerpt,
+            trustClassification: fetched.trustClassification,
+            rightsStatus: fetched.rights.status,
+            rightsProvenance: fetched.rights.provenance,
+            rightsPolicyVersion: fetched.rights.policyVersion,
+            fetchPolicyVersion: fetched.fetchPolicyVersion,
+          },
+        })
+        leaseSettled = true
+        return committed
+      }
+      catch (commitError) {
+        // Persist authenticated permitted publisher corrections even when a
+        // concurrent candidate removal/revision conflict refuses commitFetchResult
+        // (whose throw rolls back its transaction while leaving the lease intact).
+        const commitMessage = commitError instanceof Error ? commitError.message : ''
+        if (fetched.rights.status === 'permitted'
+          && commitMessage !== 'Source evidence unavailable'
+          && commitMessage !== 'Fetch lease unavailable'
+          && commitMessage !== 'Fetch lease expired'
+          && commitMessage !== 'Learn V2 access denied') {
+          try {
+            await persistObservedPermittedCorrection(fetched)
+          }
+          catch {
+            // Never mask the authoritative candidate refusal error.
+          }
+        }
+        throw commitError
+      }
     }
     catch (error) {
       if (error instanceof SafeFetchError && !error.retryable) {

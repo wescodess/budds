@@ -8,7 +8,7 @@ import {
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
-import { canDeliverSource, isRightsGrantWithdrawn, sourceContentKey, sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
+import { canDeliverSource, isRightsGrantWithdrawn, sourceContentKey, sourceRepresentationRightsKey, sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import {
   HAS_PHASE_G_CAPABILITIES,
@@ -19,6 +19,7 @@ import {
 import {
   assertPromotableToT0,
   canonicalizeDiscoveryUrl,
+  deriveCanonicalRightsUrl,
   T2_REQUIRED_LABEL,
 } from '../shared/learn-phase-g-discovery'
 import {
@@ -155,7 +156,7 @@ export async function projectFolderlessSourceForOwnerExport(
     originalTier: row.originalTier,
     title: row.title,
     displayHost: row.displayHost,
-    publicLocator: row.publicLocator,
+    publicLocator: deriveCanonicalRightsUrl(row.publicLocator) ?? row.publicLocator,
     attribution: row.attribution,
     ...(row.publisher ? { publisher: row.publisher } : {}),
     ...(row.license ? { license: row.license } : {}),
@@ -229,7 +230,7 @@ async function projectFolderlessWorkspace(
         canUndo: !withdrawn && source.tier === 'T0' && source.originalTier === 'T1',
         title: source.title,
         displayHost: source.displayHost,
-        publicLocator: source.publicLocator,
+        publicLocator: deriveCanonicalRightsUrl(source.publicLocator) ?? source.publicLocator,
         attribution: source.attribution,
         ...(source.publisher ? { publisher: source.publisher } : {}),
         ...(source.license ? { license: source.license } : {}),
@@ -939,13 +940,15 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
         .eq('folderlessVoidId', voidRow._id))
       .take(MAX_FOLDERLESS_SOURCES_PER_VOID)
 
-    // A13: Deduplicate strictly by stable canonicalUrl + contentHash (never host + ordinal!).
+    // A13: Deduplicate strictly by opaque representation identity + contentHash (never raw query URL or host + ordinal).
     const seenDedupKeys = new Set<string>()
     const seenHashes = new Set<string>()
     for (const row of existingSources) {
-      const url = canonicalizeDiscoveryUrl(row.canonicalUrl ?? row.publicLocator)
+      const rowIdentity = row.representationKey
+        ?? row.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
+        ?? await sourceRepresentationRightsKey(row.canonicalUrl ?? row.publicLocator)
       const hash = row.verifiedContentHash.trim().toLowerCase()
-      if (url && hash) seenDedupKeys.add(`${url}|${hash}`)
+      if (rowIdentity && hash) seenDedupKeys.add(`${rowIdentity}|${hash}`)
       if (hash) seenHashes.add(hash)
     }
 
@@ -953,12 +956,14 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
     for (const candidate of args.candidates) {
       if (existingSources.length + recorded >= MAX_FOLDERLESS_SOURCES_PER_VOID) break
       const canonical = canonicalizeDiscoveryUrl(candidate.canonicalUrl ?? candidate.publicLocator)
-      const publicLoc = canonicalizeDiscoveryUrl(candidate.publicLocator) ?? canonical
+      const sanitizedCanonical = canonical ? deriveCanonicalRightsUrl(canonical) : null
+      const publicLoc = deriveCanonicalRightsUrl(candidate.publicLocator) ?? sanitizedCanonical
+      const reprKey = canonical ? await sourceRepresentationRightsKey(canonical) : null
       const contentHash = candidate.verifiedContentHash.trim()
       const excerpt = candidate.verifiedExcerpt.trim()
-      if (!canonical || !publicLoc || !contentHash || !excerpt) continue
+      if (!canonical || !sanitizedCanonical || !publicLoc || !reprKey || !contentHash || !excerpt) continue
 
-      const dedupKey = `${canonical}|${contentHash.toLowerCase()}`
+      const dedupKey = `${reprKey}|${contentHash.toLowerCase()}`
       if (seenDedupKeys.has(dedupKey) || seenHashes.has(contentHash.toLowerCase())) continue
 
       const publicSourceId = await computeOpaquePublicSourceId(canonical, contentHash)
@@ -982,14 +987,15 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
         }
         if (hopWithdrawn) continue
       }
-      const displayHost = new URL(canonical).hostname
+      const displayHost = new URL(sanitizedCanonical).hostname
       await ctx.db.insert('phaseGFolderlessSources', {
         storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
         userId: args.tokenIdentifier,
         folderlessVoidId: voidRow._id,
         sourceKey: publicSourceId,
         publicSourceId,
-        canonicalUrl: canonical,
+        canonicalUrl: sanitizedCanonical,
+        representationKey: reprKey,
         rightsRevision: candidate.rightsRevision,
         rightsKey,
         ...(storedGrants ? { rightsGrants: storedGrants } : {}),

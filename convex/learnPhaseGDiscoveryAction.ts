@@ -156,7 +156,7 @@ function toLearnerSafeReason(reason: string | undefined): PhaseGClientDiscoveryR
 }
 
 function toSafePublicLocator(candidate: DiscoveryCandidate): string {
-  if (candidate.lane === 'existing_accepted') {
+  if (candidate.lane === 'existing_accepted' && candidate.sourceKind === 'folder_document') {
     return candidate.url
   }
   const source = candidate.publicLocator ?? candidate.url

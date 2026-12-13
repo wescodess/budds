@@ -137,6 +137,7 @@ export async function invalidateOwnerEvidenceForSweeps(
       sourceIdentityId: snapshot.sourceIdentityId,
       sourceSnapshotId: snapshot._id,
       reason: 'policy_denied',
+      publisherWithdrawal: true,
     })
     invalidatedOwnerSources++
   }
@@ -144,7 +145,9 @@ export async function invalidateOwnerEvidenceForSweeps(
   const folderlessMatchesPending = async (source: Doc<'phaseGFolderlessSources'>) => {
     const url = source.canonicalUrl ?? source.publicLocator
     const pathKey = source.rightsKey ?? await sourceRightsKey(url)
-    const reprKey = await sourceRepresentationRightsKey(url)
+    const reprKey = source.representationKey
+      ?? source.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
+      ?? await sourceRepresentationRightsKey(url)
     const rev = source.rightsRevision ?? 0
     const pathSweep = pathKey ? pending.get(pathKey) : undefined
     const reprSweep = reprKey ? pending.get(reprKey) : undefined
@@ -222,7 +225,7 @@ export async function invalidateOwnerEvidenceForSweeps(
     remaining--
     if (snapshot.rightsStatus !== 'permitted') return
     if (snapshot.evidencePurgedAt !== undefined) {
-      if (snapshot.publicRightsKey !== 'purged' || snapshot.hasRedirectHops !== undefined) {
+      if (snapshot.publicRightsKey !== undefined && (snapshot.publicRightsKey !== 'purged' || snapshot.hasRedirectHops !== undefined)) {
         await ctx.db.patch(snapshot._id, {
           publicRightsKey: 'purged',
           ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
@@ -235,15 +238,12 @@ export async function invalidateOwnerEvidenceForSweeps(
       if (matched) {
         await invalidateSnapshotRow(snapshot)
       }
-      else {
+      else if (snapshot.publicRightsKey !== undefined) {
         const sweepFloor = queriedKey ? (pending.get(queriedKey)?.revision ?? 0) : 0
-        const nextKey = snapshot.publicRightsKey ?? snapshot.publicAccess.fetched.key
-        const baseRev = snapshot.publicRightsKey === nextKey
-          ? (snapshot.publicRightsRevision ?? snapshot.publicAccess.fetched.revision)
-          : snapshot.publicAccess.fetched.revision
+        const nextKey = snapshot.publicRightsKey
+        const baseRev = snapshot.publicRightsRevision ?? snapshot.publicAccess.fetched.revision
         const nextRev = Math.max(baseRev, snapshot.publicRightsKey === queriedKey ? sweepFloor : 0)
-        if (snapshot.publicRightsKey === undefined
-          || (queriedKey !== undefined && snapshot.publicRightsKey === queriedKey && (snapshot.publicRightsRevision ?? 0) < sweepFloor)) {
+        if (queriedKey !== undefined && snapshot.publicRightsKey === queriedKey && (snapshot.publicRightsRevision ?? 0) < sweepFloor) {
           await ctx.db.patch(snapshot._id, {
             publicRightsKey: nextKey,
             publicRightsRevision: nextRev,
@@ -255,25 +255,23 @@ export async function invalidateOwnerEvidenceForSweeps(
     }
     const identity = await ctx.db.get(snapshot.sourceIdentityId)
     if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) {
-      if (snapshot.publicRightsKey !== 'local') await ctx.db.patch(snapshot._id, { publicRightsKey: 'local' })
       return
     }
-    const { matched, keys, submittedKey, fetchedKey, submittedReprKey, fetchedReprKey } = await unpinnedSnapshotMatchesPending(snapshot, identity)
+    const { matched, keys } = await unpinnedSnapshotMatchesPending(snapshot, identity)
     if (matched) {
       await invalidateSnapshotRow(snapshot)
       return
     }
-    const sweepFloor = queriedKey ? (pending.get(queriedKey)?.revision ?? 0) : 0
-    const nextKey = snapshot.publicRightsKey ?? fetchedReprKey ?? submittedReprKey ?? fetchedKey ?? submittedKey ?? 'local'
-    const currentRev = storedSnapshotRevisionForKey(snapshot, nextKey)
-    const nextRev = Math.max(currentRev, queriedKey !== undefined && nextKey === queriedKey ? sweepFloor : 0)
-    if (snapshot.publicRightsKey === undefined
-      || (queriedKey !== undefined && snapshot.publicRightsKey === queriedKey && currentRev < sweepFloor)) {
-      await ctx.db.patch(snapshot._id, {
-        publicRightsKey: nextKey,
-        publicRightsRevision: nextRev,
-        ...(keys.length > 1 ? { hasRedirectHops: true as const } : {}),
-      })
+    // Never write Phase G metadata onto unrelated ordinary snapshots (`publicRightsKey === undefined`).
+    if (snapshot.publicRightsKey !== undefined && queriedKey !== undefined && snapshot.publicRightsKey === queriedKey) {
+      const sweepFloor = pending.get(queriedKey)?.revision ?? 0
+      const currentRev = storedSnapshotRevisionForKey(snapshot, snapshot.publicRightsKey)
+      if (currentRev < sweepFloor) {
+        await ctx.db.patch(snapshot._id, {
+          publicRightsRevision: sweepFloor,
+          ...(keys.length > 1 ? { hasRedirectHops: true as const } : {}),
+        })
+      }
     }
   }
 
@@ -302,21 +300,21 @@ export async function invalidateOwnerEvidenceForSweeps(
       }
     }
 
-    for (const key of [undefined, ...pending.keys()]) {
+    for (const key of pending.keys()) {
       if (!remaining) break
       const rows = await ctx.db.query('learnSourceSnapshots')
-        .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', (q) => {
-          const live = q.eq('publicRightsKey', key).eq('rightsStatus', 'permitted')
-          return key ? live.lt('publicRightsRevision', pending.get(key)!.revision) : live
-        }).take(remaining)
+        .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
+          q.eq('publicRightsKey', key).eq('rightsStatus', 'permitted').lt('publicRightsRevision', pending.get(key)!.revision))
+        .take(remaining)
       for (const snapshot of rows) await visitSnapshot(snapshot, key)
     }
   }
 
-  // Drain multi-hop redirect records whose primary key may be a later hop (e.g. C when A or B is withdrawn).
+  // Drain unkeyed legacy snapshots (without ever patching unrelated ordinary rows)
+  // and multi-hop redirect records whose primary key may be a later hop.
   // At most one .paginate() call executes per Convex mutation; small sets drain synchronously via .take().
   const paginationState = { usedPagination: false }
-  const stages: Array<RightsSweepContinuation['stage']> = ['shared_hops', 'folderless_hops', 'snapshot_hops']
+  const stages: Array<RightsSweepContinuation['stage']> = ['unkeyed_snapshots', 'shared_hops', 'folderless_hops', 'snapshot_hops']
   const startIdx = options.continuation ? stages.indexOf(options.continuation.stage) : 0
   const enteredPhase4 = Boolean(options.continuation) || remaining > 0
 
@@ -328,7 +326,36 @@ export async function invalidateOwnerEvidenceForSweeps(
       break
     }
 
-    if (stage === 'shared_hops') {
+    if (stage === 'unkeyed_snapshots') {
+      const batch = await readHopBatch(
+        () => ctx.db.query('learnSourceSnapshots')
+          .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
+            q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted')),
+        cursor, remaining, paginationState,
+      )
+      if (batch.deferred) {
+        nextContinuation = { stage, cursor: batch.cursor }
+        break
+      }
+      for (const snapshot of batch.page) {
+        remaining = Math.max(0, remaining - 1)
+        if (snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) continue
+        if (snapshot.publicAccess) {
+          if ((await pinnedSnapshotMatchesPending(snapshot)).matched) await invalidateSnapshotRow(snapshot)
+          continue
+        }
+        const identity = await ctx.db.get(snapshot.sourceIdentityId)
+        if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) continue
+        if ((await unpinnedSnapshotMatchesPending(snapshot, identity)).matched) {
+          await invalidateSnapshotRow(snapshot)
+        }
+      }
+      if (!batch.done) {
+        nextContinuation = { stage, cursor: batch.continueCursor }
+        break
+      }
+    }
+    else if (stage === 'shared_hops') {
       const batch = await readHopBatch(
         () => ctx.db.query('phaseGSharedPublicSources')
           .withIndex('by_hasRedirectHops_and_rightsStatus', q => q.eq('hasRedirectHops', true).eq('rightsStatus', 'permitted')),

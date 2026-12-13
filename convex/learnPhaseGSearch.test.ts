@@ -5139,7 +5139,8 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       intentRevision: 2,
       tier: 'T1',
       title: 'Quantum Oscillator Path A (v2)',
-      publicLocator: `${urlA}?section=eigenvalues`,
+      // #848 Fix #8: Raw query strings are stripped before persisting publicLocator on folderless rows.
+      publicLocator: urlA,
       attribution: 'OpenStax v2',
       publisher: 'OpenStax Press',
       license: 'CC BY-SA 4.0',
@@ -5280,7 +5281,8 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       intentRevision: 2,
       tier: 'T1',
       title: 'Fourier Series Path B (v2)',
-      publicLocator: `${urlB}?section=gibbs`,
+      // #848 Fix #8: Raw query strings are stripped before persisting publicLocator on folderless rows.
+      publicLocator: urlB,
       publisher: 'OpenStax Math',
       revision: undoneB.sourceRevision + 1,
     })
@@ -6014,4 +6016,141 @@ test('legacy settlement rejects unsupported estimatedChargeMicroUsd before settl
   }
   expect(await tV2.mutation(settleReservationRef, v2SettleArgs)).toMatchObject({ kind: 'settled', settledMicroUsd: 4000 })
   expect(await tV2.mutation(settleReservationRef, v2SettleArgs)).toMatchObject({ kind: 'replayed', settledMicroUsd: 4000 })
+})
+
+test('#848 Fix #9: different-key legacy settlement terminal branches omit providerAccountKey (exact d57f7910 shape) while v2 retains it', async () => {
+  phaseGFlags.enabled = false
+  const t = convexTest(schema, modules)
+  const now = Date.UTC(2026, 11, 5)
+  const productMonthKey = '2026-12'
+  const permitToken = 'legacy-diff-key-permit'
+  const legacyUserId = 'legacy-owner-diff-key'
+  const digest = async (value: string) => {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
+    return 'sha256:' + Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')
+  }
+  const seedLegacyDispatched = async () => t.run(async (ctx) => {
+    const common = { storageVersion: LEARN_PHASE_G_STORAGE_VERSION, createdAt: now, updatedAt: now, revision: 1 }
+    const balance = { reservedMicroUsd: 4000, consumedMicroUsd: 0, unresolvedHoldCount: 0 }
+    const provider = { provider: 'web_exa_lite' as const, providerAccountKey: 'exa', providerWindowKey: productMonthKey }
+    const budgetPeriodId = await ctx.db.insert('phaseGSearchBudgetPeriods', {
+      ...common, ...balance, productMonthKey, ceilingMicroUsd: 25_000_000, ledgerStatus: 'active',
+    })
+    const providerWindowId = await ctx.db.insert('phaseGSearchProviderWindows', {
+      ...common, ...balance, ...provider, windowStartsAt: utcMonthStartMs(productMonthKey), windowEndsAt: utcMonthEndMs(productMonthKey),
+      maxRequests: 1000, maxSpendMicroUsd: 25_000_000, reservedRequests: 1, consumedRequests: 0, status: 'active',
+    })
+    const id = await ctx.db.insert('phaseGSearchReservations', {
+      ...common, ...provider, budgetPeriodId, providerWindowId, productMonthKey, lane: 'web_exa_lite',
+      userId: legacyUserId, providerWindowEndsAt: utcMonthEndMs(productMonthKey),
+      maxChargeMicroUsd: 4000, heldMicroUsd: 4000, settledMicroUsd: 0, status: 'dispatched',
+      dispatchState: 'dispatched', reconciliationRequired: true, permitNonceHash: await digest(permitToken),
+      permitUsedAt: now, dispatchedAt: now, expiresAt: now + 300_000,
+    })
+    return (await ctx.db.get(id))!
+  })
+
+  // 1. Settled legacy reservation -> different-key retry returns `already_settled` WITHOUT `providerAccountKey`.
+  const settledLegacy = await seedLegacyDispatched()
+  await t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: settledLegacy._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-settle-primary',
+    outcome: 'charged',
+    actualChargeMicroUsd: 4000,
+    resultCount: 1,
+    nowMs: now + 100,
+  })
+  const alreadySettled = await t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: settledLegacy._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-settle-different-key',
+    outcome: 'charged',
+    actualChargeMicroUsd: 4000,
+    resultCount: 1,
+    nowMs: now + 200,
+  }) as Record<string, unknown>
+  expect('providerAccountKey' in alreadySettled).toBe(false)
+  expect(alreadySettled).toEqual({
+    kind: 'already_settled',
+    reservationId: settledLegacy._id,
+    status: 'settled_charged',
+    dispatchState: 'dispatched',
+    reconciliationRequired: false,
+    productMonthKey,
+    providerWindowKey: productMonthKey,
+    maxChargeMicroUsd: 4000,
+    heldMicroUsd: 0,
+    settledMicroUsd: 4000,
+    revision: 2,
+    outcomeCode: 'settled_charged',
+    createdAt: now,
+    dispatchedAt: now,
+    settledAt: now + 100,
+  })
+
+  // 2. Ambiguous-hold legacy reservation -> different-key retry returns `already_held_for_reconciliation` WITHOUT `providerAccountKey`.
+  const heldLegacy = await seedLegacyDispatched()
+  await t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: heldLegacy._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-ambig-primary',
+    outcome: 'ambiguous_timeout',
+    outcomeCode: 'ambiguous_timeout',
+    nowMs: now + 100,
+  })
+  const alreadyHeld = await t.mutation(settleReservationRef, {
+    tokenIdentifier: legacyUserId,
+    reservationId: heldLegacy._id,
+    permitToken,
+    settlementIdempotencyKey: 'legacy-ambig-different-key',
+    outcome: 'definitive_no_charge',
+    nowMs: now + 200,
+  }) as Record<string, unknown>
+  expect('providerAccountKey' in alreadyHeld).toBe(false)
+  expect(alreadyHeld).toMatchObject({
+    kind: 'already_held_for_reconciliation',
+    reservationId: heldLegacy._id,
+    status: 'ambiguous_hold',
+    dispatchState: 'dispatched',
+    reconciliationRequired: true,
+    productMonthKey,
+    providerWindowKey: productMonthKey,
+    maxChargeMicroUsd: 4000,
+    heldMicroUsd: 4000,
+    settledMicroUsd: 0,
+    revision: 2,
+    outcomeCode: 'ambiguous_timeout',
+    allowLabelledT2Teaching: true,
+    fallbackTier: 'T2',
+    reason: 'ambiguous_timeout',
+  })
+
+  // 3. V2 reservation different-key retries still retain `providerAccountKey`.
+  const tV2 = convexTest(schema, modules)
+  phaseGFlags.enabled = true
+  phaseGFlags.paid = true
+  const { scope } = await seedEntitledOwnerAndVoid(tV2, OWNER_A, { now })
+  const reserved = await tV2.mutation(reserveAndSealDispatchPermitRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, ...scope, provider: 'web_exa_lite', nowMs: now,
+    idempotencyKeyHash: hexHash('v2-diff-1'), requestFingerprint: hexHash('v2-diff-1'), queryFingerprint: keyedFingerprint('v2-diff-1'),
+  })
+  if (reserved.kind !== 'admitted') throw new Error('Expected admitted v2 reservation')
+  await tV2.mutation(markPermitDispatchedRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, reservationId: reserved.reservationId,
+    permitToken: reserved.permitToken, expectedRevision: reserved.revision, nowMs: now + 1,
+  })
+  await tV2.mutation(settleReservationRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, reservationId: reserved.reservationId, permitToken: reserved.permitToken,
+    settlementIdempotencyKey: 'v2-diff-primary', outcome: 'charged', actualChargeMicroUsd: 4000, resultCount: 1, nowMs: now + 2,
+  })
+  const v2AlreadySettled = await tV2.mutation(settleReservationRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier, reservationId: reserved.reservationId, permitToken: reserved.permitToken,
+    settlementIdempotencyKey: 'v2-diff-retry', outcome: 'charged', actualChargeMicroUsd: 4000, resultCount: 1, nowMs: now + 3,
+  }) as Record<string, unknown>
+  expect(v2AlreadySettled.kind).toBe('already_settled')
+  expect(v2AlreadySettled.providerAccountKey).toBe(TEST_EXA_ACCOUNT)
 })

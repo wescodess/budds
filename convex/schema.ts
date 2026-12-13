@@ -2904,6 +2904,7 @@ export default defineSchema({
     sourceKey: v.string(),
     publicSourceId: v.optional(v.string()),
     canonicalUrl: v.optional(v.string()),
+    representationKey: v.optional(v.string()),
     rightsRevision: v.optional(v.number()),
     rightsKey: v.optional(v.string()),
     rightsGrants: v.optional(v.array(v.object({ key: v.string(), revision: v.number(), pathOnly: v.optional(v.literal(true)) }))),

@@ -21,7 +21,7 @@ import {
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import {
   cacheRevision, canDeliverSource, commitVerifiedPublicAccess, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
-  readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, type RightsSweep, sourceRightsKey, type StoredRightsGrant, withdrawObservedPublicAccess,
+  readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, type RightsSweep, sourceRepresentationRightsKey, sourceRightsKey, type StoredRightsGrant, withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
 import { getLiveFolder } from './lib/folderAncestry'
@@ -53,6 +53,7 @@ import {
   canonicalizeDiscoveryUrl,
   canonicalizeSharedPublicSourceUrl,
   deriveCanonicalRepresentationUrl,
+  deriveCanonicalRightsUrl,
   extractObjectiveGapTerms,
   matchesObjectiveGapRelevance,
   PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
@@ -2003,6 +2004,7 @@ export const upsertApprovedProviderProfile = internalMutation({
 export const storeVerifiedSharedPublicSource = internalMutation({
   args: {
     canonicalUrl: v.string(),
+    submittedUrl: v.optional(v.string()),
     publicLocator: v.string(),
     title: v.string(),
     publisher: v.optional(v.string()),
@@ -2018,6 +2020,8 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     citationUrls: v.optional(v.array(v.string())),
     expectedRightsRevision: v.optional(v.number()),
     publisherReservationId: v.optional(v.id('phaseGSearchReservations')),
+    fetchLeaseId: v.optional(v.id('learnSourceFetchLeases')),
+    fetchLeaseToken: v.optional(v.string()),
     tokenIdentifier: v.optional(v.string()),
     fetch: v.optional(v.object({ observationVersion: v.number(), urls: v.array(v.string()) })),
     nowMs: v.optional(v.number()),
@@ -2025,6 +2029,69 @@ export const storeVerifiedSharedPublicSource = internalMutation({
   handler: async (ctx, args) => {
     const now = resolveNowMs(args.nowMs)
     const sanitizedLicenseUrl = args.licenseUrl ? canonicalizeSharedPublicSourceUrl(args.licenseUrl) : null
+
+    // Authenticated owner-fetch observation/correction path (e.g. when a concurrent
+    // candidate removal refuses commitFetchResult). Validates the fetch lease strictly
+    // in every mode, commits through the unified canonical authority engine using the
+    // server-side lease observationVersion, sweeps superseded owner evidence, and never
+    // inserts owner-fetched URLs into the shared discovery cache.
+    const fetchLeaseSupplied = args.fetchLeaseId !== undefined || args.fetchLeaseToken !== undefined
+    if (fetchLeaseSupplied) {
+      const fetchLease = args.fetchLeaseId ? await ctx.db.get(args.fetchLeaseId) : null
+      const validFetchLease = Boolean(
+        fetchLease
+        && args.tokenIdentifier
+        && args.fetchLeaseToken
+        && fetchLease.userId === args.tokenIdentifier
+        && fetchLease.leaseToken === args.fetchLeaseToken
+        && fetchLease.expiresAt > now,
+      )
+      if (!validFetchLease || !fetchLease) {
+        return { kind: 'rejected' as const }
+      }
+      if (!HAS_PHASE_G_CAPABILITIES && fetchLease.observationVersion === undefined) {
+        return { kind: 'disabled' as const }
+      }
+      if (!args.contentHash.trim()) {
+        return { kind: 'rejected' as const }
+      }
+      const committed = await commitVerifiedPublicAccess(ctx, {
+        submitted: args.submittedUrl ?? args.fetch?.urls[0] ?? args.canonicalUrl,
+        fetched: args.canonicalUrl,
+        observedUrls: args.fetch?.urls,
+        hash: args.contentHash,
+        observation: fetchLease.observationVersion,
+        rightsProvenance: args.rightsProvenance,
+        license: args.license,
+        licenseUrl: sanitizedLicenseUrl ?? args.licenseUrl,
+        rightsPolicyVersion: args.rightsPolicyVersion,
+        now,
+        mode: HAS_PHASE_G_CAPABILITIES ? 'admit' : 'corrections_only',
+        allowRegrantFromDenied: false,
+        failOnDenied: HAS_PHASE_G_CAPABILITIES,
+      })
+      if (committed.kind !== 'ok') return { kind: committed.kind }
+      if (committed.corrections.length) {
+        const pending = new Map<string, RightsSweep>()
+        for (const sweep of committed.corrections.slice(0, 8)) {
+          const row = await ctx.db.get(sweep.id)
+          if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
+        }
+        if (pending.size) {
+          const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now)
+          for (const { id } of pending.values()) {
+            await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
+          }
+          if (drained.hasMore) {
+            await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+              sweeps: [...pending.values()],
+              ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
+            })
+          }
+        }
+      }
+      return { kind: 'observed' as const }
+    }
 
     // Mid-flight rollback: use the unified canonical authority engine in
     // corrections_only mode against a live dispatched publisher reservation
@@ -2155,6 +2222,11 @@ type InvalidateSharedPublicSourceRightsResult =
     invalidatedOwnerSources: 0
   }
   | {
+    kind: 'rejected'
+    invalidatedShared: 0
+    invalidatedOwnerSources: 0
+  }
+  | {
     kind: 'invalidated'
     invalidatedShared: number
     invalidatedOwnerSources: number
@@ -2168,7 +2240,12 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     urls: v.optional(v.array(v.string())),
     sweeps: v.optional(v.array(v.object({ id: v.id('phaseGSharedPublicSources'), revision: v.number() }))),
     continuation: v.optional(v.object({
-      stage: v.union(v.literal('shared_hops'), v.literal('folderless_hops'), v.literal('snapshot_hops')),
+      stage: v.union(
+        v.literal('unkeyed_snapshots'),
+        v.literal('shared_hops'),
+        v.literal('folderless_hops'),
+        v.literal('snapshot_hops'),
+      ),
       cursor: v.union(v.string(), v.null()),
     })),
     publisherReservationId: v.optional(v.id('phaseGSearchReservations')),
@@ -2186,6 +2263,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
   },
   handler: async (ctx, args): Promise<InvalidateSharedPublicSourceRightsResult> => {
     const now = resolveNowMs(args.nowMs)
+    const fetchLeaseSupplied = args.fetchLeaseId !== undefined || args.fetchLeaseToken !== undefined
     const fetchLease = args.fetchLeaseId ? await ctx.db.get(args.fetchLeaseId) : null
     const validFetchLease = Boolean(
       fetchLease
@@ -2195,14 +2273,20 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       && fetchLease.leaseToken === args.fetchLeaseToken
       && fetchLease.expiresAt > now,
     )
+    if (fetchLeaseSupplied && !validFetchLease) {
+      return { kind: 'rejected' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
+    }
+    const dispatch = args.publisherReservationId ? await ctx.db.get(args.publisherReservationId) : null
+    const validPublisherDispatch = Boolean(
+      dispatch?.provider === 'publisher_safe_fetch'
+      && dispatch.dispatchState === 'dispatched'
+      && args.tokenIdentifier
+      && ownsSettlementRight(dispatch, args.tokenIdentifier),
+    )
+    if (args.publisherReservationId !== undefined && !validPublisherDispatch) {
+      return { kind: 'rejected' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
+    }
     if (!HAS_PHASE_G_CAPABILITIES && !args.continuationDepth && !args.sweeps) {
-      const dispatch = args.publisherReservationId ? await ctx.db.get(args.publisherReservationId) : null
-      const validPublisherDispatch = Boolean(
-        dispatch?.provider === 'publisher_safe_fetch'
-        && dispatch.dispatchState === 'dispatched'
-        && args.tokenIdentifier
-        && ownsSettlementRight(dispatch, args.tokenIdentifier),
-      )
       if (!validPublisherDispatch && !(validFetchLease && fetchLease?.observationVersion !== undefined)) {
         return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
       }
@@ -2389,8 +2473,9 @@ export const prepareDiscoveryContext = pilotInternalQuery({
 
       for (const source of folderlessSources) {
         if (source.tier !== 'T0' || source.rightsStatus === 'prohibited' || !source.verifiedExcerpt.trim()) continue
-        const canonical = canonicalizeDiscoveryUrl(source.canonicalUrl ?? source.publicLocator)
+        const canonical = deriveCanonicalRightsUrl(source.canonicalUrl ?? source.publicLocator)
         if (!canonical) continue
+        const safePublicLocator = deriveCanonicalRightsUrl(source.publicLocator) ?? canonical
         const liveGrants = await readLiveFolderlessSourceGrants(ctx, source)
         if (!liveGrants) continue
         const candidate: DiscoveryCandidate = {
@@ -2401,7 +2486,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
           title: source.title,
           verifiedTitle: source.title,
           url: canonical,
-          publicLocator: source.publicLocator,
+          publicLocator: safePublicLocator,
           sourceKind: 'web',
           snippet: source.verifiedExcerpt,
           lane: 'existing_accepted',
@@ -2988,10 +3073,13 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       const url = deriveCanonicalRepresentationUrl(pin.canonicalUrl)
       if (!url) continue
       let ownerSourceWithdrawn = false
+      let expectedReprKey: string | undefined
       if ('folderlessSourceId' in pin && pin.folderlessSourceId) {
         const ownerSource = scope.kind === 'folderless_first_lesson' && folderlessVoid
           ? await ctx.db.get(pin.folderlessSourceId)
           : null
+        expectedReprKey = ownerSource?.representationKey
+          ?? ownerSource?.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
         ownerSourceWithdrawn = !ownerSource
           || ownerSource.userId !== args.tokenIdentifier
           || ownerSource.folderlessVoidId !== folderlessVoid?._id
@@ -3000,7 +3088,8 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           || (pin.verifiedContentHash !== undefined && ownerSource.verifiedContentHash !== pin.verifiedContentHash)
           || await isFolderlessSourceWithdrawn(ctx, ownerSource)
       }
-      if (ownerSourceWithdrawn || ('rightsStatus' in pin && pin.rightsStatus !== 'permitted') || !await canDeliverSource(ctx, pin, now)) {
+      if (ownerSourceWithdrawn || ('rightsStatus' in pin && pin.rightsStatus !== 'permitted')
+        || !await canDeliverSource(ctx, { ...pin, ...(expectedReprKey ? { expectedReprKey } : {}) }, now)) {
         suppressedCanonicalUrlsSet.add(url)
       }
       else liveUrls.add(url)
@@ -3056,11 +3145,13 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       const seenHashes = new Set<string>()
       let hasActiveSource = false
       for (const row of existingSources) {
-        const rowUrl = canonicalizeDiscoveryUrl(row.canonicalUrl ?? row.publicLocator)
+        const rowIdentity = row.representationKey
+          ?? row.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
+          ?? await sourceRepresentationRightsKey(row.canonicalUrl ?? row.publicLocator)
         const rowCanonicallyWithdrawn = await isFolderlessSourceWithdrawn(ctx, row)
         const rowHash = row.verifiedContentHash.trim().toLowerCase()
-        if (rowUrl && rowHash) {
-          existingByDedupKey.set(`${rowUrl}|${rowHash}`, row)
+        if (rowIdentity && rowHash) {
+          existingByDedupKey.set(`${rowIdentity}|${rowHash}`, row)
         }
         const isActiveNonProhibited = !rowCanonicallyWithdrawn
           && (row.intentRevision === undefined || row.intentRevision === currentIntentRevision || row.tier === 'T0')
@@ -3074,14 +3165,16 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       let refreshed = 0
       for (const candidate of args.folderlessDelivery.candidates) {
         const canonical = canonicalizeDiscoveryUrl(candidate.canonicalUrl)
-        const publicLoc = canonicalizeDiscoveryUrl(candidate.publicLocator) ?? canonical
+        const sanitizedCanonical = canonical ? deriveCanonicalRightsUrl(canonical) : null
+        const publicLoc = deriveCanonicalRightsUrl(candidate.publicLocator) ?? sanitizedCanonical
         const contentHash = candidate.verifiedContentHash.trim()
         const excerpt = candidate.verifiedExcerpt.trim()
-        if (!canonical || !publicLoc || !contentHash || !excerpt) continue
+        if (!canonical || !sanitizedCanonical || !publicLoc || !contentHash || !excerpt) continue
 
         // Refuse/suppress any candidate whose canonical representation is withdrawn.
         const sharedReprUrl = deriveCanonicalRepresentationUrl(canonical)
-        if (!sharedReprUrl || candidate.rightsStatus !== 'permitted' || suppressedCanonicalUrlsSet.has(sharedReprUrl)) {
+        const reprKey = await sourceRepresentationRightsKey(canonical)
+        if (!sharedReprUrl || !reprKey || candidate.rightsStatus !== 'permitted' || suppressedCanonicalUrlsSet.has(sharedReprUrl)) {
           continue
         }
 
@@ -3102,7 +3195,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             && Boolean(grant.pathOnly) === Boolean(right[idx]?.pathOnly))
         }
         const normalizedCandidateLicense = candidate.license?.trim() ? candidate.license.trim().slice(0, 80) : undefined
-        const dedupKey = `${canonical}|${contentHash.toLowerCase()}`
+        const dedupKey = `${reprKey}|${contentHash.toLowerCase()}`
         const existingMatch = existingByDedupKey.get(dedupKey)
         if (existingMatch) {
           const publicSourceId = existingMatch.publicSourceId ?? await computeOpaquePublicSourceId(canonical, contentHash)
@@ -3110,11 +3203,14 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             || (existingMatch.rightsRevision ?? 0) !== (candidate.rightsRevision ?? 0)
             || !grantsMatchExisting(existingMatch.rightsGrants)
             || existingMatch.license !== normalizedCandidateLicense
+            || existingMatch.canonicalUrl !== sanitizedCanonical
+            || existingMatch.publicLocator !== publicLoc
+            || existingMatch.representationKey !== reprKey
             || (existingMatch.tier !== 'T0'
               && existingMatch.intentRevision !== undefined
               && existingMatch.intentRevision !== currentIntentRevision)
           if (needsRefresh) {
-            const displayHost = new URL(canonical).hostname
+            const displayHost = new URL(sanitizedCanonical).hostname
             const nextRevision = existingMatch.revision + 1
             const refreshedTitle = candidate.title.trim().slice(0, 300) || displayHost
             const refreshedAttribution = candidate.attribution.trim().slice(0, 240) || displayHost
@@ -3126,7 +3222,8 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
             const refreshedExcerpt = excerpt.slice(0, 2_000)
             const replacement = {
               publicSourceId,
-              canonicalUrl: canonical,
+              canonicalUrl: sanitizedCanonical,
+              representationKey: reprKey,
               rightsRevision: candidate.rightsRevision,
               rightsKey,
               rightsGrants: storedGrants,
@@ -3180,14 +3277,15 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         if (seenHashes.has(contentHash.toLowerCase())) continue
 
         const publicSourceId = await computeOpaquePublicSourceId(canonical, contentHash)
-        const displayHost = new URL(canonical).hostname
+        const displayHost = new URL(sanitizedCanonical).hostname
         const sourceId = await ctx.db.insert('phaseGFolderlessSources', {
           storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
           userId: args.tokenIdentifier,
           folderlessVoidId: folderlessVoid._id,
           sourceKey: publicSourceId,
           publicSourceId,
-          canonicalUrl: canonical,
+          canonicalUrl: sanitizedCanonical,
+          representationKey: reprKey,
           rightsRevision: candidate.rightsRevision,
           rightsKey,
           ...(storedGrants ? { rightsGrants: storedGrants } : {}),
@@ -4353,7 +4451,7 @@ export const settleReservation = pilotInternalMutation({
       return {
         kind: 'already_held_for_reconciliation' as const,
         ...t2FallbackEnvelope(reservation.outcomeCode ?? 'ambiguous_hold'),
-        ...reservationSummary(reservation),
+        ...reservationSummary(reservation, !isV2Reservation),
       }
     }
 
@@ -4366,7 +4464,7 @@ export const settleReservation = pilotInternalMutation({
     ) {
       return {
         kind: 'already_settled' as const,
-        ...reservationSummary(reservation),
+        ...reservationSummary(reservation, !isV2Reservation),
       }
     }
 
@@ -4803,7 +4901,7 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       if (!matchesReplay) {
         throw new Error('Reconciliation idempotency key was used for different evidence')
       }
-      return { kind: 'replayed' as const, ...reservationSummary(reservation) }
+      return { kind: 'replayed' as const, ...reservationSummary(reservation, !isV2PhaseGReservation(reservation)) }
     }
 
     // M7: Brand-new reconciliations STRICTLY require billingEvidenceId & explicit providerAccountKey.
@@ -4823,7 +4921,7 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
         || reservation.status === 'settled_no_charge'
         || reservation.status === 'released_undispatched')
     ) {
-      return { kind: 'already_settled' as const, ...reservationSummary(reservation) }
+      return { kind: 'already_settled' as const, ...reservationSummary(reservation, !isV2PhaseGReservation(reservation)) }
     }
 
     if (!isPendingRolloverSettlement && reservation.status !== 'ambiguous_hold' && reservation.status !== 'dispatched') {
@@ -5215,7 +5313,7 @@ export const cancelUndispatchedReservation = pilotInternalMutation({
       throw new Error('Invalid dispatch permit token')
     }
     if (reservation.status === 'released_undispatched') {
-      return { kind: 'already_released' as const, ...reservationSummary(reservation) }
+      return { kind: 'already_released' as const, ...reservationSummary(reservation, !isV2PhaseGReservation(reservation)) }
     }
     if (
       reservation.status !== 'reserved'

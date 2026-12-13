@@ -3656,3 +3656,175 @@ test('correcting /view?article=1 or bare /view keeps sibling representations del
     vi.useRealTimers()
   }
 })
+
+test('#848 Fix #8: raw representation query is excluded from folderless storage and T0 rediscovery while distinct query siblings deduplicate by opaque representation identity', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 10, 14, 0, 0)
+    await seedApprovedActionProfiles(t, now)
+    await t.run(ctx => ctx.db.insert('users', {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      name: OWNER.name,
+      learnV2Entitlement: { enabled: true, updatedAt: now },
+    }))
+    const owner = t.withIdentity(OWNER)
+    const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Symplectic Floer homology',
+      familiarity: 'Heard the terms',
+      focus: 'Lagrangian intersections',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const queryUrl1 = 'https://query-safe.example.org/view?article=8675309'
+    const queryUrl2 = 'https://query-safe.example.org/view?article=9999999'
+    const hash1 = '1'.repeat(64)
+    const hash2 = '2'.repeat(64)
+
+    const safeFetchSpy = vi.spyOn(safeFetchModule, 'safeFetchSource')
+    // 1. Discover /view?article=8675309 via the real registered `discoverSources` action.
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 1, key: 'Symplectic_Floer_homology', title: 'Symplectic Floer homology' }] }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(queryUrl1)
+      return {
+        ...makeSafeFetchSuccess(
+          queryUrl1,
+          'permitted',
+          'Symplectic Floer homology Lagrangian intersections verified excerpt 1.',
+          { title: 'Symplectic Floer Homology Lagrangian Intersections', license: 'CC0-1.0' },
+        ),
+        finalUrl: queryUrl1,
+        observedUrls: [requested, queryUrl1],
+        publicLocator: 'https://query-safe.example.org/',
+        contentHash: hash1,
+      }
+    })
+
+    const firstClient = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: created.revision,
+      },
+      coverageThreshold: 1,
+      idempotencyKey: 'fix8-discover-1',
+    })
+    expect(firstClient.ok).toBe(true)
+    expect(firstClient.candidates).toHaveLength(1)
+    expect(JSON.stringify(firstClient)).not.toContain('8675309')
+    expect(firstClient.candidates[0]?.url).toBe('https://query-safe.example.org/')
+
+    // Assert persisted folderless row and shared authority NEVER store raw query `8675309`
+    // and DO store opaque `repr:sha256:...` representationKey!
+    const storedAfterFirst = await t.run(async ctx => ({
+      folderless: await ctx.db.query('phaseGFolderlessSources').collect(),
+      shared: await ctx.db.query('phaseGSharedPublicSources').collect(),
+    }))
+    expect(storedAfterFirst.folderless).toHaveLength(1)
+    expect(JSON.stringify(storedAfterFirst.folderless)).not.toContain('8675309')
+    expect(JSON.stringify(storedAfterFirst.shared)).not.toContain('8675309')
+    expect(storedAfterFirst.folderless[0]?.representationKey).toMatch(/^repr:sha256:[a-f0-9]{64}$/u)
+    expect(storedAfterFirst.folderless[0]?.canonicalUrl).toBe('https://query-safe.example.org/view')
+    expect(storedAfterFirst.folderless[0]?.publicLocator).toBe('https://query-safe.example.org/')
+
+    // 2. Promote to T0 and rediscover via registered `discoverSources` -> raw query `8675309` MUST NOT appear!
+    const source1 = storedAfterFirst.folderless[0]!
+    const promoted = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: created.voidId,
+      sourceId: source1._id,
+      expectedSourceRevision: source1.revision,
+    }) as { promoted: boolean, voidRevision: number }
+    expect(promoted.promoted).toBe(true)
+
+    const rediscoveryClient = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: promoted.voidRevision,
+      },
+      coverageThreshold: 1,
+      idempotencyKey: 'fix8-rediscover-t0',
+    })
+    expect(rediscoveryClient.ok).toBe(true)
+    expect(rediscoveryClient.candidates).toHaveLength(1)
+    expect(JSON.stringify(rediscoveryClient)).not.toContain('8675309')
+    expect(rediscoveryClient.candidates[0]?.url).toBe('https://query-safe.example.org/')
+
+    // Also verify raw prepareDiscoveryContext never projects raw query `8675309`!
+    const prepContext = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: promoted.voidRevision,
+      },
+    })
+    expect(JSON.stringify(prepContext)).not.toContain('8675309')
+
+    // 3. Discover distinct query sibling /view?article=9999999 alongside /view?article=8675309:
+    //    both persist with distinct opaque representationKey values and deduplicate accurately!
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? {
+            pages: [
+              { id: 1, key: 'Symplectic_Floer_homology', title: 'Symplectic Floer homology' },
+              { id: 2, key: 'Lagrangian_Floer_homology', title: 'Lagrangian Floer homology' },
+            ],
+          }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      const isSecond = requested.includes('Lagrangian_Floer_homology')
+      const target = isSecond ? queryUrl2 : queryUrl1
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(target)
+      return {
+        ...makeSafeFetchSuccess(
+          target,
+          'permitted',
+          isSecond
+            ? 'Symplectic Floer homology Maslov index Lagrangian intersections excerpt 2.'
+            : 'Symplectic Floer homology Lagrangian intersections verified excerpt 1.',
+          {
+            title: isSecond ? 'Symplectic Floer Homology Maslov Index' : 'Symplectic Floer Homology Lagrangian Intersections',
+            license: 'CC0-1.0',
+          },
+        ),
+        finalUrl: target,
+        observedUrls: [requested, target],
+        publicLocator: 'https://query-safe.example.org/',
+        contentHash: isSecond ? hash2 : hash1,
+      }
+    })
+
+    const voidAfterPromote = (await t.run(ctx => ctx.db.get(created.voidId)))!
+    const siblingClient = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: voidAfterPromote.revision,
+      },
+      coverageThreshold: 2,
+      idempotencyKey: 'fix8-discover-sibling',
+    })
+    expect(siblingClient.ok).toBe(true)
+    expect(JSON.stringify(siblingClient)).not.toContain('8675309')
+    expect(JSON.stringify(siblingClient)).not.toContain('9999999')
+    const siblingRows = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())
+    expect(siblingRows).toHaveLength(2)
+    expect(JSON.stringify(siblingRows)).not.toContain('8675309')
+    expect(JSON.stringify(siblingRows)).not.toContain('9999999')
+    expect(new Set(siblingRows.map(r => r.representationKey)).size).toBe(2)
+  }
+  finally {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  }
+})

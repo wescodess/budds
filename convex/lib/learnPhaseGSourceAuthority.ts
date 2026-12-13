@@ -32,7 +32,7 @@ export type RightsSweep = {
 }
 
 export type RightsSweepContinuation = {
-  stage: 'shared_hops' | 'folderless_hops' | 'snapshot_hops'
+  stage: 'unkeyed_snapshots' | 'shared_hops' | 'folderless_hops' | 'snapshot_hops'
   cursor: string | null
 }
 
@@ -396,6 +396,8 @@ export async function commitVerifiedPublicAccess(
     }
     else {
       if (hasLegacyBare) pathPlan.legacyContent = true
+      const hasExistingAuthority = Boolean(reprEntry.root || hasLegacyBare)
+      if (!hasExistingAuthority && failOnDenied) return { kind: 'withdrawn' }
       reprPlans.set(reprUrl, { entry: effectiveReprEntry, pathRevision: pathEntry.revision, needsWrite: false, skipped: reprBlocked })
       if (!reprBlocked) {
         const target = reprEntry.root ? reprEntry : (hasLegacyBare ? pathEntry : null)
@@ -549,7 +551,7 @@ function permitsPath(entry: Authority | null, maxRevision = 0): entry is Authori
 
 export async function isRightsGrantWithdrawn(ctx: ReadCtx, grant: StoredRightsGrant, contentKey?: string) {
   const root = await sharedRow(ctx, grant.key)
-  if (!root) return grant.revision !== 0
+  if (!root) return true
   return root.rightsStatus !== 'permitted'
     || (root.rightsRevision ?? 0) !== grant.revision
     || (!grant.pathOnly && contentKey !== undefined && !!root.contentHash && root.contentHash !== contentKey)
@@ -561,8 +563,10 @@ export async function isCanonicalSharedSourceWithdrawn(
   revision = 0,
   contentHash?: string,
   rightsKey?: string,
+  requireRoot = false,
 ) {
   const entry = await readAuthority(ctx, url)
+  if (requireRoot && !entry?.root) return true
   return !permits(entry, revision, contentHash === undefined ? undefined : await sourceContentKey(contentHash))
     || (rightsKey !== undefined && rightsKey !== entry.key)
 }
@@ -574,6 +578,7 @@ async function evaluateSourceGrants(
     primary: Authority
     revision: number
     contentKey: string | undefined
+    expectedReprKey?: string
     grants?: ReadonlyArray<StoredRightsGrant & { id?: string }>
     allowMissingRoot: boolean
     requirePrimaryFirst: boolean
@@ -582,9 +587,29 @@ async function evaluateSourceGrants(
   },
 ): Promise<SourceGrant[] | null> {
   const { url, primary, revision, contentKey } = args
+  const derivedReprKey = await sourceRepresentationRightsKey(url)
+  const expectedReprKey = args.expectedReprKey ?? derivedReprKey
   const hasQuery = hasRepresentationQuery(url)
+    || Boolean(args.expectedReprKey && derivedReprKey && args.expectedReprKey !== derivedReprKey)
   const badContent = (storedHash: string | undefined) =>
     Boolean(storedHash && (args.requireContentKey ? (!contentKey || storedHash !== contentKey) : (contentKey !== undefined && storedHash !== contentKey)))
+  const readExpectedRepr = async (): Promise<Authority | null> => {
+    if (!expectedReprKey) return null
+    if (expectedReprKey === derivedReprKey) {
+      return await readRepresentationAuthority(ctx, url, hasQuery ? null : primary.cache)
+    }
+    const root = await sharedRow(ctx, expectedReprKey)
+    const rootHasContent = hasStoredContentHash(root)
+    return {
+      key: expectedReprKey,
+      root,
+      cache: null,
+      revision: root?.rightsRevision ?? 0,
+      denied: root?.rightsStatus === 'prohibited',
+      contentKey: rootHasContent ? root!.contentHash : undefined,
+      rightsMetadataHash: await resolveRightsMetadataHash(root, null),
+    }
+  }
 
   if (args.grants?.length) {
     if (args.grants.length > MAX_STORED_GRANTS) return null
@@ -592,7 +617,6 @@ async function evaluateSourceGrants(
     const ordered = args.requirePrimaryFirst
       ? args.grants
       : [...args.grants.filter(g => g.key === primary.key), ...args.grants.filter(g => g.key !== primary.key)]
-    const expectedReprKey = await sourceRepresentationRightsKey(url)
     let checkedRepr = false
     let missingRoot = false
     const live: SourceGrant[] = []
@@ -618,7 +642,7 @@ async function evaluateSourceGrants(
       })
     }
     if (!checkedRepr && expectedReprKey) {
-      const reprEntry = await readRepresentationAuthority(ctx, url, hasQuery ? null : primary.cache)
+      const reprEntry = await readExpectedRepr()
       if (reprEntry && (reprEntry.denied || (reprEntry.root && reprEntry.revision !== revision) || badContent(reprEntry.contentKey))) {
         return null
       }
@@ -631,7 +655,7 @@ async function evaluateSourceGrants(
     return live
   }
 
-  const reprEntry = await readRepresentationAuthority(ctx, url, hasQuery ? null : primary.cache)
+  const reprEntry = await readExpectedRepr()
   if (reprEntry?.root) {
     if (!permitsPath(primary, revision) || reprEntry.denied || reprEntry.revision !== revision || badContent(reprEntry.contentKey)) {
       return null
@@ -667,11 +691,14 @@ export async function readLiveFolderlessSourceGrants(
   if (!primary || primary.denied || (source.rightsKey !== undefined && source.rightsKey !== primary.key)) {
     return null
   }
+  const expectedReprKey = source.representationKey
+    ?? source.rightsGrants?.find(g => g.key.startsWith('repr:'))?.key
   return await evaluateSourceGrants(ctx, {
     url,
     primary,
     revision: source.rightsRevision ?? 0,
     contentKey: await sourceContentKey(source.verifiedContentHash),
+    ...(expectedReprKey ? { expectedReprKey } : {}),
     grants: source.rightsGrants,
     allowMissingRoot: true,
     requirePrimaryFirst: false,
@@ -741,7 +768,7 @@ export async function isPhaseGSnapshotWithdrawn(
 
   for (const [url, pin] of [[submitted, pins?.submitted], [fetched, pins?.fetched]] as const) {
     const pathOnly = pin ? Boolean(pin.pathOnly) : hasRepresentationQuery(url)
-    if (await isCanonicalSharedSourceWithdrawn(ctx, url, pin?.revision, pathOnly ? undefined : snapshot.contentHash, pin?.key)) return true
+    if (await isCanonicalSharedSourceWithdrawn(ctx, url, pin?.revision, pathOnly ? undefined : snapshot.contentHash, pin?.key, Boolean(pin))) return true
     if (submitted === fetched && pins?.submitted.key === pins?.fetched.key
       && pins?.submitted.revision === pins?.fetched.revision
       && pins?.submitted.pathOnly === pins?.fetched.pathOnly) break
@@ -780,6 +807,7 @@ export async function canDeliverSource(ctx: ReadCtx, pin: {
   canonicalUrl: string
   rightsRevision?: number
   verifiedContentHash?: string
+  expectedReprKey?: string
   grants?: SourceGrant[]
   cachePin?: string
 }, now: number) {
@@ -792,6 +820,7 @@ export async function canDeliverSource(ctx: ReadCtx, pin: {
     primary: entry,
     revision: pin.rightsRevision ?? 0,
     contentKey: contentKey || undefined,
+    ...(pin.expectedReprKey ? { expectedReprKey: pin.expectedReprKey } : {}),
     grants: pin.grants,
     allowMissingRoot: false,
     requirePrimaryFirst: true,

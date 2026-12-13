@@ -884,7 +884,7 @@ export const commitFetchResult = internalMutation({
             licenseUrl: args.result.licenseUrl,
             rightsPolicyVersion: args.result.rightsPolicyVersion,
             now,
-            mode: HAS_PHASE_G_CAPABILITIES ? 'admit' : 'corrections_only',
+            mode: 'admit',
             allowRegrantFromDenied: false,
             failOnDenied: true,
           })
@@ -896,13 +896,18 @@ export const commitFetchResult = internalMutation({
             await applySweeps(committedAccess.corrections)
           }
         }
-        else if (lease.withdrawalRecordedAt === undefined) {
-          const { sweeps } = await withdrawObservedPublicAccess(ctx, {
-            urls: [identity.canonicalUrl, finalUrl, ...(args.result.observedUrls ?? [])],
-            reason: args.result.rightsStatus === 'prohibited' ? 'noarchive' : 'rights_unknown',
-            now,
-          })
-          if (sweeps.length) await applySweeps(sweeps)
+        else {
+          // Persist a non-sensitive Phase G denial provenance marker so rollback
+          // getSource/listSources/listSourceReview/acceptSource remain fail-closed.
+          primaryRightsKey = 'denied'
+          if (lease.withdrawalRecordedAt === undefined) {
+            const { sweeps } = await withdrawObservedPublicAccess(ctx, {
+              urls: [identity.canonicalUrl, finalUrl, ...(args.result.observedUrls ?? [])],
+              reason: args.result.rightsStatus === 'prohibited' ? 'noarchive' : 'rights_unknown',
+              now,
+            })
+            if (sweeps.length) await applySweeps(sweeps)
+          }
         }
       }
       await ctx.db.patch(source._id, {
@@ -920,7 +925,9 @@ export const commitFetchResult = internalMutation({
               publicRightsRevision: primaryRightsRevision,
               ...(publicAccess.hops.length > 1 ? { hasRedirectHops: true as const } : {}),
             }
-          : {}),
+          : primaryRightsKey !== undefined
+            ? { publicRightsKey: primaryRightsKey }
+            : {}),
         contentType: args.result.contentType,
         wireBytes: args.result.wireBytes,
         decodedBytes: args.result.decodedBytes,
@@ -954,9 +961,9 @@ export const commitFetchResult = internalMutation({
     }
     else {
       requireSourceTransition(source.status, 'unavailable')
-      if ((args.result.reason === 'robots_denied' || args.result.reason === 'authentication_required')
+      const trackPhaseGFailure = (args.result.reason === 'robots_denied' || args.result.reason === 'authentication_required')
         && (HAS_PHASE_G_CAPABILITIES || lease.observationVersion !== undefined)
-        && lease.withdrawalRecordedAt === undefined) {
+      if (trackPhaseGFailure && lease.withdrawalRecordedAt === undefined) {
         const { sweeps } = await withdrawObservedPublicAccess(ctx, {
           urls: [identity.canonicalUrl, ...(args.result.observedUrls ?? [])],
           reason: args.result.reason === 'robots_denied' ? 'robots_denied' : 'noarchive',
@@ -971,6 +978,7 @@ export const commitFetchResult = internalMutation({
         recordRevision: nextRevision,
         unavailableReason: args.result.reason.slice(0, 96),
         privateLocator: undefined,
+        ...(trackPhaseGFailure ? { publicRightsKey: 'denied' } : {}),
         fetchPolicyVersion: args.result.fetchPolicyVersion,
         updatedAt: now,
       })

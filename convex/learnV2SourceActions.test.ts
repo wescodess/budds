@@ -94,4 +94,25 @@ describe('Learn V2 source action orchestration', () => {
     })).resolves.toMatchObject({ ok: false, retryable: true, reason: 'deadline_exceeded' })
     expect(runMutation).toHaveBeenCalledTimes(2)
   })
+
+  test('fails closed when canonical withdrawal acknowledgement returns disabled instead of invalidated', async () => {
+    const runMutation = vi.fn()
+      .mockResolvedValueOnce({
+        kind: 'acquired',
+        leaseId: 'lease-id',
+        leaseToken: 'lease-token',
+        url: 'https://example.com/article',
+        requestFingerprint: 'fingerprint',
+        observationVersion: 3,
+      })
+      .mockResolvedValueOnce({ kind: 'disabled', invalidatedShared: 0, invalidatedOwnerSources: 0 })
+      .mockResolvedValueOnce(true)
+    await expect(orchestrateSourceFetch({
+      auth: { getUserIdentity: async () => ({ tokenIdentifier: 'owner' }) },
+      runMutation,
+    } as never, { sourceSnapshotId, expectedRevision: 1, idempotencyKey: 'fetch-unacked-withdrawal' }, async () => {
+      throw new SafeFetchError('robots_denied', false, ['https://example.com/article'])
+    })).rejects.toThrow(/Failed to record canonical source rights withdrawal/u)
+    expect(runMutation).toHaveBeenCalledTimes(3)
+  })
 })
