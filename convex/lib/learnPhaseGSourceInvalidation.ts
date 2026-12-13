@@ -6,6 +6,7 @@ import { deriveCanonicalRepresentationUrl, deriveCanonicalRightsUrl } from '../.
 import {
   deriveOriginPrefixes,
   hasPublicEvidence,
+  hasRedirectHopGrants,
   ordinarySnapshotMatchesObservedRightsMetadata,
   originRangeFromPrefix,
   sourceContentKey,
@@ -356,7 +357,7 @@ export async function invalidateOwnerEvidenceForSweeps(
           await ctx.db.patch(snapshot._id, {
             publicRightsKey: nextKey,
             publicRightsRevision: nextRev,
-            ...(hops.length > 1 ? { hasRedirectHops: true as const } : {}),
+            ...(hasRedirectHopGrants(hops) ? { hasRedirectHops: true as const } : {}),
           })
         }
       }
@@ -366,7 +367,7 @@ export async function invalidateOwnerEvidenceForSweeps(
     if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) {
       return
     }
-    const { matched, keys } = await unpinnedSnapshotMatchesPending(snapshot, identity)
+    const { matched, submittedKey, fetchedKey, submittedReprKey, fetchedReprKey } = await unpinnedSnapshotMatchesPending(snapshot, identity)
     if (matched) {
       await invalidateSnapshotRow(snapshot)
       return
@@ -375,10 +376,14 @@ export async function invalidateOwnerEvidenceForSweeps(
     if (snapshot.publicRightsKey !== undefined && queriedKey !== undefined && snapshot.publicRightsKey === queriedKey) {
       const sweepFloor = pending.get(queriedKey)?.revision ?? 0
       const currentRev = storedSnapshotRevisionForKey(snapshot, snapshot.publicRightsKey)
+      const isRedirected = Boolean(
+        (submittedKey && fetchedKey && submittedKey !== fetchedKey)
+        || (submittedReprKey && fetchedReprKey && submittedReprKey !== fetchedReprKey),
+      )
       if (currentRev < sweepFloor) {
         await ctx.db.patch(snapshot._id, {
           publicRightsRevision: sweepFloor,
-          ...(keys.length > 1 ? { hasRedirectHops: true as const } : {}),
+          ...(isRedirected ? { hasRedirectHops: true as const } : {}),
         })
       }
     }

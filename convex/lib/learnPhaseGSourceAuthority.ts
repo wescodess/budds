@@ -70,6 +70,23 @@ export type StoredRightsGrant = {
   pathOnly?: true
 }
 
+/**
+ * True ONLY when a grant list spans more than one distinct URL (actual redirect
+ * chain: >1 distinct path key or >1 distinct representation key), NOT merely
+ * because a single non-redirected URL carries both a pathOnly grant and a
+ * representation (`repr:`) grant.
+ */
+export function hasRedirectHopGrants(grants: readonly StoredRightsGrant[] | undefined): boolean {
+  if (!grants?.length) return false
+  const pathKeys = new Set<string>()
+  const reprKeys = new Set<string>()
+  for (const grant of grants) {
+    if (grant.key.startsWith('repr:')) reprKeys.add(grant.key)
+    else pathKeys.add(grant.key)
+  }
+  return pathKeys.size > 1 || reprKeys.size > 1
+}
+
 export type LiveRightsGrant = StoredRightsGrant & {
   id: Id<'phaseGSharedPublicSources'>
 }
@@ -698,6 +715,7 @@ export async function commitVerifiedPublicAccess(
       }
       primaryRightsKey: string
       primaryRightsRevision: number
+      hasRedirectHops: boolean
       targetPathEntry: Authority
       targetReprEntry: Authority
       targetCacheEvicted: boolean
@@ -1013,6 +1031,7 @@ export async function commitVerifiedPublicAccess(
     },
     primaryRightsKey: primaryGrant.key,
     primaryRightsRevision: primaryGrant.revision,
+    hasRedirectHops: reprUrlList.length > 1,
     targetPathEntry: pathPlans.get(canonicalFetched)!.entry,
     targetReprEntry: reprPlans.get(reprFetched)!.entry,
     targetCacheEvicted,

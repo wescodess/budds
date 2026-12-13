@@ -10,6 +10,7 @@ import {
   type RightsSweep,
   withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
+import { ensurePhaseGDownstreamLessonProvenanceBackfilled } from './lib/learnPhaseGDownstreamAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
@@ -742,6 +743,10 @@ export const replayOrAcquireFetch = internalMutation({
       if (!backfillReady.ok) {
         return { kind: 'retryable_denial' as const, reason: backfillReady.reason }
       }
+      const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+      if (!downstreamBackfillReady.ok) {
+        return { kind: 'retryable_denial' as const, reason: downstreamBackfillReady.reason }
+      }
       observationVersion = await latestObservation(ctx)
     }
     const leaseToken = crypto.randomUUID()
@@ -886,8 +891,19 @@ export const commitFetchResult = internalMutation({
         | undefined
       let primaryRightsKey: string | undefined
       let primaryRightsRevision: number | undefined
+      let committedHasRedirectHops = false
       if (trackPhaseG) {
         if (retainPrivateLocator) {
+          if (HAS_PHASE_G_CAPABILITIES) {
+            const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+            if (!backfillReady.ok) {
+              throw new Error(backfillReady.reason)
+            }
+            const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+            if (!downstreamBackfillReady.ok) {
+              throw new Error(downstreamBackfillReady.reason)
+            }
+          }
           const committedAccess = await commitVerifiedPublicAccess(ctx, {
             submitted: identity.canonicalUrl,
             fetched: finalUrl,
@@ -907,6 +923,7 @@ export const commitFetchResult = internalMutation({
           publicAccess = committedAccess.publicAccess
           primaryRightsKey = committedAccess.primaryRightsKey
           primaryRightsRevision = committedAccess.primaryRightsRevision
+          committedHasRedirectHops = committedAccess.hasRedirectHops
           if (committedAccess.corrections.length) {
             await applySweeps(committedAccess.corrections, [identity.canonicalUrl, finalUrl, ...(args.result.observedUrls ?? [])])
           }
@@ -939,7 +956,7 @@ export const commitFetchResult = internalMutation({
               publicAccess,
               publicRightsKey: primaryRightsKey,
               publicRightsRevision: primaryRightsRevision,
-              ...(publicAccess.hops.length > 1 ? { hasRedirectHops: true as const } : {}),
+              ...(committedHasRedirectHops ? { hasRedirectHops: true as const } : {}),
             }
           : primaryRightsKey !== undefined
             ? { publicRightsKey: primaryRightsKey }

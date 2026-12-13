@@ -5,6 +5,7 @@ import { deriveCanonicalRepresentationUrl, deriveCanonicalRightsUrl } from '../.
 import {
   backfillSnapshotProvenanceRow,
   hasPublicEvidence,
+  hasRedirectHopGrants,
   hasStoredPublicSourceProvenance,
   isCanonicalSharedSourceWithdrawn,
   isPhaseGSnapshotWithdrawn,
@@ -12,6 +13,7 @@ import {
   sourceContentKey,
   sourceRepresentationRightsKey,
 } from './learnPhaseGSourceAuthority'
+import { EQUAL_GROUPS_SOURCE } from './learnV2EqualGroupsPack'
 
 type ReadCtx = Pick<QueryCtx, 'db'> | Pick<MutationCtx, 'db'>
 type Snapshot = Doc<'learnSourceSnapshots'>
@@ -37,8 +39,9 @@ export type SessionContentForAuthority = Pick<
   | 'candidateDigest'
   | 'providerRequestId'
   | 'contentVersion'
-  | 'generatorVersion'
   | 'assessmentPurpose'
+  | 'assessmentOpportunityId'
+  | 'assessmentRubricSnapshot'
 >
 
 const MAX_PUBLIC_SOURCE_DEPENDENCIES = 64
@@ -54,7 +57,15 @@ const PUBLIC_SOURCE_JOB_TYPES = new Set<string>([
 ])
 
 export const PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT = 16
-export const PHASE_G_DOWNSTREAM_BACKFILL_BATCH_SIZE = 32
+export const PHASE_G_DOWNSTREAM_BACKFILL_BATCH_SIZE = 16
+export const PHASE_G_DOWNSTREAM_BACKFILL_MAX_RANGE_OPS = 1_200
+export const PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS = 800
+
+type WorkBudget = { used: number, limit: number }
+
+function chargeWork(budget: WorkBudget | undefined, ops = 1): void {
+  if (budget) budget.used += ops
+}
 
 /**
  * Pure row-level gate: returns true only when Phase G is active OR the snapshot
@@ -114,25 +125,52 @@ export function hasUnmarkedPublicWebSnapshotProvenance(
   return Boolean(snapshot.contentHash?.trim()) && snapshot.sourceRevision === undefined
 }
 
-function isSyntheticMeasurementShellContent(
-  content: Pick<SessionContent, 'assessmentPurpose' | 'generatorVersion'>,
+function hasPilotFixtureSnapshotShape(
+  snapshot: Snapshot,
+  identity: Identity | null | undefined,
 ): boolean {
-  if (
-    content.generatorVersion === 'learn-v2.validated-item.v1'
-    || content.generatorVersion === 'learn-v2.equal-groups.renderer.v1'
-  ) {
-    return true
+  if (!identity) return false
+  return snapshot.sourceRevision === EQUAL_GROUPS_SOURCE.revision
+    && snapshot.publicAccess === undefined
+    && snapshot.fetchPolicyVersion === undefined
+    && snapshot.privateLocator === undefined
+    && snapshot.publicLocator === undefined
+    && snapshot.hasRedirectHops === undefined
+    && identity.origin === EQUAL_GROUPS_SOURCE.origin
+    && identity.externalKey === EQUAL_GROUPS_SOURCE.externalKey
+    && identity.canonicalUrl === undefined
+    && identity.privateLocator === undefined
+    && identity.publicLocator === undefined
+    && identity.folderDocumentId === undefined
+}
+
+/**
+ * Verifies a server-issued pilot Equal Groups fixture snapshot through its
+ * authoritative pilot space and tombstone record (NEVER via `generatorVersion`
+ * metadata). Zero extra DB reads for ordinary web or folder snapshots.
+ */
+async function isVerifiedPilotFixtureSnapshot(
+  ctx: ReadCtx,
+  snapshot: Snapshot,
+  identity: Identity | null | undefined,
+  budget?: WorkBudget,
+): Promise<boolean> {
+  if (!hasPilotFixtureSnapshotShape(snapshot, identity) || !identity) {
+    return false
   }
-  if (
-    content.assessmentPurpose !== undefined
-    && (
-      content.generatorVersion === 'learn-v2.delayed-delivery.v1'
-      || content.generatorVersion === 'learn-v2.canvas-preparation.v1'
-    )
-  ) {
-    return true
+  if (identity.userId !== snapshot.userId || identity.learningVoidId !== snapshot.learningVoidId) {
+    return false
   }
-  return false
+  chargeWork(budget)
+  const learningVoid = await ctx.db.get(snapshot.learningVoidId)
+  if (!learningVoid || learningVoid.userId !== snapshot.userId || learningVoid.pilotScoped !== true) {
+    return false
+  }
+  chargeWork(budget)
+  const marker = await ctx.db.query('learnPilotFolderTombstones')
+    .withIndex('by_learningVoidId', q => q.eq('learningVoidId', snapshot.learningVoidId))
+    .unique()
+  return Boolean(marker && marker.userId === snapshot.userId && marker.learningVoidId === snapshot.learningVoidId)
 }
 
 /**
@@ -201,11 +239,18 @@ function resolveCompletePublicWebLocators(
   }
   // Accept an exact root-page HTTPS URL (`https://example.com` or `https://example.com/`)
   // ONLY when stored submitted and fetched evidence establishes that the root page was the
-  // exact non-redirected page (`!snapshot.hasRedirectHops` and normalized submitted === fetched).
-  // Fail closed on origin-only fetched locators that contradict a non-root/query submitted URL
-  // or carry `hasRedirectHops === true`.
+  // exact non-redirected page (normalized submitted === fetched and no genuine redirect hops).
+  // Legacy non-redirected snapshots stamped with `hasRedirectHops: true` solely because a
+  // single URL carried both pathOnly + representation grants (`submitted.key === fetched.key`
+  // and `!hasRedirectHopGrants(hops)`) are accepted while genuinely redirected homepages and
+  // unpinned `hasRedirectHops: true` snapshots remain fail-closed.
+  const hasGenuineRedirectHops = snapshot.hasRedirectHops === true
+    && !(snapshot.publicAccess?.hops?.length
+      && !snapshot.publicAccess.backfilled
+      && snapshot.publicAccess.submitted.key === snapshot.publicAccess.fetched.key
+      && !hasRedirectHopGrants(snapshot.publicAccess.hops))
   if (isOriginOnlyUrl(fetchedParsed)) {
-    const exactNonRedirectedRoot = snapshot.hasRedirectHops !== true
+    const exactNonRedirectedRoot = !hasGenuineRedirectHops
       && isOriginOnlyUrl(submittedParsed)
       && reprSubmitted === reprFetched
     if (!exactNonRedirectedRoot) {
@@ -259,6 +304,9 @@ export async function isDownstreamPublicSourceWithdrawn(
   }
   if (resolvedIdentity.origin === 'folder_document') {
     return snapshot.publicAccess !== undefined
+  }
+  if (await isVerifiedPilotFixtureSnapshot(ctx, snapshot, resolvedIdentity)) {
+    return false
   }
   if (!snapshot.contentHash?.trim()) {
     return true
@@ -369,6 +417,12 @@ async function verifyAcceptedSnapshotLive(
     }
     return { ok: true, isPublicWeb: false }
   }
+  if (await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity)) {
+    if (requirePublicManifestMember || snapshot.publicAccess !== undefined) {
+      return { ok: false }
+    }
+    return { ok: true, isPublicWeb: false }
+  }
   if (await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, {
     forceCanonicalCheck: requirePublicManifestMember || forceCanonicalForWeb,
   })) {
@@ -426,6 +480,7 @@ async function reconstructLegacyContentGenerationDependencies(
   userId: string,
   content: SessionContentForAuthority,
   learningVoidId: Id<'learningVoids'>,
+  budget?: WorkBudget,
 ): Promise<LegacyLineageResult> {
   const collected = new Map<string, Id<'learnSourceSnapshots'>>()
   const addId = (id: Id<'learnSourceSnapshots'>): boolean => {
@@ -438,6 +493,7 @@ async function reconstructLegacyContentGenerationDependencies(
   }
 
   if (content.briefSnapshotId !== undefined) {
+    chargeWork(budget)
     const brief = await ctx.db.get(content.briefSnapshotId)
     if (
       !brief
@@ -452,6 +508,7 @@ async function reconstructLegacyContentGenerationDependencies(
     for (const pin of brief.selectedPins.sourceSnapshotPins) {
       if (!addId(pin.sourceSnapshotId)) return { kind: 'incomplete' }
     }
+    chargeWork(budget)
     const briefDeps = await ctx.db.query('learnLearnerBriefDependencies')
       .withIndex('by_userId_and_briefSnapshotId', q =>
         q.eq('userId', userId).eq('briefSnapshotId', brief._id))
@@ -465,6 +522,7 @@ async function reconstructLegacyContentGenerationDependencies(
       }
     }
     if (brief.generationJobId !== undefined) {
+      chargeWork(budget)
       const job = await ctx.db.get(brief.generationJobId)
       if (
         !job
@@ -483,6 +541,37 @@ async function reconstructLegacyContentGenerationDependencies(
     return { kind: 'established', snapshotIds: [...collected.values()] }
   }
 
+  // Server-issued measurement opportunity delivery shells (never carrying a
+  // teaching rubric) reconstruct dependencies directly from the authoritative
+  // opportunity's validated measurement supports — NEVER from `generatorVersion`.
+  if (content.assessmentOpportunityId !== undefined && content.assessmentRubricSnapshot === undefined) {
+    chargeWork(budget)
+    const opportunity = await ctx.db.get(content.assessmentOpportunityId)
+    if (
+      !opportunity
+      || opportunity.userId !== userId
+      || opportunity.learningVoidId !== learningVoidId
+      || (content.objectiveId !== undefined && opportunity.objectiveId !== content.objectiveId)
+      || opportunity.assessmentPins.kind !== 'measurement'
+    ) {
+      return { kind: 'incomplete' }
+    }
+    const measurementItemId = opportunity.assessmentPins.itemPins.itemId
+    chargeWork(budget)
+    const itemSupports = await ctx.db.query('learnMeasurementSupports')
+      .withIndex('by_userId_and_itemId', q =>
+        q.eq('userId', userId).eq('itemId', measurementItemId))
+      .take(MAX_PUBLIC_SOURCE_DEPENDENCIES + 1)
+    if (itemSupports.length === 0 || itemSupports.length > MAX_PUBLIC_SOURCE_DEPENDENCIES) {
+      return { kind: 'incomplete' }
+    }
+    for (const support of itemSupports) {
+      if (!addId(support.sourceSnapshotId)) return { kind: 'incomplete' }
+    }
+    return { kind: 'established', snapshotIds: [...collected.values()] }
+  }
+
+  chargeWork(budget)
   const succeededJobs = await ctx.db.query('learnJobs')
     .withIndex('by_userId_and_studySessionId_and_type_and_status', q =>
       q
@@ -511,6 +600,25 @@ async function reconstructLegacyContentGenerationDependencies(
   })
 
   if (matchingJobs.length === 0) {
+    // Server-issued canvas cold-check preparation shells (no rubric, no
+    // generation job) bind source dependencies through their authored
+    // `learningThreadActivities.evidenceReferences`.
+    if (content.assessmentPurpose === 'measurement_cold' && content.assessmentRubricSnapshot === undefined) {
+      chargeWork(budget)
+      const activities = await ctx.db.query('learningThreadActivities')
+        .withIndex('by_userId_and_sessionContentId_and_updatedAt', q =>
+          q.eq('userId', userId).eq('sessionContentId', content._id))
+        .take(4)
+      for (const activity of activities) {
+        if (activity.learningVoidId !== learningVoidId) return { kind: 'incomplete' }
+        for (const ref of activity.evidenceReferences) {
+          if (!addId(ref.sourceSnapshotId)) return { kind: 'incomplete' }
+        }
+      }
+      if (collected.size > 0) {
+        return { kind: 'established', snapshotIds: [...collected.values()] }
+      }
+    }
     return { kind: 'missing_lineage' }
   }
 
@@ -556,9 +664,6 @@ export async function areContentManifestPublicSourcesLive(
   if (content.publicSourceSnapshotIds === undefined) {
     if (content.publicSourceAuditStatus === 'web_tracked') {
       return false
-    }
-    if (isSyntheticMeasurementShellContent(content)) {
-      return true
     }
     const lineage = await reconstructLegacyContentGenerationDependencies(ctx, userId, content, learningVoidId)
     if (lineage.kind === 'incomplete') {
@@ -639,9 +744,6 @@ export async function verifySessionContentPublicSourcesLive(
   if (content.publicSourceSnapshotIds === undefined) {
     if (content.publicSourceAuditStatus === 'web_tracked') {
       return { ok: false }
-    }
-    if (isSyntheticMeasurementShellContent(content)) {
-      return { ok: true, publicSourceSnapshotIds: [] }
     }
   }
   const checkedIds = new Set<string>()
@@ -775,10 +877,65 @@ export function buildPublicSourceManifestIds(
   return [...unique.values()].sort((a, b) => String(a).localeCompare(String(b)))
 }
 
+export async function classifyMeasurementItemPublicSources(
+  ctx: ReadCtx,
+  userId: string,
+  itemId: Id<'learnMeasurementItems'>,
+  preloadedSnapshotIds?: ReadonlySet<Id<'learnSourceSnapshots'>>,
+): Promise<
+  | { publicSourceSnapshotIds: Id<'learnSourceSnapshots'>[], publicSourceAuditStatus: 'web_tracked' }
+  | { publicSourceAuditStatus: 'folder_only' }
+  | { publicSourceAuditStatus: 'incomplete_lineage' }
+> {
+  let ids: Id<'learnSourceSnapshots'>[]
+  if (preloadedSnapshotIds && preloadedSnapshotIds.size > 0) {
+    if (preloadedSnapshotIds.size > MAX_PUBLIC_SOURCE_DEPENDENCIES) {
+      return { publicSourceAuditStatus: 'incomplete_lineage' }
+    }
+    ids = [...preloadedSnapshotIds]
+  }
+  else {
+    const supports = await ctx.db.query('learnMeasurementSupports')
+      .withIndex('by_userId_and_itemId', q => q.eq('userId', userId).eq('itemId', itemId))
+      .take(MAX_PUBLIC_SOURCE_DEPENDENCIES + 1)
+    if (supports.length === 0 || supports.length > MAX_PUBLIC_SOURCE_DEPENDENCIES) {
+      return { publicSourceAuditStatus: 'incomplete_lineage' }
+    }
+    ids = supports.map(row => row.sourceSnapshotId)
+  }
+  const pairs: Array<{ snapshot: Snapshot, identity: Identity }> = []
+  const seen = new Set<string>()
+  for (const snapshotId of ids) {
+    const key = String(snapshotId)
+    if (seen.has(key)) continue
+    seen.add(key)
+    const snapshot = await ctx.db.get(snapshotId)
+    if (!snapshot || snapshot.userId !== userId) {
+      return { publicSourceAuditStatus: 'incomplete_lineage' }
+    }
+    const identity = await ctx.db.get(snapshot.sourceIdentityId)
+    if (!identity || identity.userId !== userId) {
+      return { publicSourceAuditStatus: 'incomplete_lineage' }
+    }
+    pairs.push({ snapshot, identity })
+  }
+  const webIds = buildPublicSourceManifestIds(pairs, { includeUnmarkedWeb: true })
+  if (webIds.length > 0) {
+    return { publicSourceSnapshotIds: webIds, publicSourceAuditStatus: 'web_tracked' }
+  }
+  for (const { snapshot, identity } of pairs) {
+    if (identity.origin === 'folder_document') continue
+    if (await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity)) continue
+    return { publicSourceAuditStatus: 'incomplete_lineage' }
+  }
+  return { publicSourceAuditStatus: 'folder_only' }
+}
+
 async function backfillValidWebSnapshotProvenanceIfNeeded(
   ctx: MutationCtx,
   snapshot: Snapshot,
   identity: Identity,
+  budget?: WorkBudget,
 ): Promise<void> {
   if (hasStoredPublicSourceProvenance(snapshot)) return
   if (identity.origin === 'folder_document') return
@@ -786,6 +943,7 @@ async function backfillValidWebSnapshotProvenanceIfNeeded(
   // keeping them unkeyed while pinning them in `publicSourceSnapshotIds` ensures
   // `resolveCompletePublicWebLocators` continues to fail closed on them.
   if (!resolveCompletePublicWebLocators(snapshot, identity).ok) return
+  chargeWork(budget, 2)
   await backfillSnapshotProvenanceRow(ctx, snapshot)
 }
 
@@ -802,6 +960,7 @@ async function backfillValidWebSnapshotProvenanceIfNeeded(
 export async function backfillDownstreamSessionContentRow(
   ctx: MutationCtx,
   content: SessionContent,
+  budget?: WorkBudget,
 ): Promise<'backfilled_web' | 'marked_folder_only' | 'marked_incomplete' | 'skipped'> {
   if (content.publicSourceAuditStatus !== undefined) {
     return 'skipped'
@@ -815,32 +974,43 @@ export async function backfillDownstreamSessionContentRow(
       return 'marked_incomplete'
     }
     for (const snapshotId of content.publicSourceSnapshotIds) {
+      chargeWork(budget)
       const snapshot = await ctx.db.get(snapshotId)
-      const identity = snapshot ? await ctx.db.get(snapshot.sourceIdentityId) : null
+      let identity: Identity | null = null
+      if (snapshot) {
+        chargeWork(budget)
+        identity = await ctx.db.get(snapshot.sourceIdentityId)
+      }
       if (snapshot && identity) {
-        await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity)
+        await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity, budget)
       }
     }
     await ctx.db.patch(content._id, { publicSourceAuditStatus: 'web_tracked' })
     return 'backfilled_web'
   }
-  if (isSyntheticMeasurementShellContent(content)) {
-    await ctx.db.patch(content._id, { publicSourceAuditStatus: 'folder_only' })
-    return 'marked_folder_only'
-  }
 
-  let blueprint = content.blueprintRevisionId
-    ? await ctx.db.get(content.blueprintRevisionId)
-    : null
+  let blueprint: BlueprintRevision | null = null
+  if (content.blueprintRevisionId) {
+    chargeWork(budget)
+    blueprint = await ctx.db.get(content.blueprintRevisionId)
+  }
   let learningVoidId = blueprint?.learningVoidId ?? content.pilotSpaceId
   if (!blueprint || !learningVoidId) {
-    const planId = content.studyPlanRevisionId
-      ?? (await ctx.db.get(content.studySessionId))?.studyPlanRevisionId
-    const plan = planId ? await ctx.db.get(planId) : null
+    let planId = content.studyPlanRevisionId
+    if (!planId) {
+      chargeWork(budget)
+      planId = (await ctx.db.get(content.studySessionId))?.studyPlanRevisionId
+    }
+    let plan: Doc<'studyPlanRevisions'> | null = null
+    if (planId) {
+      chargeWork(budget)
+      plan = await ctx.db.get(planId)
+    }
     if (!learningVoidId && plan) {
       learningVoidId = plan.learningVoidId
     }
     if (!blueprint && plan?.blueprintRevisionId) {
+      chargeWork(budget)
       blueprint = await ctx.db.get(plan.blueprintRevisionId)
       if (!learningVoidId && blueprint) {
         learningVoidId = blueprint.learningVoidId
@@ -862,6 +1032,7 @@ export async function backfillDownstreamSessionContentRow(
     content.userId,
     content,
     learningVoidId,
+    budget,
   )
 
   const collected = new Map<string, Id<'learnSourceSnapshots'>>()
@@ -882,6 +1053,7 @@ export async function backfillDownstreamSessionContentRow(
     }
   }
 
+  chargeWork(budget)
   const claims = await ctx.db.query('sessionContentClaims')
     .withIndex('by_userId_and_sessionContentId_and_order', q =>
       q.eq('userId', content.userId).eq('sessionContentId', content._id))
@@ -890,7 +1062,9 @@ export async function backfillDownstreamSessionContentRow(
     overflow = true
   }
   let missingSupportSnapshot = false
+  const excerptSnapshotCache = new Map<string, Id<'learnSourceSnapshots'> | undefined>()
   for (const claim of claims.slice(0, MAX_CONTENT_CLAIMS)) {
+    chargeWork(budget)
     const supports = await ctx.db.query('learnClaimSupports')
       .withIndex('by_userId_and_sessionContentClaimId', q =>
         q.eq('userId', content.userId).eq('sessionContentClaimId', claim._id))
@@ -900,7 +1074,18 @@ export async function backfillDownstreamSessionContentRow(
       continue
     }
     for (const support of supports) {
-      const snapshotId = support.sourceSnapshotId ?? (await ctx.db.get(support.sourceExcerptId))?.sourceSnapshotId
+      let snapshotId = support.sourceSnapshotId
+      if (snapshotId === undefined) {
+        const excerptKey = String(support.sourceExcerptId)
+        if (excerptSnapshotCache.has(excerptKey)) {
+          snapshotId = excerptSnapshotCache.get(excerptKey)
+        }
+        else {
+          chargeWork(budget)
+          snapshotId = (await ctx.db.get(support.sourceExcerptId))?.sourceSnapshotId
+          excerptSnapshotCache.set(excerptKey, snapshotId)
+        }
+      }
       if (!snapshotId) {
         missingSupportSnapshot = true
         continue
@@ -913,8 +1098,13 @@ export async function backfillDownstreamSessionContentRow(
   let hasInvalidReference = false
   let allPositiveFolderDocuments = collected.size > 0
   for (const snapshotId of collected.values()) {
+    chargeWork(budget)
     const snapshot = await ctx.db.get(snapshotId)
-    const identity = snapshot ? await ctx.db.get(snapshot.sourceIdentityId) : null
+    let identity: Identity | null = null
+    if (snapshot) {
+      chargeWork(budget)
+      identity = await ctx.db.get(snapshot.sourceIdentityId)
+    }
     if (
       !snapshot
       || !identity
@@ -928,12 +1118,15 @@ export async function backfillDownstreamSessionContentRow(
       allPositiveFolderDocuments = false
       continue
     }
-    if (identity.origin === 'folder_document' && snapshot.publicAccess === undefined) {
+    if (
+      (identity.origin === 'folder_document' && snapshot.publicAccess === undefined)
+      || await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity, budget)
+    ) {
       continue
     }
     allPositiveFolderDocuments = false
     webSnapshotIds.set(String(snapshot._id), snapshot._id)
-    await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity)
+    await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity, budget)
   }
 
   const sortedWebIds = [...webSnapshotIds.values()].sort((a, b) => String(a).localeCompare(String(b)))
@@ -984,6 +1177,7 @@ export async function backfillDownstreamSessionContentRow(
 export async function backfillDownstreamStartReceiptRow(
   ctx: MutationCtx,
   receipt: PlanCommandReceipt,
+  budget?: WorkBudget,
 ): Promise<'web_tracked' | 'not_web' | 'skipped'> {
   if (receipt.publicSourceAuditStatus !== undefined) {
     return 'skipped'
@@ -1004,9 +1198,11 @@ export async function backfillDownstreamStartReceiptRow(
     await ctx.db.patch(receipt._id, { publicSourceAuditStatus: 'web_tracked' })
     return 'web_tracked'
   }
+  chargeWork(budget)
   let content = await ctx.db.get(normalizedContentId)
   if (content && content.status === 'published' && content.publicSourceAuditStatus === undefined) {
-    await backfillDownstreamSessionContentRow(ctx, content)
+    await backfillDownstreamSessionContentRow(ctx, content, budget)
+    chargeWork(budget)
     content = await ctx.db.get(normalizedContentId)
   }
   if (content && content.publicSourceAuditStatus === 'folder_only' && content.publicSourceSnapshotIds === undefined) {
@@ -1027,6 +1223,7 @@ export async function backfillDownstreamStartReceiptRow(
 export async function backfillDownstreamJobRow(
   ctx: MutationCtx,
   job: LearnJob,
+  budget?: WorkBudget,
 ): Promise<'web_tracked' | 'not_web' | 'skipped'> {
   if (job.publicSourceAuditStatus !== undefined) {
     return 'skipped'
@@ -1036,9 +1233,11 @@ export async function backfillDownstreamJobRow(
     return 'not_web'
   }
 
-  const blueprint = job.blueprintRevisionId
-    ? await ctx.db.get(job.blueprintRevisionId)
-    : null
+  let blueprint: BlueprintRevision | null = null
+  if (job.blueprintRevisionId) {
+    chargeWork(budget)
+    blueprint = await ctx.db.get(job.blueprintRevisionId)
+  }
 
   if (job.type === 'blueprint_generation') {
     if (blueprint?.sourcePolicy === 'folder_only') {
@@ -1050,12 +1249,19 @@ export async function backfillDownstreamJobRow(
   }
 
   if (job.type === 'mastery_scoring') {
-    const session = job.studySessionId ? await ctx.db.get(job.studySessionId) : null
-    let content = session?.startedSessionContentId
-      ? await ctx.db.get(session.startedSessionContentId)
-      : null
+    let session: Doc<'studySessions'> | null = null
+    if (job.studySessionId) {
+      chargeWork(budget)
+      session = await ctx.db.get(job.studySessionId)
+    }
+    let content: SessionContent | null = null
+    if (session?.startedSessionContentId) {
+      chargeWork(budget)
+      content = await ctx.db.get(session.startedSessionContentId)
+    }
     if (content && content.status === 'published' && content.publicSourceAuditStatus === undefined) {
-      await backfillDownstreamSessionContentRow(ctx, content)
+      await backfillDownstreamSessionContentRow(ctx, content, budget)
+      chargeWork(budget)
       content = await ctx.db.get(content._id)
     }
     if (
@@ -1080,6 +1286,7 @@ export async function backfillDownstreamJobRow(
     jobSnapshotIds.set(String(snapshotId), snapshotId)
   }
   if (job.briefSnapshotId !== undefined) {
+    chargeWork(budget)
     const brief = await ctx.db.get(job.briefSnapshotId)
     if (!brief || brief.userId !== job.userId || brief.learningVoidId !== job.learningVoidId) {
       jobOverflow = true
@@ -1092,6 +1299,7 @@ export async function backfillDownstreamJobRow(
         }
         jobSnapshotIds.set(String(pin.sourceSnapshotId), pin.sourceSnapshotId)
       }
+      chargeWork(budget)
       const briefDeps = await ctx.db.query('learnLearnerBriefDependencies')
         .withIndex('by_userId_and_briefSnapshotId', q =>
           q.eq('userId', job.userId).eq('briefSnapshotId', brief._id))
@@ -1114,18 +1322,26 @@ export async function backfillDownstreamJobRow(
   let sawWeb = false
   let allFolder = !jobOverflow && dispatchIds.length > 0
   for (const snapshotId of dispatchIds) {
+    chargeWork(budget)
     const snapshot = await ctx.db.get(snapshotId)
-    const identity = snapshot ? await ctx.db.get(snapshot.sourceIdentityId) : null
+    let identity: Identity | null = null
+    if (snapshot) {
+      chargeWork(budget)
+      identity = await ctx.db.get(snapshot.sourceIdentityId)
+    }
     if (!snapshot || !identity) {
       allFolder = false
       continue
     }
-    if (identity.origin === 'folder_document' && snapshot.publicAccess === undefined) {
+    if (
+      (identity.origin === 'folder_document' && snapshot.publicAccess === undefined)
+      || await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity, budget)
+    ) {
       continue
     }
     allFolder = false
     sawWeb = true
-    await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity)
+    await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity, budget)
   }
   if (!sawWeb && !jobOverflow && (blueprint?.sourcePolicy === 'folder_only' || allFolder)) {
     await ctx.db.patch(job._id, { publicSourceAuditStatus: 'not_web' })
@@ -1245,19 +1461,29 @@ export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
     return { ok: false, reason: 'downstream_provenance_backfill_required' }
   }
 
+  const budget: WorkBudget = { used: 2 + MIGRATABLE_JOB_STATUSES.length, limit: PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS }
   let backfilledContent = 0
   for (const content of contentProbe) {
-    const outcome = await backfillDownstreamSessionContentRow(ctx, content)
+    if (budget.used >= budget.limit) {
+      return { ok: false, reason: 'downstream_provenance_backfill_required' }
+    }
+    const outcome = await backfillDownstreamSessionContentRow(ctx, content, budget)
     if (outcome !== 'skipped') backfilledContent++
   }
   let backfilledReceipts = 0
   for (const receipt of receiptProbe) {
-    const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt)
+    if (budget.used >= budget.limit) {
+      return { ok: false, reason: 'downstream_provenance_backfill_required' }
+    }
+    const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt, budget)
     if (outcome !== 'skipped') backfilledReceipts++
   }
   let backfilledJobs = 0
   for (const job of jobProbe.rows) {
-    const outcome = await backfillDownstreamJobRow(ctx, job)
+    if (budget.used >= budget.limit) {
+      return { ok: false, reason: 'downstream_provenance_backfill_required' }
+    }
+    const outcome = await backfillDownstreamJobRow(ctx, job, budget)
     if (outcome !== 'skipped') backfilledJobs++
   }
   return { ok: true, backfilledContent, backfilledReceipts, backfilledJobs }
@@ -1265,13 +1491,17 @@ export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
 
 /**
  * Executes a single bounded batch of downstream lesson, start-receipt, and
- * active/retryable-job provenance backfill. Idempotent across repeated calls.
+ * active/retryable-job provenance backfill. Enforces BOTH row batch cap AND a
+ * deterministic per-transaction DB query/range work budget (always guaranteeing
+ * at least 1 row of progress per step) so dense lessons never approach Convex's
+ * 4,096 index-range limit. Idempotent across repeated calls.
  */
 export async function runPhaseGDownstreamLessonProvenanceBackfillBatch(
   ctx: MutationCtx,
   batchSize = PHASE_G_DOWNSTREAM_BACKFILL_BATCH_SIZE,
 ) {
-  const clamped = Math.max(1, Math.min(64, Math.floor(batchSize)))
+  const clamped = Math.max(1, Math.min(32, Math.floor(batchSize)))
+  const budget: WorkBudget = { used: 0, limit: PHASE_G_DOWNSTREAM_BACKFILL_MAX_RANGE_OPS }
   let remaining = clamped
   let processed = 0
   let backfilledWebContent = 0
@@ -1280,8 +1510,10 @@ export async function runPhaseGDownstreamLessonProvenanceBackfillBatch(
   let backfilledReceipts = 0
   let backfilledJobs = 0
   let hasMore = false
+  let stoppedForBudget = false
 
   if (remaining > 0) {
+    chargeWork(budget)
     const contentProbe = await ctx.db.query('sessionContent')
       .withIndex('by_status_and_publicSourceAuditStatus', q =>
         q.eq('status', 'published').eq('publicSourceAuditStatus', undefined))
@@ -1289,42 +1521,69 @@ export async function runPhaseGDownstreamLessonProvenanceBackfillBatch(
     if (contentProbe.length > remaining) hasMore = true
     const contentPage = contentProbe.slice(0, remaining)
     for (const content of contentPage) {
-      const outcome = await backfillDownstreamSessionContentRow(ctx, content)
+      if (processed > 0 && budget.used >= budget.limit) {
+        hasMore = true
+        stoppedForBudget = true
+        break
+      }
+      const outcome = await backfillDownstreamSessionContentRow(ctx, content, budget)
       if (outcome === 'backfilled_web') backfilledWebContent++
       else if (outcome === 'marked_folder_only') markedFolderOnlyContent++
       else if (outcome === 'marked_incomplete') markedIncompleteContent++
       processed++
+      remaining--
     }
-    remaining -= contentPage.length
   }
 
-  if (remaining > 0) {
-    const receiptProbe = await ctx.db.query('learnPlanCommandReceipts')
-      .withIndex('by_command_and_publicSourceAuditStatus', q =>
-        q.eq('command', 'startStudySession').eq('publicSourceAuditStatus', undefined))
-      .take(remaining + 1)
-    if (receiptProbe.length > remaining) hasMore = true
-    const receiptPage = receiptProbe.slice(0, remaining)
-    for (const receipt of receiptPage) {
-      const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt)
-      if (outcome !== 'skipped') backfilledReceipts++
-      processed++
+  if (!stoppedForBudget && remaining > 0) {
+    if (processed > 0 && budget.used >= budget.limit) {
+      stoppedForBudget = true
     }
-    remaining -= receiptPage.length
+    else {
+      chargeWork(budget)
+      const receiptProbe = await ctx.db.query('learnPlanCommandReceipts')
+        .withIndex('by_command_and_publicSourceAuditStatus', q =>
+          q.eq('command', 'startStudySession').eq('publicSourceAuditStatus', undefined))
+        .take(remaining + 1)
+      if (receiptProbe.length > remaining) hasMore = true
+      const receiptPage = receiptProbe.slice(0, remaining)
+      for (const receipt of receiptPage) {
+        if (processed > 0 && budget.used >= budget.limit) {
+          hasMore = true
+          stoppedForBudget = true
+          break
+        }
+        const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt, budget)
+        if (outcome !== 'skipped') backfilledReceipts++
+        processed++
+        remaining--
+      }
+    }
   }
 
-  if (remaining > 0) {
-    const jobProbe = await probeUnmarkedMigratableJobs(ctx, remaining)
-    if (jobProbe.hasMore) hasMore = true
-    for (const job of jobProbe.rows) {
-      const outcome = await backfillDownstreamJobRow(ctx, job)
-      if (outcome !== 'skipped') backfilledJobs++
-      processed++
+  if (!stoppedForBudget && remaining > 0) {
+    if (processed > 0 && budget.used >= budget.limit) {
+      stoppedForBudget = true
     }
-    remaining -= jobProbe.rows.length
+    else {
+      chargeWork(budget, MIGRATABLE_JOB_STATUSES.length)
+      const jobProbe = await probeUnmarkedMigratableJobs(ctx, remaining)
+      if (jobProbe.hasMore) hasMore = true
+      for (const job of jobProbe.rows) {
+        if (processed > 0 && budget.used >= budget.limit) {
+          hasMore = true
+          stoppedForBudget = true
+          break
+        }
+        const outcome = await backfillDownstreamJobRow(ctx, job, budget)
+        if (outcome !== 'skipped') backfilledJobs++
+        processed++
+        remaining--
+      }
+    }
   }
 
-  if (!hasMore && remaining === 0) {
+  if (!hasMore && (remaining === 0 || stoppedForBudget)) {
     hasMore = await hasAnyRemainingUnmarkedDownstreamRow(ctx)
   }
 

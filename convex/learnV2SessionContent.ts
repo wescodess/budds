@@ -188,6 +188,7 @@ import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities';
 import {
   buildPublicSourceManifestIds,
+  classifyMeasurementItemPublicSources,
   ensurePhaseGDownstreamLessonProvenanceBackfilled,
   hasPendingPhaseGDownstreamBackfillOverflow,
   hasStoredDownstreamLessonProvenance,
@@ -6168,10 +6169,13 @@ export const commitSessionContentCandidate = pilotInternalMutation({
         .withIndex("by_userId_and_studySessionId_and_revision", q => q.eq("userId", args.tokenIdentifier).eq("studySessionId", sessionId)).take(1);
       if (existing.length) throw new LearnSessionContentInputError("Session content revision already exists");
       const now = Date.now();
+      const validatedItemPublicAudit = HAS_PHASE_G_CAPABILITIES
+        ? await classifyMeasurementItemPublicSources(ctx, args.tokenIdentifier, input.assessment.itemPins.itemId)
+        : {};
       const contentId = await ctx.db.insert("sessionContent", {
         userId: args.tokenIdentifier, studySessionId: input.session._id, studyPlanRevisionId: input.plan._id,
         blueprintRevisionId: input.blueprint._id, objectiveId: input.session.primaryObjectiveId, revision: 1, status: "published",
-        ...(HAS_PHASE_G_CAPABILITIES ? { publicSourceAuditStatus: "folder_only" as const } : {}),
+        ...validatedItemPublicAudit,
         assessmentPurpose: input.session.assessmentPurpose, assessmentOpportunityId: input.assessment.assessmentOpportunityId,
         inputDigest: job.inputDigest, candidateDigest: await digest(input.assessment.itemPins), generatorVersion: "learn-v2.validated-item.v1",
         createdAt: now, publishedAt: now,
@@ -10100,7 +10104,7 @@ export async function getSessionContentInTx(
   };
 }
 
-const MAX_DOWNSTREAM_BACKFILL_CONTINUATION_DEPTH = 64;
+const MAX_DOWNSTREAM_BACKFILL_CONTINUATION_DEPTH = 256;
 
 type BackfillPhaseGDownstreamLessonProvenanceResult =
   | { ok: false; enabled: false; reason: "phase_g_disabled" }

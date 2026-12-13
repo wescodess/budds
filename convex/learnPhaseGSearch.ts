@@ -24,6 +24,10 @@ import {
   loadPendingRightsSweeps, originRangeFromPrefix, PHASE_G_BACKFILL_BATCH_SIZE, readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, type RightsSweep, runPhaseGProvenanceBackfillBatch, sourceRepresentationRightsKey, sourceRightsKey, type StoredRightsGrant, withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
+import {
+  ensurePhaseGDownstreamLessonProvenanceBackfilled,
+  hasPendingPhaseGDownstreamBackfillOverflow,
+} from './lib/learnPhaseGDownstreamAuthority'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
@@ -2079,6 +2083,16 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       if (!args.contentHash.trim()) {
         return { kind: 'rejected' as const }
       }
+      if (HAS_PHASE_G_CAPABILITIES) {
+        const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+        if (!backfillReady.ok) {
+          return { kind: 'rejected' as const, reason: backfillReady.reason }
+        }
+        const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+        if (!downstreamBackfillReady.ok) {
+          return { kind: 'rejected' as const, reason: downstreamBackfillReady.reason }
+        }
+      }
       const observedUrls = [args.canonicalUrl, ...(args.submittedUrl ? [args.submittedUrl] : []), ...(args.fetch?.urls ?? [])]
       const committed = await commitVerifiedPublicAccess(ctx, {
         submitted: args.submittedUrl ?? args.fetch?.urls[0] ?? args.canonicalUrl,
@@ -2142,6 +2156,10 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
     if (!backfillReady.ok) {
       return { kind: 'rejected' as const, reason: backfillReady.reason }
+    }
+    const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+    if (!downstreamBackfillReady.ok) {
+      return { kind: 'rejected' as const, reason: downstreamBackfillReady.reason }
     }
 
     const committed = await commitVerifiedPublicAccess(ctx, {
@@ -2212,7 +2230,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       rightsRevision,
       rightsMetadataHash: committed.rightsMetadataHash,
       rightsGrants: storedGrants,
-      ...(storedGrants.length > 1 ? { hasRedirectHops: true as const } : {}),
+      ...(committed.hasRedirectHops ? { hasRedirectHops: true as const } : {}),
       ...(existing?.rightsWithdrawnAt !== undefined ? { rightsWithdrawnAt: existing.rightsWithdrawnAt } : {}),
       contentHash: args.contentHash.trim().slice(0, 128),
       contentType: args.contentType,
@@ -2521,6 +2539,22 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         enabled: true as const,
         admitted: false as const,
         reason: 'provenance_backfill_required' as const,
+        derivedSearchQuery: '',
+        gapTerms: [] as string[],
+        gapSpecs: [] as ObjectiveGapSpec[],
+        coverageThreshold: 3,
+        existingAcceptedCandidates: [] as DiscoveryCandidate[],
+        existingAcceptedExcludeUrls: [] as string[],
+        existingAcceptedExcludeRepresentationKeys: [] as string[],
+        acceptedSnapshotPins: [] as AcceptedSnapshotPin[],
+        sharedPublicCandidates: [] as DiscoveryCandidate[],
+      }
+    }
+    if (await hasPendingPhaseGDownstreamBackfillOverflow(ctx)) {
+      return {
+        enabled: true as const,
+        admitted: false as const,
+        reason: 'downstream_provenance_backfill_required' as const,
         derivedSearchQuery: '',
         gapTerms: [] as string[],
         gapSpecs: [] as ObjectiveGapSpec[],
@@ -3706,6 +3740,13 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
         ...blockedHelpEnvelope(backfillReady.reason),
       }
     }
+    const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+    if (!downstreamBackfillReady.ok) {
+      return {
+        kind: 'denied' as const,
+        ...blockedHelpEnvelope(downstreamBackfillReady.reason),
+      }
+    }
 
     // #830 Req 2: Require versioned, owner-approved provider account profile.
     const profileResolution = await resolveApprovedProviderProfile(ctx, {
@@ -4191,6 +4232,14 @@ export const markPermitDispatched = pilotInternalMutation({
     }
     if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)) {
       return await releaseBeforeDispatch('assessment_help_denied')
+    }
+    const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+    if (!backfillReady.ok) {
+      return await releaseBeforeDispatch(backfillReady.reason)
+    }
+    const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+    if (!downstreamBackfillReady.ok) {
+      return await releaseBeforeDispatch(downstreamBackfillReady.reason)
     }
 
     const scopeKind = reservation.teachingScopeKind ?? 'blueprint'
