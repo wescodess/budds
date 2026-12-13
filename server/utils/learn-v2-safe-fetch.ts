@@ -703,6 +703,7 @@ async function requestBody(args: {
   maxDecodedBytes: number
   acceptedMime?: Set<string>
   observedUrls?: readonly string[]
+  phaseGWithdrawalClassification?: boolean
 }) {
   const response = await args.transport(args.url, args.deadlineAt)
   try {
@@ -710,16 +711,21 @@ async function requestBody(args: {
     const observed = args.observedUrls?.length ? [...args.observedUrls] : undefined
     const status = response.statusCode ?? 0
     const retryableStatus = status === 408 || status === 425 || status === 429 || status >= 500
+    if (args.phaseGWithdrawalClassification) {
+      if (status === 401 || status === 403) {
+        throw new SafeFetchError('authentication_required', false, observed)
+      }
+      if (status === 410) {
+        throw new SafeFetchError('resource_gone', false, observed)
+      }
+      if (!retryableStatus && hasNoArchiveHeader(response.headers)) {
+        throw new SafeFetchError('rights_prohibited', false, observed)
+      }
+    }
+    if (status === 206 || header(response.headers, 'content-range') !== undefined) throw new SafeFetchError('partial_content')
     if (status === 401 || status === 403) {
       throw new SafeFetchError('authentication_required', false, observed)
     }
-    if (status === 410) {
-      throw new SafeFetchError('resource_gone', false, observed)
-    }
-    if (!retryableStatus && hasNoArchiveHeader(response.headers)) {
-      throw new SafeFetchError('rights_prohibited', false, observed)
-    }
-    if (status === 206 || header(response.headers, 'content-range') !== undefined) throw new SafeFetchError('partial_content')
     const declaredLength = Number(header(response.headers, 'content-length'))
     if (Number.isFinite(declaredLength) && declaredLength > args.maxWireBytes) throw new SafeFetchError('declared_size_overflow')
     if (status !== 200) throw new SafeFetchError('http_status', retryableStatus)
@@ -815,6 +821,7 @@ export async function safeFetchSource(value: string, options: {
   now?: () => number
   maxWireBytes?: number
   maxDecodedBytes?: number
+  phaseGWithdrawalClassification?: boolean
 } = {}): Promise<SafeFetchResult> {
   const now = options.now ?? Date.now
   const deadlineAt = now() + (options.deadlineMs ?? DEFAULT_DEADLINE_MS)
@@ -843,7 +850,7 @@ export async function safeFetchSource(value: string, options: {
       assertDeadline(deadlineAt, now)
       const status = response.statusCode ?? 0
       if (redirectStatus(status)) {
-        if (hasNoArchiveHeader(response.headers)) {
+        if (options.phaseGWithdrawalClassification && hasNoArchiveHeader(response.headers)) {
           throw new SafeFetchError('rights_prohibited', false, [...observedUrls])
         }
         const location = header(response.headers, 'location')
@@ -863,6 +870,7 @@ export async function safeFetchSource(value: string, options: {
         maxDecodedBytes: options.maxDecodedBytes ?? MAX_DECODED_BYTES,
         acceptedMime,
         observedUrls,
+        phaseGWithdrawalClassification: options.phaseGWithdrawalClassification,
       })
       validateContentSignature(result.body, result.mediaType)
       assertDeadline(deadlineAt, now)

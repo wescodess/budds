@@ -4,7 +4,10 @@ import type { MutationCtx } from '../_generated/server'
 import { LEARN_PHASE_G_CLEANUP_BATCH_SIZE } from '../../shared/learn-phase-g-capabilities'
 import { deriveCanonicalRepresentationUrl, deriveCanonicalRightsUrl } from '../../shared/learn-phase-g-discovery'
 import {
+  deriveOriginPrefixes,
   hasPublicEvidence,
+  ordinarySnapshotMatchesObservedRightsMetadata,
+  originRangeFromPrefix,
   sourceContentKey,
   sourceRepresentationRightsKey,
   sourceRightsKey,
@@ -83,6 +86,7 @@ export async function invalidateOwnerEvidenceForSweeps(
     tokenIdentifier?: string
     folderlessVoidId?: Id<'phaseGFolderlessVoids'>
     observedUrls?: readonly string[]
+    originPrefixes?: readonly string[]
     continuation?: RightsSweepContinuation
     batchSize?: number
   } = {},
@@ -166,8 +170,20 @@ export async function invalidateOwnerEvidenceForSweeps(
     invalidatedOwnerSources++
   }
 
-  const reprSweepMismatchesSnapshot = (sweep: RightsSweep | undefined, snapContentKey: string | undefined) =>
-    Boolean(sweep && !sweep.denied && sweep.contentKey && (!snapContentKey || snapContentKey !== sweep.contentKey))
+  const reprSweepMismatchesSnapshot = async (
+    sweep: RightsSweep | undefined,
+    snapshot: Snapshot,
+    snapContentKey: string | undefined,
+  ) => {
+    if (!sweep || sweep.denied) return false
+    if (sweep.contentKey && (!snapContentKey || snapContentKey !== sweep.contentKey)) return true
+    const hasPinnedReprHop = Boolean(snapshot.publicAccess?.hops?.some(h => h.key.startsWith('repr:')))
+    if (!hasPinnedReprHop && sweep.rightsMetadataHash
+      && !(await ordinarySnapshotMatchesObservedRightsMetadata(snapshot, sweep.rightsMetadataHash))) {
+      return true
+    }
+    return false
+  }
 
   const sharedCacheRowMatchesPending = async (row: Doc<'phaseGSharedPublicSources'>) => {
     if (grantsMatchPending(row.rightsGrants, pending)) return true
@@ -265,7 +281,7 @@ export async function invalidateOwnerEvidenceForSweeps(
     if (matchedHopKey) return { matched: true, matchedKey: matchedHopKey, hops }
     const snapContentKey = snapshot.contentHash ? await sourceContentKey(snapshot.contentHash) : undefined
     for (const hop of hops) {
-      if (hop.key.startsWith('repr:') && reprSweepMismatchesSnapshot(pending.get(hop.key), snapContentKey)) {
+      if (hop.key.startsWith('repr:') && await reprSweepMismatchesSnapshot(pending.get(hop.key), snapshot, snapContentKey)) {
         return { matched: true, matchedKey: hop.key, hops }
       }
     }
@@ -280,7 +296,7 @@ export async function invalidateOwnerEvidenceForSweeps(
       for (const reprKey of reprKeys) {
         const reprSweep = pending.get(reprKey)
         if (reprSweep && (storedSnapshotRevisionForKey(snapshot, reprKey) < reprSweep.revision
-          || reprSweepMismatchesSnapshot(reprSweep, snapContentKey))) {
+          || await reprSweepMismatchesSnapshot(reprSweep, snapshot, snapContentKey))) {
           return { matched: true, matchedKey: reprKey, hops }
         }
       }
@@ -298,7 +314,7 @@ export async function invalidateOwnerEvidenceForSweeps(
       // Compare each swept key against its OWN stored grant revision (never
       // compare a representation revision against an independent path sweep).
       if (sweep && (storedSnapshotRevisionForKey(snapshot, k) < sweep.revision
-        || (k.startsWith('repr:') && reprSweepMismatchesSnapshot(sweep, snapContentKey)))) {
+        || (k.startsWith('repr:') && await reprSweepMismatchesSnapshot(sweep, snapshot, snapContentKey)))) {
         matchedKey = k
         break
       }
@@ -519,56 +535,236 @@ export async function invalidateOwnerEvidenceForSweeps(
     }
   }
 
-  // Drain unkeyed legacy snapshots (without ever patching unrelated ordinary rows)
-  // and multi-hop redirect records whose primary key may be a later hop.
-  // At most one .paginate() call executes per Convex mutation; small sets drain synchronously via .take().
+  // Drain unkeyed legacy snapshots (origin-scoped when originPrefixes/observedUrls
+  // are known, without touching unrelated origins) and multi-hop redirect records
+  // whose primary key may be a later hop. At most one .paginate() call executes
+  // per Convex mutation; small sets drain synchronously via .take().
+  const explicitOriginPrefixes = options.originPrefixes?.length
+    ? [...new Set(options.originPrefixes.map(p => originRangeFromPrefix(p)?.prefix).filter((p): p is string => Boolean(p)))].sort()
+    : undefined
+  const scopedOriginPrefixes = explicitOriginPrefixes?.length
+    ? explicitOriginPrefixes
+    : options.observedUrls?.length
+      ? deriveOriginPrefixes(options.observedUrls)
+      : undefined
   const paginationState = { usedPagination: false }
-  const stages: Array<RightsSweepContinuation['stage']> = ['unkeyed_snapshots', 'shared_hops', 'folderless_hops', 'snapshot_hops']
-  const startIdx = options.continuation ? stages.indexOf(options.continuation.stage) : 0
-  const enteredPhase4 = Boolean(options.continuation) || remaining > 0
+  const stages: Array<Exclude<RightsSweepContinuation['stage'], 'shared_hops'>> = [
+    'unkeyed_snapshots',
+    'unkeyed_identities',
+    'shared_hops_v2',
+    'shared_redirect_hops',
+    'folderless_hops',
+    'snapshot_hops',
+  ]
+  // Legacy `0618dda5` continuations queued `stage: 'shared_hops'` with a cursor
+  // issued by `by_hasRedirectHops_and_rightsStatus`, which Convex rejects on
+  // `by_canonicalUrl`. Ignore that legacy cursor and restart cleanly at
+  // `shared_hops_v2` with `cursor: null`.
+  const normalizedContinuation = options.continuation
+    ? options.continuation.stage === 'shared_hops'
+      ? { stage: 'shared_hops_v2' as const, cursor: null, originIndex: 0 }
+      : {
+          stage: options.continuation.stage,
+          cursor: options.continuation.cursor,
+          originIndex: Math.max(0, options.continuation.originIndex ?? 0),
+        }
+    : undefined
+  const startIdx = normalizedContinuation ? stages.indexOf(normalizedContinuation.stage) : 0
+  const enteredPhase4 = Boolean(normalizedContinuation) || remaining > 0
 
   for (let idx = Math.max(0, startIdx); enteredPhase4 && idx < stages.length; idx++) {
     const stage = stages[idx]!
-    const cursor = options.continuation && idx === startIdx ? options.continuation.cursor : null
+    const stageCursor = normalizedContinuation && idx === startIdx ? normalizedContinuation.cursor : null
+    const startOriginIdx = normalizedContinuation && idx === startIdx ? normalizedContinuation.originIndex : 0
     if (!remaining) {
-      nextContinuation = { stage, cursor }
+      nextContinuation = {
+        stage,
+        cursor: stageCursor,
+        ...(startOriginIdx > 0 ? { originIndex: startOriginIdx } : {}),
+      }
       break
     }
 
     if (stage === 'unkeyed_snapshots') {
-      const batch = await readHopBatch(
-        () => ctx.db.query('learnSourceSnapshots')
-          .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
-            q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted')),
-        cursor, remaining, paginationState,
-      )
-      if (batch.deferred) {
-        nextContinuation = { stage, cursor: batch.cursor }
-        break
-      }
-      for (const snapshot of batch.page) {
-        remaining = Math.max(0, remaining - 1)
-        if (snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) continue
-        if (snapshot.publicAccess) {
-          if ((await pinnedSnapshotMatchesPending(snapshot)).matched) await invalidateSnapshotRow(snapshot)
-          continue
+      if (scopedOriginPrefixes?.length) {
+        let originCursor = stageCursor
+        for (let originIdx = startOriginIdx; originIdx < scopedOriginPrefixes.length; originIdx++) {
+          if (!remaining) {
+            nextContinuation = { stage, cursor: originCursor, ...(originIdx > 0 ? { originIndex: originIdx } : {}) }
+            break
+          }
+          const range = originRangeFromPrefix(scopedOriginPrefixes[originIdx]!)!
+          const batch = await readHopBatch(
+            () => ctx.db.query('learnSourceSnapshots')
+              .withIndex('by_rightsStatus_and_privateLocator', q =>
+                q.eq('rightsStatus', 'permitted').gte('privateLocator', range.prefix).lt('privateLocator', range.upperBound)),
+            originCursor, remaining, paginationState,
+          )
+          if (batch.deferred) {
+            nextContinuation = { stage, cursor: batch.cursor, ...(originIdx > 0 ? { originIndex: originIdx } : {}) }
+            break
+          }
+          for (const snapshot of batch.page) {
+            remaining = Math.max(0, remaining - 1)
+            if (snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) continue
+            if (snapshot.publicAccess) {
+              if ((await pinnedSnapshotMatchesPending(snapshot)).matched) await invalidateSnapshotRow(snapshot)
+              continue
+            }
+            const identity = await ctx.db.get(snapshot.sourceIdentityId)
+            if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) continue
+            if ((await unpinnedSnapshotMatchesPending(snapshot, identity)).matched) {
+              await invalidateSnapshotRow(snapshot)
+            }
+          }
+          if (!batch.done) {
+            nextContinuation = { stage, cursor: batch.continueCursor, ...(originIdx > 0 ? { originIndex: originIdx } : {}) }
+            break
+          }
+          originCursor = null
         }
-        const identity = await ctx.db.get(snapshot.sourceIdentityId)
-        if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) continue
-        if ((await unpinnedSnapshotMatchesPending(snapshot, identity)).matched) {
-          await invalidateSnapshotRow(snapshot)
-        }
+        if (nextContinuation) break
       }
-      if (!batch.done) {
-        nextContinuation = { stage, cursor: batch.continueCursor }
-        break
+      else {
+        const batch = await readHopBatch(
+          () => ctx.db.query('learnSourceSnapshots')
+            .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
+              q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted')),
+          stageCursor, remaining, paginationState,
+        )
+        if (batch.deferred) {
+          nextContinuation = { stage, cursor: batch.cursor }
+          break
+        }
+        for (const snapshot of batch.page) {
+          remaining = Math.max(0, remaining - 1)
+          if (snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) continue
+          if (snapshot.publicAccess) {
+            if ((await pinnedSnapshotMatchesPending(snapshot)).matched) await invalidateSnapshotRow(snapshot)
+            continue
+          }
+          const identity = await ctx.db.get(snapshot.sourceIdentityId)
+          if (!identity || identity.origin === 'folder_document' || !hasPublicEvidence(snapshot, identity)) continue
+          if ((await unpinnedSnapshotMatchesPending(snapshot, identity)).matched) {
+            await invalidateSnapshotRow(snapshot)
+          }
+        }
+        if (!batch.done) {
+          nextContinuation = { stage, cursor: batch.continueCursor }
+          break
+        }
       }
     }
-    else if (stage === 'shared_hops') {
+    else if (stage === 'unkeyed_identities') {
+      if (scopedOriginPrefixes?.length) {
+        let originCursor = stageCursor
+        for (let originIdx = startOriginIdx; originIdx < scopedOriginPrefixes.length; originIdx++) {
+          if (!remaining) {
+            nextContinuation = { stage, cursor: originCursor, ...(originIdx > 0 ? { originIndex: originIdx } : {}) }
+            break
+          }
+          const range = originRangeFromPrefix(scopedOriginPrefixes[originIdx]!)!
+          const idBatchSize = Math.max(1, Math.min(remaining, 4))
+          const batch = await readHopBatch(
+            () => ctx.db.query('learnSourceIdentities')
+              .withIndex('by_canonicalUrl', q =>
+                q.gte('canonicalUrl', range.prefix).lt('canonicalUrl', range.upperBound)),
+            originCursor, idBatchSize, paginationState,
+          )
+          if (batch.deferred) {
+            nextContinuation = { stage, cursor: batch.cursor, ...(originIdx > 0 ? { originIndex: originIdx } : {}) }
+            break
+          }
+          for (const identity of batch.page) {
+            remaining = Math.max(0, remaining - 1)
+            if (identity.origin === 'folder_document' || identity.tombstonedAt !== undefined) continue
+            const snaps = await ctx.db.query('learnSourceSnapshots')
+              .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q =>
+                q.eq('userId', identity.userId).eq('sourceIdentityId', identity._id).eq('evidencePurgedAt', undefined))
+              .take(16)
+            for (const snapshot of snaps) {
+              if (snapshot.rightsStatus !== 'permitted' || snapshot.evidencePurgedAt !== undefined) continue
+              if (snapshot.publicAccess) {
+                if ((await pinnedSnapshotMatchesPending(snapshot)).matched) {
+                  await invalidateSnapshotRow(snapshot)
+                  remaining = Math.max(0, remaining - 1)
+                }
+                continue
+              }
+              if (!hasPublicEvidence(snapshot, identity)) continue
+              if ((await unpinnedSnapshotMatchesPending(snapshot, identity)).matched) {
+                await invalidateSnapshotRow(snapshot)
+                remaining = Math.max(0, remaining - 1)
+              }
+            }
+          }
+          if (!batch.done) {
+            nextContinuation = { stage, cursor: batch.continueCursor, ...(originIdx > 0 ? { originIndex: originIdx } : {}) }
+            break
+          }
+          originCursor = null
+        }
+        if (nextContinuation) break
+      }
+    }
+    else if (stage === 'shared_hops_v2') {
+      if (scopedOriginPrefixes?.length) {
+        let originCursor = stageCursor
+        for (let originIdx = startOriginIdx; originIdx < scopedOriginPrefixes.length; originIdx++) {
+          if (!remaining) {
+            nextContinuation = { stage, cursor: originCursor, ...(originIdx > 0 ? { originIndex: originIdx } : {}) }
+            break
+          }
+          const range = originRangeFromPrefix(scopedOriginPrefixes[originIdx]!)!
+          const batch = await readHopBatch(
+            () => ctx.db.query('phaseGSharedPublicSources')
+              .withIndex('by_canonicalUrl', q =>
+                q.gte('canonicalUrl', range.prefix).lt('canonicalUrl', range.upperBound)),
+            originCursor, remaining, paginationState,
+          )
+          if (batch.deferred) {
+            nextContinuation = { stage, cursor: batch.cursor, ...(originIdx > 0 ? { originIndex: originIdx } : {}) }
+            break
+          }
+          for (const row of batch.page) {
+            remaining = Math.max(0, remaining - 1)
+            if (row.rightsStatus !== 'permitted') continue
+            if (await sharedCacheRowMatchesPending(row)) await ctx.db.delete(row._id)
+          }
+          if (!batch.done) {
+            nextContinuation = { stage, cursor: batch.continueCursor, ...(originIdx > 0 ? { originIndex: originIdx } : {}) }
+            break
+          }
+          originCursor = null
+        }
+        if (nextContinuation) break
+      }
+      else {
+        const batch = await readHopBatch(
+          () => ctx.db.query('phaseGSharedPublicSources')
+            .withIndex('by_canonicalUrl', q => q.gte('canonicalUrl', 'https://').lt('canonicalUrl', 'https:/0')),
+          stageCursor, remaining, paginationState,
+        )
+        if (batch.deferred) {
+          nextContinuation = { stage, cursor: batch.cursor }
+          break
+        }
+        for (const row of batch.page) {
+          remaining = Math.max(0, remaining - 1)
+          if (row.rightsStatus !== 'permitted') continue
+          if (await sharedCacheRowMatchesPending(row)) await ctx.db.delete(row._id)
+        }
+        if (!batch.done) {
+          nextContinuation = { stage, cursor: batch.continueCursor }
+          break
+        }
+      }
+    }
+    else if (stage === 'shared_redirect_hops') {
       const batch = await readHopBatch(
         () => ctx.db.query('phaseGSharedPublicSources')
-          .withIndex('by_canonicalUrl', q => q.gte('canonicalUrl', 'https://').lt('canonicalUrl', 'https:/0')),
-        cursor, remaining, paginationState,
+          .withIndex('by_hasRedirectHops_and_rightsStatus', q => q.eq('hasRedirectHops', true).eq('rightsStatus', 'permitted')),
+        stageCursor, remaining, paginationState,
       )
       if (batch.deferred) {
         nextContinuation = { stage, cursor: batch.cursor }
@@ -588,7 +784,7 @@ export async function invalidateOwnerEvidenceForSweeps(
       const batch = await readHopBatch(
         () => ctx.db.query('phaseGFolderlessSources')
           .withIndex('by_hasRedirectHops_and_rightsStatus', q => q.eq('hasRedirectHops', true).eq('rightsStatus', 'permitted')),
-        cursor, remaining, paginationState,
+        stageCursor, remaining, paginationState,
       )
       if (batch.deferred) {
         nextContinuation = { stage, cursor: batch.cursor }
@@ -610,7 +806,7 @@ export async function invalidateOwnerEvidenceForSweeps(
         () => ctx.db.query('learnSourceSnapshots')
           .withIndex('by_hasRedirectHops_and_rightsStatus_and_evidencePurgedAt', q =>
             q.eq('hasRedirectHops', true).eq('rightsStatus', 'permitted').eq('evidencePurgedAt', undefined)),
-        cursor, remaining, paginationState,
+        stageCursor, remaining, paginationState,
       )
       if (batch.deferred) {
         nextContinuation = { stage, cursor: batch.cursor }

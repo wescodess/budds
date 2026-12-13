@@ -814,6 +814,7 @@ export async function orchestratePhaseGDiscovery(
       const fetched = await (adapters.safeFetch ?? safeFetchSource)(candidate.url, {
         deadlineMs: Math.min(DEFAULT_DEADLINE_MS, remainingForFetch), now: getNowMs,
         onSourceUrl: observe, onRobotsDenied: observe,
+        phaseGWithdrawalClassification: true,
       })
       for (const url of fetched.observedUrls ?? []) observe(url)
       observe(fetched.finalUrl)

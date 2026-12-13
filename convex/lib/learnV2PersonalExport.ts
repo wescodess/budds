@@ -243,6 +243,25 @@ export const PERSONAL_METADATA = {
   learnLearnerBriefDependencies: ['learningVoidId', 'briefSnapshotId', 'studySessionId', 'dependencyKind', 'pinnedRevision', 'invalidatedAt', 'invalidationReason', 'createdAt'],
 } as const
 
+export function exportPersonalSourceSnapshot(row: Doc<'learnSourceSnapshots'>, withdrawn = false) {
+  const projected = privateFields(row, PERSONAL_METADATA.learnSourceSnapshots)
+  if (!withdrawn) return projected
+  return {
+    ...projected,
+    rightsStatus: 'prohibited' as const,
+    effectiveStatus: 'unavailable' as const,
+  }
+}
+
+export function exportPersonalSourceExcerpt(row: Doc<'learnSourceExcerpts'>, withdrawn = false) {
+  const projected = privateFields(row, PERSONAL_METADATA.learnSourceExcerpts)
+  if (!withdrawn) return projected
+  return {
+    ...projected,
+    rightsStatus: 'prohibited' as const,
+  }
+}
+
 export function exportThread(row: Doc<'learningThreads'>) {
   const decision = row.initialDecision
   return { ...privateFields(row, PERSONAL_METADATA.learningThreads),
