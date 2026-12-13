@@ -8013,6 +8013,7 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
         leaseToken: 'expired-prefreeze-lease',
         leaseExpiresAt: Date.now() - 1_000,
         commandIntentDigest: sha256LearnDigest(`intent-${tag}`),
+        modelRoutingVersion: 'learn-model-routing.v1',
         briefSnapshotId: undefined,
       })
     })

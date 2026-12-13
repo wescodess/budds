@@ -3468,7 +3468,7 @@ async function settleExhaustedPlannedSessionIfTracked(
   preloadedSession?: Doc<"studySessions"> | null,
 ) {
   if (!job.studySessionId) return;
-  if (!hasRoutedExecutionEvidence(job) && !isPhaseDTrackedJob(job) && job.commandIntentDigest === undefined) return;
+  if (!hasRoutedExecutionEvidence(job)) return;
   const session = preloadedSession !== undefined
     ? preloadedSession
     : await getLearnSession(ctx, job.studySessionId);
