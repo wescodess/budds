@@ -4,7 +4,13 @@ import { LEARN_V2_BLUEPRINT_LIMITS } from '../../shared/learn-v2-blueprint'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../../shared/learn-phase-e-capabilities'
 import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 import { inheritConceptMappingsForClonedObjectiveInTx } from './learnConceptLineage'
-import { hasStoredPublicSourceProvenance, isIdentityOnlyLegacyPublicSnapshot, isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
+import {
+  hasAnyRetainedPublicSourceAuthority,
+  hasPublicEvidence,
+  hasStoredPublicSourceProvenance,
+  isIdentityOnlyLegacyPublicSnapshot,
+  isPublicEvidenceWithdrawn,
+} from './learnPhaseGSourceAuthority'
 import { sanitizePublicSourceLocator } from './learnV2SourceSanitization'
 
 function stored<T extends { _id: unknown, _creationTime: unknown }>(row: T) {
@@ -69,13 +75,20 @@ export async function cloneBlueprintChildren(
   const sourceIds = new Map<string, Id<'learnSourceSnapshots'>>()
   const withdrawnCloneIds = new Set<string>()
   const clonedExcerptsBySnapshotId = new Map<string, Id<'learnSourceExcerpts'>[]>()
+  const hasCandidatePublicSnapshot = !HAS_PHASE_G_CAPABILITIES && [...sourceRows.values()].some(
+    snapshot => snapshot.evidencePurgedAt === undefined
+      && snapshot.rightsStatus !== 'prohibited'
+      && (snapshot.effectiveStatus ?? snapshot.status) !== 'unavailable'
+      && (hasPublicEvidence(snapshot) || isIdentityOnlyLegacyPublicSnapshot(snapshot)),
+  )
+  const hasRetainedAuthority = hasCandidatePublicSnapshot && await hasAnyRetainedPublicSourceAuthority(ctx)
   for (const sourceSnapshot of sourceRows.values()) {
     const { folderManifestId: _folderManifestId, ...sourceValue } = stored(sourceSnapshot)
     const { hasPhaseEDependencies: _hasPhaseEDependencies, ...cleanSourceValue } = sourceValue
     const cloneNow = options?.now ?? Date.now()
     const needsCanonicalRightsCheck = HAS_PHASE_G_CAPABILITIES
+      || hasRetainedAuthority
       || hasStoredPublicSourceProvenance(sourceSnapshot)
-      || isIdentityOnlyLegacyPublicSnapshot(sourceSnapshot)
     const isWithdrawn = sourceSnapshot.evidencePurgedAt !== undefined
       || sourceSnapshot.rightsStatus === 'prohibited'
       || (sourceSnapshot.effectiveStatus ?? sourceSnapshot.status) === 'unavailable'

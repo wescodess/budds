@@ -3547,8 +3547,13 @@ export async function getSessionContentGenerationInputInTx(
           excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
         }> };
     }
-    // The input transaction has already verified this revision and folder.
-    const { learningVoid } = input;
+    const learningVoid = await ctx.db.get(job.learningVoidId);
+    if (
+      !learningVoid ||
+      learningVoid.revision !== job.expectedVoidRevision ||
+      !(await getLiveFolder(ctx, args.tokenIdentifier, learningVoid.folderId))
+    )
+      throw new LearnSessionContentInputError("input_revision_conflict");
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
     if (
       !objective?.assessmentContract
@@ -3685,8 +3690,13 @@ export const getSessionContentGenerationInput = internalQuery({
           excerpt?: string; folderEvidence?: { documentId: string; contentHash: string; sourceRevision: string };
         }> };
     }
-    // The input transaction has already verified this revision and folder.
-    const { learningVoid } = input;
+    const learningVoid = await ctx.db.get(job.learningVoidId);
+    if (
+      !learningVoid ||
+      learningVoid.revision !== job.expectedVoidRevision ||
+      !(await getLiveFolder(ctx, args.tokenIdentifier, learningVoid.folderId))
+    )
+      throw new LearnSessionContentInputError("input_revision_conflict");
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
     if (
       !objective?.assessmentContract

@@ -8,7 +8,7 @@ import {
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
-import { isRightsGrantWithdrawn, sourceContentKey, sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
+import { canDeliverSource, isRightsGrantWithdrawn, sourceContentKey, sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import {
   HAS_PHASE_G_CAPABILITIES,
@@ -25,7 +25,6 @@ import {
   assertOrdinaryOwnerScope,
   computeOpaquePublicSourceId,
   hasOpenAssessmentTest,
-  isCanonicalSharedSourceWithdrawn,
   isFolderlessSourceWithdrawn,
 } from './learnPhaseGSearch'
 
@@ -892,7 +891,7 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
       sourceKey: v.optional(v.string()),
       canonicalUrl: v.optional(v.string()),
       rightsRevision: v.optional(v.number()),
-      grants: v.optional(v.array(v.object({ key: v.string(), revision: v.number() }))),
+      grants: v.optional(v.array(v.object({ key: v.string(), revision: v.number(), pathOnly: v.optional(v.literal(true)) }))),
       title: v.string(),
       publicLocator: v.string(),
       attribution: v.string(),
@@ -963,16 +962,20 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
       if (seenDedupKeys.has(dedupKey) || seenHashes.has(contentHash.toLowerCase())) continue
 
       const publicSourceId = await computeOpaquePublicSourceId(canonical, contentHash)
-      if (candidate.rightsStatus !== 'permitted' || await isCanonicalSharedSourceWithdrawn(ctx, canonical, candidate.rightsRevision, contentHash)) continue
+      if (candidate.rightsStatus !== 'permitted' || !await canDeliverSource(ctx, {
+        canonicalUrl: canonical,
+        rightsRevision: candidate.rightsRevision,
+        verifiedContentHash: contentHash,
+      }, now)) continue
       const rightsKey = await sourceRightsKey(canonical) ?? undefined
       const contentKey = await sourceContentKey(contentHash)
       const storedGrants = candidate.grants?.length
-        ? candidate.grants.slice(0, 6).map(({ key, revision }) => ({ key, revision }))
+        ? candidate.grants.slice(0, 12).map(({ key, revision, pathOnly }) => ({ key, revision, ...(pathOnly ? { pathOnly } : {}) }))
         : undefined
       if (storedGrants) {
         let hopWithdrawn = false
         for (const grant of storedGrants) {
-          if (await isRightsGrantWithdrawn(ctx, grant, contentKey)) {
+          if (await isRightsGrantWithdrawn(ctx, grant, grant.pathOnly ? undefined : contentKey)) {
             hopWithdrawn = true
             break
           }
@@ -990,7 +993,7 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
         rightsRevision: candidate.rightsRevision,
         rightsKey,
         ...(storedGrants ? { rightsGrants: storedGrants } : {}),
-        ...(storedGrants && storedGrants.length > 1 ? { hasRedirectHops: true as const } : {}),
+        ...((storedGrants && storedGrants.length > 1) || rightsKey ? { hasRedirectHops: true as const } : {}),
         intentRevision: currentIntentRevision,
         tier: 'T1',
         originalTier: 'T1',

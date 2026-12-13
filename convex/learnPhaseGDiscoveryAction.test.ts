@@ -2760,9 +2760,17 @@ test.each(['submitted', 'fetched', 'correction'] as const)('Blueprint preparatio
   expect(before.existingAcceptedCandidates).toHaveLength(1)
   if (event === 'correction') {
     phaseGFlags.sharedPublicSourceCache = true
+    // First confirm changing bare `/quantum` does NOT falsely suppress `/quantum?edition=2`.
     await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
       canonicalUrl: fetched, publicLocator: fetched, title: 'Quantum', attribution: 'Publisher',
+      rightsProvenance: 'html_license', contentHash: 'bare-changed', contentType: 'text/html', verifiedExcerpt: 'Bare quantum text',
+    })
+    expect.soft((await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, args)).existingAcceptedCandidates).toHaveLength(1)
+    // Now correct the actual fetched representation `/quantum?edition=2` -> MUST suppress!
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: fetched + '?edition=2', publicLocator: fetched, title: 'Quantum', attribution: 'Publisher',
       rightsProvenance: 'html_license', contentHash: 'changed', contentType: 'text/html', verifiedExcerpt: 'New quantum text',
+      fetch: { observationVersion: 0, urls: [fetched + '?edition=2'] },
     })
   }
   else {
@@ -2914,10 +2922,10 @@ test.each(['A', 'B', 'C'] as const)('registered A -> B -> C discovery withdraws 
       shared: await ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', hopC)).unique(),
       folderless: await ctx.db.query('phaseGFolderlessSources').collect(),
     }))
-    expect(storedBefore.shared?.rightsGrants).toHaveLength(3)
+    expect(storedBefore.shared?.rightsGrants).toHaveLength(6)
     expect(storedBefore.shared?.hasRedirectHops).toBe(true)
     expect(storedBefore.folderless).toHaveLength(2)
-    expect(storedBefore.folderless.every(row => row.rightsGrants?.length === 3 && row.hasRedirectHops === true)).toBe(true)
+    expect(storedBefore.folderless.every(row => row.rightsGrants?.length === 6 && row.hasRedirectHops === true)).toBe(true)
 
     const revokedUrl = revokedHop === 'A' ? hopA : revokedHop === 'B' ? hopB : hopC
     const withdrawal = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
@@ -3039,7 +3047,7 @@ test.each(['withdraw_A', 'withdraw_B', 'regrant_B_same_bytes', 'license_correcti
       const first = await learner.run(1)
       expect(first.verifiedCoverageCount).toBe(1)
       const storedRow = (await t.run(ctx => ctx.db.query('phaseGFolderlessSources').first()))!
-      expect(storedRow.rightsGrants).toHaveLength(3)
+      expect(storedRow.rightsGrants).toHaveLength(6)
       const owner = t.withIdentity(OWNER)
       await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
         folderlessVoidId: learner.folderlessVoidId,
@@ -3114,7 +3122,7 @@ test.each(['withdraw_A', 'withdraw_B', 'regrant_B_same_bytes', 'license_correcti
         nowMs: learner.now,
       })
       expect(prep.existingAcceptedCandidates).toHaveLength(1)
-      expect(prep.existingAcceptedCandidates[0]?.grants).toHaveLength(3)
+      expect(prep.existingAcceptedCandidates[0]?.grants).toHaveLength(6)
       expect(prep.existingAcceptedCandidates[0]?.folderlessSourceId).toBe(String(storedRow._id))
 
       // Trigger the hop change between prepareDiscoveryContext and commitDiscoveryDeliveryAuthority
@@ -3353,10 +3361,13 @@ test.each(['excerptless_pdf_content_change', 'rollback_content_change', 'rollbac
       expect(res2.candidates).toEqual([])
       expect(res2.verifiedCoverageCount).toBe(0)
 
-      // Canonical authority revision MUST have advanced from 0 -> 1!
-      const { readAuthority } = await import('./lib/learnPhaseGSourceAuthority')
-      const authorityAfter = await t.run(ctx => readAuthority(ctx, url))
-      expect(authorityAfter?.revision).toBe(1)
+      // Canonical representation authority revision MUST have advanced from 0 -> 1
+      // while the shared path barrier stays at 0 (sparing sibling query representations)!
+      const { readAuthority, readRepresentationAuthority } = await import('./lib/learnPhaseGSourceAuthority')
+      const pathAfter = await t.run(ctx => readAuthority(ctx, url))
+      const reprAfter = await t.run(ctx => readRepresentationAuthority(ctx, url))
+      expect(pathAfter?.revision).toBe(0)
+      expect(reprAfter?.revision).toBe(1)
 
       // During rollback: Learner 1's export MUST omit the old excerpt, and no new cache/grant was admitted for Learner 2!
       phaseGFlags.enabled = false
@@ -3402,3 +3413,144 @@ test.each(['excerptless_pdf_content_change', 'rollback_content_change', 'rollbac
     }
   },
 )
+
+test('correcting /view?article=1 between preparation and delivery keeps /view?article=2 deliverable while path/robots denial suppresses both', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const owner = t.withIdentity(OWNER)
+    const now = Date.now()
+    await owner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: OWNER.tokenIdentifier, enabled: true })
+    const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Query isolation discovery', familiarity: 'Heard the terms', focus: 'Article isolation',
+    })
+    if (!created.enabled) throw new Error('Expected folderless void')
+
+    const url1 = 'https://query-delivery.example.org/view?article=1'
+    const url2 = 'https://query-delivery.example.org/view?article=2'
+    const h1 = '1'.repeat(64)
+    const h1Updated = '9'.repeat(64)
+    const h2 = '2'.repeat(64)
+
+    // Establish both query representations cleanly at revision 0.
+    const stored1 = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: url1, publicLocator: 'https://query-delivery.example.org/view',
+      title: 'Article 1', attribution: 'Publisher', license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license', rightsPolicyVersion: 'learn-v2.rights.v2',
+      contentHash: h1, contentType: 'text/html', verifiedExcerpt: 'Article 1 original excerpt.',
+      fetch: { observationVersion: 0, urls: [url1] }, nowMs: now,
+    })
+    const stored2 = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: url2, publicLocator: 'https://query-delivery.example.org/view',
+      title: 'Article 2', attribution: 'Publisher', license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license', rightsPolicyVersion: 'learn-v2.rights.v2',
+      contentHash: h2, contentType: 'text/html', verifiedExcerpt: 'Article 2 original excerpt.',
+      fetch: { observationVersion: 0, urls: [url2] }, nowMs: now + 1,
+    })
+    if (!('grants' in stored1) || !('grants' in stored2)) throw new Error('Expected grants for both articles')
+
+    // Between preparation and delivery, publisher corrects ONLY /view?article=1 (h1 -> h1Updated).
+    const obsBeforeCorrection = await t.run(async (ctx) => {
+      const { latestObservation } = await import('./lib/learnPhaseGSourceAuthority')
+      return await latestObservation(ctx)
+    })
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: url1, publicLocator: 'https://query-delivery.example.org/view',
+      title: 'Article 1', attribution: 'Publisher', license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license', rightsPolicyVersion: 'learn-v2.rights.v2',
+      contentHash: h1Updated, contentType: 'text/html', verifiedExcerpt: 'Article 1 updated excerpt.',
+      fetch: { observationVersion: obsBeforeCorrection, urls: [url1] }, nowMs: now + 2,
+    })
+
+    // Delivery MUST suppress ONLY /view?article=1 and persist/deliver /view?article=2!
+    const delivery = await owner.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: 1,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: 'query-delivery-iso-1',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: url1, publicLocator: 'https://query-delivery.example.org/view',
+            title: 'Article 1', attribution: 'Publisher', license: 'CC0-1.0',
+            rightsStatus: 'permitted', rightsProvenance: 'html_license',
+            rightsRevision: 0, grants: stored1.grants,
+            verifiedContentHash: h1, verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Article 1 original excerpt.',
+          },
+          {
+            canonicalUrl: url2, publicLocator: 'https://query-delivery.example.org/view',
+            title: 'Article 2', attribution: 'Publisher', license: 'CC0-1.0',
+            rightsStatus: 'permitted', rightsProvenance: 'html_license',
+            rightsRevision: 0, grants: stored2.grants,
+            verifiedContentHash: h2, verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Article 2 original excerpt.',
+          },
+        ],
+      },
+      nowMs: now + 3,
+    })
+    expect(delivery.admitted).toBe(true)
+    if (!delivery.admitted) throw new Error('Expected admitted delivery')
+    expect(delivery.suppressedCanonicalUrls).toEqual([url1])
+    expect(delivery.persistedFolderlessSources?.map(row => row.canonicalUrl)).toEqual([url2])
+
+    // Explicit path/robots denial on bare `/view` MUST suppress BOTH /view?article=1 and /view?article=2!
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: ['https://query-delivery.example.org/view'],
+      reason: 'robots_denied',
+      nowMs: now + 4,
+    })
+    const voidAfter = (await t.run(ctx => ctx.db.get(created.voidId)))!
+    const afterRobots = await owner.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: voidAfter.revision,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: 'query-delivery-iso-robots',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: url1, publicLocator: 'https://query-delivery.example.org/view',
+            title: 'Article 1', attribution: 'Publisher', license: 'CC0-1.0',
+            rightsStatus: 'permitted', rightsProvenance: 'html_license',
+            rightsRevision: 1,
+            verifiedContentHash: h1Updated, verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Article 1 updated excerpt.',
+          },
+          {
+            canonicalUrl: url2, publicLocator: 'https://query-delivery.example.org/view',
+            title: 'Article 2', attribution: 'Publisher', license: 'CC0-1.0',
+            rightsStatus: 'permitted', rightsProvenance: 'html_license',
+            rightsRevision: 0, grants: stored2.grants,
+            verifiedContentHash: h2, verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Article 2 original excerpt.',
+          },
+        ],
+      },
+      nowMs: now + 5,
+    })
+    expect(afterRobots.admitted).toBe(true)
+    if (!afterRobots.admitted) throw new Error('Expected admitted delivery after robots denial')
+    expect(afterRobots.suppressedCanonicalUrls?.sort()).toEqual([url1, url2].sort())
+    expect(afterRobots.persistedFolderlessSources).toBeUndefined()
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})

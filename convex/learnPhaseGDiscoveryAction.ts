@@ -12,7 +12,7 @@ import {
 import {
   canonicalizeDiscoveryUrl,
   createLabelledT2FallbackNotice,
-  deriveCanonicalRightsUrl,
+  deriveCanonicalRepresentationUrl,
   extractObjectiveGapTerms,
   matchCuratedOerCatalog,
   PHASE_G_DISCOVERY_RUN_DEADLINE_MS,
@@ -1682,7 +1682,7 @@ export async function orchestratePhaseGDiscovery(
   const suppressed = new Set(deliveryAuthority.suppressedCanonicalUrls ?? [])
   const allowed = suppressed.size === 0 ? waterfall.candidates : waterfall.candidates.filter((candidate) => {
     if (candidate.sourceKind === 'folder_document') return true
-    const url = deriveCanonicalRightsUrl(candidate.url)
+    const url = deriveCanonicalRepresentationUrl(candidate.url)
     return !url || !suppressed.has(url)
   })
   // Attach persisted opaque publicSourceId handles onto candidates for exact A9 parity.

@@ -20,7 +20,7 @@ import {
 } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import {
-  cacheRevision, canDeliverSource, hasRepresentationQuery, invalidateOwnerEvidenceForSweeps, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
+  cacheRevision, canDeliverSource, invalidateOwnerEvidenceForSweeps, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
   readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, readRepresentationAuthority, type RightsSweep, sourceContentKey, sourceRightsKey, sourceRightsMetadataKey, type StoredRightsGrant, writeAuthority, writePathBarrierAuthority,
 } from './lib/learnPhaseGSourceAuthority'
 import { getLiveFolder } from './lib/folderAncestry'
@@ -2059,9 +2059,13 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       for (const reprUrl of reprUrls) {
         const pathUrl = deriveCanonicalRightsUrl(reprUrl)
         if (!pathUrl) continue
-        const entry = reprUrl !== pathUrl
-          ? await readRepresentationAuthority(ctx, reprUrl)
-          : await readAuthority(ctx, pathUrl)
+        const isBarePath = reprUrl === pathUrl
+        const pathEntry = await readAuthority(ctx, pathUrl)
+        if (pathEntry?.denied) continue
+        const reprEntry = await readRepresentationAuthority(ctx, reprUrl, isBarePath ? (pathEntry?.cache ?? null) : null)
+        const entry = reprEntry?.root
+          ? reprEntry
+          : (isBarePath && pathEntry && (pathEntry.root || pathEntry.cache) ? pathEntry : null)
         if (!entry || seenKeys.has(entry.key)) continue
         seenKeys.add(entry.key)
         if ((!entry.root && !entry.cache) || entry.denied) continue
@@ -2079,7 +2083,9 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       return { kind: 'disabled' as const }
     }
 
-    // A query-bearing publisher response updates its path barrier + opaque representation authority only.
+    // Separate path-wide access barriers (pathOnly: true) from opaque repr:<sha256>
+    // representation authority for BOTH bare and query-bearing URLs so content/licence
+    // corrections on /view or /view?article=1 never suppress sibling representations.
     const canonicalUrl = canonicalizeSharedPublicSourceUrl(args.canonicalUrl)
     const publicLocator = canonicalizeSharedPublicSourceUrl(args.publicLocator)
     const title = args.title.normalize('NFKC').replace(/\s+/gu, ' ').trim().slice(0, 300)
@@ -2094,31 +2100,44 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     ])]
     if (reprUrls.length > 6) return { kind: 'rejected' as const }
 
-    const pathPlans = new Map<string, { entry: NonNullable<Awaited<ReturnType<typeof readAuthority>>>, contentChecked: boolean }>()
-    const reprPlans = new Map<string, NonNullable<Awaited<ReturnType<typeof readRepresentationAuthority>>>>()
+    const pathPlans = new Map<string, NonNullable<Awaited<ReturnType<typeof readAuthority>>>>()
+    const reprPlans = new Map<string, { entry: NonNullable<Awaited<ReturnType<typeof readRepresentationAuthority>>>, pathRevision: number }>()
     for (const reprUrl of reprUrls) {
       const pathUrl = deriveCanonicalRightsUrl(reprUrl)
       if (!pathUrl) return { kind: 'rejected' as const }
-      const hasQuery = reprUrl !== pathUrl
-      let pathPlan = pathPlans.get(pathUrl)
-      if (!pathPlan) {
+      const isBarePath = reprUrl === pathUrl
+      let pathEntry = pathPlans.get(pathUrl)
+      if (!pathEntry) {
         const entry = await readAuthority(ctx, pathUrl)
-        if (!entry || (args.fetch
-          ? (entry.root?.observationVersion ?? 0) > args.fetch.observationVersion
-          : entry.revision !== (args.expectedRightsRevision ?? 0))) return { kind: 'withdrawn' as const }
-        pathPlan = { entry, contentChecked: false }
-        pathPlans.set(pathUrl, pathPlan)
+        const unchangedPathEpoch0 = entry ? entry.revision === 0 && !entry.denied : false
+        if (!entry || (args.fetch && (entry.root?.observationVersion ?? 0) > args.fetch.observationVersion && !unchangedPathEpoch0)) {
+          return { kind: 'withdrawn' as const }
+        }
+        pathEntry = entry
+        pathPlans.set(pathUrl, pathEntry)
       }
-      if (!hasQuery) {
-        pathPlan.contentChecked = true
+      const reprEntry = await readRepresentationAuthority(ctx, reprUrl, isBarePath ? pathEntry.cache : null)
+      if (!reprEntry) return { kind: 'withdrawn' as const }
+      const legacyBareContentKey = !reprEntry.root && isBarePath ? pathEntry.contentKey : undefined
+      const legacyBareMetaHash = !reprEntry.root && isBarePath ? pathEntry.rightsMetadataHash : undefined
+      const effectiveReprEntry = legacyBareContentKey || legacyBareMetaHash
+        ? {
+            ...reprEntry,
+            contentKey: reprEntry.contentKey ?? legacyBareContentKey,
+            rightsMetadataHash: reprEntry.rightsMetadataHash ?? legacyBareMetaHash,
+          }
+        : reprEntry
+      if (args.fetch) {
+        if ((effectiveReprEntry.root?.observationVersion ?? 0) > args.fetch.observationVersion) {
+          return { kind: 'withdrawn' as const }
+        }
       }
       else {
-        const reprEntry = await readRepresentationAuthority(ctx, reprUrl)
-        if (!reprEntry || (args.fetch
-          ? (reprEntry.root?.observationVersion ?? 0) > args.fetch.observationVersion
-          : reprEntry.revision !== (args.expectedRightsRevision ?? 0))) return { kind: 'withdrawn' as const }
-        reprPlans.set(reprUrl, reprEntry)
+        const expected = args.expectedRightsRevision ?? 0
+        const currentRev = effectiveReprEntry.root ? Math.max(effectiveReprEntry.revision, pathEntry.revision) : pathEntry.revision
+        if (currentRev !== expected) return { kind: 'withdrawn' as const }
       }
+      reprPlans.set(reprUrl, { entry: effectiveReprEntry, pathRevision: pathEntry.revision })
     }
 
     const contentKey = await sourceContentKey(args.contentHash)
@@ -2135,24 +2154,21 @@ export const storeVerifiedSharedPublicSource = internalMutation({
 
     const grants: Array<{ id: Id<'phaseGSharedPublicSources'>, key: string, revision: number, pathOnly?: true }> = []
     const corrections: RightsSweep[] = []
-    for (const [, plan] of pathPlans) {
-      if (plan.contentChecked) {
-        const grant = await writeAuthority(ctx, plan.entry, observation, args.rightsProvenance, now, contentKey, rightsMetadataHash)
-        grants.push(grant)
-        if (grant.revision > plan.entry.revision) corrections.push({ id: grant.id, revision: grant.revision })
-      }
-      else if (!plan.entry.root || plan.entry.denied) {
-        const grant = await writePathBarrierAuthority(ctx, plan.entry, observation, args.rightsProvenance, now)
+    let targetReprGrant: { id: Id<'phaseGSharedPublicSources'>, key: string, revision: number, cacheEvicted: boolean } | undefined
+    for (const [, pathEntry] of pathPlans) {
+      if (!pathEntry.root || pathEntry.denied) {
+        const grant = await writePathBarrierAuthority(ctx, pathEntry, observation, args.rightsProvenance, now)
         grants.push(grant)
       }
       else {
-        grants.push({ id: plan.entry.root._id, key: plan.entry.key, revision: plan.entry.revision, pathOnly: true })
+        grants.push({ id: pathEntry.root._id, key: pathEntry.key, revision: pathEntry.revision, pathOnly: true })
       }
     }
-    for (const reprEntry of reprPlans.values()) {
-      const grant = await writeAuthority(ctx, reprEntry, observation, args.rightsProvenance, now, contentKey, rightsMetadataHash)
-      grants.push(grant)
-      if (grant.revision > reprEntry.revision) corrections.push({ id: grant.id, revision: grant.revision })
+    for (const [reprUrl, plan] of reprPlans) {
+      const grant = await writeAuthority(ctx, plan.entry, observation, args.rightsProvenance, now, contentKey, rightsMetadataHash, plan.pathRevision)
+      grants.push({ id: grant.id, key: grant.key, revision: grant.revision })
+      if (reprUrl === targetRepr) targetReprGrant = grant
+      if (grant.revision > plan.entry.revision) corrections.push({ id: grant.id, revision: grant.revision })
     }
     if (corrections.length) {
       await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { sweeps: corrections })
@@ -2162,13 +2178,15 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     if (!verifiedExcerpt || !title) {
       return { kind: 'observed' as const }
     }
-    const rightsRevision = grants[0]!.revision
-    const entry = pathPlans.get(targetPath)!.entry
-    const existing = entry.cache && !entry.denied && entry.contentKey === contentKey
-      && (!entry.rightsMetadataHash || entry.rightsMetadataHash === rightsMetadataHash)
+    const rightsRevision = targetReprGrant!.revision
+    const entry = pathPlans.get(targetPath)!
+    const targetReprPlan = reprPlans.get(targetRepr)!.entry
+    const existing = !targetReprGrant!.cacheEvicted && entry.cache && !entry.denied && !targetReprPlan.denied
+      && targetReprPlan.contentKey === contentKey
+      && (!targetReprPlan.rightsMetadataHash || targetReprPlan.rightsMetadataHash === rightsMetadataHash)
       ? entry.cache
       : null
-    const kind = entry.root || entry.cache ? 'updated' as const : 'stored' as const
+    const kind = entry.root || entry.cache || targetReprPlan.root ? 'updated' as const : 'stored' as const
     if (!LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache || !canonicalUrl || !publicLocator) {
       return { kind, sourceId: grants[0]!.id, rightsRevision, grants }
     }
@@ -2267,12 +2285,12 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       if (row?.sweepPending && row.rightsRevision === sweep.revision) pending.set(row.canonicalUrl, sweep)
     }
     const urls = new Set(args.urls?.slice(0, 8).map(deriveCanonicalRightsUrl))
-    const queryReprUrls = new Set(
+    const reprUrls = new Set(
       (args.urls?.slice(0, 8) ?? [])
         .map(deriveCanonicalRepresentationUrl)
-        .filter((url): url is string => url !== null && hasRepresentationQuery(url)),
+        .filter((url): url is string => url !== null),
     )
-    const observation = (urls.size || queryReprUrls.size) ? await latestObservation(ctx) + 1 : 0
+    const observation = (urls.size || reprUrls.size) ? await latestObservation(ctx) + 1 : 0
     for (const url of urls) {
       const entry = url && await readAuthority(ctx, url)
       if (!entry) continue
@@ -2283,8 +2301,8 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       pending.set(key, { id, revision })
       invalidatedShared++
     }
-    for (const reprUrl of queryReprUrls) {
-      const reprEntry = await readRepresentationAuthority(ctx, reprUrl)
+    for (const reprUrl of reprUrls) {
+      const reprEntry = await readRepresentationAuthority(ctx, reprUrl, null)
       if (!reprEntry?.root) continue
       const reason = args.reason === 'robots_denied' ? 'robots_denied'
         : args.reason === 'rights_unknown' ? 'rights_unknown' : 'noarchive'
@@ -3049,7 +3067,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
     const pins = [...(args.candidatePins ?? []), ...(args.folderlessDelivery?.candidates ?? [])]
     const liveUrls = new Set<string>()
     for (const pin of pins) {
-      const url = deriveCanonicalRightsUrl(pin.canonicalUrl)
+      const url = deriveCanonicalRepresentationUrl(pin.canonicalUrl)
       if (!url) continue
       let ownerSourceWithdrawn = false
       if ('folderlessSourceId' in pin && pin.folderlessSourceId) {
@@ -3143,9 +3161,9 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
         const excerpt = candidate.verifiedExcerpt.trim()
         if (!canonical || !publicLoc || !contentHash || !excerpt) continue
 
-        // #845 (R1a #2): Refuse/suppress any candidate whose canonical shared source is withdrawn.
-        const sharedCanonicalUrl = deriveCanonicalRightsUrl(canonical)
-        if (!sharedCanonicalUrl || candidate.rightsStatus !== 'permitted' || suppressedCanonicalUrlsSet.has(sharedCanonicalUrl)) {
+        // #845 (R1a #2): Refuse/suppress any candidate whose canonical representation is withdrawn.
+        const sharedReprUrl = deriveCanonicalRepresentationUrl(canonical)
+        if (!sharedReprUrl || candidate.rightsStatus !== 'permitted' || suppressedCanonicalUrlsSet.has(sharedReprUrl)) {
           continue
         }
 
@@ -3194,7 +3212,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
               rightsRevision: candidate.rightsRevision,
               rightsKey,
               rightsGrants: storedGrants,
-              hasRedirectHops: storedGrants && storedGrants.length > 1 ? true as const : undefined,
+              hasRedirectHops: (storedGrants && storedGrants.length > 1) || Boolean(rightsKey) ? true as const : undefined,
               intentRevision: currentIntentRevision,
               displayHost,
               title: refreshedTitle,
@@ -3255,7 +3273,7 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
           rightsRevision: candidate.rightsRevision,
           rightsKey,
           ...(storedGrants ? { rightsGrants: storedGrants } : {}),
-          ...(storedGrants && storedGrants.length > 1 ? { hasRedirectHops: true as const } : {}),
+          ...((storedGrants && storedGrants.length > 1) || rightsKey ? { hasRedirectHops: true as const } : {}),
           intentRevision: currentIntentRevision,
           tier: 'T1',
           originalTier: 'T1',

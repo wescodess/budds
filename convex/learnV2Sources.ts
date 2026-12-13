@@ -1,5 +1,8 @@
 import {
+  applyRetainedPublicAccessCorrections,
   commitVerifiedPublicAccess,
+  hasAnyRetainedPublicSourceAuthority,
+  hasPublicEvidence,
   hasStoredPublicSourceProvenance,
   invalidateOwnerEvidenceForSweeps,
   isPublicEvidenceWithdrawn,
@@ -241,10 +244,10 @@ const sourceSummary = v.object({
   createdAt: v.number(), updatedAt: v.number(),
 })
 
-function sourceView(source: Doc<'learnSourceSnapshots'>, teachingAllowed = true) {
-  teachingAllowed ||= !LEARN_MEASUREMENT_CAPABILITIES.responses
+function sourceView(source: Doc<'learnSourceSnapshots'>, teachingAllowed = true, evidenceAllowed = true) {
+  teachingAllowed = evidenceAllowed && (teachingAllowed || (!LEARN_MEASUREMENT_CAPABILITIES.responses
     && !HAS_PHASE_G_CAPABILITIES
-    && !hasStoredPublicSourceProvenance(source)
+    && !hasStoredPublicSourceProvenance(source)))
   return {
     _id: source._id,
     sourceIdentityId: source.sourceIdentityId,
@@ -475,7 +478,8 @@ export const getSource = query({
   handler: async (ctx, args) => {
     const userId = await requireLearnV2QueryAccess(ctx)
     const source = await requireOwnedSource(ctx, userId, args.sourceSnapshotId)
-    return sourceView(source, await canReadAssessmentTeaching(ctx, source.learningVoidId) && await canReadSourceEvidence(ctx, source))
+    const evidenceAllowed = await canReadSourceEvidence(ctx, source)
+    return sourceView(source, await canReadAssessmentTeaching(ctx, source.learningVoidId) && evidenceAllowed, evidenceAllowed)
   },
 })
 
@@ -529,7 +533,10 @@ export const listSources = query({
       })
       const nextSegment = result.isDone ? nextSourceSegment(requestedStatus, state.segment) : null
       return {
-        page: await Promise.all(result.page.map(async row => sourceView(row, teachingAllowed && await canReadSourceEvidence(ctx, row)))),
+        page: await Promise.all(result.page.map(async (row) => {
+          const evidenceAllowed = await canReadSourceEvidence(ctx, row)
+          return sourceView(row, teachingAllowed && evidenceAllowed, evidenceAllowed)
+        })),
         isDone: result.isDone && nextSegment === null,
         continueCursor: result.isDone
           ? nextSegment === null ? '' : await encodeSourceCursor(userId, args.learningVoidId, requestedStatus, nextSegment, null, state.startedAt)
@@ -539,7 +546,14 @@ export const listSources = query({
     const result = await ctx.db.query('learnSourceSnapshots')
       .withIndex('by_userId_and_learningVoidId_and_status', q => q.eq('userId', userId).eq('learningVoidId', args.learningVoidId))
       .paginate(paginationOpts)
-    return { page: await Promise.all(result.page.map(async row => sourceView(row, teachingAllowed && await canReadSourceEvidence(ctx, row)))), isDone: result.isDone, continueCursor: result.continueCursor }
+    return {
+      page: await Promise.all(result.page.map(async (row) => {
+        const evidenceAllowed = await canReadSourceEvidence(ctx, row)
+        return sourceView(row, teachingAllowed && evidenceAllowed, evidenceAllowed)
+      })),
+      isDone: result.isDone,
+      continueCursor: result.continueCursor,
+    }
   },
 })
 
@@ -609,8 +623,18 @@ const listSourceReviewRead = defineTeachingRead({
       const hasLocator = (!LEARN_MEASUREMENT_CAPABILITIES.responses || available) && Boolean(sanitizePublicSourceLocator(source.publicLocator)
         ?? sanitizePublicSourceLocator(identity.publicLocator)
         ?? sanitizePublicSourceLocator(excerpt?.locator))
+      const allowedReviewStatus = ['fetched', 'evaluated', 'user_accepted'].includes(effectiveStatus(source))
+        && ['fetched', 'evaluated', 'user_accepted'].includes(source.status)
+      const isPolicyDenied = source.rightsStatus === 'prohibited'
+        && (source.unavailableReason === 'policy_denied' || effectiveStatus(source) === 'unavailable')
+      const reviewEvidenceAllowed = available
+        || identity.origin === 'folder_document'
+        || !hasPublicEvidence(source, identity)
+        || (!isPolicyDenied && (!allowedReviewStatus || source.rightsStatus !== 'permitted'))
+        || (!isPolicyDenied && !HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(source)
+          && !await privacyRead(ctx, userId, ['phase-g-retained-authority'], true, scoped => hasAnyRetainedPublicSourceAuthority(scoped)))
       page.push({
-        ...sourceView(source, available),
+        ...sourceView(source, available, reviewEvidenceAllowed),
         identity: {
           origin: identity.origin,
           title: reviewTitle(title ?? undefined),
@@ -860,8 +884,28 @@ export const commitFetchResult = internalMutation({
             await applySweeps(committedAccess.corrections)
           }
         }
+        else if (await hasAnyRetainedPublicSourceAuthority(ctx)) {
+          const retainedCorrections = await applyRetainedPublicAccessCorrections(ctx, {
+            submitted: identity.canonicalUrl,
+            fetched: finalUrl,
+            observedUrls: args.result.observedUrls,
+            hash: args.result.contentHash,
+            rightsProvenance: args.result.rightsProvenance as 'link_license' | 'html_license',
+            license: args.result.license,
+            licenseUrl: args.result.licenseUrl,
+            rightsPolicyVersion: args.result.rightsPolicyVersion,
+            now,
+          })
+          if (retainedCorrections.updatedPrimary) {
+            primaryRightsKey = retainedCorrections.updatedPrimary.key
+            primaryRightsRevision = retainedCorrections.updatedPrimary.revision
+          }
+          if (retainedCorrections.corrections.length) {
+            await applySweeps(retainedCorrections.corrections)
+          }
+        }
       }
-      else {
+      else if (HAS_PHASE_G_CAPABILITIES || lease.observationVersion !== undefined || await hasAnyRetainedPublicSourceAuthority(ctx)) {
         const { sweeps } = await withdrawObservedPublicAccess(ctx, {
           urls: [identity.canonicalUrl, finalUrl, ...(args.result.observedUrls ?? [])],
           reason: args.result.rightsStatus === 'prohibited' ? 'noarchive' : 'rights_unknown',
@@ -884,7 +928,13 @@ export const commitFetchResult = internalMutation({
               publicRightsRevision: primaryRightsRevision,
               ...(publicAccess.hops.length > 1 ? { hasRedirectHops: true as const } : {}),
             }
-          : {}),
+          : primaryRightsKey !== undefined
+            ? {
+                publicRightsKey: primaryRightsKey,
+                publicRightsRevision: primaryRightsRevision,
+                hasRedirectHops: true as const,
+              }
+            : {}),
         contentType: args.result.contentType,
         wireBytes: args.result.wireBytes,
         decodedBytes: args.result.decodedBytes,
@@ -918,7 +968,8 @@ export const commitFetchResult = internalMutation({
     }
     else {
       requireSourceTransition(source.status, 'unavailable')
-      if (args.result.reason === 'robots_denied' || args.result.reason === 'authentication_required') {
+      if ((args.result.reason === 'robots_denied' || args.result.reason === 'authentication_required')
+        && (HAS_PHASE_G_CAPABILITIES || lease.observationVersion !== undefined || await hasAnyRetainedPublicSourceAuthority(ctx))) {
         const { sweeps } = await withdrawObservedPublicAccess(ctx, {
           urls: [identity.canonicalUrl, ...(args.result.observedUrls ?? [])],
           reason: args.result.reason === 'robots_denied' ? 'robots_denied' : 'noarchive',
@@ -1191,7 +1242,8 @@ async function terminalCommand(ctx: MutationCtx, args: {
   if (args.command === 'accept_source') {
     requireSourceTransition(source.status, 'user_accepted')
     if (effectiveStatus(source) !== 'evaluated' || source.conflictStatus !== 'clear' || source.rightsStatus === 'prohibited'
-      || (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source)) && await isPublicEvidenceWithdrawn(ctx, source)) throw new Error('Source cannot be accepted')
+      || (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source) || (hasPublicEvidence(source) && await hasAnyRetainedPublicSourceAuthority(ctx)))
+        && await isPublicEvidenceWithdrawn(ctx, source)) throw new Error('Source cannot be accepted')
     if (!source.blueprintRevisionId) throw new Error('Blueprint revision not found')
     const currentAccepted = await ctx.db.query('learnSourceSnapshots')
       .withIndex('by_userId_and_blueprintRevisionId_and_effectiveStatus', q => q

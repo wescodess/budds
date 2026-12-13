@@ -1,5 +1,11 @@
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 import { privacyDigest } from './learnPrivacyDigest'
-import { isPublicEvidenceWithdrawn } from './learnPhaseGSourceAuthority'
+import {
+  hasAnyRetainedPublicSourceAuthority,
+  hasPublicEvidence,
+  hasStoredPublicSourceProvenance,
+  isPublicEvidenceWithdrawn,
+} from './learnPhaseGSourceAuthority'
 import { hasStoredPilotScope, isRetiringPilot } from './learnV2PilotBoundary'
 import { learnResponsePayloadSchema } from '../../shared/learn-v2-responses'
 import { getLiveFolder } from './folderAncestry'
@@ -81,7 +87,13 @@ async function sourceBodyAuthority(ctx: QueryCtx | MutationCtx, userId: string, 
       || source.rightsStatus === 'prohibited' || source.conflictStatus === 'unresolved') return null
     const identity = await ctx.db.get(source.sourceIdentityId)
     if (!identity || identity.userId !== userId || identity.learningVoidId !== source.learningVoidId
-      || identity.tombstonedAt !== undefined || await isPublicEvidenceWithdrawn(ctx, source, identity)) return null
+      || identity.tombstonedAt !== undefined) return null
+    if (hasPublicEvidence(source, identity)) {
+      const needsCanonicalCheck = HAS_PHASE_G_CAPABILITIES
+        || hasStoredPublicSourceProvenance(source)
+        || await privacyRead(ctx, userId, ['phase-g-retained-authority'], true, scoped => hasAnyRetainedPublicSourceAuthority(scoped))
+      if (needsCanonicalCheck && await isPublicEvidenceWithdrawn(ctx, source, identity)) return null
+    }
     if (!await liveResponseAggregate(ctx, userId, { scopeKind: 'v2', learningVoidId: source.learningVoidId })) return null
     if (identity.origin === 'folder_document' && !identity.folderDocumentId) return null
     if (identity.folderDocumentId) {

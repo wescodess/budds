@@ -1,4 +1,4 @@
-import { hasPublicEvidence, hasStoredPublicSourceProvenance, isPublicEvidenceWithdrawn, sessionPublicEvidenceAvailable } from './learnPhaseGSourceAuthority'
+import { hasAnyRetainedPublicSourceAuthority, hasPublicEvidence, hasStoredPublicSourceProvenance, isPublicEvidenceWithdrawn, sessionPublicEvidenceAvailable } from './learnPhaseGSourceAuthority'
 import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 import { getLearnSession } from './learnV2SessionStates'
 import { getLiveFolder } from './folderAncestry'
@@ -153,11 +153,14 @@ export async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: strin
   if (source.userId !== userId) return false
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
     const hasStoredProvenance = hasStoredPublicSourceProvenance(source)
-    if (hasStoredProvenance && (source.rightsStatus === 'prohibited' || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable')) {
+    const isPolicyDenied = source.rightsStatus === 'prohibited'
+      && (source.unavailableReason === 'policy_denied' || (source.effectiveStatus ?? source.status) === 'unavailable')
+    if (isPolicyDenied
+      || (hasStoredProvenance && (source.rightsStatus === 'prohibited' || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable'))) {
       return false
     }
     if (!HAS_PHASE_G_CAPABILITIES && !hasStoredProvenance) {
-      return true
+      if (!hasPublicEvidence(source) || !await hasAnyRetainedPublicSourceAuthority(ctx)) return true
     }
     return source.rightsStatus !== 'permitted' || !hasPublicEvidence(source) || !await isPublicEvidenceWithdrawn(ctx, source)
   }

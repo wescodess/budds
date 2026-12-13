@@ -3959,6 +3959,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
     expect(retResult.purgedSharedSources).toBe(1)
     expect(await tRet.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())).toMatchObject([
       { canonicalUrl: expect.stringMatching(/^sha256:/u), verifiedExcerpt: '', title: '', publicLocator: '' },
+      { canonicalUrl: expect.stringMatching(/^repr:sha256:/u), verifiedExcerpt: '', title: '', publicLocator: '' },
     ])
     phaseGFlags.enabled = true
 
