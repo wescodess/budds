@@ -43,6 +43,7 @@ describe('Phase G default-off capability boundary (#642 dark-merge bar)', () => 
       'phaseGSearchRateEvents',
       'phaseGSearchAlerts',
       'phaseGSharedPublicSources',
+      'phaseGSnapshotRightsKeys',
       'phaseGFolderlessVoids',
       'phaseGFolderlessSources',
     ])

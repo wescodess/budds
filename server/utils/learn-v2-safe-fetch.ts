@@ -58,12 +58,14 @@ export class SafeFetchError extends Error {
   readonly retryable: boolean
   readonly observedUrls?: string[]
   readonly definitiveWithdrawalReason?: SafeFetchDefinitiveWithdrawalCode
+  readonly definitiveWithdrawalUrls?: string[]
 
   constructor(
     code: SafeFetchReason,
     retryable = false,
     observedUrls?: string[],
     definitiveWithdrawalReason?: SafeFetchDefinitiveWithdrawalCode,
+    definitiveWithdrawalUrls?: string[],
   ) {
     super(code)
     this.name = 'SafeFetchError'
@@ -71,6 +73,7 @@ export class SafeFetchError extends Error {
     this.retryable = code === 'deadline_exceeded' || retryable
     if (observedUrls?.length) this.observedUrls = observedUrls
     if (definitiveWithdrawalReason) this.definitiveWithdrawalReason = definitiveWithdrawalReason
+    if (definitiveWithdrawalUrls?.length) this.definitiveWithdrawalUrls = definitiveWithdrawalUrls
   }
 }
 
@@ -338,7 +341,13 @@ function dispose(response: IncomingMessage) {
   if (!response.complete || !response.readableEnded) response.destroy()
 }
 
-async function collectWireBody(response: IncomingMessage, limit: number, deadlineAt: number, now: Clock = Date.now) {
+async function collectWireBody(
+  response: IncomingMessage,
+  limit: number,
+  deadlineAt: number,
+  now: Clock = Date.now,
+  partialChunks?: Buffer[],
+) {
   const parts: Buffer[] = []
   let size = 0
   const remaining = deadlineAt - now()
@@ -361,6 +370,7 @@ async function collectWireBody(response: IncomingMessage, limit: number, deadlin
       size += chunk.length
       if (size > limit) throw new SafeFetchError('wire_size_overflow')
       parts.push(chunk)
+      if (partialChunks) partialChunks.push(chunk)
     }
     assertDeadline(deadlineAt, now)
     if (!response.complete) throw new SafeFetchError('network_failure', true)
@@ -744,34 +754,53 @@ async function requestBody(args: {
             ? 'rights_prohibited'
             : undefined
     if (args.phaseGWithdrawalClassification && definitiveReason) {
-      throw new SafeFetchError(definitiveReason, false, observed, definitiveReason)
+      throw new SafeFetchError(definitiveReason, false, observed, definitiveReason, observed)
     }
     if (status === 206 || header(response.headers, 'content-range') !== undefined) {
-      throw new SafeFetchError('partial_content', false, definitiveReason ? observed : undefined, definitiveReason)
+      throw new SafeFetchError('partial_content', false, definitiveReason ? observed : undefined, definitiveReason, definitiveReason ? observed : undefined)
     }
     if (status === 401 || status === 403) {
-      throw new SafeFetchError('authentication_required', false, observed, 'authentication_required')
+      throw new SafeFetchError('authentication_required', false, observed, 'authentication_required', observed)
     }
     const declaredLength = Number(header(response.headers, 'content-length'))
     if (Number.isFinite(declaredLength) && declaredLength > args.maxWireBytes) {
-      throw new SafeFetchError('declared_size_overflow', false, definitiveReason ? observed : undefined, definitiveReason)
+      throw new SafeFetchError('declared_size_overflow', false, definitiveReason ? observed : undefined, definitiveReason, definitiveReason ? observed : undefined)
     }
     if (status !== 200) {
-      throw new SafeFetchError('http_status', retryableStatus, definitiveReason ? observed : undefined, definitiveReason)
+      throw new SafeFetchError('http_status', retryableStatus, definitiveReason ? observed : undefined, definitiveReason, definitiveReason ? observed : undefined)
     }
     const { mediaType, charset } = mediaTypeAndCharset(header(response.headers, 'content-type'))
     if (args.acceptedMime && !args.acceptedMime.has(mediaType)) {
-      throw new SafeFetchError('unsupported_mime', false, definitiveReason ? observed : undefined, definitiveReason)
+      throw new SafeFetchError('unsupported_mime', false, definitiveReason ? observed : undefined, definitiveReason, definitiveReason ? observed : undefined)
     }
     let wire: Buffer
     let body: Buffer
+    const partialChunks: Buffer[] = []
     try {
-      wire = await collectWireBody(response, args.maxWireBytes, args.deadlineAt, args.now)
+      wire = await collectWireBody(response, args.maxWireBytes, args.deadlineAt, args.now, mediaType === 'text/html' ? partialChunks : undefined)
       body = decodeBody(wire, header(response.headers, 'content-encoding'), args.deadlineAt, args.maxDecodedBytes, args.now)
     }
     catch (bodyError) {
-      if (definitiveReason && bodyError instanceof SafeFetchError && !bodyError.retryable && !bodyError.definitiveWithdrawalReason) {
-        throw new SafeFetchError(bodyError.code, false, observed, definitiveReason)
+      if (bodyError instanceof SafeFetchError && !bodyError.definitiveWithdrawalReason) {
+        let effectiveDefinitive = definitiveReason
+        if (!effectiveDefinitive && mediaType === 'text/html' && partialChunks.length > 0) {
+          const encoding = (header(response.headers, 'content-encoding') ?? '').trim().toLowerCase()
+          if (encoding === '' || encoding === 'identity') {
+            try {
+              const partialHtml = Buffer.concat(partialChunks).subarray(0, 64 * 1024).toString('utf8')
+              const { headElements } = parseHtmlOnce(partialHtml)
+              if (classifyRetentionRightsFromHead(response.headers, headElements).status === 'prohibited') {
+                effectiveDefinitive = 'rights_prohibited'
+              }
+            }
+            catch {
+              // Best-effort partial HTML head inspection must never mask the stream error.
+            }
+          }
+        }
+        if (effectiveDefinitive) {
+          throw new SafeFetchError(bodyError.code, bodyError.retryable, observed, effectiveDefinitive, observed)
+        }
       }
       throw bodyError
     }
@@ -879,42 +908,45 @@ export async function safeFetchSource(value: string, options: {
   }
 
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
-    assertDeadline(deadlineAt, now)
-    recordObservedUrl(current)
-    options.onSourceUrl?.(current.href)
-    const robots = await fetchRobots(current, transport, deadlineAt, now)
-    assertDeadline(deadlineAt, now)
-    if (!isRobotsAllowed(robots, current)) {
-      options.onRobotsDenied?.(current.href)
-      throw new SafeFetchError('robots_denied', false, [...observedUrls], 'robots_denied')
-    }
-
-    const response = await transport(current, deadlineAt)
+    let response: TransportResponse | undefined
     try {
+      assertDeadline(deadlineAt, now)
+      recordObservedUrl(current)
+      options.onSourceUrl?.(current.href)
+      const robots = await fetchRobots(current, transport, deadlineAt, now)
+      assertDeadline(deadlineAt, now)
+      if (!isRobotsAllowed(robots, current)) {
+        options.onRobotsDenied?.(current.href)
+        throw new SafeFetchError('robots_denied', false, [...observedUrls], 'robots_denied', [...observedUrls])
+      }
+
+      response = await transport(current, deadlineAt)
       assertDeadline(deadlineAt, now)
       const status = response.statusCode ?? 0
       if (redirectStatus(status)) {
         if (hasNoArchiveHeader(response.headers)) {
           if (options.phaseGWithdrawalClassification) {
-            throw new SafeFetchError('rights_prohibited', false, [...observedUrls], 'rights_prohibited')
+            throw new SafeFetchError('rights_prohibited', false, [...observedUrls], 'rights_prohibited', [...observedUrls])
           }
-          redirectNoarchiveObservedUrls ??= [...observedUrls]
+          redirectNoarchiveObservedUrls = [...observedUrls]
         }
         const location = header(response.headers, 'location')
         if (!location) {
           throw new SafeFetchError(
             'redirect_missing_location',
             false,
-            redirectNoarchiveObservedUrls ? [...redirectNoarchiveObservedUrls] : undefined,
+            redirectNoarchiveObservedUrls ? [...observedUrls] : undefined,
             redirectNoarchiveObservedUrls ? 'rights_prohibited' : undefined,
+            redirectNoarchiveObservedUrls ? [...redirectNoarchiveObservedUrls] : undefined,
           )
         }
         if (redirects === MAX_REDIRECTS) {
           throw new SafeFetchError(
             'redirect_limit',
             false,
-            redirectNoarchiveObservedUrls ? [...redirectNoarchiveObservedUrls] : undefined,
+            redirectNoarchiveObservedUrls ? [...observedUrls] : undefined,
             redirectNoarchiveObservedUrls ? 'rights_prohibited' : undefined,
+            redirectNoarchiveObservedUrls ? [...redirectNoarchiveObservedUrls] : undefined,
           )
         }
         current = parseAndValidateSourceUrl(location, current)
@@ -924,7 +956,7 @@ export async function safeFetchSource(value: string, options: {
       // owns disposal for every status/MIME/size/decode exit.
       const result = await requestBody({
         url: current,
-        transport: async () => response,
+        transport: async () => response!,
         deadlineAt,
         now,
         maxWireBytes: options.maxWireBytes ?? MAX_WIRE_BYTES,
@@ -945,11 +977,11 @@ export async function safeFetchSource(value: string, options: {
         }
       }
       catch (parseError) {
-        if (parseError instanceof SafeFetchError && !parseError.retryable && !parseError.definitiveWithdrawalReason) {
+        if (parseError instanceof SafeFetchError && !parseError.definitiveWithdrawalReason) {
           const fallbackDefinitive = result.definitiveReason ?? (redirectNoarchiveObservedUrls ? 'rights_prohibited' : undefined)
           if (fallbackDefinitive) {
-            const fallbackObserved = result.definitiveReason ? [...observedUrls] : [...redirectNoarchiveObservedUrls!]
-            throw new SafeFetchError(parseError.code, false, fallbackObserved, fallbackDefinitive)
+            const fallbackWithdrawalUrls = result.definitiveReason ? [...observedUrls] : [...redirectNoarchiveObservedUrls!]
+            throw new SafeFetchError(parseError.code, parseError.retryable, [...observedUrls], fallbackDefinitive, fallbackWithdrawalUrls)
           }
         }
         throw parseError
@@ -1006,13 +1038,19 @@ export async function safeFetchSource(value: string, options: {
       }
     }
     catch (hopError) {
-      if (redirectNoarchiveObservedUrls && hopError instanceof SafeFetchError && !hopError.retryable && !hopError.definitiveWithdrawalReason) {
-        throw new SafeFetchError(hopError.code, false, [...redirectNoarchiveObservedUrls], 'rights_prohibited')
+      if (redirectNoarchiveObservedUrls && hopError instanceof SafeFetchError && !hopError.definitiveWithdrawalReason) {
+        throw new SafeFetchError(
+          hopError.code,
+          hopError.retryable,
+          [...observedUrls],
+          'rights_prohibited',
+          [...redirectNoarchiveObservedUrls],
+        )
       }
       throw hopError
     }
     finally {
-      dispose(response)
+      if (response) dispose(response)
     }
   }
   throw new SafeFetchError('redirect_limit')

@@ -30,6 +30,7 @@ import {
   invalidatePhaseESourceSnapshotBatch,
   isAnyPhaseECapabilityEnabled,
 } from './lib/learnPhaseERetention'
+import { deleteSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
 
 // This deliberately stays below the account-deletion batch. Folder deletion
 // only has live lifecycle producers today; later producers must add their
@@ -646,7 +647,7 @@ async function deleteVoidFoundation(
   const leaseNow = Date.now()
   const leases = await ctx.db.query('learnSourceFetchLeases')
     .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
-  const removableVoidLeases = leases.filter(lease => lease.observationVersion === undefined || lease.expiresAt <= leaseNow)
+  const removableVoidLeases = leases.filter(lease => lease.observationVersion === undefined || lease.observationVersion < 0 || lease.expiresAt <= leaseNow)
   if (await removeRows(ctx, removableVoidLeases)) return true
   // Rolling admission history is owner-scoped, not resource-owned. Preserve
   // unexpired events when a source, document, folder, or Void is deleted so
@@ -667,6 +668,9 @@ async function deleteVoidFoundation(
       if (await removeRows(ctx, supports)) return true
       await ctx.db.delete(excerpt._id)
       return true
+    }
+    if (snapshot.publicAccess !== undefined || snapshot.publicRightsKey !== undefined) {
+      await deleteSnapshotRightsKeys(ctx, snapshot._id)
     }
     await ctx.db.delete(snapshot._id)
     return true
@@ -1055,7 +1059,7 @@ export const purgeSourceEvidence = internalMutation({
       // Preserve unexpired Phase G observation leases until the in-flight fetch
       // settles or expires so mid-I/O rollback withdrawals and corrections keep
       // authenticated canonical authority even if candidate retention drains first.
-      const removableLeases = leases.filter(lease => lease.observationVersion === undefined || lease.expiresAt <= leaseNow)
+      const removableLeases = leases.filter(lease => lease.observationVersion === undefined || lease.observationVersion < 0 || lease.expiresAt <= leaseNow)
       if (await removeRows(ctx, removableLeases)) {
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
         return { pending: true }
@@ -1081,6 +1085,9 @@ export const purgeSourceEvidence = internalMutation({
       if (excerpts.length === BATCH_SIZE) {
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
         return { pending: true }
+      }
+      if (snapshot.publicAccess !== undefined || snapshot.publicRightsKey !== undefined) {
+        await deleteSnapshotRightsKeys(ctx, snapshot._id)
       }
       const alreadyAuthoritativelyUnavailable = snapshot.effectiveStatus === 'unavailable'
         && snapshot.unavailableReason !== undefined

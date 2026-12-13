@@ -1982,4 +1982,39 @@ describe('accountDeletion.drainPendingCleanup', () => {
     }))
     expect(remainingFolderless).toEqual({ voids: [], sources: [] })
   })
+
+  test('#866 account deletion purges phaseGSnapshotRightsKeys for Phase G-tracked snapshots even when Phase G is off', async () => {
+    const t = convexTest(schema, modules)
+    const userId = 'https://auth.example.com|rights-keys-del-owner'
+    const now = Date.now()
+    const rightsKeyId = await t.run(async (ctx) => {
+      await ctx.db.insert('users', { tokenIdentifier: userId, name: 'Rights Keys Owner' })
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Folder', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Void', status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+      const identityId = await ctx.db.insert('learnSourceIdentities', {
+        userId, learningVoidId, origin: 'user_url', externalKey: 'rights-key-ext',
+        canonicalUrl: 'https://example.org/tracked-doc',
+      })
+      const snapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId, learningVoidId, sourceIdentityId: identityId, revision: 1, recordRevision: 1,
+        status: 'fetched', effectiveStatus: 'fetched', rightsStatus: 'permitted',
+        publicRightsKey: 'repr:sha256:tracked-doc', publicRightsRevision: 0, createdAt: now,
+      })
+      const rkId = await ctx.db.insert('phaseGSnapshotRightsKeys', {
+        userId, sourceSnapshotId: snapshotId, rightsKey: 'repr:sha256:tracked-doc',
+        rightsStatus: 'permitted', createdAt: now,
+      })
+      await ctx.db.insert('accountDeletionJobs', {
+        userId, status: 'active', phase: 'learnV2', startedAt: now, updatedAt: now,
+      })
+      return rkId
+    })
+    for (let i = 0; i < 12; i++) {
+      const state = await t.query(internal.accountDeletion.getDeletionTombstone, { userId })
+      if (!state || state.phase === 'waitingExternal' || state.phase === 'complete') break
+      await t.mutation(internal.accountDeletion.runDeletionBatch, { userId })
+    }
+    expect(await t.run(ctx => ctx.db.get(rightsKeyId))).toBeNull()
+    expect(await t.run(ctx => ctx.db.query('phaseGSnapshotRightsKeys').withIndex('by_userId', q => q.eq('userId', userId)).collect())).toEqual([])
+  })
 })

@@ -25,6 +25,7 @@ import { HAS_PHASE_G_CAPABILITIES, isLearnPhaseGCollection } from '../shared/lea
 import { isLearnProgressionCollection } from '../shared/learn-v2-progression-storage-manifest'
 import { isLearnTeachingBriefCollection } from '../shared/learn-v2-teaching-storage-manifest'
 import { PHASE_G_DELETED_OWNER, preparePhaseGReservationForAccountDeletion } from './learnPhaseGSearch'
+import { deleteSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
 
 export { drainPilotInventoryWalk, startNextAccountPilotRetirement, startPilotRetirement }
 
@@ -592,7 +593,7 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
   const activeTableCount = HAS_PHASE_G_CAPABILITIES ? tables.length : baseTables.length
   for (let checked = 0; checked < 24 && table < activeTableCount; checked++) {
     const entry = tables[table]!
-    if (isLearnPhaseGCollection(entry.table)) {
+    if (entry.table === 'phaseGSearchReservations') {
       const owner = await ctx.db
         .query('users')
         .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', marker.userId))
@@ -734,6 +735,13 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
     case 'learnMeasurementReportFacts':
       await retireLearnReportFact(ctx, row as Doc<'learnMeasurementReportFacts'>)
       return 'removed'
+    case 'learnSourceSnapshots': {
+      const snapshot = row as Doc<'learnSourceSnapshots'>
+      if (snapshot.publicAccess !== undefined || snapshot.publicRightsKey !== undefined) {
+        await deleteSnapshotRightsKeys(ctx, snapshot._id)
+      }
+      break
+    }
     case 'pendingCleanup':
       await ctx.db.patch(row._id as Id<'pendingCleanup'>, { pilotRetirementId: marker._id })
       return 'removed'

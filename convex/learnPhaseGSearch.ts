@@ -21,7 +21,7 @@ import {
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import {
   cacheRevision, canDeliverSource, commitVerifiedPublicAccess, deriveOriginPrefixes, ensurePhaseGProvenanceBackfilled, hasPendingPhaseGProvenanceBackfillOverflow, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGMetaKey, isPhaseGSnapshotWithdrawn, latestObservation,
-  loadPendingRightsSweeps, originRangeFromPrefix, PHASE_G_BACKFILL_BATCH_SIZE, readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, type RightsSweep, runPhaseGProvenanceBackfillBatch, sourceRepresentationRightsKey, sourceRightsKey, type StoredRightsGrant, withdrawObservedPublicAccess,
+  loadPendingRightsSweeps, originRangeFromPrefix, PHASE_G_BACKFILL_BATCH_SIZE, PHASE_G_PERMIT_BRIDGE_KEY_HASH, PHASE_G_PERMIT_BRIDGE_USER_ID, readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, type RightsSweep, runPhaseGProvenanceBackfillBatch, sourceRepresentationRightsKey, sourceRightsKey, stampActivePreEnablementFetchLeases, type StoredRightsGrant, withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
 import { getLiveFolder } from './lib/folderAncestry'
@@ -88,6 +88,104 @@ export const PHASE_G_CROSSREF_MAX_RPS = 3
 const EXPIRY_CLEANUP_BATCH = 32
 const MAX_EXPIRY_CRON_CONTINUATION_DEPTH = 10
 const PHASE_G_MAX_PROVIDER_WINDOW_MONTHS = 13
+
+async function resolvePermitBridgeAnchors(
+  ctx: MutationCtx,
+  now: number,
+): Promise<{ learningVoidId: Id<'learningVoids'>, sourceSnapshotId: Id<'learnSourceSnapshots'> }> {
+  // Allocate genuine Convex table IDs and delete the temporary rows in the same
+  // atomic transaction so zero persistent rows remain in any ordinary table or
+  // phaseGSharedPublicSources while keeping learnSourceFetchLeases strictly additive.
+  const tempFolderId = await ctx.db.insert('folders', {
+    userId: PHASE_G_PERMIT_BRIDGE_USER_ID,
+    name: 'permit-bridge-anchor',
+    documentCount: 0,
+  })
+  const tempVoidId = await ctx.db.insert('learningVoids', {
+    userId: PHASE_G_PERMIT_BRIDGE_USER_ID,
+    folderId: tempFolderId,
+    title: 'permit-bridge-anchor',
+    status: 'archived',
+    revision: 1,
+    createdAt: now,
+    updatedAt: now,
+  })
+  const tempIdentityId = await ctx.db.insert('learnSourceIdentities', {
+    userId: PHASE_G_PERMIT_BRIDGE_USER_ID,
+    learningVoidId: tempVoidId,
+    origin: 'user_url',
+    externalKey: PHASE_G_PERMIT_BRIDGE_KEY_HASH,
+  })
+  const tempSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+    userId: PHASE_G_PERMIT_BRIDGE_USER_ID,
+    sourceIdentityId: tempIdentityId,
+    learningVoidId: tempVoidId,
+    revision: 1,
+    status: 'rejected',
+    createdAt: now,
+  })
+  await ctx.db.delete(tempSnapshotId)
+  await ctx.db.delete(tempIdentityId)
+  await ctx.db.delete(tempVoidId)
+  await ctx.db.delete(tempFolderId)
+  return { learningVoidId: tempVoidId, sourceSnapshotId: tempSnapshotId }
+}
+
+async function upsertPublisherPermitBridge(
+  ctx: MutationCtx,
+  args: { now: number },
+) {
+  const obs = await latestObservation(ctx)
+  const existing = await ctx.db
+    .query('learnSourceFetchLeases')
+    .withIndex('by_userId_and_idempotencyKeyHash', q =>
+      q.eq('userId', PHASE_G_PERMIT_BRIDGE_USER_ID).eq('idempotencyKeyHash', PHASE_G_PERMIT_BRIDGE_KEY_HASH))
+    .unique()
+  if (existing) {
+    await ctx.db.patch(existing._id, {
+      permitBridge: true as const,
+      observationVersion: Math.max(existing.observationVersion ?? obs, obs),
+      expiresAt: Number.MAX_SAFE_INTEGER,
+    })
+    return
+  }
+  const anchors = await resolvePermitBridgeAnchors(ctx, args.now)
+  await ctx.db.insert('learnSourceFetchLeases', {
+    permitBridge: true as const,
+    observationVersion: obs,
+    userId: PHASE_G_PERMIT_BRIDGE_USER_ID,
+    learningVoidId: anchors.learningVoidId,
+    sourceSnapshotId: anchors.sourceSnapshotId,
+    idempotencyKeyHash: PHASE_G_PERMIT_BRIDGE_KEY_HASH,
+    requestFingerprint: PHASE_G_PERMIT_BRIDGE_KEY_HASH,
+    leaseToken: PHASE_G_PERMIT_BRIDGE_KEY_HASH,
+    expiresAt: Number.MAX_SAFE_INTEGER,
+    createdAt: args.now,
+  })
+}
+
+async function refreshPublisherPermitBridge(
+  ctx: MutationCtx,
+  excludeReservationId?: Id<'phaseGSearchReservations'>,
+) {
+  const bridge = await ctx.db
+    .query('learnSourceFetchLeases')
+    .withIndex('by_userId_and_idempotencyKeyHash', q =>
+      q.eq('userId', PHASE_G_PERMIT_BRIDGE_USER_ID).eq('idempotencyKeyHash', PHASE_G_PERMIT_BRIDGE_KEY_HASH))
+    .unique()
+  if (!bridge) return
+  const dispatched = await ctx.db
+    .query('phaseGSearchReservations')
+    .withIndex('by_status_and_dispatchState_and_expiresAt', q =>
+      q.eq('status', 'dispatched').eq('dispatchState', 'dispatched'))
+    .take(64)
+  const hasOtherPublisherDispatch = dispatched.some(
+    row => row._id !== excludeReservationId && row.provider === 'publisher_safe_fetch',
+  )
+  if (!hasOtherPublisherDispatch && dispatched.length < 64) {
+    await ctx.db.delete(bridge._id)
+  }
+}
 const MAX_CARRYOVER_SCAN = 256
 const FAIR_USE_SCAN_CAP = 32
 const EXISTING_ACCEPTED_SCAN_LIMIT = 12
@@ -2064,6 +2162,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       const fetchLease = args.fetchLeaseId ? await ctx.db.get(args.fetchLeaseId) : null
       const validFetchLease = Boolean(
         fetchLease
+        && !fetchLease.permitBridge
         && args.tokenIdentifier
         && args.fetchLeaseToken
         && fetchLease.userId === args.tokenIdentifier
@@ -2208,6 +2307,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     const doc = {
       storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
       canonicalUrl,
+      normalizedPathKey: committed.targetPathEntry.key,
       publicLocator,
       title,
       ...(args.publisher?.trim() ? { publisher: args.publisher.trim().slice(0, 160) } : {}),
@@ -2272,10 +2372,12 @@ export const invalidateSharedPublicSourceRights = internalMutation({
         v.literal('shared_hops_v2'),
         v.literal('shared_redirect_hops'),
         v.literal('folderless_hops'),
+        v.literal('snapshot_rights_keys'),
         v.literal('snapshot_hops'),
       ),
       cursor: v.union(v.string(), v.null()),
       originIndex: v.optional(v.number()),
+      keyIndex: v.optional(v.number()),
       snapshotMinRevision: v.optional(v.number()),
       snapshotMinCreationTime: v.optional(v.number()),
       snapshotIdentityDigest: v.optional(v.string()),
@@ -2302,6 +2404,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     const fetchLease = args.fetchLeaseId ? await ctx.db.get(args.fetchLeaseId) : null
     const validFetchLease = Boolean(
       fetchLease
+      && !fetchLease.permitBridge
       && args.tokenIdentifier
       && args.fetchLeaseToken
       && fetchLease.userId === args.tokenIdentifier
@@ -2326,6 +2429,9 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       || Boolean(validFetchLease && fetchLease?.observationVersion !== undefined && fetchLease.observationVersion >= 0)
     if (!canWithdrawUrls && !args.sweeps?.length) {
       return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
+    }
+    if (HAS_PHASE_G_CAPABILITIES) {
+      await stampActivePreEnablementFetchLeases(ctx, now)
     }
     const pending = await loadPendingRightsSweeps(ctx, args.sweeps)
     const reason = args.reason === 'robots_denied' ? 'robots_denied'
@@ -4542,6 +4648,10 @@ export const markPermitDispatched = pilotInternalMutation({
       revision: reservation.revision + 1,
     })
 
+    if (reservation.provider === 'publisher_safe_fetch') {
+      await upsertPublisherPermitBridge(ctx, { now })
+    }
+
     return {
       kind: 'dispatched' as const,
       ...(reservation.provider === 'publisher_safe_fetch' && args.publisherUrl
@@ -4792,6 +4902,9 @@ export const settleReservation = pilotInternalMutation({
           revision: reservation.revision + 1,
         })
         await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, { errorCount: 1 }, now)
+        if (isV2Reservation && reservation.provider === 'publisher_safe_fetch') {
+          await refreshPublisherPermitBridge(ctx, reservation._id)
+        }
         return {
           kind: 'settled' as const,
           ...t2FallbackEnvelope(code),
@@ -4859,6 +4972,10 @@ export const settleReservation = pilotInternalMutation({
         revision: reservation.revision + 1,
       })
 
+      if (isV2Reservation && reservation.provider === 'publisher_safe_fetch') {
+        await refreshPublisherPermitBridge(ctx, reservation._id)
+      }
+
       return {
         kind: 'held_for_reconciliation' as const,
         ...t2FallbackEnvelope(code),
@@ -4909,6 +5026,9 @@ export const settleReservation = pilotInternalMutation({
         revision: reservation.revision + 1,
       })
       await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, { errorCount: 1 }, now)
+      if (isV2Reservation && reservation.provider === 'publisher_safe_fetch') {
+        await refreshPublisherPermitBridge(ctx, reservation._id)
+      }
       return {
         kind: 'settled' as const,
         reservationId: reservation._id,
@@ -5002,6 +5122,10 @@ export const settleReservation = pilotInternalMutation({
       zeroResultCount: results === 0 ? 1 : 0,
       totalChargedMicroUsd: debitedCharge,
     }, now)
+
+    if (isV2Reservation && reservation.provider === 'publisher_safe_fetch') {
+      await refreshPublisherPermitBridge(ctx, reservation._id)
+    }
 
     return {
       kind: 'settled' as const,
@@ -5494,6 +5618,10 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
       }, now)
     }
 
+    if (wasDispatched && reservation.provider === 'publisher_safe_fetch') {
+      await refreshPublisherPermitBridge(ctx, reservation._id)
+    }
+
     return {
       kind: 'reconciled' as const,
       reservationId: reservation._id,
@@ -5696,8 +5824,9 @@ async function runExpireUndispatchedReservations(
     if (source.rightsRevision && !(await readAuthority(ctx, source.canonicalUrl))?.root) {
       // Expire the cached material, retaining only the withdrawal barrier.
       const hostname = new URL(source.canonicalUrl).hostname
+      const normalizedPathKey = source.normalizedPathKey ?? (await sourceRightsKey(source.canonicalUrl) ?? 'invalid')
       await ctx.db.replace(source._id, {
-        storageVersion: source.storageVersion, canonicalUrl: source.canonicalUrl,
+        storageVersion: source.storageVersion, canonicalUrl: source.canonicalUrl, normalizedPathKey,
         publicLocator: new URL(source.canonicalUrl).origin + '/', title: hostname, attribution: hostname,
         rightsStatus: source.rightsStatus, rightsProvenance: source.rightsProvenance,
         rightsRevision: source.rightsRevision, rightsWithdrawnAt: source.rightsWithdrawnAt,
