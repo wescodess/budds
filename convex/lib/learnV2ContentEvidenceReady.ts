@@ -11,6 +11,7 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { readLearnAuthorityRows, requireLearnAuthorityReadRoom } from './learnV2AuthorityReads'
+import { areContentManifestPublicSourcesLive, isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 
 const CARRY_EVIDENCE_BYTES = 512 * 1024
 const OBSOLETE_V2_BLOCK_KINDS = new Set<string>(LEARN_V2_OBSOLETE_GENERATED_KINDS)
@@ -28,6 +29,12 @@ export async function readLearnV2ContentEvidenceSources(
 ): Promise<Set<Id<'learnSourceSnapshots'>> | null> {
   if (content.userId !== userId || content.status !== 'published'
     || hasStoredPilotScope(content) && await isRetiringPilot(ctx, { learningVoidId }, userId)) return null
+  if (
+    content.publicSourceSnapshotIds !== undefined
+    && !await areContentManifestPublicSourcesLive(ctx, userId, content, learningVoidId)
+  ) {
+    return null
+  }
   const isV2 = content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
   let expectedEntailmentPairCount: number | null = null
   if (isV2) {
@@ -153,6 +160,7 @@ export async function readLearnV2ContentEvidenceSources(
         && typeof source.contentHash === 'string' && !!source.contentHash.trim()
         && typeof source.sourceRevision === 'string' && !!source.sourceRevision.trim()
       if (!storedEvidence && !folderLocator) return null
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) return null
       if ((bound || isV2) && !sourceIds.has(source._id) && !await sourceBodyAvailable(ctx, userId, source._id)) return null
       sourceIds.add(source._id)
       if (sourceIds.size > 64) return null

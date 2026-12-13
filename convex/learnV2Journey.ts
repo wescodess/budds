@@ -17,6 +17,7 @@ import { hasObservedPilotAuthority, hasStoredPilotScope } from './lib/learnV2Pil
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
+import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import {
   attemptSummary, blueprintSummary, canReadAssessmentTeaching, disclosureLiterals, mapSummary, masterySummary,
@@ -126,8 +127,14 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
     .take(MAX_SOURCES + 1)
   if (rows.length > MAX_SOURCES) throw new Error('Learn V2 source set exceeds its bounded contract')
   const counts = { total: rows.length, accepted: 0, evaluated: 0, rejected: 0, unavailable: 0, pending: 0 }
+  const withdrawnIds = new Set<string>()
   for (const source of rows) {
-    const status = source.effectiveStatus ?? source.status
+    const rawStatus = source.effectiveStatus ?? source.status
+    const withdrawn = rawStatus === 'user_accepted'
+      && source.rightsStatus === 'permitted'
+      && await isDownstreamPublicSourceWithdrawn(ctx, source)
+    if (withdrawn) withdrawnIds.add(String(source._id))
+    const status = withdrawn ? 'unavailable' : rawStatus
     if (status === 'user_accepted') counts.accepted += 1
     else if (status === 'evaluated') counts.evaluated += 1
     else if (status === 'rejected') counts.rejected += 1
@@ -149,10 +156,11 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
   }
   const items = []
   for (const source of rows) {
-    const status = source.effectiveStatus ?? source.status
+    const withdrawn = withdrawnIds.has(String(source._id))
+    const status = withdrawn ? 'unavailable' : (source.effectiveStatus ?? source.status)
     const identity = await ctx.db.get(source.sourceIdentityId)
     const title = await readSourceReviewTitle(ctx, userId, source, identity, teachingAllowed)
-    const available = !LEARN_MEASUREMENT_CAPABILITIES.responses || teachingAllowed && await sourceBodyAvailable(ctx, userId, source._id)
+    const available = !withdrawn && (!LEARN_MEASUREMENT_CAPABILITIES.responses || teachingAllowed && await sourceBodyAvailable(ctx, userId, source._id))
     const excerpt = available ? await retainedSourceExcerpt(ctx, userId, source._id) : null
     items.push({
       _id: source._id,
@@ -160,13 +168,13 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
       status: source.status,
       effectiveStatus: status,
       recordRevision: source.recordRevision ?? 1,
-      publicLocator: !LEARN_MEASUREMENT_CAPABILITIES.responses ? source.publicLocator ?? null : available ? sanitizePublicSourceLocator(source.publicLocator) ?? null : null,
+      publicLocator: withdrawn ? null : !LEARN_MEASUREMENT_CAPABILITIES.responses ? source.publicLocator ?? null : available ? sanitizePublicSourceLocator(source.publicLocator) ?? null : null,
       origin: identity?.origin ?? null,
       title,
       retrievedAt: source.fetchedAt ?? null,
-      excerpt: excerpt?.rightsStatus === 'permitted' && excerpt.evidencePurgedAt === undefined && excerpt.excerpt?.trim() ? { locator: LEARN_MEASUREMENT_CAPABILITIES.responses ? sanitizePublicSourceLocator(excerpt.locator) ?? null : excerpt.locator, text: excerpt.excerpt } : null,
+      excerpt: !withdrawn && excerpt?.rightsStatus === 'permitted' && excerpt.evidencePurgedAt === undefined && excerpt.excerpt?.trim() ? { locator: LEARN_MEASUREMENT_CAPABILITIES.responses ? sanitizePublicSourceLocator(excerpt.locator) ?? null : excerpt.locator, text: excerpt.excerpt } : null,
       mappedObjectives: mappedBySource.get(String(source._id)) ?? [],
-      rightsStatus: source.rightsStatus ?? null,
+      rightsStatus: withdrawn ? 'prohibited' : (source.rightsStatus ?? null),
       conflictStatus: source.conflictStatus ?? null,
     })
   }

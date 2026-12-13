@@ -17,6 +17,8 @@ import { pilotCheckSeparationStatus } from './learnV2ArtifactLineage'
 import { SEPARATION_VERIFICATION_INCOMPLETE } from './learnV2SeparationPolicy'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
+import { areContentManifestPublicSourcesLive, isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 
 export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCtx, userId: string,
   opportunity: Doc<'learnAssessmentOpportunities'>, mode: 'publication' | 'acceptance' | 'recovery', learnerResponse: string,
@@ -66,6 +68,12 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       const session = await getLearnSession(ctx, pins.studySessionId)
       if (!content || content.userId !== userId || content.revision !== pins.contentRevision || content.status !== 'published'
         || session?.userId !== userId || mode !== 'publication' && session.startedSessionContentId !== content._id) throw new LearnScoringInputError('Learn scoring pins mismatch')
+      if (
+        content.publicSourceSnapshotIds !== undefined
+        && !await areContentManifestPublicSourcesLive(ctx, userId, content, opportunity.learningVoidId)
+      ) {
+        throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      }
       rubricSnapshot = content.assessmentRubricSnapshot ?? null
       rubric = JSON.parse(rubricSnapshot ?? 'null')
       if (!rubric || opportunity.assessmentPins.kind !== 'session_application' || await privacyDigest(rubric) !== opportunity.assessmentPins.rubricDigest) throw new LearnScoringInputError('Learn scoring rubric unavailable')
@@ -82,6 +90,17 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
           const excerpt = await ctx.db.get(support.sourceExcerptId)
           if (support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available'
             || !excerpt?.excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+          if (
+            HAS_PHASE_G_CAPABILITIES
+            || content.publicSourceSnapshotIds !== undefined
+            || excerpt.trustClassification === 'untrusted_source_data'
+            || excerpt.privateLocator?.startsWith('https:')
+          ) {
+            const source = await ctx.db.get(support.sourceSnapshotId ?? excerpt.sourceSnapshotId)
+            if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source)) {
+              throw new LearnScoringInputError('Learn scoring evidence unavailable')
+            }
+          }
           evidence.push({ alias: `S${evidence.length + 1}`, claim: claim.claim, excerpt: excerpt.excerpt })
         }
       }
@@ -91,6 +110,16 @@ export async function readLearnAssessmentScoringInput(ctx: QueryCtx | MutationCt
       for (const link of links) {
         const excerpts = await ctx.db.query('learnSourceExcerpts').withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('sourceSnapshotId', link.sourceSnapshotId)).take(1)
         if (!excerpts[0]?.excerpt) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+        if (
+          HAS_PHASE_G_CAPABILITIES
+          || excerpts[0].trustClassification === 'untrusted_source_data'
+          || excerpts[0].privateLocator?.startsWith('https:')
+        ) {
+          const source = await ctx.db.get(link.sourceSnapshotId)
+          if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source)) {
+            throw new LearnScoringInputError('Learn scoring evidence unavailable')
+          }
+        }
         evidence.push({ alias: `S${evidence.length + 1}`, claim: objective.title, excerpt: excerpts[0].excerpt })
       }
     }

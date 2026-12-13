@@ -1,5 +1,6 @@
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
+import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 
 type BackingDocument = Pick<Doc<'documents'>, 'sourceRevision' | 'contentHash' | 'r2Key'>
 type SnapshotPins = Pick<Doc<'learnSourceSnapshots'>, 'sourceRevision' | 'contentHash' | 'objectKey'>
@@ -23,7 +24,7 @@ export async function sourceSupportsGeneration(ctx: QueryCtx | MutationCtx, user
   const source = await ctx.db.get(id)
   if (!source || source.userId !== userId || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted'
     || source.conflictStatus !== 'clear' || source.evidencePurgedAt !== undefined) return false
-  if (source.rightsStatus === 'permitted') return true
+  if (source.rightsStatus === 'permitted') return !(await isDownstreamPublicSourceWithdrawn(ctx, source))
   const identity = await ctx.db.get(source.sourceIdentityId)
   return identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId
     && typeof source.contentHash === 'string' && typeof source.sourceRevision === 'string'

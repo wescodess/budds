@@ -59,6 +59,12 @@ import {
 } from '../../shared/learn-v2-responses'
 import { z } from 'zod'
 import {
+  areContentManifestPublicSourcesLive,
+  isContentPublicSourceAuthorityRequired,
+  isDownstreamPublicSourceWithdrawn,
+  verifySessionContentPublicSourcesLive,
+} from './learnPhaseGDownstreamAuthority'
+import {
   deriveCalibrationRestorationMinutes,
   deriveDelayedCheckBudgetMinutes,
   studyPlanSchedulingInputV2Schema,
@@ -1557,6 +1563,12 @@ export async function openIndependentApplicationForOwner(
   }
 
   // Single-pass verified T0 evidence & support manifest matching readLearnV2ContentEvidenceSources / bindSessionApplication.
+  if (
+    content.publicSourceSnapshotIds !== undefined
+    && !await areContentManifestPublicSourcesLive(ctx, userId, content, voidRow._id)
+  ) {
+    return blocked('evidence_unavailable', ['t0_source_snapshot_unavailable'], false)
+  }
   const claims = await ctx.db.query('sessionContentClaims')
     .withIndex('by_userId_and_sessionContentId_and_order', q =>
       q.eq('userId', userId).eq('sessionContentId', content._id))
@@ -1608,6 +1620,9 @@ export async function openIndependentApplicationForOwner(
       const identity = await ctx.db.get(source.sourceIdentityId)
       if (!identity || identity.userId !== userId || identity.learningVoidId !== voidRow._id || identity.tombstonedAt !== undefined) {
         return blocked('evidence_unavailable', ['t0_source_identity_unavailable'], false)
+      }
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
+        return blocked('evidence_unavailable', ['t0_source_snapshot_unavailable'], false)
       }
       const storedEvidence = source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && Boolean(excerpt.excerpt?.trim())
       const folderLocator = identity.origin === 'folder_document' && Boolean(identity.folderDocumentId)
@@ -2231,6 +2246,26 @@ export async function deliverOpportunityAssistanceWithMeta(
   ctx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
 
   const now = Date.now()
+  if (
+    isContentPublicSourceAuthorityRequired(content)
+    && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id)).ok
+  ) {
+    if (targetOpportunity) {
+      return {
+        result: await recordOpportunityAssistanceDenial(ctx, userId, {
+          opportunity: targetOpportunity,
+          studySessionId: session._id,
+          supportKind: args.supportKind,
+          idempotencyKey: args.idempotencyKey,
+          reasonCode: 'evidence_unavailable',
+          teachingRef,
+          now,
+        }),
+        teachingExposureReplayed: false,
+      }
+    }
+    throw new Error('Assessment assistance is unavailable')
+  }
   const activeTestOnly = await hasOpenTestOnlyCheck(ctx, userId, voidRow._id, session._id)
   if (activeTestOnly.blocked && !activeTestOnly.opportunity) {
     throw new Error('Assessment assistance is unavailable')

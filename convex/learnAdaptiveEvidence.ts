@@ -36,6 +36,10 @@ import {
   loadPhaseDCanvasProjectionForOwner,
   shouldFailClosedOnPhaseDRecord,
 } from './lib/learnV2PhaseDCanvasProjection'
+import {
+  isContentPublicSourceAuthorityRequired,
+  verifySessionContentPublicSourcesLive,
+} from './lib/learnPhaseGDownstreamAuthority'
 
 const integrity = disclosureLiterals(['accepted', 'insufficient', 'conflicting', 'stale', 'deleted', 'unavailable'])
 const evidenceFields = {
@@ -281,6 +285,12 @@ async function readActivityEvidence(
       if (releasedClaimOrders.length === 0) {
         return blockedResult('unavailable')
       }
+      if (
+        isContentPublicSourceAuthorityRequired(content)
+        && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id)).ok
+      ) {
+        return blockedResult('unavailable')
+      }
       const phaseDClaims = await loadPhaseDAdaptiveClaimProjection(ctx, {
         userId,
         historical,
@@ -339,6 +349,15 @@ async function readActivityEvidence(
     }
   }
 
+  const evidenceVoidId = activity.learningVoidId ?? thread.learningVoidId
+  if (
+    preloadedContent
+    && evidenceVoidId
+    && isContentPublicSourceAuthorityRequired(preloadedContent)
+    && !(await verifySessionContentPublicSourcesLive(ctx, userId, preloadedContent, evidenceVoidId)).ok
+  ) {
+    return blockedResult('unavailable')
+  }
   const { claims, integrityState } = await loadAdaptiveClaimProjection(ctx, {
     userId,
     historical,

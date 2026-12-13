@@ -38,6 +38,7 @@ import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
 import { remainingPrivacyReadBudget } from './lib/learnV2PrivacyReadContext'
 import { todayCheckPointersValidator } from './lib/learnV2PublicContract'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION } from '../shared/learn-adaptive-activity-plan'
+import { areContentManifestPublicSourcesLive, isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
 import { evaluateLearnMeasurementAdmission, LEARN_CHECK_SURFACE_VERSION, learnMeasurementItemPinsSchema } from '../shared/learn-v2-measurement'
 import { learnTimezoneSchema } from '../shared/learn-v2-responses'
 import { isEqualGroupsRenderer } from './lib/learnV2EqualGroupsPack'
@@ -1476,6 +1477,12 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
         assessment: todayAssessmentSummary(assessment), nextScheduledAt }
     }
     if (!candidate.pilot) {
+      if (
+        content.publicSourceSnapshotIds !== undefined
+        && !await areContentManifestPublicSourcesLive(ctx, userId, content, candidate.voidRow._id)
+      ) {
+        return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
+      }
       const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(MAX_CLAIMS + 1)
       if (!claims.length || claims.length > MAX_CLAIMS) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
       for (const claim of claims) {
@@ -1493,6 +1500,9 @@ async function projectToday(ctx: QueryCtx, userId: string, admissions: LiveToday
           const folderLocator = identity?.userId === userId && identity.origin === 'folder_document' && !!identity.folderDocumentId
             && typeof source.contentHash === 'string' && typeof source.sourceRevision === 'string'
           if (!storedEvidence && !folderLocator) return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
+          if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity ?? undefined)) {
+            return { status: 'blocked' as const, reason: 'content_evidence_unavailable', nextScheduledAt }
+          }
         }
       }
     }

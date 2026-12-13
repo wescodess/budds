@@ -32,6 +32,7 @@ import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { findCurrentAdaptiveActivityForSessionContent, hasLearnActivityEvent, writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
 import { loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
 import { isLearnV2ContentEvidenceReady, readLearnV2ContentEvidenceSources } from './lib/learnV2ContentEvidenceReady'
+import { isContentPublicSourceAuthorityRequired, verifySessionContentPublicSourcesLive } from './lib/learnPhaseGDownstreamAuthority'
 import { validateLearnRichContent } from '../shared/learn-rich-content'
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
 import { ADAPTIVE_ACTIVITY_PLAN_VERSION, ADAPTIVE_ACTIVITY_REPLAY_VERSION, ADAPTIVE_ASSESSMENT_PLAN_VERSION, canonicalAdaptiveActivityJson, composeAdaptiveActivityPlan, readAdaptiveAssessmentReference, replayAdaptiveActivityPlan, type AdaptiveEvidenceState, type ComposedAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
@@ -1717,6 +1718,13 @@ async function attachReadySessionLegacyCore(
     && phaseDCanvasEnabled
     && content.teachingAvailability === 'teaching_only_t1_t2'
   if (!isTeachingOnlyPhaseDV2 && !(await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id))) throw new Error('Ready Canvas evidence is unavailable')
+  if (
+    isTeachingOnlyPhaseDV2
+    && isContentPublicSourceAuthorityRequired(content)
+    && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id)).ok
+  ) {
+    return registration.kind === 'versioned' ? null : canvasUnavailable('evidence_unavailable')
+  }
   if (phaseDCanvasEnabled) {
     if (isTeachingOnlyPhaseDV2) {
       const planAuthority = await readLearnSessionPlanAuthority(ctx, userId, session, plan, stablePlan)

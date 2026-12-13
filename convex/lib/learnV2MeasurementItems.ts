@@ -30,6 +30,7 @@ import { compareLearnSeparation, isPackTeaching, SEPARATION_VERIFICATION_INCOMPL
 import { hasRevokedPilotEvidence, readSeparationChecks, readSeparationSource, readStagedSeparationChecks, writeSeparationProofs } from './learnV2SeparationEvidence'
 import { hasStoredPilotScope, pilotSessionSpace, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
+import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 
 export const MEASUREMENT_PUBLICATION_VERSION = 'learn-v2.measurement-publication.v1'
 export const MEASUREMENT_NOVELTY_VERSION = 'learn-v2.measurement-novelty.v1'
@@ -158,6 +159,7 @@ async function liveSupport(ctx: ReadCtx, userId: string, scope: Capability, pin:
     if (!document || document.userId !== userId || document.status !== 'success' || document.contentHash !== source.contentHash
       || document.sourceRevision !== source.sourceRevision) fail('evidence_unavailable')
   }
+  if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) fail('evidence_unavailable')
   const { supportDigest: _digest, ...fields } = pin
   if (await measurementDigest(fields) !== pin.supportDigest) fail('support_pins_mismatch')
   return excerpt

@@ -8,6 +8,8 @@ import { learnPrivateScoringPayloadSchema } from '../../shared/learn-v2-measurem
 import type { LearnResponsePayload } from '../../shared/learn-v2-responses'
 import { assertMeasurementScoringContract, assertMeasurementScoringTransportContract } from '../../server/utils/learn-v2-measurement-item-contract'
 import { scorerCanonicalJson, type BaselineMasteryScoringInput } from '../../server/utils/learn-v2-mastery-scorer'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
+import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 
 export function measurementLearnerResponse(payload: LearnResponsePayload) {
   return payload.kind === 'text' ? payload.text : payload.kind === 'source_comparison' ? payload.comparison : scorerCanonicalJson(payload)
@@ -30,6 +32,16 @@ export async function readMeasurementScoringInput(ctx: Pick<QueryCtx, 'db'>, use
     for (const support of supports) {
       const excerpt = await ctx.db.get(support.sourceExcerptId)
       if (!excerpt?.excerpt || excerpt.userId !== userId) throw new LearnScoringInputError('Learn scoring evidence unavailable')
+      if (
+        HAS_PHASE_G_CAPABILITIES
+        || excerpt.trustClassification === 'untrusted_source_data'
+        || excerpt.privateLocator?.startsWith('https:')
+      ) {
+        const source = await ctx.db.get(support.sourceSnapshotId)
+        if (!source || await isDownstreamPublicSourceWithdrawn(ctx, source)) {
+          throw new LearnScoringInputError('Learn scoring evidence unavailable')
+        }
+      }
       evidence.push({ alias: `S${evidence.length + 1}`, claim: claim.claim ?? '', excerpt: excerpt.excerpt })
     }
   }

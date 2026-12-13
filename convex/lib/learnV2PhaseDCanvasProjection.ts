@@ -48,6 +48,7 @@ import {
 import { getLiveFolder } from './folderAncestry'
 import { isProspectivePhaseDSession } from './learnV2ApplicationAuthority'
 import { isLearnV2ContentEvidenceReady } from './learnV2ContentEvidenceReady'
+import { isContentPublicSourceAuthorityRequired, verifySessionContentPublicSourcesLive } from './learnPhaseGDownstreamAuthority'
 import { readFormativeStageStateForOwner } from './learnV2FormativeFeedback'
 import { hasStoredPilotScope } from './learnV2PilotBoundary'
 import { retainedResponsePayload } from './learnV2ResponsePrivacy'
@@ -1257,6 +1258,12 @@ export async function loadPhaseDSessionProjectionForOwner(
     if (content.teachingAvailability !== 'teaching_only_t1_t2') {
       const evidenceReady = await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true)
       if (!evidenceReady) return null
+    }
+    else if (
+      isContentPublicSourceAuthorityRequired(content)
+      && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id)).ok
+    ) {
+      return null
     }
 
     const loadedStageState = await readFormativeStageStateForOwner(

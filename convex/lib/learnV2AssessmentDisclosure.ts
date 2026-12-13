@@ -33,6 +33,11 @@ import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import { requireTreatmentTeachingRef, sameStoredTeachingRef } from './learnV2TeachingErrors'
 import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
+import {
+  isContentPublicSourceAuthorityRequired,
+  isDownstreamPublicSourceWithdrawn,
+  verifySessionContentPublicSourcesLive,
+} from './learnPhaseGDownstreamAuthority'
 
 type ReadCtx = QueryCtx | MutationCtx
 export const disclosureLiterals = <const T extends string>(values: readonly T[]) => v.union(...values.map(value => v.literal(value)))
@@ -148,7 +153,9 @@ export async function canReadSourceEvidence(ctx: ReadCtx, source: Doc<'learnSour
 }
 
 export async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: string, source: Doc<'learnSourceSnapshots'>) {
-  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return source.userId === userId
+  if (!LEARN_MEASUREMENT_CAPABILITIES.responses) {
+    return source.userId === userId && !(await isDownstreamPublicSourceWithdrawn(ctx, source))
+  }
   if (source.userId !== userId || source.evidencePurgedAt !== undefined || (source.effectiveStatus ?? source.status) === 'unavailable') return false
   const voidRow = await ctx.db.get(source.learningVoidId)
   if (!voidRow || voidRow.userId !== userId || !(await getLiveFolder(ctx, userId, voidRow.folderId))) return false
@@ -159,6 +166,7 @@ export async function sourceEvidenceAvailableToOwner(ctx: ReadCtx, userId: strin
     if (!document || document.userId !== userId || !(await getLiveFolder(ctx, userId, document.folderId))
       || source.contentHash !== document.contentHash || source.sourceRevision !== document.sourceRevision) return false
   }
+  if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) return false
   return true
 }
 
@@ -321,6 +329,9 @@ export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, u
         && content.revision === contextPins.contentRevision && content.inputDigest === contextPins.contentInputDigest
         && content.generatorVersion === contextPins.generatorVersion
         && (postSeal ? await postSealSessionRevisionMatches(ctx, row, session, submission, teachingGuard) : session.revision === contextPins.sessionRevision))
+      if (content && isContentPublicSourceAuthorityRequired(content)) {
+        evidenceAvailable &&= (await verifySessionContentPublicSourcesLive(ctx, userId, content, row.learningVoidId)).ok
+      }
       if (contextPins.canvas) {
         const canvas = contextPins.canvas
         const [thread, activity] = await Promise.all([ctx.db.get(canvas.threadId), ctx.db.get(canvas.activityId)])

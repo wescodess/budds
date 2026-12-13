@@ -13,6 +13,7 @@ import { deriveMastery } from '../shared/learn-v2-mastery'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord, transitionScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { digestLegacyFingerprint, matchesLegacyFingerprint, sourceBodyAvailable, privacyDigest } from './lib/learnV2ResponsePrivacy'
+import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
 
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
@@ -199,6 +200,7 @@ async function scopedSources(ctx: MutationCtx, userId: string, blueprintRevision
 async function sourceCanSupport(ctx: MutationCtx, userId: string, blueprint: Doc<'learnBlueprintRevisions'>, source: Doc<'learnSourceSnapshots'>) {
   if ((source.effectiveStatus ?? source.status) !== 'user_accepted' || source.evidencePurgedAt !== undefined
     || source.rightsStatus === 'prohibited' || source.conflictStatus !== 'clear') return false
+  if (source.rightsStatus === 'permitted' && await isDownstreamPublicSourceWithdrawn(ctx, source)) return false
   if ((blueprint.generationSupportingSourceSnapshotIds ?? []).some(id => id === source._id)) return true
   if (source.objectKey && source.contentHash && source.sourceRevision) return true
   const excerpt = await ctx.db.query('learnSourceExcerpts')

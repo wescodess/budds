@@ -185,6 +185,13 @@ import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentForOwner } fro
 import { recordLearnMeasurementInstructionForOwner } from './lib/learnV2Measurement';
 import { getLearnResponseStateForOwner } from './lib/learnV2Responses';
 import { isLearnV2ContentEvidenceReady } from './lib/learnV2ContentEvidenceReady';
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities';
+import {
+  buildPublicSourceManifestIds,
+  isContentPublicSourceAuthorityRequired,
+  isDownstreamPublicSourceWithdrawn,
+  verifySessionContentPublicSourcesLive,
+} from './lib/learnPhaseGDownstreamAuthority';
 import {
   evaluateSessionAdmissionForOwner,
   isAdmittedSessionContinuationValid,
@@ -1228,6 +1235,9 @@ async function loadPhaseDGenerationContextForOwner(
   ) => {
     const out: PhaseDSerializedGenerationInput["primarySources"] = [];
     for (const src of list) {
+      if (await isDownstreamPublicSourceWithdrawn(ctx, src.snapshot)) {
+        return { ok: false as const, reason: group === "retrieval" ? "retrieval_evidence_unavailable" as const : "source_unavailable" as const };
+      }
       const alias = assembled.built.sourceAliases[String(src.snapshot._id)];
       if (!alias) {
         return { ok: false as const, reason: group === "retrieval" ? "retrieval_evidence_unavailable" as const : "source_unavailable" as const };
@@ -1933,6 +1943,9 @@ export async function projectPhaseDV2SessionContentForOwner(
   if (content.teachingAvailability !== "teaching_only_t1_t2") {
     const evidenceReady = await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true);
     if (!evidenceReady) return null;
+  } else if (isContentPublicSourceAuthorityRequired(content)) {
+    const livePublic = await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id);
+    if (!livePublic.ok) return null;
   }
 
   const [objective, briefSnapshot, rawBlocks, rawClaims] = await Promise.all([
@@ -3619,6 +3632,9 @@ export async function getSessionContentGenerationInputInTx(
         sourceExcerptId: excerpt._id,
       };
       if (source.rightsStatus === "permitted" && excerpt.rightsStatus === "permitted" && excerpt.excerpt?.trim()) {
+        if (await isDownstreamPublicSourceWithdrawn(ctx, source)) {
+          throw new LearnSessionContentInputError("evidence_unavailable");
+        }
         sources.push({ ...base, excerpt: excerpt.excerpt });
         continue;
       }
@@ -3761,6 +3777,9 @@ export const getSessionContentGenerationInput = internalQuery({
         sourceExcerptId: excerpt._id,
       };
       if (source.rightsStatus === "permitted" && excerpt.rightsStatus === "permitted" && excerpt.excerpt?.trim()) {
+        if (await isDownstreamPublicSourceWithdrawn(ctx, source)) {
+          throw new LearnSessionContentInputError("evidence_unavailable");
+        }
         sources.push({ ...base, excerpt: excerpt.excerpt });
         continue;
       }
@@ -5367,6 +5386,23 @@ async function commitPhaseDV2SessionContentAtomically(
   }
 
   // 10. ALL pins, freshness, D9 verdicts, scoring contract, and holdout gate PASSED — publish atomically!
+  const phaseDManifestCandidates = new Map<string, Id<"learnSourceSnapshots">>();
+  for (const src of [...initialCtx.serialized.primarySources, ...initialCtx.serialized.retrievalSources]) {
+    phaseDManifestCandidates.set(src.sourceSnapshotId, src.sourceSnapshotId as Id<"learnSourceSnapshots">);
+  }
+  for (const pinned of verification.frozenRequest.pinnedEvidence) {
+    phaseDManifestCandidates.set(pinned.sourceSnapshotId, pinned.sourceSnapshotId as Id<"learnSourceSnapshots">);
+  }
+  const phaseDManifestPairs: Array<{ snapshot: Doc<"learnSourceSnapshots">; identity: Doc<"learnSourceIdentities"> | null }> = [];
+  for (const snapshotId of phaseDManifestCandidates.values()) {
+    const snapshot = await ctx.db.get(snapshotId);
+    const identity = snapshot ? await ctx.db.get(snapshot.sourceIdentityId) : null;
+    if (!snapshot || !identity || await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity)) {
+      return await failAndTerminalize("source_unavailable", "blocked");
+    }
+    phaseDManifestPairs.push({ snapshot, identity });
+  }
+  const phaseDPublicSourceIds = buildPublicSourceManifestIds(phaseDManifestPairs);
   const effectiveModelRoutingVersion = job.modelRoutingVersion
     ?? (jobWasRouted ? LEARN_MODEL_ROUTING_VERSION : undefined);
   const contentId = await insertPublishedSessionContentRow(ctx, {
@@ -5387,6 +5423,7 @@ async function commitPhaseDV2SessionContentAtomically(
     teachingAvailability: candidate.teachingAvailability,
     assessmentEligibility: candidate.assessmentEligibility,
     retrievalApplicability: candidate.retrievalState.status,
+    ...(phaseDPublicSourceIds.length > 0 ? { publicSourceSnapshotIds: phaseDPublicSourceIds } : {}),
     inputDigest: initialCtx.snapshot.executionInputDigest,
     candidateDigest,
     providerModel: job.providerResponseModel,
@@ -5662,6 +5699,7 @@ export async function commitTreatmentSessionContentCandidateInTx(
   const sourceToExcerpt = new Map<string, Id<"learnSourceExcerpts">>();
   const sourceEvidence = new Map<string, { sourceExcerptId: string }>();
   const scoringExcerpts = new Map<string, string>();
+  const treatmentManifestPairs: Array<{ snapshot: Doc<"learnSourceSnapshots">; identity: Doc<"learnSourceIdentities"> | null }> = [];
   for (const sourceId of job.dispatchSupportingSourceSnapshotIds ?? []) {
     const source = await ctx.db.get(sourceId);
     if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== job.learningVoidId
@@ -5682,10 +5720,11 @@ export async function commitTreatmentSessionContentCandidateInTx(
     const storedEvidence = excerpt?.rightsStatus === "permitted" && !!excerpt.excerpt?.trim() && source.rightsStatus === "permitted";
     const folderLocator = !!excerpt && identity?.userId === args.tokenIdentifier && identity.learningVoidId === job.learningVoidId
       && identity.origin === "folder_document" && !!identity.folderDocumentId && typeof source.contentHash === "string" && typeof source.sourceRevision === "string";
-    if (!excerpt || (!storedEvidence && !folderLocator)) {
+    if (!excerpt || (!storedEvidence && !folderLocator) || await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
       await blockGuarded(ctx, job, "evidence_unavailable", guard);
       return { status: "blocked" as const };
     }
+    treatmentManifestPairs.push({ snapshot: source, identity });
     sourceToExcerpt.set(String(source._id), excerpt._id);
     scoringExcerpts.set(String(source._id), excerpt.excerpt ?? '');
     sourceEvidence.set(String(source._id), {
@@ -5782,6 +5821,7 @@ export async function commitTreatmentSessionContentCandidateInTx(
   const now = Date.now();
   const effectiveTreatmentV1RoutingVersion = job.modelRoutingVersion
     ?? (isRoutedTreatmentV1Job ? LEARN_MODEL_ROUTING_VERSION : undefined);
+  const treatmentPublicSourceIds = buildPublicSourceManifestIds(treatmentManifestPairs);
   const contentId = await insertPublishedSessionContentRow(ctx, {
     userId: args.tokenIdentifier,
     studySessionId: input.session._id,
@@ -5790,6 +5830,7 @@ export async function commitTreatmentSessionContentCandidateInTx(
     objectiveId: input.session.primaryObjectiveId,
     revision: 1,
     status: "published",
+    ...(treatmentPublicSourceIds.length > 0 ? { publicSourceSnapshotIds: treatmentPublicSourceIds } : {}),
     inputDigest: job.inputDigest,
     candidateDigest: await digest(candidate),
     providerModel: job.providerResponseModel,
@@ -5999,6 +6040,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
     const sourceToExcerpt = new Map<string, Id<"learnSourceExcerpts">>();
     const sourceEvidence = new Map<string, { sourceExcerptId: string }>();
     const scoringExcerpts = new Map<string, string>();
+    const publicManifestPairs: Array<{ snapshot: Doc<"learnSourceSnapshots">; identity: Doc<"learnSourceIdentities"> | null }> = [];
     for (const sourceId of job.dispatchSupportingSourceSnapshotIds ?? []) {
       const source = await ctx.db.get(sourceId);
       if (!source || source.userId !== args.tokenIdentifier || source.learningVoidId !== job.learningVoidId
@@ -6019,10 +6061,11 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       const storedEvidence = excerpt?.rightsStatus === "permitted" && !!excerpt.excerpt?.trim() && source.rightsStatus === "permitted";
       const folderLocator = !!excerpt && identity?.userId === args.tokenIdentifier && identity.learningVoidId === job.learningVoidId
         && identity.origin === "folder_document" && !!identity.folderDocumentId && typeof source.contentHash === "string" && typeof source.sourceRevision === "string";
-      if (!excerpt || (!storedEvidence && !folderLocator)) {
+      if (!excerpt || (!storedEvidence && !folderLocator) || await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
         await block(ctx, job, "evidence_unavailable");
         return { status: "blocked" as const };
       }
+      publicManifestPairs.push({ snapshot: source, identity });
       sourceToExcerpt.set(String(source._id), excerpt._id);
       scoringExcerpts.set(String(source._id), excerpt.excerpt ?? '');
       sourceEvidence.set(String(source._id), {
@@ -6136,6 +6179,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
     const now = Date.now();
     const effectiveLegacyV1RoutingVersion = job.modelRoutingVersion
       ?? (isRoutedLegacyV1Job ? LEARN_MODEL_ROUTING_VERSION : undefined);
+    const publicSourceSnapshotIds = buildPublicSourceManifestIds(publicManifestPairs);
     const contentId = await ctx.db.insert("sessionContent", {
       userId: args.tokenIdentifier,
       studySessionId: input.session._id,
@@ -6144,6 +6188,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
       objectiveId: input.session.primaryObjectiveId,
       revision: 1,
       status: "published",
+      ...(publicSourceSnapshotIds.length > 0 ? { publicSourceSnapshotIds } : {}),
       inputDigest: job.inputDigest,
       candidateDigest: await digest(candidate),
       providerModel: job.providerResponseModel,
@@ -7495,6 +7540,14 @@ export const retrySessionContentGeneration = mutation({
     const priorJob = terminalJobs[0];
     if (!priorJob || !isLegacyTeachingAllowed([priorJob.teachingExecutionRef]) || priorJob.studyPlanRevisionId !== plan._id || priorJob.blueprintRevisionId !== blueprint._id || !priorJob.dispatchSupportingSourceSnapshotIds?.length)
       throw new LearnSessionContentInputError("Session generation cannot be retried safely");
+    if (HAS_PHASE_G_CAPABILITIES) {
+      for (const sourceId of priorJob.dispatchSupportingSourceSnapshotIds) {
+        const snapshot = await ctx.db.get(sourceId);
+        if (!snapshot || await isDownstreamPublicSourceWithdrawn(ctx, snapshot)) {
+          throw new LearnSessionContentInputError("Session generation cannot be retried safely");
+        }
+      }
+    }
     const activeJobs = (await Promise.all((["queued", "leased", "running"] as const).map((status) => ctx.db.query("learnJobs")
       .withIndex("by_userId_and_studySessionId_and_type_and_status", (q) => q.eq("userId", userId).eq("studySessionId", session._id).eq("type", TYPE).eq("status", status))
       .take(1)))).flat();
@@ -8172,12 +8225,12 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
         sessionContentId: Id<"sessionContent">;
         sessionContentRevision: number;
       };
-      if (phaseDEnabled) {
+      if (phaseDEnabled || HAS_PHASE_G_CAPABILITIES) {
         const replayContent = await ctx.db.get(saved.sessionContentId);
         if (
           !replayContent
           || saved.sessionContentRevision !== args.expectedContentRevision
-          || !await isAdmittedSessionContinuationValid(ctx, userId, {
+          || (phaseDEnabled && !await isAdmittedSessionContinuationValid(ctx, userId, {
             learningVoid,
             blueprintRevision: blueprint,
             studyPlan: stable,
@@ -8186,7 +8239,9 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
             sessionContent: replayContent,
             expectedContentId: saved.sessionContentId,
             expectedContentRevision: saved.sessionContentRevision,
-          })
+          }))
+          || (isContentPublicSourceAuthorityRequired(replayContent)
+            && !(await verifySessionContentPublicSourcesLive(ctx, userId, replayContent, learningVoid._id)).ok)
         ) {
           throw new LearnSessionContentInputError("Study session is not ready");
         }
@@ -8226,6 +8281,14 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       if (content.teachingAvailability !== "teaching_only_t1_t2" && !await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true)) {
         throw new LearnSessionContentInputError("Published session content evidence is unavailable");
       }
+    }
+    let verifiedPublicSourceIds: Id<"learnSourceSnapshots">[] = [];
+    if (isContentPublicSourceAuthorityRequired(content)) {
+      const livePublic = await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id);
+      if (!livePublic.ok) {
+        throw new LearnSessionContentInputError("Published session content evidence is unavailable");
+      }
+      verifiedPublicSourceIds = livePublic.publicSourceSnapshotIds;
     }
     const response = {
       status: "in_progress" as const,
@@ -8278,6 +8341,9 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
       admittedSnapshotId = persisted.snapshotId;
     }
     const isPhaseDV2Session = phaseDEnabled && content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION;
+    if (content.publicSourceSnapshotIds === undefined && verifiedPublicSourceIds.length > 0) {
+      await ctx.db.patch(content._id, { publicSourceSnapshotIds: verifiedPublicSourceIds });
+    }
     await patchLearnSession(ctx, session, {
       status: "in_progress",
       revision: session.revision + 1,
@@ -8661,6 +8727,7 @@ const getSessionContentRead = defineTeachingRead({
       )
       .take(33);
     const supports = [];
+    const rawSupports: Doc<"learnClaimSupports">[] = [];
     for (const claim of claims) {
       const rows = await ctx.db
         .query("learnClaimSupports")
@@ -8673,9 +8740,18 @@ const getSessionContentRead = defineTeachingRead({
         rows.some((row) => row.evidenceStatus === "evidence_unavailable")
       )
         return null;
+      if (isContentPublicSourceAuthorityRequired(content)) {
+        rawSupports.push(...rows);
+      }
       supports.push(
         ...rows.map(({ sourceExcerptId: _private, ...row }) => row),
       );
+    }
+    if (isContentPublicSourceAuthorityRequired(content)) {
+      const livePublic = await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id, {
+        preloadedSupports: rawSupports,
+      });
+      if (!livePublic.ok) return null;
     }
     const adaptive = !pilot && session.status === "in_progress" && await hasAdaptiveExperienceAccess(ctx, userId)
       ? await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["started", "submitted", "scoring", "feedback", "reconciling", "blocked"] as const))
@@ -8881,6 +8957,14 @@ export async function retrySessionContentGenerationInTx(
   const priorJob = terminalJobs[0];
   if (!priorJob || priorJob.studyPlanRevisionId !== plan._id || priorJob.blueprintRevisionId !== blueprint._id || !priorJob.dispatchSupportingSourceSnapshotIds?.length)
     throw new LearnSessionContentInputError("Session generation cannot be retried safely");
+  if (HAS_PHASE_G_CAPABILITIES) {
+    for (const sourceId of priorJob.dispatchSupportingSourceSnapshotIds) {
+      const snapshot = await ctx.db.get(sourceId);
+      if (!snapshot || await isDownstreamPublicSourceWithdrawn(ctx, snapshot)) {
+        throw new LearnSessionContentInputError("Session generation cannot be retried safely");
+      }
+    }
+  }
   const priorJobDecision = guard.resolveContinue({
     rawRefs: [session.teachingExecutionRef, priorJob.teachingExecutionRef],
     pilotAllows: !hasStoredPilotScope(priorJob),
@@ -9253,7 +9337,7 @@ export async function startStudySessionInTx(
     });
     if (!replayDecision.allowed) return null;
     const saved = JSON.parse(prior.response) as { status: "in_progress"; sessionContentId: Id<"sessionContent">; sessionContentRevision: number };
-    if (isPhaseDProgressionEnabled('today')) {
+    if (isPhaseDProgressionEnabled('today') || HAS_PHASE_G_CAPABILITIES) {
       const replaySession = await getLearnSession(ctx, args.studySessionId);
       const replayContent = await ctx.db.get(saved.sessionContentId);
       const replayPlan = replaySession ? await ctx.db.get(replaySession.studyPlanRevisionId) : null;
@@ -9262,7 +9346,7 @@ export async function startStudySessionInTx(
       if (
         !replaySession || !replayContent || !replayPlan || !replayStable || !replayBlueprint
         || saved.sessionContentRevision !== args.expectedContentRevision
-        || !await isAdmittedSessionContinuationValid(ctx, userId, {
+        || (isPhaseDProgressionEnabled('today') && !await isAdmittedSessionContinuationValid(ctx, userId, {
           learningVoid: replayVoid,
           blueprintRevision: replayBlueprint,
           studyPlan: replayStable,
@@ -9271,7 +9355,9 @@ export async function startStudySessionInTx(
           sessionContent: replayContent,
           expectedContentId: saved.sessionContentId,
           expectedContentRevision: saved.sessionContentRevision,
-        })
+        }))
+        || (isContentPublicSourceAuthorityRequired(replayContent)
+          && !(await verifySessionContentPublicSourcesLive(ctx, userId, replayContent, replayVoid._id)).ok)
       ) {
         return null;
       }
@@ -9330,6 +9416,14 @@ export async function startStudySessionInTx(
     if (content.teachingAvailability !== "teaching_only_t1_t2" && !await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, true)) {
       return null;
     }
+  }
+  let verifiedTreatmentPublicSourceIds: Id<"learnSourceSnapshots">[] = [];
+  if (isContentPublicSourceAuthorityRequired(content)) {
+    const livePublic = await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id);
+    if (!livePublic.ok) {
+      throw new LearnSessionContentInputError("Published session content evidence is unavailable");
+    }
+    verifiedTreatmentPublicSourceIds = livePublic.publicSourceSnapshotIds;
   }
   const adaptive = await hasAdaptiveExperienceAccess(ctx, userId)
     ? await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["eligible", "blocked"] as const))
@@ -9398,6 +9492,9 @@ export async function startStudySessionInTx(
     admittedSnapshotId = persisted.snapshotId;
   }
   const isPhaseDV2Session = isPhaseDProgressionEnabled('today') && content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION;
+  if (content.publicSourceSnapshotIds === undefined && verifiedTreatmentPublicSourceIds.length > 0) {
+    await ctx.db.patch(content._id, { publicSourceSnapshotIds: verifiedTreatmentPublicSourceIds });
+  }
   await patchLearnSession(ctx, session, {
     status: "in_progress",
     revision: session.revision + 1,
@@ -9619,11 +9716,15 @@ export async function getSessionContentInTx(
     .withIndex("by_userId_and_sessionContentId_and_order", (q) => q.eq("userId", userId).eq("sessionContentId", content._id))
     .take(33);
   const supports = [];
+  const rawTreatmentSupports: Doc<"learnClaimSupports">[] = [];
   for (const claim of claims) {
     const rows = await ctx.db.query("learnClaimSupports")
       .withIndex("by_userId_and_sessionContentClaimId", (q) => q.eq("userId", userId).eq("sessionContentClaimId", claim._id))
       .take(9);
     if (!rows.length || rows.some((row) => row.evidenceStatus === "evidence_unavailable")) return null;
+    if (isContentPublicSourceAuthorityRequired(content)) {
+      rawTreatmentSupports.push(...rows);
+    }
     for (const row of rows) {
       supports.push({
         _id: row._id,
@@ -9636,6 +9737,12 @@ export async function getSessionContentInTx(
         confidence: row.confidence,
       });
     }
+  }
+  if (isContentPublicSourceAuthorityRequired(content)) {
+    const livePublic = await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id, {
+      preloadedSupports: rawTreatmentSupports,
+    });
+    if (!livePublic.ok) return null;
   }
   return {
     _id: content._id,

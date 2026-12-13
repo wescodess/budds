@@ -33,6 +33,7 @@ import {
   validateLearnV2BlueprintCandidate,
 } from '../shared/learn-v2-blueprint'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
+import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
 import { bindCommittedBlueprintConceptLineageInTx } from './lib/learnConceptLineage'
 import { sanitizePublicSourceLocator } from './lib/learnV2SourceSanitization'
 import { classifyAiGatewayFailure, generateCompletion } from '../server/utils/ai-gateway'
@@ -380,6 +381,9 @@ async function acceptedSources(
     if (!identity || identity.userId !== userId || identity.learningVoidId !== blueprint.learningVoidId
       || identity.learningVoidId !== source.learningVoidId) {
       throw new Error('Accepted source identity is unavailable')
+    }
+    if (source.rightsStatus === 'permitted' && await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
+      throw new Error('Accepted source is no longer eligible')
     }
     if (sourcePolicyAllowsOrigin(intent, identity.origin)) allowedRows.push(source)
   }
@@ -1205,7 +1209,10 @@ async function sourceGenerationProjection(
     ?? sanitizePublicSourceLocator(identity.publicLocator)
     ?? sanitizePublicSourceLocator(excerpt?.locator)
   const locatorOnly = Boolean(safeLocator || excerpt?.locator?.startsWith('sha256:'))
-  const available = effectiveStatus === 'user_accepted'
+  const publicSourceWithdrawn = source.rightsStatus === 'permitted'
+    && await isDownstreamPublicSourceWithdrawn(ctx, source, identity)
+  const available = !publicSourceWithdrawn
+    && effectiveStatus === 'user_accepted'
     && source.conflictStatus === 'clear'
     && source.rightsStatus === 'permitted'
     && excerpt?.rightsStatus === 'permitted'
@@ -1231,14 +1238,14 @@ async function sourceGenerationProjection(
     folderEvidence: identity.origin === 'folder_document' && identity.folderDocumentId && source.contentHash && source.sourceRevision
       ? { documentId: String(identity.folderDocumentId), contentHash: source.contentHash, sourceRevision: source.sourceRevision }
       : null,
-    availability: available ? 'available' as const : effectiveStatus === 'user_accepted' && locatorOnly && source.rightsStatus !== 'prohibited'
+    availability: available ? 'available' as const : !publicSourceWithdrawn && effectiveStatus === 'user_accepted' && locatorOnly && source.rightsStatus !== 'prohibited'
       ? 'locator_only' as const : 'evidence_unavailable' as const,
     excerpt: available ? excerpt!.excerpt!.trim().slice(0, 4_000) : undefined,
     metadata: {
       origin: identity.origin,
       title,
       publisherDomain,
-      rightsStatus: source.rightsStatus ?? 'unknown',
+      rightsStatus: publicSourceWithdrawn ? 'prohibited' : (source.rightsStatus ?? 'unknown'),
       conflictStatus: source.conflictStatus ?? 'unresolved',
       retrievedAt: source.fetchedAt ?? null,
       unavailableReason: source.unavailableReason?.slice(0, 96) ?? null,

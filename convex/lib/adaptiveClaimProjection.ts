@@ -8,6 +8,8 @@ import {
 import type { LearnTeachingSurfaceRole } from '../../shared/learn-v2-formative'
 import { getLiveFolder } from './folderAncestry'
 import { documentMatchesSnapshot } from './learnV2BackingSource'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
+import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 
 const MAX_ACTIVITY_EVIDENCE_REFERENCES = 16
 const MAX_PHASE_D_SESSION_CLAIMS_READ = 32
@@ -75,9 +77,9 @@ export async function loadAdaptiveClaimProjection(
     ? input.preloadedSessionContent
     : await ctx.db.get(input.sessionContentId)
   const graph = await loadAdaptiveClaimGraph(ctx, input.evidenceReferences)
-  const claims = input.evidenceReferences.map((pinned, index) => {
+  const claims = await Promise.all(input.evidenceReferences.map(async (pinned, index) => {
     const { claim, support, snapshot, excerpt, identity } = graph[index]!
-    return projectAdaptiveClaimIntegrity({
+    const projected = projectAdaptiveClaimIntegrity({
       ownerId: input.userId,
       historical: input.historical,
       sessionContentId: String(input.sessionContentId),
@@ -115,7 +117,17 @@ export async function loadAdaptiveClaimProjection(
           : null,
       },
     })
-  })
+    if (snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity)) {
+      return {
+        ...projected,
+        claimText: null,
+        claimStatus: 'unknown' as const,
+        integrityState: 'unavailable' as const,
+        source: { ...projected.source, locator: null },
+      }
+    }
+    return projected
+  }))
 
   return { claims, integrityState: aggregateIntegrity(claims.map(claim => claim.integrityState)) }
 }
@@ -327,6 +339,7 @@ export async function loadPhaseDAdaptiveClaimProjection(
         },
       })
 
+      const publicSourceWithdrawn = snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity)
       const normalized = folderDocumentMissing
         ? {
             ...candidate,
@@ -335,11 +348,26 @@ export async function loadPhaseDAdaptiveClaimProjection(
             integrityState: 'deleted' as const,
             source: { ...candidate.source, locator: null },
           }
-        : candidate
+        : publicSourceWithdrawn
+          ? {
+              ...candidate,
+              claimText: null,
+              claimStatus: 'unknown' as const,
+              integrityState: 'unavailable' as const,
+              source: { ...candidate.source, locator: null },
+            }
+          : candidate
 
-      if (normalized.integrityState === 'accepted') {
+      if (publicSourceWithdrawn) {
         bestProjection = normalized
         break
+      }
+      if (normalized.integrityState === 'accepted') {
+        bestProjection = normalized
+        if (!HAS_PHASE_G_CAPABILITIES && sessionContent.publicSourceSnapshotIds === undefined) {
+          break
+        }
+        continue
       }
       bestProjection ??= normalized
     }

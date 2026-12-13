@@ -58,6 +58,12 @@ import {
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { matchesLegacyFingerprint, privacyDigest } from './lib/learnV2ResponsePrivacy'
 import {
+  areContentManifestPublicSourcesLive,
+  isContentPublicSourceAuthorityRequired,
+  isDownstreamPublicSourceWithdrawn,
+  verifySessionContentPublicSourcesLive,
+} from './lib/learnPhaseGDownstreamAuthority'
+import {
   getScopedMasteryRecord,
   isQualifyingReadinessAttempt,
   readScopedCalibrationRevocationState,
@@ -756,7 +762,18 @@ async function masteryScoringLedger(args: AttemptRequest, adaptiveAdmission?: Ad
   }
 }
 
-async function exactContentEvidence(ctx: MutationCtx | QueryCtx, userId: string, content: Doc<'sessionContent'>) {
+async function exactContentEvidence(
+  ctx: MutationCtx | QueryCtx,
+  userId: string,
+  content: Doc<'sessionContent'>,
+  learningVoidId: Id<'learningVoids'>,
+) {
+  if (
+    content.publicSourceSnapshotIds !== undefined
+    && !await areContentManifestPublicSourcesLive(ctx, userId, content, learningVoidId)
+  ) {
+    throw new Error('Started session evidence is unavailable')
+  }
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(33)
   if (!claims.length || claims.length > 32) throw new Error('Started session evidence is unavailable')
   const sourceIds = new Map<string, Id<'learnSourceSnapshots'>>()
@@ -787,7 +804,8 @@ async function exactContentEvidence(ctx: MutationCtx | QueryCtx, userId: string,
       const source = sourceId && await ctx.db.get(sourceId)
       if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined
         || !source || source.userId !== userId || source.evidencePurgedAt !== undefined || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'
-        || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8) throw new Error('Started session evidence is unavailable')
+        || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8
+        || await isDownstreamPublicSourceWithdrawn(ctx, source)) throw new Error('Started session evidence is unavailable')
       sourceIds.set(String(source._id), source._id)
       verifierVersions.add(support.verifierVersion)
       contentRevisionPins.push({ claimId: String(claim._id), supportId: String(support._id), sourceExcerptId: String(excerpt._id), sourceSnapshotId: String(source._id), sourceRevisionNumber: source.revision, sourceRecordRevision: source.recordRevision ?? 1, sourceRevision: source.sourceRevision ?? null, excerptLocator: excerpt.locator, verifierVersion: support.verifierVersion })
@@ -990,6 +1008,12 @@ const recordAssistanceUseTeaching = defineTeachingMutation({
     if (assessments.length > 2 || assessments.some(row => row?.userId !== userId
       || !row.submissionId && ['retained_transfer', 'measurement_cold', 'measurement_delayed'].includes(row.purpose.kind)))
       throw new Error('Assessment assistance is unavailable before sealing')
+    if (
+      isContentPublicSourceAuthorityRequired(scope.content)
+      && !(await verifySessionContentPublicSourcesLive(ctx, userId, scope.content, scope.voidRow._id)).ok
+    ) {
+      throw new Error('Requested assistance is unavailable')
+    }
     const blockKind = args.kind === 'substantive_hint' ? 'faded_example' : 'worked_example'
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', scope.content._id)).take(16)
     const matches = blocks.filter(block => block.kind === blockKind && block.content?.trim())
@@ -1174,6 +1198,12 @@ export const beginMasteryScoring = internalMutation({
       if (resolved.kind === 'stored_today') return resolved
       const { scope } = resolved
       if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+      if (
+        isContentPublicSourceAuthorityRequired(scope.content)
+        && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id)).ok
+      ) {
+        throw new Error('Started session evidence is unavailable')
+      }
       if (args.adaptiveAdmission) {
         const authority = await adaptiveScoringAuthority(ctx, args.tokenIdentifier, scope, args.adaptiveAdmission, args)
         if (!authority.allowed) return { kind: authority.kind, code: authority.code, message: 'Adaptive scoring is unavailable.', retryable: false }
@@ -1235,6 +1265,12 @@ export const beginMasteryScoring = internalMutation({
     if (resolved.kind === 'stored_today') return resolved
     const { scope } = resolved
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+    if (
+      isContentPublicSourceAuthorityRequired(scope.content)
+      && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id)).ok
+    ) {
+      throw new Error('Started session evidence is unavailable')
+    }
     if (args.adaptiveAdmission) {
       const authority = await adaptiveScoringAuthority(ctx, args.tokenIdentifier, scope, args.adaptiveAdmission, args)
       if (!authority.allowed) return { kind: authority.kind, code: authority.code, message: authority.kind === 'denied' ? 'Adaptive scoring is unavailable.' : 'Adaptive pilot dispatch is not approved.', retryable: false }
@@ -1595,7 +1631,7 @@ export const getMasteryScoringInput = internalQuery({
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id)
     const certifiedR5 = resolveCertifiedOpenWeightR5Pair()
     const openWeightR5Mode = certifiedR5 !== null
     const requireApprovedBaseline = !openWeightR5Mode
@@ -2950,7 +2986,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
     const publicFeedback = LEARN_MEASUREMENT_CAPABILITIES.responses
       ? storedControlledFeedback
       : projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: args.scorerVerdict.misconceptionTags })
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id)
     if (canonicalJson([...args.scorerVerdict.verifierVersions].sort()) !== canonicalJson(evidence.verifierVersions)) throw new Error('Server scorer verifier pins do not match the published content')
     const scoredSourceSnapshotIds = scoringJob ? args.scoredSourceSnapshotIds! : evidence.sourceSnapshotIds
     const scoredContentRevisionPins = scoringJob ? args.scoredContentRevisionPins! : evidence.contentRevisionPins
@@ -3052,6 +3088,12 @@ export async function recordAssistanceUseInTx(
     if (assessments.length > 2 || assessments.some(row => row?.userId !== userId
       || !row.submissionId && ['retained_transfer', 'measurement_cold', 'measurement_delayed'].includes(row.purpose.kind))) {
       throw new Error('Assessment assistance is unavailable before sealing')
+    }
+    if (
+      isContentPublicSourceAuthorityRequired(scope.content)
+      && !(await verifySessionContentPublicSourcesLive(ctx, userId, scope.content, scope.voidRow._id)).ok
+    ) {
+      throw new Error('Requested assistance is unavailable')
     }
     const blockKind = args.kind === 'substantive_hint' ? 'faded_example' : 'worked_example'
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', scope.content._id)).take(16)
@@ -3224,6 +3266,12 @@ export async function beginTreatmentMasteryScoringInTx(
         pilotAllows: !hasStoredPilotScope(existing),
       })
       if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+      if (
+        isContentPublicSourceAuthorityRequired(scope.content)
+        && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id)).ok
+      ) {
+        throw new Error('Started session evidence is unavailable')
+      }
       const leaseToken = crypto.randomUUID()
       const certifiedR5 = resolveCertifiedOpenWeightR5Pair()
       const retryTreatmentScoringModel = certifiedR5
@@ -3267,6 +3315,12 @@ export async function beginTreatmentMasteryScoringInTx(
     const teachingRef = scope.teachingRef
     if (!teachingRef) return { kind: 'unavailable' as const }
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+    if (
+      isContentPublicSourceAuthorityRequired(scope.content)
+      && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id)).ok
+    ) {
+      throw new Error('Started session evidence is unavailable')
+    }
     const leaseToken = crypto.randomUUID()
     const certifiedR5 = resolveCertifiedOpenWeightR5Pair()
     const treatmentR5Fields = certifiedR5
@@ -3335,7 +3389,7 @@ export async function getTreatmentMasteryScoringInputInTx(
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id)
     const certifiedR5 = resolveCertifiedOpenWeightR5Pair()
     const openWeightR5Mode = certifiedR5 !== null
     const requireApprovedTreatmentBaseline = !openWeightR5Mode
@@ -3596,7 +3650,7 @@ export async function recordTreatmentMasteryAttemptInTx(
     const publicFeedback = LEARN_MEASUREMENT_CAPABILITIES.responses
       ? storedControlledFeedback
       : projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: args.scorerVerdict.misconceptionTags })
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id)
     if (canonicalJson([...args.scorerVerdict.verifierVersions].sort()) !== canonicalJson(evidence.verifierVersions)) throw new Error('Server scorer verifier pins do not match the published content')
     const scoredSourceSnapshotIds = args.scoredSourceSnapshotIds
     const scoredContentRevisionPins = args.scoredContentRevisionPins
