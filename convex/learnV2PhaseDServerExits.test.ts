@@ -54,6 +54,8 @@ import {
   LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
   LEARN_V2_SURFACE_REGISTRY,
   canonicalLearnV2SurfaceText,
+  issueServerLearnV2CaseAlias,
+  issueServerLearnV2SurfaceId,
   type LearnV2ComparisonGuideMetadata,
   type LearnV2FadedPracticeMetadata,
 } from '../shared/learn-v2-session-content'
@@ -540,6 +542,7 @@ function buildPassingVerifierContent(verifierParams: GenerateParams): string {
     surfaces: Array<{ surfaceId: string, role: string, canonicalTextDigest: string }>
     retrievalCheck: { targetObjectiveAlias: string } | null
     remediationCheck: { basisAlias: string, predecessorContentDigest: string } | null
+    applicationSeparationCheck: { applicationSurfaceId: string, applicationCanonicalTextDigest: string } | null
   }
   return JSON.stringify({
     version: LEARN_V2_PROSE_COVERAGE_VERSION,
@@ -581,6 +584,16 @@ function buildPassingVerifierContent(verifierParams: GenerateParams): string {
           changedReasoningVerified: true,
           freshCasesVerified: true,
           confidence: 0.93,
+          reasonCodes: [],
+        }
+      : null,
+    applicationSeparationVerdict: userPayload.applicationSeparationCheck
+      ? {
+          decision: 'pass' as const,
+          applicationSurfaceId: userPayload.applicationSeparationCheck.applicationSurfaceId,
+          applicationCanonicalTextDigest: userPayload.applicationSeparationCheck.applicationCanonicalTextDigest,
+          holdsOutApplication: true,
+          confidence: 0.95,
           reasonCodes: [],
         }
       : null,
@@ -1156,9 +1169,12 @@ async function seedSharedPhaseDGraph(options: {
       { order: 10, kind: 'confidence_teach_back', role: 'teach_back_guide', targetObjectiveId, body: teachBackGuideBody, claimOrders: [10], tier: 'T0_accepted_evidence', guide: teachBackGuideMeta },
     ]
 
+    const practicePromptDigest = sha256LearnDigest(canonicalLearnV2SurfaceText(practicePromptBody, null))
     for (const def of blockDefs) {
       const descriptor = LEARN_V2_SURFACE_REGISTRY[def.role]
       const canonicalText = canonicalLearnV2SurfaceText(def.body, def.guide ?? null)
+      const canonicalDigest = sha256LearnDigest(canonicalText)
+      const serverCaseAlias = issueServerLearnV2CaseAlias(def.role, canonicalDigest, practicePromptDigest)
       await ctx.db.insert('sessionContentBlocks', {
         userId: OWNER.tokenIdentifier,
         sessionContentId: contentId,
@@ -1166,15 +1182,16 @@ async function seedSharedPhaseDGraph(options: {
         kind: def.kind,
         content: canonicalText,
         claimOrdersJson: JSON.stringify(def.claimOrders),
-        surfaceId: `surface_${def.role}`,
+        surfaceId: issueServerLearnV2SurfaceId(def.role),
         surfaceRole: def.role,
         surfacePath: descriptor.path,
         targetObjectiveId: def.targetObjectiveId,
         caseRole: descriptor.caseRole,
+        ...(serverCaseAlias ? { caseAlias: serverCaseAlias } : {}),
         releaseBoundary: descriptor.releaseBoundary,
         provenanceTier: def.tier,
         richBodyJson: JSON.stringify(def.body),
-        canonicalTextDigest: sha256LearnDigest(canonicalText),
+        canonicalTextDigest: canonicalDigest,
         ...(def.guide ? { feedbackMode: def.guide.feedbackMode, evaluationStatus: def.guide.evaluationStatus, bindingManifestJson: JSON.stringify({ comparisonGuide: def.guide }) } : {}),
         ...(def.faded ? { fadedPracticeJson: JSON.stringify(def.faded) } : {}),
       })
@@ -1245,7 +1262,7 @@ async function seedSharedPhaseDGraph(options: {
         },
         stage,
         slotKey: `formative:${sessionId}:${stage}`,
-        blockId: `surface_${promptRole}`,
+        blockId: issueServerLearnV2SurfaceId(promptRole),
         promptDigest,
         promptRevision: 1,
         responseFormatVersion: 'learn-v2.short-text.v1',
@@ -5766,13 +5783,17 @@ describe('Phase D12: Shared Today/Canvas projections & server exits', () => {
           expect(appContent.length).toBeGreaterThan(1000)
           expect(appContent).toContain('\n\n')
           expect(appContent).toContain('<T extends number>')
+          const appDigest = sha256LearnDigest(appContent)
+          const updatedCaseAlias = issueServerLearnV2CaseAlias('independent_application_prompt', appDigest)!
           await ctx.db.patch(appBlock._id, {
             content: appContent,
             richBodyJson: JSON.stringify(richAppBody),
-            canonicalTextDigest: sha256LearnDigest(appContent),
+            canonicalTextDigest: appDigest,
+            caseAlias: updatedCaseAlias,
           })
+          appBlock.caseAlias = updatedCaseAlias
         }
-        const caseAlias = appBlock.caseAlias ?? `case_app_canvas_${options.tag}`
+        const caseAlias = appBlock.caseAlias ?? issueServerLearnV2CaseAlias('independent_application_prompt', sha256LearnDigest(appContent))!
         if (!appBlock.caseAlias) {
           await ctx.db.patch(appBlock._id, { caseAlias })
         }

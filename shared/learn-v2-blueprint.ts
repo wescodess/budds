@@ -47,6 +47,8 @@ export type LearnV2AssessmentContractV2 = {
   essentialCriterionKeys: string[]
 }
 
+export type LearnV2StructuredAssessmentContract = LearnV2AssessmentContract | LearnV2AssessmentContractV2
+
 export type LearnV2AssessmentV2PassInput =
   | {
     contract: unknown
@@ -226,6 +228,23 @@ export function validateLearnV2AssessmentContractV2(value: unknown, objectiveKey
     passingScorePercent: 80,
     criteria,
     essentialCriterionKeys,
+  }
+}
+
+// Preserve historical v1 admission. Prospective v2 requires the complete
+// essential-key contract before generation or scoring.
+export function isLearnV2StructuredAssessmentContract(value: unknown): value is { version: LearnV2StructuredAssessmentContract['version'] } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const { version } = value as { version?: unknown }
+  if (version === LEARN_V2_ASSESSMENT_VERSION) return true
+  if (version !== LEARN_V2_ASSESSMENT_V2_VERSION) return false
+  try {
+    validateLearnV2AssessmentContractV2(value, 'rubric')
+    return true
+  }
+  catch (error) {
+    if (error instanceof LearnInputValidationError) return false
+    throw error
   }
 }
 

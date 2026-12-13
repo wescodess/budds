@@ -47,8 +47,10 @@ import {
 } from '../../shared/learn-v2-responses'
 import {
   LEARN_V2_CONTENT_V2_LIMITS,
+  LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
   LEARN_V2_SURFACE_REGISTRY,
   canonicalLearnV2SurfaceText,
+  hasExactServerIssuedLearnV2SurfaceIds,
   type LearnV2ComparisonGuideMetadata,
   type LearnV2FadedPracticeMetadata,
 } from '../../shared/learn-v2-session-content'
@@ -1514,6 +1516,28 @@ async function validateFormativeSlotAndBlocks(
     return { ok: false, reasonCode: 'guide_pins_mismatch' }
   }
 
+  if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+    const practicePromptDigest = stage === 'practice' ? computedPromptDigest : null
+    if (
+      !hasExactServerIssuedLearnV2SurfaceIds({
+        role: expectedSurfaces.prompt,
+        surfaceId: promptBlock.surfaceId,
+        caseAlias: promptBlock.caseAlias,
+        canonicalTextDigest: computedPromptDigest,
+        practicePromptCanonicalTextDigest: practicePromptDigest,
+      })
+      || !hasExactServerIssuedLearnV2SurfaceIds({
+        role: expectedSurfaces.guide,
+        surfaceId: guideBlock.surfaceId,
+        caseAlias: guideBlock.caseAlias,
+        canonicalTextDigest: computedGuideDigest,
+        practicePromptCanonicalTextDigest: practicePromptDigest,
+      })
+    ) {
+      return { ok: false, reasonCode: 'guide_pins_mismatch' }
+    }
+  }
+
   let guideFadedPractice: LearnV2FadedPracticeMetadata | null = null
   if (stage === 'practice') {
     const promptFaded = parseBlockFadedPractice(promptBlock)
@@ -2826,6 +2850,35 @@ export async function readFormativeStageStateForOwner(
     .take(MAX_SESSION_BLOCKS_READ + 1)
   if (!blocks.length || blocks.length > MAX_SESSION_BLOCKS_READ) {
     return unavailable('evidence_unavailable')
+  }
+  if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+    const practicePromptBlock = blocks.find(block => block.surfaceRole === 'practice_prompt')
+    const practicePromptDigest = practicePromptBlock?.canonicalTextDigest?.trim()
+      || (practicePromptBlock?.content ? sha256LearnDigest(practicePromptBlock.content) : null)
+    const roleCounts = new Map<LearnTeachingSurfaceRole, number>()
+    for (const block of blocks) {
+      if (block.surfaceRole && Object.hasOwn(LEARN_V2_SURFACE_REGISTRY, block.surfaceRole)) {
+        roleCounts.set(block.surfaceRole, (roleCounts.get(block.surfaceRole) ?? 0) + 1)
+      }
+    }
+    for (const block of blocks) {
+      const role = block.surfaceRole
+      if (!role || !Object.hasOwn(LEARN_V2_SURFACE_REGISTRY, role) || roleCounts.get(role) !== 1) continue
+      const descriptor = LEARN_V2_SURFACE_REGISTRY[role]
+      const tier = block.provenanceTier ?? 'T0_accepted_evidence'
+      if (!(descriptor.allowedTiers as readonly string[]).includes(tier)) continue
+      const blockDigest = block.canonicalTextDigest?.trim()
+        || (block.content ? sha256LearnDigest(block.content) : null)
+      if (!hasExactServerIssuedLearnV2SurfaceIds({
+        role,
+        surfaceId: block.surfaceId,
+        caseAlias: block.caseAlias,
+        canonicalTextDigest: blockDigest,
+        practicePromptCanonicalTextDigest: practicePromptDigest,
+      })) {
+        return unavailable('evidence_unavailable')
+      }
+    }
   }
 
   const readiness = await evaluatePreApplicationFormativeReadiness(ctx, userId, session, content, blocks)

@@ -5,6 +5,7 @@ import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
 import { LearnScoringInputError } from '../../shared/learn-v2-errors'
+import { LEARN_V2_ASSESSMENT_V2_VERSION } from '../../shared/learn-v2-blueprint'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
@@ -22,10 +23,12 @@ import {
   OPEN_WEIGHT_R5_SCORER_EPOCH,
   OPEN_WEIGHT_R5_SCORER_VERSION,
   createOpenWeightR5SealedScorerService,
+  evaluateEssentialMasteryPass,
   isOpenWeightR5ScorerEnabled,
   resolveCertifiedOpenWeightR5Pair,
   sealOpenWeightR5ScorerConfiguration,
   sealOpenWeightR5ScorerConfigurationForPair,
+  toEssentialCriteriaSpecs,
   type OpenWeightR5SealedExecutionResult,
   type PreparedOpenWeightR5ScoringExecution,
   type SealedOpenWeightR5ScorerConfiguration,
@@ -184,7 +187,22 @@ export async function readSavedLearnScoringState(
   const { opportunity, response, teachingRef } = input
   if (opportunity.authoritativeAttemptId) {
     const attempt = await ctx.db.get(opportunity.authoritativeAttemptId)
-    if (!attempt || attempt.userId !== userId || attempt.submissionId !== submissionId) throw new LearnScoringInputError('Learn scored result unavailable')
+    if (
+      !attempt
+      || attempt.userId !== userId
+      || attempt.submissionId !== submissionId
+      || attempt.assessmentOpportunityId !== opportunity._id
+      || attempt.blueprintRevisionId !== response.blueprintRevisionId
+      || attempt.objectiveId !== response.objectiveId
+      || attempt.requestFingerprint !== response.payloadDigest
+      || typeof attempt.serverScorePercent !== 'number'
+      || !Number.isFinite(attempt.serverScorePercent)
+      || (opportunity.phase !== 'scored_pass'
+        && opportunity.phase !== 'scored_fail'
+        && opportunity.phase !== 'retryable_failure')
+    ) {
+      throw new LearnScoringInputError('Learn scored result unavailable')
+    }
     if (!teachingGuard) {
       if (!isLegacyTeachingAllowed([attempt.teachingExecutionRef])) throw new LearnScoringInputError('Learn scored result unavailable')
     } else {
@@ -193,7 +211,135 @@ export async function readSavedLearnScoringState(
         pilotAllows: !hasStoredPilotScope(attempt),
       })
     }
-    const passed = attempt.serverScorePercent! >= 80 && attempt.allEssentialCriteriaMet !== false
+    const expectedScorerVersion = response.scoringBinding.kind === 'model'
+      ? response.scoringBinding.scorerVersion
+      : response.scoringBinding.engineVersion
+    if (attempt.scorerVersion !== expectedScorerVersion) {
+      throw new LearnScoringInputError('Learn scored result unavailable')
+    }
+    const isR5Binding = response.scoringBinding.kind === 'model'
+      && response.scoringBinding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION
+    const isV2ModelAssessment = response.scoringBinding.kind === 'model'
+      && (response.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        || (response.assessmentPins.kind === 'session_application'
+          && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION))
+    const requiresEssentialEvidence = isV2ModelAssessment || isR5Binding
+    if (requiresEssentialEvidence && typeof attempt.allEssentialCriteriaMet !== 'boolean') {
+      throw new LearnScoringInputError('Learn scored result unavailable')
+    }
+    const passed = attempt.serverScorePercent >= 80
+      && (requiresEssentialEvidence ? attempt.allEssentialCriteriaMet === true : attempt.allEssentialCriteriaMet !== false)
+    if (
+      (opportunity.phase === 'scored_pass' && !passed)
+      || (opportunity.phase === 'scored_fail' && passed)
+    ) {
+      throw new LearnScoringInputError('Learn scored result unavailable')
+    }
+    if (requiresEssentialEvidence || attempt.scoringExecutionId !== undefined) {
+      if (!attempt.scoringExecutionId) {
+        throw new LearnScoringInputError('Learn scored result unavailable')
+      }
+      const execution = await ctx.db.get(attempt.scoringExecutionId)
+      if (
+        !execution
+        || execution.userId !== userId
+        || execution.submissionId !== response._id
+        || execution.assessmentOpportunityId !== opportunity._id
+        || execution.jobId !== input.job._id
+        || execution.authoritativeAttemptId !== attempt._id
+        || execution.committedAt === undefined
+        || execution.committedAt !== attempt.scoreCommittedAt
+        || execution.outcome !== 'validated'
+        || execution.evidenceStatus !== 'available'
+        || execution.invalidatedAt !== undefined
+        || execution.responseDigest !== response.payloadDigest
+        || scorerCanonicalJson(execution.assessmentPins) !== scorerCanonicalJson(response.assessmentPins)
+        || scorerCanonicalJson(execution.scoringBinding) !== scorerCanonicalJson(response.scoringBinding)
+        || !execution.verdict
+        || execution.verdict.scorePercent !== attempt.serverScorePercent
+        || execution.verdict.responseDigest !== response.payloadDigest
+      ) {
+        throw new LearnScoringInputError('Learn scored result unavailable')
+      }
+      if (!teachingGuard) {
+        if (!isLegacyTeachingAllowed([execution.teachingExecutionRef])) {
+          throw new LearnScoringInputError('Learn scored result unavailable')
+        }
+      } else {
+        requireTreatmentTeachingRef(teachingGuard, {
+          rawRefs: [teachingRef, execution.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(execution),
+        })
+      }
+      if (
+        response.scoringBinding.kind === 'model'
+        && execution.verdict.verdictDigest !== await privacyDigest({
+          criterionResults: execution.verdict.criterionResults,
+          misconceptionTags: execution.verdict.misconceptionTags,
+        })
+      ) {
+        throw new LearnScoringInputError('Learn scored result unavailable')
+      }
+      if (attempt.criterionResultsJson !== undefined) {
+        let parsedCriterionResults: unknown
+        try {
+          parsedCriterionResults = JSON.parse(attempt.criterionResultsJson)
+        }
+        catch {
+          throw new LearnScoringInputError('Learn scored result unavailable')
+        }
+        if (scorerCanonicalJson(parsedCriterionResults) !== scorerCanonicalJson(execution.verdict.criterionResults)) {
+          throw new LearnScoringInputError('Learn scored result unavailable')
+        }
+      }
+      if (requiresEssentialEvidence) {
+        if (
+          typeof execution.allEssentialCriteriaMet !== 'boolean'
+          || execution.allEssentialCriteriaMet !== attempt.allEssentialCriteriaMet
+        ) {
+          throw new LearnScoringInputError('Learn scored result unavailable')
+        }
+        let parsedRubric: Parameters<typeof toEssentialCriteriaSpecs>[0]
+        try {
+          parsedRubric = JSON.parse(input.rubricSnapshot) as Parameters<typeof toEssentialCriteriaSpecs>[0]
+        }
+        catch {
+          throw new LearnScoringInputError('Learn scored result unavailable')
+        }
+        const specs = toEssentialCriteriaSpecs(parsedRubric)
+        if (isV2ModelAssessment && !specs.some(spec => spec.essential === true)) {
+          throw new LearnScoringInputError('Learn scored result unavailable')
+        }
+        const essentialEval = evaluateEssentialMasteryPass(specs, execution.verdict.criterionResults, 80)
+        if (
+          essentialEval.allEssentialCriteriaMet !== attempt.allEssentialCriteriaMet
+          || essentialEval.allEssentialCriteriaMet !== execution.allEssentialCriteriaMet
+          || essentialEval.passed !== passed
+        ) {
+          throw new LearnScoringInputError('Learn scored result unavailable')
+        }
+      }
+      else if (
+        (execution.allEssentialCriteriaMet !== undefined || attempt.allEssentialCriteriaMet !== undefined)
+        && execution.allEssentialCriteriaMet !== attempt.allEssentialCriteriaMet
+      ) {
+        throw new LearnScoringInputError('Learn scored result unavailable')
+      }
+      if (isR5Binding) {
+        if (
+          execution.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
+          || attempt.scorerEpoch !== execution.scorerEpoch
+          || !execution.scorerPrimaryModel
+          || !execution.scorerGuardModel
+          || !execution.guardResponseId?.trim()
+          || attempt.scorerModel !== execution.scorerPrimaryModel
+          || attempt.scorerGuardModel !== execution.scorerGuardModel
+          || attempt.guardResponseId !== execution.guardResponseId
+        ) {
+          throw new LearnScoringInputError('Learn scored result unavailable')
+        }
+      }
+    }
     return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'scored', submissionId,
       result: learnSafeAssessmentResultSchema.parse({ attemptId: attempt._id, scorePercent: attempt.serverScorePercent, thresholdPercent: 80,
         scoreCommittedAt: attempt.scoreCommittedAt, feedbackCodes: [response.validitySnapshot.status !== 'valid' || response.currentEligibility !== 'eligible' ? 'excluded_result'

@@ -5,6 +5,7 @@ import { appendTodayDependencyEvent } from './learnV2TodayWindow'
 import { measurementSupportPins, readMeasurementClaims, readMeasurementSupports } from './learnV2MeasurementEvidenceReads'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
+import { LEARN_V2_ASSESSMENT_V2_VERSION } from '../../shared/learn-v2-blueprint'
 import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits, assertMeasurementEvidenceRows, MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { assertMeasurementScoringContract } from '../../server/utils/learn-v2-measurement-item-contract'
 import { ConvexError, getDocumentSize } from 'convex/values'
@@ -400,9 +401,28 @@ async function loadFamily(ctx: QueryCtx | MutationCtx, family: Doc<'learnMeasure
       throw new MeasurementItemBoundsError('item_payload_limit')
     }
     parseLearnContract(learnMeasurementPublicationCandidateSchema, publication, itemLimits.publicationBytes)
-    const scoringInput = { rubric: member.privateScoring.kind === 'bounded_rubric'
-      ? { version: objective.assessmentContract.version, criteria: member.privateScoring.criteria }
-      : { version: objective.assessmentContract.version, criteria: objective.assessmentContract.criteria }, challenge: member.prompt,
+    const contract = objective.assessmentContract
+    let itemRubric: { version: string, criteria: typeof contract.criteria, essentialCriterionKeys?: string[] }
+    if (member.privateScoring.kind === 'bounded_rubric') {
+      if (contract.version === LEARN_V2_ASSESSMENT_V2_VERSION) {
+        const payloadCriterionKeys = new Set(member.privateScoring.criteria.map(criterion => criterion.key))
+        if (!contract.essentialCriterionKeys.length || contract.essentialCriterionKeys.some(key => !payloadCriterionKeys.has(key))) {
+          fail('pins_mismatch')
+        }
+        itemRubric = {
+          version: contract.version,
+          criteria: member.privateScoring.criteria,
+          essentialCriterionKeys: [...contract.essentialCriterionKeys],
+        }
+      } else {
+        itemRubric = { version: contract.version, criteria: member.privateScoring.criteria }
+      }
+    } else {
+      itemRubric = contract.version === LEARN_V2_ASSESSMENT_V2_VERSION
+        ? { version: contract.version, criteria: contract.criteria, essentialCriterionKeys: [...contract.essentialCriterionKeys] }
+        : { version: contract.version, criteria: contract.criteria }
+    }
+    const scoringInput = { rubric: itemRubric, challenge: member.prompt,
       ...(member.privateScoring.kind === 'bounded_rubric' ? { declaredStimulus: member.declaredStimulus } : {}),
       learnerResponse: 'x', evidence: claimManifest.flatMap(claim => claim.supports.map(pin => ({ claim: claim.claim, excerpt: excerpts.get(pin.sourceExcerptId)!.excerpt! })))
         .map((row, index) => ({ alias: `S${index + 1}`, ...row })) }
@@ -645,7 +665,13 @@ export async function publishInstructionalSessionCases(ctx: MutationCtx, userId:
   const catalog = publicationCatalog(ownerCatalog, pilot ?? undefined)
   const compared = await corpus(ctx, userId, catalog, new Set(), pilotSpaceId)
   const reservations = compared.cases.filter(row => row.usageClass === 'measurement_reserved' || row.reservedAt !== undefined)
-  const texts = [...candidate.blocks.map(row => row.content), ...candidate.claims.map(row => row.claim), measurementCanonical(candidate.assessmentRubric)]
+  const texts = [
+    ...candidate.blocks.map(row => row.content),
+    ...candidate.claims.map(row => row.claim),
+    ...(candidate.assessmentRubric !== null && candidate.assessmentRubric !== undefined
+      ? [measurementCanonical(candidate.assessmentRubric)]
+      : []),
+  ]
   const solutions = texts.map(text => equalGroupsTeachingSolution(separation?.kind === 'session' ? separation.candidate.generatorVersion : undefined, text))
   const fingerprints = await Promise.all(texts.map((text, index) => normalizedInstructionalCaseFingerprints(text, solutions[index]!)))
   if (fingerprints.some(pin => reservations.some(row => row.scenarioFingerprint === pin.scenarioFingerprint || row.solutionFingerprint === pin.solutionFingerprint))) fail('instructional_case_reserved')

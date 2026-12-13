@@ -67,23 +67,27 @@ import {
 import { isPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 import { LEARN_V2_ASSISTANCE_DELIVERY_VERSION } from '../shared/learn-v2-assistance'
 import {
+  deliverOpportunityAssistanceArgs,
+  deliverOpportunityAssistanceResultValidator,
+  getIndependentApplicationPromptArgs,
+  getIndependentApplicationPromptResultValidator,
+  openIndependentApplicationArgs,
+  openIndependentApplicationResultValidator,
+  terminalizeOpportunityAuthorityArgs,
+  terminalizeOpportunityAuthorityResultValidator,
+} from './lib/learnV2ApplicationRegistrationValidators'
+import {
   buildPriorInstructionPin,
   buildTypedRemedialCause,
   defaultFollowUpWorkloadCapacityHook,
-  deliverOpportunityAssistanceArgs,
   deliverOpportunityAssistanceForOwner,
-  deliverOpportunityAssistanceResultValidator,
   deliverOpportunityAssistanceWithMeta,
   derivePhaseDScoredMasteryOutcome,
   evaluateCalibrationCreditRevocation,
-  getIndependentApplicationPromptArgs,
-  getIndependentApplicationPromptResultValidator,
   isProspectivePhaseDOpportunity,
   isProspectivePhaseDSession,
   isScoringCallbackFenced,
-  openIndependentApplicationArgs,
   openIndependentApplicationForOwner,
-  openIndependentApplicationResultValidator,
   readIndependentApplicationPromptForOwner,
   registerCalibrationScoringProtectedWork,
   registerSessionAdmittedProtectedWork,
@@ -94,8 +98,6 @@ import {
   settleCalibrationScoringProtectedWork,
   settleOpportunityProtectedWork,
   settleOpportunityProtectedWorkAndObligations,
-  terminalizeOpportunityAuthorityArgs,
-  terminalizeOpportunityAuthorityResultValidator,
   terminalizeOpportunityForOwner,
   type FollowUpPlacementCapacityDecision,
   type FollowUpPlacementCapacityRequest,
@@ -375,8 +377,17 @@ function legacyFeedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProj
   }
 }
 
+function attemptUsesProtectedCriteria(attempt: Doc<'masteryAttempts'>): boolean {
+  return attempt.submissionId !== undefined
+    || attempt.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+    || (attempt.assessmentPins?.kind === 'session_application'
+      && attempt.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
+}
+
 function storedFeedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection {
-  return LEARN_MEASUREMENT_CAPABILITIES.responses ? feedback(attempt) : legacyFeedback(attempt)
+  return LEARN_MEASUREMENT_CAPABILITIES.responses || attemptUsesProtectedCriteria(attempt)
+    ? feedback(attempt)
+    : legacyFeedback(attempt)
 }
 
 function feedback(attempt: Doc<'masteryAttempts'>): ControlledFeedbackProjection {
@@ -477,7 +488,37 @@ async function legacyScoringScope(
   const work = await resolveStoredMeasurementWork(ctx, { userId, session: scope.session })
   if (work)
     throw new Error('Saved submission and verified execution receipt required')
+  // Recheck either positive v2 pin at reservation, input, dispatch and commit, even after rollback.
+  const objective = scope.objective.assessmentContract
+  if ((typeof objective === 'object' && objective.version === LEARN_V2_ASSESSMENT_V2_VERSION)
+    || snapshotPinsV2(scope.content.assessmentRubricSnapshot)) {
+    if (teachingGuard) throw new LearnTeachingUnavailableError()
+    throw new Error('Saved submission and verified execution receipt required')
+  }
   return scope
+}
+
+function snapshotPinsV2(snapshot: string | undefined): boolean {
+  if (!snapshot) return false
+  try {
+    const parsed: unknown = JSON.parse(snapshot)
+    return !!parsed && typeof parsed === 'object' && 'version' in parsed && parsed.version === LEARN_V2_ASSESSMENT_V2_VERSION
+  }
+  catch (error) {
+    // Legacy parse errors belong to scoring input, after the reservation is acquired.
+    if (error instanceof SyntaxError) return false
+    throw error
+  }
+}
+
+function legacyRubric(snapshot: string | undefined) {
+  const rubric = JSON.parse(snapshot ?? 'null') as {
+    version: string
+    essentialCriterionKeys?: string[]
+    criteria: Array<{ key: string, description?: string, weightPercent: number, essential?: boolean }>
+  } | null
+  if (!rubric || rubric.version !== 'learn-v2.assessment.v1') throw new Error('Started session rubric is unavailable')
+  return rubric
 }
 
 async function adaptiveScoringAuthority(
@@ -1564,6 +1605,26 @@ export const finishMasteryScoringFailure = internalMutation({
   },
 })
 
+function evaluateSessionVerdict(
+  rubric: Parameters<typeof toEssentialCriteriaSpecs>[0] & { version: string },
+  verdict: Infer<typeof scorerVerdictValidator>,
+  scorePercent: number,
+) {
+  const isR5Verdict = verdict.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION
+  if (!isR5Verdict) {
+    return { allEssentialCriteriaMet: undefined, effectiveScorePercent: scorePercent }
+  }
+  const evaluation = evaluateEssentialMasteryPass(toEssentialCriteriaSpecs(rubric), verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
+  if (
+    (verdict.allEssentialCriteriaMet !== undefined && verdict.allEssentialCriteriaMet !== evaluation.allEssentialCriteriaMet)
+    || (verdict.passed !== undefined && verdict.passed !== evaluation.passed)
+  ) throw new Error('Server scorer verdict is invalid')
+  return {
+    allEssentialCriteriaMet: evaluation.allEssentialCriteriaMet,
+    effectiveScorePercent: evaluation.passed ? scorePercent : Math.min(scorePercent, LEARN_V2_MASTERY_THRESHOLD - 1),
+  }
+}
+
 export const getMasteryScoringInput = internalQuery({
   args: {
     tokenIdentifier: v.string(), studySessionId: v.id('studySessions'), expectedSessionRevision: v.number(), expectedContentRevision: v.number(), expectedPlanRecordRevision: v.number(), expectedBlueprintRecordRevision: v.number(),
@@ -1590,8 +1651,8 @@ export const getMasteryScoringInput = internalQuery({
     }
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, args.studySessionId)
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, essentialCriterionKeys?: string[], criteria: Array<{ key: string, description?: string, weightPercent: number, essential?: boolean }> } | null
-    if (!rubric || rubric.version !== 'learn-v2.assessment.v1' || canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
+    const rubric = legacyRubric(scope.content.assessmentRubricSnapshot)
+    if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
@@ -2457,18 +2518,32 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       assertSealedR5ExecutionProvenance(response.scoringBinding.requestedModel, job, execution, receipt)
     }
     const scorePercent = receipt.verdict.scorePercent
-    let r5SealedEval: ReturnType<typeof evaluateEssentialMasteryPass> | null = null
+    let essentialEvaluation: ReturnType<typeof evaluateEssentialMasteryPass> | null = null
     if (response.scoringBinding.kind === 'deterministic') {
       const expected = await deterministicLearnScoringReceipt(input, receipt)
       if (scorerCanonicalJson(expected.verdict) !== scorerCanonicalJson(receipt.verdict)) throw new Error('Learn deterministic receipt mismatch')
     } else {
       if (scoreCriteria(input.scoringInput.rubric.criteria, receipt.verdict.criterionResults) !== scorePercent) throw new Error('Learn rubric receipt mismatch')
-      if (isR5SealedCommit) {
-        const parsedRubric = JSON.parse(input.rubricSnapshot) as { criteria: Array<{ key: string, weightPercent: number, essential?: boolean }>, essentialCriterionKeys?: string[] }
-        r5SealedEval = evaluateEssentialMasteryPass(toEssentialCriteriaSpecs(parsedRubric), receipt.verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
+      const isV2Rubric = response.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        || (response.assessmentPins.kind === 'session_application'
+          && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
+      if (isR5SealedCommit || isV2Rubric) {
+        const rubric = JSON.parse(input.rubricSnapshot) as Parameters<typeof toEssentialCriteriaSpecs>[0]
+        const specs = toEssentialCriteriaSpecs(rubric)
+        if (isV2Rubric && !specs.some(spec => spec.essential === true)) {
+          throw new Error('Learn scoring rubric essential criteria unavailable')
+        }
+        essentialEvaluation = evaluateEssentialMasteryPass(specs, receipt.verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
+        if (
+          isR5SealedCommit
+            ? execution.allEssentialCriteriaMet !== essentialEvaluation.allEssentialCriteriaMet
+            : execution.allEssentialCriteriaMet !== undefined && execution.allEssentialCriteriaMet !== essentialEvaluation.allEssentialCriteriaMet
+        ) {
+          throw new Error('Learn verified receipt required')
+        }
       }
     }
-    const effectiveScorePercent = r5SealedEval && !r5SealedEval.passed
+    const effectiveScorePercent = essentialEvaluation && !essentialEvaluation.passed
       ? Math.min(scorePercent, LEARN_V2_MASTERY_THRESHOLD - 1)
       : scorePercent
     const { record } = await getScopedMasteryRecord(ctx, args.tokenIdentifier, response.blueprintRevisionId, response.objectiveId)
@@ -2570,9 +2645,9 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
             guardResponseId: execution.guardResponseId!.trim(),
             ...(execution.scorerTieBreakerModel ? { scorerTieBreakerModel: execution.scorerTieBreakerModel } : {}),
             ...(execution.tieBreakerResponseId ? { tieBreakerResponseId: execution.tieBreakerResponseId.trim() } : {}),
-            allEssentialCriteriaMet: r5SealedEval!.allEssentialCriteriaMet,
           }
         : {}),
+      ...(essentialEvaluation ? { allEssentialCriteriaMet: essentialEvaluation.allEssentialCriteriaMet } : {}),
       criterionResultsJson: JSON.stringify(receipt.verdict.criterionResults), misconceptionTagsJson: JSON.stringify(receipt.verdict.misconceptionTags),
       masteryStateBefore: previousState, masteryStateAfter: outcome?.state ?? previousState,
       ...(phaseDActive
@@ -2647,9 +2722,15 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
       })
     }
     await settleAdaptiveProductReservation(ctx, job, false, now)
-    await ctx.db.patch(execution._id, { authoritativeAttemptId: attemptId, committedAt: now })
+    await ctx.db.patch(execution._id, {
+      authoritativeAttemptId: attemptId,
+      committedAt: now,
+      ...(essentialEvaluation && execution.allEssentialCriteriaMet === undefined
+        ? { allEssentialCriteriaMet: essentialEvaluation.allEssentialCriteriaMet }
+        : {}),
+    })
     await ctx.db.patch(job._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: now })
-    let opportunityPassed = r5SealedEval ? r5SealedEval.passed : scorePercent >= 80
+    let opportunityPassed = essentialEvaluation ? essentialEvaluation.passed : scorePercent >= 80
     if (
       HAS_PHASE_E_CAPABILITIES
       && LEARN_PHASE_E_CAPABILITIES.masteryLadder
@@ -2918,30 +2999,10 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
       if (!authority.allowed || authority.activity.scoringJobId !== scoringJob._id) throw new Error('Adaptive scoring reply requires reconciliation')
     }
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.session.startedSessionContentRevision !== scope.content.revision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, essentialCriterionKeys?: string[], criteria: Array<{ key: string, description?: string, weightPercent: number, essential?: boolean }> } | null
-    if (!rubric || rubric.version !== 'learn-v2.assessment.v1') throw new Error('Started session rubric is unavailable')
+    const rubric = legacyRubric(scope.content.assessmentRubricSnapshot)
     if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is no longer pinned to the objective')
     const scorePercent = scoreCriteria(rubric.criteria, args.scorerVerdict.criterionResults)
-    let allEssentialCriteriaMet: boolean | undefined
-    let effectivePassed = scorePercent >= LEARN_V2_MASTERY_THRESHOLD
-    if (isR5Verdict) {
-      const r5Eval = evaluateEssentialMasteryPass(
-        toEssentialCriteriaSpecs(rubric),
-        args.scorerVerdict.criterionResults,
-        LEARN_V2_MASTERY_THRESHOLD,
-      )
-      if (
-        (args.scorerVerdict.allEssentialCriteriaMet !== undefined
-          && args.scorerVerdict.allEssentialCriteriaMet !== r5Eval.allEssentialCriteriaMet)
-        || (args.scorerVerdict.passed !== undefined
-          && args.scorerVerdict.passed !== r5Eval.passed)
-      ) {
-        throw new Error('Server scorer verdict is invalid')
-      }
-      allEssentialCriteriaMet = r5Eval.allEssentialCriteriaMet
-      effectivePassed = r5Eval.passed
-    }
-    const effectiveScorePercent = effectivePassed ? scorePercent : Math.min(scorePercent, LEARN_V2_MASTERY_THRESHOLD - 1)
+    const { allEssentialCriteriaMet, effectiveScorePercent } = evaluateSessionVerdict(rubric, args.scorerVerdict, scorePercent)
     const storedControlledFeedback = projectControlledFeedback({
       criteria: LEARN_MEASUREMENT_CAPABILITIES.responses ? [] : rubric.criteria.map(row => ({ key: row.key, label: row.description?.trim() || row.key })),
       outcomes: LEARN_MEASUREMENT_CAPABILITIES.responses ? [] : args.scorerVerdict.criterionResults,
@@ -3005,7 +3066,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
         updatedAt: now,
       })
       await projectAdaptiveFeedback(ctx, scoringJob, attemptId, storedControlledFeedback)
-      await emitAdaptiveAttemptEvents(ctx, { job: scoringJob, attemptId, now, scorePercent, passed: effectivePassed, kind, assistanceLevel: scope.session.answerRevealedAt !== undefined ? 'reveal' : scope.session.substantiveHintUsedAt !== undefined ? 'hint' : 'none', outcome, scorerVersion: args.scorerVerdict.scorerVersion })
+      await emitAdaptiveAttemptEvents(ctx, { job: scoringJob, attemptId, now, scorePercent, passed: effectiveScorePercent >= LEARN_V2_MASTERY_THRESHOLD, kind, assistanceLevel: scope.session.answerRevealedAt !== undefined ? 'reveal' : scope.session.substantiveHintUsedAt !== undefined ? 'hint' : 'none', outcome, scorerVersion: args.scorerVerdict.scorerVersion })
     }
     await patchLearnSession(ctx, scope.session, { status: 'completed', revision: scope.session.revision + 1, auditReasonCode: 'mastery_attempt_recorded' })
     await observePilotTodayRouteLoss(ctx, args.tokenIdentifier)
@@ -3330,8 +3391,8 @@ export async function getTreatmentMasteryScoringInputInTx(
       pilotAllows: !hasStoredPilotScope(job),
     })
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, essentialCriterionKeys?: string[], criteria: Array<{ key: string, description?: string, weightPercent: number, essential?: boolean }> } | null
-    if (!rubric || rubric.version !== 'learn-v2.assessment.v1' || canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
+    const rubric = legacyRubric(scope.content.assessmentRubricSnapshot)
+    if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is unavailable')
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
@@ -3564,30 +3625,10 @@ export async function recordTreatmentMasteryAttemptInTx(
       pilotAllows: true,
     })
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.session.startedSessionContentRevision !== scope.content.revision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
-    const rubric = JSON.parse(scope.content.assessmentRubricSnapshot ?? 'null') as { version: string, essentialCriterionKeys?: string[], criteria: Array<{ key: string, description?: string, weightPercent: number, essential?: boolean }> } | null
-    if (!rubric || rubric.version !== 'learn-v2.assessment.v1') throw new Error('Started session rubric is unavailable')
+    const rubric = legacyRubric(scope.content.assessmentRubricSnapshot)
     if (canonicalJson(rubric) !== canonicalJson(scope.objective.assessmentContract)) throw new Error('Started session rubric is no longer pinned to the objective')
     const scorePercent = scoreCriteria(rubric.criteria, args.scorerVerdict.criterionResults)
-    let allEssentialCriteriaMet: boolean | undefined
-    let effectivePassed = scorePercent >= LEARN_V2_MASTERY_THRESHOLD
-    if (isR5Verdict) {
-      const r5Eval = evaluateEssentialMasteryPass(
-        toEssentialCriteriaSpecs(rubric),
-        args.scorerVerdict.criterionResults,
-        LEARN_V2_MASTERY_THRESHOLD,
-      )
-      if (
-        (args.scorerVerdict.allEssentialCriteriaMet !== undefined
-          && args.scorerVerdict.allEssentialCriteriaMet !== r5Eval.allEssentialCriteriaMet)
-        || (args.scorerVerdict.passed !== undefined
-          && args.scorerVerdict.passed !== r5Eval.passed)
-      ) {
-        throw new Error('Server scorer verdict is invalid')
-      }
-      allEssentialCriteriaMet = r5Eval.allEssentialCriteriaMet
-      effectivePassed = r5Eval.passed
-    }
-    const effectiveScorePercent = effectivePassed ? scorePercent : Math.min(scorePercent, LEARN_V2_MASTERY_THRESHOLD - 1)
+    const { allEssentialCriteriaMet, effectiveScorePercent } = evaluateSessionVerdict(rubric, args.scorerVerdict, scorePercent)
     const storedControlledFeedback = projectControlledFeedback({
       criteria: LEARN_MEASUREMENT_CAPABILITIES.responses ? [] : rubric.criteria.map(row => ({ key: row.key, label: row.description?.trim() || row.key })),
       outcomes: LEARN_MEASUREMENT_CAPABILITIES.responses ? [] : args.scorerVerdict.criterionResults,
@@ -4234,18 +4275,32 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       assertSealedR5ExecutionProvenance(response.scoringBinding.requestedModel, job, execution, receipt)
     }
     const scorePercent = receipt.verdict.scorePercent
-    let r5SealedEval: ReturnType<typeof evaluateEssentialMasteryPass> | null = null
+    let essentialEvaluation: ReturnType<typeof evaluateEssentialMasteryPass> | null = null
     if (response.scoringBinding.kind === 'deterministic') {
       const expected = await deterministicLearnScoringReceipt(input, receipt)
       if (scorerCanonicalJson(expected.verdict) !== scorerCanonicalJson(receipt.verdict)) throw new Error('Learn deterministic receipt mismatch')
     } else {
       if (scoreCriteria(input.scoringInput.rubric.criteria, receipt.verdict.criterionResults) !== scorePercent) throw new Error('Learn rubric receipt mismatch')
-      if (isR5SealedCommit) {
-        const parsedRubric = JSON.parse(input.rubricSnapshot) as { criteria: Array<{ key: string, weightPercent: number, essential?: boolean }>, essentialCriterionKeys?: string[] }
-        r5SealedEval = evaluateEssentialMasteryPass(toEssentialCriteriaSpecs(parsedRubric), receipt.verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
+      const isV2Rubric = response.assessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        || (response.assessmentPins.kind === 'session_application'
+          && response.assessmentPins.rubricVersion === LEARN_V2_ASSESSMENT_V2_VERSION)
+      if (isR5SealedCommit || isV2Rubric) {
+        const rubric = JSON.parse(input.rubricSnapshot) as Parameters<typeof toEssentialCriteriaSpecs>[0]
+        const specs = toEssentialCriteriaSpecs(rubric)
+        if (isV2Rubric && !specs.some(spec => spec.essential === true)) {
+          throw new Error('Learn scoring rubric essential criteria unavailable')
+        }
+        essentialEvaluation = evaluateEssentialMasteryPass(specs, receipt.verdict.criterionResults, LEARN_V2_MASTERY_THRESHOLD)
+        if (
+          isR5SealedCommit
+            ? execution.allEssentialCriteriaMet !== essentialEvaluation.allEssentialCriteriaMet
+            : execution.allEssentialCriteriaMet !== undefined && execution.allEssentialCriteriaMet !== essentialEvaluation.allEssentialCriteriaMet
+        ) {
+          throw new Error('Learn verified receipt required')
+        }
       }
     }
-    const effectiveScorePercent = r5SealedEval && !r5SealedEval.passed
+    const effectiveScorePercent = essentialEvaluation && !essentialEvaluation.passed
       ? Math.min(scorePercent, LEARN_V2_MASTERY_THRESHOLD - 1)
       : scorePercent
     const { record } = await getScopedMasteryRecord(ctx, args.tokenIdentifier, response.blueprintRevisionId, response.objectiveId)
@@ -4353,9 +4408,9 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
             guardResponseId: execution.guardResponseId!.trim(),
             ...(execution.scorerTieBreakerModel ? { scorerTieBreakerModel: execution.scorerTieBreakerModel } : {}),
             ...(execution.tieBreakerResponseId ? { tieBreakerResponseId: execution.tieBreakerResponseId.trim() } : {}),
-            allEssentialCriteriaMet: r5SealedEval!.allEssentialCriteriaMet,
           }
         : {}),
+      ...(essentialEvaluation ? { allEssentialCriteriaMet: essentialEvaluation.allEssentialCriteriaMet } : {}),
       criterionResultsJson: JSON.stringify(receipt.verdict.criterionResults), misconceptionTagsJson: JSON.stringify(receipt.verdict.misconceptionTags),
       masteryStateBefore: previousState, masteryStateAfter: outcome?.state ?? previousState,
       ...(txPhaseDActive
@@ -4443,9 +4498,15 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       })
     }
     await settleAdaptiveProductReservation(ctx, job, false, now)
-    await ctx.db.patch(execution._id, { authoritativeAttemptId: attemptId, committedAt: now })
+    await ctx.db.patch(execution._id, {
+      authoritativeAttemptId: attemptId,
+      committedAt: now,
+      ...(essentialEvaluation && execution.allEssentialCriteriaMet === undefined
+        ? { allEssentialCriteriaMet: essentialEvaluation.allEssentialCriteriaMet }
+        : {}),
+    })
     await ctx.db.patch(job._id, { status: 'succeeded', leaseToken: undefined, leaseExpiresAt: undefined, revision: job.revision + 1, updatedAt: now })
-    let txOpportunityPassed = r5SealedEval ? r5SealedEval.passed : scorePercent >= 80
+    let txOpportunityPassed = essentialEvaluation ? essentialEvaluation.passed : scorePercent >= 80
     if (
       HAS_PHASE_E_CAPABILITIES
       && LEARN_PHASE_E_CAPABILITIES.masteryLadder

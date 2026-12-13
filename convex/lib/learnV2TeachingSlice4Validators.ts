@@ -169,6 +169,7 @@ export const treatmentSessionContentInputValidator = v.union(
       title: v.string(),
       capability: v.string(),
       assessmentRubric: v.union(
+        v.null(),
         v.string(),
         v.object({
           version: v.literal('learn-v2.assessment.v1'),

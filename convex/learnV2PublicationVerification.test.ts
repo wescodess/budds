@@ -209,6 +209,7 @@ type VerifierWirePayload = {
   }>
   retrievalCheck: { targetObjectiveAlias: string, capability: string } | null
   remediationCheck: { basisAlias: string, predecessorContentDigest: string } | null
+  applicationSeparationCheck: { applicationSurfaceId: string, applicationCanonicalTextDigest: string } | null
 }
 
 /**
@@ -307,6 +308,16 @@ function createDeterministicVerifierAdapter(options: {
             changedReasoningVerified: true,
             freshCasesVerified: true,
             confidence: 0.91,
+            reasonCodes: [],
+          }
+        : null,
+      applicationSeparationVerdict: payload.applicationSeparationCheck
+        ? {
+            decision: 'pass',
+            applicationSurfaceId: payload.applicationSeparationCheck.applicationSurfaceId,
+            applicationCanonicalTextDigest: payload.applicationSeparationCheck.applicationCanonicalTextDigest,
+            holdsOutApplication: true,
+            confidence: 0.95,
             reasonCodes: [],
           }
         : null,

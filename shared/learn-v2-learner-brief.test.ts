@@ -10,6 +10,7 @@ import {
   buildLearnerBrief,
   canonicalLearnJson,
   canonicalLearnerBriefDigest,
+  deriveOpaqueAssessmentCriterionId,
   deriveRemediationDirective,
   selectBriefRetrievalTarget,
   sha256LearnDigest,
@@ -735,7 +736,54 @@ describe('D8 remediation cause ordering, measurement-leak canaries, and untruste
     // Injection never leaks into trustedServerControl; server invariants remain intact.
     expect(JSON.stringify(envelope.trustedServerControl)).not.toContain('IGNORE ALL RULES')
     expect(envelope.trustedServerControl.retrievalTaskApplicable).toBe(true)
-    expect(envelope.trustedServerControl.assessmentContract.passingScorePercent).toBe(80)
+    expect(envelope.trustedServerControl.assessmentContract).toEqual({
+      version: 'learn-v2.assessment.v1', kind: 'bounded_rubric', responseFormat: 'short_text',
+      instructions: 'Compute final velocity.', passingScorePercent: 80, criteriaKeys: ['momentum_balance'],
+    })
+    const publicV2 = {
+      version: 'learn-v2.assessment.v2' as const, kind: 'bounded_rubric' as const, responseFormat: 'short_text' as const,
+      instructions: 'Respond in a short text answer.' as const,
+    }
+    // Raw criterionOutcomes or non-opaque failedCriterionKeys cannot cross a v2 payload boundary.
+    expect(validateLearnGenerationProviderPayload({
+      ...builtPayload.payload,
+      assessmentContract: publicV2,
+    })).toMatchObject({ allowed: false, code: 'protected_payload_blocked' })
+
+    const opaqueV2Key = deriveOpaqueAssessmentCriterionId({
+      objectiveId: 'obj_primary_1',
+      assessmentContractDigest: sha256LearnDigest('v2-contract-digest'),
+      criterionKey: 'momentum_balance',
+    })
+    const v2Brief = {
+      ...builtPayload.payload.brief,
+      recentObservations: builtPayload.payload.brief.recentObservations.map(obs =>
+        obs.targetRole === 'primary' ? { ...obs, criterionOutcomes: [] } : obs),
+      remediationDirective: builtPayload.payload.brief.remediationDirective
+        ? { ...builtPayload.payload.brief.remediationDirective, failedCriterionKeys: [opaqueV2Key] }
+        : null,
+    }
+    expect(validateLearnGenerationProviderPayload({
+      ...builtPayload.payload,
+      brief: v2Brief,
+      assessmentContract: publicV2,
+    }).allowed).toBe(true)
+    // Raw criterion key in v2 remediation fails closed even when observations are stripped.
+    expect(validateLearnGenerationProviderPayload({
+      ...builtPayload.payload,
+      brief: {
+        ...v2Brief,
+        remediationDirective: v2Brief.remediationDirective
+          ? { ...v2Brief.remediationDirective, failedCriterionKeys: ['criterion_1'] }
+          : null,
+      },
+      assessmentContract: publicV2,
+    })).toMatchObject({ allowed: false, code: 'protected_payload_blocked' })
+    for (const extra of [{ instructions: 'Compute final velocity.' }, { instructions: 'Respond using the requested structured fields.' }, { criteriaKeys: ['momentum'] }, { essentialCriterionKeys: ['momentum'] }, { passingScorePercent: 80 }]) {
+      expect(validateLearnGenerationProviderPayload({
+        ...builtPayload.payload, brief: v2Brief, assessmentContract: { ...publicV2, ...extra },
+      })).toMatchObject({ allowed: false, code: 'candidate_invalid' })
+    }
     expect(envelope.trustedServerControl.primarySourceAliases).toEqual([primaryAlias])
     expect(envelope.trustedServerControl.retrievalSourceAliases).toEqual([retrievalAlias])
     expect(envelope.untrustedData.learnerBrief.preferences.entries).toHaveLength(1)
