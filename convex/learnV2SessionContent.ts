@@ -6862,6 +6862,12 @@ export async function commitTreatmentSessionContentCandidateInTx(
       await blockGuarded(ctx, job, error.code, guard);
       return { status: 'blocked' as const };
     }
+    const catalogs = await ctx.db.query("learnAssessmentCatalogs").withIndex("by_userId", q => q.eq("userId", args.tokenIdentifier)).take(2);
+    if (catalogs.length) {
+      const scope = catalogs[0]?.measurementCapability?.enabled === true
+        ? (await sessionMeasurementScope(ctx, args.tokenIdentifier, input.session)).scope : null;
+      await publishInstructionalSessionCases(ctx, args.tokenIdentifier, scope, candidate);
+    }
   }
   const now = Date.now();
   const effectiveTreatmentV1RoutingVersion = job.modelRoutingVersion

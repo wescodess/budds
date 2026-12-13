@@ -8030,4 +8030,183 @@ describe('Issue #850: Atomic instructional novelty proof bound to committed cata
     const sealed = (await t.run(ctx => ctx.db.get(accepted.submissionId)))!
     expect(sealed.validitySnapshot).toMatchObject({ status: 'valid', measurementEligible: true })
   })
+
+  test('R2b regression: registered legacy v1 treatment commit enforces holdout reservation and binds novelty proofs to the committed catalogue revision', async () => {
+    const runLegacyTreatmentCommit = async (tag: string, reserveApplicationPrompt: boolean) => {
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({
+        rubric: CONTRACT_V1,
+        tag,
+        treatment: true,
+        catalogMeasurementEnabled: true,
+      })
+      const leased = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'lease',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        expectedRevision: 1,
+      })
+      if (leased.kind !== 'leased') throw new Error(JSON.stringify(leased))
+      const begun = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'begin',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken: leased.leaseToken,
+        expectedRevision: leased.revision,
+      })
+      if (begun.kind !== 'running') throw new Error(JSON.stringify(begun))
+      const appPrompt = `Legacy treatment v1 application prompt for ${tag}.`
+      const { excerptId, snapshotId } = await t.run(async (ctx) => {
+        const snap = (await ctx.db.query('learnSourceSnapshots').first())!
+        const exc = (await ctx.db.query('learnSourceExcerpts')
+          .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
+            q.eq('userId', OWNER.tokenIdentifier).eq('sourceSnapshotId', snap._id).eq('evidencePurgedAt', undefined))
+          .first())!
+        await ctx.db.patch(ids.jobId, {
+          briefSnapshotId: undefined,
+          dispatchSupportingSourceSnapshotIds: [snap._id],
+          providerModel: 'openai/gpt-4o',
+          providerResponseId: `resp-${tag}`,
+          providerResponseModel: 'openai/gpt-4o',
+          verifierModel: undefined,
+          modelRoutingVersion: undefined,
+          dispatchRouteSnapshot: undefined,
+          checkpoint: 'verifier_dispatch_started',
+        })
+        if (reserveApplicationPrompt) {
+          const fp = await normalizedInstructionalCaseFingerprints(appPrompt, appPrompt)
+          const reservedCaseId = await ctx.db.insert('learnAssessmentCases', {
+            userId: OWNER.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            caseKey: `reserved-${tag}`,
+            usageClass: 'unknown',
+            scenarioFingerprint: fp.scenarioFingerprint,
+            solutionFingerprint: fp.solutionFingerprint,
+            identityPolicyVersion: 'learn-v2.case-identity.v1',
+            createdAt: BASE_NOW,
+          })
+          const valId = await ctx.db.insert('learnMeasurementValidations', {
+            userId: OWNER.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            createdAt: BASE_NOW,
+            learningVoidId: ids.voidId,
+            blueprintRevisionId: ids.blueprintRevisionId,
+            objectiveId: ids.objectiveId,
+            blueprintRecordRevision: 1,
+            assessmentContractVersion: CONTRACT_V1.version,
+            assessmentContractDigest: await measurementDigest(CONTRACT_V1),
+            depth: 'working',
+            subject: { kind: 'case', caseId: reservedCaseId },
+            subjectRevision: 1,
+            subjectDigest: await measurementDigest(fp),
+            check: 'same_case_novelty',
+            decision: 'pass',
+            reasonCode: 'validated_inventory',
+            validatorVersion: measurementItemAdapters.version,
+            validatorModel: null,
+            promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+            harnessArtifactDigest: `sha256:${'1'.repeat(64)}`,
+            comparedCatalogRevision: 1,
+            corpusDigest: `sha256:${'2'.repeat(64)}`,
+            coverageWatermark: `wm-${tag}`,
+            evidenceStatus: 'available',
+          })
+          await ctx.db.patch(reservedCaseId, {
+            usageClass: 'measurement_reserved',
+            identityValidationId: valId,
+            reservedAt: BASE_NOW,
+          })
+        }
+        return { excerptId: exc._id, snapshotId: snap._id }
+      })
+      const blocks = [
+        'retrieval',
+        'objective',
+        'cold_attempt',
+        'explanation',
+        'worked_example',
+        'faded_example',
+        'independent_application',
+        'confidence_teach_back',
+        'misconception_feedback',
+        'next_review',
+      ].map((kind, order) => ({
+        order,
+        kind,
+        content: kind === 'independent_application' ? appPrompt : `${kind} block content for ${tag}.`,
+        claimOrders: [0],
+      }))
+      const candidateJson = JSON.stringify({
+        version: 'learn-v2.session-content.v1',
+        generatorVersion: `legacy-treat-v1-${tag}`,
+        assessmentRubric: CONTRACT_V1,
+        blocks,
+        claims: [{
+          order: 0,
+          claim: 'Total linear momentum remains conserved in an isolated system.',
+          supportSourceSnapshotIds: [String(snapshotId)],
+        }],
+      })
+      const verifierDecisionsJson = JSON.stringify({
+        version: 'learn-v2.entailment.v2',
+        decisions: [{
+          claimOrder: 0,
+          sourceSnapshotId: String(snapshotId),
+          sourceExcerptId: String(excerptId),
+          decision: 'entailed',
+          verifierVersion: 'learn-v2.entailment.v2',
+          confidence: 0.95,
+        }],
+      })
+      const commitCall = () => t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'commit',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken: leased.leaseToken,
+        expectedRevision: begun.revision,
+        candidateJson,
+        verifierDecisionsJson,
+      })
+      return { t, ids, appPrompt, commitCall }
+    }
+
+    // Variant: exact reserved-case match fails closed with instructional_case_reserved and writes zero content.
+    const reserved = await runLegacyTreatmentCommit('850-r2b-treat-v1-reserved', true)
+    await expect(reserved.commitCall()).rejects.toThrow('instructional_case_reserved')
+    const reservedAudit = await reserved.t.run(async ctx => ({
+      contents: await ctx.db.query('sessionContent').collect(),
+      catalog: (await ctx.db.get(reserved.ids.catalogId))!,
+      validations: await ctx.db.query('learnMeasurementValidations').collect(),
+    }))
+    expect(reservedAudit.contents).toHaveLength(0)
+    expect(reservedAudit.catalog.catalogRevision).toBe(1)
+    expect(reservedAudit.validations).toHaveLength(1)
+
+    // Control: clean legacy v1 treatment commit succeeds, advances catalogue 1 -> 2, and binds novelty proofs.
+    const clean = await runLegacyTreatmentCommit('850-r2b-treat-v1-clean', false)
+    expect(await clean.commitCall()).toMatchObject({ kind: 'ready' })
+    const cleanAudit = await clean.t.run(async (ctx) => {
+      const catalog = (await ctx.db.get(clean.ids.catalogId))!
+      const cases = await ctx.db.query('learnAssessmentCases')
+        .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+        .take(64)
+      const fp = await normalizedInstructionalCaseFingerprints(clean.appPrompt, clean.appPrompt)
+      const appCase = cases.find(row => row.scenarioFingerprint === fp.scenarioFingerprint && row.solutionFingerprint === fp.solutionFingerprint)!
+      const validation = (await ctx.db.get(appCase.identityValidationId!))!
+      const expectedCorpusDigest = await computeMeasurementCorpusDigest(catalog, cases)
+      const expectedHarnessDigest = await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: expectedCorpusDigest })
+      return { catalog, validation, expectedCorpusDigest, expectedHarnessDigest, expectedSubjectDigest: await measurementDigest(fp) }
+    })
+    expect(cleanAudit.catalog.catalogRevision).toBe(2)
+    expect(cleanAudit.validation).toMatchObject({
+      reasonCode: 'instructional_holdout_checked',
+      decision: 'pass',
+      check: 'same_case_novelty',
+      comparedCatalogRevision: 2,
+      corpusDigest: cleanAudit.expectedCorpusDigest,
+      harnessArtifactDigest: cleanAudit.expectedHarnessDigest,
+      subjectDigest: cleanAudit.expectedSubjectDigest,
+      validatorVersion: measurementItemAdapters.version,
+      promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+    })
+  })
 })
