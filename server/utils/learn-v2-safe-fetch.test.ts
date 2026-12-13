@@ -657,18 +657,40 @@ it('preserves exact base 0618dda5 safeFetchSource classification across all 5 pu
     excerpt: 'Redirected permitted text.',
   })
 
-  // 3. 410 -> http_status (non-retryable)
+  // 3. 410 -> http_status (non-retryable) with definitiveWithdrawalReason metadata preserved
   await expect(safeFetchSource('https://example.com/gone', {
     transport: sequence(response(404), response(410, { 'content-type': 'text/html' })),
-  })).rejects.toMatchObject({ code: 'http_status', retryable: false })
+  })).rejects.toMatchObject({
+    code: 'http_status',
+    retryable: false,
+    definitiveWithdrawalReason: 'resource_gone',
+    observedUrls: ['https://example.com/gone'],
+  })
 
-  // 4. 401 + Content-Range -> partial_content
+  // 4. 401 + Content-Range -> partial_content with definitiveWithdrawalReason metadata preserved
   await expect(safeFetchSource('https://example.com/partial-auth', {
     transport: sequence(response(404), response(401, { 'content-type': 'text/html', 'content-range': 'bytes 0-10/100' })),
-  })).rejects.toMatchObject({ code: 'partial_content', retryable: false })
+  })).rejects.toMatchObject({
+    code: 'partial_content',
+    retryable: false,
+    definitiveWithdrawalReason: 'authentication_required',
+    observedUrls: ['https://example.com/partial-auth'],
+  })
 
-  // 5. 200 application/json + noarchive -> unsupported_mime
+  // 5. 200 application/json + noarchive -> unsupported_mime with definitiveWithdrawalReason metadata preserved
   await expect(safeFetchSource('https://example.com/api.json', {
     transport: sequence(response(404), response(200, { 'content-type': 'application/json', 'x-robots-tag': 'noarchive' }, '{}')),
-  })).rejects.toMatchObject({ code: 'unsupported_mime', retryable: false })
+  })).rejects.toMatchObject({
+    code: 'unsupported_mime',
+    retryable: false,
+    definitiveWithdrawalReason: 'rights_prohibited',
+    observedUrls: ['https://example.com/api.json'],
+  })
+
+  // 6. Transient 503 + noarchive stays retryable with NO definitiveWithdrawalReason
+  const err503 = await safeFetchSource('https://example.com/retryable-noarchive', {
+    transport: sequence(response(404), response(503, { 'content-type': 'text/plain', 'x-robots-tag': 'noarchive' })),
+  }).catch((e: unknown) => e)
+  expect(err503).toMatchObject({ code: 'http_status', retryable: true })
+  expect((err503 as SafeFetchError).definitiveWithdrawalReason).toBeUndefined()
 })

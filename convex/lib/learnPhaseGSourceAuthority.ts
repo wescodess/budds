@@ -16,7 +16,6 @@ type Identity = Doc<'learnSourceIdentities'>
 const DEFAULT_RIGHTS_POLICY_VERSION = 'learn-v2.rights.v2'
 const MAX_STORED_GRANTS = 12
 const AMBIGUOUS_EVIDENCE_SCAN_LIMIT = 128
-const ORIGIN_SCAN_LIMIT = 512
 const IDENTITY_SNAPSHOT_SCAN_LIMIT = 64
 export const PHASE_G_INLINE_BACKFILL_LIMIT = 16
 export const PHASE_G_BACKFILL_BATCH_SIZE = 32
@@ -470,12 +469,40 @@ async function snapshotNeedsAmbiguousOrMismatchSweep(
   )
   if (!isKeyedToTarget && !locatorMatches) return false
   if (snapshot.publicRightsKey === undefined) return true
-  if (snapshot.publicAccess?.rightsMetadataHash === undefined || snapshot.publicAccess?.backfilled === true) {
+  if (snapshot.publicAccess?.rightsMetadataHash === undefined) {
     return true
   }
   if (snapshot.publicAccess.rightsMetadataHash !== rightsMetadataHash) return true
   if (!snapshot.contentHash) return true
   return (await sourceContentKey(snapshot.contentHash)) !== contentKey
+}
+
+// Narrow directory-scoped `%`-prefix ranges (`[dir + '%', dir + '&')`) that
+// match ONLY percent-encoded path segments without scanning canonical paths
+// (`'%'` is ASCII 0x25, `'&'` is 0x26; canonical paths never encode unreserved chars).
+function deriveEncodedSegmentRanges(pathUrl: string): Array<{ prefix: string, upperBound: string }> {
+  let parsed: URL
+  try {
+    parsed = new URL(pathUrl)
+  }
+  catch {
+    return []
+  }
+  const ranges: Array<{ prefix: string, upperBound: string }> = []
+  const segments = parsed.pathname.split('/').filter(Boolean)
+  let dir = `${parsed.origin}/`
+  ranges.push({ prefix: `${dir}%`, upperBound: `${dir}&` })
+  for (let i = 0; i < Math.min(segments.length - 1, 3); i++) {
+    dir += `${segments[i]}/`
+    ranges.push({ prefix: `${dir}%`, upperBound: `${dir}&` })
+  }
+  return ranges
+}
+
+function pathQueryRanges(pathUrl: string): Array<{ prefix: string, upperBound: string }> {
+  const prefixes = pathUrl.endsWith('/') ? [`${pathUrl}?`] : [`${pathUrl}?`, `${pathUrl}/?`]
+  // '?' is ASCII 0x3F; '@' is ASCII 0x40, yielding an exact query-prefix range.
+  return prefixes.map(prefix => ({ prefix, upperBound: `${prefix.slice(0, -1)}@` }))
 }
 
 async function hasAmbiguousLegacyEvidenceToSweep(
@@ -574,55 +601,95 @@ async function hasAmbiguousLegacyEvidenceToSweep(
   }
   if (unkeyedSnaps.length === AMBIGUOUS_EVIDENCE_SCAN_LIMIT) return true
 
-  const range = deriveOriginRange(reprUrl)
-  if (!range) return false
-
+  // Resolve exact-path, query-prefix, and percent-encoded-segment candidates
+  // strictly via narrow indexed ranges (never whole-origin scans) so unrelated
+  // same-origin identities/cache rows at arbitrary cardinality incur 0 sweeps.
   const queryBearing = hasRepresentationQuery(reprUrl)
-  const [originShared, originIdentities] = await Promise.all([
-    queryBearing
-      ? Promise.resolve([])
-      : ctx.db.query('phaseGSharedPublicSources')
-          .withIndex('by_canonicalUrl', q =>
-            q.gte('canonicalUrl', range.prefix).lt('canonicalUrl', range.upperBound))
-          .take(ORIGIN_SCAN_LIMIT),
-    ctx.db.query('learnSourceIdentities')
-      .withIndex('by_canonicalUrl', q =>
-        q.gte('canonicalUrl', range.prefix).lt('canonicalUrl', range.upperBound))
-      .take(ORIGIN_SCAN_LIMIT),
-  ])
+  const exactPathUrls = pathUrl.endsWith('/') ? [pathUrl] : [pathUrl, `${pathUrl}/`]
+  const queryRanges = pathQueryRanges(pathUrl)
+  const encodedRanges = deriveEncodedSegmentRanges(pathUrl)
 
   if (!queryBearing) {
-    for (const row of originShared) {
-      if (row.rightsStatus !== 'permitted' || isPhaseGMetaKey(row.canonicalUrl)) continue
-      if (deriveCanonicalRightsUrl(row.canonicalUrl) !== pathUrl) continue
-      if (row.canonicalUrl !== pathUrl) return true
-      if (row.contentHash.trim() && await sourceContentKey(row.contentHash) !== contentKey) return true
-      const rowMeta = row.rightsMetadataHash ?? await sourceRightsMetadataKey({
-        rightsProvenance: row.rightsProvenance,
-        license: row.license,
-        licenseUrl: row.licenseUrl,
-      })
-      if (rowMeta !== rightsMetadataHash) return true
+    const sharedBatches = await Promise.all([
+      ...exactPathUrls.map(exactUrl =>
+        ctx.db.query('phaseGSharedPublicSources')
+          .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', exactUrl))
+          .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
+      ),
+      ...queryRanges.map(range =>
+        ctx.db.query('phaseGSharedPublicSources')
+          .withIndex('by_canonicalUrl', q =>
+            q.gte('canonicalUrl', range.prefix).lt('canonicalUrl', range.upperBound))
+          .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
+      ),
+      ...encodedRanges.map(range =>
+        ctx.db.query('phaseGSharedPublicSources')
+          .withIndex('by_canonicalUrl', q =>
+            q.gte('canonicalUrl', range.prefix).lt('canonicalUrl', range.upperBound))
+          .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
+      ),
+    ])
+    for (const batch of sharedBatches) {
+      for (const row of batch) {
+        if (row.rightsStatus !== 'permitted' || isPhaseGMetaKey(row.canonicalUrl)) continue
+        if (deriveCanonicalRightsUrl(row.canonicalUrl) !== pathUrl) continue
+        if (row.canonicalUrl !== pathUrl) return true
+        if (row.contentHash.trim() && await sourceContentKey(row.contentHash) !== contentKey) return true
+        const rowMeta = row.rightsMetadataHash ?? await sourceRightsMetadataKey({
+          rightsProvenance: row.rightsProvenance,
+          license: row.license,
+          licenseUrl: row.licenseUrl,
+        })
+        if (rowMeta !== rightsMetadataHash) return true
+      }
+      if (batch.length === AMBIGUOUS_EVIDENCE_SCAN_LIMIT) return true
     }
-    if (originShared.length === ORIGIN_SCAN_LIMIT) return true
   }
 
-  for (const identity of originIdentities) {
-    if (identity.origin === 'folder_document' || identity.tombstonedAt !== undefined) continue
-    const idUrl = identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator
-    if (deriveCanonicalRepresentationUrl(idUrl) !== reprUrl) continue
-    const snaps = await ctx.db.query('learnSourceSnapshots')
-      .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q =>
-        q.eq('userId', identity.userId).eq('sourceIdentityId', identity._id).eq('evidencePurgedAt', undefined))
-      .take(IDENTITY_SNAPSHOT_SCAN_LIMIT)
-    for (const snap of snaps) {
-      if (await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathKey, reprKey, contentKey, rightsMetadataHash, identity)) {
-        return true
+  const identityBatches = await Promise.all([
+    ...(queryBearing
+      ? queryRanges.map(range =>
+          ctx.db.query('learnSourceIdentities')
+            .withIndex('by_canonicalUrl', q =>
+              q.gte('canonicalUrl', range.prefix).lt('canonicalUrl', range.upperBound))
+            .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
+        )
+      : exactPathUrls.map(exactUrl =>
+          ctx.db.query('learnSourceIdentities')
+            .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', exactUrl))
+            .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
+        )),
+    ...encodedRanges.map(range =>
+      ctx.db.query('learnSourceIdentities')
+        .withIndex('by_canonicalUrl', q =>
+          q.gte('canonicalUrl', range.prefix).lt('canonicalUrl', range.upperBound))
+        .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
+    ),
+  ])
+
+  const seenIdentityIds = new Set<string>()
+  for (const batch of identityBatches) {
+    for (const identity of batch) {
+      const idStr = String(identity._id)
+      if (seenIdentityIds.has(idStr)) continue
+      seenIdentityIds.add(idStr)
+      if (identity.origin === 'folder_document' || identity.tombstonedAt !== undefined) continue
+      const idUrl = identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator
+      if (deriveCanonicalRepresentationUrl(idUrl) !== reprUrl) continue
+      const snaps = await ctx.db.query('learnSourceSnapshots')
+        .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q =>
+          q.eq('userId', identity.userId).eq('sourceIdentityId', identity._id).eq('evidencePurgedAt', undefined))
+        .take(IDENTITY_SNAPSHOT_SCAN_LIMIT)
+      for (const snap of snaps) {
+        if (await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathKey, reprKey, contentKey, rightsMetadataHash, identity)) {
+          return true
+        }
       }
+      if (snaps.length >= IDENTITY_SNAPSHOT_SCAN_LIMIT) return true
     }
-    if (snaps.length >= IDENTITY_SNAPSHOT_SCAN_LIMIT) return true
+    if (batch.length === AMBIGUOUS_EVIDENCE_SCAN_LIMIT) return true
   }
-  return originIdentities.length === ORIGIN_SCAN_LIMIT
+  return false
 }
 
 export async function loadPendingRightsSweeps(
@@ -1049,6 +1116,105 @@ export async function commitVerifiedPublicAccess(
   }
 }
 
+// Read-only rollback-transition provenance pinner used ONLY when Phase G is
+// rolled back (`HAS_PHASE_G_CAPABILITIES === false`) while an active Phase G
+// fetch lease (`observationVersion >= 0`) is still in flight. Fails closed if
+// any visited hop is already `prohibited` and pins normalized `publicAccess`
+// against existing `rightsRevision ?? 0` WITHOUT inserting any new
+// `phaseGSharedPublicSources` rows, so arbitrary-cardinality rollback fetches
+// immediately enforce live suppression pre-drain with zero numerical caps.
+export async function pinRollbackTransitionPublicAccess(
+  ctx: ReadCtx,
+  args: {
+    submitted: string
+    fetched: string
+    observedUrls?: readonly string[]
+    hash: string
+    rightsProvenance: 'link_license' | 'html_license'
+    license?: string
+    licenseUrl?: string
+    rightsPolicyVersion?: string
+  },
+): Promise<
+  | { kind: 'rejected' | 'withdrawn' }
+  | {
+      kind: 'ok'
+      publicAccess: {
+        submitted: StoredRightsGrant
+        fetched: StoredRightsGrant
+        hops: StoredRightsGrant[]
+        rightsMetadataHash: string
+        backfilled: true
+      }
+      primaryRightsKey: string
+      primaryRightsRevision: number
+    }
+> {
+  const reprFetched = deriveCanonicalRepresentationUrl(args.fetched)
+  const canonicalFetched = deriveCanonicalRightsUrl(args.fetched)
+  const reprSubmitted = deriveCanonicalRepresentationUrl(args.submitted)
+  const canonicalSubmitted = deriveCanonicalRightsUrl(args.submitted)
+  if (!reprFetched || !canonicalFetched || !reprSubmitted || !canonicalSubmitted || !args.hash.trim()) {
+    return { kind: 'rejected' }
+  }
+  const reprUrlList = [...new Set([
+    reprFetched,
+    reprSubmitted,
+    ...(args.observedUrls ?? []).map(deriveCanonicalRepresentationUrl).filter((url): url is string => url !== null),
+  ])]
+  if (reprUrlList.length > 6) return { kind: 'rejected' }
+
+  const rightsMetadataHash = await sourceRightsMetadataKey({
+    rightsProvenance: args.rightsProvenance,
+    license: args.license,
+    licenseUrl: args.licenseUrl,
+    rightsPolicyVersion: args.rightsPolicyVersion,
+  })
+
+  const pathEntries = new Map<string, Authority>()
+  const pathGrants = new Map<string, StoredRightsGrant>()
+  const reprGrants = new Map<string, StoredRightsGrant>()
+
+  for (const reprUrl of reprUrlList) {
+    const pathUrl = deriveCanonicalRightsUrl(reprUrl)
+    if (!pathUrl) return { kind: 'rejected' }
+    const isBarePath = reprUrl === pathUrl
+
+    let pathEntry = pathEntries.get(pathUrl)
+    if (!pathEntry) {
+      const loaded = await readAuthority(ctx, pathUrl)
+      if (!loaded || loaded.denied) return { kind: 'withdrawn' }
+      pathEntry = loaded
+      pathEntries.set(pathUrl, pathEntry)
+      pathGrants.set(pathUrl, { key: pathEntry.key, revision: pathEntry.revision, pathOnly: true })
+    }
+
+    const reprEntry = await readRepresentationAuthority(ctx, reprUrl, isBarePath ? (pathEntry.cache ?? null) : null)
+    if (!reprEntry || reprEntry.denied) return { kind: 'withdrawn' }
+    reprGrants.set(reprUrl, { key: reprEntry.key, revision: reprEntry.revision })
+  }
+
+  const hopsMap = new Map<string, StoredRightsGrant>()
+  for (const grant of pathGrants.values()) hopsMap.set(grant.key, grant)
+  for (const grant of reprGrants.values()) hopsMap.set(grant.key, grant)
+  const submittedGrant = pathGrants.get(canonicalSubmitted)!
+  const fetchedPathGrant = pathGrants.get(canonicalFetched)!
+  const primaryGrant = reprGrants.get(reprFetched) ?? fetchedPathGrant
+
+  return {
+    kind: 'ok',
+    publicAccess: {
+      submitted: submittedGrant,
+      fetched: fetchedPathGrant,
+      hops: [...hopsMap.values()],
+      rightsMetadataHash,
+      backfilled: true as const,
+    },
+    primaryRightsKey: primaryGrant.key,
+    primaryRightsRevision: primaryGrant.revision,
+  }
+}
+
 export async function withdrawObservedPublicAccess(
   ctx: MutationCtx,
   args: {
@@ -1422,7 +1588,10 @@ export async function isPhaseGSnapshotWithdrawn(
     if (!reprKey || checkedReprKeys.has(reprKey)) continue
     checkedReprKeys.add(reprKey)
     const reprEntry = await readRepresentationAuthority(ctx, url)
-    const expectedReprRev = (!pins || pins.backfilled) && snapshot.publicRightsKey === reprKey ? (snapshot.publicRightsRevision ?? 0) : 0
+    const matchingReprHop = pins?.hops?.find(h => h.key === reprKey)
+    const expectedReprRev = matchingReprHop
+      ? matchingReprHop.revision
+      : ((!pins || pins.backfilled) && snapshot.publicRightsKey === reprKey ? (snapshot.publicRightsRevision ?? 0) : 0)
     if (reprEntry && (reprEntry.denied || (reprEntry.root && reprEntry.revision !== expectedReprRev)
       || (reprEntry.contentKey && reprEntry.contentKey !== contentKey)
       || (reprEntry.rightsMetadataHash && !ordinarySnapshotMatchesObservedRightsMetadata(snapshot, reprEntry.rightsMetadataHash)))) {
@@ -1430,7 +1599,8 @@ export async function isPhaseGSnapshotWithdrawn(
     }
     if ((!pins || pins.backfilled) && !hasRepresentationQuery(url) && !reprEntry?.root) {
       const pathEntry = await readAuthority(ctx, url)
-      if (pathEntry?.rightsMetadataHash && !ordinarySnapshotMatchesObservedRightsMetadata(snapshot, pathEntry.rightsMetadataHash)) {
+      if (pathEntry && ((pathEntry.contentKey && pathEntry.contentKey !== contentKey)
+        || (pathEntry.rightsMetadataHash && !ordinarySnapshotMatchesObservedRightsMetadata(snapshot, pathEntry.rightsMetadataHash)))) {
         return true
       }
     }

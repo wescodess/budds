@@ -7,6 +7,7 @@ import { action, type ActionCtx } from './_generated/server'
 import {
   LEARN_V2_FETCH_POLICY_VERSION,
   SafeFetchError,
+  safeFetchDefinitiveFailureCode,
   safeFetchSource,
   safeFetchWithdrawalReason,
   type SafeFetchResult,
@@ -45,14 +46,18 @@ export async function orchestrateSourceFetch(
     }
     const leaseId = admission.leaseId as never
     const leaseToken = String(admission.leaseToken)
-    const trackPublicAccess = HAS_PHASE_G_CAPABILITIES || typeof admission.observationVersion === 'number'
+    const trackPublicAccess = HAS_PHASE_G_CAPABILITIES
+      || (typeof admission.observationVersion === 'number' && admission.observationVersion >= 0)
     let leaseSettled = false
     const observedUrls = new Set<string>([String(admission.url)])
     const observeUrl = (url: string) => { observedUrls.add(url) }
-    const persistObservedWithdrawal = async (reason: 'rights_prohibited' | 'rights_unknown' | 'robots_denied') => {
+    const persistObservedWithdrawal = async (
+      reason: 'rights_prohibited' | 'rights_unknown' | 'robots_denied',
+      urlsOverride?: readonly string[],
+    ) => {
       if (!trackPublicAccess && !HAS_PHASE_G_CAPABILITIES) return
       const result = await ctx.runMutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-        urls: [...observedUrls],
+        urls: urlsOverride?.length ? [...urlsOverride] : [...observedUrls],
         tokenIdentifier: identity.tokenIdentifier,
         fetchLeaseId: leaseId,
         fetchLeaseToken: leaseToken,
@@ -85,7 +90,9 @@ export async function orchestrateSourceFetch(
         fetchLeaseId: leaseId,
         fetchLeaseToken: leaseToken,
         fetch: {
-          observationVersion: typeof admission.observationVersion === 'number' ? admission.observationVersion : 0,
+          observationVersion: typeof admission.observationVersion === 'number' && admission.observationVersion >= 0
+            ? admission.observationVersion
+            : 0,
           urls: [...observedUrls],
         },
       })
@@ -100,6 +107,27 @@ export async function orchestrateSourceFetch(
       })
       for (const url of fetched.observedUrls ?? []) observeUrl(url)
       observeUrl(fetched.finalUrl)
+      // If Phase G became enabled mid-fetch after an earlier redirect hop carried
+      // X-Robots-Tag: noarchive, enforce the same definitive rights_prohibited
+      // withdrawal without over-withdrawing downstream redirect targets.
+      if ((trackPublicAccess || HAS_PHASE_G_CAPABILITIES) && fetched.redirectNoarchiveObservedUrls?.length) {
+        await persistObservedWithdrawal('rights_prohibited', fetched.redirectNoarchiveObservedUrls)
+        const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
+          tokenIdentifier: identity.tokenIdentifier,
+          ...args,
+          leaseId,
+          leaseToken,
+          requestFingerprint: String(admission.requestFingerprint),
+          result: {
+            kind: 'failure',
+            reason: 'rights_prohibited',
+            observedUrls: [...fetched.redirectNoarchiveObservedUrls],
+            fetchPolicyVersion: LEARN_V2_FETCH_POLICY_VERSION,
+          },
+        })
+        leaseSettled = true
+        return committed
+      }
       // Persist definitive publisher withdrawals BEFORE commitFetchResult so a
       // concurrent candidate revision/status refusal can never roll back the tombstone.
       if (fetched.rights.status === 'prohibited' || fetched.rights.status === 'unknown') {
@@ -159,7 +187,10 @@ export async function orchestrateSourceFetch(
     catch (error) {
       if (error instanceof SafeFetchError && !error.retryable) {
         for (const url of error.observedUrls ?? []) observeUrl(url)
-        const withdrawalReason = trackPublicAccess ? safeFetchWithdrawalReason(error.code) : null
+        const trackWithdrawalNow = trackPublicAccess || HAS_PHASE_G_CAPABILITIES
+        const definitiveFailureCode = trackWithdrawalNow ? safeFetchDefinitiveFailureCode(error) : null
+        const effectiveReason = definitiveFailureCode ?? error.code
+        const withdrawalReason = definitiveFailureCode ? safeFetchWithdrawalReason(definitiveFailureCode) : null
         if (withdrawalReason) {
           await persistObservedWithdrawal(withdrawalReason)
         }
@@ -171,7 +202,7 @@ export async function orchestrateSourceFetch(
           requestFingerprint: String(admission.requestFingerprint),
           result: {
             kind: 'failure',
-            reason: error.code,
+            reason: effectiveReason,
             observedUrls: [...observedUrls],
             fetchPolicyVersion: LEARN_V2_FETCH_POLICY_VERSION,
           },

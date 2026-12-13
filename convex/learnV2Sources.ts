@@ -7,6 +7,7 @@ import {
   isPhaseGSnapshotWithdrawn,
   latestObservation,
   loadPendingRightsSweeps,
+  pinRollbackTransitionPublicAccess,
   type RightsSweep,
   withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
@@ -744,6 +745,19 @@ export const replayOrAcquireFetch = internalMutation({
       }
       observationVersion = await latestObservation(ctx)
     }
+    else {
+      // Zero-cost rollback-transition check on the already-fetched globalLeases:
+      // when any active Phase G-enabled lease (`observationVersion >= 0`) is still
+      // in flight during rollback, stamp a strictly negative sentinel onto this
+      // lease so commitFetchResult persists normalized provenance directly on
+      // every rollback-created snapshot without chaining once real leases finish.
+      const activePhaseGLease = globalLeases.find(
+        lease => lease.observationVersion !== undefined && lease.observationVersion >= 0,
+      )
+      if (activePhaseGLease) {
+        observationVersion = -(activePhaseGLease.observationVersion! + 1)
+      }
+    }
     const leaseToken = crypto.randomUUID()
     const leaseId = await ctx.db.insert('learnSourceFetchLeases', {
       ...(observationVersion !== undefined ? { observationVersion } : {}),
@@ -769,7 +783,7 @@ export const replayOrAcquireFetch = internalMutation({
       leaseToken,
       url: identity.canonicalUrl,
       requestFingerprint,
-      ...(observationVersion !== undefined ? { observationVersion } : {}),
+      ...(observationVersion !== undefined && observationVersion >= 0 ? { observationVersion } : {}),
     }
   },
 })
@@ -875,13 +889,16 @@ export const commitFetchResult = internalMutation({
       }
       const nextRevision = incrementRecordRevision(source.recordRevision)
       const retainPrivateLocator = args.result.rightsStatus === 'permitted'
-      const trackPhaseG = HAS_PHASE_G_CAPABILITIES || lease.observationVersion !== undefined
+      const fullPhaseGLease = lease.observationVersion !== undefined && lease.observationVersion >= 0
+      const rollbackTransitionLease = !HAS_PHASE_G_CAPABILITIES && lease.observationVersion !== undefined && lease.observationVersion < 0
+      const trackPhaseG = HAS_PHASE_G_CAPABILITIES || fullPhaseGLease
       let publicAccess:
         | {
             submitted: { key: string, revision: number, pathOnly?: true }
             fetched: { key: string, revision: number, pathOnly?: true }
             hops: Array<{ key: string, revision: number, pathOnly?: true }>
             rightsMetadataHash: string
+            backfilled?: true
           }
         | undefined
       let primaryRightsKey: string | undefined
@@ -897,7 +914,7 @@ export const commitFetchResult = internalMutation({
             fetched: finalUrl,
             observedUrls: args.result.observedUrls,
             hash: args.result.contentHash,
-            observation: lease.observationVersion,
+            observation: fullPhaseGLease ? lease.observationVersion : undefined,
             rightsProvenance: args.result.rightsProvenance as 'link_license' | 'html_license',
             license: args.result.license,
             licenseUrl: args.result.licenseUrl,
@@ -929,6 +946,22 @@ export const commitFetchResult = internalMutation({
             if (sweeps.length) await applySweeps(sweeps, withdrawalUrls)
           }
         }
+      }
+      else if (rollbackTransitionLease && retainPrivateLocator) {
+        const pinnedAccess = await pinRollbackTransitionPublicAccess(ctx, {
+          submitted: identity.canonicalUrl,
+          fetched: finalUrl,
+          observedUrls: args.result.observedUrls,
+          hash: args.result.contentHash,
+          rightsProvenance: args.result.rightsProvenance as 'link_license' | 'html_license',
+          license: args.result.license,
+          licenseUrl: args.result.licenseUrl,
+          rightsPolicyVersion: args.result.rightsPolicyVersion,
+        })
+        if (pinnedAccess.kind !== 'ok') throw new Error('Source evidence unavailable')
+        publicAccess = pinnedAccess.publicAccess
+        primaryRightsKey = pinnedAccess.primaryRightsKey
+        primaryRightsRevision = pinnedAccess.primaryRightsRevision
       }
       await ctx.db.patch(source._id, {
         status: 'fetched',
@@ -982,12 +1015,13 @@ export const commitFetchResult = internalMutation({
     }
     else {
       requireSourceTransition(source.status, 'unavailable')
+      const fullPhaseGLease = lease.observationVersion !== undefined && lease.observationVersion >= 0
       const trackPhaseGFailure = (
         args.result.reason === 'robots_denied'
         || args.result.reason === 'authentication_required'
         || args.result.reason === 'resource_gone'
         || args.result.reason === 'rights_prohibited'
-      ) && (HAS_PHASE_G_CAPABILITIES || lease.observationVersion !== undefined)
+      ) && (HAS_PHASE_G_CAPABILITIES || fullPhaseGLease)
       if (trackPhaseGFailure && lease.withdrawalRecordedAt === undefined) {
         const failureUrls = [identity.canonicalUrl, ...(args.result.observedUrls ?? [])]
         const { sweeps } = await withdrawObservedPublicAccess(ctx, {

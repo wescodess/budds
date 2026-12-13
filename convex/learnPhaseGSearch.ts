@@ -2073,7 +2073,8 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       if (!validFetchLease || !fetchLease) {
         return { kind: 'rejected' as const }
       }
-      if (!HAS_PHASE_G_CAPABILITIES && fetchLease.observationVersion === undefined) {
+      const fullPhaseGLease = fetchLease.observationVersion !== undefined && fetchLease.observationVersion >= 0
+      if (!HAS_PHASE_G_CAPABILITIES && !fullPhaseGLease) {
         return { kind: 'disabled' as const }
       }
       if (!args.contentHash.trim()) {
@@ -2091,15 +2092,15 @@ export const storeVerifiedSharedPublicSource = internalMutation({
         fetched: args.canonicalUrl,
         observedUrls: args.fetch?.urls,
         hash: args.contentHash,
-        observation: fetchLease.observationVersion,
+        observation: fullPhaseGLease ? fetchLease.observationVersion : undefined,
         rightsProvenance: args.rightsProvenance,
         license: args.license,
         licenseUrl: sanitizedLicenseUrl ?? args.licenseUrl,
         rightsPolicyVersion: args.rightsPolicyVersion,
         now,
-        mode: (HAS_PHASE_G_CAPABILITIES || fetchLease.observationVersion !== undefined) ? 'admit' : 'corrections_only',
+        mode: (HAS_PHASE_G_CAPABILITIES || fullPhaseGLease) ? 'admit' : 'corrections_only',
         allowRegrantFromDenied: false,
-        failOnDenied: HAS_PHASE_G_CAPABILITIES || fetchLease.observationVersion !== undefined,
+        failOnDenied: HAS_PHASE_G_CAPABILITIES || fullPhaseGLease,
       })
       if (committed.kind !== 'ok') return { kind: committed.kind }
       if (committed.corrections.length) {
@@ -2322,7 +2323,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     }
     const canWithdrawUrls = HAS_PHASE_G_CAPABILITIES
       || validPublisherDispatch
-      || Boolean(validFetchLease && fetchLease?.observationVersion !== undefined)
+      || Boolean(validFetchLease && fetchLease?.observationVersion !== undefined && fetchLease.observationVersion >= 0)
     if (!canWithdrawUrls && !args.sweeps?.length) {
       return { kind: 'disabled' as const, invalidatedShared: 0, invalidatedOwnerSources: 0 }
     }
