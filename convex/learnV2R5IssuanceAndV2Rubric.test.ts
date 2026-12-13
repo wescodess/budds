@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import { convexTest } from 'convex-test'
+import { convexTest, type TestConvex } from 'convex-test'
 import { anyApi, type ApiFromModules } from 'convex/server'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
@@ -941,15 +941,26 @@ async function seedSyntheticFormativeAndNoveltyPrerequisites(
       userId: OWNER.tokenIdentifier, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       caseKey: appBlock.caseAlias!, ...fp, identityPolicyVersion: 'learn-v2.case-identity.v1', usageClass: 'unknown',
     })
+    const existingCases = await ctx.db.query('learnAssessmentCases')
+      .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+      .take(64)
+    const corpusDigest = await computeMeasurementCorpusDigest(
+      catalog,
+      existingCases.map(row => row._id === caseId ? { ...row, usageClass: 'instructional' as const } : row),
+    )
+    const harnessArtifactDigest = await measurementDigest({
+      policy: MEASUREMENT_NOVELTY_VERSION,
+      corpus: corpusDigest,
+    })
     const identityValidationId = await ctx.db.insert('learnMeasurementValidations', {
       userId: OWNER.tokenIdentifier, storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION, createdAt: now,
       learningVoidId: ids.voidId, blueprintRevisionId: ids.blueprintRevisionId, objectiveId: ids.objectiveId,
       blueprintRecordRevision: 1, assessmentContractVersion: contractVersion, assessmentContractDigest: contractDigest,
-      depth: 'working', subject: { kind: 'case', caseId }, subjectRevision: 1, subjectDigest: fp.scenarioFingerprint,
-      check: 'same_case_novelty', decision: 'pass', reasonCode: 'novel_verified',
-      validatorVersion: 'novelty-verifier.v1', validatorModel: null, promptVersion: 'novelty-prompt.v1',
-      harnessArtifactDigest: fp.solutionFingerprint, comparedCatalogRevision: catalog.catalogRevision,
-      corpusDigest: sha256LearnDigest(blocks), coverageWatermark: catalog.historyCoverageWatermark!, evidenceStatus: 'available',
+      depth: 'working', subject: { kind: 'case', caseId }, subjectRevision: 1, subjectDigest: await measurementDigest(fp),
+      check: 'same_case_novelty', decision: 'pass', reasonCode: 'instructional_holdout_checked',
+      validatorVersion: measurementItemAdapters.version, validatorModel: null, promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+      harnessArtifactDigest, comparedCatalogRevision: catalog.catalogRevision,
+      corpusDigest, coverageWatermark: catalog.historyCoverageWatermark!, evidenceStatus: 'available',
     })
     await ctx.db.patch(caseId, { identityValidationId, usageClass: 'instructional' })
     const contextPins = {
@@ -7457,5 +7468,566 @@ describe('Issue #850: Atomic instructional novelty proof bound to committed cata
       code: 'novelty_uncertain',
       reasonCodes: ['case_novelty_validation_stale'],
     })
+  })
+
+  test.each([
+    'reasonCode_only',
+    'reasonCode_with_subject_drift',
+    'reasonCode_with_corpus_drift',
+  ] as const)('R1a #1 regression (%s): mutating stored reasonCode to validated_inventory fails closed at BOTH openIndependentApplication and acceptMasterySubmission', async (mutationKind) => {
+    const mutateInstructionalValidation = async (
+      t: TestConvex<typeof schema>,
+      applicationPrompt: string,
+      tag: string,
+    ) => {
+      await t.run(async (ctx) => {
+        const cases = await ctx.db.query('learnAssessmentCases')
+          .withIndex('by_userId_and_pilotSpaceId', q => q.eq('userId', OWNER.tokenIdentifier).eq('pilotSpaceId', undefined))
+          .take(64)
+        const fp = await normalizedInstructionalCaseFingerprints(applicationPrompt, applicationPrompt)
+        const appCase = cases.find(row => row.scenarioFingerprint === fp.scenarioFingerprint && row.solutionFingerprint === fp.solutionFingerprint)!
+        const validationId = appCase.identityValidationId!
+        if (mutationKind === 'reasonCode_only') {
+          await ctx.db.patch(validationId, { reasonCode: 'validated_inventory' })
+        }
+        else if (mutationKind === 'reasonCode_with_subject_drift') {
+          await ctx.db.patch(validationId, {
+            reasonCode: 'validated_inventory',
+            subjectDigest: `sha256:${'d'.repeat(64)}`,
+          })
+        }
+        else {
+          await ctx.db.patch(validationId, { reasonCode: 'validated_inventory' })
+          const driftFp = await normalizedInstructionalCaseFingerprints(`Drifted corpus case ${tag}.`, `Drifted corpus case ${tag}.`)
+          await ctx.db.insert('learnAssessmentCases', {
+            userId: OWNER.tokenIdentifier,
+            storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+            createdAt: Date.now(),
+            caseKey: `drift:${tag}`,
+            ...driftFp,
+            identityPolicyVersion: 'learn-v2.case-identity.v1',
+            usageClass: 'unknown',
+          })
+        }
+      })
+    }
+
+    // 1. Open boundary: mutating reasonCode to 'validated_inventory' MUST fail closed at openIndependentApplication.
+    const openTag = `850-r1a1-open-${mutationKind}`
+    const openSetup = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag: openTag,
+      catalogMeasurementEnabled: true,
+    })
+    simulateProviders(CONTRACT_V2, openTag, false)
+    expect(await openSetup.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: openSetup.ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const openContent = (await openSetup.t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', openSetup.ids.sessionId)).unique()))!
+    expect(await openSetup.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: openSetup.ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: openContent.revision,
+      idempotencyKey: `start-${openTag}`,
+    })).toMatchObject({ status: 'in_progress' })
+    const openStarted = await seedFormativeTasksOnly(openSetup.t, openSetup.ids, openContent._id)
+    await mutateInstructionalValidation(openSetup.t, openStarted.applicationPrompt, openTag)
+    expect(await openSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${openTag}`,
+      studySessionId: openSetup.ids.sessionId,
+      expectedSessionRevision: openStarted.sessionRevision,
+      expectedContentRevision: openStarted.contentRevision,
+      teachingEpisodeId: `episode-${openTag}`,
+      candidateCaseRef: openStarted.candidateCaseRef,
+      flow: 'today',
+    })).toMatchObject({
+      status: 'blocked',
+      code: 'novelty_uncertain',
+      reasonCodes: ['case_novelty_validation_mismatch'],
+    })
+
+    // 2. Seal boundary: mutating reasonCode to 'validated_inventory' AFTER open and BEFORE seal MUST exclude submission from mastery.
+    const sealTag = `850-r1a1-seal-${mutationKind}`
+    const sealSetup = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag: sealTag,
+      catalogMeasurementEnabled: true,
+    })
+    simulateProviders(CONTRACT_V2, sealTag, false)
+    expect(await sealSetup.t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      jobId: sealSetup.ids.jobId,
+      expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+    const sealContent = (await sealSetup.t.run(ctx => ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', sealSetup.ids.sessionId)).unique()))!
+    expect(await sealSetup.owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: sealSetup.ids.sessionId,
+      expectedSessionRevision: 2,
+      expectedContentRevision: sealContent.revision,
+      idempotencyKey: `start-${sealTag}`,
+    })).toMatchObject({ status: 'in_progress' })
+    const sealStarted = await seedFormativeTasksOnly(sealSetup.t, sealSetup.ids, sealContent._id)
+    const opened = await sealSetup.owner.mutation(api.learnV2Mastery.openIndependentApplication, {
+      version: LEARN_V2_OPEN_APPLICATION_VERSION,
+      idempotencyKey: `open-${sealTag}`,
+      studySessionId: sealSetup.ids.sessionId,
+      expectedSessionRevision: sealStarted.sessionRevision,
+      expectedContentRevision: sealStarted.contentRevision,
+      teachingEpisodeId: `episode-${sealTag}`,
+      candidateCaseRef: sealStarted.candidateCaseRef,
+      flow: 'today',
+    })
+    expect(opened).toMatchObject({ status: 'opened', phase: 'test_open' })
+    if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
+
+    await mutateInstructionalValidation(sealSetup.t, sealStarted.applicationPrompt, sealTag)
+
+    const accepted = await sealSetup.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: `submit-${sealTag}`,
+        response: {
+          target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+          expectedRevision: opened.revision,
+          payload: { kind: 'text', text: 'Isolated system momentum conservation response.' },
+          confidence: 4,
+        },
+      },
+    })
+    if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+    expect(accepted).toMatchObject({ kind: 'accepted' })
+    const sealed = (await sealSetup.t.run(ctx => ctx.db.get(accepted.submissionId)))!
+    expect(sealed.validitySnapshot).toMatchObject({ status: 'excluded', masteryEligible: false })
+    expect(sealed.currentEligibility).toBe('excluded')
+  })
+
+  test('R1a #1 positive control: non-instructional measurement opportunity with validated_inventory proof remains unaffected at seal', async () => {
+    const tag = '850-r1a1-measurement-control'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({
+      rubric: CONTRACT_V2,
+      tag,
+      catalogMeasurementEnabled: true,
+    })
+
+    // Construct a non-instructional measurement_cold opportunity backed by a reserved case with a
+    // measurement-family validation (reasonCode='validated_inventory' and manifest-level subjectDigest).
+    const measurementOppId = await t.run(async (ctx) => {
+      const now = Date.now()
+      const catalog = (await ctx.db.get(ids.catalogId))!
+      const contractDigest = await privacyDigest(CONTRACT_V2)
+      const sealedScorer = await sealOpenWeightR5ScorerConfiguration()
+      if (!sealedScorer) throw new Error('Expected sealed R5 scorer')
+      const scoringBinding = sealedScorer.binding
+      const familyDigest = await measurementDigest({ manifest: tag })
+      const fp = await normalizedInstructionalCaseFingerprints(`Measurement check prompt ${tag}.`, `Measurement check solution ${tag}.`)
+      const reservedCaseId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        caseKey: `measurement:${tag}`,
+        ...fp,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+        reservedAt: now,
+      })
+      const familyId = await ctx.db.insert('learnMeasurementFamilies', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        familyKey: `fam:${tag}`,
+        revision: 1,
+        recordRevision: 1,
+        equivalenceVersion: 'equiv.v1',
+        equivalenceDescriptor: {
+          operation: 'momentum_conservation',
+          contentCoverage: 'isolated_collision',
+          transferDemand: 'near',
+          responseModality: 'text',
+          scoreScale: 'percent_0_100',
+          criteriaDigest: `sha256:${'3'.repeat(64)}`,
+          thresholdVersion: 'threshold.v1',
+          rationale: 'Positive control measurement family.',
+          difficultyPrior: 'medium',
+        },
+        coreFormCount: 2,
+        totalFormCount: 2,
+        validationArtifactDigest: `sha256:${'4'.repeat(64)}`,
+        status: 'quarantined',
+        reasonCode: 'validated_inventory',
+      })
+      const itemId = await ctx.db.insert('learnMeasurementItems', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        familyId,
+        familyRevision: 1,
+        itemKey: `fam:${tag}:A`,
+        revision: 1,
+        formLabel: 'A',
+        reserve: false,
+        caseId: reservedCaseId,
+        prompt: `Measurement check prompt ${tag}.`,
+        promptDigest: `sha256:${'5'.repeat(64)}`,
+        responseSpec: { kind: 'bounded_rubric', version: 'learn-v2.response-spec.v1', maxCodeUnits: 12000 },
+        scoringSpecRevision: 1,
+        scoringSpecDigest: `sha256:${'6'.repeat(64)}`,
+        generatorVersion: 'measurement-gen.v1',
+        generationJobId: ids.jobId,
+        inputDigest: `sha256:${'7'.repeat(64)}`,
+        catalogRevision: catalog.catalogRevision,
+        supportManifestDigest: `sha256:${'8'.repeat(64)}`,
+        status: 'candidate',
+      })
+      const specId = await ctx.db.insert('learnMeasurementScoringSpecs', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        itemId,
+        revision: 1,
+        digest: `sha256:${'6'.repeat(64)}`,
+        payload: { kind: 'bounded_rubric', keyInsufficientReason: 'Open-ended derivation requires rubric scoring.', criteria: CONTRACT_V2.criteria },
+        referenceSolution: `Measurement check solution ${tag}.`,
+        derivation: 'Step-by-step derivation.',
+        scoringBinding,
+      })
+      const validationId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        subject: { kind: 'case', caseId: reservedCaseId },
+        subjectRevision: 1,
+        subjectDigest: familyDigest,
+        check: 'same_case_novelty',
+        decision: 'pass',
+        reasonCode: 'validated_inventory',
+        validatorVersion: measurementItemAdapters.version,
+        validatorModel: null,
+        promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+        harnessArtifactDigest: `sha256:${'9'.repeat(64)}`,
+        comparedCatalogRevision: catalog.catalogRevision,
+        corpusDigest: `sha256:${'a'.repeat(64)}`,
+        coverageWatermark: catalog.historyCoverageWatermark,
+      })
+      const publicationValidationId = await ctx.db.insert('learnMeasurementValidations', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        subject: { kind: 'item', itemId },
+        subjectRevision: 1,
+        subjectDigest: familyDigest,
+        check: 'publication',
+        decision: 'pass',
+        reasonCode: 'validated_inventory',
+        validatorVersion: measurementItemAdapters.version,
+        validatorModel: null,
+        promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+        harnessArtifactDigest: `sha256:${'9'.repeat(64)}`,
+        comparedCatalogRevision: catalog.catalogRevision,
+        corpusDigest: `sha256:${'a'.repeat(64)}`,
+        coverageWatermark: catalog.historyCoverageWatermark,
+      })
+      await ctx.db.patch(familyId, { status: 'provisional_equivalent', validationId })
+      await ctx.db.patch(reservedCaseId, { usageClass: 'measurement_reserved', identityValidationId: validationId })
+      await ctx.db.patch(itemId, { status: 'published', scoringSpecId: specId, publicationValidationId })
+      const fpB = await normalizedInstructionalCaseFingerprints(`Measurement check B prompt ${tag}.`, `Measurement check B solution ${tag}.`)
+      const reservedCaseBId = await ctx.db.insert('learnAssessmentCases', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        caseKey: `measurement:${tag}:B`,
+        ...fpB,
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+        reservedAt: now,
+      })
+      const itemBId = await ctx.db.insert('learnMeasurementItems', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        familyId,
+        familyRevision: 1,
+        itemKey: `fam:${tag}:B`,
+        revision: 1,
+        formLabel: 'B',
+        reserve: false,
+        caseId: reservedCaseBId,
+        prompt: `Measurement check B prompt ${tag}.`,
+        promptDigest: `sha256:${'e'.repeat(64)}`,
+        responseSpec: { kind: 'bounded_rubric', version: 'learn-v2.response-spec.v1', maxCodeUnits: 12000 },
+        scoringSpecRevision: 1,
+        scoringSpecDigest: `sha256:${'6'.repeat(64)}`,
+        generatorVersion: 'measurement-gen.v1',
+        generationJobId: ids.jobId,
+        inputDigest: `sha256:${'7'.repeat(64)}`,
+        catalogRevision: catalog.catalogRevision,
+        supportManifestDigest: `sha256:${'8'.repeat(64)}`,
+        status: 'candidate',
+      })
+      const coldItemPins = {
+        itemId,
+        itemRevision: 1,
+        promptDigest: `sha256:${'5'.repeat(64)}`,
+        caseId: reservedCaseId,
+        familyId,
+        familyRevision: 1,
+        formLabel: 'A' as const,
+        equivalenceVersion: 'equiv.v1',
+        noveltyPolicyVersion: MEASUREMENT_NOVELTY_VERSION,
+        scoringSpecId: specId,
+        scoringSpecRevision: 1,
+        scoringSpecDigest: `sha256:${'6'.repeat(64)}`,
+        supportManifestDigest: `sha256:${'8'.repeat(64)}`,
+        publicationValidationId,
+      }
+      const delayedItemPins = {
+        ...coldItemPins,
+        itemId: itemBId,
+        caseId: reservedCaseBId,
+        formLabel: 'B' as const,
+        promptDigest: `sha256:${'e'.repeat(64)}`,
+      }
+      const assignmentId = await ctx.db.insert('learnMeasurementAssignments', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        assignmentKey: `assign:${tag}`,
+        epoch: catalog.instrumentationEpoch,
+        baselineSha: 'a'.repeat(40),
+        flow: 'v2_today',
+        entryPoint: 'today',
+        cohortVersion: 'cohort.v1',
+        historyStatus: 'prospectively_unexposed',
+        historyBasisVersion: catalog.historyBasisVersion,
+        instrumentationEpoch: catalog.instrumentationEpoch,
+        exclusionReasons: [],
+        familyId,
+        familyRevision: 1,
+        status: 'admitted',
+        protocolStatus: 'frozen',
+        responseKind: 'bounded_rubric',
+        allocation: {
+          kind: 'two_case',
+          horizonDays: 7,
+          cold: coldItemPins,
+          delayed: delayedItemPins,
+        },
+        randomizationSeed: `seed:${tag}`,
+        allocationVersion: 'learn-v2.allocation.v1',
+        sequenceIndex: 0,
+        protocolVersion: 'learn-v2.protocol.v1',
+        schedulingPolicyVersion: 'learn-v2.scheduling.v1',
+        enrollmentAt: now - 1_000,
+        enrollmentTimezone: 'UTC',
+        anchorKind: 'enrollment',
+        anchorEventId: null,
+        anchorAt: null,
+        windowPolicyDigest: `sha256:${'1'.repeat(64)}`,
+        scoringBinding,
+      })
+      const oppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        scopeKind: 'v2',
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        contextPins: {
+          kind: 'planned_measurement',
+          studyPlanId: ids.planId,
+          studyPlanRevisionId: ids.planRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+        },
+        delayedCheckId: `cold-${tag}`,
+        assignmentId,
+        purpose: { kind: 'measurement_cold', assignmentId, protocolVersion: 'learn-v2.protocol.v1' },
+        assessmentPins: {
+          kind: 'measurement',
+          itemPins: coldItemPins,
+        },
+        scoringBinding,
+        phase: 'test_open',
+        revision: 1,
+        eligibilityPolicyVersion: 'learn-v2.assistance.opportunity-scoped.v2',
+        operationalEligibility: 'eligible',
+        openAt: now - 1_000,
+        closeAt: now + 60_000,
+        checkSequence: 0,
+        originalSlot: true,
+        deliveryGrantId: undefined,
+      })
+      const sourceSnapshot = (await ctx.db.get(ids.sourceSnapshotId))!
+      const sourceExcerpt = (await ctx.db.get(ids.sourceExcerptId))!
+      const contentHash = sourceSnapshot.contentHash ?? await measurementDigest(sourceExcerpt.excerpt!)
+      const sourceRevision = sourceSnapshot.sourceRevision ?? 'rev-1'
+      if (!sourceSnapshot.contentHash || !sourceSnapshot.sourceRevision) {
+        await ctx.db.patch(sourceSnapshot._id, { contentHash, sourceRevision })
+      }
+      const claimId = await ctx.db.insert('learnMeasurementClaims', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        itemId,
+        scoringSpecId: specId,
+        order: 0,
+        part: 'solution',
+        claim: 'Total linear momentum is conserved in an isolated system.',
+        claimDigest: await measurementDigest('Total linear momentum is conserved in an isolated system.'),
+        revision: 1,
+      })
+      const supportPin = {
+        sourceSnapshotId: sourceSnapshot._id,
+        sourceSnapshotRevision: sourceSnapshot.revision,
+        sourceRecordRevision: sourceSnapshot.recordRevision ?? 1,
+        sourceRevision,
+        sourceContentHash: contentHash,
+        sourceExcerptId: sourceExcerpt._id,
+        excerptDigest: await measurementDigest(sourceExcerpt.excerpt!),
+        locatorDigest: await measurementDigest(sourceExcerpt.locator),
+        supportRevision: 1,
+        rightsStatus: 'permitted' as const,
+        accessStatus: 'available' as const,
+        conflictStatus: 'none' as const,
+        entailment: 'entailed' as const,
+        verifierVersion: 'learn-v2.entailment-verifier.v1',
+        verifierModel: 'deterministic-test',
+      }
+      await ctx.db.insert('learnMeasurementSupports', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V2.version,
+        assessmentContractDigest: contractDigest,
+        depth: 'working',
+        evidenceStatus: 'available',
+        claimId,
+        itemId,
+        scoringSpecId: specId,
+        ...supportPin,
+        supportDigest: await measurementDigest(supportPin),
+      })
+      const grantId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now,
+        serverTime: now,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        studySessionId: ids.sessionId,
+        assignmentId,
+        assessmentOpportunityId: oppId,
+        caseId: reservedCaseId,
+        itemId,
+        itemRevision: 1,
+        familyId,
+        formLabel: 'A',
+        purpose: 'cold_measurement',
+        status: 'granted',
+        projectionDigest: `sha256:${'5'.repeat(64)}`,
+        deliveryReceiptHash: `sha256:${'c'.repeat(64)}`,
+        policyVersion: 'learn-v2.assistance.opportunity-scoped.v2',
+        provenanceVersion: 'learn-v2.measurement-delivery.v1',
+      })
+      await ctx.db.patch(oppId, { deliveryGrantId: grantId })
+      return oppId
+    })
+
+    const accepted = await owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: `submit-${tag}`,
+        response: {
+          target: { assessmentOpportunityId: measurementOppId },
+          expectedRevision: 1,
+          payload: { kind: 'text', text: 'Measurement check answer with momentum reasoning.' },
+        },
+      },
+    })
+    if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+    expect(accepted).toMatchObject({ kind: 'accepted' })
+    const sealed = (await t.run(ctx => ctx.db.get(accepted.submissionId)))!
+    expect(sealed.validitySnapshot).toMatchObject({ status: 'valid', measurementEligible: true })
   })
 })

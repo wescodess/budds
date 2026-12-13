@@ -863,15 +863,13 @@ async function verifyInstructionalNoveltyBinding(
   validation: Doc<'learnMeasurementValidations'>,
   scope: NoveltyValidationScope,
 ): Promise<{ ok: true } | { ok: false, reasonCode: 'case_novelty_validation_mismatch' | 'case_novelty_validation_stale' }> {
-  if (validation.reasonCode !== 'instructional_holdout_checked') {
-    return { ok: true }
-  }
   const expectedSubjectDigest = await measurementDigest({
     scenarioFingerprint: caseRow.scenarioFingerprint,
     solutionFingerprint: caseRow.solutionFingerprint,
   })
   if (
-    validation.learningVoidId !== scope.learningVoidId
+    validation.reasonCode !== 'instructional_holdout_checked'
+    || validation.learningVoidId !== scope.learningVoidId
     || validation.blueprintRevisionId !== scope.blueprintRevisionId
     || validation.blueprintRecordRevision !== scope.blueprintRecordRevision
     || validation.objectiveId !== scope.objectiveId
@@ -2646,6 +2644,8 @@ export async function sealPhaseDSubmissionAuthority(
   }
 
   const purposeKind = opportunity.purpose.kind
+  const requiresInstructionalNoveltyProof = opportunity.assessmentPins.kind === 'session_application'
+    || purposeKind === 'independent_application'
 
   // Verify case validation status/freshness AND sibling-case fingerprint exposure collisions at seal time.
   const caseId = opportunity.assessmentPins.kind === 'measurement'
@@ -2657,7 +2657,7 @@ export async function sealPhaseDSubmissionAuthority(
     !caseRow
     || caseRow.userId !== userId
     || caseRow.pilotSpaceId !== expectedPilotSpaceId
-    || (purposeKind === 'independent_application' && (caseRow.usageClass !== 'instructional' || caseRow.reservedAt !== undefined))
+    || (requiresInstructionalNoveltyProof && (caseRow.usageClass !== 'instructional' || caseRow.reservedAt !== undefined))
   ) {
     caseNovelty = 'unknown'
   }
@@ -2681,7 +2681,7 @@ export async function sealPhaseDSubmissionAuthority(
       ) {
         caseNovelty = 'unknown'
       }
-      else {
+      else if (requiresInstructionalNoveltyProof) {
         const bindingCheck = await verifyInstructionalNoveltyBinding(ctx, userId, catalog, caseRow, validation, {
           learningVoidId: opportunity.learningVoidId,
           blueprintRevisionId: opportunity.blueprintRevisionId,
@@ -2697,6 +2697,9 @@ export async function sealPhaseDSubmissionAuthority(
         else {
           validationVerified = true
         }
+      }
+      else {
+        validationVerified = true
       }
     }
     else if (caseRow.artifactIdentityValidationId) {
@@ -2723,7 +2726,7 @@ export async function sealPhaseDSubmissionAuthority(
       caseNovelty = 'unknown'
     }
 
-    if (validationVerified && caseNovelty === 'distinct_unexposed') {
+    if (caseNovelty === 'distinct_unexposed' || caseNovelty === 'unknown') {
       const [scenarioMatches, solutionMatches] = await Promise.all([
         ctx.db.query('learnAssessmentCases')
           .withIndex('by_userId_and_pilotSpaceId_and_scenarioFingerprint', q =>
@@ -2743,13 +2746,14 @@ export async function sealPhaseDSubmissionAuthority(
         for (const sibling of [...scenarioMatches, ...solutionMatches]) {
           checkedCases.set(sibling._id, sibling)
         }
+        let exposureNovelty: 'none' | 'same_case_exposed' | 'paraphrase_exposed' | 'unknown' = 'none'
         for (const relatedCase of checkedCases.values()) {
           const caseExposures = await ctx.db.query('learnAssessmentExposures')
             .withIndex('by_userId_and_caseId_and_serverTime', q =>
               q.eq('userId', userId).eq('caseId', relatedCase._id))
             .take(MAX_EXPOSURES_READ + 1)
           if (caseExposures.length > MAX_EXPOSURES_READ) {
-            caseNovelty = 'unknown'
+            exposureNovelty = 'unknown'
             break
           }
           for (const exposure of caseExposures) {
@@ -2757,13 +2761,19 @@ export async function sealPhaseDSubmissionAuthority(
             if (exposure.status === 'requested_denied' || exposure.purpose === 'assistance_requested_denied') continue
             if (exposure.serverTime > response.acceptedAt) continue
             if (exposure.status === 'possible' || exposure.status === 'unknown') {
-              caseNovelty = 'unknown'
+              exposureNovelty = 'unknown'
               break
             }
-            caseNovelty = relatedCase._id === caseRow._id ? 'same_case_exposed' : 'paraphrase_exposed'
+            exposureNovelty = relatedCase._id === caseRow._id ? 'same_case_exposed' : 'paraphrase_exposed'
             break
           }
-          if (caseNovelty !== 'distinct_unexposed') break
+          if (exposureNovelty === 'same_case_exposed' || exposureNovelty === 'paraphrase_exposed') break
+        }
+        if (exposureNovelty === 'same_case_exposed' || exposureNovelty === 'paraphrase_exposed') {
+          caseNovelty = exposureNovelty
+        }
+        else if (!validationVerified || exposureNovelty === 'unknown') {
+          caseNovelty = 'unknown'
         }
       }
     }
