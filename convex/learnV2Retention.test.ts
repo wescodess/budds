@@ -294,4 +294,78 @@ describe('Learn V2 source retention seam', () => {
     const excerpt = await t.run(ctx => ctx.db.get(ids.excerptId))
     expect(excerpt?.locator).toBe(expected)
   })
+
+  test('#866 R2b: retention purges negative rollback-transition leases (-1) and phaseGSnapshotRightsKeys while preserving unexpired Phase G (>= 0) leases', async () => {
+    const t = convexTest(schema, modules)
+    const now = Date.now()
+    const ids = await t.run(async (ctx) => {
+      const folderId = await ctx.db.insert('folders', { userId, name: 'Rollback lease retention', documentCount: 0 })
+      const learningVoidId = await ctx.db.insert('learningVoids', { userId, folderId, title: 'Void', status: 'draft', revision: 1, createdAt: now, updatedAt: now })
+      const identityId = await ctx.db.insert('learnSourceIdentities', {
+        userId, learningVoidId, origin: 'user_url', externalKey: 'source:rollback-lease-test',
+        canonicalUrl: 'https://example.org/rollback-lease',
+      })
+      const snapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId, learningVoidId, sourceIdentityId: identityId, revision: 1, recordRevision: 1,
+        status: 'unavailable', effectiveStatus: 'unavailable', unavailableReason: 'source_deleted',
+        publicRightsKey: 'repr:sha256:rollback-lease-key', createdAt: now,
+      })
+      const rightsKeyId = await ctx.db.insert('phaseGSnapshotRightsKeys', {
+        userId, sourceSnapshotId: snapshotId, rightsKey: 'repr:sha256:rollback-lease-key',
+        rightsStatus: 'permitted', createdAt: now,
+      })
+      const negativeRollbackLeaseId = await ctx.db.insert('learnSourceFetchLeases', {
+        userId, learningVoidId, sourceSnapshotId: snapshotId,
+        observationVersion: -1,
+        idempotencyKeyHash: `sha256:${'1'.repeat(64)}`,
+        requestFingerprint: `sha256:${'2'.repeat(64)}`,
+        leaseToken: 'rollback-neg-lease',
+        expiresAt: now + 60_000,
+        createdAt: now,
+      })
+      const activePhaseGLeaseId = await ctx.db.insert('learnSourceFetchLeases', {
+        userId, learningVoidId, sourceSnapshotId: snapshotId,
+        observationVersion: 0,
+        idempotencyKeyHash: `sha256:${'3'.repeat(64)}`,
+        requestFingerprint: `sha256:${'4'.repeat(64)}`,
+        leaseToken: 'phase-g-zero-lease',
+        expiresAt: now + 60_000,
+        createdAt: now,
+      })
+      return { folderId, learningVoidId, identityId, snapshotId, rightsKeyId, negativeRollbackLeaseId, activePhaseGLeaseId }
+    })
+
+    for (let i = 0; i < 4; i++) {
+      await t.mutation(internal.learnV2Retention.purgeSourceEvidence, { userId, sourceIdentityId: ids.identityId })
+    }
+    const afterSourcePurge = await t.run(async ctx => ({
+      negativeLease: await ctx.db.get(ids.negativeRollbackLeaseId),
+      phaseGLease: await ctx.db.get(ids.activePhaseGLeaseId),
+      rightsKey: await ctx.db.get(ids.rightsKeyId),
+    }))
+    expect(afterSourcePurge.negativeLease).toBeNull()
+    expect(afterSourcePurge.phaseGLease).not.toBeNull()
+    expect(afterSourcePurge.rightsKey).toBeNull()
+
+    // Also verify purgeVoid removes negative rollback-transition leases while preserving active >= 0 Phase G leases.
+    const voidNegLeaseId = await t.run(ctx => ctx.db.insert('learnSourceFetchLeases', {
+      userId, learningVoidId: ids.learningVoidId, sourceSnapshotId: ids.snapshotId,
+      observationVersion: -3,
+      idempotencyKeyHash: `sha256:${'5'.repeat(64)}`,
+      requestFingerprint: `sha256:${'6'.repeat(64)}`,
+      leaseToken: 'void-neg-lease',
+      expiresAt: now + 60_000,
+      createdAt: now,
+    }))
+    for (let i = 0; i < 8; i++) {
+      const res = await t.mutation(internal.learnV2Retention.deleteFolderFoundation, { userId, folderId: ids.folderId })
+      if (!res.hasMore) break
+    }
+    const afterVoidPurge = await t.run(async ctx => ({
+      voidNegLease: await ctx.db.get(voidNegLeaseId),
+      phaseGLease: await ctx.db.get(ids.activePhaseGLeaseId),
+    }))
+    expect(afterVoidPurge.voidNegLease).toBeNull()
+    expect(afterVoidPurge.phaseGLease).not.toBeNull()
+  })
 })

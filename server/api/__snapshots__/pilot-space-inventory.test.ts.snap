@@ -2056,6 +2056,8 @@ pendingCleanup [owner]
 phaseGSearchReservations [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   learningVoidId -> learningVoids
+phaseGSnapshotRightsKeys [owner]
+  sourceSnapshotId -> learnSourceSnapshots
 quizAnswerAssessments [owner]
   attemptAnswerId -> attemptAnswers
   attemptId -> quizAttempts
