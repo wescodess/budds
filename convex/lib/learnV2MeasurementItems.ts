@@ -163,15 +163,42 @@ async function liveSupport(ctx: ReadCtx, userId: string, scope: Capability, pin:
   if (await measurementDigest(fields) !== pin.supportDigest) fail('support_pins_mismatch')
   return excerpt
 }
+export async function computeMeasurementCorpusDigest(
+  catalog: Pick<Doc<'learnAssessmentCatalogs'>, 'catalogRevision' | 'instrumentationEpoch' | 'historyBasisVersion' | 'historyCoverageWatermark'>,
+  cases: ReadonlyArray<Pick<Doc<'learnAssessmentCases'>, '_id' | 'scenarioFingerprint' | 'solutionFingerprint' | 'identityPolicyVersion' | 'usageClass' | 'reservedAt'>>,
+) {
+  return await measurementDigest({
+    revision: catalog.catalogRevision,
+    instrumentationEpoch: catalog.instrumentationEpoch,
+    historyBasisVersion: catalog.historyBasisVersion,
+    watermark: catalog.historyCoverageWatermark,
+    cases: cases.map(row => ({
+      id: row._id,
+      scenario: row.scenarioFingerprint,
+      solution: row.solutionFingerprint,
+      policy: row.identityPolicyVersion,
+      usage: row.usageClass,
+      reservedAt: row.reservedAt ?? null,
+    })).sort((a, b) => a.id.localeCompare(b.id)),
+  })
+}
+export async function readMeasurementCorpusDigestForCatalog(
+  ctx: ReadCtx,
+  userId: string,
+  catalog: Pick<Doc<'learnAssessmentCatalogs'>, 'catalogRevision' | 'instrumentationEpoch' | 'historyBasisVersion' | 'historyCoverageWatermark'>,
+  pilotSpaceId?: Id<'learningVoids'>,
+): Promise<{ status: 'ok', digest: string } | { status: 'overflow' }> {
+  const all = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId', q =>
+    q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId)).take(MAX_CORPUS + 1)
+  if (all.length > MAX_CORPUS) return { status: 'overflow' }
+  return { status: 'ok', digest: await computeMeasurementCorpusDigest(catalog, all) }
+}
 async function corpus(ctx: ReadCtx, userId: string, catalog: Doc<'learnAssessmentCatalogs'>, exclude: Set<string>, pilotSpaceId?: Id<'learningVoids'>) {
   const all = await ctx.db.query('learnAssessmentCases').withIndex('by_userId_and_pilotSpaceId', q =>
     q.eq('userId', userId).eq('pilotSpaceId', pilotSpaceId)).take(MAX_CORPUS + 1)
   if (all.length > MAX_CORPUS) fail('comparison_coverage_unknown')
   const cases = all.filter(row => !exclude.has(row._id))
-  const digest = await measurementDigest({ revision: catalog.catalogRevision, instrumentationEpoch: catalog.instrumentationEpoch,
-    historyBasisVersion: catalog.historyBasisVersion, watermark: catalog.historyCoverageWatermark,
-    cases: cases.map(row => ({ id: row._id, scenario: row.scenarioFingerprint, solution: row.solutionFingerprint,
-      policy: row.identityPolicyVersion, usage: row.usageClass, reservedAt: row.reservedAt ?? null })).sort((a, b) => a.id.localeCompare(b.id)) })
+  const digest = await computeMeasurementCorpusDigest(catalog, cases)
   return { cases, digest }
 }
 async function familyGenerationSession(ctx: ReadCtx, userId: string, session: Doc<'studySessions'>, revision: number | undefined) {
@@ -651,14 +678,14 @@ export async function validatedSessionMeasurement(ctx: QueryCtx | MutationCtx, u
 }
 
 export async function publishInstructionalSessionCases(ctx: MutationCtx, userId: string, scope: Capability | null, candidate: { blocks: Array<{ kind?: string, content: string }>, claims: Array<{ claim: string }>, assessmentRubric: unknown },
-  separation?: SeparationTeaching) {
+  separation?: SeparationTeaching): Promise<Id<'learnMeasurementValidations'>[]> {
   const practice = candidate.blocks.filter(block => block.kind === 'faded_example')
   const applications = candidate.blocks.filter(block => block.kind === 'independent_application')
   if (practice.some(block => applications.some(application => learnCasePromptsMatch(block.content, application.content)))) fail('instructional_case_overlap')
   const catalogs = await ctx.db.query('learnAssessmentCatalogs').withIndex('by_userId', q => q.eq('userId', userId)).take(2)
   if (catalogs.length > 1) fail('comparison_coverage_unknown')
   const ownerCatalog = catalogs[0]
-  if (!ownerCatalog) return
+  if (!ownerCatalog) return []
   const pilotSpaceId = separation && scope ? scope.learningVoidId : undefined
   const pilot = pilotSpaceId ? await ctx.db.get(pilotSpaceId) : null
   if (pilotSpaceId && pilot?.userId !== userId) fail('pins_mismatch')
@@ -684,23 +711,154 @@ export async function publishInstructionalSessionCases(ctx: MutationCtx, userId:
   if (separation && !isPackTeaching(separation)) fail('instructional_holdout_unknown')
   if (catalog.measurementCapability?.enabled !== true) {
     if (reservations.length) fail('measurement_disabled')
-    return
+    return []
   }
   if (!scope) fail('pins_mismatch')
   await requireMeasurementScope(ctx, userId, scope)
   await requireMeasurementCapability(ctx, userId)
+  // Pre-validate every candidate text against the live partition before any DB mutation so a caught
+  // MeasurementValidationError can never commit partial cases, validations, or catalogue advances.
+  type CaseFingerprints = Awaited<ReturnType<typeof normalizedInstructionalCaseFingerprints>>
+  const knownCases: Array<{
+    id?: Id<'learnAssessmentCases'>
+    scenarioFingerprint: string
+    solutionFingerprint: string
+    usageClass: Doc<'learnAssessmentCases'>['usageClass']
+    reservedAt?: number
+    identityValidationId?: Id<'learnMeasurementValidations'>
+  }> = compared.cases.map(row => ({
+    id: row._id,
+    scenarioFingerprint: row.scenarioFingerprint,
+    solutionFingerprint: row.solutionFingerprint,
+    usageClass: row.usageClass,
+    reservedAt: row.reservedAt,
+    identityValidationId: row.identityValidationId,
+  }))
+  const planned: Array<
+    | { kind: 'insert', fingerprints: CaseFingerprints }
+    | { kind: 'update', caseId: Id<'learnAssessmentCases'>, fingerprints: CaseFingerprints }
+  > = []
+  const plannedUpdateIds = new Set<Id<'learnAssessmentCases'>>()
+  let plannedInsertCount = 0
   for (let index = 0; index < texts.length; index++) {
-    const caseId = await findCase(ctx, userId, texts[index]!, solutions[index]!, pilotSpaceId)
-    const row = await ctx.db.get(caseId)
-    if (!row || row.usageClass === 'measurement_reserved' || row.reservedAt !== undefined) fail('instructional_case_reserved')
-    if (separation && (row.scenarioFingerprint !== fingerprints[index]!.scenarioFingerprint || row.solutionFingerprint !== fingerprints[index]!.solutionFingerprint)) fail('instructional_case_overlap')
-    if (row.usageClass === 'instructional' && (!separation || row.identityValidationId)) continue
-    const identityValidationId = await ctx.db.insert('learnMeasurementValidations', { ...base(userId, scope), subject: { kind: 'case', caseId }, subjectRevision: 1,
-      subjectDigest: await measurementDigest(fingerprints[index]), check: 'same_case_novelty', decision: 'pass', reasonCode: 'instructional_holdout_checked',
-      validatorVersion: measurementItemAdapters.version, validatorModel: null, promptVersion: MEASUREMENT_PUBLICATION_VERSION,
-      harnessArtifactDigest: await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: compared.digest }),
-      comparedCatalogRevision: catalog.catalogRevision, corpusDigest: compared.digest, coverageWatermark: catalog.historyCoverageWatermark })
-    await ctx.db.patch(caseId, { usageClass: 'instructional', identityValidationId })
+    const fp = fingerprints[index]!
+    const matches = knownCases.filter(row =>
+      row.scenarioFingerprint === fp.scenarioFingerprint || row.solutionFingerprint === fp.solutionFingerprint,
+    )
+    if (matches.length > 1) fail('case_collision')
+    const match = matches[0]
+    if (match) {
+      if (match.usageClass === 'measurement_reserved' || match.reservedAt !== undefined) fail('instructional_case_reserved')
+      if (separation && (match.scenarioFingerprint !== fp.scenarioFingerprint || match.solutionFingerprint !== fp.solutionFingerprint)) {
+        fail('instructional_case_overlap')
+      }
+      if (match.usageClass === 'instructional' && (!separation || match.identityValidationId)) continue
+      if (match.id && !plannedUpdateIds.has(match.id)) {
+        if (match.scenarioFingerprint !== fp.scenarioFingerprint || match.solutionFingerprint !== fp.solutionFingerprint) {
+          fail('case_collision')
+        }
+        plannedUpdateIds.add(match.id)
+        planned.push({ kind: 'update', caseId: match.id, fingerprints: fp })
+        match.usageClass = 'instructional'
+      }
+      continue
+    }
+    plannedInsertCount += 1
+    planned.push({ kind: 'insert', fingerprints: fp })
+    knownCases.push({
+      scenarioFingerprint: fp.scenarioFingerprint,
+      solutionFingerprint: fp.solutionFingerprint,
+      usageClass: 'instructional',
+    })
   }
-  await advancePublicationCatalog(ctx.db, catalog, pilotSpaceId)
+  if (compared.cases.length + plannedInsertCount > MAX_CORPUS) fail('comparison_coverage_unknown')
+  if (!Number.isSafeInteger(catalog.catalogRevision + 1)) fail('comparison_coverage_unknown')
+
+  // Atomically commit new cases, advance the publication catalogue, and bind every new novelty
+  // validation + corpus digest to the committed catalogue revision.
+  const pendingValidations: Array<{ caseId: Id<'learnAssessmentCases'>, fingerprints: CaseFingerprints }> = []
+  const committedNewCases: Array<Pick<Doc<'learnAssessmentCases'>, '_id' | 'scenarioFingerprint' | 'solutionFingerprint' | 'identityPolicyVersion' | 'usageClass' | 'reservedAt'>> = []
+  for (const entry of planned) {
+    if (entry.kind === 'insert') {
+      const caseId = await insertCase(ctx, userId, entry.fingerprints, pilotSpaceId)
+      pendingValidations.push({ caseId, fingerprints: entry.fingerprints })
+      committedNewCases.push({
+        _id: caseId,
+        scenarioFingerprint: entry.fingerprints.scenarioFingerprint,
+        solutionFingerprint: entry.fingerprints.solutionFingerprint,
+        identityPolicyVersion: LEARN_ARTIFACT_CASE_IDENTITY_VERSION,
+        usageClass: 'instructional',
+        reservedAt: undefined,
+      })
+    }
+    else {
+      pendingValidations.push({ caseId: entry.caseId, fingerprints: entry.fingerprints })
+    }
+  }
+  const committedRevision = await advancePublicationCatalog(ctx.db, catalog, pilotSpaceId)
+  if (!pendingValidations.length) return []
+  const committedCatalog = { ...catalog, catalogRevision: committedRevision }
+  const committedCorpusDigest = await computeMeasurementCorpusDigest(committedCatalog, [
+    ...compared.cases.map(row => plannedUpdateIds.has(row._id) ? { ...row, usageClass: 'instructional' as const } : row),
+    ...committedNewCases,
+  ])
+  const harnessArtifactDigest = await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: committedCorpusDigest })
+  const createdValidationIds: Id<'learnMeasurementValidations'>[] = []
+  for (const { caseId, fingerprints: fp } of pendingValidations) {
+    const identityValidationId = await ctx.db.insert('learnMeasurementValidations', {
+      ...base(userId, scope),
+      subject: { kind: 'case', caseId },
+      subjectRevision: 1,
+      subjectDigest: await measurementDigest(fp),
+      check: 'same_case_novelty',
+      decision: 'pass',
+      reasonCode: 'instructional_holdout_checked',
+      validatorVersion: measurementItemAdapters.version,
+      validatorModel: null,
+      promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+      harnessArtifactDigest,
+      comparedCatalogRevision: committedRevision,
+      corpusDigest: committedCorpusDigest,
+      coverageWatermark: committedCatalog.historyCoverageWatermark,
+    })
+    await ctx.db.patch(caseId, { usageClass: 'instructional', identityValidationId })
+    createdValidationIds.push(identityValidationId)
+  }
+  return createdValidationIds
+}
+
+export async function rebindInstructionalNoveltyValidations(
+  ctx: MutationCtx,
+  userId: string,
+  validationIds: readonly Id<'learnMeasurementValidations'>[],
+  pilotSpaceId?: Id<'learningVoids'>,
+) {
+  if (!validationIds.length) return
+  const ownerCatalog = await requireMeasurementCapability(ctx, userId)
+  const pilot = pilotSpaceId ? await ctx.db.get(pilotSpaceId) : null
+  if (pilotSpaceId && pilot?.userId !== userId) fail('pins_mismatch')
+  const committedCatalog = publicationCatalog(ownerCatalog, pilot ?? undefined)
+  const liveCorpus = await readMeasurementCorpusDigestForCatalog(ctx, userId, committedCatalog, pilotSpaceId)
+  if (liveCorpus.status !== 'ok') fail('comparison_coverage_unknown')
+  const harnessArtifactDigest = await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: liveCorpus.digest })
+  for (const validationId of validationIds) {
+    const validation = await ctx.db.get(validationId)
+    if (
+      !validation
+      || validation.userId !== userId
+      || validation.evidenceStatus !== 'available'
+      || validation.invalidatedAt !== undefined
+      || validation.subject.kind !== 'case'
+      || validation.check !== 'same_case_novelty'
+      || validation.reasonCode !== 'instructional_holdout_checked'
+    ) {
+      fail('pins_mismatch')
+    }
+    await ctx.db.patch(validationId, {
+      comparedCatalogRevision: committedCatalog.catalogRevision,
+      corpusDigest: liveCorpus.digest,
+      harnessArtifactDigest,
+      coverageWatermark: committedCatalog.historyCoverageWatermark,
+    })
+  }
 }

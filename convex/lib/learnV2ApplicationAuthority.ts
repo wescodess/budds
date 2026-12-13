@@ -82,7 +82,15 @@ import { hasLearnV2Access } from './learnV2Access'
 import {
   assessmentCasesForPair,
   normalizedInstructionalCaseFingerprints,
+  publicationCatalog,
 } from './learnV2ArtifactLineage'
+import {
+  MEASUREMENT_NOVELTY_VERSION,
+  MEASUREMENT_PUBLICATION_VERSION,
+  measurementDigest,
+  measurementItemAdapters,
+  readMeasurementCorpusDigestForCatalog,
+} from './learnV2MeasurementItems'
 import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
 import {
   computeLearnV2SupportManifestDigest,
@@ -837,6 +845,60 @@ type CaseNoveltyAssessment =
   | { status: 'unknown', reasonCodes: string[] }
   | { status: 'unavailable', reasonCodes: string[] }
 
+type NoveltyValidationScope = {
+  learningVoidId: Id<'learningVoids'>
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>
+  blueprintRecordRevision: number
+  objectiveId: Id<'learnObjectives'>
+  assessmentContractVersion: string
+  assessmentContractDigest: string
+  depth: Doc<'learnMeasurementValidations'>['depth']
+}
+
+async function verifyInstructionalNoveltyBinding(
+  ctx: ReadCtx,
+  userId: string,
+  catalog: Doc<'learnAssessmentCatalogs'> | null,
+  caseRow: Doc<'learnAssessmentCases'>,
+  validation: Doc<'learnMeasurementValidations'>,
+  scope: NoveltyValidationScope,
+): Promise<{ ok: true } | { ok: false, reasonCode: 'case_novelty_validation_mismatch' | 'case_novelty_validation_stale' }> {
+  const expectedSubjectDigest = await measurementDigest({
+    scenarioFingerprint: caseRow.scenarioFingerprint,
+    solutionFingerprint: caseRow.solutionFingerprint,
+  })
+  if (
+    validation.reasonCode !== 'instructional_holdout_checked'
+    || validation.learningVoidId !== scope.learningVoidId
+    || validation.blueprintRevisionId !== scope.blueprintRevisionId
+    || validation.blueprintRecordRevision !== scope.blueprintRecordRevision
+    || validation.objectiveId !== scope.objectiveId
+    || validation.assessmentContractVersion !== scope.assessmentContractVersion
+    || validation.assessmentContractDigest !== scope.assessmentContractDigest
+    || validation.depth !== scope.depth
+    || validation.subjectDigest !== expectedSubjectDigest
+    || validation.validatorVersion !== measurementItemAdapters.version
+    || validation.promptVersion !== MEASUREMENT_PUBLICATION_VERSION
+  ) {
+    return { ok: false, reasonCode: 'case_novelty_validation_mismatch' }
+  }
+  const expectedHarnessDigest = await measurementDigest({
+    policy: MEASUREMENT_NOVELTY_VERSION,
+    corpus: validation.corpusDigest,
+  })
+  if (validation.harnessArtifactDigest !== expectedHarnessDigest) {
+    return { ok: false, reasonCode: 'case_novelty_validation_stale' }
+  }
+  if (!catalog) {
+    return { ok: false, reasonCode: 'case_novelty_validation_stale' }
+  }
+  const liveCorpus = await readMeasurementCorpusDigestForCatalog(ctx, userId, catalog, caseRow.pilotSpaceId)
+  if (liveCorpus.status !== 'ok' || validation.corpusDigest !== liveCorpus.digest) {
+    return { ok: false, reasonCode: 'case_novelty_validation_stale' }
+  }
+  return { ok: true }
+}
+
 async function checkCandidateCaseNovelty(
   ctx: ReadCtx,
   userId: string,
@@ -846,6 +908,7 @@ async function checkCandidateCaseNovelty(
     teachingBlocks: readonly Doc<'sessionContentBlocks'>[]
     content: Doc<'sessionContent'>
     catalog: Doc<'learnAssessmentCatalogs'> | null
+    scope: NoveltyValidationScope
     excludeOpportunityId?: Id<'learnAssessmentOpportunities'>
   },
 ): Promise<CaseNoveltyAssessment> {
@@ -936,6 +999,10 @@ async function checkCandidateCaseNovelty(
       || validation.coverageWatermark !== input.catalog.historyCoverageWatermark
     ) {
       return { status: 'unknown', reasonCodes: ['case_novelty_validation_stale'] }
+    }
+    const bindingCheck = await verifyInstructionalNoveltyBinding(ctx, userId, input.catalog, candidateCase, validation, input.scope)
+    if (!bindingCheck.ok) {
+      return { status: 'unknown', reasonCodes: [bindingCheck.reasonCode] }
     }
     validationPassed = true
   }
@@ -1338,9 +1405,12 @@ export async function openIndependentApplicationForOwner(
     ),
   )
 
-  const catalog = await ctx.db.query('learnAssessmentCatalogs')
+  const ownerCatalog = await ctx.db.query('learnAssessmentCatalogs')
     .withIndex('by_userId', q => q.eq('userId', userId))
     .unique()
+  const catalog = ownerCatalog ? publicationCatalog(ownerCatalog, content.pilotSpaceId ? voidRow : undefined) : null
+  const assessmentContractDigest = await canonicalDigest(objective.assessmentContract)
+  const depth = objective.depth ?? 'working'
 
   const novelty = await checkCandidateCaseNovelty(ctx, userId, {
     candidateCaseRef: isCanonicalSessionCaseRef
@@ -1350,6 +1420,15 @@ export async function openIndependentApplicationForOwner(
     teachingBlocks,
     content,
     catalog,
+    scope: {
+      learningVoidId: voidRow._id,
+      blueprintRevisionId: blueprint._id,
+      blueprintRecordRevision: blueprint.recordRevision,
+      objectiveId: objective._id,
+      assessmentContractVersion: objective.assessmentContract.version,
+      assessmentContractDigest,
+      depth,
+    },
   })
   if (novelty.status === 'unavailable') {
     return unavailable('novel_case_unavailable', novelty.reasonCodes)
@@ -1545,8 +1624,6 @@ export async function openIndependentApplicationForOwner(
   const nextSessionRevision = session.revision + 1
   const rubricDigest = await canonicalDigest(rubric)
   const supportManifestDigest = await computeLearnV2SupportManifestDigest(content, claims, verifiedSupportPairs)
-  const assessmentContractDigest = await canonicalDigest(objective.assessmentContract)
-  const depth = objective.depth ?? 'working'
   const contentInputDigest = content.inputDigest
   const generatorVersion = content.generatorVersion
   const closeAt = Math.min(
@@ -2489,9 +2566,12 @@ export async function sealPhaseDSubmissionAuthority(
 
   ctx = await withStoredPilotMembership(ctx, opportunity)
 
-  const catalog = await ctx.db.query('learnAssessmentCatalogs')
+  const ownerCatalog = await ctx.db.query('learnAssessmentCatalogs')
     .withIndex('by_userId', q => q.eq('userId', userId))
     .unique()
+  const expectedPilotSpaceId = hasStoredPilotScope(opportunity) ? opportunity.learningVoidId : undefined
+  const pilotVoid = expectedPilotSpaceId ? await ctx.db.get(expectedPilotSpaceId) : null
+  const catalog = ownerCatalog ? publicationCatalog(ownerCatalog, pilotVoid ?? undefined) : null
   const catalogHistoryComplete = catalog?.historyCompleteness === 'prospective_complete'
     && Boolean(catalog.historyCoverageWatermark)
 
@@ -2564,19 +2644,20 @@ export async function sealPhaseDSubmissionAuthority(
   }
 
   const purposeKind = opportunity.purpose.kind
+  const requiresInstructionalNoveltyProof = opportunity.assessmentPins.kind === 'session_application'
+    || purposeKind === 'independent_application'
 
   // Verify case validation status/freshness AND sibling-case fingerprint exposure collisions at seal time.
   const caseId = opportunity.assessmentPins.kind === 'measurement'
     ? opportunity.assessmentPins.itemPins.caseId
     : opportunity.assessmentPins.caseId
   const caseRow = await ctx.db.get(caseId)
-  const expectedPilotSpaceId = hasStoredPilotScope(opportunity) ? opportunity.learningVoidId : undefined
   let caseNovelty: 'distinct_unexposed' | 'same_case_exposed' | 'paraphrase_exposed' | 'unknown' = 'distinct_unexposed'
   if (
     !caseRow
     || caseRow.userId !== userId
     || caseRow.pilotSpaceId !== expectedPilotSpaceId
-    || (purposeKind === 'independent_application' && (caseRow.usageClass !== 'instructional' || caseRow.reservedAt !== undefined))
+    || (requiresInstructionalNoveltyProof && (caseRow.usageClass !== 'instructional' || caseRow.reservedAt !== undefined))
   ) {
     caseNovelty = 'unknown'
   }
@@ -2599,6 +2680,23 @@ export async function sealPhaseDSubmissionAuthority(
         || (catalog && (validation.comparedCatalogRevision !== catalog.catalogRevision || validation.coverageWatermark !== catalog.historyCoverageWatermark))
       ) {
         caseNovelty = 'unknown'
+      }
+      else if (requiresInstructionalNoveltyProof) {
+        const bindingCheck = await verifyInstructionalNoveltyBinding(ctx, userId, catalog, caseRow, validation, {
+          learningVoidId: opportunity.learningVoidId,
+          blueprintRevisionId: opportunity.blueprintRevisionId,
+          blueprintRecordRevision: opportunity.blueprintRecordRevision,
+          objectiveId: opportunity.objectiveId,
+          assessmentContractVersion: opportunity.assessmentContractVersion,
+          assessmentContractDigest: opportunity.assessmentContractDigest,
+          depth: opportunity.depth,
+        })
+        if (!bindingCheck.ok) {
+          caseNovelty = 'unknown'
+        }
+        else {
+          validationVerified = true
+        }
       }
       else {
         validationVerified = true
@@ -2628,7 +2726,7 @@ export async function sealPhaseDSubmissionAuthority(
       caseNovelty = 'unknown'
     }
 
-    if (validationVerified && caseNovelty === 'distinct_unexposed') {
+    if (caseNovelty === 'distinct_unexposed' || caseNovelty === 'unknown') {
       const [scenarioMatches, solutionMatches] = await Promise.all([
         ctx.db.query('learnAssessmentCases')
           .withIndex('by_userId_and_pilotSpaceId_and_scenarioFingerprint', q =>
@@ -2648,13 +2746,14 @@ export async function sealPhaseDSubmissionAuthority(
         for (const sibling of [...scenarioMatches, ...solutionMatches]) {
           checkedCases.set(sibling._id, sibling)
         }
+        let exposureNovelty: 'none' | 'same_case_exposed' | 'paraphrase_exposed' | 'unknown' = 'none'
         for (const relatedCase of checkedCases.values()) {
           const caseExposures = await ctx.db.query('learnAssessmentExposures')
             .withIndex('by_userId_and_caseId_and_serverTime', q =>
               q.eq('userId', userId).eq('caseId', relatedCase._id))
             .take(MAX_EXPOSURES_READ + 1)
           if (caseExposures.length > MAX_EXPOSURES_READ) {
-            caseNovelty = 'unknown'
+            exposureNovelty = 'unknown'
             break
           }
           for (const exposure of caseExposures) {
@@ -2662,13 +2761,19 @@ export async function sealPhaseDSubmissionAuthority(
             if (exposure.status === 'requested_denied' || exposure.purpose === 'assistance_requested_denied') continue
             if (exposure.serverTime > response.acceptedAt) continue
             if (exposure.status === 'possible' || exposure.status === 'unknown') {
-              caseNovelty = 'unknown'
+              exposureNovelty = 'unknown'
               break
             }
-            caseNovelty = relatedCase._id === caseRow._id ? 'same_case_exposed' : 'paraphrase_exposed'
+            exposureNovelty = relatedCase._id === caseRow._id ? 'same_case_exposed' : 'paraphrase_exposed'
             break
           }
-          if (caseNovelty !== 'distinct_unexposed') break
+          if (exposureNovelty === 'same_case_exposed' || exposureNovelty === 'paraphrase_exposed') break
+        }
+        if (exposureNovelty === 'same_case_exposed' || exposureNovelty === 'paraphrase_exposed') {
+          caseNovelty = exposureNovelty
+        }
+        else if (!validationVerified || exposureNovelty === 'unknown') {
+          caseNovelty = 'unknown'
         }
       }
     }
