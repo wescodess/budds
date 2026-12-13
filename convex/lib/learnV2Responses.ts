@@ -907,7 +907,7 @@ async function expectedResponseSnapshotBinding(
     const expectedManifestDigest = response.assessmentPins.kind === 'measurement'
       ? response.assessmentPins.itemPins.supportManifestDigest
       : response.assessmentPins.supportManifestDigest
-    if (!expectedManifestDigest.trim()) return { kind: 'unavailable' }
+    if (!/^(?:sha256:)?[a-f0-9]{64}$/u.test(expectedManifestDigest)) return { kind: 'unavailable' }
     if (response.assessmentPins.kind === 'measurement') {
       const itemPins = response.assessmentPins.itemPins
       const claims = await ctx.db.query('learnMeasurementClaims')
