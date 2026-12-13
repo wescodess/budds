@@ -3478,6 +3478,16 @@ function evaluatePhaseDJobRetryPolicy(
     && Boolean(priorJob.providerResponseId)
     && priorJob.terminalReason === "provider_unavailable";
 
+  const isDefinitePreVerifierRoutingOrProviderRefusal =
+    (priorJob.status === "blocked" || priorJob.status === "failed")
+    && priorJob.reconciliationState === "not_required"
+    && !isAmbiguousFailure
+    && !priorJob.verifierRequestDigest
+    && Boolean(priorJob.providerResponseId)
+    && Boolean(priorJob.heldOutApplicationRequestDigest)
+    && Boolean(priorJob.heldOutApplicationResponseId)
+    && priorJob.terminalReason === "provider_unavailable";
+
   const isDefiniteMalformedGeneratorOutput =
     priorJob.status === "failed"
     && priorJob.reconciliationState === "not_required"
@@ -3490,6 +3500,7 @@ function evaluatePhaseDJobRetryPolicy(
     isDefiniteCall1PreDispatchFailure
     || isDefiniteCall2PreDispatchFailure
     || isDefinitePreCall2RoutingOrProviderRefusal
+    || isDefinitePreVerifierRoutingOrProviderRefusal
     || isDefiniteMalformedGeneratorOutput;
 
   const stage = isRetryableDefiniteFailure
@@ -5412,8 +5423,8 @@ export async function recordSessionContentProviderResponseInTx(
     }
   }
   await ctx.db.patch(job._id, {
-    providerResponseId: trimmedResponseId,
-    providerResponseModel: trimmedModel,
+    providerResponseId: job.briefSnapshotId ? trimmedResponseId : args.providerResponseId,
+    providerResponseModel: job.briefSnapshotId ? trimmedModel : args.providerResponseModel,
     checkpoint: "provider_response_received",
     updatedAt: now,
   });
@@ -5579,8 +5590,8 @@ export const recordSessionContentProviderResponse = internalMutation({
       }
     }
     await ctx.db.patch(job._id, {
-      providerResponseId: trimmedResponseId,
-      providerResponseModel: trimmedModel,
+      providerResponseId: job.briefSnapshotId ? trimmedResponseId : args.providerResponseId,
+      providerResponseModel: job.briefSnapshotId ? trimmedModel : args.providerResponseModel,
       checkpoint: "provider_response_received",
       updatedAt: now,
     });
@@ -6075,13 +6086,16 @@ async function commitPhaseDV2SessionContentAtomically(
     throw new LearnSessionContentInputError("Session-content lease unavailable");
   }
 
-  // 1b. Live owner entitlement & account-deletion tombstone recheck before publishing ready content
-  //     for EVERY Phase D v2 job (independent of LEARN_OPEN_WEIGHT_ROUTING_ENABLED).
+  // 1b. Live owner entitlement, account-deletion tombstone, and live provider-enablement recheck
+  //     before publishing ready content for EVERY Phase D v2 job (independent of LEARN_OPEN_WEIGHT_ROUTING_ENABLED).
   if (
     (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier))
     || !(await hasLearnV2Access(ctx, args.tokenIdentifier))
   ) {
     return await failAndTerminalize("access_revoked", "blocked", "not_required");
+  }
+  if (!isLivePhaseDProviderEnabled(job)) {
+    return await failAndTerminalize("provider_unavailable", "blocked", "not_required");
   }
 
   // 2. Check no existing sessionContent revision was already published.

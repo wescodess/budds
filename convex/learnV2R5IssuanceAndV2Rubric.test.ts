@@ -52,7 +52,10 @@ import {
 import { buildFrozenPublicationVerificationRequest } from './lib/learnV2PublicationVerification'
 import { resolveLearnModelRoute, snapshotLearnModelRouteForDispatch } from '../server/utils/learn-model-router'
 import type { LearnTeachingSurfaceRole } from '../shared/learn-v2-formative'
-import { LEARN_V2_FORMATIVE_PRACTICE_VERSION } from '../shared/learn-v2-formative'
+import {
+  LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+  LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+} from '../shared/learn-v2-formative'
 import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_VALIDITY_POLICY_VERSION } from '../shared/learn-v2-responses'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../shared/learn-v2-assessment-disclosure'
@@ -5846,5 +5849,860 @@ describe('Final surgical commit 2A regressions (F1-F8)', () => {
     const c2WithDigest = structuredClone(baseCall2)
     ;(c2WithDigest.surface as Record<string, unknown>).canonicalTextDigest = sha256LearnDigest(c2WithDigest.surface.canonicalText)
     expect(() => normalizeAndValidateHeldOutApplicationOutput(c2WithDigest, c2Ctx)).toThrow('protected_payload_blocked')
+  })
+})
+
+describe('Option 1 final surgical regressions (#1-#4)', () => {
+  test.each([
+    { pinned: true },
+    { pinned: false },
+  ])('Option 1 #1 (P1): historical/tampered v2 guide/slot surfaceId is rejected/withheld across acceptance, grant, getFormativeFeedback, and getFormativeStageState (pinned=$pinned, live & routing/measurement rollback) while server-issued v2 and legacy v1 pass', async ({ pinned }) => {
+    control.phaseDAdmission = true
+    control.measurement = true
+    const tag = `opt1-p1-${pinned ? 'pinned' : 'unpinned'}`
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag })
+    simulateProviders(CONTRACT_V2, tag, false)
+    expect(await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+    })).toMatchObject({ status: 'ready' })
+
+    // Start session and seed open prediction & practice formative slots pinned to published v2 blocks.
+    const seeded = await t.run(async (ctx) => {
+      const session = (await ctx.db.get(ids.sessionId))!
+      const content = (await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('studySessionId', ids.sessionId))
+        .unique())!
+      if (!pinned) {
+        await ctx.db.patch(content._id, {
+          verificationReceipt: undefined,
+          surfaceManifestDigest: undefined,
+          verifierRequestDigest: undefined,
+        })
+      }
+      const nextRev = session.revision + 1
+      await ctx.db.patch(ids.sessionId, {
+        status: 'in_progress',
+        revision: nextRev,
+        startedSessionContentId: content._id,
+        startedSessionContentRevision: content.revision,
+        formativeStageState: {
+          stage: 'prediction',
+          retrieval: 'na',
+          prediction: 'open',
+          practice: 'open',
+          teachBack: 'open',
+          sealed: false,
+        },
+      })
+      const blocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q =>
+          q.eq('userId', OWNER.tokenIdentifier).eq('sessionContentId', content._id))
+        .collect()
+      const predPrompt = blocks.find(b => b.surfaceRole === 'prediction_prompt')!
+      const predGuide = blocks.find(b => b.surfaceRole === 'prediction_guide')!
+      const pracPrompt = blocks.find(b => b.surfaceRole === 'practice_prompt')!
+      const pracGuide = blocks.find(b => b.surfaceRole === 'practice_guide')!
+      const now = Date.now()
+      const contextPins = {
+        kind: 'session' as const,
+        studyPlanId: ids.planId,
+        studyPlanRevisionId: ids.planRevisionId,
+        planRevision: 1,
+        planRecordRevision: 1,
+        studySessionId: ids.sessionId,
+        sessionRevision: nextRev,
+        sessionContentId: content._id,
+        contentRevision: content.revision,
+        contentInputDigest: content.inputDigest!,
+        generatorVersion: content.generatorVersion!,
+      }
+      const makeSlot = async (
+        stage: 'prediction' | 'practice',
+        promptBlock: typeof predPrompt,
+        guideBlock: typeof predGuide,
+      ) => {
+        const deliveryExposureId = await ctx.db.insert('learnAssessmentExposures', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now - 5_000,
+          serverTime: now - 5_000,
+          learningVoidId: ids.voidId,
+          blueprintRevisionId: ids.blueprintRevisionId,
+          objectiveId: ids.objectiveId,
+          studySessionId: ids.sessionId,
+          purpose: stage === 'practice' ? 'practice' : 'teaching',
+          status: 'granted',
+          projectionDigest: promptBlock.canonicalTextDigest!,
+          deliveryReceiptHash: await privacyDigest([`opt1-p1-exp`, tag, stage]),
+          policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+          provenanceVersion: 'learn-v2.slot-prompt-delivery.v1',
+        })
+        return await ctx.db.insert('learnResponseSlots', {
+          userId: OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: now - 4_000,
+          evidenceStatus: 'available',
+          scopeKind: 'v2',
+          learningVoidId: ids.voidId,
+          blueprintRevisionId: ids.blueprintRevisionId,
+          objectiveId: ids.objectiveId,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: CONTRACT_V2.version,
+          assessmentContractDigest: sha256LearnDigest(CONTRACT_V2),
+          depth: 'working',
+          contextPins,
+          stage,
+          slotKey: `formative:${stage}:1`,
+          blockId: promptBlock.surfaceId!,
+          targetObjectiveId: ids.objectiveId,
+          targetRole: 'primary_objective',
+          formativePolicyVersion: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+          promptDigest: promptBlock.canonicalTextDigest!,
+          promptRevision: 1,
+          guideDigest: guideBlock.canonicalTextDigest!,
+          guideRevision: 1,
+          deliveryExposureId,
+          revision: 1,
+          status: 'open',
+          confidenceRequested: false,
+          feedbackMode: 'reference_comparison',
+          evaluationStatus: 'not_evaluated',
+          promptSurfaceRole: `${stage}_prompt`,
+          guideSurfaceRole: `${stage}_guide`,
+          responseFormatVersion: 'learn-v2.short-text.v1',
+        })
+      }
+      const predSlotId = await makeSlot('prediction', predPrompt, predGuide)
+      const pracSlotId = await makeSlot('practice', pracPrompt, pracGuide)
+      return { contentId: content._id, predPromptId: predPrompt._id, predGuideId: predGuide._id, pracPromptId: pracPrompt._id, pracGuideId: pracGuide._id, predSlotId, pracSlotId }
+    })
+
+    // 1. Positive control: server-issued v2 IDs pass acceptance, grant, getFormativeFeedback, and getFormativeStageState (live + rollback).
+    const cleanStageLive = await owner.query(api.learnV2Responses.getFormativeStageState, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    })
+    expect(cleanStageLive.status).toBe('available')
+    if (cleanStageLive.status !== 'available') throw new Error('expected available')
+    expect(cleanStageLive.surfaces.find(s => s.role === 'prediction_prompt')?.surfaceId).toBe(issueServerLearnV2SurfaceId('prediction_prompt'))
+
+    const predAccept = await owner.mutation(api.learnV2Responses.acceptResponse, {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: `${tag}-pred-accept`,
+      response: {
+        target: { responseSlotId: seeded.predSlotId },
+        expectedRevision: 1,
+        payload: { kind: 'text', text: 'Momentum is conserved when net external force is zero.' },
+      },
+    })
+    expect(predAccept).toMatchObject({ kind: 'accepted' })
+
+    const predGrant = await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+      version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+      idempotencyKey: `${tag}-pred-grant`,
+      responseSlotId: seeded.predSlotId,
+      expectedSlotRevision: 2,
+      flow: 'today',
+    })
+    expect(predGrant.status).toBe('granted')
+
+    const assertCleanRead = async () => {
+      const fb = await owner.query(api.learnV2Responses.getFormativeFeedback, {
+        version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+        responseSlotId: seeded.predSlotId,
+        flow: 'today',
+      })
+      expect(fb.status).toBe('available')
+      if (fb.status !== 'available') throw new Error('expected available')
+      expect(fb.guide.surfaceId).toBe(issueServerLearnV2SurfaceId('prediction_guide'))
+
+      const stage = await owner.query(api.learnV2Responses.getFormativeStageState, {
+        version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+        studySessionId: ids.sessionId,
+        flow: 'today',
+      })
+      expect(stage.status).toBe('available')
+      if (stage.status !== 'available') throw new Error('expected available')
+      expect(stage.surfaces.find(s => s.role === 'prediction_guide')?.surfaceId).toBe(issueServerLearnV2SurfaceId('prediction_guide'))
+    }
+    await assertCleanRead()
+
+    // Routing & measurement disabled while Phase D stays available -> server-issued v2 still passes cleanly.
+    vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, 'false')
+    vi.stubEnv(LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY, 'false')
+    control.measurement = false
+    await assertCleanRead()
+
+    // 2. Patch historical/tampered guide surfaceId (body & guideDigest remain 100% consistent!).
+    const historicalGuideId = 'hist_guide_answer_1_m_per_s'
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.predGuideId, { surfaceId: historicalGuideId })
+      await ctx.db.patch(seeded.pracGuideId, { surfaceId: historicalGuideId })
+    })
+
+    const assertGuideRejected = async (suffix: string) => {
+      const fb = await owner.query(api.learnV2Responses.getFormativeFeedback, {
+        version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+        responseSlotId: seeded.predSlotId,
+        flow: 'today',
+      })
+      expect(fb).toMatchObject({ status: 'withheld', reasonCode: 'guide_pins_mismatch' })
+      expect(JSON.stringify(fb)).not.toContain(historicalGuideId)
+
+      const grant = await owner.mutation(api.learnV2Responses.deliverFormativeFeedback, {
+        version: LEARN_V2_FORMATIVE_FEEDBACK_VERSION,
+        idempotencyKey: `${tag}-tampered-grant-${suffix}`,
+        responseSlotId: seeded.predSlotId,
+        expectedSlotRevision: 2,
+        flow: 'today',
+      })
+      expect(grant).toMatchObject({ status: 'denied', reasonCode: 'guide_pins_mismatch' })
+
+      const stage = await owner.query(api.learnV2Responses.getFormativeStageState, {
+        version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+        studySessionId: ids.sessionId,
+        flow: 'today',
+      })
+      expect(stage).toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+      expect(JSON.stringify(stage)).not.toContain(historicalGuideId)
+
+      const accept = await owner.mutation(api.learnV2Responses.acceptResponse, {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: `${tag}-tampered-guide-accept-${suffix}`,
+        response: {
+          target: { responseSlotId: seeded.pracSlotId },
+          expectedRevision: 1,
+          payload: { kind: 'text', text: 'Divide total momentum by combined mass.' },
+        },
+      })
+      expect(accept).toMatchObject({ kind: 'rejected', reasonCode: 'pins_mismatch' })
+    }
+
+    // Check with routing & measurement disabled while Phase D remains available!
+    await assertGuideRejected('rollback')
+
+    // Check with routing & measurement enabled too!
+    vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, 'true')
+    vi.stubEnv(LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY, 'true')
+    control.measurement = true
+    await assertGuideRejected('live')
+
+    // 3. Also verify tampered prompt surfaceId + matching slot.blockId fails closed on acceptance & stage projection!
+    const historicalPromptId = 'hist_prompt_answer_1_m_per_s'
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.predGuideId, { surfaceId: issueServerLearnV2SurfaceId('prediction_guide') })
+      await ctx.db.patch(seeded.pracGuideId, { surfaceId: issueServerLearnV2SurfaceId('practice_guide') })
+      await ctx.db.patch(seeded.pracPromptId, { surfaceId: historicalPromptId })
+      await ctx.db.patch(seeded.pracSlotId, { blockId: historicalPromptId })
+    })
+    vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, 'false')
+    vi.stubEnv(LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY, 'false')
+    control.measurement = false
+
+    const acceptTamperedPrompt = await owner.mutation(api.learnV2Responses.acceptResponse, {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: `${tag}-tampered-prompt-accept`,
+      response: {
+        target: { responseSlotId: seeded.pracSlotId },
+        expectedRevision: 1,
+        payload: { kind: 'text', text: 'Divide total momentum by combined mass.' },
+      },
+    })
+    expect(acceptTamperedPrompt).toMatchObject({ kind: 'rejected', reasonCode: 'pins_mismatch' })
+
+    const stageTamperedPrompt = await owner.query(api.learnV2Responses.getFormativeStageState, {
+      version: LEARN_V2_FORMATIVE_PRACTICE_VERSION,
+      studySessionId: ids.sessionId,
+      flow: 'today',
+    })
+    expect(stageTamperedPrompt).toMatchObject({ status: 'unavailable', reasonCode: 'evidence_unavailable' })
+    expect(JSON.stringify(stageTamperedPrompt)).not.toContain(historicalPromptId)
+  })
+
+  test('Option 1 #1 (P1) paired control: legacy v1 lesson with non-server-issued block/slot IDs passes untouched', async () => {
+    control.phaseDAdmission = true
+    control.measurement = true
+    const tag = 'opt1-p1-legacy-v1-ok'
+    const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V1, tag, routingEnabled: false })
+    const v1SlotId = await t.run(async (ctx) => {
+      const now = Date.now()
+      const inputDigest = sha256LearnDigest({ tag, v1: true })
+      const contentId = await ctx.db.insert('sessionContent', {
+        userId: OWNER.tokenIdentifier,
+        studySessionId: ids.sessionId,
+        studyPlanRevisionId: ids.planRevisionId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        revision: 1,
+        status: 'published',
+        inputDigest,
+        generatorVersion: 'legacy-v1-gen',
+        providerModel: 'openai/gpt-4o-mini',
+        assessmentRubricSnapshot: JSON.stringify(CONTRACT_V1),
+        createdAt: now,
+        publishedAt: now,
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: OWNER.tokenIdentifier,
+        sessionContentId: contentId,
+        order: 0,
+        kind: 'explanation',
+        content: 'Legacy v1 explanation on conservation of momentum.',
+        claimOrdersJson: JSON.stringify([0]),
+        surfaceId: 'legacy_v1_block_01',
+      })
+      const claimId = await ctx.db.insert('sessionContentClaims', {
+        userId: OWNER.tokenIdentifier,
+        sessionContentId: contentId,
+        order: 0,
+        claim: 'Total linear momentum is conserved.',
+        verifierVersion: 'learn-v2.entailment.v1',
+        confidence: 0.95,
+      })
+      await ctx.db.insert('learnClaimSupports', {
+        userId: OWNER.tokenIdentifier,
+        sessionContentClaimId: claimId,
+        sourceExcerptId: ids.sourceExcerptId,
+        sourceSnapshotId: ids.sourceSnapshotId,
+        entailment: 'entailed',
+        conflictStatus: 'clear',
+        evidenceStatus: 'evidence_available',
+        verifierVersion: 'learn-v2.entailment.v1',
+        confidence: 0.95,
+      })
+      await ctx.db.patch(ids.sessionId, {
+        status: 'in_progress',
+        revision: 2,
+        startedSessionContentId: contentId,
+        startedSessionContentRevision: 1,
+        teachingPurpose: undefined,
+        followUpReason: undefined,
+        workloadTreatment: undefined,
+        effectiveDurationMinutes: undefined,
+        originalEstimatedMinutes: undefined,
+      })
+      const expId = await ctx.db.insert('learnAssessmentExposures', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 1_000,
+        serverTime: now - 1_000,
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        studySessionId: ids.sessionId,
+        purpose: 'teaching',
+        status: 'granted',
+        projectionDigest: sha256LearnDigest('legacy-v1-prompt'),
+        deliveryReceiptHash: await privacyDigest(['legacy-v1-exp', tag]),
+        policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+        provenanceVersion: 'learn-v2.slot-prompt-delivery.v1',
+      })
+      return await ctx.db.insert('learnResponseSlots', {
+        userId: OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 500,
+        evidenceStatus: 'available',
+        scopeKind: 'v2',
+        learningVoidId: ids.voidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: CONTRACT_V1.version,
+        assessmentContractDigest: await privacyDigest(CONTRACT_V1),
+        depth: 'working',
+        contextPins: {
+          kind: 'session',
+          studyPlanId: ids.planId,
+          studyPlanRevisionId: ids.planRevisionId,
+          planRevision: 1,
+          planRecordRevision: 1,
+          studySessionId: ids.sessionId,
+          sessionRevision: 2,
+          sessionContentId: contentId,
+          contentRevision: 1,
+          contentInputDigest: inputDigest,
+          generatorVersion: 'legacy-v1-gen',
+        },
+        stage: 'prediction',
+        slotKey: 'legacy:v1:prediction:1',
+        blockId: 'legacy_v1_block_01',
+        promptDigest: sha256LearnDigest('legacy-v1-prompt'),
+        promptRevision: 1,
+        responseFormatVersion: 'learn-v2.short-text.v1',
+        deliveryExposureId: expId,
+        revision: 1,
+        status: 'open',
+      })
+    })
+
+    const sc = await owner.query(api.learnV2SessionContent.getSessionContent, { studySessionId: ids.sessionId })
+    expect(sc).toMatchObject({ status: 'published', generatorVersion: 'legacy-v1-gen', providerModel: 'openai/gpt-4o-mini' })
+    const accepted = await owner.mutation(api.learnV2Responses.acceptResponse, {
+      version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+      idempotencyKey: `${tag}-accept-v1`,
+      response: {
+        target: { responseSlotId: v1SlotId },
+        expectedRevision: 1,
+        payload: { kind: 'text', text: 'Legacy v1 learner response.' },
+      },
+    })
+    expect(accepted).toMatchObject({ kind: 'accepted' })
+  })
+
+  test('Option 1 #2 (P2): preserves leading/trailing whitespace verbatim on legacy v1 receipts while Phase D receipts trim cleanly', async () => {
+    const paddedResponseId = '  resp-v1-preserve-01  '
+    const paddedModel = '  openai/gpt-4o-mini  '
+    const expectedV1Bytes = new TextEncoder().encode(JSON.stringify({
+      providerResponseId: paddedResponseId,
+      providerResponseModel: paddedModel,
+    })).byteLength
+
+    // 1. Ordinary legacy v1 receipt (no briefSnapshotId): preserves exact verbatim string & byte count.
+    {
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V1, tag: 'opt1-p2-v1-ord', routingEnabled: false })
+      const leaseToken = 'lease-v1-ord-1'
+      await t.run(async (ctx) => {
+        await ctx.db.patch(ids.jobId, {
+          status: 'running',
+          revision: 2,
+          leaseToken,
+          leaseExpiresAt: Date.now() + 60_000,
+          briefSnapshotId: undefined,
+          checkpoint: 'provider_dispatch_started',
+        })
+      })
+      await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: 2,
+        providerResponseId: paddedResponseId,
+        providerResponseModel: paddedModel,
+      })
+      const saved = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+      expect(saved.providerResponseId).toBe(paddedResponseId)
+      expect(saved.providerResponseModel).toBe(paddedModel)
+      const actualBytes = new TextEncoder().encode(JSON.stringify({
+        providerResponseId: saved.providerResponseId,
+        providerResponseModel: saved.providerResponseModel,
+      })).byteLength
+      expect(actualBytes).toBe(expectedV1Bytes)
+
+      // Blank-only strings are still rejected on legacy v1.
+      await expect(t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: 2,
+        providerResponseId: '   ',
+        providerResponseModel: paddedModel,
+      })).rejects.toThrow('Provider response identity is required')
+    }
+
+    // 2. Treatment legacy v1 receipt (recordSessionContentProviderResponseInTx, no briefSnapshotId): preserves exact verbatim string & byte count.
+    {
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V1, tag: 'opt1-p2-v1-tx', treatment: true, routingEnabled: false })
+      const leaseToken = 'lease-v1-tx-1'
+      await t.run(async (ctx) => {
+        await ctx.db.patch(ids.jobId, {
+          status: 'running',
+          revision: 2,
+          leaseToken,
+          leaseExpiresAt: Date.now() + 60_000,
+          briefSnapshotId: undefined,
+          checkpoint: 'provider_dispatch_started',
+        })
+      })
+      await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+        action: 'record_response',
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: ids.jobId,
+        leaseToken,
+        expectedRevision: 2,
+        providerResponseId: paddedResponseId,
+        providerResponseModel: paddedModel,
+      })
+      const saved = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+      expect(saved.providerResponseId).toBe(paddedResponseId)
+      expect(saved.providerResponseModel).toBe(paddedModel)
+      expect(new TextEncoder().encode(JSON.stringify({
+        providerResponseId: saved.providerResponseId,
+        providerResponseModel: saved.providerResponseModel,
+      })).byteLength).toBe(expectedV1Bytes)
+    }
+
+    // 3. Paired Phase D receipts (briefSnapshotId set): BOTH ordinary & treatment trim cleanly!
+    for (const treatment of [false, true]) {
+      const tag = `opt1-p2-phased-${treatment ? 'tx' : 'ord'}`
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+      let leaseToken: string
+      let runningRevision: number
+      let briefDigest: string
+      let modelHint: string | null
+      if (treatment) {
+        const lease = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'lease', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+        })
+        if (lease.kind !== 'leased') throw new Error(`expected leased, got ${JSON.stringify(lease)}`)
+        leaseToken = lease.leaseToken
+        const begun = await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'begin', tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: lease.revision,
+        })
+        if (begun.kind !== 'running') throw new Error(`expected running, got ${JSON.stringify(begun)}`)
+        runningRevision = begun.revision
+        const genInput = await t.query(internal.learnV2Teaching.getTreatmentSessionContentInput, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision,
+        })
+        if (!genInput || genInput.kind !== 'provider' || !genInput.phaseDJson) throw new Error('expected treatment phaseD')
+        const parsedPhaseD = JSON.parse(genInput.phaseDJson) as { briefPayloadDigest?: string, briefDigest?: string }
+        briefDigest = parsedPhaseD.briefPayloadDigest ?? parsedPhaseD.briefDigest ?? sha256LearnDigest(`brief-${tag}`)
+        modelHint = genInput.model
+      }
+      else {
+        const lease = await t.mutation(internal.learnV2SessionContent.leaseSessionContentGeneration, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+        })
+        if (lease.kind !== 'leased') throw new Error('expected leased')
+        leaseToken = lease.leaseToken
+        const begun = await t.mutation(internal.learnV2SessionContent.beginSessionContentGeneration, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: lease.revision,
+        })
+        if (begun.status !== 'running') throw new Error('expected running')
+        runningRevision = begun.revision
+        const genInput = await t.query(internal.learnV2SessionContent.getSessionContentGenerationInput, {
+          tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, leaseToken, expectedRevision: runningRevision,
+        })
+        if (!('phaseD' in genInput) || !genInput.phaseD) throw new Error('expected phaseD')
+        briefDigest = genInput.phaseD.briefPayloadDigest ?? sha256LearnDigest(`brief-${tag}`)
+        modelHint = genInput.model
+      }
+      const r2Route = resolveLearnModelRoute('R2_session_content', { legacyModel: modelHint ?? '' })
+      const providerRequestDigest = sha256LearnDigest({ tag, stage: 'c1' })
+      const paddedPhaseDId = `  gen-${tag}-01  `
+      const paddedPhaseDModel = `  ${r2Route.model.trim()}  `
+      if (treatment) {
+        expect(await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'mark_dispatch',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+          providerRequestDigest,
+          briefPayloadDigest: briefDigest,
+          providerRequestBytes: 512,
+          providerModel: r2Route.model.trim(),
+          dispatchRouteSnapshotR2: snapshotLearnModelRouteForDispatch(r2Route),
+          dispatchProtocolVersion: 2,
+        })).toMatchObject({ kind: 'ok' })
+        await t.mutation(internal.learnV2Teaching.transitionTreatmentSessionContentJob, {
+          action: 'record_response',
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+          providerResponseId: paddedPhaseDId,
+          providerResponseModel: paddedPhaseDModel,
+          providerRequestDigest,
+        })
+      }
+      else {
+        expect(await t.mutation(internal.learnV2SessionContent.markSessionContentDispatchStarted, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+          providerRequestDigest,
+          briefPayloadDigest: briefDigest,
+          providerRequestBytes: 512,
+          providerModel: r2Route.model.trim(),
+          dispatchRouteSnapshotR2: snapshotLearnModelRouteForDispatch(r2Route),
+          dispatchProtocolVersion: 2,
+        })).toMatchObject({ status: 'ok' })
+        await t.mutation(internal.learnV2SessionContent.recordSessionContentProviderResponse, {
+          tokenIdentifier: OWNER.tokenIdentifier,
+          jobId: ids.jobId,
+          leaseToken,
+          expectedRevision: runningRevision,
+          providerResponseId: paddedPhaseDId,
+          providerResponseModel: paddedPhaseDModel,
+          providerRequestDigest,
+        })
+      }
+      const saved = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+      expect(saved.providerResponseId).toBe(paddedPhaseDId.trim())
+      expect(saved.providerResponseModel).toBe(r2Route.model.trim())
+    }
+  })
+
+  test.each([
+    { treatment: false },
+    { treatment: true },
+  ])('Option 1 #3 (P2): atomic publication commit rechecks isLivePhaseDProviderEnabled(job) and fails closed when disabled before commit while passing when enabled (treatment=$treatment)', async ({ treatment }) => {
+    const execAction = treatment
+      ? internal.learnV2Teaching.executeTreatmentSessionContentGeneration
+      : internal.learnV2SessionContent.executeSessionContentGeneration
+
+    // 1. Env flipped false right after verifier returns (before atomic publication commit) -> fails closed!
+    {
+      control.generateCompletionMock.mockReset()
+      const tag = `opt1-p3-env-off-${treatment ? 't' : 'o'}`
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+      simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+        onAfterVerifierCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      const res = await t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+      })
+      expect(res).toMatchObject({ status: 'blocked' })
+      expect(control.generateCompletionMock).toHaveBeenCalledTimes(3)
+      const state = await t.run(async ctx => ({
+        job: (await ctx.db.get(ids.jobId))!,
+        session: (await ctx.db.get(ids.sessionId))!,
+        content: await ctx.db.query('sessionContent').first(),
+      }))
+      expect(state.content).toBeNull()
+      expect(state.job.status).toBe('blocked')
+      expect(state.job.terminalReason).toBe('provider_unavailable')
+      expect(state.job.reconciliationState).toBe('not_required')
+      expect(state.job.leaseToken).toBeUndefined()
+      expect(state.job.checkpoint).toBeUndefined()
+      expect(state.session.status).toBe('blocked')
+      expect(state.session.auditReasonCode).toBe('provider_unavailable')
+    }
+
+    // 2. job.providerEnabled flipped false before commit even while env stays true -> fails closed!
+    {
+      control.generateCompletionMock.mockReset()
+      const tag = `opt1-p3-job-off-${treatment ? 't' : 'o'}`
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+      simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+        onAfterVerifierCall: async () => {
+          await t.run(async (ctx) => {
+            await ctx.db.patch(ids.jobId, { providerEnabled: false })
+          })
+        },
+      })
+      const res = await t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+      })
+      expect(res).toMatchObject({ status: 'blocked' })
+      const content = await t.run(ctx => ctx.db.query('sessionContent').first())
+      expect(content).toBeNull()
+      const job = (await t.run(ctx => ctx.db.get(ids.jobId)))!
+      expect(job.status).toBe('blocked')
+      expect(job.terminalReason).toBe('provider_unavailable')
+    }
+
+    // 3. Positive control: provider stays enabled through commit -> publishes ready cleanly!
+    {
+      control.generateCompletionMock.mockReset()
+      const tag = `opt1-p3-enabled-${treatment ? 't' : 'o'}`
+      const { t, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+      simulateProviders(CONTRACT_V2, tag, false)
+      const res = await t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+      })
+      expect(res).toMatchObject({ status: 'ready' })
+      const content = await t.run(ctx => ctx.db.query('sessionContent').first())
+      expect(content?.status).toBe('published')
+    }
+  })
+
+  test.each([
+    { treatment: false },
+    { treatment: true },
+  ])('Option 1 #4 (P2): definitive pre-verifier refusal after Call 2 recovers cleanly on public retry once provider is restored while enforcing 2-lease ceiling, budget, ambiguity, and withdrawal blocks (treatment=$treatment)', async ({ treatment }) => {
+    const execAction = treatment
+      ? internal.learnV2Teaching.executeTreatmentSessionContentGeneration
+      : internal.learnV2SessionContent.executeSessionContentGeneration
+
+    const invokePublicRetry = async (
+      owner: Awaited<ReturnType<typeof seedPhaseDSessionReadyForGeneration>>['owner'],
+      sessionId: Id<'studySessions'>,
+      expectedSessionRevision: number,
+      idempotencyKey: string,
+    ): Promise<Id<'learnJobs'>> => {
+      if (treatment) {
+        const retried = await owner.mutation(api.learnV2Teaching.retrySessionContentGeneration, {
+          contract,
+          studySessionId: sessionId,
+          expectedSessionRevision,
+          idempotencyKey,
+        })
+        if (retried.status !== 'ok') throw new Error(`Expected retry ok, got ${JSON.stringify(retried)}`)
+        return retried.result.jobId
+      }
+      const retried = await owner.mutation(api.learnV2SessionContent.retrySessionContentGeneration, {
+        studySessionId: sessionId,
+        expectedSessionRevision,
+        idempotencyKey,
+      })
+      return retried.jobId
+    }
+
+    // 1. Disable provider right after Call 2 -> clean pre-verifier refusal -> restore -> public retry recovers and publishes ready!
+    {
+      control.generateCompletionMock.mockReset()
+      const tag = `opt1-p4-recover-${treatment ? 't' : 'o'}`
+      const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+      simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      const firstRun = await t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+      })
+      expect(firstRun).toMatchObject({ status: 'blocked' })
+      expect(control.generateCompletionMock).toHaveBeenCalledTimes(2)
+
+      const afterRefusal = await t.run(async ctx => ({
+        job: (await ctx.db.get(ids.jobId))!,
+        session: (await ctx.db.get(ids.sessionId))!,
+      }))
+      expect(afterRefusal.job.status).toBe('blocked')
+      expect(afterRefusal.job.terminalReason).toBe('provider_unavailable')
+      expect(afterRefusal.job.providerResponseId).toBeTruthy()
+      expect(afterRefusal.job.heldOutApplicationRequestDigest).toBeTruthy()
+      expect(afterRefusal.job.heldOutApplicationResponseId).toBeTruthy()
+      expect(afterRefusal.job.verifierRequestDigest).toBeUndefined()
+      expect(afterRefusal.job.reconciliationState).toBe('not_required')
+      expect(afterRefusal.job.leaseToken).toBeUndefined()
+      expect(afterRefusal.session.status).toBe('blocked')
+      expect(afterRefusal.session.auditReasonCode).toBe('provider_unavailable')
+
+      if (!treatment) {
+        const today = await owner.query(api.learnV2Today.getToday, {})
+        expect(today).toMatchObject({
+          status: 'blocked',
+          reason: 'provider_unavailable',
+          sessionId: ids.sessionId,
+          canRetryGeneration: true,
+        })
+      }
+
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const retryJobId = await invokePublicRetry(owner, ids.sessionId, afterRefusal.session.revision, `${tag}-retry-1`)
+
+      control.generateCompletionMock.mockReset()
+      simulateProviders(CONTRACT_V2, `${tag}-r2`, false)
+      const secondRun = await t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: retryJobId, expectedRevision: 1,
+      })
+      expect(secondRun).toMatchObject({ status: 'ready' })
+      expect(control.generateCompletionMock).toHaveBeenCalledTimes(3)
+    }
+
+    // 2. 2-lease ceiling & budget block: two consecutive pre-verifier refusals -> 3rd retry rejects with key_cannot_reset_budget!
+    {
+      control.generateCompletionMock.mockReset()
+      const tag = `opt1-p4-cap-${treatment ? 't' : 'o'}`
+      const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+      simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const after1 = (await t.run(ctx => ctx.db.get(ids.sessionId)))!
+
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      const retryJobId = await invokePublicRetry(owner, ids.sessionId, after1.revision, `${tag}-retry-1`)
+
+      control.generateCompletionMock.mockReset()
+      simulateProviders(CONTRACT_V2, `${tag}-r2`, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: retryJobId, expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const after2 = (await t.run(ctx => ctx.db.get(ids.sessionId)))!
+
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      await expect(
+        invokePublicRetry(owner, ids.sessionId, after2.revision, `${tag}-retry-2-over-budget`),
+      ).rejects.toThrow('key_cannot_reset_budget')
+    }
+
+    // 3. Ambiguity block & post-verifier-dispatch block still fail closed!
+    {
+      control.generateCompletionMock.mockReset()
+      const tag = `opt1-p4-ambig-${treatment ? 't' : 'o'}`
+      const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+      simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const afterRefusal = await t.run(async ctx => ({
+        job: (await ctx.db.get(ids.jobId))!,
+        session: (await ctx.db.get(ids.sessionId))!,
+      }))
+
+      // (a) Ambiguous outcome (reconciliationState='required') MUST reject.
+      await t.run(async (ctx) => {
+        await ctx.db.patch(ids.jobId, {
+          reconciliationState: 'required',
+          reconciliationRequestDigest: afterRefusal.job.heldOutApplicationRequestDigest,
+          terminalReason: 'reconciliation_required',
+        })
+      })
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      await expect(
+        invokePublicRetry(owner, ids.sessionId, afterRefusal.session.revision, `${tag}-retry-ambig`),
+      ).rejects.toThrow(/shortcut_forbidden|reconciliation_required/)
+
+      // (b) Verifier already dispatched (verifierRequestDigest set) MUST reject even with provider_unavailable + not_required.
+      await t.run(async (ctx) => {
+        await ctx.db.patch(ids.jobId, {
+          reconciliationState: 'not_required',
+          reconciliationRequestDigest: undefined,
+          terminalReason: 'provider_unavailable',
+          verifierRequestDigest: sha256LearnDigest(`${tag}-verifier-dispatched`),
+        })
+      })
+      await expect(
+        invokePublicRetry(owner, ids.sessionId, afterRefusal.session.revision, `${tag}-retry-post-ver`),
+      ).rejects.toThrow('shortcut_forbidden')
+    }
+
+    // 4. Withdrawal block: withdrawing source rights after pre-verifier refusal blocks retry with stale_brief_input!
+    {
+      control.generateCompletionMock.mockReset()
+      const tag = `opt1-p4-withdraw-${treatment ? 't' : 'o'}`
+      const { t, owner, ids } = await seedPhaseDSessionReadyForGeneration({ rubric: CONTRACT_V2, tag, treatment })
+      simulateProviders(CONTRACT_V2, tag, false, undefined, 'surface', {
+        onAfterHeldOutCall: () => {
+          vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'false')
+        },
+      })
+      expect(await t.action(execAction, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: ids.jobId, expectedRevision: 1,
+      })).toMatchObject({ status: 'blocked' })
+      const after1 = (await t.run(ctx => ctx.db.get(ids.sessionId)))!
+
+      await t.run(async (ctx) => {
+        await ctx.db.patch(ids.sourceSnapshotId, {
+          rightsStatus: 'prohibited',
+          effectiveStatus: 'unavailable',
+          recordRevision: 2,
+        })
+      })
+      vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+      await expect(
+        invokePublicRetry(owner, ids.sessionId, after1.revision, `${tag}-retry-withdrawn`),
+      ).rejects.toThrow('stale_brief_input')
+    }
   })
 })

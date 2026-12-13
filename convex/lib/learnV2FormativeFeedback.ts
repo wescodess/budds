@@ -47,6 +47,7 @@ import {
 } from '../../shared/learn-v2-responses'
 import {
   LEARN_V2_CONTENT_V2_LIMITS,
+  LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
   LEARN_V2_SURFACE_REGISTRY,
   canonicalLearnV2SurfaceText,
   hasExactServerIssuedLearnV2SurfaceIds,
@@ -79,7 +80,6 @@ import {
 import { documentMatchesSnapshot } from './learnV2BackingSource'
 import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
 import { matchesLearnCanvasThreadRevision } from './learnV2CanvasBinding'
-import { hasLearnV2VerificationPins } from './learnV2ContentEvidenceReady'
 import { readLearnSessionPlanAuthority } from './learnV2FixedChecks'
 import { hasStoredPilotScope, isRetiringPilot, withPilotMembership, withStoredPilotMembership } from './learnV2PilotBoundary'
 import {
@@ -1516,6 +1516,28 @@ async function validateFormativeSlotAndBlocks(
     return { ok: false, reasonCode: 'guide_pins_mismatch' }
   }
 
+  if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+    const practicePromptDigest = stage === 'practice' ? computedPromptDigest : null
+    if (
+      !hasExactServerIssuedLearnV2SurfaceIds({
+        role: expectedSurfaces.prompt,
+        surfaceId: promptBlock.surfaceId,
+        caseAlias: promptBlock.caseAlias,
+        canonicalTextDigest: computedPromptDigest,
+        practicePromptCanonicalTextDigest: practicePromptDigest,
+      })
+      || !hasExactServerIssuedLearnV2SurfaceIds({
+        role: expectedSurfaces.guide,
+        surfaceId: guideBlock.surfaceId,
+        caseAlias: guideBlock.caseAlias,
+        canonicalTextDigest: computedGuideDigest,
+        practicePromptCanonicalTextDigest: practicePromptDigest,
+      })
+    ) {
+      return { ok: false, reasonCode: 'guide_pins_mismatch' }
+    }
+  }
+
   let guideFadedPractice: LearnV2FadedPracticeMetadata | null = null
   if (stage === 'practice') {
     const promptFaded = parseBlockFadedPractice(promptBlock)
@@ -2829,7 +2851,7 @@ export async function readFormativeStageStateForOwner(
   if (!blocks.length || blocks.length > MAX_SESSION_BLOCKS_READ) {
     return unavailable('evidence_unavailable')
   }
-  if (hasLearnV2VerificationPins(content)) {
+  if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
     const practicePromptBlock = blocks.find(block => block.surfaceRole === 'practice_prompt')
     const practicePromptDigest = practicePromptBlock?.canonicalTextDigest?.trim()
       || (practicePromptBlock?.content ? sha256LearnDigest(practicePromptBlock.content) : null)
