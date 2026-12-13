@@ -30,7 +30,7 @@ import {
   invalidatePhaseESourceSnapshotBatch,
   isAnyPhaseECapabilityEnabled,
 } from './lib/learnPhaseERetention'
-import { deleteSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
+import { deleteSnapshotRightsKeys, hasSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
 
 // This deliberately stays below the account-deletion batch. Folder deletion
 // only has live lifecycle producers today; later producers must add their
@@ -669,7 +669,7 @@ async function deleteVoidFoundation(
       await ctx.db.delete(excerpt._id)
       return true
     }
-    if (snapshot.publicAccess !== undefined || snapshot.publicRightsKey !== undefined) {
+    if (hasSnapshotRightsKeys(snapshot)) {
       await deleteSnapshotRightsKeys(ctx, snapshot._id)
     }
     await ctx.db.delete(snapshot._id)
@@ -1086,7 +1086,7 @@ export const purgeSourceEvidence = internalMutation({
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
         return { pending: true }
       }
-      if (snapshot.publicAccess !== undefined || snapshot.publicRightsKey !== undefined) {
+      if (hasSnapshotRightsKeys(snapshot)) {
         await deleteSnapshotRightsKeys(ctx, snapshot._id)
       }
       const alreadyAuthoritativelyUnavailable = snapshot.effectiveStatus === 'unavailable'

@@ -50,7 +50,7 @@ export async function orchestrateSourceFetch(
       || (typeof admission.observationVersion === 'number' && admission.observationVersion >= 0)
     let leaseSettled = false
     let deferredReleaseWithdrawal:
-      | { reason: 'rights_prohibited' | 'robots_denied' | 'rights_unknown', urls: string[] }
+      | { reason: 'rights_prohibited' | 'robots_denied' | 'rights_unknown' | 'resource_gone' | 'authentication_required', urls: string[] }
       | undefined
     const observedUrls = new Set<string>([String(admission.url)])
     const observeUrl = (url: string) => { observedUrls.add(url) }
@@ -114,6 +114,10 @@ export async function orchestrateSourceFetch(
       // X-Robots-Tag: noarchive, enforce the same definitive rights_prohibited
       // withdrawal without over-withdrawing downstream redirect targets.
       if ((trackPublicAccess || HAS_PHASE_G_CAPABILITIES) && fetched.redirectNoarchiveObservedUrls?.length) {
+        deferredReleaseWithdrawal = {
+          reason: 'rights_prohibited',
+          urls: [...fetched.redirectNoarchiveObservedUrls],
+        }
         await persistObservedWithdrawal('rights_prohibited', fetched.redirectNoarchiveObservedUrls)
         const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
           tokenIdentifier: identity.tokenIdentifier,
@@ -125,10 +129,7 @@ export async function orchestrateSourceFetch(
             kind: 'failure',
             reason: 'rights_prohibited',
             observedUrls: [...fetched.redirectNoarchiveObservedUrls],
-            deferredWithdrawal: {
-              reason: 'rights_prohibited',
-              urls: [...fetched.redirectNoarchiveObservedUrls],
-            },
+            deferredWithdrawal: deferredReleaseWithdrawal,
             fetchPolicyVersion: LEARN_V2_FETCH_POLICY_VERSION,
           },
         })
@@ -141,6 +142,10 @@ export async function orchestrateSourceFetch(
       // noarchive responses (e.g. plain-text noarchive) with the continuously enabled
       // unavailable/rights_prohibited outcome while keeping steady OFF unchanged.
       if (fetched.rights.status === 'prohibited' && (trackPublicAccess || HAS_PHASE_G_CAPABILITIES)) {
+        deferredReleaseWithdrawal = {
+          reason: 'rights_prohibited',
+          urls: [...observedUrls],
+        }
         await persistObservedWithdrawal('rights_prohibited')
         const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
           tokenIdentifier: identity.tokenIdentifier,
@@ -152,10 +157,7 @@ export async function orchestrateSourceFetch(
             kind: 'failure',
             reason: 'rights_prohibited',
             observedUrls: [...observedUrls],
-            deferredWithdrawal: {
-              reason: 'rights_prohibited',
-              urls: [...observedUrls],
-            },
+            deferredWithdrawal: deferredReleaseWithdrawal,
             fetchPolicyVersion: LEARN_V2_FETCH_POLICY_VERSION,
           },
         })
@@ -163,6 +165,10 @@ export async function orchestrateSourceFetch(
         return committed
       }
       if (fetched.rights.status === 'unknown') {
+        deferredReleaseWithdrawal = {
+          reason: 'rights_unknown',
+          urls: [...observedUrls],
+        }
         await persistObservedWithdrawal('rights_unknown')
       }
       const deferredSuccessWithdrawal = fetched.redirectNoarchiveObservedUrls?.length
@@ -170,6 +176,9 @@ export async function orchestrateSourceFetch(
         : fetched.rights.status === 'prohibited'
           ? { reason: 'rights_prohibited' as const, urls: [...observedUrls] }
           : undefined
+      if (deferredSuccessWithdrawal) {
+        deferredReleaseWithdrawal = deferredSuccessWithdrawal
+      }
       try {
         const committed = await ctx.runMutation(internal.learnV2Sources.commitFetchResult, {
           tokenIdentifier: identity.tokenIdentifier,
@@ -228,6 +237,12 @@ export async function orchestrateSourceFetch(
         const withdrawalUrls = error.definitiveWithdrawalUrls?.length
           ? [...error.definitiveWithdrawalUrls]
           : [...observedUrls]
+        const deferredFailureWithdrawal = rawDefinitiveCode && rawWithdrawalReason
+          ? { reason: rawDefinitiveCode, urls: withdrawalUrls }
+          : undefined
+        if (deferredFailureWithdrawal) {
+          deferredReleaseWithdrawal = deferredFailureWithdrawal
+        }
         const trackWithdrawalNow = trackPublicAccess || HAS_PHASE_G_CAPABILITIES
         const effectiveReason = trackWithdrawalNow ? (rawDefinitiveCode ?? error.code) : error.code
         if (trackWithdrawalNow && rawWithdrawalReason) {
@@ -243,9 +258,7 @@ export async function orchestrateSourceFetch(
             kind: 'failure',
             reason: effectiveReason,
             observedUrls: rawWithdrawalReason ? withdrawalUrls : [...observedUrls],
-            ...(rawWithdrawalReason
-              ? { deferredWithdrawal: { reason: rawWithdrawalReason, urls: withdrawalUrls } }
-              : {}),
+            ...(deferredFailureWithdrawal ? { deferredWithdrawal: deferredFailureWithdrawal } : {}),
             fetchPolicyVersion: LEARN_V2_FETCH_POLICY_VERSION,
           },
         })
@@ -256,15 +269,13 @@ export async function orchestrateSourceFetch(
         for (const url of error.observedUrls ?? []) observeUrl(url)
         const rawDefinitiveCode = safeFetchDefinitiveFailureCode(error)
         const rawWithdrawalReason = rawDefinitiveCode ? safeFetchWithdrawalReason(rawDefinitiveCode) : null
-        if (rawWithdrawalReason) {
+        if (rawDefinitiveCode && rawWithdrawalReason) {
           const withdrawalUrls = error.definitiveWithdrawalUrls?.length
             ? [...error.definitiveWithdrawalUrls]
             : [...observedUrls]
+          deferredReleaseWithdrawal = { reason: rawDefinitiveCode, urls: withdrawalUrls }
           if (trackPublicAccess || HAS_PHASE_G_CAPABILITIES) {
             await persistObservedWithdrawal(rawWithdrawalReason, withdrawalUrls)
-          }
-          else {
-            deferredReleaseWithdrawal = { reason: rawWithdrawalReason, urls: withdrawalUrls }
           }
         }
         return { ok: false, retryable: true, reason: error.code, infrastructureFailure: true }

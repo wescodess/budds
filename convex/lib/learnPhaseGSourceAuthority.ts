@@ -144,12 +144,13 @@ function sharedRow(ctx: ReadCtx, key: string) {
 
 const SNAPSHOT_RIGHTS_SENTINEL_KEYS = new Set(['local', 'purged', 'denied'])
 
-function extractSnapshotRightsKeys(
+export function extractSnapshotRightsKeys(
   publicAccess: Snapshot['publicAccess'] | undefined,
   primaryRightsKey?: string,
+  extraKeys?: readonly (string | null | undefined)[],
 ): string[] {
   const keys = new Set<string>()
-  const add = (key: string | undefined) => {
+  const add = (key: string | null | undefined) => {
     if (!key || SNAPSHOT_RIGHTS_SENTINEL_KEYS.has(key)) return
     keys.add(key)
   }
@@ -159,7 +160,14 @@ function extractSnapshotRightsKeys(
     for (const hop of publicAccess.hops ?? []) add(hop.key)
   }
   add(primaryRightsKey)
+  for (const key of extraKeys ?? []) add(key)
   return [...keys]
+}
+
+export function hasSnapshotRightsKeys(
+  snapshot: Pick<Snapshot, 'publicAccess' | 'publicRightsKey'>,
+): boolean {
+  return extractSnapshotRightsKeys(snapshot.publicAccess, snapshot.publicRightsKey).length > 0
 }
 
 export async function syncSnapshotRightsKeys(
@@ -169,11 +177,13 @@ export async function syncSnapshotRightsKeys(
     sourceSnapshotId: Id<'learnSourceSnapshots'>
     publicAccess?: Snapshot['publicAccess']
     primaryRightsKey?: string
+    extraKeys?: readonly (string | null | undefined)[]
     rightsStatus: 'permitted' | 'prohibited' | 'unknown'
     now: number
+    alreadyMarkedIndexed?: boolean
   },
 ) {
-  const desired = new Set(extractSnapshotRightsKeys(args.publicAccess, args.primaryRightsKey))
+  const desired = new Set(extractSnapshotRightsKeys(args.publicAccess, args.primaryRightsKey, args.extraKeys))
   const existing = await ctx.db.query('phaseGSnapshotRightsKeys')
     .withIndex('by_sourceSnapshotId', q => q.eq('sourceSnapshotId', args.sourceSnapshotId))
     .take(32)
@@ -200,6 +210,12 @@ export async function syncSnapshotRightsKeys(
       rightsStatus: args.rightsStatus,
       createdAt: args.now,
     })
+  }
+  if (!args.alreadyMarkedIndexed) {
+    const snapshot = await ctx.db.get(args.sourceSnapshotId)
+    if (snapshot && snapshot.rightsKeysIndexed !== true) {
+      await ctx.db.patch(snapshot._id, { rightsKeysIndexed: true as const })
+    }
   }
 }
 
@@ -269,33 +285,107 @@ export async function backfillSnapshotProvenanceRow(
   snapshot: Snapshot,
   loadedIdentity?: Identity | null,
 ): Promise<'backfilled_web' | 'marked_non_web' | 'marked_purged' | 'skipped'> {
-  if (snapshot.publicRightsKey !== undefined || snapshot.publicAccess !== undefined) {
+  if (snapshot.rightsKeysIndexed === true && (snapshot.publicRightsKey !== undefined || snapshot.publicAccess !== undefined)) {
     return 'skipped'
   }
   const eff = snapshot.effectiveStatus ?? snapshot.status
   if (snapshot.evidencePurgedAt !== undefined
     || snapshot.status === 'rejected' || snapshot.status === 'unavailable'
     || eff === 'rejected' || eff === 'unavailable') {
+    if (hasSnapshotRightsKeys(snapshot)) {
+      await deleteSnapshotRightsKeys(ctx, snapshot._id)
+    }
     await ctx.db.patch(snapshot._id, {
       publicRightsKey: 'purged',
+      rightsKeysIndexed: true as const,
       ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
     })
     return 'marked_purged'
   }
+  if (snapshot.publicAccess !== undefined || snapshot.publicRightsKey !== undefined) {
+    if (!hasSnapshotRightsKeys(snapshot)) {
+      await ctx.db.patch(snapshot._id, { rightsKeysIndexed: true as const })
+      return snapshot.publicRightsKey === 'purged' ? 'marked_purged' : 'marked_non_web'
+    }
+    const identity = loadedIdentity !== undefined ? loadedIdentity : await ctx.db.get(snapshot.sourceIdentityId)
+    const submittedUrl = identity ? (identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator) : undefined
+    const fetchedUrl = snapshot.privateLocator ?? snapshot.publicLocator ?? submittedUrl
+    const [submittedPathKey, fetchedPathKey, submittedReprKey, fetchedReprKey] = await Promise.all([
+      sourceRightsKey(submittedUrl),
+      sourceRightsKey(fetchedUrl),
+      sourceRepresentationRightsKey(submittedUrl),
+      sourceRepresentationRightsKey(fetchedUrl),
+    ])
+    let upgradedPublicAccess = snapshot.publicAccess
+    let publicAccessChanged = false
+    if (upgradedPublicAccess) {
+      const hopsMap = new Map<string, StoredRightsGrant>()
+      for (const hop of upgradedPublicAccess.hops ?? [upgradedPublicAccess.submitted, upgradedPublicAccess.fetched]) {
+        hopsMap.set(hop.key, hop)
+      }
+      if (!hopsMap.has(upgradedPublicAccess.submitted.key)) {
+        hopsMap.set(upgradedPublicAccess.submitted.key, upgradedPublicAccess.submitted)
+        publicAccessChanged = true
+      }
+      if (!hopsMap.has(upgradedPublicAccess.fetched.key)) {
+        hopsMap.set(upgradedPublicAccess.fetched.key, upgradedPublicAccess.fetched)
+        publicAccessChanged = true
+      }
+      if (fetchedReprKey && !hopsMap.has(fetchedReprKey)) {
+        hopsMap.set(fetchedReprKey, { key: fetchedReprKey, revision: upgradedPublicAccess.fetched.revision })
+        publicAccessChanged = true
+      }
+      if (submittedReprKey && !hopsMap.has(submittedReprKey)) {
+        hopsMap.set(submittedReprKey, { key: submittedReprKey, revision: upgradedPublicAccess.submitted.revision })
+        publicAccessChanged = true
+      }
+      if (publicAccessChanged) {
+        upgradedPublicAccess = {
+          ...upgradedPublicAccess,
+          hops: [...hopsMap.values()],
+        }
+      }
+    }
+    await ctx.db.patch(snapshot._id, {
+      ...(publicAccessChanged && upgradedPublicAccess ? { publicAccess: upgradedPublicAccess } : {}),
+      rightsKeysIndexed: true as const,
+    })
+    await syncSnapshotRightsKeys(ctx, {
+      userId: snapshot.userId,
+      sourceSnapshotId: snapshot._id,
+      publicAccess: upgradedPublicAccess,
+      primaryRightsKey: snapshot.publicRightsKey,
+      extraKeys: [submittedPathKey, fetchedPathKey, submittedReprKey, fetchedReprKey],
+      rightsStatus: snapshot.rightsStatus ?? 'permitted',
+      now: snapshot.updatedAt ?? snapshot.createdAt,
+      alreadyMarkedIndexed: true,
+    })
+    const excerpts = await ctx.db.query('learnSourceExcerpts')
+      .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
+        q.eq('userId', snapshot.userId).eq('sourceSnapshotId', snapshot._id).eq('evidencePurgedAt', undefined))
+      .take(4)
+    for (const excerpt of excerpts) {
+      if (excerpt.rightsStatus === 'permitted' && excerpt.publicRightsTracked !== true) {
+        await ctx.db.patch(excerpt._id, { publicRightsTracked: true as const })
+      }
+    }
+    return 'backfilled_web'
+  }
   if (snapshot.status === 'candidate' && !snapshot.contentHash) {
-    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local' })
+    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local', rightsKeysIndexed: true as const })
     return 'marked_non_web'
   }
   const identity = loadedIdentity !== undefined ? loadedIdentity : await ctx.db.get(snapshot.sourceIdentityId)
   if (!identity || identity.tombstonedAt !== undefined) {
     await ctx.db.patch(snapshot._id, {
       publicRightsKey: 'purged',
+      rightsKeysIndexed: true as const,
       ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
     })
     return 'marked_purged'
   }
   if (identity.origin === 'folder_document' || !hasSnapshotPublicWebEvidence(snapshot, identity)) {
-    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local' })
+    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local', rightsKeysIndexed: true as const })
     return 'marked_non_web'
   }
   const submittedUrl = identity.canonicalUrl ?? identity.privateLocator ?? identity.publicLocator
@@ -307,7 +397,7 @@ export async function backfillSnapshotProvenanceRow(
     sourceRepresentationRightsKey(fetchedUrl),
   ])
   if (!fetchedPathKey || !fetchedReprKey) {
-    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local' })
+    await ctx.db.patch(snapshot._id, { publicRightsKey: 'local', rightsKeysIndexed: true as const })
     return 'marked_non_web'
   }
   const submittedGrant: StoredRightsGrant = {
@@ -343,6 +433,7 @@ export async function backfillSnapshotProvenanceRow(
     publicAccess,
     publicRightsKey: fetchedReprKey,
     publicRightsRevision: 0,
+    rightsKeysIndexed: true as const,
     ...(needsHopIndex ? { hasRedirectHops: true as const } : {}),
   })
   await syncSnapshotRightsKeys(ctx, {
@@ -352,6 +443,7 @@ export async function backfillSnapshotProvenanceRow(
     primaryRightsKey: fetchedReprKey,
     rightsStatus: 'permitted',
     now: snapshot.updatedAt ?? snapshot.createdAt,
+    alreadyMarkedIndexed: true,
   })
   const excerpts = await ctx.db.query('learnSourceExcerpts')
     .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
@@ -366,13 +458,13 @@ export async function backfillSnapshotProvenanceRow(
 }
 
 // Read-only bounded probe used by enabled-mode Phase G query gates to fail closed
-// whenever more than PHASE_G_INLINE_BACKFILL_LIMIT unkeyed permitted snapshots
+// whenever more than PHASE_G_INLINE_BACKFILL_LIMIT unindexed permitted snapshots
 // or unnormalized permitted shared-cache rows remain.
 export async function hasPendingPhaseGProvenanceBackfillOverflow(ctx: ReadCtx): Promise<boolean> {
   const [snapProbe, sharedProbe] = await Promise.all([
     ctx.db.query('learnSourceSnapshots')
-      .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
-        q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted'))
+      .withIndex('by_rightsKeysIndexed_and_rightsStatus', q =>
+        q.eq('rightsKeysIndexed', undefined).eq('rightsStatus', 'permitted'))
       .take(PHASE_G_INLINE_BACKFILL_LIMIT + 1),
     ctx.db.query('phaseGSharedPublicSources')
       .withIndex('by_normalizedPathKey_and_rightsStatus', q =>
@@ -382,18 +474,19 @@ export async function hasPendingPhaseGProvenanceBackfillOverflow(ctx: ReadCtx): 
   return snapProbe.length + sharedProbe.length > PHASE_G_INLINE_BACKFILL_LIMIT
 }
 
-// Enabled-mode Phase G admission gate: transparently backfills 1..16 unkeyed
-// permitted snapshots and unnormalized shared-cache rows in-transaction, stamps
-// any active pre-enablement ordinary fetch leases, and fails closed when >16
-// legacy rows remain so no live Phase G discovery or fetch lease can run while
-// legacy web snapshots or encoded cache rows are unindexed.
+// Enabled-mode Phase G admission gate: transparently backfills 1..16 unindexed
+// permitted snapshots (both legacy unkeyed and prior-format already-keyed rows
+// missing phaseGSnapshotRightsKeys) and unnormalized shared-cache rows
+// in-transaction, stamps any active pre-enablement ordinary fetch leases, and
+// fails closed when >16 legacy rows remain so no live Phase G discovery or fetch
+// lease can run while legacy web snapshots or encoded cache rows are unindexed.
 export async function ensurePhaseGProvenanceBackfilled(
   ctx: MutationCtx,
 ): Promise<{ ok: true, backfilled: number } | { ok: false, reason: 'provenance_backfill_required' }> {
   const [snapProbe, sharedProbe] = await Promise.all([
     ctx.db.query('learnSourceSnapshots')
-      .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
-        q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted'))
+      .withIndex('by_rightsKeysIndexed_and_rightsStatus', q =>
+        q.eq('rightsKeysIndexed', undefined).eq('rightsStatus', 'permitted'))
       .take(PHASE_G_INLINE_BACKFILL_LIMIT + 1),
     ctx.db.query('phaseGSharedPublicSources')
       .withIndex('by_normalizedPathKey_and_rightsStatus', q =>
@@ -424,8 +517,8 @@ export async function runPhaseGProvenanceBackfillBatch(
 ) {
   const clamped = Math.max(1, Math.min(64, Math.floor(batchSize)))
   const snapProbe = await ctx.db.query('learnSourceSnapshots')
-    .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
-      q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted'))
+    .withIndex('by_rightsKeysIndexed_and_rightsStatus', q =>
+      q.eq('rightsKeysIndexed', undefined).eq('rightsStatus', 'permitted'))
     .take(clamped + 1)
   const snapPage = snapProbe.slice(0, clamped)
   let backfilledWeb = 0
@@ -694,8 +787,8 @@ async function hasAmbiguousLegacyEvidenceToSweep(
           .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT)
       : Promise.resolve([]),
     ctx.db.query('learnSourceSnapshots')
-      .withIndex('by_publicRightsKey_and_rightsStatus_and_publicRightsRevision', q =>
-        q.eq('publicRightsKey', undefined).eq('rightsStatus', 'permitted'))
+      .withIndex('by_rightsKeysIndexed_and_rightsStatus', q =>
+        q.eq('rightsKeysIndexed', undefined).eq('rightsStatus', 'permitted'))
       .order('desc')
       .take(AMBIGUOUS_EVIDENCE_SCAN_LIMIT),
     ctx.db.query('phaseGSnapshotRightsKeys')
@@ -749,6 +842,15 @@ async function hasAmbiguousLegacyEvidenceToSweep(
     return true
   }
 
+  const identityCache = new Map<string, Identity | null>()
+  const loadIdentity = async (id: Id<'learnSourceIdentities'>) => {
+    const key = String(id)
+    if (!identityCache.has(key)) {
+      identityCache.set(key, await ctx.db.get(id))
+    }
+    return identityCache.get(key) ?? null
+  }
+
   // Exact indexed lookup across all normalized hop keys (submitted, intermediate
   // redirect hops, and fetched representations) without percent-prefix scans.
   for (const keyRow of snapshotRightsKeyRows) {
@@ -760,17 +862,16 @@ async function hasAmbiguousLegacyEvidenceToSweep(
     if (await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathKey, reprKey, contentKey, rightsMetadataHash)) {
       return true
     }
+    if (!snap.publicAccess) {
+      const identity = await loadIdentity(snap.sourceIdentityId)
+      if (identity && identity.origin !== 'folder_document' && identity.tombstonedAt === undefined
+        && await snapshotNeedsAmbiguousOrMismatchSweep(snap, reprUrl, pathKey, reprKey, contentKey, rightsMetadataHash, identity)) {
+        return true
+      }
+    }
   }
   if (snapshotRightsKeyRows.length === AMBIGUOUS_EVIDENCE_SCAN_LIMIT) return true
 
-  const identityCache = new Map<string, Identity | null>()
-  const loadIdentity = async (id: Id<'learnSourceIdentities'>) => {
-    const key = String(id)
-    if (!identityCache.has(key)) {
-      identityCache.set(key, await ctx.db.get(id))
-    }
-    return identityCache.get(key) ?? null
-  }
   for (const snap of unkeyedSnaps) {
     const eff = snap.effectiveStatus ?? snap.status
     if (snap.evidencePurgedAt !== undefined

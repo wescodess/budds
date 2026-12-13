@@ -8,6 +8,7 @@ import {
   deleteSnapshotRightsKeys,
   deriveOriginPrefixes,
   hasPublicEvidence,
+  hasSnapshotRightsKeys,
   isPhaseGMetaKey,
   ordinarySnapshotMatchesObservedRightsMetadata,
   originRangeFromPrefix,
@@ -134,7 +135,9 @@ export async function invalidateOwnerEvidenceForSweeps(
       recordRevision: nextRecordRevision,
       updatedAt: now,
     })
-    await deleteSnapshotRightsKeys(ctx, snapshot._id)
+    if (hasSnapshotRightsKeys(snapshot)) {
+      await deleteSnapshotRightsKeys(ctx, snapshot._id)
+    }
     const excerpts = await ctx.db.query('learnSourceExcerpts')
       .withIndex('by_userId_and_sourceSnapshotId_and_evidencePurgedAt', q =>
         q.eq('userId', snapshot.userId).eq('sourceSnapshotId', snapshot._id).eq('evidencePurgedAt', undefined))

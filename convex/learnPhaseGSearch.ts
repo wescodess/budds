@@ -131,9 +131,22 @@ async function resolvePermitBridgeAnchors(
   return { learningVoidId: tempVoidId, sourceSnapshotId: tempSnapshotId }
 }
 
+function isLiveDispatchedPublisherPermit(
+  reservation: Doc<'phaseGSearchReservations'> | null | undefined,
+  now: number,
+): reservation is Doc<'phaseGSearchReservations'> {
+  return Boolean(
+    reservation
+    && reservation.provider === 'publisher_safe_fetch'
+    && reservation.status === 'dispatched'
+    && reservation.dispatchState === 'dispatched'
+    && reservation.expiresAt > now,
+  )
+}
+
 async function upsertPublisherPermitBridge(
   ctx: MutationCtx,
-  args: { now: number },
+  args: { now: number, expiresAt: number },
 ) {
   const obs = await latestObservation(ctx)
   const existing = await ctx.db
@@ -142,10 +155,25 @@ async function upsertPublisherPermitBridge(
       q.eq('userId', PHASE_G_PERMIT_BRIDGE_USER_ID).eq('idempotencyKeyHash', PHASE_G_PERMIT_BRIDGE_KEY_HASH))
     .unique()
   if (existing) {
+    let nextExpiresAt = existing.expiresAt > args.now && existing.expiresAt < Number.MAX_SAFE_INTEGER
+      ? Math.max(existing.expiresAt, args.expiresAt)
+      : args.expiresAt
+    if (existing.expiresAt === Number.MAX_SAFE_INTEGER) {
+      const latestLive = await ctx.db
+        .query('phaseGSearchReservations')
+        .withIndex('by_provider_and_status_and_dispatchState_and_expiresAt', q => q
+          .eq('provider', 'publisher_safe_fetch')
+          .eq('status', 'dispatched')
+          .eq('dispatchState', 'dispatched')
+          .gt('expiresAt', args.now))
+        .order('desc')
+        .first()
+      nextExpiresAt = Math.max(args.expiresAt, latestLive?.expiresAt ?? args.expiresAt)
+    }
     await ctx.db.patch(existing._id, {
       permitBridge: true as const,
       observationVersion: Math.max(existing.observationVersion ?? obs, obs),
-      expiresAt: Number.MAX_SAFE_INTEGER,
+      expiresAt: nextExpiresAt,
     })
     return
   }
@@ -159,7 +187,7 @@ async function upsertPublisherPermitBridge(
     idempotencyKeyHash: PHASE_G_PERMIT_BRIDGE_KEY_HASH,
     requestFingerprint: PHASE_G_PERMIT_BRIDGE_KEY_HASH,
     leaseToken: PHASE_G_PERMIT_BRIDGE_KEY_HASH,
-    expiresAt: Number.MAX_SAFE_INTEGER,
+    expiresAt: args.expiresAt,
     createdAt: args.now,
   })
 }
@@ -167,6 +195,7 @@ async function upsertPublisherPermitBridge(
 async function refreshPublisherPermitBridge(
   ctx: MutationCtx,
   excludeReservationId?: Id<'phaseGSearchReservations'>,
+  now = Date.now(),
 ) {
   const bridge = await ctx.db
     .query('learnSourceFetchLeases')
@@ -174,16 +203,21 @@ async function refreshPublisherPermitBridge(
       q.eq('userId', PHASE_G_PERMIT_BRIDGE_USER_ID).eq('idempotencyKeyHash', PHASE_G_PERMIT_BRIDGE_KEY_HASH))
     .unique()
   if (!bridge) return
-  const dispatched = await ctx.db
+  const latestLive = await ctx.db
     .query('phaseGSearchReservations')
-    .withIndex('by_status_and_dispatchState_and_expiresAt', q =>
-      q.eq('status', 'dispatched').eq('dispatchState', 'dispatched'))
-    .take(64)
-  const hasOtherPublisherDispatch = dispatched.some(
-    row => row._id !== excludeReservationId && row.provider === 'publisher_safe_fetch',
-  )
-  if (!hasOtherPublisherDispatch && dispatched.length < 64) {
+    .withIndex('by_provider_and_status_and_dispatchState_and_expiresAt', q => q
+      .eq('provider', 'publisher_safe_fetch')
+      .eq('status', 'dispatched')
+      .eq('dispatchState', 'dispatched')
+      .gt('expiresAt', now))
+    .order('desc')
+    .take(2)
+  const nextLive = latestLive.find(row => row._id !== excludeReservationId)
+  if (!nextLive) {
     await ctx.db.delete(bridge._id)
+  }
+  else if (bridge.expiresAt !== nextLive.expiresAt) {
+    await ctx.db.patch(bridge._id, { expiresAt: nextLive.expiresAt })
   }
 }
 const MAX_CARRYOVER_SCAN = 256
@@ -2213,7 +2247,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     // so content/licence changes still advance rightsRevision without minting new rows.
     if (!HAS_PHASE_G_CAPABILITIES) {
       const dispatch = args.publisherReservationId ? await ctx.db.get(args.publisherReservationId) : null
-      if (!args.fetch || dispatch?.provider !== 'publisher_safe_fetch' || dispatch.dispatchState !== 'dispatched'
+      if (!args.fetch || !isLiveDispatchedPublisherPermit(dispatch, now)
         || !args.tokenIdentifier || !ownsSettlementRight(dispatch, args.tokenIdentifier)) {
         return { kind: 'disabled' as const }
       }
@@ -2416,8 +2450,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     }
     const dispatch = args.publisherReservationId ? await ctx.db.get(args.publisherReservationId) : null
     const validPublisherDispatch = Boolean(
-      dispatch?.provider === 'publisher_safe_fetch'
-      && dispatch.dispatchState === 'dispatched'
+      isLiveDispatchedPublisherPermit(dispatch, now)
       && args.tokenIdentifier
       && ownsSettlementRight(dispatch, args.tokenIdentifier),
     )
@@ -4649,7 +4682,7 @@ export const markPermitDispatched = pilotInternalMutation({
     })
 
     if (reservation.provider === 'publisher_safe_fetch') {
-      await upsertPublisherPermitBridge(ctx, { now })
+      await upsertPublisherPermitBridge(ctx, { now, expiresAt: reservation.expiresAt })
     }
 
     return {
@@ -4903,7 +4936,7 @@ export const settleReservation = pilotInternalMutation({
         })
         await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, { errorCount: 1 }, now)
         if (isV2Reservation && reservation.provider === 'publisher_safe_fetch') {
-          await refreshPublisherPermitBridge(ctx, reservation._id)
+          await refreshPublisherPermitBridge(ctx, reservation._id, now)
         }
         return {
           kind: 'settled' as const,
@@ -4973,7 +5006,7 @@ export const settleReservation = pilotInternalMutation({
       })
 
       if (isV2Reservation && reservation.provider === 'publisher_safe_fetch') {
-        await refreshPublisherPermitBridge(ctx, reservation._id)
+        await refreshPublisherPermitBridge(ctx, reservation._id, now)
       }
 
       return {
@@ -5027,7 +5060,7 @@ export const settleReservation = pilotInternalMutation({
       })
       await incrementLaneCounter(ctx, reservation.productMonthKey, reservation.lane, { errorCount: 1 }, now)
       if (isV2Reservation && reservation.provider === 'publisher_safe_fetch') {
-        await refreshPublisherPermitBridge(ctx, reservation._id)
+        await refreshPublisherPermitBridge(ctx, reservation._id, now)
       }
       return {
         kind: 'settled' as const,
@@ -5124,7 +5157,7 @@ export const settleReservation = pilotInternalMutation({
     }, now)
 
     if (isV2Reservation && reservation.provider === 'publisher_safe_fetch') {
-      await refreshPublisherPermitBridge(ctx, reservation._id)
+      await refreshPublisherPermitBridge(ctx, reservation._id, now)
     }
 
     return {
@@ -5619,7 +5652,7 @@ export const reconcileAmbiguousHold = pilotInternalMutation({
     }
 
     if (wasDispatched && reservation.provider === 'publisher_safe_fetch') {
-      await refreshPublisherPermitBridge(ctx, reservation._id)
+      await refreshPublisherPermitBridge(ctx, reservation._id, now)
     }
 
     return {
@@ -5848,6 +5881,8 @@ async function runExpireUndispatchedReservations(
     await ctx.db.delete(lease._id)
     purgedDispatchLeases++
   }
+
+  await refreshPublisherPermitBridge(ctx, undefined, now)
 
   const hasMore = expired.length === EXPIRY_CLEANUP_BATCH
     || expiredFingerprints.length === EXPIRY_CLEANUP_BATCH

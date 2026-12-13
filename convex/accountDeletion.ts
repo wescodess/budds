@@ -15,7 +15,7 @@ import { scheduleAudioOverviewDeletion } from './audioOverviews'
 import { isAccountDeletionActive } from './lib/accountDeletionTombstone'
 import { prepareSearchReservationForAccountDeletion } from './learnV2Search'
 import { drainPhaseGFolderlessForAccountDeletion, drainPhaseGReservationsForAccountDeletion } from './learnPhaseGSearch'
-import { deleteSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
+import { deleteSnapshotRightsKeys, hasSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { preserveAdaptiveProductReservationOnDeletion } from './learnV2Mastery'
 import { LEARN_MEASUREMENT_COLLECTIONS } from '../shared/learn-v2-measurement-storage-manifest'
@@ -611,7 +611,7 @@ async function deleteLearnV2Table<TableName extends LearnV2Table>(ctx: MutationC
       .withIndex('by_userId', q => q.eq('userId', userId))
       .take(DELETE_BATCH_SIZE)
     for (const snapshot of snapshots) {
-      if (snapshot.publicAccess !== undefined || snapshot.publicRightsKey !== undefined) {
+      if (hasSnapshotRightsKeys(snapshot)) {
         await deleteSnapshotRightsKeys(ctx, snapshot._id)
       }
     }

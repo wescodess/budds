@@ -1080,6 +1080,7 @@ describe('Phase G Transactional USD 25/mo Shared Reservation Ledger (#482, ADR-0
       'by_providerWindowId_and_status',
       'by_provider_and_providerAccountKey_and_dispatchedAt',
       'by_provider_and_reconciliationRequired_and_updatedAt',
+      'by_provider_and_status_and_dispatchState_and_expiresAt',
       'by_queryFingerprintExpiresAt',
       'by_reconciliationRequired_and_providerWindowEndsAt',
       'by_reconciliationRequired_and_rolloverCarryoverUntilMonthKey',

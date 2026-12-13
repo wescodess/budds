@@ -25,7 +25,7 @@ import { HAS_PHASE_G_CAPABILITIES, isLearnPhaseGCollection } from '../shared/lea
 import { isLearnProgressionCollection } from '../shared/learn-v2-progression-storage-manifest'
 import { isLearnTeachingBriefCollection } from '../shared/learn-v2-teaching-storage-manifest'
 import { PHASE_G_DELETED_OWNER, preparePhaseGReservationForAccountDeletion } from './learnPhaseGSearch'
-import { deleteSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
+import { deleteSnapshotRightsKeys, hasSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
 
 export { drainPilotInventoryWalk, startNextAccountPilotRetirement, startPilotRetirement }
 
@@ -737,7 +737,7 @@ async function remove(ctx: MutationCtx, marker: OwnedMarker, entry: Doc<'learnPi
       return 'removed'
     case 'learnSourceSnapshots': {
       const snapshot = row as Doc<'learnSourceSnapshots'>
-      if (snapshot.publicAccess !== undefined || snapshot.publicRightsKey !== undefined) {
+      if (hasSnapshotRightsKeys(snapshot)) {
         await deleteSnapshotRightsKeys(ctx, snapshot._id)
       }
       break
