@@ -1,9 +1,10 @@
 import {
   activateUnkeyedRollbackBarrier,
+  collectBarrierOriginHashes,
   commitVerifiedPublicAccess,
   createUnkeyedRollbackBarrierMemo,
   deriveOriginPrefixes,
-  hasActiveUnkeyedRollbackBarrier,
+  hasActiveUnkeyedRollbackBarrierForSnapshot,
   hasPublicEvidence,
   hasSnapshotPublicWebEvidence,
   hasStoredPublicSourceProvenance,
@@ -492,7 +493,7 @@ async function sourcePublicAccessAllowed(
   if (identity?.origin === 'folder_document') return !source.publicAccess
   if (!HAS_PHASE_G_CAPABILITIES && !hasStoredPublicSourceProvenance(source)) {
     if (source.rightsStatus !== 'permitted' || !hasSnapshotPublicWebEvidence(source, identity)) return true
-    if (!(await hasActiveUnkeyedRollbackBarrier(ctx, unkeyedBarrier))) return true
+    if (!(await hasActiveUnkeyedRollbackBarrierForSnapshot(ctx, source, identity, unkeyedBarrier))) return true
     return !(await isUnkeyedPublicSnapshotWithdrawn(ctx, source, identity))
   }
   if (source.rightsStatus === 'prohibited') return false
@@ -856,15 +857,25 @@ export const commitFetchResult = internalMutation({
         await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
       }
       if (drained.hasMore) {
-        await activateUnkeyedRollbackBarrier(ctx, sweepRefs, now)
+        const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
+          observedUrls,
+          originPrefixes: [...(originPrefixes ?? []), ...drained.discoveredBarrierOrigins],
+          discoverRedirected: true,
+        })
+        await activateUnkeyedRollbackBarrier(ctx, sweepRefs, barrierOriginHashes, now)
         await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
           sweeps: sweepRefs,
           ...(originPrefixes?.length ? { originPrefixes } : {}),
+          ...(barrierOriginHashes.length ? { barrierOriginHashes } : {}),
           ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
         })
       }
       else {
-        await reconcileUnkeyedRollbackBarrier(ctx, sweepRefs, now)
+        const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
+          observedUrls,
+          originPrefixes,
+        })
+        await reconcileUnkeyedRollbackBarrier(ctx, sweepRefs, barrierOriginHashes)
       }
     }
     let response: Record<string, unknown>
@@ -893,6 +904,7 @@ export const commitFetchResult = internalMutation({
             submitted: { key: string, revision: number, pathOnly?: true }
             fetched: { key: string, revision: number, pathOnly?: true }
             hops: Array<{ key: string, revision: number, pathOnly?: true }>
+            rightsMetadataHash: string
           }
         | undefined
       let primaryRightsKey: string | undefined

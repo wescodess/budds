@@ -7,7 +7,7 @@ import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
 import { exportPhaseEPage } from './lib/learnPhaseEExport'
 import { hasOpenAssessmentTest, isFolderlessSourceWithdrawn, projectPhaseGReservationForOwnerExport } from './learnPhaseGSearch'
-import { createUnkeyedRollbackBarrierMemo, hasActiveUnkeyedRollbackBarrier, isSnapshotWithdrawnForExport, type UnkeyedRollbackBarrierMemo } from './lib/learnPhaseGSourceAuthority'
+import { createUnkeyedRollbackBarrierMemo, hasActiveUnkeyedRollbackBarrierForUrls, isSnapshotWithdrawnForExport, type UnkeyedRollbackBarrierMemo } from './lib/learnPhaseGSourceAuthority'
 import { projectFolderlessSourceForOwnerExport, projectFolderlessVoidForOwnerExport } from './learnPhaseGEmptyKb'
 import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportPersonalSourceExcerpt, exportPersonalSourceSnapshot, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
@@ -66,7 +66,8 @@ async function isSourceExcerptWithdrawnForExport(
   const hasWebLocator = Boolean(excerpt.privateLocator?.startsWith('https:'))
     || (excerpt.locator.startsWith('https:') && excerpt.trustClassification === 'untrusted_source_data')
   if (!hasWebLocator) return false
-  if (!HAS_PHASE_G_CAPABILITIES && !(await hasActiveUnkeyedRollbackBarrier(ctx, unkeyedBarrier))) {
+  if (!HAS_PHASE_G_CAPABILITIES
+    && !(await hasActiveUnkeyedRollbackBarrierForUrls(ctx, [excerpt.privateLocator, excerpt.locator], unkeyedBarrier))) {
     return false
   }
   const snapshot = await ctx.db.get(excerpt.sourceSnapshotId)
@@ -450,32 +451,6 @@ export const getUserDataPage = pilotQuery({
       case 'learnObjectives': return await ordinaryPage('learnObjectives')
       case 'learnObjectivePrerequisites': return await ordinaryPage('learnObjectivePrerequisites')
       case 'learnSourceIdentities': { const result = await ordinaryPage('learnSourceIdentities'); return { ...result, page: result.page.map(({ externalKey: _externalKey, canonicalUrl: _canonicalUrl, privateLocator: _privateLocator, publicLocator, folderDocumentId: _folderDocumentId, title, ...row }) => ({ ...row, ...(row.origin === 'folder_document' ? {} : { title }), ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
-      case 'learnSourceSnapshots': {
-        const result = await ordinaryPage('learnSourceSnapshots')
-        const unkeyedBarrier = createUnkeyedRollbackBarrierMemo()
-        return {
-          ...result,
-          page: await Promise.all(result.page.map(async (snapshot) => {
-            const withdrawn = await isSnapshotWithdrawnForExport(ctx, snapshot, unkeyedBarrier)
-            const {
-              sourceIdentityId: _sourceIdentityId, folderManifestId: _folderManifestId, objectKey: _objectKey,
-              folderId: _folderId, filename: _filename, privateLocator: _privateLocator, publicAccess: _publicAccess,
-              publicRightsKey: _publicRightsKey, publicRightsRevision: _publicRightsRevision, hasRedirectHops: _hasRedirectHops,
-              hasLearnerBriefDependencies: _briefDeps, hasPhaseEDependencies: _phaseEDeps,
-              publicLocator, contentHash, sourceRevision, ...row
-            } = snapshot
-            if (withdrawn) {
-              return { ...row, rightsStatus: 'prohibited' as const, effectiveStatus: 'unavailable' as const }
-            }
-            return {
-              ...row,
-              ...(contentHash !== undefined ? { contentHash } : {}),
-              ...(sourceRevision !== undefined ? { sourceRevision } : {}),
-              ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}),
-            }
-          })),
-        }
-      }
       case 'learnSourceFetchLeases': { const result = await ordinaryPage('learnSourceFetchLeases'); return { ...result, page: result.page.map(({ leaseToken: _leaseToken, requestFingerprint: _fingerprint, idempotencyKeyHash: _keyHash, observationVersion: _observationVersion, withdrawalRecordedAt: _withdrawalRecordedAt, ...row }) => row) } }
       case 'learnSourceFetchRateEvents': return await ordinaryPage('learnSourceFetchRateEvents')
       case 'learnMasteryScoringRateEvents': return await ordinaryPage('learnMasteryScoringRateEvents')
@@ -483,21 +458,6 @@ export const getUserDataPage = pilotQuery({
       case 'learnFolderSourceManifests': { const result = await ordinaryPage('learnFolderSourceManifests'); return { ...result, page: result.page.map(({ idempotencyKey: _idempotencyKey, requestFingerprint: _requestFingerprint, explicitDocumentIds: _explicitDocumentIds, rootFolderId: _rootFolderId, ...row }) => row) } }
       case 'learnFolderSourceManifestFolders': { const result = await ordinaryPage('learnFolderSourceManifestFolders'); return { ...result, page: result.page.map(({ folderId: _folderId, parentFolderId: _parentFolderId, name: _name, childCursor: _childCursor, documentCursor: _documentCursor, ...row }) => row) } }
       case 'learnFolderSourceManifestEntries': { const result = await ordinaryPage('learnFolderSourceManifestEntries'); return { ...result, page: result.page.map(({ documentId: _documentId, folderId: _folderId, sourceIdentityId: _sourceIdentityId, sourceSnapshotId: _sourceSnapshotId, ...row }) => row) } }
-      case 'learnSourceExcerpts': {
-        const result = await ordinaryPage('learnSourceExcerpts')
-        const unkeyedBarrier = createUnkeyedRollbackBarrierMemo()
-        return {
-          ...result,
-          page: await Promise.all(result.page.map(async (excerpt) => {
-            const withdrawn = await isSourceExcerptWithdrawnForExport(ctx, userId, excerpt, unkeyedBarrier)
-            const {
-              sourceSnapshotId: _sourceSnapshotId, locator: _locator, privateLocator: _privateLocator,
-              excerpt: _excerpt, hasLearnerBriefDependencies: _briefDeps, hasPhaseEDependencies: _phaseEDeps, ...row
-            } = excerpt
-            return withdrawn ? { ...row, rightsStatus: 'prohibited' as const } : row
-          })),
-        }
-      }
       case 'learnObjectiveSources': return await ordinaryPage('learnObjectiveSources')
       case 'learnClaimSupports': { const result = await ordinaryPage('learnClaimSupports'); return { ...result, page: result.page.map(({ sessionContentClaimId: _claimId, sourceExcerptId: _excerptId, ...row }) => row) } }
       case 'masteryRecords': {

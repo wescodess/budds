@@ -20,8 +20,8 @@ import {
 } from './lib/learnV2PilotBoundary'
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space'
 import {
-  activateUnkeyedRollbackBarrier, cacheRevision, canDeliverSource, commitVerifiedPublicAccess, deriveOriginPrefixes, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, latestObservation,
-  loadPendingRightsSweeps, originRangeFromPrefix, readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, reconcileUnkeyedRollbackBarrier, type RightsSweep, sourceRepresentationRightsKey, sourceRightsKey, type StoredRightsGrant, UNKEYED_ROLLBACK_BARRIER_KEY, withdrawObservedPublicAccess,
+  activateUnkeyedRollbackBarrier, cacheRevision, canDeliverSource, collectBarrierOriginHashes, commitVerifiedPublicAccess, deriveOriginPrefixes, isCanonicalSharedSourceWithdrawn, isFolderlessSourceWithdrawn, isPhaseGSnapshotWithdrawn, isUnkeyedRollbackBarrierKey, latestObservation,
+  loadPendingRightsSweeps, originRangeFromPrefix, readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, reconcileUnkeyedRollbackBarrier, type RightsSweep, sourceRepresentationRightsKey, sourceRightsKey, type StoredRightsGrant, withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
 import { getLiveFolder } from './lib/folderAncestry'
@@ -2047,15 +2047,25 @@ export const storeVerifiedSharedPublicSource = internalMutation({
         await ctx.db.patch(id, { sweepPending: drained.hasMore || undefined })
       }
       if (drained.hasMore) {
-        await activateUnkeyedRollbackBarrier(ctx, sweepRefs, now)
+        const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
+          observedUrls,
+          originPrefixes: [...originPrefixes, ...drained.discoveredBarrierOrigins],
+          discoverRedirected: true,
+        })
+        await activateUnkeyedRollbackBarrier(ctx, sweepRefs, barrierOriginHashes, now)
         await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
           sweeps: sweepRefs,
           ...(originPrefixes.length ? { originPrefixes } : {}),
+          ...(barrierOriginHashes.length ? { barrierOriginHashes } : {}),
           ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
         })
       }
       else {
-        await reconcileUnkeyedRollbackBarrier(ctx, sweepRefs, now)
+        const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
+          observedUrls,
+          originPrefixes,
+        })
+        await reconcileUnkeyedRollbackBarrier(ctx, sweepRefs, barrierOriginHashes)
       }
     }
 
@@ -2159,11 +2169,18 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     })
     if (committed.kind !== 'ok') return { kind: committed.kind }
     if (committed.corrections.length) {
-      const originPrefixes = deriveOriginPrefixes([args.canonicalUrl, ...(args.fetch?.urls ?? [])])
-      await activateUnkeyedRollbackBarrier(ctx, committed.corrections, now)
+      const correctionUrls = [args.canonicalUrl, ...(args.fetch?.urls ?? [])]
+      const originPrefixes = deriveOriginPrefixes(correctionUrls)
+      const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
+        observedUrls: correctionUrls,
+        originPrefixes,
+        discoverRedirected: true,
+      })
+      await activateUnkeyedRollbackBarrier(ctx, committed.corrections, barrierOriginHashes, now)
       await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
         sweeps: committed.corrections,
         ...(originPrefixes.length ? { originPrefixes } : {}),
+        ...(barrierOriginHashes.length ? { barrierOriginHashes } : {}),
       })
     }
     // Excerptless replacements (e.g. permitted PDFs) still record canonical authority
@@ -2255,6 +2272,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     urls: v.optional(v.array(v.string())),
     sweeps: v.optional(v.array(v.object({ id: v.id('phaseGSharedPublicSources'), revision: v.number() }))),
     originPrefixes: v.optional(v.array(v.string())),
+    barrierOriginHashes: v.optional(v.array(v.string())),
     continuation: v.optional(v.object({
       stage: v.union(
         v.literal('unkeyed_snapshots'),
@@ -2267,6 +2285,9 @@ export const invalidateSharedPublicSourceRights = internalMutation({
       ),
       cursor: v.union(v.string(), v.null()),
       originIndex: v.optional(v.number()),
+      snapshotMinRevision: v.optional(v.number()),
+      snapshotMinCreationTime: v.optional(v.number()),
+      snapshotIdentityDigest: v.optional(v.string()),
     })),
     publisherReservationId: v.optional(v.id('phaseGSearchReservations')),
     fetchLeaseId: v.optional(v.id('learnSourceFetchLeases')),
@@ -2350,16 +2371,28 @@ export const invalidateSharedPublicSourceRights = internalMutation({
 
     let continuationScheduled = false
     if (drained.hasMore) {
-      await activateUnkeyedRollbackBarrier(ctx, sweepRefs, now)
+      const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
+        observedUrls: canWithdrawUrls ? args.urls : undefined,
+        originPrefixes: [...normalizedOriginPrefixes, ...drained.discoveredBarrierOrigins],
+        extraOriginHashes: args.barrierOriginHashes,
+        discoverRedirected: !args.continuation,
+      })
+      await activateUnkeyedRollbackBarrier(ctx, sweepRefs, barrierOriginHashes, now)
       await ctx.scheduler.runAfter(0, internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
         sweeps: sweepRefs,
         ...(normalizedOriginPrefixes.length ? { originPrefixes: normalizedOriginPrefixes } : {}),
+        ...(barrierOriginHashes.length ? { barrierOriginHashes } : {}),
         ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
       })
       continuationScheduled = true
     }
     else {
-      await reconcileUnkeyedRollbackBarrier(ctx, [...(args.sweeps ?? []), ...sweepRefs], now)
+      const barrierOriginHashes = await collectBarrierOriginHashes(ctx, {
+        observedUrls: canWithdrawUrls ? args.urls : undefined,
+        originPrefixes: normalizedOriginPrefixes,
+        extraOriginHashes: args.barrierOriginHashes,
+      })
+      await reconcileUnkeyedRollbackBarrier(ctx, [...(args.sweeps ?? []), ...sweepRefs], barrierOriginHashes)
     }
 
     return {
@@ -2839,7 +2872,7 @@ export const prepareDiscoveryContext = pilotInternalQuery({
       }
       const sharedCandidateIndexByReprKey = new Map<string, { index: number, canonical: boolean }>()
       for (const row of cachedRows) {
-        if (row.canonicalUrl === UNKEYED_ROLLBACK_BARRIER_KEY || row.rightsStatus !== 'permitted' || row.expiresAt <= now || !row.verifiedExcerpt.trim()) continue
+        if (isUnkeyedRollbackBarrierKey(row.canonicalUrl) || row.rightsStatus !== 'permitted' || row.expiresAt <= now || !row.verifiedExcerpt.trim()) continue
         const liveGrants = await readLiveSharedCacheGrants(ctx, row)
         if (!liveGrants) continue
         const rightsProvenance = row.rightsProvenance === 'link_license' || row.rightsProvenance === 'html_license'
@@ -5583,8 +5616,8 @@ async function runExpireUndispatchedReservations(
     .withIndex('by_expiresAt', q => q.lte('expiresAt', now))
     .take(EXPIRY_CLEANUP_BATCH)
   for (const source of expiredSharedSources) {
-    // Never delete canonical rights-withdrawal tombstones or rollback barrier during cache TTL cleanup.
-    if (source.canonicalUrl === UNKEYED_ROLLBACK_BARRIER_KEY) continue
+    // Never delete canonical rights-withdrawal tombstones or per-origin rollback barriers during cache TTL cleanup.
+    if (isUnkeyedRollbackBarrierKey(source.canonicalUrl)) continue
     if (source.rightsStatus === 'prohibited') continue
     if (source.observationVersion !== undefined) continue
     if (source.rightsRevision && !(await readAuthority(ctx, source.canonicalUrl))?.root) {
