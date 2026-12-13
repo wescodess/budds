@@ -1,3 +1,4 @@
+import { normalizeRobotsOctets } from './learn-robots-octets'
 import {
   LEARN_PHASE_G_PROVENANCE_POLICY_VERSION,
   LEARN_PHASE_G_WATERFALL_POLICY_VERSION,
@@ -235,9 +236,16 @@ export type DiscoveryWaterfallStage = typeof DISCOVERY_WATERFALL_STAGES[number]
 
 export type DiscoveryRightsStatus = 'permitted' | 'unknown' | 'prohibited'
 
+export type SourceGrant = { id: string, key: string, revision: number, pathOnly?: true }
+
 export type DiscoveryCandidate = {
   id: string
   publicSourceId?: string
+  folderlessSourceId?: string
+  representationKey?: string
+  rightsRevision?: number
+  grants?: SourceGrant[]
+  cachePin?: string
   title: string
   verifiedTitle?: string
   url: string
@@ -269,6 +277,9 @@ export type VerifiedPublisherCoverage =
   | {
       verified: true
       finalUrl: string
+      representationKey?: string
+      rightsRevision?: number
+      grants?: SourceGrant[]
       publicLocator?: string
       title?: string
       license?: string
@@ -742,6 +753,7 @@ export function canonicalizeDiscoveryUrl(rawUrl: string): string | null {
       return null
     }
     parsed.hash = ''
+    parsed.pathname = normalizeRobotsOctets(parsed.pathname)
     if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
       parsed.pathname = parsed.pathname.replace(/\/+$/u, '')
     }
@@ -773,6 +785,51 @@ export function canonicalizeSharedPublicSourceUrl(rawUrl: string): string | null
     }
     const serialized = parsed.toString()
     return serialized.length <= MAX_DISCOVERY_URL_CHARS ? serialized : null
+  }
+  catch {
+    return null
+  }
+}
+
+/**
+ * Derives the query-stripped canonical URL used to key canonical rights
+ * withdrawal tombstones across learners (matching `phaseGSharedPublicSources`).
+ */
+export function deriveCanonicalRightsUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null
+  const canonical = canonicalizeDiscoveryUrl(rawUrl)
+  if (!canonical) return null
+  try {
+    const parsed = new URL(canonical)
+    parsed.search = ''
+    parsed.hash = ''
+    return canonicalizeSharedPublicSourceUrl(parsed.toString())
+  }
+  catch {
+    return null
+  }
+}
+
+/**
+ * Derives the normalized representation URL preserving normalized query
+ * parameters (sorted by key/value). Used ONLY to compute an opaque SHA-256
+ * representation digest for content/licence change detection; NEVER persisted
+ * in shared records.
+ */
+export function deriveCanonicalRepresentationUrl(rawUrl: string | undefined): string | null {
+  if (!rawUrl) return null
+  const canonical = canonicalizeDiscoveryUrl(rawUrl)
+  if (!canonical) return null
+  try {
+    const parsed = new URL(canonical)
+    parsed.hash = ''
+    const base = canonicalizeSharedPublicSourceUrl(`${parsed.origin}${parsed.pathname}`)
+    if (!base) return null
+    const entries = [...parsed.searchParams.entries()]
+    if (entries.length === 0) return base
+    entries.sort(([ka, va], [kb, vb]) => (ka < kb ? -1 : ka > kb ? 1 : va < vb ? -1 : va > vb ? 1 : 0))
+    const normalizedSearch = new URLSearchParams(entries).toString()
+    return normalizedSearch ? `${base}?${normalizedSearch}` : base
   }
   catch {
     return null
@@ -912,12 +969,7 @@ export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE = 2 as const
 export const PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN = 12 as const
 
 function isCandidateVerifiedForCoverage(candidate: DiscoveryCandidate): boolean {
-  if (candidate.rightsStatus === 'prohibited') return false
-  // A7 / ADR-0009: excerpt-less rights-unknown pages never satisfy verified coverage,
-  // enforced BEFORE the existing-T0 shortcut.
-  if (candidate.rightsStatus === 'unknown' && !candidate.verifiedExcerpt?.trim()) {
-    return false
-  }
+  if (candidate.rightsStatus !== 'permitted') return false
   if (candidate.lane === 'existing_accepted' && candidate.provenanceTier === 'T0') {
     return true
   }
@@ -941,6 +993,7 @@ export async function runDiscoveryWaterfall(
     subjectArea?: CuratedOerSubjectArea
     verifyPublisherCandidate?: PublisherCoverageVerifier
     initialExcludeUrls?: readonly string[]
+    initialExcludeRepresentationKeys?: readonly string[]
     maxPublisherFetchesPerStage?: number
     maxPublisherFetchAttempts?: number
     runDeadlineAt?: number
@@ -987,6 +1040,7 @@ export async function runDiscoveryWaterfall(
     const canonical = canonicalizeDiscoveryUrl(rawUrl)
     if (canonical) seenUrls.add(canonical)
   }
+  const seenRepresentationKeys = new Set<string>(input.initialExcludeRepresentationKeys ?? [])
   const seenAcceptedIds = new Set<string>()
   const seenContentHashes = new Set<string>()
   const seenDois = new Set<string>()
@@ -1229,8 +1283,11 @@ export async function runDiscoveryWaterfall(
         if (normalizedHash) seenContentHashes.add(normalizedHash)
         if (normalizedDoi) seenDois.add(normalizedDoi)
         if (!folderDoc) {
+          if (candidate.representationKey) {
+            seenRepresentationKeys.add(candidate.representationKey)
+          }
           const parsed = new URL(canonical)
-          if (parsed.pathname !== '/' || parsed.search !== '') {
+          if (!candidate.representationKey && (parsed.pathname !== '/' || parsed.search !== '')) {
             seenUrls.add(canonical)
           }
         }
@@ -1240,7 +1297,7 @@ export async function runDiscoveryWaterfall(
         continue
       }
 
-      if (seenUrls.has(canonical)) continue
+      if (seenUrls.has(canonical) || (candidate.representationKey && seenRepresentationKeys.has(candidate.representationKey))) continue
       const candidateDoi = candidate.doi?.trim().toLowerCase()
       if (candidateDoi && seenDois.has(candidateDoi)) {
         rejectedUnverified++
@@ -1297,15 +1354,17 @@ export async function runDiscoveryWaterfall(
           }
           continue
         }
-        if (verification.rightsStatus === 'unknown' && !verification.excerpt?.trim()) {
+        if (verification.rightsStatus !== 'permitted') {
           rejectedUnverified++
           continue
         }
         const verifiedUrl = canonicalizeDiscoveryUrl(verification.finalUrl)
+        const verifiedRepresentationKey = verification.representationKey
         const normalizedContentHash = verification.contentHash.trim().toLowerCase()
         if (
           !verifiedUrl
           || seenUrls.has(verifiedUrl)
+          || (verifiedRepresentationKey && seenRepresentationKeys.has(verifiedRepresentationKey))
           || !normalizedContentHash
           || seenContentHashes.has(normalizedContentHash)
         ) {
@@ -1316,11 +1375,14 @@ export async function runDiscoveryWaterfall(
         const candidateWithVerification: DiscoveryCandidate = {
           ...resolvedCandidate,
           url: verifiedUrl,
+          ...(verifiedRepresentationKey ? { representationKey: verifiedRepresentationKey } : {}),
           ...(publisherTitle ? { title: publisherTitle, verifiedTitle: publisherTitle } : {}),
           ...(verification.publicLocator ? { publicLocator: verification.publicLocator } : {}),
           ...(verification.license ? { license: verification.license } : {}),
           ...(verification.licenseUrl ? { licenseUrl: verification.licenseUrl } : {}),
           rightsStatus: verification.rightsStatus,
+          rightsRevision: verification.rightsRevision,
+          grants: verification.grants,
           publisherFetchVerified: true,
           verifiedContentHash: verification.contentHash,
           verifiedContentType: verification.contentType,
@@ -1336,6 +1398,7 @@ export async function runDiscoveryWaterfall(
         newlyCoveredForCandidate = coverageEval.newlyCovered
         seenUrls.add(canonical)
         seenUrls.add(verifiedUrl)
+        if (verifiedRepresentationKey) seenRepresentationKeys.add(verifiedRepresentationKey)
         seenContentHashes.add(normalizedContentHash)
         if (candidateDoi) seenDois.add(candidateDoi)
         resolvedCandidate = candidateWithVerification
@@ -1353,6 +1416,7 @@ export async function runDiscoveryWaterfall(
           continue
         }
         seenUrls.add(canonical)
+        if (resolvedCandidate.representationKey) seenRepresentationKeys.add(resolvedCandidate.representationKey)
         if (preVerifiedHash) seenContentHashes.add(preVerifiedHash)
         if (candidateDoi) seenDois.add(candidateDoi)
       }

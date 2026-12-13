@@ -275,11 +275,12 @@ async function purgeDependentJob(ctx: MutationCtx, job: Doc<'learnJobs'>, source
 }
 
 export const purgeLegacySourceCopies = internalMutation({
-  args: { userId: v.string(), sourceSnapshotId: v.id('learnSourceSnapshots'), phase: v.optional(v.union(v.literal('jobs'), v.literal('lifecycle'), v.literal('plans'), v.literal('plan_receipts'))), cursor: v.optional(v.string()) },
+  args: { userId: v.string(), sourceSnapshotId: v.id('learnSourceSnapshots'), phase: v.optional(v.union(v.literal('jobs'), v.literal('lifecycle'), v.literal('plans'), v.literal('plan_receipts'))), cursor: v.optional(v.string()), purgeClaims: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
     const snapshot = await ctx.db.get(args.sourceSnapshotId)
     if (!snapshot || snapshot.userId !== args.userId
       || hasStoredPilotScope(snapshot) && await isRetiringPilot(ctx, { learningVoidId: snapshot.learningVoidId }, args.userId)) return
+    const shouldPurgeClaims = args.purgeClaims === true
     if (!args.phase) {
       const page = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', args.userId).eq('sourceSnapshotId', snapshot._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
       for (const link of page.page) await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeLegacyObjectiveCopies, { userId: args.userId, sourceSnapshotId: snapshot._id, objectiveId: link.objectiveId })
@@ -288,7 +289,23 @@ export const purgeLegacySourceCopies = internalMutation({
     }
     if (args.phase === 'jobs') {
       const page = await ctx.db.query('learnJobs').withIndex('by_userId_and_learningVoidId_and_type', q => q.eq('userId', args.userId).eq('learningVoidId', snapshot.learningVoidId)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
-      for (const job of page.page) if (await jobDependsOnSource(ctx, job, snapshot._id)) await purgeDependentJob(ctx, job, snapshot._id)
+      for (const job of page.page) {
+        if (!await jobDependsOnSource(ctx, job, snapshot._id)) continue
+        await purgeDependentJob(ctx, job, snapshot._id)
+        if (shouldPurgeClaims && job.type === 'session_content_generation' && job.studySessionId) {
+          const contents = await ctx.db.query('sessionContent')
+            .withIndex('by_userId_and_studySessionId_and_revision', q => q.eq('userId', args.userId).eq('studySessionId', job.studySessionId!))
+            .take(BATCH_SIZE)
+          for (const content of contents) {
+            if (content.blueprintRevisionId !== undefined && job.blueprintRevisionId !== undefined && content.blueprintRevisionId !== job.blueprintRevisionId) continue
+            await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, {
+              userId: args.userId,
+              sessionContentId: content._id,
+              purgeClaims: true,
+            })
+          }
+        }
+      }
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeLegacySourceCopies, { ...args, phase: page.isDone ? 'lifecycle' : 'jobs', cursor: page.isDone ? undefined : page.continueCursor })
       return
     }
@@ -309,7 +326,7 @@ export const purgeLegacySourceCopies = internalMutation({
 })
 
 export const purgeContentCopies = internalMutation({
-  args: { userId: v.string(), sessionContentId: v.id('sessionContent'), phase: v.optional(v.literal('activities')), cursor: v.optional(v.string()) },
+  args: { userId: v.string(), sessionContentId: v.id('sessionContent'), phase: v.optional(v.union(v.literal('claims'), v.literal('activities'))), cursor: v.optional(v.string()), purgeClaims: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
     const content = await ctx.db.get(args.sessionContentId)
     if (!content || content.userId !== args.userId) return
@@ -330,6 +347,47 @@ export const purgeContentCopies = internalMutation({
         return
       }
     }
+    if (args.phase === 'claims') {
+      const page = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.userId).eq('sessionContentId', content._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
+      for (const claim of page.page) {
+        const supports = await ctx.db.query('learnClaimSupports').withIndex('by_userId_and_sessionContentClaimId', q => q.eq('userId', args.userId).eq('sessionContentClaimId', claim._id)).take(16)
+        if (supports.length === 0) {
+          if (claim.claim !== '[purged]') await ctx.db.patch(claim._id, { claim: '[purged]' })
+          continue
+        }
+        const unavailableSupports: Doc<'learnClaimSupports'>[] = []
+        for (const support of supports) {
+          if (support.evidenceStatus === 'evidence_unavailable') {
+            unavailableSupports.push(support)
+            continue
+          }
+          const excerpt = await ctx.db.get(support.sourceExcerptId)
+          const excerptUnavailable = !excerpt
+            || excerpt.userId !== args.userId
+            || excerpt.rightsStatus === 'prohibited'
+            || excerpt.evidencePurgedAt !== undefined
+          if (excerptUnavailable) {
+            unavailableSupports.push(support)
+            continue
+          }
+          const snapshotId = support.sourceSnapshotId ?? excerpt.sourceSnapshotId
+          const snapshot = await ctx.db.get(snapshotId)
+          const snapshotUnavailable = !snapshot
+            || snapshot.userId !== args.userId
+            || snapshot.rightsStatus === 'prohibited'
+            || snapshot.evidencePurgedAt !== undefined
+            || (snapshot.effectiveStatus ?? snapshot.status) === 'unavailable'
+          if (snapshotUnavailable) unavailableSupports.push(support)
+        }
+        if (unavailableSupports.length === 0) continue
+        if (claim.claim !== '[purged]') await ctx.db.patch(claim._id, { claim: '[purged]' })
+        for (const support of unavailableSupports) {
+          if (support.evidenceStatus !== 'evidence_unavailable') await ctx.db.patch(support._id, { evidenceStatus: 'evidence_unavailable' })
+        }
+      }
+      await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, { ...args, phase: page.isDone ? 'activities' : 'claims', cursor: page.isDone ? undefined : page.continueCursor })
+      return
+    }
     if (args.phase === 'activities') {
       const page = await ctx.db.query('learningThreadActivities').withIndex('by_userId_and_sessionContentId_and_updatedAt', q => q.eq('userId', args.userId).eq('sessionContentId', content._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
       for (const activity of page.page) await redactActivityCopies(ctx, activity)
@@ -345,7 +403,8 @@ export const purgeContentCopies = internalMutation({
       fadedPracticeJson: undefined,
       canonicalTextDigest: undefined,
     })
-    await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, { ...args, phase: page.isDone ? 'activities' : undefined, cursor: page.isDone ? undefined : page.continueCursor })
+    const nextPhase = args.purgeClaims === true ? 'claims' as const : 'activities' as const
+    await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, { ...args, phase: page.isDone ? nextPhase : undefined, cursor: page.isDone ? undefined : page.continueCursor })
   },
 })
 
@@ -584,9 +643,11 @@ async function deleteVoidFoundation(
   const sourceReceipts = await ctx.db.query('learnSourceCommandReceipts')
     .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
   if (await removeRows(ctx, sourceReceipts)) return true
+  const leaseNow = Date.now()
   const leases = await ctx.db.query('learnSourceFetchLeases')
     .withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
-  if (await removeRows(ctx, leases)) return true
+  const removableVoidLeases = leases.filter(lease => lease.observationVersion === undefined || lease.expiresAt <= leaseNow)
+  if (await removeRows(ctx, removableVoidLeases)) return true
   // Rolling admission history is owner-scoped, not resource-owned. Preserve
   // unexpired events when a source, document, folder, or Void is deleted so
   // resource recreation cannot reset the owner's rate limit. Admission cleanup
@@ -797,6 +858,7 @@ async function purgeExcerpt(
   excerpt: Doc<'learnSourceExcerpts'>,
   learningVoidId?: Id<'learningVoids'>,
   reason: 'access_lost' | 'policy_denied' | 'source_deleted' = 'source_deleted',
+  publisherWithdrawal = false,
 ) {
   if (excerpt.hasLearnerBriefDependencies) {
     if (await invalidateLearnerBriefDependenciesBatch(ctx, excerpt.userId, { kind: 'source_excerpt', id: excerpt._id }, 'source_dependency_purged')) return true
@@ -820,14 +882,24 @@ async function purgeExcerpt(
   for (const support of supports) {
     const claim = await ctx.db.get(support.sessionContentClaimId)
     if (claim?.userId === excerpt.userId) {
-      await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, { userId: excerpt.userId, sessionContentId: claim.sessionContentId })
+      await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, {
+        userId: excerpt.userId,
+        sessionContentId: claim.sessionContentId,
+        ...(publisherWithdrawal ? { purgeClaims: true } : {}),
+      })
       await ctx.db.patch(claim._id, { claim: '[purged]' })
     }
     await ctx.db.patch(support._id, { evidenceStatus: 'evidence_unavailable' })
   }
   if (supports.length === BATCH_SIZE) return true
   const locator = sanitizePublicSourceLocator(excerpt.locator) ?? 'source-unavailable'
-  await ctx.db.patch(excerpt._id, { locator, excerpt: undefined, privateLocator: undefined, evidencePurgedAt: Date.now() })
+  await ctx.db.patch(excerpt._id, {
+    locator,
+    excerpt: undefined,
+    privateLocator: undefined,
+    ...(publisherWithdrawal ? { rightsStatus: 'prohibited' as const } : {}),
+    evidencePurgedAt: Date.now(),
+  })
   return false
 }
 
@@ -838,7 +910,9 @@ export const purgeSourceEvidence = internalMutation({
   args: {
     userId: v.string(),
     sourceIdentityId: v.id('learnSourceIdentities'),
+    sourceSnapshotId: v.optional(v.id('learnSourceSnapshots')),
     reason: v.optional(v.string()),
+    publisherWithdrawal: v.optional(v.boolean()),
     ...reportRevokedAtArg,
   },
   handler: async (ctx, input) => {
@@ -848,15 +922,26 @@ export const purgeSourceEvidence = internalMutation({
     const retiring = ownedIdentity ? !!marker?.retirement
       : await isRetiringPilotTarget(ctx, input.userId, { table: 'learnSourceIdentities', id: input.sourceIdentityId })
     if (retiring) return { pending: false }
-    const entries = await ctx.db.query('learnFolderSourceManifestEntries')
-      .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
-        .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
-      .take(BATCH_SIZE)
-    const snapshots = entries.length ? [] : await ctx.db.query('learnSourceSnapshots')
-      .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
-        .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
-      .take(BATCH_SIZE)
-    const hasOwnedEvidence = entries.length || snapshots.length || (identity?.userId === input.userId && identity.tombstonedAt === undefined)
+    const targetedSnapshot = input.sourceSnapshotId !== undefined
+    const entries = targetedSnapshot
+      ? []
+      : await ctx.db.query('learnFolderSourceManifestEntries')
+          .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
+            .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
+          .take(BATCH_SIZE)
+    const resolvedSnapshots = targetedSnapshot
+      ? await ctx.db.get(input.sourceSnapshotId!).then(row => (
+          row && row.userId === input.userId && row.sourceIdentityId === input.sourceIdentityId && row.evidencePurgedAt === undefined
+            ? [row]
+            : []
+        ))
+      : entries.length
+        ? []
+        : await ctx.db.query('learnSourceSnapshots')
+            .withIndex('by_userId_and_sourceIdentityId_and_evidencePurgedAt', q => q
+              .eq('userId', input.userId).eq('sourceIdentityId', input.sourceIdentityId).eq('evidencePurgedAt', undefined))
+            .take(BATCH_SIZE)
+    const hasOwnedEvidence = entries.length || resolvedSnapshots.length || (!targetedSnapshot && identity?.userId === input.userId && identity.tombstonedAt === undefined)
     if (marker && hasOwnedEvidence) await revokePilotEvidence(ctx, marker)
     if (hasOwnedEvidence || input.reportRevokedAt !== undefined) {
       await scheduleReportCacheInvalidation(ctx, input.userId, input.reportRevokedAt, [input.sourceIdentityId], {
@@ -865,10 +950,10 @@ export const purgeSourceEvidence = internalMutation({
       })
     }
     const args = { ...input, reportRevokedAt: null }
-    // Snapshot ownership is the cleanup authority. A denormalized identity can
-    // already be absent (or even point at a foreign row after damaged legacy
-    // state); neither condition may strand this owner's protected descendants.
-    if (identity?.userId === args.userId) {
+    // Snapshot ownership is the cleanup authority. Targeted snapshot-epoch purges
+    // must not tombstone the shared identity so newer verified regrant snapshots
+    // on the same URL remain intact.
+    if (!targetedSnapshot && identity?.userId === args.userId) {
       await ctx.db.patch(identity._id, {
         ...(identity.origin === 'user_url'
           ? { externalKey: await tombstonedSourceExternalKey(String(identity._id)) }
@@ -909,7 +994,7 @@ export const purgeSourceEvidence = internalMutation({
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
       return { pending: true }
     }
-    for (const snapshot of snapshots) {
+    for (const snapshot of resolvedSnapshots) {
       if (snapshot.hasLearnerBriefDependencies) {
         if (await invalidateLearnerBriefDependenciesBatch(ctx, args.userId, { kind: 'source_snapshot', id: snapshot._id }, 'source_dependency_purged')) {
           await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
@@ -962,15 +1047,25 @@ export const purgeSourceEvidence = internalMutation({
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
         return { pending: true }
       }
+      const leaseNow = Date.now()
       const leases = await ctx.db.query('learnSourceFetchLeases')
         .withIndex('by_userId_and_sourceSnapshotId_and_expiresAt', q => q
           .eq('userId', args.userId).eq('sourceSnapshotId', snapshot._id))
         .take(BATCH_SIZE)
-      if (await removeRows(ctx, leases)) {
+      // Preserve unexpired Phase G observation leases until the in-flight fetch
+      // settles or expires so mid-I/O rollback withdrawals and corrections keep
+      // authenticated canonical authority even if candidate retention drains first.
+      const removableLeases = leases.filter(lease => lease.observationVersion === undefined || lease.expiresAt <= leaseNow)
+      if (await removeRows(ctx, removableLeases)) {
         await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
         return { pending: true }
       }
-      await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeLegacySourceCopies, { userId: args.userId, sourceSnapshotId: snapshot._id })
+      const isPublisherWithdrawal = args.publisherWithdrawal === true
+      await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeLegacySourceCopies, {
+        userId: args.userId,
+        sourceSnapshotId: snapshot._id,
+        ...(isPublisherWithdrawal ? { purgeClaims: true } : {}),
+      })
       // Owner rate history deliberately survives source tombstoning. Otherwise
       // deleting and re-registering the same URL would reset admission limits.
       const excerpts = await ctx.db.query('learnSourceExcerpts')
@@ -978,7 +1073,7 @@ export const purgeSourceEvidence = internalMutation({
           .eq('userId', args.userId).eq('sourceSnapshotId', snapshot._id).eq('evidencePurgedAt', undefined))
         .take(BATCH_SIZE)
       for (const excerpt of excerpts) {
-        if (await purgeExcerpt(ctx, excerpt, snapshot.learningVoidId, reason)) {
+        if (await purgeExcerpt(ctx, excerpt, snapshot.learningVoidId, reason, isPublisherWithdrawal)) {
           await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
           return { pending: true }
         }
@@ -993,6 +1088,7 @@ export const purgeSourceEvidence = internalMutation({
       await ctx.db.patch(snapshot._id, {
         status: ['user_accepted', 'rejected'].includes(snapshot.status) ? snapshot.status : 'unavailable',
         effectiveStatus: 'unavailable',
+        ...(isPublisherWithdrawal ? { rightsStatus: 'prohibited' as const } : {}),
         unavailableReason: snapshot.unavailableReason ?? reason,
         publicLocator,
         // markUnavailable already advanced and sealed the authoritative
@@ -1004,8 +1100,11 @@ export const purgeSourceEvidence = internalMutation({
         folderId: undefined,
         filename: undefined,
         privateLocator: undefined,
+        ...(isPublisherWithdrawal || snapshot.publicRightsKey !== undefined ? { publicRightsKey: 'purged' } : {}),
+        ...(snapshot.hasRedirectHops !== undefined ? { hasRedirectHops: undefined } : {}),
         evidencePurgedAt: Date.now(),
       })
+      if (targetedSnapshot) return { pending: false }
       await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeSourceEvidence, args)
       return { pending: true }
     }

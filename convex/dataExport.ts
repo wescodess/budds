@@ -6,7 +6,7 @@ import { isLearnPhaseECollection } from '../shared/learn-phase-e-capabilities'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { exportMeasurementPage, exportResponseReceiptPage } from './lib/learnV2MeasurementExport'
 import { exportPhaseEPage } from './lib/learnPhaseEExport'
-import { hasOpenAssessmentTest, projectPhaseGReservationForOwnerExport } from './learnPhaseGSearch'
+import { hasOpenAssessmentTest, isFolderlessSourceWithdrawn, projectPhaseGReservationForOwnerExport } from './learnPhaseGSearch'
 import { projectFolderlessSourceForOwnerExport, projectFolderlessVoidForOwnerExport } from './learnPhaseGEmptyKb'
 import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
@@ -179,7 +179,10 @@ export const getUserDataPage = pilotQuery({
       const openAssessmentActive = await hasOpenAssessmentTest(ctx, userId, Date.now())
       return {
         ...page,
-        page: await Promise.all(page.page.map(row => projectFolderlessSourceForOwnerExport(row, { openAssessmentActive }))),
+        page: await Promise.all(page.page.map(async row => projectFolderlessSourceForOwnerExport(row, {
+          openAssessmentActive,
+          canonicallyWithdrawn: await isFolderlessSourceWithdrawn(ctx, row),
+        }))),
       }
     }
     if (args.collection === 'messages') {
@@ -405,8 +408,8 @@ export const getUserDataPage = pilotQuery({
       case 'learnObjectives': return await ordinaryPage('learnObjectives')
       case 'learnObjectivePrerequisites': return await ordinaryPage('learnObjectivePrerequisites')
       case 'learnSourceIdentities': { const result = await ordinaryPage('learnSourceIdentities'); return { ...result, page: result.page.map(({ externalKey: _externalKey, canonicalUrl: _canonicalUrl, privateLocator: _privateLocator, publicLocator, folderDocumentId: _folderDocumentId, title, ...row }) => ({ ...row, ...(row.origin === 'folder_document' ? {} : { title }), ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
-      case 'learnSourceSnapshots': { const result = await ordinaryPage('learnSourceSnapshots'); return { ...result, page: result.page.map(({ sourceIdentityId: _sourceIdentityId, folderManifestId: _folderManifestId, objectKey: _objectKey, folderId: _folderId, filename: _filename, privateLocator: _privateLocator, hasLearnerBriefDependencies: _briefDeps, hasPhaseEDependencies: _phaseEDeps, publicLocator, ...row }) => ({ ...row, ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
-      case 'learnSourceFetchLeases': { const result = await ordinaryPage('learnSourceFetchLeases'); return { ...result, page: result.page.map(({ leaseToken: _leaseToken, requestFingerprint: _fingerprint, idempotencyKeyHash: _keyHash, ...row }) => row) } }
+      case 'learnSourceSnapshots': { const result = await ordinaryPage('learnSourceSnapshots'); return { ...result, page: result.page.map(({ sourceIdentityId: _sourceIdentityId, folderManifestId: _folderManifestId, objectKey: _objectKey, folderId: _folderId, filename: _filename, privateLocator: _privateLocator, publicAccess: _publicAccess, publicRightsKey: _publicRightsKey, publicRightsRevision: _publicRightsRevision, hasRedirectHops: _hasRedirectHops, hasLearnerBriefDependencies: _briefDeps, hasPhaseEDependencies: _phaseEDeps, publicLocator, ...row }) => ({ ...row, ...(exportPublicLocator(publicLocator) ? { publicLocator: exportPublicLocator(publicLocator) } : {}) })) } }
+      case 'learnSourceFetchLeases': { const result = await ordinaryPage('learnSourceFetchLeases'); return { ...result, page: result.page.map(({ leaseToken: _leaseToken, requestFingerprint: _fingerprint, idempotencyKeyHash: _keyHash, observationVersion: _observationVersion, withdrawalRecordedAt: _withdrawalRecordedAt, ...row }) => row) } }
       case 'learnSourceFetchRateEvents': return await ordinaryPage('learnSourceFetchRateEvents')
       case 'learnMasteryScoringRateEvents': return await ordinaryPage('learnMasteryScoringRateEvents')
       case 'learnSourceCommandReceipts': { const result = await ordinaryPage('learnSourceCommandReceipts'); return { ...result, page: result.page.map(({ idempotencyKeyHash: _keyHash, requestFingerprint: _fingerprint, response: _response, ...row }) => row) } }

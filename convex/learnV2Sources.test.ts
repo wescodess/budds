@@ -10,6 +10,28 @@ import { openOwnerCursor } from './lib/ownerCursor'
 import { SafeFetchError, classifyRetentionRights } from '../server/utils/learn-v2-safe-fetch'
 import schema from './schema'
 
+const phaseGFlags = vi.hoisted(() => ({
+  enabled: false,
+}))
+
+vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  return {
+    ...actual,
+    get HAS_PHASE_G_CAPABILITIES() {
+      return phaseGFlags.enabled
+    },
+    get LEARN_PHASE_G_CAPABILITIES() {
+      return {
+        ...actual.LEARN_PHASE_G_CAPABILITIES,
+        sharedReservationLedger: phaseGFlags.enabled,
+        discoveryWaterfall: phaseGFlags.enabled,
+        sharedPublicSourceCache: phaseGFlags.enabled,
+      }
+    },
+  }
+})
+
 const modules = import.meta.glob('./**/*.ts')
 const identity = { tokenIdentifier: 'https://auth.example.com|source-owner', name: 'Source Owner' }
 
@@ -17,7 +39,9 @@ beforeEach(() => {
   vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-source-cursor-secret')
 })
 afterEach(() => {
+  phaseGFlags.enabled = false
   vi.unstubAllEnvs()
+  vi.useRealTimers()
 })
 
 async function setup() {
@@ -1503,6 +1527,2070 @@ describe('Learn V2 source lifecycle', () => {
     }
     finally {
       vi.useRealTimers()
+    }
+  })
+
+  test.each(['robots_denied', 'authentication_required', 'noarchive', 'unknown', 'http_503'] as const)(
+    '#848 persists withdrawal tombstones BEFORE candidate-revision refusal on concurrent removal (%s)',
+    async (signal) => {
+      vi.stubEnv('LEARN_V2_ENABLED', 'true')
+      phaseGFlags.enabled = true
+      const setupResult = await setup()
+      const { t, owner } = setupResult
+      const submittedUrl = `https://publisher.example.org/concurrent-${signal}`
+      const hoppedUrl = `https://publisher.example.org/hop-${signal}`
+      const registered = await register(setupResult, `concurrent-${signal}`, submittedUrl)
+
+      // Seed an active prior authority grant so we can assert revision advancement / no-op.
+      await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+        canonicalUrl: submittedUrl,
+        publicLocator: submittedUrl,
+        title: 'Prior granted source',
+        attribution: 'Publisher',
+        rightsProvenance: 'html_license',
+        contentHash: 'a'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'Prior verified excerpt.',
+      })
+
+      const actionCtx = {
+        auth: { getUserIdentity: async () => identity },
+        runQuery: (ref: Parameters<typeof owner.query>[0], args: Record<string, unknown>) => owner.query(ref, args as never),
+        runMutation: (ref: Parameters<typeof owner.mutation>[0], args: Record<string, unknown>) => owner.mutation(ref, args as never),
+      }
+
+      let fetcherCalled = false
+      const outcome = orchestrateSourceFetch(actionCtx as never, {
+        sourceSnapshotId: registered.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `concurrent-fetch-${signal}`,
+      }, async (_url, options) => {
+        fetcherCalled = true
+        options?.onSourceUrl?.(submittedUrl)
+        options?.onSourceUrl?.(hoppedUrl)
+        // Concurrently mark the candidate unavailable mid-fetch so commitFetchResult MUST reject with revision conflict!
+        await owner.mutation(api.learnV2Sources.markUnavailable, {
+          sourceSnapshotId: registered.sourceSnapshotId,
+          expectedRevision: 1,
+          idempotencyKey: `concurrent-remove-${signal}`,
+          reason: 'source_deleted',
+        })
+        if (signal === 'robots_denied') {
+          options?.onRobotsDenied?.(hoppedUrl)
+          throw new SafeFetchError('robots_denied', false, [submittedUrl, hoppedUrl])
+        }
+        if (signal === 'authentication_required') {
+          throw new SafeFetchError('authentication_required', false, [submittedUrl, hoppedUrl])
+        }
+        if (signal === 'http_503') {
+          throw new SafeFetchError('http_status', true, [submittedUrl, hoppedUrl])
+        }
+        return {
+          finalUrl: hoppedUrl,
+          observedUrls: [submittedUrl, hoppedUrl],
+          publicLocator: hoppedUrl,
+          contentHash: 'b'.repeat(64),
+          contentType: 'text/html' as const,
+          wireBytes: 128,
+          decodedBytes: 128,
+          excerpt: signal === 'noarchive' ? undefined : 'Unlicensed body.',
+          trustClassification: 'untrusted_source_data' as const,
+          rights: {
+            status: signal === 'noarchive' ? 'prohibited' as const : 'unknown' as const,
+            provenance: signal === 'noarchive' ? 'noarchive' as const : 'none' as const,
+            policyVersion: 'learn-v2.rights.v2',
+          },
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+        }
+      })
+
+      if (signal === 'http_503') {
+        expect(await outcome).toMatchObject({ ok: false, retryable: true, reason: 'http_status', infrastructureFailure: true })
+      }
+      else {
+        // commitFetchResult rejects due to concurrent candidate rejection/revision conflict.
+        await expect(outcome).rejects.toThrow(/revision conflict|Invalid source transition|unavailable/iu)
+      }
+      expect(fetcherCalled).toBe(true)
+
+      const { readAuthority } = await import('./lib/learnPhaseGSourceAuthority')
+      const submittedAuth = await t.run(ctx => readAuthority(ctx, submittedUrl))
+      const hoppedAuth = await t.run(ctx => readAuthority(ctx, hoppedUrl))
+
+      if (signal === 'http_503') {
+        // Transient 503 MUST NOT withdraw prior authority!
+        expect(submittedAuth?.denied).toBe(false)
+        expect(submittedAuth?.revision).toBe(0)
+        expect(hoppedAuth?.denied).toBe(false)
+      }
+      else {
+        // Definitive publisher withdrawal tombstones MUST persist for BOTH submitted & hopped URLs!
+        expect(submittedAuth?.denied).toBe(true)
+        expect(submittedAuth?.revision).toBe(1)
+        expect(hoppedAuth?.denied).toBe(true)
+        expect(hoppedAuth?.revision).toBe(1)
+      }
+    },
+  )
+
+  test('#848 non-stalling bounded owner cleanup marks purged snapshots publicRightsKey=purged and drains replacement lessons via storedSnapshotRevisionForKey', async () => {
+    vi.useFakeTimers()
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = true
+    const setupResult = await setup()
+    const { t, learningVoidId, blueprintRevisionId } = setupResult
+    const now = Date.now()
+    const targetUrl = 'https://cleanup.example.org/non-stalling-lesson'
+    const { sourceRepresentationRightsKey, sourceRightsKey } = await import('./lib/learnPhaseGSourceAuthority')
+    const { storedSnapshotRevisionForKey } = await import('./lib/learnPhaseGSourceInvalidation')
+    const [pathKey, reprKey] = await Promise.all([sourceRightsKey(targetUrl), sourceRepresentationRightsKey(targetUrl)])
+
+    // 1. Seed 10 already-purged legacy snapshots with rightsStatus='permitted' and publicRightsKey=undefined
+    //    (more than one cleanup batch), PLUS a live unpinned snapshot whose stored publicRightsKey=reprKey
+    //    at publicRightsRevision=1 so only an independent pathKey sweep (rev 0 < 1) must still match it!
+    const { purgedIds, liveReplacementId } = await t.run(async (ctx) => {
+      const ids: Id<'learnSourceSnapshots'>[] = []
+      for (let i = 0; i < 10; i++) {
+        const identityId = await ctx.db.insert('learnSourceIdentities', {
+          userId: identity.tokenIdentifier,
+          learningVoidId,
+          origin: 'user_url',
+          externalKey: `https://cleanup.example.org/old-${i}`,
+          canonicalUrl: `https://cleanup.example.org/old-${i}`,
+        })
+        const snapId = await ctx.db.insert('learnSourceSnapshots', {
+          userId: identity.tokenIdentifier,
+          sourceIdentityId: identityId,
+          learningVoidId,
+          blueprintRevisionId,
+          revision: 1,
+          recordRevision: 1,
+          status: 'rejected',
+          effectiveStatus: 'rejected',
+          rightsStatus: 'permitted',
+          evidencePurgedAt: now - 5_000,
+          createdAt: now - 10_000 + i,
+          updatedAt: now - 5_000,
+        })
+        ids.push(snapId)
+      }
+      const liveIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: identity.tokenIdentifier,
+        learningVoidId,
+        origin: 'user_url',
+        externalKey: targetUrl,
+        canonicalUrl: targetUrl,
+      })
+      const liveSnapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: identity.tokenIdentifier,
+        sourceIdentityId: liveIdentityId,
+        learningVoidId,
+        blueprintRevisionId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        contentHash: 'c'.repeat(64),
+        privateLocator: targetUrl,
+        publicLocator: targetUrl,
+        publicRightsKey: reprKey!,
+        publicRightsRevision: 1,
+        hasRedirectHops: true,
+        createdAt: now,
+        updatedAt: now,
+      })
+      return { purgedIds: ids, liveReplacementId: liveSnapId }
+    })
+
+    // Confirm storedSnapshotRevisionForKey returns 1 for reprKey and 0 for independent pathKey!
+    const liveBefore = (await t.run(ctx => ctx.db.get(liveReplacementId)))!
+    expect(storedSnapshotRevisionForKey(liveBefore, reprKey!)).toBe(1)
+    expect(storedSnapshotRevisionForKey(liveBefore, pathKey!)).toBe(0)
+
+    // 2. Withdraw targetUrl -> bounded cleanup MUST drain purged snapshots to publicRightsKey='purged'
+    //    AND drain liveReplacementId behind them without stalling!
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [targetUrl],
+      reason: 'robots_denied',
+      nowMs: now + 100,
+    })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    const purgedAfter = await t.run(ctx => Promise.all(purgedIds.map(id => ctx.db.get(id))))
+    // Cursor pagination skips unrelated unkeyed purged snapshots without mutating them (Fix #4),
+    // while still draining liveReplacementId behind them without stalling!
+    expect(purgedAfter.every(row => row?.publicRightsKey === undefined && row?.hasRedirectHops === undefined)).toBe(true)
+
+    const liveAfter = await t.run(ctx => ctx.db.get(liveReplacementId))
+    expect(liveAfter).toMatchObject({
+      rightsStatus: 'prohibited',
+      effectiveStatus: 'unavailable',
+      publicRightsKey: 'purged',
+    })
+    expect(liveAfter?.hasRedirectHops).toBeUndefined()
+    expect(liveAfter?.evidencePurgedAt).toBeDefined()
+  })
+
+  test('#848 off-mode ordinary source lifecycle incurs zero Phase G metadata pins even when an unrelated phaseGSharedPublicSources row exists', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = false
+    const setupResult = await setup()
+    const { t, owner } = setupResult
+    const now = Date.now()
+
+    // Seed an unrelated phaseGSharedPublicSources row while capabilities are OFF.
+    await t.run(ctx => ctx.db.insert('phaseGSharedPublicSources', {
+      storageVersion: 'learn-v2.phase-g-storage.v1',
+      canonicalUrl: 'https://unrelated.example.org/article',
+      publicLocator: 'https://unrelated.example.org/article',
+      title: 'Unrelated shared row',
+      attribution: 'Example',
+      rightsStatus: 'prohibited',
+      rightsProvenance: 'robots_denied',
+      rightsRevision: 1,
+      observationVersion: 1,
+      contentHash: '',
+      contentType: 'text/html',
+      verifiedExcerpt: '',
+      topicTokens: [],
+      searchText: '',
+      verifiedAt: now,
+      expiresAt: Number.MAX_SAFE_INTEGER,
+    }))
+
+    const url = 'https://ordinary.example.org/lesson'
+    const registered = await register(setupResult, 'ordinary-off-mode', url)
+    const admission = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'off-mode-fetch-1',
+    })
+    expect(admission.kind).toBe('acquired')
+    if (admission.kind !== 'acquired') throw new Error('Expected acquired lease')
+    // Off-mode MUST NOT add observationVersion to return shape or lease row!
+    expect('observationVersion' in admission).toBe(false)
+    const leaseRow = await t.run(ctx => ctx.db.get(admission.leaseId))
+    expect(leaseRow?.observationVersion).toBeUndefined()
+
+    const committed = await t.mutation(internal.learnV2Sources.commitFetchResult, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'off-mode-fetch-1',
+      leaseId: admission.leaseId,
+      leaseToken: admission.leaseToken,
+      requestFingerprint: admission.requestFingerprint,
+      result: {
+        kind: 'success',
+        finalUrl: url,
+        publicLocator: url,
+        contentHash: 'd'.repeat(64),
+        contentType: 'text/html',
+        wireBytes: 256,
+        decodedBytes: 256,
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        rightsPolicyVersion: 'learn-v2.rights.v2',
+        fetchPolicyVersion: 'learn-v2.fetch.v2',
+        trustClassification: 'untrusted_source_data',
+        excerpt: 'Ordinary source excerpt.',
+      },
+    })
+    expect(committed.status).toBe('fetched')
+
+    // Ordinary snapshot MUST carry ZERO Phase G pins when capabilities are off!
+    const snapshot = await t.run(ctx => ctx.db.get(registered.sourceSnapshotId))
+    expect(snapshot?.publicAccess).toBeUndefined()
+    expect(snapshot?.publicRightsKey).toBeUndefined()
+    expect(snapshot?.publicRightsRevision).toBeUndefined()
+    expect(snapshot?.hasRedirectHops).toBeUndefined()
+
+    // Ordinary getSource / listSources / listSourceReview / acceptSource all work cleanly with zero Phase G interference.
+    const fetched = await owner.query(api.learnV2Sources.getSource, { sourceSnapshotId: registered.sourceSnapshotId })
+    expect(fetched?.rightsStatus).toBe('permitted')
+    const listed = await collectSourcesByStatus(setupResult, 'fetched', 8)
+    expect(listed.rows.map(r => r._id)).toEqual([registered.sourceSnapshotId])
+    const review = await owner.query(api.learnV2Sources.listSourceReview, {
+      blueprintRevisionId: setupResult.blueprintRevisionId,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(review.page.some(r => r._id === registered.sourceSnapshotId)).toBe(true)
+    const evaluated = await owner.mutation(api.learnV2Sources.prepareFetchedSourceForReview, {
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: committed.recordRevision,
+      idempotencyKey: 'off-mode-eval-1',
+    })
+    const accepted = await owner.mutation(api.learnV2Sources.acceptSource, {
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: evaluated.recordRevision,
+      idempotencyKey: 'off-mode-accept-1',
+    })
+    expect(accepted.status).toBe('user_accepted')
+  })
+
+  test('#848 unified canonical authority enforces rollback withdrawal across getSource/listSources/listSourceReview/acceptSource and checks local state before shared fast path', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = true
+    const setupResult = await setup()
+    const { t, owner } = setupResult
+    const submittedUrl = 'https://rollback.example.org/start'
+    const finalUrl = 'https://rollback.example.org/final'
+    const registered = await register(setupResult, 'rollback-unified', submittedUrl)
+
+    const admission = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'rollback-fetch-1',
+    })
+    if (admission.kind !== 'acquired') throw new Error('Expected acquired lease')
+    expect(typeof admission.observationVersion).toBe('number')
+
+    const committed = await t.mutation(internal.learnV2Sources.commitFetchResult, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'rollback-fetch-1',
+      leaseId: admission.leaseId,
+      leaseToken: admission.leaseToken,
+      requestFingerprint: admission.requestFingerprint,
+      result: {
+        kind: 'success',
+        finalUrl,
+        publicLocator: finalUrl,
+        observedUrls: [submittedUrl, finalUrl],
+        contentHash: 'e'.repeat(64),
+        contentType: 'text/html',
+        wireBytes: 256,
+        decodedBytes: 256,
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        rightsPolicyVersion: 'learn-v2.rights.v2',
+        fetchPolicyVersion: 'learn-v2.fetch.v2',
+        trustClassification: 'untrusted_source_data',
+        excerpt: 'Phase G permitted excerpt.',
+      },
+    })
+    const evaluated = await owner.mutation(api.learnV2Sources.prepareFetchedSourceForReview, {
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: committed.recordRevision,
+      idempotencyKey: 'rollback-eval-1',
+    })
+
+    // Roll back all Phase G capabilities!
+    phaseGFlags.enabled = false
+
+    // 1. Local state denial (status='unavailable' & identity.tombstonedAt) MUST short-circuit BEFORE shared-authority fast path!
+    const { isPhaseGSnapshotWithdrawn } = await import('./lib/learnPhaseGSourceAuthority')
+    const snapBefore = (await t.run(ctx => ctx.db.get(registered.sourceSnapshotId)))!
+    const idBefore = (await t.run(ctx => ctx.db.get(snapBefore.sourceIdentityId)))!
+    expect(await t.run(ctx => isPhaseGSnapshotWithdrawn(ctx, snapBefore, idBefore))).toBe(false)
+    expect(await t.run(ctx => isPhaseGSnapshotWithdrawn(ctx, { ...snapBefore, status: 'unavailable' }, idBefore))).toBe(true)
+    expect(await t.run(ctx => isPhaseGSnapshotWithdrawn(ctx, snapBefore, { ...idBefore, tombstonedAt: Date.now() }))).toBe(true)
+
+    // 2. Withdraw the submitted redirect hop while Phase G is still enabled, then roll back BEFORE scheduled
+    //    purgeSourceEvidence runs — also test immediate suppression when a live withdrawal occurs mid-rollback
+    //    via an active fetch lease acquired before rollback!
+    const secondReg = await register(setupResult, 'rollback-observer', submittedUrl)
+    phaseGFlags.enabled = true
+    const observerLease = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: secondReg.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'rollback-observer-fetch',
+    })
+    if (observerLease.kind !== 'acquired') throw new Error('Expected observer lease')
+
+    // Flip ALL Phase G capabilities OFF (mid-flight rollback)!
+    phaseGFlags.enabled = false
+
+    const withdrawn = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [submittedUrl],
+      tokenIdentifier: identity.tokenIdentifier,
+      fetchLeaseId: observerLease.leaseId,
+      fetchLeaseToken: observerLease.leaseToken,
+      reason: 'robots_denied',
+      nowMs: Date.now(),
+    })
+    expect(withdrawn.kind).toBe('invalidated')
+
+    // Even during rollback and before scheduled purgeSourceEvidence runs, getSource/listSources/listSourceReview/acceptSource MUST suppress!
+    const got = await owner.query(api.learnV2Sources.getSource, { sourceSnapshotId: registered.sourceSnapshotId })
+    expect(got).toMatchObject({ effectiveStatus: 'unavailable', rightsStatus: 'prohibited' })
+    expect(got?.contentHash).toBeUndefined()
+    expect(got?.publicLocator).toBeUndefined()
+    const listedEvaluated = await collectSourcesByStatus(setupResult, 'evaluated', 8)
+    expect(listedEvaluated.rows).toEqual([])
+    const review = await owner.query(api.learnV2Sources.listSourceReview, {
+      blueprintRevisionId: setupResult.blueprintRevisionId,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    const reviewRow = review.page.find(r => r._id === registered.sourceSnapshotId)
+    expect(reviewRow).toMatchObject({
+      effectiveStatus: 'unavailable',
+      rightsStatus: 'prohibited',
+      excerpt: null,
+      rights: expect.objectContaining({ status: 'prohibited', access: 'evidence_unavailable' }),
+    })
+    await expect(owner.mutation(api.learnV2Sources.acceptSource, {
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: evaluated.recordRevision,
+      idempotencyKey: 'rollback-accept-after-withdraw',
+    })).rejects.toThrow(/cannot be accepted|prohibited|unavailable|revision conflict/iu)
+  })
+
+  test('#848 Fix #1: off-mode ordinary markUnavailable(policy_denied) preserves rightsStatus=permitted and independent second claim/support in same lesson', async () => {
+    vi.useFakeTimers()
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = false
+    const setupResult = await setup()
+    const { t, owner, learningVoidId, blueprintRevisionId } = setupResult
+
+    const acceptOrdinarySource = async (key: string, url: string, hash: string, excerptText: string) => {
+      const reg = await register(setupResult, `reg-${key}`, url)
+      const adm = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+        tokenIdentifier: identity.tokenIdentifier,
+        sourceSnapshotId: reg.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `fetch-${key}`,
+      })
+      if (adm.kind !== 'acquired') throw new Error('Expected acquired lease')
+      const committed = await t.mutation(internal.learnV2Sources.commitFetchResult, {
+        tokenIdentifier: identity.tokenIdentifier,
+        sourceSnapshotId: reg.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `fetch-${key}`,
+        leaseId: adm.leaseId,
+        leaseToken: adm.leaseToken,
+        requestFingerprint: adm.requestFingerprint,
+        result: {
+          kind: 'success',
+          finalUrl: url,
+          publicLocator: url,
+          contentHash: hash,
+          contentType: 'text/html',
+          wireBytes: 256,
+          decodedBytes: 256,
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          rightsPolicyVersion: 'learn-v2.rights.v2',
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+          trustClassification: 'untrusted_source_data',
+          excerpt: excerptText,
+        },
+      })
+      const evaluated = await owner.mutation(api.learnV2Sources.prepareFetchedSourceForReview, {
+        sourceSnapshotId: reg.sourceSnapshotId,
+        expectedRevision: committed.recordRevision,
+        idempotencyKey: `eval-${key}`,
+      })
+      const accepted = await owner.mutation(api.learnV2Sources.acceptSource, {
+        sourceSnapshotId: reg.sourceSnapshotId,
+        expectedRevision: evaluated.recordRevision,
+        idempotencyKey: `accept-${key}`,
+      })
+      return { sourceSnapshotId: reg.sourceSnapshotId, recordRevision: accepted.recordRevision }
+    }
+
+    const src1 = await acceptOrdinarySource('ord-1', 'https://ordinary.example.org/s1', '1'.repeat(64), 'Ordinary excerpt 1.')
+    const src2 = await acceptOrdinarySource('ord-2', 'https://ordinary.example.org/s2', '2'.repeat(64), 'Ordinary excerpt 2.')
+
+    const lesson = await t.run(async (ctx) => {
+      const excerpt1 = (await ctx.db.query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', identity.tokenIdentifier).eq('sourceSnapshotId', src1.sourceSnapshotId)).unique())!
+      const excerpt2 = (await ctx.db.query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', identity.tokenIdentifier).eq('sourceSnapshotId', src2.sourceSnapshotId)).unique())!
+      const objectiveId = await ctx.db.insert('learnObjectives', {
+        userId: identity.tokenIdentifier,
+        blueprintRevisionId,
+        order: 0,
+        title: 'Two-source objective',
+      })
+      await ctx.db.insert('learnObjectiveSources', { userId: identity.tokenIdentifier, objectiveId, sourceSnapshotId: src1.sourceSnapshotId, coverage: 'strong' })
+      await ctx.db.insert('learnObjectiveSources', { userId: identity.tokenIdentifier, objectiveId, sourceSnapshotId: src2.sourceSnapshotId, coverage: 'strong' })
+      const planId = await ctx.db.insert('studyPlans', { userId: identity.tokenIdentifier, learningVoidId, revision: 1, createdAt: 1 })
+      const planRevId = await ctx.db.insert('studyPlanRevisions', { userId: identity.tokenIdentifier, studyPlanId: planId, learningVoidId, revision: 1, status: 'active', createdAt: 1 })
+      const sessionId = await ctx.db.insert('studySessions', { userId: identity.tokenIdentifier, studyPlanRevisionId: planRevId, primaryObjectiveId: objectiveId, status: 'planned', revision: 1, scheduledStartAt: 1 })
+      const contentId = await ctx.db.insert('sessionContent', { userId: identity.tokenIdentifier, studySessionId: sessionId, blueprintRevisionId, revision: 1, status: 'published', createdAt: 1 })
+      await ctx.db.insert('learnJobs', {
+        userId: identity.tokenIdentifier,
+        learningVoidId,
+        blueprintRevisionId,
+        studySessionId: sessionId,
+        type: 'session_content_generation',
+        status: 'succeeded',
+        idempotencyKey: 'fix1-two-source-job',
+        dispatchSupportingSourceSnapshotIds: [src1.sourceSnapshotId, src2.sourceSnapshotId],
+        revision: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      })
+      const claim1Id = await ctx.db.insert('sessionContentClaims', { userId: identity.tokenIdentifier, sessionContentId: contentId, order: 0, claim: 'Claim supported by Source 1' })
+      const claim2Id = await ctx.db.insert('sessionContentClaims', { userId: identity.tokenIdentifier, sessionContentId: contentId, order: 1, claim: 'Independent claim supported by Source 2' })
+      const support1Id = await ctx.db.insert('learnClaimSupports', {
+        userId: identity.tokenIdentifier,
+        sessionContentClaimId: claim1Id,
+        sourceExcerptId: excerpt1._id,
+        sourceSnapshotId: src1.sourceSnapshotId,
+        entailment: 'entailed',
+        conflictStatus: 'clear',
+        evidenceStatus: 'evidence_available',
+      })
+      const support2Id = await ctx.db.insert('learnClaimSupports', {
+        userId: identity.tokenIdentifier,
+        sessionContentClaimId: claim2Id,
+        sourceExcerptId: excerpt2._id,
+        sourceSnapshotId: src2.sourceSnapshotId,
+        entailment: 'entailed',
+        conflictStatus: 'clear',
+        evidenceStatus: 'evidence_available',
+      })
+      return { excerpt1Id: excerpt1._id, excerpt2Id: excerpt2._id, claim1Id, claim2Id, support1Id, support2Id }
+    })
+
+    // Ordinary capabilities-off markUnavailable('policy_denied') on Source 1:
+    await owner.mutation(api.learnV2Sources.markUnavailable, {
+      sourceSnapshotId: src1.sourceSnapshotId,
+      expectedRevision: src1.recordRevision,
+      idempotencyKey: 'ordinary-policy-denied-1',
+      reason: 'policy_denied',
+    })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    const after = await t.run(async ctx => ({
+      snap1: await ctx.db.get(src1.sourceSnapshotId),
+      snap2: await ctx.db.get(src2.sourceSnapshotId),
+      excerpt1: await ctx.db.get(lesson.excerpt1Id),
+      excerpt2: await ctx.db.get(lesson.excerpt2Id),
+      claim1: await ctx.db.get(lesson.claim1Id),
+      claim2: await ctx.db.get(lesson.claim2Id),
+      support1: await ctx.db.get(lesson.support1Id),
+      support2: await ctx.db.get(lesson.support2Id),
+    }))
+    // First claim purged & first support unavailable:
+    expect(after.claim1?.claim).toBe('[purged]')
+    expect(after.support1?.evidenceStatus).toBe('evidence_unavailable')
+    // Independent second claim and support MUST be preserved:
+    expect(after.claim2?.claim).toBe('Independent claim supported by Source 2')
+    expect(after.support2?.evidenceStatus).toBe('evidence_available')
+    // Ordinary snapshot and excerpt MUST preserve rightsStatus='permitted' (exact base 75f1cb91 behavior):
+    expect(after.snap1?.rightsStatus).toBe('permitted')
+    expect(after.excerpt1?.rightsStatus).toBe('permitted')
+    expect(after.snap2?.rightsStatus).toBe('permitted')
+    expect(after.excerpt2?.rightsStatus).toBe('permitted')
+
+    // Verified Phase G publisher withdrawal on Source 2 DOES set Source 2 to 'prohibited',
+    // while keeping any independent live source's claim/support intact!
+    const src3 = await acceptOrdinarySource('ord-3', 'https://ordinary.example.org/s3', '3'.repeat(64), 'Ordinary excerpt 3.')
+    const claim3Ids = await t.run(async (ctx) => {
+      const excerpt3 = (await ctx.db.query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', identity.tokenIdentifier).eq('sourceSnapshotId', src3.sourceSnapshotId)).unique())!
+      const claim2Doc = (await ctx.db.get(lesson.claim2Id))!
+      const claim3Id = await ctx.db.insert('sessionContentClaims', {
+        userId: identity.tokenIdentifier,
+        sessionContentId: claim2Doc.sessionContentId,
+        order: 2,
+        claim: 'Independent claim supported by Source 3',
+      })
+      const support3Id = await ctx.db.insert('learnClaimSupports', {
+        userId: identity.tokenIdentifier,
+        sessionContentClaimId: claim3Id,
+        sourceExcerptId: excerpt3._id,
+        sourceSnapshotId: src3.sourceSnapshotId,
+        entailment: 'entailed',
+        conflictStatus: 'clear',
+        evidenceStatus: 'evidence_available',
+      })
+      return { claim3Id, support3Id, excerpt3Id: excerpt3._id }
+    })
+    phaseGFlags.enabled = true
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: ['https://ordinary.example.org/s2'],
+      reason: 'robots_denied',
+      nowMs: Date.now(),
+    })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    const afterWithdrawal = await t.run(async ctx => ({
+      snap2: await ctx.db.get(src2.sourceSnapshotId),
+      excerpt2: await ctx.db.get(lesson.excerpt2Id),
+      claim2: await ctx.db.get(lesson.claim2Id),
+      support2: await ctx.db.get(lesson.support2Id),
+      snap3: await ctx.db.get(src3.sourceSnapshotId),
+      excerpt3: await ctx.db.get(claim3Ids.excerpt3Id),
+      claim3: await ctx.db.get(claim3Ids.claim3Id),
+      support3: await ctx.db.get(claim3Ids.support3Id),
+    }))
+    expect(afterWithdrawal.snap2?.rightsStatus).toBe('prohibited')
+    expect(afterWithdrawal.excerpt2?.rightsStatus).toBe('prohibited')
+    expect(afterWithdrawal.claim2?.claim).toBe('[purged]')
+    expect(afterWithdrawal.support2?.evidenceStatus).toBe('evidence_unavailable')
+    expect(afterWithdrawal.snap3?.rightsStatus).toBe('permitted')
+    expect(afterWithdrawal.excerpt3?.rightsStatus).toBe('permitted')
+    expect(afterWithdrawal.claim3?.claim).toBe('Independent claim supported by Source 3')
+    expect(afterWithdrawal.support3?.evidenceStatus).toBe('evidence_available')
+  })
+
+  test.each(['http_401', 'http_403', 'robots_denied', 'noarchive', 'unknown', 'http_503'] as const)(
+    '#848 Fix #2: in-flight fetch lease survives mid-I/O markUnavailable + drained retention across rollback (%s)',
+    async (signal) => {
+      vi.useFakeTimers()
+      vi.stubEnv('LEARN_V2_ENABLED', 'true')
+      phaseGFlags.enabled = true
+      const setupResult = await setup()
+      const { t, owner } = setupResult
+      const now = Date.now()
+      const ownerBIdentity = { tokenIdentifier: 'https://auth.example.com|owner-b-fix2', name: 'Owner B' }
+      const ownerB = t.withIdentity(ownerBIdentity)
+      await ownerB.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: ownerBIdentity.tokenIdentifier, enabled: true })
+
+      const targetUrl = `https://publisher.example.org/fix2-${signal}`
+      const excerptB = `Verified Owner B excerpt for ${signal}.`
+      const hashB = 'a'.repeat(64)
+
+      // 1. Owner B receives a verified T1 folderless excerpt for targetUrl.
+      const voidB = await ownerB.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Quantum mechanics',
+        familiarity: 'Heard the terms',
+        focus: 'Wavefunctions',
+      }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+      const storedShared = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+        canonicalUrl: targetUrl,
+        publicLocator: targetUrl,
+        title: 'Quantum mechanics notes',
+        attribution: 'Publisher',
+        license: 'CC0-1.0',
+        licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+        rightsProvenance: 'html_license',
+        rightsPolicyVersion: 'learn-v2.rights.v2',
+        contentHash: hashB,
+        contentType: 'text/html',
+        verifiedExcerpt: excerptB,
+        nowMs: now,
+      })
+      if (!('grants' in storedShared)) throw new Error('Expected grants')
+      const deliveredB = await ownerB.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+        tokenIdentifier: ownerBIdentity.tokenIdentifier,
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: voidB.voidId,
+          expectedVoidRevision: voidB.revision,
+        },
+        acceptedSnapshotPins: [],
+        idempotencyKey: `deliver-b-${signal}`,
+        deliverHelp: true,
+        folderlessDelivery: {
+          stage: 'lesson',
+          candidates: [{
+            canonicalUrl: targetUrl,
+            publicLocator: targetUrl,
+            title: 'Quantum mechanics notes',
+            attribution: 'Publisher',
+            license: 'CC0-1.0',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'html_license',
+            rightsRevision: storedShared.rightsRevision,
+            grants: storedShared.grants,
+            verifiedContentHash: hashB,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: excerptB,
+          }],
+        },
+        nowMs: now + 10,
+      }) as { admitted: boolean, persistedFolderlessSources?: Array<{ sourceId: Id<'phaseGFolderlessSources'>, revision: number }> }
+      expect(deliveredB.admitted).toBe(true)
+      const sourceB = deliveredB.persistedFolderlessSources![0]!
+
+      // 2. Owner A starts fetchSource -> mid-I/O markUnavailable(source_deleted) + drain ALL retention -> roll back Phase G!
+      const registeredA = await register(setupResult, `reg-a-fix2-${signal}`, targetUrl)
+      const actionCtx = {
+        auth: { getUserIdentity: async () => identity },
+        runQuery: (ref: Parameters<typeof owner.query>[0], args: Record<string, unknown>) => owner.query(ref, args as never),
+        runMutation: (ref: Parameters<typeof owner.mutation>[0], args: Record<string, unknown>) => owner.mutation(ref, args as never),
+      }
+      const outcome = orchestrateSourceFetch(actionCtx as never, {
+        sourceSnapshotId: registeredA.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `fetch-a-fix2-${signal}`,
+      }, async (_url, options) => {
+        options?.onSourceUrl?.(targetUrl)
+        await owner.mutation(api.learnV2Sources.markUnavailable, {
+          sourceSnapshotId: registeredA.sourceSnapshotId,
+          expectedRevision: 1,
+          idempotencyKey: `remove-a-fix2-${signal}`,
+          reason: 'source_deleted',
+        })
+        await t.finishAllScheduledFunctions(vi.runAllTimers)
+        phaseGFlags.enabled = false
+        if (signal === 'http_401' || signal === 'http_403') {
+          throw new SafeFetchError('authentication_required', false, [targetUrl])
+        }
+        if (signal === 'robots_denied') {
+          options?.onRobotsDenied?.(targetUrl)
+          throw new SafeFetchError('robots_denied', false, [targetUrl])
+        }
+        if (signal === 'http_503') {
+          throw new SafeFetchError('http_status', true, [targetUrl])
+        }
+        return {
+          finalUrl: targetUrl,
+          observedUrls: [targetUrl],
+          publicLocator: targetUrl,
+          contentHash: 'b'.repeat(64),
+          contentType: 'text/html' as const,
+          wireBytes: 128,
+          decodedBytes: 128,
+          excerpt: signal === 'noarchive' ? undefined : 'Unlicensed body.',
+          trustClassification: 'untrusted_source_data' as const,
+          rights: {
+            status: signal === 'noarchive' ? 'prohibited' as const : 'unknown' as const,
+            provenance: signal === 'noarchive' ? 'noarchive' as const : 'none' as const,
+            policyVersion: 'learn-v2.rights.v2',
+          },
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+        }
+      })
+
+      if (signal === 'http_503') {
+        expect(await outcome).toMatchObject({ ok: false, retryable: true, reason: 'http_status', infrastructureFailure: true })
+      }
+      else {
+        await expect(outcome).rejects.toThrow(/revision conflict|Invalid source transition|unavailable/iu)
+      }
+
+      // 3. Check Owner B's rollback personal export while Phase G is STILL OFF!
+      let auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {})
+      while (!auth.done) {
+        auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {
+          authorizationId: auth.authorizationId,
+          cursor: auth.cursor ?? undefined,
+        })
+      }
+      const exportedB = await ownerB.query(api.dataExport.getUserDataPage, {
+        collection: 'phaseGFolderlessSources',
+        paginationOpts: { numItems: 8, cursor: null },
+        authorizationId: auth.authorizationId,
+      })
+
+      // 4. Re-enable Phase G and check Owner B's workspace read and T0 promotion!
+      phaseGFlags.enabled = true
+      const wsB = await ownerB.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+        folderlessVoidId: voidB.voidId,
+      }) as { workspace: { sources: Array<{ id: Id<'phaseGFolderlessSources'>, rightsStatus: string, verifiedExcerpt: string, revision: number }> } }
+      const wsSourceB = wsB.workspace.sources.find(s => s.id === sourceB.sourceId)!
+
+      if (signal === 'http_503') {
+        expect(exportedB.page[0]).toMatchObject({ rightsStatus: 'permitted', verifiedExcerpt: excerptB })
+        expect(wsSourceB).toMatchObject({ rightsStatus: 'permitted', verifiedExcerpt: excerptB })
+        const promoted = await ownerB.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+          folderlessVoidId: voidB.voidId,
+          sourceId: sourceB.sourceId,
+          expectedSourceRevision: wsSourceB.revision,
+        }) as { promoted: boolean }
+        expect(promoted.promoted).toBe(true)
+      }
+      else {
+        expect(exportedB.page[0]).toMatchObject({ rightsStatus: 'prohibited', hasEntailmentVerifiedT0Block: false })
+        expect(JSON.stringify(exportedB)).not.toContain(excerptB)
+        expect(wsSourceB).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+        await expect(ownerB.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+          folderlessVoidId: voidB.voidId,
+          sourceId: sourceB.sourceId,
+          expectedSourceRevision: wsSourceB.revision,
+        })).rejects.toThrow(/prohibited/u)
+      }
+    },
+  )
+
+  test.each(['changed_bytes', 'license_cc0_to_pdm'] as const)(
+    '#848 Fix #3: concurrent candidate removal still commits permitted publisher correction (%s) while keeping removed candidate rejected',
+    async (kind) => {
+      vi.useFakeTimers()
+      vi.stubEnv('LEARN_V2_ENABLED', 'true')
+      phaseGFlags.enabled = true
+      const setupResult = await setup()
+      const { t, owner } = setupResult
+      const now = Date.now()
+      const ownerBIdentity = { tokenIdentifier: `https://auth.example.com|owner-b-fix3-${kind}`, name: 'Owner B' }
+      const ownerB = t.withIdentity(ownerBIdentity)
+      await ownerB.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: ownerBIdentity.tokenIdentifier, enabled: true })
+
+      const targetUrl = `https://publisher.example.org/fix3-${kind}`
+      const h1 = 'a'.repeat(64)
+      const h2 = 'b'.repeat(64)
+      const excerptB = `Superseded Owner B excerpt (${kind}).`
+
+      // 1. Owner B receives T1 excerpt with H1 / CC0-1.0.
+      const voidB = await ownerB.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Linear algebra',
+        familiarity: 'Heard the terms',
+        focus: 'Eigenvalues',
+      }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+      const storedShared = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+        canonicalUrl: targetUrl,
+        publicLocator: targetUrl,
+        title: 'Linear algebra notes',
+        attribution: 'Publisher',
+        license: 'CC0-1.0',
+        licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+        rightsProvenance: 'html_license',
+        rightsPolicyVersion: 'learn-v2.rights.v2',
+        contentHash: h1,
+        contentType: 'text/html',
+        verifiedExcerpt: excerptB,
+        nowMs: now,
+      })
+      if (!('grants' in storedShared)) throw new Error('Expected grants')
+      const deliveredB = await ownerB.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+        tokenIdentifier: ownerBIdentity.tokenIdentifier,
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: voidB.voidId,
+          expectedVoidRevision: voidB.revision,
+        },
+        acceptedSnapshotPins: [],
+        idempotencyKey: `deliver-b-fix3-${kind}`,
+        deliverHelp: true,
+        folderlessDelivery: {
+          stage: 'lesson',
+          candidates: [{
+            canonicalUrl: targetUrl,
+            publicLocator: targetUrl,
+            title: 'Linear algebra notes',
+            attribution: 'Publisher',
+            license: 'CC0-1.0',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'html_license',
+            rightsRevision: storedShared.rightsRevision,
+            grants: storedShared.grants,
+            verifiedContentHash: h1,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: excerptB,
+          }],
+        },
+        nowMs: now + 10,
+      }) as { admitted: boolean, persistedFolderlessSources?: Array<{ sourceId: Id<'phaseGFolderlessSources'>, revision: number }> }
+      expect(deliveredB.admitted).toBe(true)
+      const sourceB = deliveredB.persistedFolderlessSources![0]!
+
+      // 2. Owner A starts fetchSource -> removes candidate mid-fetch -> publisher returns permitted correction!
+      const registeredA = await register(setupResult, `reg-a-fix3-${kind}`, targetUrl)
+      const actionCtx = {
+        auth: { getUserIdentity: async () => identity },
+        runQuery: (ref: Parameters<typeof owner.query>[0], args: Record<string, unknown>) => owner.query(ref, args as never),
+        runMutation: (ref: Parameters<typeof owner.mutation>[0], args: Record<string, unknown>) => owner.mutation(ref, args as never),
+      }
+      await expect(orchestrateSourceFetch(actionCtx as never, {
+        sourceSnapshotId: registeredA.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `fetch-a-fix3-${kind}`,
+      }, async (_url, options) => {
+        options?.onSourceUrl?.(targetUrl)
+        await owner.mutation(api.learnV2Sources.markUnavailable, {
+          sourceSnapshotId: registeredA.sourceSnapshotId,
+          expectedRevision: 1,
+          idempotencyKey: `remove-a-fix3-${kind}`,
+          reason: 'source_deleted',
+        })
+        await t.finishAllScheduledFunctions(vi.runAllTimers)
+        return {
+          finalUrl: targetUrl,
+          observedUrls: [targetUrl],
+          publicLocator: targetUrl,
+          license: kind === 'license_cc0_to_pdm' ? 'PDM-1.0' : 'CC0-1.0',
+          licenseUrl: kind === 'license_cc0_to_pdm'
+            ? 'https://creativecommons.org/publicdomain/mark/1.0/'
+            : 'https://creativecommons.org/publicdomain/zero/1.0/',
+          contentHash: kind === 'changed_bytes' ? h2 : h1,
+          contentType: 'text/html' as const,
+          wireBytes: 256,
+          decodedBytes: 256,
+          excerpt: 'Corrected publisher excerpt.',
+          trustClassification: 'untrusted_source_data' as const,
+          rights: {
+            status: 'permitted' as const,
+            provenance: 'html_license' as const,
+            policyVersion: 'learn-v2.rights.v2',
+          },
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+        }
+      })).rejects.toThrow(/revision conflict|Invalid source transition|unavailable/iu)
+
+      // Owner A's removed candidate MUST stay unavailable (never restored)!
+      const snapA = await t.run(ctx => ctx.db.get(registeredA.sourceSnapshotId))
+      expect(snapA).toMatchObject({ status: 'unavailable', effectiveStatus: 'unavailable' })
+
+      // Owner B's superseded excerpt MUST be suppressed across workspace, T0 promotion, AND personal export!
+      const wsB = await ownerB.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+        folderlessVoidId: voidB.voidId,
+      }) as { workspace: { sources: Array<{ id: Id<'phaseGFolderlessSources'>, rightsStatus: string, verifiedExcerpt: string, revision: number }> } }
+      const wsSourceB = wsB.workspace.sources.find(s => s.id === sourceB.sourceId)!
+      expect(wsSourceB).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+      await expect(ownerB.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+        folderlessVoidId: voidB.voidId,
+        sourceId: sourceB.sourceId,
+        expectedSourceRevision: wsSourceB.revision,
+      })).rejects.toThrow(/prohibited/u)
+
+      let auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {})
+      while (!auth.done) {
+        auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {
+          authorizationId: auth.authorizationId,
+          cursor: auth.cursor ?? undefined,
+        })
+      }
+      const exportedB = await ownerB.query(api.dataExport.getUserDataPage, {
+        collection: 'phaseGFolderlessSources',
+        paginationOpts: { numItems: 8, cursor: null },
+        authorizationId: auth.authorizationId,
+      })
+      expect(exportedB.page[0]).toMatchObject({ rightsStatus: 'prohibited', hasEntailmentVerifiedT0Block: false })
+      expect(JSON.stringify(exportedB)).not.toContain(excerptB)
+    },
+  )
+
+  test('#848 Fix #4: unrelated withdrawal sweep never patches unrelated ordinary off-mode web snapshots and preserves exact base getSource/listSources cost', async () => {
+    vi.useFakeTimers()
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = false
+    const setupResult = await setup()
+    const { t, owner, learningVoidId } = setupResult
+
+    // 1. Create an ordinary off-mode permitted web source.
+    const ordinaryUrl = 'https://ordinary-parity.example.org/article'
+    const registered = await register(setupResult, 'fix4-ordinary', ordinaryUrl)
+    const adm = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'fix4-ordinary-fetch',
+    })
+    if (adm.kind !== 'acquired') throw new Error('Expected acquired lease')
+    await t.mutation(internal.learnV2Sources.commitFetchResult, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'fix4-ordinary-fetch',
+      leaseId: adm.leaseId,
+      leaseToken: adm.leaseToken,
+      requestFingerprint: adm.requestFingerprint,
+      result: {
+        kind: 'success',
+        finalUrl: ordinaryUrl,
+        publicLocator: ordinaryUrl,
+        contentHash: 'd'.repeat(64),
+        contentType: 'text/html',
+        wireBytes: 256,
+        decodedBytes: 256,
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        rightsPolicyVersion: 'learn-v2.rights.v2',
+        fetchPolicyVersion: 'learn-v2.fetch.v2',
+        trustClassification: 'untrusted_source_data',
+        excerpt: 'Ordinary off-mode excerpt.',
+      },
+    })
+
+    const measureOrdinaryReads = async () => {
+      const got = await owner.query(async (ctx) => {
+        const res = await ctx.runQuery(api.learnV2Sources.getSource, { sourceSnapshotId: registered.sourceSnapshotId })
+        const m = await ctx.meta.getTransactionMetrics()
+        return { res, cost: [m.databaseQueries.used, m.documentsRead.used, m.bytesRead.used] }
+      })
+      const listed = await owner.query(async (ctx) => {
+        const res = await ctx.runQuery(api.learnV2Sources.listSources, { learningVoidId, paginationOpts: { cursor: null, numItems: 8 } })
+        const m = await ctx.meta.getTransactionMetrics()
+        return { res, cost: [m.databaseQueries.used, m.documentsRead.used, m.bytesRead.used] }
+      })
+      return { got, listed }
+    }
+    const baseline = await measureOrdinaryReads()
+
+    // 2. Run unrelated owner's publisher robots_denied withdrawal (both direct enabled & rollback via pre-rollback lease).
+    const otherOwnerIdentity = { tokenIdentifier: 'https://auth.example.com|other-owner-fix4', name: 'Other Owner' }
+    const otherOwner = t.withIdentity(otherOwnerIdentity)
+    await otherOwner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: otherOwnerIdentity.tokenIdentifier, enabled: true })
+    const otherFolderId = await otherOwner.mutation(api.folders.createFolder, { name: 'Other folder' })
+    const otherVoidId = await t.run(ctx => ctx.db.insert('learningVoids', {
+      userId: otherOwnerIdentity.tokenIdentifier,
+      folderId: otherFolderId,
+      title: 'Other Void',
+      status: 'draft',
+      revision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    }))
+    const otherBpRevId = await t.run(async (ctx) => {
+      const bpId = await ctx.db.insert('learnBlueprints', { userId: otherOwnerIdentity.tokenIdentifier, learningVoidId: otherVoidId, revision: 1, createdAt: 1 })
+      return await ctx.db.insert('learnBlueprintRevisions', { userId: otherOwnerIdentity.tokenIdentifier, blueprintId: bpId, learningVoidId: otherVoidId, revision: 1, recordRevision: 1, status: 'draft', createdAt: 1, updatedAt: 1 })
+    })
+    const otherReg = await otherOwner.mutation(api.learnV2Sources.registerCandidate, {
+      learningVoidId: otherVoidId,
+      blueprintRevisionId: otherBpRevId,
+      url: 'https://unrelated-withdrawn.example.org/page',
+      expectedVoidRevision: 1,
+      expectedBlueprintRecordRevision: 1,
+      idempotencyKey: 'fix4-other-reg',
+    })
+
+    // Direct invalidation while enabled:
+    phaseGFlags.enabled = true
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: ['https://unrelated-direct.example.org/page'],
+      reason: 'robots_denied',
+      nowMs: Date.now(),
+    })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // Rollback invalidation via pre-rollback lease:
+    const otherLease = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: otherOwnerIdentity.tokenIdentifier,
+      sourceSnapshotId: otherReg.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'fix4-other-fetch',
+    })
+    if (otherLease.kind !== 'acquired') throw new Error('Expected other lease')
+    phaseGFlags.enabled = false
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: ['https://unrelated-withdrawn.example.org/page'],
+      tokenIdentifier: otherOwnerIdentity.tokenIdentifier,
+      fetchLeaseId: otherLease.leaseId,
+      fetchLeaseToken: otherLease.leaseToken,
+      reason: 'robots_denied',
+      nowMs: Date.now(),
+    })
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // 3. Assert ZERO Phase G patches on Owner A's ordinary snapshot and exact base read cost parity!
+    const snapAfter = await t.run(ctx => ctx.db.get(registered.sourceSnapshotId))
+    expect(snapAfter?.publicAccess).toBeUndefined()
+    expect(snapAfter?.publicRightsKey).toBeUndefined()
+    expect(snapAfter?.publicRightsRevision).toBeUndefined()
+    expect(snapAfter?.hasRedirectHops).toBeUndefined()
+
+    const after = await measureOrdinaryReads()
+    expect(after.got.cost).toEqual(baseline.got.cost)
+    expect(after.listed.cost).toEqual(baseline.listed.cost)
+    expect(after.got.res).toEqual(baseline.got.res)
+    expect(after.listed.res).toEqual(baseline.listed.res)
+  })
+
+  test.each(['changed_bytes_h2_then_h1', 'license_pdm_then_cc0'] as const)(
+    '#848 Fix #5: empty-authority rollback rejects late conflicting overlapping observation (%s) while keeping non-Phase-G off-mode at +0 shared rows',
+    async (kind) => {
+      vi.stubEnv('LEARN_V2_ENABLED', 'true')
+      phaseGFlags.enabled = true
+      const setupResult = await setup()
+      const { t } = setupResult
+
+      // Verify canonical authority starts completely empty.
+      expect(await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())).toEqual([])
+
+      const targetUrl = `https://empty-rollback.example.org/${kind}`
+      const reg1 = await register(setupResult, `fix5-reg1-${kind}`, targetUrl)
+      const reg2 = await register(setupResult, `fix5-reg2-${kind}`, targetUrl)
+
+      // Acquire two overlapping pre-rollback Phase G leases (both get observationVersion: 0).
+      const lease1 = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+        tokenIdentifier: identity.tokenIdentifier,
+        sourceSnapshotId: reg1.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `fix5-fetch1-${kind}`,
+      })
+      const lease2 = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+        tokenIdentifier: identity.tokenIdentifier,
+        sourceSnapshotId: reg2.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `fix5-fetch2-${kind}`,
+      })
+      if (lease1.kind !== 'acquired' || lease2.kind !== 'acquired') throw new Error('Expected both leases')
+      expect(lease1.observationVersion).toBe(0)
+      expect(lease2.observationVersion).toBe(0)
+
+      // Roll back ALL Phase G capabilities!
+      phaseGFlags.enabled = false
+
+      const h1 = '1'.repeat(64)
+      const h2 = '2'.repeat(64)
+
+      // Lease 2 commits FIRST with H2 (or PDM-1.0).
+      const firstCommit = await t.mutation(internal.learnV2Sources.commitFetchResult, {
+        tokenIdentifier: identity.tokenIdentifier,
+        sourceSnapshotId: reg2.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `fix5-fetch2-${kind}`,
+        leaseId: lease2.leaseId,
+        leaseToken: lease2.leaseToken,
+        requestFingerprint: lease2.requestFingerprint,
+        result: {
+          kind: 'success',
+          finalUrl: targetUrl,
+          publicLocator: targetUrl,
+          license: kind === 'license_pdm_then_cc0' ? 'PDM-1.0' : 'CC0-1.0',
+          licenseUrl: kind === 'license_pdm_then_cc0'
+            ? 'https://creativecommons.org/publicdomain/mark/1.0/'
+            : 'https://creativecommons.org/publicdomain/zero/1.0/',
+          contentHash: kind === 'changed_bytes_h2_then_h1' ? h2 : h1,
+          contentType: 'text/html',
+          wireBytes: 256,
+          decodedBytes: 256,
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          rightsPolicyVersion: 'learn-v2.rights.v2',
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+          trustClassification: 'untrusted_source_data',
+          excerpt: 'Newer publisher observation.',
+        },
+      })
+      expect(firstCommit.status).toBe('fetched')
+
+      // Late Lease 1 commits SECOND with conflicting H1 (or CC0-1.0) -> MUST be rejected!
+      await expect(t.mutation(internal.learnV2Sources.commitFetchResult, {
+        tokenIdentifier: identity.tokenIdentifier,
+        sourceSnapshotId: reg1.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `fix5-fetch1-${kind}`,
+        leaseId: lease1.leaseId,
+        leaseToken: lease1.leaseToken,
+        requestFingerprint: lease1.requestFingerprint,
+        result: {
+          kind: 'success',
+          finalUrl: targetUrl,
+          publicLocator: targetUrl,
+          license: 'CC0-1.0',
+          licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+          contentHash: h1,
+          contentType: 'text/html',
+          wireBytes: 256,
+          decodedBytes: 256,
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          rightsPolicyVersion: 'learn-v2.rights.v2',
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+          trustClassification: 'untrusted_source_data',
+          excerpt: 'Late superseded observation.',
+        },
+      })).rejects.toThrow(/Source evidence unavailable/u)
+
+      // Ordinary off-mode fetch (no Phase G lease) writes +0 shared rows!
+      const sharedBeforeOrdinary = (await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())).length
+      const ordinaryUrl = `https://ordinary-after-rollback.example.org/${kind}`
+      const regOrd = await register(setupResult, `fix5-ord-${kind}`, ordinaryUrl)
+      const leaseOrd = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+        tokenIdentifier: identity.tokenIdentifier,
+        sourceSnapshotId: regOrd.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `fix5-ord-fetch-${kind}`,
+      })
+      if (leaseOrd.kind !== 'acquired') throw new Error('Expected ordinary lease')
+      expect('observationVersion' in leaseOrd).toBe(false)
+      await t.mutation(internal.learnV2Sources.commitFetchResult, {
+        tokenIdentifier: identity.tokenIdentifier,
+        sourceSnapshotId: regOrd.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `fix5-ord-fetch-${kind}`,
+        leaseId: leaseOrd.leaseId,
+        leaseToken: leaseOrd.leaseToken,
+        requestFingerprint: leaseOrd.requestFingerprint,
+        result: {
+          kind: 'success',
+          finalUrl: ordinaryUrl,
+          publicLocator: ordinaryUrl,
+          contentHash: '9'.repeat(64),
+          contentType: 'text/html',
+          wireBytes: 128,
+          decodedBytes: 128,
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          rightsPolicyVersion: 'learn-v2.rights.v2',
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+          trustClassification: 'untrusted_source_data',
+          excerpt: 'Ordinary off-mode fetch.',
+        },
+      })
+      const sharedAfterOrdinary = (await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())).length
+      expect(sharedAfterOrdinary).toBe(sharedBeforeOrdinary)
+    },
+  )
+
+  test('#848 Fix #6: unknown-rights Phase G fetch remains un-acceptable and withholds hash/locator after capability rollback', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = true
+    const setupResult = await setup()
+    const { t, owner, blueprintRevisionId } = setupResult
+
+    const targetUrl = 'https://unknown-rights.example.org/lesson'
+    const registered = await register(setupResult, 'fix6-unknown', targetUrl)
+    const admission = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'fix6-unknown-fetch',
+    })
+    if (admission.kind !== 'acquired') throw new Error('Expected acquired lease')
+
+    const committed = await t.mutation(internal.learnV2Sources.commitFetchResult, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'fix6-unknown-fetch',
+      leaseId: admission.leaseId,
+      leaseToken: admission.leaseToken,
+      requestFingerprint: admission.requestFingerprint,
+      result: {
+        kind: 'success',
+        finalUrl: targetUrl,
+        observedUrls: [targetUrl],
+        publicLocator: targetUrl,
+        contentHash: 'c'.repeat(64),
+        contentType: 'text/html',
+        wireBytes: 256,
+        decodedBytes: 256,
+        rightsStatus: 'unknown',
+        rightsProvenance: 'none',
+        rightsPolicyVersion: 'learn-v2.rights.v2',
+        fetchPolicyVersion: 'learn-v2.fetch.v2',
+        trustClassification: 'untrusted_source_data',
+      },
+    })
+    const evaluated = await owner.mutation(api.learnV2Sources.prepareFetchedSourceForReview, {
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: committed.recordRevision,
+      idempotencyKey: 'fix6-unknown-eval',
+    })
+
+    // Snapshot persists non-sensitive Phase G denial marker (`publicRightsKey: 'denied'`).
+    const rawSnapshot = await t.run(ctx => ctx.db.get(registered.sourceSnapshotId))
+    expect(rawSnapshot?.publicRightsKey).toBe('denied')
+
+    // Roll back ALL Phase G capabilities!
+    phaseGFlags.enabled = false
+
+    const got = await owner.query(api.learnV2Sources.getSource, { sourceSnapshotId: registered.sourceSnapshotId })
+    expect(got?.contentHash).toBeUndefined()
+    expect(got?.publicLocator).toBeUndefined()
+
+    const listed = await owner.query(api.learnV2Sources.listSources, {
+      learningVoidId: setupResult.learningVoidId,
+      status: 'evaluated',
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    const listedRow = listed.page.find(row => row._id === registered.sourceSnapshotId)
+    expect(listedRow?.contentHash).toBeUndefined()
+    expect(listedRow?.publicLocator).toBeUndefined()
+
+    const review = await owner.query(api.learnV2Sources.listSourceReview, {
+      blueprintRevisionId,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    const reviewRow = review.page.find(row => row._id === registered.sourceSnapshotId)
+    expect(reviewRow?.contentHash).toBeUndefined()
+    expect(reviewRow?.publicLocator).toBeUndefined()
+    expect(reviewRow?.rights.access).toBe('evidence_unavailable')
+
+    await expect(owner.mutation(api.learnV2Sources.acceptSource, {
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: evaluated.recordRevision,
+      idempotencyKey: 'fix6-unknown-accept-rollback',
+    })).rejects.toThrow(/cannot be accepted/u)
+  })
+
+  test('#848 Fix #7: invalid, mismatched-owner, or expired fetch leases fail closed on invalidateSharedPublicSourceRights even while enabled', async () => {
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = true
+    const setupResult = await setup()
+    const { t } = setupResult
+    const now = Date.now()
+    const targetUrl = 'https://lease-auth.example.org/protected-article'
+
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: targetUrl,
+      publicLocator: targetUrl,
+      title: 'Protected article',
+      attribution: 'Publisher',
+      rightsProvenance: 'html_license',
+      contentHash: 'f'.repeat(64),
+      contentType: 'text/html',
+      verifiedExcerpt: 'Permitted verified excerpt.',
+      nowMs: now,
+    })
+
+    const registered = await register(setupResult, 'fix7-reg', targetUrl)
+    const admission = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: identity.tokenIdentifier,
+      sourceSnapshotId: registered.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'fix7-fetch',
+    })
+    if (admission.kind !== 'acquired') throw new Error('Expected acquired lease')
+    const leaseDoc = (await t.run(ctx => ctx.db.get(admission.leaseId)))!
+
+    // 1. Wrong lease token while Phase G is ENABLED -> rejected, canonical grant intact!
+    const wrongToken = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [targetUrl],
+      tokenIdentifier: identity.tokenIdentifier,
+      fetchLeaseId: admission.leaseId,
+      fetchLeaseToken: 'wrong-lease-token',
+      reason: 'robots_denied',
+      nowMs: now + 10,
+    })
+    expect(wrongToken).toEqual({ kind: 'rejected', invalidatedShared: 0, invalidatedOwnerSources: 0 })
+
+    // 2. Mismatched owner while Phase G is ENABLED -> rejected, canonical grant intact!
+    const wrongOwner = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [targetUrl],
+      tokenIdentifier: 'https://auth.example.com|different-owner',
+      fetchLeaseId: admission.leaseId,
+      fetchLeaseToken: admission.leaseToken,
+      reason: 'robots_denied',
+      nowMs: now + 10,
+    })
+    expect(wrongOwner).toEqual({ kind: 'rejected', invalidatedShared: 0, invalidatedOwnerSources: 0 })
+
+    // 3. Expired lease while Phase G is ENABLED -> rejected, canonical grant intact!
+    const expired = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [targetUrl],
+      tokenIdentifier: identity.tokenIdentifier,
+      fetchLeaseId: admission.leaseId,
+      fetchLeaseToken: admission.leaseToken,
+      reason: 'robots_denied',
+      nowMs: leaseDoc.expiresAt + 1,
+    })
+    expect(expired).toEqual({ kind: 'rejected', invalidatedShared: 0, invalidatedOwnerSources: 0 })
+
+    const { readAuthority } = await import('./lib/learnPhaseGSourceAuthority')
+    const authAfterRejected = await t.run(ctx => readAuthority(ctx, targetUrl))
+    expect(authAfterRejected?.denied).toBe(false)
+    expect(authAfterRejected?.revision).toBe(0)
+
+    // 4. Valid lease succeeds cleanly!
+    const valid = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [targetUrl],
+      tokenIdentifier: identity.tokenIdentifier,
+      fetchLeaseId: admission.leaseId,
+      fetchLeaseToken: admission.leaseToken,
+      reason: 'robots_denied',
+      nowMs: now + 10,
+    })
+    expect(valid.kind).toBe('invalidated')
+    const authAfterValid = await t.run(ctx => readAuthority(ctx, targetUrl))
+    expect(authAfterValid?.denied).toBe(true)
+    expect(authAfterValid?.revision).toBe(1)
+  })
+
+  test.each(['changed_bytes_h2_then_h1', 'license_pdm_then_cc0'] as const)(
+    '#848 R2 A1: concurrent candidate removal + retention drain + rollback on empty authority still fences late conflicting observation (%s)',
+    async (kind) => {
+      vi.useFakeTimers()
+      vi.stubEnv('LEARN_V2_ENABLED', 'true')
+      phaseGFlags.enabled = true
+      const setupResult = await setup()
+      const { t, owner } = setupResult
+
+      // Second independent owner in the same workspace.
+      const owner2Identity = { tokenIdentifier: `https://auth.example.com|a1-owner2-${kind}`, name: 'Owner 2' }
+      const owner2 = t.withIdentity(owner2Identity)
+      await owner2.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: owner2Identity.tokenIdentifier, enabled: true })
+      const folder2Id = await owner2.mutation(api.folders.createFolder, { name: 'Owner 2 folder' })
+      const void2Id = await t.run(ctx => ctx.db.insert('learningVoids', {
+        userId: owner2Identity.tokenIdentifier,
+        folderId: folder2Id,
+        title: 'Owner 2 Void',
+        status: 'draft',
+        revision: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      }))
+      const bpRev2Id = await t.run(async (ctx) => {
+        const bpId = await ctx.db.insert('learnBlueprints', { userId: owner2Identity.tokenIdentifier, learningVoidId: void2Id, revision: 1, createdAt: 1 })
+        return await ctx.db.insert('learnBlueprintRevisions', { userId: owner2Identity.tokenIdentifier, blueprintId: bpId, learningVoidId: void2Id, revision: 1, recordRevision: 1, status: 'draft', createdAt: 1, updatedAt: 1 })
+      })
+
+      // Canonical authority starts completely empty.
+      expect(await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())).toEqual([])
+
+      const targetUrl = `https://empty-candidate-removal.example.org/${kind}`
+      const reg1 = await register(setupResult, `a1-reg1-${kind}`, targetUrl)
+      const reg2 = await owner2.mutation(api.learnV2Sources.registerCandidate, {
+        learningVoidId: void2Id,
+        blueprintRevisionId: bpRev2Id,
+        url: targetUrl,
+        expectedVoidRevision: 1,
+        expectedBlueprintRecordRevision: 1,
+        idempotencyKey: `a1-reg2-${kind}`,
+      })
+
+      const h1 = '1'.repeat(64)
+      const h2 = '2'.repeat(64)
+
+      // Both owners enter fetch concurrently and acquire observationVersion: 0 leases BEFORE removal/rollback.
+      let releaseFetch1!: () => void
+      let fetch1Started!: () => void
+      const fetch1Ready = new Promise<void>((resolve) => { fetch1Started = resolve })
+      const fetch1Gate = new Promise<void>((resolve) => { releaseFetch1 = resolve })
+
+      let releaseFetch2!: () => void
+      let fetch2Started!: () => void
+      const fetch2Ready = new Promise<void>((resolve) => { fetch2Started = resolve })
+      const fetch2Gate = new Promise<void>((resolve) => { releaseFetch2 = resolve })
+
+      const actionCtx1 = {
+        auth: { getUserIdentity: async () => identity },
+        runQuery: (ref: Parameters<typeof owner.query>[0], args: Record<string, unknown>) => owner.query(ref, args as never),
+        runMutation: (ref: Parameters<typeof owner.mutation>[0], args: Record<string, unknown>) => owner.mutation(ref, args as never),
+      }
+      const actionCtx2 = {
+        auth: { getUserIdentity: async () => owner2Identity },
+        runQuery: (ref: Parameters<typeof owner2.query>[0], args: Record<string, unknown>) => owner2.query(ref, args as never),
+        runMutation: (ref: Parameters<typeof owner2.mutation>[0], args: Record<string, unknown>) => owner2.mutation(ref, args as never),
+      }
+
+      const fetch1Promise = orchestrateSourceFetch(actionCtx1 as never, {
+        sourceSnapshotId: reg1.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `a1-fetch1-${kind}`,
+      }, async (_url, options) => {
+        options?.onSourceUrl?.(targetUrl)
+        fetch1Started()
+        await fetch1Gate
+        return {
+          finalUrl: targetUrl,
+          observedUrls: [targetUrl],
+          publicLocator: targetUrl,
+          license: 'CC0-1.0',
+          licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+          contentHash: h1,
+          contentType: 'text/html' as const,
+          wireBytes: 256,
+          decodedBytes: 256,
+          excerpt: 'Late superseded observation (H1 / CC0).',
+          trustClassification: 'untrusted_source_data' as const,
+          rights: { status: 'permitted' as const, provenance: 'html_license' as const, policyVersion: 'learn-v2.rights.v2' },
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+        }
+      })
+
+      const fetch2Promise = orchestrateSourceFetch(actionCtx2 as never, {
+        sourceSnapshotId: reg2.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `a1-fetch2-${kind}`,
+      }, async (_url, options) => {
+        options?.onSourceUrl?.(targetUrl)
+        fetch2Started()
+        await fetch2Gate
+        return {
+          finalUrl: targetUrl,
+          observedUrls: [targetUrl],
+          publicLocator: targetUrl,
+          license: kind === 'license_pdm_then_cc0' ? 'PDM-1.0' : 'CC0-1.0',
+          licenseUrl: kind === 'license_pdm_then_cc0'
+            ? 'https://creativecommons.org/publicdomain/mark/1.0/'
+            : 'https://creativecommons.org/publicdomain/zero/1.0/',
+          contentHash: kind === 'changed_bytes_h2_then_h1' ? h2 : h1,
+          contentType: 'text/html' as const,
+          wireBytes: 256,
+          decodedBytes: 256,
+          excerpt: 'Newer observation (H2 / PDM).',
+          trustClassification: 'untrusted_source_data' as const,
+          rights: { status: 'permitted' as const, provenance: 'html_license' as const, policyVersion: 'learn-v2.rights.v2' },
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+        }
+      })
+
+      await Promise.all([fetch1Ready, fetch2Ready])
+
+      // Verify both server-issued leases captured observationVersion: 0.
+      const leases = await t.run(ctx => ctx.db.query('learnSourceFetchLeases').collect())
+      expect(leases).toHaveLength(2)
+      expect(leases.every(l => l.observationVersion === 0)).toBe(true)
+
+      // Delete Owner 2's candidate + drain retention + roll back Phase G BEFORE either response arrives!
+      await owner2.mutation(api.learnV2Sources.markUnavailable, {
+        sourceSnapshotId: reg2.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `a1-remove2-${kind}`,
+        reason: 'source_deleted',
+      })
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+      phaseGFlags.enabled = false
+
+      // Newer response (H2 or PDM) arrives first -> candidate commit refuses, but minimal opaque authority is established!
+      releaseFetch2()
+      await expect(fetch2Promise).rejects.toThrow(/revision conflict|Invalid source transition|unavailable/iu)
+
+      // Public discovery cache MUST remain empty (only opaque canonical authority rows with empty excerpt/locator).
+      const sharedRows = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+      expect(sharedRows.length).toBeGreaterThan(0)
+      expect(sharedRows.every(row => row.verifiedExcerpt === '' && row.publicLocator === '')).toBe(true)
+
+      // Older conflicting response (H1 or CC0) arrives second -> MUST be rejected and never reach fetched/user_accepted!
+      releaseFetch1()
+      await expect(fetch1Promise).rejects.toThrow(/Source evidence unavailable/u)
+      const snap1After = await t.run(ctx => ctx.db.get(reg1.sourceSnapshotId))
+      expect(snap1After?.status).toBe('candidate')
+    },
+  )
+
+  test.each(['changed_bytes', 'license_cc0_to_pdm'] as const)(
+    '#848 R2 A2: mid-fetch cohort entitlement withdrawal still persists permitted publisher correction and invalidates Owner B across workspace, T0 promotion, and rollback export (%s)',
+    async (kind) => {
+      vi.useFakeTimers()
+      vi.stubEnv('LEARN_V2_ENABLED', 'true')
+      phaseGFlags.enabled = true
+      const setupResult = await setup()
+      const { t, owner } = setupResult
+      const now = Date.now()
+
+      const ownerBIdentity = { tokenIdentifier: `https://auth.example.com|owner-b-a2-${kind}`, name: 'Owner B' }
+      const ownerB = t.withIdentity(ownerBIdentity)
+      await ownerB.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: ownerBIdentity.tokenIdentifier, enabled: true })
+
+      const targetUrl = `https://entitlement-revoke.example.org/a2-${kind}`
+      const h1 = 'a'.repeat(64)
+      const h2 = 'b'.repeat(64)
+      const excerptB = `Owner B permitted T1 excerpt (${kind}).`
+
+      // 1. Owner B holds permitted T1 evidence with H1 / CC0-1.0.
+      const voidB = await ownerB.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Abstract algebra',
+        familiarity: 'Heard the terms',
+        focus: 'Sylow theorems',
+      }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+      const storedShared = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+        canonicalUrl: targetUrl,
+        publicLocator: targetUrl,
+        title: 'Abstract algebra notes',
+        attribution: 'Publisher',
+        license: 'CC0-1.0',
+        licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+        rightsProvenance: 'html_license',
+        rightsPolicyVersion: 'learn-v2.rights.v2',
+        contentHash: h1,
+        contentType: 'text/html',
+        verifiedExcerpt: excerptB,
+        nowMs: now,
+      })
+      if (!('grants' in storedShared)) throw new Error('Expected grants')
+      const deliveredB = await ownerB.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+        tokenIdentifier: ownerBIdentity.tokenIdentifier,
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: voidB.voidId,
+          expectedVoidRevision: voidB.revision,
+        },
+        acceptedSnapshotPins: [],
+        idempotencyKey: `deliver-b-a2-${kind}`,
+        deliverHelp: true,
+        folderlessDelivery: {
+          stage: 'lesson',
+          candidates: [{
+            canonicalUrl: targetUrl,
+            publicLocator: targetUrl,
+            title: 'Abstract algebra notes',
+            attribution: 'Publisher',
+            license: 'CC0-1.0',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'html_license',
+            rightsRevision: storedShared.rightsRevision,
+            grants: storedShared.grants,
+            verifiedContentHash: h1,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: excerptB,
+          }],
+        },
+        nowMs: now + 10,
+      }) as { admitted: boolean, persistedFolderlessSources?: Array<{ sourceId: Id<'phaseGFolderlessSources'>, revision: number }> }
+      expect(deliveredB.admitted).toBe(true)
+      const sourceB = deliveredB.persistedFolderlessSources![0]!
+
+      // 2. Owner A starts registered fetch -> loses cohort entitlement mid-I/O -> publisher returns permitted correction!
+      const registeredA = await register(setupResult, `reg-a-a2-${kind}`, targetUrl)
+      const actionCtx = {
+        auth: { getUserIdentity: async () => identity },
+        runQuery: (ref: Parameters<typeof owner.query>[0], args: Record<string, unknown>) => owner.query(ref, args as never),
+        runMutation: (ref: Parameters<typeof owner.mutation>[0], args: Record<string, unknown>) => owner.mutation(ref, args as never),
+      }
+      await expect(orchestrateSourceFetch(actionCtx as never, {
+        sourceSnapshotId: registeredA.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `fetch-a-a2-${kind}`,
+      }, async (_url, options) => {
+        options?.onSourceUrl?.(targetUrl)
+        // Revoke Owner A's Learn V2 entitlement mid-I/O!
+        await t.mutation(internal.learnV2Access.setCohortEntitlement, {
+          tokenIdentifier: identity.tokenIdentifier,
+          enabled: false,
+        })
+        return {
+          finalUrl: targetUrl,
+          observedUrls: [targetUrl],
+          publicLocator: targetUrl,
+          license: kind === 'license_cc0_to_pdm' ? 'PDM-1.0' : 'CC0-1.0',
+          licenseUrl: kind === 'license_cc0_to_pdm'
+            ? 'https://creativecommons.org/publicdomain/mark/1.0/'
+            : 'https://creativecommons.org/publicdomain/zero/1.0/',
+          contentHash: kind === 'changed_bytes' ? h2 : h1,
+          contentType: 'text/html' as const,
+          wireBytes: 256,
+          decodedBytes: 256,
+          excerpt: 'Updated publisher body.',
+          trustClassification: 'untrusted_source_data' as const,
+          rights: { status: 'permitted' as const, provenance: 'html_license' as const, policyVersion: 'learn-v2.rights.v2' },
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+        }
+      })).rejects.toThrow(/Learn V2 access denied/u)
+
+      // Owner A's candidate stays uncommitted (`candidate`) and its lease was released.
+      const snapA = await t.run(ctx => ctx.db.get(registeredA.sourceSnapshotId))
+      expect(snapA?.status).toBe('candidate')
+      expect(await t.run(ctx => ctx.db.query('learnSourceFetchLeases').collect())).toHaveLength(0)
+
+      // Owner B's superseded excerpt MUST be invalidated across workspace, T0 promotion, AND rollback export!
+      const wsB = await ownerB.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+        folderlessVoidId: voidB.voidId,
+      }) as { workspace: { sources: Array<{ id: Id<'phaseGFolderlessSources'>, rightsStatus: string, verifiedExcerpt: string, revision: number }> } }
+      const wsSourceB = wsB.workspace.sources.find(s => s.id === sourceB.sourceId)!
+      expect(wsSourceB).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+      await expect(ownerB.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+        folderlessVoidId: voidB.voidId,
+        sourceId: sourceB.sourceId,
+        expectedSourceRevision: wsSourceB.revision,
+      })).rejects.toThrow(/prohibited/u)
+
+      // Roll back Phase G capabilities and verify personal data export withholds Owner B's superseded excerpt!
+      phaseGFlags.enabled = false
+      let auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {})
+      while (!auth.done) {
+        auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {
+          authorizationId: auth.authorizationId,
+          cursor: auth.cursor ?? undefined,
+        })
+      }
+      const exportedB = await ownerB.query(api.dataExport.getUserDataPage, {
+        collection: 'phaseGFolderlessSources',
+        paginationOpts: { numItems: 8, cursor: null },
+        authorizationId: auth.authorizationId,
+      })
+      expect(exportedB.page[0]).toMatchObject({ rightsStatus: 'prohibited', hasEntailmentVerifiedT0Block: false })
+      expect(JSON.stringify(exportedB)).not.toContain(excerptB)
+    },
+  )
+
+  test('#848 R3 A2: base-format permitted legacy CC0 T1 record is suppressed across workspace, T0 promotion, and rollback export when mid-fetch entitlement-revoked fetch returns identical bytes with PDM', async () => {
+    vi.useFakeTimers()
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = true
+    const setupResult = await setup()
+    const { t, owner } = setupResult
+    const now = Date.now()
+
+    const ownerBIdentity = { tokenIdentifier: 'https://auth.example.com|owner-b-r3-a2-legacy', name: 'Owner B Legacy' }
+    const ownerB = t.withIdentity(ownerBIdentity)
+    await ownerB.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: ownerBIdentity.tokenIdentifier, enabled: true })
+
+    const targetUrl = 'https://entitlement-revoke.example.org/r3-a2-legacy-cc0'
+    const h1 = 'c'.repeat(64)
+    const excerptB = 'Owner B legacy base-format CC0 T1 excerpt.'
+
+    // 1. Seed a base-format permitted CC0 T1 record for Owner B (no rightsGrants, rightsKey,
+    //    representationKey, or rightsRevision, and ZERO canonical authority rows yet).
+    const voidB = await ownerB.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Galois theory',
+      familiarity: 'Heard the terms',
+      focus: 'Splitting fields',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+    const legacySourceId = await t.run(async (ctx) => {
+      const userB = await ctx.db
+        .query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', ownerBIdentity.tokenIdentifier))
+        .unique()
+      if (userB) await ctx.db.patch(userB._id, { hasPhaseGFolderlessRecords: true })
+      return await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: 'learn-v2.phase-g-storage.v1',
+        userId: ownerBIdentity.tokenIdentifier,
+        folderlessVoidId: voidB.voidId,
+        sourceKey: 'cand:legacycc0r3a20001',
+        publicSourceId: 'cand:legacycc0r3a20001',
+        canonicalUrl: targetUrl,
+        intentRevision: 1,
+        tier: 'T1',
+        originalTier: 'T1',
+        title: 'Galois Theory Legacy Notes',
+        displayHost: 'entitlement-revoke.example.org',
+        publicLocator: targetUrl,
+        attribution: 'Publisher (CC0-1.0)',
+        license: 'CC0-1.0',
+        licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        verifiedContentHash: h1,
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: excerptB,
+        hasEntailmentVerifiedT0Block: false,
+        revision: 1,
+        createdAt: now - 10_000,
+        updatedAt: now - 10_000,
+      })
+    })
+
+    // Sanity check: before the PDM fetch, Owner B can read the legacy CC0 T1 record cleanly.
+    const wsBefore = await ownerB.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: voidB.voidId,
+    }) as { workspace: { sources: Array<{ id: Id<'phaseGFolderlessSources'>, rightsStatus: string, verifiedExcerpt: string, revision: number }> } }
+    expect(wsBefore.workspace.sources.find(s => s.id === legacySourceId)).toMatchObject({
+      rightsStatus: 'permitted',
+      verifiedExcerpt: excerptB,
+    })
+
+    // 2. Owner A starts registered fetch -> loses cohort entitlement mid-I/O -> publisher returns
+    //    IDENTICAL bytes (h1) with PDM licence! Both newly minted authority rows stay at rightsRevision 0.
+    const registeredA = await register(setupResult, 'reg-a-r3-a2-legacy', targetUrl)
+    const actionCtx = {
+      auth: { getUserIdentity: async () => identity },
+      runQuery: (ref: Parameters<typeof owner.query>[0], args: Record<string, unknown>) => owner.query(ref, args as never),
+      runMutation: (ref: Parameters<typeof owner.mutation>[0], args: Record<string, unknown>) => owner.mutation(ref, args as never),
+    }
+    await expect(orchestrateSourceFetch(actionCtx as never, {
+      sourceSnapshotId: registeredA.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'fetch-a-r3-a2-legacy',
+    }, async (_url, options) => {
+      options?.onSourceUrl?.(targetUrl)
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, {
+        tokenIdentifier: identity.tokenIdentifier,
+        enabled: false,
+      })
+      return {
+        finalUrl: targetUrl,
+        observedUrls: [targetUrl],
+        publicLocator: targetUrl,
+        license: 'PDM',
+        licenseUrl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+        contentHash: h1,
+        contentType: 'text/html' as const,
+        wireBytes: 256,
+        decodedBytes: 256,
+        excerpt: excerptB,
+        trustClassification: 'untrusted_source_data' as const,
+        rights: { status: 'permitted' as const, provenance: 'html_license' as const, policyVersion: 'learn-v2.rights.v2' },
+        fetchPolicyVersion: 'learn-v2.fetch.v2',
+      }
+    })).rejects.toThrow(/Learn V2 access denied/u)
+
+    // Confirm both new canonical authority rows stayed at rightsRevision 0 (the exact A2 hazard!).
+    const authorityRows = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(authorityRows.length).toBeGreaterThanOrEqual(2)
+    expect(authorityRows.every(row => (row.rightsRevision ?? 0) === 0)).toBe(true)
+
+    // 3. Owner B's stale CC0 T1 record MUST be suppressed across workspace read, T0 promotion, AND rollback export!
+    const wsAfter = await ownerB.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, {
+      folderlessVoidId: voidB.voidId,
+    }) as { workspace: { sources: Array<{ id: Id<'phaseGFolderlessSources'>, rightsStatus: string, verifiedExcerpt: string, revision: number }> } }
+    const wsSourceB = wsAfter.workspace.sources.find(s => s.id === legacySourceId)!
+    expect(wsSourceB).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+
+    await expect(ownerB.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: voidB.voidId,
+      sourceId: legacySourceId,
+      expectedSourceRevision: wsSourceB.revision,
+    })).rejects.toThrow(/prohibited/u)
+
+    phaseGFlags.enabled = false
+    let auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {})
+    while (!auth.done) {
+      auth = await ownerB.mutation(api.dataExport.authorizePersonalExport, {
+        authorizationId: auth.authorizationId,
+        cursor: auth.cursor ?? undefined,
+      })
+    }
+    const exportedB = await ownerB.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessSources',
+      paginationOpts: { numItems: 8, cursor: null },
+      authorizationId: auth.authorizationId,
+    })
+    expect(exportedB.page[0]).toMatchObject({ rightsStatus: 'prohibited', hasEntailmentVerifiedT0Block: false })
+    expect(JSON.stringify(exportedB)).not.toContain(excerptB)
+  })
+
+  test('#848 R2 A4: rollback withdrawal immediately withholds hash, locator, and excerpt for unkeyed snapshot on page 4 (and overflow pages) before AND after sweep while preserving exact base cost on unrelated rows', async () => {
+    vi.useFakeTimers()
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    phaseGFlags.enabled = false
+    const setupResult = await setup()
+    const { t, owner, learningVoidId, blueprintRevisionId } = setupResult
+    const now = Date.now()
+
+    const seedUnkeyedPermittedSnapshot = async (
+      idx: number,
+      url: string,
+      excerptText: string,
+      hashChar: string,
+    ) => {
+      const reg = await register(setupResult, `a4-reg-${idx}`, url)
+      const adm = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+        tokenIdentifier: identity.tokenIdentifier,
+        sourceSnapshotId: reg.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `a4-fetch-${idx}`,
+      })
+      if (adm.kind !== 'acquired') throw new Error(`Expected acquired lease for ${idx}`)
+      const committed = await t.mutation(internal.learnV2Sources.commitFetchResult, {
+        tokenIdentifier: identity.tokenIdentifier,
+        sourceSnapshotId: reg.sourceSnapshotId,
+        expectedRevision: 1,
+        idempotencyKey: `a4-fetch-${idx}`,
+        leaseId: adm.leaseId,
+        leaseToken: adm.leaseToken,
+        requestFingerprint: adm.requestFingerprint,
+        result: {
+          kind: 'success',
+          finalUrl: url,
+          publicLocator: url,
+          contentHash: hashChar.repeat(64),
+          contentType: 'text/html',
+          wireBytes: 256,
+          decodedBytes: 256,
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          rightsPolicyVersion: 'learn-v2.rights.v2',
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+          trustClassification: 'untrusted_source_data',
+          excerpt: excerptText,
+        },
+      })
+      const evaluated = await owner.mutation(api.learnV2Sources.prepareFetchedSourceForReview, {
+        sourceSnapshotId: reg.sourceSnapshotId,
+        expectedRevision: committed.recordRevision,
+        idempotencyKey: `a4-eval-${idx}`,
+      })
+      return { sourceSnapshotId: reg.sourceSnapshotId, evaluatedRevision: evaluated.recordRevision }
+    }
+
+    // Seed 30 unrelated unkeyed ordinary snapshots (pages 1-3 at batch size 8) + 1 matching snapshot on page 4!
+    // Use a separate Void for the 30 unrelated snapshots so listSourceReview for target stays within page 1.
+    const unrelatedIds: Id<'learnSourceSnapshots'>[] = []
+    const firstUnrelated = await seedUnkeyedPermittedSnapshot(0, 'https://unrelated-a4.example.org/p0', 'Unrelated excerpt 0.', 'a')
+    unrelatedIds.push(firstUnrelated.sourceSnapshotId)
+    await t.run(async (ctx) => {
+      for (let i = 1; i < 30; i++) {
+        const u = `https://unrelated-a4.example.org/p${i}`
+        const idRow = await ctx.db.insert('learnSourceIdentities', {
+          userId: identity.tokenIdentifier,
+          learningVoidId,
+          origin: 'user_url',
+          externalKey: `unrelated-a4-ext-${i}`,
+          canonicalUrl: u,
+          publicLocator: 'https://unrelated-a4.example.org/',
+          privateLocator: u,
+        })
+        const snapId = await ctx.db.insert('learnSourceSnapshots', {
+          userId: identity.tokenIdentifier,
+          sourceIdentityId: idRow,
+          learningVoidId,
+          revision: 1,
+          recordRevision: 2,
+          status: 'evaluated',
+          effectiveStatus: 'evaluated',
+          contentHash: 'e'.repeat(64),
+          publicLocator: 'https://unrelated-a4.example.org/',
+          privateLocator: u,
+          contentType: 'text/html',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          rightsPolicyVersion: 'learn-v2.rights.v2',
+          fetchPolicyVersion: 'learn-v2.fetch.v2',
+          conflictStatus: 'clear',
+          createdAt: now + i,
+          updatedAt: now + i,
+        })
+        unrelatedIds.push(snapId)
+      }
+    })
+
+    const withdrawnUrl = 'https://page4-withdrawn.example.org/protected-doc'
+    const page4Target = await seedUnkeyedPermittedSnapshot(30, withdrawnUrl, 'Withdrawn page 4 secret excerpt.', 'f')
+
+    // Confirm page4Target is unkeyed (`publicRightsKey === undefined`) and baseline cost on unrelated #0.
+    expect((await t.run(ctx => ctx.db.get(page4Target.sourceSnapshotId)))?.publicRightsKey).toBeUndefined()
+    const measureUnrelated = async () => {
+      const got = await owner.query(async (ctx) => {
+        const res = await ctx.runQuery(api.learnV2Sources.getSource, { sourceSnapshotId: firstUnrelated.sourceSnapshotId })
+        const m = await ctx.meta.getTransactionMetrics()
+        return { res, cost: [m.databaseQueries.used, m.documentsRead.used, m.bytesRead.used] }
+      })
+      return got
+    }
+    const baselineUnrelated = await measureUnrelated()
+
+    // Second owner acquires a pre-rollback Phase G fetch lease for `withdrawnUrl`, then Phase G rolls back!
+    const otherIdentity = { tokenIdentifier: 'https://auth.example.com|a4-other-owner', name: 'Other A4' }
+    const otherOwner = t.withIdentity(otherIdentity)
+    await otherOwner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: otherIdentity.tokenIdentifier, enabled: true })
+    const otherFolderId = await otherOwner.mutation(api.folders.createFolder, { name: 'Other A4' })
+    const otherVoidId = await t.run(ctx => ctx.db.insert('learningVoids', {
+      userId: otherIdentity.tokenIdentifier, folderId: otherFolderId, title: 'Other A4 Void', status: 'draft', revision: 1, createdAt: 1, updatedAt: 1,
+    }))
+    const otherBpRevId = await t.run(async (ctx) => {
+      const bpId = await ctx.db.insert('learnBlueprints', { userId: otherIdentity.tokenIdentifier, learningVoidId: otherVoidId, revision: 1, createdAt: 1 })
+      return await ctx.db.insert('learnBlueprintRevisions', { userId: otherIdentity.tokenIdentifier, blueprintId: bpId, learningVoidId: otherVoidId, revision: 1, recordRevision: 1, status: 'draft', createdAt: 1, updatedAt: 1 })
+    })
+    const otherReg = await otherOwner.mutation(api.learnV2Sources.registerCandidate, {
+      learningVoidId: otherVoidId, blueprintRevisionId: otherBpRevId, url: withdrawnUrl,
+      expectedVoidRevision: 1, expectedBlueprintRecordRevision: 1, idempotencyKey: 'a4-other-reg',
+    })
+    phaseGFlags.enabled = true
+    const otherLease = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: otherIdentity.tokenIdentifier,
+      sourceSnapshotId: otherReg.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'a4-other-fetch',
+    })
+    if (otherLease.kind !== 'acquired') throw new Error('Expected pre-rollback lease')
+
+    // Roll back ALL Phase G capabilities!
+    phaseGFlags.enabled = false
+
+    // Execute cross-owner withdrawal via pre-rollback fetch lease (DO NOT drain continuations yet!).
+    const withdrawn = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [withdrawnUrl],
+      tokenIdentifier: otherIdentity.tokenIdentifier,
+      fetchLeaseId: otherLease.leaseId,
+      fetchLeaseToken: otherLease.leaseToken,
+      reason: 'robots_denied',
+      nowMs: now + 500,
+    })
+    expect(withdrawn.kind).toBe('invalidated')
+    if (withdrawn.kind !== 'invalidated') throw new Error('Expected invalidated withdrawal')
+    expect(withdrawn.continuationScheduled).toBe(true)
+
+    const assertPage4Suppressed = async () => {
+      const got = await owner.query(api.learnV2Sources.getSource, { sourceSnapshotId: page4Target.sourceSnapshotId })
+      expect(got).toMatchObject({ effectiveStatus: 'unavailable', rightsStatus: 'prohibited' })
+      expect(got?.contentHash).toBeUndefined()
+      expect(got?.publicLocator).toBeUndefined()
+
+      let listCursor: string | null = null
+      let listedRow: { _id: Id<'learnSourceSnapshots'>, contentHash?: string, publicLocator?: string } | undefined
+      while (!listedRow) {
+        const listed: {
+          page: Array<{ _id: Id<'learnSourceSnapshots'>, contentHash?: string, publicLocator?: string }>
+          isDone: boolean
+          continueCursor: string
+        } = await owner.query(api.learnV2Sources.listSources, {
+          learningVoidId,
+          status: 'unavailable',
+          paginationOpts: { cursor: listCursor, numItems: 16 },
+        })
+        listedRow = listed.page.find(r => r._id === page4Target.sourceSnapshotId)
+        if (listed.isDone || !listed.continueCursor) break
+        listCursor = listed.continueCursor
+      }
+      expect(listedRow).toBeDefined()
+      expect(listedRow?.contentHash).toBeUndefined()
+      expect(listedRow?.publicLocator).toBeUndefined()
+
+      const review = await owner.query(api.learnV2Sources.listSourceReview, {
+        blueprintRevisionId,
+        paginationOpts: { cursor: null, numItems: 16 },
+      })
+      const reviewRow = review.page.find(r => r._id === page4Target.sourceSnapshotId)
+      expect(reviewRow).toBeDefined()
+      expect(reviewRow?.contentHash).toBeUndefined()
+      expect(reviewRow?.publicLocator).toBeUndefined()
+      expect(reviewRow?.excerpt).toBeNull()
+      expect(reviewRow?.rights.access).toBe('evidence_unavailable')
+    }
+
+    // 1. BEFORE page 4 continuation and purgeSourceEvidence drain -> MUST ALREADY withhold hash, locator, and excerpt!
+    await assertPage4Suppressed()
+    await expect(owner.mutation(api.learnV2Sources.acceptSource, {
+      sourceSnapshotId: page4Target.sourceSnapshotId,
+      expectedRevision: page4Target.evaluatedRevision,
+      idempotencyKey: 'a4-accept-before-drain',
+    })).rejects.toThrow(/cannot be accepted|revision conflict|prohibited|unavailable/iu)
+
+    // 2. AFTER all continuation pages and purgeSourceEvidence drain -> MUST STILL withhold hash, locator, and excerpt!
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    await assertPage4Suppressed()
+
+    // 3. Unrelated ordinary unkeyed snapshots stay completely untouched at exact baseline getSource cost!
+    const unrelatedSnapAfter = await t.run(ctx => ctx.db.get(firstUnrelated.sourceSnapshotId))
+    expect(unrelatedSnapAfter?.publicRightsKey).toBeUndefined()
+    expect(unrelatedSnapAfter?.publicAccess).toBeUndefined()
+    const afterUnrelated = await measureUnrelated()
+    expect(afterUnrelated.cost).toEqual(baselineUnrelated.cost)
+    expect(afterUnrelated.res).toEqual(baselineUnrelated.res)
+
+    // 4. Overflow case: 10 matching unkeyed snapshots for the SAME withdrawn URL exceed the 8-row sync purge budget;
+    //    rows #9 and #10 MUST ALREADY withhold hash/locator/excerpt BEFORE continuations drain AND stay suppressed after!
+    const overflowUrl = 'https://overflow-withdrawn.example.org/shared-doc'
+    const overflowIds: Id<'learnSourceSnapshots'>[] = []
+    for (let i = 0; i < 10; i++) {
+      const seeded = await seedUnkeyedPermittedSnapshot(40 + i, overflowUrl, `Overflow excerpt ${i}`, 'b')
+      overflowIds.push(seeded.sourceSnapshotId)
+    }
+    const overflowOtherReg = await otherOwner.mutation(api.learnV2Sources.registerCandidate, {
+      learningVoidId: otherVoidId, blueprintRevisionId: otherBpRevId, url: overflowUrl,
+      expectedVoidRevision: 1, expectedBlueprintRecordRevision: 1, idempotencyKey: 'a4-overflow-other-reg',
+    })
+    phaseGFlags.enabled = true
+    const overflowLease = await t.mutation(internal.learnV2Sources.replayOrAcquireFetch, {
+      tokenIdentifier: otherIdentity.tokenIdentifier,
+      sourceSnapshotId: overflowOtherReg.sourceSnapshotId,
+      expectedRevision: 1,
+      idempotencyKey: 'a4-overflow-other-fetch',
+    })
+    if (overflowLease.kind !== 'acquired') throw new Error('Expected overflow pre-rollback lease')
+    phaseGFlags.enabled = false
+
+    const overflowWithdrawn = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [overflowUrl],
+      tokenIdentifier: otherIdentity.tokenIdentifier,
+      fetchLeaseId: overflowLease.leaseId,
+      fetchLeaseToken: overflowLease.leaseToken,
+      reason: 'robots_denied',
+      nowMs: now + 900,
+    })
+    expect(overflowWithdrawn.kind).toBe('invalidated')
+    if (overflowWithdrawn.kind !== 'invalidated') throw new Error('Expected invalidated overflow withdrawal')
+    expect(overflowWithdrawn.continuationScheduled).toBe(true)
+
+    // Check ALL 10 matching snapshots BEFORE continuations run!
+    for (const snapId of overflowIds) {
+      const gotOverflow = await owner.query(api.learnV2Sources.getSource, { sourceSnapshotId: snapId })
+      expect(gotOverflow?.contentHash).toBeUndefined()
+      expect(gotOverflow?.publicLocator).toBeUndefined()
+    }
+    const reviewBeforeDrain = await owner.query(api.learnV2Sources.listSourceReview, {
+      blueprintRevisionId,
+      paginationOpts: { cursor: null, numItems: 16 },
+    })
+    for (const snapId of overflowIds) {
+      const row = reviewBeforeDrain.page.find(r => r._id === snapId)
+      if (row) {
+        expect(row.contentHash).toBeUndefined()
+        expect(row.publicLocator).toBeUndefined()
+        expect(row.excerpt).toBeNull()
+        expect(row.rights.access).toBe('evidence_unavailable')
+      }
+    }
+
+    // Drain continuations and re-verify ALL 10 snapshots are permanently prohibited and purged!
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    for (const snapId of overflowIds) {
+      const raw = await t.run(ctx => ctx.db.get(snapId))
+      expect(raw?.rightsStatus).toBe('prohibited')
+      const gotOverflow = await owner.query(api.learnV2Sources.getSource, { sourceSnapshotId: snapId })
+      expect(gotOverflow?.contentHash).toBeUndefined()
+      expect(gotOverflow?.publicLocator).toBeUndefined()
     }
   })
 })

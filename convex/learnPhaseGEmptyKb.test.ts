@@ -1034,3 +1034,237 @@ describe('Phase G Folderless Empty-KB Convex Contracts (#830 / #831, ADR-0009)',
     expect(zeroResumeAfterClose.workspace.reflectionRedactedForAssessment).toBeUndefined()
   })
 })
+
+const evidence = {
+  canonicalUrl: 'https://example.org/bayes',
+  publicLocator: 'https://example.org/bayes',
+  title: 'Bayesian inference', attribution: 'Example', rightsStatus: 'permitted' as const,
+  rightsProvenance: 'html_license' as const, verifiedContentHash: 'verified-bayes',
+  verifiedContentType: 'text/html' as const,
+  verifiedExcerpt: 'Bayesian inference updates prior probabilities after observing new evidence.',
+}
+
+async function withEvidence(
+  t: TestConvex,
+  identity: typeof OWNER_A,
+  candidate: typeof evidence & { license?: string, licenseUrl?: string, rightsRevision?: number } = evidence,
+) {
+  await seedOwner(t, identity)
+  const owner = t.withIdentity(identity)
+  const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+    title: 'Bayesian inference', familiarity: 'Heard the terms', focus: 'Posterior probabilities',
+  })
+  if (!created.enabled) throw new Error('missing workspace')
+  const folderlessVoidId = created.voidId
+  await t.mutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+    tokenIdentifier: identity.tokenIdentifier, folderlessVoidId, expectedVoidRevision: 1, stage: 'lesson', candidates: [candidate],
+  })
+  const source = await t.run(ctx => ctx.db.query('phaseGFolderlessSources')
+    .withIndex('by_userId', q => q.eq('userId', identity.tokenIdentifier)).first())
+  if (!source) throw new Error('missing source')
+  const promote = () => owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+    folderlessVoidId, sourceId: source._id, expectedSourceRevision: 1,
+  })
+  const reload = () => owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, { folderlessVoidId })
+  return { folderlessVoidId, owner, promote, reload, sourceId: source._id }
+}
+
+test('#848 withdrawal suppresses unswept recipients, rollback export and stale delivery before the next batch', async () => {
+  vi.useFakeTimers()
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-phase-g-export-secret')
+  try {
+    const t = convexTest(schema, modules)
+    const observer = await withEvidence(t, OWNER_A)
+    await t.run(async (ctx) => {
+      const row = (await ctx.db.get(observer.sourceId))!
+      const { _id, _creationTime, ...copy } = row
+      expect(_id).toBe(observer.sourceId)
+      expect(_creationTime).toBeGreaterThan(0)
+      for (let i = 0; i < 64; i++) {
+        const userId = 'old-' + i
+        const folderlessVoidId = await ctx.db.insert('phaseGFolderlessVoids', {
+          storageVersion: copy.storageVersion, userId, title: 'Bayes', familiarity: 'Heard the terms',
+          focus: '', stage: 'lesson', status: 'active', revision: 1, createdAt: 1, updatedAt: 1,
+        })
+        await ctx.db.insert('phaseGFolderlessSources', { ...copy, folderlessVoidId, userId })
+      }
+    })
+    const recipient = await withEvidence(t, OWNER_B, { ...evidence, canonicalUrl: evidence.canonicalUrl + '?edition=2' })
+    const denied = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      tokenIdentifier: OWNER_A.tokenIdentifier, folderlessVoidId: observer.folderlessVoidId, urls: [evidence.canonicalUrl],
+    })
+    expect(denied).toMatchObject({ invalidatedOwnerSources: 8, continuationScheduled: true })
+    expect((await t.run(ctx => ctx.db.get(recipient.sourceId)))?.rightsStatus).toBe('permitted')
+    expect((await recipient.reload()).workspace!.sources[0]).toMatchObject({ rightsWithdrawn: true, verifiedExcerpt: '', tier: 'T1' })
+    await expect(recipient.promote()).rejects.toThrow(/prohibited/u)
+    const stale = await recipient.owner.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+      tokenIdentifier: OWNER_B.tokenIdentifier, teachingScope: {
+        kind: 'folderless_first_lesson', folderlessVoidId: recipient.folderlessVoidId, expectedVoidRevision: 2,
+      },
+      idempotencyKey: 'stale-delivery', acceptedSnapshotPins: [], deliverHelp: true,
+      folderlessDelivery: { stage: 'lesson', candidates: [evidence] },
+    })
+    expect(stale).toMatchObject({ admitted: true, suppressedCanonicalUrls: [evidence.canonicalUrl] })
+    expect(stale).not.toHaveProperty('persistedFolderlessSources')
+    phaseGFlags.enabled = false
+    let auth = await recipient.owner.mutation(api.dataExport.authorizePersonalExport, {})
+    while (!auth.done) auth = await recipient.owner.mutation(api.dataExport.authorizePersonalExport, {
+      authorizationId: auth.authorizationId, cursor: auth.cursor ?? undefined,
+    })
+    const exported = await recipient.owner.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessSources', paginationOpts: { numItems: 8, cursor: null }, authorizationId: auth.authorizationId,
+    })
+    expect(exported.page[0]).toMatchObject({ rightsStatus: 'prohibited', hasEntailmentVerifiedT0Block: false })
+    expect(JSON.stringify(exported)).not.toContain(evidence.verifiedExcerpt)
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    expect(await t.run(ctx => ctx.db.get(recipient.sourceId))).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+    phaseGFlags.enabled = true
+    const store = (expectedRightsRevision: number) => t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: evidence.canonicalUrl, publicLocator: evidence.publicLocator, title: evidence.title,
+      attribution: evidence.attribution, rightsProvenance: evidence.rightsProvenance, verifiedExcerpt: evidence.verifiedExcerpt,
+      contentType: evidence.verifiedContentType, contentHash: evidence.verifiedContentHash, expectedRightsRevision,
+    })
+    expect(await store(0)).toMatchObject({ kind: 'withdrawn' })
+    expect(await store(1)).toMatchObject({ kind: 'updated' })
+    expect(await store(0)).toMatchObject({ kind: 'withdrawn' })
+    expect((await recipient.reload()).workspace!.sources[0]).toMatchObject({ rightsWithdrawn: true, verifiedExcerpt: '' })
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test('ordinary cache eviction preserves independent T0, correction and delayed rollback cleanup spare only the replacement', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const store = (contentHash: string, expectedRightsRevision = 0) => t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: evidence.canonicalUrl, publicLocator: evidence.publicLocator, title: evidence.title,
+      attribution: evidence.attribution, rightsProvenance: evidence.rightsProvenance, verifiedExcerpt: evidence.verifiedExcerpt,
+      contentType: evidence.verifiedContentType, contentHash, expectedRightsRevision,
+    })
+    const cached = await store(evidence.verifiedContentHash)
+    const sourceId = cached.sourceId
+    if (!sourceId) throw new Error('missing cache')
+    const owner = await withEvidence(t, OWNER_A)
+    await owner.promote()
+    await t.run(ctx => ctx.db.delete(sourceId))
+    expect((await owner.reload()).workspace!.sources[0]).toMatchObject({ tier: 'T0', verifiedExcerpt: evidence.verifiedExcerpt })
+
+    expect(await store('corrected')).toMatchObject({ rightsRevision: 1 })
+    expect((await owner.reload()).workspace!.sources[0]).toMatchObject({ tier: 'T1', verifiedExcerpt: '', rightsWithdrawn: true })
+    const args = { tokenIdentifier: OWNER_A.tokenIdentifier, teachingScope: {
+      kind: 'folderless_first_lesson' as const, folderlessVoidId: owner.folderlessVoidId, expectedVoidRevision: 3,
+    } }
+    expect((await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, args)).existingAcceptedCandidates).toEqual([])
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { urls: [evidence.canonicalUrl] })
+    const fresh = await store('replacement', 2)
+    expect(fresh).toMatchObject({ rightsRevision: 2 })
+    const current = (await owner.reload()).workspace!
+    const commit = await t.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+      ...args, teachingScope: { ...args.teachingScope, expectedVoidRevision: current.revision },
+      acceptedSnapshotPins: [], idempotencyKey: 'replacement', deliverHelp: true,
+      folderlessDelivery: { stage: 'lesson', candidates: [{ ...evidence, rightsRevision: 2, verifiedContentHash: 'replacement' }] },
+    })
+    expect(commit).toMatchObject({ admitted: true, persistedFolderlessSources: [{ revision: 1 }] })
+    phaseGFlags.enabled = false
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    phaseGFlags.enabled = true
+    const rows = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())
+    expect(rows).toMatchObject([
+      { rightsStatus: 'prohibited', tier: 'T1', verifiedExcerpt: '' },
+      { rightsStatus: 'permitted', tier: 'T1', verifiedExcerpt: evidence.verifiedExcerpt, rightsRevision: 2 },
+    ])
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test('same-content CC0-1.0 -> PDM-1.0 licence refresh advances rightsRevision and invalidates stale owner grant, T0 promotion, and rollback export', async () => {
+  vi.useFakeTimers()
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-phase-g-export-secret')
+  try {
+    const t = convexTest(schema, modules)
+    const storeWithLicense = (license: string, licenseUrl: string, expectedRightsRevision = 0) => t.mutation(
+      internal.learnPhaseGSearch.storeVerifiedSharedPublicSource,
+      {
+        canonicalUrl: evidence.canonicalUrl,
+        publicLocator: evidence.publicLocator,
+        title: evidence.title,
+        attribution: `Publisher (${license})`,
+        license,
+        licenseUrl,
+        rightsProvenance: 'html_license',
+        rightsPolicyVersion: 'learn-v2.rights.v2',
+        verifiedExcerpt: evidence.verifiedExcerpt,
+        contentType: evidence.verifiedContentType,
+        contentHash: evidence.verifiedContentHash,
+        expectedRightsRevision,
+      },
+    )
+
+    const initial = await storeWithLicense('CC0-1.0', 'https://creativecommons.org/publicdomain/zero/1.0/', 0)
+    expect(initial).toMatchObject({ kind: 'stored', rightsRevision: 0 })
+
+    const owner = await withEvidence(t, OWNER_A, {
+      ...evidence,
+      license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsRevision: 0,
+    })
+    await owner.promote()
+    const liveSource = (await owner.reload()).workspace!.sources[0]
+    expect(liveSource).toMatchObject({
+      tier: 'T0',
+      license: 'CC0-1.0',
+      verifiedExcerpt: evidence.verifiedExcerpt,
+    })
+    expect(liveSource?.rightsWithdrawn).toBeUndefined()
+
+    // Same content hash, changed licence: CC0-1.0 -> PDM-1.0.
+    const refreshed = await storeWithLicense('PDM-1.0', 'https://creativecommons.org/publicdomain/mark/1.0/', 0)
+    expect(refreshed).toMatchObject({ kind: 'updated', rightsRevision: 1 })
+
+    const cached = await t.run(ctx =>
+      ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', evidence.canonicalUrl)).unique(),
+    )
+    expect(cached).toMatchObject({ license: 'PDM-1.0', rightsRevision: 1 })
+    const afterRefreshRow = (await t.run(ctx => ctx.db.get(owner.sourceId)))!
+    expect((await owner.reload()).workspace!.sources[0]).toMatchObject({
+      rightsWithdrawn: true,
+      verifiedExcerpt: '',
+      tier: 'T1',
+    })
+    await expect(owner.owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: owner.folderlessVoidId,
+      sourceId: owner.sourceId,
+      expectedSourceRevision: afterRefreshRow.revision,
+    })).rejects.toThrow(/prohibited/u)
+
+    phaseGFlags.enabled = false
+    let auth = await owner.owner.mutation(api.dataExport.authorizePersonalExport, {})
+    while (!auth.done) {
+      auth = await owner.owner.mutation(api.dataExport.authorizePersonalExport, {
+        authorizationId: auth.authorizationId, cursor: auth.cursor ?? undefined,
+      })
+    }
+    const exported = await owner.owner.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessSources',
+      paginationOpts: { numItems: 8, cursor: null },
+      authorizationId: auth.authorizationId,
+    })
+    expect(exported.page[0]).toMatchObject({ rightsStatus: 'prohibited', hasEntailmentVerifiedT0Block: false })
+    expect(JSON.stringify(exported)).not.toContain(evidence.verifiedExcerpt)
+
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+    expect(await t.run(ctx => ctx.db.get(owner.sourceId))).toMatchObject({
+      rightsStatus: 'prohibited',
+      verifiedExcerpt: '',
+      tier: 'T1',
+    })
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})

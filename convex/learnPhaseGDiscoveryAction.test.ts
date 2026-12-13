@@ -8,6 +8,7 @@ import type { ActionCtx } from './_generated/server'
 import schema from './schema'
 import { orchestratePhaseGDiscovery, projectPhaseGDiscoveryResultForClient } from './learnPhaseGDiscoveryAction'
 import { PHASE_G_EXA_LITE_MAX_CHARGE_MICRO_USD, PHASE_G_MONTHLY_BUDGET_MICRO_USD, utcMonthEndMs, utcMonthKeyFromTimestamp, utcMonthStartMs } from './learnPhaseGSearch'
+import * as safeFetchModule from '../server/utils/learn-v2-safe-fetch'
 import type { FetchLike } from '../server/utils/learn-phase-g-adapters'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_PHASE_G_STORAGE_VERSION, LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../shared/learn-phase-g-capabilities'
@@ -21,6 +22,7 @@ const phaseGFlags = vi.hoisted(() => ({
   citationHopDiscovery: false,
   freeWebSearch: false,
   measurementResponses: false,
+  paid: true,
 }))
 
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
@@ -54,7 +56,7 @@ vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
         openDatabaseWikimedia: phaseGFlags.enabled,
         openDatabaseCrossref: phaseGFlags.enabled,
         freeWebSearch: phaseGFlags.enabled && phaseGFlags.freeWebSearch,
-        paidOverflowExaLite: phaseGFlags.enabled,
+        paidOverflowExaLite: phaseGFlags.enabled && phaseGFlags.paid,
         sharedReservationLedger: phaseGFlags.enabled,
       }
     },
@@ -337,6 +339,10 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  phaseGFlags.paid = true
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
   phaseGFlags.enabled = true
   phaseGFlags.sharedPublicSourceCache = false
   phaseGFlags.nominatedUrlDiscovery = false
@@ -1436,9 +1442,10 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
 
     // Inspect phaseGSharedPublicSources directly: ZERO Learner A topic phrase, ZERO query-bearing URL!
     const sharedRows = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
-    expect(sharedRows).toHaveLength(1)
-    expect(sharedRows[0]!.canonicalUrl).toBe(cleanUrl)
-    expect(sharedRows[0]!.title).toBe('OpenStax Carnot Reversible Entropy Cycle')
+    expect(sharedRows.filter(row => row.verifiedExcerpt)).toMatchObject([
+      { canonicalUrl: cleanUrl, title: 'OpenStax Carnot Reversible Entropy Cycle' },
+    ])
+    expect(JSON.stringify(sharedRows)).not.toContain('private-cap')
     expect(JSON.stringify(sharedRows)).not.toContain(learnerASecretPhrase)
     expect(JSON.stringify(sharedRows)).not.toContain('secret_token=leak123')
 
@@ -1625,11 +1632,11 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
         nowMs: () => prohibitedScope.now + 1_000,
       },
     )
-    const remainingShared = await tProhibited.run(ctx => ctx.db
-      .query('phaseGSharedPublicSources')
-      .withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', cachedUrl))
-      .unique())
-    expect(remainingShared).toBeNull()
+    const remainingShared = await tProhibited.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(JSON.stringify(remainingShared)).not.toContain(cachedUrl)
+    expect(remainingShared).toContainEqual(expect.objectContaining({
+      rightsStatus: 'prohibited', verifiedExcerpt: '', topicTokens: [], searchText: '', rightsRevision: 1,
+    }))
 
     // A10: Production server-side nominator runs inside nominated_url WITHOUT client-supplied URLs and gates via $0 publisher_safe_fetch permit!
     const tNom = convexTest(schema, modules)
@@ -1924,6 +1931,12 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       tokenIdentifier: OWNER.tokenIdentifier,
       nowMs: seeded.now - 10_000,
     })
+    // A later verified publisher response must precede any new active copy.
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: prohibitedUrl, publicLocator: prohibitedUrl, expectedRightsRevision: 1,
+      title: 'Quantum harmonic oscillator', attribution: 'Wikipedia', rightsProvenance: 'html_license',
+      contentHash: 'sha256:active-qho', contentType: 'text/html', verifiedExcerpt: 'Zero-point energy ladder operators.',
+    })
     const olderVoidBefore = await t.run(ctx => ctx.db.get(olderVoid.voidId))
     expect(olderVoidBefore).not.toBeNull()
 
@@ -1943,6 +1956,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       candidates: [
         {
           canonicalUrl: prohibitedUrl,
+          rightsRevision: 1,
           title: 'Quantum harmonic oscillator',
           publicLocator: prohibitedUrl,
           attribution: 'Wikipedia',
@@ -2455,7 +2469,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       // (which triggers recordInterveningLearning if admitScopedLearnHelp runs with delivery=true),
       // PLUS an unrelated Void B with a LIVE open assessment check (which makes hasOpenAssessmentTest=true
       // while admitScopedLearnHelp for Void A sees no open match on Void A!).
-      const { voidAId, blueprintRevAId, oppOnVoidAId } = await t.run(async (ctx) => {
+      const { voidAId, blueprintRevAId, oppOnVoidAId, oppOnVoidBId } = await t.run(async (ctx) => {
         const seededA = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
         const activeRevA = await ctx.db.get(seededA.scope.blueprintRevisionId)
         const editableRevAId = await ctx.db.insert('learnBlueprintRevisions', {
@@ -2488,6 +2502,7 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
           voidAId: seededA.scope.learningVoidId,
           blueprintRevAId: editableRevAId,
           oppOnVoidAId: seededA.rows.learnAssessmentOpportunities,
+          oppOnVoidBId: seededB.rows.learnAssessmentOpportunities,
         }
       })
 
@@ -2517,6 +2532,23 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
 
       const afterDeniedExposures = await t.run(ctx => ctx.db.query('learnAssessmentExposures').collect())
       expect(afterDeniedExposures).toHaveLength(beforeCount)
+
+      await t.run(ctx => ctx.db.patch(oppOnVoidBId, { phase: 'ready', openAt: now + 600_000 }))
+      const withdrawn = 'https://example.org/quantum'
+      await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { urls: [withdrawn] })
+      const commit = (urls: string[]) => owner.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        teachingScope: { kind: 'blueprint', learningVoidId: voidAId, blueprintRevisionId: blueprintRevAId,
+          expectedVoidRevision: 1, expectedBlueprintRecordRevision: 1 },
+        acceptedSnapshotPins: [], candidatePins: urls.map(canonicalUrl => ({ canonicalUrl })),
+        idempotencyKey: 'survivors-' + urls.length, deliverHelp: true, nowMs: now,
+      })
+      expect(await commit([withdrawn])).toMatchObject({ admitted: true, suppressedCanonicalUrls: [withdrawn] })
+      const practice = () => t.run(async ctx => (await ctx.db.query('learnAssessmentExposures').collect())
+        .filter(row => row.purpose === 'practice' && row.learningVoidId === voidAId))
+      expect.soft(await practice()).toHaveLength(0)
+      expect(await commit([withdrawn, 'https://example.org/live'])).toMatchObject({ admitted: true })
+      expect(await practice()).toHaveLength(1)
 
       // 2. When a live test_open check IS on Void A itself, admitScopedLearnHelp(deliver=false)
       //    STILL denies and journals assistance_requested_denied!
@@ -2581,4 +2613,1605 @@ describe('Phase G Default-Off Live Discovery Action (#822, #830, ADR-0011, ADR-0
       phaseGFlags.measurementResponses = false
     }
   })
+})
+
+async function folderlessActionFixture(t: TestConvex) {
+  const { now } = await seedEntitledScope(t)
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(now)
+  phaseGFlags.paid = false
+  vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('unexpected request') }))
+  vi.spyOn(safeFetchModule, 'safeFetchSource').mockRejectedValue(new SafeFetchError('network_failure', true))
+  const owner = t.withIdentity(OWNER)
+  const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+    title: 'Quantum harmonic oscillator', focus: 'Ladder operators', familiarity: 'Heard the terms',
+  })
+  if (!created.enabled) throw new Error('missing workspace')
+  const folderlessVoidId = created.voidId
+  const run = (expectedVoidRevision = 1) => owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+    teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId, expectedVoidRevision },
+    idempotencyKey: 'registered-discovery',
+  })
+  const reload = () => owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, { folderlessVoidId })
+  const record = (urls: string[]) => t.mutation(internal.learnPhaseGEmptyKb.recordFolderlessDiscoveredCandidates, {
+    tokenIdentifier: OWNER.tokenIdentifier, folderlessVoidId, expectedVoidRevision: 1, stage: 'lesson',
+    candidates: urls.map((canonicalUrl, index) => ({
+      canonicalUrl, publicLocator: canonicalUrl, title: 'Quantum oscillator', attribution: 'Example',
+      rightsStatus: 'permitted' as const, rightsProvenance: 'html_license' as const, verifiedContentHash: 'hash-' + index,
+      verifiedContentType: 'text/html' as const, verifiedExcerpt: 'Original quantum oscillator passage.',
+    })),
+  })
+  return { run, reload, owner, folderlessVoidId, record, now }
+}
+
+test.each(['robots_denied', 'unknown', 'deadline_exceeded', 'network_failure', 'http_status', 'inflight', 'inflight_empty', 'rollback'] as const)(
+  '#848 registered refetch and withdrawal during a live publisher request (%s)', async (signal) => {
+    const t = convexTest(schema, modules)
+    const { run, reload, owner, folderlessVoidId, record } = await folderlessActionFixture(t)
+    const url = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+    const redirected = 'https://publisher.example.org/restricted'
+    const inflight = signal === 'inflight' || signal === 'inflight_empty'
+    if (!inflight) await record(signal === 'robots_denied' ? [url, redirected] : [url])
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+        : { message: { items: [] } },
+    ))))
+    const fetchPublisher = vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested, options) => {
+      if (signal === 'robots_denied') options?.onRobotsDenied?.(redirected)
+      if (signal === 'rollback') phaseGFlags.enabled = false
+      if (signal === 'unknown' || signal === 'rollback') return makeSafeFetchSuccess(requested, 'unknown')
+      if (inflight) {
+        await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { urls: [url], tokenIdentifier: 'another-owner' })
+        return makeSafeFetchSuccess(requested, 'permitted', signal === 'inflight_empty' ? '' : 'Withdrawn quantum oscillator passage.')
+      }
+      throw new SafeFetchError(signal, signal !== 'robots_denied')
+    })
+    const result = await run(inflight ? 1 : 2)
+    phaseGFlags.enabled = true
+    expect(fetchPublisher).toHaveBeenCalled()
+    const workspace = (await reload()).workspace!
+    const shared = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    if (inflight || signal === 'robots_denied' || signal === 'unknown' || signal === 'rollback') {
+      expect(shared).toContainEqual(expect.objectContaining({ rightsStatus: 'prohibited', verifiedExcerpt: '' }))
+      expect(JSON.stringify(shared)).not.toContain(url)
+      expect(result).toMatchObject({ candidates: [], verifiedCoverageCount: 0, coverageMet: false })
+      if (inflight) expect(workspace.sources).toHaveLength(0)
+      else {
+        if (signal === 'robots_denied') {
+          expect(workspace.sources).toHaveLength(2)
+          expect(workspace.sources.every(row => row.rightsWithdrawn && !row.verifiedExcerpt)).toBe(true)
+        }
+        const row = workspace.sources[0]!
+        expect(row).toMatchObject({ tier: 'T1', verifiedExcerpt: '', rightsWithdrawn: true })
+        await expect(owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+          folderlessVoidId, publicSourceId: row.publicSourceId, expectedSourceRevision: row.revision,
+        })).rejects.toThrow(/prohibited/u)
+      }
+    }
+    else {
+      expect(shared).toEqual([])
+      expect(workspace.sources[0]).toMatchObject({ rightsStatus: 'permitted', verifiedExcerpt: 'Original quantum oscillator passage.' })
+    }
+  },
+)
+
+test('#848 rolling back only the paid lane during open database discovery prevents the next paid call', async () => {
+  const t = convexTest(schema, modules)
+  const { run } = await folderlessActionFixture(t)
+  phaseGFlags.paid = true
+  vi.stubEnv('EXA_API_KEY', 'exa_test_secret_key_123456')
+  const transport = vi.fn(async (input: string) => {
+    if (String(input).includes('crossref.org')) phaseGFlags.paid = false
+    return new Response(JSON.stringify({ pages: [], message: { items: [] } }))
+  })
+  vi.stubGlobal('fetch', transport)
+  await run()
+  expect(phaseGFlags.paid).toBe(false)
+  expect(transport).toHaveBeenCalledTimes(2)
+  expect(await t.run(ctx => ctx.db.query('phaseGSearchReservations')
+    .withIndex('by_userId_and_provider_and_productDayKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('provider', 'web_exa_lite')).first())).toBeNull()
+})
+
+test('#848 flipping paid lane off immediately after markPermitDispatched prevents Exa call and settles definitive_no_charge', async () => {
+  const t = convexTest(schema, modules)
+  const { folderlessVoidId, now } = await folderlessActionFixture(t)
+  phaseGFlags.paid = true
+  const exaFetcher = vi.fn<FetchLike>(async (input) => {
+    const u = String(input)
+    if (u.startsWith('https://en.wikipedia.org/')) return new Response(JSON.stringify({ pages: [] }), { status: 200 })
+    if (u.startsWith('https://api.crossref.org/')) return new Response(JSON.stringify({ message: { items: [] } }), { status: 200 })
+    throw new Error(`Unexpected paid egress to ${u}`)
+  })
+  const baseCtx = makeActionCtx(t)
+  let exaReservationId: string | undefined
+  const hookedCtx: Pick<ActionCtx, 'auth' | 'runQuery' | 'runMutation'> = {
+    auth: baseCtx.auth,
+    runQuery: baseCtx.runQuery,
+    runMutation: (async (ref: Parameters<ActionCtx['runMutation']>[0], ...args: unknown[]) => {
+      const fn = getFunctionName(ref)
+      const payload = (args[0] ?? {}) as Record<string, unknown>
+      const result = await (baseCtx.runMutation as (...params: unknown[]) => Promise<unknown>)(ref, ...args)
+      if (fn === 'learnPhaseGSearch:reserveAndSealDispatchPermit' && payload.provider === 'web_exa_lite') {
+        exaReservationId = (result as { reservationId?: string })?.reservationId
+      }
+      if (fn === 'learnPhaseGSearch:markPermitDispatched' && exaReservationId && payload.reservationId === exaReservationId) {
+        phaseGFlags.paid = false
+      }
+      return result
+    }) as ActionCtx['runMutation'],
+  }
+
+  const res = await orchestratePhaseGDiscovery(
+    hookedCtx,
+    {
+      teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId, expectedVoidRevision: 1 },
+      idempotencyKey: 'post-dispatch-paid-rollback',
+    },
+    {
+      fetcher: exaFetcher,
+      env: { EXA_API_KEY: 'exa_test_secret_key_123456' },
+      nowMs: () => now + 50,
+    },
+  )
+
+  expect(exaReservationId).toBeTruthy()
+  expect(phaseGFlags.paid).toBe(false)
+  expect(exaFetcher.mock.calls.some(([u]) => String(u).includes('exa.ai'))).toBe(false)
+  expect(res.traces.find(tr => tr.stage === 'web_exa_lite')).toMatchObject({
+    status: 'denied',
+    reasonCode: 'provider_lane_disabled',
+  })
+  const paidRes = await t.run(ctx => ctx.db.query('phaseGSearchReservations')
+    .withIndex('by_userId_and_provider_and_productDayKey', q => q.eq('userId', OWNER.tokenIdentifier).eq('provider', 'web_exa_lite'))
+    .first())
+  expect(paidRes).toMatchObject({
+    status: 'settled_no_charge',
+    settledMicroUsd: 0,
+    heldMicroUsd: 0,
+    outcomeCode: 'provider_lane_disabled',
+  })
+})
+
+test.each(['robots_denied', 'unknown'] as const)('registered %s suppresses every observed hop and equivalent path without retaining private locators', async (signal) => {
+  const t = convexTest(schema, modules)
+  const { run, folderlessVoidId } = await folderlessActionFixture(t)
+  const start = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+  const middle = 'https://publisher.example.org/private-capability/%71uantum?ticket=private-query'
+  const end = 'https://publisher.example.org/secret-final'
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+    String(input).includes('wikipedia.org') ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] } : { message: { items: [] } },
+  ))))
+  vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested, options) => {
+    if (requested !== start) throw new SafeFetchError('network_failure')
+    options?.onSourceUrl?.(middle)
+    options?.onSourceUrl?.(end)
+    if (signal === 'unknown') return makeSafeFetchSuccess(end, 'unknown')
+    options?.onRobotsDenied?.(end)
+    throw new SafeFetchError('robots_denied')
+  })
+  await run()
+  const aliases = [start, 'https://publisher.example.org/private-capability/quantum', end]
+  const workspace = await t.run(ctx => ctx.db.get(folderlessVoidId))
+  const commit = await t.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+    teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId, expectedVoidRevision: workspace!.revision },
+    tokenIdentifier: OWNER.tokenIdentifier, acceptedSnapshotPins: [], deliverHelp: true, idempotencyKey: 'chain',
+    candidatePins: aliases.map(canonicalUrl => ({ canonicalUrl })),
+  })
+  expect.soft(commit).toMatchObject({ suppressedCanonicalUrls: aliases })
+  const records = await t.run(async ctx => [await ctx.db.query('phaseGSharedPublicSources').collect(), await ctx.db.system.query('_scheduled_functions').collect()])
+  expect(JSON.stringify(records)).not.toMatch(/private-capability|private-query|secret-final|Quantum_harmonic_oscillator/)
+})
+
+test.each(['submitted', 'fetched', 'correction'] as const)('Blueprint preparation and delivery recheck the %s representation', async (event) => {
+  const t = convexTest(schema, modules)
+  const submitted = 'https://example.org/start'
+  const fetched = 'https://publisher.example.org/quantum'
+  const { teachingScope, now } = await seedEntitledScope(t, {
+    withAcceptedUrls: [{ url: submitted, filename: 'Quantum braiding of nonabelian anyons' }],
+  })
+  await t.run(async (ctx) => {
+    const snapshot = (await ctx.db.query('learnSourceSnapshots').first())!
+    await ctx.db.patch(snapshot._id, { privateLocator: fetched + '?edition=2', publicLocator: 'https://publisher.example.org/' })
+    await ctx.db.patch(snapshot.sourceIdentityId, { canonicalUrl: submitted, privateLocator: submitted })
+  })
+  const args = { tokenIdentifier: OWNER.tokenIdentifier, teachingScope, nowMs: now }
+  const before = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, args)
+  expect(before.existingAcceptedCandidates).toHaveLength(1)
+  if (event === 'correction') {
+    phaseGFlags.sharedPublicSourceCache = true
+    // First confirm changing bare `/quantum` does NOT falsely suppress `/quantum?edition=2`.
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: fetched, publicLocator: fetched, title: 'Quantum', attribution: 'Publisher',
+      rightsProvenance: 'html_license', contentHash: 'bare-changed', contentType: 'text/html', verifiedExcerpt: 'Bare quantum text',
+    })
+    expect.soft((await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, args)).existingAcceptedCandidates).toHaveLength(1)
+    // Now correct the actual fetched representation `/quantum?edition=2` -> MUST suppress!
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: fetched + '?edition=2', publicLocator: fetched, title: 'Quantum', attribution: 'Publisher',
+      rightsProvenance: 'html_license', contentHash: 'changed', contentType: 'text/html', verifiedExcerpt: 'New quantum text',
+      fetch: { observationVersion: 0, urls: [fetched + '?edition=2'] },
+    })
+  }
+  else {
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { urls: [event === 'submitted' ? submitted : fetched] })
+  }
+  expect.soft((await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, args)).existingAcceptedCandidates).toEqual([])
+  const pins = { ...args, acceptedSnapshotPins: before.acceptedSnapshotPins! }
+  const denied = { admitted: false, reason: 'accepted_source_revoked_before_delivery' }
+  expect.soft(await t.query(internal.learnPhaseGSearch.verifyDiscoveryDeliveryAuthority, pins)).toEqual(denied)
+  expect(await t.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+    ...pins, idempotencyKey: 'redirected', deliverHelp: true,
+  })).toEqual(denied)
+})
+
+test.each(['redirect', 'query', 'racing'] as const)('a fresh %s fetch uses the destination epoch without reviving stale grants', async (variant) => {
+  const t = convexTest(schema, modules)
+  const { run, reload, folderlessVoidId } = await folderlessActionFixture(t)
+  const target = 'https://publisher.example.org/quantum'
+  const finalUrl = target + (variant === 'query' ? '?edition=private' : '')
+  const revoke = () => t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, { urls: [target] })
+  await revoke()
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+    String(input).includes('wikipedia.org') ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] } : { message: { items: [] } },
+  ))))
+  vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested) => {
+    if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+    if (variant === 'racing') await revoke()
+    return { ...makeSafeFetchSuccess(finalUrl, 'permitted', 'Quantum harmonic oscillator and ladder operators.'), contentHash: 'fresh-hash' }
+  })
+  const result = await run()
+  const workspace = (await reload()).workspace!
+  const count = variant === 'racing' ? 0 : 1
+  expect(result.candidates).toHaveLength(count)
+  expect(workspace.sources).toHaveLength(count)
+  if (count) {
+    const source = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').first())
+    expect(source).toMatchObject({ rightsRevision: 1, tier: 'T1' })
+    const stale = await t.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+      teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId, expectedVoidRevision: workspace.revision },
+      tokenIdentifier: OWNER.tokenIdentifier, acceptedSnapshotPins: [], deliverHelp: true, idempotencyKey: 'stale',
+      candidatePins: [{ canonicalUrl: target, rightsRevision: 0 }],
+    })
+    expect(stale).toMatchObject({ suppressedCanonicalUrls: [target] })
+  }
+  expect(JSON.stringify(await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect()))).not.toContain('edition=private')
+})
+
+test.each(['expiry', 'eviction', 'hash', 'revision', 'bytes', 'valid'] as const)('registered cache delivery rechecks %s after preparation', async (event) => {
+  const t = convexTest(schema, modules)
+  const { run, reload, now } = await folderlessActionFixture(t)
+  phaseGFlags.sharedPublicSourceCache = true
+  const canonicalUrl = 'https://example.org/quantum'
+  const stored = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+    canonicalUrl, publicLocator: canonicalUrl, title: 'Quantum harmonic oscillator', attribution: 'Publisher',
+    rightsProvenance: 'html_license', contentHash: 'cached-hash', contentType: 'text/html',
+    verifiedExcerpt: 'Cached quantum harmonic oscillator and ladder operators.', nowMs: now,
+  })
+  const sourceId = stored.sourceId
+  if (!sourceId) throw new Error('missing cache')
+  let visited = false
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    if (!visited) {
+      visited = true
+      await t.run(async (ctx) => {
+        if (event === 'expiry') await ctx.db.patch(sourceId, { expiresAt: now })
+        if (event === 'eviction') await ctx.db.delete(sourceId)
+        if (event === 'hash') await ctx.db.patch(sourceId, { contentHash: 'new-hash' })
+        if (event === 'revision') await ctx.db.patch(sourceId, { rightsRevision: 1 })
+        if (event === 'bytes') await ctx.db.patch(sourceId, { verifiedExcerpt: 'Different bytes' })
+      })
+    }
+    return new Response(JSON.stringify({ pages: [], message: { items: [] } }))
+  }))
+  const result = await run()
+  expect(visited).toBe(true)
+  const count = event === 'valid' ? 1 : 0
+  expect.soft(result.candidates).toHaveLength(count)
+  expect.soft(result.verifiedCoverageCount).toBe(count)
+  expect((await reload()).workspace!.sources).toHaveLength(count)
+})
+
+test.each(['A', 'B', 'C'] as const)('registered A -> B -> C discovery withdraws cache, both learners, T0 promotion, and rollback export when hop %s is revoked', async (revokedHop) => {
+  vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-phase-g-export-secret')
+  try {
+    const t = convexTest(schema, modules)
+    const hopA = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+    const hopB = 'https://redirect.example.org/hop-b/quantum'
+    const hopC = 'https://publisher.example.org/final-c/quantum'
+    const excerpt = 'Quantum harmonic oscillator energy levels and ladder operators.'
+
+    const learner1 = await folderlessActionFixture(t)
+    const makeOtherLearner = async (tokenIdentifier: string, name: string) => {
+      const owner = t.withIdentity({ tokenIdentifier, name })
+      await owner.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier, enabled: true })
+      const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Quantum harmonic oscillator', focus: 'Ladder operators', familiarity: 'Heard the terms',
+      })
+      if (!created.enabled) throw new Error('missing workspace')
+      const folderlessVoidId = created.voidId
+      return {
+        owner,
+        folderlessVoidId,
+        run: (expectedVoidRevision = 1) => owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+          teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId, expectedVoidRevision },
+          idempotencyKey: `registered-discovery-${name}`,
+        }),
+        reload: () => owner.query(api.learnPhaseGEmptyKb.getFolderlessVoidWorkspace, { folderlessVoidId }),
+      }
+    }
+
+    phaseGFlags.sharedPublicSourceCache = true
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+        : { message: { items: [] } },
+    ))))
+    vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      options?.onSourceUrl?.(hopA)
+      options?.onSourceUrl?.(hopB)
+      options?.onSourceUrl?.(hopC)
+      return {
+        ...makeSafeFetchSuccess(hopC, 'permitted', excerpt),
+        observedUrls: [hopA, hopB, hopC],
+        contentHash: 'abc-redirect-hash-001',
+      }
+    })
+
+    const run1 = await learner1.run()
+    expect(run1.candidates).toHaveLength(1)
+    const ws1Before = (await learner1.reload()).workspace!
+    expect(ws1Before.sources).toHaveLength(1)
+    expect(ws1Before.sources[0]).toMatchObject({ verifiedExcerpt: excerpt })
+    expect(ws1Before.sources[0]?.rightsWithdrawn).toBeUndefined()
+
+    // Second entitled learner hits the shared public cache for C (Wikimedia returns empty).
+    const learner2 = await makeOtherLearner('https://auth.example.com|phase-g-owner-2', 'Owner-2')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ pages: [], message: { items: [] } }))))
+    const run2 = await learner2.run()
+    expect(run2.candidates).toHaveLength(1)
+    const ws2Before = (await learner2.reload()).workspace!
+    expect(ws2Before.sources).toHaveLength(1)
+    expect(ws2Before.sources[0]).toMatchObject({ verifiedExcerpt: excerpt })
+    expect(ws2Before.sources[0]?.rightsWithdrawn).toBeUndefined()
+
+    // Confirm both learners' stored folderless sources and the shared cache row persist all 3 hop grants.
+    const storedBefore = await t.run(async (ctx) => ({
+      shared: await ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', hopC)).unique(),
+      folderless: await ctx.db.query('phaseGFolderlessSources').collect(),
+    }))
+    expect(storedBefore.shared?.rightsGrants).toHaveLength(6)
+    expect(storedBefore.shared?.hasRedirectHops).toBe(true)
+    expect(storedBefore.folderless).toHaveLength(2)
+    expect(storedBefore.folderless.every(row => row.rightsGrants?.length === 6 && row.hasRedirectHops === true)).toBe(true)
+
+    const revokedUrl = revokedHop === 'A' ? hopA : revokedHop === 'B' ? hopB : hopC
+    const withdrawal = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [revokedUrl],
+      reason: 'rights_prohibited',
+    })
+    expect(withdrawal).toMatchObject({ kind: 'invalidated', invalidatedShared: 1 })
+    expect(withdrawal.invalidatedOwnerSources).toBe(2)
+
+    // Learner 3 must NOT receive C from the shared cache after A, B, or C is revoked.
+    const learner3 = await makeOtherLearner('https://auth.example.com|phase-g-owner-3', 'Owner-3')
+    const prep3 = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, {
+      tokenIdentifier: 'https://auth.example.com|phase-g-owner-3',
+      teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId: learner3.folderlessVoidId, expectedVoidRevision: 1 },
+    })
+    expect(prep3.sharedPublicCandidates).toEqual([])
+
+    // Both Learner 1 and Learner 2 must see immediate suppression and T0 promotion refusal.
+    const learnerRows = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())
+    for (const learner of [{ ...learner1, owner: t.withIdentity(OWNER) }, learner2]) {
+      const ws = (await learner.reload()).workspace!
+      expect(ws.sources[0]).toMatchObject({ rightsWithdrawn: true, verifiedExcerpt: '', tier: 'T1' })
+      const row = learnerRows.find(r => r.folderlessVoidId === learner.folderlessVoidId)!
+      await expect(learner.owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+        folderlessVoidId: learner.folderlessVoidId,
+        sourceId: row._id,
+        expectedSourceRevision: row.revision,
+      })).rejects.toThrow(/prohibited/u)
+    }
+
+    // Roll back all Phase G flags: personal export must still redact both learners.
+    phaseGFlags.enabled = false
+    phaseGFlags.sharedPublicSourceCache = false
+    for (const learner of [{ ...learner1, owner: t.withIdentity(OWNER) }, learner2]) {
+      let auth = await learner.owner.mutation(api.dataExport.authorizePersonalExport, {})
+      while (!auth.done) {
+        auth = await learner.owner.mutation(api.dataExport.authorizePersonalExport, {
+          authorizationId: auth.authorizationId, cursor: auth.cursor ?? undefined,
+        })
+      }
+      const exported = await learner.owner.query(api.dataExport.getUserDataPage, {
+        collection: 'phaseGFolderlessSources',
+        paginationOpts: { numItems: 8, cursor: null },
+        authorizationId: auth.authorizationId,
+      })
+      expect(exported.page[0]).toMatchObject({ rightsStatus: 'prohibited', hasEntailmentVerifiedT0Block: false })
+      expect(JSON.stringify(exported)).not.toContain(excerpt)
+    }
+
+    await t.finishAllScheduledFunctions(() => {})
+    const afterCleanup = await t.run(async (ctx) => ({
+      cacheRow: await ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', hopC)).unique(),
+      folderless: await ctx.db.query('phaseGFolderlessSources').collect(),
+    }))
+    expect(afterCleanup.cacheRow).toBeNull()
+    expect(afterCleanup.folderless.every(row => row.rightsStatus === 'prohibited' && row.verifiedExcerpt === '')).toBe(true)
+
+    // Same-byte regrant of the revoked hop must NEVER revive either learner's stale grant.
+    phaseGFlags.enabled = true
+    phaseGFlags.sharedPublicSourceCache = true
+    const regrant = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: revokedUrl,
+      publicLocator: revokedUrl,
+      title: 'Quantum harmonic oscillator',
+      attribution: 'Publisher',
+      license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license',
+      contentHash: 'abc-redirect-hash-001',
+      contentType: 'text/html',
+      verifiedExcerpt: excerpt,
+      expectedRightsRevision: 1,
+    })
+    expect(regrant).toMatchObject({ rightsRevision: 1 })
+    for (const learner of [learner1, learner2]) {
+      const ws = (await learner.reload()).workspace!
+      expect(ws.sources[0]).toMatchObject({ rightsWithdrawn: true, verifiedExcerpt: '', tier: 'T1' })
+    }
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test.each(['withdraw_A', 'withdraw_B', 'regrant_B_same_bytes', 'license_correction_B'] as const)(
+  'promoted T0 A -> B -> C rediscovery suppresses withdrawn/corrected hop (%s) before delayed cleanup reaches owner',
+  async (scenario) => {
+    vi.useFakeTimers()
+    try {
+      const t = convexTest(schema, modules)
+      const learner = await folderlessActionFixture(t)
+      phaseGFlags.sharedPublicSourceCache = true
+      const hopA = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+      const hopB = 'https://cdn.example.org/t0-hop-b'
+      const hopC = 'https://publisher.example.org/t0-final-c'
+      const contentHash = 'a'.repeat(64)
+      const excerpt = 'Quantum harmonic oscillator ladder operator derivation for T0 rediscovery.'
+
+      vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+        String(input).includes('wikipedia.org')
+          ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+          : { message: { items: [] } },
+      ))))
+      vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested, options) => {
+        if (requested !== hopA) throw new SafeFetchError('network_failure')
+        options?.onSourceUrl?.(hopA)
+        options?.onSourceUrl?.(hopB)
+        options?.onSourceUrl?.(hopC)
+        return {
+          ...makeSafeFetchSuccess(hopC, 'permitted', excerpt),
+          observedUrls: [hopA, hopB, hopC],
+          license: 'CC0-1.0',
+          licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+          contentHash,
+        }
+      })
+
+      // 1. Discover and promote T1 -> T0 with full A -> B -> C stored hop grants.
+      const first = await learner.run(1)
+      expect(first.verifiedCoverageCount).toBe(1)
+      const storedRow = (await t.run(ctx => ctx.db.query('phaseGFolderlessSources').first()))!
+      expect(storedRow.rightsGrants).toHaveLength(6)
+      const owner = t.withIdentity(OWNER)
+      await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+        folderlessVoidId: learner.folderlessVoidId,
+        sourceId: storedRow._id,
+        expectedSourceRevision: storedRow.revision,
+      })
+
+      // 2. Seed 8 earlier recipients sharing hopA/hopB/hopC so the first cleanup batch
+      //    is completely consumed before reaching our T0 owner!
+      const { sourceRightsKey } = await import('./lib/learnPhaseGSourceAuthority')
+      const [keyA, keyB, keyC] = await Promise.all([sourceRightsKey(hopA), sourceRightsKey(hopB), sourceRightsKey(hopC)])
+      await t.run(async (ctx) => {
+        const now = Date.now()
+        for (let i = 0; i < 8; i++) {
+          const otherUser = `https://auth.example.com|delay-recipient-${i}`
+          const otherVoid = await ctx.db.insert('phaseGFolderlessVoids', {
+            storageVersion: 'learn-v2.phase-g-storage.v1',
+            userId: otherUser,
+            title: `Other ${i}`,
+            familiarity: 'First time seeing this',
+            focus: 'Quantum harmonic oscillator',
+            stage: 'discovery',
+            status: 'active',
+            revision: 1,
+            createdAt: now - 10_000 + i,
+            updatedAt: now - 10_000 + i,
+          })
+          await ctx.db.insert('phaseGFolderlessSources', {
+            storageVersion: 'learn-v2.phase-g-storage.v1',
+            userId: otherUser,
+            folderlessVoidId: otherVoid,
+            sourceKey: `delay-${i}`,
+            canonicalUrl: hopC,
+            rightsRevision: 0,
+            rightsKey: keyC!,
+            rightsGrants: [
+              { key: keyC!, revision: 0 },
+              { key: keyA!, revision: 0 },
+              { key: keyB!, revision: 0 },
+            ],
+            hasRedirectHops: true,
+            tier: 'T1',
+            originalTier: 'T1',
+            title: 'Other recipient',
+            displayHost: 'publisher.example.org',
+            publicLocator: hopC,
+            attribution: 'Publisher',
+            rightsStatus: 'permitted',
+            rightsProvenance: 'html_license',
+            verifiedContentHash: contentHash,
+            verifiedContentType: 'text/html',
+            verifiedExcerpt: excerpt,
+            hasEntailmentVerifiedT0Block: false,
+            revision: 1,
+            createdAt: now - 10_000 + i,
+            updatedAt: now - 10_000 + i,
+          })
+        }
+      })
+
+      // 3. Prepare T0 rediscovery BEFORE the hop change, then mutate hop A or B AFTER
+      //    preparation (before delivery commit) — simulating the exact TOCTOU race while
+      //    8 earlier recipients consume the first cleanup batch!
+      const wsBefore = (await learner.reload()).workspace!
+      const prep = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: learner.folderlessVoidId,
+          expectedVoidRevision: wsBefore.revision,
+        },
+        nowMs: learner.now,
+      })
+      expect(prep.existingAcceptedCandidates).toHaveLength(1)
+      expect(prep.existingAcceptedCandidates[0]?.grants).toHaveLength(6)
+      expect(prep.existingAcceptedCandidates[0]?.folderlessSourceId).toBe(String(storedRow._id))
+
+      // Trigger the hop change between prepareDiscoveryContext and commitDiscoveryDeliveryAuthority
+      // (without running scheduled continuations, so our owner's row is still untouched in DB!).
+      const targetHop = scenario === 'withdraw_A' ? hopA : hopB
+      const mutateTargetHop = async () => {
+        if (scenario === 'withdraw_A' || scenario === 'withdraw_B') {
+          await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+            urls: [targetHop],
+            reason: 'robots_denied',
+            nowMs: learner.now + 100,
+          })
+        }
+        else if (scenario === 'regrant_B_same_bytes') {
+          await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+            urls: [hopB],
+            reason: 'rights_prohibited',
+            nowMs: learner.now + 100,
+          })
+          await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+            canonicalUrl: hopB,
+            publicLocator: hopB,
+            title: 'Quantum harmonic oscillator',
+            attribution: 'Publisher',
+            license: 'CC0-1.0',
+            licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+            rightsProvenance: 'html_license',
+            contentHash,
+            contentType: 'text/html',
+            verifiedExcerpt: excerpt,
+            expectedRightsRevision: 1,
+            nowMs: learner.now + 120,
+          })
+        }
+        else {
+          await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+            canonicalUrl: hopB,
+            publicLocator: hopB,
+            title: 'Quantum harmonic oscillator',
+            attribution: 'Publisher',
+            license: 'PDM-1.0',
+            licenseUrl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+            rightsProvenance: 'html_license',
+            contentHash,
+            contentType: 'text/html',
+            verifiedExcerpt: excerpt,
+            expectedRightsRevision: 0,
+            nowMs: learner.now + 100,
+          })
+        }
+      }
+
+      // Hook into the real registered orchestratePhaseGDiscovery pipeline right after
+      // prepareDiscoveryContext and before commitDiscoveryDeliveryAuthority!
+      let mutated = false
+      const originalRunQuery = t.query.bind(t)
+      const hookedCtx = {
+        auth: { getUserIdentity: async () => OWNER },
+        runQuery: async (ref: Parameters<typeof t.query>[0], qArgs: Record<string, unknown>) => {
+          const res = await originalRunQuery(ref, qArgs as never)
+          if (!mutated && typeof res === 'object' && res !== null && 'existingAcceptedCandidates' in res) {
+            mutated = true
+            await mutateTargetHop()
+          }
+          return res
+        },
+        runMutation: t.mutation.bind(t),
+      }
+      // Make external providers return empty so only existing T0 could satisfy coverage.
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ pages: [], message: { items: [] } }))))
+
+      const rediscovery = await orchestratePhaseGDiscovery(hookedCtx as never, {
+        teachingScope: {
+          kind: 'folderless_first_lesson',
+          folderlessVoidId: learner.folderlessVoidId,
+          expectedVoidRevision: wsBefore.revision,
+        },
+        idempotencyKey: `t0-rediscovery-${scenario}`,
+      }, { nowMs: () => learner.now + 200 })
+
+      expect(mutated).toBe(true)
+      expect(rediscovery.verifiedCoverageCount).toBe(0)
+      expect(rediscovery.coverageMet).toBe(false)
+      expect(rediscovery.candidates).toEqual([])
+      expect(JSON.stringify(rediscovery)).not.toContain(excerpt)
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  },
+)
+
+test.each([401, 403] as const)('discovery HTTP %i authentication_required withdraws prior grant across promotion, workspace, and rollback export', async (statusCode) => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const { run, reload, owner, folderlessVoidId, record } = await folderlessActionFixture(t)
+    const url = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+    const redirected = `https://publisher.example.org/gated-${statusCode}`
+    await record([url, redirected])
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+        : { message: { items: [] } },
+    ))))
+    vi.mocked(safeFetchModule.safeFetchSource).mockImplementation(async (requested, options) => {
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(redirected)
+      throw new SafeFetchError('authentication_required', false, [requested, redirected])
+    })
+
+    const result = await run(2)
+    expect(result).toMatchObject({ candidates: [], verifiedCoverageCount: 0, coverageMet: false })
+
+    const workspace = (await reload()).workspace!
+    expect(workspace.sources).toHaveLength(2)
+    expect(workspace.sources.every(row => row.rightsWithdrawn && !row.verifiedExcerpt)).toBe(true)
+    const row = workspace.sources[0]!
+    await expect(owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId, publicSourceId: row.publicSourceId, expectedSourceRevision: row.revision,
+    })).rejects.toThrow(/prohibited/u)
+
+    // Rollback export must also withhold withdrawn excerpt.
+    phaseGFlags.enabled = false
+    let auth = await owner.mutation(api.dataExport.authorizePersonalExport, {})
+    while (!auth.done) {
+      auth = await owner.mutation(api.dataExport.authorizePersonalExport, {
+        authorizationId: auth.authorizationId, cursor: auth.cursor ?? undefined,
+      })
+    }
+    const exported = await owner.query(api.dataExport.getUserDataPage, {
+      collection: 'phaseGFolderlessSources',
+      paginationOpts: { numItems: 8, cursor: null },
+      authorizationId: auth.authorizationId,
+    })
+    expect(exported.page.every(item => 'rightsStatus' in item && item.rightsStatus === 'prohibited' && !('verifiedExcerpt' in item))).toBe(true)
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test.each(['excerptless_pdf_content_change', 'rollback_content_change', 'rollback_cc0_to_pdm_same_bytes'] as const)(
+  'discovery records definitive correction (%s) so prior revision advances, rollback export withholds excerpt, and re-enabled T0 promotion is rejected',
+  async (scenario) => {
+    vi.useFakeTimers()
+    vi.stubEnv('NUXT_BETTER_AUTH_SECRET', 'synthetic-phase-g-export-secret')
+    try {
+      const t = convexTest(schema, modules)
+      const learner1 = await folderlessActionFixture(t)
+      const learner2Identity = { tokenIdentifier: `https://auth.example.com|observer-${scenario}`, name: 'Observer' }
+      const owner2 = t.withIdentity(learner2Identity)
+      await owner2.mutation(api.users.upsertUser, {})
+      await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: learner2Identity.tokenIdentifier, enabled: true })
+      const created2 = await owner2.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+        title: 'Quantum harmonic oscillator', focus: 'Ladder operators', familiarity: 'Heard the terms',
+      })
+      if (!created2.enabled) throw new Error('missing workspace')
+      const learner2 = {
+        folderlessVoidId: created2.voidId,
+        run: (expectedVoidRevision = 1) => owner2.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+          teachingScope: { kind: 'folderless_first_lesson', folderlessVoidId: created2.voidId, expectedVoidRevision },
+          idempotencyKey: `observer-discovery-${scenario}`,
+        }),
+      }
+      phaseGFlags.sharedPublicSourceCache = true
+
+      const url = 'https://en.wikipedia.org/wiki/Quantum_harmonic_oscillator'
+      const h1 = '1'.repeat(64)
+      const h2 = '2'.repeat(64)
+      const excerpt1 = 'Original quantum harmonic oscillator permitted passage.'
+
+      vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+        String(input).includes('wikipedia.org')
+          ? { pages: [{ id: 1, key: 'Quantum_harmonic_oscillator', title: 'Quantum harmonic oscillator' }] }
+          : { message: { items: [] } },
+      ))))
+
+      // 1. Learner 1 acquires permitted HTML page at rightsRevision 0 (h1, CC0-1.0).
+      vi.mocked(safeFetchModule.safeFetchSource).mockImplementationOnce(async () => ({
+        ...makeSafeFetchSuccess(url, 'permitted', excerpt1),
+        license: 'CC0-1.0',
+        licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+        contentHash: h1,
+      }))
+      expect((await learner1.run(1)).verifiedCoverageCount).toBe(1)
+      const learner1RowBefore = (await t.run(ctx => ctx.db.query('phaseGFolderlessSources').first()))!
+      expect(learner1RowBefore.rightsRevision).toBe(0)
+
+      // 2. Evict shared cache so Learner 2 performs a live publisher fetch observing the replacement.
+      await t.run(async (ctx) => {
+        const cacheRow = await ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', url)).unique()
+        if (cacheRow) await ctx.db.delete(cacheRow._id)
+      })
+
+      vi.mocked(safeFetchModule.safeFetchSource).mockImplementationOnce(async () => {
+        if (scenario === 'excerptless_pdf_content_change') {
+          return {
+            finalUrl: url,
+            observedUrls: [url],
+            publicLocator: url,
+            title: 'Quantum harmonic oscillator PDF',
+            license: 'CC0-1.0',
+            licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+            contentHash: h2,
+            contentType: 'application/pdf',
+            wireBytes: 256,
+            decodedBytes: 256,
+            excerpt: undefined,
+            trustClassification: 'untrusted_source_data',
+            rights: { status: 'permitted', provenance: 'link_license', policyVersion: 'learn-v2.rights.v2' },
+            fetchPolicyVersion: 'learn-v2.fetch.v2',
+          }
+        }
+        // Mid-flight rollback occurs while the publisher fetch is executing!
+        phaseGFlags.enabled = false
+        phaseGFlags.sharedPublicSourceCache = false
+        if (scenario === 'rollback_content_change') {
+          return {
+            ...makeSafeFetchSuccess(url, 'permitted', 'Updated replacement quantum oscillator passage.'),
+            license: 'CC0-1.0',
+            licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+            contentHash: h2,
+          }
+        }
+        return {
+          ...makeSafeFetchSuccess(url, 'permitted', excerpt1),
+          license: 'PDM-1.0',
+          licenseUrl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+          contentHash: h1,
+        }
+      })
+
+      const res2 = await learner2.run(1)
+      expect(res2.candidates).toEqual([])
+      expect(res2.verifiedCoverageCount).toBe(0)
+
+      // Canonical representation authority revision MUST have advanced from 0 -> 1
+      // while the shared path barrier stays at 0 (sparing sibling query representations)!
+      const { readAuthority, readRepresentationAuthority } = await import('./lib/learnPhaseGSourceAuthority')
+      const pathAfter = await t.run(ctx => readAuthority(ctx, url))
+      const reprAfter = await t.run(ctx => readRepresentationAuthority(ctx, url))
+      expect(pathAfter?.revision).toBe(0)
+      expect(reprAfter?.revision).toBe(1)
+
+      // During rollback: Learner 1's export MUST omit the old excerpt, and no new cache/grant was admitted for Learner 2!
+      phaseGFlags.enabled = false
+      phaseGFlags.sharedPublicSourceCache = false
+      const owner1 = t.withIdentity(OWNER)
+      let auth = await owner1.mutation(api.dataExport.authorizePersonalExport, {})
+      while (!auth.done) {
+        auth = await owner1.mutation(api.dataExport.authorizePersonalExport, {
+          authorizationId: auth.authorizationId, cursor: auth.cursor ?? undefined,
+        })
+      }
+      const exported1 = await owner1.query(api.dataExport.getUserDataPage, {
+        collection: 'phaseGFolderlessSources',
+        paginationOpts: { numItems: 8, cursor: null },
+        authorizationId: auth.authorizationId,
+      })
+      expect(exported1.page[0]).toMatchObject({ rightsStatus: 'prohibited' })
+      expect(JSON.stringify(exported1)).not.toContain(excerpt1)
+
+      const learner2Rows = await t.run(ctx =>
+        ctx.db.query('phaseGFolderlessSources')
+          .withIndex('by_userId_and_folderlessVoidId', q => q.eq('userId', learner2Identity.tokenIdentifier).eq('folderlessVoidId', learner2.folderlessVoidId))
+          .collect(),
+      )
+      expect(learner2Rows).toEqual([])
+
+      // After re-enabling: Learner 1 MUST NOT be able to promote the stale revision-0 source!
+      phaseGFlags.enabled = true
+      const currentRow1 = (await t.run(ctx => ctx.db.get(learner1RowBefore._id)))!
+      await expect(owner1.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+        folderlessVoidId: learner1.folderlessVoidId,
+        sourceId: currentRow1._id,
+        expectedSourceRevision: currentRow1.revision,
+      })).rejects.toThrow(/prohibited/u)
+
+      // Bounded scheduled cleanup drains Learner 1's stale row cleanly.
+      await t.finishAllScheduledFunctions(vi.runAllTimers)
+      const drainedRow1 = await t.run(ctx => ctx.db.get(learner1RowBefore._id))
+      expect(drainedRow1).toMatchObject({ rightsStatus: 'prohibited', verifiedExcerpt: '' })
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  },
+)
+
+test('correcting /view?article=1 or bare /view keeps sibling representations deliverable while path-wide denial suppresses all three', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const owner = t.withIdentity(OWNER)
+    const now = Date.now()
+    await owner.mutation(api.users.upsertUser, {})
+    await t.mutation(internal.learnV2Access.setCohortEntitlement, { tokenIdentifier: OWNER.tokenIdentifier, enabled: true })
+    const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Query isolation discovery', familiarity: 'Heard the terms', focus: 'Article isolation',
+    })
+    if (!created.enabled) throw new Error('Expected folderless void')
+
+    const bareUrl = 'https://query-delivery.example.org/view'
+    const url1 = `${bareUrl}?article=1`
+    const url2 = `${bareUrl}?article=2`
+    const hBare1 = '0'.repeat(64)
+    const hBare2 = '8'.repeat(64)
+    const h1 = '1'.repeat(64)
+    const h1Updated = '9'.repeat(64)
+    const h2 = '2'.repeat(64)
+
+    // Establish query representations first (creating an empty pathOnly barrier at `/view`),
+    // then admit bare `/view` and verify the empty pathOnly barrier does NOT advance!
+    const stored1 = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: url1, publicLocator: bareUrl,
+      title: 'Article 1', attribution: 'Publisher', license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license', rightsPolicyVersion: 'learn-v2.rights.v2',
+      contentHash: h1, contentType: 'text/html', verifiedExcerpt: 'Article 1 original excerpt.',
+      fetch: { observationVersion: 0, urls: [url1] }, nowMs: now,
+    })
+    const stored2 = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: url2, publicLocator: bareUrl,
+      title: 'Article 2', attribution: 'Publisher', license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license', rightsPolicyVersion: 'learn-v2.rights.v2',
+      contentHash: h2, contentType: 'text/html', verifiedExcerpt: 'Article 2 original excerpt.',
+      fetch: { observationVersion: 0, urls: [url2] }, nowMs: now + 1,
+    })
+    const storedBare = await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: bareUrl, publicLocator: bareUrl,
+      title: 'Bare View', attribution: 'Publisher', license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license', rightsPolicyVersion: 'learn-v2.rights.v2',
+      contentHash: hBare1, contentType: 'text/html', verifiedExcerpt: 'Bare view original excerpt.',
+      fetch: { observationVersion: 0, urls: [bareUrl] }, nowMs: now + 2,
+    })
+    if (!('grants' in stored1) || !('grants' in stored2) || !('grants' in storedBare)) {
+      throw new Error('Expected grants for bare and query articles')
+    }
+    const { latestObservation, readAuthority, readRepresentationAuthority } = await import('./lib/learnPhaseGSourceAuthority')
+    expect((await t.run(ctx => readAuthority(ctx, bareUrl)))?.revision).toBe(0)
+
+    // Updating bare `/view` content advances ONLY bare repr authority; path barrier stays 0 and siblings survive!
+    const obsBeforeBareUpdate = await t.run(ctx => latestObservation(ctx))
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: bareUrl, publicLocator: bareUrl,
+      title: 'Bare View', attribution: 'Publisher', license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license', rightsPolicyVersion: 'learn-v2.rights.v2',
+      contentHash: hBare2, contentType: 'text/html', verifiedExcerpt: 'Bare view updated excerpt.',
+      fetch: { observationVersion: obsBeforeBareUpdate, urls: [bareUrl] }, nowMs: now + 3,
+    })
+    expect((await t.run(ctx => readAuthority(ctx, bareUrl)))?.revision).toBe(0)
+    expect((await t.run(ctx => readRepresentationAuthority(ctx, bareUrl)))?.revision).toBe(1)
+
+    // Now correct ONLY /view?article=1 (h1 -> h1Updated).
+    const obsBeforeCorrection = await t.run(ctx => latestObservation(ctx))
+    await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+      canonicalUrl: url1, publicLocator: bareUrl,
+      title: 'Article 1', attribution: 'Publisher', license: 'CC0-1.0',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      rightsProvenance: 'html_license', rightsPolicyVersion: 'learn-v2.rights.v2',
+      contentHash: h1Updated, contentType: 'text/html', verifiedExcerpt: 'Article 1 updated excerpt.',
+      fetch: { observationVersion: obsBeforeCorrection, urls: [url1] }, nowMs: now + 4,
+    })
+
+    // Delivery MUST suppress stale bare `/view` and stale `/view?article=1`, while keeping `/view?article=2` deliverable!
+    const delivery = await owner.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: 1,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: 'query-delivery-iso-1',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: bareUrl, publicLocator: bareUrl,
+            title: 'Bare View', attribution: 'Publisher', license: 'CC0-1.0',
+            rightsStatus: 'permitted', rightsProvenance: 'html_license',
+            rightsRevision: 0, grants: storedBare.grants,
+            verifiedContentHash: hBare1, verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Bare view original excerpt.',
+          },
+          {
+            canonicalUrl: url1, publicLocator: bareUrl,
+            title: 'Article 1', attribution: 'Publisher', license: 'CC0-1.0',
+            rightsStatus: 'permitted', rightsProvenance: 'html_license',
+            rightsRevision: 0, grants: stored1.grants,
+            verifiedContentHash: h1, verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Article 1 original excerpt.',
+          },
+          {
+            canonicalUrl: url2, publicLocator: bareUrl,
+            title: 'Article 2', attribution: 'Publisher', license: 'CC0-1.0',
+            rightsStatus: 'permitted', rightsProvenance: 'html_license',
+            rightsRevision: 0, grants: stored2.grants,
+            verifiedContentHash: h2, verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Article 2 original excerpt.',
+          },
+        ],
+      },
+      nowMs: now + 5,
+    })
+    expect(delivery.admitted).toBe(true)
+    if (!delivery.admitted) throw new Error('Expected admitted delivery')
+    expect(delivery.suppressedCanonicalUrls?.sort()).toEqual([bareUrl, url1].sort())
+    expect(delivery.persistedFolderlessSources?.map(row => row.canonicalUrl)).toEqual([url2])
+
+    // Explicit path/robots denial on bare `/view` MUST suppress ALL THREE (/view, /view?article=1, /view?article=2)!
+    await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      urls: [bareUrl],
+      reason: 'robots_denied',
+      nowMs: now + 6,
+    })
+    const voidAfter = (await t.run(ctx => ctx.db.get(created.voidId)))!
+    const afterRobots = await owner.mutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: voidAfter.revision,
+      },
+      acceptedSnapshotPins: [],
+      idempotencyKey: 'query-delivery-iso-robots',
+      deliverHelp: true,
+      folderlessDelivery: {
+        stage: 'lesson',
+        candidates: [
+          {
+            canonicalUrl: bareUrl, publicLocator: bareUrl,
+            title: 'Bare View', attribution: 'Publisher', license: 'CC0-1.0',
+            rightsStatus: 'permitted', rightsProvenance: 'html_license',
+            rightsRevision: 1,
+            verifiedContentHash: hBare2, verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Bare view updated excerpt.',
+          },
+          {
+            canonicalUrl: url1, publicLocator: bareUrl,
+            title: 'Article 1', attribution: 'Publisher', license: 'CC0-1.0',
+            rightsStatus: 'permitted', rightsProvenance: 'html_license',
+            rightsRevision: 1,
+            verifiedContentHash: h1Updated, verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Article 1 updated excerpt.',
+          },
+          {
+            canonicalUrl: url2, publicLocator: bareUrl,
+            title: 'Article 2', attribution: 'Publisher', license: 'CC0-1.0',
+            rightsStatus: 'permitted', rightsProvenance: 'html_license',
+            rightsRevision: 0, grants: stored2.grants,
+            verifiedContentHash: h2, verifiedContentType: 'text/html',
+            verifiedExcerpt: 'Article 2 original excerpt.',
+          },
+        ],
+      },
+      nowMs: now + 7,
+    })
+    expect(afterRobots.admitted).toBe(true)
+    if (!afterRobots.admitted) throw new Error('Expected admitted delivery after robots denial')
+    expect(afterRobots.suppressedCanonicalUrls?.sort()).toEqual([bareUrl, url1, url2].sort())
+    expect(afterRobots.persistedFolderlessSources).toBeUndefined()
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test('#848 Fix #8: raw representation query is excluded from folderless storage and T0 rediscovery while distinct query siblings deduplicate by opaque representation identity', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 10, 14, 0, 0)
+    await seedApprovedActionProfiles(t, now)
+    await t.run(ctx => ctx.db.insert('users', {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      name: OWNER.name,
+      learnV2Entitlement: { enabled: true, updatedAt: now },
+    }))
+    const owner = t.withIdentity(OWNER)
+    const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Symplectic Floer homology',
+      familiarity: 'Heard the terms',
+      focus: 'Lagrangian intersections',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const queryUrl1 = 'https://query-safe.example.org/view?article=8675309'
+    const queryUrl2 = 'https://query-safe.example.org/view?article=9999999'
+    const hash1 = '1'.repeat(64)
+    const hash2 = '2'.repeat(64)
+
+    const safeFetchSpy = vi.spyOn(safeFetchModule, 'safeFetchSource')
+    // 1. Discover /view?article=8675309 via the real registered `discoverSources` action.
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 1, key: 'Symplectic_Floer_homology', title: 'Symplectic Floer homology' }] }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(queryUrl1)
+      return {
+        ...makeSafeFetchSuccess(
+          queryUrl1,
+          'permitted',
+          'Symplectic Floer homology Lagrangian intersections verified excerpt 1.',
+          { title: 'Symplectic Floer Homology Lagrangian Intersections', license: 'CC0-1.0' },
+        ),
+        finalUrl: queryUrl1,
+        observedUrls: [requested, queryUrl1],
+        publicLocator: 'https://query-safe.example.org/',
+        contentHash: hash1,
+      }
+    })
+
+    const firstClient = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: created.revision,
+      },
+      coverageThreshold: 1,
+      idempotencyKey: 'fix8-discover-1',
+    })
+    expect(firstClient.ok).toBe(true)
+    expect(firstClient.candidates).toHaveLength(1)
+    expect(JSON.stringify(firstClient)).not.toContain('8675309')
+    expect(firstClient.candidates[0]?.url).toBe('https://query-safe.example.org/')
+
+    // Assert persisted folderless row and shared authority NEVER store raw query `8675309`
+    // and DO store opaque `repr:sha256:...` representationKey!
+    const storedAfterFirst = await t.run(async ctx => ({
+      folderless: await ctx.db.query('phaseGFolderlessSources').collect(),
+      shared: await ctx.db.query('phaseGSharedPublicSources').collect(),
+    }))
+    expect(storedAfterFirst.folderless).toHaveLength(1)
+    expect(JSON.stringify(storedAfterFirst.folderless)).not.toContain('8675309')
+    expect(JSON.stringify(storedAfterFirst.shared)).not.toContain('8675309')
+    expect(storedAfterFirst.folderless[0]?.representationKey).toMatch(/^repr:sha256:[a-f0-9]{64}$/u)
+    expect(storedAfterFirst.folderless[0]?.canonicalUrl).toBe('https://query-safe.example.org/view')
+    expect(storedAfterFirst.folderless[0]?.publicLocator).toBe('https://query-safe.example.org/')
+
+    // 2. Promote to T0 and rediscover via registered `discoverSources` -> raw query `8675309` MUST NOT appear!
+    const source1 = storedAfterFirst.folderless[0]!
+    const promoted = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: created.voidId,
+      sourceId: source1._id,
+      expectedSourceRevision: source1.revision,
+    }) as { promoted: boolean, voidRevision: number }
+    expect(promoted.promoted).toBe(true)
+
+    const rediscoveryClient = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: promoted.voidRevision,
+      },
+      coverageThreshold: 1,
+      idempotencyKey: 'fix8-rediscover-t0',
+    })
+    expect(rediscoveryClient.ok).toBe(true)
+    expect(rediscoveryClient.candidates).toHaveLength(1)
+    expect(JSON.stringify(rediscoveryClient)).not.toContain('8675309')
+    expect(rediscoveryClient.candidates[0]?.url).toBe('https://query-safe.example.org/')
+
+    // Also verify raw prepareDiscoveryContext never projects raw query `8675309`!
+    const prepContext = await t.query(internal.learnPhaseGSearch.prepareDiscoveryContext, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: promoted.voidRevision,
+      },
+    })
+    expect(JSON.stringify(prepContext)).not.toContain('8675309')
+
+    // 3. Discover distinct query sibling /view?article=9999999 alongside /view?article=8675309:
+    //    both persist with distinct opaque representationKey values and deduplicate accurately!
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? {
+            pages: [
+              { id: 1, key: 'Symplectic_Floer_homology', title: 'Symplectic Floer homology' },
+              { id: 2, key: 'Lagrangian_Floer_homology', title: 'Lagrangian Floer homology' },
+            ],
+          }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      const isSecond = requested.includes('Lagrangian_Floer_homology')
+      const target = isSecond ? queryUrl2 : queryUrl1
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(target)
+      return {
+        ...makeSafeFetchSuccess(
+          target,
+          'permitted',
+          isSecond
+            ? 'Symplectic Floer homology Maslov index Lagrangian intersections excerpt 2.'
+            : 'Symplectic Floer homology Lagrangian intersections verified excerpt 1.',
+          {
+            title: isSecond ? 'Symplectic Floer Homology Maslov Index' : 'Symplectic Floer Homology Lagrangian Intersections',
+            license: 'CC0-1.0',
+          },
+        ),
+        finalUrl: target,
+        observedUrls: [requested, target],
+        publicLocator: 'https://query-safe.example.org/',
+        contentHash: isSecond ? hash2 : hash1,
+      }
+    })
+
+    const voidAfterPromote = (await t.run(ctx => ctx.db.get(created.voidId)))!
+    const siblingClient = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: voidAfterPromote.revision,
+      },
+      coverageThreshold: 2,
+      idempotencyKey: 'fix8-discover-sibling',
+    })
+    expect(siblingClient.ok).toBe(true)
+    expect(JSON.stringify(siblingClient)).not.toContain('8675309')
+    expect(JSON.stringify(siblingClient)).not.toContain('9999999')
+    const siblingRows = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())
+    expect(siblingRows).toHaveLength(2)
+    expect(JSON.stringify(siblingRows)).not.toContain('8675309')
+    expect(JSON.stringify(siblingRows)).not.toContain('9999999')
+    expect(new Set(siblingRows.map(r => r.representationKey)).size).toBe(2)
+  }
+  finally {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  }
+})
+
+test('#848 R2 A3: query-stripped URL never hides verified bare /view after promoting /view?article=8675309, and correcting one promoted query sibling preserves unaffected sibling in discoverSources', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 10, 15, 0, 0)
+    await seedApprovedActionProfiles(t, now)
+    await t.run(ctx => ctx.db.insert('users', {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      name: OWNER.name,
+      learnV2Entitlement: { enabled: true, updatedAt: now },
+    }))
+    const owner = t.withIdentity(OWNER)
+    const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Homological mirror symmetry',
+      familiarity: 'Heard the terms',
+      focus: 'Fukaya categories',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const bareUrl = 'https://repr-iso.example.org/view'
+    const queryUrl1 = `${bareUrl}?article=8675309`
+    const queryUrl2 = `${bareUrl}?article=2`
+    const hash1 = '1'.repeat(64)
+    const hash1Updated = '9'.repeat(64)
+    const hash2 = '2'.repeat(64)
+    const hashBare = '3'.repeat(64)
+
+    const safeFetchSpy = vi.spyOn(safeFetchModule, 'safeFetchSource')
+
+    // Part 1: Discover and promote /view?article=8675309 to T0, then discover verified bare /view with different content -> BOTH retained!
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 1, key: 'Fukaya_category_1', title: 'Homological mirror symmetry Fukaya categories' }] }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(queryUrl1)
+      return {
+        ...makeSafeFetchSuccess(
+          queryUrl1,
+          'permitted',
+          'Homological mirror symmetry Fukaya categories first verified excerpt.',
+          { title: 'Homological Mirror Symmetry Article One', license: 'CC0-1.0' },
+        ),
+        finalUrl: queryUrl1,
+        observedUrls: [requested, queryUrl1],
+        publicLocator: 'https://repr-iso.example.org/',
+        contentHash: hash1,
+      }
+    })
+
+    const first = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: created.revision,
+      },
+      coverageThreshold: 1,
+      idempotencyKey: 'a3-discover-query1',
+    })
+    expect(first.ok).toBe(true)
+    expect(first.candidates).toHaveLength(1)
+    expect(JSON.stringify(first)).not.toContain('8675309')
+
+    const rowsAfterFirst = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())
+    expect(rowsAfterFirst).toHaveLength(1)
+    const promoted1 = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+      folderlessVoidId: created.voidId,
+      sourceId: rowsAfterFirst[0]!._id,
+      expectedSourceRevision: rowsAfterFirst[0]!.revision,
+    }) as { promoted: boolean, voidRevision: number }
+    expect(promoted1.promoted).toBe(true)
+
+    // Now rediscover where verified bare `/view` is returned with DIFFERENT content hash -> MUST retain BOTH!
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 2, key: 'Fukaya_category_bare', title: 'Homological mirror symmetry Fukaya overview' }] }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(bareUrl)
+      return {
+        ...makeSafeFetchSuccess(
+          bareUrl,
+          'permitted',
+          'Homological mirror symmetry Fukaya categories bare overview excerpt.',
+          { title: 'Homological Mirror Symmetry Bare Overview', license: 'CC0-1.0' },
+        ),
+        finalUrl: bareUrl,
+        observedUrls: [requested, bareUrl],
+        publicLocator: 'https://repr-iso.example.org/',
+        contentHash: hashBare,
+      }
+    })
+
+    const second = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: promoted1.voidRevision,
+      },
+      coverageThreshold: 2,
+      idempotencyKey: 'a3-discover-bare-alongside-query1',
+    })
+    expect(second.ok).toBe(true)
+    expect(second.candidates).toHaveLength(2)
+    expect(new Set(second.candidates.map(c => c.id)).size).toBe(2)
+    expect(second.candidates.map(c => c.title).sort()).toEqual([
+      'Homological Mirror Symmetry Article One',
+      'Homological Mirror Symmetry Bare Overview',
+    ])
+    expect(JSON.stringify(second)).not.toContain('8675309')
+
+    const rowsAfterBare = await t.run(ctx => ctx.db.query('phaseGFolderlessSources').collect())
+    expect(rowsAfterBare).toHaveLength(2)
+    expect(new Set(rowsAfterBare.map(r => r.representationKey)).size).toBe(2)
+
+    // Part 2: Promote two distinct query siblings (/view?article=1 and /view?article=2) on a fresh Void,
+    //         correct ONLY the first at delivery time -> unaffected second sibling MUST still be returned!
+    const created2 = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Derived algebraic geometry',
+      familiarity: 'Heard the terms',
+      focus: 'Cotangent complexes',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? {
+            pages: [
+              { id: 11, key: 'Derived_geo_1', title: 'Derived algebraic geometry cotangent 1' },
+              { id: 12, key: 'Derived_geo_2', title: 'Derived algebraic geometry cotangent 2' },
+            ],
+          }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      const isSecond = requested.includes('Derived_geo_2')
+      const target = isSecond ? queryUrl2 : queryUrl1
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(target)
+      return {
+        ...makeSafeFetchSuccess(
+          target,
+          'permitted',
+          isSecond
+            ? 'Derived algebraic geometry cotangent complexes sibling two excerpt.'
+            : 'Derived algebraic geometry cotangent complexes sibling one excerpt.',
+          {
+            title: isSecond ? 'Derived Geometry Sibling Two' : 'Derived Geometry Sibling One',
+            license: 'CC0-1.0',
+          },
+        ),
+        finalUrl: target,
+        observedUrls: [requested, target],
+        publicLocator: 'https://repr-iso.example.org/',
+        contentHash: isSecond ? hash2 : hash1,
+      }
+    })
+
+    const seededSiblings = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created2.voidId,
+        expectedVoidRevision: created2.revision,
+      },
+      coverageThreshold: 2,
+      idempotencyKey: 'a3-seed-two-siblings',
+    })
+    expect(seededSiblings.ok).toBe(true)
+    expect(seededSiblings.candidates).toHaveLength(2)
+
+    const void2Sources = await t.run(ctx => ctx.db
+      .query('phaseGFolderlessSources')
+      .withIndex('by_userId_and_folderlessVoidId', q => q
+        .eq('userId', OWNER.tokenIdentifier).eq('folderlessVoidId', created2.voidId))
+      .collect())
+    expect(void2Sources).toHaveLength(2)
+    let latestVoid2Rev = (await t.run(ctx => ctx.db.get(created2.voidId)))!.revision
+    for (const row of void2Sources) {
+      const p = await owner.mutation(api.learnPhaseGEmptyKb.promoteDiscoveredSourceToT0, {
+        folderlessVoidId: created2.voidId,
+        sourceId: row._id,
+        expectedSourceRevision: row.revision,
+      }) as { promoted: boolean, voidRevision: number }
+      expect(p.promoted).toBe(true)
+      latestVoid2Rev = p.voidRevision
+    }
+
+    // Now rediscover with coverageThreshold: 3 (both T0 siblings load in `existing_accepted`, then the 3rd stage
+    // triggers a publisher fetch during which ONLY sibling 1 `/view?article=8675309` is corrected!).
+    // Wait: during the 3rd fetch we correct sibling 1 in canonical authority (WITHOUT bumping void2.revision via
+    // a cross-owner content update — wait: storeVerifiedSharedPublicSource WILL sweep sibling 1 and bump void2.revision
+    // unless we pass a non-folderless update or test delivery-time suppression directly!).
+    // Let's verify BOTH:
+    // (a) Direct delivery-time correction via `commitDiscoveryDeliveryAuthority` with BOTH promoted siblings ->
+    //     only sibling 1 is suppressed, sibling 2 survives (`admitted: true`, `suppressedFolderlessSourceIds: [id1]`)!
+    // (b) End-to-end `discoverSources` where sibling 1 is corrected mid-run before delivery ->
+    //     `discoverSources` returns ONLY unaffected sibling 2!
+    const promotedRows = await t.run(ctx => ctx.db
+      .query('phaseGFolderlessSources')
+      .withIndex('by_userId_and_folderlessVoidId', q => q
+        .eq('userId', OWNER.tokenIdentifier).eq('folderlessVoidId', created2.voidId))
+      .collect())
+    const sibling1Row = promotedRows.find(r => r.title === 'Derived Geometry Sibling One')!
+    const sibling2Row = promotedRows.find(r => r.title === 'Derived Geometry Sibling Two')!
+    expect(sibling1Row.representationKey).toBeDefined()
+    expect(sibling2Row.representationKey).toBeDefined()
+    expect(sibling1Row.representationKey).not.toBe(sibling2Row.representationKey)
+
+    // Interleave sibling 1's canonical correction via the real registered `storeVerifiedSharedPublicSource`
+    // during the 3rd stage's safeFetch so prepareDiscoveryContext saw BOTH promoted T0 siblings,
+    // then before delivery ONLY sibling 1 (`/view?article=8675309`) advances to hash1Updated!
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 13, key: 'Derived_geo_3', title: 'Derived algebraic geometry cotangent 3' }] }
+        : { message: { items: [] } },
+    ))))
+    let correctedMidRun = false
+    safeFetchSpy.mockImplementation(async () => {
+      if (!correctedMidRun) {
+        correctedMidRun = true
+        const latestObs = await t.run(async (ctx) => {
+          const { latestObservation } = await import('./lib/learnPhaseGSourceAuthority')
+          return await latestObservation(ctx)
+        })
+        await t.mutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+          canonicalUrl: queryUrl1,
+          publicLocator: bareUrl,
+          title: 'Derived Geometry Sibling One Updated',
+          attribution: 'Publisher',
+          license: 'CC0-1.0',
+          rightsProvenance: 'html_license',
+          contentHash: hash1Updated,
+          contentType: 'text/html',
+          verifiedExcerpt: 'Updated sibling one excerpt.',
+          fetch: { observationVersion: latestObs, urls: [queryUrl1] },
+          nowMs: now + 50,
+        })
+      }
+      throw new SafeFetchError('network_failure')
+    })
+
+    const filteredDelivery = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created2.voidId,
+        expectedVoidRevision: latestVoid2Rev,
+      },
+      coverageThreshold: 3,
+      idempotencyKey: 'a3-correct-sibling1-keep-sibling2',
+    })
+    expect(filteredDelivery.ok).toBe(true)
+    expect(filteredDelivery.candidates).toHaveLength(1)
+    expect(filteredDelivery.candidates[0]?.title).toBe('Derived Geometry Sibling Two')
+    expect(filteredDelivery.candidates[0]?.id).toBe(sibling2Row.publicSourceId)
+    expect(JSON.stringify(filteredDelivery)).not.toContain('Derived Geometry Sibling One')
+  }
+  finally {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  }
+})
+
+test('#848 R3 A3: legacy base-format promoted T0 /view?article=8675309 without representationKey retains both legacy T0 and verified bare /view with zero raw query leak', async () => {
+  vi.useFakeTimers()
+  try {
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 10, 16, 0, 0)
+    await seedApprovedActionProfiles(t, now)
+    await t.run(ctx => ctx.db.insert('users', {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      name: OWNER.name,
+      learnV2Entitlement: { enabled: true, updatedAt: now },
+    }))
+    const owner = t.withIdentity(OWNER)
+    const created = await owner.mutation(api.learnPhaseGEmptyKb.createOrResumeFolderlessVoid, {
+      title: 'Homological mirror symmetry',
+      familiarity: 'Heard the terms',
+      focus: 'Fukaya categories',
+    }) as { voidId: Id<'phaseGFolderlessVoids'>, revision: number }
+
+    const bareUrl = 'https://example.org/view'
+    const legacyQueryUrl = `${bareUrl}?article=8675309`
+    const legacyHash = '4'.repeat(64)
+    const bareHash = '5'.repeat(64)
+
+    // Seed a base-format promoted T0 row with query-bearing canonicalUrl and NO representationKey/rightsGrants.
+    await t.run(ctx => ctx.db.insert('phaseGFolderlessSources', {
+      storageVersion: 'learn-v2.phase-g-storage.v1',
+      userId: OWNER.tokenIdentifier,
+      folderlessVoidId: created.voidId,
+      sourceKey: 'cand:legacyt0opaque0001',
+      publicSourceId: 'cand:legacyt0opaque0001',
+      canonicalUrl: legacyQueryUrl,
+      intentRevision: 1,
+      tier: 'T0',
+      originalTier: 'T1',
+      title: 'Legacy Homological Mirror Symmetry Article',
+      displayHost: 'example.org',
+      publicLocator: legacyQueryUrl,
+      attribution: 'Example Publisher (CC0-1.0)',
+      license: 'CC0-1.0',
+      rightsStatus: 'permitted',
+      rightsProvenance: 'html_license',
+      verifiedContentHash: legacyHash,
+      verifiedContentType: 'text/html',
+      verifiedExcerpt: 'Homological mirror symmetry Fukaya categories legacy promoted T0 excerpt.',
+      hasEntailmentVerifiedT0Block: true,
+      verifiedTeachingBlockId: 'blk-legacy-t0',
+      verifiedBlockAt: now - 5_000,
+      promotedAt: now - 5_000,
+      revision: 2,
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+    }))
+
+    const safeFetchSpy = vi.spyOn(safeFetchModule, 'safeFetchSource')
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => new Response(JSON.stringify(
+      String(input).includes('wikipedia.org')
+        ? { pages: [{ id: 21, key: 'Fukaya_category_bare_r3', title: 'Homological mirror symmetry Fukaya overview' }] }
+        : { message: { items: [] } },
+    ))))
+    safeFetchSpy.mockImplementation(async (requested, options) => {
+      if (!requested.includes('wikipedia.org')) throw new SafeFetchError('network_failure')
+      options?.onSourceUrl?.(requested)
+      options?.onSourceUrl?.(bareUrl)
+      return {
+        ...makeSafeFetchSuccess(
+          bareUrl,
+          'permitted',
+          'Homological mirror symmetry Fukaya categories verified bare view excerpt.',
+          { title: 'Verified Bare View Overview', license: 'CC0-1.0' },
+        ),
+        finalUrl: bareUrl,
+        observedUrls: [requested, bareUrl],
+        publicLocator: bareUrl,
+        contentHash: bareHash,
+      }
+    })
+
+    const rediscovered = await owner.action(api.learnPhaseGDiscoveryAction.discoverSources, {
+      teachingScope: {
+        kind: 'folderless_first_lesson',
+        folderlessVoidId: created.voidId,
+        expectedVoidRevision: created.revision,
+      },
+      coverageThreshold: 2,
+      idempotencyKey: 'r3-a3-legacy-t0-plus-bare-view',
+    })
+    expect(rediscovered.ok).toBe(true)
+    expect(rediscovered.candidates).toHaveLength(2)
+    expect(rediscovered.candidates.map(c => c.title).sort()).toEqual([
+      'Legacy Homological Mirror Symmetry Article',
+      'Verified Bare View Overview',
+    ])
+    // Projected candidates and locators must NEVER leak the raw query string!
+    expect(JSON.stringify(rediscovered)).not.toContain('8675309')
+    expect(JSON.stringify(rediscovered)).not.toContain('article=')
+
+    const persistedRows = await t.run(ctx => ctx.db
+      .query('phaseGFolderlessSources')
+      .withIndex('by_userId_and_folderlessVoidId', q => q
+        .eq('userId', OWNER.tokenIdentifier)
+        .eq('folderlessVoidId', created.voidId))
+      .collect())
+    expect(persistedRows).toHaveLength(2)
+    const bareRow = persistedRows.find(r => r.title === 'Verified Bare View Overview')
+    expect(bareRow).toMatchObject({
+      canonicalUrl: bareUrl,
+      publicLocator: bareUrl,
+      verifiedContentHash: bareHash,
+      rightsStatus: 'permitted',
+    })
+    expect(bareRow?.representationKey).toBeDefined()
+  }
+  finally {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  }
 })

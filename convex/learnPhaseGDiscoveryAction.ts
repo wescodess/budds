@@ -11,8 +11,8 @@ import {
 } from '../shared/learn-phase-g-capabilities'
 import {
   canonicalizeDiscoveryUrl,
-  canonicalizeSharedPublicSourceUrl,
   createLabelledT2FallbackNotice,
+  deriveCanonicalRepresentationUrl,
   extractObjectiveGapTerms,
   matchCuratedOerCatalog,
   PHASE_G_DISCOVERY_RUN_DEADLINE_MS,
@@ -60,6 +60,7 @@ import { admitActionHelp } from './lib/learnV2HelpActions'
 import {
   computeKeyedQueryFingerprint,
   computeOpaquePublicSourceId,
+  isProviderLaneEnabled,
   phaseGTeachingScopeValidator,
   type AcceptedSnapshotPin,
   type PhaseGTeachingScope,
@@ -88,7 +89,7 @@ export type PhaseGDiscoveryAdapters = {
   searchCrossref?: typeof searchCrossrefOpenDatabase
   searchFreeWeb?: typeof searchFreeWebTier
   searchExa?: typeof searchExaLite
-  safeFetch?: (url: string, options?: { deadlineMs?: number, now?: () => number }) => Promise<SafeFetchResult>
+  safeFetch?: (url: string, options?: Parameters<typeof safeFetchSource>[1]) => Promise<SafeFetchResult>
   nominateUrls?: (input: { query: string, gapTerms: readonly string[], limit: number }) => Promise<readonly { url: string, title?: string }[]> | readonly { url: string, title?: string }[]
   extractCitationUrls?: (candidate: DiscoveryCandidate) => readonly string[]
   nowMs?: () => number
@@ -155,7 +156,7 @@ function toLearnerSafeReason(reason: string | undefined): PhaseGClientDiscoveryR
 }
 
 function toSafePublicLocator(candidate: DiscoveryCandidate): string {
-  if (candidate.lane === 'existing_accepted') {
+  if (candidate.lane === 'existing_accepted' && candidate.sourceKind === 'folder_document') {
     return candidate.url
   }
   const source = candidate.publicLocator ?? candidate.url
@@ -227,6 +228,8 @@ export async function projectPhaseGDiscoveryResultForClient(
 
 const NO_T2_FALLBACK_REASONS = new Set([
   'assessment_help_denied',
+  'suppression_failed',
+  'phase_g_disabled',
   'account_deletion_active',
   'learn_v2_access_denied',
   'privacy_screen_rejected',
@@ -569,6 +572,7 @@ export async function orchestratePhaseGDiscovery(
     coverageThreshold?: number
     existingAcceptedCandidates: DiscoveryCandidate[]
     existingAcceptedExcludeUrls?: string[]
+    existingAcceptedExcludeRepresentationKeys?: string[]
     acceptedSnapshotPins?: AcceptedSnapshotPin[]
     sharedPublicCandidates?: DiscoveryCandidate[]
   }
@@ -646,7 +650,6 @@ export async function orchestratePhaseGDiscovery(
   const runExa = adapters.searchExa ?? searchExaLite
   const getExaConfig = adapters.readExaConfig ?? (() => readExaLiteConfig(adapters.env))
   const getFreeWebConfig = adapters.readFreeWebConfig ?? (() => readFreeWebSearchConfig(adapters.env))
-  const runSafeFetch = adapters.safeFetch ?? ((url, options) => safeFetchSource(url, options))
 
   let publisherFetchSeq = 0
 
@@ -738,6 +741,7 @@ export async function orchestratePhaseGDiscovery(
         reservationId,
         permitToken,
         expectedRevision: reservationRevision,
+        publisherUrl: candidate.url,
         ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
       }) as Record<string, unknown>
     }
@@ -754,6 +758,11 @@ export async function orchestratePhaseGDiscovery(
 
     if (dispatch.kind !== 'dispatched') {
       const reasonCode = typeof dispatch.reason === 'string' ? dispatch.reason : String(dispatch.kind)
+      if (reasonCode === 'phase_g_disabled') {
+        await bestEffortCancelUndispatched(ctx, {
+          tokenIdentifier: identity.tokenIdentifier, reservationId, permitToken, reasonCode,
+        })
+      }
       return {
         verified: false,
         reasonCode,
@@ -782,91 +791,114 @@ export async function orchestratePhaseGDiscovery(
       return { verified: false, reasonCode: 'run_deadline_exceeded' }
     }
 
+    const observedUrls = new Set([candidate.url])
+    const suppress = async (reason: 'rights_prohibited' | 'rights_unknown' | 'robots_denied') => {
+      try {
+        const result = await ctx.runMutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+          urls: [...observedUrls],
+          publisherReservationId: reservationId,
+          tokenIdentifier: identity.tokenIdentifier,
+          reason,
+          ...(scope.kind === 'folderless_first_lesson' ? { folderlessVoidId: scope.folderlessVoidId } : {}),
+          ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
+        })
+        return result.kind === 'invalidated'
+      }
+      catch {
+        return false
+      }
+    }
     try {
-      const fetched = await runSafeFetch(candidate.url, {
-        deadlineMs: Math.min(DEFAULT_DEADLINE_MS, remainingForFetch),
-        now: getNowMs,
+      const observe = (url: string) => { observedUrls.add(url) }
+      const fetched = await (adapters.safeFetch ?? safeFetchSource)(candidate.url, {
+        deadlineMs: Math.min(DEFAULT_DEADLINE_MS, remainingForFetch), now: getNowMs,
+        onSourceUrl: observe, onRobotsDenied: observe,
       })
+      for (const url of fetched.observedUrls ?? []) observe(url)
+      observe(fetched.finalUrl)
+
+      const rightsBlocked = fetched.rights.status === 'prohibited' || fetched.rights.status === 'unknown'
+      const invalidationReason = fetched.rights.status === 'prohibited'
+        ? 'rights_prohibited' as const
+        : 'rights_unknown' as const
+      if (rightsBlocked) {
+        const suppressed = await suppress(invalidationReason)
+        await bestEffortSettle(ctx, {
+          tokenIdentifier: identity.tokenIdentifier,
+          reservationId,
+          permitToken,
+          settlementIdempotencyKey: settlementKey,
+          outcome: 'definitive_no_charge',
+          actualChargeMicroUsd: 0,
+          resultCount: 0,
+          outcomeCode: invalidationReason,
+          ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
+        })
+        return suppressed
+          ? { verified: false, reasonCode: invalidationReason }
+          : { verified: false, reasonCode: 'suppression_failed', fatalDenial: true }
+      }
+
+      // Record definitive publisher observations (including excerptless replacements
+      // like permitted PDFs and mid-flight rollback corrections) against the live
+      // dispatched reservation BEFORE settling or deciding cache/candidate eligibility.
+      const hasExcerpt = Boolean(fetched.excerpt?.trim())
+      const citationUrls = hasExcerpt ? extractInlineCitationUrlsFromExcerpt(fetched.excerpt!) : []
+      let stored:
+        | { kind: 'disabled' | 'rejected' | 'withdrawn' | 'observed' }
+        | { kind: 'stored' | 'updated', sourceId: string, rightsRevision: number, representationKey?: string, grants: Array<{ id: string, key: string, revision: number, pathOnly?: true }> }
+        | null = null
+      if (typeof dispatch.observationVersion === 'number'
+        && (fetched.rights.provenance === 'link_license' || fetched.rights.provenance === 'html_license')) {
+        const publisher = new URL(fetched.finalUrl).hostname
+        stored = await ctx.runMutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
+          canonicalUrl: fetched.finalUrl,
+          fetch: { observationVersion: dispatch.observationVersion, urls: [...observedUrls] },
+          publisherReservationId: reservationId,
+          tokenIdentifier: identity.tokenIdentifier,
+          publicLocator: fetched.publicLocator,
+          title: fetched.title?.trim() || deriveNeutralPublisherTitleFromUrl(fetched.finalUrl),
+          publisher,
+          attribution: fetched.license ? `${publisher} (${fetched.license})` : publisher,
+          license: fetched.license, licenseUrl: fetched.licenseUrl,
+          rightsProvenance: fetched.rights.provenance,
+          rightsPolicyVersion: fetched.rights.policyVersion,
+          contentHash: fetched.contentHash, contentType: fetched.contentType, verifiedExcerpt: fetched.excerpt ?? '',
+          citationUrls, nowMs: resolveNow(),
+        })
+      }
+
+      const storedRightsRevision = stored && 'rightsRevision' in stored ? stored.rightsRevision : undefined
+      const storedRepresentationKey = stored && 'representationKey' in stored ? stored.representationKey : undefined
+      const storedGrants = stored && 'grants' in stored ? stored.grants : undefined
+      const eligibleCandidate = hasExcerpt && storedRightsRevision !== undefined
 
       await bestEffortSettle(ctx, {
         tokenIdentifier: identity.tokenIdentifier,
         reservationId,
         permitToken,
         settlementIdempotencyKey: settlementKey,
-        outcome: fetched.rights.status === 'prohibited' ? 'definitive_no_charge' : 'charged',
+        outcome: 'charged',
         actualChargeMicroUsd: 0,
-        resultCount: fetched.rights.status === 'prohibited' ? 0 : 1,
-        outcomeCode: fetched.rights.status === 'prohibited' ? 'rights_prohibited' : 'publisher_fetch_verified',
+        resultCount: eligibleCandidate ? 1 : 0,
+        outcomeCode: eligibleCandidate ? 'publisher_fetch_verified' : 'publisher_unverified',
         ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
       })
 
-      if (fetched.rights.status === 'prohibited') {
-        // A5: Immediately invalidate matching cached shared public sources AND
-        // owner folderless excerpts when live fetch observes rights withdrawal.
-        try {
-          await ctx.runMutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
-            urls: [candidate.url, fetched.finalUrl],
-            tokenIdentifier: identity.tokenIdentifier,
-            ...(scope.kind === 'folderless_first_lesson'
-              ? { folderlessVoidId: scope.folderlessVoidId }
-              : {}),
-            ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
-          })
-        }
-        catch {
-          // Best-effort invalidation; live candidate is still rejected below.
-        }
-        return { verified: false, reasonCode: 'rights_prohibited' }
+      if (typeof dispatch.observationVersion !== 'number' || !hasExcerpt
+        || (fetched.rights.provenance !== 'link_license' && fetched.rights.provenance !== 'html_license')) {
+        return { verified: false, reasonCode: 'publisher_unverified' }
       }
-
-      const citationUrls = extractInlineCitationUrlsFromExcerpt(fetched.excerpt)
-
-      // M4 / ADR-0011: Store ONLY independently verified publisher material into
-      // `phaseGSharedPublicSources` — NEVER query-derived titles, discovery-candidate
-      // attribution/licence overrides, or query-bearing capability URLs.
-      const sharedCanonicalUrl = canonicalizeSharedPublicSourceUrl(fetched.finalUrl)
-      const sharedPublicLocator = canonicalizeSharedPublicSourceUrl(fetched.publicLocator)
-      if (
-        LEARN_PHASE_G_CAPABILITIES.sharedPublicSourceCache
-        && sharedCanonicalUrl
-        && sharedPublicLocator
-        && fetched.rights.status === 'permitted'
-        && (fetched.rights.provenance === 'link_license' || fetched.rights.provenance === 'html_license')
-        && fetched.excerpt?.trim()
-      ) {
-        const publisherHost = new URL(sharedCanonicalUrl).hostname
-        const publisherVerifiedTitle = fetched.title?.trim() || deriveNeutralPublisherTitleFromUrl(sharedCanonicalUrl)
-        const publisherAttribution = fetched.license
-          ? `${publisherHost} (${fetched.license})`
-          : publisherHost
-        const sharedCitationUrls = citationUrls
-          .map(url => canonicalizeSharedPublicSourceUrl(url))
-          .filter((url): url is string => url !== null)
-        try {
-          await ctx.runMutation(internal.learnPhaseGSearch.storeVerifiedSharedPublicSource, {
-            canonicalUrl: sharedCanonicalUrl,
-            publicLocator: sharedPublicLocator,
-            title: publisherVerifiedTitle,
-            publisher: publisherHost,
-            attribution: publisherAttribution,
-            ...(fetched.license ? { license: fetched.license } : {}),
-            ...(fetched.licenseUrl ? { licenseUrl: fetched.licenseUrl } : {}),
-            rightsProvenance: fetched.rights.provenance,
-            contentHash: fetched.contentHash,
-            contentType: fetched.contentType,
-            verifiedExcerpt: fetched.excerpt,
-            ...(sharedCitationUrls.length > 0 ? { citationUrls: sharedCitationUrls } : {}),
-            ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
-          })
-        }
-        catch {
-          // Shared cache writes are best-effort and never block verified delivery.
-        }
+      if (storedRightsRevision === undefined) {
+        return { verified: false, reasonCode: stored?.kind === 'disabled' ? 'phase_g_disabled' : 'rights_prohibited' }
       }
 
       return {
         verified: true,
         finalUrl: fetched.finalUrl,
+        ...(storedRepresentationKey ? { representationKey: storedRepresentationKey } : {}),
+        rightsRevision: storedRightsRevision,
+        grants: storedGrants,
         publicLocator: fetched.publicLocator,
         ...(fetched.title ? { title: fetched.title } : {}),
         ...(fetched.license ? { license: fetched.license } : {}),
@@ -880,8 +912,17 @@ export async function orchestratePhaseGDiscovery(
       }
     }
     catch (error) {
+      if (error instanceof SafeFetchError) {
+        for (const url of error.observedUrls ?? []) observedUrls.add(url)
+      }
       const code = error instanceof SafeFetchError ? error.code : 'safe_fetch_failed'
       const retryable = error instanceof SafeFetchError ? error.retryable : true
+      const withdrawalReason = code === 'robots_denied'
+        ? 'robots_denied' as const
+        : code === 'authentication_required'
+          ? 'rights_prohibited' as const
+          : null
+      const suppressionFailed = withdrawalReason !== null && !await suppress(withdrawalReason)
       await bestEffortSettle(ctx, {
         tokenIdentifier: identity.tokenIdentifier,
         reservationId,
@@ -891,6 +932,7 @@ export async function orchestratePhaseGDiscovery(
         outcomeCode: code,
         ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
       })
+      if (suppressionFailed) return { verified: false, reasonCode: 'suppression_failed', fatalDenial: true }
       return {
         verified: false,
         reasonCode: code,
@@ -903,6 +945,16 @@ export async function orchestratePhaseGDiscovery(
     provider: 'open_database_wikimedia' | 'open_database_crossref' | 'free_web_search' | 'web_exa_lite',
     limit: number,
   ): Promise<WaterfallStageExecutionResult> => {
+    // Re-read live lane capability switch right before reserving/dispatching
+    // so mid-flight rollback of paidOverflowExaLite (or any lane) halts before egress.
+    if (!isProviderLaneEnabled(provider)) {
+      return {
+        status: 'skipped',
+        candidates: [],
+        costMicroUsd: 0,
+        reasonCode: 'provider_lane_disabled',
+      }
+    }
     if (remainingRunMs() <= 0) {
       return {
         status: 'denied',
@@ -1107,6 +1159,22 @@ export async function orchestratePhaseGDiscovery(
       }
     }
 
+    if (!isProviderLaneEnabled(provider)) {
+      await bestEffortCancelUndispatched(ctx, {
+        tokenIdentifier: identity.tokenIdentifier,
+        reservationId,
+        permitToken,
+        reasonCode: 'provider_lane_disabled',
+        ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
+      })
+      return {
+        status: 'skipped',
+        candidates: [],
+        costMicroUsd: 0,
+        reasonCode: 'provider_lane_disabled',
+      }
+    }
+
     let dispatch: Record<string, unknown>
     try {
       dispatch = await ctx.runMutation(internal.learnPhaseGSearch.markPermitDispatched, {
@@ -1135,6 +1203,11 @@ export async function orchestratePhaseGDiscovery(
 
     if (dispatch.kind !== 'dispatched') {
       const reasonCode = typeof dispatch.reason === 'string' ? dispatch.reason : String(dispatch.kind)
+      if (reasonCode === 'phase_g_disabled') {
+        await bestEffortCancelUndispatched(ctx, {
+          tokenIdentifier: identity.tokenIdentifier, reservationId, permitToken, reasonCode,
+        })
+      }
       if (!paidProvider) {
         if (
           reasonCode === 'provider_cooldown_active'
@@ -1178,21 +1251,22 @@ export async function orchestratePhaseGDiscovery(
     const fallbackSettlementKey = await sha256Json({ idempotencyKey: args.idempotencyKey, provider, phase: 'settle_fallback' })
 
     const remainingBeforeFetch = remainingRunMs()
-    if (remainingBeforeFetch <= 0) {
+    if (remainingBeforeFetch <= 0 || !isProviderLaneEnabled(provider)) {
+      const reasonCode = remainingBeforeFetch <= 0 ? 'run_deadline_exceeded' : 'provider_lane_disabled'
       await bestEffortSettle(ctx, {
         tokenIdentifier: identity.tokenIdentifier,
         reservationId,
         permitToken,
         settlementIdempotencyKey: settlementKey,
         outcome: 'definitive_no_charge',
-        outcomeCode: 'run_deadline_exceeded',
+        outcomeCode: reasonCode,
         ...(resolveNow() !== undefined ? { nowMs: resolveNow() } : {}),
       })
       return {
         status: 'denied',
         candidates: [],
         costMicroUsd: 0,
-        reasonCode: 'run_deadline_exceeded',
+        reasonCode,
       }
     }
 
@@ -1468,6 +1542,7 @@ export async function orchestratePhaseGDiscovery(
       subjectArea: args.subjectArea,
       verifyPublisherCandidate,
       initialExcludeUrls: context.existingAcceptedExcludeUrls,
+      initialExcludeRepresentationKeys: context.existingAcceptedExcludeRepresentationKeys,
       maxPublisherFetchesPerStage: PHASE_G_MAX_PUBLISHER_FETCHES_PER_STAGE,
       maxPublisherFetchAttempts: PHASE_G_MAX_PUBLISHER_FETCHES_PER_RUN,
       runDeadlineAt,
@@ -1503,12 +1578,15 @@ export async function orchestratePhaseGDiscovery(
         .filter(candidate =>
           candidate.provenanceTier === 'T1'
           && candidate.publisherFetchVerified === true
-          && candidate.rightsStatus !== 'prohibited'
+          && candidate.rightsStatus === 'permitted'
           && Boolean(candidate.verifiedContentHash?.trim())
           && Boolean(candidate.verifiedExcerpt?.trim())
           && candidate.verifiedContentType !== undefined)
         .map(candidate => ({
           canonicalUrl: candidate.url,
+          ...(candidate.representationKey ? { representationKey: candidate.representationKey } : {}),
+          rightsRevision: candidate.rightsRevision,
+          grants: candidate.grants, cachePin: candidate.cachePin,
           publicLocator: candidate.publicLocator ?? candidate.url,
           title: candidate.verifiedTitle ?? candidate.title,
           attribution: candidate.attribution,
@@ -1525,11 +1603,37 @@ export async function orchestratePhaseGDiscovery(
         }))
     : undefined
 
+  // Check every web candidate not already covered by a snapshot or a pending write.
+  const pendingReprKeys = new Set(
+    persistableFolderlessT1
+      ?.map(row => row.representationKey)
+      .filter((key): key is string => typeof key === 'string'),
+  )
+  const pendingUrls = new Set(persistableFolderlessT1?.map(row => row.canonicalUrl))
+  const candidatePins = waterfall.candidates
+    .filter(candidate => candidate.sourceKind !== 'folder_document'
+      && !(scope.kind === 'blueprint' && candidate.lane === 'existing_accepted')
+      && (candidate.folderlessSourceId !== undefined
+        || (candidate.representationKey ? !pendingReprKeys.has(candidate.representationKey) : !pendingUrls.has(candidate.url))))
+    .map(candidate => ({
+      canonicalUrl: candidate.url,
+      ...(candidate.representationKey ? { representationKey: candidate.representationKey } : {}),
+      rightsRevision: candidate.rightsRevision,
+      verifiedContentHash: candidate.verifiedContentHash,
+      grants: candidate.grants,
+      cachePin: candidate.cachePin,
+      ...(candidate.folderlessSourceId
+        ? { folderlessSourceId: candidate.folderlessSourceId as Id<'phaseGFolderlessSources'> }
+        : {}),
+    }))
+  const deliveredSnapshots = new Set(waterfall.candidates.map(candidate => candidate.sourceSnapshotId))
+
   const deliveryAuthority = await ctx.runMutation(internal.learnPhaseGSearch.commitDiscoveryDeliveryAuthority, {
     tokenIdentifier: identity.tokenIdentifier,
     teachingScope: scope,
     idempotencyKey: args.idempotencyKey,
-    acceptedSnapshotPins: context.acceptedSnapshotPins ?? [],
+    acceptedSnapshotPins: (context.acceptedSnapshotPins ?? []).filter(pin => deliveredSnapshots.has(pin.sourceSnapshotId)),
+    ...(candidatePins.length > 0 ? { candidatePins } : {}),
     deliverHelp: !deadlineExceededBeforeCommit && waterfall.candidates.length > 0,
     ...(scope.kind === 'folderless_first_lesson' && !deadlineExceededBeforeCommit
       ? {
@@ -1544,7 +1648,10 @@ export async function orchestratePhaseGDiscovery(
   }) as {
     admitted: boolean
     reason?: string
-    persistedFolderlessSources?: Array<{ canonicalUrl: string, publicSourceId: string }>
+    persistedFolderlessSources?: Array<{ canonicalUrl: string, representationKey?: string, publicSourceId: string }>
+    suppressedCanonicalUrls?: string[]
+    suppressedRepresentationKeys?: string[]
+    suppressedFolderlessSourceIds?: string[]
   }
 
   if (!deliveryAuthority.admitted && deliveryAuthority.reason !== 'run_deadline_exceeded') {
@@ -1585,21 +1692,52 @@ export async function orchestratePhaseGDiscovery(
     }
   }
 
-  // Attach persisted opaque publicSourceId handles onto candidates for exact A9 parity.
+  // A withdrawal can land after verification but before the delivery transaction.
+  const suppressedUrls = new Set(deliveryAuthority.suppressedCanonicalUrls ?? [])
+  const suppressedReprKeys = new Set(deliveryAuthority.suppressedRepresentationKeys ?? [])
+  const suppressedFolderlessIds = new Set(deliveryAuthority.suppressedFolderlessSourceIds ?? [])
+  const hasSuppressions = suppressedUrls.size > 0 || suppressedReprKeys.size > 0 || suppressedFolderlessIds.size > 0
+  const allowed = !hasSuppressions ? waterfall.candidates : waterfall.candidates.filter((candidate) => {
+    if (candidate.sourceKind === 'folder_document') return true
+    if (candidate.folderlessSourceId && suppressedFolderlessIds.has(candidate.folderlessSourceId)) return false
+    if (candidate.representationKey) return !suppressedReprKeys.has(candidate.representationKey)
+    const url = deriveCanonicalRepresentationUrl(candidate.url)
+    return !url || !suppressedUrls.has(url)
+  })
+  // Attach persisted opaque publicSourceId handles onto candidates for exact A9 parity,
+  // keyed by opaque representationKey so query siblings never overwrite each other's handle.
+  const persistedPublicIdByReprKey = new Map(
+    (deliveryAuthority.persistedFolderlessSources ?? [])
+      .filter((row): row is { canonicalUrl: string, representationKey: string, publicSourceId: string } => typeof row.representationKey === 'string')
+      .map(row => [row.representationKey, row.publicSourceId]),
+  )
   const persistedPublicIdByUrl = new Map(
     (deliveryAuthority.persistedFolderlessSources ?? []).map(row => [row.canonicalUrl, row.publicSourceId]),
   )
-  const finalCandidates = persistedPublicIdByUrl.size > 0
-    ? waterfall.candidates.map(candidate => ({
-        ...candidate,
-        ...(persistedPublicIdByUrl.get(candidate.url) ? { publicSourceId: persistedPublicIdByUrl.get(candidate.url) } : {}),
-      }))
-    : waterfall.candidates
+  const finalCandidates = (persistedPublicIdByReprKey.size > 0 || persistedPublicIdByUrl.size > 0)
+    ? allowed.map((candidate) => {
+        if (candidate.folderlessSourceId !== undefined && candidate.publicSourceId) return candidate
+        const persistedId = (candidate.representationKey ? persistedPublicIdByReprKey.get(candidate.representationKey) : undefined)
+          ?? persistedPublicIdByUrl.get(candidate.url)
+        return persistedId ? { ...candidate, publicSourceId: persistedId } : candidate
+      })
+    : allowed
+
+  const coveredGapIds = [...new Set(allowed.flatMap(candidate => candidate.coveredGapIds ?? []))]
+  const coverageMet = allowed.length >= waterfall.coverageThreshold
+    && (!gapSpecs || coveredGapIds.length >= Math.min(gapSpecs.length, waterfall.coverageThreshold))
 
   return {
     ok: true,
     enabled: true,
     ...waterfall,
+    ...(allowed.length < waterfall.candidates.length ? {
+      coverageMet,
+      verifiedCoverageCount: allowed.length,
+      ...(gapSpecs ? { coveredGapIds } : {}),
+      allowLabelledT2Teaching: !coverageMet,
+      t2FallbackNotice: coverageMet ? null : waterfall.t2FallbackNotice ?? createLabelledT2FallbackNotice('rights_prohibited'),
+    } : {}),
     candidates: finalCandidates,
   }
 }
