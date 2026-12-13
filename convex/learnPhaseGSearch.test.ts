@@ -6848,8 +6848,8 @@ test('R1b #3: legacy 0618dda5 shared_hops continuation cursor (by_hasRedirectHop
     const scheduledAfterReset = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
     const nextJobArgs = scheduledAfterReset
       .filter(j => j.name === 'learnPhaseGSearch:invalidateSharedPublicSourceRights')
-      .map(j => j.args[0] as { continuation?: { stage?: string } })
-    expect(nextJobArgs.some(a => a.continuation?.stage === 'shared_hops_v2')).toBe(true)
+      .map(j => j.args[0] as { continuation?: { stage?: string, sweepFormatVersion?: number } })
+    expect(nextJobArgs.some(a => a.continuation?.stage === 'shared_hops_v2' && a.continuation?.sweepFormatVersion === 2)).toBe(true)
     expect(nextJobArgs.every(a => a.continuation?.stage !== 'shared_hops')).toBe(true)
 
     const resumedLiveCursor = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
@@ -7056,3 +7056,301 @@ test.each([
     }
   },
 )
+
+test('#866 Item 4: unversioned 0618dda5 folderless_hops continuation past shared_hops restarts once at shared_hops_v2 (sweepFormatVersion: 2), purges legacy /%6Danual cache bytes, protects rev-1 replacement content, and drains folderless_hops cleanly', async () => {
+  vi.useFakeTimers()
+  try {
+    phaseGFlags.enabled = true
+    const t = convexTest(schema, modules)
+    const now = Date.UTC(2026, 11, 13, 3, 0, 0)
+    const targetUrl = 'https://legacy-folderless-handoff-866.example.org/manual'
+    const encodedLegacyUrl = 'https://legacy-folderless-handoff-866.example.org/%6Danual'
+
+    const { sweepId, legacyEncodedId, replacementCacheId, targetFolderlessId, folderlessCursor } = await t.run(async (ctx) => {
+      const targetKey = (await sourceRightsKey(targetUrl))!
+      const sweepId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        canonicalUrl: targetKey,
+        publicLocator: '',
+        title: '',
+        attribution: '',
+        rightsStatus: 'prohibited',
+        rightsProvenance: 'robots_denied',
+        rightsRevision: 1,
+        observationVersion: 1,
+        rightsWithdrawnAt: now,
+        sweepPending: true,
+        contentHash: '',
+        contentType: 'text/html',
+        verifiedExcerpt: '',
+        topicTokens: [],
+        searchText: '',
+        verifiedAt: now,
+        expiresAt: Number.MAX_SAFE_INTEGER,
+      })
+
+      // Seed 9 filler cache rows before legacy /%6Danual so shared_hops_v2 itself must paginate with sweepFormatVersion: 2!
+      for (let i = 0; i < 9; i++) {
+        await ctx.db.insert('phaseGSharedPublicSources', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          canonicalUrl: `https://aaa-handoff-filler-${String(i).padStart(2, '0')}.example.org/doc`,
+          publicLocator: 'https://aaa-handoff-filler.example.org/',
+          title: `Filler ${i}`,
+          attribution: 'filler',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          contentHash: 'd'.repeat(64),
+          contentType: 'text/html',
+          verifiedExcerpt: `Filler ${i}`,
+          topicTokens: ['filler'],
+          searchText: `Filler ${i}`,
+          verifiedAt: now - 5_000,
+          expiresAt: now + 86_400_000,
+        })
+      }
+
+      const legacyEncodedId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        canonicalUrl: encodedLegacyUrl,
+        publicLocator: 'https://legacy-folderless-handoff-866.example.org/',
+        title: 'Legacy Encoded Manual',
+        attribution: 'Publisher',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        contentHash: 'a'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'LEGACY_FOLDERLESS_HANDOFF_SECRET_866',
+        topicTokens: ['manual'],
+        searchText: 'Legacy Encoded Manual',
+        verifiedAt: now - 5_000,
+        expiresAt: now + 86_400_000,
+      })
+
+      // Replacement rev-1 canonical cache row (e.g. regranted after sweep started) MUST survive!
+      const replacementCacheId = await ctx.db.insert('phaseGSharedPublicSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        canonicalUrl: targetUrl,
+        publicLocator: targetUrl,
+        title: 'Fresh Replacement Manual',
+        attribution: 'Publisher',
+        license: 'CC0-1.0',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        rightsRevision: 1,
+        rightsGrants: [{ key: targetKey, revision: 1, pathOnly: true }],
+        contentHash: 'e'.repeat(64),
+        contentType: 'text/html',
+        verifiedExcerpt: 'REPLACEMENT_MANUAL_SURVIVES_866',
+        topicTokens: ['manual'],
+        searchText: 'Fresh Replacement Manual',
+        verifiedAt: now + 10,
+        expiresAt: now + 86_400_000,
+      })
+
+      // Seed 8 unrelated + 1 matching redirected folderless sources and mint a REAL 0618dda5 folderless_hops cursor!
+      const voidId = await ctx.db.insert('phaseGFolderlessVoids', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        title: 'Handoff Void',
+        familiarity: 'Heard the terms',
+        focus: 'Handoff test',
+        stage: 'lesson',
+        status: 'active',
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      for (let i = 0; i < 8; i++) {
+        await ctx.db.insert('phaseGFolderlessSources', {
+          storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+          userId: OWNER_A.tokenIdentifier,
+          folderlessVoidId: voidId,
+          sourceKey: `handoff-unrelated-${i}`,
+          canonicalUrl: `https://unrelated-folderless-${i}.example.org/doc`,
+          rightsKey: `sha256:${String(i).padStart(64, '0')}`,
+          rightsRevision: 0,
+          hasRedirectHops: true,
+          tier: 'T1',
+          originalTier: 'T1',
+          title: `Unrelated ${i}`,
+          displayHost: `unrelated-folderless-${i}.example.org`,
+          publicLocator: `https://unrelated-folderless-${i}.example.org/`,
+          attribution: 'Publisher',
+          rightsStatus: 'permitted',
+          rightsProvenance: 'html_license',
+          verifiedContentHash: 'b'.repeat(64),
+          verifiedContentType: 'text/html',
+          verifiedExcerpt: `Unrelated folderless ${i}`,
+          hasEntailmentVerifiedT0Block: false,
+          revision: 1,
+          createdAt: now - 1_000 + i,
+          updatedAt: now - 1_000 + i,
+        })
+      }
+      const targetFolderlessId = await ctx.db.insert('phaseGFolderlessSources', {
+        storageVersion: LEARN_PHASE_G_STORAGE_VERSION,
+        userId: OWNER_A.tokenIdentifier,
+        folderlessVoidId: voidId,
+        sourceKey: 'handoff-matching-target',
+        canonicalUrl: 'https://redirect-dest-866.example.org/article',
+        rightsKey: 'sha256:destkey',
+        rightsRevision: 0,
+        rightsGrants: [{ key: targetKey, revision: 0, pathOnly: true }],
+        hasRedirectHops: true,
+        tier: 'T1',
+        originalTier: 'T1',
+        title: 'Redirected Target Folderless',
+        displayHost: 'redirect-dest-866.example.org',
+        publicLocator: 'https://redirect-dest-866.example.org/',
+        attribution: 'Publisher',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        verifiedContentHash: 'c'.repeat(64),
+        verifiedContentType: 'text/html',
+        verifiedExcerpt: 'FOLDERLESS_TARGET_SECRET_866',
+        hasEntailmentVerifiedT0Block: false,
+        revision: 1,
+        createdAt: now - 500,
+        updatedAt: now - 500,
+      })
+
+      const page1 = await ctx.db.query('phaseGFolderlessSources')
+        .withIndex('by_hasRedirectHops_and_rightsStatus', q => q.eq('hasRedirectHops', true).eq('rightsStatus', 'permitted'))
+        .paginate({ cursor: null, numItems: 8 })
+      if (page1.isDone || !page1.continueCursor) throw new Error('Expected non-null folderless_hops cursor')
+      return { sweepId, legacyEncodedId, replacementCacheId, targetFolderlessId, folderlessCursor: page1.continueCursor }
+    })
+
+    // Resume an unversioned 0618dda5 continuation that already advanced past shared_hops into folderless_hops!
+    const resumed = await t.mutation(internal.learnPhaseGSearch.invalidateSharedPublicSourceRights, {
+      sweeps: [{ id: sweepId, revision: 1 }],
+      continuation: { stage: 'folderless_hops', cursor: folderlessCursor },
+      nowMs: now + 100,
+    })
+    expect(resumed).toMatchObject({ kind: 'invalidated', continuationScheduled: true })
+
+    // Verify it restarted ONCE at shared_hops_v2 and stamped sweepFormatVersion: 2 on the scheduled continuation!
+    const scheduledAfterFirst = await t.run(ctx => ctx.db.system.query('_scheduled_functions').collect())
+    const nextArgs = scheduledAfterFirst
+      .filter(j => j.name === 'learnPhaseGSearch:invalidateSharedPublicSourceRights')
+      .map(j => j.args[0] as { continuation?: { stage?: string, sweepFormatVersion?: number } })
+    expect(nextArgs).toHaveLength(1)
+    expect(nextArgs[0]?.continuation).toMatchObject({
+      sweepFormatVersion: 2,
+      stage: 'shared_hops_v2',
+    })
+
+    // Drain ALL remaining scheduled continuations (must terminate cleanly without looping!).
+    await t.finishAllScheduledFunctions(vi.runAllTimers)
+
+    // 1. Legacy /%6Danual cache row and its excerpt bytes MUST be completely removed!
+    expect(await t.run(ctx => ctx.db.get(legacyEncodedId))).toBeNull()
+    const allShared = await t.run(ctx => ctx.db.query('phaseGSharedPublicSources').collect())
+    expect(JSON.stringify(allShared)).not.toContain('LEGACY_FOLDERLESS_HANDOFF_SECRET_866')
+
+    // 2. Replacement rev-1 canonical cache row MUST survive untouched!
+    expect(await t.run(ctx => ctx.db.get(replacementCacheId))).toMatchObject({
+      rightsStatus: 'permitted',
+      rightsRevision: 1,
+      verifiedExcerpt: 'REPLACEMENT_MANUAL_SURVIVES_866',
+    })
+
+    // 3. Redirected folderless target MUST also be prohibited and sweepPending cleared!
+    expect(await t.run(ctx => ctx.db.get(targetFolderlessId))).toMatchObject({
+      rightsStatus: 'prohibited',
+      verifiedExcerpt: '',
+    })
+    expect((await t.run(ctx => ctx.db.get(sweepId)))?.sweepPending).toBeUndefined()
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
+test('#866 Item 2(a): carried paid Exa Lite dispatch permit sealed before rollback fails closed with provenance_backfill_required and releases its 4,000 micro-USD hold on 17 new unkeyed rows', async () => {
+  phaseGFlags.enabled = true
+  const t = convexTest(schema, modules)
+  const now = Date.UTC(2026, 11, 13, 3, 15, 0)
+  const { learningVoidId, blueprintRevisionId } = await seedEntitledOwnerAndVoid(t, OWNER_A, { now })
+
+  const reserved = await t.mutation(reserveAndSealDispatchPermitRef, {
+    tokenIdentifier: OWNER_A.tokenIdentifier,
+    teachingScope: {
+      kind: 'blueprint',
+      learningVoidId,
+      blueprintRevisionId,
+      expectedVoidRevision: 1,
+      expectedBlueprintRecordRevision: 1,
+    },
+    provider: 'web_exa_lite',
+    discoveryRunKey: hexHash('866paidrun01'),
+    idempotencyKeyHash: hexHash('866paidid01'),
+    requestFingerprint: hexHash('866paidfp01'),
+    queryFingerprint: keyedFingerprint('866paidqf01'),
+    nowMs: now,
+  }) as { kind: string, reservationId: Id<'phaseGSearchReservations'>, permitToken: string, revision: number }
+  expect(reserved.kind).toBe('admitted')
+
+  // Roll back Phase G -> create 17 new unkeyed ordinary permitted snapshots -> re-enable Phase G!
+  phaseGFlags.enabled = false
+  await t.run(async (ctx) => {
+    for (let i = 0; i < 17; i++) {
+      const url = `https://item2-paid-unkeyed.example.org/doc-${i}`
+      const idRow = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER_A.tokenIdentifier,
+        learningVoidId,
+        origin: 'user_url',
+        externalKey: `item2-paid-ext-${i}`,
+        canonicalUrl: url,
+        publicLocator: 'https://item2-paid-unkeyed.example.org/',
+        privateLocator: url,
+      })
+      await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER_A.tokenIdentifier,
+        sourceIdentityId: idRow,
+        learningVoidId,
+        blueprintRevisionId,
+        revision: 1,
+        recordRevision: 2,
+        status: 'evaluated',
+        effectiveStatus: 'evaluated',
+        contentHash: '7'.repeat(64),
+        publicLocator: 'https://item2-paid-unkeyed.example.org/',
+        privateLocator: url,
+        contentType: 'text/html',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'html_license',
+        rightsPolicyVersion: 'learn-v2.rights.v2',
+        fetchPolicyVersion: 'learn-v2.fetch.v2',
+        conflictStatus: 'clear',
+        createdAt: now + 50 + i,
+        updatedAt: now + 50 + i,
+      })
+    }
+  })
+
+  phaseGFlags.enabled = true
+  const denied = await t.mutation(internal.learnPhaseGSearch.markPermitDispatched, {
+    tokenIdentifier: OWNER_A.tokenIdentifier,
+    reservationId: reserved.reservationId,
+    permitToken: reserved.permitToken,
+    expectedRevision: reserved.revision,
+    nowMs: now + 500,
+  })
+  expect(denied).toMatchObject({
+    kind: 'denied',
+    reason: 'provenance_backfill_required',
+    allowLabelledT2Teaching: false,
+  })
+  expect(await t.run(ctx => ctx.db.get(reserved.reservationId))).toMatchObject({
+    status: 'released_undispatched',
+    heldMicroUsd: 0,
+    outcomeCode: 'provenance_backfill_required',
+  })
+  const budgetPeriods = await t.run(ctx => ctx.db.query('phaseGSearchBudgetPeriods').collect())
+  expect(budgetPeriods.every(p => p.reservedMicroUsd === 0)).toBe(true)
+  const providerWindows = await t.run(ctx => ctx.db.query('phaseGSearchProviderWindows').collect())
+  expect(providerWindows.every(w => w.reservedMicroUsd === 0 && w.reservedRequests === 0)).toBe(true)
+  expect(await t.run(ctx => ctx.db.query('phaseGProviderDispatchLeases').collect())).toHaveLength(0)
+})

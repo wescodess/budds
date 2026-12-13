@@ -2079,6 +2079,12 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       if (!args.contentHash.trim()) {
         return { kind: 'rejected' as const }
       }
+      if (HAS_PHASE_G_CAPABILITIES) {
+        const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+        if (!backfillReady.ok) {
+          return { kind: 'rejected' as const, reason: backfillReady.reason }
+        }
+      }
       const observedUrls = [args.canonicalUrl, ...(args.submittedUrl ? [args.submittedUrl] : []), ...(args.fetch?.urls ?? [])]
       const committed = await commitVerifiedPublicAccess(ctx, {
         submitted: args.submittedUrl ?? args.fetch?.urls[0] ?? args.canonicalUrl,
@@ -2257,6 +2263,7 @@ export const invalidateSharedPublicSourceRights = internalMutation({
     sweeps: v.optional(v.array(v.object({ id: v.id('phaseGSharedPublicSources'), revision: v.number() }))),
     originPrefixes: v.optional(v.array(v.string())),
     continuation: v.optional(v.object({
+      sweepFormatVersion: v.optional(v.literal(2)),
       stage: v.union(
         v.literal('unkeyed_snapshots'),
         v.literal('unkeyed_identities'),
@@ -4283,6 +4290,14 @@ export const markPermitDispatched = pilotInternalMutation({
         reservationId: reservation._id,
         revision: reservation.revision + 1,
       }
+    }
+
+    // Revalidate pre-activation provenance migration readiness immediately before
+    // consuming a carried dispatch permit (e.g. sealed before rollback, resumed
+    // after re-enablement with newly created unkeyed snapshots).
+    const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+    if (!backfillReady.ok) {
+      return await releaseBeforeDispatch(backfillReady.reason)
     }
 
     // #830 Req 2 & M9: Re-verify the EXACT pinned approved provider profile revision,

@@ -888,6 +888,10 @@ export const commitFetchResult = internalMutation({
       let primaryRightsRevision: number | undefined
       if (trackPhaseG) {
         if (retainPrivateLocator) {
+          if (HAS_PHASE_G_CAPABILITIES) {
+            const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+            if (!backfillReady.ok) throw new Error('Phase G provenance backfill required')
+          }
           const committedAccess = await commitVerifiedPublicAccess(ctx, {
             submitted: identity.canonicalUrl,
             fetched: finalUrl,
