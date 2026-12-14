@@ -39,6 +39,7 @@ Replace the angle-bracket fields before dispatch. Describe product behaviour pla
 - Cite the written rule for each finding, including its number for Learn. Send any proposed new rule as a spec question.
 - Severity scale: **P0** (critical), **P1** (high), **P2** (material medium vs `P2-low`), **P3** (low).
 
+<a id="tuned-sol-62-gpt-62-sol-5-tweak-daybreak-safe-review-protocol"></a>
 ## Tuned Sol 6.1 (`gpt-6.1-sol`) 6-Point Astra-6.3-Style Daybreak-Safe Review Protocol
 
 Include all six requirements below whenever dispatching `codex / gpt-6.1-sol @ high` (Stage A or narrow delta check), and apply the same technical verification discipline on high-risk `codex / gpt-6.3-astra` Stage B runs. If a Daybreak filter abort ever occurs on `gpt-6.1-sol`, do **not** retry `gpt-6.1-sol` — fall back immediately to `codex / gpt-6.3-astra @ high` and record the fallback in the review ledger.
