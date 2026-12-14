@@ -52,7 +52,9 @@ export async function runLearningJourney(page: Page, request: APIRequestContext,
 
   const folderName = `Learn V2 E2E ${Date.now()}`
   await page.goto('/app/learn/create', { waitUntil: 'domcontentloaded' })
-  await expect(page.getByTestId('empty-kb-link-folder-btn')).toBeVisible({ timeout: 30_000 })
+  await expect(page.getByTestId('empty-kb-add-file-toggle')).toBeVisible({ timeout: 30_000 })
+  await page.getByTestId('empty-kb-add-file-toggle').click()
+  await expect(page.getByTestId('empty-kb-link-folder-btn')).toBeVisible()
   await page.getByTestId('empty-kb-link-folder-btn').click()
   await waitForView(page, 'learn-v2-outcome-canvas')
   await page.getByTestId('new-root-folder-button').click()

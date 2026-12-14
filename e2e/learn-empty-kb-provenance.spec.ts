@@ -111,6 +111,8 @@ test.describe('M1-C (#816 / #484) — Empty-KB Cold-Start & T0/T1/T2 Provenance 
       .analyze()
     expect(axe.violations).toEqual([])
 
+    await page.getByTestId('empty-kb-add-file-toggle').click()
+    await expect(page.getByTestId('empty-kb-upload-drawer')).toBeVisible()
     await page.getByTestId('empty-kb-link-folder-btn').click()
     await waitForView(page, 'learn-v2-outcome-canvas')
     await expect(page.getByTestId('learn-v2-create-folder')).toBeVisible({ timeout: 30_000 })

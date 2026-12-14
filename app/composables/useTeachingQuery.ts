@@ -1,5 +1,5 @@
 import { getFunctionName, makeFunctionReference, type FunctionArgs, type FunctionReference, type FunctionReturnType } from 'convex/server'
-import type { MaybeRefOrGetter, Ref } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, toValue, watch, type MaybeRefOrGetter, type Ref } from 'vue'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 import { normalizeOpenCheckDestination, type OpenCheckDestination } from '#shared/learn-open-check-destination'
 import { isTeachingMutationDeniedError } from '#shared/learn-v2-teaching-mutation'
