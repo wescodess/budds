@@ -15,6 +15,7 @@ import { scheduleAudioOverviewDeletion } from './audioOverviews'
 import { isAccountDeletionActive } from './lib/accountDeletionTombstone'
 import { prepareSearchReservationForAccountDeletion } from './learnV2Search'
 import { drainPhaseGFolderlessForAccountDeletion, drainPhaseGReservationsForAccountDeletion } from './learnPhaseGSearch'
+import { drainM2DailyLoopForAccountDeletion } from './learnM2DailyLoop'
 import { deleteSnapshotRightsKeys, hasSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { preserveAdaptiveProductReservationOnDeletion } from './learnV2Mastery'
@@ -921,6 +922,13 @@ async function deleteUserRow(ctx: MutationCtx, job: AccountDeletionJob) {
   if (userRow?.hasPhaseGFolderlessRecords === true) {
     const drainedFolderless = await drainPhaseGFolderlessForAccountDeletion(ctx, job.userId, DELETE_BATCH_SIZE)
     if (drainedFolderless > 0) {
+      await continuePhase(ctx, job)
+      return
+    }
+  }
+  if (userRow?.hasM2DailyLoopRecords === true) {
+    const drainedM2 = await drainM2DailyLoopForAccountDeletion(ctx, job.userId, DELETE_BATCH_SIZE)
+    if (drainedM2 > 0) {
       await continuePhase(ctx, job)
       return
     }

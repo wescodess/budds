@@ -2,7 +2,8 @@ import { definePilotRoute } from '../../utils/pilot-space-route'
 import { ConvexHttpClient } from 'convex/browser'
 import { ConvexError } from 'convex/values'
 import { Zip, ZipDeflate, ZipPassThrough } from 'fflate'
-import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { M2_DAILY_LOOP_EXPORT_FLAGS, PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS } from '../../../convex/lib/learnV2PersonalExportCollections'
+import { LEARN_M2_DAILY_LOOP_STORAGE_VERSION } from '../../../shared/learn-m2-capabilities'
 import { LEARN_PHASE_E_STORAGE_VERSION } from '../../../shared/learn-phase-e-capabilities'
 import { LEARN_PHASE_G_STORAGE_VERSION } from '../../../shared/learn-phase-g-capabilities'
 import { LEARN_CONCEPT_STORAGE_MANIFEST } from '../../../shared/learn-concept-identity'
@@ -327,13 +328,15 @@ export default definePilotRoute(async (event) => {
         const phaseECollection = Object.hasOwn(PHASE_E_EXPORT_FLAGS, collection)
         const phaseGCollection = Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection)
           || Object.hasOwn(PHASE_G_FOLDERLESS_EXPORT_FLAGS, collection)
+        const m2DailyLoopCollection = Object.hasOwn(M2_DAILY_LOOP_EXPORT_FLAGS, collection)
         if (collection === 'learnSeparationProofs' && !LEARN_MEASUREMENT_CAPABILITIES.responses) continue
         if (pilotCollection && !metadata.pilotCollections?.some(table => table === collection)) continue
         if (progressionCollection && !metadata.progressionCollections?.some(table => table === collection)) continue
         if (teachingBriefCollection && !metadata.teachingBriefCollections?.some(table => table === collection)) continue
         if (phaseECollection && !metadata.phaseECollections?.some(table => table === collection)) continue
         if (phaseGCollection && !metadata.phaseGCollections?.some(table => table === collection)) continue
-        const conditionalCollection = pilotCollection || progressionCollection || teachingBriefCollection || phaseECollection || phaseGCollection
+        if (m2DailyLoopCollection && !metadata.m2DailyLoopCollections?.some(table => table === collection)) continue
+        const conditionalCollection = pilotCollection || progressionCollection || teachingBriefCollection || phaseECollection || phaseGCollection || m2DailyLoopCollection
         const count = await addJsonStream(`${collection}.json`, readCollection(collection), conditionalCollection)
         if (!conditionalCollection || count > 0) counts[collection] = count
       }
@@ -406,6 +409,17 @@ export default definePilotRoute(async (event) => {
                     : []),
                 ],
                 omitted: ['provider_names', 'provider_accounts', 'provider_windows', 'provider_request_ids', 'budget_periods', 'dollar_balances', 'permit_hashes', 'idempotency_key_hashes', 'request_fingerprints', 'query_digests'],
+              },
+            }
+          : {}),
+        ...(Object.keys(M2_DAILY_LOOP_EXPORT_FLAGS).some(table => Object.hasOwn(counts, table))
+          ? {
+              m2DailyLoopStorage: {
+                version: LEARN_M2_DAILY_LOOP_STORAGE_VERSION,
+                policies: (Object.keys(M2_DAILY_LOOP_EXPORT_FLAGS) as Array<keyof typeof M2_DAILY_LOOP_EXPORT_FLAGS>)
+                  .filter(table => Object.hasOwn(counts, table))
+                  .map(table => ({ collection: table, projection: 'owner_allowlist' })),
+                omitted: ['rubric_snapshots', 'answer_keys', 'criterion_results', 'held_out_assessments'],
               },
             }
           : {}),
