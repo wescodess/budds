@@ -1193,4 +1193,163 @@ describe('convex/learnM2Exports (registered convexTest integration)', () => {
     expect(scopedArchived.eventCount).toBe(0)
     expect(allArchived.eventCount).toBe(0)
   })
+
+  test('regression #5: unmapped v1 retained proof respects open submission-scoped knowledge dispute, 65-attempt overflow omits fail-closed without drifting date, and emoji calendarName avoids lone surrogates', async () => {
+    const t = convexTest(schema, modules)
+    const indepAt = Date.UTC(2026, 7, 15, 9, 0, 0)
+    const retained1At = Date.UTC(2026, 8, 1, 12, 0, 0) // 2026-09-01
+    const retained2At = Date.UTC(2026, 8, 2, 12, 0, 0) // 2026-09-02
+
+    const seeded = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, OWNER_A)
+      const now = Date.UTC(2026, 11, 14, 10, 0, 0)
+      await ctx.db.insert('users', {
+        tokenIdentifier: OWNER_A,
+        name: 'Learner',
+        email: 'learner@example.com',
+        learnV2Entitlement: { enabled: true, updatedAt: now },
+      })
+      const emojiTitle = `${'A'.repeat(110)}😀${'B'.repeat(88)}`
+      await ctx.db.patch(m.learningVoidId, {
+        title: emojiTitle,
+        activeBlueprintRevisionId: m.scope.blueprintRevisionId,
+      })
+      const submissionId = m.rows.learnResponses as Id<'learnResponses'>
+      const objectiveId = m.scope.objectiveId
+      const blueprintRevisionId = m.scope.blueprintRevisionId
+
+      // Unmapped v1 retained record (NO learnConceptMappings and NO learnMasteryLadderRecords).
+      await ctx.db.insert('masteryRecords', {
+        userId: OWNER_A,
+        blueprintRevisionId,
+        objectiveId,
+        state: 'retained',
+        firstIndependentPassAt: indepAt,
+        lastAttemptAt: retained2At,
+        updatedAt: retained2At,
+      })
+
+      // Two qualifying retained passes (Sept 1 linked to submissionId, Sept 2 unlinked).
+      await ctx.db.insert('masteryAttempts', {
+        userId: OWNER_A,
+        blueprintRevisionId,
+        objectiveId,
+        kind: 'retained_transfer',
+        attemptedAt: retained1At,
+        idempotencyKey: 'v1-ret-1',
+        serverScorePercent: 92,
+        usedHint: false,
+        usedReveal: false,
+        allEssentialCriteriaMet: true,
+        masteryStateBefore: 'independent',
+        masteryStateAfter: 'retained',
+        masteryTransitionReason: 'eligible_delayed_pass_retained',
+        submissionId,
+      })
+      await ctx.db.insert('masteryAttempts', {
+        userId: OWNER_A,
+        blueprintRevisionId,
+        objectiveId,
+        kind: 'retained_transfer',
+        attemptedAt: retained2At,
+        idempotencyKey: 'v1-ret-2',
+        serverScorePercent: 95,
+        usedHint: false,
+        usedReveal: false,
+        allEssentialCriteriaMet: true,
+        masteryStateBefore: 'retained',
+        masteryStateAfter: 'retained',
+        masteryTransitionReason: 'eligible_delayed_pass_retained',
+      })
+
+      // Add 62 assisted-only attempts -> 64 total (exact cap boundary).
+      for (let i = 0; i < 62; i++) {
+        await ctx.db.insert('masteryAttempts', {
+          userId: OWNER_A,
+          blueprintRevisionId,
+          objectiveId,
+          kind: 'independent_application',
+          attemptedAt: retained2At + (i + 1) * 60_000,
+          idempotencyKey: `v1-assisted-${i}`,
+          serverScorePercent: 50,
+          usedHint: true,
+          usedReveal: false,
+          masteryStateBefore: 'retained',
+          masteryStateAfter: 'retained',
+          masteryTransitionReason: 'assisted_mastery_preserved',
+        })
+      }
+
+      return { learningVoidId: m.learningVoidId, blueprintRevisionId, objectiveId, submissionId }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    // 1. Surrogate-safe emoji truncation on scoped ICS calendarName (zero lone surrogates).
+    const icsRes = await asA.query(api.learnM2Exports.exportStudyScheduleIcs, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    const calNameLine = unfoldIcs(icsRes.icsContent).find(line => line.startsWith('X-WR-CALNAME:'))!
+    const rawCalName = calNameLine.slice('X-WR-CALNAME:'.length).replace(/\\([\\,;])/gu, '$1')
+    expect(rawCalName.length).toBeLessThanOrEqual(120)
+    expect(Array.from(rawCalName).every(ch => !(ch.length === 1 && ch.charCodeAt(0) >= 0xD800 && ch.charCodeAt(0) <= 0xDFFF))).toBe(true)
+
+    // 2. At 64 attempts before dispute: exports 1 capability pinned to 2026-09-01.
+    const at64 = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(at64.transcript.summary.totalVerifiedCapabilities).toBe(1)
+    expect(at64.transcript.subjects[0]!.capabilities[0]!.retainedVerifiedDate).toBe('2026-09-01')
+
+    // 3. Open submission-scoped knowledge dispute on unmapped v1 submission -> excluded (0 capabilities).
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    let disputeEventId: Id<'learnLearnerModelEvents'>
+    try {
+      disputeEventId = await t.run(async (ctx) => {
+        const receipt = await openEvidenceDisputeInTx(ctx, OWNER_A, {
+          disputeKind: 'result',
+          disputeLayer: 'knowledge',
+          disputedSubmissionId: seeded.submissionId,
+          expectedStateRevision: 0,
+          idempotencyKey: 'v1-unmapped-dispute-1',
+          reasonCode: 'contested_grading',
+        })
+        return receipt.disputeEventId
+      })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+    const disputed = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(disputed.transcript.summary.totalVerifiedCapabilities).toBe(0)
+
+    // Withdraw dispute -> restored cleanly to 2026-09-01.
+    await t.run(ctx => ctx.db.patch(disputeEventId, { disputeStatus: 'withdrawn' }))
+    const restored = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(restored.transcript.summary.totalVerifiedCapabilities).toBe(1)
+    expect(restored.transcript.subjects[0]!.capabilities[0]!.retainedVerifiedDate).toBe('2026-09-01')
+
+    // 4. Add a 65th assisted-only attempt -> bounded scan fails closed (omitted instead of drifting to 2026-09-02).
+    await t.run(ctx => ctx.db.insert('masteryAttempts', {
+      userId: OWNER_A,
+      blueprintRevisionId: seeded.blueprintRevisionId,
+      objectiveId: seeded.objectiveId,
+      kind: 'independent_application',
+      attemptedAt: retained2At + 63 * 60_000,
+      idempotencyKey: 'v1-assisted-overflow-65',
+      serverScorePercent: 50,
+      usedHint: true,
+      usedReveal: false,
+      masteryStateBefore: 'retained',
+      masteryStateAfter: 'retained',
+      masteryTransitionReason: 'assisted_mastery_preserved',
+    }))
+    const at65 = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(at65.transcript.summary.totalVerifiedCapabilities).toBe(0)
+  })
 })

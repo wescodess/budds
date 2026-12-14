@@ -218,7 +218,11 @@ export function sanitizeTranscriptText(raw: string, fallback: string, maxCodeUni
   const cleaned = raw.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/gu, ' ').trim()
   if (cleaned.length === 0) return fallback
   if (cleaned.length <= maxCodeUnits) return cleaned
-  return `${cleaned.slice(0, Math.max(1, maxCodeUnits - 1)).trimEnd()}…`
+  let cut = Math.max(1, maxCodeUnits - 1)
+  if (cut < cleaned.length && cleaned.charCodeAt(cut - 1) >= 0xD800 && cleaned.charCodeAt(cut - 1) <= 0xDBFF) {
+    cut -= 1
+  }
+  return `${cleaned.slice(0, Math.max(1, cut)).trimEnd()}…`
 }
 
 export function formatTranscriptIsoTimestamp(utcMs: number): string {

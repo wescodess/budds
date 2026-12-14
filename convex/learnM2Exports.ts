@@ -334,19 +334,24 @@ async function hasOpenKnowledgeDisputeInTx(
 }
 
 /**
- * Derives an immutable v1 retained proof timestamp strictly from qualifying
- * unassisted `retained_transfer` / `measurement_delayed` pass attempts (never
- * mutable `lastAttemptAt` / `updatedAt` and never reading learner response text,
- * rubrics, or `criterionResultsJson`). Returns `null` if no qualifying pass
- * exists after the most recent revocation (`needs_review`).
+ * Derives immutable v1 proof metadata strictly from qualifying unassisted
+ * attempts (never mutable `lastAttemptAt` / `updatedAt` and never reading
+ * learner response text, rubrics, or `criterionResultsJson`). Fails closed
+ * (`coverageComplete: false`) if the bounded scan hits its cap without seeing
+ * a revocation boundary, so retained dates never drift and submission-scoped
+ * disputes beyond the scan cap are never missed.
  */
-async function resolveV1RetainedProofTimestampInTx(
+async function resolveV1ProofEvidenceInTx(
   ctx: QueryCtx,
   userId: string,
   blueprintRevisionId: Id<'learnBlueprintRevisions'>,
   objectiveId: Id<'learnObjectives'>,
-): Promise<number | null> {
-  const attempts = await ctx.db
+): Promise<{
+  readonly retainedAttainedAt: number | null
+  readonly basisSubmissionIds: ReadonlySet<string>
+  readonly coverageComplete: boolean
+}> {
+  const attemptsRaw = await ctx.db
     .query('masteryAttempts')
     .withIndex('by_userId_blueprintRevisionId_objectiveId_attemptedAt', q =>
       q.eq('userId', userId)
@@ -354,28 +359,43 @@ async function resolveV1RetainedProofTimestampInTx(
         .eq('objectiveId', objectiveId),
     )
     .order('desc')
-    .take(MAX_V1_ATTEMPTS_SCAN)
+    .take(MAX_V1_ATTEMPTS_SCAN + 1)
+
+  const truncated = attemptsRaw.length > MAX_V1_ATTEMPTS_SCAN
+  const attempts = truncated ? attemptsRaw.slice(0, MAX_V1_ATTEMPTS_SCAN) : attemptsRaw
 
   let retainedAttainedAt: number | null = null
+  let sawRevocationBoundary = false
+  const basisSubmissionIds = new Set<string>()
+
   for (const attempt of attempts) {
     if (attempt.userId !== userId || hasStoredPilotScope(attempt)) continue
     // Stop scanning across a prior revocation boundary so older passes before
     // a `needs_review` transition are never reused.
     if (attempt.masteryStateAfter === 'needs_review') {
+      sawRevocationBoundary = true
       break
     }
 
-    const isDelayedCheckKind = attempt.kind === 'retained_transfer' || attempt.kind === 'measurement_delayed'
     const isUnassisted = attempt.usedHint !== true
       && attempt.usedReveal !== true
       && (attempt.assistanceSnapshot === undefined || attempt.assistanceSnapshot.state === 'unassisted')
     const passedCriteria = attempt.serverScorePercent !== undefined
       && attempt.serverScorePercent >= V1_MASTERY_PASSING_SCORE_PERCENT
       && attempt.allEssentialCriteriaMet !== false
+    if (!isUnassisted || !passedCriteria) continue
+
+    const isDelayedCheckKind = attempt.kind === 'retained_transfer' || attempt.kind === 'measurement_delayed'
     const isQualifyingRetainedTransition = attempt.masteryStateAfter === 'retained'
       && attempt.masteryTransitionReason === 'eligible_delayed_pass_retained'
+    if (
+      (attempt.masteryStateAfter === 'independent' || attempt.masteryStateAfter === 'retained')
+      && attempt.submissionId !== undefined
+    ) {
+      basisSubmissionIds.add(String(attempt.submissionId))
+    }
 
-    if (isDelayedCheckKind && isUnassisted && passedCriteria && isQualifyingRetainedTransition) {
+    if (isDelayedCheckKind && isQualifyingRetainedTransition) {
       const candidateTs = attempt.acceptedAt ?? attempt.attemptedAt
       if (Number.isFinite(candidateTs) && candidateTs >= 0) {
         retainedAttainedAt = candidateTs
@@ -383,7 +403,12 @@ async function resolveV1RetainedProofTimestampInTx(
     }
   }
 
-  return retainedAttainedAt
+  const coverageComplete = !truncated || sawRevocationBoundary
+  return {
+    retainedAttainedAt: coverageComplete ? retainedAttainedAt : null,
+    basisSubmissionIds,
+    coverageComplete,
+  }
 }
 
 async function resolveApprovedConceptMappingInTx(
@@ -846,11 +871,12 @@ export const exportVerifiedAcademicTranscript = query({
           const independentAt = mRow.firstIndependentPassAt ?? null
           if (mRow.state === 'independent' && independentAt === null) continue
 
-          // Derive retained proof timestamp strictly from qualifying unassisted
-          // delayed-pass attempts (never mutable `lastAttemptAt` / `updatedAt`).
-          const retainedAt = mRow.state === 'retained'
-            ? await resolveV1RetainedProofTimestampInTx(ctx, userId, blueprintRevisionId, mRow.objectiveId)
-            : null
+          // Derive v1 proof timestamp + verified basis submission IDs strictly from
+          // qualifying unassisted attempts; fail closed if bounded history cannot
+          // establish full proof and submission-dispute coverage.
+          const v1Evidence = await resolveV1ProofEvidenceInTx(ctx, userId, blueprintRevisionId, mRow.objectiveId)
+          if (!v1Evidence.coverageComplete) continue
+          const retainedAt = mRow.state === 'retained' ? v1Evidence.retainedAttainedAt : null
           if (mRow.state === 'retained' && retainedAt === null) continue
 
           const objective = await ctx.db.get(mRow.objectiveId)
@@ -870,7 +896,13 @@ export const exportVerifiedAcademicTranscript = query({
             blueprintRevisionId,
           )
 
-          if (await hasOpenKnowledgeDisputeInTx(ctx, userId, mapped?.targetKey ?? null, globalOpenDisputesRaw)) {
+          if (await hasOpenKnowledgeDisputeInTx(
+            ctx,
+            userId,
+            mapped?.targetKey ?? null,
+            globalOpenDisputesRaw,
+            v1Evidence.basisSubmissionIds,
+          )) {
             continue
           }
 
