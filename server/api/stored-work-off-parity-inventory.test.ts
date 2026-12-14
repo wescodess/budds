@@ -10,6 +10,7 @@ import { LEARN_V2_LEARNER_MODEL_VERSION } from '../../shared/learn-phase-e-capab
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../../shared/learn-v2-measurement-report'
 import { LEARN_V2_PROOF_OF_LEARNING_VERSION } from '../../shared/learn-v2-proof-of-learning'
 import { LEARN_PHASE_G_LEDGER_POLICY_VERSION, LEARN_PHASE_G_PROVENANCE_POLICY_VERSION, LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../../shared/learn-phase-g-capabilities'
+import { LEARN_M2_DAILY_LOOP_POLICY_VERSION } from '../../shared/learn-m2-capabilities'
 import { ALLOWED_T2_TEACHING_USES, T2_REQUIRED_LABEL } from '../../shared/learn-phase-g-discovery'
 import schema from '../../convex/schema'
 import {
@@ -88,6 +89,15 @@ const conceptIdentityDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const m2DailyLoopDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    enabled: false,
+    policyVersion: LEARN_M2_DAILY_LOOP_POLICY_VERSION,
+    reason: 'm2_daily_loop_disabled',
+  },
+}
+
 const learnerModelControlsDisabledOutcome: Sample['outcome'] = {
   status: 'ok',
   value: {
@@ -158,6 +168,20 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnConcepts:rejectConceptMapping': conceptIdentityDisabledOutcome,
   'learnConcepts:renameConcept': conceptIdentityDisabledOutcome,
   'learnConcepts:revokeConceptMapping': conceptIdentityDisabledOutcome,
+  'learnM2DailyLoop:computeCrossSubjectTimetable': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:endSessionPartially': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:getLearnerWeeklyBudget': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:getMisconceptionRegister': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:getSessionWorkingState': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:getWeeklyReviewSummary': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:listSubjectPortfolio': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:previewSubjectFeasibility': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:reflowCrossSubjectMissedSessions': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:saveSessionWorkingState': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:selectDailyEnergyMode': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:updateMisconceptionStatus': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:upsertLearnerWeeklyBudget': m2DailyLoopDisabledOutcome,
+  'learnM2DailyLoop:upsertSubjectPortfolioSettings': m2DailyLoopDisabledOutcome,
   'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,
   'learnPhaseGEmptyKb:createOrResumeFolderlessVoid': {
     status: 'ok',

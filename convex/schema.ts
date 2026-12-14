@@ -56,6 +56,18 @@ import {
   learnLearnerModelProjectionFields,
   learnLearnerModelStateFields,
 } from '../shared/learn-v2-learner-model'
+import { LEARN_M2_DAILY_LOOP_STORAGE_VERSION } from '../shared/learn-m2-capabilities'
+import {
+  m2DailyEnergyModeValidator,
+  m2DailyWindowValidator,
+  m2HintTierValidator,
+  m2MisconceptionStatusValidator,
+  m2ResumePhaseValidator,
+  m2SessionPhaseValidator,
+  m2SubjectLifecycleValidator,
+  m2SubjectPriorityValidator,
+  m2TimerStateValidator,
+} from '../shared/learn-m2-timetable'
 import { QUIZ_RUBRIC_GRADE_VERSION, quizGradingCriterionValidator, quizCriterionResultValidator, quizGradeSourceValidator } from '../shared/quiz-grading'
 
 const teachingExecutionRefField = v.optional(v.object({
@@ -107,6 +119,7 @@ export default defineSchema({
     hasLearnerModelRecords: v.optional(v.boolean()),
     hasPhaseGSearchRecords: v.optional(v.boolean()),
     hasPhaseGFolderlessRecords: v.optional(v.boolean()),
+    hasM2DailyLoopRecords: v.optional(v.boolean()),
     phaseGDownstreamAuditPending: v.optional(v.literal(true)),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
@@ -3093,4 +3106,83 @@ export default defineSchema({
     updatedAt: v.number(),
   })
     .index('by_productMonthKey_and_lane', ['productMonthKey', 'lane']),
+
+  // Milestone M2 Personal University Daily Loop & In-Session Tutor Backend (strictly additive).
+  learnSessionWorkingState: defineTable({
+    storageVersion: v.literal(LEARN_M2_DAILY_LOOP_STORAGE_VERSION),
+    userId: v.string(),
+    studySessionId: v.id('studySessions'),
+    learningVoidId: v.id('learningVoids'),
+    phase: m2SessionPhaseValidator,
+    resumePhase: v.optional(m2ResumePhaseValidator),
+    draftText: v.string(),
+    draftRevision: v.number(),
+    activeStudySeconds: v.number(),
+    activeStudyMinutes: v.number(),
+    hintTierUsed: m2HintTierValidator,
+    assistedHelpUsed: v.boolean(),
+    timerState: m2TimerStateValidator,
+    lastSavedAt: v.number(),
+    endedPartiallyAt: v.optional(v.number()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_studySessionId', ['userId', 'studySessionId'])
+    .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
+    .index('by_userId_and_lastSavedAt', ['userId', 'lastSavedAt']),
+
+  learnSubjectPortfolioProfiles: defineTable({
+    storageVersion: v.literal(LEARN_M2_DAILY_LOOP_STORAGE_VERSION),
+    userId: v.string(),
+    learningVoidId: v.id('learningVoids'),
+    lifecycle: m2SubjectLifecycleValidator,
+    priority: m2SubjectPriorityValidator,
+    targetWeeklyMinutes: v.optional(v.number()),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
+    .index('by_userId_and_lifecycle', ['userId', 'lifecycle']),
+
+  learnWeeklyAvailabilityProfiles: defineTable({
+    storageVersion: v.literal(LEARN_M2_DAILY_LOOP_STORAGE_VERSION),
+    userId: v.string(),
+    timezone: v.string(),
+    weeklyMinutesCap: v.number(),
+    dailyWindows: v.array(m2DailyWindowValidator),
+    minRestMinutes: v.number(),
+    preferredEnergyMode: v.optional(m2DailyEnergyModeValidator),
+    dailyEnergySelection: v.optional(v.object({
+      localDate: v.string(),
+      mode: m2DailyEnergyModeValidator,
+      selectedAt: v.number(),
+    })),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId']),
+
+  learnMisconceptionResolutions: defineTable({
+    storageVersion: v.literal(LEARN_M2_DAILY_LOOP_STORAGE_VERSION),
+    userId: v.string(),
+    tag: v.string(),
+    objectiveId: v.optional(v.id('learnObjectives')),
+    learningVoidId: v.optional(v.id('learningVoids')),
+    conceptKey: v.optional(v.string()),
+    resolutionKey: v.string(),
+    status: m2MisconceptionStatusValidator,
+    resolvedAt: v.optional(v.number()),
+    learnerNote: v.optional(v.string()),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_resolutionKey', ['userId', 'resolutionKey'])
+    .index('by_userId_and_status', ['userId', 'status'])
+    .index('by_userId_and_objectiveId', ['userId', 'objectiveId']),
 })
