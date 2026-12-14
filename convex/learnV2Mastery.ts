@@ -302,7 +302,7 @@ async function admitAdaptiveProductDispatch(ctx: MutationCtx, job: Doc<'learnJob
   return { kind: 'allowed' }
 }
 
-async function settleAdaptiveProductReservation(ctx: MutationCtx, job: Doc<'learnJobs'>, ambiguous: boolean, now: number) {
+export async function settleAdaptiveProductReservation(ctx: MutationCtx, job: Doc<'learnJobs'>, ambiguous: boolean, now: number) {
   if (job.providerProductPolicyVersion !== PRODUCT_POLICY_VERSION || job.providerReservationStatus !== 'outstanding') return
   const callCount = job.providerReservedCallCount ?? 1
   const { row } = await productBudgetRow(ctx, 'guardrail', now)

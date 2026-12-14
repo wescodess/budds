@@ -28,6 +28,7 @@ export {
   recordAssistanceUseInTx,
   recordTreatmentMasteryAttemptInTx,
   recoverTreatmentMasteryScoringJobInTx,
+  settleAdaptiveProductReservation,
   transitionTreatmentMasteryScoringJobInTx,
   transitionTreatmentSealedMasteryScoringInTx,
 } from '../learnV2Mastery'

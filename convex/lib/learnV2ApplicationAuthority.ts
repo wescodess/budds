@@ -93,6 +93,7 @@ import {
 import {
   MEASUREMENT_NOVELTY_VERSION,
   MEASUREMENT_PUBLICATION_VERSION,
+  PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION,
   measurementDigest,
   measurementItemAdapters,
   readMeasurementCorpusDigestForCatalog,
@@ -777,6 +778,7 @@ async function verifyPreApplicationFormativeTasks(
   }
   const slotsByStage = new Map<string, Doc<'learnResponseSlots'>[]>()
   for (const slot of slots) {
+    if (slot.slotKey.startsWith('post-seal:')) continue
     const list = slotsByStage.get(slot.stage) ?? []
     list.push(slot)
     slotsByStage.set(slot.stage, list)
@@ -805,12 +807,27 @@ async function verifyPreApplicationFormativeTasks(
   for (const stage of preApplicationStages) {
     const stageSlots = slotsByStage.get(stage) ?? []
     for (const slot of stageSlots) {
-      if (slot.status !== 'accepted' || !slot.submissionId) {
+      if (
+        !sameStoredTeachingRef(session.teachingExecutionRef, slot.teachingExecutionRef)
+        || slot.evidenceStatus !== 'available'
+        || slot.invalidatedAt !== undefined
+        || (slot.scopeKind === 'v2' && slot.contextPins.kind === 'session'
+          && (slot.contextPins.sessionContentId !== content._id || slot.contextPins.contentRevision !== content.revision))
+      ) {
+        reasonCodes.push(`formative_submission_unavailable_${stage}`)
+      }
+      else if (slot.status !== 'accepted' || !slot.submissionId) {
         reasonCodes.push(`formative_slot_uncommitted_${stage}`)
       }
       else {
         const committed = await ctx.db.get(slot.submissionId)
-        if (!committed || committed.userId !== userId || committed.evidenceStatus !== 'available') {
+        if (
+          !committed
+          || committed.userId !== userId
+          || committed.evidenceStatus !== 'available'
+          || committed.invalidatedAt !== undefined
+          || !sameStoredTeachingRef(session.teachingExecutionRef, committed.teachingExecutionRef)
+        ) {
           reasonCodes.push(`formative_submission_unavailable_${stage}`)
         }
       }
@@ -851,6 +868,133 @@ type CaseNoveltyAssessment =
   | { status: 'unknown', reasonCodes: string[] }
   | { status: 'unavailable', reasonCodes: string[] }
 
+export async function computeFormativePromptScenarioReceiptHash(scenarioFingerprint: string): Promise<string> {
+  return await privacyDigest(['phase-d-formative-slot-prompt.scenario.v1', scenarioFingerprint])
+}
+
+async function verifyLiveApplicationContentGrantAndSources(
+  ctx: ReadCtx,
+  userId: string,
+  input: {
+    content: Doc<'sessionContent'>
+    voidRow: Doc<'learningVoids'>
+    objective: Doc<'learnObjectives'>
+    opportunity: Doc<'learnAssessmentOpportunities'>
+    teachingRef?: StoredLearnTeachingExecutionRef
+    expectedGrantId?: Id<'learnAssessmentExposures'>
+  },
+): Promise<{ ok: true } | { ok: false, reasonCode: string }> {
+  const { content, voidRow, objective, opportunity, teachingRef, expectedGrantId } = input
+  if (
+    opportunity.evidenceStatus !== 'available'
+    || opportunity.invalidatedAt !== undefined
+    || opportunity.contextPins.kind !== 'session'
+    || opportunity.contextPins.sessionContentId !== content._id
+    || opportunity.contextPins.contentRevision !== content.revision
+    || content.assessmentEligibility === 'ineligible_no_t0'
+  ) {
+    return { ok: false, reasonCode: 'evidence_unavailable' }
+  }
+
+  const grantId = expectedGrantId ?? opportunity.deliveryGrantId
+  if (!grantId || opportunity.deliveryGrantId !== grantId) {
+    return { ok: false, reasonCode: 'delivery_grant_unavailable' }
+  }
+  const grant = await ctx.db.get(grantId)
+  if (
+    !grant
+    || grant.userId !== userId
+    || grant.assessmentOpportunityId !== opportunity._id
+    || !['granted', 'acknowledged', 'known'].includes(grant.status)
+    || !sameStoredTeachingRef(teachingRef, grant.teachingExecutionRef)
+  ) {
+    return { ok: false, reasonCode: 'delivery_grant_unavailable' }
+  }
+  if (opportunity.assessmentPins.kind === 'session_application') {
+    if (
+      grant.caseId !== opportunity.assessmentPins.caseId
+      || grant.projectionDigest !== opportunity.assessmentPins.promptDigest
+    ) {
+      return { ok: false, reasonCode: 'delivery_grant_unavailable' }
+    }
+  }
+
+  const sources = await readLearnV2ContentEvidenceSources(ctx, userId, content, voidRow._id, undefined, false, undefined, false, undefined, voidRow)
+  if (!sources) {
+    return { ok: false, reasonCode: 'evidence_unavailable' }
+  }
+
+  if (opportunity.assessmentPins.kind === 'session_application') {
+    const isV2Contract = typeof objective.assessmentContract === 'object'
+      && objective.assessmentContract !== null
+      && objective.assessmentContract.version === LEARN_V2_ASSESSMENT_V2_VERSION
+    if (hasLearnV2VerificationPins(content)) {
+      const verifiedEvidence = await readLearnV2ContentEvidence(
+        ctx,
+        userId,
+        content,
+        voidRow._id,
+        undefined,
+        true,
+        opportunity.assessmentPins.promptDigest,
+        isV2Contract,
+        undefined,
+        voidRow,
+      )
+      if (!verifiedEvidence) {
+        return { ok: false, reasonCode: 'evidence_unavailable' }
+      }
+    }
+
+    const blocks = await ctx.db.query('sessionContentBlocks')
+      .withIndex('by_userId_and_sessionContentId_and_order', q =>
+        q.eq('userId', userId).eq('sessionContentId', content._id))
+      .take(17)
+    let matchedPrompt = false
+    for (const block of blocks) {
+      if (!block.content?.trim()) continue
+      if (await canonicalDigest(block.content) === opportunity.assessmentPins.promptDigest) {
+        matchedPrompt = true
+        break
+      }
+    }
+    if (!matchedPrompt) {
+      return { ok: false, reasonCode: 'evidence_unavailable' }
+    }
+  }
+
+  return { ok: true }
+}
+
+async function checkPriorFormativePromptExposuresByScenarioFingerprint(
+  ctx: ReadCtx,
+  userId: string,
+  scenarioFingerprint: string,
+  excludeOpportunityId?: Id<'learnAssessmentOpportunities'>,
+): Promise<
+  | { status: 'clear' }
+  | { status: 'exposed' }
+  | { status: 'unknown', reasonCodes: string[] }
+> {
+  const receiptHash = await computeFormativePromptScenarioReceiptHash(scenarioFingerprint)
+  const exposures = await ctx.db.query('learnAssessmentExposures')
+    .withIndex('by_userId_and_deliveryReceiptHash', q =>
+      q.eq('userId', userId).eq('deliveryReceiptHash', receiptHash))
+    .take(MAX_EXPOSURES_READ + 1)
+  if (exposures.length > MAX_EXPOSURES_READ) {
+    return { status: 'unknown', reasonCodes: ['case_exposure_history_overflow'] }
+  }
+  for (const exposure of exposures) {
+    if (excludeOpportunityId && exposure.assessmentOpportunityId === excludeOpportunityId) continue
+    if (exposure.status === 'requested_denied' || exposure.purpose === 'assistance_requested_denied') continue
+    if (exposure.status === 'possible' || exposure.status === 'unknown') {
+      return { status: 'unknown', reasonCodes: ['prior_case_exposure_uncertain'] }
+    }
+    return { status: 'exposed' }
+  }
+  return { status: 'clear' }
+}
+
 type NoveltyValidationScope = {
   learningVoidId: Id<'learningVoids'>
   blueprintRevisionId: Id<'learnBlueprintRevisions'>
@@ -884,7 +1028,8 @@ async function verifyInstructionalNoveltyBinding(
     || validation.depth !== scope.depth
     || validation.subjectDigest !== expectedSubjectDigest
     || validation.validatorVersion !== measurementItemAdapters.version
-    || validation.promptVersion !== MEASUREMENT_PUBLICATION_VERSION
+    || (validation.promptVersion !== MEASUREMENT_PUBLICATION_VERSION
+      && validation.promptVersion !== PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION)
   ) {
     return { ok: false, reasonCode: 'case_novelty_validation_mismatch' }
   }
@@ -904,7 +1049,6 @@ async function verifyInstructionalNoveltyBinding(
   }
   return { ok: true }
 }
-
 async function checkCandidateCaseNovelty(
   ctx: ReadCtx,
   userId: string,
@@ -953,14 +1097,31 @@ async function checkCandidateCaseNovelty(
     }
   }
 
-  // 2. Resolve candidate learnAssessmentCases row and strictly bind usageClass, scope, and prompt fingerprints.
-  let candidateCase = await ctx.db.query('learnAssessmentCases')
-    .withIndex('by_userId_and_caseKey', q => q.eq('userId', userId).eq('caseKey', input.candidateCaseRef))
-    .unique()
+  // 1b. Check prior formative prompt exposures by canonical scenario fingerprint even when
+  //     the held-out application case is registered in a later lesson (or not yet registered).
   const promptFingerprints = await normalizedInstructionalCaseFingerprints(
     promptText,
     equalGroupsTeachingSolution(input.content.generatorVersion, promptText),
   )
+  if (!input.content.pilotSpaceId) {
+    const priorFormative = await checkPriorFormativePromptExposuresByScenarioFingerprint(
+      ctx,
+      userId,
+      promptFingerprints.scenarioFingerprint,
+      input.excludeOpportunityId,
+    )
+    if (priorFormative.status === 'unknown') {
+      return { status: 'unknown', reasonCodes: priorFormative.reasonCodes }
+    }
+    if (priorFormative.status === 'exposed') {
+      return { status: 'same_case_exposed', reasonCodes: ['candidate_case_previously_exposed'] }
+    }
+  }
+
+  // 2. Resolve candidate learnAssessmentCases row and strictly bind usageClass, scope, and prompt fingerprints.
+  let candidateCase = await ctx.db.query('learnAssessmentCases')
+    .withIndex('by_userId_and_caseKey', q => q.eq('userId', userId).eq('caseKey', input.candidateCaseRef))
+    .unique()
   if (!candidateCase) {
     const matched = await assessmentCasesForPair(ctx, userId, promptFingerprints, input.content.pilotSpaceId)
     candidateCase = matched.length === 1 ? matched[0]! : null
@@ -1089,6 +1250,23 @@ async function checkCandidateCaseNovelty(
         return { status: 'same_case_exposed', reasonCodes: ['candidate_case_previously_exposed'] }
       }
       return { status: 'paraphrase_exposed', reasonCodes: ['paraphrase_case_previously_exposed'] }
+    }
+    if (!input.content.pilotSpaceId && relatedCase.scenarioFingerprint !== promptFingerprints.scenarioFingerprint) {
+      const priorRelatedFormative = await checkPriorFormativePromptExposuresByScenarioFingerprint(
+        ctx,
+        userId,
+        relatedCase.scenarioFingerprint,
+        input.excludeOpportunityId,
+      )
+      if (priorRelatedFormative.status === 'unknown') {
+        return { status: 'unknown', reasonCodes: priorRelatedFormative.reasonCodes }
+      }
+      if (priorRelatedFormative.status === 'exposed') {
+        if (relatedCase._id === candidateCase._id) {
+          return { status: 'same_case_exposed', reasonCodes: ['candidate_case_previously_exposed'] }
+        }
+        return { status: 'paraphrase_exposed', reasonCodes: ['paraphrase_case_previously_exposed'] }
+      }
     }
   }
 
@@ -1269,6 +1447,21 @@ export async function openIndependentApplicationForOwner(
     }
     if (existingOpportunity.phase !== 'test_open') {
       return blocked('already_sealed', ['application_no_longer_open'], false)
+    }
+    const replayNow = Date.now()
+    if (replayNow < existingOpportunity.openAt || replayNow >= existingOpportunity.closeAt) {
+      return blocked('already_sealed', ['application_window_closed'], false)
+    }
+    const replayLiveCheck = await verifyLiveApplicationContentGrantAndSources(ctx, userId, {
+      content,
+      voidRow,
+      objective,
+      opportunity: existingOpportunity,
+      teachingRef,
+      expectedGrantId: saved.deliveryGrantId,
+    })
+    if (!replayLiveCheck.ok) {
+      return blocked('evidence_unavailable', [replayLiveCheck.reasonCode], false)
     }
     return learnOpenIndependentApplicationResultSchema.parse({
       status: 'opened',
@@ -2410,8 +2603,30 @@ export async function deliverOpportunityAssistanceWithMeta(
     if (
       existingDelivery.assessmentOpportunityId !== targetOpportunity._id
       || existingDelivery.projectionDigest !== projectionDigest
+      || !sameStoredTeachingRef(teachingRef, existingDelivery.teachingExecutionRef)
     ) {
       throw new Error('Idempotency key was already used for a different assistance request')
+    }
+    const replayLiveCheck = await verifyLiveApplicationContentGrantAndSources(ctx, userId, {
+      content,
+      voidRow,
+      objective,
+      opportunity: targetOpportunity,
+      teachingRef,
+    })
+    if (!replayLiveCheck.ok) {
+      return {
+        result: await recordOpportunityAssistanceDenial(ctx, userId, {
+          opportunity: targetOpportunity,
+          studySessionId: session._id,
+          supportKind: args.supportKind,
+          idempotencyKey: args.idempotencyKey,
+          reasonCode: 'evidence_unavailable',
+          teachingRef,
+          now,
+        }),
+        teachingExposureReplayed: false,
+      }
     }
     const originalAssistanceRevision = parseAssistanceRevisionFromProvenance(existingDelivery.provenanceVersion)
       ?? Math.max(1, session.assistanceRevision ?? 1)
@@ -2437,8 +2652,14 @@ export async function deliverOpportunityAssistanceWithMeta(
     throw new Error('Study session revision conflict')
   }
 
-  const evidenceSources = await readLearnV2ContentEvidenceSources(ctx, userId, content, voidRow._id, undefined, false, undefined, false, undefined, voidRow)
-  if (!evidenceSources) {
+  const liveAuthorityCheck = await verifyLiveApplicationContentGrantAndSources(ctx, userId, {
+    content,
+    voidRow,
+    objective,
+    opportunity: targetOpportunity,
+    teachingRef,
+  })
+  if (!liveAuthorityCheck.ok) {
     return {
       result: await recordOpportunityAssistanceDenial(ctx, userId, {
         opportunity: targetOpportunity,

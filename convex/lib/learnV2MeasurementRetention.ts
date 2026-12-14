@@ -2,7 +2,8 @@ import { v } from 'convex/values'
 import { makeFunctionReference } from 'convex/server'
 import type { Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
-import { LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
+import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_LIMITS, type LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
+import { PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION } from './learnV2MeasurementItems'
 import { deleteLearnCheckBatch } from './learnV2DelayedDelivery'
 import { invalidateOpenTodayAdmissions } from './learnV2TodayAdmission'
 import { readPostSealSourceLinks, purgePostSealSourceLink } from './learnV2PostSealRetention'
@@ -373,6 +374,34 @@ export async function deleteMeasurementVoidBatch(ctx: MutationCtx, userId: strin
     if (table === 'learnAssessmentOpportunities') {
       const opportunities = await readVoidOpportunities(ctx, userId, learningVoidId)
       if (await deleteLearnCheckBatch(ctx, userId, opportunities, 'void_deleted')) return true
+      continue
+    }
+    if (table === 'learnMeasurementValidations') {
+      const validations = await ctx.db.query('learnMeasurementValidations').withIndex('by_userId_and_learningVoidId', q =>
+        q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(BATCH_SIZE)
+      const detachAllCaseValidations = Object.values(LEARN_MEASUREMENT_CAPABILITIES).some(Boolean)
+      for (const validation of validations) {
+        if (
+          validation.subject.kind === 'case'
+          && (detachAllCaseValidations || validation.promptVersion === PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION)
+        ) {
+          const caseRow = await ctx.db.get(validation.subject.caseId)
+          if (
+            caseRow
+            && caseRow.userId === userId
+            && caseRow.usageClass !== 'measurement_reserved'
+            && caseRow.reservedAt === undefined
+            && caseRow.identityValidationId === validation._id
+          ) {
+            await ctx.db.patch(caseRow._id, {
+              usageClass: 'unknown',
+              identityValidationId: undefined,
+            })
+          }
+        }
+        await ctx.db.delete(validation._id)
+      }
+      if (validations.length) return true
       continue
     }
     const rows = await readMeasurementVoidDescendants(ctx, userId, learningVoidId, table)
