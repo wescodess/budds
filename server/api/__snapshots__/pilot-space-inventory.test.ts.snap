@@ -484,7 +484,7 @@ learnM2Exports
 
 learnM2Tutor
   getSessionTutorContext [shared guard]: stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
-  recordTutorInteraction [shared guard]: citedSourceSnapshotIds -> learnSourceSnapshots, objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
+  recordTutorInteraction [shared guard]: citedSourceSnapshotIds -> learnSourceSnapshots, historicalTurnIds -> learnSessionTutorTurns, objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
   requestFreshIndependentProblem [shared guard]: objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions
 
 learnPhaseGDiscoveryAction
@@ -1977,6 +1977,7 @@ learnSessionStates [owner]
   workloadProofAttemptId -> masteryAttempts
 learnSessionTutorTurns [owner]
   citedSourceSnapshotIds -> learnSourceSnapshots
+  inheritedSubmissionIds -> learnResponses
   learningVoidId -> learningVoids
   objectiveId -> learnObjectives
   pinnedSourceSnapshotIds -> learnSourceSnapshots
