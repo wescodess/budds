@@ -1,7 +1,7 @@
 # M0.3 Spec: Budds Harness MCP Server & Open-Source Local ACP Bridge (`budds-bridge`)
 
-**Date:** 2026-12-08  
-**Status:** Architecture & contract specification (zero runtime mutation to Phase E dark-merge surface)  
+**Date:** 2026-12-08 (Frozen 2026-12-14)  
+**Status:** Frozen Contract v1 (`budds.harness-mcp.v1`) — pure TypeScript/Zod v4 schema (`shared/learn-m3-harness-mcp.ts`) and 4-lane conformance fixture suite (`tests/fixtures/learn-m3-harness-conformance.ts`); zero runtime, schema, or route mutations in the freeze slice  
 **Milestone:** M0.3 → implemented in M3 ([`education-harness-roadmap.md`](../research/education-harness-roadmap.md))  
 **Governing Constraints:** `ADR-0005`, `ADR-0006`, `ADR-0007`, `ADR-0009`, `ADR-0010`, `ADR-0012`, `ADR-0013`, Learn Standards `#1`, `#12`, `#20` ([`learn-standards.md`](../agents/learn-standards.md))
 
@@ -89,7 +89,41 @@ Eight minimal, composable tools cover the entire Personal University daily loop:
 
 ### Example Safety Flow: High-Stakes / Delayed Retained Check
 When `budds_start_day` detects a **test-only delayed retention check** (`retained_review` / Phase E Mastery Ladder audit slot):
-- `budds_get_session_context` marks `assessmentMode: 'sealed_in_app_preferred'` and returns a direct deep link (`https://budds.app/app/learn/today`) for distraction-free, unassisted completion inside Budds' Session Void—preventing an external chat model from accidentally giving unrecorded hints during a delayed transfer proof.
+- `budds_start_day` sets `hasHighStakesSealedCheck: true` and `sealedInAppPreferredSignal: { required: true, reason, sealedDeepLinkUrl }` pointing to a validated `https://budds.app/app/learn/today` deep link.
+- `budds_get_session_context` marks `assessmentMode: 'sealed_in_app_preferred'`, sets `externalHintDeliveryAllowed: false`, and returns the direct deep link (`https://budds.app/app/learn/today`) for distraction-free, unassisted completion inside Budds' Session Void—preventing an external chat model from accidentally giving unrecorded hints during a delayed transfer proof.
+- `budds_record_hint` fails closed (`sealed_assessment_in_app_required`) for any session in `sealed_in_app_preferred` mode, refusing external hint delivery.
+
+### Frozen Contract v1 (`budds.harness-mcp.v1`) Schema & Security Invariants
+
+The executable source of truth for `budds.harness-mcp.v1` is `shared/learn-m3-harness-mcp.ts` (pure TypeScript + Zod v4, zero Convex/Nitro imports, zero side effects). Every lane implementation MUST pass the shared conformance harness in `tests/fixtures/learn-m3-harness-conformance.ts`:
+
+1. **Strict Wire Schemas (`.strict()`):** Every request and response schema for all 8 tools uses `.strict()`. Unknown keys are rejected fail-closed at both input and output boundaries.
+2. **Caller-Identity Prohibition (Learn Standard `#12`):** Tool inputs MUST NEVER accept caller-supplied identity fields (`userId`, `ownerId`, `tokenIdentifier`, `ownerUserId`, `actorUserId`, `callerUserId`, `subjectUserId`, `accountId`, `clerkUserId`, `learnerId`, `subjectOwnerId`, `actorId`, and snake_case/kebab-case variants) at root or nested levels. Authenticated learner identity is derived solely from the server-verified session/OAuth token.
+3. **Structural `#20` Isolation & Canary Non-Leak:** Tool outputs are validated against strict allowlist schemas AND recursive key/content scanning that rejects all forbidden fields (`assessmentContract`, `assessmentRubricSnapshot`, `rubricCriteria`, `rubricSnapshot`, `answerKey`, `expectedAnswer`, `gradingCriteria`, `scorerNotes`, `heldOutPrompt`, `heldOutItem`, `heldOutItems`, `scoringPrompt`, `passThreshold`, `criterionWeights`, `internalModelProbabilities`, `rawFolderSecret`, and sibling rubric/provider metadata) across nested objects, JSON-encoded/escaped strings, unquoted `key: value`/`key=value` snippets, and cross-field concatenations.
+4. **Provenance & `T2` Non-Mastery Boundary (`ADR-0009`):** `budds_get_session_context` returns only rights-permitted (`rightsStatus: 'permitted'`) `T0`/`T1` source excerpts with opaque citation aliases (`src_*`). Any `T2` exploratory scaffold MUST carry `provenanceLabel: 'not source-checked'`, `awardsMastery: false`, and `countsAsT0Evidence: false`. In `budds_submit_attempt`, any non-`T0` provenance (`T1` or `T2`) or `guided` attempt mode strictly forces `awardsMastery: false` and can never satisfy `T0` mastery.
+5. **Idempotency & Revision Pinning Discipline:** Every mutating call (`budds_record_hint`, `budds_submit_attempt`, `budds_log_misconception`, `budds_save_session_draft`, `budds_manage_subject`, and `budds_reflow_week` with `mode: 'accept'`) requires a valid `idempotencyKey`. Exact replay returns the cached result with `idempotentReplay: true`; reusing the same `idempotencyKey` with a different payload fails closed (`idempotency_key_conflict`). Session mutations pin `expectedSessionRevision` (and `expectedAssessmentRevision` on `budds_submit_attempt`) and reject stale revisions (`revision_conflict`).
+6. **Two-Step Confirmation Token for `budds_manage_subject`:**
+   - `stage: 'propose'` performs zero mutations (`mutated: false`), computes the cross-subject feasibility preview, and mints an opaque, time-bounded `confirmationToken` (`cnf_*`) plus `expiresAt`.
+   - `stage: 'confirm'` MUST supply the non-empty `confirmationToken` matching the proposal's action/target before `expiresAt`. Missing, mismatched, or expired tokens fail closed (`confirmation_token_required`, `confirmation_token_invalid`, `confirmation_token_expired`) — `budds_manage_subject` NEVER silently mutates.
+7. **Deterministic Preview-Pinning for `budds_reflow_week`:**
+   - `mode: 'preview'` returns the deterministic reflow diff and `previewRevision` with `committed: false` and `calendarProjectionUpdated: false`.
+   - `mode: 'accept'` requires both `idempotencyKey` and the exact `previewRevision`, failing closed (`preview_revision_mismatch`) if the schedule moved since preview.
+8. **Scoped `localLabSummary` on `budds_submit_attempt` (`budds_bridge` only):**
+   - Lane 2 (`budds_bridge`) may attach an optional signed `localLabSummary` containing strictly bounded runner metadata (`runner`, `passedCount`, `failedCount`, `stdoutSha256`, `diffStats`, `signature`, `signedAt`) with zero raw source files or environment dumps. Non-bridge lanes reject `localLabSummary` (`local_lab_lane_unsupported`).
+9. **Advisory-Only Misconception Logging:** `budds_log_misconception` writes strictly to Layer 2 (`layer: 'support_advisory'`) and always returns `awardsMastery: false` and `mutatesKnowledgeLayer: false`.
+
+### 4-Lane Parity Contract (`BUDDS_HARNESS_LANES`)
+
+All four Budds Harness lanes expose the exact same `budds.harness-mcp.v1` tool surface, strict request/response schemas, security invariants, and Convex mastery authority:
+
+| Lane Key | Lane | Surface | Authoritative State & Scoring |
+|---|---|---|---|
+| `web_open_weight` | Lane 1 | Budds Cloud open-weight default | Convex Learn V2 |
+| `budds_bridge` | Lane 2 | Open-source MIT local companion / ACP bridge (`wescodess/budds-bridge`) | Convex Learn V2 |
+| `remote_mcp` | Lane 3 | Hosted Remote HTTPS MCP (`https://mcp.budds.app/v1`) for ChatGPT & Claude | Convex Learn V2 |
+| `byok_openrouter` | Lane 4 | BYOK / OpenRouter OAuth PKCE | Convex Learn V2 |
+
+Every future lane implementation plugs directly into `runFourLaneHarnessConformanceSuite(adapters)` (`tests/fixtures/learn-m3-harness-conformance.ts`) to prove 4-lane contract equivalence before launch.
 
 ---
 
@@ -116,6 +150,6 @@ When `budds_start_day` detects a **test-only delayed retention check** (`retaine
 | Slice | Target Milestone | Deliverable | Exit Gate |
 |---|---|---|---|
 | **S1 — Contract & OAuth Foundation** | M3a | Implement OAuth 2.1 PKCE + `budds.harness-mcp.v1` HTTP MCP server in `wescodess/budds` behind `LEARN_HARNESS_MCP_ENABLED = false` | 100% Learn Standard `#1`, `#12`, `#20` automated security tests pass (zero rubric/key leaks, zero cross-user access, `#642` parity 0-diff when off) |
-| **S2 — Remote MCP Launch (ChatGPT & Claude)** | M3b | Verify Remote HTTPS MCP connector end-to-end in ChatGPT & Claude; publish 1-click setup guide | Full `start_day → study → hint → submit_attempt → reflow_week` loop verified live syncing to Budds Web UI at `$0` Budds LLM COGS |
+| **S2 — Remote MCP Launch (ChatGPT & Claude)** | M3b | Verify Remote HTTPS MCP connector end-to-end in ChatGPT & Claude; publish 1-click setup guide | Full `budds_start_day → budds_get_session_context → budds_record_hint → budds_submit_attempt → budds_reflow_week` loop verified live syncing to Budds Web UI at `$0` Budds LLM COGS |
 | **S3 — Public `wescodess/budds-bridge` Repo** | M3c | Initialize public MIT repo `wescodess/budds-bridge`; ship `npx budds-bridge` with Ollama + Codex/ACP drivers + local stdio MCP proxy | Clean local session runs through Budds Warm Focus UI using local Ollama & Codex CLI; laptop-closed fallback to Lane 1 open-weight cloud works seamlessly |
 | **S4 — Local Code-Lab Verification** | M4/M5 | Add opt-in local test-runner plugin for CS/Python/SQL/Git tracks | Verified practical coding mastery + conceptual defense recorded in Convex Mastery Ledger |
