@@ -1025,6 +1025,88 @@ describe('3. Advance to Level N+1, Concept Identity inheritance, idempotency & m
     expect(totalVoids).toBe(2)
   })
 
+  test('advance replay resolves newest forked draft revision and supports downstream configureBlueprintIntent', async () => {
+    const t = convexTest(schema, modules)
+    const seeded = await seedCompletedMissionFixture(t, OWNER_A, {
+      title: 'Linear Algebra',
+      depth: 'working',
+      proofTier: 'retained',
+    })
+    const asA = t.withIdentity(OWNER_A)
+
+    const advanced = await asA.mutation(api.learnM2ExpandingMaps.advanceMissionToNextLevel, {
+      learningVoidId: seeded.learningVoidId,
+      idempotencyKey: 'advance-la-fork-replay',
+      parentLifecycleAfterAdvance: 'maintenance',
+      expectedProfileRevision: 0,
+      nowUtcMs: BASE_TIME,
+    })
+    expect(advanced.enabled).toBe(true)
+    if (!advanced.enabled) throw new Error('expected enabled')
+    expect(advanced.childBlueprintRevisionId).not.toBeNull()
+
+    const forked = await asA.mutation(api.learnV2Lifecycle.forkBlueprintDraft, {
+      blueprintRevisionId: advanced.childBlueprintRevisionId!,
+      expectedRecordRevision: 1,
+      expectedVoidRevision: 1,
+      idempotencyKey: 'advance-la-fork-draft-rev3',
+    })
+    expect(forked._id).not.toBe(advanced.childBlueprintRevisionId)
+    expect(forked.revision).toBe(3)
+
+    const replayed = await asA.mutation(api.learnM2ExpandingMaps.advanceMissionToNextLevel, {
+      learningVoidId: seeded.learningVoidId,
+      idempotencyKey: 'advance-la-fork-replay',
+      parentLifecycleAfterAdvance: 'maintenance',
+      expectedProfileRevision: 0,
+      nowUtcMs: BASE_TIME,
+    })
+    expect(replayed.enabled).toBe(true)
+    if (!replayed.enabled) throw new Error('expected enabled')
+    expect(replayed.replayed).toBe(true)
+    expect(replayed.childBlueprintRevisionId).toBe(forked._id)
+
+    const doubleClick = await asA.mutation(api.learnM2ExpandingMaps.advanceMissionToNextLevel, {
+      learningVoidId: seeded.learningVoidId,
+      idempotencyKey: 'advance-la-fork-replay-new-key',
+      parentLifecycleAfterAdvance: 'maintenance',
+      nowUtcMs: BASE_TIME + 500,
+    })
+    expect(doubleClick.enabled).toBe(true)
+    if (!doubleClick.enabled) throw new Error('expected enabled')
+    expect(doubleClick.replayed).toBe(true)
+    expect(doubleClick.childBlueprintRevisionId).toBe(forked._id)
+
+    // Configuring the obsolete Rev 2 fails with superseded, while configuring the replayed Rev 3 succeeds.
+    await expect(asA.mutation(api.learnV2Blueprints.configureBlueprintIntent, {
+      blueprintRevisionId: advanced.childBlueprintRevisionId!,
+      expectedBlueprintRecordRevision: 1,
+      desiredOutcome: 'Stale revision should be rejected',
+      mode: 'understand',
+      desiredDepth: 'deep',
+      sourcePolicy: 'folder_only',
+      targetLocalDate: null,
+      sessionMinutes: 30,
+      idempotencyKey: 'advance-la-fork-configure-stale',
+    })).rejects.toThrow(/Blueprint revision is superseded/u)
+
+    const configured = await asA.mutation(api.learnV2Blueprints.configureBlueprintIntent, {
+      blueprintRevisionId: replayed.childBlueprintRevisionId!,
+      expectedBlueprintRecordRevision: 1,
+      desiredOutcome: 'Master eigenvalues and diagonalization on forked draft',
+      mode: 'understand',
+      desiredDepth: 'deep',
+      sourcePolicy: 'folder_only',
+      targetLocalDate: null,
+      sessionMinutes: 30,
+      idempotencyKey: 'advance-la-fork-configure-rev3',
+    })
+    expect(configured).toMatchObject({
+      blueprintRevisionId: forked._id,
+      recordRevision: 2,
+    })
+  })
+
   test('supports explicit archived parent lifecycle and multi-level progression chain (Level 1 -> Level 2 -> Level 3 -> Level 4)', async () => {
     const t = convexTest(schema, modules)
     const l1 = await seedCompletedMissionFixture(t, OWNER_A, {

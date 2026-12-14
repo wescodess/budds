@@ -1171,7 +1171,7 @@ async function buildReplayAdvanceResponseInTx(
   childLearningVoidId: Id<'learningVoids'>,
   snapshot: LiveMissionProgressionSnapshot,
 ) {
-  const [childVoid, childProfile, childBlueprintRevs, childMappingsRaw] = await Promise.all([
+  const [childVoid, childProfile, childBlueprints, childMappingsRaw] = await Promise.all([
     ctx.db.get(childLearningVoidId),
     ctx.db
       .query('learnSubjectPortfolioProfiles')
@@ -1180,10 +1180,11 @@ async function buildReplayAdvanceResponseInTx(
       )
       .unique(),
     ctx.db
-      .query('learnBlueprintRevisions')
+      .query('learnBlueprints')
       .withIndex('by_userId_and_learningVoidId', q =>
         q.eq('userId', userId).eq('learningVoidId', childLearningVoidId),
       )
+      .order('desc')
       .take(17),
     ctx.db
       .query('learnConceptMappings')
@@ -1281,11 +1282,31 @@ async function buildReplayAdvanceResponseInTx(
     titleOverride: childVoid.title,
   })
 
-  const ownedChildBlueprintRevs = childBlueprintRevs
-    .filter(rev => rev.userId === userId && !hasStoredPilotScope(rev))
-    .sort((a, b) => a.revision - b.revision)
-  const childBlueprintRevision = ownedChildBlueprintRevs.find(rev => rev.status !== 'superseded')
-    ?? ownedChildBlueprintRevs.at(-1)
+  let childBlueprintRevision: Doc<'learnBlueprintRevisions'> | null = null
+  for (const blueprint of childBlueprints) {
+    if (blueprint.userId !== userId || hasStoredPilotScope(blueprint)) continue
+    const newest = await ctx.db
+      .query('learnBlueprintRevisions')
+      .withIndex('by_userId_and_blueprintId_and_revision', q =>
+        q.eq('userId', userId).eq('blueprintId', blueprint._id),
+      )
+      .order('desc')
+      .first()
+    if (
+      newest
+      && newest.userId === userId
+      && newest.learningVoidId === childLearningVoidId
+      && !hasStoredPilotScope(newest)
+      && newest.status !== 'superseded'
+      && (
+        !childBlueprintRevision
+        || newest.revision > childBlueprintRevision.revision
+        || (newest.revision === childBlueprintRevision.revision && newest.createdAt > childBlueprintRevision.createdAt)
+      )
+    ) {
+      childBlueprintRevision = newest
+    }
+  }
 
   return {
     enabled: true as const,
