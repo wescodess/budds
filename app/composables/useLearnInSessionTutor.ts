@@ -430,7 +430,7 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     liveAnnouncement.value = 'Tutor assistance is paused during a locked assessment.'
   }
 
-  function applySourceWithdrawnLock(classified: TutorUiError) {
+  function applySourceWithdrawnLock(classified: M2TutorErrorState) {
     abortActiveTutorFetch()
     pendingTutorCommand = null
     recentTurns.value = []
