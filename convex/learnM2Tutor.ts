@@ -63,6 +63,7 @@ const LOCKED_ASSESSMENT_PURPOSES = new Set<string>([
 
 const HELD_OUT_BLOCK_KINDS = new Set<string>([
   'assessment_prompt',
+  'independent_application',
   'independent_application_prompt',
   'rubric',
   'answer_key',
@@ -288,7 +289,7 @@ export async function isTutorTurnSourceWithdrawnInTx(
   userId: string,
   row: Pick<
     Doc<'learnSessionTutorTurns'>,
-    'learningVoidId' | 'citedSourceSnapshotIds' | 'pinnedSourceSnapshotIds' | 'submissionId'
+    'learningVoidId' | 'citedSourceSnapshotIds' | 'pinnedSourceSnapshotIds' | 'submissionId' | 'inheritedSubmissionIds'
   >,
   cache?: Map<string, boolean>,
 ): Promise<boolean> {
@@ -309,17 +310,26 @@ export async function isTutorTurnSourceWithdrawnInTx(
     if (withdrawn) return true
   }
 
-  if (row.submissionId !== undefined) {
-    const submissionCacheKey = `submission:${row.learningVoidId}:${row.submissionId}`
+  const submissionIds = new Set<Id<'learnResponses'>>()
+  if (row.submissionId !== undefined) submissionIds.add(row.submissionId)
+  for (const inheritedId of row.inheritedSubmissionIds ?? []) {
+    submissionIds.add(inheritedId)
+  }
+  if (submissionIds.size > MAX_SESSION_RESPONSES_SCAN) {
+    return true
+  }
+  for (const submissionId of submissionIds) {
+    const submissionCacheKey = `submission:${row.learningVoidId}:${submissionId}`
     const cachedSubmission = cache?.get(submissionCacheKey)
     if (cachedSubmission !== undefined) {
-      return cachedSubmission
+      if (cachedSubmission) return true
+      continue
     }
     const evidenceCheck = await inspectSubmissionEvidenceLinksLiveInTx(
       ctx,
       userId,
       row.learningVoidId,
-      row.submissionId,
+      submissionId,
     )
     cache?.set(submissionCacheKey, evidenceCheck.withdrawn)
     if (evidenceCheck.withdrawn) return true
@@ -1135,6 +1145,7 @@ export const recordTutorInteraction = mutation({
     pinnedSourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
     citedSourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))),
     submissionId: v.optional(v.id('learnResponses')),
+    historicalTurnIds: v.optional(v.array(v.id('learnSessionTutorTurns'))),
   },
   handler: async (ctx, args) => {
     if (!isLearnM2TutorEnabled()) return disabledTutorResponse()
@@ -1156,6 +1167,9 @@ export const recordTutorInteraction = mutation({
     }
     if (args.pinnedSourceSnapshotIds.length > M2_TUTOR_LIMITS.maxPinnedSources) {
       throw new Error(`Pinned source count must not exceed ${M2_TUTOR_LIMITS.maxPinnedSources}`)
+    }
+    if (args.historicalTurnIds !== undefined && args.historicalTurnIds.length > 6) {
+      throw new Error('Historical tutor turn count must not exceed 6')
     }
 
     const tutorResponse = assertSafeTutorText(args.tutorResponse, 'Tutor response', M2_TUTOR_LIMITS.maxTutorResponseChars)
@@ -1311,14 +1325,14 @@ export const recordTutorInteraction = mutation({
       throw new LearnAccessError('Submission-linked source evidence has been withdrawn')
     }
 
-    // Exact indexed O(1) lookups for step state and session sequence (G-08).
-    const [latestStepTurn, latestSessionTurn] = await Promise.all([
+    // Exact indexed bounded lookups for step history window (matching generation context) and session sequence (G-08).
+    const [recentStepTurnsDesc, latestSessionTurn] = await Promise.all([
       ctx.db
         .query('learnSessionTutorTurns')
         .withIndex('by_userId_and_studySessionId_and_stepKey_and_turnSequence', q =>
           q.eq('userId', userId).eq('studySessionId', session._id).eq('stepKey', stepKey))
         .order('desc')
-        .first(),
+        .take(6),
       ctx.db
         .query('learnSessionTutorTurns')
         .withIndex('by_userId_and_studySessionId_and_turnSequence', q =>
@@ -1326,6 +1340,83 @@ export const recordTutorInteraction = mutation({
         .order('desc')
         .first(),
     ])
+    const latestStepTurn = recentStepTurnsDesc[0] ?? null
+
+    // Preserve and revalidate bounded server-derived source & submission dependencies
+    // from historical replies supplied to generation (fail closed on overflow or withdrawal).
+    const dependencyTurns: Doc<'learnSessionTutorTurns'>[] = []
+    if (args.historicalTurnIds !== undefined) {
+      const seenTurnIds = new Set<string>()
+      for (const turnId of args.historicalTurnIds) {
+        const key = String(turnId)
+        if (seenTurnIds.has(key)) continue
+        seenTurnIds.add(key)
+        const prior = await ctx.db.get(turnId)
+        if (
+          !prior
+          || prior.userId !== userId
+          || prior.studySessionId !== session._id
+          || prior.stepKey !== stepKey
+          || hasStoredPilotScope(prior)
+        ) {
+          throw new LearnAccessError('Referenced historical tutor turn is unavailable')
+        }
+        dependencyTurns.push(prior)
+      }
+    }
+    else {
+      const priorWithdrawnCache = new Map<string, boolean>()
+      for (const prior of recentStepTurnsDesc) {
+        const alreadyWithdrawn = await isTutorTurnSourceWithdrawnInTx(ctx, userId, prior, priorWithdrawnCache)
+        if (!alreadyWithdrawn) {
+          dependencyTurns.push(prior)
+        }
+      }
+    }
+
+    const effectivePinnedSet = new Set<Id<'learnSourceSnapshots'>>(dedupedPinned)
+    const inheritedSubmissionSet = new Set<Id<'learnResponses'>>()
+    for (const prior of dependencyTurns) {
+      for (const snapId of prior.pinnedSourceSnapshotIds) effectivePinnedSet.add(snapId)
+      for (const snapId of prior.citedSourceSnapshotIds) effectivePinnedSet.add(snapId)
+      if (prior.submissionId !== undefined && prior.submissionId !== args.submissionId) {
+        inheritedSubmissionSet.add(prior.submissionId)
+      }
+      for (const subId of prior.inheritedSubmissionIds ?? []) {
+        if (subId !== args.submissionId) inheritedSubmissionSet.add(subId)
+      }
+    }
+    if (
+      effectivePinnedSet.size > M2_TUTOR_LIMITS.maxPinnedSources
+      || inheritedSubmissionSet.size + (args.submissionId !== undefined ? 1 : 0) > MAX_SESSION_RESPONSES_SCAN
+    ) {
+      throw new LearnAccessError('Tutor historical source dependency coverage exceeded bounded limit')
+    }
+    const effectivePinned = [...effectivePinnedSet]
+    for (const snapshotId of effectivePinned) {
+      const cacheKey = `${learningVoid._id}:${snapshotId}`
+      let check = sourceCleanCache.get(cacheKey)
+      if (!check) {
+        check = await isSourceSnapshotCleanLiveInTx(ctx, userId, learningVoid._id, snapshotId, learningVoid)
+        sourceCleanCache.set(cacheKey, check)
+      }
+      if (!check.clean) {
+        throw new LearnAccessError('Historical tutor source snapshot is withdrawn or unavailable')
+      }
+    }
+    const inheritedSubmissionIds = [...inheritedSubmissionSet]
+    for (const inheritedSubId of inheritedSubmissionIds) {
+      const subCheck = await inspectSubmissionEvidenceLinksLiveInTx(
+        ctx,
+        userId,
+        learningVoid._id,
+        inheritedSubId,
+        { learningVoid, sourceCleanCache },
+      )
+      if (subCheck.withdrawn) {
+        throw new LearnAccessError('Historical tutor submission evidence has been withdrawn')
+      }
+    }
 
     const currentCycle = latestStepTurn?.attemptCycle ?? 1
     const currentHintTier: M2CurrentHintTier = latestStepTurn?.currentHintTierAfter ?? 0
@@ -1379,8 +1470,9 @@ export const recordTutorInteraction = mutation({
       ...(validatedMermaidSource !== undefined ? { mermaidSource: validatedMermaidSource } : {}),
       ...(validatedMermaidDescription !== undefined ? { mermaidDescription: validatedMermaidDescription } : {}),
       citedSourceSnapshotIds: dedupedCited,
-      pinnedSourceSnapshotIds: dedupedPinned,
+      pinnedSourceSnapshotIds: effectivePinned,
       ...(args.submissionId !== undefined ? { submissionId: args.submissionId } : {}),
+      ...(inheritedSubmissionIds.length > 0 ? { inheritedSubmissionIds } : {}),
       createdAt: now,
     })
 

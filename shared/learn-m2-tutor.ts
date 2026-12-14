@@ -436,7 +436,7 @@ export function detectLearnStandard20Leak(input: {
 
   const normalizedHeldOut = (input.heldOutPrompts ?? [])
     .map(prompt => tokenizeNormalized(prompt).join(' '))
-    .filter(phrase => phrase.length >= 16)
+    .filter(phrase => phrase.length > 0)
   const normalizedCanaries = (input.answerKeyCanaries ?? [])
     .map(canary => tokenizeNormalized(canary).join(' '))
     .filter(phrase => phrase.length >= 10)

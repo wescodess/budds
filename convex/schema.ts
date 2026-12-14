@@ -3219,6 +3219,7 @@ export default defineSchema({
     citedSourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
     pinnedSourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
     submissionId: v.optional(v.id('learnResponses')),
+    inheritedSubmissionIds: v.optional(v.array(v.id('learnResponses'))),
     freshProblemHandoffToken: v.optional(v.string()),
     createdAt: v.number(),
   })

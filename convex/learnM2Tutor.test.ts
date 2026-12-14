@@ -1230,4 +1230,226 @@ describe('convex/learnM2Tutor — pre-bootstrap owner stamp, rollback ZIP export
     )
     expect(missingRows).toHaveLength(0)
   }, 25_000)
+
+  test('Stage B #1: short held-out prompt (Solve 7x=119) and legacy independent_application block are blocked across all five output paths and absent from history/export', async () => {
+    const t = convexTest(schema, modules)
+    const fixture = await seedTutorSessionFixture(t, USER_A)
+    const asA = t.withIdentity(USER_A)
+
+    await t.run(async (ctx) => {
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: USER_A.tokenIdentifier,
+        sessionContentId: fixture.sessionContentId,
+        order: 10,
+        kind: 'assessment_prompt',
+        content: 'Solve 7x=119',
+      })
+      await ctx.db.insert('sessionContentBlocks', {
+        userId: USER_A.tokenIdentifier,
+        sessionContentId: fixture.sessionContentId,
+        order: 11,
+        kind: 'independent_application',
+        content: 'Compute the instantaneous marginal rate of substitution along the indifference curve.',
+      })
+    })
+
+    const payloads = [
+      // Short held-out prompt across all 5 paths
+      {
+        action: 'explain_simpler' as const,
+        tutorResponse: 'Start by trying: Solve 7x=119 step by step.',
+      },
+      {
+        action: 'show_diagram' as const,
+        tutorResponse: 'Clean diagram caption.',
+        mermaidSource: 'flowchart TD\nA["Solve 7x=119"] --> B["Result"]',
+        mermaidDescription: 'Clean diagram description.',
+      },
+      {
+        action: 'show_diagram' as const,
+        tutorResponse: 'Clean diagram caption.',
+        mermaidSource: 'flowchart TD\nA["Start"] --> B["End"]',
+        mermaidDescription: 'Walkthrough for Solve 7x=119 in one step.',
+      },
+      {
+        action: 'revise_before_answer' as const,
+        learnerPrompt: 'My initial draft attempt.',
+        tutorResponse: 'Clean review response.',
+        revisionCheckpoints: ['Verify Solve 7x=119 before submitting.'],
+      },
+      {
+        action: 'revise_before_answer' as const,
+        learnerPrompt: 'My initial draft attempt.',
+        tutorResponse: 'Clean review response.',
+        revisionCheckpoints: ['Solve 7x', '119'],
+      },
+      // Legacy independent_application block across all 5 paths
+      {
+        action: 'explain_simpler' as const,
+        tutorResponse: 'You need to compute the instantaneous marginal rate of substitution along the indifference curve.',
+      },
+      {
+        action: 'show_diagram' as const,
+        tutorResponse: 'Clean diagram caption.',
+        mermaidSource: 'flowchart TD\nA["Compute the instantaneous marginal rate of substitution along the indifference curve"] --> B["Done"]',
+        mermaidDescription: 'Clean description.',
+      },
+      {
+        action: 'show_diagram' as const,
+        tutorResponse: 'Clean diagram caption.',
+        mermaidSource: 'flowchart TD\nA["Start"] --> B["Done"]',
+        mermaidDescription: 'Compute the instantaneous marginal rate of substitution along the indifference curve.',
+      },
+      {
+        action: 'revise_before_answer' as const,
+        learnerPrompt: 'My initial draft attempt.',
+        tutorResponse: 'Clean review response.',
+        revisionCheckpoints: ['Compute the instantaneous marginal rate of substitution along the indifference curve.'],
+      },
+      {
+        action: 'revise_before_answer' as const,
+        learnerPrompt: 'My initial draft attempt.',
+        tutorResponse: 'Clean review response.',
+        revisionCheckpoints: [
+          'Compute the instantaneous marginal rate',
+          'of substitution along the indifference curve',
+        ],
+      },
+    ]
+
+    for (const payload of payloads) {
+      await expect(asA.mutation(api.learnM2Tutor.recordTutorInteraction, {
+        studySessionId: fixture.studySessionId,
+        provenanceTier: 'T0',
+        pinnedSourceSnapshotIds: [fixture.folderSnapshotId],
+        ...payload,
+      })).rejects.toThrow(/Learn Standard #20/u)
+    }
+
+    const ctxAfter = await asA.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: fixture.studySessionId,
+    })
+    expect(ctxAfter.enabled).toBe(true)
+    if (!ctxAfter.enabled) return
+    expect(ctxAfter.recentTurns).toHaveLength(0)
+
+    m2Flags.enabled = false
+    vi.stubEnv('LEARN_V2_ENABLED', 'false')
+    const authId = await authorizeExport(asA)
+    const exportedPage = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnSessionTutorTurns',
+      authorizationId: authId,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(exportedPage.page).toHaveLength(0)
+  }, 30_000)
+
+  test('Stage B #2: follow-up turn omitting optional submissionId inherits submission withdrawal dependencies for history, rollback export, and future persistence', async () => {
+    const t = convexTest(schema, modules)
+    const fixture = await seedTutorSessionFixture(t, USER_A, {
+      withPublicWebSource: true,
+    })
+    const asA = t.withIdentity(USER_A)
+
+    const submissionId = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, USER_A.tokenIdentifier)
+      const responseRow = (await ctx.db.get(m.rows.learnResponses))!
+      const { _id, _creationTime, ...rest } = responseRow
+      if (!('contextPins' in rest) || rest.contextPins.kind !== 'session') {
+        throw new Error('Expected session-scoped learnResponses fixture row')
+      }
+      const respId = await ctx.db.insert('learnResponses', {
+        ...rest,
+        learningVoidId: fixture.learningVoidId,
+        blueprintRevisionId: fixture.blueprintRevisionId,
+        objectiveId: fixture.objectiveId,
+        contextPins: {
+          ...rest.contextPins,
+          studyPlanId: fixture.studyPlanId,
+          studyPlanRevisionId: fixture.studyPlanRevisionId,
+          studySessionId: fixture.studySessionId,
+          sessionContentId: fixture.sessionContentId,
+        },
+      })
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        userId: USER_A.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        submissionId: respId,
+        learningVoidId: fixture.learningVoidId,
+        aggregate: { learningVoidId: fixture.learningVoidId },
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: fixture.webSnapshotId!,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: 'sha256:stageb2-link',
+        },
+        evidenceStatus: 'available',
+        createdAt: BASE_TIME,
+      })
+      return respId
+    })
+
+    // Turn 1: linked directly to submissionId (only clean folder pinned).
+    await asA.mutation(api.learnM2Tutor.recordTutorInteraction, {
+      studySessionId: fixture.studySessionId,
+      action: 'explain_simpler',
+      provenanceTier: 'T0',
+      tutorResponse: 'TURN1_DERIVED_SECRET: initial explanation.',
+      pinnedSourceSnapshotIds: [fixture.folderSnapshotId],
+      citedSourceSnapshotIds: [fixture.folderSnapshotId],
+      submissionId,
+    })
+
+    // Turn 2: follow-up turn OMITTING optional submissionId, reproducing derived historical text.
+    await asA.mutation(api.learnM2Tutor.recordTutorInteraction, {
+      studySessionId: fixture.studySessionId,
+      action: 'explain_simpler',
+      provenanceTier: 'T0',
+      tutorResponse: 'TURN2_FOLLOWUP_DERIVED_SECRET: follows up on Turn 1.',
+      pinnedSourceSnapshotIds: [fixture.folderSnapshotId],
+      citedSourceSnapshotIds: [fixture.folderSnapshotId],
+    })
+
+    // Canonically withdraw submissionId's web source.
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [fixture.webUrl],
+        reason: 'noarchive',
+        now: BASE_TIME + 5_000,
+      })
+    })
+
+    // 1. Live history redacts BOTH Turn 1 and Turn 2!
+    const afterCtx = await asA.query(api.learnM2Tutor.getSessionTutorContext, {
+      studySessionId: fixture.studySessionId,
+    })
+    expect(afterCtx.enabled).toBe(true)
+    if (!afterCtx.enabled) return
+    expect(afterCtx.submissionEvidenceWithdrawn).toBe(true)
+    expect(afterCtx.recentTurns).toHaveLength(2)
+    for (const turn of afterCtx.recentTurns) {
+      expect(turn.sourceWithdrawnRedacted).toBe(true)
+      expect(turn.tutorResponse).toBe('[Redacted: source withdrawn]')
+    }
+    expect(JSON.stringify(afterCtx.recentTurns)).not.toContain('TURN1_DERIVED_SECRET')
+    expect(JSON.stringify(afterCtx.recentTurns)).not.toContain('TURN2_FOLLOWUP_DERIVED_SECRET')
+
+    // 2. Rollback dataExport (both M2 and Learn V2 OFF) redacts BOTH Turn 1 and Turn 2!
+    m2Flags.enabled = false
+    vi.stubEnv('LEARN_V2_ENABLED', 'false')
+    const authId = await authorizeExport(asA)
+    const exportedPage = await asA.query(api.dataExport.getUserDataPage, {
+      collection: 'learnSessionTutorTurns',
+      authorizationId: authId,
+      paginationOpts: { cursor: null, numItems: 8 },
+    })
+    expect(exportedPage.page).toHaveLength(2)
+    for (const row of exportedPage.page as Array<Record<string, unknown>>) {
+      expect(row.sourceWithdrawnRedacted).toBe(true)
+      expect(row.tutorResponse).toBeUndefined()
+    }
+    expect(JSON.stringify(exportedPage.page)).not.toContain('TURN1_DERIVED_SECRET')
+    expect(JSON.stringify(exportedPage.page)).not.toContain('TURN2_FOLLOWUP_DERIVED_SECRET')
+  }, 45_000)
 })

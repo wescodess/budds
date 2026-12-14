@@ -217,6 +217,7 @@ export default definePilotRoute(async (event) => {
     legacyModel: SERVER_DEFAULT_MODEL,
   })
 
+  const suppliedHistoryTurns = context.recentTurns.slice(-6).filter(turn => !turn.sourceWithdrawnRedacted)
   const messages: ChatMessage[] = [
     {
       role: 'system',
@@ -241,7 +242,7 @@ export default definePilotRoute(async (event) => {
           })),
         })),
         lessonHighlights: context.safeLessonHighlights ?? [],
-        recentTutorHistory: context.recentTurns.slice(-6).map(turn => ({
+        recentTutorHistory: suppliedHistoryTurns.map(turn => ({
           action: turn.action,
           attemptCycle: turn.attemptCycle,
           hintTierCode: turn.hintTierCode,
@@ -399,6 +400,7 @@ export default definePilotRoute(async (event) => {
       pinnedSourceSnapshotIds: pinnedForMutation,
       citedSourceSnapshotIds: citedForMutation,
       ...(request.submissionId !== undefined ? { submissionId: request.submissionId as Id<'learnResponses'> } : {}),
+      historicalTurnIds: suppliedHistoryTurns.map(turn => turn.turnId as Id<'learnSessionTutorTurns'>),
     })
   }
   catch (error) {
