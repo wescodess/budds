@@ -16,7 +16,16 @@ import {
 import { LEARN_M2_TRANSCRIPT_VERSION } from '../shared/learn-m2-transcript-export'
 import { api } from './_generated/api'
 import type { Id } from './_generated/dataModel'
-import { buildConceptTargetKey } from './lib/learnConceptIdentity'
+import {
+  approveConceptMappingInTx,
+  buildConceptTargetKey,
+  createOrUpdateConceptInTx,
+  proposeConceptMappingInTx,
+} from './lib/learnConceptIdentity'
+import {
+  commitVerifiedPublicAccess,
+  withdrawObservedPublicAccess,
+} from './lib/learnPhaseGSourceAuthority'
 import { openEvidenceDisputeInTx } from './lib/learnV2LearnerModelControls'
 import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import schema from './schema'
@@ -1351,5 +1360,462 @@ describe('convex/learnM2Exports (registered convexTest integration)', () => {
       learningVoidId: seeded.learningVoidId,
     })
     expect(at65.transcript.summary.totalVerifiedCapabilities).toBe(0)
+  })
+
+  test('stage B regression #1 (P1): withdrawing an additional public source pinned in attempt sourceSnapshotIdsJson omits the capability fail-closed', async () => {
+    const t = convexTest(schema, modules)
+    const baseA = await seedOwnerBase(t, OWNER_A, 'Thermodynamics')
+    const publicUrl = 'https://reference.example.org/entropy-primer'
+    const publicHash = 'c'.repeat(64)
+    const passAt = Date.UTC(2026, 11, 10, 12, 0, 0)
+
+    const seeded = await t.run(async (ctx) => {
+      const committed = await commitVerifiedPublicAccess(ctx, {
+        submitted: publicUrl,
+        fetched: publicUrl,
+        hash: publicHash,
+        rightsProvenance: 'link_license',
+        license: 'CC-BY-4.0',
+        now: baseA.now,
+        mode: 'admit',
+      })
+      if (committed.kind !== 'ok') {
+        throw new Error(`Failed to admit public source: ${committed.kind}`)
+      }
+
+      const webIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER_A,
+        learningVoidId: baseA.learningVoidId,
+        origin: 'open_database',
+        externalKey: 'oer:entropy-primer',
+        canonicalUrl: publicUrl,
+        publicLocator: new URL(publicUrl).origin,
+        privateLocator: publicUrl,
+        title: 'Entropy Primer',
+      })
+
+      const webSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER_A,
+        learningVoidId: baseA.learningVoidId,
+        sourceIdentityId: webIdentityId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'link_license',
+        conflictStatus: 'clear',
+        contentHash: publicHash,
+        publicLocator: new URL(publicUrl).origin,
+        privateLocator: publicUrl,
+        publicAccess: committed.publicAccess,
+        publicRightsKey: committed.primaryRightsKey,
+        publicRightsRevision: committed.primaryRightsRevision,
+        createdAt: baseA.now,
+        updatedAt: baseA.now,
+      })
+
+      const objId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        order: 1,
+        stableKey: 'second-law',
+        title: 'Apply Second Law of Thermodynamics',
+        capability: 'Analyze entropy production in irreversible cycles',
+      })
+
+      // Objective only links primary folder source; qualifying attempt ALSO pins the public web source.
+      await ctx.db.insert('learnObjectiveSources', {
+        userId: OWNER_A,
+        objectiveId: objId,
+        sourceSnapshotId: baseA.sourceSnapshotId,
+        coverage: 'strong',
+      })
+
+      await ctx.db.insert('masteryRecords', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        objectiveId: objId,
+        state: 'independent',
+        firstIndependentPassAt: passAt,
+        lastAttemptAt: passAt,
+        updatedAt: passAt,
+      })
+
+      const attemptId = await ctx.db.insert('masteryAttempts', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        objectiveId: objId,
+        kind: 'independent_application',
+        attemptedAt: passAt,
+        idempotencyKey: 'thermo-pass-1',
+        serverScorePercent: 92,
+        usedHint: false,
+        usedReveal: false,
+        allEssentialCriteriaMet: true,
+        sourceSnapshotIdsJson: JSON.stringify([String(baseA.sourceSnapshotId), String(webSnapshotId)]),
+        masteryStateBefore: 'learning',
+        masteryStateAfter: 'independent',
+        masteryTransitionReason: 'unassisted_pass_independent',
+      })
+
+      return { webSnapshotId, attemptId }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    // Live before withdrawal -> exported cleanly.
+    const beforeWithdraw = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: baseA.learningVoidId,
+    })
+    expect(beforeWithdraw.transcript.summary.totalVerifiedCapabilities).toBe(1)
+
+    // Withdraw the additional public source via canonical withdrawal -> omitted fail-closed (0 exported).
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [publicUrl],
+        reason: 'robots_denied',
+        now: baseA.now + 5_000,
+      })
+    })
+    const afterWithdraw = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: baseA.learningVoidId,
+    })
+    expect(afterWithdraw.transcript.summary.totalVerifiedCapabilities).toBe(0)
+    expect(afterWithdraw.transcript.subjects).toEqual([])
+
+    // Also verify malformed sourceSnapshotIdsJson fails closed even when primary source is live.
+    await t.run(ctx => ctx.db.patch(seeded.attemptId, { sourceSnapshotIdsJson: '{malformed-json' }))
+    const malformedRes = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: baseA.learningVoidId,
+    })
+    expect(malformedRes.transcript.summary.totalVerifiedCapabilities).toBe(0)
+  })
+
+  test('stage B regression #2 (P2): approved non-exact (related) concept mapping does NOT certify unrelated concept credential', async () => {
+    const t = convexTest(schema, modules)
+    const baseA = await seedOwnerBase(t, OWNER_A, 'Arithmetic Foundations')
+    const passAt = Date.UTC(2026, 11, 10, 9, 0, 0)
+
+    await t.run(async (ctx) => {
+      const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER_A)).unique())!
+      await ctx.db.patch(user._id, { learnV2Entitlement: { enabled: true, updatedAt: baseA.now } })
+
+      const objId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        order: 1,
+        stableKey: 'add-integers',
+        title: 'Add integers',
+        capability: 'Add signed two-digit integers accurately',
+      })
+
+      await ctx.db.insert('learnMasteryLadderRecords', {
+        userId: OWNER_A,
+        scopeKey: `scope:${String(objId)}`,
+        learningVoidId: baseA.learningVoidId,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        objectiveId: objId,
+        assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+        transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+        rung: 'independent',
+        liveReadiness: true,
+        evidenceAvailability: 'available',
+        proofSequenceEpoch: 1,
+        recordRevision: 1,
+        lastDecisionSequence: 3,
+        independentBasis: [],
+        independentAttainedAtUtcMs: passAt,
+        retainedBasis: [],
+        lastVerifiedResultAtUtcMs: passAt,
+        createdAt: baseA.now,
+        updatedAt: baseA.now,
+      })
+
+      vi.stubEnv('LEARN_V2_ENABLED', 'true')
+      try {
+        const created = await createOrUpdateConceptInTx(ctx, OWNER_A, {
+          mode: 'create',
+          label: 'Prove the group axioms',
+          canonicalDefinition: 'Verify closure, associativity, identity, and inverse axioms for algebraic groups.',
+          initialCapability: {
+            operation: 'Prove all four group axioms for a candidate algebraic structure',
+            coverageSummary: 'Abstract algebra groups',
+            depth: 'advanced',
+            transferDemand: 'far',
+            permittedSupport: 'unassisted',
+          },
+          learningVoidId: baseA.learningVoidId,
+          now: baseA.now,
+        })
+
+        const proposed = await proposeConceptMappingInTx(ctx, OWNER_A, {
+          subjectKind: 'blueprint_objective',
+          subjectKey: `objective:${String(objId)}`,
+          subjectRevision: 1,
+          subjectDigest: DIGEST_A,
+          learningVoidId: baseA.learningVoidId,
+          blueprintRevisionId: baseA.blueprintRevisionId,
+          objectiveId: objId,
+          conceptId: created.conceptId,
+          capabilityId: created.capabilityId!,
+          relation: 'related',
+          modelSuggestion: {
+            modelVersion: 'model.v1',
+            policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+            inputDigest: DIGEST_A,
+            definitionDigest: created.definitionDigest,
+            demandDigest: created.capabilityDemandDigest!,
+            confidence: 0.72,
+          },
+          idempotencyKey: 'propose-related-group-axioms',
+          now: baseA.now + 1_000,
+        })
+
+        await approveConceptMappingInTx(ctx, OWNER_A, {
+          mode: 'existing',
+          mappingId: proposed.mappingId,
+          expectedMappingRevision: proposed.mappingRevision,
+          idempotencyKey: 'approve-related-group-axioms',
+          now: baseA.now + 2_000,
+        })
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const exported = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: baseA.learningVoidId,
+    })
+
+    expect(exported.transcript.summary.totalVerifiedCapabilities).toBe(1)
+    const cap = exported.transcript.subjects[0]!.capabilities[0]!
+    // Must stay objective-level ("Add integers") and NEVER certify "Prove the group axioms".
+    expect(cap.conceptKey).toBe('objective:add-integers')
+    expect(cap.conceptTitle).toBe('Add integers')
+    expect(cap.capabilityTitle).toBe('Add signed two-digit integers accurately')
+    expect(exported.markdown).not.toContain('Prove the group axioms')
+    expect(exported.printableHtml).not.toContain('Prove the group axioms')
+  })
+
+  test('stage B regression #3 (P2): after Independent -> needs_review -> Independent, certifies post-revocation T2 (not disputed pre-revocation T1) and excludes if post-revocation sub2 is disputed', async () => {
+    const t = convexTest(schema, modules)
+    const t1 = Date.UTC(2027, 0, 15, 8, 0, 0) // pre-revocation Independent
+    const tRevoke = Date.UTC(2027, 0, 18, 8, 0, 0) // needs_review
+    const t2 = Date.UTC(2027, 0, 22, 14, 0, 0) // post-revocation Independent
+
+    const seeded = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, OWNER_A)
+      const now = Date.UTC(2027, 0, 25, 10, 0, 0)
+      await ctx.db.insert('users', {
+        tokenIdentifier: OWNER_A,
+        name: 'Learner',
+        email: 'learner@example.com',
+        learnV2Entitlement: { enabled: true, updatedAt: now },
+      })
+      await ctx.db.patch(m.learningVoidId, { activeBlueprintRevisionId: m.scope.blueprintRevisionId })
+
+      const sub1 = m.rows.learnResponses as Id<'learnResponses'>
+      const sub1Doc = (await ctx.db.get(sub1))!
+      const { _id: _ignoreId, _creationTime: _ignoreTime, ...sub1Fields } = sub1Doc
+      const sub2 = await ctx.db.insert('learnResponses', {
+        ...sub1Fields,
+        acceptedAt: t2,
+        payloadDigest: DIGEST_B,
+      })
+
+      const objectiveId = m.scope.objectiveId
+      const blueprintRevisionId = m.scope.blueprintRevisionId
+
+      // Historical `firstIndependentPassAt` remains pinned at T1 on masteryRecords after requalification.
+      await ctx.db.insert('masteryRecords', {
+        userId: OWNER_A,
+        blueprintRevisionId,
+        objectiveId,
+        state: 'independent',
+        firstIndependentPassAt: t1,
+        lastAttemptAt: t2,
+        updatedAt: t2,
+      })
+
+      // Attempt 1 (T1, sub1): initial Independent pass.
+      await ctx.db.insert('masteryAttempts', {
+        userId: OWNER_A,
+        blueprintRevisionId,
+        objectiveId,
+        kind: 'independent_application',
+        attemptedAt: t1,
+        idempotencyKey: 'reval-indep-1',
+        serverScorePercent: 88,
+        usedHint: false,
+        usedReveal: false,
+        allEssentialCriteriaMet: true,
+        submissionId: sub1,
+        masteryStateBefore: 'learning',
+        masteryStateAfter: 'independent',
+        masteryTransitionReason: 'unassisted_pass_independent',
+      })
+      // Attempt 2 (tRevoke): failed check -> needs_review revocation boundary.
+      await ctx.db.insert('masteryAttempts', {
+        userId: OWNER_A,
+        blueprintRevisionId,
+        objectiveId,
+        kind: 'independent_application',
+        attemptedAt: tRevoke,
+        idempotencyKey: 'reval-revoke-2',
+        serverScorePercent: 40,
+        usedHint: false,
+        usedReveal: false,
+        masteryStateBefore: 'independent',
+        masteryStateAfter: 'needs_review',
+        masteryTransitionReason: 'failed_check_needs_review',
+      })
+      // Attempt 3 (T2, sub2): post-revocation requalifying Independent pass.
+      await ctx.db.insert('masteryAttempts', {
+        userId: OWNER_A,
+        blueprintRevisionId,
+        objectiveId,
+        kind: 'independent_application',
+        attemptedAt: t2,
+        idempotencyKey: 'reval-indep-3',
+        serverScorePercent: 94,
+        usedHint: false,
+        usedReveal: false,
+        allEssentialCriteriaMet: true,
+        submissionId: sub2,
+        masteryStateBefore: 'needs_review',
+        masteryStateAfter: 'independent',
+        masteryTransitionReason: 'unassisted_pass_independent',
+      })
+
+      return { learningVoidId: m.learningVoidId, sub1, sub2 }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+
+    // Open a knowledge dispute on pre-revocation sub1.
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    try {
+      await t.run(async (ctx) => {
+        await openEvidenceDisputeInTx(ctx, OWNER_A, {
+          disputeKind: 'result',
+          disputeLayer: 'knowledge',
+          disputedSubmissionId: seeded.sub1,
+          expectedStateRevision: 0,
+          idempotencyKey: 'dispute-pre-revocation-sub1',
+          reasonCode: 'contested_old_attempt',
+        })
+      })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+
+    // Must NOT certify disputed T1; must certify post-revocation T2!
+    const afterSub1Dispute = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(afterSub1Dispute.transcript.summary.totalVerifiedCapabilities).toBe(1)
+    const cap = afterSub1Dispute.transcript.subjects[0]!.capabilities[0]!
+    expect(cap.independentVerifiedAt).toBe(new Date(t2).toISOString())
+    expect(cap.independentVerifiedAt).not.toBe(new Date(t1).toISOString())
+    expect(afterSub1Dispute.markdown).not.toContain('2027-01-15T08:00:00.000Z')
+
+    // Now open a knowledge dispute on post-revocation sub2 -> must export 0!
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    try {
+      await t.run(async (ctx) => {
+        await openEvidenceDisputeInTx(ctx, OWNER_A, {
+          disputeKind: 'result',
+          disputeLayer: 'knowledge',
+          disputedSubmissionId: seeded.sub2,
+          expectedStateRevision: 1,
+          idempotencyKey: 'dispute-post-revocation-sub2',
+          reasonCode: 'contested_requalifying_attempt',
+        })
+      })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+
+    const afterSub2Dispute = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(afterSub2Dispute.transcript.summary.totalVerifiedCapabilities).toBe(0)
+    expect(afterSub2Dispute.transcript.subjects).toEqual([])
+  })
+
+  test('stage B regression #4 (P2): scoped ICS export excludes 100 completed sessions before applying limit (both limit=1 and default limit=100)', async () => {
+    const t = convexTest(schema, modules)
+    const baseA = await seedOwnerBase(t, OWNER_A, 'Algorithms')
+    const baseOther = await seedOwnerBase(t, OWNER_A, 'Databases')
+    const baseStart = Date.UTC(2026, 11, 1, 9, 0, 0)
+
+    const seeded = await t.run(async (ctx) => {
+      const objA = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        order: 1,
+        title: 'Dynamic Programming',
+      })
+      const objOther = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseOther.blueprintRevisionId,
+        order: 1,
+        title: 'B-Tree Indexing',
+      })
+
+      // Seed 100 completed sessions earlier in Algorithms.
+      for (let i = 0; i < 100; i++) {
+        await ctx.db.insert('studySessions', {
+          userId: OWNER_A,
+          studyPlanRevisionId: baseA.studyPlanRevisionId,
+          primaryObjectiveId: objA,
+          status: 'completed',
+          revision: 1,
+          scheduledStartAt: baseStart + i * 3_600_000,
+          scheduledEndAt: baseStart + i * 3_600_000 + 30 * 60_000,
+        })
+      }
+
+      // Seed an earlier planned session in another subject (Databases) to prove
+      // scoped limit=1 skips other subjects before hitting the limit.
+      await ctx.db.insert('studySessions', {
+        userId: OWNER_A,
+        studyPlanRevisionId: baseOther.studyPlanRevisionId,
+        primaryObjectiveId: objOther,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: baseStart + 101 * 3_600_000,
+        scheduledEndAt: baseStart + 101 * 3_600_000 + 30 * 60_000,
+      })
+
+      // Seed 1 upcoming planned session in Algorithms AFTER all 100 completed sessions.
+      const plannedA = await ctx.db.insert('studySessions', {
+        userId: OWNER_A,
+        studyPlanRevisionId: baseA.studyPlanRevisionId,
+        primaryObjectiveId: objA,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: baseStart + 105 * 3_600_000,
+        scheduledEndAt: baseStart + 105 * 3_600_000 + 30 * 60_000,
+      })
+
+      return { plannedA }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const scopedLimit1 = await asA.query(api.learnM2Exports.exportStudyScheduleIcs, {
+      learningVoidId: baseA.learningVoidId,
+      limit: 1,
+    })
+    const scopedDefault = await asA.query(api.learnM2Exports.exportStudyScheduleIcs, {
+      learningVoidId: baseA.learningVoidId,
+    })
+
+    expect(scopedLimit1.eventCount).toBe(1)
+    expect(unfoldIcs(scopedLimit1.icsContent)).toContain(`UID:budds-session-${String(seeded.plannedA)}@budds.app`)
+    expect(scopedDefault.eventCount).toBe(1)
+    expect(unfoldIcs(scopedDefault.icsContent)).toContain(`UID:budds-session-${String(seeded.plannedA)}@budds.app`)
   })
 })

@@ -20,7 +20,10 @@ import { LearnAccessError, LearnInputValidationError } from '../shared/learn-v2-
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAuth } from './lib/auth'
 import { getLiveFolder } from './lib/folderAncestry'
-import { buildConceptTargetKey } from './lib/learnConceptIdentity'
+import {
+  buildConceptTargetKey,
+  resolveApprovedConceptMappingInTx as resolveCanonicalExactConceptMappingInTx,
+} from './lib/learnConceptIdentity'
 import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
 import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
@@ -38,6 +41,9 @@ const MAX_CONCEPT_DEPS_SCAN = 64
 const MAX_OPEN_DISPUTES_SCAN = 32
 const MAX_SUBMISSION_LINKS_SCAN = 16
 const MAX_V1_ATTEMPTS_SCAN = 64
+const MAX_PINNED_ATTEMPT_SNAPSHOTS = 64
+const MAX_LADDER_BASIS_ATTEMPTS_SCAN = 16
+const MAX_ICS_STATUS_SCAN = 1_000
 const V1_MASTERY_PASSING_SCORE_PERCENT = 80
 const MAX_ICS_CALENDAR_NAME_CODE_UNITS = 120
 const DEFAULT_SESSION_DURATION_MINUTES = 30
@@ -176,11 +182,42 @@ async function isSourceSnapshotCleanLiveInTx(
   return { live, withdrawn: !live }
 }
 
+function parsePinnedSourceSnapshotIds(
+  ctx: QueryCtx,
+  rawJson: string | undefined,
+): { readonly ok: true, readonly ids: Id<'learnSourceSnapshots'>[] } | { readonly ok: false } {
+  if (rawJson === undefined) {
+    return { ok: true, ids: [] }
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawJson)
+  } catch {
+    return { ok: false }
+  }
+  if (!Array.isArray(parsed) || parsed.length > MAX_PINNED_ATTEMPT_SNAPSHOTS) {
+    return { ok: false }
+  }
+  const ids: Id<'learnSourceSnapshots'>[] = []
+  const seen = new Set<string>()
+  for (const item of parsed) {
+    if (typeof item !== 'string') return { ok: false }
+    const normalized = ctx.db.normalizeId('learnSourceSnapshots', item)
+    if (!normalized) return { ok: false }
+    const key = String(normalized)
+    if (!seen.has(key)) {
+      seen.add(key)
+      ids.push(normalized)
+    }
+  }
+  return { ok: true, ids }
+}
+
 /**
  * Live rights, withdrawal, and invalidation check (`G-01`) for a verified
- * transcript capability. Fails closed if any pinned ladder/concept source
- * dependency is invalidated/withdrawn or if the objective's backing sources
- * have been withdrawn/prohibited/purged.
+ * transcript capability. Fails closed if any pinned ladder/concept/attempt
+ * source dependency is invalidated/withdrawn or if the objective's backing
+ * sources have been withdrawn/prohibited/purged.
  */
 async function isCapabilitySourceLineageLiveInTx(
   ctx: QueryCtx,
@@ -189,7 +226,22 @@ async function isCapabilitySourceLineageLiveInTx(
   objectiveId: Id<'learnObjectives'>,
   ladderRecord: Doc<'learnMasteryLadderRecords'> | null,
   conceptId: Id<'learnConcepts'> | null,
+  extraSourceSnapshotIds: readonly Id<'learnSourceSnapshots'>[] = [],
 ): Promise<boolean> {
+  const checkedSnapshots = new Set<string>()
+  const verifySnapshotLive = async (snapshotId: Id<'learnSourceSnapshots'>): Promise<boolean> => {
+    const key = String(snapshotId)
+    if (checkedSnapshots.has(key)) return true
+    const state = await isSourceSnapshotCleanLiveInTx(ctx, userId, learningVoid, snapshotId)
+    if (!state.live || state.withdrawn) return false
+    checkedSnapshots.add(key)
+    return true
+  }
+
+  for (const snapshotId of extraSourceSnapshotIds) {
+    if (!(await verifySnapshotLive(snapshotId))) return false
+  }
+
   if (ladderRecord) {
     const ladderDeps = await ctx.db
       .query('learnMasteryLadderDependencies')
@@ -208,8 +260,27 @@ async function isCapabilitySourceLineageLiveInTx(
         (dep.dependencyKind === 'source_snapshot' || dep.dependencyKind === 'source_excerpt')
         && dep.sourceSnapshotId
       ) {
-        const state = await isSourceSnapshotCleanLiveInTx(ctx, userId, learningVoid, dep.sourceSnapshotId)
-        if (!state.live || state.withdrawn) return false
+        if (!(await verifySnapshotLive(dep.sourceSnapshotId))) return false
+      }
+    }
+
+    // Also validate any `sourceSnapshotIdsJson` pinned on the ladder's qualifying basis attempts.
+    const basisAttemptIds = [
+      ...new Set([
+        ...ladderRecord.independentBasis.map(ref => ref.attemptId),
+        ...ladderRecord.retainedBasis.map(ref => ref.attemptId),
+      ]),
+    ]
+    if (basisAttemptIds.length > MAX_LADDER_BASIS_ATTEMPTS_SCAN) {
+      return false
+    }
+    for (const attemptId of basisAttemptIds) {
+      const attempt = await ctx.db.get(attemptId)
+      if (!attempt || attempt.userId !== userId || hasStoredPilotScope(attempt)) continue
+      const parsedPins = parsePinnedSourceSnapshotIds(ctx, attempt.sourceSnapshotIdsJson)
+      if (!parsedPins.ok) return false
+      for (const snapshotId of parsedPins.ids) {
+        if (!(await verifySnapshotLive(snapshotId))) return false
       }
     }
   }
@@ -230,8 +301,7 @@ async function isCapabilitySourceLineageLiveInTx(
       if (dep.dependencyKind !== 'source_snapshot' && dep.dependencyKind !== 'source_excerpt') continue
       if (dep.invalidatedAt !== undefined) return false
       if (dep.sourceSnapshotId) {
-        const state = await isSourceSnapshotCleanLiveInTx(ctx, userId, learningVoid, dep.sourceSnapshotId)
-        if (!state.live || state.withdrawn) return false
+        if (!(await verifySnapshotLive(dep.sourceSnapshotId))) return false
       }
     }
   }
@@ -251,13 +321,10 @@ async function isCapabilitySourceLineageLiveInTx(
   if (supportingLinks.length > 0) {
     let liveCount = 0
     for (const link of supportingLinks) {
-      const state = await isSourceSnapshotCleanLiveInTx(ctx, userId, learningVoid, link.sourceSnapshotId)
-      if (state.withdrawn) {
+      if (!(await verifySnapshotLive(link.sourceSnapshotId))) {
         return false
       }
-      if (state.live) {
-        liveCount += 1
-      }
+      liveCount += 1
     }
     if (liveCount === 0) {
       return false
@@ -347,8 +414,12 @@ async function resolveV1ProofEvidenceInTx(
   blueprintRevisionId: Id<'learnBlueprintRevisions'>,
   objectiveId: Id<'learnObjectives'>,
 ): Promise<{
+  readonly independentAttainedAt: number | null
   readonly retainedAttainedAt: number | null
+  readonly sawRevocationBoundary: boolean
   readonly basisSubmissionIds: ReadonlySet<string>
+  readonly pinnedSourceSnapshotIds: readonly Id<'learnSourceSnapshots'>[]
+  readonly evidencePinsValid: boolean
   readonly coverageComplete: boolean
 }> {
   const attemptsRaw = await ctx.db
@@ -364,14 +435,18 @@ async function resolveV1ProofEvidenceInTx(
   const truncated = attemptsRaw.length > MAX_V1_ATTEMPTS_SCAN
   const attempts = truncated ? attemptsRaw.slice(0, MAX_V1_ATTEMPTS_SCAN) : attemptsRaw
 
+  let independentAttainedAt: number | null = null
   let retainedAttainedAt: number | null = null
   let sawRevocationBoundary = false
+  let evidencePinsValid = true
   const basisSubmissionIds = new Set<string>()
+  const pinnedSourceSnapshots = new Map<string, Id<'learnSourceSnapshots'>>()
 
   for (const attempt of attempts) {
     if (attempt.userId !== userId || hasStoredPilotScope(attempt)) continue
-    // Stop scanning across a prior revocation boundary so older passes before
-    // a `needs_review` transition are never reused.
+    // Stop scanning across a prior revocation boundary so older passes (and
+    // historical pre-revocation dates/submissions) before a `needs_review`
+    // transition are never reused.
     if (attempt.masteryStateAfter === 'needs_review') {
       sawRevocationBoundary = true
       break
@@ -385,32 +460,69 @@ async function resolveV1ProofEvidenceInTx(
       && attempt.allEssentialCriteriaMet !== false
     if (!isUnassisted || !passedCriteria) continue
 
+    const isIndependentOrRetainedOutcome = attempt.masteryStateAfter === 'independent'
+      || attempt.masteryStateAfter === 'retained'
+    if (isIndependentOrRetainedOutcome) {
+      if (attempt.submissionId !== undefined) {
+        basisSubmissionIds.add(String(attempt.submissionId))
+      }
+      const parsedPins = parsePinnedSourceSnapshotIds(ctx, attempt.sourceSnapshotIdsJson)
+      if (!parsedPins.ok) {
+        evidencePinsValid = false
+      } else {
+        for (const snapshotId of parsedPins.ids) {
+          const key = String(snapshotId)
+          if (!pinnedSourceSnapshots.has(key)) {
+            if (pinnedSourceSnapshots.size >= MAX_PINNED_ATTEMPT_SNAPSHOTS) {
+              evidencePinsValid = false
+              break
+            }
+            pinnedSourceSnapshots.set(key, snapshotId)
+          }
+        }
+      }
+    }
+
+    const candidateTs = attempt.acceptedAt ?? attempt.attemptedAt
+    const isQualifyingIndependentTransition = attempt.masteryStateAfter === 'independent'
+      && (
+        attempt.masteryTransitionReason === 'unassisted_pass_independent'
+        || (
+          attempt.masteryTransitionReason === undefined
+          && (attempt.kind === 'independent_application' || attempt.kind === undefined)
+        )
+      )
+    if (isQualifyingIndependentTransition && Number.isFinite(candidateTs) && candidateTs >= 0) {
+      independentAttainedAt = candidateTs
+    }
+
     const isDelayedCheckKind = attempt.kind === 'retained_transfer' || attempt.kind === 'measurement_delayed'
     const isQualifyingRetainedTransition = attempt.masteryStateAfter === 'retained'
       && attempt.masteryTransitionReason === 'eligible_delayed_pass_retained'
-    if (
-      (attempt.masteryStateAfter === 'independent' || attempt.masteryStateAfter === 'retained')
-      && attempt.submissionId !== undefined
-    ) {
-      basisSubmissionIds.add(String(attempt.submissionId))
-    }
-
-    if (isDelayedCheckKind && isQualifyingRetainedTransition) {
-      const candidateTs = attempt.acceptedAt ?? attempt.attemptedAt
-      if (Number.isFinite(candidateTs) && candidateTs >= 0) {
-        retainedAttainedAt = candidateTs
-      }
+    if (isDelayedCheckKind && isQualifyingRetainedTransition && Number.isFinite(candidateTs) && candidateTs >= 0) {
+      retainedAttainedAt = candidateTs
     }
   }
 
   const coverageComplete = !truncated || sawRevocationBoundary
   return {
+    independentAttainedAt: coverageComplete ? independentAttainedAt : null,
     retainedAttainedAt: coverageComplete ? retainedAttainedAt : null,
+    sawRevocationBoundary,
     basisSubmissionIds,
+    pinnedSourceSnapshotIds: [...pinnedSourceSnapshots.values()],
+    evidencePinsValid,
     coverageComplete,
   }
 }
 
+/**
+ * Resolves ONLY an unambiguous canonical exact-equivalence concept mapping
+ * (`relation === 'exact'`, verified `demandDigest`, active concept) via the
+ * authoritative resolver in `learnConceptIdentity.ts`. Non-exact (`related`,
+ * `narrower`, `broader`, `overlaps`), ambiguous, or mismatched-demand mappings
+ * return `null` so the transcript preserves objective-level attribution.
+ */
 async function resolveApprovedConceptMappingInTx(
   ctx: QueryCtx,
   userId: string,
@@ -426,33 +538,64 @@ async function resolveApprovedConceptMappingInTx(
     .withIndex('by_userId_and_objectiveId', q =>
       q.eq('userId', userId).eq('objectiveId', objectiveId),
     )
-    .take(MAX_MAPPINGS_PER_OBJECTIVE)
+    .take(MAX_MAPPINGS_PER_OBJECTIVE + 1)
 
+  if (mappings.length > MAX_MAPPINGS_PER_OBJECTIVE) {
+    return null
+  }
+
+  const subjectKeys = new Set<string>()
   for (const mapping of mappings) {
     if (mapping.state !== 'approved') continue
+    if (mapping.subjectKind !== 'blueprint_objective') continue
     if (mapping.blueprintRevisionId !== undefined && mapping.blueprintRevisionId !== blueprintRevisionId) continue
-    const [concept, capability] = await Promise.all([
-      ctx.db.get(mapping.conceptId),
-      ctx.db.get(mapping.capabilityId),
-    ])
+    subjectKeys.add(mapping.subjectKey)
+  }
+
+  if (subjectKeys.size === 0) {
+    return null
+  }
+
+  const resolvedEntries: Array<{
+    readonly concept: Doc<'learnConcepts'>
+    readonly capability: Doc<'learnConceptCapabilities'>
+    readonly targetKey: string
+  }> = []
+
+  for (const subjectKey of subjectKeys) {
+    const resolution = await resolveCanonicalExactConceptMappingInTx(ctx, userId, { subjectKey })
+    if (resolution.status === 'ambiguous') {
+      return null
+    }
+    if (resolution.status !== 'resolved') {
+      continue
+    }
     if (
-      !concept
-      || concept.userId !== userId
-      || concept.status !== 'active'
-      || !capability
-      || capability.userId !== userId
-      || capability.conceptId !== concept._id
+      resolution.mapping.objectiveId !== objectiveId
+      || (
+        resolution.mapping.blueprintRevisionId !== undefined
+        && resolution.mapping.blueprintRevisionId !== blueprintRevisionId
+      )
     ) {
       continue
     }
-    return {
-      concept,
-      capability,
-      targetKey: buildConceptTargetKey(concept._id, capability._id),
-    }
+    resolvedEntries.push({
+      concept: resolution.concept,
+      capability: resolution.capability,
+      targetKey: resolution.targetKey,
+    })
   }
 
-  return null
+  if (resolvedEntries.length !== 1) {
+    return null
+  }
+
+  const only = resolvedEntries[0]!
+  return {
+    concept: only.concept,
+    capability: only.capability,
+    targetKey: buildConceptTargetKey(only.concept._id, only.capability._id),
+  }
 }
 
 /**
@@ -542,40 +685,49 @@ export const exportStudyScheduleIcs = query({
           }
         }
 
-        for (const planRevisionId of planRevisionIds) {
-          const rawRows = await ctx.db
-            .query('studySessions')
-            .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', (q) => {
-              const base = q.eq('userId', userId).eq('studyPlanRevisionId', planRevisionId)
-              if (validated.fromUtcMs !== undefined && validated.toUtcMs !== undefined) {
-                return base.gte('scheduledStartAt', validated.fromUtcMs).lte('scheduledStartAt', validated.toUtcMs)
-              }
-              if (validated.fromUtcMs !== undefined) {
-                return base.gte('scheduledStartAt', validated.fromUtcMs)
-              }
-              if (validated.toUtcMs !== undefined) {
-                return base.lte('scheduledStartAt', validated.toUtcMs)
-              }
-              return base
-            })
-            .take(validated.limit)
+        if (planRevisionIds.size > 0) {
+          // Query by status index so completed/cancelled/missed sessions are
+          // excluded at the index level BEFORE applying `validated.limit`.
+          for (const status of EXPORTABLE_SESSION_STATUS_LIST) {
+            const statusQuery = ctx.db
+              .query('studySessions')
+              .withIndex('by_owner_status_pilot_scheduledStartAt', (q) => {
+                const base = q.eq('userId', userId).eq('status', status).eq('pilotScoped', undefined)
+                if (validated.fromUtcMs !== undefined && validated.toUtcMs !== undefined) {
+                  return base.gte('scheduledStartAt', validated.fromUtcMs).lte('scheduledStartAt', validated.toUtcMs)
+                }
+                if (validated.fromUtcMs !== undefined) {
+                  return base.gte('scheduledStartAt', validated.fromUtcMs)
+                }
+                if (validated.toUtcMs !== undefined) {
+                  return base.lte('scheduledStartAt', validated.toUtcMs)
+                }
+                return base
+              })
 
-          for (const rawRow of rawRows) {
-            const session = await readLearnSessionFromOriginal(ctx, rawRow)
-            if (
-              !session
-              || session.userId !== userId
-              || hasStoredPilotScope(session)
-              || !EXPORTABLE_SESSION_STATUSES.has(session.status)
-            ) {
-              continue
+            let scanned = 0
+            let matchedInStatus = 0
+            for await (const rawRow of statusQuery) {
+              if (++scanned > MAX_ICS_STATUS_SCAN) break
+              if (!planRevisionIds.has(rawRow.studyPlanRevisionId)) continue
+              const session = await readLearnSessionFromOriginal(ctx, rawRow)
+              if (
+                !session
+                || session.userId !== userId
+                || hasStoredPilotScope(session)
+                || !planRevisionIds.has(session.studyPlanRevisionId)
+                || !EXPORTABLE_SESSION_STATUSES.has(session.status)
+              ) {
+                continue
+              }
+              if (validated.fromUtcMs !== undefined && session.scheduledStartAt < validated.fromUtcMs) continue
+              if (validated.toUtcMs !== undefined && session.scheduledStartAt > validated.toUtcMs) continue
+              sessionById.set(String(session._id), {
+                session,
+                voidTitle: subjectFilterTitle,
+              })
+              if (++matchedInStatus >= validated.limit) break
             }
-            if (validated.fromUtcMs !== undefined && session.scheduledStartAt < validated.fromUtcMs) continue
-            if (validated.toUtcMs !== undefined && session.scheduledStartAt > validated.toUtcMs) continue
-            sessionById.set(String(session._id), {
-              session,
-              voidTitle: subjectFilterTitle,
-            })
           }
         }
       }
@@ -868,14 +1020,21 @@ export const exportVerifiedAcademicTranscript = query({
             .first()
           if (authoritativeLadder !== null) continue
 
-          const independentAt = mRow.firstIndependentPassAt ?? null
-          if (mRow.state === 'independent' && independentAt === null) continue
-
-          // Derive v1 proof timestamp + verified basis submission IDs strictly from
-          // qualifying unassisted attempts; fail closed if bounded history cannot
-          // establish full proof and submission-dispute coverage.
+          // Derive v1 proof timestamps, basis submission IDs, and pinned attempt
+          // source snapshots strictly from qualifying post-revocation unassisted
+          // attempts; fail closed on incomplete history or malformed evidence pins.
           const v1Evidence = await resolveV1ProofEvidenceInTx(ctx, userId, blueprintRevisionId, mRow.objectiveId)
-          if (!v1Evidence.coverageComplete) continue
+          if (!v1Evidence.coverageComplete || !v1Evidence.evidencePinsValid) continue
+
+          // After a `needs_review` revocation, NEVER reuse pre-revocation
+          // `firstIndependentPassAt` — require the post-revocation qualifying pass
+          // so its timestamp and submission-dispute coverage stay aligned.
+          const independentAt = v1Evidence.sawRevocationBoundary
+            ? v1Evidence.independentAttainedAt
+            : (v1Evidence.independentAttainedAt ?? mRow.firstIndependentPassAt ?? null)
+          if (mRow.state === 'independent' && independentAt === null) continue
+          if (v1Evidence.sawRevocationBoundary && independentAt === null) continue
+
           const retainedAt = mRow.state === 'retained' ? v1Evidence.retainedAttainedAt : null
           if (mRow.state === 'retained' && retainedAt === null) continue
 
@@ -913,6 +1072,7 @@ export const exportVerifiedAcademicTranscript = query({
             objective._id,
             null,
             mapped?.concept._id ?? null,
+            v1Evidence.pinnedSourceSnapshotIds,
           )
           if (!lineageLive) continue
 
