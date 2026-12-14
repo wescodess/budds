@@ -1184,7 +1184,7 @@ async function buildReplayAdvanceResponseInTx(
       .withIndex('by_userId_and_learningVoidId', q =>
         q.eq('userId', userId).eq('learningVoidId', childLearningVoidId),
       )
-      .take(2),
+      .take(17),
     ctx.db
       .query('learnConceptMappings')
       .withIndex('by_userId_and_learningVoidId', q =>
@@ -1281,9 +1281,11 @@ async function buildReplayAdvanceResponseInTx(
     titleOverride: childVoid.title,
   })
 
-  const childBlueprintRevision = childBlueprintRevs.find(
-    rev => rev.userId === userId && !hasStoredPilotScope(rev),
-  )
+  const ownedChildBlueprintRevs = childBlueprintRevs
+    .filter(rev => rev.userId === userId && !hasStoredPilotScope(rev))
+    .sort((a, b) => a.revision - b.revision)
+  const childBlueprintRevision = ownedChildBlueprintRevs.find(rev => rev.status !== 'superseded')
+    ?? ownedChildBlueprintRevs.at(-1)
 
   return {
     enabled: true as const,
@@ -1681,7 +1683,6 @@ export const advanceMissionToNextLevel = mutation({
         return [{ prereq, evaluated, resolved: evaluated.resolvedMapping }]
       })
 
-    let childBlueprintRevisionId: Id<'learnBlueprintRevisions'> | null = null
     const inheritedConceptMappings: Array<{
       mappingId: string
       sourceMappingId: string
@@ -1695,20 +1696,24 @@ export const advanceMissionToNextLevel = mutation({
       capabilityOperation: string
     }> = []
 
+    const childBlueprintId = await ctx.db.insert('learnBlueprints', {
+      userId,
+      learningVoidId: childLearningVoidId,
+      revision: carriedCandidates.length > 0 ? 2 : 1,
+      createdAt: now,
+    })
+
     if (carriedCandidates.length > 0) {
-      const childBlueprintId = await ctx.db.insert('learnBlueprints', {
-        userId,
-        learningVoidId: childLearningVoidId,
-        revision: 1,
-        createdAt: now,
-      })
-      childBlueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+      // Revision 1 (superseded) anchors immutable carried prerequisite objectives and
+      // approved clone-inheritance mappings separately from Revision 2 so the editable
+      // generation draft remains empty for `learnV2Blueprints.startBlueprintGeneration`.
+      const lineageBlueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
         userId,
         blueprintId: childBlueprintId,
         learningVoidId: childLearningVoidId,
         revision: 1,
         recordRevision: 1,
-        status: 'draft',
+        status: 'superseded',
         desiredDepth: nextLevelSpec.blueprintDesiredDepth,
         ...(snapshot.activeBlueprint?.mode !== undefined ? { mode: snapshot.activeBlueprint.mode } : {}),
         ...(snapshot.activeBlueprint?.sourcePolicy !== undefined ? { sourcePolicy: snapshot.activeBlueprint.sourcePolicy } : {}),
@@ -1726,7 +1731,7 @@ export const advanceMissionToNextLevel = mutation({
         // `assessmentContract` so zero prior rubrics/criteria are duplicated (Learn #20).
         const targetObjectiveId = await ctx.db.insert('learnObjectives', {
           userId,
-          blueprintRevisionId: childBlueprintRevisionId,
+          blueprintRevisionId: lineageBlueprintRevisionId,
           ...(sourceObjective.stableKey !== undefined ? { stableKey: sourceObjective.stableKey } : {}),
           sourceClonedFromObjectiveId: sourceObjective._id,
           order: index,
@@ -1768,6 +1773,21 @@ export const advanceMissionToNextLevel = mutation({
         })
       }
     }
+
+    const childBlueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+      userId,
+      blueprintId: childBlueprintId,
+      learningVoidId: childLearningVoidId,
+      revision: carriedCandidates.length > 0 ? 2 : 1,
+      recordRevision: 1,
+      status: 'draft',
+      desiredDepth: nextLevelSpec.blueprintDesiredDepth,
+      ...(snapshot.activeBlueprint?.mode !== undefined ? { mode: snapshot.activeBlueprint.mode } : {}),
+      ...(snapshot.activeBlueprint?.sourcePolicy !== undefined ? { sourcePolicy: snapshot.activeBlueprint.sourcePolicy } : {}),
+      ...(snapshot.activeBlueprint?.sessionMinutes !== undefined ? { sessionMinutes: snapshot.activeBlueprint.sessionMinutes } : {}),
+      createdAt: now,
+      updatedAt: now,
+    })
 
     const carriedConceptKeys = [...new Set(inheritedConceptMappings.map(m => m.conceptKey))]
 

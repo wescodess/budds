@@ -842,10 +842,23 @@ describe('3. Advance to Level N+1, Concept Identity inheritance, idempotency & m
     const persisted = await t.run(async (ctx) => {
       const parentVoid = await ctx.db.get(seeded.learningVoidId)
       const childVoid = await ctx.db.get(advanced.childLearningVoidId)
-      const childObjectives = advanced.childBlueprintRevisionId
+      const draftObjectives = advanced.childBlueprintRevisionId
         ? await ctx.db.query('learnObjectives')
             .withIndex('by_userId_and_blueprintRevisionId_and_order', q =>
               q.eq('userId', OWNER_A.tokenIdentifier).eq('blueprintRevisionId', advanced.childBlueprintRevisionId!),
+            )
+            .collect()
+        : []
+      const childBlueprintRevs = await ctx.db.query('learnBlueprintRevisions')
+        .withIndex('by_userId_and_learningVoidId', q =>
+          q.eq('userId', OWNER_A.tokenIdentifier).eq('learningVoidId', advanced.childLearningVoidId),
+        )
+        .collect()
+      const lineageRev = childBlueprintRevs.find(rev => rev.status === 'superseded')
+      const lineageObjectives = lineageRev
+        ? await ctx.db.query('learnObjectives')
+            .withIndex('by_userId_and_blueprintRevisionId_and_order', q =>
+              q.eq('userId', OWNER_A.tokenIdentifier).eq('blueprintRevisionId', lineageRev._id),
             )
             .collect()
         : []
@@ -857,7 +870,7 @@ describe('3. Advance to Level N+1, Concept Identity inheritance, idempotency & m
       const owner = await ctx.db.query('users')
         .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', OWNER_A.tokenIdentifier))
         .unique()
-      return { parentVoid, childVoid, childObjectives, childMappings, owner }
+      return { parentVoid, childVoid, draftObjectives, lineageObjectives, childMappings, owner }
     })
 
     expect(persisted.parentVoid?.status).toBe('completed')
@@ -868,9 +881,11 @@ describe('3. Advance to Level N+1, Concept Identity inheritance, idempotency & m
       status: 'draft',
       hasConceptRecords: true,
     })
-    expect(persisted.childObjectives).toHaveLength(1)
-    expect(persisted.childObjectives[0]!.sourceClonedFromObjectiveId).toBe(seeded.objectiveId)
-    expect(persisted.childObjectives[0]!.assessmentContract).toBeUndefined()
+    // Editable draft revision stays empty for blueprint generation; inherited prerequisite lineage lives on superseded revision 1.
+    expect(persisted.draftObjectives).toHaveLength(0)
+    expect(persisted.lineageObjectives).toHaveLength(1)
+    expect(persisted.lineageObjectives[0]!.sourceClonedFromObjectiveId).toBe(seeded.objectiveId)
+    expect(persisted.lineageObjectives[0]!.assessmentContract).toBeUndefined()
     expect(persisted.childMappings).toHaveLength(1)
     expect(persisted.childMappings[0]).toMatchObject({
       authority: 'clone_inheritance',
@@ -882,7 +897,7 @@ describe('3. Advance to Level N+1, Concept Identity inheritance, idempotency & m
     expect(persisted.owner?.hasM2DailyLoopRecords).toBe(true)
     expect(persisted.owner?.hasConceptRecords).toBe(true)
 
-    // 1. Exact idempotent replay returns same child void with zero duplicates.
+    // 1. Exact idempotent replay returns same child void and editable draft revision with zero duplicates.
     const exactReplay = await asA.mutation(api.learnM2ExpandingMaps.advanceMissionToNextLevel, {
       learningVoidId: seeded.learningVoidId,
       idempotencyKey: 'advance-la-l2',
@@ -894,7 +909,95 @@ describe('3. Advance to Level N+1, Concept Identity inheritance, idempotency & m
     if (!exactReplay.enabled) throw new Error('expected enabled')
     expect(exactReplay.replayed).toBe(true)
     expect(exactReplay.childLearningVoidId).toBe(advanced.childLearningVoidId)
+    expect(exactReplay.childBlueprintRevisionId).toBe(advanced.childBlueprintRevisionId)
     expect(exactReplay.inheritedConceptMappings).toHaveLength(1)
+
+    // 1b. Registered Level N+1 continuation: configure -> source_review -> accept source -> startBlueprintGeneration succeeds with inherited concept proof!
+    const configured = await asA.mutation(api.learnV2Blueprints.configureBlueprintIntent, {
+      blueprintRevisionId: advanced.childBlueprintRevisionId!,
+      expectedBlueprintRecordRevision: 1,
+      desiredOutcome: 'Reason about eigenvalues and eigenspaces from verified notes.',
+      mode: 'apply',
+      desiredDepth: 'working',
+      sourcePolicy: 'folder_only',
+      targetLocalDate: null,
+      sessionMinutes: 30,
+      idempotencyKey: 'advance-la-l2-configure',
+    })
+    expect(configured.recordRevision).toBe(2)
+
+    await asA.mutation(api.learnV2Lifecycle.transitionLearningVoid, {
+      learningVoidId: advanced.childLearningVoidId,
+      status: 'sourcing',
+      expectedRevision: 1,
+      idempotencyKey: 'advance-la-l2-void-sourcing',
+    })
+    await asA.mutation(api.learnV2Lifecycle.transitionLearningVoid, {
+      learningVoidId: advanced.childLearningVoidId,
+      status: 'source_review',
+      expectedRevision: 2,
+      idempotencyKey: 'advance-la-l2-void-source-review',
+    })
+    await asA.mutation(api.learnV2Lifecycle.transitionBlueprintRevision, {
+      blueprintRevisionId: advanced.childBlueprintRevisionId!,
+      status: 'source_review',
+      expectedRecordRevision: 2,
+      idempotencyKey: 'advance-la-l2-bp-source-review',
+    })
+    await t.run(async (ctx) => {
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER_A.tokenIdentifier,
+        learningVoidId: advanced.childLearningVoidId,
+        origin: 'folder_document',
+        externalKey: 'l2-eigen-notes',
+      })
+      const snapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER_A.tokenIdentifier,
+        learningVoidId: advanced.childLearningVoidId,
+        blueprintRevisionId: advanced.childBlueprintRevisionId!,
+        sourceIdentityId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        conflictStatus: 'clear',
+        rightsStatus: 'permitted',
+        createdAt: BASE_TIME,
+      })
+      await ctx.db.insert('learnSourceExcerpts', {
+        userId: OWNER_A.tokenIdentifier,
+        sourceSnapshotId: snapshotId,
+        locator: 'section:1',
+        excerpt: 'An eigenvector satisfies Av = lambda v for a scalar eigenvalue lambda.',
+        rightsStatus: 'permitted',
+      })
+    })
+    const generationJob = await asA.mutation(api.learnV2Blueprints.startBlueprintGeneration, {
+      learningVoidId: advanced.childLearningVoidId,
+      blueprintRevisionId: advanced.childBlueprintRevisionId!,
+      expectedVoidRevision: 3,
+      expectedBlueprintRecordRevision: 3,
+      idempotencyKey: 'advance-la-l2-generate-map',
+    })
+    expect(generationJob).toMatchObject({
+      blueprintRevisionId: advanced.childBlueprintRevisionId!,
+      status: 'queued',
+    })
+
+    // Exact replay after child blueprint progression still preserves child identity and editable revision.
+    const postGenReplay = await asA.mutation(api.learnM2ExpandingMaps.advanceMissionToNextLevel, {
+      learningVoidId: seeded.learningVoidId,
+      idempotencyKey: 'advance-la-l2',
+      parentLifecycleAfterAdvance: 'maintenance',
+      expectedProfileRevision: 0,
+      nowUtcMs: BASE_TIME,
+    })
+    expect(postGenReplay.enabled).toBe(true)
+    if (!postGenReplay.enabled) throw new Error('expected enabled')
+    expect(postGenReplay.replayed).toBe(true)
+    expect(postGenReplay.childLearningVoidId).toBe(advanced.childLearningVoidId)
+    expect(postGenReplay.childBlueprintRevisionId).toBe(advanced.childBlueprintRevisionId)
+    expect(postGenReplay.inheritedConceptMappings).toHaveLength(1)
 
     // 2. Reusing same idempotencyKey with conflicting parameters rejects fail-closed.
     await expect(asA.mutation(api.learnM2ExpandingMaps.advanceMissionToNextLevel, {
