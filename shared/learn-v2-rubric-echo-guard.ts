@@ -207,7 +207,7 @@ function compileCriterionKey(rawKey: string): CompiledCriterionKey | null {
   const allCapsRe = (tokens.length >= 2 && compact.length >= 6)
     ? new RegExp(`(?<![A-Za-z0-9])${tokens.map(token => escapeRegex(token.toUpperCase())).join('[\\s\\-_.:/]+')}(?![A-Za-z0-9])`)
     : (tokens.length === 1 && compact.length >= 5)
-        ? new RegExp(`(?<![A-Za-z0-9])${escapeRegex(tokens[0]!.toUpperCase())}(?![A-Za-z0-9])`)
+        ? new RegExp(`(?<![A-Za-z0-9_-])${escapeRegex(tokens[0]!.toUpperCase())}(?![A-Za-z0-9_-])`)
         : null
 
   const backtickedRe = new RegExp('`\\s*' + anyFormSource + '\\s*`', 'i')

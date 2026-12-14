@@ -1752,9 +1752,9 @@ function collectPhaseDCandidateEchoTexts(candidate: LearnV2TeachingCandidateV2):
   for (const claim of candidate.claims) {
     texts.push({ label: `claim:${claim.order}`, text: claim.claim });
   }
-  if (candidate.remediationManifest?.changeSummary) {
-    texts.push({ label: "remediationManifest:changeSummary", text: candidate.remediationManifest.changeSummary });
-  }
+  // Note: candidate.remediationManifest.changeSummary is intentionally omitted here
+  // because remediationManifestJson is strictly internal server-side digest-verification
+  // provenance (stripped from all learner projections and personal data exports).
   return texts;
 }
 

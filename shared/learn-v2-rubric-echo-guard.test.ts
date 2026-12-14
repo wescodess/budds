@@ -73,6 +73,8 @@ describe('shared learn-v2-rubric-echo-guard', () => {
     { label: 'comma-separated single-word v1 key list', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Focus on accuracy, application in this step.' },
     { label: 'slash-separated case-folded v1 key list', rubric: V1_SINGLE_WORD_RUBRIC, text: 'ACCURACY / APPLICATION' },
     { label: 'concatenated single-word v1 key pair', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Review accuracy_application before answering.' },
+    { label: 'ALL-CAPS concatenated single-word v1 key pair', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Review ACCURACY_APPLICATION before answering.' },
+    { label: 'ALL-CAPS hyphenated grading marker + single-word v1 key', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Check RUBRIC-ACCURACY before submitting.' },
     { label: 'backticked single-word v1 key', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Watch out for `accuracy` on this step.' },
     { label: 'quoted single-word v1 key', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Watch out for "application" on this step.' },
     { label: 'ALL-CAPS single-word v1 key', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Prioritize ACCURACY when writing.' },
@@ -136,6 +138,11 @@ describe('shared learn-v2-rubric-echo-guard', () => {
         instructions: 'Show the product and give the total in items.',
       },
       text: 'Find the total number of seedlings in the trays. Give the total in items.',
+    },
+    {
+      label: 'UPPER_SNAKE_CASE and UPPER-KEBAB-CASE identifiers containing a single-word key segment',
+      rubric: V1_SINGLE_WORD_RUBRIC,
+      text: 'Independent application (CANARY_D12_APPLICATION_B_PROMPT_8817): inspect MAX_ACCURACY_THRESHOLD and X-APPLICATION-HEADER.',
     },
   ])('does NOT reject ordinary subject prose: $label', ({ rubric, text }) => {
     const result = detectPrivateRubricEcho({
