@@ -1301,7 +1301,6 @@ export async function markTreatmentCalibrationScoringDispatchedInTx(
     if (!await hasLearnV2Access(ctx, args.tokenIdentifier)) return { kind: 'unavailable' as const }
     const objective = await ctx.db.get(calibrationJobObjective(ctx, job))
     if (!objective || objective.userId !== args.tokenIdentifier || objective.blueprintRevisionId !== blueprint._id) throw new Error('Calibration objective not found')
-    await requireLegacyCalibrationScope(ctx, args.tokenIdentifier, objective._id, objective)
     await calibrationEvidence(ctx, args.tokenIdentifier, objective._id)
     await ctx.db.patch(job._id, { status: 'running', checkpoint: JSON.stringify({ objectiveId: objective._id, phase: 'provider_dispatched' }), attempts: (job.attempts ?? 0) + 1, revision: job.revision + 1, updatedAt: Date.now() })
     return { kind: 'ok' as const, revision: job.revision + 1 }

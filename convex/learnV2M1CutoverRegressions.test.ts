@@ -969,6 +969,76 @@ describe('M1 Closed-Beta Cutover Regressions (shipped enabled flags, unmocked)',
     expect(serializedPreview).not.toContain('proofDigest')
     expect(serializedPreview).not.toContain('supportingAttemptId')
     expect(serializedPreview).not.toContain('workloadPins')
+
+    // End-to-end E2E fixture proof: acceptPlanPreview -> executeSessionContentGeneration (using ONLY
+    // deterministicLearnV2Completion with zero network fetch!) -> ready session -> startSession -> submitMasteryAttempt.
+    vi.stubEnv('NODE_ENV', 'test')
+    vi.stubEnv('BUDDS_E2E_MODE', 'true')
+    vi.stubEnv('BUDDS_E2E_AUTH_TOKEN', 'x'.repeat(32))
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'budds-e2e-fixture.v1')
+    vi.stubEnv('LEARN_V2_MASTERY_SCORING_PROVIDER_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_MASTERY_SCORING_MODEL', 'budds-e2e-fixture.v1')
+    const noNetworkFetch = vi.fn((url: unknown, init: unknown) => { throw new Error(`Unexpected real network call in deterministic E2E mode: ${String(url)} body=${String((init as { body?: unknown } | undefined)?.body).slice(0, 400)}`) })
+    vi.stubGlobal('fetch', noNetworkFetch)
+
+    const acceptedPlan = await owner.mutation(api.learnV2Plans.acceptPlanPreview, {
+      studyPlanRevisionId: previewCreated._id as Id<'studyPlanRevisions'>,
+      expectedVoidRevision: planVoid.revision,
+      expectedPlanRecordRevision: previewCreated.recordRevision!,
+      idempotencyKey: 'm1-ord-accept-plan',
+    })
+    expect(acceptedPlan).toMatchObject({ status: 'accepted' })
+
+    const genJob = await t.run(async ctx =>
+      (await ctx.db.query('learnJobs').collect()).find(row => row.type === 'session_content_generation'))
+    expect(genJob).toBeDefined()
+    const generated = await t.action(internal.learnV2SessionContent.executeSessionContentGeneration, {
+      tokenIdentifier: ORDINARY_LEARNER.tokenIdentifier,
+      jobId: genJob!._id,
+      expectedRevision: genJob!.revision,
+    })
+    expect(generated.status).toBe('ready')
+    expect(noNetworkFetch).not.toHaveBeenCalled()
+
+    const studySessionRow = await t.run(async ctx => await ctx.db.get(genJob!.studySessionId!))
+    vi.setSystemTime(studySessionRow!.scheduledStartAt)
+    const candidate = await owner.query(api.learnV2Journey.getSessionCandidate, {
+      learningVoidId: learningVoid!._id,
+      studySessionId: genJob!.studySessionId!,
+    })
+    expect(candidate?.status).toBe('ready')
+    expect(candidate?.content).toBeTruthy()
+    const started = await owner.mutation(api.learnV2SessionContent.startStudySession, {
+      studySessionId: genJob!.studySessionId!,
+      expectedSessionRevision: candidate!.sessionRevision,
+      expectedContentRevision: candidate!.content!.revision,
+      idempotencyKey: 'm1-ord-start-session',
+    })
+    expect(started).toMatchObject({ status: 'in_progress' })
+    const contentAfterStart = await owner.query(api.learnV2SessionContent.getSessionContent, {
+      studySessionId: genJob!.studySessionId!,
+    })
+    expect(contentAfterStart, `contentAfterStart=${JSON.stringify(contentAfterStart).slice(0, 800)}`).toBeTruthy()
+    expect(JSON.stringify(contentAfterStart)).not.toContain('"version":"learn.teaching-api.v1"')
+    expect(Array.isArray((contentAfterStart as { blocks?: unknown[] } | null)?.blocks)).toBe(true)
+    expect(((contentAfterStart as { blocks?: unknown[] } | null)?.blocks ?? []).length).toBeGreaterThan(0)
+
+    const startedSessionRow = await t.run(async ctx => await ctx.db.get(genJob!.studySessionId!))
+    const acceptedPlanRow = await t.run(async ctx => await ctx.db.get(previewCreated._id as Id<'studyPlanRevisions'>))
+    const acceptedBlueprintRow = await t.run(async ctx => await ctx.db.get(acceptedPlanRow!.blueprintRevisionId!))
+    const masteryResult = await owner.action(api.learnV2Mastery.submitMasteryAttempt, {
+      studySessionId: genJob!.studySessionId!,
+      expectedSessionRevision: startedSessionRow!.revision,
+      expectedContentRevision: candidate!.content!.revision,
+      expectedPlanRecordRevision: acceptedPlanRow!.recordRevision!,
+      expectedBlueprintRecordRevision: acceptedBlueprintRow!.recordRevision!,
+      response: 'For a new pair of circular orbits, I would apply departure and arrival velocity changes.',
+      confidence: 4,
+      idempotencyKey: 'm1-ord-mastery-submit',
+    })
+    expect(masteryResult).toMatchObject({ status: 'completed', scorePercent: 100 })
+    expect(noNetworkFetch).not.toHaveBeenCalled()
   }, 30_000)
 
   test('P1 #1 paired control: ordinary Today mastery succeeds while measurement-backed calibration & session opportunities stay sealed fail-closed', async () => {
