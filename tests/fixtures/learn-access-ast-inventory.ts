@@ -203,6 +203,11 @@ function findEnclosingBlockStatements(node: ts.Node, stopAt: ts.Node): ts.NodeAr
   return blocks
 }
 
+const OWNER_MARKER_HELPER_NAMES = new Set([
+  'markOwnerHasM2DailyLoopRecords',
+  'markOwnerHasM2DailyLoopRecordsOrFailInTx',
+])
+
 function hasOwnerMarkerBeforePosition(
   handlerBody: ts.Node,
   insertNode: ts.CallExpression,
@@ -220,7 +225,7 @@ function hasOwnerMarkerBeforePosition(
       walkNode(stmt, (n) => {
         if (ts.isCallExpression(n)) {
           const callee = getCalleeIdentifier(n)
-          if (callee === 'markOwnerHasM2DailyLoopRecords') {
+          if (callee && OWNER_MARKER_HELPER_NAMES.has(callee)) {
             stamped = true
           }
           const dbCall = isCtxDbAccess(n)
@@ -518,7 +523,7 @@ export function auditOwnerMarkerHelperAst(
   let patchesHasM2DailyLoopRecords = false
 
   for (const stmt of sf.statements) {
-    if (!ts.isFunctionDeclaration(stmt) || stmt.name?.text !== 'markOwnerHasM2DailyLoopRecords' || !stmt.body) {
+    if (!ts.isFunctionDeclaration(stmt) || !stmt.name?.text || !OWNER_MARKER_HELPER_NAMES.has(stmt.name.text) || !stmt.body) {
       continue
     }
     found = true

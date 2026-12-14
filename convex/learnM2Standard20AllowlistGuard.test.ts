@@ -22,12 +22,14 @@ vi.mock('../shared/learn-m2-capabilities', async (importOriginal) => {
     },
     get LEARN_M2_CAPABILITIES() {
       return {
+        ...actual.LEARN_M2_CAPABILITIES,
         dailyLoop: m2Flags.enabled,
         inSessionTutor: m2Flags.enabled,
       }
     },
     get LEARN_M2_DAILY_LOOP_CAPABILITIES() {
       return {
+        ...actual.LEARN_M2_DAILY_LOOP_CAPABILITIES,
         dailyLoop: m2Flags.enabled,
         inSessionTutor: m2Flags.enabled,
       }

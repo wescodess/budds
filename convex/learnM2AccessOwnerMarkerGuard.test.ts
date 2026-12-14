@@ -41,12 +41,14 @@ vi.mock('../shared/learn-m2-capabilities', async (importOriginal) => {
     },
     get LEARN_M2_CAPABILITIES() {
       return {
+        ...actual.LEARN_M2_CAPABILITIES,
         dailyLoop: m2Flags.enabled,
         inSessionTutor: m2Flags.enabled,
       }
     },
     get LEARN_M2_DAILY_LOOP_CAPABILITIES() {
       return {
+        ...actual.LEARN_M2_DAILY_LOOP_CAPABILITIES,
         dailyLoop: m2Flags.enabled,
         inSessionTutor: m2Flags.enabled,
       }
@@ -294,6 +296,15 @@ describe('Guard (a) — Learn M2 & V2 Access + Owner-Marker AST Inventory', () =
     const dailyLoopSource = readFileSync(join(CONVEX_DIR, 'learnM2DailyLoop.ts'), 'utf8')
     const helperAudit = auditOwnerMarkerHelperAst(dailyLoopSource, 'learnM2DailyLoop.ts')
     expect(helperAudit).toEqual({
+      found: true,
+      queriesUsersByTokenIdentifier: true,
+      throwsLearnAccessError: true,
+      patchesHasM2DailyLoopRecords: true,
+    })
+
+    const expandingMapsSource = readFileSync(join(CONVEX_DIR, 'learnM2ExpandingMaps.ts'), 'utf8')
+    const expandingMapsHelperAudit = auditOwnerMarkerHelperAst(expandingMapsSource, 'learnM2ExpandingMaps.ts')
+    expect(expandingMapsHelperAudit).toEqual({
       found: true,
       queriesUsersByTokenIdentifier: true,
       throwsLearnAccessError: true,
