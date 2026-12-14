@@ -232,6 +232,7 @@ const NO_T2_FALLBACK_REASONS = new Set([
   'suppression_failed',
   'phase_g_disabled',
   'provenance_backfill_required',
+  'downstream_provenance_backfill_required',
   'account_deletion_active',
   'learn_v2_access_denied',
   'privacy_screen_rejected',

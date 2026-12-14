@@ -557,13 +557,22 @@ async function seedScoredAssessment(
     ...refPatch,
     createdAt: params.grantedAtUtcMs,
   })
+  const promptContent = `Independent application prompt for ${params.label}: compute final velocity and explain momentum conservation.`
+  const promptDigest = await privacyDigest(promptContent)
+  await ctx.db.insert('sessionContentBlocks', {
+    userId: USER_ID,
+    sessionContentId: contentId,
+    order: 0,
+    kind: params.testOnly ? 'transfer_challenge' : 'independent_application',
+    content: promptContent,
+  })
   const claimId = await ctx.db.insert('sessionContentClaims', {
     userId: USER_ID,
     sessionContentId: contentId,
     order: 0,
     claim: `Momentum claim for ${params.label}`,
   })
-  await ctx.db.insert('learnClaimSupports', {
+  const supportId = await ctx.db.insert('learnClaimSupports', {
     userId: USER_ID,
     sessionContentClaimId: claimId,
     sourceSnapshotId: snapId,
@@ -574,6 +583,9 @@ async function seedScoredAssessment(
     verifierVersion: 'verifier.v1',
     confidence: 0.96,
   })
+  const supportRow = (await ctx.db.get(supportId))!
+  const supportManifestDigest = await privacyDigest([supportRow])
+  const rubricDigest = await privacyDigest(CONTRACT_V2)
 
   const caseId = params.reuseCaseId ?? await insertValidatedCase(ctx, scope, params.label, params.grantedAtUtcMs, true)
 
@@ -600,10 +612,10 @@ async function seedScoredAssessment(
   const assessmentPins = {
     kind: 'session_application' as const,
     caseId,
-    promptDigest: DIGEST_64,
+    promptDigest,
     rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
-    rubricDigest: DIGEST_64,
-    supportManifestDigest: DIGEST_64,
+    rubricDigest,
+    supportManifestDigest,
   }
   const scoringBinding = {
     kind: 'model' as const,
@@ -648,7 +660,7 @@ async function seedScoredAssessment(
     objectiveId: scope.prereqObjectiveId,
     blueprintRecordRevision: 1,
     assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
-    assessmentContractDigest: DIGEST_64,
+    assessmentContractDigest: rubricDigest,
     depth: 'working',
     contextPins,
     purpose,
@@ -674,7 +686,7 @@ async function seedScoredAssessment(
     assessmentOpportunityId: opportunityId,
     studySessionId: sessionId,
     caseId,
-    projectionDigest: DIGEST_64,
+    projectionDigest: promptDigest,
     purpose: params.testOnly ? 'retained_check' : 'practice',
     status: 'granted',
     serverTime: params.grantedAtUtcMs,
@@ -730,7 +742,7 @@ async function seedScoredAssessment(
     objectiveId: scope.prereqObjectiveId,
     blueprintRecordRevision: 1,
     assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
-    assessmentContractDigest: DIGEST_64,
+    assessmentContractDigest: rubricDigest,
     depth: 'working',
     contextPins,
     assessmentOpportunityId: opportunityId,
@@ -768,7 +780,7 @@ async function seedScoredAssessment(
       sourceSnapshotId: snapId,
       sourceSnapshotRevision: params.sourceIndex + 1,
       sourceRecordRevision: 1,
-      supportManifestDigest: DIGEST_64,
+      supportManifestDigest,
     },
     createdAt: params.acceptedAtUtcMs,
   })
@@ -2097,6 +2109,10 @@ describe('Convex Mastery Ladder transactional engine & gates (#476, #782)', () =
         inputDigest: contentInputDigest,
         generatorVersion: 'learn-v2.gen.v1',
       })
+      const existingBlocks = await ctx.db.query('sessionContentBlocks')
+        .withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', USER_ID).eq('sessionContentId', p3.contentId))
+        .collect()
+      for (const block of existingBlocks) await ctx.db.delete(block._id)
       await ctx.db.insert('sessionContentBlocks', {
         userId: USER_ID,
         sessionContentId: p3.contentId,

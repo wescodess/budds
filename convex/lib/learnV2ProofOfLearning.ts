@@ -6,6 +6,7 @@ import {
   LearnAccessError,
   LearnInputValidationError,
 } from '../../shared/learn-v2-errors'
+import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 import {
   LEARN_EXPLICIT_PREFERENCE_KEYS,
   LEARN_LEARNER_MODEL_LIMITS,
@@ -592,14 +593,18 @@ async function inspectSourceLineageInTx(
       const identity = snapshot?.sourceIdentityId
         ? await ctx.db.get(snapshot.sourceIdentityId)
         : null
+      const withdrawn = snapshot !== null
+        && snapshot.rightsStatus === 'permitted'
+        && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity)
       if (
-        isSourceSnapshotLiveForOwner(snapshot, userId, target.learningVoidId)
+        !withdrawn
+        && isSourceSnapshotLiveForOwner(snapshot, userId, target.learningVoidId)
         && identity !== null
         && identity.userId === userId
         && identity.tombstonedAt === undefined
       ) {
         hasLiveT0 = true
-      } else if (isSourceSnapshotRemovedOrWithdrawn(snapshot, identity, userId)) {
+      } else if (withdrawn || isSourceSnapshotRemovedOrWithdrawn(snapshot, identity, userId)) {
         sawRemovedT0 = true
         recordRemovedAt(snapshot?.evidencePurgedAt ?? identity?.tombstonedAt ?? snapshot?.rejectedAt ?? snapshot?.updatedAt)
       }
@@ -642,7 +647,10 @@ async function inspectSourceLineageInTx(
     if (dep.sourceSnapshotId && dep.learningVoidId) {
       const snap = await ctx.db.get(dep.sourceSnapshotId)
       const identity = snap?.sourceIdentityId ? await ctx.db.get(snap.sourceIdentityId) : null
-      if (isSourceSnapshotRemovedOrWithdrawn(snap, identity, userId)) {
+      const withdrawn = snap !== null
+        && snap.rightsStatus === 'permitted'
+        && await isDownstreamPublicSourceWithdrawn(ctx, snap, identity)
+      if (withdrawn || isSourceSnapshotRemovedOrWithdrawn(snap, identity, userId)) {
         sawRemovedT0 = true
         recordRemovedAt(snap?.evidencePurgedAt ?? identity?.tombstonedAt ?? snap?.updatedAt)
       }
@@ -659,7 +667,10 @@ async function inspectSourceLineageInTx(
     if (dep.sourceSnapshotId) {
       const snap = await ctx.db.get(dep.sourceSnapshotId)
       const identity = snap?.sourceIdentityId ? await ctx.db.get(snap.sourceIdentityId) : null
-      if (isSourceSnapshotRemovedOrWithdrawn(snap, identity, userId)) {
+      const withdrawn = snap !== null
+        && snap.rightsStatus === 'permitted'
+        && await isDownstreamPublicSourceWithdrawn(ctx, snap, identity)
+      if (withdrawn || isSourceSnapshotRemovedOrWithdrawn(snap, identity, userId)) {
         sawRemovedT0 = true
         recordRemovedAt(snap?.evidencePurgedAt ?? identity?.tombstonedAt ?? snap?.updatedAt)
       }

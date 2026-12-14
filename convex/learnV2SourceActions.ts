@@ -218,7 +218,9 @@ export async function orchestrateSourceFetch(
         if (fetched.rights.status === 'permitted'
           && commitMessage !== 'Source evidence unavailable'
           && commitMessage !== 'Fetch lease unavailable'
-          && commitMessage !== 'Fetch lease expired') {
+          && commitMessage !== 'Fetch lease expired'
+          && commitMessage !== 'provenance_backfill_required'
+          && commitMessage !== 'downstream_provenance_backfill_required') {
           try {
             await persistObservedPermittedCorrection(fetched)
           }

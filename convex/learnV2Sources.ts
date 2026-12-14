@@ -15,6 +15,10 @@ import {
   syncSnapshotRightsKeys,
   withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
+import {
+  ensurePhaseGDownstreamLessonProvenanceBackfilled,
+  PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS,
+} from './lib/learnPhaseGDownstreamAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
 import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
@@ -502,7 +506,7 @@ export const getSource = query({
     const source = await requireOwnedSource(ctx, userId, args.sourceSnapshotId)
     const teachingAllowed = await canReadAssessmentTeaching(ctx, source.learningVoidId)
     const publicAllowed = await sourcePublicAccessAllowed(ctx, source)
-    return sourceView(source, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, source), publicAllowed)
+    return sourceView(source, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, source, { publicAccessPreverified: true }), publicAllowed)
   },
 })
 
@@ -558,7 +562,7 @@ export const listSources = query({
       return {
         page: await Promise.all(result.page.map(async (row) => {
           const publicAllowed = await sourcePublicAccessAllowed(ctx, row)
-          return sourceView(row, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, row), publicAllowed)
+          return sourceView(row, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, row, { publicAccessPreverified: true }), publicAllowed)
         })),
         isDone: result.isDone && nextSegment === null,
         continueCursor: result.isDone
@@ -572,7 +576,7 @@ export const listSources = query({
     return {
       page: await Promise.all(result.page.map(async (row) => {
         const publicAllowed = await sourcePublicAccessAllowed(ctx, row)
-        return sourceView(row, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, row), publicAllowed)
+        return sourceView(row, publicAllowed && teachingAllowed && await canReadSourceEvidence(ctx, row, { publicAccessPreverified: true }), publicAllowed)
       })),
       isDone: result.isDone,
       continueCursor: result.continueCursor,
@@ -749,6 +753,10 @@ export const replayOrAcquireFetch = internalMutation({
       if (!backfillReady.ok) {
         return { kind: 'retryable_denial' as const, reason: backfillReady.reason }
       }
+      const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+      if (!downstreamBackfillReady.ok) {
+        return { kind: 'retryable_denial' as const, reason: downstreamBackfillReady.reason }
+      }
       observationVersion = await latestObservation(ctx)
     }
     else {
@@ -818,6 +826,9 @@ async function applyPhaseGSweeps(
 ) {
   const pending = await loadPendingRightsSweeps(ctx, sweeps)
   if (!pending.size) return
+  if (HAS_PHASE_G_CAPABILITIES) {
+    await stampActivePreEnablementFetchLeases(ctx, now)
+  }
   const originPrefixes = observedUrls?.length ? deriveOriginPrefixes(observedUrls) : undefined
   const drained = await invalidateOwnerEvidenceForSweeps(ctx, pending, now, {
     observedUrls,
@@ -832,6 +843,11 @@ async function applyPhaseGSweeps(
       sweeps: sweepRefs,
       ...(originPrefixes?.length ? { originPrefixes } : {}),
       ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
+    })
+  }
+  if (HAS_PHASE_G_CAPABILITIES) {
+    await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx, {
+      maxRangeOps: Math.max(0, PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS - drained.downstreamWorkUsed),
     })
   }
 }
@@ -986,11 +1002,18 @@ export const commitFetchResult = internalMutation({
         | undefined
       let primaryRightsKey: string | undefined
       let primaryRightsRevision: number | undefined
+      let committedHasRedirectHops = false
       if (trackPhaseG) {
         if (retainPrivateLocator) {
           if (HAS_PHASE_G_CAPABILITIES) {
             const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
-            if (!backfillReady.ok) throw new Error('Phase G provenance backfill required')
+            if (!backfillReady.ok) {
+              throw new Error('Phase G provenance backfill required')
+            }
+            const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+            if (!downstreamBackfillReady.ok) {
+              throw new Error(downstreamBackfillReady.reason)
+            }
           }
           const committedAccess = await commitVerifiedPublicAccess(ctx, {
             submitted: identity.canonicalUrl,
@@ -1011,6 +1034,7 @@ export const commitFetchResult = internalMutation({
           publicAccess = committedAccess.publicAccess
           primaryRightsKey = committedAccess.primaryRightsKey
           primaryRightsRevision = committedAccess.primaryRightsRevision
+          committedHasRedirectHops = committedAccess.hasRedirectHops
           if (committedAccess.corrections.length) {
             await applySweeps(committedAccess.corrections, [identity.canonicalUrl, finalUrl, ...(args.result.observedUrls ?? [])])
           }
@@ -1045,6 +1069,7 @@ export const commitFetchResult = internalMutation({
         publicAccess = pinnedAccess.publicAccess
         primaryRightsKey = pinnedAccess.primaryRightsKey
         primaryRightsRevision = pinnedAccess.primaryRightsRevision
+        committedHasRedirectHops = pinnedAccess.hasRedirectHops
       }
       await ctx.db.patch(source._id, {
         status: 'fetched',
@@ -1060,7 +1085,7 @@ export const commitFetchResult = internalMutation({
               publicRightsKey: primaryRightsKey,
               publicRightsRevision: primaryRightsRevision,
               rightsKeysIndexed: true as const,
-              ...(publicAccess.hops.length > 1 ? { hasRedirectHops: true as const } : {}),
+              ...(committedHasRedirectHops ? { hasRedirectHops: true as const } : {}),
             }
           : primaryRightsKey !== undefined
             ? { publicRightsKey: primaryRightsKey }

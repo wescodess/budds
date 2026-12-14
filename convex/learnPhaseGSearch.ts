@@ -24,6 +24,11 @@ import {
   loadPendingRightsSweeps, originRangeFromPrefix, PHASE_G_BACKFILL_BATCH_SIZE, PHASE_G_PERMIT_BRIDGE_KEY_HASH, PHASE_G_PERMIT_BRIDGE_USER_ID, readAuthority, readLiveFolderlessSourceGrants, readLiveSharedCacheGrants, type RightsSweep, runPhaseGProvenanceBackfillBatch, sourceRepresentationRightsKey, sourceRightsKey, stampActivePreEnablementFetchLeases, type StoredRightsGrant, withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import { invalidateOwnerEvidenceForSweeps } from './lib/learnPhaseGSourceInvalidation'
+import {
+  ensurePhaseGDownstreamLessonProvenanceBackfilled,
+  hasPendingPhaseGDownstreamBackfillOverflow,
+  PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS,
+} from './lib/learnPhaseGDownstreamAuthority'
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasLearnV2Access, requireLearnV2QueryAccess } from './lib/learnV2Access'
@@ -2218,6 +2223,10 @@ export const storeVerifiedSharedPublicSource = internalMutation({
         if (!backfillReady.ok) {
           return { kind: 'rejected' as const, reason: backfillReady.reason }
         }
+        const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+        if (!downstreamBackfillReady.ok) {
+          return { kind: 'rejected' as const, reason: downstreamBackfillReady.reason }
+        }
       }
       const observedUrls = [args.canonicalUrl, ...(args.submittedUrl ? [args.submittedUrl] : []), ...(args.fetch?.urls ?? [])]
       const committed = await commitVerifiedPublicAccess(ctx, {
@@ -2282,6 +2291,10 @@ export const storeVerifiedSharedPublicSource = internalMutation({
     const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
     if (!backfillReady.ok) {
       return { kind: 'rejected' as const, reason: backfillReady.reason }
+    }
+    const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+    if (!downstreamBackfillReady.ok) {
+      return { kind: 'rejected' as const, reason: downstreamBackfillReady.reason }
     }
 
     const committed = await commitVerifiedPublicAccess(ctx, {
@@ -2353,7 +2366,7 @@ export const storeVerifiedSharedPublicSource = internalMutation({
       rightsRevision,
       rightsMetadataHash: committed.rightsMetadataHash,
       rightsGrants: storedGrants,
-      ...(storedGrants.length > 1 ? { hasRedirectHops: true as const } : {}),
+      ...(committed.hasRedirectHops ? { hasRedirectHops: true as const } : {}),
       ...(existing?.rightsWithdrawnAt !== undefined ? { rightsWithdrawnAt: existing.rightsWithdrawnAt } : {}),
       contentHash: args.contentHash.trim().slice(0, 128),
       contentType: args.contentType,
@@ -2507,6 +2520,12 @@ export const invalidateSharedPublicSourceRights = internalMutation({
         ...(drained.nextContinuation ? { continuation: drained.nextContinuation } : {}),
       })
       continuationScheduled = true
+    }
+
+    if (HAS_PHASE_G_CAPABILITIES && (withdrawn.invalidatedShared > 0 || (args.sweeps?.length ?? 0) > 0)) {
+      await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx, {
+        maxRangeOps: Math.max(0, PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS - drained.downstreamWorkUsed),
+      })
     }
 
     return {
@@ -2668,6 +2687,22 @@ export const prepareDiscoveryContext = pilotInternalQuery({
         enabled: true as const,
         admitted: false as const,
         reason: 'provenance_backfill_required' as const,
+        derivedSearchQuery: '',
+        gapTerms: [] as string[],
+        gapSpecs: [] as ObjectiveGapSpec[],
+        coverageThreshold: 3,
+        existingAcceptedCandidates: [] as DiscoveryCandidate[],
+        existingAcceptedExcludeUrls: [] as string[],
+        existingAcceptedExcludeRepresentationKeys: [] as string[],
+        acceptedSnapshotPins: [] as AcceptedSnapshotPin[],
+        sharedPublicCandidates: [] as DiscoveryCandidate[],
+      }
+    }
+    if (await hasPendingPhaseGDownstreamBackfillOverflow(ctx)) {
+      return {
+        enabled: true as const,
+        admitted: false as const,
+        reason: 'downstream_provenance_backfill_required' as const,
         derivedSearchQuery: '',
         gapTerms: [] as string[],
         gapSpecs: [] as ObjectiveGapSpec[],
@@ -3220,6 +3255,12 @@ export const verifyDiscoveryDeliveryAuthority = pilotInternalQuery({
     if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)) {
       return { admitted: false as const, reason: 'assessment_help_denied' as const }
     }
+    if (await hasPendingPhaseGProvenanceBackfillOverflow(ctx)) {
+      return { admitted: false as const, reason: 'provenance_backfill_required' as const }
+    }
+    if (await hasPendingPhaseGDownstreamBackfillOverflow(ctx)) {
+      return { admitted: false as const, reason: 'downstream_provenance_backfill_required' as const }
+    }
     if (scope.kind === 'blueprint' && args.acceptedSnapshotPins && args.acceptedSnapshotPins.length > 0) {
       const pinsValid = await verifyAcceptedSnapshotPins(ctx, args.tokenIdentifier, scope.learningVoidId, args.acceptedSnapshotPins)
       if (!pinsValid) {
@@ -3351,6 +3392,17 @@ export const commitDiscoveryDeliveryAuthority = pilotInternalMutation({
       }
     }
     const now = resolveNowMs(args.nowMs)
+    // Revalidate BOTH source & downstream provenance migration gates before
+    // help admission or folderless candidate persistence so carried discovery
+    // deliveries cannot bypass incomplete pre-activation migration (#855 / #817).
+    const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+    if (!backfillReady.ok) {
+      return { admitted: false as const, reason: backfillReady.reason }
+    }
+    const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+    if (!downstreamBackfillReady.ok) {
+      return { admitted: false as const, reason: downstreamBackfillReady.reason }
+    }
     if (scope.kind === 'blueprint' && args.acceptedSnapshotPins.length > 0) {
       const pinsValid = await verifyAcceptedSnapshotPins(ctx, args.tokenIdentifier, scope.learningVoidId, args.acceptedSnapshotPins)
       if (!pinsValid) {
@@ -3851,6 +3903,13 @@ export const reserveAndSealDispatchPermit = pilotInternalMutation({
       return {
         kind: 'denied' as const,
         ...blockedHelpEnvelope(backfillReady.reason),
+      }
+    }
+    const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+    if (!downstreamBackfillReady.ok) {
+      return {
+        kind: 'denied' as const,
+        ...blockedHelpEnvelope(downstreamBackfillReady.reason),
       }
     }
 
@@ -4434,10 +4493,14 @@ export const markPermitDispatched = pilotInternalMutation({
 
     // Revalidate pre-activation provenance migration readiness immediately before
     // consuming a carried dispatch permit (e.g. sealed before rollback, resumed
-    // after re-enablement with newly created unkeyed snapshots).
+    // after re-enablement with newly created unkeyed snapshots or lessons).
     const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
     if (!backfillReady.ok) {
       return await releaseBeforeDispatch(backfillReady.reason)
+    }
+    const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+    if (!downstreamBackfillReady.ok) {
+      return await releaseBeforeDispatch(downstreamBackfillReady.reason)
     }
 
     // #830 Req 2 & M9: Re-verify the EXACT pinned approved provider profile revision,

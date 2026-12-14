@@ -102,6 +102,11 @@ import type { StoredLearnTeachingExecutionRef } from './learnV2TeachingExecution
 import { isLegacyTeachingAllowed } from './learnV2TeachingLegacyGuard'
 import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 import {
+  isContentPublicSourceAuthorityRequired,
+  isDownstreamPublicSourceWithdrawn,
+  verifySessionContentPublicSourcesLive,
+} from './learnPhaseGDownstreamAuthority'
+import {
   deliverFormativeFeedbackArgs,
   deliverFormativeFeedbackResultValidator,
   getFormativeFeedbackArgs,
@@ -513,6 +518,9 @@ async function verifyLiveT0SourceForClaims(
         if (!document || document.userId !== userId || document.status !== 'success' || !folder || !documentMatchesSnapshot(document, source)) {
           return { ok: false, reasonCode: failEvidence }
         }
+      }
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
+        return { ok: false, reasonCode: failEvidence }
       }
       if (!await sourceBodyAvailable(ctx, userId, source._id)) {
         return { ok: false, reasonCode: failEvidence }
@@ -1327,6 +1335,16 @@ async function validateFormativeSlotAndBlocks(
     || guideClaimOrders.some(order => !guideSegmentClaims.has(order))
   ) {
     return { ok: false, reasonCode: 'guide_pins_mismatch' }
+  }
+
+  if (
+    isContentPublicSourceAuthorityRequired(content, blueprint, voidRow)
+    && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id, {
+      blueprint,
+      learningVoid: voidRow,
+    })).ok
+  ) {
+    return { ok: false, reasonCode: stage === 'retrieval' ? 'retrieval_evidence_unavailable' : 'evidence_unavailable' }
   }
 
   const evidenceGroup = stage === 'retrieval' ? 'retrieval' as const : 'primary' as const
@@ -2966,6 +2984,16 @@ export async function readFormativeStageStateForOwner(
   if (!canvasCheck.ok) {
     if (canvasCheck.reasonCode === 'phase_d_teaching_disabled') return unavailable('phase_d_teaching_disabled')
     return unavailable('session_unavailable')
+  }
+
+  if (
+    isContentPublicSourceAuthorityRequired(content, blueprint, voidRow)
+    && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id, {
+      blueprint,
+      learningVoid: voidRow,
+    })).ok
+  ) {
+    return unavailable('evidence_unavailable')
   }
 
   const voidPilotScoped = hasStoredPilotScope(voidRow) ? true : undefined

@@ -6,6 +6,8 @@ import { MeasurementValidationError, requireMeasurementCapability } from './lear
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
+import { classifyMeasurementItemPublicSources } from './learnPhaseGDownstreamAuthority'
 import { ADAPTIVE_ASSESSMENT_PLAN_VERSION, composeAdaptiveActivityPlan } from '../../shared/learn-adaptive-activity-plan'
 import { pilotCanvasManifestAllows } from './learnV2PilotCanvasManifest'
 import { isLearnRetainedPromotionTimeEligible, isLearnSystemMissingReason, LEARN_SYSTEM_CHECK_CAPACITY } from '../../shared/learn-v2-delayed-check'
@@ -318,8 +320,13 @@ export async function bindLearnDelayedCheck(ctx: MutationCtx, assignment: Admitt
     timezone, placementKind: 'review', schedulingPriority: 'due_review', schedulerVersion: VERSION })
   const sessionRevision = target ? target.revision + 1 : 1
   const inputDigest = await privacyDigest([VERSION, row._id, row.assessmentPins.itemPins, sessionId, assignment.flow])
+  const delayedPublicAudit = HAS_PHASE_G_CAPABILITIES
+    ? await classifyMeasurementItemPublicSources(ctx, userId, row.assessmentPins.itemPins.itemId, sourceSnapshotIds)
+    : {}
   const contentId = await ctx.db.insert('sessionContent', { userId, studySessionId: sessionId, studyPlanRevisionId: row.contextPins.studyPlanRevisionId,
-    blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId, revision: 1, status: 'published', inputDigest,
+    blueprintRevisionId: row.blueprintRevisionId, objectiveId: row.objectiveId, revision: 1, status: 'published',
+    ...delayedPublicAudit,
+    inputDigest,
     generatorVersion: VERSION, providerModel, assessmentPurpose: purpose, assessmentOpportunityId: row._id,
     createdAt: now, publishedAt: now })
   const contextPins = { kind: 'session' as const, studyPlanId: row.contextPins.studyPlanId, studyPlanRevisionId: row.contextPins.studyPlanRevisionId,

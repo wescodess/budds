@@ -17,6 +17,7 @@ import { learnRichContentToPlainText, validateLearnLink } from '../../shared/lea
 import { LEARN_ARTIFACT_CASE_IDENTITY_VERSION } from '../../shared/learn-v2-artifact-lineage'
 import { learnCasePromptsMatch, normalizeLearnCasePrompt } from '../../shared/learn-v2-case-prompt'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
+import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 import type { LearnTeachingSurfaceRole } from '../../shared/learn-v2-formative'
 import {
   LEARN_V2_LEARNER_BRIEF_LIMITS,
@@ -3381,6 +3382,13 @@ export async function loadConsumedEvidenceDictionaryForOwner(
           failureReason: 'source_unavailable',
           message: 'Pinned folder document no longer matches accepted snapshot revision, content hash, or pilot scope',
         }
+      }
+    }
+    if (await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity)) {
+      return {
+        ok: false,
+        failureReason: 'source_unavailable',
+        message: 'Pinned public web source rights have been withdrawn or invalidated',
       }
     }
 

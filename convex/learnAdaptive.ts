@@ -19,6 +19,7 @@ import {
 } from './lib/learnConceptLineage'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
+import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v, type Infer } from 'convex/values'
 import { paginationOptsValidator } from 'convex/server'
@@ -218,7 +219,8 @@ async function contributionEvidenceIntegrity(
     || identity.folderDocumentId !== document._id || identity.tombstonedAt !== undefined
     || (!document.sourceRevision && !document.contentHash)
     || (document.sourceRevision && snapshot.sourceRevision !== document.sourceRevision)
-    || (document.contentHash && snapshot.contentHash !== document.contentHash)) return 'unavailable'
+    || (document.contentHash && snapshot.contentHash !== document.contentHash)
+    || await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity)) return 'unavailable'
   return 'accepted'
 }
 
@@ -285,7 +287,8 @@ export const recordContribution = mutation({
         || identity.folderDocumentId !== document._id || identity.tombstonedAt !== undefined
         || (!document.sourceRevision && !document.contentHash)
         || (document.sourceRevision && evidence.sourceRevision !== document.sourceRevision)
-        || (document.contentHash && evidence.contentHash !== document.contentHash)) return await reject('evidence_unavailable')
+        || (document.contentHash && evidence.contentHash !== document.contentHash)
+        || await isDownstreamPublicSourceWithdrawn(ctx, evidence, identity)) return await reject('evidence_unavailable')
     }
     if (priorKey) return priorKey.sourceStatus === 'available'
       ? { kind: 'recorded' as const, contributionId: priorKey._id, replayed: true, revision: thread.revision }

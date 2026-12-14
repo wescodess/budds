@@ -1976,6 +1976,10 @@ export async function evaluateSessionAdmissionForOwner(
     learningVoid._id,
     undefined,
     true,
+    undefined,
+    false,
+    blueprintRevision,
+    learningVoid,
   )
   if (!ownContentSources || ownContentSources.size === 0) {
     return {
@@ -2251,6 +2255,10 @@ export async function isAdmittedSessionContinuationValid(
     learningVoid._id,
     undefined,
     true,
+    undefined,
+    false,
+    blueprintRevision,
+    learningVoid,
   )
   return Boolean(ownSources && ownSources.size > 0)
 }

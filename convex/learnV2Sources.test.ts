@@ -3651,6 +3651,48 @@ describe('Learn V2 source lifecycle', () => {
     expect(unrelatedSnapAfter?.publicAccess?.backfilled).toBe(true)
     const afterUnrelated = await measureUnrelated()
     expect(afterUnrelated.res).toEqual(baselineUnrelated.res)
+    // R3b #1: exact post-backfill rollback cost parity (zero duplicate live public-rights check in canReadSourceEvidence;
+    // +19 bytes vs pre-#867 3065 from additive `rightsKeysIndexed: true` on the backfilled snapshot, 17 queries / 7 docs unchanged).
+    expect(afterUnrelated.cost).toEqual([17, 7, 3084])
+
+    // Verify listSources (both status-filtered and unfiltered) also avoids duplicate live public-rights checks.
+    const listFilteredFirstPage = await owner.query(api.learnV2Sources.listSources, {
+      learningVoidId,
+      status: 'evaluated',
+      paginationOpts: { cursor: null, numItems: 1 },
+    })
+    const listFilteredCost = await owner.query(async (ctx) => {
+      const res = await ctx.runQuery(api.learnV2Sources.listSources, {
+        learningVoidId,
+        status: 'evaluated',
+        paginationOpts: { cursor: listFilteredFirstPage.continueCursor, numItems: 1 },
+      })
+      const m = await ctx.meta.getTransactionMetrics()
+      return {
+        firstId: res.page[0]?._id,
+        firstLocator: res.page[0]?.publicLocator,
+        cost: [m.databaseQueries.used, m.documentsRead.used, m.bytesRead.used],
+      }
+    })
+    expect(listFilteredCost.firstId).toBe(firstUnrelated.sourceSnapshotId)
+    expect(listFilteredCost.firstLocator).toBeDefined()
+    expect(listFilteredCost.cost).toEqual([17, 7, 3084])
+
+    const listUnfilteredCost = await owner.query(async (ctx) => {
+      const res = await ctx.runQuery(api.learnV2Sources.listSources, {
+        learningVoidId,
+        paginationOpts: { cursor: null, numItems: 1 },
+      })
+      const m = await ctx.meta.getTransactionMetrics()
+      return {
+        firstId: res.page[0]?._id,
+        firstLocator: res.page[0]?.publicLocator,
+        cost: [m.databaseQueries.used, m.documentsRead.used, m.bytesRead.used],
+      }
+    })
+    expect(listUnfilteredCost.firstId).toBe(firstUnrelated.sourceSnapshotId)
+    expect(listUnfilteredCost.firstLocator).toBeDefined()
+    expect(listUnfilteredCost.cost).toEqual([17, 7, 3084])
 
     // 4. Overflow case: 10 matching unkeyed snapshots for the SAME withdrawn URL exceed the 8-row sync purge budget;
     //    rows #9 and #10 MUST ALREADY withhold hash/locator/excerpt BEFORE continuations drain AND stay suppressed after!

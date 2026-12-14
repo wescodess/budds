@@ -4,7 +4,7 @@ import { api, internal } from '../../convex/_generated/api'
 import schema from '../../convex/schema'
 import { privacyDigest } from '../../convex/lib/learnV2ResponsePrivacy'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
-import { seedMeasurementStorage } from './learn-v2-measurement-storage'
+import { canonicalizeMeasurementItemPins, seedMeasurementStorage } from './learn-v2-measurement-storage'
 
 // Each case names a field actually disclosed by an export projection. This
 // audit stays independent of the authorization inventory and tests real pages.
@@ -48,9 +48,9 @@ export async function measurementExportFixture(t: TestConvex<typeof schema>, tok
     if (assignment.status !== 'admitted' || assignment.allocation.kind !== 'three_case') throw new Error('Missing admitted fixture')
     const allocation = { ...assignment.allocation }
     for (const horizon of ['cold', 'day7', 'day30'] as const) {
-      allocation[horizon] = { ...allocation[horizon], promptDigest: hash, scoringSpecDigest: hash, supportManifestDigest: hash }
-      await ctx.db.patch(allocation[horizon].itemId, { ...pins, promptDigest: hash, scoringSpecDigest: hash, supportManifestDigest: hash })
-      await ctx.db.patch(allocation[horizon].scoringSpecId, { ...pins, digest: hash })
+      allocation[horizon] = await canonicalizeMeasurementItemPins(ctx, tokenIdentifier, allocation[horizon], {
+        capability: pins,
+      })
     }
     await ctx.db.patch(f.rows.learnMeasurementFamilies, pins)
     await ctx.db.patch(f.rows.learnMeasurementValidations, pins)
@@ -64,7 +64,7 @@ export async function measurementExportFixture(t: TestConvex<typeof schema>, tok
     const grant = await ctx.db.insert('learnAssessmentExposures', { ...f.base, learningVoidId: f.learningVoidId,
       blueprintRevisionId: pins.blueprintRevisionId, objectiveId: pins.objectiveId, assessmentOpportunityId: opportunity._id,
       ...{ caseId: allocation.cold.caseId, itemId: allocation.cold.itemId, itemRevision: 1, familyId: allocation.cold.familyId, formLabel: allocation.cold.formLabel },
-      purpose: 'cold_measurement', status: 'granted', projectionDigest: hash, deliveryReceiptHash: hash, serverTime: Date.now() - 1,
+      purpose: 'cold_measurement', status: 'granted', projectionDigest: allocation.cold.promptDigest, deliveryReceiptHash: hash, serverTime: Date.now() - 1,
       policyVersion: 'delivery.v1', provenanceVersion: 'delivery.v1' })
     await ctx.db.patch(opportunity._id, { deliveryGrantId: grant })
     return opportunity._id

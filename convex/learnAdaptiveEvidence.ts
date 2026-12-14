@@ -12,6 +12,7 @@ import { v } from 'convex/values'
 import { internalQuery, query, type QueryCtx } from './lib/pilotSpaceFunctions'
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
+import { observedLearnOwner } from './lib/learnV2Access'
 import { loadAdaptiveClaimProjection, loadPhaseDAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
 import { liveEvidenceState } from './learnAdaptiveRecovery'
 import type { AdaptiveEvidenceIntegrityState } from '../shared/adaptive-claim-adapter'
@@ -37,6 +38,14 @@ import {
   loadPhaseDCanvasProjectionForOwner,
   shouldFailClosedOnPhaseDRecord,
 } from './lib/learnV2PhaseDCanvasProjection'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
+import {
+  hasStoredDownstreamLessonProvenance,
+  isContentPublicSourceAuthorityRequired,
+  isOwnerDownstreamAuditPending,
+  isVoidDownstreamAuditPending,
+  verifySessionContentPublicSourcesLive,
+} from './lib/learnPhaseGDownstreamAuthority'
 
 const integrity = disclosureLiterals(['accepted', 'insufficient', 'conflicting', 'stale', 'deleted', 'unavailable'])
 const evidenceFields = {
@@ -282,16 +291,27 @@ async function readActivityEvidence(
       if (releasedClaimOrders.length === 0) {
         return blockedResult('unavailable')
       }
+      if (
+        isContentPublicSourceAuthorityRequired(content, blueprint, learningVoid)
+        && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, learningVoid._id, {
+          blueprint,
+          learningVoid,
+        })).ok
+      ) {
+        return blockedResult('unavailable')
+      }
       const phaseDClaims = await loadPhaseDAdaptiveClaimProjection(ctx, {
         userId,
         historical,
         learningVoidId: learningVoid._id,
+        learningVoid,
         sessionContentId: content._id,
         sessionContentRevision: content.revision,
         primaryObjectiveId: session.primaryObjectiveId,
         releasedClaimOrders,
         surfaceRolesByOrder,
         preloadedSessionContent: content,
+        blueprint,
       })
       const statusAllowsEligibility = !['blocked', 'ended', 'replaced'].includes(activity.status)
       return {
@@ -340,13 +360,63 @@ async function readActivityEvidence(
     }
   }
 
+  const observedOwner = owner ?? observedLearnOwner(ctx, userId)
+  const evidenceAuditPending = isOwnerDownstreamAuditPending(observedOwner)
+  let evidenceVoidId = activity.learningVoidId ?? thread.learningVoidId
+  const evidenceUnmarkedNonFolder = preloadedContent !== null
+    && !hasStoredDownstreamLessonProvenance(preloadedContent)
+    && preloadedContent.publicSourceAuditStatus !== 'folder_only'
+  let evidenceBlueprint = preloadedContent?.blueprintRevisionId
+    && HAS_PHASE_G_CAPABILITIES
+    && evidenceUnmarkedNonFolder
+    ? await ctx.db.get(preloadedContent.blueprintRevisionId)
+    : null
+  if (
+    evidenceAuditPending
+    && !evidenceVoidId
+    && !evidenceBlueprint
+    && preloadedContent?.blueprintRevisionId
+    && evidenceUnmarkedNonFolder
+  ) {
+    evidenceBlueprint = await ctx.db.get(preloadedContent.blueprintRevisionId)
+    evidenceVoidId = evidenceBlueprint?.learningVoidId
+  }
+  const evidenceLearningVoid = evidenceAuditPending && evidenceUnmarkedNonFolder && evidenceVoidId
+    ? await ctx.db.get(evidenceVoidId)
+    : undefined
+  if (
+    !evidenceBlueprint
+    && preloadedContent?.blueprintRevisionId
+    && isVoidDownstreamAuditPending(evidenceLearningVoid)
+    && evidenceUnmarkedNonFolder
+  ) {
+    evidenceBlueprint = await ctx.db.get(preloadedContent.blueprintRevisionId)
+  }
+  if (
+    preloadedContent
+    && (
+      (evidenceVoidId
+        && isContentPublicSourceAuthorityRequired(preloadedContent, evidenceBlueprint, evidenceLearningVoid)
+        && !(await verifySessionContentPublicSourcesLive(ctx, userId, preloadedContent, evidenceVoidId, {
+          blueprint: evidenceBlueprint,
+          learningVoid: evidenceLearningVoid,
+        })).ok)
+      || (evidenceAuditPending && evidenceUnmarkedNonFolder && (!evidenceVoidId || !evidenceLearningVoid))
+    )
+  ) {
+    return blockedResult('unavailable')
+  }
   const { claims, integrityState } = await loadAdaptiveClaimProjection(ctx, {
     userId,
     historical,
+    ...(evidenceVoidId ? { learningVoidId: evidenceVoidId } : {}),
+    ...(evidenceLearningVoid !== undefined ? { learningVoid: evidenceLearningVoid } : {}),
+    ...(observedOwner !== undefined ? { owner: observedOwner } : {}),
     sessionContentId: activity.sessionContentId,
     sessionContentRevision: activity.generationInputs.sessionContentRevision,
     evidenceReferences: activity.evidenceReferences,
     preloadedSessionContent: preloadedContent,
+    ...(evidenceBlueprint ? { blueprint: evidenceBlueprint } : {}),
   })
   const legacyClaimEchoTexts = claims.flatMap(claim =>
     claim.claimText ? [{ label: `claim:${claim.claimId}`, text: claim.claimText }] : [],
