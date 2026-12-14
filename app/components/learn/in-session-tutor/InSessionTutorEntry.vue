@@ -1,12 +1,17 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useOnlineStatus } from '~/composables/useOnlineStatus'
 import {
   useLearnInSessionTutor,
   type LearnInSessionTutorClient,
 } from '~/composables/useLearnInSessionTutor'
 import type { RenderLearnMermaidInput, RenderLearnMermaidResult } from '~/utils/render-learn-mermaid'
-import { isLearnM2TutorEnabled } from '~/utils/learn-in-session-tutor'
+import {
+  isLearnM2TutorEnabled,
+  type M2TutorCheckErrorDto,
+  type M2TutorCheckReasoningRequest,
+  type M2TutorCheckResultDto,
+} from '~/utils/learn-in-session-tutor'
 import MarginCompanionWorkspace from './MarginCompanionWorkspace.vue'
 
 const props = withDefaults(defineProps<{
@@ -17,6 +22,11 @@ const props = withDefaults(defineProps<{
   fallbackObjectiveTitle?: string
   fallbackCapability?: string
   fallbackPromptText?: string
+  freshPromptText?: string
+  resolveFreshProblemPrompt?: (handoff: { handoffToken: string, attemptCycle: number }) => Promise<string | null | undefined>
+  checkPending?: boolean
+  checkResult?: M2TutorCheckResultDto | null
+  checkError?: M2TutorCheckErrorDto | null
   checkingAccess?: boolean
   enabled?: boolean | null
   client?: Partial<LearnInSessionTutorClient>
@@ -29,6 +39,11 @@ const props = withDefaults(defineProps<{
   fallbackObjectiveTitle: 'Focused study session',
   fallbackCapability: '',
   fallbackPromptText: '',
+  freshPromptText: '',
+  resolveFreshProblemPrompt: undefined,
+  checkPending: false,
+  checkResult: null,
+  checkError: null,
   checkingAccess: false,
   enabled: null,
   client: undefined,
@@ -38,7 +53,7 @@ const props = withDefaults(defineProps<{
 
 const emit = defineEmits<{
   leave: []
-  'check-reasoning': [payload: { draftText: string, freshModeActive: boolean, handoffToken: string | null }]
+  'check-reasoning': [payload: M2TutorCheckReasoningRequest]
   'paused-partial': [payload: { activeMinutes: number, draftText: string }]
 }>()
 
@@ -53,6 +68,8 @@ const tutor = useLearnInSessionTutor({
   studySessionId: () => props.studySessionId,
   stepKey: () => props.stepKey,
   submissionId: () => props.submissionId,
+  freshPromptText: () => props.freshPromptText,
+  resolveFreshProblemPrompt: props.resolveFreshProblemPrompt,
   enabled: props.enabled === false || (props.enabled === null && !isLearnM2TutorEnabled())
     ? false
     : effectiveEnabled,
@@ -74,6 +91,9 @@ const resolvedCapability = computed(() =>
 )
 
 const resolvedPromptText = computed(() => {
+  if (tutor.submissionEvidenceWithdrawn.value) {
+    return 'Linked source evidence has been withdrawn. Review your workspace sources before continuing this step.'
+  }
   const highlights = tutor.tutorContext.value?.safeLessonHighlights ?? []
   if (highlights.length > 0) return highlights[0]!
   if (props.fallbackPromptText.trim().length > 0) return props.fallbackPromptText
@@ -83,13 +103,23 @@ const resolvedPromptText = computed(() => {
     : `Work through ${resolvedObjectiveTitle.value} in your own words before checking.`
 })
 
+const localCheckDispatching = ref(false)
+const effectiveCheckPending = computed(() => Boolean(props.checkPending || localCheckDispatching.value))
+
 async function handleCheckReasoning() {
-  await tutor.flushWorkingState({ force: true })
-  emit('check-reasoning', {
-    draftText: tutor.draftText.value,
-    freshModeActive: tutor.freshModeActive.value,
-    handoffToken: tutor.freshHandoffToken.value,
-  })
+  if (effectiveCheckPending.value || props.checkingAccess || tutor.accessWithdrawn.value) return
+  localCheckDispatching.value = true
+  try {
+    await tutor.flushWorkingState({ force: true })
+    emit('check-reasoning', {
+      draftText: tutor.draftText.value,
+      freshModeActive: tutor.freshModeActive.value,
+      handoffToken: tutor.freshHandoffToken.value,
+    })
+  }
+  finally {
+    localCheckDispatching.value = false
+  }
 }
 
 async function handleConfirmExit() {
@@ -110,6 +140,7 @@ async function handleConfirmExit() {
     :objective-title="resolvedObjectiveTitle"
     :capability="resolvedCapability"
     :prompt-text="resolvedPromptText"
+    :fresh-prompt-text="tutor.resolvedFreshPromptText.value"
     :learner-brief="tutor.tutorContext.value?.learnerBrief ?? null"
     :phase="tutor.phase.value"
     :resume-phase="tutor.resumePhase.value"
@@ -129,6 +160,11 @@ async function handleConfirmExit() {
     :revision-checkpoints="tutor.revisionCheckpoints.value"
     :fresh-mode-active="tutor.freshModeActive.value"
     :fresh-handoff-token="tutor.freshHandoffToken.value"
+    :fresh-prompt-unavailable="tutor.freshPromptUnavailable.value"
+    :fresh-prompt-error="tutor.freshPromptError.value"
+    :check-pending="effectiveCheckPending"
+    :check-result="checkResult"
+    :check-error="checkError"
     :action-pending="tutor.actionPending.value"
     :pending-action-kind="tutor.pendingActionKind.value"
     :tutor-error="tutor.tutorError.value"
@@ -157,6 +193,7 @@ async function handleConfirmExit() {
     @revise-before-answer="tutor.requestRevisionFeedback()"
     @retry-tutor="tutor.retryLastTutorAction()"
     @request-fresh-problem="tutor.requestFreshIndependentProblem()"
+    @retry-fresh-prompt="tutor.retryFreshProblemPrompt()"
     @return-guided="tutor.returnToGuidedCase()"
     @check-reasoning="handleCheckReasoning"
   />

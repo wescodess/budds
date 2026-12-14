@@ -26,9 +26,40 @@ export const M2_WORKING_STATE_LIMITS = Object.freeze({
   maxActiveStudySeconds: 86_400,
   maxSingleSaveDeltaSeconds: 14_400,
   autosaveDebounceMs: 650,
+  maxCheckReasoningChars: 12_000,
 } as const)
 
 export type TutorExplanationMode = 'explain_simpler' | 'go_deeper' | 'show_diagram'
+
+export interface M2TutorCheckMisconceptionFeedback {
+  tag: string
+  message: string
+}
+
+export interface M2TutorCheckResultDto {
+  status: 'completed' | 'scoring_pending'
+  scorePercent: number | null
+  state: string | null
+  nextReviewAt: number | null
+  replayed: boolean
+  misconceptionFeedback: M2TutorCheckMisconceptionFeedback[]
+  summaryTitle: string
+  summaryDetail: string
+}
+
+export interface M2TutorCheckErrorDto {
+  kind: 'offline' | 'validation' | 'denied' | 'blocked' | 'request'
+  title: string
+  detail: string
+  retryable: boolean
+}
+
+export interface M2TutorCheckReasoningRequest {
+  draftText: string
+  freshModeActive: boolean
+  handoffToken: string | null
+  confidence?: number
+}
 
 export interface M2TutorPinnedExcerptDto {
   excerptId: string
@@ -557,6 +588,91 @@ export function projectClientTutorApiResponse(raw: unknown): M2TutorApiResponseD
   }
 }
 
+/**
+ * Strict Learn Standard #20 allowlist projector for server-confirmed check
+ * outcomes rendered in MarginCompanionWorkspace. Never passes through rubric
+ * criteria, `criterionResults`, answer keys, or provider metadata.
+ */
+export function projectClientCheckReasoningResult(raw: unknown): M2TutorCheckResultDto | null {
+  const record = asRecord(stripLearnStandard20ForbiddenFields(raw))
+  if (!record) return null
+  const status = asString(record.status)
+  if (status !== 'completed' && status !== 'scoring_pending') return null
+
+  const feedbackRec = asRecord(record.feedback)
+  const rawMisconceptions = Array.isArray(record.misconceptionFeedback)
+    ? record.misconceptionFeedback
+    : (Array.isArray(feedbackRec?.misconceptionFeedback) ? feedbackRec.misconceptionFeedback : [])
+  const misconceptionFeedback: M2TutorCheckMisconceptionFeedback[] = []
+  for (const item of rawMisconceptions) {
+    const rec = asRecord(item)
+    if (!rec) continue
+    const tag = asString(rec.tag).trim()
+    const message = asString(rec.message).trim()
+    if (!tag || !message) continue
+    misconceptionFeedback.push({ tag, message })
+  }
+
+  const scorePercent = typeof record.scorePercent === 'number' && Number.isFinite(record.scorePercent)
+    ? Math.max(0, Math.min(100, Math.round(record.scorePercent)))
+    : null
+  const stateRaw = asString(record.state).trim()
+  const state = stateRaw.length > 0 ? stateRaw : null
+  const nextReviewAt = typeof record.nextReviewAt === 'number' && Number.isFinite(record.nextReviewAt)
+    ? record.nextReviewAt
+    : null
+
+  const defaultTitle = status === 'scoring_pending'
+    ? 'Response saved · scoring still in progress'
+    : (scorePercent !== null ? `Reasoning checked · ${scorePercent}%` : 'Reasoning checked by the server')
+  const defaultDetail = status === 'scoring_pending'
+    ? 'Your reasoning was received by the server, and scoring is still running. Keep this page open or retry safely.'
+    : (misconceptionFeedback.length > 0
+        ? 'Review the targeted feedback below before moving on or trying a fresh independent problem.'
+        : 'Your response was checked and recorded on the server.')
+
+  const customTitle = asString(record.summaryTitle).trim()
+  const customDetail = asString(record.summaryDetail).trim()
+
+  return {
+    status,
+    scorePercent,
+    state,
+    nextReviewAt,
+    replayed: record.replayed === true,
+    misconceptionFeedback,
+    summaryTitle: customTitle.length > 0 ? customTitle : defaultTitle,
+    summaryDetail: customDetail.length > 0 ? customDetail : defaultDetail,
+  }
+}
+
+export type ValidateCheckReasoningInputResult
+  = | { ok: true, response: string, confidence: number }
+    | { ok: false, message: string }
+
+/**
+ * Validates check-reasoning input against `convex/learnV2Mastery.ts`
+ * `validateAttemptRequest` bounds (`1 <= response.length <= 12_000`, integer
+ * `confidence` in `1..5`) pre-network (G-02).
+ */
+export function validateCheckReasoningInput(input: {
+  draftText: string
+  confidence?: number
+}): ValidateCheckReasoningInputResult {
+  const response = input.draftText.trim()
+  if (response.length === 0) {
+    return { ok: false, message: 'Enter your working response before checking it with the server.' }
+  }
+  if (response.length > M2_WORKING_STATE_LIMITS.maxCheckReasoningChars) {
+    return { ok: false, message: `Shorten your reasoning to ${M2_WORKING_STATE_LIMITS.maxCheckReasoningChars.toLocaleString()} characters or fewer and try again.` }
+  }
+  const confidence = input.confidence === undefined ? 3 : input.confidence
+  if (!Number.isInteger(confidence) || confidence < 1 || confidence > 5) {
+    return { ok: false, message: 'Confidence must be an integer between 1 and 5.' }
+  }
+  return { ok: true, response, confidence }
+}
+
 // ============================================================================
 // Client-to-Server Strict Validator Payload Builders (G-02)
 // ============================================================================
@@ -965,6 +1081,8 @@ export function classifyTutorError(error: unknown, activeMinutes: number): M2Tut
 
 // ============================================================================
 // Local Offline Resilience Storage (wiped immediately on disable / refusal)
+// Strictly stores learner draft/timer/phase + unsynced revision metadata ONLY —
+// NEVER tutor prose, excerpts, Mermaid source, or revision checkpoints.
 // ============================================================================
 
 export interface LocalDraftBackup {
@@ -972,6 +1090,10 @@ export interface LocalDraftBackup {
   activeStudySeconds: number
   phase: M2SessionPhase
   savedAt: number
+  dirty: boolean
+  baseDraftRevision: number
+  /** Distinguishes backups carrying explicit `dirty` metadata from legacy backups without it. */
+  hasDirtyFlag?: boolean
 }
 
 const LOCAL_BACKUP_PREFIX = 'budds:m2-tutor-draft:'
@@ -990,11 +1112,21 @@ export function readLocalDraftBackup(studySessionId: string): LocalDraftBackup |
       || phaseRaw === 'paused_partial'
       ? phaseRaw
       : 'guided_practice'
+    const hasDirtyFlag = typeof parsed.dirty === 'boolean'
+    const dirty = hasDirtyFlag ? (parsed.dirty as boolean) : false
+    const baseDraftRevision = typeof parsed.baseDraftRevision === 'number'
+      && Number.isFinite(parsed.baseDraftRevision)
+      && parsed.baseDraftRevision >= 0
+      ? Math.floor(parsed.baseDraftRevision)
+      : 0
     return {
       draftText: parsed.draftText.slice(0, M2_WORKING_STATE_LIMITS.maxDraftChars),
       activeStudySeconds: Math.max(0, Math.min(M2_WORKING_STATE_LIMITS.maxActiveStudySeconds, Math.floor(asNumber(parsed.activeStudySeconds, 0)))),
       phase,
-      savedAt: asNumber(parsed.savedAt, Date.now()),
+      savedAt: Math.max(0, asNumber(parsed.savedAt, 0)),
+      dirty,
+      baseDraftRevision,
+      hasDirtyFlag,
     }
   }
   catch {
@@ -1002,14 +1134,50 @@ export function readLocalDraftBackup(studySessionId: string): LocalDraftBackup |
   }
 }
 
-export function writeLocalDraftBackup(studySessionId: string, backup: LocalDraftBackup): void {
+export function writeLocalDraftBackup(
+  studySessionId: string,
+  backup: Omit<LocalDraftBackup, 'hasDirtyFlag'>,
+): void {
   if (typeof window === 'undefined' || !studySessionId) return
   try {
-    window.sessionStorage.setItem(`${LOCAL_BACKUP_PREFIX}${studySessionId}`, JSON.stringify(backup))
+    // Explicit allowlist serialization: strictly learner working-draft metadata only.
+    const safePayload = {
+      draftText: backup.draftText.slice(0, M2_WORKING_STATE_LIMITS.maxDraftChars),
+      activeStudySeconds: Math.max(0, Math.min(M2_WORKING_STATE_LIMITS.maxActiveStudySeconds, Math.floor(asNumber(backup.activeStudySeconds, 0)))),
+      phase: backup.phase,
+      savedAt: Math.max(0, asNumber(backup.savedAt, Date.now())),
+      dirty: backup.dirty === true,
+      baseDraftRevision: Math.max(0, Math.floor(asNumber(backup.baseDraftRevision, 0))),
+    }
+    window.sessionStorage.setItem(`${LOCAL_BACKUP_PREFIX}${studySessionId}`, JSON.stringify(safePayload))
   }
   catch {
     // Ignore private-browsing quota failures.
   }
+}
+
+/**
+ * Determines whether a local `sessionStorage` draft backup holds newer unsynced
+ * learner edits that must be preserved during initial reload hydration instead
+ * of being overwritten by an existing server working-state row.
+ */
+export function shouldPreferLocalDraftBackup(
+  backup: LocalDraftBackup | null,
+  server: Pick<M2WorkingStateDto, 'draftText' | 'draftRevision' | 'activeStudySeconds' | 'phase' | 'lastSavedAt'>,
+): boolean {
+  if (!backup) return false
+  const hasUnsyncedDiff = backup.draftText !== server.draftText
+    || backup.activeStudySeconds > server.activeStudySeconds
+    || backup.phase !== server.phase
+  if (!hasUnsyncedDiff) return false
+
+  if (backup.hasDirtyFlag !== false) {
+    if (!backup.dirty) return false
+    return backup.baseDraftRevision >= server.draftRevision || backup.savedAt > server.lastSavedAt
+  }
+
+  // Legacy backup format without explicit `dirty` flag: preserve only if strictly newer timestamp.
+  return backup.savedAt > server.lastSavedAt
 }
 
 export function clearLocalDraftBackup(studySessionId: string): void {

@@ -45,6 +45,7 @@ import {
   projectClientWorkingState,
   readLocalDraftBackup,
   resolveActiveResumePhase,
+  shouldPreferLocalDraftBackup,
   writeLocalDraftBackup,
   type EndSessionPartiallyPayload,
   type M2TutorContextDto,
@@ -88,6 +89,8 @@ export interface UseLearnInSessionTutorOptions {
   studySessionId: MaybeRefOrGetter<string>
   stepKey?: MaybeRefOrGetter<string | undefined>
   submissionId?: MaybeRefOrGetter<string | undefined>
+  freshPromptText?: MaybeRefOrGetter<string | undefined>
+  resolveFreshProblemPrompt?: (handoff: { handoffToken: string, attemptCycle: number }) => Promise<string | null | undefined>
   enabled?: MaybeRefOrGetter<boolean | undefined>
   checkingAccess?: MaybeRefOrGetter<boolean | undefined>
   isOnline?: MaybeRefOrGetter<boolean | undefined>
@@ -157,8 +160,17 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
   const revisionCheckpoints = shallowRef<string[]>([])
   const freshHandoffToken = ref<string | null>(null)
   const freshModeActive = ref(false)
+  const loadedFreshPromptText = ref<string | null>(null)
+  const freshPromptUnavailable = ref(false)
+  const freshPromptError = ref<string | null>(null)
   const preservedGuidedDraft = ref<string | null>(null)
   const preservedFreshDraft = ref<string | null>(null)
+
+  const externalFreshPromptText = computed(() => (toValue(options.freshPromptText) ?? '').trim())
+  const resolvedFreshPromptText = computed(() => {
+    const loaded = loadedFreshPromptText.value?.trim() ?? ''
+    return loaded.length > 0 ? loaded : externalFreshPromptText.value
+  })
 
   // Draft, phase & pauseable timer state
   const phase = ref<M2SessionPhase>('guided_practice')
@@ -190,9 +202,11 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
   // Monotonic generation tokens & abort controller (G-08)
   let sessionEpoch = 0
   let tutorActionEpoch = 0
+  let sourceAuthorityEpoch = 0
   let workingStateEpoch = 0
   let exitEpoch = 0
   let disposed = false
+  const redactedTurnIds = new Set<string>()
   let activeFetchController: AbortController | null = null
   let autosaveTimer: ReturnType<typeof setTimeout> | null = null
   let studyTickTimer: ReturnType<typeof setInterval> | null = null
@@ -326,8 +340,10 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     clearStudyTimer()
     sessionEpoch += 1
     tutorActionEpoch += 1
+    sourceAuthorityEpoch += 1
     workingStateEpoch += 1
     exitEpoch += 1
+    redactedTurnIds.clear()
     pendingTutorCommand = null
     pendingSaveCommand = null
     pendingExitCommand = null
@@ -360,6 +376,9 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     revisionCheckpoints.value = []
     freshHandoffToken.value = null
     freshModeActive.value = false
+    loadedFreshPromptText.value = null
+    freshPromptUnavailable.value = false
+    freshPromptError.value = null
     preservedGuidedDraft.value = null
     preservedFreshDraft.value = null
     phase.value = 'guided_practice'
@@ -400,12 +419,21 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
   }
 
   function applySealedAssessmentLock() {
+    sourceAuthorityEpoch += 1
+    tutorActionEpoch += 1
     abortActiveTutorFetch()
     pendingTutorCommand = null
+    actionPending.value = false
+    pendingActionKind.value = null
+    freshProblemPending.value = false
     recentTurns.value = []
     activeTurnId.value = null
     activeExplanationMode.value = null
     revisionCheckpoints.value = []
+    freshModeActive.value = false
+    loadedFreshPromptText.value = null
+    freshPromptUnavailable.value = false
+    freshPromptError.value = null
     stepState.value = {
       ...stepState.value,
       sealedAssessmentLocked: true,
@@ -431,22 +459,90 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
   }
 
   function applySourceWithdrawnLock(classified: M2TutorErrorState) {
+    sourceAuthorityEpoch += 1
+    tutorActionEpoch += 1
     abortActiveTutorFetch()
     pendingTutorCommand = null
+    actionPending.value = false
+    pendingActionKind.value = null
+    freshProblemPending.value = false
     recentTurns.value = []
     activeTurnId.value = null
     activeExplanationMode.value = null
     revisionCheckpoints.value = []
+    freshModeActive.value = false
+    loadedFreshPromptText.value = null
+    freshPromptUnavailable.value = false
+    freshPromptError.value = null
+    // Zero all cached excerpts, pinned sources, and highlights BEFORE refreshing context (G-01).
     if (tutorContext.value) {
       tutorContext.value = {
         ...tutorContext.value,
         submissionEvidenceWithdrawn: true,
+        pinnedSources: [],
+        pinnedSourceSnapshotIds: [],
+        safeLessonHighlights: [],
         recentTurns: [],
       }
     }
     tutorError.value = classified
     liveAnnouncement.value = classified.title
     void refreshContext()
+  }
+
+  function detectAuthoritativeWithdrawalUpdate(
+    prevContext: M2TutorContextDto | null,
+    prevTurns: readonly M2TutorTurnAllowlistDto[],
+    nextContext: M2TutorContextDto,
+  ): { withdrawalDetected: boolean, newlyRedacted: boolean } {
+    const submissionWithdrawn = nextContext.submissionEvidenceWithdrawn === true
+    const omittedIncreased = nextContext.omittedWithdrawnSourceCount > (prevContext?.omittedWithdrawnSourceCount ?? 0)
+
+    let pinnedShrunk = false
+    if (prevContext) {
+      const nextPinnedIds = new Set(nextContext.pinnedSourceSnapshotIds)
+      for (const prevId of prevContext.pinnedSourceSnapshotIds) {
+        if (!nextPinnedIds.has(prevId)) {
+          pinnedShrunk = true
+          break
+        }
+      }
+      if (!pinnedShrunk) {
+        const nextExcerptIds = new Set<string>()
+        for (const src of nextContext.pinnedSources) {
+          for (const ex of src.verifiedExcerpts) {
+            nextExcerptIds.add(ex.excerptId)
+          }
+        }
+        for (const prevSrc of prevContext.pinnedSources) {
+          for (const prevEx of prevSrc.verifiedExcerpts) {
+            if (!nextExcerptIds.has(prevEx.excerptId)) {
+              pinnedShrunk = true
+              break
+            }
+          }
+          if (pinnedShrunk) break
+        }
+      }
+    }
+
+    const prevTurnById = new Map(prevTurns.map(item => [item.turnId, item]))
+    let newlyRedacted = false
+    for (const turn of nextContext.recentTurns) {
+      if (turn.sourceWithdrawnRedacted) {
+        const alreadyKnownRedacted = redactedTurnIds.has(turn.turnId)
+          && prevTurnById.get(turn.turnId)?.sourceWithdrawnRedacted === true
+        if (!alreadyKnownRedacted) {
+          newlyRedacted = true
+        }
+        redactedTurnIds.add(turn.turnId)
+      }
+    }
+
+    return {
+      withdrawalDetected: submissionWithdrawn || omittedIncreased || pinnedShrunk || newlyRedacted,
+      newlyRedacted,
+    }
   }
 
   function applyAuthoritativeContext(raw: unknown) {
@@ -458,16 +554,43 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     }
     if (projected.studySessionId && projected.studySessionId !== studySessionId.value) return
 
+    const { withdrawalDetected, newlyRedacted } = detectAuthoritativeWithdrawalUpdate(
+      tutorContext.value,
+      recentTurns.value,
+      projected,
+    )
+    if (withdrawalDetected) {
+      sourceAuthorityEpoch += 1
+      if (projected.submissionEvidenceWithdrawn) {
+        abortActiveTutorFetch()
+        pendingTutorCommand = null
+        revisionCheckpoints.value = []
+        loadedFreshPromptText.value = null
+        freshModeActive.value = false
+        freshPromptUnavailable.value = false
+        freshPromptError.value = null
+      }
+      else if (newlyRedacted) {
+        revisionCheckpoints.value = []
+      }
+    }
+
     contextError.value = null
     tutorContext.value = projected
     stepState.value = projected.state
     syncHighWaterFromStepState(projected.state)
 
     if (projected.sealedAssessmentLocked) {
+      sourceAuthorityEpoch += 1
+      abortActiveTutorFetch()
       recentTurns.value = []
       activeTurnId.value = null
       activeExplanationMode.value = null
       revisionCheckpoints.value = []
+      freshModeActive.value = false
+      loadedFreshPromptText.value = null
+      freshPromptUnavailable.value = false
+      freshPromptError.value = null
       return
     }
 
@@ -478,7 +601,18 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       .at(-1)
     if (latestInCycle?.action === 'fresh_independent_problem' && latestInCycle.freshProblemHandoffToken) {
       freshHandoffToken.value = latestInCycle.freshProblemHandoffToken
-      freshModeActive.value = true
+      if (resolvedFreshPromptText.value.length > 0) {
+        freshModeActive.value = true
+        freshPromptUnavailable.value = false
+        freshPromptError.value = null
+      }
+      else {
+        freshModeActive.value = false
+        freshPromptUnavailable.value = true
+        if (options.resolveFreshProblemPrompt && !freshProblemPending.value && !projected.submissionEvidenceWithdrawn) {
+          void retryFreshProblemPrompt({ preserveDraft: true })
+        }
+      }
     }
 
     const latestExplanatory = projected.recentTurns
@@ -489,6 +623,9 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       .at(-1)
     if (latestExplanatory) {
       activeTurnId.value = latestExplanatory.turnId
+      if (latestExplanatory.sourceWithdrawnRedacted) {
+        revisionCheckpoints.value = []
+      }
       if (
         latestExplanatory.action === 'explain_simpler'
         || latestExplanatory.action === 'go_deeper'
@@ -497,6 +634,28 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
         activeExplanationMode.value = latestExplanatory.action
       }
     }
+  }
+
+  function scheduleReconciledBackupFlush() {
+    if (disposed || !enabled.value || !isOnline.value || dailyLoopDisabled.value || checkingAccess.value) return
+    const targetSession = studySessionId.value
+    const capturedSessionEpoch = sessionEpoch
+    void nextTick().then(() => {
+      if (
+        disposed
+        || capturedSessionEpoch !== sessionEpoch
+        || targetSession !== studySessionId.value
+        || !enabled.value
+        || !isOnline.value
+        || dailyLoopDisabled.value
+        || checkingAccess.value
+        || accessWithdrawn.value
+        || !draftDirty.value
+      ) {
+        return
+      }
+      void flushWorkingState({ force: true })
+    })
   }
 
   function applyAuthoritativeWorkingState(raw: unknown) {
@@ -521,6 +680,10 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
           phase.value = backup.phase
           resumePhase.value = resolveActiveResumePhase(backup.phase, resumePhase.value)
           draftSaveStatus.value = 'local_only'
+          if (backup.dirty || backup.hasDirtyFlag === false) {
+            draftDirty.value = true
+            scheduleReconciledBackupFlush()
+          }
         }
       }
       return
@@ -545,18 +708,46 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     const isInitialHydration = hydratedSessionId !== studySessionId.value
     hydratedSessionId = studySessionId.value
 
-    if (isInitialHydration || !draftDirty.value) {
+    if (isInitialHydration) {
+      const backup = readLocalDraftBackup(studySessionId.value)
+      if (shouldPreferLocalDraftBackup(backup, projected)) {
+        const local = backup!
+        draftText.value = local.draftText
+        activeStudySeconds.value = Math.max(activeStudySeconds.value, projected.activeStudySeconds, local.activeStudySeconds)
+        phase.value = local.phase
+        resumePhase.value = resolveActiveResumePhase(local.phase, projected.resumePhase)
+        timerState.value = projected.timerState
+        if (local.phase === 'independent_check' && resolvedFreshPromptText.value.length > 0) {
+          freshModeActive.value = true
+        }
+        draftDirty.value = true
+        draftSaveStatus.value = 'local_only'
+        draftSaveError.value = isOnline.value
+          ? 'Saved locally · syncing offline edits'
+          : 'Saved locally · will sync when connection returns'
+        scheduleReconciledBackupFlush()
+        return
+      }
+      // Server row is authoritative and up to date: hydrate cleanly.
       draftText.value = projected.draftText
       draftSaveStatus.value = 'saved'
       draftSaveError.value = null
-    }
-    if (isInitialHydration) {
       phase.value = projected.phase
       resumePhase.value = resolveActiveResumePhase(projected.phase, projected.resumePhase)
       timerState.value = projected.timerState
-      if (projected.phase === 'independent_check') {
+      if (projected.phase === 'independent_check' && resolvedFreshPromptText.value.length > 0) {
         freshModeActive.value = true
       }
+      if (backup) {
+        persistLocalBackupNow({ dirty: false, baseDraftRevision: projected.draftRevision })
+      }
+      return
+    }
+
+    if (!draftDirty.value) {
+      draftText.value = projected.draftText
+      draftSaveStatus.value = 'saved'
+      draftSaveError.value = null
     }
   }
 
@@ -580,6 +771,9 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       revisionCheckpoints,
       freshHandoffToken,
       freshModeActive,
+      resolvedFreshPromptText,
+      freshPromptUnavailable,
+      freshPromptError,
       phase,
       resumePhase,
       draftText,
@@ -617,6 +811,7 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       requestRevisionFeedback: async () => false,
       retryLastTutorAction: async () => false,
       requestFreshIndependentProblem: async () => false,
+      retryFreshProblemPrompt: async () => false,
       returnToGuidedCase: () => {},
       openExitPanel: () => {},
       closeExitPanel: () => {},
@@ -946,15 +1141,36 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     }
   }
 
-  function persistLocalBackupNow() {
+  function persistLocalBackupNow(overrides?: { dirty?: boolean, baseDraftRevision?: number }) {
     if (!enabled.value || accessWithdrawn.value || !studySessionId.value) return
     writeLocalDraftBackup(studySessionId.value, {
       draftText: draftText.value,
       activeStudySeconds: activeStudySeconds.value,
       phase: phase.value,
       savedAt: Date.now(),
+      dirty: overrides?.dirty ?? draftDirty.value,
+      baseDraftRevision: overrides?.baseDraftRevision ?? confirmedDraftRevision.value,
     })
   }
+
+  // Reconnect auto-sync for unsynced offline draft edits (Blocker 4).
+  watch(
+    isOnline,
+    (online, wasOnline) => {
+      if (
+        online
+        && wasOnline === false
+        && !disposed
+        && enabled.value
+        && !checkingAccess.value
+        && !accessWithdrawn.value
+        && !dailyLoopDisabled.value
+        && draftDirty.value
+      ) {
+        void flushWorkingState({ force: true })
+      }
+    },
+  )
 
   async function flushWorkingState(opts: { force?: boolean } = {}): Promise<void> {
     clearAutosaveTimer()
@@ -1040,6 +1256,10 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       }
       draftSaveStatus.value = 'saved'
       draftSaveError.value = null
+      persistLocalBackupNow({
+        dirty: draftDirty.value,
+        baseDraftRevision: confirmedDraftRevision.value,
+      })
     }
     catch (cause) {
       await nextTick()
@@ -1093,16 +1313,30 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     await flushWorkingState({ force: true })
   }
 
-  function mergeTurnIntoHistory(turn: M2TutorTurnAllowlistDto) {
+  function mergeTurnIntoHistory(turn: M2TutorTurnAllowlistDto): boolean {
+    if (turn.sourceWithdrawnRedacted) {
+      redactedTurnIds.add(turn.turnId)
+    }
     const existingIdx = recentTurns.value.findIndex(item => item.turnId === turn.turnId)
     if (existingIdx >= 0) {
+      const existing = recentTurns.value[existingIdx]!
+      if (existing.sourceWithdrawnRedacted && !turn.sourceWithdrawnRedacted) {
+        // Never allow a delayed unredacted payload to overwrite an authoritative redaction (G-01).
+        return false
+      }
+      if (turn.turnSequence < existing.turnSequence) {
+        return false
+      }
       const next = [...recentTurns.value]
       next[existingIdx] = turn
       recentTurns.value = next
+      return true
     }
-    else {
-      recentTurns.value = [...recentTurns.value, turn]
+    if (redactedTurnIds.has(turn.turnId) && !turn.sourceWithdrawnRedacted) {
+      return false
     }
+    recentTurns.value = [...recentTurns.value, turn]
+    return true
   }
 
   async function dispatchTutorHttpCommand(command: PendingTutorCommand): Promise<boolean> {
@@ -1125,6 +1359,7 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     const controller = new AbortController()
     activeFetchController = controller
     const token = ++tutorActionEpoch
+    const capturedSourceEpoch = sourceAuthorityEpoch
     const currentSession = studySessionId.value
 
     pendingTutorCommand = command
@@ -1138,7 +1373,18 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
         signal: controller.signal,
       })
       await nextTick()
-      if (disposed || token !== tutorActionEpoch || currentSession !== studySessionId.value) return false
+      if (
+        disposed
+        || token !== tutorActionEpoch
+        || currentSession !== studySessionId.value
+        || capturedSourceEpoch !== sourceAuthorityEpoch
+        || tutorContext.value?.submissionEvidenceWithdrawn
+      ) {
+        if (capturedSourceEpoch !== sourceAuthorityEpoch || tutorContext.value?.submissionEvidenceWithdrawn) {
+          pendingTutorCommand = null
+        }
+        return false
+      }
 
       const parsed = projectClientTutorApiResponse(raw)
       if (!parsed) {
@@ -1151,7 +1397,9 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       }
 
       pendingTutorCommand = null
-      mergeTurnIntoHistory(parsed.turn)
+      if (!mergeTurnIntoHistory(parsed.turn)) {
+        return false
+      }
       stepState.value = parsed.state
       syncHighWaterFromStepState(parsed.state)
 
@@ -1202,6 +1450,9 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       }
       if (classified.kind === 'source_withdrawn') {
         applySourceWithdrawnLock(classified)
+        return false
+      }
+      if (capturedSourceEpoch !== sourceAuthorityEpoch || tutorContext.value?.submissionEvidenceWithdrawn) {
         return false
       }
       if (classified.kind === 'conflict') {
@@ -1331,6 +1582,72 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     return await requestExplanation(mode)
   }
 
+  function activateFreshModeWithServerPrompt(promptText: string, opts: { preserveDraft?: boolean } = {}) {
+    const cleanPrompt = promptText.trim()
+    if (!cleanPrompt) return
+    loadedFreshPromptText.value = cleanPrompt
+    freshPromptUnavailable.value = false
+    freshPromptError.value = null
+    freshModeActive.value = true
+    activeTurnId.value = null
+    activeExplanationMode.value = null
+    revisionCheckpoints.value = []
+    phase.value = 'independent_check'
+    resumePhase.value = 'independent_check'
+    pendingTutorCommand = null
+
+    if (!opts.preserveDraft) {
+      if (preservedGuidedDraft.value === null && draftText.value.trim().length > 0) {
+        preservedGuidedDraft.value = draftText.value
+      }
+      preservedFreshDraft.value = null
+      draftText.value = ''
+      draftDirty.value = true
+      void flushWorkingState({ force: true })
+    }
+    liveAnnouncement.value = 'Fresh independent problem active. Hints are reset for unassisted proof.'
+  }
+
+  async function resolveServerFreshPromptForHandoff(
+    handoff: { handoffToken: string, attemptCycle: number },
+    guard: { token: number, capturedSourceEpoch: number, currentSession: string },
+  ): Promise<{ stale: boolean, prompt: string }> {
+    const existing = resolvedFreshPromptText.value
+    if (existing.length > 0) {
+      return { stale: false, prompt: existing }
+    }
+    if (!options.resolveFreshProblemPrompt) {
+      return { stale: false, prompt: '' }
+    }
+    try {
+      const fetched = await options.resolveFreshProblemPrompt(handoff)
+      await nextTick()
+      if (
+        disposed
+        || guard.token !== tutorActionEpoch
+        || guard.currentSession !== studySessionId.value
+        || guard.capturedSourceEpoch !== sourceAuthorityEpoch
+        || tutorContext.value?.submissionEvidenceWithdrawn
+      ) {
+        return { stale: true, prompt: '' }
+      }
+      const clean = (fetched ?? '').trim() || externalFreshPromptText.value
+      return { stale: false, prompt: clean }
+    }
+    catch {
+      if (
+        disposed
+        || guard.token !== tutorActionEpoch
+        || guard.currentSession !== studySessionId.value
+        || guard.capturedSourceEpoch !== sourceAuthorityEpoch
+        || tutorContext.value?.submissionEvidenceWithdrawn
+      ) {
+        return { stale: true, prompt: '' }
+      }
+      return { stale: false, prompt: '' }
+    }
+  }
+
   async function requestFreshIndependentProblem(): Promise<boolean> {
     if (freshProblemDisabled.value || disposed) return false
     if (!isValidSessionId.value) return false
@@ -1340,10 +1657,13 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     }
 
     const token = ++tutorActionEpoch
+    const capturedSourceEpoch = sourceAuthorityEpoch
     const currentSession = studySessionId.value
     freshProblemPending.value = true
     pendingActionKind.value = 'fresh_independent_problem'
     tutorError.value = null
+    freshPromptUnavailable.value = false
+    freshPromptError.value = null
 
     try {
       const ctx = tutorContext.value
@@ -1354,7 +1674,18 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
         ...(ctx?.pinnedSourceSnapshotIds ? { pinnedSourceSnapshotIds: ctx.pinnedSourceSnapshotIds as Id<'learnSourceSnapshots'>[] } : {}),
       })
       await nextTick()
-      if (disposed || token !== tutorActionEpoch || currentSession !== studySessionId.value) return false
+      if (
+        disposed
+        || token !== tutorActionEpoch
+        || currentSession !== studySessionId.value
+        || capturedSourceEpoch !== sourceAuthorityEpoch
+        || tutorContext.value?.submissionEvidenceWithdrawn
+      ) {
+        if (capturedSourceEpoch !== sourceAuthorityEpoch || tutorContext.value?.submissionEvidenceWithdrawn) {
+          pendingTutorCommand = null
+        }
+        return false
+      }
 
       const record = raw as { enabled?: unknown, handoffToken?: unknown, turn?: unknown, state?: unknown } | null
       if (record?.enabled === false) {
@@ -1369,28 +1700,31 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
         return false
       }
 
-      if (preservedGuidedDraft.value === null && draftText.value.trim().length > 0) {
-        preservedGuidedDraft.value = draftText.value
-      }
-      preservedFreshDraft.value = null
-
       mergeTurnIntoHistory(turn)
       stepState.value = nextState
-      freshHandoffToken.value = typeof record?.handoffToken === 'string'
+      const handoffToken = typeof record?.handoffToken === 'string'
         ? record.handoffToken
         : turn.freshProblemHandoffToken
-      freshModeActive.value = true
-      activeTurnId.value = null
-      activeExplanationMode.value = null
-      revisionCheckpoints.value = []
-      phase.value = 'independent_check'
-      resumePhase.value = 'independent_check'
-      draftText.value = ''
-      draftDirty.value = true
+      freshHandoffToken.value = handoffToken
       pendingTutorCommand = null
-      liveAnnouncement.value = 'Fresh independent problem active. Hints are reset for unassisted proof.'
-      void flushWorkingState({ force: true })
-      return true
+
+      const handoffResult = await resolveServerFreshPromptForHandoff(
+        { handoffToken: handoffToken ?? '', attemptCycle: nextState.attemptCycle },
+        { token, capturedSourceEpoch, currentSession },
+      )
+      if (handoffResult.stale) return false
+
+      if (handoffResult.prompt.length > 0) {
+        activateFreshModeWithServerPrompt(handoffResult.prompt)
+        return true
+      }
+
+      // Never synthesize a fake unseen problem or clear the guided draft without a server-issued prompt (Blocker 3).
+      freshModeActive.value = false
+      freshPromptUnavailable.value = true
+      freshPromptError.value = 'No server-issued unseen problem is ready yet. Your guided draft stays preserved — try loading it again.'
+      liveAnnouncement.value = 'Unseen problem is not ready from the server yet. Your guided draft stays preserved.'
+      return false
     }
     catch (cause) {
       await nextTick()
@@ -1408,8 +1742,63 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
         applySourceWithdrawnLock(classified)
         return false
       }
+      if (capturedSourceEpoch !== sourceAuthorityEpoch || tutorContext.value?.submissionEvidenceWithdrawn) {
+        return false
+      }
       tutorError.value = classified
       liveAnnouncement.value = classified.title
+      return false
+    }
+    finally {
+      if (!disposed && token === tutorActionEpoch) {
+        freshProblemPending.value = false
+        pendingActionKind.value = null
+      }
+    }
+  }
+
+  async function retryFreshProblemPrompt(opts: { preserveDraft?: boolean } = {}): Promise<boolean> {
+    if (
+      disposed
+      || !enabled.value
+      || checkingAccess.value
+      || accessWithdrawn.value
+      || sealedAssessmentLocked.value
+      || submissionEvidenceWithdrawn.value
+      || freshProblemPending.value
+      || !freshHandoffToken.value
+    ) {
+      return false
+    }
+    if (!isOnline.value) {
+      freshPromptUnavailable.value = true
+      freshPromptError.value = 'You are offline. Your guided draft stays preserved — reconnect to load the unseen problem.'
+      return false
+    }
+
+    const token = ++tutorActionEpoch
+    const capturedSourceEpoch = sourceAuthorityEpoch
+    const currentSession = studySessionId.value
+    freshProblemPending.value = true
+    pendingActionKind.value = 'fresh_independent_problem'
+    freshPromptError.value = null
+
+    try {
+      const handoffResult = await resolveServerFreshPromptForHandoff(
+        { handoffToken: freshHandoffToken.value, attemptCycle: stepState.value.attemptCycle },
+        { token, capturedSourceEpoch, currentSession },
+      )
+      if (handoffResult.stale) return false
+
+      if (handoffResult.prompt.length > 0) {
+        activateFreshModeWithServerPrompt(handoffResult.prompt, { preserveDraft: opts.preserveDraft })
+        return true
+      }
+
+      freshModeActive.value = false
+      freshPromptUnavailable.value = true
+      freshPromptError.value = 'No server-issued unseen problem is ready yet. Your guided draft stays preserved — try loading it again.'
+      liveAnnouncement.value = 'Unseen problem is not ready from the server yet. Your guided draft stays preserved.'
       return false
     }
     finally {
@@ -1426,6 +1815,8 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
       preservedFreshDraft.value = draftText.value
     }
     freshModeActive.value = false
+    freshPromptUnavailable.value = false
+    freshPromptError.value = null
     phase.value = 'guided_practice'
     resumePhase.value = 'guided_practice'
     if (preservedGuidedDraft.value !== null) {
@@ -1528,6 +1919,10 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
         endedPartiallyAt.value = Date.now()
       }
       draftSaveStatus.value = 'saved'
+      persistLocalBackupNow({
+        dirty: false,
+        baseDraftRevision: confirmedDraftRevision.value,
+      })
       exitConfirmed.value = true
       liveAnnouncement.value = 'Session paused and saved. Safe to leave or resume anytime.'
       return true
@@ -1595,6 +1990,7 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     disposed = true
     sessionEpoch += 1
     tutorActionEpoch += 1
+    sourceAuthorityEpoch += 1
     workingStateEpoch += 1
     exitEpoch += 1
     abortActiveTutorFetch()
@@ -1621,6 +2017,9 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     revisionCheckpoints,
     freshHandoffToken,
     freshModeActive,
+    resolvedFreshPromptText,
+    freshPromptUnavailable,
+    freshPromptError,
     phase,
     resumePhase,
     draftText,
@@ -1658,6 +2057,7 @@ export function useLearnInSessionTutor(options: UseLearnInSessionTutorOptions) {
     requestRevisionFeedback,
     retryLastTutorAction,
     requestFreshIndependentProblem,
+    retryFreshProblemPrompt,
     returnToGuidedCase,
     openExitPanel,
     closeExitPanel,

@@ -13,13 +13,14 @@ import type { M2TutorContextDto, M2WorkingStateDto } from '~/utils/learn-in-sess
 const isOnlineRef = ref(true)
 const convexQuerySpy = vi.fn(() => ({ data: ref(null), error: ref(null) }))
 const convexMutationSpy = vi.fn(() => ({ mutate: vi.fn() }))
+const convexActionSpy = vi.fn(() => ({ mutate: vi.fn() }))
 const tutorFetchSpy = vi.fn()
 
 mockNuxtImport('useOnlineStatus', () => () => ({ isOnline: isOnlineRef }))
 mockNuxtImport('useLearnV2Access', () => () => ({ allowed: ref(true), checkingAccess: ref(false), treatmentContract: ref(null) }))
 mockNuxtImport('useConvexQuery', () => (refFn: unknown, args: unknown, opts: unknown) => convexQuerySpy(refFn, args, opts))
 mockNuxtImport('useConvexMutation', () => (refFn: unknown) => convexMutationSpy(refFn))
-mockNuxtImport('useConvexAction', () => () => ({ mutate: vi.fn() }))
+mockNuxtImport('useConvexAction', () => (refFn: unknown) => convexActionSpy(refFn))
 mockNuxtImport('$fetch', () => (request: Parameters<typeof $fetch>[0], options: Parameters<typeof $fetch>[1]) =>
   String(request).startsWith('/api/learn/tutor') ? tutorFetchSpy(request, options) : globalThis.$fetch(request, options),
 )
@@ -215,8 +216,9 @@ function createMockClient(opts: {
 describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
   beforeEach(() => {
     isOnlineRef.value = true
-    convexQuerySpy.mockClear()
-    convexMutationSpy.mockClear()
+    convexQuerySpy.mockReset().mockImplementation(() => ({ data: ref(null), error: ref(null) }))
+    convexMutationSpy.mockReset().mockImplementation(() => ({ mutate: vi.fn() }))
+    convexActionSpy.mockReset().mockImplementation(() => ({ mutate: vi.fn() }))
     tutorFetchSpy.mockReset()
     window.sessionStorage.clear()
   })
@@ -615,11 +617,13 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
 
     const host = document.createElement('div')
     document.body.appendChild(host)
+    const serverFreshUnseenPrompt = 'An email filter catches 92% of phishing messages and mistakenly flags 4% of legitimate emails. With 3% phishing prevalence, is a flagged message more likely phishing or legitimate?'
     const wrapper = mount(InSessionTutorEntry, {
       attachTo: host,
       props: {
         studySessionId: SESSION_ID,
         enabled: true,
+        freshPromptText: serverFreshUnseenPrompt,
         client,
         renderMermaid: mockMermaidRenderer,
       },
@@ -689,12 +693,14 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     expect(wrapper.get('[data-testid="tutor-revision-checkpoints"]').text()).toContain('Count false positives')
     expect(wrapper.get('[data-testid="mc-revision-note"]').text()).toContain('Revising your draft')
 
-    // 6. Fresh independent problem -> resets hints to 0, clears Assisted pill, focuses banner, preserves high-water save
+    // 6. Fresh independent problem -> resets hints to 0, clears Assisted pill, focuses banner, renders real server prompt, preserves high-water save
     await wrapper.get('[data-testid="tutor-try-fresh-btn"]').trigger('click')
     await flushPromises()
     expect(spies.requestFreshProblem).toHaveBeenCalledTimes(1)
     expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="mc-fresh-heading"]').text()).toBe('Fresh independent problem active')
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain('An email filter catches 92% of phishing messages')
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).not.toContain('Unseen check: Apply')
     expect(document.activeElement).toBe(wrapper.get('[data-testid="mc-fresh-heading"]').element)
     expect(wrapper.get('[data-testid="tutor-hint-tier-count"]').text()).toBe('0 of 4 revealed')
     expect(wrapper.find('[data-testid="mc-had-help-pill"]').exists()).toBe(false)
@@ -1553,5 +1559,578 @@ describe('M2-A Margin Companion In-Session Grounded Tutor UI', () => {
     expect((wrapper.get('[data-testid="tutor-mode-go_deeper"]').element as HTMLButtonElement).disabled).toBe(true)
     expect(spies.subscribeTutorContext).toHaveBeenCalledTimes(2)
     wrapper.unmount()
+  })
+
+  it('Blocker 1: ignores delayed HTTP tutor responses after authoritative redaction/withdrawal and clears cached pinnedSources/highlights immediately on source_withdrawn', async () => {
+    // Part A: Delayed HTTP response resolving AFTER authoritative context redacts that turn NEVER restores unredacted prose.
+    const { client, spies, emitContext } = createMockClient({
+      initialContext: makeBaseContext(),
+      initialWorkingState: { enabled: true, workingState: makeWorkingState() },
+    })
+
+    let resolveDelayedHttp!: (val: unknown) => void
+    spies.fetchTutor.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveDelayedHttp = resolve
+    }))
+
+    const wrapper = mount(InSessionTutorEntry, {
+      props: { studySessionId: SESSION_ID, enabled: true, client },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="tutor-mode-explain_simpler"]').trigger('click')
+    await nextTick()
+    expect(spies.fetchTutor).toHaveBeenCalledTimes(1)
+
+    // Authoritative Convex context arrives FIRST with turn_delayed_1 already redacted due to canonical withdrawal.
+    const redactedTurn = {
+      turnId: 'turn_delayed_1',
+      studySessionId: SESSION_ID,
+      learningVoidId: VOID_ID,
+      objectiveId: OBJECTIVE_ID,
+      stepKey: 'primary',
+      attemptCycle: 1,
+      turnSequence: 1,
+      action: 'explain_simpler' as const,
+      hintTierDisclosed: null,
+      hintTierCode: null,
+      currentHintTierAfter: 0 as const,
+      assistedAttemptContaminated: false,
+      provenanceTier: 'T0' as const,
+      provenanceLabel: 'T0',
+      t2TeachingUse: null,
+      awardsMastery: false as const,
+      learnerPrompt: null,
+      tutorResponse: '[Redacted: source withdrawn]',
+      mermaidSource: null,
+      mermaidDescription: null,
+      citedSourceSnapshotIds: [],
+      freshProblemHandoffToken: null,
+      sourceWithdrawnRedacted: true,
+      createdAt: Date.now(),
+    }
+    emitContext(makeBaseContext({
+      pinnedSources: [makeBaseContext().pinnedSources[1]!],
+      pinnedSourceSnapshotIds: ['snap_mit_02'],
+      omittedWithdrawnSourceCount: 1,
+      recentTurns: [redactedTurn],
+    }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="tutor-turn-redacted"]').exists()).toBe(true)
+
+    // Delayed HTTP response resolves with UNREDACTED prose for the SAME turn -> MUST be discarded!
+    resolveDelayedHttp({
+      enabled: true,
+      policyVersion: 'learn-v2.m2-tutor.v1',
+      action: 'explain_simpler',
+      provenanceTier: 'T0',
+      provenanceLabel: 'T0',
+      awardsMastery: false,
+      turn: {
+        ...redactedTurn,
+        tutorResponse: 'STALE_UNREDACTED_WITHDRAWN_PROSE_MUST_NOT_APPEAR [1].',
+        citedSourceSnapshotIds: ['snap_openstax_01'],
+        sourceWithdrawnRedacted: false,
+      },
+      state: makeBaseContext().state,
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('STALE_UNREDACTED_WITHDRAWN_PROSE_MUST_NOT_APPEAR')
+    expect(wrapper.find('[data-testid="tutor-turn-redacted"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    // Part B: applySourceWithdrawnLock immediately clears cached pinnedSources and safeLessonHighlights BEFORE refreshContext settles.
+    const withdrawnCase = createMockClient({
+      initialContext: makeBaseContext(),
+      initialWorkingState: { enabled: true, workingState: makeWorkingState() },
+    })
+    withdrawnCase.spies.fetchTutor.mockRejectedValueOnce({
+      statusCode: 409,
+      message: 'Pinned T0 source was withdrawn due to canonical rights update.',
+    })
+
+    const lockedWrapper = mount(InSessionTutorEntry, {
+      props: { studySessionId: SESSION_ID, enabled: true, client: withdrawnCase.client },
+    })
+    await flushPromises()
+
+    // Open sources drawer and confirm cached excerpts + safeLessonHighlights are initially present.
+    await lockedWrapper.get('[data-testid="mc-inspect-sources-btn"]').trigger('click')
+    await nextTick()
+    expect(lockedWrapper.get('[data-testid="mc-prompt-text"]').text()).toContain('rare river contaminant')
+    expect(lockedWrapper.get('[data-testid="mc-sources-drawer"]').text()).toContain('OpenStax Introductory Statistics')
+    expect(lockedWrapper.get('[data-testid="mc-sources-drawer"]').text()).toContain('MIT OCW 18.05')
+
+    // Keep refreshContext subscription pending so we assert immediate zeroing BEFORE server push arrives.
+    withdrawnCase.spies.subscribeTutorContext.mockImplementationOnce(() => () => {})
+
+    await lockedWrapper.get('[data-testid="tutor-mode-go_deeper"]').trigger('click')
+    await flushPromises()
+
+    expect(lockedWrapper.text()).not.toContain('rare river contaminant')
+    expect(lockedWrapper.text()).not.toContain('OpenStax Introductory Statistics')
+    expect(lockedWrapper.text()).not.toContain('MIT OCW 18.05')
+    expect(lockedWrapper.text()).not.toContain('P(A|B) = [P(B|A)')
+    expect(lockedWrapper.get('[data-testid="mc-inspect-sources-btn"]').text()).toContain('Pinned T0 sources (0)')
+    expect(lockedWrapper.find('[data-testid="mc-sources-empty"]').exists()).toBe(true)
+    expect(lockedWrapper.find('[data-testid="mc-withdrawn-sources-notice"]').exists()).toBe(true)
+    lockedWrapper.unmount()
+  })
+
+  it('Blocker 2: wires Check my reasoning through TodaySession to submitMasteryAttempt with zero optimistic success, truthful errors/offline handling, and #20 isolation', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const contextData = ref<unknown>(makeBaseContext())
+    const workingData = ref<unknown>({ enabled: true, workingState: makeWorkingState({ draftText: '19 true positives vs 59 false positives -> 19/78 = 24.4%.' }) })
+    const saveMutate = vi.fn(async (args: Record<string, unknown>) => ({
+      enabled: true,
+      status: 'saved',
+      workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
+    }))
+    let resolveSubmit!: (val: unknown) => void
+    const submitAction = vi.fn()
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveSubmit = resolve
+      }))
+
+    convexQuerySpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
+      if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
+      return { data: ref(null), error: ref(null) }
+    })
+    convexMutationSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('saveSessionWorkingState')) return { mutate: saveMutate }
+      return { mutate: vi.fn() }
+    })
+    convexActionSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('submitMasteryAttempt')) return { mutate: submitAction }
+      return { mutate: vi.fn() }
+    })
+
+    const candidate = {
+      studySessionId: SESSION_ID,
+      status: 'in_progress',
+      sessionRevision: 3,
+      contentRevision: 2,
+      planRecordRevision: 4,
+      blueprintRecordRevision: 5,
+      objectiveTitle: 'Bayes’ Theorem',
+      capability: 'Conditional updating',
+      estimatedMinutes: 15,
+      scheduledStartAt: 0,
+      timezone: 'UTC',
+      reason: 'today',
+      progress: { retained: 0, independent: 0, total: 1 },
+    }
+
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const wrapper = await mountSuspended(TodaySession, {
+      attachTo: host,
+      props: {
+        candidate,
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+
+    // Click Check my reasoning -> NO optimistic local success while submitMasteryAttempt is pending!
+    const checkBtn = wrapper.get('[data-testid="mc-submit-draft-btn"]')
+    await checkBtn.trigger('click')
+    await flushPromises()
+
+    expect(submitAction).toHaveBeenCalledTimes(1)
+    expect(submitAction).toHaveBeenCalledWith(expect.objectContaining({
+      studySessionId: SESSION_ID,
+      expectedSessionRevision: 3,
+      expectedContentRevision: 2,
+      expectedPlanRecordRevision: 4,
+      expectedBlueprintRecordRevision: 5,
+      response: '19 true positives vs 59 false positives -> 19/78 = 24.4%.',
+      confidence: 3,
+      idempotencyKey: expect.stringMatching(/^learn-v2-attempt/),
+    }))
+    expect(wrapper.find('[data-testid="mc-check-feedback"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mc-check-pending"]').exists()).toBe(true)
+    expect((checkBtn.element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.emitted('completed')).toBeUndefined()
+
+    // Duplicate click while in-flight must NOT fire a second submission.
+    await checkBtn.trigger('click')
+    expect(submitAction).toHaveBeenCalledTimes(1)
+
+    // Server confirms completion (including Learn #20 forbidden criterionResults which must NEVER render).
+    resolveSubmit({
+      status: 'completed',
+      scorePercent: 88,
+      state: 'independent',
+      nextReviewAt: Date.now() + 86_400_000,
+      feedback: {
+        criterionResults: [{ key: 'hidden_c1', label: 'SECRET_RUBRIC_LABEL', awarded: true, message: 'SECRET_CRITERION_TEXT' }],
+        misconceptionFeedback: [{ tag: 'base_rate_neglect', message: 'State the clean-sample false positive count explicitly.' }],
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="mc-check-pending"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mc-check-feedback"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Reasoning checked · 88%')
+    expect(wrapper.get('[data-testid="mc-check-feedback-state"]').text()).toContain('independent')
+    expect(wrapper.get('[data-testid="mc-check-misconceptions"]').text()).toContain('State the clean-sample false positive count explicitly.')
+    expect(wrapper.text()).not.toContain('SECRET_RUBRIC_LABEL')
+    expect(wrapper.text()).not.toContain('SECRET_CRITERION_TEXT')
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="mc-check-feedback-title"]').element)
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+
+    // Offline rejection: shows truthful offline alert without calling submitMasteryAttempt or claiming success.
+    isOnlineRef.value = false
+    await nextTick()
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+    expect(submitAction).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="mc-check-feedback"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="mc-check-error"]').attributes('role')).toBe('alert')
+    expect(wrapper.get('[data-testid="mc-check-error-title"]').text()).toBe('You are offline')
+
+    // Reconnect: server returns `in_progress` then `completed` on retry -> reuses identical idempotencyKey.
+    isOnlineRef.value = true
+    await nextTick()
+    submitAction
+      .mockResolvedValueOnce({ status: 'in_progress' })
+      .mockResolvedValueOnce({ status: 'completed', scorePercent: 94, state: 'independent' })
+
+    await wrapper.get('[data-testid="mc-check-retry-btn"]').trigger('click')
+    await flushPromises()
+    expect(submitAction).toHaveBeenCalledTimes(2)
+    const pendingKey = submitAction.mock.calls[1]![0].idempotencyKey
+    expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Response saved · scoring still in progress')
+    expect(wrapper.emitted('completed')).toHaveLength(1)
+
+    await wrapper.get('[data-testid="mc-check-retry-btn"]').trigger('click')
+    await flushPromises()
+    expect(submitAction).toHaveBeenCalledTimes(3)
+    expect(submitAction.mock.calls[2]![0].idempotencyKey).toBe(pendingKey)
+    expect(wrapper.get('[data-testid="mc-check-feedback-title"]').text()).toBe('Reasoning checked · 94%')
+    expect(wrapper.emitted('completed')).toHaveLength(2)
+
+    // Non-retryable server denial renders truthful error banner without claiming success.
+    submitAction.mockResolvedValueOnce({ status: 'denied', code: 'adaptive_activity_authority_unavailable', retryable: false })
+    await wrapper.get('[data-testid="mc-submit-draft-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="mc-check-feedback"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="mc-check-error-title"]').text()).toBe('Check could not be accepted')
+    expect(wrapper.find('[data-testid="mc-check-retry-btn"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="mc-check-error-title"]').element)
+
+    wrapper.unmount()
+    host.remove()
+  })
+
+  it('Blocker 3: completes server-issued unseen problem handoff without fabricating synthetic prose and preserves guided draft when unavailable', async () => {
+    const TodaySession = (await import('~/components/learn-v2/TodaySession.vue')).default
+    const serverUnseenPrompt = 'Server-issued unseen case: A rare sensor fault affects 1% of units. The alarm triggers on 90% of faulty units and 5% of healthy units. Is an alarmed unit more likely faulty or healthy?'
+
+    const assistedContext = makeBaseContext({
+      state: {
+        stepKey: 'primary',
+        attemptCycle: 1,
+        currentHintTier: 1,
+        nextHintTier: 2,
+        nextHintTierCode: 'H2_strategy',
+        assistedAttemptContaminated: true,
+        freshProblemEligible: true,
+        sealedAssessmentLocked: false,
+        lastTurnSequence: 1,
+      },
+      assistedAttemptContaminated: true,
+      freshProblemEligible: true,
+    })
+
+    const freshResponse = {
+      enabled: true,
+      policyVersion: 'learn-v2.m2-tutor.v1',
+      handoffToken: 'srv_fresh_problem_handoff_42',
+      previousAttemptCycle: 1,
+      attemptCycle: 2,
+      currentHintTier: 0,
+      assistedAttemptContaminated: false,
+      freshProblemEligible: false,
+      turn: {
+        turnId: 'turn_fresh_42',
+        studySessionId: SESSION_ID,
+        learningVoidId: VOID_ID,
+        objectiveId: OBJECTIVE_ID,
+        stepKey: 'primary',
+        attemptCycle: 2,
+        turnSequence: 2,
+        action: 'fresh_independent_problem',
+        hintTierDisclosed: null,
+        hintTierCode: null,
+        currentHintTierAfter: 0,
+        assistedAttemptContaminated: false,
+        provenanceTier: 'T0',
+        provenanceLabel: 'T0',
+        t2TeachingUse: null,
+        awardsMastery: false,
+        learnerPrompt: null,
+        tutorResponse: 'Fresh cycle started.',
+        mermaidSource: null,
+        mermaidDescription: null,
+        citedSourceSnapshotIds: [],
+        freshProblemHandoffToken: 'srv_fresh_problem_handoff_42',
+        sourceWithdrawnRedacted: false,
+        createdAt: Date.now(),
+      },
+      state: {
+        stepKey: 'primary',
+        attemptCycle: 2,
+        currentHintTier: 0,
+        nextHintTier: 1,
+        nextHintTierCode: 'H1_question',
+        assistedAttemptContaminated: false,
+        freshProblemEligible: false,
+        sealedAssessmentLocked: false,
+        lastTurnSequence: 2,
+      },
+    }
+
+    const contextData = ref<unknown>(assistedContext)
+    const workingData = ref<unknown>({ enabled: true, workingState: makeWorkingState({ draftText: 'My guided draft stays safe' }) })
+    const sessionContentData = ref<unknown>(null)
+    const freshMutate = vi.fn(async () => freshResponse)
+    const saveMutate = vi.fn(async (args: Record<string, unknown>) => ({
+      enabled: true,
+      status: 'saved',
+      workingState: { ...makeWorkingState(), ...args, activeStudyMinutes: 12 },
+    }))
+
+    convexQuerySpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('getSessionTutorContext')) return { data: contextData, error: ref(null) }
+      if (name.includes('getSessionWorkingState')) return { data: workingData, error: ref(null) }
+      if (name.includes('getSessionContent')) return { data: sessionContentData, error: ref(null) }
+      return { data: ref(null), error: ref(null) }
+    })
+    convexMutationSpy.mockImplementation((refFn: unknown) => {
+      const name = getFunctionName(refFn as never) ?? ''
+      if (name.includes('requestFreshIndependentProblem')) return { mutate: freshMutate }
+      if (name.includes('saveSessionWorkingState')) return { mutate: saveMutate }
+      return { mutate: vi.fn() }
+    })
+
+    const candidate = {
+      studySessionId: SESSION_ID,
+      status: 'in_progress',
+      sessionRevision: 2,
+      contentRevision: 2,
+      planRecordRevision: 3,
+      blueprintRecordRevision: 4,
+      objectiveTitle: 'Bayes’ Theorem',
+      capability: 'Conditional updating',
+      estimatedMinutes: 15,
+      scheduledStartAt: 0,
+      timezone: 'UTC',
+      reason: 'today',
+      progress: { retained: 0, independent: 0, total: 1 },
+    }
+
+    // Part A: When NO server-issued unseen prompt is available yet -> guided draft preserved, zero fake prompt, truthful notice.
+    const wrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate,
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="tutor-try-fresh-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(freshMutate).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mc-fresh-unavailable-notice"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe('My guided draft stays safe')
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).not.toContain('Unseen check: Apply')
+    expect(wrapper.get('[data-testid="margin-companion-live-region"]').text()).not.toContain('Fresh independent problem active')
+
+    // Part B: Server provides real unseen prompt -> Retry unseen problem enters active mode with exact server prompt.
+    sessionContentData.value = {
+      revision: 2,
+      blocks: [
+        { kind: 'explanation', order: 0, content: 'Guided explanation content' },
+        { kind: 'independent_application', order: 1, content: serverUnseenPrompt },
+      ],
+    }
+    await nextTick()
+    await wrapper.get('[data-testid="mc-retry-fresh-prompt-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="mc-fresh-unavailable-notice"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).toContain(serverUnseenPrompt)
+    expect(wrapper.get('[data-testid="mc-prompt-text"]').text()).not.toContain('Unseen check: Apply')
+    expect((wrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe('')
+
+    // Returning to guided case restores the preserved guided draft cleanly.
+    await wrapper.get('[data-testid="mc-return-guided-btn"]').trigger('click')
+    await nextTick()
+    expect((wrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe('My guided draft stays safe')
+    wrapper.unmount()
+
+    // Part C: Direct async Phase D unseen prompt handoff via flowCommands.readIndependentApplicationPrompt.
+    sessionContentData.value = null
+    const readPromptSpy = vi.fn(async () => ({
+      status: 'available' as const,
+      studySessionId: SESSION_ID,
+      assessmentOpportunityId: 'opp_fresh_1',
+      deliveryGrantId: 'grant_fresh_1',
+      policyVersion: 'learn-v2.open-independent-application.v1',
+      phase: 'test_open',
+      revision: 1,
+      caseId: 'srv_case_unseen_9',
+      prompt: 'Phase D server unseen case: Compare posterior odds when prior prevalence drops to 0.5%.',
+      promptDigest: 'sha256:abc',
+    }))
+    const asyncWrapper = await mountSuspended(TodaySession, {
+      props: {
+        candidate,
+        flowCommands: { readIndependentApplicationPrompt: readPromptSpy },
+        inSessionTutorEnabled: true,
+        inSessionTutorComponent: InSessionTutorEntry,
+      },
+      route: '/login',
+    })
+    await flushPromises()
+    // Before handoff, unseen case text is never rendered during guided practice (#20 isolation).
+    expect(asyncWrapper.text()).not.toContain('Phase D server unseen case')
+
+    await asyncWrapper.get('[data-testid="tutor-try-fresh-btn"]').trigger('click')
+    await flushPromises()
+    expect(readPromptSpy).toHaveBeenCalledTimes(1)
+    expect(asyncWrapper.find('[data-testid="mc-fresh-banner"]').exists()).toBe(true)
+    expect(asyncWrapper.get('[data-testid="mc-prompt-text"]').text()).toContain('Phase D server unseen case: Compare posterior odds')
+    expect(asyncWrapper.get('[data-testid="mc-prompt-text"]').text()).not.toContain('Unseen check: Apply')
+    asyncWrapper.unmount()
+  })
+
+  it('Blocker 4: preserves newer unsynced offline draft in sessionStorage on reload even when server row exists and syncs on reconnect', async () => {
+    const serverRowA = makeWorkingState({
+      draftText: 'Draft A saved online',
+      draftRevision: 1,
+      activeStudySeconds: 720,
+      lastSavedAt: Date.now() - 10_000,
+    })
+
+    // Step 1: Online session saves Draft A at draftRevision: 1.
+    const firstSession = createMockClient({
+      initialContext: makeBaseContext(),
+      initialWorkingState: { enabled: true, workingState: serverRowA },
+    })
+    firstSession.spies.saveWorkingState.mockResolvedValueOnce({
+      enabled: true,
+      status: 'saved',
+      workingState: { ...serverRowA, draftRevision: 1, draftText: 'Draft A saved online' },
+    })
+
+    const firstWrapper = mount(InSessionTutorEntry, {
+      props: { studySessionId: SESSION_ID, enabled: true, client: firstSession.client },
+    })
+    await flushPromises()
+    expect((firstWrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe('Draft A saved online')
+
+    // Step 2: Go offline and edit draft to Draft B -> written locally with dirty: true & baseDraftRevision: 1.
+    isOnlineRef.value = false
+    await nextTick()
+    await firstWrapper.get('[data-testid="mc-learner-draft"]').setValue('Draft B edited offline after online save')
+    await firstWrapper.get('[data-testid="mc-learner-draft"]').trigger('blur')
+    await flushPromises()
+    expect(firstSession.spies.saveWorkingState).not.toHaveBeenCalled()
+
+    const rawStored = window.sessionStorage.getItem(`budds:m2-tutor-draft:${SESSION_ID}`)
+    expect(rawStored).not.toBeNull()
+    const parsedStored = JSON.parse(rawStored!) as Record<string, unknown>
+    expect(parsedStored).toMatchObject({
+      draftText: 'Draft B edited offline after online save',
+      dirty: true,
+      baseDraftRevision: 1,
+    })
+    // Confirm zero tutor prose, excerpts, Mermaid, or checkpoints leak into sessionStorage.
+    expect(Object.keys(parsedStored).sort()).toEqual(['activeStudySeconds', 'baseDraftRevision', 'dirty', 'draftText', 'phase', 'savedAt'])
+    firstWrapper.unmount()
+
+    // Step 3: Reload/remount while STILL offline against the SAME server working-state row A (draftRevision: 1).
+    const reloadedSession = createMockClient({
+      initialContext: makeBaseContext(),
+      initialWorkingState: { enabled: true, workingState: serverRowA },
+    })
+    const reloadedWrapper = mount(InSessionTutorEntry, {
+      props: { studySessionId: SESSION_ID, enabled: true, client: reloadedSession.client },
+    })
+    await flushPromises()
+
+    // Local Draft B MUST be preserved (NOT overwritten by stale server Draft A) and marked local_only.
+    expect((reloadedWrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe('Draft B edited offline after online save')
+    expect(reloadedWrapper.get('[data-testid="mc-draft-status-text"]').text()).toContain('Saved locally')
+    expect(reloadedSession.spies.saveWorkingState).not.toHaveBeenCalled()
+
+    // Step 4: Reconnect -> automatically flushes Draft B on top of server draftRevision 1 as draftRevision: 2!
+    isOnlineRef.value = true
+    await flushPromises()
+
+    expect(reloadedSession.spies.saveWorkingState).toHaveBeenCalledTimes(1)
+    expect(reloadedSession.spies.saveWorkingState).toHaveBeenCalledWith(expect.objectContaining({
+      studySessionId: SESSION_ID,
+      draftText: 'Draft B edited offline after online save',
+      draftRevision: 2,
+    }))
+    expect(reloadedWrapper.get('[data-testid="mc-draft-status-text"]').text()).toBe('Draft saved · safe on reload')
+
+    const syncedBackup = JSON.parse(window.sessionStorage.getItem(`budds:m2-tutor-draft:${SESSION_ID}`)!) as Record<string, unknown>
+    expect(syncedBackup).toMatchObject({
+      draftText: 'Draft B edited offline after online save',
+      dirty: false,
+      baseDraftRevision: 2,
+    })
+    reloadedWrapper.unmount()
+
+    // Step 5: Reload while ALREADY online with a newer unsynced dirty backup -> preserves Draft C and auto-syncs at draftRevision: 3!
+    window.sessionStorage.setItem(`budds:m2-tutor-draft:${SESSION_ID}`, JSON.stringify({
+      draftText: 'Draft C unsynced before online reload',
+      activeStudySeconds: 780,
+      phase: 'guided_practice',
+      savedAt: Date.now(),
+      dirty: true,
+      baseDraftRevision: 2,
+    }))
+    const serverRowB = makeWorkingState({
+      draftText: 'Draft B edited offline after online save',
+      draftRevision: 2,
+      activeStudySeconds: 720,
+      lastSavedAt: Date.now() - 5_000,
+    })
+    const onlineReloadSession = createMockClient({
+      initialContext: makeBaseContext(),
+      initialWorkingState: { enabled: true, workingState: serverRowB },
+    })
+    const onlineReloadWrapper = mount(InSessionTutorEntry, {
+      props: { studySessionId: SESSION_ID, enabled: true, client: onlineReloadSession.client },
+    })
+    await flushPromises()
+
+    expect((onlineReloadWrapper.get('[data-testid="mc-learner-draft"]').element as HTMLTextAreaElement).value).toBe('Draft C unsynced before online reload')
+    expect(onlineReloadSession.spies.saveWorkingState).toHaveBeenCalledWith(expect.objectContaining({
+      studySessionId: SESSION_ID,
+      draftText: 'Draft C unsynced before online reload',
+      draftRevision: 3,
+      activeStudySeconds: 780,
+    }))
+    onlineReloadWrapper.unmount()
   })
 })

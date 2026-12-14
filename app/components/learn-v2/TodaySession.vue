@@ -13,8 +13,10 @@ import {
 } from '~/lib/learn-m2-in-session-tutor-entry'
 import {
   createSessionCommandKey,
+  getSurfaceByRole,
   parseTodayTeachingProjection,
   type LearnEnsureSessionStartedResult,
+  type LearnIndependentApplicationPromptResult,
   type LearnSessionApplicationGrant,
   type LearnSessionFlowCommands,
   type LearnSessionPrerequisiteRecoveryContext,
@@ -22,6 +24,11 @@ import {
   type LearnSessionReplacementRecoveryContext,
   type LearnSessionReplacementRecoverySeam,
 } from '~/components/learn-v2/session-flow-seams'
+import type {
+  M2TutorCheckErrorDto,
+  M2TutorCheckReasoningRequest,
+  M2TutorCheckResultDto,
+} from '~/utils/learn-in-session-tutor'
 import type { LearnTodayTeachingProjection } from '#shared/learn-v2-teaching-api'
 import type { LearnRichCitationSelectPayload, LearnRichDeliveryReport } from '~/utils/render-learn-mermaid'
 import { learnTodayCheckPointerSchema, type LearnTodayCheckPointer } from '#shared/learn-v2-today-check'
@@ -190,6 +197,14 @@ const startKey = ref<string | null>(null)
 const submitKey = ref<string | null>(null)
 const submitRetry = useVerificationRetry(isOnline)
 let unwrittenSubmitPayload: string | null = null
+const tutorCheckPending = ref(false)
+const tutorCheckResult = shallowRef<M2TutorCheckResultDto | null>(null)
+const tutorCheckError = shallowRef<M2TutorCheckErrorDto | null>(null)
+const tutorCheckKey = ref<string | null>(null)
+let tutorCheckUnwrittenPayload: string | null = null
+let tutorCheckGeneration = 0
+const tutorLoadedFreshPrompt = ref<string | null>(null)
+let tutorFreshPromptGeneration = 0
 let phaseDStartPromise: Promise<LearnEnsureSessionStartedResult> | null = null
 let phaseDStartSessionId: string | null = null
 let isUnmounted = false
@@ -204,6 +219,15 @@ watch(() => candidate.studySessionId, () => {
   submitRetry.cancel()
   submitKey.value = null
   unwrittenSubmitPayload = null
+  tutorCheckGeneration += 1
+  if (tutorCheckPending.value) busy.value = false
+  tutorCheckPending.value = false
+  tutorCheckResult.value = null
+  tutorCheckError.value = null
+  tutorCheckKey.value = null
+  tutorCheckUnwrittenPayload = null
+  tutorFreshPromptGeneration += 1
+  tutorLoadedFreshPrompt.value = null
 })
 watch(() => candidate.status, (status) => {
   if (status === 'in_progress' || status === 'completed') {
@@ -310,6 +334,13 @@ watch(contentRevoked, (revoked) => {
   submitRetry.cancel()
   hint.value = null
   reveal.value = null
+  tutorCheckGeneration += 1
+  if (tutorCheckPending.value) busy.value = false
+  tutorCheckPending.value = false
+  tutorCheckResult.value = null
+  tutorCheckError.value = null
+  tutorFreshPromptGeneration += 1
+  tutorLoadedFreshPrompt.value = null
   if (feedback.value?.feedback) feedback.value = { ...feedback.value, feedback: undefined }
 }, { flush: 'sync' })
 
@@ -914,6 +945,8 @@ function isTerminalMeaningfulStartError(cause: unknown) {
 
 onBeforeUnmount(() => {
   isUnmounted = true
+  tutorCheckGeneration += 1
+  tutorFreshPromptGeneration += 1
   meaningfulStartDisposed = true
   if (meaningfulStartRetryTimer) clearTimeout(meaningfulStartRetryTimer)
 })
@@ -1040,6 +1073,325 @@ async function retryScore() {
   }
   await submit()
 }
+
+function readCurrentServerFreshPrompt(): string {
+  if (contentRevoked.value || projectionHardRevoked.value) return ''
+  const proj = phaseDSessionProjection.value
+  if (proj?.status === 'available') {
+    const surface = getSurfaceByRole(proj, 'independent_application_prompt')
+    const surfaceText = surface?.plainText?.trim() ?? ''
+    if (surfaceText.length > 0) return surfaceText
+  }
+  const transferBlock = blocks.value.find(item => item.kind === 'independent_application')?.content?.trim() ?? ''
+  return transferBlock
+}
+
+async function resolveTutorFreshProblemPrompt(_handoff: { handoffToken: string, attemptCycle: number }): Promise<string | null> {
+  if (isUnmounted || checkingAccess.value || contentRevoked.value || projectionHardRevoked.value) return null
+  const existingLoaded = tutorLoadedFreshPrompt.value?.trim() ?? ''
+  if (existingLoaded.length > 0) {
+    tutorCheckResult.value = null
+    tutorCheckError.value = null
+    return existingLoaded
+  }
+
+  const immediate = readCurrentServerFreshPrompt()
+  if (immediate.length > 0) {
+    tutorLoadedFreshPrompt.value = immediate
+    tutorCheckResult.value = null
+    tutorCheckError.value = null
+    return immediate
+  }
+  if (!isOnline.value) return null
+
+  const gen = ++tutorFreshPromptGeneration
+  const contentGen = contentGeneration
+  const sessionId = candidate.studySessionId
+  const isStale = () =>
+    isUnmounted
+    || gen !== tutorFreshPromptGeneration
+    || contentGen !== contentGeneration
+    || contentRevoked.value
+    || projectionHardRevoked.value
+    || candidate.studySessionId !== sessionId
+
+  if (candidate.status === 'ready' && !started.value) {
+    const startedRes = await ensurePhaseDSessionStarted()
+    if (isStale() || !startedRes.started) return null
+  }
+
+  const promptReader = flowCommands?.readIndependentApplicationPrompt
+  if (promptReader) {
+    try {
+      const res = await promptReader({
+        studySessionId: sessionId,
+        ...(assessmentOpportunityId.value ? { assessmentOpportunityId: assessmentOpportunityId.value } : {}),
+        flow: 'today',
+      })
+      if (isStale()) return null
+      if (res?.status === 'available' && res.prompt.trim().length > 0) {
+        tutorLoadedFreshPrompt.value = res.prompt.trim()
+        tutorCheckResult.value = null
+        tutorCheckError.value = null
+        return tutorLoadedFreshPrompt.value
+      }
+    }
+    catch {
+      if (isStale()) return null
+    }
+  }
+  else if (convexClient && phaseDSessionProjection.value?.status === 'available') {
+    try {
+      const activeContract = readTeachingContract(treatmentContract)
+      const raw = activeContract
+        ? unwrapTeachingResult<LearnIndependentApplicationPromptResult>(
+            await convexClient.query(api.learnV2Teaching.getIndependentApplicationPrompt, {
+              contract: activeContract,
+              studySessionId: sessionId as never,
+              ...(assessmentOpportunityId.value ? { assessmentOpportunityId: assessmentOpportunityId.value as never } : {}),
+              flow: 'today',
+            } as never),
+            'result',
+          )
+        : await convexClient.query(api.learnV2Mastery.getIndependentApplicationPrompt, {
+            studySessionId: sessionId as never,
+            ...(assessmentOpportunityId.value ? { assessmentOpportunityId: assessmentOpportunityId.value as never } : {}),
+            flow: 'today',
+          } as never) as LearnIndependentApplicationPromptResult
+      if (isStale()) return null
+      if (raw?.status === 'available' && raw.prompt.trim().length > 0) {
+        tutorLoadedFreshPrompt.value = raw.prompt.trim()
+        tutorCheckResult.value = null
+        tutorCheckError.value = null
+        return tutorLoadedFreshPrompt.value
+      }
+    }
+    catch {
+      if (isStale()) return null
+    }
+  }
+
+  try {
+    await nextTick()
+    if (isStale()) return null
+    await contentQuery.refresh()
+    await nextTick()
+  }
+  catch {
+    if (isStale()) return null
+  }
+  if (isStale()) return null
+
+  const refreshed = readCurrentServerFreshPrompt()
+  if (refreshed.length > 0) {
+    tutorLoadedFreshPrompt.value = refreshed
+    tutorCheckResult.value = null
+    tutorCheckError.value = null
+    return refreshed
+  }
+  return null
+}
+
+async function handleTutorCheckReasoning(payload: M2TutorCheckReasoningRequest) {
+  if (isUnmounted || checkingAccess.value || tutorCheckPending.value || busy.value) return
+  if (contentRevoked.value) {
+    tutorCheckResult.value = null
+    tutorCheckError.value = {
+      kind: 'blocked',
+      title: 'Source evidence changed',
+      detail: 'Checking is paused because linked source evidence is unavailable. Review your sources before trying again.',
+      retryable: false,
+    }
+    return
+  }
+
+  const response = payload.draftText.trim()
+  if (!response) {
+    tutorCheckResult.value = null
+    tutorCheckError.value = {
+      kind: 'validation',
+      title: 'Write your reasoning first',
+      detail: 'Enter your working response before checking it with the server.',
+      retryable: false,
+    }
+    return
+  }
+  if (response.length > 12_000) {
+    tutorCheckResult.value = null
+    tutorCheckError.value = {
+      kind: 'validation',
+      title: 'Response is too long to check',
+      detail: 'Shorten your reasoning to 12,000 characters or fewer and try again.',
+      retryable: false,
+    }
+    return
+  }
+  if (!isOnline.value) {
+    tutorCheckResult.value = null
+    tutorCheckError.value = {
+      kind: 'offline',
+      title: 'You are offline',
+      detail: 'Server-scored checking requires a connection. Your draft stays saved locally — retry once reconnected.',
+      retryable: true,
+    }
+    return
+  }
+
+  const confidenceValue = typeof payload.confidence === 'number'
+    && Number.isInteger(payload.confidence)
+    && payload.confidence >= 1
+    && payload.confidence <= 5
+    ? payload.confidence
+    : 3
+
+  const generation = ++tutorCheckGeneration
+  const contentGen = contentGeneration
+  const sessionId = candidate.studySessionId
+  const isStale = () =>
+    isUnmounted
+    || submitRetry.disposed()
+    || generation !== tutorCheckGeneration
+    || contentGen !== contentGeneration
+    || contentRevoked.value
+    || candidate.studySessionId !== sessionId
+
+  tutorCheckPending.value = true
+  busy.value = true
+  tutorCheckError.value = null
+
+  try {
+    if (candidate.status === 'ready' && !started.value) {
+      const startedResult = await ensurePhaseDSessionStarted()
+      if (isStale()) return
+      if (!startedResult.started) {
+        tutorCheckResult.value = null
+        tutorCheckError.value = {
+          kind: startedResult.reason === 'offline' ? 'offline' : 'blocked',
+          title: 'Session is not ready to check yet',
+          detail: startedResult.reason === 'check_lock'
+            ? 'Complete your scheduled check first before submitting this session.'
+            : 'Could not start this study session before checking. Try again.',
+          retryable: startedResult.reason !== 'check_lock',
+        }
+        return
+      }
+    }
+
+    const payloadFingerprint = JSON.stringify([response, confidenceValue, payload.freshModeActive, payload.handoffToken ?? null])
+    if (tutorCheckUnwrittenPayload !== null && tutorCheckUnwrittenPayload !== payloadFingerprint) {
+      tutorCheckKey.value = null
+    }
+    tutorCheckUnwrittenPayload = null
+    tutorCheckKey.value ??= makeKey('learn-v2-attempt')
+
+    const args: SubmitArgs = {
+      studySessionId: sessionId as never,
+      expectedSessionRevision: sessionRevision.value,
+      expectedContentRevision: contentRevision.value,
+      expectedPlanRecordRevision: candidate.planRecordRevision,
+      expectedBlueprintRecordRevision: candidate.blueprintRecordRevision,
+      response,
+      confidence: confidenceValue,
+      idempotencyKey: tutorCheckKey.value,
+      ...assessmentAddress(assessmentOpportunityId.value),
+    }
+
+    const result = await submitRetry.run(() => submitMutation.mutate(args)) as SubmitResult
+    if (isStale()) return
+
+    if (isVerificationIncomplete(result)) {
+      tutorCheckUnwrittenPayload = payloadFingerprint
+      tutorCheckResult.value = null
+      tutorCheckError.value = {
+        kind: 'request',
+        title: 'Could not confirm your check yet',
+        detail: 'The server could not finish verifying your response. Your draft is saved — try checking again.',
+        retryable: true,
+      }
+      return
+    }
+    if (result.status === 'in_progress' || (result.status === 'blocked' && SAVED_UNSCORED_CODES.has(result.code))) {
+      scorePending.value = true
+      tutorCheckError.value = null
+      tutorCheckResult.value = {
+        status: 'scoring_pending',
+        scorePercent: null,
+        state: null,
+        nextReviewAt: null,
+        replayed: false,
+        misconceptionFeedback: [],
+        summaryTitle: 'Response saved · scoring still in progress',
+        summaryDetail: 'Your reasoning was received by the server, and scoring is still running. Keep this page open or retry safely.',
+      }
+      return
+    }
+    if (result.status !== 'completed') {
+      if (!result.retryable) tutorCheckKey.value = null
+      tutorCheckResult.value = null
+      tutorCheckError.value = {
+        kind: result.status === 'denied' ? 'denied' : 'blocked',
+        title: result.status === 'denied' ? 'Check could not be accepted' : 'Could not check your reasoning right now',
+        detail: result.retryable
+          ? 'Your draft is safe locally. Try checking again in a moment.'
+          : 'Refresh or review this session before checking again.',
+        retryable: result.retryable,
+      }
+      return
+    }
+
+    // Strict Learn Standard #20 projection: NEVER project rubric criterionResults.
+    const safeMisconceptions = Array.isArray(result.feedback?.misconceptionFeedback)
+      ? result.feedback.misconceptionFeedback
+          .filter((item): item is { tag: string, message: string } =>
+            Boolean(item && typeof item.tag === 'string' && typeof item.message === 'string' && item.message.trim().length > 0))
+          .map(item => ({ tag: item.tag, message: item.message.trim() }))
+      : []
+    const scorePercent = typeof result.scorePercent === 'number' && Number.isFinite(result.scorePercent)
+      ? Math.max(0, Math.min(100, Math.round(result.scorePercent)))
+      : null
+    const stateLabel = typeof result.state === 'string' && result.state.trim().length > 0
+      ? result.state.trim()
+      : null
+
+    feedback.value = result
+    scorePending.value = false
+    tutorCheckError.value = null
+    tutorCheckKey.value = null
+    tutorCheckResult.value = {
+      status: 'completed',
+      scorePercent,
+      state: stateLabel,
+      nextReviewAt: typeof result.nextReviewAt === 'number' && Number.isFinite(result.nextReviewAt)
+        ? result.nextReviewAt
+        : null,
+      replayed: result.replayed === true,
+      misconceptionFeedback: safeMisconceptions,
+      summaryTitle: scorePercent !== null
+        ? `Reasoning checked · ${scorePercent}%`
+        : 'Reasoning checked by the server',
+      summaryDetail: safeMisconceptions.length > 0
+        ? 'Review the targeted feedback below before moving on or trying a fresh independent problem.'
+        : 'Your response was checked and recorded on the server.',
+    }
+    emit('completed')
+  }
+  catch (cause) {
+    if (isStale()) return
+    tutorCheckResult.value = null
+    tutorCheckError.value = {
+      kind: 'request',
+      title: 'Could not check your reasoning',
+      detail: getErrorMessage(cause, 'Could not submit your response. Try again.'),
+      retryable: true,
+    }
+  }
+  finally {
+    if (!isUnmounted && generation === tutorCheckGeneration) {
+      tutorCheckPending.value = false
+      busy.value = false
+    }
+  }
+}
 </script>
 
 <template>
@@ -1050,9 +1402,15 @@ async function retryScore() {
     :fallback-subject-title="candidate.reason === 'today' ? 'Today’s study session' : 'Focused study session'"
     :fallback-objective-title="candidate.objectiveTitle"
     :fallback-capability="candidate.capability ?? ''"
+    :fresh-prompt-text="tutorLoadedFreshPrompt ?? ''"
+    :resolve-fresh-problem-prompt="resolveTutorFreshProblemPrompt"
+    :check-pending="tutorCheckPending"
+    :check-result="tutorCheckResult"
+    :check-error="tutorCheckError"
     :checking-access="checkingAccess"
     :enabled="resolvedInSessionTutorEnabled"
     :plain-text-fallback-only="plainTextFallbackOnly"
+    @check-reasoning="handleTutorCheckReasoning"
     @leave="emit('leave')"
   />
   <section
