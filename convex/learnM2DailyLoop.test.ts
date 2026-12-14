@@ -1963,4 +1963,126 @@ describe('Stage B security, lineage & per-week cap regressions', () => {
     expect(cleanW1).toBe(60)
     expect(cleanW2).toBe(60)
   })
+
+  test('enforces canonical hasLearnSessionReflowAuthority on carried sessions and keeps completed subjects non-schedulable while preserving completed weekly minutes', async () => {
+    const t = convexTest(schema, modules)
+    // 1. Superseded missed session carrying a stale `carriedPlanRevisionId` pointer without canonical reflow authority.
+    const carriedGraph = await seedSubjectGraph(t, USER_A, {
+      title: 'Carried Authority Subject',
+      sessionStartAt: Date.UTC(2026, 11, 14, 9, 0, 0),
+      sessionEndAt: Date.UTC(2026, 11, 14, 9, 30, 0),
+      sessionStatus: 'planned',
+    })
+    // 2. Completed subject with an active stored portfolio profile (120m), a historical completed Monday session (30m),
+    //    and a stray future planned session -> must remain non-schedulable with 0 new allocation & null nextSession,
+    //    while its 30m completed session STILL counts against the weekly budget!
+    const completedGraph = await seedSubjectGraph(t, USER_A, {
+      title: 'Completed Calculus',
+      sessionStartAt: Date.UTC(2026, 11, 14, 8, 0, 0),
+      sessionEndAt: Date.UTC(2026, 11, 14, 8, 30, 0),
+      sessionStatus: 'completed',
+    })
+
+    const ids = await t.run(async (ctx) => {
+      const userId = USER_A.tokenIdentifier
+      // Create a new active plan revision (rev 2) for carriedGraph and supersede rev 1.
+      await ctx.db.patch(carriedGraph.studyPlanRevisionId, { status: 'superseded' })
+      const rev2Id = await ctx.db.insert('studyPlanRevisions', {
+        userId,
+        learningVoidId: carriedGraph.learningVoidId,
+        blueprintRevisionId: carriedGraph.blueprintRevisionId,
+        studyPlanId: carriedGraph.studyPlanId,
+        revision: 2,
+        status: 'active',
+        createdAt: BASE_TIME,
+      })
+      await ctx.db.patch(carriedGraph.studyPlanId, { activeRevisionId: rev2Id })
+      // Superseded missed session with matching `carriedPlanRevisionId: rev2Id` (no canonical authority).
+      const invalidCarriedMissedId = await ctx.db.insert('studySessions', {
+        userId,
+        studyPlanRevisionId: carriedGraph.studyPlanRevisionId,
+        carriedPlanRevisionId: rev2Id,
+        primaryObjectiveId: carriedGraph.objectiveId,
+        status: 'missed',
+        revision: 1,
+        scheduledStartAt: Date.UTC(2026, 11, 13, 9, 0, 0),
+        scheduledEndAt: Date.UTC(2026, 11, 13, 9, 30, 0),
+        timezone: 'UTC',
+        effectiveDurationMinutes: 30,
+      })
+
+      // Mark completedGraph as completed + give it a stray future planned session + an active 120m profile.
+      await ctx.db.patch(completedGraph.learningVoidId, { status: 'completed' })
+      const strayFutureId = await ctx.db.insert('studySessions', {
+        userId,
+        studyPlanRevisionId: completedGraph.studyPlanRevisionId,
+        primaryObjectiveId: completedGraph.objectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: Date.UTC(2026, 11, 14, 11, 0, 0),
+        scheduledEndAt: Date.UTC(2026, 11, 14, 11, 30, 0),
+        timezone: 'UTC',
+        effectiveDurationMinutes: 30,
+      })
+      return { invalidCarriedMissedId, strayFutureId }
+    })
+
+    const asA = t.withIdentity(USER_A)
+    await asA.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, {
+      learningVoidId: completedGraph.learningVoidId,
+      lifecycle: 'active',
+      priority: 'high',
+      targetWeeklyMinutes: 120,
+    })
+    await asA.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, {
+      learningVoidId: carriedGraph.learningVoidId,
+      lifecycle: 'active',
+      priority: 'medium',
+      targetWeeklyMinutes: 60,
+    })
+    await asA.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+      timezone: 'UTC',
+      weeklyMinutesCap: 60,
+      dailyWindows: [{ weekday: 1, start: '09:00', end: '12:00' }],
+    })
+
+    // Reflow must NOT republish the carried-pointer missed session lacking canonical authority.
+    const reflow = await asA.mutation(api.learnM2DailyLoop.reflowCrossSubjectMissedSessions, {
+      nowUtcMs: BASE_TIME,
+      horizonDays: 7,
+      apply: true,
+    })
+    expect(reflow.enabled).toBe(true)
+    if (!reflow.enabled) return
+    expect(reflow.result.totalReflowed).toBe(0)
+    expect(await t.run(ctx => ctx.db.get(ids.invalidCarriedMissedId))).toMatchObject({ status: 'missed', revision: 1 })
+
+    // Timetable must exclude the completed subject's stray future session AND allocate 0 new minutes to it,
+    // while preserving the completed subject's 30m completed session so carriedGraph gets only 30m (60 - 30 = 30).
+    const tt = await asA.query(api.learnM2DailyLoop.computeCrossSubjectTimetable, {
+      nowUtcMs: BASE_TIME,
+      startLocalDate: '2026-12-14',
+      horizonDays: 7,
+    })
+    expect(tt.enabled).toBe(true)
+    if (!tt.enabled) return
+    const completedNewBlocks = tt.timetable.blocks.filter(
+      b => b.learningVoidId === String(completedGraph.learningVoidId) && !b.existingSessionId,
+    )
+    expect(completedNewBlocks).toHaveLength(0)
+    expect(tt.timetable.blocks.some(b => b.existingSessionId === String(ids.strayFutureId))).toBe(false)
+    const carriedAllocated = tt.timetable.blocks
+      .filter(b => b.learningVoidId === String(carriedGraph.learningVoidId) && !b.existingSessionId)
+      .reduce((sum, b) => sum + b.durationMinutes, 0)
+    expect(carriedAllocated).toBe(30)
+
+    // Portfolio must show null nextScheduledSession, 0 unallocated minutes, and only the 30m historical completed session (0 new minutes).
+    const portfolio = await asA.query(api.learnM2DailyLoop.listSubjectPortfolio, { nowUtcMs: BASE_TIME })
+    expect(portfolio.enabled).toBe(true)
+    if (!portfolio.enabled) return
+    const completedItem = portfolio.subjects.find(s => s.learningVoidId === completedGraph.learningVoidId)!
+    expect(completedItem.nextScheduledSession).toBeNull()
+    expect(completedItem.weeklyAllocatedMinutes).toBe(30)
+    expect(completedItem.weeklyUnallocatedMinutes).toBe(0)
+  })
 })

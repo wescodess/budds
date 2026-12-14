@@ -466,7 +466,7 @@ async function loadOwnedPortfolioSubjects(
     const profile = profileByVoidId.get(voidRow._id)
     const lifecycle: M2SubjectLifecycle = voidRow.status === 'archived'
       ? 'archived'
-      : voidRow.status === 'paused'
+      : !isSchedulableVoidStatus(voidRow.status)
         ? 'paused'
         : (profile?.lifecycle ?? defaultLifecycleFromVoidStatus(voidRow.status))
     const priority: M2SubjectPriority = profile?.priority ?? 'medium'
@@ -531,7 +531,7 @@ function filterSessionsForTimetable(
     if (!entry.isCurrentPlan) return false
     const lifecycle = lifecycleByVoid.get(String(entry.learningVoidId))
     if (lifecycle === 'paused' || lifecycle === 'archived') return false
-    if (entry.voidStatus === 'paused' || entry.voidStatus === 'archived') return false
+    if (!isSchedulableVoidStatus(entry.voidStatus)) return false
     return true
   })
 }
@@ -695,6 +695,7 @@ async function loadOwnedStudySessionsWithVoid(
       && planRev.status !== 'draft'
       && session.carriedPlanRevisionId !== undefined
       && session.carriedPlanRevisionId === activeRev._id
+      && await hasLearnSessionReflowAuthority(ctx, userId, session, planRev)
     const isFixedCarried = activeRev !== null
       && isBlueprintCurrent
       && isFixedAssessmentSession(session)
