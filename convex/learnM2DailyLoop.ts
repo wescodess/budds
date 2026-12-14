@@ -3,7 +3,7 @@ import type { Doc, Id } from './_generated/dataModel'
 import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpaceFunctions'
 import { requireAuth } from './lib/auth'
 import { assertStoredOrdinaryScope, hasStoredPilotScope } from './lib/learnV2PilotBoundary'
-import { LEARN_DELAYED_DELIVERY_VERSION, patchLearnSession, readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
+import { LEARN_DELAYED_DELIVERY_VERSION, patchLearnSession, projectLearnSessionState, readLearnSessionFromOriginal } from './lib/learnV2SessionStates'
 import {
   HAS_M2_DAILY_LOOP_CAPABILITIES,
   LEARN_M2_DAILY_LOOP_CAPABILITIES,
@@ -35,6 +35,7 @@ import {
   parseLocalDate,
   resolveLocalInstant,
   validateWeeklyAvailabilityBudget,
+  weekStartLocalDate,
   type M2DailyWindow,
   type M2ExistingSessionInterval,
   type M2PortfolioSubjectInput,
@@ -53,6 +54,7 @@ const MAX_LEARNER_NOTE_CHARS = 1_000
 const MAX_CANDIDATE_TITLE_CHARS = 200
 const MAX_PORTFOLIO_SUBJECTS = 64
 const MAX_SESSIONS_SCAN = 256
+const MAX_SESSION_DURATION_PADDING_MS = 24 * 60 * 60 * 1000
 const MAX_ATTEMPTS_SCAN = 256
 const MAX_RESOLUTIONS_SCAN = 256
 const MAX_MASTERY_RECORDS_SCAN = 256
@@ -460,22 +462,107 @@ async function loadOwnedPortfolioSubjects(
   return { subjects, voidById, profileByVoidId }
 }
 
+type StudySessionStatus = Doc<'studySessions'>['status']
+
+interface SessionSliceSpec {
+  status: StudySessionStatus
+  minStartAt?: number
+  maxStartAt?: number
+  maxExclusive?: boolean
+}
+
+interface OwnedStudySessionEntry {
+  session: Doc<'studySessions'>
+  learningVoidId: Id<'learningVoids'>
+  subjectTitle: string
+}
+
+function sessionMatchesSlice(session: Doc<'studySessions'>, slice: SessionSliceSpec): boolean {
+  if (session.status !== slice.status) return false
+  if (slice.minStartAt !== undefined && session.scheduledStartAt < slice.minStartAt) return false
+  if (slice.maxStartAt !== undefined) {
+    if (slice.maxExclusive ? session.scheduledStartAt >= slice.maxStartAt : session.scheduledStartAt > slice.maxStartAt) {
+      return false
+    }
+  }
+  return true
+}
+
+function blockingWindowSlices(windowStartMs: number, windowEndMs: number): SessionSliceSpec[] {
+  const paddedStartMs = windowStartMs - MAX_SESSION_DURATION_PADDING_MS
+  return [
+    { status: 'planned', minStartAt: paddedStartMs, maxStartAt: windowEndMs, maxExclusive: true },
+    { status: 'ready', minStartAt: paddedStartMs, maxStartAt: windowEndMs, maxExclusive: true },
+    { status: 'in_progress', maxStartAt: windowEndMs, maxExclusive: true },
+    { status: 'completed', minStartAt: paddedStartMs, maxStartAt: windowEndMs, maxExclusive: true },
+  ]
+}
+
 async function loadOwnedStudySessionsWithVoid(
   ctx: QueryCtx | MutationCtx,
   userId: string,
   voidById: ReadonlyMap<Id<'learningVoids'>, Doc<'learningVoids'>>,
-): Promise<Array<{ session: Doc<'studySessions'>, learningVoidId: Id<'learningVoids'>, subjectTitle: string }>> {
-  const rawSessions = await ctx.db
-    .query('studySessions')
-    .withIndex('by_userId', q => q.eq('userId', userId))
-    .take(MAX_SESSIONS_SCAN)
-  const planRevCache = new Map<Id<'studyPlanRevisions'>, Id<'learningVoids'> | null>()
-  const out: Array<{ session: Doc<'studySessions'>, learningVoidId: Id<'learningVoids'>, subjectTitle: string }> = []
+  slices: readonly SessionSliceSpec[],
+): Promise<{ sessions: OwnedStudySessionEntry[], truncated: boolean }> {
+  const [slicePages, compactRowsRaw] = await Promise.all([
+    Promise.all(slices.map(slice =>
+      ctx.db
+        .query('studySessions')
+        .withIndex('by_userId_and_status_and_scheduledStartAt', (q) => {
+          const base = q.eq('userId', userId).eq('status', slice.status)
+          if (slice.minStartAt !== undefined && slice.maxStartAt !== undefined) {
+            return slice.maxExclusive
+              ? base.gte('scheduledStartAt', slice.minStartAt).lt('scheduledStartAt', slice.maxStartAt)
+              : base.gte('scheduledStartAt', slice.minStartAt).lte('scheduledStartAt', slice.maxStartAt)
+          }
+          if (slice.minStartAt !== undefined) {
+            return base.gte('scheduledStartAt', slice.minStartAt)
+          }
+          if (slice.maxStartAt !== undefined) {
+            return slice.maxExclusive
+              ? base.lt('scheduledStartAt', slice.maxStartAt)
+              : base.lte('scheduledStartAt', slice.maxStartAt)
+          }
+          return base
+        })
+        .take(MAX_SESSIONS_SCAN + 1),
+    )),
+    ctx.db
+      .query('learnSessionStates')
+      .withIndex('by_userId', q => q.eq('userId', userId))
+      .take(MAX_SESSIONS_SCAN + 1),
+  ])
 
-  for (const raw of rawSessions) {
-    if (hasStoredPilotScope(raw)) continue
-    const session = await readLearnSessionFromOriginal(ctx, raw)
-    if (!session || session.userId !== userId || hasStoredPilotScope(session)) continue
+  let truncated = compactRowsRaw.length > MAX_SESSIONS_SCAN
+  const compactBySessionId = new Map<Id<'studySessions'>, Doc<'studySessions'>>()
+  for (const stateRow of compactRowsRaw.slice(0, MAX_SESSIONS_SCAN)) {
+    if (stateRow.userId !== userId || hasStoredPilotScope(stateRow)) continue
+    const projected = projectLearnSessionState(stateRow)
+    compactBySessionId.set(projected._id, projected)
+  }
+
+  const candidateById = new Map<Id<'studySessions'>, Doc<'studySessions'>>()
+  for (const page of slicePages) {
+    if (page.length > MAX_SESSIONS_SCAN) truncated = true
+    for (const raw of page.slice(0, MAX_SESSIONS_SCAN)) {
+      if (hasStoredPilotScope(raw) || candidateById.has(raw._id)) continue
+      const session = raw.hasCompactState
+        ? (compactBySessionId.get(raw._id) ?? await readLearnSessionFromOriginal(ctx, raw))
+        : raw
+      if (!session || session.userId !== userId || hasStoredPilotScope(session)) continue
+      if (!slices.some(slice => sessionMatchesSlice(session, slice))) continue
+      candidateById.set(session._id, session)
+    }
+  }
+  for (const compact of compactBySessionId.values()) {
+    if (candidateById.has(compact._id)) continue
+    if (!slices.some(slice => sessionMatchesSlice(compact, slice))) continue
+    candidateById.set(compact._id, compact)
+  }
+
+  const planRevCache = new Map<Id<'studyPlanRevisions'>, Id<'learningVoids'> | null>()
+  const out: OwnedStudySessionEntry[] = []
+  for (const session of candidateById.values()) {
     let voidId = planRevCache.get(session.studyPlanRevisionId)
     if (voidId === undefined) {
       const planRev = await ctx.db.get(session.studyPlanRevisionId)
@@ -487,7 +574,7 @@ async function loadOwnedStudySessionsWithVoid(
     if (!voidRow || voidRow.userId !== userId || hasStoredPilotScope(voidRow)) continue
     out.push({ session, learningVoidId: voidId, subjectTitle: voidRow.title })
   }
-  return out
+  return { sessions: out, truncated }
 }
 
 function sessionDurationMinutes(session: Doc<'studySessions'>): number {
@@ -891,19 +978,35 @@ export const endSessionPartially = mutation({
         || nextHintTier !== existing.hintTierUsed
         || nextAssisted !== existing.assistedHelpUsed
         || nextResumePhase !== existing.resumePhase
+
+      // Require explicit draftRevision authority whenever updating an existing saved draft or content fields.
+      if (args.draftText !== undefined && args.draftText !== existing.draftText && args.draftRevision === undefined) {
+        throw new Error('Draft revision is required to update saved draft')
+      }
+      if (contentChanged && args.draftRevision === undefined) {
+        throw new Error('Draft revision is required to update saved working state')
+      }
       if (args.draftRevision !== undefined && args.draftRevision === existing.draftRevision && contentChanged) {
         throw new Error('Conflicting draft revision')
       }
 
       if (existing.phase === 'paused_partial' && existing.timerState === 'paused' && !contentChanged) {
-        return {
-          enabled: true as const,
-          resumable: true as const,
-          workingState: projectWorkingStateDto(existing),
+        if (args.draftRevision === undefined || args.draftRevision === existing.draftRevision) {
+          return {
+            enabled: true as const,
+            resumable: true as const,
+            workingState: projectWorkingStateDto(existing),
+          }
         }
       }
 
-      const nextRevision = args.draftRevision ?? (contentChanged ? existing.draftRevision + 1 : existing.draftRevision)
+      if (args.draftRevision !== undefined && args.draftRevision === existing.draftRevision) {
+        throw new Error('Conflicting draft revision')
+      }
+
+      // Advance revision on every actual active -> paused_partial transition (even pure pause)
+      // so stale concurrent callers cannot overwrite the paused state.
+      const nextRevision = args.draftRevision ?? (existing.draftRevision + 1)
       await ctx.db.patch(existing._id, {
         phase: 'paused_partial',
         resumePhase: nextResumePhase,
@@ -1076,7 +1179,17 @@ export const listSubjectPortfolio = query({
       resolveOwnedBudget(ctx, userId),
       loadOwnedPortfolioSubjects(ctx, userId),
     ])
-    const ownedSessions = await loadOwnedStudySessionsWithVoid(ctx, userId, voidById)
+    const validatedBudget = validateWeeklyAvailabilityBudget(budget)
+    const startDate = parseLocalDate(localDateAtInstant(nowUtcMs, validatedBudget.timezone))
+    const windowStartMs = resolveLocalInstant(startDate, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+    const windowEndMs = resolveLocalInstant(startDate.add({ days: 7 }), { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+    const paddedStartMs = windowStartMs - MAX_SESSION_DURATION_PADDING_MS
+    const { sessions: ownedSessions, truncated: inventoryTruncated } = await loadOwnedStudySessionsWithVoid(ctx, userId, voidById, [
+      { status: 'planned', minStartAt: paddedStartMs },
+      { status: 'ready', minStartAt: paddedStartMs },
+      { status: 'in_progress' },
+      { status: 'completed', minStartAt: paddedStartMs, maxStartAt: windowEndMs, maxExclusive: true },
+    ])
     const existingIntervals = ownedSessions.map(toExistingInterval)
     const timetable = runCrossSubjectTimetable({
       nowUtcMs,
@@ -1084,6 +1197,7 @@ export const listSubjectPortfolio = query({
       budget,
       subjects,
       existingSessions: existingIntervals,
+      inventoryTruncated,
     })
 
     const allocationByVoid = new Map(timetable.subjectAllocations.map(a => [a.learningVoidId, a]))
@@ -1146,6 +1260,7 @@ export const listSubjectPortfolio = query({
         effectiveWeeklyBudgetMinutes: timetable.effectiveWeeklyBudgetMinutes,
         allocatedMinutes: timetable.allocatedMinutes,
         remainingCapacityMinutes: timetable.remainingCapacityMinutes,
+        inventoryTruncated,
       },
     }
   },
@@ -1269,7 +1384,17 @@ export const computeCrossSubjectTimetable = query({
       resolveOwnedBudget(ctx, userId),
       loadOwnedPortfolioSubjects(ctx, userId),
     ])
-    const ownedSessions = await loadOwnedStudySessionsWithVoid(ctx, userId, voidById)
+    const validatedBudget = validateWeeklyAvailabilityBudget(budget)
+    const startLocalDate = args.startLocalDate ?? localDateAtInstant(nowUtcMs, validatedBudget.timezone)
+    const startDate = parseLocalDate(startLocalDate, 'startLocalDate')
+    const windowStartMs = resolveLocalInstant(startDate, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+    const windowEndMs = resolveLocalInstant(startDate.add({ days: horizonDays }), { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+    const { sessions: ownedSessions, truncated: inventoryTruncated } = await loadOwnedStudySessionsWithVoid(
+      ctx,
+      userId,
+      voidById,
+      blockingWindowSlices(windowStartMs, windowEndMs),
+    )
     const timetable = runCrossSubjectTimetable({
       nowUtcMs,
       startLocalDate: args.startLocalDate,
@@ -1277,10 +1402,12 @@ export const computeCrossSubjectTimetable = query({
       budget,
       subjects,
       existingSessions: ownedSessions.map(toExistingInterval),
+      inventoryTruncated,
     })
     return {
       enabled: true as const,
       budgetConfigured: configured,
+      inventoryTruncated,
       timetable,
     }
   },
@@ -1380,7 +1507,16 @@ export const selectDailyEnergyMode = mutation({
     }
     await stampM2DailyLoopRecordsOwner(ctx, userId)
 
-    const ownedSessions = await loadOwnedStudySessionsWithVoid(ctx, userId, voidById)
+    const validatedBudget = validateWeeklyAvailabilityBudget(budget)
+    const targetDate = parseLocalDate(targetLocalDate, 'localDate')
+    const dayStartMs = resolveLocalInstant(targetDate, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+    const dayEndMs = resolveLocalInstant(targetDate.add({ days: 1 }), { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+    const { sessions: ownedSessions, truncated: inventoryTruncated } = await loadOwnedStudySessionsWithVoid(
+      ctx,
+      userId,
+      voidById,
+      blockingWindowSlices(dayStartMs, dayEndMs),
+    )
     const timetable = runCrossSubjectTimetable({
       nowUtcMs,
       startLocalDate: targetLocalDate,
@@ -1388,6 +1524,7 @@ export const selectDailyEnergyMode = mutation({
       budget,
       subjects,
       existingSessions: ownedSessions.map(toExistingInterval),
+      inventoryTruncated,
     })
     const todayBlocks = timetable.blocks.filter(block => block.localDate === targetLocalDate)
     const dailyPlan = computeDailyEnergyPlan({
@@ -1399,6 +1536,7 @@ export const selectDailyEnergyMode = mutation({
     return {
       enabled: true as const,
       selection,
+      inventoryTruncated,
       dailyPlan,
     }
   },
@@ -1424,7 +1562,22 @@ export const reflowCrossSubjectMissedSessions = mutation({
       resolveOwnedBudget(ctx, userId),
       loadOwnedPortfolioSubjects(ctx, userId),
     ])
-    const ownedSessions = await loadOwnedStudySessionsWithVoid(ctx, userId, voidById)
+    const validatedBudget = validateWeeklyAvailabilityBudget(budget)
+    const startDate = parseLocalDate(localDateAtInstant(nowUtcMs, validatedBudget.timezone))
+    const endDate = startDate.add({ days: horizonDays - 1 })
+    const firstWeekStart = parseLocalDate(weekStartLocalDate(startDate.toString()))
+    const lastWeekEnd = parseLocalDate(weekStartLocalDate(endDate.toString())).add({ days: 7 })
+    const weekRangeStartMs = resolveLocalInstant(firstWeekStart, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+    const weekRangeEndMs = resolveLocalInstant(lastWeekEnd, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
+
+    const { sessions: ownedSessions, truncated: inventoryTruncated } = await loadOwnedStudySessionsWithVoid(ctx, userId, voidById, [
+      { status: 'missed' },
+      { status: 'needs_reschedule' },
+      { status: 'planned', maxStartAt: weekRangeEndMs, maxExclusive: true },
+      { status: 'ready', maxStartAt: weekRangeEndMs, maxExclusive: true },
+      { status: 'in_progress', maxStartAt: weekRangeEndMs, maxExclusive: true },
+      { status: 'completed', minStartAt: weekRangeStartMs - MAX_SESSION_DURATION_PADDING_MS, maxStartAt: weekRangeEndMs, maxExclusive: true },
+    ])
     const priorityByVoid = new Map<string, M2SubjectPriority>(subjects.map(s => [s.learningVoidId, s.priority]))
 
     const missedInputs: M2ReflowMissedSessionInput[] = []
@@ -1464,9 +1617,10 @@ export const reflowCrossSubjectMissedSessions = mutation({
       missedSessions: missedInputs,
       occupiedSessions: occupiedIntervals,
       subjectPriorities: priorityByVoid,
+      inventoryTruncated,
     })
 
-    const shouldApply = args.apply !== false
+    const shouldApply = args.apply !== false && !inventoryTruncated
     if (shouldApply && result.reflowedSessions.length > 0) {
       for (const reflowed of result.reflowedSessions) {
         const session = missedSessionById.get(reflowed.studySessionId)
@@ -1487,6 +1641,7 @@ export const reflowCrossSubjectMissedSessions = mutation({
     return {
       enabled: true as const,
       applied: shouldApply,
+      inventoryTruncated,
       result,
     }
   },
@@ -1645,12 +1800,26 @@ export const getWeeklyReviewSummary = query({
     const windowStartMs = resolveLocalInstant(startDate, { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
     const windowEndMs = resolveLocalInstant(startDate.add({ days: 7 }), { hour: 0, minute: 0 }, validatedBudget.timezone).instantMs
 
-    const [ownedSessions, workingStates, masteryRecords, allMisconceptions] = await Promise.all([
-      loadOwnedStudySessionsWithVoid(ctx, userId, voidById),
-      ctx.db.query('learnSessionWorkingState').withIndex('by_userId', q => q.eq('userId', userId)).take(MAX_SESSIONS_SCAN),
+    const [loadedSessions, workingStatesRaw, masteryRecords, allMisconceptions] = await Promise.all([
+      loadOwnedStudySessionsWithVoid(ctx, userId, voidById, [
+        { status: 'planned', minStartAt: windowStartMs, maxStartAt: windowEndMs, maxExclusive: true },
+        { status: 'ready', minStartAt: windowStartMs, maxStartAt: windowEndMs, maxExclusive: true },
+        { status: 'in_progress', minStartAt: windowStartMs, maxStartAt: windowEndMs, maxExclusive: true },
+        { status: 'completed', minStartAt: windowStartMs, maxStartAt: windowEndMs, maxExclusive: true },
+        { status: 'missed', minStartAt: windowStartMs, maxStartAt: windowEndMs, maxExclusive: true },
+        { status: 'needs_reschedule', minStartAt: windowStartMs, maxStartAt: windowEndMs, maxExclusive: true },
+      ]),
+      ctx.db
+        .query('learnSessionWorkingState')
+        .withIndex('by_userId_and_lastSavedAt', q =>
+          q.eq('userId', userId).gte('lastSavedAt', windowStartMs - MAX_SESSION_DURATION_PADDING_MS).lt('lastSavedAt', windowEndMs))
+        .take(MAX_SESSIONS_SCAN + 1),
       ctx.db.query('masteryRecords').withIndex('by_userId', q => q.eq('userId', userId)).take(MAX_MASTERY_RECORDS_SCAN),
       aggregateOwnedMisconceptions(ctx, userId),
     ])
+    const ownedSessions = loadedSessions.sessions
+    const inventoryTruncated = loadedSessions.truncated || workingStatesRaw.length > MAX_SESSIONS_SCAN
+    const workingStates = workingStatesRaw.slice(0, MAX_SESSIONS_SCAN)
 
     const workingBySessionId = new Map<Id<'studySessions'>, Doc<'learnSessionWorkingState'>>(
       workingStates.map(ws => [ws.studySessionId, ws]),
@@ -1779,6 +1948,7 @@ export const getWeeklyReviewSummary = query({
         shouldSuggestEasing,
         suggestedWeeklyTargetMinutes,
         easingReason: shouldSuggestEasing ? ('consecutive_missed_days' as const) : null,
+        inventoryTruncated,
       },
     }
   },

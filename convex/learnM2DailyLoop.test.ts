@@ -442,10 +442,75 @@ describe('1. Session working state, partial END SESSION & monotonic guards', () 
       timerState: 'running',
     })).rejects.toThrow('Stale draft revision')
 
-    // Partial END SESSION preserves draft, phase (in resumePhase), and active minutes.
+    // Defect 1 guard: endSessionPartially with older draftText or content change and omitted draftRevision MUST reject and leave rev 2 intact.
+    await expect(asA.mutation(api.learnM2DailyLoop.endSessionPartially, {
+      studySessionId: graph.studySessionId,
+      draftText: 'Older rev 1 draft attempting overwrite without revision',
+    })).rejects.toThrow('Draft revision is required to update saved draft')
+
+    await expect(asA.mutation(api.learnM2DailyLoop.endSessionPartially, {
+      studySessionId: graph.studySessionId,
+      activeStudySeconds: 540,
+    })).rejects.toThrow('Draft revision is required to update saved working state')
+
+    const afterRejectedPartial = await asA.query(api.learnM2DailyLoop.getSessionWorkingState, {
+      studySessionId: graph.studySessionId,
+    })
+    expect(afterRejectedPartial).toMatchObject({
+      enabled: true,
+      workingState: {
+        phase: 'guided_practice',
+        draftText: 'Updated matrix explanation with basis vectors.',
+        draftRevision: 2,
+        activeStudySeconds: 480,
+      },
+    })
+
+    // Pure pause (omitted draftText & draftRevision) preserves rev 2 draft verbatim and advances revision to 3.
+    vi.setSystemTime(BASE_TIME + 200_000)
+    const purePause = await asA.mutation(api.learnM2DailyLoop.endSessionPartially, {
+      studySessionId: graph.studySessionId,
+    })
+    expect(purePause).toMatchObject({
+      enabled: true,
+      resumable: true,
+      workingState: {
+        phase: 'paused_partial',
+        resumePhase: 'guided_practice',
+        draftText: 'Updated matrix explanation with basis vectors.',
+        draftRevision: 3,
+        activeStudySeconds: 480,
+        activeStudyMinutes: 8,
+        timerState: 'paused',
+        endedPartiallyAt: BASE_TIME + 200_000,
+      },
+    })
+
+    // Replaying pure pause while already paused is idempotent (keeps rev 3), while stale callers at rev 2/3 are rejected.
+    const purePauseReplay = await asA.mutation(api.learnM2DailyLoop.endSessionPartially, {
+      studySessionId: graph.studySessionId,
+    })
+    expect(purePauseReplay).toMatchObject({
+      enabled: true,
+      resumable: true,
+      workingState: { draftRevision: 3, phase: 'paused_partial' },
+    })
+    await expect(asA.mutation(api.learnM2DailyLoop.saveSessionWorkingState, {
+      studySessionId: graph.studySessionId,
+      phase: 'guided_practice',
+      draftText: 'Stale tab overwrite after pause',
+      draftRevision: 3,
+      activeStudySeconds: 500,
+      hintTierUsed: 2,
+      assistedHelpUsed: true,
+      timerState: 'running',
+    })).rejects.toThrow('Conflicting draft revision')
+
+    // Partial END SESSION with explicit next draftRevision updates active minutes and preserves draft cleanly.
     vi.setSystemTime(BASE_TIME + 240_000)
     const partial = await asA.mutation(api.learnM2DailyLoop.endSessionPartially, {
       studySessionId: graph.studySessionId,
+      draftRevision: 4,
       activeStudySeconds: 540,
     })
     expect(partial).toMatchObject({
@@ -455,7 +520,7 @@ describe('1. Session working state, partial END SESSION & monotonic guards', () 
         phase: 'paused_partial',
         resumePhase: 'guided_practice',
         draftText: 'Updated matrix explanation with basis vectors.',
-        draftRevision: 3,
+        draftRevision: 4,
         activeStudySeconds: 540,
         activeStudyMinutes: 9,
         timerState: 'paused',
@@ -640,6 +705,194 @@ describe('2 & 3. Multi-subject portfolio, weekly budget, conflict-free timetable
       status: 'missed',
       revision: 1,
     })
+  })
+
+  test('preserves future reservations past >256 historical completed sessions and fails closed on truncated active blocking inventory', { timeout: 25_000 }, async () => {
+    const t = convexTest(schema, modules)
+    const futureStart = Date.UTC(2026, 11, 14, 9, 0, 0)
+    const futureEnd = Date.UTC(2026, 11, 14, 9, 30, 0)
+    const graph = await seedSubjectGraph(t, USER_A, {
+      title: 'Organic Chemistry',
+      sessionStartAt: futureStart,
+      sessionEndAt: futureEnd,
+      sessionStatus: 'planned',
+    })
+    const asA = t.withIdentity(USER_A)
+
+    await asA.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+      timezone: 'UTC',
+      weeklyMinutesCap: 180,
+      minRestMinutes: 10,
+      dailyWindows: [{ weekday: 1, start: '09:00', end: '12:00' }],
+    })
+    await asA.mutation(api.learnM2DailyLoop.upsertSubjectPortfolioSettings, {
+      learningVoidId: graph.learningVoidId,
+      lifecycle: 'active',
+      priority: 'high',
+      targetWeeklyMinutes: 120,
+    })
+
+    // Seed 260 historical completed sessions in an earlier month (> 256 limit).
+    await t.run(async (ctx) => {
+      const oldBase = Date.UTC(2026, 8, 1, 9, 0, 0)
+      for (let i = 0; i < 260; i++) {
+        const startAt = oldBase + i * 3600_000
+        await ctx.db.insert('studySessions', {
+          userId: USER_A.tokenIdentifier,
+          studyPlanRevisionId: graph.studyPlanRevisionId,
+          primaryObjectiveId: graph.objectiveId,
+          status: 'completed',
+          revision: 1,
+          scheduledStartAt: startAt,
+          scheduledEndAt: startAt + 30 * 60_000,
+          effectiveDurationMinutes: 30,
+        })
+      }
+    })
+
+    const ttRes = await asA.query(api.learnM2DailyLoop.computeCrossSubjectTimetable, {
+      nowUtcMs: BASE_TIME,
+      startLocalDate: '2026-12-14',
+      horizonDays: 7,
+    })
+    if (!ttRes.enabled) throw new Error('Expected enabled timetable')
+    expect(ttRes.inventoryTruncated).toBe(false)
+    expect(ttRes.timetable.inventoryTruncated).toBe(false)
+    expect(ttRes.timetable.hasOverlaps).toBe(false)
+    // Future 09:00-09:30 session MUST still be reserved and never double-booked.
+    const existingBlock = ttRes.timetable.blocks.find(b => b.existingSessionId === String(graph.studySessionId))
+    expect(existingBlock).toBeDefined()
+    const newBlocks = ttRes.timetable.blocks.filter(b => !b.existingSessionId)
+    expect(newBlocks.length).toBeGreaterThan(0)
+    for (const block of newBlocks) {
+      expect(block.startAt < futureEnd && futureStart < block.endAt).toBe(false)
+      expect(block.startAt).toBeGreaterThanOrEqual(futureEnd + 10 * 60_000)
+    }
+
+    // Now seed 260 in-horizon planned blocking sessions + 1 missed session to trigger fail-closed truncation (> 256).
+    const missedId = await t.run(async (ctx) => {
+      for (let i = 0; i < 260; i++) {
+        const startAt = Date.UTC(2026, 11, 15, 9, 0, 0) + i * 60_000
+        await ctx.db.insert('studySessions', {
+          userId: USER_A.tokenIdentifier,
+          studyPlanRevisionId: graph.studyPlanRevisionId,
+          primaryObjectiveId: graph.objectiveId,
+          status: 'planned',
+          revision: 1,
+          scheduledStartAt: startAt,
+          scheduledEndAt: startAt + 15 * 60_000,
+          effectiveDurationMinutes: 15,
+        })
+      }
+      return await ctx.db.insert('studySessions', {
+        userId: USER_A.tokenIdentifier,
+        studyPlanRevisionId: graph.studyPlanRevisionId,
+        primaryObjectiveId: graph.objectiveId,
+        status: 'missed',
+        revision: 1,
+        scheduledStartAt: Date.UTC(2026, 11, 13, 9, 0, 0),
+        scheduledEndAt: Date.UTC(2026, 11, 13, 9, 30, 0),
+        effectiveDurationMinutes: 30,
+      })
+    })
+
+    const truncatedTt = await asA.query(api.learnM2DailyLoop.computeCrossSubjectTimetable, {
+      nowUtcMs: BASE_TIME,
+      startLocalDate: '2026-12-14',
+      horizonDays: 7,
+    })
+    if (!truncatedTt.enabled) throw new Error('Expected enabled timetable')
+    expect(truncatedTt.inventoryTruncated).toBe(true)
+    expect(truncatedTt.timetable.inventoryTruncated).toBe(true)
+    expect(truncatedTt.timetable.blocks.filter(b => !b.existingSessionId)).toHaveLength(0)
+
+    const truncatedReflow = await asA.mutation(api.learnM2DailyLoop.reflowCrossSubjectMissedSessions, {
+      nowUtcMs: BASE_TIME,
+      horizonDays: 7,
+      apply: true,
+    })
+    if (!truncatedReflow.enabled) throw new Error('Expected enabled reflow')
+    expect(truncatedReflow.inventoryTruncated).toBe(true)
+    expect(truncatedReflow.applied).toBe(false)
+    expect(truncatedReflow.result.totalReflowed).toBe(0)
+    expect(await t.run(ctx => ctx.db.get(missedId))).toMatchObject({ status: 'missed', revision: 1 })
+  })
+
+  test('reflowCrossSubjectMissedSessions (apply: true) strictly enforces weekly cap alongside existing commitments', async () => {
+    const t = convexTest(schema, modules)
+    const graph = await seedSubjectGraph(t, USER_A, {
+      title: 'Compiler Design',
+      sessionStartAt: Date.UTC(2026, 11, 13, 9, 0, 0), // Missed #1 (30m)
+      sessionEndAt: Date.UTC(2026, 11, 13, 9, 30, 0),
+      sessionStatus: 'missed',
+    })
+    const missed2Id = await t.run(ctx => ctx.db.insert('studySessions', {
+      userId: USER_A.tokenIdentifier,
+      studyPlanRevisionId: graph.studyPlanRevisionId,
+      primaryObjectiveId: graph.objectiveId,
+      status: 'missed',
+      revision: 1,
+      scheduledStartAt: Date.UTC(2026, 11, 13, 10, 0, 0), // Missed #2 (30m)
+      scheduledEndAt: Date.UTC(2026, 11, 13, 10, 30, 0),
+      effectiveDurationMinutes: 30,
+    }))
+    const asA = t.withIdentity(USER_A)
+
+    // 1. 15-min weekly cap -> neither 30m missed session may be reflowed or persisted.
+    await asA.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+      timezone: 'UTC',
+      weeklyMinutesCap: 15,
+      minRestMinutes: 10,
+      dailyWindows: [{ weekday: 1, start: '09:00', end: '12:00' }],
+    })
+    const cap15Res = await asA.mutation(api.learnM2DailyLoop.reflowCrossSubjectMissedSessions, {
+      nowUtcMs: BASE_TIME,
+      horizonDays: 7,
+      apply: true,
+    })
+    if (!cap15Res.enabled) throw new Error('Expected enabled reflow')
+    expect(cap15Res.result.totalReflowed).toBe(0)
+    expect(cap15Res.result.unplacedSessions).toEqual([
+      { studySessionId: String(graph.studySessionId), learningVoidId: String(graph.learningVoidId), reason: 'weekly_budget_exhausted' },
+      { studySessionId: String(missed2Id), learningVoidId: String(graph.learningVoidId), reason: 'weekly_budget_exhausted' },
+    ])
+    expect(await t.run(ctx => ctx.db.get(graph.studySessionId))).toMatchObject({ status: 'missed', revision: 1 })
+    expect(await t.run(ctx => ctx.db.get(missed2Id))).toMatchObject({ status: 'missed', revision: 1 })
+
+    // 2. 45-min weekly cap with 15m already committed in Week 1 -> places exactly 1 (30m) and leaves 2nd unplaced.
+    await t.run(ctx => ctx.db.insert('studySessions', {
+      userId: USER_A.tokenIdentifier,
+      studyPlanRevisionId: graph.studyPlanRevisionId,
+      primaryObjectiveId: graph.objectiveId,
+      status: 'planned',
+      revision: 1,
+      scheduledStartAt: Date.UTC(2026, 11, 14, 9, 0, 0),
+      scheduledEndAt: Date.UTC(2026, 11, 14, 9, 15, 0),
+      effectiveDurationMinutes: 15,
+    }))
+    await asA.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+      timezone: 'UTC',
+      weeklyMinutesCap: 45,
+      minRestMinutes: 10,
+      dailyWindows: [{ weekday: 1, start: '09:00', end: '12:00' }],
+    })
+    const cap45Res = await asA.mutation(api.learnM2DailyLoop.reflowCrossSubjectMissedSessions, {
+      nowUtcMs: BASE_TIME,
+      horizonDays: 7,
+      apply: true,
+    })
+    if (!cap45Res.enabled) throw new Error('Expected enabled reflow')
+    expect(cap45Res.applied).toBe(true)
+    expect(cap45Res.result.totalReflowed).toBe(1)
+    expect(cap45Res.result.reflowedSessions[0]).toMatchObject({
+      studySessionId: String(graph.studySessionId),
+      durationMinutes: 30,
+    })
+    expect(cap45Res.result.unplacedSessions).toEqual([
+      { studySessionId: String(missed2Id), learningVoidId: String(graph.learningVoidId), reason: 'weekly_budget_exhausted' },
+    ])
+    expect(await t.run(ctx => ctx.db.get(graph.studySessionId))).toMatchObject({ status: 'planned', revision: 2 })
+    expect(await t.run(ctx => ctx.db.get(missed2Id))).toMatchObject({ status: 'missed', revision: 1 })
   })
 })
 

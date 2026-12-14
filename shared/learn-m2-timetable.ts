@@ -177,8 +177,13 @@ export interface CrossSubjectTimetableResult {
   allocatedMinutes: number
   unallocatedMinutes: number
   remainingCapacityMinutes: number
-  hasOverlaps: false
+  hasOverlaps: boolean
+  hasNewOverlaps: false
+  hasPersistedConflicts: boolean
+  persistedConflictCount: number
+  persistedConflictSessionIds: string[]
   detectedExistingConflicts: number
+  inventoryTruncated: boolean
   subjectAllocations: M2SubjectAllocationSummary[]
   blocks: M2TimetableBlock[]
 }
@@ -190,6 +195,7 @@ export interface ComputeCrossSubjectTimetableInput {
   budget: M2WeeklyAvailabilityBudget
   subjects: M2PortfolioSubjectInput[]
   existingSessions: M2ExistingSessionInterval[]
+  inventoryTruncated?: boolean
 }
 
 export interface M2ProposedRebalance {
@@ -299,7 +305,7 @@ export interface M2ReflowedSession {
 export interface M2UnplacedReflowSession {
   studySessionId: string
   learningVoidId: string
-  reason: 'no_free_slot_in_horizon'
+  reason: 'no_free_slot_in_horizon' | 'weekly_budget_exhausted' | 'inventory_truncated'
 }
 
 export interface MissedSessionReflowResult {
@@ -310,6 +316,7 @@ export interface MissedSessionReflowResult {
   totalReflowed: number
   totalUnplaced: number
   hasOverlaps: false
+  inventoryTruncated: boolean
 }
 
 export interface MissedSessionReflowInput {
@@ -319,6 +326,7 @@ export interface MissedSessionReflowInput {
   missedSessions: M2ReflowMissedSessionInput[]
   occupiedSessions: M2ExistingSessionInterval[]
   subjectPriorities?: ReadonlyMap<string, M2SubjectPriority>
+  inventoryTruncated?: boolean
 }
 
 interface LocalResolution {
@@ -368,6 +376,12 @@ export function parseTimeOfDay(value: string, label = 'Time'): { hour: number, m
 export function isoWeekday(date: CalendarDate): number {
   const sundayBased = new Date(Date.UTC(date.year, date.month - 1, date.day)).getUTCDay()
   return ((sundayBased + 6) % 7) + 1
+}
+
+export function weekStartLocalDate(localDate: string): string {
+  const date = parseLocalDate(localDate)
+  const dayOffset = isoWeekday(date) - 1
+  return dayOffset === 0 ? localDate : date.subtract({ days: dayOffset }).toString()
 }
 
 export function localDateAtInstant(instantMs: number, timezone: string): string {
@@ -627,6 +641,52 @@ function placeIntoFreeIntervals(
   return null
 }
 
+function placeIntoFreeIntervalsWithWeeklyBudget(
+  free: FreeInterval[],
+  durationMinutes: number,
+  minRestMinutes: number,
+  effectiveWeeklyBudgetMinutes: number,
+  committedMinutesByWeek: Map<string, number>,
+): { placed: { startAt: number, endAt: number, localDate: string, weekKey: string, adjustment?: M2ScheduleAdjustment }, reason?: never }
+  | { placed: null, reason: 'weekly_budget_exhausted' | 'no_free_slot_in_horizon' } {
+  if (durationMinutes > effectiveWeeklyBudgetMinutes) {
+    return { placed: null, reason: 'weekly_budget_exhausted' }
+  }
+  const durationMs = durationMinutes * MINUTE_MS
+  const restMs = minRestMinutes * MINUTE_MS
+  let hadGeometricSlot = false
+  for (let i = 0; i < free.length; i++) {
+    const slot = free[i]!
+    if (slot.endMs - slot.startMs < durationMs) continue
+    hadGeometricSlot = true
+    const weekKey = weekStartLocalDate(slot.localDate)
+    const committed = committedMinutesByWeek.get(weekKey) ?? 0
+    if (committed + durationMinutes > effectiveWeeklyBudgetMinutes) continue
+    const candidateStart = slot.startMs
+    const candidateEnd = candidateStart + durationMs
+    const replacement: FreeInterval[] = []
+    const tailStart = candidateEnd + restMs
+    if (slot.endMs - tailStart >= M2_MIN_BLOCK_MINUTES * MINUTE_MS) {
+      replacement.push({ ...slot, startMs: tailStart })
+    }
+    free.splice(i, 1, ...replacement)
+    committedMinutesByWeek.set(weekKey, committed + durationMinutes)
+    return {
+      placed: {
+        startAt: candidateStart,
+        endAt: candidateEnd,
+        localDate: slot.localDate,
+        weekKey,
+        adjustment: slot.adjustment,
+      },
+    }
+  }
+  return {
+    placed: null,
+    reason: hadGeometricSlot ? 'weekly_budget_exhausted' : 'no_free_slot_in_horizon',
+  }
+}
+
 function isBlockingSessionStatus(status: M2ExistingSessionInterval['status']): boolean {
   return status === 'planned' || status === 'ready' || status === 'in_progress' || status === 'completed'
 }
@@ -653,32 +713,40 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
 
   const subjectById = new Map(input.subjects.map(subject => [subject.learningVoidId, subject]))
 
-  // Filter existing blocking sessions in horizon and deduplicate/resolve pre-existing conflicts
-  // so returned blocks are ALWAYS strictly conflict-free.
+  // Filter ALL persisted blocking sessions in horizon. Detect pre-existing overlaps
+  // against the running max end timestamp (not just keptExisting), preserve the full
+  // union of rawBlocking when subtracting occupied time, and report conflicts truthfully.
   const rawBlocking = [...input.existingSessions]
     .filter(session => isBlockingSessionStatus(session.status) && session.endAt > windowStartMs && session.startAt < windowEndMs && session.endAt > session.startAt)
     .sort((a, b) => a.startAt - b.startAt || a.endAt - b.endAt || a.studySessionId.localeCompare(b.studySessionId))
 
   const keptExisting: M2ExistingSessionInterval[] = []
-  let detectedExistingConflicts = 0
+  const persistedConflictSessionIds: string[] = []
+  let maxPersistedEndAt = Number.NEGATIVE_INFINITY
   for (const session of rawBlocking) {
-    const prev = keptExisting.at(-1)
-    if (prev && session.startAt < prev.endAt) {
-      detectedExistingConflicts++
+    if (session.startAt < maxPersistedEndAt) {
+      persistedConflictSessionIds.push(session.studySessionId)
+      maxPersistedEndAt = Math.max(maxPersistedEndAt, session.endAt)
       continue
     }
     keptExisting.push(session)
+    maxPersistedEndAt = Math.max(maxPersistedEndAt, session.endAt)
   }
+  const detectedExistingConflicts = persistedConflictSessionIds.length
 
   const existingMinutesBySubject = new Map<string, number>()
-  const blocks: M2TimetableBlock[] = []
-  for (const session of keptExisting) {
-    const subject = subjectById.get(session.learningVoidId)
+  for (const session of rawBlocking) {
     const durationMinutes = Math.max(1, Math.round((session.endAt - session.startAt) / MINUTE_MS))
     existingMinutesBySubject.set(
       session.learningVoidId,
       (existingMinutesBySubject.get(session.learningVoidId) ?? 0) + durationMinutes,
     )
+  }
+
+  const blocks: M2TimetableBlock[] = []
+  for (const session of keptExisting) {
+    const subject = subjectById.get(session.learningVoidId)
+    const durationMinutes = Math.max(1, Math.round((session.endAt - session.startAt) / MINUTE_MS))
     const isRetention = session.isRetentionCritical === true
       || session.placementKind === 'retained_review'
       || session.placementKind === 'review'
@@ -752,12 +820,15 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
     }
   }
 
+  const inventoryTruncated = input.inventoryTruncated === true
   const rawSlots = buildHorizonAvailabilityIntervals(startDate, horizonDays, input.nowUtcMs, budget)
-  const freeSlots = subtractOccupiedIntervals(rawSlots, keptExisting, budget.minRestMinutes)
+  // Subtract the union of ALL persisted blocking intervals (including overlapping ones)
+  // so newly placed blocks can NEVER collide with any persisted session.
+  const freeSlots = subtractOccupiedIntervals(rawSlots, rawBlocking, budget.minRestMinutes)
 
   const allocatedNewBySubject = new Map<string, number>()
   let placedCounter = 0
-  let progress = true
+  let progress = !inventoryTruncated
   while (progress && remainingBudget >= M2_MIN_BLOCK_MINUTES) {
     progress = false
     for (const queue of subjectQueues) {
@@ -797,6 +868,14 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
 
   blocks.sort((a, b) => a.startAt - b.startAt || a.endAt - b.endAt || a.blockId.localeCompare(b.blockId))
   assertZeroIntervalOverlaps(blocks)
+  for (const placed of blocks) {
+    if (placed.existingSessionId) continue
+    for (const persisted of rawBlocking) {
+      if (placed.startAt < persisted.endAt && persisted.startAt < placed.endAt) {
+        throw new Error('Cross-subject timetable invariant violated: new block overlaps persisted blocking session')
+      }
+    }
+  }
 
   let totalAllocated = 0
   let totalUnallocated = 0
@@ -830,8 +909,13 @@ export function computeCrossSubjectTimetable(input: ComputeCrossSubjectTimetable
     allocatedMinutes: totalAllocated,
     unallocatedMinutes: totalUnallocated,
     remainingCapacityMinutes: Math.max(0, scaledBudgetMinutes - totalAllocated),
-    hasOverlaps: false,
+    hasOverlaps: detectedExistingConflicts > 0,
+    hasNewOverlaps: false,
+    hasPersistedConflicts: detectedExistingConflicts > 0,
+    persistedConflictCount: detectedExistingConflicts,
+    persistedConflictSessionIds,
     detectedExistingConflicts,
+    inventoryTruncated,
     subjectAllocations,
     blocks,
   }
@@ -1080,20 +1164,57 @@ export function computeGuiltFreeMissedSessionReflow(input: MissedSessionReflowIn
     return aPrio - bPrio || a.originalStartAt - b.originalStartAt || a.studySessionId.localeCompare(b.studySessionId)
   })
 
+  if (input.inventoryTruncated === true) {
+    const unplacedSessions: M2UnplacedReflowSession[] = orderedMissed.map(missed => ({
+      studySessionId: missed.studySessionId,
+      learningVoidId: missed.learningVoidId,
+      reason: 'inventory_truncated',
+    }))
+    return {
+      version: LEARN_M2_TIMETABLE_VERSION,
+      timezone: budget.timezone,
+      reflowedSessions: [],
+      unplacedSessions,
+      totalReflowed: 0,
+      totalUnplaced: unplacedSessions.length,
+      hasOverlaps: false,
+      inventoryTruncated: true,
+    }
+  }
+
+  // Track committed blocking minutes per local ISO calendar week so reflow strictly
+  // respects effectiveWeeklyBudgetMinutes alongside existing weekly commitments.
+  const committedMinutesByWeek = new Map<string, number>()
+  for (const busy of blockingOccupied) {
+    const busyLocalDate = localDateAtInstant(busy.startAt, budget.timezone)
+    const weekKey = weekStartLocalDate(busyLocalDate)
+    const busyMinutes = Math.max(1, Math.round((busy.endAt - busy.startAt) / MINUTE_MS))
+    committedMinutesByWeek.set(weekKey, (committedMinutesByWeek.get(weekKey) ?? 0) + busyMinutes)
+  }
+
   const reflowedSessions: M2ReflowedSession[] = []
   const unplacedSessions: M2UnplacedReflowSession[] = []
+  const touchedWeeks = new Set<string>()
 
   for (const missed of orderedMissed) {
     const durationMinutes = Math.min(M2_MAX_BLOCK_MINUTES, Math.max(M2_MIN_BLOCK_MINUTES, Math.round(missed.durationMinutes)))
-    const placed = placeIntoFreeIntervals(freeSlots, durationMinutes, budget.minRestMinutes)
-    if (!placed) {
+    const placement = placeIntoFreeIntervalsWithWeeklyBudget(
+      freeSlots,
+      durationMinutes,
+      budget.minRestMinutes,
+      budget.effectiveWeeklyBudgetMinutes,
+      committedMinutesByWeek,
+    )
+    if (!placement.placed) {
       unplacedSessions.push({
         studySessionId: missed.studySessionId,
         learningVoidId: missed.learningVoidId,
-        reason: 'no_free_slot_in_horizon',
+        reason: placement.reason,
       })
       continue
     }
+    const { placed } = placement
+    touchedWeeks.add(placed.weekKey)
     reflowedSessions.push({
       studySessionId: missed.studySessionId,
       learningVoidId: missed.learningVoidId,
@@ -1108,13 +1229,19 @@ export function computeGuiltFreeMissedSessionReflow(input: MissedSessionReflowIn
     })
   }
 
-  // Verify reflowed intervals never collide with each other or with any occupied session.
+  // Verify reflowed intervals never collide with each other, any occupied session, or weekly cap.
   assertZeroIntervalOverlaps(reflowedSessions.map(r => ({ startAt: r.newStartAt, endAt: r.newEndAt })))
   for (const reflowed of reflowedSessions) {
     for (const busy of blockingOccupied) {
       if (reflowed.newStartAt < busy.endAt && busy.startAt < reflowed.newEndAt) {
         throw new Error('Cross-subject reflow invariant violated: reflowed session overlaps occupied session')
       }
+    }
+  }
+  for (const weekKey of touchedWeeks) {
+    const committed = committedMinutesByWeek.get(weekKey) ?? 0
+    if (committed > budget.effectiveWeeklyBudgetMinutes) {
+      throw new Error('Cross-subject reflow invariant violated: weekly budget cap exceeded')
     }
   }
 
@@ -1126,5 +1253,6 @@ export function computeGuiltFreeMissedSessionReflow(input: MissedSessionReflowIn
     totalReflowed: reflowedSessions.length,
     totalUnplaced: unplacedSessions.length,
     hasOverlaps: false,
+    inventoryTruncated: false,
   }
 }

@@ -410,4 +410,125 @@ describe('computeGuiltFreeMissedSessionReflow', () => {
       reason: 'no_free_slot_in_horizon',
     })
   })
+
+  test('subtracts union of ALL persisted blocking sessions when pre-existing conflicts exist and reports conflicts truthfully', () => {
+    // Persisted A: 09:00-09:30, Persisted B: 09:15-10:00 (overlaps A), Persisted C: 09:45-10:15 (overlaps B).
+    const startA = Date.UTC(2026, 11, 14, 9, 0, 0)
+    const endA = Date.UTC(2026, 11, 14, 9, 30, 0)
+    const startB = Date.UTC(2026, 11, 14, 9, 15, 0)
+    const endB = Date.UTC(2026, 11, 14, 10, 0, 0)
+    const startC = Date.UTC(2026, 11, 14, 9, 45, 0)
+    const endC = Date.UTC(2026, 11, 14, 10, 15, 0)
+
+    const result = computeCrossSubjectTimetable({
+      nowUtcMs: MONDAY_MORNING_UTC,
+      startLocalDate: '2026-12-14',
+      horizonDays: 1,
+      budget: standardBudget({
+        weeklyMinutesCap: 240,
+        dailyWindows: [{ weekday: 1, start: '09:00', end: '12:00' }],
+        minRestMinutes: 10,
+      }),
+      subjects: [
+        { learningVoidId: 'void_la', title: 'Linear Algebra', lifecycle: 'active', priority: 'high', targetWeeklyMinutes: 120 },
+        { learningVoidId: 'void_sql', title: 'SQL', lifecycle: 'active', priority: 'medium', targetWeeklyMinutes: 120 },
+      ],
+      existingSessions: [
+        { studySessionId: 'persisted_a', learningVoidId: 'void_la', status: 'planned', startAt: startA, endAt: endA },
+        { studySessionId: 'persisted_b', learningVoidId: 'void_sql', status: 'planned', startAt: startB, endAt: endB },
+        { studySessionId: 'persisted_c', learningVoidId: 'void_la', status: 'planned', startAt: startC, endAt: endC },
+      ],
+    })
+
+    expect(result.detectedExistingConflicts).toBe(2)
+    expect(result.persistedConflictCount).toBe(2)
+    expect(result.hasPersistedConflicts).toBe(true)
+    expect(result.hasOverlaps).toBe(true)
+    expect(result.hasNewOverlaps).toBe(false)
+    expect(result.persistedConflictSessionIds).toEqual(['persisted_b', 'persisted_c'])
+
+    const newlyPlaced = result.blocks.filter(b => !b.existingSessionId)
+    expect(newlyPlaced.length).toBeGreaterThan(0)
+    for (const block of newlyPlaced) {
+      // Must NEVER overlap [09:00, 10:15) (and respects 10m rest after 10:15 -> >= 10:25).
+      expect(block.startAt).toBeGreaterThanOrEqual(endC + 10 * 60_000)
+      for (const [s, e] of [[startA, endA], [startB, endB], [startC, endC]] as const) {
+        expect(block.startAt < e && s < block.endAt).toBe(false)
+      }
+    }
+  })
+
+  test('fails closed with zero newly placed blocks when inventoryTruncated is true', () => {
+    const result = computeCrossSubjectTimetable({
+      nowUtcMs: MONDAY_MORNING_UTC,
+      startLocalDate: '2026-12-14',
+      horizonDays: 7,
+      budget: standardBudget(),
+      subjects: [
+        { learningVoidId: 'void_la', title: 'Linear Algebra', lifecycle: 'active', priority: 'high', targetWeeklyMinutes: 90 },
+      ],
+      existingSessions: [],
+      inventoryTruncated: true,
+    })
+
+    expect(result.inventoryTruncated).toBe(true)
+    expect(result.blocks.filter(b => !b.existingSessionId)).toHaveLength(0)
+    expect(result.subjectAllocations[0]?.allocatedNewMinutes).toBe(0)
+  })
+
+  test('enforces per-week effectiveWeeklyBudgetMinutes during missed-session reflow including existing commitments', () => {
+    // 1. Cap 15m with two missed 30m sessions -> both unplaced with weekly_budget_exhausted.
+    const cap15 = computeGuiltFreeMissedSessionReflow({
+      nowUtcMs: MONDAY_MORNING_UTC,
+      horizonDays: 7,
+      budget: standardBudget({
+        weeklyMinutesCap: 15,
+        dailyWindows: [{ weekday: 1, start: '09:00', end: '12:00' }],
+      }),
+      missedSessions: [
+        { studySessionId: 'm1', learningVoidId: 'void_la', subjectTitle: 'Linear Algebra', originalStartAt: Date.UTC(2026, 11, 13, 9, 0, 0), durationMinutes: 30 },
+        { studySessionId: 'm2', learningVoidId: 'void_sql', subjectTitle: 'SQL', originalStartAt: Date.UTC(2026, 11, 13, 10, 0, 0), durationMinutes: 30 },
+      ],
+      occupiedSessions: [],
+    })
+    expect(cap15.totalReflowed).toBe(0)
+    expect(cap15.unplacedSessions).toEqual([
+      { studySessionId: 'm1', learningVoidId: 'void_la', reason: 'weekly_budget_exhausted' },
+      { studySessionId: 'm2', learningVoidId: 'void_sql', reason: 'weekly_budget_exhausted' },
+    ])
+
+    // 2. Cap 45m across 14 days (2 weeks) with 15m already committed in Week 1 and 0m in Week 2:
+    //    3 missed 30m sessions -> #1 fits Week 1 (15+30=45), #2 fits Week 2 (0+30=30), #3 exhausts weekly budget.
+    const cap45TwoWeeks = computeGuiltFreeMissedSessionReflow({
+      nowUtcMs: MONDAY_MORNING_UTC,
+      horizonDays: 14,
+      budget: standardBudget({
+        weeklyMinutesCap: 45,
+        dailyWindows: [
+          { weekday: 1, start: '09:00', end: '12:00' },
+          { weekday: 2, start: '09:00', end: '12:00' },
+        ],
+      }),
+      missedSessions: [
+        { studySessionId: 'm1', learningVoidId: 'void_la', subjectTitle: 'Linear Algebra', originalStartAt: Date.UTC(2026, 11, 11, 9, 0, 0), durationMinutes: 30 },
+        { studySessionId: 'm2', learningVoidId: 'void_la', subjectTitle: 'Linear Algebra', originalStartAt: Date.UTC(2026, 11, 12, 9, 0, 0), durationMinutes: 30 },
+        { studySessionId: 'm3', learningVoidId: 'void_la', subjectTitle: 'Linear Algebra', originalStartAt: Date.UTC(2026, 11, 13, 9, 0, 0), durationMinutes: 30 },
+      ],
+      occupiedSessions: [
+        {
+          studySessionId: 'existing_w1_15m',
+          learningVoidId: 'void_sql',
+          status: 'planned',
+          startAt: Date.UTC(2026, 11, 14, 9, 0, 0),
+          endAt: Date.UTC(2026, 11, 14, 9, 15, 0),
+        },
+      ],
+    })
+    expect(cap45TwoWeeks.totalReflowed).toBe(2)
+    expect(cap45TwoWeeks.reflowedSessions[0]).toMatchObject({ studySessionId: 'm1', localDate: '2026-12-14' })
+    expect(cap45TwoWeeks.reflowedSessions[1]).toMatchObject({ studySessionId: 'm2', localDate: '2026-12-21' })
+    expect(cap45TwoWeeks.unplacedSessions).toEqual([
+      { studySessionId: 'm3', learningVoidId: 'void_la', reason: 'weekly_budget_exhausted' },
+    ])
+  })
 })
