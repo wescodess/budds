@@ -102,5 +102,14 @@
       "status": 204,
       "body": ""
     }
+  },
+  "learn.tutor": {
+    "ranges": 0,
+    "rows": 0,
+    "writes": 0,
+    "result": {
+      "statusCode": 404,
+      "message": "Not found"
+    }
   }
 }

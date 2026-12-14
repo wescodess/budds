@@ -355,7 +355,7 @@ export function projectMisconceptionResolutionForOwnerExport(
 }
 
 /**
- * Child-first bounded account-deletion drain for all 4 additive M2 tables.
+ * Child-first bounded account-deletion drain for all 5 additive M2 tables.
  * Invoked only when `users.hasM2DailyLoopRecords === true`, preserving +0 off-mode cost.
  */
 export async function drainM2DailyLoopForAccountDeletion(
@@ -366,6 +366,7 @@ export async function drainM2DailyLoopForAccountDeletion(
   const limit = Math.max(1, Math.min(32, Math.floor(batchSize)))
   let deleted = 0
   const tables = [
+    'learnSessionTutorTurns',
     'learnSessionWorkingState',
     'learnMisconceptionResolutions',
     'learnSubjectPortfolioProfiles',

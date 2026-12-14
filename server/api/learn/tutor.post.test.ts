@@ -1,0 +1,612 @@
+/// <reference types="vite/client" />
+import { convexTest } from 'convex-test'
+import type { H3Event } from 'h3'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import type { Id } from '../../../convex/_generated/dataModel'
+import schema from '../../../convex/schema'
+import { withdrawObservedPublicAccess } from '../../../convex/lib/learnPhaseGSourceAuthority'
+import { LEARN_DELAYED_DELIVERY_VERSION } from '../../../convex/lib/learnV2SessionStates'
+import { LEARN_M2_TUTOR_POLICY_VERSION } from '../../../shared/learn-m2-capabilities'
+import { T2_REQUIRED_LABEL } from '../../../shared/learn-phase-g-discovery'
+import { seedMeasurementStorage } from '../../../tests/fixtures/learn-v2-measurement-storage'
+import type { GenerateParams, GenerateResponse } from '../../utils/ai-gateway'
+
+const m2Flags = vi.hoisted(() => ({ enabled: true }))
+const mocks = vi.hoisted(() => ({
+  client: null as null | {
+    query: (...args: unknown[]) => Promise<unknown>
+    mutation: (...args: unknown[]) => Promise<unknown>
+  },
+  generateCompletion: vi.fn<(params: GenerateParams) => Promise<GenerateResponse>>(),
+  readBody: vi.fn(),
+  setResponseHeader: vi.fn(),
+}))
+
+vi.mock('../../../shared/learn-m2-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../shared/learn-m2-capabilities')>()
+  return {
+    ...actual,
+    get HAS_M2_DAILY_LOOP_CAPABILITIES() {
+      return m2Flags.enabled
+    },
+    get LEARN_M2_CAPABILITIES() {
+      return {
+        dailyLoop: m2Flags.enabled,
+        inSessionTutor: m2Flags.enabled,
+      }
+    },
+    get LEARN_M2_DAILY_LOOP_CAPABILITIES() {
+      return {
+        dailyLoop: m2Flags.enabled,
+        inSessionTutor: m2Flags.enabled,
+      }
+    },
+  }
+})
+
+vi.mock('../../utils/convex-client', () => ({
+  makeConvexClient: vi.fn((event: H3Event) => {
+    const token = (event.context as Record<string, unknown>).convexToken
+    if (!token) return null
+    return mocks.client
+  }),
+}))
+
+vi.mock('../../utils/ai-gateway', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../utils/ai-gateway')>()
+  return {
+    ...actual,
+    generateCompletion: (...args: Parameters<typeof actual.generateCompletion>) =>
+      mocks.generateCompletion(args[0]),
+  }
+})
+
+vi.stubGlobal('defineEventHandler', (handler: (event: H3Event) => unknown) => handler)
+vi.stubGlobal('createError', (options: { statusCode: number, message: string, data?: unknown }) =>
+  Object.assign(new Error(options.message), options))
+vi.stubGlobal('readBody', (event: H3Event) => mocks.readBody(event))
+vi.stubGlobal('setResponseHeader', (...args: unknown[]) => mocks.setResponseHeader(...args))
+
+const tutorHandler = (await import('./tutor.post')).default
+const convexModules = import.meta.glob('../../../convex/**/*.ts')
+
+const OWNER = {
+  tokenIdentifier: 'https://auth.example.com|tutor_api_owner',
+  name: 'Tutor API Owner',
+  email: 'tutor.api@example.com',
+}
+
+const BASE_TIME = Date.UTC(2026, 11, 14, 12, 0, 0)
+
+function makeModelCompletion(payload: Record<string, unknown>, model = 'qwen/qwen3-32b'): GenerateResponse {
+  return {
+    id: 'gen_secret_provider_id_123',
+    model,
+    choices: [{
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: JSON.stringify({
+          reply: 'Clear grounded explanation.',
+          provenanceTier: 'T0',
+          t2TeachingUse: null,
+          citedSourceSnapshotIds: [],
+          mermaidSource: null,
+          mermaidDescription: null,
+          revisionCheckpoints: null,
+          ...payload,
+        }),
+      },
+      finish_reason: 'stop',
+    }],
+    usage: {
+      prompt_tokens: 180,
+      completion_tokens: 95,
+      total_tokens: 275,
+      cost: 0.00012,
+    },
+  }
+}
+
+async function seedApiFixture(options: {
+  withWebSource?: boolean
+  lockedAssessment?: boolean
+} = {}) {
+  const t = convexTest(schema, convexModules)
+  const owner = t.withIdentity(OWNER)
+  const canary = 'API_RUBRIC_CANARY_7744'
+  const webUrl = 'https://oer.example.org/calculus/chain-rule'
+
+  const ids = await t.run(async (ctx) => {
+    await ctx.db.insert('users', {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      name: OWNER.name,
+      email: OWNER.email,
+      learnV2Entitlement: { enabled: true, updatedAt: BASE_TIME },
+    })
+    const folderId = await ctx.db.insert('folders', {
+      userId: OWNER.tokenIdentifier,
+      name: 'Calculus Folder',
+      documentCount: 1,
+    })
+    const documentId = await ctx.db.insert('documents', {
+      userId: OWNER.tokenIdentifier,
+      folderId,
+      filename: 'chain-rule.txt',
+      status: 'success',
+      fileSize: 256,
+      sourceType: 'file',
+      contentHash: 'c'.repeat(64),
+      sourceRevision: 'calc.r1',
+    })
+    const learningVoidId = await ctx.db.insert('learningVoids', {
+      userId: OWNER.tokenIdentifier,
+      folderId,
+      title: 'Calculus I',
+      status: 'active',
+      revision: 1,
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME,
+    })
+    const blueprintId = await ctx.db.insert('learnBlueprints', {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId,
+      revision: 1,
+      createdAt: BASE_TIME,
+    })
+    const blueprintRevisionId = await ctx.db.insert('learnBlueprintRevisions', {
+      userId: OWNER.tokenIdentifier,
+      blueprintId,
+      learningVoidId,
+      revision: 1,
+      recordRevision: 1,
+      status: 'active',
+      sourcePolicy: options.withWebSource ? 'folder_plus_web' : 'folder_only',
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME,
+    })
+    await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
+    const objectiveId = await ctx.db.insert('learnObjectives', {
+      userId: OWNER.tokenIdentifier,
+      blueprintRevisionId,
+      order: 0,
+      title: 'Chain Rule for Composite Functions',
+      capability: 'Differentiate composite functions by multiplying outer and inner derivatives',
+      depth: 'working',
+      assessmentContract: {
+        version: 'learn-v2.assessment.v1',
+        kind: 'bounded_rubric',
+        responseFormat: 'short_text',
+        instructions: `PRIVATE_RUBRIC_INSTR_${canary}`,
+        passingScorePercent: 80,
+        criteria: [
+          { key: `outer_inner_secret_${canary}`, description: `SECRET_DESC_${canary}`, weightPercent: 100 },
+        ],
+      },
+    })
+    const folderIdentityId = await ctx.db.insert('learnSourceIdentities', {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId,
+      origin: 'folder_document',
+      externalKey: `doc:${documentId}`,
+      folderDocumentId: documentId,
+      title: 'Chain Rule Notes',
+    })
+    const folderSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+      userId: OWNER.tokenIdentifier,
+      sourceIdentityId: folderIdentityId,
+      learningVoidId,
+      blueprintRevisionId,
+      revision: 1,
+      recordRevision: 1,
+      status: 'user_accepted',
+      effectiveStatus: 'user_accepted',
+      contentHash: 'c'.repeat(64),
+      sourceRevision: 'calc.r1',
+      folderId,
+      filename: 'chain-rule.txt',
+      rightsStatus: 'permitted',
+      conflictStatus: 'clear',
+      createdAt: BASE_TIME,
+    })
+    await ctx.db.insert('learnSourceExcerpts', {
+      userId: OWNER.tokenIdentifier,
+      sourceSnapshotId: folderSnapshotId,
+      locator: 'p.2',
+      excerpt: 'If y = f(g(x)), then dy/dx = f\'(g(x)) * g\'(x).',
+      rightsStatus: 'permitted',
+    })
+    await ctx.db.insert('learnObjectiveSources', {
+      userId: OWNER.tokenIdentifier,
+      objectiveId,
+      sourceSnapshotId: folderSnapshotId,
+      coverage: 'strong',
+    })
+
+    let webSnapshotId: Id<'learnSourceSnapshots'> | undefined
+    if (options.withWebSource) {
+      const webIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER.tokenIdentifier,
+        learningVoidId,
+        origin: 'open_database',
+        externalKey: webUrl,
+        canonicalUrl: webUrl,
+        publicLocator: webUrl,
+        privateLocator: webUrl,
+        title: 'OpenStax Calculus Chain Rule',
+      })
+      webSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER.tokenIdentifier,
+        sourceIdentityId: webIdentityId,
+        learningVoidId,
+        blueprintRevisionId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        contentHash: 'd'.repeat(64),
+        publicLocator: webUrl,
+        privateLocator: webUrl,
+        rightsStatus: 'permitted',
+        rightsProvenance: 'link_license',
+        conflictStatus: 'clear',
+        trustClassification: 'untrusted_source_data',
+        createdAt: BASE_TIME,
+      })
+      await ctx.db.insert('learnSourceExcerpts', {
+        userId: OWNER.tokenIdentifier,
+        sourceSnapshotId: webSnapshotId,
+        locator: 'sec.3.6',
+        privateLocator: webUrl,
+        excerpt: 'Identify the outer function f and inner function g before differentiating.',
+        rightsStatus: 'permitted',
+        trustClassification: 'untrusted_source_data',
+      })
+      await ctx.db.insert('learnObjectiveSources', {
+        userId: OWNER.tokenIdentifier,
+        objectiveId,
+        sourceSnapshotId: webSnapshotId,
+        coverage: 'strong',
+      })
+    }
+
+    const studyPlanId = await ctx.db.insert('studyPlans', {
+      userId: OWNER.tokenIdentifier,
+      learningVoidId,
+      revision: 1,
+      createdAt: BASE_TIME,
+    })
+    const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', {
+      userId: OWNER.tokenIdentifier,
+      studyPlanId,
+      learningVoidId,
+      revision: 1,
+      recordRevision: 1,
+      status: 'active',
+      blueprintRevisionId,
+      createdAt: BASE_TIME,
+      updatedAt: BASE_TIME,
+    })
+    await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
+    const studySessionId = await ctx.db.insert('studySessions', {
+      userId: OWNER.tokenIdentifier,
+      studyPlanRevisionId,
+      primaryObjectiveId: objectiveId,
+      status: 'in_progress',
+      revision: 1,
+      scheduledStartAt: BASE_TIME,
+      scheduledEndAt: BASE_TIME + 30 * 60_000,
+      timezone: 'UTC',
+      offsetMinutes: 0,
+      placementKind: 'learning',
+      effectiveDurationMinutes: 30,
+      ...(options.lockedAssessment
+        ? { assessmentPurpose: 'retained_transfer' as const, schedulerVersion: LEARN_DELAYED_DELIVERY_VERSION }
+        : {}),
+    })
+    const sessionContentId = await ctx.db.insert('sessionContent', {
+      userId: OWNER.tokenIdentifier,
+      studySessionId,
+      studyPlanRevisionId,
+      blueprintRevisionId,
+      objectiveId,
+      revision: 1,
+      status: 'published',
+      inputDigest: 'sha256:in',
+      candidateDigest: 'sha256:out',
+      assessmentRubricSnapshot: JSON.stringify({
+        version: 'learn-v2.assessment.v1',
+        kind: 'bounded_rubric',
+        responseFormat: 'short_text',
+        instructions: `SESSION_RUBRIC_${canary}`,
+        passingScorePercent: 80,
+        criteria: [{ key: `sess_key_${canary}`, description: `SESS_DESC_${canary}`, weightPercent: 100 }],
+      }),
+      ...(webSnapshotId ? { publicSourceSnapshotIds: [webSnapshotId], publicSourceAuditStatus: 'web_tracked' as const } : {}),
+      createdAt: BASE_TIME,
+      publishedAt: BASE_TIME,
+    })
+
+    return {
+      learningVoidId,
+      blueprintRevisionId,
+      objectiveId,
+      studyPlanId,
+      studyPlanRevisionId,
+      studySessionId,
+      sessionContentId,
+      folderSnapshotId,
+      webSnapshotId,
+      webUrl,
+      canary,
+    }
+  })
+
+  const querySpy = vi.fn((ref: unknown, args: unknown) => owner.query(ref as never, args as never))
+  const mutationSpy = vi.fn((ref: unknown, args: unknown) => owner.mutation(ref as never, args as never))
+  mocks.client = { query: querySpy, mutation: mutationSpy }
+
+  return { t, owner, ids, querySpy, mutationSpy }
+}
+
+const authedEvent = () => ({ context: { convexToken: 'valid-jwt-token' } }) as unknown as H3Event
+
+beforeEach(() => {
+  vi.useFakeTimers()
+  vi.setSystemTime(BASE_TIME)
+  m2Flags.enabled = true
+  vi.stubEnv('LEARN_V2_ENABLED', 'true')
+  vi.stubEnv('NUXT_PUBLIC_CONVEX_URL', 'https://ci-parity.convex.cloud')
+  vi.stubEnv('LEARN_OPEN_WEIGHT_ROUTING_ENABLED', 'true')
+  mocks.generateCompletion.mockReset()
+  mocks.readBody.mockReset()
+  mocks.setResponseHeader.mockReset()
+  mocks.client = null
+})
+
+afterEach(() => {
+  m2Flags.enabled = true
+  vi.useRealTimers()
+  vi.unstubAllEnvs()
+})
+
+describe('POST /api/learn/tutor', () => {
+  test('fails closed with 404 when inSessionTutor capability is disabled (zero Convex/LLM calls)', async () => {
+    m2Flags.enabled = false
+    const { querySpy, mutationSpy } = await seedApiFixture()
+    mocks.readBody.mockResolvedValue({ studySessionId: 'studySession_123456', action: 'explain_simpler' })
+
+    await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 404, message: 'Not found' })
+    expect(querySpy).not.toHaveBeenCalled()
+    expect(mutationSpy).not.toHaveBeenCalled()
+    expect(mocks.generateCompletion).not.toHaveBeenCalled()
+  })
+
+  test('enforces authentication (401) and strict pre-DB schema validation (400) rejecting client-supplied sourceBody/rubric/answerKey', async () => {
+    const { querySpy, mutationSpy, ids } = await seedApiFixture()
+
+    await expect(tutorHandler({ context: {} } as unknown as H3Event)).rejects.toMatchObject({ statusCode: 401 })
+
+    // Client attempts to inject sourceBody, rubric, or answerKey -> rejected at 400 BEFORE Convex or LLM.
+    for (const badBody of [
+      { studySessionId: String(ids.studySessionId), action: 'explain_simpler', sourceBody: 'Injected text' },
+      { studySessionId: String(ids.studySessionId), action: 'explain_simpler', rubric: 'Injected rubric' },
+      { studySessionId: String(ids.studySessionId), action: 'explain_simpler', answerKey: '42' },
+      { studySessionId: String(ids.studySessionId), action: 'progressive_hint' },
+      { studySessionId: String(ids.studySessionId), action: 'revise_before_answer' },
+    ]) {
+      mocks.readBody.mockResolvedValueOnce(badBody)
+      await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 400 })
+    }
+
+    expect(querySpy).not.toHaveBeenCalled()
+    expect(mutationSpy).not.toHaveBeenCalled()
+    expect(mocks.generateCompletion).not.toHaveBeenCalled()
+  })
+
+  test('runs grounded end-to-end tutor pipeline through R3_socratic_tutor open-weight router, persists in Convex, enforces allowlist, and supports hint ladder + fresh problem reset', async () => {
+    const { t, ids, querySpy, mutationSpy } = await seedApiFixture()
+
+    // 1. explain_simpler grounded in verified T0 folder snapshot.
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'explain_simpler',
+      learnerMessage: 'Can you break down the chain rule more simply?',
+    })
+    mocks.generateCompletion.mockResolvedValueOnce(makeModelCompletion({
+      reply: 'Differentiate the outer layer while keeping the inner expression intact, then multiply by the inner derivative.',
+      provenanceTier: 'T0',
+      citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+    }))
+
+    const explainRes = await tutorHandler(authedEvent()) as Record<string, unknown>
+    expect(explainRes.enabled).toBe(true)
+    expect(explainRes.policyVersion).toBe(LEARN_M2_TUTOR_POLICY_VERSION)
+    expect(explainRes.provenanceTier).toBe('T0')
+    expect(explainRes.awardsMastery).toBe(false)
+    // Strict allowlist check: zero provider IDs, model names, usage, or rubric leaks.
+    expect(explainRes).not.toHaveProperty('model')
+    expect(explainRes).not.toHaveProperty('usage')
+    expect(JSON.stringify(explainRes)).not.toContain('gen_secret_provider_id_123')
+    expect(JSON.stringify(explainRes)).not.toContain('qwen/qwen3-32b')
+    expect(JSON.stringify(explainRes)).not.toContain(ids.canary)
+
+    // Verify open-weight R3_socratic_tutor router was invoked with privacy controls and server-verified context only.
+    expect(mocks.generateCompletion).toHaveBeenCalledTimes(1)
+    const callParams = mocks.generateCompletion.mock.calls[0]![0]
+    expect(callParams.model).toBe('qwen/qwen3-32b')
+    expect(callParams.providerOrder).toEqual(['DeepInfra'])
+    expect(callParams.denyProviderDataCollection).toBe(true)
+    expect(callParams.collectLogPayload).toBe(false)
+    expect(callParams.redactUpstreamErrorBody).toBe(true)
+    expect(callParams.messages[1]!.content).toContain('If y = f(g(x))')
+    expect(callParams.messages[1]!.content).not.toContain(ids.canary)
+
+    // 2. show_diagram validates safe Mermaid and downgrades ungrounded T0 claim to labelled T2 (awardsMastery: false).
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'show_diagram',
+    })
+    mocks.generateCompletion.mockResolvedValueOnce(makeModelCompletion({
+      reply: 'Think of peeling an onion from the outer layer to the inner core.',
+      provenanceTier: 'T0',
+      citedSourceSnapshotIds: [],
+      t2TeachingUse: 'analogy',
+      mermaidSource: 'flowchart TD\n  A[Outer Function] --> B[Multiply by Inner Derivative]',
+      mermaidDescription: 'Differentiate the outer function then multiply by the inner derivative.',
+    }))
+    const diagramRes = await tutorHandler(authedEvent()) as { provenanceTier: string, provenanceLabel: string, awardsMastery: boolean, turn: { mermaidSource: string } }
+    expect(diagramRes.provenanceTier).toBe('T2')
+    expect(diagramRes.provenanceLabel).toBe(T2_REQUIRED_LABEL)
+    expect(diagramRes.awardsMastery).toBe(false)
+    expect(diagramRes.turn.mermaidSource).toContain('flowchart TD')
+
+    // 3. Skipping H1 -> requesting H3 directly fails with 409 BEFORE calling LLM!
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'progressive_hint',
+      requestedHintTier: 'H3_partial_example',
+    })
+    await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 409 })
+    expect(mocks.generateCompletion).toHaveBeenCalledTimes(2)
+
+    // 4. H1 progressive hint succeeds and contaminates current cycle.
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'progressive_hint',
+      requestedHintTier: 'H1_question',
+    })
+    mocks.generateCompletion.mockResolvedValueOnce(makeModelCompletion({
+      reply: 'Which part of sin(x^2) is the outer function and which part is inside it?',
+      provenanceTier: 'T0',
+      citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+    }))
+    const h1Res = await tutorHandler(authedEvent()) as { state: { currentHintTier: number, assistedAttemptContaminated: boolean, freshProblemEligible: boolean } }
+    expect(h1Res.state.currentHintTier).toBe(1)
+    expect(h1Res.state.assistedAttemptContaminated).toBe(true)
+    expect(h1Res.state.freshProblemEligible).toBe(true)
+
+    // 5. fresh_independent_problem executes directly through Convex mutation without calling LLM, advancing cycle to 2 & resetting tier to 0.
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'fresh_independent_problem',
+    })
+    const freshRes = await tutorHandler(authedEvent()) as { handoffToken: string, previousAttemptCycle: number, state: { attemptCycle: number, currentHintTier: number, assistedAttemptContaminated: boolean } }
+    expect(freshRes.handoffToken).toMatch(/^srv_fresh_problem_/u)
+    expect(freshRes.previousAttemptCycle).toBe(1)
+    expect(freshRes.state.attemptCycle).toBe(2)
+    expect(freshRes.state.currentHintTier).toBe(0)
+    expect(freshRes.state.assistedAttemptContaminated).toBe(false)
+    expect(mocks.generateCompletion).toHaveBeenCalledTimes(3)
+    expect(querySpy).toHaveBeenCalled()
+    expect(mutationSpy).toHaveBeenCalled()
+
+    const persistedTurns = await t.run(ctx => ctx.db.query('learnSessionTutorTurns').collect())
+    expect(persistedTurns).toHaveLength(4)
+  })
+
+  test('fails closed on unsafe Mermaid, Learn #20 rubric echoes, locked assessments, withdrawn submission evidence, and AbortError timeouts', async () => {
+    const { t, ids } = await seedApiFixture({ withWebSource: true })
+
+    // 1. Unsafe Mermaid from LLM fails closed with 502 and writes zero rows.
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'show_diagram',
+    })
+    mocks.generateCompletion.mockResolvedValueOnce(makeModelCompletion({
+      reply: 'Diagram',
+      provenanceTier: 'T0',
+      citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+      mermaidSource: 'flowchart TD\n  A[Node] --> B[Next]\n  click A "javascript:alert(1)"',
+      mermaidDescription: 'Bad click diagram',
+    }))
+    await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 502 })
+
+    // 2. Model echoing DB-stored private rubric criterion key is blocked fail-closed by Convex Learn #20 guard (403).
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'revise_before_answer',
+      learnerDraft: 'I multiplied outer by inner.',
+    })
+    mocks.generateCompletion.mockResolvedValueOnce(makeModelCompletion({
+      reply: `Your draft matches outer_inner_secret_${ids.canary}.`,
+      provenanceTier: 'T0',
+      citedSourceSnapshotIds: [String(ids.folderSnapshotId)],
+      revisionCheckpoints: ['Verify the inner derivative factor.'],
+    }))
+    await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 403 })
+
+    // 3. Provider AbortError (`new DOMException('Aborted', 'AbortError')`) maps cleanly to 504 timeout.
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'explain_simpler',
+    })
+    mocks.generateCompletion.mockRejectedValueOnce(new DOMException('Aborted', 'AbortError'))
+    await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 504 })
+
+    // 4. Withdrawn submission-linked evidence blocks tutor request with 409 BEFORE calling LLM.
+    const submissionId = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, OWNER.tokenIdentifier)
+      const baseResp = (await ctx.db.get(m.rows.learnResponses))!
+      const { _id, _creationTime, ...rest } = baseResp
+      const respId = await ctx.db.insert('learnResponses', {
+        ...rest,
+        learningVoidId: ids.learningVoidId,
+        blueprintRevisionId: ids.blueprintRevisionId,
+        objectiveId: ids.objectiveId,
+        contextPins: {
+          ...(rest.contextPins as Extract<typeof rest.contextPins, { kind: 'session' }>),
+          studyPlanId: ids.studyPlanId,
+          studyPlanRevisionId: ids.studyPlanRevisionId,
+          studySessionId: ids.studySessionId,
+          sessionContentId: ids.sessionContentId,
+        },
+      })
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        userId: OWNER.tokenIdentifier,
+        submissionId: respId,
+        learningVoidId: ids.learningVoidId,
+        aggregate: { learningVoidId: ids.learningVoidId },
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: ids.webSnapshotId!,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: 'sha256:m',
+        },
+        evidenceStatus: 'available',
+        createdAt: BASE_TIME,
+      })
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [ids.webUrl],
+        reason: 'robots_denied',
+        now: BASE_TIME + 1_000,
+      })
+      return respId
+    })
+
+    const callsBeforeWithdrawal = mocks.generateCompletion.mock.calls.length
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(ids.studySessionId),
+      action: 'explain_simpler',
+      submissionId: String(submissionId),
+    })
+    await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 409 })
+    expect(mocks.generateCompletion).toHaveBeenCalledTimes(callsBeforeWithdrawal)
+
+    // 5. Locked/held-out assessment returns 403 BEFORE calling LLM.
+    const locked = await seedApiFixture({ lockedAssessment: true })
+    mocks.readBody.mockResolvedValueOnce({
+      studySessionId: String(locked.ids.studySessionId),
+      action: 'progressive_hint',
+      requestedHintTier: 1,
+    })
+    await expect(tutorHandler(authedEvent())).rejects.toMatchObject({ statusCode: 403 })
+    expect(mocks.generateCompletion).toHaveBeenCalledTimes(callsBeforeWithdrawal)
+
+    // Zero tutor turns persisted across all rejected attempts.
+    const turns = await t.run(ctx => ctx.db.query('learnSessionTutorTurns').collect())
+    expect(turns).toHaveLength(0)
+  })
+})

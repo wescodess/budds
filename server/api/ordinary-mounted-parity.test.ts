@@ -40,6 +40,7 @@ const routes = {
 }
 const authProxy = (await import('../middleware/auth-proxy')).default
 const e2eSession = (await import('./e2e/session.post')).default
+const learnTutor = (await import('./learn/tutor.post')).default
 
 function setup() {
   vi.useFakeTimers()
@@ -188,5 +189,19 @@ test(`${ORDINARY_PARITY_TEST} mounted Calendar webhook preserves its ordinary un
     } })
     expect(reply.status).toBe(204)
     return { status: reply.status, body: await reply.text() }
+  })
+})
+
+test(`${ORDINARY_PARITY_TEST} mounted Learn M2 tutor route fails closed with zero reads and writes while off`, async () => {
+  const fixture = setup()
+  await compare('learn.tutor', fixture, async () => {
+    try {
+      await learnTutor({ context: { convexToken: 'fixture' } } as H3Event)
+      throw new Error('Expected disabled tutor route to fail closed with 404')
+    }
+    catch (error) {
+      const err = error as { statusCode?: number, message?: string }
+      return { statusCode: err.statusCode, message: err.message }
+    }
   })
 })

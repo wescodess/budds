@@ -66,12 +66,13 @@ export const PHASE_G_FOLDERLESS_EXPORT_FLAGS = {
 } as const satisfies Record<'phaseGFolderlessVoids' | 'phaseGFolderlessSources', keyof Doc<'users'>>
 
 export const M2_DAILY_LOOP_EXPORT_FLAGS = {
+  learnSessionTutorTurns: 'hasM2DailyLoopRecords',
   learnSessionWorkingState: 'hasM2DailyLoopRecords',
   learnSubjectPortfolioProfiles: 'hasM2DailyLoopRecords',
   learnWeeklyAvailabilityProfiles: 'hasM2DailyLoopRecords',
   learnMisconceptionResolutions: 'hasM2DailyLoopRecords',
 } as const satisfies Record<
-  'learnSessionWorkingState' | 'learnSubjectPortfolioProfiles' | 'learnWeeklyAvailabilityProfiles' | 'learnMisconceptionResolutions',
+  'learnSessionTutorTurns' | 'learnSessionWorkingState' | 'learnSubjectPortfolioProfiles' | 'learnWeeklyAvailabilityProfiles' | 'learnMisconceptionResolutions',
   keyof Doc<'users'>
 >
 
@@ -253,6 +254,7 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   phaseGSearchReservations: 'metadata',
   phaseGFolderlessVoids: 'metadata',
   phaseGFolderlessSources: 'metadata',
+  learnSessionTutorTurns: 'metadata',
   learnSessionWorkingState: 'metadata',
   learnSubjectPortfolioProfiles: 'metadata',
   learnWeeklyAvailabilityProfiles: 'metadata',

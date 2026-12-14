@@ -478,6 +478,11 @@ learnM2DailyLoop
   upsertLearnerWeeklyBudget [shared guard]
   upsertSubjectPortfolioSettings [shared guard]: learningVoidId -> learningVoids
 
+learnM2Tutor
+  getSessionTutorContext [shared guard]: stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
+  recordTutorInteraction [shared guard]: citedSourceSnapshotIds -> learnSourceSnapshots, objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
+  requestFreshIndependentProblem [shared guard]: objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions
+
 learnPhaseGDiscoveryAction
   discoverSources [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   verifyPromotedFolderlessSourceBlock [specific authority]: publicSourceId -> identifier or key
@@ -1966,6 +1971,13 @@ learnSessionStates [owner]
   studyPlanRevisionId -> studyPlanRevisions
   workPlanPinId -> learnPlanWorkPins
   workloadProofAttemptId -> masteryAttempts
+learnSessionTutorTurns [owner]
+  citedSourceSnapshotIds -> learnSourceSnapshots
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
+  pinnedSourceSnapshotIds -> learnSourceSnapshots
+  studySessionId -> studySessions
+  submissionId -> learnResponses
 learnSessionWorkingState [owner]
   learningVoidId -> learningVoids
   studySessionId -> studySessions
