@@ -13,9 +13,11 @@ import { deriveMastery } from '../shared/learn-v2-mastery'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord, transitionScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { digestLegacyFingerprint, matchesLegacyFingerprint, sourceBodyAvailable, privacyDigest } from './lib/learnV2ResponsePrivacy'
+import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
 
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../shared/learn-v2-measurement-storage-manifest'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
 import {
   invalidateDraftBlueprintConceptMappingsInTx,
   linkVerifiedCalibrationConceptObservationsInTx,
@@ -199,6 +201,7 @@ async function scopedSources(ctx: MutationCtx, userId: string, blueprintRevision
 async function sourceCanSupport(ctx: MutationCtx, userId: string, blueprint: Doc<'learnBlueprintRevisions'>, source: Doc<'learnSourceSnapshots'>) {
   if ((source.effectiveStatus ?? source.status) !== 'user_accepted' || source.evidencePurgedAt !== undefined
     || source.rightsStatus === 'prohibited' || source.conflictStatus !== 'clear') return false
+  if (source.rightsStatus === 'permitted' && await isDownstreamPublicSourceWithdrawn(ctx, source)) return false
   if ((blueprint.generationSupportingSourceSnapshotIds ?? []).some(id => id === source._id)) return true
   if (source.objectKey && source.contentHash && source.sourceRevision) return true
   const excerpt = await ctx.db.query('learnSourceExcerpts')
@@ -648,7 +651,7 @@ export const reserveCalibrationScoring = internalMutation({
         return { kind: 'pending' as const, status: 'blocked' as const }
       }
       const leaseToken = crypto.randomUUID()
-      await ctx.db.patch(existing._id, { status: 'leased', requestFingerprint, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), leaseToken, leaseExpiresAt: now + CALIBRATION_LEASE_MS, revision: existing.revision + 1, updatedAt: now })
+      await ctx.db.patch(existing._id, { status: 'leased', requestFingerprint, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), leaseToken, leaseExpiresAt: now + CALIBRATION_LEASE_MS, ...(existing.publicSourceAuditStatus === undefined && HAS_PHASE_G_CAPABILITIES ? { publicSourceAuditStatus: 'not_web' as const } : {}), revision: existing.revision + 1, updatedAt: now })
       const existingVoid = await requireLiveVoid(ctx, args.tokenIdentifier, existing.learningVoidId)
       if (existing.blueprintRevisionId) {
         await ensureActiveCalibrationProtectedWorkLink(ctx, {
@@ -665,7 +668,7 @@ export const reserveCalibrationScoring = internalMutation({
     const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, args.blueprintRevisionId)
     const learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, blueprint.learningVoidId)
     if (!isLegacyTeachingAllowed([blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Blueprint revision not found')
-    const jobId = await ctx.db.insert('learnJobs', { userId: args.tokenIdentifier, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, type: CALIBRATION_JOB_TYPE, status: 'leased', revision: 1, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), idempotencyKey: args.idempotencyKey, requestFingerprint, expectedVoidRevision: args.expectedVoidRevision, expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, attempts: 0, providerEnabled: true, providerModel: process.env.LEARN_V2_CALIBRATION_MODEL?.trim() || process.env.LEARN_V2_MASTERY_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.calibration-provider.v1', leaseToken: crypto.randomUUID(), leaseExpiresAt: now + CALIBRATION_LEASE_MS, createdAt: now, updatedAt: now })
+    const jobId = await ctx.db.insert('learnJobs', { userId: args.tokenIdentifier, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id, type: CALIBRATION_JOB_TYPE, status: 'leased', revision: 1, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), idempotencyKey: args.idempotencyKey, requestFingerprint, expectedVoidRevision: args.expectedVoidRevision, expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, attempts: 0, ...(HAS_PHASE_G_CAPABILITIES ? { publicSourceAuditStatus: 'not_web' as const } : {}), providerEnabled: true, providerModel: process.env.LEARN_V2_CALIBRATION_MODEL?.trim() || process.env.LEARN_V2_MASTERY_MODEL?.trim() || undefined, providerPolicyVersion: 'learn-v2.calibration-provider.v1', leaseToken: crypto.randomUUID(), leaseExpiresAt: now + CALIBRATION_LEASE_MS, createdAt: now, updatedAt: now })
     const job = await ctx.db.get(jobId)
     if (!job || !job.leaseToken) throw new Error('Unable to reserve calibration scoring')
     await ensureActiveCalibrationProtectedWorkLink(ctx, {
@@ -1150,7 +1153,7 @@ export async function reserveTreatmentCalibrationScoringInTx(
         return { kind: 'pending' as const, status: 'blocked' as const }
       }
       const leaseToken = crypto.randomUUID()
-      await ctx.db.patch(existing._id, { status: 'leased', requestFingerprint, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), leaseToken, leaseExpiresAt: now + CALIBRATION_LEASE_MS, revision: existing.revision + 1, updatedAt: now })
+      await ctx.db.patch(existing._id, { status: 'leased', requestFingerprint, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }), leaseToken, leaseExpiresAt: now + CALIBRATION_LEASE_MS, ...(existing.publicSourceAuditStatus === undefined && HAS_PHASE_G_CAPABILITIES ? { publicSourceAuditStatus: 'not_web' as const } : {}), revision: existing.revision + 1, updatedAt: now })
       await ensureActiveCalibrationProtectedWorkLink(ctx, {
         userId: args.tokenIdentifier,
         learningVoid,
@@ -1166,7 +1169,9 @@ export async function reserveTreatmentCalibrationScoringInTx(
       userId: args.tokenIdentifier, learningVoidId: learningVoid._id, blueprintRevisionId: blueprint._id,
       type: CALIBRATION_JOB_TYPE, status: 'leased', revision: 1, checkpoint: JSON.stringify({ objectiveId: args.objectiveId }),
       idempotencyKey: args.idempotencyKey, requestFingerprint, expectedVoidRevision: args.expectedVoidRevision,
-      expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, attempts: 0, providerEnabled: true,
+      expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, attempts: 0,
+      ...(HAS_PHASE_G_CAPABILITIES ? { publicSourceAuditStatus: 'not_web' as const } : {}),
+      providerEnabled: true,
       providerModel: process.env.LEARN_V2_CALIBRATION_MODEL?.trim() || process.env.LEARN_V2_MASTERY_MODEL?.trim() || undefined,
       providerPolicyVersion: 'learn-v2.calibration-provider.v1', leaseToken, leaseExpiresAt: now + CALIBRATION_LEASE_MS,
       teachingExecutionRef: teachingRef, createdAt: now, updatedAt: now,

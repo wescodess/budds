@@ -74,6 +74,23 @@ export type StoredRightsGrant = {
   pathOnly?: true
 }
 
+/**
+ * True ONLY when a grant list spans more than one distinct URL (actual redirect
+ * chain: >1 distinct path key or >1 distinct representation key), NOT merely
+ * because a single non-redirected URL carries both a pathOnly grant and a
+ * representation (`repr:`) grant.
+ */
+export function hasRedirectHopGrants(grants: readonly StoredRightsGrant[] | undefined): boolean {
+  if (!grants?.length) return false
+  const pathKeys = new Set<string>()
+  const reprKeys = new Set<string>()
+  for (const grant of grants) {
+    if (grant.key.startsWith('repr:')) reprKeys.add(grant.key)
+    else pathKeys.add(grant.key)
+  }
+  return pathKeys.size > 1 || reprKeys.size > 1
+}
+
 export type LiveRightsGrant = StoredRightsGrant & {
   id: Id<'phaseGSharedPublicSources'>
 }
@@ -276,6 +293,35 @@ export async function stampActivePreEnablementFetchLeases(
   return unversioned.length
 }
 
+// O(1) void- and owner-level rollback guard: stamps `phaseGDownstreamAuditPending: true`
+// onto both the Learning Void and its owner `users` row whenever Phase G source
+// migration or a carried-fetch withdrawal touches a web snapshot in that void,
+// so interrupted downstream migrations stay fail-closed across rollback (even on
+// surfaces that only hold the already-loaded `observedLearnOwner`) with zero
+// extra reads on ordinary all-off voids (`phaseGDownstreamAuditPending === undefined`).
+export async function markLearningVoidDownstreamAuditPending(
+  ctx: MutationCtx,
+  learningVoidId: Id<'learningVoids'>,
+): Promise<boolean> {
+  const learningVoid = await ctx.db.get(learningVoidId)
+  if (!learningVoid) {
+    return false
+  }
+  let stamped = false
+  if (learningVoid.phaseGDownstreamAuditPending !== true) {
+    await ctx.db.patch(learningVoid._id, { phaseGDownstreamAuditPending: true as const })
+    stamped = true
+  }
+  const owner = await ctx.db.query('users')
+    .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', learningVoid.userId))
+    .unique()
+  if (owner && owner.phaseGDownstreamAuditPending !== true) {
+    await ctx.db.patch(owner._id, { phaseGDownstreamAuditPending: true as const })
+    stamped = true
+  }
+  return stamped
+}
+
 // Pre-activation migration helper: stamps normalized canonical provenance onto a
 // single unkeyed permitted snapshot (and tracks its live excerpts) so Phase G
 // rollback suppresses every pre-existing web snapshot immediately pre-drain with
@@ -369,6 +415,7 @@ export async function backfillSnapshotProvenanceRow(
         await ctx.db.patch(excerpt._id, { publicRightsTracked: true as const })
       }
     }
+    await markLearningVoidDownstreamAuditPending(ctx, snapshot.learningVoidId)
     return 'backfilled_web'
   }
   if (snapshot.status === 'candidate' && !snapshot.contentHash) {
@@ -454,6 +501,7 @@ export async function backfillSnapshotProvenanceRow(
       await ctx.db.patch(excerpt._id, { publicRightsTracked: true as const })
     }
   }
+  await markLearningVoidDownstreamAuditPending(ctx, snapshot.learningVoidId)
   return 'backfilled_web'
 }
 
@@ -1029,6 +1077,7 @@ export async function commitVerifiedPublicAccess(
       }
       primaryRightsKey: string
       primaryRightsRevision: number
+      hasRedirectHops: boolean
       targetPathEntry: Authority
       targetReprEntry: Authority
       targetCacheEvicted: boolean
@@ -1344,6 +1393,7 @@ export async function commitVerifiedPublicAccess(
     },
     primaryRightsKey: primaryGrant.key,
     primaryRightsRevision: primaryGrant.revision,
+    hasRedirectHops: reprUrlList.length > 1,
     targetPathEntry: pathPlans.get(canonicalFetched)!.entry,
     targetReprEntry: reprPlans.get(reprFetched)!.entry,
     targetCacheEvicted,
@@ -1384,6 +1434,7 @@ export async function pinRollbackTransitionPublicAccess(
       }
       primaryRightsKey: string
       primaryRightsRevision: number
+      hasRedirectHops: boolean
     }
 > {
   const reprFetched = deriveCanonicalRepresentationUrl(args.fetched)
@@ -1448,6 +1499,7 @@ export async function pinRollbackTransitionPublicAccess(
     },
     primaryRightsKey: primaryGrant.key,
     primaryRightsRevision: primaryGrant.revision,
+    hasRedirectHops: reprUrlList.length > 1,
   }
 }
 

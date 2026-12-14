@@ -2012,6 +2012,7 @@
     "rows": 0,
     "writes": 0
   },
+  "learnV2SessionContent:backfillPhaseGDownstreamLessonProvenance": null,
   "learnV2SessionContent:beginSessionContentGeneration": {
     "status": "error",
     "sha256": "4fc14b9797893511755a48b3679b81a9ef77a8783cb17e6292316dfc2f1a2a09",

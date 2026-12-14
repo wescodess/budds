@@ -8,6 +8,17 @@ import {
 import type { LearnTeachingSurfaceRole } from '../../shared/learn-v2-formative'
 import { getLiveFolder } from './folderAncestry'
 import { documentMatchesSnapshot } from './learnV2BackingSource'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
+import {
+  hasStoredDownstreamLessonProvenance,
+  isContentPublicSourceAuthorityRequired,
+  isDownstreamPublicSourceWithdrawn,
+  isOwnerDownstreamAuditPending,
+  isVoidDownstreamAuditPending,
+  verifySessionContentPublicSourcesLive,
+} from './learnPhaseGDownstreamAuthority'
+import { observedLearnOwner } from './learnV2Access'
+import { hasStoredPublicSourceProvenance } from './learnPhaseGSourceAuthority'
 
 const MAX_ACTIVITY_EVIDENCE_REFERENCES = 16
 const MAX_PHASE_D_SESSION_CLAIMS_READ = 32
@@ -68,6 +79,10 @@ export async function loadAdaptiveClaimProjection(
     sessionContentId: Id<'sessionContent'>
     sessionContentRevision: number
     evidenceReferences: EvidenceReference[]
+    learningVoidId?: Id<'learningVoids'>
+    learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null
+    owner?: Pick<Doc<'users'>, 'phaseGDownstreamAuditPending'> | null
+    blueprint?: (Pick<Doc<'learnBlueprintRevisions'>, 'sourcePolicy'> & Partial<Pick<Doc<'learnBlueprintRevisions'>, 'learningVoidId'>>) | null
     preloadedSessionContent?: Doc<'sessionContent'> | null
   },
 ): Promise<LoadedAdaptiveClaimProjection> {
@@ -75,9 +90,83 @@ export async function loadAdaptiveClaimProjection(
     ? input.preloadedSessionContent
     : await ctx.db.get(input.sessionContentId)
   const graph = await loadAdaptiveClaimGraph(ctx, input.evidenceReferences)
-  const claims = input.evidenceReferences.map((pinned, index) => {
+  let resolvedLearningVoid = input.learningVoid
+  const resolvedOwner = input.owner !== undefined
+    ? input.owner
+    : ('meta' in ctx && ctx.meta !== undefined ? observedLearnOwner(ctx as QueryCtx, input.userId) : undefined)
+  const ownerAuditPending = isOwnerDownstreamAuditPending(resolvedOwner)
+  let preloadedBlueprintForAudit: Doc<'learnBlueprintRevisions'> | null | undefined
+  if (
+    resolvedLearningVoid === undefined
+    && !HAS_PHASE_G_CAPABILITIES
+    && sessionContent
+    && !hasStoredDownstreamLessonProvenance(sessionContent)
+    && sessionContent.publicSourceAuditStatus !== 'folder_only'
+    && (
+      ownerAuditPending
+      || graph.some(entry => entry.snapshot !== null && (entry.snapshot.rightsKeysIndexed === true || hasStoredPublicSourceProvenance(entry.snapshot)))
+    )
+  ) {
+    let voidIdForAudit = input.learningVoidId
+      ?? graph.find(entry => entry.snapshot)?.snapshot?.learningVoidId
+      ?? input.blueprint?.learningVoidId
+    if (!voidIdForAudit && sessionContent.blueprintRevisionId) {
+      preloadedBlueprintForAudit = await ctx.db.get(sessionContent.blueprintRevisionId)
+      voidIdForAudit = preloadedBlueprintForAudit?.learningVoidId
+    }
+    if (voidIdForAudit) {
+      resolvedLearningVoid = await ctx.db.get(voidIdForAudit)
+    }
+  }
+  let manifestWithdrawn = false
+  if (
+    ownerAuditPending
+    && !HAS_PHASE_G_CAPABILITIES
+    && sessionContent
+    && !hasStoredDownstreamLessonProvenance(sessionContent)
+    && sessionContent.publicSourceAuditStatus !== 'folder_only'
+    && !resolvedLearningVoid
+  ) {
+    manifestWithdrawn = true
+  }
+  else if (sessionContent && isContentPublicSourceAuthorityRequired(sessionContent, input.blueprint ?? preloadedBlueprintForAudit, resolvedLearningVoid)) {
+    const resolvedBlueprint = input.blueprint !== undefined
+      ? input.blueprint
+      : preloadedBlueprintForAudit !== undefined
+        ? preloadedBlueprintForAudit
+        : (HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(resolvedLearningVoid))
+            && !hasStoredDownstreamLessonProvenance(sessionContent)
+            && sessionContent.publicSourceAuditStatus !== 'folder_only'
+            && sessionContent.blueprintRevisionId
+          ? await ctx.db.get(sessionContent.blueprintRevisionId)
+          : null
+    if (isContentPublicSourceAuthorityRequired(sessionContent, resolvedBlueprint, resolvedLearningVoid)) {
+      const resolvedVoidId = input.learningVoidId
+        ?? graph.find(entry => entry.snapshot)?.snapshot?.learningVoidId
+        ?? resolvedBlueprint?.learningVoidId
+        ?? (sessionContent.blueprintRevisionId
+          ? (await ctx.db.get(sessionContent.blueprintRevisionId))?.learningVoidId
+          : undefined)
+      if (!resolvedVoidId) {
+        manifestWithdrawn = true
+      }
+      else {
+        const livePublic = await verifySessionContentPublicSourcesLive(
+          ctx,
+          input.userId,
+          sessionContent,
+          resolvedVoidId,
+          { blueprint: resolvedBlueprint, learningVoid: resolvedLearningVoid },
+        )
+        if (!livePublic.ok) {
+          manifestWithdrawn = true
+        }
+      }
+    }
+  }
+  const claims = await Promise.all(input.evidenceReferences.map(async (pinned, index) => {
     const { claim, support, snapshot, excerpt, identity } = graph[index]!
-    return projectAdaptiveClaimIntegrity({
+    const projected = projectAdaptiveClaimIntegrity({
       ownerId: input.userId,
       historical: input.historical,
       sessionContentId: String(input.sessionContentId),
@@ -115,7 +204,17 @@ export async function loadAdaptiveClaimProjection(
           : null,
       },
     })
-  })
+    if (manifestWithdrawn || (snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { learningVoid: resolvedLearningVoid }))) {
+      return {
+        ...projected,
+        claimText: null,
+        claimStatus: 'unknown' as const,
+        integrityState: 'unavailable' as const,
+        source: { ...projected.source, locator: null },
+      }
+    }
+    return projected
+  }))
 
   return { claims, integrityState: aggregateIntegrity(claims.map(claim => claim.integrityState)) }
 }
@@ -150,6 +249,9 @@ export async function loadPhaseDAdaptiveClaimProjection(
     primaryObjectiveId: Id<'learnObjectives'>
     releasedClaimOrders: readonly number[]
     surfaceRolesByOrder: ReadonlyMap<number, LearnTeachingSurfaceRole[]>
+    blueprint?: Pick<Doc<'learnBlueprintRevisions'>, 'sourcePolicy'> | null
+    learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null
+    owner?: Pick<Doc<'users'>, 'phaseGDownstreamAuditPending'> | null
     preloadedSessionContent?: Doc<'sessionContent'> | null
   },
 ): Promise<LoadedPhaseDAdaptiveClaimProjection> {
@@ -165,6 +267,28 @@ export async function loadPhaseDAdaptiveClaimProjection(
     || sessionContent.userId !== input.userId
     || sessionContent.status !== 'published'
     || sessionContent.revision !== input.sessionContentRevision
+  ) {
+    return { claims: [], integrityState: 'unavailable' }
+  }
+  const resolvedOwner = input.owner !== undefined
+    ? input.owner
+    : ('meta' in ctx && ctx.meta !== undefined ? observedLearnOwner(ctx as QueryCtx, input.userId) : undefined)
+  let resolvedLearningVoid = input.learningVoid
+  if (
+    resolvedLearningVoid === undefined
+    && !HAS_PHASE_G_CAPABILITIES
+    && !hasStoredDownstreamLessonProvenance(sessionContent)
+    && sessionContent.publicSourceAuditStatus !== 'folder_only'
+    && isOwnerDownstreamAuditPending(resolvedOwner)
+  ) {
+    resolvedLearningVoid = await ctx.db.get(input.learningVoidId)
+  }
+  if (
+    isContentPublicSourceAuthorityRequired(sessionContent, input.blueprint, resolvedLearningVoid)
+    && !(await verifySessionContentPublicSourcesLive(ctx, input.userId, sessionContent, input.learningVoidId, {
+      blueprint: input.blueprint,
+      learningVoid: resolvedLearningVoid,
+    })).ok
   ) {
     return { claims: [], integrityState: 'unavailable' }
   }
@@ -327,6 +451,7 @@ export async function loadPhaseDAdaptiveClaimProjection(
         },
       })
 
+      const publicSourceWithdrawn = snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { learningVoid: resolvedLearningVoid })
       const normalized = folderDocumentMissing
         ? {
             ...candidate,
@@ -335,11 +460,26 @@ export async function loadPhaseDAdaptiveClaimProjection(
             integrityState: 'deleted' as const,
             source: { ...candidate.source, locator: null },
           }
-        : candidate
+        : publicSourceWithdrawn
+          ? {
+              ...candidate,
+              claimText: null,
+              claimStatus: 'unknown' as const,
+              integrityState: 'unavailable' as const,
+              source: { ...candidate.source, locator: null },
+            }
+          : candidate
 
-      if (normalized.integrityState === 'accepted') {
+      if (publicSourceWithdrawn) {
         bestProjection = normalized
         break
+      }
+      if (normalized.integrityState === 'accepted') {
+        bestProjection = normalized
+        if (!HAS_PHASE_G_CAPABILITIES && !hasStoredDownstreamLessonProvenance(sessionContent) && !isVoidDownstreamAuditPending(resolvedLearningVoid)) {
+          break
+        }
+        continue
       }
       bestProjection ??= normalized
     }

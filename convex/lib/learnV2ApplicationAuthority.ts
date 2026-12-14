@@ -68,6 +68,12 @@ import {
 } from '../../shared/learn-v2-responses'
 import { z } from 'zod'
 import {
+  areContentManifestPublicSourcesLive,
+  isContentPublicSourceAuthorityRequired,
+  isDownstreamPublicSourceWithdrawn,
+  verifySessionContentPublicSourcesLive,
+} from './learnPhaseGDownstreamAuthority'
+import {
   deriveCalibrationRestorationMinutes,
   deriveDelayedCheckBudgetMinutes,
   studyPlanSchedulingInputV2Schema,
@@ -913,7 +919,7 @@ async function verifyLiveApplicationContentGrantAndSources(
     }
   }
 
-  const sources = await readLearnV2ContentEvidenceSources(ctx, userId, content, voidRow._id)
+  const sources = await readLearnV2ContentEvidenceSources(ctx, userId, content, voidRow._id, undefined, false, undefined, false, undefined, voidRow)
   if (!sources) {
     return { ok: false, reasonCode: 'evidence_unavailable' }
   }
@@ -932,6 +938,8 @@ async function verifyLiveApplicationContentGrantAndSources(
         true,
         opportunity.assessmentPins.promptDigest,
         isV2Contract,
+        undefined,
+        voidRow,
       )
       if (!verifiedEvidence) {
         return { ok: false, reasonCode: 'evidence_unavailable' }
@@ -1720,6 +1728,14 @@ export async function openIndependentApplicationForOwner(
   }
 
   // Single-pass verified T0 evidence & support manifest matching readLearnV2ContentEvidenceSources / bindSessionApplication.
+  if (
+    !await areContentManifestPublicSourcesLive(ctx, userId, content, voidRow._id, {
+      blueprint,
+      learningVoid: voidRow,
+    })
+  ) {
+    return blocked('evidence_unavailable', ['t0_source_snapshot_unavailable'], false)
+  }
   const promptDigest = await canonicalDigest(applicationBlock.content)
   const isV2Contract = typeof objective.assessmentContract === 'object'
     && objective.assessmentContract !== null
@@ -1734,6 +1750,8 @@ export async function openIndependentApplicationForOwner(
       true,
       promptDigest,
       isV2Contract,
+      blueprint,
+      voidRow,
     )
     if (!verifiedEvidence) {
       return blocked('evidence_unavailable', ['t0_support_evidence_unavailable'], false)
@@ -1790,6 +1808,9 @@ export async function openIndependentApplicationForOwner(
       const identity = await ctx.db.get(source.sourceIdentityId)
       if (!identity || identity.userId !== userId || identity.learningVoidId !== voidRow._id || identity.tombstonedAt !== undefined) {
         return blocked('evidence_unavailable', ['t0_source_identity_unavailable'], false)
+      }
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { learningVoid: voidRow })) {
+        return blocked('evidence_unavailable', ['t0_source_snapshot_unavailable'], false)
       }
       const storedEvidence = source.rightsStatus === 'permitted' && excerpt.rightsStatus === 'permitted' && Boolean(excerpt.excerpt?.trim())
       const folderLocator = identity.origin === 'folder_document' && Boolean(identity.folderDocumentId)
@@ -2146,7 +2167,7 @@ export async function readIndependentApplicationPromptForOwner(
     }
   }
 
-  const sources = await readLearnV2ContentEvidenceSources(ctx, userId, content, voidRow._id)
+  const sources = await readLearnV2ContentEvidenceSources(ctx, userId, content, voidRow._id, undefined, false, undefined, false, undefined, voidRow)
   if (!sources) {
     return {
       status: 'withheld',
@@ -2404,6 +2425,29 @@ export async function deliverOpportunityAssistanceWithMeta(
   ctx = await withStoredPilotMembership(ctx, { ...voidRow, learningVoidId: voidRow._id })
 
   const now = Date.now()
+  if (
+    isContentPublicSourceAuthorityRequired(content, blueprint, voidRow)
+    && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, voidRow._id, {
+      blueprint,
+      learningVoid: voidRow,
+    })).ok
+  ) {
+    if (targetOpportunity) {
+      return {
+        result: await recordOpportunityAssistanceDenial(ctx, userId, {
+          opportunity: targetOpportunity,
+          studySessionId: session._id,
+          supportKind: args.supportKind,
+          idempotencyKey: args.idempotencyKey,
+          reasonCode: 'evidence_unavailable',
+          teachingRef,
+          now,
+        }),
+        teachingExposureReplayed: false,
+      }
+    }
+    throw new Error('Assessment assistance is unavailable')
+  }
   const activeTestOnly = await hasOpenTestOnlyCheck(ctx, userId, voidRow._id, session._id)
   if (activeTestOnly.blocked && !activeTestOnly.opportunity) {
     throw new Error('Assessment assistance is unavailable')

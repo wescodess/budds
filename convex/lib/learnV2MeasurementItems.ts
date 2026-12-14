@@ -31,6 +31,8 @@ import { compareLearnSeparation, isPackTeaching, SEPARATION_VERIFICATION_INCOMPL
 import { hasRevokedPilotEvidence, readSeparationChecks, readSeparationSource, readStagedSeparationChecks, writeSeparationProofs } from './learnV2SeparationEvidence'
 import { hasStoredPilotScope, pilotSessionSpace, readPilotSpace, withPilotMembership } from './learnV2PilotBoundary'
 import { getFrozenLearnMeasurementProtocol } from './learnV2MeasurementAssignment'
+import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
 
 export const MEASUREMENT_PUBLICATION_VERSION = 'learn-v2.measurement-publication.v1'
 export const PHASE_D_INSTRUCTIONAL_CASE_VALIDATION_PROMPT_VERSION = 'learn-v2.phase-d-instructional-case-validation.v1' as const
@@ -160,6 +162,7 @@ async function liveSupport(ctx: ReadCtx, userId: string, scope: Capability, pin:
     if (!document || document.userId !== userId || document.status !== 'success' || document.contentHash !== source.contentHash
       || document.sourceRevision !== source.sourceRevision) fail('evidence_unavailable')
   }
+  if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) fail('evidence_unavailable')
   const { supportDigest: _digest, ...fields } = pin
   if (await measurementDigest(fields) !== pin.supportDigest) fail('support_pins_mismatch')
   return excerpt
@@ -263,6 +266,7 @@ export async function beginMeasurementFamily(ctx: MutationCtx, userId: string, a
     studyPlanRevisionId: plan._id, studySessionId: session._id, familyId, type: MEASUREMENT_JOB_TYPE, status: 'leased', revision: 1,
     idempotencyKey: args.idempotencyKey, inputDigest, requestFingerprint: measurementCanonical({ catalogRevision: catalog.catalogRevision, adapter: measurementItemAdapters.version }),
     expectedSessionRevision: session.revision, expectedBlueprintRecordRevision: scope.blueprintRecordRevision, attempts: 1,
+    ...(HAS_PHASE_G_CAPABILITIES ? { publicSourceAuditStatus: 'not_web' as const } : {}),
     providerEnabled: false, providerPolicyVersion: MEASUREMENT_PUBLICATION_VERSION, leaseToken, leaseExpiresAt: now + LEASE_MS,
     checkpoint: 'family_generation_pending', createdAt: now, updatedAt: now })
   return { jobId, familyId, revision: 1, leaseToken }

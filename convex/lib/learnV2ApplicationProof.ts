@@ -9,6 +9,7 @@ import { LEARN_V2_PREREQUISITE_LIMITS, type LearnPrerequisiteReadinessInput } fr
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLiveFolder } from './folderAncestry'
+import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 import { documentHasCurrentRevision, documentMatchesSnapshot } from './learnV2BackingSource'
 import { readLearnV2ContentEvidence } from './learnV2ContentEvidenceReady'
 import { getMasteryLadderStateForScope, isPhaseEMasteryLadderEpochRef } from './learnV2MasteryLadder'
@@ -153,6 +154,9 @@ async function isLiveAcceptedSourceForLadder(
   }
   const identity = await ctx.db.get(source.sourceIdentityId)
   if (!identity || identity.userId !== userId || identity.learningVoidId !== learningVoidId || identity.tombstonedAt !== undefined) {
+    return { ok: false }
+  }
+  if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
     return { ok: false }
   }
   if (identity.origin === 'folder_document' || identity.folderDocumentId) {

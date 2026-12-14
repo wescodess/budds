@@ -6,6 +6,7 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { documentHasCurrentRevision, documentMatchesSnapshot } from './learnV2BackingSource'
 import { privacyRead } from './learnV2PrivacyReadContext'
+import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 
 const personalExportOwner = Symbol('personalExportResponseOwner')
 export function personalExportResponseContext(ctx: QueryCtx, userId: string): QueryCtx {
@@ -99,6 +100,9 @@ async function sourceBodyAuthority(ctx: QueryCtx | MutationCtx, userId: string, 
       const documentFolder = document && await getLiveFolder(ctx, userId, document.folderId)
       if (!document || document.userId !== userId || document.status !== 'success'
         || !documentMatchesSnapshot(document, source) || !documentFolder) return null
+    }
+    if ((source.rightsStatus === 'permitted' || !options.allowUnaccepted) && await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
+      return null
     }
     const excerpt = await ctx.db.query('learnSourceExcerpts').withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('sourceSnapshotId', id)).unique()
     if (excerpt?.evidencePurgedAt !== undefined) return null
