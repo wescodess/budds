@@ -8,6 +8,8 @@ import { LEARN_HELP_ADMISSION_VERSION } from '../../convex/lib/learnV2HelpContra
 import { LEARN_CONCEPT_MAPPING_POLICY_VERSION } from '../../shared/learn-concept-identity'
 import { LEARN_V2_LEARNER_MODEL_VERSION } from '../../shared/learn-phase-e-capabilities'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION } from '../../shared/learn-v2-measurement-report'
+import { LEARN_M2_ICS_EXPORT_VERSION, LEARN_M2_ICS_MIME_TYPE, LEARN_M2_ICS_PRODID } from '../../shared/learn-m2-ics-export'
+import { LEARN_M2_TRANSCRIPT_VERSION } from '../../shared/learn-m2-transcript-export'
 import { LEARN_V2_PROOF_OF_LEARNING_VERSION } from '../../shared/learn-v2-proof-of-learning'
 import { LEARN_PHASE_G_LEDGER_POLICY_VERSION, LEARN_PHASE_G_PROVENANCE_POLICY_VERSION, LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../../shared/learn-phase-g-capabilities'
 import { LEARN_M2_DAILY_LOOP_POLICY_VERSION } from '../../shared/learn-m2-capabilities'
@@ -362,6 +364,39 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnV2Teaching:upgradeLegacyCourse': { status: 'ok', value: { status: 'unavailable' } },
 }
 
+const addedReadOnlyExportOutcomes: Readonly<Record<string, Sample['outcome']>> = {
+  'learnM2Exports:exportStudyScheduleIcs': {
+    status: 'ok',
+    value: {
+      version: LEARN_M2_ICS_EXPORT_VERSION,
+      filename: 'budds-study-schedule.ics',
+      mimeType: LEARN_M2_ICS_MIME_TYPE,
+      eventCount: 1,
+      icsContent: expect.stringContaining(`PRODID:${LEARN_M2_ICS_PRODID}`),
+    },
+  },
+  'learnM2Exports:exportVerifiedAcademicTranscript': {
+    status: 'ok',
+    value: {
+      filenameBase: 'budds-verified-transcript',
+      markdown: expect.stringContaining('No server-verified Independent or Retained capabilities'),
+      printableHtml: expect.stringContaining('<!DOCTYPE html>'),
+      transcript: {
+        transcriptVersion: LEARN_M2_TRANSCRIPT_VERSION,
+        generatedAt: '2027-01-15T08:00:00.001Z',
+        generatedAtUtcMs: 1_800_000_000_001,
+        subjects: [],
+        summary: {
+          totalSubjects: 0,
+          totalVerifiedCapabilities: 0,
+          independentCount: 0,
+          retainedCount: 0,
+        },
+      },
+    },
+  },
+}
+
 const helpAdmissionIndexSubstitutions = [
   ['accountDeletionJobs.by_userId', 'users.by_tokenIdentifier_and_hasTodayAdmissions'],
 ] as const
@@ -571,14 +606,19 @@ test('every affected registration replays pinned capability-off evidence', { tim
   expect([...affected].filter(([, reaches]) => reaches).map(([name]) => name)).toEqual(expect.arrayContaining([
     'GET /api/export/me', 'learnV2Calendar:projectSession', 'Convex POST /api/auth/*', 'POST /api/e2e/session',
   ]))
-  const expectedDisabled = new Set([...Object.keys(disabled), ...Object.keys(pilotOnlyDisabledOutcomes)])
+  const expectedDisabled = new Set([
+    ...Object.keys(disabled),
+    ...Object.keys(pilotOnlyDisabledOutcomes),
+    ...Object.keys(addedReadOnlyExportOutcomes),
+  ])
   for (const registration of registrations) {
     const { name } = registration
     const hasDevPeer = dev.has(name)
     if (!affected.get(name) && hasDevPeer) continue
     const expected = hasDevPeer ? cases[name] ?? untouchedDevDisabledCases[name] : disabled[name]
     const pilotOnlyOutcome = !hasDevPeer && !expected ? pilotOnlyDisabledOutcomes[name] : undefined
-    if (!expected && !pilotOnlyOutcome) continue
+    const readOnlyExportOutcome = !hasDevPeer && !expected ? addedReadOnlyExportOutcomes[name] : undefined
+    if (!expected && !pilotOnlyOutcome && !readOnlyExportOutcome) continue
     const sample = await runRegistrationCase(registration, owner => { mock.owner = owner })
     assertExpectedPath(name, sample)
     if (pilotOnlyOutcome) {
@@ -588,6 +628,15 @@ test('every affected registration replays pinned capability-off evidence', { tim
       expect(sample.cost.writes, name).toBe(0)
       expect(sample.cost.scheduled, name).toBe(0)
       expect(sample.cost.documents, name).toBeLessThanOrEqual(2)
+      expect(sample.cost.ranges, name).toBeLessThanOrEqual(8)
+      expect(sample.cost.bytes, name).toBeLessThanOrEqual(4096)
+    } else if (readOnlyExportOutcome) {
+      expect(sample.outcome, name).toStrictEqual(readOnlyExportOutcome)
+      expect(sample.documents, name).toEqual([])
+      expect(sample.jobs, name).toEqual([])
+      expect(sample.cost.writes, name).toBe(0)
+      expect(sample.cost.scheduled, name).toBe(0)
+      expect(sample.cost.documents, name).toBeLessThanOrEqual(6)
       expect(sample.cost.ranges, name).toBeLessThanOrEqual(8)
       expect(sample.cost.bytes, name).toBeLessThanOrEqual(4096)
     } else {

@@ -935,6 +935,8 @@
   "learnM2DailyLoop:updateMisconceptionStatus": null,
   "learnM2DailyLoop:upsertLearnerWeeklyBudget": null,
   "learnM2DailyLoop:upsertSubjectPortfolioSettings": null,
+  "learnM2Exports:exportStudyScheduleIcs": null,
+  "learnM2Exports:exportVerifiedAcademicTranscript": null,
   "learnPhaseGDiscoveryAction:discoverSources": null,
   "learnPhaseGDiscoveryAction:verifyPromotedFolderlessSourceBlock": null,
   "learnPhaseGEmptyKb:createOrResumeFolderlessVoid": null,
