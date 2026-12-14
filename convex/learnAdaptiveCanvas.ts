@@ -2251,11 +2251,12 @@ async function loadLegacyReadyCanvas(
         [thread.teachingExecutionRef, activity.teachingExecutionRef, learningVoid.teachingExecutionRef, blueprint.teachingExecutionRef, stablePlan.teachingExecutionRef, plan.teachingExecutionRef, session.teachingExecutionRef, content.teachingExecutionRef],
         !hasStoredPilotScope(thread) && !hasStoredPilotScope(activity) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(stablePlan) && !hasStoredPilotScope(plan) && !hasStoredPilotScope(session) && !hasStoredPilotScope(content),
       )) return null
-    const isPhaseDV2 = isProspectivePhaseDSession(session, content)
-    if (isPhaseDV2 && shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content)) {
+    const isPhaseDV2Record = isProspectivePhaseDSession(session, content)
+    if (isPhaseDV2Record && shouldFailClosedOnPhaseDRecord(owner, 'canvas', session, content)) {
       options.onPhaseDFailClosed?.()
       return null
     }
+    const isPhaseDV2 = content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
     const phaseDCanvasEnabled = resolveCallerPhaseDEligibility(owner, 'canvas').phaseDEnabled
     const isTeachingOnlyPhaseDV2 = isPhaseDV2
       && phaseDCanvasEnabled
@@ -2378,7 +2379,7 @@ async function loadLegacyReadyCanvas(
           continuationBlocked = true
         }
       }
-      else if (session.status === 'completed') {
+      else if (isPhaseDV2 && session.status === 'completed') {
         if (!await isCompletedPhaseDCanvasSessionValid(ctx, userId, {
           learningVoid,
           blueprintRevision: blueprint,
@@ -3434,6 +3435,7 @@ export const submitCanvasResponse = pilotMutation({
       if (!session || session.userId !== userId || !thread || thread.userId !== userId
         || !activity || activity.userId !== userId || activity.reasonCode === 'assessment_check'
         || !planAuthorityValid
+        || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef, session.teachingExecutionRef, plan?.teachingExecutionRef, stablePlan?.teachingExecutionRef], { surface: 'canvas' })
         || await hasCanvasAssessment(ctx, userId, args.threadId)
         || await hasCanvasMeasurementScope(ctx, userId, session)) {
         return await canvasSubmission.public.handler(ctx, args)
@@ -3494,7 +3496,7 @@ export const submitCanvasResponse = pilotMutation({
         if (stored) throw new StoredCanvasSubmission(stored)
         const activity = thread.currentActivityId && await commandCtx.db.get(thread.currentActivityId)
         const content = activity?.sessionContentId && await commandCtx.db.get(activity.sessionContentId)
-        if (session && isProspectivePhaseDSession(session, content)) {
+        if (session && (content?.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION || session.formativeStageState !== undefined)) {
           throw new Error('Phase D responses must use the canonical V2 response ledger')
         }
         const plan = session && await commandCtx.db.get(session.studyPlanRevisionId)
