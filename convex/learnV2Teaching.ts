@@ -11,6 +11,7 @@ import {
 import { getLiveFolder } from './lib/folderAncestry'
 import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
 import { adaptiveDraftSummary, adaptiveIntent, adaptiveThreadSummary, blueprintSummary, mapSummary, planSummary, projectFields, voidSummary } from './lib/learnV2AssessmentDisclosure'
+import { adaptiveOverrideOptionValidator } from '../shared/learn-adaptive-controls'
 import { needFirstDraftArgsValidator, type NeedFirstDraftInput } from '../shared/learn-adaptive-draft'
 import { createBlueprintDraftInTx, createLearningVoidInTx, forkBlueprintDraftInTx, transitionBlueprintRevisionInTx, transitionLearningVoidInTx, updateLearningVoidDraftInTx } from './learnV2Lifecycle'
 import { journeyHubValidator, journeySessionCandidateValidator, journeyValidator } from './lib/learnV2JourneyValidators'
@@ -19,7 +20,7 @@ import { upgradeLegacyCourseInTx } from './learnV2Upgrade'
 import { createThreadDraftInTx, projectAdaptiveThreadDraft } from './learnAdaptiveDrafts'
 import { attachReadySessionLegacyInTx } from './learnAdaptiveCanvas'
 import {
-  adaptiveCommandResultValidator,
+  applyOverrideCommandResultValidator,
   blueprintCandidateV2Validator,
   blueprintDepthValidator,
   blueprintIntentOutcomeValidator,
@@ -31,10 +32,14 @@ import {
   calendarProposalSummaryValidator,
   clarificationResolutionValidator,
   commitTreatmentBlueprintCandidateResultValidator,
+  diagnosticCanvasSummaryValidator,
+  diagnosticContinueCommandResultValidator,
+  diagnosticRenderAckResultValidator,
+  diagnosticSubmitCommandResultValidator,
   GOOGLE_CALENDAR_EVENTS_URL,
   GOOGLE_CALENDAR_FREE_BUSY_URL,
+  initialDecisionCommandResultValidator,
   initialDecisionSummaryValidator,
-  initialDecisionValueValidator,
   learnDispatchSlotRouteSnapshotValidator,
   mapEditCandidateValidator,
   markTreatmentBlueprintDispatchResultValidator,
@@ -45,6 +50,7 @@ import {
   schedulingInputValidator,
   schedulingReceiptValidator,
   sessionContentSummaryValidator,
+  setIntentCommandResultValidator,
   startStudySessionResultValidator,
   treatmentProjectionInputValidator,
   treatmentProjectionReservationValidator,
@@ -2882,7 +2888,7 @@ export const prepareInitialDecision = mutation({
     v.object({
       status: v.literal('ok'),
       contract: learnTeachingContractValidator,
-      decision: adaptiveCommandResultValidator(initialDecisionValueValidator),
+      decision: initialDecisionCommandResultValidator,
     }),
   ),
   handler: async (ctx, { contract, ...rest }) => {
@@ -2912,7 +2918,7 @@ export const resolveClarification = mutation({
     v.object({
       status: v.literal('ok'),
       contract: learnTeachingContractValidator,
-      decision: adaptiveCommandResultValidator(initialDecisionValueValidator),
+      decision: initialDecisionCommandResultValidator,
     }),
   ),
   handler: async (ctx, { contract, ...rest }) => {
@@ -2959,7 +2965,7 @@ export const setIntent = mutation({
   args: {
     contract: learnTeachingContractValidator,
     threadId: v.id('learningThreads'),
-    intent: needFirstDraftArgsValidator.intent,
+    intent: adaptiveIntent,
     expectedRevision: v.number(),
     idempotencyKey: v.string(),
   },
@@ -2968,7 +2974,7 @@ export const setIntent = mutation({
     v.object({
       status: v.literal('ok'),
       contract: learnTeachingContractValidator,
-      result: adaptiveCommandResultValidator(v.object({ intent: adaptiveIntent })),
+      result: setIntentCommandResultValidator,
     }),
   ),
   handler: async (ctx, { contract, ...rest }) => {
@@ -3044,5 +3050,154 @@ export const getCanvas = query({
       null,
     )
     return canvas ? { status: 'available' as const, contract, canvas } : unavailableResult
+  },
+})
+
+export const getDiagnosticCanvas = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('available'),
+      contract: learnTeachingContractValidator,
+      diagnostic: diagnosticCanvasSummaryValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, threadId }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ getDiagnosticCanvasInTx }, { createVersionedTeachingTxGuard }, { withLearnReadBudget }] = await Promise.all([
+      import('./learnAdaptiveRecovery'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+      import('./lib/learnV2AuthorityReads'),
+    ])
+    const diagnostic = await withLearnReadBudget(
+      ctx,
+      scoped => getDiagnosticCanvasInTx(scoped, threadId, access.userId, createVersionedTeachingTxGuard(contract)),
+      null,
+    )
+    return diagnostic ? { status: 'available' as const, contract, diagnostic } : unavailableResult
+  },
+})
+
+export const continueDraft = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+    expectedRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      result: diagnosticContinueCommandResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ continueDraftInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptiveRecovery'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const result = await continueDraftInTx(ctx, rest, createVersionedTeachingTxGuard(contract))
+    if (result.kind === 'blocked' && result.code === 'unavailable') return unavailableResult
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+export const recordDiagnosticRendered = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+    activityId: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      result: diagnosticRenderAckResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ recordDiagnosticRenderedInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptiveRecovery'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const result = await recordDiagnosticRenderedInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
+    return result ? { status: 'ok' as const, contract, result } : unavailableResult
+  },
+})
+
+export const submitDiagnosticResponse = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+    activityId: v.string(),
+    expectedRevision: v.number(),
+    response: v.string(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      result: diagnosticSubmitCommandResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ submitDiagnosticResponseInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptiveRecovery'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const result = await submitDiagnosticResponseInTx(ctx, rest, createVersionedTeachingTxGuard(contract))
+    if (result.kind === 'blocked' && result.code === 'unavailable') return unavailableResult
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+export const applyOverride = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    threadId: v.id('learningThreads'),
+    activityId: v.string(),
+    option: adaptiveOverrideOptionValidator,
+    expectedRevision: v.number(),
+    idempotencyKey: v.string(),
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({
+      status: v.literal('ok'),
+      contract: learnTeachingContractValidator,
+      result: applyOverrideCommandResultValidator,
+    }),
+  ),
+  handler: async (ctx, { contract, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const access = await adaptiveRoot(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return unavailableResult
+    const [{ applyOverrideInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./learnAdaptive'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const result = await applyOverrideInTx(ctx, rest, createVersionedTeachingTxGuard(contract))
+    if (result.kind === 'blocked' && result.code === 'unavailable') return unavailableResult
+    return { status: 'ok' as const, contract, result }
   },
 })

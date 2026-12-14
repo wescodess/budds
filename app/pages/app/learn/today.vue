@@ -8,7 +8,7 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-sto
 import { LEARN_TODAY_CHECK_POINTER_VERSION, learnTodayCheckPointerSchema } from '#shared/learn-v2-today-check'
 import { learnTodayPlanNotice } from '~/utils/learn-today-plan'
 import type { LearnTodayCheckPointer } from '#shared/learn-v2-today-check'
-import type { LearnTodayTeachingProjection } from '#shared/learn-v2-teaching-api'
+import { createLearnCommandIdempotencyKey, type LearnTodayTeachingProjection } from '#shared/learn-v2-teaching-api'
 import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
 import { adaptTreatmentToday, readTeachingContract, routeTeachingCommand } from '~/utils/learn-v2-teaching-router'
 
@@ -51,7 +51,7 @@ async function retryGeneration() {
   if (result.value?.status !== 'blocked' || !result.value.sessionId || result.value.sessionRevision === undefined || retrying.value) return
   retrying.value = true
   retryError.value = null
-  retryKey.value ??= `learn-v2-session-retry:${crypto.randomUUID()}`
+  retryKey.value ??= createLearnCommandIdempotencyKey('learn-v2-session-retry')
   try {
     await retryMutation.mutate({
       studySessionId: result.value.sessionId as never,

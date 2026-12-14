@@ -471,8 +471,11 @@ export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, u
 export async function canReadAssessmentTeaching(ctx: ReadCtx, learningVoidId: Id<'learningVoids'>, teachingGuard?: AnyTeachingTxGuard): Promise<boolean> {
   const userId = await requireAuth(ctx)
   const voidRow = await ctx.db.get(learningVoidId)
-  const folder = voidRow && voidRow.userId === userId ? await getLiveFolder(ctx, userId, voidRow.folderId) : null
-  if (!voidRow || voidRow.userId !== userId || !folder || !matchesTeachingCohort(voidRow.teachingExecutionRef, [], teachingGuard, !hasStoredPilotScope(voidRow) && !hasStoredPilotScope(folder))) return false
+  if (!voidRow || voidRow.userId !== userId) return false
+  if (!teachingGuard && !isLegacyTeachingAllowed([voidRow.teachingExecutionRef])) return false
+  if (teachingGuard && !matchesTeachingCohort(voidRow.teachingExecutionRef, [], teachingGuard, !hasStoredPilotScope(voidRow))) return false
+  const folder = await getLiveFolder(ctx, userId, voidRow.folderId)
+  if (!folder || (teachingGuard && hasStoredPilotScope(folder))) return false
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return true
   const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(9)
   if (rows.length > 8) return false

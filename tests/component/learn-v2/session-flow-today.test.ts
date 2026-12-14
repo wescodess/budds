@@ -36,6 +36,7 @@ const refreshQueryMock = vi.fn()
 const isOnline = ref(true)
 
 mockNuxtImport('useOnlineStatus', () => () => ({ isOnline }))
+mockNuxtImport('useLearnV2Access', () => () => ({ allowed: ref(true), checkingAccess: ref(false), treatmentContract: ref(null) }))
 mockNuxtImport('useConvex', () => () => ({ query: convexQueryMock }))
 mockNuxtImport('useConvexMutation', () => (reference: unknown) => {
   const name = getFunctionName(reference as never) ?? ''

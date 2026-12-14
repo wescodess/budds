@@ -1,12 +1,11 @@
-import { v, type GenericValidator } from 'convex/values'
+import { v } from 'convex/values'
 import { adaptiveFixedNextPlanValidator, adaptiveOverrideOptionValidator } from '../../shared/learn-adaptive-controls'
-import { needFirstDraftArgsValidator } from '../../shared/learn-adaptive-draft'
 import { learnV2AssessmentContractV2Validator } from '../../shared/learn-v2-mastery-ladder'
 import { learnSessionAdmissionBlockValidator } from '../../shared/learn-v2-prerequisites'
 import { learnCanvasTeachingAvailableValidator, learnTodayTeachingAvailableValidator } from './learnV2PhaseDTeachingValidators'
 
 const disclosureLiterals = <const T extends string>(values: readonly T[]) => v.union(...values.map(value => v.literal(value)))
-const adaptiveIntent = needFirstDraftArgsValidator.intent
+const adaptiveIntent = disclosureLiterals(['understand', 'prepare', 'build', 'master', 'refresh', 'explore'])
 const adaptiveActivityStatus = disclosureLiterals(['eligible', 'started', 'submitted', 'scoring', 'feedback', 'reconciling', 'blocked', 'replaced', 'ended'])
 const adaptiveFallback = v.object({
   version: v.literal('learn-adaptive.text-card-fallback.v1'),
@@ -518,29 +517,42 @@ export const initialDecisionSummaryValidator = v.object({
   revision: v.number(),
 })
 
-export function adaptiveCommandResultValidator<T extends GenericValidator>(valueValidator: T) {
-  return v.union(
-    v.object({
-      kind: v.literal('ok'),
-      value: valueValidator,
-      revision: v.number(),
-      receiptId: v.string(),
-    }),
-    v.object({
-      kind: v.literal('conflict'),
-      code: v.union(v.literal('stale_revision'), v.literal('duplicate_key'), v.literal('activity_boundary_changed')),
-      expectedRevision: v.number(),
-      actualRevision: v.number(),
-      authority: v.literal('convex'),
-    }),
-    v.object({
-      kind: v.union(v.literal('denied'), v.literal('blocked'), v.literal('invalid')),
-      code: v.string(),
-      message: v.string(),
-      retryable: v.boolean(),
-    }),
-  )
-}
+const adaptiveCommandConflictValidator = v.object({
+  kind: v.literal('conflict'),
+  code: v.union(v.literal('stale_revision'), v.literal('duplicate_key'), v.literal('activity_boundary_changed')),
+  expectedRevision: v.number(),
+  actualRevision: v.number(),
+  authority: v.literal('convex'),
+})
+
+const adaptiveCommandFailureValidator = v.object({
+  kind: v.union(v.literal('denied'), v.literal('blocked'), v.literal('invalid')),
+  code: v.string(),
+  message: v.string(),
+  retryable: v.boolean(),
+})
+
+export const initialDecisionCommandResultValidator = v.union(
+  v.object({
+    kind: v.literal('ok'),
+    value: initialDecisionValueValidator,
+    revision: v.number(),
+    receiptId: v.string(),
+  }),
+  adaptiveCommandConflictValidator,
+  adaptiveCommandFailureValidator,
+)
+
+export const setIntentCommandResultValidator = v.union(
+  v.object({
+    kind: v.literal('ok'),
+    value: v.object({ intent: adaptiveIntent }),
+    revision: v.number(),
+    receiptId: v.string(),
+  }),
+  adaptiveCommandConflictValidator,
+  adaptiveCommandFailureValidator,
+)
 
 const factualPrimitiveBase = {
   contractVersion: v.literal('learn-adaptive.activity-contract.v1'),
@@ -632,3 +644,117 @@ export const treatmentCanvasSummaryValidator = v.object({
   responsePrompt: v.union(v.string(), v.null()),
   savedResponse: v.union(v.object({ response: v.string(), confidence: v.number() }), v.null()),
 })
+
+const diagnosticNonFactualPrimitiveValidator = v.union(
+  v.object({
+    ...factualPrimitiveBase,
+    type: v.literal('diagnostic_prompt'),
+    action: v.literal('submit_response'),
+    testId: v.literal('learn-primitive-diagnostic-prompt'),
+    props: v.object({
+      prompt: v.string(),
+      responseFormat: disclosureLiterals(['short_text', 'long_text']),
+      assistance: disclosureLiterals(['none', 'hint_available']),
+    }),
+  }),
+  v.object({
+    ...factualPrimitiveBase,
+    type: v.literal('artifact_workspace'),
+    action: disclosureLiterals(['save_artifact', 'apply_artifact', 'share_artifact']),
+    testId: v.literal('learn-primitive-artifact-workspace'),
+    props: v.object({
+      prompt: v.string(),
+      artifactKind: disclosureLiterals(['note', 'plan', 'draft', 'answer', 'other']),
+      starterText: v.string(),
+    }),
+  }),
+  v.object({
+    ...factualPrimitiveBase,
+    type: v.literal('reflection_next_move'),
+    action: disclosureLiterals(['accept_next_move', 'override_next_move', 'end_thread']),
+    testId: v.literal('learn-primitive-reflection-next-move'),
+    props: v.object({
+      feedback: v.string(),
+      nextMove: v.string(),
+      allowedDecisions: v.array(disclosureLiterals(['accept', 'override', 'end'])),
+    }),
+  }),
+)
+
+export const diagnosticCanvasSummaryValidator = v.object({
+  ownerId: v.id('users'),
+  thread: v.object({
+    id: v.id('learningThreads'),
+    outcome: v.string(),
+    intent: adaptiveIntent,
+    revision: v.number(),
+  }),
+  status: v.string(),
+  evidenceState: v.string(),
+  recovery: v.object({ title: v.string(), body: v.string(), action: v.string() }),
+  decisionPending: v.boolean(),
+  activity: v.union(v.object({
+    id: v.string(),
+    status: adaptiveActivityStatus,
+    planRevision: v.number(),
+    primitive: v.union(diagnosticNonFactualPrimitiveValidator, v.null()),
+    controls: adaptiveControls,
+    response: v.union(v.string(), v.null()),
+    fallback: adaptiveFallback,
+    requiredAction: v.object({ kind: v.literal('submit_response'), label: v.literal('Save response') }),
+  }), v.null()),
+})
+
+export const diagnosticContinueValueValidator = v.object({
+  status: v.literal('eligible'),
+  activityId: v.string(),
+})
+
+export const diagnosticContinueCommandResultValidator = v.union(
+  v.object({
+    kind: v.literal('ok'),
+    value: diagnosticContinueValueValidator,
+    revision: v.number(),
+    receiptId: v.string(),
+  }),
+  adaptiveCommandConflictValidator,
+  adaptiveCommandFailureValidator,
+)
+
+export const diagnosticSubmitValueValidator = v.object({
+  status: v.literal('submitted'),
+  activityId: v.string(),
+})
+
+export const diagnosticSubmitCommandResultValidator = v.union(
+  v.object({
+    kind: v.literal('ok'),
+    value: diagnosticSubmitValueValidator,
+    revision: v.number(),
+    receiptId: v.string(),
+  }),
+  adaptiveCommandConflictValidator,
+  adaptiveCommandFailureValidator,
+)
+
+export const diagnosticRenderAckResultValidator = v.object({
+  status: v.literal('recorded'),
+  replayed: v.boolean(),
+})
+
+export const applyOverrideValueValidator = v.object({
+  option: adaptiveOverrideOptionValidator,
+  source: v.literal('learner'),
+  fixedNextPlan: adaptiveFixedNextPlanValidator,
+})
+
+export const applyOverrideCommandResultValidator = v.union(
+  v.object({
+    kind: v.literal('ok'),
+    value: applyOverrideValueValidator,
+    revision: v.number(),
+    receiptId: v.string(),
+  }),
+  adaptiveCommandConflictValidator,
+  adaptiveCommandFailureValidator,
+)

@@ -5,27 +5,30 @@ import { mutation, query, type MutationCtx, type QueryCtx } from './lib/pilotSpa
 import type { Doc, Id } from './_generated/dataModel'
 import { requireAdaptiveMutationAccess, requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
+import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
+import { observeRootTeachingAccount } from './lib/learnV2TeachingExecution'
+import type { VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
+import { diagnosticCanvasSummaryValidator } from './lib/learnV2TeachingSlice4Validators'
 import { getLiveFolder } from './lib/folderAncestry'
 import { composeAdaptiveActivityPlan, replayAdaptiveActivityPlan, type AdaptiveEvidenceState, type ComposedAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
 import { adaptiveRecoveryCopy } from '../shared/learn-adaptive-recovery'
-import { executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
+import { AdaptiveCommandRejection, executeAdaptiveThreadCommand } from './learnAdaptiveCommands'
 import { hasLearnActivityEvent, writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
 import { projectAdaptiveControls, reasonTextForActivity } from '../shared/learn-adaptive-controls'
 import { activityResponseAvailable } from './lib/learnV2ResponsePrivacy'
-import { adaptiveActivityStatus, adaptiveControls, adaptiveFallback, adaptiveIntent, canReadActivityTeaching,
-  nonFactualPrimitive, projectNonFactualPayload } from './lib/learnV2AssessmentDisclosure'
+import { canReadActivityTeaching, projectNonFactualPayload } from './lib/learnV2AssessmentDisclosure'
 
 const DIAGNOSTIC_ROUTER_VERSION = 'learn-adaptive.preparing-diagnostic.v1'
 
-export async function liveEvidenceState(ctx: QueryCtx | MutationCtx, thread: Doc<'learningThreads'>): Promise<AdaptiveEvidenceState> {
+export async function liveEvidenceState(ctx: QueryCtx | MutationCtx, thread: Doc<'learningThreads'>, teachingGuard?: VersionedTeachingTxGuard): Promise<AdaptiveEvidenceState> {
   if (thread.sourceScope.kind === 'folder') {
     const folder = await getLiveFolder(ctx, thread.userId, thread.sourceScope.sourceId as Id<'folders'>)
-    if (!folder) return 'unavailable'
+    if (!folder || (teachingGuard && hasStoredPilotScope(folder))) return 'unavailable'
   }
   if (thread.sourceScope.kind === 'document') {
     const document = await ctx.db.get(thread.sourceScope.sourceId as Id<'documents'>)
     const folder = document && await getLiveFolder(ctx, thread.userId, document.folderId)
-    if (!document || document.userId !== thread.userId || !folder) return 'unavailable'
+    if (!document || document.userId !== thread.userId || !folder || (teachingGuard && hasStoredPilotScope(folder))) return 'unavailable'
   }
   return thread.evidenceState
 }
@@ -74,19 +77,36 @@ async function recordDiagnosticStartEvents(ctx: MutationCtx, userId: string, thr
       planRevision: activity.planRevision, opportunityOrdinal: 1 } })
 }
 
-// Only the thread id, revision and retry key cross the client seam. The server
-// owns the primitive, plan, purpose, response contract and source state.
-export const continueDraft = mutation({
-  args: { threadId: v.id('learningThreads'), expectedRevision: v.number(), idempotencyKey: v.string() },
-  handler: async (ctx, args) => await executeAdaptiveThreadCommand(ctx, {
-    ...args, commandName: 'continueStandaloneDiagnostic', payload: {},
+export async function continueDraftInTx(
+  ctx: MutationCtx,
+  args: { threadId: Id<'learningThreads'>, expectedRevision: number, idempotencyKey: string },
+  teachingGuard?: VersionedTeachingTxGuard,
+) {
+  return await executeAdaptiveThreadCommand(ctx, {
+    ...args,
+    ...(teachingGuard ? { teachingGuard } : {}),
+    commandName: 'continueStandaloneDiagnostic',
+    payload: {},
     apply: async (commandCtx, thread, userId) => {
       if (thread.authorityKind !== 'standalone' || thread.currentActivityId || ['ended', 'rollback'].includes(thread.lifecycle)) throw new Error('Standalone diagnostic is unavailable')
       if (!thread.initialDecision || thread.initialDecision.status === 'pending') throw new Error('Resolve or skip the initial clarification first')
+      let activityTeachingPatch: Record<string, unknown> = {}
+      if (teachingGuard) {
+        if (thread.learningVoidId !== undefined && thread.learningVoidId !== null) {
+          throw new AdaptiveCommandRejection('blocked', 'unavailable', 'Thread is unavailable')
+        }
+        const decision = teachingGuard.resolveContinue({
+          rawRefs: [thread.teachingExecutionRef],
+          pilotAllows: !hasStoredPilotScope(thread),
+          surface: 'canvas',
+        })
+        if (!decision.allowed) throw new AdaptiveCommandRejection('blocked', 'unavailable', 'Thread is unavailable')
+        activityTeachingPatch = decision.patch
+      }
       const existing = await commandCtx.db.query('learningThreadActivities')
         .withIndex('by_userId_and_threadId_and_boundaryOrdinal', q => q.eq('userId', userId).eq('threadId', thread._id)).first()
       if (existing) throw new Error('Standalone diagnostic already exists')
-      const sourceState = await liveEvidenceState(commandCtx, thread)
+      const sourceState = await liveEvidenceState(commandCtx, thread, teachingGuard)
       const prompt = thread.intent === 'refresh'
         ? 'What do you already know about this topic, and what would you like to check again?'
         : 'What do you already know, and what would be useful to learn or do next?'
@@ -122,6 +142,7 @@ export const continueDraft = mutation({
         sessionContentId: null, evidenceReferences: [], generationInputs: composed.generationInputs,
         decisionInputs: composed.decisionInputs, replacesActivityId: null,
         canonicalInputSnapshot: composed.canonicalInputSnapshot, inputDigest: composed.inputDigest,
+        ...activityTeachingPatch,
         createdAt: now, updatedAt: now,
       })
       const revision = thread.revision + 1
@@ -145,8 +166,55 @@ export const continueDraft = mutation({
         reasonCode: composed.reasonCode, outcomeCode: 'eligible', metadata: { activityClass: 'non_factual', boundaryOrdinal: 1, planRevision: 1 } })
       return { value: { status: 'eligible' as const, activityId }, revision }
     },
-  }),
+  })
+}
+
+// Only the thread id, revision and retry key cross the client seam. The server
+// owns the primitive, plan, purpose, response contract and source state.
+export const continueDraft = mutation({
+  args: { threadId: v.id('learningThreads'), expectedRevision: v.number(), idempotencyKey: v.string() },
+  handler: async (ctx, args) => await continueDraftInTx(ctx, args),
 })
+
+export async function recordDiagnosticRenderedInTx(
+  ctx: MutationCtx,
+  args: { threadId: Id<'learningThreads'>, activityId: string },
+  userId: string,
+  teachingGuard?: VersionedTeachingTxGuard,
+) {
+  const thread = await ctx.db.get(args.threadId)
+  const threadAllowed = thread && thread.userId === userId && thread.authorityKind === 'standalone' && thread.deletionStartedAt === undefined
+    && (teachingGuard
+      ? (thread.learningVoidId === undefined || thread.learningVoidId === null)
+        && teachingGuard.resolveContinue({ rawRefs: [thread.teachingExecutionRef], pilotAllows: !hasStoredPilotScope(thread), surface: 'canvas' }).allowed
+      : isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' }))
+  if (!threadAllowed) {
+    if (teachingGuard) return null
+    throw new Error('Diagnostic is unavailable')
+  }
+  const activity = thread.currentActivityId && await ctx.db.get(thread.currentActivityId)
+  const activityAllowed = activity && activity.userId === userId && activity.threadId === thread._id
+    && (teachingGuard
+      ? teachingGuard.resolveContinue({ rawRefs: [thread.teachingExecutionRef, activity.teachingExecutionRef], pilotAllows: !hasStoredPilotScope(thread) && !hasStoredPilotScope(activity), surface: 'canvas' }).allowed
+      : isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' }))
+  if (!activityAllowed || activity.activityId !== args.activityId
+    || activity.activityClass !== 'non_factual' || !['eligible', 'started', 'submitted'].includes(activity.status)
+    || activity.boundaryOrdinal !== 1 || activity.planRevision !== 1
+    || activity.activityId !== `diagnostic:${String(thread._id)}`
+    || activity.decisionInputs.routerVersion !== DIAGNOSTIC_ROUTER_VERSION
+    || activity.evidenceReferences.length !== 0 || activity.sessionContentId !== null
+    || activity.primitivePlan.length !== 1 || activity.primitivePlan[0]?.type !== 'diagnostic_prompt'
+    || activity.primitivePlan[0].action !== 'submit_response' || activity.requiredAction.kind !== 'submit_response'
+    || activity.requiredAction.label !== 'Save response' || activity.evaluationContract.kind !== 'learner_response'
+    || !(await replayAdaptiveActivityPlan(storedPlan(activity))).ok) {
+    if (teachingGuard) return null
+    throw new Error('Operable diagnostic is unavailable')
+  }
+  const now = Date.now()
+  if (activity.status === 'eligible') await ctx.db.patch(activity._id, { status: 'started', updatedAt: now })
+  const result = await recordDiagnosticStartEvents(ctx, userId, thread, activity, now)
+  return { status: 'recorded' as const, replayed: result.replayed }
+}
 
 // The client calls this only after the registered prompt and enabled save
 // action are mounted. Repeated acknowledgements are deduped by semantic key.
@@ -154,102 +222,123 @@ export const recordDiagnosticRendered = mutation({
   args: { threadId: v.id('learningThreads'), activityId: v.string() },
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveMutationAccess(ctx)
-    const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone' || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) throw new Error('Diagnostic is unavailable')
-    const activity = thread.currentActivityId && await ctx.db.get(thread.currentActivityId)
-    if (!activity || activity.userId !== userId || activity.threadId !== thread._id || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' }) || activity.activityId !== args.activityId
-      || activity.activityClass !== 'non_factual' || !['eligible', 'started', 'submitted'].includes(activity.status)
-      || activity.boundaryOrdinal !== 1 || activity.planRevision !== 1
-      || activity.activityId !== `diagnostic:${String(thread._id)}`
-      || activity.decisionInputs.routerVersion !== DIAGNOSTIC_ROUTER_VERSION
-      || activity.evidenceReferences.length !== 0 || activity.sessionContentId !== null
-      || activity.primitivePlan.length !== 1 || activity.primitivePlan[0]?.type !== 'diagnostic_prompt'
-      || activity.primitivePlan[0].action !== 'submit_response' || activity.requiredAction.kind !== 'submit_response'
-      || activity.requiredAction.label !== 'Save response' || activity.evaluationContract.kind !== 'learner_response'
-      || !(await replayAdaptiveActivityPlan(storedPlan(activity))).ok) throw new Error('Operable diagnostic is unavailable')
-    const now = Date.now()
-    if (activity.status === 'eligible') await ctx.db.patch(activity._id, { status: 'started', updatedAt: now })
-    const result = await recordDiagnosticStartEvents(ctx, userId, thread, activity, now)
-    return { status: 'recorded' as const, replayed: result.replayed }
+    const result = await recordDiagnosticRenderedInTx(ctx, args, userId)
+    if (!result) throw new Error('Diagnostic is unavailable')
+    return result
   },
 })
+
+export async function getDiagnosticCanvasInTx(
+  ctx: QueryCtx,
+  threadId: Id<'learningThreads'>,
+  userId: string,
+  teachingGuard?: VersionedTeachingTxGuard,
+) {
+  ctx = createResponsePrivacyReadContext(ctx, userId).ctx
+  const thread = await ctx.db.get(threadId)
+  if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone' || thread.deletionStartedAt !== undefined) return null
+  if (teachingGuard) {
+    if (thread.learningVoidId !== undefined && thread.learningVoidId !== null) return null
+    if (!teachingGuard.resolveContinue({ rawRefs: [thread.teachingExecutionRef], pilotAllows: !hasStoredPilotScope(thread), surface: 'canvas' }).allowed) return null
+  }
+  else if (!isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) {
+    return null
+  }
+  const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+  if (!owner || (teachingGuard && observeRootTeachingAccount(owner) === 'invalid')) return null
+  const activity = thread.currentActivityId && await ctx.db.get(thread.currentActivityId)
+  const evidenceState = await liveEvidenceState(ctx, thread, teachingGuard)
+  const recovery = adaptiveRecoveryCopy(evidenceState)
+  if (!activity) return { ownerId: owner._id, thread: { id: thread._id, outcome: thread.outcome ?? thread.originalNeed, intent: thread.intent, revision: thread.revision }, status: 'draft' as const, evidenceState, recovery, decisionPending: !thread.initialDecision || thread.initialDecision.status === 'pending', activity: null }
+  if (activity.userId !== userId || activity.threadId !== thread._id || activity.activityClass !== 'non_factual') return null
+  if (teachingGuard) {
+    if (!teachingGuard.resolveContinue({ rawRefs: [thread.teachingExecutionRef, activity.teachingExecutionRef], pilotAllows: !hasStoredPilotScope(thread) && !hasStoredPilotScope(activity), surface: 'canvas' }).allowed) return null
+  }
+  else if (!isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })) {
+    return null
+  }
+  const teachingAllowed = await canReadActivityTeaching(ctx, thread, activity, teachingGuard)
+  const allowed = teachingAllowed && await isOperableDiagnosticActivity(activity)
+  const payload = projectNonFactualPayload(activity, allowed, teachingAllowed)
+  const primitive = payload.primitive
+  const selectedOverride = await ctx.db.query('learnActivityOverrides')
+    .withIndex('by_userId_and_activityId_and_createdAt', q => q.eq('userId', userId).eq('activityId', activity._id))
+    .order('desc').first()
+  return { ownerId: owner._id, thread: { id: thread._id, outcome: thread.outcome ?? thread.originalNeed, intent: thread.intent, revision: thread.revision },
+    status: primitive ? activity.status : 'blocked', evidenceState, recovery, decisionPending: false,
+    activity: { id: activity.activityId, status: activity.status, planRevision: activity.planRevision, primitive,
+      controls: projectAdaptiveControls({ activityClass: 'non_factual', activityStatus: primitive ? activity.status : 'blocked', lifecycle: thread.lifecycle,
+        evidenceReady: evidenceState === 'ready', sourceCount: 0, currentTime: thread.availableTime,
+        selected: selectedOverride?.option, fixedNextPlan: selectedOverride?.fixedNextPlan, reasonText: !LEARN_MEASUREMENT_CAPABILITIES.responses && teachingAllowed ? activity.reasonText : undefined,
+        purpose: teachingAllowed && (!LEARN_MEASUREMENT_CAPABILITIES.responses || allowed) ? activity.purpose : '', reasonCode: activity.reasonCode, sourceState: activity.decisionInputs.sourceState }),
+      response: await activityResponseAvailable(ctx, userId, activity) ? activity.submittedResponse ?? null : null,
+      fallback: payload.fallback, requiredAction: { kind: 'submit_response' as const, label: 'Save response' as const } } }
+}
 
 export const getDiagnosticCanvas = query({
   args: { threadId: v.id('learningThreads') },
-  returns: v.union(v.object({ ownerId: v.id('users'), thread: v.object({ id: v.id('learningThreads'), outcome: v.string(), intent: adaptiveIntent, revision: v.number() }),
-    status: v.string(), evidenceState: v.string(), recovery: v.object({ title: v.string(), body: v.string(), action: v.string() }), decisionPending: v.boolean(),
-    activity: v.union(v.object({ id: v.string(), status: adaptiveActivityStatus, planRevision: v.number(), primitive: v.union(nonFactualPrimitive, v.null()), controls: adaptiveControls,
-      response: v.union(v.string(), v.null()), fallback: adaptiveFallback, requiredAction: v.object({ kind: v.literal('submit_response'), label: v.literal('Save response') }) }), v.null()) }), v.null()),
+  returns: v.union(diagnosticCanvasSummaryValidator, v.null()),
   handler: async (ctx, args) => {
     const userId = await requireAdaptiveQueryAccess(ctx)
-    ctx = createResponsePrivacyReadContext(ctx, userId).ctx
-    const thread = await ctx.db.get(args.threadId)
-    if (!thread || thread.userId !== userId || thread.authorityKind !== 'standalone' || thread.deletionStartedAt !== undefined || !isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return null
-    const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
-    if (!owner) return null
-    const activity = thread.currentActivityId && await ctx.db.get(thread.currentActivityId)
-    const evidenceState = await liveEvidenceState(ctx, thread)
-    const recovery = adaptiveRecoveryCopy(evidenceState)
-    if (!activity) return { ownerId: owner._id, thread: { id: thread._id, outcome: thread.outcome ?? thread.originalNeed, intent: thread.intent, revision: thread.revision }, status: 'draft' as const, evidenceState, recovery, decisionPending: !thread.initialDecision || thread.initialDecision.status === 'pending', activity: null }
-    if (activity.userId !== userId || activity.threadId !== thread._id || activity.activityClass !== 'non_factual' || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })) return null
-    const teachingAllowed = await canReadActivityTeaching(ctx, thread, activity)
-    const allowed = teachingAllowed && await isOperableDiagnosticActivity(activity)
-    const payload = projectNonFactualPayload(activity, allowed, teachingAllowed)
-    const primitive = payload.primitive
-    const selectedOverride = await ctx.db.query('learnActivityOverrides')
-      .withIndex('by_userId_and_activityId_and_createdAt', q => q.eq('userId', userId).eq('activityId', activity._id))
-      .order('desc').first()
-    return { ownerId: owner._id, thread: { id: thread._id, outcome: thread.outcome ?? thread.originalNeed, intent: thread.intent, revision: thread.revision },
-      status: primitive ? activity.status : 'blocked', evidenceState, recovery, decisionPending: false,
-      activity: { id: activity.activityId, status: activity.status, planRevision: activity.planRevision, primitive,
-        controls: projectAdaptiveControls({ activityClass: 'non_factual', activityStatus: primitive ? activity.status : 'blocked', lifecycle: thread.lifecycle,
-          evidenceReady: evidenceState === 'ready', sourceCount: 0, currentTime: thread.availableTime,
-          selected: selectedOverride?.option, fixedNextPlan: selectedOverride?.fixedNextPlan, reasonText: !LEARN_MEASUREMENT_CAPABILITIES.responses && teachingAllowed ? activity.reasonText : undefined,
-          purpose: teachingAllowed && (!LEARN_MEASUREMENT_CAPABILITIES.responses || allowed) ? activity.purpose : '', reasonCode: activity.reasonCode, sourceState: activity.decisionInputs.sourceState }),
-        response: await activityResponseAvailable(ctx, userId, activity) ? activity.submittedResponse ?? null : null,
-        fallback: payload.fallback, requiredAction: { kind: 'submit_response' as const, label: 'Save response' as const } } }
+    return await getDiagnosticCanvasInTx(ctx, args.threadId, userId)
   },
 })
 
+export async function submitDiagnosticResponseInTx(
+  ctx: MutationCtx,
+  args: { threadId: Id<'learningThreads'>, activityId: string, expectedRevision: number, response: string, idempotencyKey: string },
+  teachingGuard?: VersionedTeachingTxGuard,
+) {
+  const response = args.response.trim()
+  if (!response || new TextEncoder().encode(response).byteLength > 12_000) throw new Error('Diagnostic response must be between 1 and 12000 bytes')
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(response))
+  const responseHash = `sha256:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}`
+  return await executeAdaptiveThreadCommand(ctx, {
+    threadId: args.threadId, expectedRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey,
+    ...(teachingGuard ? { teachingGuard } : {}),
+    commandName: 'submitStandaloneDiagnostic', payload: { activityId: args.activityId, responseHash },
+    apply: async (commandCtx, thread, userId) => {
+      const activity = thread.currentActivityId && await commandCtx.db.get(thread.currentActivityId)
+      if (teachingGuard && activity && (
+        (thread.learningVoidId !== undefined && thread.learningVoidId !== null)
+        || !teachingGuard.resolveContinue({ rawRefs: [thread.teachingExecutionRef, activity.teachingExecutionRef], pilotAllows: !hasStoredPilotScope(thread) && !hasStoredPilotScope(activity), surface: 'canvas' }).allowed
+      )) {
+        throw new AdaptiveCommandRejection('blocked', 'unavailable', 'Diagnostic response boundary is unavailable')
+      }
+      if (!teachingGuard && activity && !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })) {
+        throw new AdaptiveCommandRejection('blocked', 'unavailable', 'Diagnostic response boundary is unavailable')
+      }
+      if (!activity || activity.userId !== userId || activity.threadId !== thread._id || activity.activityId !== args.activityId
+        || activity.activityClass !== 'non_factual' || !['eligible', 'started'].includes(activity.status)
+        || activity.boundaryOrdinal !== 1 || activity.activityId !== `diagnostic:${String(thread._id)}`
+        || activity.decisionInputs.routerVersion !== DIAGNOSTIC_ROUTER_VERSION
+        || activity.primitivePlan.length !== 1 || activity.primitivePlan[0]?.type !== 'diagnostic_prompt'
+        || activity.evaluationContract.kind !== 'learner_response') throw new Error('Diagnostic response boundary is unavailable')
+      if (!(await replayAdaptiveActivityPlan(storedPlan(activity))).ok) throw new Error('Diagnostic plan cannot be replayed')
+      const now = Date.now()
+      // A valid saved response proves this registered activity was operable,
+      // even if its earlier nonblocking render acknowledgement was delayed.
+      await recordDiagnosticStartEvents(commandCtx, userId, thread, activity, now)
+      await commandCtx.db.patch(activity._id, { status: 'submitted', submittedResponse: response, updatedAt: now })
+      const revision = thread.revision + 1
+      await commandCtx.db.patch(thread._id, { lifecycle: 'active', unresolvedPoint: thread.originalNeed.slice(0, 240),
+        nextAction: { kind: 'review_saved_response', label: 'Your response is saved', reasonCode: 'diagnostic_response_saved', activityId: activity.activityId },
+        revision, updatedAt: now })
+      await writeLearnActivityEvent(commandCtx, { userId, threadId: thread._id, activityId: activity._id,
+        eventType: 'meaningful_response', eventVersion: 'meaningful_response.v1', sourceVersion: activity.planVersion,
+        contractVersion: activity.contractVersion, semanticKey: `activity:${activity.activityId}:response`, occurredAt: now,
+        reasonCode: 'diagnostic_response_saved', outcomeCode: 'submitted', metadata: { activityClass: 'non_factual', boundaryOrdinal: activity.boundaryOrdinal, planRevision: activity.planRevision } })
+      await writeLearnActivityEvent(commandCtx, { userId, threadId: thread._id, activityId: activity._id,
+        eventType: 'activity_completed', eventVersion: 'activity_completed.v1', sourceVersion: activity.planVersion,
+        contractVersion: activity.contractVersion, semanticKey: `activity:${activity.activityId}:completed`, occurredAt: now,
+        reasonCode: 'diagnostic_response_saved', outcomeCode: 'completed',
+        metadata: { activityClass: 'non_factual', boundaryOrdinal: activity.boundaryOrdinal, planRevision: activity.planRevision } })
+      return { value: { status: 'submitted' as const, activityId: activity.activityId }, revision }
+    },
+  })
+}
+
 export const submitDiagnosticResponse = mutation({
   args: { threadId: v.id('learningThreads'), activityId: v.string(), expectedRevision: v.number(), response: v.string(), idempotencyKey: v.string() },
-  handler: async (ctx, args) => {
-    const response = args.response.trim()
-    if (!response || new TextEncoder().encode(response).byteLength > 12_000) throw new Error('Diagnostic response must be between 1 and 12000 bytes')
-    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(response))
-    const responseHash = `sha256:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}`
-    return await executeAdaptiveThreadCommand(ctx, {
-      threadId: args.threadId, expectedRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey,
-      commandName: 'submitStandaloneDiagnostic', payload: { activityId: args.activityId, responseHash },
-      apply: async (commandCtx, thread, userId) => {
-        const activity = thread.currentActivityId && await commandCtx.db.get(thread.currentActivityId)
-        if (!activity || activity.userId !== userId || activity.threadId !== thread._id || activity.activityId !== args.activityId
-          || activity.activityClass !== 'non_factual' || !['eligible', 'started'].includes(activity.status)
-          || activity.boundaryOrdinal !== 1 || activity.activityId !== `diagnostic:${String(thread._id)}`
-          || activity.decisionInputs.routerVersion !== DIAGNOSTIC_ROUTER_VERSION
-          || activity.primitivePlan.length !== 1 || activity.primitivePlan[0]?.type !== 'diagnostic_prompt'
-          || activity.evaluationContract.kind !== 'learner_response') throw new Error('Diagnostic response boundary is unavailable')
-        if (!(await replayAdaptiveActivityPlan(storedPlan(activity))).ok) throw new Error('Diagnostic plan cannot be replayed')
-        const now = Date.now()
-        // A valid saved response proves this registered activity was operable,
-        // even if its earlier nonblocking render acknowledgement was delayed.
-        await recordDiagnosticStartEvents(commandCtx, userId, thread, activity, now)
-        await commandCtx.db.patch(activity._id, { status: 'submitted', submittedResponse: response, updatedAt: now })
-        const revision = thread.revision + 1
-        await commandCtx.db.patch(thread._id, { lifecycle: 'active', unresolvedPoint: thread.originalNeed.slice(0, 240),
-          nextAction: { kind: 'review_saved_response', label: 'Your response is saved', reasonCode: 'diagnostic_response_saved', activityId: activity.activityId },
-          revision, updatedAt: now })
-        await writeLearnActivityEvent(commandCtx, { userId, threadId: thread._id, activityId: activity._id,
-          eventType: 'meaningful_response', eventVersion: 'meaningful_response.v1', sourceVersion: activity.planVersion,
-          contractVersion: activity.contractVersion, semanticKey: `activity:${activity.activityId}:response`, occurredAt: now,
-          reasonCode: 'diagnostic_response_saved', outcomeCode: 'submitted', metadata: { activityClass: 'non_factual', boundaryOrdinal: activity.boundaryOrdinal, planRevision: activity.planRevision } })
-        await writeLearnActivityEvent(commandCtx, { userId, threadId: thread._id, activityId: activity._id,
-          eventType: 'activity_completed', eventVersion: 'activity_completed.v1', sourceVersion: activity.planVersion,
-          contractVersion: activity.contractVersion, semanticKey: `activity:${activity.activityId}:completed`, occurredAt: now,
-          reasonCode: 'diagnostic_response_saved', outcomeCode: 'completed',
-          metadata: { activityClass: 'non_factual', boundaryOrdinal: activity.boundaryOrdinal, planRevision: activity.planRevision } })
-        return { value: { status: 'submitted' as const, activityId: activity.activityId }, revision }
-      },
-    })
-  },
+  handler: async (ctx, args) => await submitDiagnosticResponseInTx(ctx, args),
 })

@@ -125,7 +125,10 @@ export async function executeAdaptiveThreadCommand<T, Early = never>(ctx: Mutati
     return JSON.parse(prior.resultReference) as AdaptiveResult<T>
   }
   const thread = await ctx.db.get(input.threadId)
-  if (!thread || thread.userId !== userId) throw new Error('Thread not found')
+  if (!thread || thread.userId !== userId) {
+    if (input.teachingGuard) return { kind: 'blocked', code: 'unavailable', message: 'Thread is unavailable', retryable: false }
+    throw new Error('Thread not found')
+  }
   let receiptTeachingPatch: Record<string, unknown> = {}
   if (input.teachingGuard) {
     const threadDecision = input.teachingGuard.resolveContinue({

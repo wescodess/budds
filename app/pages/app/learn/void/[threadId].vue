@@ -50,7 +50,7 @@ const ordinaryCanvasQuery = import.meta.client
   ? useTeachingQuery(api.learnAdaptiveCanvas.getCanvas, computed(() => checkReference.value ? { threadId: threadId.value as never, checkReference: checkReference.value } : { threadId: threadId.value as never }), { enabled: ordinaryDetailEnabled, deepLinkRecovery: true })
   : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
 const treatmentCanvasQuery = import.meta.client
-  ? useTreatmentTeachingQuery(api.learnV2Teaching.getCanvas, computed(() => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const, threadId: threadId.value as never })), { enabled: computed(() => threadDetailEnabled.value && !!treatment.value) })
+  ? useTreatmentTeachingQuery(api.learnV2Teaching.getCanvas, computed(() => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const, threadId: threadId.value as never })), { enabled: computed(() => threadDetailEnabled.value && !!treatment.value && thread.value?.thread.authorityKind === 'v2_mission') })
   : { data: ref<unknown>(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
 const canvasQuery = {
   data: computed(() => (treatment.value ? teachingQueryPayload(treatmentCanvasQuery.data.value, 'canvas') : ordinaryCanvasQuery.data.value) as typeof ordinaryCanvasQuery.data.value),
@@ -58,9 +58,21 @@ const canvasQuery = {
   failure: computed(() => (treatment.value ? treatmentCanvasQuery : ordinaryCanvasQuery).failure.value),
   refresh: () => (treatment.value ? treatmentCanvasQuery : ordinaryCanvasQuery).refresh(),
 }
-const diagnosticQuery = import.meta.client
+const ordinaryDiagnosticQuery = import.meta.client
   ? useLearnDeepLinkQuery(api.learnAdaptiveRecovery.getDiagnosticCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: ordinaryDetailEnabled })
-  : { data: ref(null), pending: ref(false) }
+  : { data: ref(null), pending: ref(false), refresh: async () => {} }
+const treatmentDiagnosticQuery = import.meta.client
+  ? useTreatmentTeachingQuery(api.learnV2Teaching.getDiagnosticCanvas, computed(() => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const, threadId: threadId.value as never })), { enabled: computed(() => threadDetailEnabled.value && !!treatment.value && thread.value?.thread.authorityKind === 'standalone') })
+  : { data: ref<unknown>(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
+const diagnosticQuery = {
+  data: computed(() => (treatment.value ? teachingQueryPayload(treatmentDiagnosticQuery.data.value, 'diagnostic') : ordinaryDiagnosticQuery.data.value) as typeof ordinaryDiagnosticQuery.data.value),
+  pending: computed(() => Boolean((treatment.value ? treatmentDiagnosticQuery : ordinaryDiagnosticQuery).pending.value)),
+  refresh: () => (treatment.value ? treatmentDiagnosticQuery : ordinaryDiagnosticQuery).refresh(),
+}
+const readySessionAccess = computed(() => ({
+  checkingAccess: checkingAccess.value,
+  treatmentContract: treatment.value,
+}))
 const artifactQuery = import.meta.client
   ? useTeachingQuery(api.learnAdaptive.getArtifactCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: ordinaryDetailEnabled, deepLinkRecovery: true })
   : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
@@ -695,10 +707,10 @@ function goToday() { void router.push('/app/learn/today') }
           <NuxtLink :to="safeDestination" class="mt-3 inline-flex min-h-11 items-center text-sm text-[var(--learn-action)] underline">{{ safeDestinationLabel }}</NuxtLink>
         </div>
         <div v-show="currentCanvasVisible">
-          <LearnAdaptiveReadySessionCanvas v-if="canvas" :key="checkBound ? `${ownerId}:${canvas.thread.id}:check` : `${ownerId}:${canvas.thread.id}:${canvas.activity.id}`" :canvas="canvas as never" :authoritative-revision="Math.max(thread.thread.revision, canvas.thread.revision)" :show-header="false" :active="currentCanvasVisible" :flow-commands="{ refreshProjection: () => canvasQuery.refresh() }" @leave="leaveCanvas" @today="goToday" @inspect-evidence="inspectEvidence" @inspect-citation="inspectCitation" />
+          <LearnAdaptiveReadySessionCanvas v-if="canvas" :key="checkBound ? `${ownerId}:${canvas.thread.id}:check` : `${ownerId}:${canvas.thread.id}:${canvas.activity.id}`" :canvas="canvas as never" :authoritative-revision="Math.max(thread.thread.revision, canvas.thread.revision)" :show-header="false" :active="currentCanvasVisible" :access-override="readySessionAccess" :flow-commands="{ refreshProjection: () => canvasQuery.refresh() }" @leave="leaveCanvas" @today="goToday" @inspect-evidence="inspectEvidence" @inspect-citation="inspectCitation" />
           <LearnAdaptiveArtifactWorkspace v-else-if="artifact" :key="`${ownerId}:${artifact.thread.id}:${artifact.activity.id}`" :canvas="artifact as never" :authoritative-revision="Math.max(thread.thread.revision, artifact.thread.revision)" :active="currentCanvasVisible" @leave="leave" />
           <LearnAdaptiveReflectionNextMove v-else-if="reflection" :key="`${ownerId}:${reflection.thread.id}:${reflection.activity.id}`" :canvas="reflection as never" :authoritative-revision="Math.max(thread.thread.revision, reflection.thread.revision)" :active="currentCanvasVisible" @leave="leave" />
-          <LearnAdaptiveDiagnosticCanvas v-else-if="diagnostic" :key="`${ownerId}:${diagnostic.thread.id}:${diagnostic.activity?.id ?? 'draft'}`" :canvas="diagnostic as never" :authoritative-revision="Math.max(thread.thread.revision, diagnostic.thread.revision)" :show-header="false" :active="currentCanvasVisible" @leave="leave" />
+          <LearnAdaptiveDiagnosticCanvas v-else-if="diagnostic" :key="`${ownerId}:${diagnostic.thread.id}:${diagnostic.activity?.id ?? 'draft'}`" :canvas="diagnostic as never" :authoritative-revision="Math.max(thread.thread.revision, diagnostic.thread.revision)" :show-header="false" :active="currentCanvasVisible" :treatment-contract="treatment" @leave="leave" />
           <div v-else-if="detailPending" data-testid="learn-adaptive-canvas-loading" class="rounded-lg border border-border p-5" role="status" aria-live="polite">
             <h2 class="font-dm-sans text-lg font-semibold">Loading current activity…</h2>
             <p class="mt-2 text-sm text-muted-foreground">Your Void and history are available while the activity loads.</p>

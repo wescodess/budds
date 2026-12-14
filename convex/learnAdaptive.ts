@@ -1041,20 +1041,38 @@ export const setIntent = mutation({
   handler: async (ctx, args) => await setIntentInTx(ctx, args),
 })
 
-// A closed learner preference for the next boundary. The current activity and
-// response stay authoritative; Slice 2 owns replayable route consumption.
-export const applyOverride = mutation({
-  args: { threadId: v.id('learningThreads'), activityId: v.string(), option: adaptiveOverrideOptionValidator,
-    expectedRevision: v.number(), idempotencyKey: v.string() },
-  handler: async (ctx, args) => await executeAdaptiveThreadCommand(ctx, {
-    threadId: args.threadId, expectedRevision: args.expectedRevision, idempotencyKey: args.idempotencyKey,
-    commandName: 'applyOverride', payload: { activityId: args.activityId, option: args.option },
+export async function applyOverrideInTx(
+  ctx: MutationCtx,
+  args: { threadId: Id<'learningThreads'>, activityId: string, option: Infer<typeof adaptiveOverrideOptionValidator>, expectedRevision: number, idempotencyKey: string },
+  teachingGuard?: VersionedTeachingTxGuard,
+) {
+  return await executeAdaptiveThreadCommand(ctx, {
+    threadId: args.threadId,
+    expectedRevision: args.expectedRevision,
+    idempotencyKey: args.idempotencyKey,
+    ...(teachingGuard ? { teachingGuard } : {}),
+    commandName: 'applyOverride',
+    payload: { activityId: args.activityId, option: args.option },
     apply: async (commandCtx, thread, userId) => {
       const activity = thread.currentActivityId && await commandCtx.db.get(thread.currentActivityId)
+      if (teachingGuard && activity && !teachingGuard.resolveContinue({
+        rawRefs: [thread.teachingExecutionRef, activity.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(thread) && !hasStoredPilotScope(activity),
+        surface: 'canvas',
+      }).allowed) {
+        throw new AdaptiveCommandRejection('blocked', 'unavailable', 'Current activity is unavailable')
+      }
+      if (!teachingGuard && activity && !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' })) {
+        throw new AdaptiveCommandRejection('blocked', 'unavailable', 'Current activity is unavailable')
+      }
       if (!activity || activity.userId !== userId || activity.threadId !== thread._id || activity.activityId !== args.activityId) throw new Error('Current activity is unavailable')
-      const factualCanvas = activity.activityClass === 'factual' ? await loadReadyCanvas(commandCtx, userId, thread._id, { includeSavedResponse: false }) : null
+      const factualCanvas = activity.activityClass === 'factual'
+        ? teachingGuard
+          ? await loadTreatmentReadyCanvasInTx(commandCtx, userId, thread._id, teachingGuard, { includeSavedResponse: false })
+          : await loadReadyCanvas(commandCtx, userId, thread._id, { includeSavedResponse: false })
+        : null
       const diagnosticOperable = activity.activityClass === 'non_factual' ? await isOperableDiagnosticActivity(activity) : false
-      const evidenceState = await liveEvidenceState(commandCtx, thread)
+      const evidenceState = await liveEvidenceState(commandCtx, thread, teachingGuard)
       const controls = projectAdaptiveControls({ activityClass: activity.activityClass,
         activityStatus: activity.activityClass === 'factual' && (!factualCanvas || factualCanvas.status === 'blocked')
           || activity.activityClass === 'non_factual' && !diagnosticOperable ? 'blocked' : activity.status,
@@ -1073,7 +1091,15 @@ export const applyOverride = mutation({
       await commandCtx.db.patch(thread._id, { revision, updatedAt: now })
       return { value: { option: args.option, source: 'learner' as const, fixedNextPlan }, revision }
     },
-  }),
+  })
+}
+
+// A closed learner preference for the next boundary. The current activity and
+// response stay authoritative; Slice 2 owns replayable route consumption.
+export const applyOverride = mutation({
+  args: { threadId: v.id('learningThreads'), activityId: v.string(), option: adaptiveOverrideOptionValidator,
+    expectedRevision: v.number(), idempotencyKey: v.string() },
+  handler: async (ctx, args) => await applyOverrideInTx(ctx, args),
 })
 
 const HISTORY_LIMIT = 8
@@ -1633,7 +1659,7 @@ async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learnin
       || !allowsCanvas([thread.teachingExecutionRef, learningVoid.teachingExecutionRef], !hasStoredPilotScope(learningVoid))
       || activity?.activityClass === 'factual' && activity.learningVoidId !== learningVoid._id) return null
   }
-  const sourceEvidenceState = await liveEvidenceState(ctx, thread)
+  const sourceEvidenceState = await liveEvidenceState(ctx, thread, teachingGuard)
   const teachingAllowed = !activity || await canReadActivityTeaching(ctx, thread, activity, teachingGuard)
   const planValid = !LEARN_MEASUREMENT_CAPABILITIES.responses || !activity || (await replayAdaptiveActivityPlan(storedPlan(activity))).ok
   let phaseDFailClosed = false

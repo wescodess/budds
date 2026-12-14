@@ -6,6 +6,7 @@ import { getFunctionName } from 'convex/server'
 import { useLearnV2Journey } from '~/composables/useLearnV2Journey'
 import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
 import { createDefaultConvexFlowCommands, type LearnSessionFlowCommands } from '~/components/learn-v2/session-flow-seams'
+import { learnResponseIdempotencyKeySchema } from '#shared/learn-v2-responses'
 import { buildAllTeachingApiFixtures } from '../../fixtures/learn-v2-teaching-contracts'
 import {
   adaptTreatmentSessionContent,
@@ -493,9 +494,122 @@ describe('#817 Today and TodaySession routing', () => {
       'learnV2Teaching:acceptMasterySubmission',
       'learnV2Teaching:scoreMasterySubmission',
     ])
+    // Item 1 regression: every emitted delayed-check idempotency key MUST satisfy learnResponseIdempotencyKeySchema (no colons, 16..128 chars)!
+    const deliverCall = state.calls.find(call => call.name === 'learnV2Teaching:grantAssessmentDelivery')!
+    const submitCall = state.calls.find(call => call.name === 'learnV2Teaching:acceptMasterySubmission')!
+    const scoreCall = state.calls.find(call => call.name === 'learnV2Teaching:scoreMasterySubmission')!
+    const startCall = state.calls.find(call => call.name === 'learnV2Teaching:startStudySession')!
+    for (const key of [
+      startCall.args.idempotencyKey,
+      deliverCall.args.idempotencyKey,
+      (submitCall.args.submission as { idempotencyKey: unknown }).idempotencyKey,
+      scoreCall.args.idempotencyKey,
+    ]) {
+      expect(typeof key).toBe('string')
+      expect(learnResponseIdempotencyKeySchema.safeParse(key).success, String(key)).toBe(true)
+      expect(String(key)).not.toContain(':')
+    }
     expect(wrapper.emitted('completed')).toHaveLength(1)
     expect(wrapper.get('[data-testid="learn-v2-feedback"]').text()).toContain('Score: 92%')
     wrapper.unmount()
+  })
+
+  it('Fix Cycle 2 Item 2: reopened in_progress delayed check takes priority over instructional teachingProjection (even with activeTestOpen=true)', async () => {
+    state.contract.value = CONTRACT
+    state.responses.set('learnV2Teaching:getAssessmentState', () => ({
+      status: 'ok',
+      contract: CONTRACT,
+      assessmentState: {
+        version: 'learn-v2.public-api.v1',
+        status: 'available',
+        assessmentOpportunityId: 'opp_delayed_reopen_1',
+        revision: 2,
+        phase: 'test_open',
+        submissionId: null,
+        capabilities: {
+          version: 'learn-v2.assessment-capabilities.v1',
+          status: 'available',
+          canDeliver: false,
+          canSubmit: true,
+          canRequestAssistance: false,
+          canTeachSeparateCase: false,
+          canReadFeedback: false,
+          reasonCodes: [],
+        },
+      },
+    }))
+    state.responses.set('learnV2Teaching:getAssessment', () => ({
+      status: 'ok',
+      contract: CONTRACT,
+      assessment: {
+        status: 'delivered',
+        version: 'learn-v2.assessment-disclosure.v1',
+        assessmentOpportunityId: 'opp_delayed_reopen_1',
+        deliveryGrantId: 'grant_reopen_1',
+        phase: 'test_open',
+        prompt: 'Reopened delayed prompt: compute final speed after inelastic coupling.',
+        declaredStimulus: null,
+        instructions: 'Show conservation of linear momentum.',
+        responseSpec: { kind: 'bounded_rubric', version: 'learn-v2.assessment.v2', maxCodeUnits: 12000 },
+      },
+    }))
+    state.responses.set('learnV2Teaching:acceptMasterySubmission', () => ({
+      status: 'ok',
+      contract: CONTRACT,
+      receipt: { kind: 'accepted', version: 'learn-v2.responses.v1', submissionId: 'sub_reopen_1', revision: 3 },
+    }))
+    state.responses.set('learnV2Teaching:scoreMasterySubmission', () => ({
+      status: 'ok',
+      contract: CONTRACT,
+      scoring: {
+        version: 'learn-v2.public-api.v1',
+        status: 'scored',
+        submissionId: 'sub_reopen_1',
+        result: { attemptId: 'att_reopen_1', scorePercent: 100, thresholdPercent: 80, scoreCommittedAt: 200, feedbackCodes: [] },
+      },
+    }))
+
+    const staleOpenTestProjection = {
+      ...buildAllTeachingApiFixtures().today.noPriorTeaching,
+      studySessionId: 'session_delayed_reopen_1',
+      stageState: {
+        ...buildAllTeachingApiFixtures().today.noPriorTeaching.stageState,
+        activeTestOpen: true,
+      },
+    }
+    const Session = await import(path)
+    const wrapper = await mountSuspended(Session.default, {
+      props: {
+        candidate: {
+          ...candidate,
+          studySessionId: 'session_delayed_reopen_1',
+          status: 'in_progress',
+          assessmentPurpose: 'retained_transfer',
+          assessmentOpportunityId: 'opp_delayed_reopen_1',
+        },
+        teachingProjection: staleOpenTestProjection as never,
+      },
+      global: {
+        stubs: {
+          LearnV2SessionFlowPlayer: { template: '<section data-testid="wrong-instructional-player">Paused while your check is open</section>' },
+        },
+      },
+    })
+    try {
+      await flushPromises()
+      expect(wrapper.find('[data-testid="wrong-instructional-player"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="learn-v2-delayed-prompt"]').text()).toContain('Reopened delayed prompt')
+      await wrapper.get('[data-testid="learn-v2-delayed-response"]').setValue('Momentum is conserved across the coupling.')
+      await wrapper.get('[data-testid="learn-v2-confidence-5"] input').setValue()
+      await wrapper.get('[data-testid="learn-v2-delayed-submit"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="learn-v2-feedback"]').text()).toContain('Score: 100%')
+      const submitCall = state.calls.find(call => call.name === 'learnV2Teaching:acceptMasterySubmission')!
+      expect(learnResponseIdempotencyKeySchema.safeParse((submitCall.args.submission as { idempotencyKey: unknown }).idempotencyKey).success).toBe(true)
+    }
+    finally {
+      wrapper.unmount()
+    }
   })
 
   it('Finding 4: /app/learn routes treatment default draft creation and 3/3 Continue-in-your-Void handoffs cleanly', async () => {
@@ -725,6 +839,243 @@ describe('#817 Today and TodaySession routing', () => {
     }
     finally {
       wrapper.unmount()
+    }
+  })
+
+  it('Fix Cycle 2 Item 3: mounted /app/learn/void/[threadId].vue runs standalone diagnostic continuation via learnV2Teaching for treatment and legacy for ordinary with zero cross-subscriptions', async () => {
+    const diagnosticPromptPrimitive = {
+      contractVersion: 'learn-adaptive.activity-contract.v1',
+      rendererVersion: 'learn-adaptive.renderer.v1',
+      type: 'diagnostic_prompt',
+      action: 'submit_response',
+      testId: 'learn-primitive-diagnostic-prompt',
+      props: {
+        prompt: 'What do you already know, and what would be useful to learn or do next?',
+        responseFormat: 'short_text',
+        assistance: 'none',
+      },
+    }
+    const baseThread = {
+      ownerId: 'owner_1',
+      thread: {
+        id: 'thread_diag_1',
+        goal: 'Understand orbital transfer maneuvers',
+        outcome: 'Explain Hohmann transfer orbits',
+        intent: 'understand',
+        sourceScope: { kind: 'none' },
+        evidenceState: 'none',
+        lifecycle: 'draft',
+        revision: 2,
+        lifecycleChangedAt: null,
+        authorityKind: 'standalone',
+        learningVoidId: null,
+      },
+      currentActivity: null,
+      attemptContext: null,
+      artifact: null,
+      unresolvedPoint: null,
+      completion: null,
+      history: [],
+      nextAction: { kind: 'continue_draft', label: 'Start diagnostic', reasonCode: 'declared_inputs_sufficient', activityId: null },
+    }
+    const draftDiagnostic = {
+      ownerId: 'owner_1',
+      thread: { id: 'thread_diag_1', outcome: 'Explain Hohmann transfer orbits', intent: 'understand', revision: 2 },
+      status: 'draft',
+      evidenceState: 'none',
+      decisionPending: false,
+      recovery: { title: 'Starting point', body: 'No source selected yet.', action: 'Back to Learn' },
+      activity: null,
+    }
+    const activeDiagnostic = {
+      ...draftDiagnostic,
+      thread: { ...draftDiagnostic.thread, revision: 3 },
+      status: 'eligible',
+      activity: {
+        id: 'diagnostic:thread_diag_1',
+        status: 'eligible',
+        planRevision: 1,
+        primitive: diagnosticPromptPrimitive,
+        response: null,
+        requiredAction: { kind: 'submit_response', label: 'Save response' },
+      },
+    }
+
+    // 1. Enrolled treatment learner: routes getThread, getDiagnosticCanvas, continueDraft, recordDiagnosticRendered, submitDiagnosticResponse through learnV2Teaching!
+    state.contract.value = CONTRACT
+    const treatmentSubscribers = new Map<string, (value: unknown) => void>()
+    const subscribed: string[] = []
+    state.data.set('users:getUser', ref({ _id: 'owner_1' }))
+    state.data.set('learnV2Teaching:getThread', ref({ status: 'available', contract: CONTRACT, thread: baseThread }))
+    state.data.set('learnV2Teaching:getDiagnosticCanvas', ref({ status: 'available', contract: CONTRACT, diagnostic: draftDiagnostic }))
+    state.onUpdateImpl = vi.fn((reference, _args, onResult) => {
+      const name = getFunctionName(reference)
+      subscribed.push(name)
+      treatmentSubscribers.set(name, onResult)
+      const source = state.data.get(name)
+      if (source) onResult(source.value)
+      return vi.fn()
+    })
+    state.responses.set('learnV2Teaching:continueDraft', () => {
+      treatmentSubscribers.get('learnV2Teaching:getThread')?.({
+        status: 'available',
+        contract: CONTRACT,
+        thread: {
+          ...baseThread,
+          thread: { ...baseThread.thread, lifecycle: 'active', revision: 3 },
+          currentActivity: { id: 'diagnostic:thread_diag_1', status: 'eligible', activityClass: 'non_factual', purpose: 'Diagnostic', reasonCode: 'standalone_diagnostic', boundaryOrdinal: 1, attribution: null, planRevision: 1, replacesActivityId: null },
+        },
+      })
+      treatmentSubscribers.get('learnV2Teaching:getDiagnosticCanvas')?.({
+        status: 'available',
+        contract: CONTRACT,
+        diagnostic: activeDiagnostic,
+      })
+      return { status: 'ok', contract: CONTRACT, result: { kind: 'ok', revision: 3, receiptId: 'rec_diag_1', value: { status: 'eligible', activityId: 'diagnostic:thread_diag_1' } } }
+    })
+    state.responses.set('learnV2Teaching:recordDiagnosticRendered', () => ({ status: 'ok', contract: CONTRACT, result: { status: 'recorded', replayed: false } }))
+    state.responses.set('learnV2Teaching:submitDiagnosticResponse', () => ({ status: 'ok', contract: CONTRACT, result: { kind: 'ok', revision: 4, receiptId: 'rec_diag_2', value: { status: 'submitted', activityId: 'diagnostic:thread_diag_1' } } }))
+
+    const VoidPage = await import(['~', 'pages', 'app', 'learn', 'void', '[threadId].vue'].join('/'))
+    const record = useNuxtApp().$router.getRoutes().find(entry => entry.path === '/app/learn/void/:threadId()')
+    if (record) record.meta.auth = false
+    const wrapper = await mountSuspended(VoidPage.default, {
+      route: '/app/learn/void/thread_diag_1',
+      global: {
+        stubs: {
+          LearnAdaptiveEvidenceDrawer: { template: '<div />' },
+          LearnAdaptiveMemoryDrawer: { template: '<div />' },
+          LearnAdaptiveQuizContributionPicker: { template: '<div />' },
+        },
+      },
+    })
+    try {
+      await flushPromises()
+      expect(subscribed).toContain('learnV2Teaching:getThread')
+      expect(subscribed).toContain('learnV2Teaching:getDiagnosticCanvas')
+      expect(subscribed).not.toContain('learnV2Teaching:getCanvas')
+      expect(enabledFor('learnAdaptiveRecovery:getDiagnosticCanvas')).toBe(false)
+
+      await wrapper.get('[data-testid="learn-diagnostic-start"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="learn-diagnostic-prompt"]').text()).toContain('already know')
+      expect(names()).toContain('learnV2Teaching:continueDraft')
+      expect(names()).toContain('learnV2Teaching:recordDiagnosticRendered')
+
+      await wrapper.get('[data-testid="learn-diagnostic-response"]').setValue('I know circular velocity and want to study transfer burns.')
+      await wrapper.get('[data-testid="learn-diagnostic-submit"]').trigger('click')
+      await flushPromises()
+      expect(names()).toContain('learnV2Teaching:submitDiagnosticResponse')
+      expect(wrapper.get('[data-testid="learn-diagnostic-saved"]').text()).toContain('Your response is saved.')
+    }
+    finally {
+      wrapper.unmount()
+    }
+
+    // 2. Ordinary learner: uses legacy learnAdaptiveRecovery endpoints with ZERO learnV2Teaching:* subscriptions!
+    state.contract.value = null
+    state.calls.length = 0
+    state.queries.length = 0
+    state.responses.clear()
+    state.data.clear()
+    const ordinarySubscribed: string[] = []
+    state.onUpdateImpl = vi.fn((reference) => {
+      ordinarySubscribed.push(getFunctionName(reference))
+      return vi.fn()
+    })
+    state.data.set('users:getUser', ref({ _id: 'owner_1' }))
+    state.data.set('learnAdaptive:getThread', ref(baseThread))
+    state.data.set('learnAdaptiveRecovery:getDiagnosticCanvas', ref(draftDiagnostic))
+    state.responses.set('learnAdaptiveRecovery:continueDraft', () => ({ kind: 'ok', revision: 3, receiptId: 'rec_ord_1', value: { status: 'eligible', activityId: 'diagnostic:thread_diag_1' } }))
+    const ordinaryWrapper = await mountSuspended(VoidPage.default, {
+      route: '/app/learn/void/thread_diag_1',
+      global: {
+        stubs: {
+          LearnAdaptiveEvidenceDrawer: { template: '<div />' },
+          LearnAdaptiveMemoryDrawer: { template: '<div />' },
+          LearnAdaptiveQuizContributionPicker: { template: '<div />' },
+        },
+      },
+    })
+    try {
+      await flushPromises()
+      expect(ordinarySubscribed.filter(name => name.startsWith('learnV2Teaching:'))).toEqual([])
+      expect(enabledFor('learnAdaptiveRecovery:getDiagnosticCanvas')).toBe(true)
+      await ordinaryWrapper.get('[data-testid="learn-diagnostic-start"]').trigger('click')
+      await flushPromises()
+      expect(names()).toEqual(['learnAdaptiveRecovery:continueDraft'])
+    }
+    finally {
+      ordinaryWrapper.unmount()
+    }
+  })
+
+  it('Fix Cycle 2 Item 6: ReadySessionCanvas disables learn-canvas-start while checkingAccess=true and reuses accessOverride without redundant subscription', async () => {
+    const ReadyCanvas = await import(['~', 'components', 'learn-adaptive', 'ReadySessionCanvas.vue'].join('/'))
+    const readyCanvasProp = {
+      ownerId: 'owner_1',
+      status: 'ready',
+      thread: { id: 'thread_1', outcome: 'Explain transfer orbits', intent: 'understand', revision: 2 },
+      activity: {
+        id: 'ready-session:session_1',
+        status: 'eligible',
+        purpose: 'Study a supported explanation.',
+        reasonCode: 'ready_v2_session',
+        planRevision: 1,
+        evidenceScope: { version: 'learn-adaptive.canvas-evidence-scope.v1', integrityState: 'accepted', sourceRefs: ['source_1'] },
+        primitive: { contractVersion: 'learn-adaptive.activity-contract.v1', rendererVersion: 'learn-adaptive.renderer.v1', type: 'cited_explanation', action: 'continue', testId: 'learn-primitive-cited-explanation', props: { heading: 'Transfer orbits', explanation: 'Two burns transfer between orbits.', sourceRefs: ['source_1'] } },
+        fallback: { testId: 'learn-activity-fallback', title: 'Activity unavailable', body: 'Try later.', primaryAction: { label: 'Continue safely' } },
+        requiredAction: { kind: 'continue', label: 'Continue' },
+      },
+      session: { studySessionId: 'session_1', revision: 2, contentRevision: 1, planRecordRevision: 5, blueprintRecordRevision: 3, scheduledStartAt: 0, scheduledEndAt: null, timezone: 'UTC' },
+      responsePrompt: 'Explain why two burns are used.',
+    }
+
+    // 1. Standalone mount while checkingAccess=true: button MUST be disabled so clicks cannot be silently swallowed!
+    state.checkingAccess.value = true
+    state.contract.value = null
+    state.responses.set('learnV2SessionContent:startStudySession', () => ({ status: 'in_progress', sessionContentRevision: 1 }))
+    const pendingWrapper = await mountSuspended(ReadyCanvas.default, { props: { canvas: readyCanvasProp as never } })
+    try {
+      await flushPromises()
+      const startBtn = pendingWrapper.get('[data-testid="learn-canvas-start"]')
+      expect((startBtn.element as HTMLButtonElement).disabled).toBe(true)
+      await startBtn.trigger('click')
+      await flushPromises()
+      expect(names()).toEqual([])
+
+      // Once access resolves, button becomes enabled and starts cleanly!
+      state.checkingAccess.value = false
+      await flushPromises()
+      expect((startBtn.element as HTMLButtonElement).disabled).toBe(false)
+      await startBtn.trigger('click')
+      await flushPromises()
+      expect(names()).toContain('learnV2SessionContent:startStudySession')
+      expect(pendingWrapper.find('[data-testid="learn-canvas-continue"]').exists()).toBe(true)
+    }
+    finally {
+      pendingWrapper.unmount()
+    }
+
+    // 2. Hosted with accessOverride (as void/[threadId].vue passes): enabled on frame 1 even if global checkingAccess is true!
+    state.checkingAccess.value = true
+    state.calls.length = 0
+    const hostedWrapper = await mountSuspended(ReadyCanvas.default, {
+      props: {
+        canvas: readyCanvasProp as never,
+        accessOverride: { checkingAccess: false, treatmentContract: null },
+      },
+    })
+    try {
+      await flushPromises()
+      const startBtn = hostedWrapper.get('[data-testid="learn-canvas-start"]')
+      expect((startBtn.element as HTMLButtonElement).disabled).toBe(false)
+      await startBtn.trigger('click')
+      await flushPromises()
+      expect(names()).toContain('learnV2SessionContent:startStudySession')
+    }
+    finally {
+      hostedWrapper.unmount()
     }
   })
 })

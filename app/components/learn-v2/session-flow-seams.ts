@@ -26,6 +26,7 @@ import {
 } from '#shared/learn-v2-responses'
 import { LEARN_V2_CALIBRATION_COMPACT_MINUTES } from '#shared/learn-v2-scheduling'
 import {
+  createLearnCommandIdempotencyKey,
   learnCanvasTeachingProjectionSchema,
   learnTodayTeachingProjectionSchema,
   type LearnCanvasTeachingProjection,
@@ -546,11 +547,7 @@ export function buildStudySummaryItems(
 }
 
 export function createSessionCommandKey(prefix: string): string {
-  const raw = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-    ? crypto.randomUUID()
-    : `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
-  const sanitized = `${prefix}_${raw}`.replace(/[^A-Za-z0-9._~-]/g, '_')
-  return sanitized.length >= 16 ? sanitized.slice(0, 128) : sanitized.padEnd(16, '0')
+  return createLearnCommandIdempotencyKey(prefix)
 }
 
 export function deriveFeedbackIdempotencyKey(baseKey: string): string {

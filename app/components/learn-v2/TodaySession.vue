@@ -8,6 +8,7 @@ import { computed, defineComponent, h, nextTick, onBeforeUnmount, ref, useSlots,
 import { ArrowLeft, BookOpenCheck, ChevronRight, CircleCheck, Eye, Lightbulb, Lock, ShieldCheck } from '@lucide/vue'
 import LearnV2SessionFlowPlayer from '~/components/learn-v2/SessionFlowPlayer.vue'
 import {
+  createSessionCommandKey,
   parseTodayTeachingProjection,
   type LearnEnsureSessionStartedResult,
   type LearnSessionApplicationGrant,
@@ -235,8 +236,7 @@ let meaningfulStartDisposed = false
 let meaningfulStartTerminal = false
 
 function makeKey(prefix: string) {
-  const id = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`
-  return `${prefix}:${id}`
+  return createSessionCommandKey(prefix)
 }
 
 const DELAYED_ASSESSMENT_PURPOSES = new Set(['retained_transfer', 'measurement_delayed', 'measurement_cold'])
@@ -409,7 +409,7 @@ const resolvedTodayProjection = computed<LearnTodayTeachingProjection | null>(()
   return propTodayProjection.value
 })
 const phaseDSessionProjection = computed(() => {
-  if (lessonLock.value) return null
+  if (lessonLock.value || isTreatmentDelayedCheck.value) return null
   const proj = resolvedTodayProjection.value
   if (!proj || proj.status === 'legacy_baseline') return null
   return proj
@@ -1019,7 +1019,7 @@ async function retryScore() {
 
 <template>
   <section
-    v-if="isPrerequisiteRecoveryActive() || phaseDSessionProjection"
+    v-if="isPrerequisiteRecoveryActive() || (!isTreatmentDelayedCheck && phaseDSessionProjection)"
     :aria-labelledby="isPrerequisiteRecoveryActive() ? undefined : 'today-session-title'"
     :aria-label="isPrerequisiteRecoveryActive() ? 'Session recovery' : undefined"
     data-testid="learn-v2-session"

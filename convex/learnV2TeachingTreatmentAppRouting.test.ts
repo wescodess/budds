@@ -2,6 +2,7 @@
 import { convexTest, type TestConvex } from 'convex-test'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
+import type { Id } from './_generated/dataModel'
 import type { QueryCtx } from './_generated/server'
 import schema from './schema'
 import {
@@ -21,7 +22,28 @@ import { LEARN_TEACHING_CONVEX_ADAPTER_VERSION } from './lib/learnV2TeachingExec
 import { getLearnV2PublicStatus } from './lib/learnV2Access'
 import { LEARN_TEACHING_EXECUTION_REF_VERSION } from './lib/learnV2TeachingEpochContract'
 import { LEARN_MEASUREMENT_STORAGE_VERSION } from '../shared/learn-v2-measurement-storage-manifest'
-import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../shared/learn-v2-responses'
+import {
+  LEARN_V2_RESPONSE_CONTRACT_VERSION,
+  LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION,
+  LEARN_V2_VALIDITY_POLICY_VERSION,
+  learnResponseIdempotencyKeySchema,
+} from '../shared/learn-v2-responses'
+import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION } from '../shared/learn-v2-assessment-disclosure'
+import {
+  canonicalLearnV2SurfaceText,
+  LEARN_V2_ENTAILMENT_VERIFIER_VERSION,
+  LEARN_V2_PROSE_COVERAGE_VERSION,
+  LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+  LEARN_V2_SURFACE_REGISTRY,
+} from '../shared/learn-v2-session-content'
+import { LEARN_RICH_CONTENT_VERSION, type LearnRichContentBody } from '../shared/learn-rich-content'
+import {
+  LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY,
+  LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY,
+} from '../shared/learn-model-routing'
+import type { GenerateParams, GenerateResponse, ScoringGenerateResponse } from '../server/utils/ai-gateway'
+import type { resolveApplicationScorerBinding } from './lib/learnV2SessionApplication'
+import { createLearnCommandIdempotencyKey } from '../shared/learn-v2-teaching-api'
 import {
   LEARN_CONCEPT_MAPPING_POLICY_VERSION,
   LEARN_REVIEW_CLOCK_FSRS7_POLICY_VERSION,
@@ -66,7 +88,16 @@ const registryControl = vi.hoisted(() => ({
     enrollment: false,
   },
   phaseEEnabled: false,
+  generateCompletionMock: vi.fn<(params: GenerateParams) => Promise<GenerateResponse | ScoringGenerateResponse>>(),
 }))
+
+vi.mock('../server/utils/ai-gateway', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../server/utils/ai-gateway')>()
+  return {
+    ...actual,
+    generateCompletion: (params: GenerateParams) => registryControl.generateCompletionMock(params),
+  }
+})
 
 vi.mock('./lib/learnV2TeachingEpochFlag', () => ({
   get HAS_APPROVED_LEARN_TEACHING_EPOCHS() {
@@ -512,9 +543,13 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
       promptDigest?: string
       supportManifestDigest?: string
       validatedNovel?: boolean
+      assessmentContractVersion?: string
+      assessmentContractDigest?: string
+      scoringBinding?: NonNullable<Awaited<ReturnType<typeof resolveApplicationScorerBinding>>>
     },
   ) {
-    const contractDigest = sha256LearnDigest(D15_STANDARD_RUBRIC)
+    const contractVersion = args.assessmentContractVersion ?? D15_STANDARD_RUBRIC.version
+    const contractDigest = args.assessmentContractDigest ?? sha256LearnDigest(D15_STANDARD_RUBRIC)
     return await t.run(async (ctx) => {
       const fp = args.promptText
         ? await normalizedInstructionalCaseFingerprints(args.promptText, args.promptText)
@@ -553,7 +588,7 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
           blueprintRevisionId: args.seeded.blueprintRevisionId,
           objectiveId: args.seeded.targetObjectiveId,
           blueprintRecordRevision: 1,
-          assessmentContractVersion: D15_STANDARD_RUBRIC.version,
+          assessmentContractVersion: contractVersion,
           assessmentContractDigest: contractDigest,
           depth: 'working',
           subject: { kind: 'case', caseId },
@@ -599,7 +634,7 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
         blueprintRevisionId: args.seeded.blueprintRevisionId,
         objectiveId: args.seeded.targetObjectiveId,
         blueprintRecordRevision: 1,
-        assessmentContractVersion: D15_STANDARD_RUBRIC.version,
+        assessmentContractVersion: contractVersion,
         assessmentContractDigest: contractDigest,
         depth: 'working',
         contextPins: {
@@ -638,11 +673,11 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
           kind: 'session_application',
           caseId,
           promptDigest: args.promptDigest ?? sha256LearnDigest(`prompt:${args.delayedCheckId}`),
-          rubricVersion: D15_STANDARD_RUBRIC.version,
+          rubricVersion: contractVersion,
           rubricDigest: contractDigest,
           supportManifestDigest: args.supportManifestDigest ?? sha256LearnDigest(`support:${args.delayedCheckId}`),
         },
-        scoringBinding: {
+        scoringBinding: args.scoringBinding ?? {
           kind: 'deterministic',
           engineVersion: 'learn-v2.deterministic-scorer.v1',
           thresholdVersion: 'learn-v2.threshold.v1',
@@ -1222,5 +1257,877 @@ describe('#817 Fix Cycle 1 — full M1 activation registered end-to-end contract
     })
     expect(await owner.query(api.learnV2Teaching.getCanvas, { contract: CONTRACT, threadId: canvasThreadId }))
       .toEqual({ status: 'unavailable' })
+  }, 60_000)
+
+  test('Fix Cycle 2 Items 1 & 2: delayed check fallback URL (pre-start), Today start + session-URL reopen, compliant TodaySession keys, real R5 scoring -> liveReadiness promotion, and withdrawn-source fail-closed', async () => {
+    enableFullM1Activation(phaseETreatmentEpoch)
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED', 'true')
+    vi.stubEnv('LEARN_V2_SESSION_CONTENT_MODEL', 'openai/gpt-4o-mini')
+    vi.stubEnv('LEARN_V2_ENTAILMENT_VERIFIER_MODEL', 'openai/gpt-4o-mini')
+    vi.stubEnv('LEARN_V2_MASTERY_MODEL', 'openai/gpt-4o-mini')
+    vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, 'true')
+    vi.stubEnv(LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY, 'true')
+
+    const t = convexTest(schema, modules)
+    const { seeded, stamp, now, owner } = await seedStampedTreatmentPhaseDGraph(t, phaseETreatmentEpoch)
+    const v2Rubric = {
+      version: LEARN_V2_ASSESSMENT_V2_VERSION,
+      kind: 'bounded_rubric' as const,
+      responseFormat: 'short_text' as const,
+      instructions: 'Compute coupled velocity and state the isolated boundary condition.',
+      passingScorePercent: 80 as const,
+      criteria: [
+        { key: 'system-boundary', description: 'Identifies zero external net force across the system boundary.', weightPercent: 20 },
+        { key: 'equation-setup', description: 'Sets up conservation of linear momentum accurately.', weightPercent: 40 },
+        { key: 'numeric-result', description: 'Computes the exact coupled velocity.', weightPercent: 40 },
+      ],
+      essentialCriterionKeys: ['system-boundary', 'equation-setup'],
+    }
+    const delayedPromptText = 'A 1400 kg tug at 6 m/s couples with a stationary 600 kg barge. Find final speed and state the isolated boundary.'
+
+    const delayed = await t.run(async (ctx) => {
+      // Remove any learner brief snapshots so instructional admission WOULD fail with brief_snapshot_missing if it mistakenly ran on test-only delayed checks!
+      const briefs = await ctx.db.query('learnLearnerBriefSnapshots').collect()
+      for (const brief of briefs) await ctx.db.delete(brief._id)
+      const priorExposures = await ctx.db.query('learnAssessmentExposures').collect()
+      for (const exposure of priorExposures) {
+        await ctx.db.patch(exposure._id, { createdAt: now - 8 * 86_400_000, serverTime: now - 8 * 86_400_000 })
+      }
+      const catalog = await ctx.db.query('learnAssessmentCatalogs').first()
+      if (catalog) {
+        await ctx.db.patch(catalog._id, { measurementCapability: { enabled: true } })
+      }
+      await ctx.db.patch(seeded.sessionId, { status: 'completed', revision: 3 })
+      await ctx.db.patch(seeded.studyPlanRevisionId, { schedulerVersion: 'learn-v2.scheduler.v2' })
+      await ctx.db.patch(seeded.targetObjectiveId, { assessmentContract: v2Rubric })
+
+      const priorCase1Id = await ctx.db.insert('learnAssessmentCases', {
+        userId: D15_OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 10 * 86_400_000,
+        caseKey: 'fc2-prior-case-1',
+        scenarioFingerprint: sha256LearnDigest('fc2-prior-scenario-1'),
+        solutionFingerprint: sha256LearnDigest('fc2-prior-solution-1'),
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+      const priorCase2Id = await ctx.db.insert('learnAssessmentCases', {
+        userId: D15_OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 8 * 86_400_000,
+        caseKey: 'fc2-prior-case-2',
+        scenarioFingerprint: sha256LearnDigest('fc2-prior-scenario-2'),
+        solutionFingerprint: sha256LearnDigest('fc2-prior-solution-2'),
+        identityPolicyVersion: 'learn-v2.case-identity.v1',
+        usageClass: 'unknown',
+      })
+      for (const [idx, caseId] of [priorCase1Id, priorCase2Id].entries()) {
+        const valId = await ctx.db.insert('learnMeasurementValidations', {
+          userId: D15_OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          learningVoidId: seeded.voidId,
+          blueprintRevisionId: seeded.blueprintRevisionId,
+          objectiveId: seeded.targetObjectiveId,
+          blueprintRecordRevision: 1,
+          assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          assessmentContractDigest: sha256LearnDigest('fc2-prior-contract'),
+          depth: 'working',
+          subject: { kind: 'case', caseId },
+          subjectRevision: 1,
+          subjectDigest: sha256LearnDigest(`fc2-prior-val-subj-${idx}`),
+          check: 'same_case_novelty',
+          decision: 'pass',
+          reasonCode: 'instructional_holdout_checked',
+          validatorVersion: measurementItemAdapters.version,
+          validatorModel: null,
+          promptVersion: MEASUREMENT_PUBLICATION_VERSION,
+          harnessArtifactDigest: sha256LearnDigest(`fc2-prior-harness-${idx}`),
+          comparedCatalogRevision: 1,
+          corpusDigest: sha256LearnDigest(`fc2-prior-corpus-${idx}`),
+          coverageWatermark: catalog?.historyCoverageWatermark ?? 'watermark-v1',
+          evidenceStatus: 'available',
+          createdAt: now - 10 * 86_400_000,
+        })
+        await ctx.db.patch(caseId, { identityValidationId: valId, usageClass: 'instructional' })
+      }
+      const priorPass1Id = await ctx.db.insert('masteryAttempts', {
+        userId: D15_OWNER.tokenIdentifier,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.targetObjectiveId,
+        studySessionId: seeded.sessionId,
+        kind: 'independent_application',
+        attemptedAt: now - 10 * 86_400_000,
+        acceptedAt: now - 10 * 86_400_000,
+        scoreCommittedAt: now - 10 * 86_400_000,
+        idempotencyKey: 'fc2-delayed-basis-attempt-0',
+        serverScorePercent: 95,
+        usedHint: false,
+        usedReveal: false,
+        allEssentialCriteriaMet: true,
+        rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        scorerVersion: 'learn-v2.scorer.v1',
+        teachingExecutionRef: stamp,
+      })
+      const basisAttemptId = await ctx.db.insert('masteryAttempts', {
+        userId: D15_OWNER.tokenIdentifier,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.targetObjectiveId,
+        studySessionId: seeded.sessionId,
+        kind: 'independent_application',
+        attemptedAt: now - 8 * 86_400_000,
+        acceptedAt: now - 8 * 86_400_000,
+        scoreCommittedAt: now - 8 * 86_400_000,
+        idempotencyKey: 'fc2-delayed-basis-attempt-1',
+        serverScorePercent: 95,
+        usedHint: false,
+        usedReveal: false,
+        allEssentialCriteriaMet: true,
+        rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        scorerVersion: 'learn-v2.scorer.v1',
+        teachingExecutionRef: stamp,
+      })
+      const seedScoringBinding = {
+        kind: 'deterministic' as const,
+        engineVersion: 'learn-v2.deterministic-scorer.v1',
+        thresholdVersion: 'learn-v2.threshold.v1',
+        thresholdPercent: 80 as const,
+        transitionVersion: 'learn-v2.mastery-transition.v1' as const,
+      }
+      const priorOppId = await ctx.db.insert('learnAssessmentOpportunities', {
+        userId: D15_OWNER.tokenIdentifier,
+        storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+        createdAt: now - 8 * 86_400_000,
+        learningVoidId: seeded.voidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.targetObjectiveId,
+        blueprintRecordRevision: 1,
+        assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        assessmentContractDigest: sha256LearnDigest('fc2-prior-contract'),
+        depth: 'working',
+        scopeKind: 'v2',
+        evidenceStatus: 'available',
+        delayedCheckId: sha256LearnDigest('fc2-prior-opp'),
+        contextPins: { kind: 'calibration', origin: 'today' },
+        purpose: { kind: 'independent_application' },
+        assessmentPins: {
+          kind: 'session_application',
+          caseId: priorCase2Id,
+          promptDigest: sha256LearnDigest('fc2-prior-prompt'),
+          rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          rubricDigest: sha256LearnDigest('fc2-prior-contract'),
+          supportManifestDigest: sha256LearnDigest('fc2-prior-support'),
+        },
+        scoringBinding: seedScoringBinding,
+        phase: 'scored_pass',
+        revision: 1,
+        eligibilityPolicyVersion: 'v1',
+        operationalEligibility: 'eligible',
+        dueAt: now - 8 * 86_400_000,
+        openAt: now - 8 * 86_400_000,
+        closeAt: now - 7 * 86_400_000,
+        checkSequence: 0,
+        originalSlot: true,
+        deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: true },
+        teachingExecutionRef: stamp,
+      })
+      const makePriorResponse = async (tag: string, at: number, caseId: Id<'learnAssessmentCases'>) => {
+        const exposureId = await ctx.db.insert('learnAssessmentExposures', {
+          userId: D15_OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: at,
+          serverTime: at,
+          learningVoidId: seeded.voidId,
+          blueprintRevisionId: seeded.blueprintRevisionId,
+          objectiveId: seeded.targetObjectiveId,
+          assessmentOpportunityId: priorOppId,
+          caseId,
+          purpose: 'practice',
+          status: 'granted',
+          projectionDigest: sha256LearnDigest(`fc2-proj-${tag}`),
+          deliveryReceiptHash: sha256LearnDigest(`fc2-del-${tag}`),
+          policyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+          provenanceVersion: 'learn-v2.today-delivery.v1',
+          teachingExecutionRef: stamp,
+        })
+        const receiptId = await ctx.db.insert('learnResponseCommandReceipts', {
+          userId: D15_OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: at,
+          learningVoidId: seeded.voidId,
+          idempotencyKeyHash: sha256LearnDigest(`fc2-receipt-${tag}`),
+          requestDigest: sha256LearnDigest(`fc2-req-${tag}`),
+          commandVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+          result: { kind: 'rejected', reasonCode: 'pending' },
+          expiresAt: at + 3_600_000,
+          teachingExecutionRef: stamp,
+        })
+        const responseId = await ctx.db.insert('learnResponses', {
+          userId: D15_OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: at,
+          scopeKind: 'v2',
+          learningVoidId: seeded.voidId,
+          blueprintRevisionId: seeded.blueprintRevisionId,
+          blueprintRecordRevision: 1,
+          objectiveId: seeded.targetObjectiveId,
+          assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          assessmentContractDigest: sha256LearnDigest('fc2-prior-contract'),
+          depth: 'working',
+          contextPins: {
+            kind: 'session',
+            studyPlanId: seeded.studyPlanId,
+            studyPlanRevisionId: seeded.studyPlanRevisionId,
+            planRevision: 1,
+            planRecordRevision: 1,
+            studySessionId: seeded.sessionId,
+            sessionRevision: 3,
+            sessionContentId: seeded.contentId,
+            contentRevision: 1,
+            contentInputDigest: sha256LearnDigest('fc2-prior-content'),
+            generatorVersion: 'learn-v2.session-content-generator.v2',
+          },
+          evidenceStatus: 'available',
+          acceptedAt: at,
+          payloadDigest: sha256LearnDigest(`fc2-payload-${tag}`),
+          confidence: 4,
+          assistanceSnapshot: {
+            policyVersion: 'learn-v2.assistance.v2',
+            state: 'unassisted',
+            assistanceRevision: 1,
+            substantiveHintUsedAt: null,
+            answerRevealedAt: null,
+            priorExposure: 'prospectively_unexposed',
+            outsideHelp: 'not_reported',
+            pasteObserved: false,
+            focusLossObserved: false,
+            instrumentationVersion: 'inst.v1',
+            instrumentationProvenance: 'server_verified',
+          },
+          validitySnapshot: {
+            policyVersion: LEARN_V2_VALIDITY_POLICY_VERSION,
+            status: 'valid',
+            measurementEligible: true,
+            masteryEligible: true,
+            exclusionReasons: [],
+          },
+          bodyAvailability: 'available',
+          currentEligibility: 'eligible',
+          responseContractVersion: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+          disclosurePolicyVersion: LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION,
+          receiptId,
+          assessmentOpportunityId: priorOppId,
+          assessmentPins: {
+            kind: 'session_application',
+            caseId,
+            promptDigest: sha256LearnDigest('fc2-prior-prompt'),
+            rubricVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+            rubricDigest: sha256LearnDigest('fc2-prior-contract'),
+            supportManifestDigest: sha256LearnDigest('fc2-prior-support'),
+          },
+          scoringBinding: seedScoringBinding,
+          deliveryGrantId: exposureId,
+          responseContextVersion: 'learn-v2.response-context.v1',
+          flow: 'today',
+          measurementContext: { status: 'not_enrolled' },
+          teachingExecutionRef: stamp,
+        })
+        await ctx.db.insert('learnResponseEvidenceLinks', {
+          userId: D15_OWNER.tokenIdentifier,
+          storageVersion: LEARN_MEASUREMENT_STORAGE_VERSION,
+          createdAt: at,
+          evidenceStatus: 'available',
+          submissionId: responseId,
+          aggregate: { learningVoidId: seeded.voidId },
+          learningVoidId: seeded.voidId,
+          dependency: {
+            kind: 'snapshot',
+            sourceSnapshotId: seeded.srcSnapshotB,
+            sourceSnapshotRevision: 1,
+            sourceRecordRevision: 1,
+            supportManifestDigest: sha256LearnDigest('fc2-prior-support'),
+          },
+        })
+        return responseId
+      }
+      const priorSub1Id = await makePriorResponse('1', now - 10 * 86_400_000, priorCase1Id)
+      const priorSub2Id = await makePriorResponse('2', now - 8 * 86_400_000, priorCase2Id)
+      await ctx.db.patch(priorPass1Id, { submissionId: priorSub1Id })
+      await ctx.db.patch(basisAttemptId, { submissionId: priorSub2Id })
+      const delayedSessionId = await ctx.db.insert('studySessions', {
+        userId: D15_OWNER.tokenIdentifier,
+        studyPlanRevisionId: seeded.studyPlanRevisionId,
+        primaryObjectiveId: seeded.targetObjectiveId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: now - 60_000,
+        scheduledEndAt: now + 3_600_000,
+        timezone: 'UTC',
+        placementKind: 'retained_review',
+        assessmentPurpose: 'retained_transfer',
+        basisAttemptId,
+        teachingExecutionRef: stamp,
+      })
+      const delayedJobId = await ctx.db.insert('learnJobs', {
+        userId: D15_OWNER.tokenIdentifier,
+        learningVoidId: seeded.voidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        studyPlanRevisionId: seeded.studyPlanRevisionId,
+        studySessionId: delayedSessionId,
+        assessmentPurpose: 'retained_transfer',
+        type: 'session_content_generation',
+        status: 'queued',
+        revision: 1,
+        idempotencyKey: 'fc2-delayed-job-1',
+        requestFingerprint: 'fc2-delayed-fp-1',
+        inputDigest: sha256LearnDigest('fc2-delayed-in-1'),
+        expectedVoidRevision: (await ctx.db.get(seeded.voidId))!.revision,
+        expectedBlueprintRecordRevision: (await ctx.db.get(seeded.blueprintRevisionId))!.recordRevision,
+        expectedSessionRevision: 1,
+        attempts: 0,
+        dispatchSupportingSourceSnapshotIds: [seeded.srcSnapshotB],
+        providerEnabled: true,
+        providerPolicyVersion: 'learn-v2.session-content-provider.v1',
+        teachingExecutionRef: stamp,
+        createdAt: now,
+        updatedAt: now,
+      })
+      await ctx.db.insert('learnMasteryLadderRecords', {
+        userId: D15_OWNER.tokenIdentifier,
+        scopeKey: await masteryScopeKey(D15_OWNER.tokenIdentifier, seeded.blueprintRevisionId, seeded.targetObjectiveId),
+        learningVoidId: seeded.voidId,
+        blueprintRevisionId: seeded.blueprintRevisionId,
+        objectiveId: seeded.targetObjectiveId,
+        assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+        transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+        rung: 'practising',
+        liveReadiness: false,
+        evidenceAvailability: 'available',
+        proofSequenceEpoch: 1,
+        recordRevision: 1,
+        lastDecisionSequence: 2,
+        independentBasis: [
+          {
+            submissionId: priorSub1Id,
+            attemptId: priorPass1Id,
+            caseId: priorCase1Id,
+            sequence: 1,
+            acceptedAtUtcMs: now - 10 * 86_400_000,
+            scoreCommittedAtUtcMs: now - 10 * 86_400_000,
+          },
+          {
+            submissionId: priorSub2Id,
+            attemptId: basisAttemptId,
+            caseId: priorCase2Id,
+            sequence: 2,
+            acceptedAtUtcMs: now - 8 * 86_400_000,
+            scoreCommittedAtUtcMs: now - 8 * 86_400_000,
+          },
+        ],
+        retainedBasis: [],
+        lastVerifiedResultAtUtcMs: now - 8 * 86_400_000,
+        lastTeachingOrHelpAtUtcMs: now - 8 * 86_400_000,
+        teachingEpochPin: stamp,
+        createdAt: now - 10 * 86_400_000,
+        updatedAt: now - 8 * 86_400_000,
+      })
+      return { delayedSessionId, delayedJobId }
+    })
+
+    // Generate the real delayed check through the registered Phase E treatment session-content generator!
+    let scorerCall = 0
+    registryControl.generateCompletionMock.mockReset()
+      .mockImplementationOnce(async (params: GenerateParams): Promise<GenerateResponse> => {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          primaryObjective: { alias: string }
+          primarySources: Array<{ alias: string }>
+        }
+        const descriptor = LEARN_V2_SURFACE_REGISTRY.independent_application_prompt
+        const body: LearnRichContentBody = {
+          version: LEARN_RICH_CONTENT_VERSION,
+          segments: [{ kind: 'markdown', source: delayedPromptText, claimOrders: [0] }],
+        }
+        const canonicalText = canonicalLearnV2SurfaceText(body, null)
+        return {
+          id: 'fc2-gen-c2',
+          model: params.model,
+          choices: [{
+            index: 0,
+            finish_reason: 'stop',
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                version: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
+                proseCoverageVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
+                richContentVersion: LEARN_RICH_CONTENT_VERSION,
+                purpose: 'review',
+                primaryObjectiveId: payload.primaryObjective.alias,
+                surface: {
+                  surfaceId: 'surface_independent_application_prompt',
+                  role: 'independent_application_prompt',
+                  path: descriptor.path,
+                  targetObjectiveId: payload.primaryObjective.alias,
+                  evidenceGroup: descriptor.evidenceGroup,
+                  caseRole: descriptor.caseRole,
+                  caseAlias: 'case_app_fc2_r5',
+                  releaseBoundary: descriptor.releaseBoundary,
+                  provenanceTier: 'T0_accepted_evidence',
+                  provenanceLabel: 'source_checked',
+                  t1Attribution: null,
+                  body,
+                  canonicalText,
+                  ranges: [{ startCodeUnit: 0, endCodeUnit: canonicalText.length, kind: 'assertion', claimOrders: [0] }],
+                  claimOrders: [0],
+                  comparisonGuide: null,
+                  fadedPractice: null,
+                },
+                claims: [{
+                  order: 0,
+                  claim: 'Total linear momentum is conserved across an isolated tug-barge coupling.',
+                  provenanceTier: 'T0_accepted_evidence',
+                  evidenceGroup: 'primary',
+                  targetObjectiveId: payload.primaryObjective.alias,
+                  supportSourceSnapshotIds: [payload.primarySources[0]!.alias],
+                  t1Attribution: null,
+                }],
+              }),
+            },
+          }],
+          usage: { prompt_tokens: 100, completion_tokens: 120, total_tokens: 220 },
+        }
+      })
+      .mockImplementationOnce(async (params: GenerateParams): Promise<GenerateResponse> => {
+        const payload = JSON.parse(params.messages[1]!.content) as {
+          claims: Array<{ order: number, supportSourceSnapshotIds: string[] }>
+          sources: Array<{ sourceSnapshotId: string, sourceExcerptId: string }>
+        }
+        const excerptBySource = new Map(payload.sources.map(src => [src.sourceSnapshotId, src.sourceExcerptId]))
+        return {
+          id: 'fc2-gen-c3',
+          model: params.model,
+          choices: [{
+            index: 0,
+            finish_reason: 'stop',
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                version: LEARN_V2_ENTAILMENT_VERIFIER_VERSION,
+                decisions: payload.claims.flatMap(claim =>
+                  claim.supportSourceSnapshotIds.map(sourceSnapshotId => ({
+                    claimOrder: claim.order,
+                    sourceSnapshotId,
+                    sourceExcerptId: excerptBySource.get(sourceSnapshotId)!,
+                    decision: 'entailed',
+                    verifierVersion: LEARN_V2_ENTAILMENT_VERIFIER_VERSION,
+                    confidence: 0.95,
+                  })),
+                ),
+              }),
+            },
+          }],
+          usage: { prompt_tokens: 90, completion_tokens: 60, total_tokens: 150 },
+        }
+      })
+      .mockImplementation(async (params: GenerateParams): Promise<ScoringGenerateResponse> => {
+        scorerCall += 1
+        const id = `fc2-r5-${scorerCall}`
+        return {
+          id,
+          model: params.model,
+          choices: [{
+            index: 0,
+            finish_reason: 'stop',
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                criterionResults: [
+                  { key: 'system-boundary', awarded: true },
+                  { key: 'equation-setup', awarded: true },
+                  { key: 'numeric-result', awarded: true },
+                ],
+                misconceptionTags: [],
+              }),
+            },
+          }],
+          usage: { prompt_tokens: 100, completion_tokens: 40, total_tokens: 140 },
+          scoringProvenance: {
+            version: 'learn-v2.scoring-provenance.v1',
+            metadataValid: true,
+            requestedModel: params.model,
+            selectedModel: params.model,
+            servingProvider: 'DeepInfra',
+            upstreamRequestId: `up-${id}`,
+            endpoint: null,
+            revision: null,
+            fingerprint: `fp-${id}`,
+            strategy: 'direct',
+            attemptCount: 1,
+            attempts: null,
+            pipelineTypes: [],
+            finishReason: 'stop',
+            nativeFinishReason: 'stop',
+            refused: false,
+            errored: false,
+            usage: { inputTokens: 100, outputTokens: 40, costMicroUsd: 10 },
+          },
+        }
+      })
+
+    const generated = await t.action(internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+      tokenIdentifier: D15_OWNER.tokenIdentifier,
+      jobId: delayed.delayedJobId,
+      expectedRevision: 1,
+    })
+    expect(generated).toMatchObject({ status: 'ready' })
+    const generatedSession = await t.run(async ctx => await ctx.db.get(delayed.delayedSessionId))
+    const oppId = generatedSession!.assessmentOpportunityId!
+    const readySessionRevision = generatedSession!.revision
+    expect(oppId).toBeTruthy()
+    // Ensure the generated delayed check's open window is due now for immediate delivery.
+    await t.run(async (ctx) => {
+      await ctx.db.patch(oppId, { openAt: now - 60_000, closeAt: now + 3_600_000 })
+    })
+
+    // (a) BEFORE start: "Continue in your Void" fallback URL returns playable non-null content WITHOUT brief_snapshot_missing block and WITHOUT instructional teachingProjection!
+    const preStartState = await owner.query(api.learnV2Teaching.getAssessmentState, {
+      contract: CONTRACT,
+      version: 'learn-v2.public-api.v1',
+      assessmentOpportunityId: oppId,
+      flow: 'today',
+    })
+    expect(preStartState, JSON.stringify(preStartState)).toMatchObject({
+      status: 'ok',
+      assessmentState: { status: 'available', capabilities: { canDeliver: true } },
+    })
+    const preStartCandidate = await owner.query(api.learnV2Teaching.getSessionCandidate, {
+      contract: CONTRACT,
+      learningVoidId: seeded.voidId,
+      studySessionId: delayed.delayedSessionId,
+    })
+    expect(preStartCandidate).toMatchObject({
+      status: 'available',
+      candidate: {
+        status: 'ready',
+        studySessionId: delayed.delayedSessionId,
+        content: { revision: 1 },
+        assessmentPurpose: 'retained_transfer',
+        assessmentOpportunityId: oppId,
+      },
+    })
+    expect(preStartCandidate.status === 'available' && preStartCandidate.candidate.teachingProjection).toBeUndefined()
+    expect(preStartCandidate.status === 'available' && preStartCandidate.candidate.readiness).toBeUndefined()
+
+    // Verify TodaySession's exact key generator passes learnResponseIdempotencyKeySchema!
+    const startKey = createLearnCommandIdempotencyKey('learn-v2-start')
+    const deliverKey = createLearnCommandIdempotencyKey('learn-v2-delayed-deliver')
+    const submitKey = createLearnCommandIdempotencyKey('learn-v2-delayed-submit')
+    const scoreKey = createLearnCommandIdempotencyKey('learn-v2-delayed-score')
+    for (const key of [startKey, deliverKey, submitKey, scoreKey]) {
+      expect(learnResponseIdempotencyKeySchema.safeParse(key).success, key).toBe(true)
+    }
+
+    // Explicitly prove grantAssessmentDelivery accepts TodaySession's compliant key BEFORE startStudySession delivers it!
+    const delivered = await owner.mutation(api.learnV2Teaching.grantAssessmentDelivery, {
+      contract: CONTRACT,
+      version: 'learn-v2.public-api.v1',
+      assessmentOpportunityId: oppId,
+      expectedRevision: 1,
+      idempotencyKey: deliverKey,
+      flow: 'today',
+    })
+    expect(delivered).toMatchObject({
+      status: 'ok',
+      delivery: { status: 'granted', phase: 'test_open', revision: 2 },
+    })
+
+    // Start via Today -> session is now in_progress with active test_open delayed check!
+    const started = await owner.mutation(api.learnV2Teaching.startStudySession, {
+      contract: CONTRACT,
+      studySessionId: delayed.delayedSessionId,
+      expectedSessionRevision: readySessionRevision,
+      expectedContentRevision: 1,
+      idempotencyKey: startKey,
+    })
+    expect(started).toMatchObject({ status: 'ok', result: { status: 'in_progress' } })
+
+    // (b) REOPEN /app/learn/[learningVoidId]/sessions/[sessionId] AFTER start:
+    // MUST return non-null content, assessmentPurpose, assessmentOpportunityId, and ZERO instructional teachingProjection!
+    const reopenedCandidate = await owner.query(api.learnV2Teaching.getSessionCandidate, {
+      contract: CONTRACT,
+      learningVoidId: seeded.voidId,
+      studySessionId: delayed.delayedSessionId,
+    })
+    expect(reopenedCandidate).toMatchObject({
+      status: 'available',
+      candidate: {
+        status: 'in_progress',
+        studySessionId: delayed.delayedSessionId,
+        content: { revision: 1 },
+        assessmentPurpose: 'retained_transfer',
+        assessmentOpportunityId: oppId,
+      },
+    })
+    expect(reopenedCandidate.status === 'available' && reopenedCandidate.candidate.teachingProjection).toBeUndefined()
+
+    // Submit with TodaySession's compliant submitKey -> real R5 scoring with scoreKey -> liveReadiness promotes to true!
+    const accepted = await owner.mutation(api.learnV2Teaching.acceptMasterySubmission, {
+      contract: CONTRACT,
+      submission: {
+        version: 'learn-v2.responses.v1',
+        idempotencyKey: submitKey,
+        response: {
+          target: { assessmentOpportunityId: oppId },
+          expectedRevision: 2,
+          payload: { kind: 'text', text: 'Because external net force is zero, total momentum is conserved: (1400*6)/(1400+600) = 4.2 m/s.' },
+          confidence: 5,
+        },
+      },
+    })
+    expect(accepted).toMatchObject({ status: 'ok', receipt: { kind: 'accepted' } })
+    if (accepted.status !== 'ok' || accepted.receipt.kind !== 'accepted') throw new Error('expected accepted delayed submission')
+
+    const scored = await owner.action(api.learnV2Teaching.scoreMasterySubmission, {
+      contract: CONTRACT,
+      version: 'learn-v2.public-api.v1',
+      submissionId: accepted.receipt.submissionId,
+      idempotencyKey: scoreKey,
+    })
+    expect(scored).toMatchObject({
+      status: 'ok',
+      scoring: {
+        status: 'scored',
+        result: { scorePercent: 100 },
+      },
+    })
+    expect(JSON.stringify(scored)).not.toContain(D15_CANARIES.rubricCriterionCanary)
+
+    const ladderAfter = await t.run(async (ctx) => {
+      const scope = await masteryScopeKey(D15_OWNER.tokenIdentifier, seeded.blueprintRevisionId, seeded.targetObjectiveId)
+      return await ctx.db.query('learnMasteryLadderRecords')
+        .withIndex('by_userId_and_scopeKey', q => q.eq('userId', D15_OWNER.tokenIdentifier).eq('scopeKey', scope))
+        .unique()
+    })
+    expect(ladderAfter).toMatchObject({ rung: 'independent', liveReadiness: true })
+    expect(ladderAfter?.independentBasis).toHaveLength(3)
+
+    // (c) Canonical rights withdrawal on supporting source MUST fail closed on getSessionCandidate immediately!
+    await t.run(async (ctx) => {
+      await ctx.db.patch(seeded.srcSnapshotB, { rightsStatus: 'prohibited', effectiveStatus: 'unavailable' })
+    })
+    expect(await owner.query(api.learnV2Teaching.getSessionCandidate, {
+      contract: CONTRACT,
+      learningVoidId: seeded.voidId,
+      studySessionId: delayed.delayedSessionId,
+    })).toEqual({ status: 'unavailable' })
+  }, 60_000)
+
+  test('Fix Cycle 2 Item 3: treatment standalone diagnostic continuation works end-to-end and denies foreign, non-enrolled, revoked, mixed-lineage, and withdrawn-source calls', async () => {
+    enableFullM1Activation()
+    const t = convexTest(schema, modules)
+    const owner = await setupUser(t, TREATMENT, treatmentEpoch)
+    const foreign = await setupUser(t, BASELINE, treatmentEpoch)
+    const ordinary = await setupUser(t, ORDINARY)
+
+    // 1. Draft creation -> prepareInitialDecision -> getThread -> getDiagnosticCanvas -> continueDraft -> recordDiagnosticRendered -> applyOverride -> submitDiagnosticResponse!
+    const created = await owner.mutation(api.learnV2Teaching.createThreadDraft, {
+      contract: CONTRACT,
+      need: 'Understand orbital transfer maneuvers',
+      outcome: 'Explain Hohmann transfer orbits clearly',
+      intent: 'understand',
+      availableTime: '25',
+      sourceScope: { kind: 'none' },
+      idempotencyKey: 'fc2_diag_create_0001',
+    })
+    expect(created).toMatchObject({ status: 'ok', result: { kind: 'created' } })
+    if (created.status !== 'ok' || created.result.kind !== 'created') throw new Error('expected created treatment draft')
+    const threadId = created.result.thread.id
+
+    const prepared = await owner.mutation(api.learnV2Teaching.prepareInitialDecision, {
+      contract: CONTRACT,
+      threadId,
+      expectedRevision: 1,
+      idempotencyKey: 'fc2_diag_prepare_0001',
+    })
+    expect(prepared).toMatchObject({ status: 'ok', decision: { kind: 'ok', revision: 2, value: { status: 'not_required' } } })
+
+    const threadBefore = await owner.query(api.learnV2Teaching.getThread, { contract: CONTRACT, threadId })
+    expect(threadBefore).toMatchObject({
+      status: 'available',
+      thread: { thread: { id: threadId, authorityKind: 'standalone', revision: 2 }, currentActivity: null },
+    })
+
+    const draftDiagnostic = await owner.query(api.learnV2Teaching.getDiagnosticCanvas, { contract: CONTRACT, threadId })
+    expect(draftDiagnostic).toMatchObject({
+      status: 'available',
+      diagnostic: {
+        thread: { id: threadId, revision: 2 },
+        status: 'draft',
+        decisionPending: false,
+        activity: null,
+      },
+    })
+
+    // Legacy diagnostic endpoints refuse the stamped treatment thread!
+    expect(await owner.query(api.learnAdaptiveRecovery.getDiagnosticCanvas, { threadId })).toBeNull()
+    expect(await owner.mutation(api.learnAdaptiveRecovery.continueDraft, {
+      threadId,
+      expectedRevision: 2,
+      idempotencyKey: 'fc2_diag_legacy_blocked_0001',
+    })).toMatchObject({ kind: 'blocked', code: 'unavailable' })
+
+    const continued = await owner.mutation(api.learnV2Teaching.continueDraft, {
+      contract: CONTRACT,
+      threadId,
+      expectedRevision: 2,
+      idempotencyKey: 'fc2_diag_continue_0001',
+    })
+    expect(continued).toMatchObject({
+      status: 'ok',
+      result: { kind: 'ok', revision: 3, value: { status: 'eligible', activityId: `diagnostic:${String(threadId)}` } },
+    })
+    // Idempotent replay
+    expect(await owner.mutation(api.learnV2Teaching.continueDraft, {
+      contract: CONTRACT,
+      threadId,
+      expectedRevision: 2,
+      idempotencyKey: 'fc2_diag_continue_0001',
+    })).toEqual(continued)
+    const activityId = `diagnostic:${String(threadId)}`
+
+    const activeDiagnostic = await owner.query(api.learnV2Teaching.getDiagnosticCanvas, { contract: CONTRACT, threadId })
+    expect(activeDiagnostic).toMatchObject({
+      status: 'available',
+      diagnostic: {
+        status: 'eligible',
+        activity: {
+          id: activityId,
+          status: 'eligible',
+          primitive: { type: 'diagnostic_prompt', action: 'submit_response' },
+          response: null,
+        },
+      },
+    })
+
+    const acked = await owner.mutation(api.learnV2Teaching.recordDiagnosticRendered, {
+      contract: CONTRACT,
+      threadId,
+      activityId,
+    })
+    expect(acked).toEqual({ status: 'ok', contract: CONTRACT, result: { status: 'recorded', replayed: false } })
+    expect(await owner.mutation(api.learnV2Teaching.recordDiagnosticRendered, {
+      contract: CONTRACT,
+      threadId,
+      activityId,
+    })).toEqual({ status: 'ok', contract: CONTRACT, result: { status: 'recorded', replayed: true } })
+
+    const overridden = await owner.mutation(api.learnV2Teaching.applyOverride, {
+      contract: CONTRACT,
+      threadId,
+      activityId,
+      option: 'time_15',
+      expectedRevision: 3,
+      idempotencyKey: 'fc2_diag_override_0001',
+    })
+    expect(overridden).toMatchObject({
+      status: 'ok',
+      result: { kind: 'ok', revision: 4, value: { option: 'time_15', source: 'learner' } },
+    })
+
+    const submitted = await owner.mutation(api.learnV2Teaching.submitDiagnosticResponse, {
+      contract: CONTRACT,
+      threadId,
+      activityId,
+      expectedRevision: 4,
+      response: 'I know circular orbit speed and want to master two-burn transfers.',
+      idempotencyKey: 'fc2_diag_submit_0001',
+    })
+    expect(submitted).toMatchObject({
+      status: 'ok',
+      result: { kind: 'ok', revision: 5, value: { status: 'submitted', activityId } },
+    })
+    const afterSubmit = await owner.query(api.learnV2Teaching.getDiagnosticCanvas, { contract: CONTRACT, threadId })
+    expect(afterSubmit).toMatchObject({
+      status: 'available',
+      diagnostic: {
+        status: 'submitted',
+        activity: {
+          id: activityId,
+          status: 'submitted',
+          response: 'I know circular orbit speed and want to master two-burn transfers.',
+        },
+      },
+    })
+    const threadAfter = await owner.query(api.learnV2Teaching.getThread, { contract: CONTRACT, threadId })
+    expect(threadAfter).toMatchObject({
+      status: 'available',
+      thread: {
+        thread: { id: threadId, revision: 5 },
+        nextAction: { kind: 'review_saved_response', label: 'Your response is saved' },
+      },
+    })
+    // Zero plaintext diagnostic response stored in command receipts!
+    const receipts = await t.run(ctx => ctx.db.query('learnActivityCommandReceipts').withIndex('by_userId_and_threadId', q => q.eq('userId', TREATMENT.tokenIdentifier).eq('threadId', threadId)).collect())
+    expect(JSON.stringify(receipts)).not.toContain('two-burn transfers')
+
+    // 2. Negative controls: foreign owner & non-enrolled ordinary learner denied across all 5 endpoints!
+    for (const actor of [foreign, ordinary]) {
+      expect(await actor.query(api.learnV2Teaching.getDiagnosticCanvas, { contract: CONTRACT, threadId })).toEqual({ status: 'unavailable' })
+      expect(await actor.mutation(api.learnV2Teaching.continueDraft, { contract: CONTRACT, threadId, expectedRevision: 5, idempotencyKey: 'fc2_diag_denied_continue' })).toEqual({ status: 'unavailable' })
+      expect(await actor.mutation(api.learnV2Teaching.recordDiagnosticRendered, { contract: CONTRACT, threadId, activityId })).toEqual({ status: 'unavailable' })
+      expect(await actor.mutation(api.learnV2Teaching.submitDiagnosticResponse, { contract: CONTRACT, threadId, activityId, expectedRevision: 5, response: 'denied', idempotencyKey: 'fc2_diag_denied_submit' })).toEqual({ status: 'unavailable' })
+      expect(await actor.mutation(api.learnV2Teaching.applyOverride, { contract: CONTRACT, threadId, activityId, option: 'time_45', expectedRevision: 5, idempotencyKey: 'fc2_diag_denied_override' })).toEqual({ status: 'unavailable' })
+    }
+
+    // 3. Mixed lineage: unstamped legacy thread & mismatched activity stamp denied!
+    const legacyDraft = await ordinary.mutation(api.learnAdaptiveDrafts.createThreadDraft, {
+      need: 'Legacy ordinary goal',
+      outcome: 'Ordinary outcome',
+      intent: 'understand',
+      availableTime: '25',
+      sourceScope: { kind: 'none' },
+      idempotencyKey: 'fc2_diag_ordinary_draft_01',
+    })
+    if (legacyDraft.kind !== 'created') throw new Error('expected ordinary draft')
+    expect(await owner.query(api.learnV2Teaching.getDiagnosticCanvas, { contract: CONTRACT, threadId: legacyDraft.thread.id })).toEqual({ status: 'unavailable' })
+    const actDoc = await t.run(async ctx => (await ctx.db.get(threadId))!.currentActivityId!)
+    const originalStamp = await t.run(async ctx => (await ctx.db.get(actDoc))!.teachingExecutionRef)
+    await t.run(ctx => ctx.db.patch(actDoc, { teachingExecutionRef: undefined }))
+    expect(await owner.query(api.learnV2Teaching.getDiagnosticCanvas, { contract: CONTRACT, threadId })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.recordDiagnosticRendered, { contract: CONTRACT, threadId, activityId })).toEqual({ status: 'unavailable' })
+    await t.run(ctx => ctx.db.patch(actDoc, { teachingExecutionRef: originalStamp }))
+
+    // 4. Withdrawn / deleted folder source anchor -> prepareInitialDecision rejects & getDiagnosticCanvas surfaces evidenceState='unavailable'!
+    const folderId = await owner.mutation(api.folders.createFolder, { name: 'Temporary Folder' })
+    const folderDraft = await owner.mutation(api.learnV2Teaching.createThreadDraft, {
+      contract: CONTRACT,
+      need: 'Study folder material',
+      outcome: 'Summarize folder',
+      intent: 'understand',
+      availableTime: '25',
+      sourceScope: { kind: 'folder', folderId },
+      idempotencyKey: 'fc2_diag_folder_draft_01',
+    })
+    if (folderDraft.status !== 'ok' || folderDraft.result.kind !== 'created') throw new Error('expected folder draft')
+    const folderThreadId = folderDraft.result.thread.id
+    await t.run(ctx => ctx.db.delete(folderId))
+    await expect(owner.mutation(api.learnV2Teaching.prepareInitialDecision, {
+      contract: CONTRACT,
+      threadId: folderThreadId,
+      expectedRevision: 1,
+      idempotencyKey: 'fc2_diag_folder_prepare_01',
+    })).rejects.toThrow(/Selected source is unavailable/i)
+    const unavailableSourceDiag = await owner.query(api.learnV2Teaching.getDiagnosticCanvas, { contract: CONTRACT, threadId: folderThreadId })
+    expect(unavailableSourceDiag).toMatchObject({ status: 'available', diagnostic: { evidenceState: 'unavailable' } })
+
+    // 5. Revoked treatment entitlement -> denied across all diagnostic endpoints immediately!
+    await t.run(async (ctx) => {
+      const user = (await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', TREATMENT.tokenIdentifier)).unique())!
+      await ctx.db.patch(user._id, { learnTeachingMembership: undefined })
+    })
+    expect(await owner.query(api.learnV2Teaching.getDiagnosticCanvas, { contract: CONTRACT, threadId })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.continueDraft, { contract: CONTRACT, threadId, expectedRevision: 5, idempotencyKey: 'fc2_diag_revoked_continue' })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.recordDiagnosticRendered, { contract: CONTRACT, threadId, activityId })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.submitDiagnosticResponse, { contract: CONTRACT, threadId, activityId, expectedRevision: 5, response: 'revoked', idempotencyKey: 'fc2_diag_revoked_submit' })).toEqual({ status: 'unavailable' })
+    expect(await owner.mutation(api.learnV2Teaching.applyOverride, { contract: CONTRACT, threadId, activityId, option: 'time_45', expectedRevision: 5, idempotencyKey: 'fc2_diag_revoked_override' })).toEqual({ status: 'unavailable' })
   }, 60_000)
 })

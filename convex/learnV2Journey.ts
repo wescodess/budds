@@ -49,6 +49,7 @@ import {
 } from './lib/learnV2PhaseDCanvasProjection'
 import { observeRootTeachingAccount } from './lib/learnV2TeachingExecution'
 import { isPhaseEDelayedTestOnlySession } from './lib/learnV2PhaseEDelayedCheck'
+import { readLearnAssessmentStateForOwner } from './lib/learnV2AssessmentDelivery'
 import { isTestOnlyMeasurementSession } from './lib/learnV2MeasurementItems'
 import type { VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
 import { journeyHubValidator, journeySessionCandidateValidator, journeyValidator, type nextActionValidator } from './lib/learnV2JourneyValidators'
@@ -467,10 +468,13 @@ export async function readJourneySessionCandidate(
     const session = await getLearnSession(ctx, studySessionId)
     if (!session || session.userId !== userId || !cohort.allows([owned.row.teachingExecutionRef, session.teachingExecutionRef]) || (cohort.teachingGuard && hasStoredPilotScope(session))) return null
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isStoredDedicatedLearnCheck(session)) return null
-    if (cohort.teachingGuard && isTestOnlyMeasurementSession(session)) {
+    const isVersionedTestOnly = Boolean(cohort.teachingGuard && isTestOnlyMeasurementSession(session))
+    let versionedDelayedOpp: Doc<'learnAssessmentOpportunities'> | null = null
+    if (isVersionedTestOnly) {
       if (!isPhaseEDelayedTestOnlySession(session)) return null
       const opp = session.assessmentOpportunityId ? await ctx.db.get(session.assessmentOpportunityId) : null
       if (!opp || opp.userId !== userId || !cohort.allows([owned.row.teachingExecutionRef, opp.teachingExecutionRef]) || hasStoredPilotScope(opp)) return null
+      versionedDelayedOpp = opp
     }
     const plan = await ctx.db.get(session.studyPlanRevisionId)
     if (!plan || plan.userId !== userId || plan.learningVoidId !== owned.row._id || !cohort.allows([owned.row.teachingExecutionRef, session.teachingExecutionRef, plan.teachingExecutionRef]) || (cohort.teachingGuard && hasStoredPilotScope(plan))) return null
@@ -508,11 +512,13 @@ export async function readJourneySessionCandidate(
       && content.objectiveId === objective._id
       && (!requireStartedPin
         || session.startedSessionContentId === content._id && session.startedSessionContentRevision === content.revision))
+    if (cohort.teachingGuard && content && isTestOnlyMeasurementSession(content) && !isVersionedTestOnly) return null
     if (shouldFailClosedOnPhaseDRecord(owner, 'today', session, content)) return null
     const phaseDEnabled = owner !== undefined && resolveCallerPhaseDEligibility(owner, 'today').phaseDEnabled
     let exposeContent = contentIsPinned
     let readinessBlock: LearnSessionAdmissionBlock | undefined
-    const pendingMeasurementCheck = phaseDEnabled && !isMeasurementOnlySession(session)
+    const skipInstructionalAdmission = isMeasurementOnlySession(session) || isVersionedTestOnly
+    const pendingMeasurementCheck = phaseDEnabled && !skipInstructionalAdmission
       && LEARN_MEASUREMENT_CAPABILITIES.responses
       && await isPendingMeasurementCheckDelivery(ctx, userId, {
         session,
@@ -521,7 +527,30 @@ export async function readJourneySessionCandidate(
         plan,
         learningVoid: owned.row,
       })
-    if (phaseDEnabled && !isMeasurementOnlySession(session) && !pendingMeasurementCheck) {
+    if (isVersionedTestOnly && cohort.teachingGuard && versionedDelayedOpp) {
+      const now = Date.now()
+      if (versionedDelayedOpp.submissionId === undefined && session.scheduledEndAt !== undefined && session.scheduledEndAt < now) {
+        return null
+      }
+      const delayedState = await readLearnAssessmentStateForOwner(ctx, userId, versionedDelayedOpp._id, 'today', undefined, undefined, cohort.teachingGuard)
+      const isFutureDelayedWindow = versionedDelayedOpp.submissionId === undefined
+        && delayedState.status === 'unavailable'
+        && delayedState.reasonCodes.includes('outside_window')
+        && now < versionedDelayedOpp.openAt
+      if (delayedState.status !== 'available' && !isFutureDelayedWindow) {
+        return null
+      }
+      if (
+        delayedState.status === 'available'
+        && session.status !== 'in_progress'
+        && session.status !== 'completed'
+        && !delayedState.capabilities.canDeliver
+        && !delayedState.capabilities.canSubmit
+      ) {
+        return null
+      }
+    }
+    else if (phaseDEnabled && !skipInstructionalAdmission && !pendingMeasurementCheck) {
       const isTeachingOnlyPhaseDV2 = Boolean(
         contentIsPinned
         && content
@@ -616,7 +645,7 @@ export async function readJourneySessionCandidate(
       && exposeContent
       && content
       && content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
-      && !isMeasurementOnlySession(session)
+      && !skipInstructionalAdmission
       && !pendingMeasurementCheck
     ) {
       const projected = await loadPhaseDSessionProjectionForOwner(ctx, userId, {
