@@ -304,6 +304,7 @@ describe('Balanced CI workflow topology and aggregate gates', () => {
       'learn-v2-post-seal',
       'learn-v2-today-pointers-shards',
       'learn-v2-calendar',
+      'learn-v2-browser-matrix',
       'learn-v2-browser',
     ]
 
@@ -401,6 +402,7 @@ describe('Balanced CI workflow topology and aggregate gates', () => {
       'learn-v2-today-pointers-shards',
       'learn-v2-today-pointers',
       'learn-v2-calendar',
+      'learn-v2-browser-matrix',
       'learn-v2-browser',
     ]
     for (const jobId of [...requiredJobs, 'burn-in']) {
@@ -416,9 +418,20 @@ describe('Balanced CI workflow topology and aggregate gates', () => {
     const successChecks = [...report.body.matchAll(/test "\$([A-Z0-9_]+_RESULT)" = 'success'/gu)].map(m => m[1]!)
     expect(successChecks.length).toBe(requiredJobs.length)
 
-    // Browser job must keep Chromium installation uncached (per CI design decision).
+    // Browser matrix must keep Chromium installation uncached (per CI design decision)
+    // and feed the stable `Learn browser journeys` aggregate gate fail-closed.
+    const browserMatrix = jobs.get('learn-v2-browser-matrix')!
+    expect(browserMatrix).toBeDefined()
+    expect(browserMatrix.body).toContain('fail-fast: false')
+    expect(browserMatrix.body).toContain('suite: [projection, authority]')
+    expect(browserMatrix.body).not.toContain('ms-playwright')
+
     const browser = jobs.get('learn-v2-browser')!
     expect(browser).toBeDefined()
-    expect(browser.body).not.toContain('ms-playwright')
+    expect(browser.name).toBe('Learn browser journeys')
+    expect(browser.ifCondition).toBe('always()')
+    expect(browser.needs).toEqual(['learn-v2-browser-matrix'])
+    expect(browser.body).toContain('test "$BROWSER_MATRIX_RESULT" = \'success\'')
+    expect(browser.body).not.toContain('skipped')
   })
 })

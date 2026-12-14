@@ -1,5 +1,6 @@
 import { expect, test, type Page, type APIRequestContext } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
+import { attachConvexDiagnostics } from './convex-diagnostics'
 import { waitForView } from './wait-for-view'
 
 const canvasLearner = JSON.parse(await readFile(new URL('../fixtures/adaptive-v2-learner.json', import.meta.url), 'utf8')) as { email: string, password: string, name: string }
@@ -23,7 +24,12 @@ function localScheduleWindow() {
     const hour = Number(partsFor(now, zone).hour)
     return hour >= 8 && hour <= 18
   }) ?? 'UTC'
-  const start = new Date(now.getTime() + 2 * 60_000)
+  // Pick the nearest whole minute strictly 25s..85s in the future so
+  // acceptPlanPreview never rejects a past placement while the session always
+  // becomes startable well before the 120s readiness check (eliminating
+  // minute-boundary flakes where +2m landed 119s away).
+  const nextMinuteMs = Math.ceil(now.getTime() / 60_000) * 60_000
+  const start = new Date(nextMinuteMs - now.getTime() >= 25_000 ? nextMinuteMs : nextMinuteMs + 60_000)
   const end = new Date(start.getTime() + 2 * 60 * 60_000)
   const startParts = partsFor(start, timezone)
   const endParts = partsFor(end, timezone)
@@ -36,8 +42,19 @@ export async function runLearningJourney(page: Page, request: APIRequestContext,
   test.setTimeout(8 * 60_000)
   page.setDefaultTimeout(30_000)
   page.setDefaultNavigationTimeout(120_000)
+  const diagnostics = attachConvexDiagnostics(page, test.info())
+  try {
+    await executeLearningJourney(page, request, canvas)
+  }
+  finally {
+    await diagnostics.flush()
+  }
+}
 
-  const identity = { email: `learn-v2-${Date.now()}@e2e.budds.invalid`, password: 'disposable-e2e-password', name: 'Learn V2 Browser Test' }
+async function executeLearningJourney(page: Page, request: APIRequestContext, canvas: boolean) {
+
+  const uniqueRunId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const identity = { email: `learn-v2-${uniqueRunId}@e2e.budds.invalid`, password: 'disposable-e2e-password', name: 'Learn V2 Browser Test' }
   const bootstrap = canvas
     ? await request.post('/api/auth/sign-in/email', { data: canvasLearner, headers: { origin: 'http://127.0.0.1:3102' } })
     : await request.post('/api/e2e/session', { headers: { 'x-budds-e2e-token': token }, data: identity })
@@ -50,7 +67,7 @@ export async function runLearningJourney(page: Page, request: APIRequestContext,
     await page.context().addCookies([{ name: nameValue.slice(0, separator), value: nameValue.slice(separator + 1), url: 'http://127.0.0.1:3102' }])
   }
 
-  const folderName = `Learn V2 E2E ${Date.now()}`
+  const folderName = `Learn V2 E2E ${uniqueRunId}`
   await page.goto('/app/learn/create', { waitUntil: 'domcontentloaded' })
   await expect(page.getByTestId('empty-kb-add-file-toggle')).toBeVisible({ timeout: 30_000 })
   await page.getByTestId('empty-kb-add-file-toggle').click()

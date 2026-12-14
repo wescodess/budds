@@ -472,10 +472,14 @@ jobs:
       - name: Run synthetic calendar admission contracts
         run: pnpm verify:learn-v2-calendar
 
-  learn-v2-browser:
-    name: Learn browser journeys
+  learn-v2-browser-matrix:
+    name: Learn browser journeys (${{ matrix.suite }})
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [projection, authority]
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -544,18 +548,38 @@ jobs:
             ~/.cache/convex/dashboard
           key: ${{ steps.convex-cache.outputs.cache-primary-key }}
       - run: pnpm exec playwright install --with-deps chromium
-      - run: pnpm test:design-capture
-      - run: pnpm test:e2e:learn e2e/learn-phase-e-how-youre-learning.spec.ts e2e/learn-empty-kb-provenance.spec.ts
-      - run: pnpm test:e2e:learn:authority
+      - name: Run design capture browser checks
+        if: matrix.suite == 'projection'
+        run: pnpm test:design-capture
+      - name: Run Learn projection browser journeys
+        if: matrix.suite == 'projection'
+        run: pnpm test:e2e:learn e2e/learn-phase-e-how-youre-learning.spec.ts e2e/learn-empty-kb-provenance.spec.ts
+      - name: Run Learn authority browser journeys
+        if: matrix.suite == 'authority'
+        run: pnpm test:e2e:learn:authority
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: learn-browser-artifacts-${{ github.run_attempt }}
+          name: learn-browser-artifacts-${{ matrix.suite }}-${{ github.run_attempt }}
           path: |
             playwright-report/
             test-results/
           if-no-files-found: ignore
           retention-days: 14
+
+  learn-v2-browser:
+    name: Learn browser journeys
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [learn-v2-browser-matrix]
+    if: always()
+    steps:
+      - name: Verify projection and authority browser journeys succeeded
+        env:
+          BROWSER_MATRIX_RESULT: ${{ needs.learn-v2-browser-matrix.result }}
+        run: |
+          echo "- Learn browser journeys matrix: $BROWSER_MATRIX_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          test "$BROWSER_MATRIX_RESULT" = 'success'
 
   burn-in:
     name: Scheduled burn-in
@@ -612,6 +636,7 @@ jobs:
       - learn-v2-today-pointers-shards
       - learn-v2-today-pointers
       - learn-v2-calendar
+      - learn-v2-browser-matrix
       - learn-v2-browser
       - burn-in
     if: always()
@@ -631,6 +656,7 @@ jobs:
           LEARN_V2_TODAY_POINTERS_SHARDS_RESULT: ${{ needs.learn-v2-today-pointers-shards.result }}
           LEARN_V2_TODAY_POINTERS_RESULT: ${{ needs.learn-v2-today-pointers.result }}
           LEARN_V2_CALENDAR_RESULT: ${{ needs.learn-v2-calendar.result }}
+          LEARN_V2_BROWSER_MATRIX_RESULT: ${{ needs.learn-v2-browser-matrix.result }}
           LEARN_V2_BROWSER_RESULT: ${{ needs.learn-v2-browser.result }}
           BURN_IN_RESULT: ${{ needs.burn-in.result }}
         run: |
@@ -650,6 +676,7 @@ jobs:
             echo "- Learn V2 long contracts (Today Pointers shards): $LEARN_V2_TODAY_POINTERS_SHARDS_RESULT"
             echo "- Learn V2 long contracts (Today Pointers): $LEARN_V2_TODAY_POINTERS_RESULT"
             echo "- Learn V2 calendar admission gate: $LEARN_V2_CALENDAR_RESULT"
+            echo "- Learn browser journeys (projection & authority): $LEARN_V2_BROWSER_MATRIX_RESULT"
             echo "- Learn browser journeys: $LEARN_V2_BROWSER_RESULT"
             echo "- Burn-in: $BURN_IN_RESULT"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -667,6 +694,7 @@ jobs:
           test "$LEARN_V2_TODAY_POINTERS_SHARDS_RESULT" = 'success'
           test "$LEARN_V2_TODAY_POINTERS_RESULT" = 'success'
           test "$LEARN_V2_CALENDAR_RESULT" = 'success'
+          test "$LEARN_V2_BROWSER_MATRIX_RESULT" = 'success'
           test "$LEARN_V2_BROWSER_RESULT" = 'success'
           if [[ "$BURN_IN_RESULT" != 'success' && "$BURN_IN_RESULT" != 'skipped' ]]; then
             exit 1
