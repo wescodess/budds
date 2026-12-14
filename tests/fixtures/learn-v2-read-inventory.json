@@ -361,6 +361,14 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnM2Exports.exportStudyScheduleIcs",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM2Exports.exportVerifiedAcademicTranscript",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnM2Tutor.getSessionTutorContext",
     "handling": "summary_or_own_work"
   },

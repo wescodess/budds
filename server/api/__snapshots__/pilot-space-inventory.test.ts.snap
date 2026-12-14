@@ -478,6 +478,10 @@ learnM2DailyLoop
   upsertLearnerWeeklyBudget [shared guard]
   upsertSubjectPortfolioSettings [shared guard]: learningVoidId -> learningVoids
 
+learnM2Exports
+  exportStudyScheduleIcs [shared guard]: learningVoidId -> learningVoids
+  exportVerifiedAcademicTranscript [shared guard]: learningVoidId -> learningVoids
+
 learnM2Tutor
   getSessionTutorContext [shared guard]: stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses
   recordTutorInteraction [shared guard]: citedSourceSnapshotIds -> learnSourceSnapshots, objectiveId -> learnObjectives, pinnedSourceSnapshotIds -> learnSourceSnapshots, stepKey -> identifier or key, studySessionId -> studySessions, submissionId -> learnResponses

@@ -935,6 +935,8 @@
   "learnM2DailyLoop:updateMisconceptionStatus": null,
   "learnM2DailyLoop:upsertLearnerWeeklyBudget": null,
   "learnM2DailyLoop:upsertSubjectPortfolioSettings": null,
+  "learnM2Exports:exportStudyScheduleIcs": null,
+  "learnM2Exports:exportVerifiedAcademicTranscript": null,
   "learnM2Tutor:getSessionTutorContext": null,
   "learnM2Tutor:recordTutorInteraction": null,
   "learnM2Tutor:requestFreshIndependentProblem": null,
