@@ -1818,4 +1818,133 @@ describe('convex/learnM2Exports (registered convexTest integration)', () => {
     expect(scopedDefault.eventCount).toBe(1)
     expect(unfoldIcs(scopedDefault.icsContent)).toContain(`UID:budds-session-${String(seeded.plannedA)}@budds.app`)
   })
+
+  test('stage B regression #5 (P1): submission-linked learnResponseEvidenceLinks enforce live canonical withdrawal without legacy sourceSnapshotIdsJson (and survive capability rollback)', async () => {
+    const t = convexTest(schema, modules)
+    const indepAt = Date.UTC(2026, 11, 10, 9, 0, 0)
+    const now = Date.UTC(2026, 11, 14, 10, 0, 0)
+    const withdrawnUrl = 'https://oer.example.org/submission-linked-withdrawn'
+
+    const seeded = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, OWNER_A)
+      await ctx.db.patch(m.learningVoidId, { activeBlueprintRevisionId: m.scope.blueprintRevisionId })
+      const submissionId = m.rows.learnResponses as Id<'learnResponses'>
+      const objectiveId = m.scope.objectiveId
+      const blueprintRevisionId = m.scope.blueprintRevisionId
+
+      // Create an additional public snapshot pinned ONLY via `learnResponseEvidenceLinks`
+      // (NOT via legacy `masteryAttempts.sourceSnapshotIdsJson` and NOT via `learnObjectiveSources`).
+      const committed = await commitVerifiedPublicAccess(ctx, {
+        submitted: withdrawnUrl,
+        fetched: withdrawnUrl,
+        hash: DIGEST_B,
+        rightsProvenance: 'link_license',
+        license: 'CC-BY-4.0',
+        now,
+        mode: 'admit',
+      })
+      if (committed.kind !== 'ok') {
+        throw new Error(`Failed to admit public source: ${committed.kind}`)
+      }
+      const extraIdentityId = await ctx.db.insert('learnSourceIdentities', {
+        userId: OWNER_A,
+        learningVoidId: m.learningVoidId,
+        origin: 'open_database',
+        externalKey: 'oer:submission-linked-withdrawn',
+        canonicalUrl: withdrawnUrl,
+        publicLocator: new URL(withdrawnUrl).origin,
+        privateLocator: withdrawnUrl,
+        title: 'Submission-Linked OER Source',
+      })
+      const extraSnapId = await ctx.db.insert('learnSourceSnapshots', {
+        userId: OWNER_A,
+        learningVoidId: m.learningVoidId,
+        sourceIdentityId: extraIdentityId,
+        revision: 1,
+        recordRevision: 1,
+        status: 'user_accepted',
+        effectiveStatus: 'user_accepted',
+        rightsStatus: 'permitted',
+        rightsProvenance: 'link_license',
+        conflictStatus: 'clear',
+        contentHash: DIGEST_B,
+        publicLocator: new URL(withdrawnUrl).origin,
+        privateLocator: withdrawnUrl,
+        publicAccess: committed.publicAccess,
+        publicRightsKey: committed.primaryRightsKey,
+        publicRightsRevision: committed.primaryRightsRevision,
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      await ctx.db.insert('learnResponseEvidenceLinks', {
+        userId: OWNER_A,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: now,
+        evidenceStatus: 'available',
+        submissionId,
+        aggregate: { learningVoidId: m.learningVoidId },
+        learningVoidId: m.learningVoidId,
+        dependency: {
+          kind: 'snapshot',
+          sourceSnapshotId: extraSnapId,
+          sourceSnapshotRevision: 1,
+          sourceRecordRevision: 1,
+          supportManifestDigest: DIGEST_B,
+        },
+      })
+
+      await ctx.db.insert('masteryRecords', {
+        userId: OWNER_A,
+        blueprintRevisionId,
+        objectiveId,
+        state: 'independent',
+        firstIndependentPassAt: indepAt,
+        lastAttemptAt: indepAt,
+        updatedAt: indepAt,
+      })
+      // Qualifying sealed-scoring attempt: carries `submissionId`, NO legacy `sourceSnapshotIdsJson`.
+      await ctx.db.insert('masteryAttempts', {
+        userId: OWNER_A,
+        blueprintRevisionId,
+        objectiveId,
+        kind: 'independent_application',
+        attemptedAt: indepAt,
+        idempotencyKey: 'sub-linked-indep-1',
+        serverScorePercent: 95,
+        usedHint: false,
+        usedReveal: false,
+        allEssentialCriteriaMet: true,
+        submissionId,
+        masteryStateBefore: 'guided',
+        masteryStateAfter: 'independent',
+        masteryTransitionReason: 'unassisted_pass_independent',
+      })
+
+      return { learningVoidId: m.learningVoidId, extraSnapId }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    // Live submission-linked public source -> exports 1 verified capability.
+    const before = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(before.transcript.summary.totalVerifiedCapabilities).toBe(1)
+
+    // Canonically withdraw the submission-linked public source while its snapshot row remains `permitted`.
+    await t.run(async (ctx) => {
+      await withdrawObservedPublicAccess(ctx, {
+        urls: [withdrawnUrl],
+        reason: 'robots_denied',
+        now: now + 1000,
+      })
+    })
+
+    // Must omit fail-closed (0 capabilities) even with capability flags off (Learn Standard #2).
+    const after = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(after.transcript.summary.totalVerifiedCapabilities).toBe(0)
+    expect(after.transcript.subjects).toEqual([])
+  })
 })

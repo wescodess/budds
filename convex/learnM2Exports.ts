@@ -227,6 +227,7 @@ async function isCapabilitySourceLineageLiveInTx(
   ladderRecord: Doc<'learnMasteryLadderRecords'> | null,
   conceptId: Id<'learnConcepts'> | null,
   extraSourceSnapshotIds: readonly Id<'learnSourceSnapshots'>[] = [],
+  extraSubmissionIds: readonly Id<'learnResponses'>[] = [],
 ): Promise<boolean> {
   const checkedSnapshots = new Set<string>()
   const verifySnapshotLive = async (snapshotId: Id<'learnSourceSnapshots'>): Promise<boolean> => {
@@ -240,6 +241,46 @@ async function isCapabilitySourceLineageLiveInTx(
 
   for (const snapshotId of extraSourceSnapshotIds) {
     if (!(await verifySnapshotLive(snapshotId))) return false
+  }
+
+  // Validate bounded owner-scoped `learnResponseEvidenceLinks` for every
+  // qualifying submission regardless of capability flags (Learn Standard #2).
+  const submissionIdsToVerify = [
+    ...new Set<Id<'learnResponses'>>([
+      ...extraSubmissionIds,
+      ...(ladderRecord ? ladderRecord.independentBasis.map(ref => ref.submissionId) : []),
+      ...(ladderRecord ? ladderRecord.retainedBasis.map(ref => ref.submissionId) : []),
+    ]),
+  ]
+  if (submissionIdsToVerify.length > MAX_LADDER_BASIS_ATTEMPTS_SCAN) {
+    return false
+  }
+  for (const submissionId of submissionIdsToVerify) {
+    const evidenceLinks = await ctx.db
+      .query('learnResponseEvidenceLinks')
+      .withIndex('by_userId_and_submissionId', q =>
+        q.eq('userId', userId).eq('submissionId', submissionId),
+      )
+      .take(MAX_PINNED_ATTEMPT_SNAPSHOTS + 1)
+
+    if (evidenceLinks.length > MAX_PINNED_ATTEMPT_SNAPSHOTS) {
+      return false
+    }
+    for (const link of evidenceLinks) {
+      if (link.userId !== userId) continue
+      if (link.invalidatedAt !== undefined || link.evidenceStatus !== 'available') {
+        return false
+      }
+      if (link.dependency.kind === 'snapshot') {
+        if (!(await verifySnapshotLive(link.dependency.sourceSnapshotId))) return false
+      } else if (link.dependency.kind === 'folder') {
+        if ((await getLiveFolder(ctx, userId, link.dependency.folderId)) === null) return false
+      } else if (link.dependency.kind === 'document') {
+        const doc = await ctx.db.get(link.dependency.documentId)
+        if (!doc || doc.userId !== userId || hasStoredPilotScope(doc)) return false
+        if ((await getLiveFolder(ctx, userId, doc.folderId)) === null) return false
+      }
+    }
   }
 
   if (ladderRecord) {
@@ -418,6 +459,7 @@ async function resolveV1ProofEvidenceInTx(
   readonly retainedAttainedAt: number | null
   readonly sawRevocationBoundary: boolean
   readonly basisSubmissionIds: ReadonlySet<string>
+  readonly basisSubmissionIdList: readonly Id<'learnResponses'>[]
   readonly pinnedSourceSnapshotIds: readonly Id<'learnSourceSnapshots'>[]
   readonly evidencePinsValid: boolean
   readonly coverageComplete: boolean
@@ -440,6 +482,7 @@ async function resolveV1ProofEvidenceInTx(
   let sawRevocationBoundary = false
   let evidencePinsValid = true
   const basisSubmissionIds = new Set<string>()
+  const basisSubmissionIdMap = new Map<string, Id<'learnResponses'>>()
   const pinnedSourceSnapshots = new Map<string, Id<'learnSourceSnapshots'>>()
 
   for (const attempt of attempts) {
@@ -464,7 +507,11 @@ async function resolveV1ProofEvidenceInTx(
       || attempt.masteryStateAfter === 'retained'
     if (isIndependentOrRetainedOutcome) {
       if (attempt.submissionId !== undefined) {
-        basisSubmissionIds.add(String(attempt.submissionId))
+        const subKey = String(attempt.submissionId)
+        basisSubmissionIds.add(subKey)
+        if (!basisSubmissionIdMap.has(subKey)) {
+          basisSubmissionIdMap.set(subKey, attempt.submissionId)
+        }
       }
       const parsedPins = parsePinnedSourceSnapshotIds(ctx, attempt.sourceSnapshotIdsJson)
       if (!parsedPins.ok) {
@@ -510,6 +557,7 @@ async function resolveV1ProofEvidenceInTx(
     retainedAttainedAt: coverageComplete ? retainedAttainedAt : null,
     sawRevocationBoundary,
     basisSubmissionIds,
+    basisSubmissionIdList: [...basisSubmissionIdMap.values()],
     pinnedSourceSnapshotIds: [...pinnedSourceSnapshots.values()],
     evidencePinsValid,
     coverageComplete,
@@ -1073,6 +1121,7 @@ export const exportVerifiedAcademicTranscript = query({
             null,
             mapped?.concept._id ?? null,
             v1Evidence.pinnedSourceSnapshotIds,
+            v1Evidence.basisSubmissionIdList,
           )
           if (!lineageLive) continue
 
