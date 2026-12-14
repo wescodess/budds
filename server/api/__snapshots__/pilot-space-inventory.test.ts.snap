@@ -462,6 +462,10 @@ learnConcepts
   renameConcept [shared guard]
   revokeConceptMapping [shared guard]: idempotencyKey -> identifier or key, mappingId -> learnConceptMappings
 
+learnM2Exports
+  exportStudyScheduleIcs [shared guard]: learningVoidId -> learningVoids
+  exportVerifiedAcademicTranscript [shared guard]: learningVoidId -> learningVoids
+
 learnPhaseGDiscoveryAction
   discoverSources [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key, learningVoidId -> learningVoids, objectiveId -> learnObjectives, teachingScope.blueprintRevisionId -> learnBlueprintRevisions, teachingScope.learningVoidId -> learningVoids, teachingScope.objectiveId -> learnObjectives
   verifyPromotedFolderlessSourceBlock [specific authority]: publicSourceId -> identifier or key

@@ -35,7 +35,11 @@ const MAX_MAPPINGS_PER_OBJECTIVE = 8
 const MAX_OBJECTIVE_SOURCES_SCAN = 16
 const MAX_LADDER_DEPS_SCAN = 64
 const MAX_CONCEPT_DEPS_SCAN = 64
-const MAX_OPEN_DISPUTES_SCAN = 16
+const MAX_OPEN_DISPUTES_SCAN = 32
+const MAX_SUBMISSION_LINKS_SCAN = 16
+const MAX_V1_ATTEMPTS_SCAN = 64
+const V1_MASTERY_PASSING_SCORE_PERCENT = 80
+const MAX_ICS_CALENDAR_NAME_CODE_UNITS = 120
 const DEFAULT_SESSION_DURATION_MINUTES = 30
 const INTERNAL_SHA256_RE = /\bsha256:[0-9a-f]{64}\b/iu
 
@@ -266,23 +270,120 @@ async function isCapabilitySourceLineageLiveInTx(
 async function hasOpenKnowledgeDisputeInTx(
   ctx: QueryCtx,
   userId: string,
-  targetKey: string,
+  targetKey: string | null,
+  globalOpenDisputesRaw: readonly Doc<'learnLearnerModelEvents'>[],
+  basisSubmissionIds?: ReadonlySet<string>,
 ): Promise<boolean> {
-  const events = await ctx.db
-    .query('learnLearnerModelEvents')
-    .withIndex('by_userId_and_disputeStatus_and_targetKey', q =>
-      q.eq('userId', userId).eq('disputeStatus', 'open').eq('targetKey', targetKey),
-    )
-    .take(MAX_OPEN_DISPUTES_SCAN + 1)
-
-  if (events.length > MAX_OPEN_DISPUTES_SCAN) {
+  if (globalOpenDisputesRaw.length > MAX_OPEN_DISPUTES_SCAN) {
     return true
   }
 
-  return events.some((event) => {
+  if (targetKey !== null) {
+    const targetEvents = await ctx.db
+      .query('learnLearnerModelEvents')
+      .withIndex('by_userId_and_disputeStatus_and_targetKey', q =>
+        q.eq('userId', userId).eq('disputeStatus', 'open').eq('targetKey', targetKey),
+      )
+      .take(MAX_OPEN_DISPUTES_SCAN + 1)
+
+    if (targetEvents.length > MAX_OPEN_DISPUTES_SCAN) {
+      return true
+    }
+
+    if (targetEvents.some((event) => {
+      const layer = event.disputeLayer ?? 'both'
+      return layer === 'knowledge' || layer === 'both'
+    })) {
+      return true
+    }
+  }
+
+  for (const event of globalOpenDisputesRaw) {
     const layer = event.disputeLayer ?? 'both'
-    return layer === 'knowledge' || layer === 'both'
-  })
+    if (layer !== 'knowledge' && layer !== 'both') continue
+    if (!event.disputedSubmissionId) continue
+
+    if (basisSubmissionIds?.has(String(event.disputedSubmissionId))) {
+      return true
+    }
+
+    if (targetKey === null) continue
+
+    // Bounded submission-scoped dispute resolution matching learnV2ProofOfLearning.ts.
+    const linksRaw = await ctx.db
+      .query('learnConceptObservationLinks')
+      .withIndex('by_userId_and_submissionId_and_componentKey', q =>
+        q.eq('userId', userId).eq('submissionId', event.disputedSubmissionId!),
+      )
+      .take(MAX_SUBMISSION_LINKS_SCAN + 1)
+
+    if (linksRaw.length > MAX_SUBMISSION_LINKS_SCAN) {
+      return true
+    }
+
+    if (linksRaw.some(link =>
+      link.targetKey === targetKey
+      && link.status !== 'invalidated'
+      && link.status !== 'withdrawn',
+    )) {
+      return true
+    }
+  }
+
+  return false
+}
+
+/**
+ * Derives an immutable v1 retained proof timestamp strictly from qualifying
+ * unassisted `retained_transfer` / `measurement_delayed` pass attempts (never
+ * mutable `lastAttemptAt` / `updatedAt` and never reading learner response text,
+ * rubrics, or `criterionResultsJson`). Returns `null` if no qualifying pass
+ * exists after the most recent revocation (`needs_review`).
+ */
+async function resolveV1RetainedProofTimestampInTx(
+  ctx: QueryCtx,
+  userId: string,
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>,
+  objectiveId: Id<'learnObjectives'>,
+): Promise<number | null> {
+  const attempts = await ctx.db
+    .query('masteryAttempts')
+    .withIndex('by_userId_blueprintRevisionId_objectiveId_attemptedAt', q =>
+      q.eq('userId', userId)
+        .eq('blueprintRevisionId', blueprintRevisionId)
+        .eq('objectiveId', objectiveId),
+    )
+    .order('desc')
+    .take(MAX_V1_ATTEMPTS_SCAN)
+
+  let retainedAttainedAt: number | null = null
+  for (const attempt of attempts) {
+    if (attempt.userId !== userId || hasStoredPilotScope(attempt)) continue
+    // Stop scanning across a prior revocation boundary so older passes before
+    // a `needs_review` transition are never reused.
+    if (attempt.masteryStateAfter === 'needs_review') {
+      break
+    }
+
+    const isDelayedCheckKind = attempt.kind === 'retained_transfer' || attempt.kind === 'measurement_delayed'
+    const isUnassisted = attempt.usedHint !== true
+      && attempt.usedReveal !== true
+      && (attempt.assistanceSnapshot === undefined || attempt.assistanceSnapshot.state === 'unassisted')
+    const passedCriteria = attempt.serverScorePercent !== undefined
+      && attempt.serverScorePercent >= V1_MASTERY_PASSING_SCORE_PERCENT
+      && attempt.allEssentialCriteriaMet !== false
+    const isQualifyingRetainedTransition = attempt.masteryStateAfter === 'retained'
+      && attempt.masteryTransitionReason === 'eligible_delayed_pass_retained'
+
+    if (isDelayedCheckKind && isUnassisted && passedCriteria && isQualifyingRetainedTransition) {
+      const candidateTs = attempt.acceptedAt ?? attempt.attemptedAt
+      if (Number.isFinite(candidateTs) && candidateTs >= 0) {
+        retainedAttainedAt = candidateTs
+      }
+    }
+  }
+
+  return retainedAttainedAt
 }
 
 async function resolveApprovedConceptMappingInTx(
@@ -373,82 +474,84 @@ export const exportStudyScheduleIcs = query({
       }
       subjectFilterTitle = sanitizeTranscriptText(learningVoid.title, 'Study Schedule', 200)
 
-      const planRevisionIds = new Set<Id<'studyPlanRevisions'>>()
-      const [plans, activeRevs, acceptedRevs] = await Promise.all([
-        ctx.db
-          .query('studyPlans')
-          .withIndex('by_userId_and_learningVoidId', q =>
-            q.eq('userId', userId).eq('learningVoidId', learningVoid._id),
-          )
-          .take(4),
-        ctx.db
-          .query('studyPlanRevisions')
-          .withIndex('by_userId_and_learningVoidId_and_status', q =>
-            q.eq('userId', userId).eq('learningVoidId', learningVoid._id).eq('status', 'active'),
-          )
-          .take(MAX_ACTIVE_PLANS_PER_VOID),
-        ctx.db
-          .query('studyPlanRevisions')
-          .withIndex('by_userId_and_learningVoidId_and_status', q =>
-            q.eq('userId', userId).eq('learningVoidId', learningVoid._id).eq('status', 'accepted'),
-          )
-          .take(MAX_ACTIVE_PLANS_PER_VOID),
-      ])
+      if (learningVoid.status !== 'archived') {
+        const planRevisionIds = new Set<Id<'studyPlanRevisions'>>()
+        const [plans, activeRevs, acceptedRevs] = await Promise.all([
+          ctx.db
+            .query('studyPlans')
+            .withIndex('by_userId_and_learningVoidId', q =>
+              q.eq('userId', userId).eq('learningVoidId', learningVoid._id),
+            )
+            .take(4),
+          ctx.db
+            .query('studyPlanRevisions')
+            .withIndex('by_userId_and_learningVoidId_and_status', q =>
+              q.eq('userId', userId).eq('learningVoidId', learningVoid._id).eq('status', 'active'),
+            )
+            .take(MAX_ACTIVE_PLANS_PER_VOID),
+          ctx.db
+            .query('studyPlanRevisions')
+            .withIndex('by_userId_and_learningVoidId_and_status', q =>
+              q.eq('userId', userId).eq('learningVoidId', learningVoid._id).eq('status', 'accepted'),
+            )
+            .take(MAX_ACTIVE_PLANS_PER_VOID),
+        ])
 
-      for (const rev of [...activeRevs, ...acceptedRevs]) {
-        if (!hasStoredPilotScope(rev)) {
-          planRevisionIds.add(rev._id)
-        }
-      }
-      for (const plan of plans) {
-        if (hasStoredPilotScope(plan) || !plan.activeRevisionId) continue
-        if (planRevisionIds.has(plan.activeRevisionId)) continue
-        const rev = await ctx.db.get(plan.activeRevisionId)
-        if (
-          rev
-          && rev.userId === userId
-          && rev.learningVoidId === learningVoid._id
-          && !hasStoredPilotScope(rev)
-          && (rev.status === 'active' || rev.status === 'accepted')
-        ) {
-          planRevisionIds.add(rev._id)
-        }
-      }
-
-      for (const planRevisionId of planRevisionIds) {
-        const rawRows = await ctx.db
-          .query('studySessions')
-          .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', (q) => {
-            const base = q.eq('userId', userId).eq('studyPlanRevisionId', planRevisionId)
-            if (validated.fromUtcMs !== undefined && validated.toUtcMs !== undefined) {
-              return base.gte('scheduledStartAt', validated.fromUtcMs).lte('scheduledStartAt', validated.toUtcMs)
-            }
-            if (validated.fromUtcMs !== undefined) {
-              return base.gte('scheduledStartAt', validated.fromUtcMs)
-            }
-            if (validated.toUtcMs !== undefined) {
-              return base.lte('scheduledStartAt', validated.toUtcMs)
-            }
-            return base
-          })
-          .take(validated.limit)
-
-        for (const rawRow of rawRows) {
-          const session = await readLearnSessionFromOriginal(ctx, rawRow)
-          if (
-            !session
-            || session.userId !== userId
-            || hasStoredPilotScope(session)
-            || !EXPORTABLE_SESSION_STATUSES.has(session.status)
-          ) {
-            continue
+        for (const rev of [...activeRevs, ...acceptedRevs]) {
+          if (!hasStoredPilotScope(rev)) {
+            planRevisionIds.add(rev._id)
           }
-          if (validated.fromUtcMs !== undefined && session.scheduledStartAt < validated.fromUtcMs) continue
-          if (validated.toUtcMs !== undefined && session.scheduledStartAt > validated.toUtcMs) continue
-          sessionById.set(String(session._id), {
-            session,
-            voidTitle: subjectFilterTitle,
-          })
+        }
+        for (const plan of plans) {
+          if (hasStoredPilotScope(plan) || !plan.activeRevisionId) continue
+          if (planRevisionIds.has(plan.activeRevisionId)) continue
+          const rev = await ctx.db.get(plan.activeRevisionId)
+          if (
+            rev
+            && rev.userId === userId
+            && rev.learningVoidId === learningVoid._id
+            && !hasStoredPilotScope(rev)
+            && (rev.status === 'active' || rev.status === 'accepted')
+          ) {
+            planRevisionIds.add(rev._id)
+          }
+        }
+
+        for (const planRevisionId of planRevisionIds) {
+          const rawRows = await ctx.db
+            .query('studySessions')
+            .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', (q) => {
+              const base = q.eq('userId', userId).eq('studyPlanRevisionId', planRevisionId)
+              if (validated.fromUtcMs !== undefined && validated.toUtcMs !== undefined) {
+                return base.gte('scheduledStartAt', validated.fromUtcMs).lte('scheduledStartAt', validated.toUtcMs)
+              }
+              if (validated.fromUtcMs !== undefined) {
+                return base.gte('scheduledStartAt', validated.fromUtcMs)
+              }
+              if (validated.toUtcMs !== undefined) {
+                return base.lte('scheduledStartAt', validated.toUtcMs)
+              }
+              return base
+            })
+            .take(validated.limit)
+
+          for (const rawRow of rawRows) {
+            const session = await readLearnSessionFromOriginal(ctx, rawRow)
+            if (
+              !session
+              || session.userId !== userId
+              || hasStoredPilotScope(session)
+              || !EXPORTABLE_SESSION_STATUSES.has(session.status)
+            ) {
+              continue
+            }
+            if (validated.fromUtcMs !== undefined && session.scheduledStartAt < validated.fromUtcMs) continue
+            if (validated.toUtcMs !== undefined && session.scheduledStartAt > validated.toUtcMs) continue
+            sessionById.set(String(session._id), {
+              session,
+              voidTitle: subjectFilterTitle,
+            })
+          }
         }
       }
     } else {
@@ -551,9 +654,13 @@ export const exportStudyScheduleIcs = query({
       }
     })
 
+    const calendarName = subjectFilterTitle
+      ? sanitizeTranscriptText(`Budds — ${subjectFilterTitle}`, 'Budds Study Schedule', MAX_ICS_CALENDAR_NAME_CODE_UNITS)
+      : 'Budds Study Schedule'
+
     const icsContent = buildStudyScheduleIcs(events, {
       generatedAtUtcMs: Date.now(),
-      calendarName: subjectFilterTitle ? `Budds — ${subjectFilterTitle}` : 'Budds Study Schedule',
+      calendarName,
     })
 
     assertNoOwnerOrDigestLeak(icsContent, userId, 'icsContent')
@@ -618,6 +725,13 @@ export const exportVerifiedAcademicTranscript = query({
       }
     }
 
+    const globalOpenDisputesRaw = await ctx.db
+      .query('learnLearnerModelEvents')
+      .withIndex('by_userId_and_disputeStatus_and_targetKey', q =>
+        q.eq('userId', userId).eq('disputeStatus', 'open').eq('targetKey', undefined),
+      )
+      .take(MAX_OPEN_DISPUTES_SCAN + 1)
+
     const subjectInputs: BuildTranscriptSubjectInput[] = []
 
     for (const learningVoid of targetVoids) {
@@ -662,7 +776,11 @@ export const exportVerifiedAcademicTranscript = query({
           record.blueprintRevisionId,
         )
 
-        if (mapped && await hasOpenKnowledgeDisputeInTx(ctx, userId, mapped.targetKey)) {
+        const basisSubmissionIds = new Set<string>([
+          ...record.independentBasis.map(ref => String(ref.submissionId)),
+          ...record.retainedBasis.map(ref => String(ref.submissionId)),
+        ])
+        if (await hasOpenKnowledgeDisputeInTx(ctx, userId, mapped?.targetKey ?? null, globalOpenDisputesRaw, basisSubmissionIds)) {
           continue
         }
 
@@ -713,12 +831,26 @@ export const exportVerifiedAcademicTranscript = query({
           // `provisionally_known`, `needs_review`, `blocked`) are NEVER promoted.
           if (mRow.state !== 'independent' && mRow.state !== 'retained') continue
 
-          const independentAt = mRow.firstIndependentPassAt ?? null
-          const retainedAt = mRow.state === 'retained'
-            ? (mRow.lastAttemptAt ?? mRow.updatedAt ?? null)
-            : null
+          // Exact indexed ladder lookup so a revoked/non-qualifying ladder record
+          // beyond the 128-row void scan cap can NEVER slip through v1 fallback.
+          const authoritativeLadder = await ctx.db
+            .query('learnMasteryLadderRecords')
+            .withIndex('by_userId_and_blueprintRevisionId_and_objectiveId', q =>
+              q.eq('userId', userId)
+                .eq('blueprintRevisionId', blueprintRevisionId)
+                .eq('objectiveId', mRow.objectiveId),
+            )
+            .first()
+          if (authoritativeLadder !== null) continue
 
+          const independentAt = mRow.firstIndependentPassAt ?? null
           if (mRow.state === 'independent' && independentAt === null) continue
+
+          // Derive retained proof timestamp strictly from qualifying unassisted
+          // delayed-pass attempts (never mutable `lastAttemptAt` / `updatedAt`).
+          const retainedAt = mRow.state === 'retained'
+            ? await resolveV1RetainedProofTimestampInTx(ctx, userId, blueprintRevisionId, mRow.objectiveId)
+            : null
           if (mRow.state === 'retained' && retainedAt === null) continue
 
           const objective = await ctx.db.get(mRow.objectiveId)
@@ -738,7 +870,7 @@ export const exportVerifiedAcademicTranscript = query({
             blueprintRevisionId,
           )
 
-          if (mapped && await hasOpenKnowledgeDisputeInTx(ctx, userId, mapped.targetKey)) {
+          if (await hasOpenKnowledgeDisputeInTx(ctx, userId, mapped?.targetKey ?? null, globalOpenDisputesRaw)) {
             continue
           }
 

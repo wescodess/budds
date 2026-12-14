@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import { convexTest } from 'convex-test'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import {
   LEARN_CONCEPT_MAPPING_POLICY_VERSION,
   LEARN_V2_ASSESSMENT_V2_VERSION,
@@ -17,6 +17,8 @@ import { LEARN_M2_TRANSCRIPT_VERSION } from '../shared/learn-m2-transcript-expor
 import { api } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import { buildConceptTargetKey } from './lib/learnConceptIdentity'
+import { openEvidenceDisputeInTx } from './lib/learnV2LearnerModelControls'
+import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import schema from './schema'
 
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
@@ -774,5 +776,421 @@ describe('convex/learnM2Exports (registered convexTest integration)', () => {
     const afterWithdrawal = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {})
     expect(afterWithdrawal.transcript.subjects).toEqual([])
     expect(afterWithdrawal.transcript.summary.totalVerifiedCapabilities).toBe(0)
+  })
+
+  test('regression #1: 129th revoked ladder record beyond scan cap NEVER leaks through v1 masteryRecords fallback', async () => {
+    const t = convexTest(schema, modules)
+    const baseA = await seedOwnerBase(t, OWNER_A, 'Large Subject')
+    const indepAt = Date.UTC(2026, 10, 10, 12, 0, 0)
+    const revokedAt = Date.UTC(2026, 11, 10, 12, 0, 0)
+
+    await t.run(async (ctx) => {
+      // Seed 128 practising ladder records to saturate the 128-row void scan cap.
+      for (let idx = 1; idx <= 128; idx++) {
+        const objId = await ctx.db.insert('learnObjectives', {
+          userId: OWNER_A,
+          blueprintRevisionId: baseA.blueprintRevisionId,
+          order: idx,
+          stableKey: `filler-${idx}`,
+          title: `Filler Objective ${idx}`,
+        })
+        await ctx.db.insert('learnMasteryLadderRecords', {
+          userId: OWNER_A,
+          scopeKey: `scope:filler:${idx}`,
+          learningVoidId: baseA.learningVoidId,
+          blueprintRevisionId: baseA.blueprintRevisionId,
+          objectiveId: objId,
+          assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+          transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+          rung: 'practising',
+          liveReadiness: false,
+          evidenceAvailability: 'available',
+          proofSequenceEpoch: 1,
+          recordRevision: 1,
+          lastDecisionSequence: 1,
+          independentBasis: [],
+          retainedBasis: [],
+          createdAt: baseA.now,
+          updatedAt: baseA.now,
+        })
+      }
+
+      // 129th objective: revoked in Mastery Ladder, but stale v1 masteryRecords still says `independent`.
+      const obj129 = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        order: 129,
+        stableKey: 'revoked-129',
+        title: 'Revoked 129th Objective',
+      })
+      await ctx.db.insert('learnMasteryLadderRecords', {
+        userId: OWNER_A,
+        scopeKey: 'scope:revoked:129',
+        learningVoidId: baseA.learningVoidId,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        objectiveId: obj129,
+        assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+        transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+        rung: 'needs_review',
+        liveReadiness: false,
+        evidenceAvailability: 'available',
+        proofSequenceEpoch: 2,
+        recordRevision: 3,
+        lastDecisionSequence: 5,
+        independentBasis: [],
+        retainedBasis: [],
+        revokedAtUtcMs: revokedAt,
+        createdAt: baseA.now,
+        updatedAt: baseA.now,
+      })
+      await ctx.db.insert('masteryRecords', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        objectiveId: obj129,
+        state: 'independent',
+        firstIndependentPassAt: indepAt,
+        updatedAt: baseA.now,
+      })
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const exported = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: baseA.learningVoidId,
+    })
+
+    expect(exported.transcript.subjects).toEqual([])
+    expect(exported.transcript.summary.totalVerifiedCapabilities).toBe(0)
+    expect(exported.markdown).not.toContain('Revoked 129th Objective')
+  })
+
+  test('regression #2: submission-scoped open knowledge dispute excludes affected capability via observation links', async () => {
+    const t = convexTest(schema, modules)
+    const indepAt = Date.UTC(2026, 10, 15, 9, 0, 0)
+
+    const seeded = await t.run(async (ctx) => {
+      const m = await seedMeasurementStorage(ctx, OWNER_A)
+      const now = Date.UTC(2026, 11, 14, 10, 0, 0)
+      await ctx.db.insert('users', {
+        tokenIdentifier: OWNER_A,
+        name: 'Learner',
+        email: 'learner@example.com',
+        learnV2Entitlement: { enabled: true, updatedAt: now },
+      })
+      await ctx.db.patch(m.learningVoidId, { activeBlueprintRevisionId: m.scope.blueprintRevisionId })
+      const submissionId = m.rows.learnResponses as Id<'learnResponses'>
+      const objectiveId = m.scope.objectiveId
+      const blueprintRevisionId = m.scope.blueprintRevisionId
+
+      const conceptId = await ctx.db.insert('learnConcepts', {
+        userId: OWNER_A,
+        conceptKey: 'bayes-theorem',
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        status: 'active',
+        currentRevision: 1,
+        label: 'Bayes Theorem',
+        aliases: [],
+        canonicalDefinition: 'Posterior probability update given prior and likelihood.',
+        disambiguators: [],
+        inclusions: [],
+        exclusions: [],
+        definitionDigest: DIGEST_A,
+        createdAt: now,
+        updatedAt: now,
+      })
+      const capabilityId = await ctx.db.insert('learnConceptCapabilities', {
+        userId: OWNER_A,
+        conceptId,
+        capabilityKey: 'compute-posterior',
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        operation: 'Compute posterior probability from conditional rates',
+        coverageSummary: 'Discrete Bayes updates',
+        exclusions: [],
+        depth: 'working',
+        assumptionsContext: 'Positive marginal probability',
+        transferDemand: 'near',
+        permittedSupport: 'unassisted',
+        responseRequirement: 'Short numeric derivation',
+        scoringDemandDigest: DIGEST_A,
+        assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        criterionKeys: ['posterior'],
+        demandDigest: DIGEST_A,
+        createdAt: now,
+      })
+      const mappingId = await ctx.db.insert('learnConceptMappings', {
+        userId: OWNER_A,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        subjectKind: 'blueprint_objective',
+        subjectKey: `objective:${String(objectiveId)}`,
+        subjectRevision: 1,
+        subjectDigest: DIGEST_A,
+        learningVoidId: m.learningVoidId,
+        blueprintRevisionId,
+        objectiveId,
+        conceptId,
+        conceptRevision: 1,
+        capabilityId,
+        capabilityDemandDigest: DIGEST_A,
+        relation: 'exact',
+        state: 'approved',
+        authority: 'learner_approval',
+        mappingRevision: 1,
+        mappingEpoch: 1,
+        coveredCriterionKeys: ['posterior'],
+        equivalenceBasis: 'Direct capability match',
+        lastEventSequence: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      const targetKey = buildConceptTargetKey(conceptId, capabilityId)
+      await ctx.db.insert('learnConceptObservationLinks', {
+        userId: OWNER_A,
+        policyVersion: LEARN_CONCEPT_MAPPING_POLICY_VERSION,
+        targetKey,
+        conceptId,
+        conceptRevision: 1,
+        capabilityId,
+        capabilityDemandDigest: DIGEST_A,
+        mappingId,
+        mappingRevision: 1,
+        mappingEpoch: 1,
+        useKind: 'knowledge',
+        status: 'admitted',
+        learningVoidId: m.learningVoidId,
+        blueprintRevisionId,
+        objectiveId,
+        submissionId,
+        componentKey: 'primary',
+        componentRosterSize: 1,
+        passed: true,
+        heldOutMeasurement: false,
+        knowledgeResetEpoch: 0,
+        supportResetEpoch: 0,
+        acceptedAt: indepAt,
+        availableAt: indepAt,
+        createdAt: now,
+      })
+
+      await ctx.db.insert('learnMasteryLadderRecords', {
+        userId: OWNER_A,
+        scopeKey: `scope:${String(objectiveId)}`,
+        learningVoidId: m.learningVoidId,
+        blueprintRevisionId,
+        objectiveId,
+        assessmentVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+        thresholdPolicyVersion: LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION,
+        transitionPolicyVersion: LEARN_V2_MASTERY_LADDER_TRANSITION_VERSION,
+        rung: 'independent',
+        liveReadiness: true,
+        evidenceAvailability: 'available',
+        proofSequenceEpoch: 1,
+        recordRevision: 1,
+        lastDecisionSequence: 3,
+        independentBasis: [],
+        independentAttainedAtUtcMs: indepAt,
+        retainedBasis: [],
+        lastVerifiedResultAtUtcMs: indepAt,
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      return { learningVoidId: m.learningVoidId, submissionId }
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    // Included before dispute is opened.
+    const beforeDispute = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(beforeDispute.transcript.summary.totalVerifiedCapabilities).toBe(1)
+    expect(beforeDispute.transcript.subjects[0]!.capabilities[0]!.conceptKey).toBe('bayes-theorem')
+
+    // Open a real submission-scoped knowledge dispute (targetKey === undefined).
+    vi.stubEnv('LEARN_V2_ENABLED', 'true')
+    let disputeEventId: Id<'learnLearnerModelEvents'>
+    try {
+      disputeEventId = await t.run(async (ctx) => {
+        const receipt = await openEvidenceDisputeInTx(ctx, OWNER_A, {
+          disputeKind: 'result',
+          disputeLayer: 'knowledge',
+          disputedSubmissionId: seeded.submissionId,
+          expectedStateRevision: 0,
+          idempotencyKey: 'submission-dispute-1',
+          reasonCode: 'contested_grading',
+        })
+        return receipt.disputeEventId
+      })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+
+    const duringDispute = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(duringDispute.transcript.summary.totalVerifiedCapabilities).toBe(0)
+    expect(duringDispute.transcript.subjects).toEqual([])
+
+    // Withdraw dispute -> verified capability is cleanly restored.
+    await t.run(async (ctx) => {
+      await ctx.db.patch(disputeEventId, { disputeStatus: 'withdrawn' })
+    })
+    const afterWithdraw = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: seeded.learningVoidId,
+    })
+    expect(afterWithdraw.transcript.summary.totalVerifiedCapabilities).toBe(1)
+  })
+
+  test('regression #3: v1 retained proof date stays pinned to qualifying retained pass despite later assisted failure, and omits unverified retained rows', async () => {
+    const t = convexTest(schema, modules)
+    const baseA = await seedOwnerBase(t, OWNER_A, 'Calculus')
+
+    const indepAt = Date.UTC(2026, 11, 1, 10, 0, 0)
+    const retainedPassAt = Date.UTC(2026, 11, 12, 14, 30, 0)
+    const laterAssistedFailAt = Date.UTC(2026, 11, 14, 18, 0, 0)
+
+    await t.run(async (ctx) => {
+      const objPinned = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        order: 1,
+        stableKey: 'chain-rule',
+        title: 'Apply the Chain Rule',
+        capability: 'Differentiate composite functions',
+      })
+      const objNoQualifyingAttempt = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        order: 2,
+        stableKey: 'orphan-retained',
+        title: 'Orphan Retained Without Attempt Proof',
+      })
+
+      // Objective 1: valid retained pass on 2026-12-12 followed by assisted failure on 2026-12-14.
+      await ctx.db.insert('masteryRecords', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        objectiveId: objPinned,
+        state: 'retained',
+        firstIndependentPassAt: indepAt,
+        lastAttemptAt: laterAssistedFailAt,
+        updatedAt: laterAssistedFailAt,
+      })
+      await ctx.db.insert('masteryAttempts', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        objectiveId: objPinned,
+        kind: 'retained_transfer',
+        attemptedAt: retainedPassAt,
+        idempotencyKey: 'qualifying-retained-pass-1',
+        serverScorePercent: 92,
+        usedHint: false,
+        usedReveal: false,
+        masteryStateBefore: 'independent',
+        masteryStateAfter: 'retained',
+        masteryTransitionReason: 'eligible_delayed_pass_retained',
+      })
+      await ctx.db.insert('masteryAttempts', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        objectiveId: objPinned,
+        kind: 'retained_transfer',
+        attemptedAt: laterAssistedFailAt,
+        idempotencyKey: 'later-assisted-fail-2',
+        serverScorePercent: 45,
+        usedHint: true,
+        usedReveal: false,
+        masteryStateBefore: 'retained',
+        masteryStateAfter: 'retained',
+        masteryTransitionReason: 'assisted_mastery_preserved',
+      })
+
+      // Objective 2: `state: 'retained'` in masteryRecords with NO qualifying attempt -> MUST be omitted.
+      await ctx.db.insert('masteryRecords', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        objectiveId: objNoQualifyingAttempt,
+        state: 'retained',
+        firstIndependentPassAt: indepAt,
+        lastAttemptAt: laterAssistedFailAt,
+        updatedAt: laterAssistedFailAt,
+      })
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const exported = await asA.query(api.learnM2Exports.exportVerifiedAcademicTranscript, {
+      learningVoidId: baseA.learningVoidId,
+    })
+
+    expect(exported.transcript.summary).toEqual({
+      totalSubjects: 1,
+      totalVerifiedCapabilities: 1,
+      independentCount: 0,
+      retainedCount: 1,
+    })
+    const cap = exported.transcript.subjects[0]!.capabilities[0]!
+    expect(cap).toMatchObject({
+      conceptKey: 'objective:chain-rule',
+      proofTier: 'retained',
+      verificationSource: 'mastery_record_v1',
+      independentVerifiedAt: new Date(indepAt).toISOString(),
+      independentVerifiedDate: '2026-12-01',
+      retainedVerifiedAt: new Date(retainedPassAt).toISOString(),
+      retainedVerifiedDate: '2026-12-12',
+    })
+    expect(exported.markdown).not.toContain('2026-12-14T18:00:00.000Z')
+    expect(exported.markdown).not.toContain('Orphan Retained Without Attempt Proof')
+  })
+
+  test('regression #4: scoped ICS export handles 180-200 char subject titles without ZodError and excludes archived voids consistently', async () => {
+    const t = convexTest(schema, modules)
+    const longTitle = `Foundations of Distributed Consensus, Linearizability, Raft Log Replication, Fault-Tolerant State Machine Verification, and Real-World Storage Engine Engineering ${'A'.repeat(30)}`
+    expect(longTitle.length).toBeGreaterThanOrEqual(180)
+    expect(longTitle.length).toBeLessThanOrEqual(200)
+
+    const baseA = await seedOwnerBase(t, OWNER_A, longTitle)
+    const startAt = Date.UTC(2026, 11, 18, 10, 0, 0)
+
+    await t.run(async (ctx) => {
+      const objId = await ctx.db.insert('learnObjectives', {
+        userId: OWNER_A,
+        blueprintRevisionId: baseA.blueprintRevisionId,
+        order: 1,
+        title: 'Raft Safety',
+      })
+      await ctx.db.insert('studySessions', {
+        userId: OWNER_A,
+        studyPlanRevisionId: baseA.studyPlanRevisionId,
+        primaryObjectiveId: objId,
+        status: 'planned',
+        revision: 1,
+        scheduledStartAt: startAt,
+        scheduledEndAt: startAt + 30 * 60_000,
+      })
+    })
+
+    const asA = t.withIdentity({ tokenIdentifier: OWNER_A })
+    const res = await asA.query(api.learnM2Exports.exportStudyScheduleIcs, {
+      learningVoidId: baseA.learningVoidId,
+    })
+
+    expect(res.eventCount).toBe(1)
+    const lines = unfoldIcs(res.icsContent)
+    const calNameLine = lines.find(line => line.startsWith('X-WR-CALNAME:'))!
+    expect(calNameLine).toBeDefined()
+    const rawCalName = calNameLine.slice('X-WR-CALNAME:'.length).replace(/\\([\\,;])/gu, '$1')
+    expect(rawCalName.length).toBeLessThanOrEqual(120)
+
+    // Archived void consistency: both scoped and all-subject exports exclude archived void sessions.
+    await t.run(async (ctx) => {
+      await ctx.db.patch(baseA.learningVoidId, { status: 'archived' })
+    })
+    const scopedArchived = await asA.query(api.learnM2Exports.exportStudyScheduleIcs, {
+      learningVoidId: baseA.learningVoidId,
+    })
+    const allArchived = await asA.query(api.learnM2Exports.exportStudyScheduleIcs, {})
+    expect(scopedArchived.eventCount).toBe(0)
+    expect(allArchived.eventCount).toBe(0)
   })
 })
