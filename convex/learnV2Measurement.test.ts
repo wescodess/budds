@@ -14,6 +14,7 @@ import { createLearnScorerRegistry, sealLearnScorerConfiguration } from './lib/l
 import { requireAuth } from './lib/auth'
 import { recordLearnResponseIntegrityForOwner } from './lib/learnV2Responses'
 import { privacyDigest } from './lib/learnV2ResponsePrivacy'
+import { measurementSupportPins } from './lib/learnV2MeasurementEvidenceReads'
 import { measurementCaseExposed } from './lib/learnV2Measurement'
 import { freezeFirstIndependentClaimForOwner, recordLearnMeasurementInstructionForOwner, registerLearnFirstSlotForOwner, type EnrollmentRequest } from './lib/learnV2Measurement'
 import { materializeLearnMeasurementDueBatch, replaceLearnMeasurementOpportunityForOwner } from './lib/learnV2MeasurementDueWork'
@@ -103,19 +104,32 @@ async function fixture(coreCount: 2 | 3 = 3, reserve = false) {
     for (let index = 0; index < coreCount + Number(reserve); index++) {
       const formLabel = 'ABCD'[index]!
       const caseId = await ctx.db.insert('learnAssessmentCases', { ...base, caseKey: `case-${formLabel}`, scenarioFingerprint: await privacyDigest(['scenario', index]), solutionFingerprint: await privacyDigest(['solution', index]), identityPolicyVersion: 'synthetic.identity.v1', identityValidationId: validationId, usageClass: 'measurement_reserved', reservedAt: NOW })
+      const prompt = `Synthetic ${formLabel}`
+      const responseSpec = { kind: 'keyed' as const, version: 'response.v1', maxSelections: 1 }
+      const promptDigest = await privacyDigest({ prompt, declaredStimulus: null, responseSpec })
+      const specPayload = { kind: 'keyed' as const, acceptedSets: [['correct']], normalizationVersion: 'normalization.v1' }
+      const referenceSolution = 'Apply the source rule.'
+      const scoringBinding = syntheticProtocol().scoringBinding
+      const scoringSpecDigest = await privacyDigest({ payload: specPayload, referenceSolution, derivation: undefined, scoringBinding })
       const itemId = await ctx.db.insert('learnMeasurementItems', { ...base, ...capability, evidenceStatus: 'available', familyId, familyRevision: 1, itemKey: `item-${formLabel}`, revision: 1,
-        caseId, formLabel, reserve: index >= coreCount, prompt: `Synthetic ${formLabel}`, promptDigest: await privacyDigest(`Synthetic ${formLabel}`),
-        responseSpec: { kind: 'keyed', version: 'response.v1', maxSelections: 1 }, scoringSpecRevision: 1, scoringSpecDigest: HASH, generatorVersion: 'synthetic.generator.v1', generationJobId: jobId,
+        caseId, formLabel, reserve: index >= coreCount, prompt, promptDigest,
+        responseSpec, scoringSpecRevision: 1, scoringSpecDigest, generatorVersion: 'synthetic.generator.v1', generationJobId: jobId,
         inputDigest: HASH, catalogRevision: 1, supportManifestDigest: HASH, status: 'candidate' })
-      const scoringSpecId = await ctx.db.insert('learnMeasurementScoringSpecs', { ...base, ...capability, evidenceStatus: 'available', itemId, revision: 1, digest: HASH,
-        payload: { kind: 'keyed', acceptedSets: [['correct']], normalizationVersion: 'normalization.v1' }, referenceSolution: 'Apply the source rule.', scoringBinding: syntheticProtocol().scoringBinding })
+      const scoringSpecId = await ctx.db.insert('learnMeasurementScoringSpecs', { ...base, ...capability, evidenceStatus: 'available', itemId, revision: 1, digest: scoringSpecDigest,
+        payload: specPayload, referenceSolution, scoringBinding })
       const { _id, _creationTime, ...validationFields } = (await ctx.db.get(validationId))!
       const publicationValidationId = await ctx.db.insert('learnMeasurementValidations', { ...validationFields, subject: { kind: 'item', itemId } })
-      await ctx.db.patch(itemId, { status: 'published', scoringSpecId, publicationValidationId })
-      const claimId = await ctx.db.insert('learnMeasurementClaims', { ...base, ...capability, evidenceStatus: 'available', itemId, scoringSpecId, order: 0, part: 'key', claim: 'The rule determines the answer.', claimDigest: HASH, revision: 1 })
-      await ctx.db.insert('learnMeasurementSupports', { ...base, ...capability, evidenceStatus: 'available', claimId, itemId, scoringSpecId,
+      const claimText = 'The rule determines the answer.'
+      const claimDigest = await privacyDigest(claimText)
+      const claimId = await ctx.db.insert('learnMeasurementClaims', { ...base, ...capability, evidenceStatus: 'available', itemId, scoringSpecId, order: 0, part: 'key', claim: claimText, claimDigest, revision: 1 })
+      const excerptDigest = await privacyDigest('The source rule.')
+      const locatorDigest = await privacyDigest('rule')
+      const supportId = await ctx.db.insert('learnMeasurementSupports', { ...base, ...capability, evidenceStatus: 'available', claimId, itemId, scoringSpecId,
         sourceSnapshotId, sourceSnapshotRevision: 1, sourceRecordRevision: 1, sourceContentHash: HASH, sourceRevision: 'source.v1', sourceExcerptId,
-        excerptDigest: HASH, locatorDigest: HASH, supportRevision: 1, supportDigest: HASH, rightsStatus: 'permitted', accessStatus: 'available', conflictStatus: 'none', entailment: 'entailed', verifierVersion: 'synthetic.verifier.v1', verifierModel: 'synthetic-verifier' })
+        excerptDigest, locatorDigest, supportRevision: 1, supportDigest: HASH, rightsStatus: 'permitted', accessStatus: 'available', conflictStatus: 'none', entailment: 'entailed', verifierVersion: 'synthetic.verifier.v1', verifierModel: 'synthetic-verifier' })
+      const supportRow = (await ctx.db.get(supportId))!
+      const supportManifestDigest = await privacyDigest([{ order: 0, part: 'key', claim: claimText, claimDigest, revision: 1, supports: [measurementSupportPins(supportRow)] }])
+      await ctx.db.patch(itemId, { status: 'published', scoringSpecId, publicationValidationId, supportManifestDigest })
       itemIds.push(itemId)
     }
     return { base, capability, studySessionId, familyId, itemIds, catalogId, sourceSnapshotId, studyPlanRevisionId }
@@ -599,10 +613,13 @@ async function configureModelFixture(f: Awaited<ReturnType<typeof fixture>>, mea
   await f.t.run(async ctx => {
     for (const id of measurement ? f.f.itemIds : []) {
       const item = (await ctx.db.get(id))!
+      const spec = (await ctx.db.get(item.scoringSpecId!))!
       const responseSpec = { kind: 'bounded_rubric' as const, version: 'response.v1', maxCodeUnits: 12000 as const }
-      await ctx.db.patch(id, { responseSpec, promptDigest: await privacyDigest({ prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null, responseSpec }) })
-      await ctx.db.patch(item.scoringSpecId!, { scoringBinding: saved.binding, payload: { kind: 'bounded_rubric', keyInsufficientReason: 'Reasoning is required.',
-        criteria: [{ key: 'rule', description: 'PRIVATE CRITERION DESCRIPTION', weightPercent: 100 }] } })
+      const payload = { kind: 'bounded_rubric' as const, keyInsufficientReason: 'Reasoning is required.',
+        criteria: [{ key: 'rule', description: 'PRIVATE CRITERION DESCRIPTION', weightPercent: 100 }] }
+      const scoringSpecDigest = await privacyDigest({ payload, referenceSolution: spec.referenceSolution, derivation: spec.derivation, scoringBinding: saved.binding })
+      await ctx.db.patch(id, { responseSpec, promptDigest: await privacyDigest({ prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null, responseSpec }), scoringSpecDigest })
+      await ctx.db.patch(item.scoringSpecId!, { scoringBinding: saved.binding, payload, digest: scoringSpecDigest })
     }
   })
   return saved
@@ -842,9 +859,15 @@ test.each(['numeric', 'ordered'] as const)('sealed %s checks use their private d
   await f.t.run(async ctx => {
     for (const id of f.f.itemIds) {
       const item = (await ctx.db.get(id))!
-      await ctx.db.patch(id, { responseSpec: kind === 'numeric' ? { kind, version: 'response.v1', unit: 'm' } : { kind, version: 'response.v1', maxEntries: 3 } })
-      await ctx.db.patch(item.scoringSpecId!, { payload: kind === 'numeric' ? { kind, expected: 10, unit: 'm', absoluteTolerance: 0.1, relativeTolerance: 0, normalizationVersion: 'normalization.v1' }
-        : { kind, expected: ['first', 'second'], normalizationVersion: 'normalization.v1' } })
+      const spec = (await ctx.db.get(item.scoringSpecId!))!
+      const responseSpec = kind === 'numeric' ? { kind, version: 'response.v1', unit: 'm' } : { kind, version: 'response.v1', maxEntries: 3 }
+      const payload = kind === 'numeric'
+        ? { kind, expected: 10, unit: 'm', absoluteTolerance: 0.1, relativeTolerance: 0, normalizationVersion: 'normalization.v1' }
+        : { kind, expected: ['first', 'second'], normalizationVersion: 'normalization.v1' }
+      const promptDigest = await privacyDigest({ prompt: item.prompt, declaredStimulus: item.declaredStimulus ?? null, responseSpec })
+      const scoringSpecDigest = await privacyDigest({ payload, referenceSolution: spec.referenceSolution, derivation: spec.derivation, scoringBinding: spec.scoringBinding })
+      await ctx.db.patch(id, { responseSpec, promptDigest, scoringSpecDigest })
+      await ctx.db.patch(item.scoringSpecId!, { payload, digest: scoringSpecDigest })
     }
   })
   await f.admitted()

@@ -4,21 +4,23 @@ import { requireLearnActiveWorkPlan } from './learnV2FixedChecks'
 import { readLearnAssessmentScoringInput } from './learnV2AssessmentScoringInput'
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { measurementReadContext } from './learnV2MeasurementReadContext'
-import { LearnScoringInputError } from '../../shared/learn-v2-errors'
+import { z } from 'zod'
+import { LearnInputValidationError, LearnScoringInputError, LearnScoringProtocolError } from '../../shared/learn-v2-errors'
 import { LEARN_V2_ASSESSMENT_V2_VERSION } from '../../shared/learn-v2-blueprint'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { getLearnMeasurementScorer } from './learnV2MeasurementScorerInventory'
 import { getLearnResponseStateForOwner } from './learnV2Responses'
-import { learnMeasurementRubricScoringProtocol } from '../../server/utils/learn-v2-measurement-rubric-scorer'
+import { LEARN_MEASUREMENT_RUBRIC_SCORER_VERSION, learnMeasurementRubricScoringProtocol } from '../../server/utils/learn-v2-measurement-rubric-scorer'
 import { learnCalibrationScoringProtocol } from './learnV2MeasurementCalibrationScorer'
 import { hasLearnV2Access } from './learnV2Access'
 import { requireAuth } from './auth'
 import { privacyDigest } from './learnV2ResponsePrivacy'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '../../shared/learn-v2-measurement-storage-manifest'
-import { learnAssessmentPinsSchema, learnScoringExecutionReceiptSchema, type LearnScoringExecutionReceipt } from '../../shared/learn-v2-measurement'
+import { isLearnScoringReceiptCommittable, LEARN_V2_SCORER_IDENTITY_POLICY_VERSION, learnAssessmentPinsSchema, learnScoringExecutionReceiptSchema, type LearnScoringExecutionReceipt } from '../../shared/learn-v2-measurement'
 import { ADAPTIVE_V2_PILOT_MANIFEST, adaptiveV2PilotDecision } from '../../shared/adaptive-v2-pilot-policy'
-import { createLearnMasteryScorerService, parseMasteryScoringResponseV2, scorerCanonicalJson, type LearnScoringExecutionResult, type PreparedLearnScoringExecution } from '../../server/utils/learn-v2-mastery-scorer'
+import { serializeCompletionRequest } from '../../server/utils/ai-gateway'
+import { buildBaselineMasteryScoringPayload, buildBaselineMasteryScoringRequest, createLearnMasteryScorerService, parseMasteryScoringResponseV2, scorerCanonicalJson, scorerDigest, type LearnScoringExecutionResult, type PreparedLearnScoringExecution } from '../../server/utils/learn-v2-mastery-scorer'
 import {
   OPEN_WEIGHT_R5_SCORER_EPOCH,
   OPEN_WEIGHT_R5_SCORER_VERSION,
@@ -114,6 +116,22 @@ async function assertCanvasScoringAdmission(
     }).allowed)) throw new LearnScoringInputError('Adaptive scoring admission unavailable')
 }
 
+function opportunityContextPinsMatchResponse(
+  opportunityPins: Doc<'learnAssessmentOpportunities'>['contextPins'],
+  responsePins: SealedV2LearnResponse['contextPins'],
+): boolean {
+  if (opportunityPins.kind !== responsePins.kind) return false
+  if (opportunityPins.kind === 'calibration' && responsePins.kind === 'calibration') {
+    return opportunityPins.origin === undefined || opportunityPins.origin === responsePins.origin
+  }
+  if (opportunityPins.kind === 'session' && responsePins.kind === 'session') {
+    return opportunityPins.sessionRevision >= responsePins.sessionRevision
+      && scorerCanonicalJson({ ...opportunityPins, sessionRevision: responsePins.sessionRevision })
+      === scorerCanonicalJson(responsePins)
+  }
+  return scorerCanonicalJson(opportunityPins) === scorerCanonicalJson(responsePins)
+}
+
 export async function requireSavedLearnScoringInput(
   ctx: ReadCtx,
   userId: string,
@@ -165,7 +183,8 @@ export async function requireSavedLearnScoringInput(
     || opportunity.learningVoidId !== response.learningVoidId || opportunity.objectiveId !== response.objectiveId
     || opportunity.blueprintRevisionId !== response.blueprintRevisionId || opportunity.blueprintRecordRevision !== response.blueprintRecordRevision
     || scorerCanonicalJson(opportunity.scoringBinding) !== scorerCanonicalJson(response.scoringBinding)
-    || scorerCanonicalJson(opportunity.assessmentPins) !== scorerCanonicalJson(response.assessmentPins)) throw new LearnScoringInputError('Learn scoring pins mismatch')
+    || scorerCanonicalJson(opportunity.assessmentPins) !== scorerCanonicalJson(response.assessmentPins)
+    || !opportunityContextPinsMatchResponse(opportunity.contextPins, response.contextPins)) throw new LearnScoringInputError('Learn scoring pins mismatch')
   const state = await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id }, response._id, teachingGuard)
   if (state.status !== 'available' || state.work?.body.bodyAvailability !== 'available'
     || response.currentEligibility === 'unknown' || response.invalidatedAt !== undefined || opportunity.invalidatedAt !== undefined) throw new LearnScoringInputError('Learn scoring evidence unavailable')
@@ -235,110 +254,81 @@ export async function readSavedLearnScoringState(
     ) {
       throw new LearnScoringInputError('Learn scored result unavailable')
     }
-    if (requiresEssentialEvidence || attempt.scoringExecutionId !== undefined) {
-      if (!attempt.scoringExecutionId) {
+    if (!attempt.scoringExecutionId) {
+      throw new LearnScoringInputError('Learn scored result unavailable')
+    }
+    const execution = await ctx.db.get(attempt.scoringExecutionId)
+    if (!execution) {
+      throw new LearnScoringInputError('Learn scored result unavailable')
+    }
+    if (!teachingGuard) {
+      if (!isLegacyTeachingAllowed([execution.teachingExecutionRef])) {
         throw new LearnScoringInputError('Learn scored result unavailable')
       }
-      const execution = await ctx.db.get(attempt.scoringExecutionId)
+    } else {
+      requireTreatmentTeachingRef(teachingGuard, {
+        rawRefs: [teachingRef, execution.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(execution),
+      })
+    }
+    const receiptVerified = await verifyCommittedLearnScoringReceipt({
+      attempt,
+      execution,
+      job: input.job,
+      binding: response.scoringBinding,
+      response,
+      opportunity,
+      deterministic: response.scoringBinding.kind === 'deterministic'
+        ? {
+            scoringSpec: input.scoringSpec,
+            payload: input.payload,
+            responseDigest: response.payloadDigest,
+          }
+        : undefined,
+      modelRequest: response.scoringBinding.kind === 'model'
+        ? {
+            scoringInput: input.scoringInput,
+            rubricSnapshot: input.rubricSnapshot,
+            calibrationSnapshot: input.calibrationSnapshot,
+            scoringSpec: input.scoringSpec,
+          }
+        : undefined,
+    })
+    if (!receiptVerified || !execution.verdict) {
+      throw new LearnScoringInputError('Learn scored result unavailable')
+    }
+    if (requiresEssentialEvidence) {
       if (
-        !execution
-        || execution.userId !== userId
-        || execution.submissionId !== response._id
-        || execution.assessmentOpportunityId !== opportunity._id
-        || execution.jobId !== input.job._id
-        || execution.authoritativeAttemptId !== attempt._id
-        || execution.committedAt === undefined
-        || execution.committedAt !== attempt.scoreCommittedAt
-        || execution.outcome !== 'validated'
-        || execution.evidenceStatus !== 'available'
-        || execution.invalidatedAt !== undefined
-        || execution.responseDigest !== response.payloadDigest
-        || scorerCanonicalJson(execution.assessmentPins) !== scorerCanonicalJson(response.assessmentPins)
-        || scorerCanonicalJson(execution.scoringBinding) !== scorerCanonicalJson(response.scoringBinding)
-        || !execution.verdict
-        || execution.verdict.scorePercent !== attempt.serverScorePercent
-        || execution.verdict.responseDigest !== response.payloadDigest
+        typeof execution.allEssentialCriteriaMet !== 'boolean'
+        || execution.allEssentialCriteriaMet !== attempt.allEssentialCriteriaMet
       ) {
         throw new LearnScoringInputError('Learn scored result unavailable')
       }
-      if (!teachingGuard) {
-        if (!isLegacyTeachingAllowed([execution.teachingExecutionRef])) {
-          throw new LearnScoringInputError('Learn scored result unavailable')
-        }
-      } else {
-        requireTreatmentTeachingRef(teachingGuard, {
-          rawRefs: [teachingRef, execution.teachingExecutionRef],
-          pilotAllows: !hasStoredPilotScope(execution),
-        })
+      let parsedRubric: Parameters<typeof toEssentialCriteriaSpecs>[0]
+      try {
+        parsedRubric = JSON.parse(input.rubricSnapshot) as Parameters<typeof toEssentialCriteriaSpecs>[0]
       }
+      catch {
+        throw new LearnScoringInputError('Learn scored result unavailable')
+      }
+      const specs = toEssentialCriteriaSpecs(parsedRubric)
+      if (isV2ModelAssessment && !specs.some(spec => spec.essential === true)) {
+        throw new LearnScoringInputError('Learn scored result unavailable')
+      }
+      const essentialEval = evaluateEssentialMasteryPass(specs, execution.verdict.criterionResults, 80)
       if (
-        response.scoringBinding.kind === 'model'
-        && execution.verdict.verdictDigest !== await privacyDigest({
-          criterionResults: execution.verdict.criterionResults,
-          misconceptionTags: execution.verdict.misconceptionTags,
-        })
+        essentialEval.allEssentialCriteriaMet !== attempt.allEssentialCriteriaMet
+        || essentialEval.allEssentialCriteriaMet !== execution.allEssentialCriteriaMet
+        || essentialEval.passed !== passed
       ) {
         throw new LearnScoringInputError('Learn scored result unavailable')
       }
-      if (attempt.criterionResultsJson !== undefined) {
-        let parsedCriterionResults: unknown
-        try {
-          parsedCriterionResults = JSON.parse(attempt.criterionResultsJson)
-        }
-        catch {
-          throw new LearnScoringInputError('Learn scored result unavailable')
-        }
-        if (scorerCanonicalJson(parsedCriterionResults) !== scorerCanonicalJson(execution.verdict.criterionResults)) {
-          throw new LearnScoringInputError('Learn scored result unavailable')
-        }
-      }
-      if (requiresEssentialEvidence) {
-        if (
-          typeof execution.allEssentialCriteriaMet !== 'boolean'
-          || execution.allEssentialCriteriaMet !== attempt.allEssentialCriteriaMet
-        ) {
-          throw new LearnScoringInputError('Learn scored result unavailable')
-        }
-        let parsedRubric: Parameters<typeof toEssentialCriteriaSpecs>[0]
-        try {
-          parsedRubric = JSON.parse(input.rubricSnapshot) as Parameters<typeof toEssentialCriteriaSpecs>[0]
-        }
-        catch {
-          throw new LearnScoringInputError('Learn scored result unavailable')
-        }
-        const specs = toEssentialCriteriaSpecs(parsedRubric)
-        if (isV2ModelAssessment && !specs.some(spec => spec.essential === true)) {
-          throw new LearnScoringInputError('Learn scored result unavailable')
-        }
-        const essentialEval = evaluateEssentialMasteryPass(specs, execution.verdict.criterionResults, 80)
-        if (
-          essentialEval.allEssentialCriteriaMet !== attempt.allEssentialCriteriaMet
-          || essentialEval.allEssentialCriteriaMet !== execution.allEssentialCriteriaMet
-          || essentialEval.passed !== passed
-        ) {
-          throw new LearnScoringInputError('Learn scored result unavailable')
-        }
-      }
-      else if (
-        (execution.allEssentialCriteriaMet !== undefined || attempt.allEssentialCriteriaMet !== undefined)
-        && execution.allEssentialCriteriaMet !== attempt.allEssentialCriteriaMet
-      ) {
-        throw new LearnScoringInputError('Learn scored result unavailable')
-      }
-      if (isR5Binding) {
-        if (
-          execution.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
-          || attempt.scorerEpoch !== execution.scorerEpoch
-          || !execution.scorerPrimaryModel
-          || !execution.scorerGuardModel
-          || !execution.guardResponseId?.trim()
-          || attempt.scorerModel !== execution.scorerPrimaryModel
-          || attempt.scorerGuardModel !== execution.scorerGuardModel
-          || attempt.guardResponseId !== execution.guardResponseId
-        ) {
-          throw new LearnScoringInputError('Learn scored result unavailable')
-        }
-      }
+    }
+    else if (
+      (execution.allEssentialCriteriaMet !== undefined || attempt.allEssentialCriteriaMet !== undefined)
+      && execution.allEssentialCriteriaMet !== attempt.allEssentialCriteriaMet
+    ) {
+      throw new LearnScoringInputError('Learn scored result unavailable')
     }
     return { version: LEARN_V2_PUBLIC_API_VERSION, status: 'scored', submissionId,
       result: learnSafeAssessmentResultSchema.parse({ attemptId: attempt._id, scorePercent: attempt.serverScorePercent, thresholdPercent: 80,
@@ -426,24 +416,41 @@ export async function prepareSavedLearnModelScoring(
   return { service, prepared }
 }
 
-export async function deterministicLearnScoringReceipt(input: SavedLearnScoringInput, context: Pick<LearnScoringExecutionReceipt, 'dispatchedAt' | 'dispatchOrdinal' | 'leaseIdentityHash'>) {
-  const spec = input.scoringSpec
-  const payload = input.payload
-  const binding = input.response.scoringBinding
-  if (!spec || spec.kind === 'bounded_rubric' || binding.kind !== 'deterministic') throw new LearnScoringInputError('Learn deterministic scoring unavailable')
+export async function deterministicLearnScoringVerdict(args: {
+  scoringSpec: SavedLearnScoringInput['scoringSpec']
+  payload: SavedLearnScoringInput['payload']
+  responseDigest: string
+}) {
+  const { scoringSpec: spec, payload, responseDigest } = args
+  if (!spec || spec.kind === 'bounded_rubric') throw new LearnScoringInputError('Learn deterministic scoring unavailable')
   let correct: boolean
   if (spec.kind === 'keyed' && payload.kind === 'keyed') correct = spec.acceptedSets.some(set => scorerCanonicalJson([...set].sort()) === scorerCanonicalJson([...payload.keys].sort()))
   else if (spec.kind === 'ordered' && payload.kind === 'ordered') correct = scorerCanonicalJson(spec.expected) === scorerCanonicalJson(payload.entries)
   else if (spec.kind === 'numeric' && payload.kind === 'numeric') correct = payload.unit === spec.unit && Math.abs(payload.value - spec.expected) <= Math.max(spec.absoluteTolerance, Math.abs(spec.expected) * spec.relativeTolerance)
   else throw new LearnScoringInputError('Learn response format mismatch')
-  const verdict = { criterionResults: [{ key: 'answer', awarded: correct }], misconceptionTags: [], scorePercent: correct ? 100 : 0,
-    responseDigest: input.response.payloadDigest, verdictDigest: await privacyDigest([spec.kind, correct]) }
+  return {
+    criterionResults: [{ key: 'answer', awarded: correct }],
+    misconceptionTags: [] as string[],
+    scorePercent: correct ? 100 : 0,
+    responseDigest,
+    verdictDigest: await privacyDigest([spec.kind, correct]),
+  }
+}
+
+export async function deterministicLearnScoringReceipt(input: SavedLearnScoringInput, context: Pick<LearnScoringExecutionReceipt, 'dispatchedAt' | 'dispatchOrdinal' | 'leaseIdentityHash'>) {
+  const binding = input.response.scoringBinding
+  if (binding.kind !== 'deterministic') throw new LearnScoringInputError('Learn deterministic scoring unavailable')
+  const verdict = await deterministicLearnScoringVerdict({
+    scoringSpec: input.scoringSpec,
+    payload: input.payload,
+    responseDigest: input.response.payloadDigest,
+  })
   const snapshot = scorerCanonicalJson(binding)
   return learnScoringExecutionReceiptSchema.parse({ ...context, assessmentOpportunityId: input.opportunity._id,
     submissionId: input.response._id, jobId: input.job._id, responseDigest: input.response.payloadDigest,
     assessmentPins: input.opportunity.assessmentPins, scoringBinding: binding,
     frozenConfiguration: { digest: await privacyDigest(binding), snapshot }, requestDigest: await privacyDigest([input.response.payloadDigest, input.opportunity.assessmentPins]),
-    requestBytes: new TextEncoder().encode(scorerCanonicalJson(payload)).byteLength, transportSettingsDigest: await privacyDigest(binding),
+    requestBytes: new TextEncoder().encode(scorerCanonicalJson(input.payload)).byteLength, transportSettingsDigest: await privacyDigest(binding),
     observedIdentity: { status: 'deterministic', engineVersion: binding.engineVersion }, outcome: 'validated', verdict, usage: null, integrityResult: 'verified' })
 }
 
@@ -480,7 +487,12 @@ export async function reserveSavedLearnScoring(
     })
   }
   const verified = executions.find(row => row.outcome === 'validated' && !row.authoritativeAttemptId)
-  if (verified) return { kind: 'receipt' as const, executionId: verified._id }
+  if (verified) {
+    if (!await verifyUncommittedLearnScoringReceipt({ input, execution: verified })) {
+      throw new LearnScoringInputError('Learn verified receipt required')
+    }
+    return { kind: 'receipt' as const, executionId: verified._id }
+  }
   if (job.status === 'blocked' || opportunity.phase === 'invalid') return { kind: 'blocked' as const }
   if (job.status === 'running') {
     if ((job.leaseExpiresAt ?? 0) > Date.now()) return { kind: 'pending' as const }
@@ -726,6 +738,567 @@ export async function saveLearnModelScoringResult(
     await patchLearnCheckProgress(ctx, opportunity, { phase: retryable ? 'retryable_failure' : 'reconciliation_required', reasonCode: receipt.integrityResult, revision: opportunity.revision + 1 })
   }
   return receipt.outcome === 'validated'
+}
+
+async function verifyLearnScoringReceiptIntegrity(args: {
+  execution: Doc<'learnScoringExecutions'>
+  job: Doc<'learnJobs'>
+  binding: Doc<'learnAssessmentOpportunities'>['scoringBinding']
+  receipt: Omit<LearnScoringExecutionReceipt, 'authoritativeAttemptId' | 'committedAt'>
+  attempt?: Doc<'masteryAttempts'>
+  deterministic?: {
+    scoringSpec: SavedLearnScoringInput['scoringSpec']
+    payload?: SavedLearnScoringInput['payload'] | null
+    responseDigest: string
+  }
+  modelRequest?: {
+    scoringInput?: SavedLearnScoringInput['scoringInput'] | null
+    rubricSnapshot?: string | null
+    calibrationSnapshot?: string | null
+    scoringSpec?: SavedLearnScoringInput['scoringSpec'] | null
+  }
+}): Promise<boolean> {
+  const { execution, job, binding, receipt, attempt } = args
+  const bindingJson = scorerCanonicalJson(binding)
+  if (!receipt.verdict) {
+    return false
+  }
+  if (binding.kind === 'deterministic') {
+    if (
+      !args.deterministic
+      || !args.deterministic.scoringSpec
+      || args.deterministic.scoringSpec.kind === 'bounded_rubric'
+      || args.deterministic.responseDigest !== receipt.responseDigest
+      || (attempt && (
+        attempt.scorerVersion !== binding.engineVersion
+        || (attempt.requestedScorerModel !== null && attempt.requestedScorerModel !== undefined)
+        || (attempt.returnedScorerModel !== null && attempt.returnedScorerModel !== undefined)
+      ))
+    ) {
+      return false
+    }
+    const snapshot = scorerCanonicalJson(binding)
+    const digest = await privacyDigest(binding)
+    const expectedRequestDigest = await privacyDigest([receipt.responseDigest, receipt.assessmentPins])
+    if (
+      receipt.frozenConfiguration.snapshot !== snapshot
+      || receipt.frozenConfiguration.digest !== digest
+      || receipt.requestDigest !== expectedRequestDigest
+      || receipt.transportSettingsDigest !== digest
+    ) {
+      return false
+    }
+    let expectedVerdict: Awaited<ReturnType<typeof deterministicLearnScoringVerdict>>
+    if (args.deterministic.payload !== undefined && args.deterministic.payload !== null) {
+      const expectedRequestBytes = new TextEncoder().encode(scorerCanonicalJson(args.deterministic.payload)).byteLength
+      if (receipt.requestBytes !== expectedRequestBytes) {
+        return false
+      }
+      try {
+        expectedVerdict = await deterministicLearnScoringVerdict({
+          scoringSpec: args.deterministic.scoringSpec,
+          payload: args.deterministic.payload,
+          responseDigest: args.deterministic.responseDigest,
+        })
+      }
+      catch (error) {
+        if (error instanceof LearnScoringInputError || error instanceof z.ZodError) return false
+        throw error
+      }
+    }
+    else {
+      if (receipt.verdict.scorePercent !== 0 && receipt.verdict.scorePercent !== 100) {
+        return false
+      }
+      const correct = receipt.verdict.scorePercent === 100
+      expectedVerdict = {
+        criterionResults: [{ key: 'answer', awarded: correct }],
+        misconceptionTags: [],
+        scorePercent: correct ? 100 : 0,
+        responseDigest: receipt.responseDigest,
+        verdictDigest: await privacyDigest([args.deterministic.scoringSpec.kind, correct]),
+      }
+    }
+    return scorerCanonicalJson(expectedVerdict) === scorerCanonicalJson(receipt.verdict)
+      && isLearnScoringReceiptCommittable(receipt, {
+        version: LEARN_V2_SCORER_IDENTITY_POLICY_VERSION,
+        verifiedModelAliases: [],
+      })
+  }
+
+  if (
+    receipt.observedIdentity.status !== 'verified'
+    || (attempt && (
+      attempt.scorerVersion !== binding.scorerVersion
+      || attempt.requestedScorerModel !== binding.requestedModel
+      || attempt.returnedScorerModel !== receipt.observedIdentity.returnedScorerModel
+    ))
+    || receipt.verdict.verdictDigest !== await privacyDigest({
+      criterionResults: receipt.verdict.criterionResults,
+      misconceptionTags: receipt.verdict.misconceptionTags,
+    })
+  ) {
+    return false
+  }
+
+  const preparedContext = {
+    assessmentOpportunityId: receipt.assessmentOpportunityId,
+    submissionId: receipt.submissionId,
+    jobId: receipt.jobId,
+    dispatchedAt: receipt.dispatchedAt,
+    dispatchOrdinal: receipt.dispatchOrdinal,
+    leaseIdentityHash: receipt.leaseIdentityHash,
+    responseDigest: receipt.responseDigest,
+    assessmentPins: receipt.assessmentPins,
+  }
+
+  if (binding.scorerVersion === OPEN_WEIGHT_R5_SCORER_VERSION) {
+    if (
+      job.scorerEpoch !== OPEN_WEIGHT_R5_SCORER_EPOCH
+      || job.scorerVersion !== binding.scorerVersion
+      || !job.providerModel
+      || !job.providerGuardModel
+      || execution.scorerEpoch !== job.scorerEpoch
+      || execution.scorerPrimaryModel !== job.providerModel
+      || execution.scorerGuardModel !== job.providerGuardModel
+      || !execution.guardResponseId?.trim()
+      || job.guardResponseId !== execution.guardResponseId
+      || job.providerResponseId !== receipt.observedIdentity.generationId
+      || execution.guardResponseId === receipt.observedIdentity.generationId
+      || job.tieBreakerResponseId !== execution.tieBreakerResponseId
+      || (attempt && (
+        attempt.scorerEpoch !== job.scorerEpoch
+        || attempt.scorerModel !== job.providerModel
+        || attempt.scorerGuardModel !== job.providerGuardModel
+        || attempt.guardResponseId !== execution.guardResponseId
+        || attempt.scorerTieBreakerModel !== execution.scorerTieBreakerModel
+        || attempt.tieBreakerResponseId !== execution.tieBreakerResponseId
+      ))
+    ) {
+      return false
+    }
+    if (
+      (execution.scorerTieBreakerModel !== undefined || execution.tieBreakerResponseId !== undefined)
+      && (
+        !execution.tieBreakerResponseId?.trim()
+        || !execution.scorerTieBreakerModel
+        || execution.scorerTieBreakerModel !== job.providerTieBreakerModel
+        || execution.tieBreakerResponseId === execution.guardResponseId
+        || execution.tieBreakerResponseId === receipt.observedIdentity.generationId
+      )
+    ) {
+      return false
+    }
+    const sealed = await sealOpenWeightR5ScorerConfigurationForPair({
+      epoch: job.scorerEpoch,
+      scorerVersion: binding.scorerVersion,
+      primaryModel: job.providerModel,
+      guardModel: job.providerGuardModel,
+      tieBreakerModel: job.providerTieBreakerModel ?? null,
+    })
+    if (
+      !sealed
+      || scorerCanonicalJson(sealed.binding) !== bindingJson
+      || scorerCanonicalJson(sealed.frozenConfiguration) !== scorerCanonicalJson(receipt.frozenConfiguration)
+      || !isLearnScoringReceiptCommittable(receipt, sealed.identityPolicy)
+    ) {
+      return false
+    }
+    try {
+      const hasFullInput = Boolean(args.modelRequest?.scoringInput)
+      const parsedRubric = args.modelRequest?.rubricSnapshot
+        ? JSON.parse(args.modelRequest.rubricSnapshot)
+        : (args.modelRequest?.scoringInput?.rubric ?? {
+            version: LEARN_V2_ASSESSMENT_V2_VERSION,
+            criteria: [{ key: 'c', description: 'Check criterion', weightPercent: 100 }],
+            essentialCriterionKeys: ['c'],
+          })
+      const payloadBuilder = args.modelRequest?.scoringSpec?.kind === 'bounded_rubric'
+        ? (scoringInput: SavedLearnScoringInput['scoringInput']) => JSON.stringify({
+            rubric: scoringInput.rubric,
+            challenge: scoringInput.challenge,
+            declaredStimulus: scoringInput.declaredStimulus,
+            evidence: scoringInput.evidence.map(({ alias, claim, excerpt }) => ({ alias, claim, excerpt })),
+            learnerResponse: scoringInput.learnerResponse,
+          })
+        : undefined
+      const r5Service = createOpenWeightR5SealedScorerService(sealed, {
+        payloadBuilder,
+        clock: () => receipt.dispatchedAt,
+      })
+      const prepared = await r5Service.prepare({
+        saved: sealed,
+        inputAdmission: 'sealed_response',
+        scoringInput: hasFullInput
+          ? { ...args.modelRequest!.scoringInput!, rubric: parsedRubric }
+          : { rubric: parsedRubric, challenge: 'c', declaredStimulus: null, evidence: [], learnerResponse: 'r' },
+        leaseExpiresAt: receipt.dispatchedAt + 1,
+        context: preparedContext,
+      })
+      if (prepared.receipt.transportSettingsDigest !== receipt.transportSettingsDigest) {
+        return false
+      }
+      if (
+        hasFullInput
+        && (prepared.receipt.requestDigest !== receipt.requestDigest
+          || prepared.receipt.requestBytes !== receipt.requestBytes)
+      ) {
+        return false
+      }
+      return true
+    }
+    catch (error) {
+      if (error instanceof SyntaxError || error instanceof z.ZodError || error instanceof LearnInputValidationError || error instanceof LearnScoringProtocolError) return false
+      throw error
+    }
+  }
+
+  try {
+    if (
+      receipt.frozenConfiguration.digest !== binding.configurationDigest
+      || await scorerDigest(receipt.frozenConfiguration.snapshot) !== binding.configurationDigest
+    ) {
+      return false
+    }
+    const { registry, saved } = await getLearnMeasurementScorer(binding)
+    const verifiedSaved = saved && saved.binding.configurationId === binding.configurationId
+      ? saved
+      : { binding, frozenConfiguration: receipt.frozenConfiguration }
+    if (saved && saved.binding.configurationId === binding.configurationId) {
+      if (
+        scorerCanonicalJson(saved.binding) !== bindingJson
+        || scorerCanonicalJson(saved.frozenConfiguration) !== scorerCanonicalJson(receipt.frozenConfiguration)
+      ) {
+        return false
+      }
+    }
+    else {
+      await registry.verifySaved(verifiedSaved)
+    }
+    if (!isLearnScoringReceiptCommittable(receipt, registry.identityPolicy)) {
+      return false
+    }
+    const hasFullInput = Boolean(args.modelRequest?.scoringInput)
+    const calibration = args.modelRequest?.calibrationSnapshot
+      ? JSON.parse(args.modelRequest.calibrationSnapshot) as {
+          objective: { title: string, capability?: string, assessmentContract?: unknown }
+          evidence: Array<{ alias: string, excerpt?: string, locator: string }>
+        }
+      : null
+    if (hasFullInput && binding.scorerVersion === 'learn-v2.calibration-scorer.v1' && !calibration) {
+      return false
+    }
+    if (calibration && binding.scorerVersion !== 'learn-v2.calibration-scorer.v1') {
+      return false
+    }
+    const protocol = calibration
+      ? learnCalibrationScoringProtocol(calibration.objective, calibration.evidence)
+      : binding.scorerVersion === 'learn-v2.calibration-scorer.v1'
+        ? learnCalibrationScoringProtocol({ title: 'c' }, [])
+        : (args.modelRequest?.scoringSpec?.kind === 'bounded_rubric'
+            || binding.scorerVersion === LEARN_MEASUREMENT_RUBRIC_SCORER_VERSION)
+            ? { ...learnMeasurementRubricScoringProtocol, parse: parseMasteryScoringResponseV2 }
+            : undefined
+    const parsedRubric = args.modelRequest?.rubricSnapshot
+      ? JSON.parse(args.modelRequest.rubricSnapshot)
+      : (args.modelRequest?.scoringInput?.rubric ?? {
+          version: 'learn-v2.assessment.v1',
+          criteria: [{ key: 'c', description: 'Check criterion', weightPercent: 100 }],
+        })
+    const effectiveInput = hasFullInput
+      ? { ...args.modelRequest!.scoringInput!, rubric: parsedRubric }
+      : { rubric: parsedRubric, challenge: 'c', declaredStimulus: null, evidence: [], learnerResponse: 'r' }
+    const signal = new AbortController().signal
+    const request = protocol
+      ? protocol.request(binding.requestedModel, effectiveInput, signal)
+      : buildBaselineMasteryScoringRequest(binding.requestedModel, buildBaselineMasteryScoringPayload(effectiveInput), signal)
+    request.captureScoringProvenance = true
+    if (binding.routingMode === 'strict') request.providerOrder = [binding.endpoint!]
+    const settings = Object.fromEntries(Object.entries(request).filter(([key]) => !['model', 'messages', 'signal'].includes(key)))
+    const expectedTransportSettingsDigest = await scorerDigest(scorerCanonicalJson(settings))
+    if (expectedTransportSettingsDigest !== receipt.transportSettingsDigest) {
+      return false
+    }
+    if (hasFullInput) {
+      const serialized = serializeCompletionRequest(request)
+      const expectedRequestBytes = new TextEncoder().encode(serialized).byteLength
+      const expectedRequestDigest = await scorerDigest(serialized)
+      if (expectedRequestDigest !== receipt.requestDigest || expectedRequestBytes !== receipt.requestBytes) {
+        return false
+      }
+    }
+    return true
+  }
+  catch (error) {
+    if (error instanceof SyntaxError || error instanceof z.ZodError || error instanceof LearnInputValidationError || error instanceof LearnScoringProtocolError) return false
+    throw error
+  }
+}
+
+export async function verifyUncommittedLearnScoringReceipt(args: {
+  input: SavedLearnScoringInput
+  execution: Doc<'learnScoringExecutions'>
+}): Promise<boolean> {
+  const { input, execution } = args
+  const { response, opportunity, job } = input
+  const binding = response.scoringBinding
+  const bindingJson = scorerCanonicalJson(binding)
+  const responsePinsJson = scorerCanonicalJson(response.assessmentPins)
+  if (
+    execution.userId !== response.userId
+    || job.userId !== response.userId
+    || execution.outcome !== 'validated'
+    || execution.evidenceStatus !== 'available'
+    || execution.invalidatedAt !== undefined
+    || execution.authoritativeAttemptId !== undefined
+    || execution.committedAt !== undefined
+    || execution.submissionId !== response._id
+    || execution.assessmentOpportunityId !== opportunity._id
+    || execution.jobId !== job._id
+    || execution.responseDigest !== response.payloadDigest
+    || execution.learningVoidId !== response.learningVoidId
+    || execution.blueprintRevisionId !== response.blueprintRevisionId
+    || execution.objectiveId !== response.objectiveId
+    || execution.blueprintRecordRevision !== response.blueprintRecordRevision
+    || execution.depth !== response.depth
+    || execution.assessmentContractVersion !== response.assessmentContractVersion
+    || execution.assessmentContractDigest !== response.assessmentContractDigest
+    || job.status !== 'running'
+    || job.type !== 'sealed_response_scoring'
+    || !job.leaseToken
+    || job.submissionId !== execution.submissionId
+    || job.assessmentOpportunityId !== execution.assessmentOpportunityId
+    || job.requestFingerprint !== execution.responseDigest
+    || job.learningVoidId !== execution.learningVoidId
+    || job.blueprintRevisionId !== execution.blueprintRevisionId
+    || scorerCanonicalJson(job.scoringBinding) !== bindingJson
+    || scorerCanonicalJson(execution.scoringBinding) !== bindingJson
+    || scorerCanonicalJson(execution.assessmentPins) !== responsePinsJson
+  ) {
+    return false
+  }
+  let receipt: Omit<LearnScoringExecutionReceipt, 'authoritativeAttemptId' | 'committedAt'>
+  try {
+    const { authoritativeAttemptId: _attempt, committedAt: _committed, ...parsed } = receiptFields(execution)
+    receipt = parsed
+  }
+  catch (error) {
+    if (error instanceof z.ZodError || error instanceof LearnInputValidationError || error instanceof LearnScoringProtocolError) return false
+    throw error
+  }
+  if (
+    !receipt.verdict
+    || !Number.isSafeInteger(receipt.dispatchOrdinal)
+    || receipt.dispatchOrdinal < 1
+    || receipt.dispatchOrdinal > limits.maxDispatchAttemptsPerJob
+    || job.attempts !== receipt.dispatchOrdinal
+    || receipt.leaseIdentityHash !== await privacyDigest(job.leaseToken)
+    || receipt.verdict.responseDigest !== receipt.responseDigest
+  ) {
+    return false
+  }
+  return await verifyLearnScoringReceiptIntegrity({
+    execution,
+    job,
+    binding,
+    receipt,
+    deterministic: binding.kind === 'deterministic'
+      ? {
+          scoringSpec: input.scoringSpec,
+          payload: input.payload,
+          responseDigest: response.payloadDigest,
+        }
+      : undefined,
+    modelRequest: binding.kind === 'model'
+      ? {
+          scoringInput: input.scoringInput,
+          rubricSnapshot: input.rubricSnapshot,
+          calibrationSnapshot: input.calibrationSnapshot,
+          scoringSpec: input.scoringSpec,
+        }
+      : undefined,
+  })
+}
+
+export async function verifyCommittedLearnScoringReceipt(args: {
+  attempt: Doc<'masteryAttempts'>
+  execution: Doc<'learnScoringExecutions'>
+  job: Doc<'learnJobs'>
+  binding: Doc<'learnAssessmentOpportunities'>['scoringBinding']
+  response?: SealedV2LearnResponse
+  opportunity?: Doc<'learnAssessmentOpportunities'>
+  deterministic?: {
+    scoringSpec: SavedLearnScoringInput['scoringSpec']
+    payload?: SavedLearnScoringInput['payload'] | null
+    responseDigest: string
+  }
+  modelRequest?: {
+    scoringInput?: SavedLearnScoringInput['scoringInput'] | null
+    rubricSnapshot?: string | null
+    calibrationSnapshot?: string | null
+    scoringSpec?: SavedLearnScoringInput['scoringSpec'] | null
+  }
+}): Promise<boolean> {
+  const { attempt, execution, job, binding, response, opportunity } = args
+  const bindingJson = scorerCanonicalJson(binding)
+  const executionPinsJson = scorerCanonicalJson(execution.assessmentPins)
+  if (
+    execution.userId !== attempt.userId
+    || job.userId !== attempt.userId
+    || execution.outcome !== 'validated'
+    || execution.evidenceStatus !== 'available'
+    || execution.invalidatedAt !== undefined
+    || execution.committedAt === undefined
+    || execution.committedAt !== attempt.scoreCommittedAt
+    || execution.authoritativeAttemptId !== attempt._id
+    || attempt.scoringExecutionId !== execution._id
+    || attempt.submissionId !== execution.submissionId
+    || attempt.assessmentOpportunityId !== execution.assessmentOpportunityId
+    || attempt.requestFingerprint !== execution.responseDigest
+    || attempt.blueprintRevisionId !== execution.blueprintRevisionId
+    || attempt.objectiveId !== execution.objectiveId
+    || job.status !== 'succeeded'
+    || job.type !== 'sealed_response_scoring'
+    || job.submissionId !== execution.submissionId
+    || job.assessmentOpportunityId !== execution.assessmentOpportunityId
+    || job.requestFingerprint !== execution.responseDigest
+    || job.learningVoidId !== execution.learningVoidId
+    || job.blueprintRevisionId !== execution.blueprintRevisionId
+    || execution.jobId !== job._id
+    || scorerCanonicalJson(job.scoringBinding) !== bindingJson
+    || scorerCanonicalJson(execution.scoringBinding) !== bindingJson
+    || attempt.scoringBinding === undefined
+    || scorerCanonicalJson(attempt.scoringBinding) !== bindingJson
+    || attempt.assessmentPins === undefined
+    || scorerCanonicalJson(attempt.assessmentPins) !== executionPinsJson
+  ) {
+    return false
+  }
+  if (response) {
+    if (
+      response.userId !== attempt.userId
+      || response._id !== execution.submissionId
+      || response.assessmentOpportunityId !== execution.assessmentOpportunityId
+      || response.payloadDigest !== execution.responseDigest
+      || response.learningVoidId !== execution.learningVoidId
+      || response.blueprintRevisionId !== execution.blueprintRevisionId
+      || response.objectiveId !== execution.objectiveId
+      || response.blueprintRecordRevision !== execution.blueprintRecordRevision
+      || response.depth !== execution.depth
+      || response.assessmentContractVersion !== execution.assessmentContractVersion
+      || response.assessmentContractDigest !== execution.assessmentContractDigest
+      || scorerCanonicalJson(response.scoringBinding) !== bindingJson
+      || scorerCanonicalJson(response.assessmentPins) !== executionPinsJson
+      || attempt.acceptedAt !== response.acceptedAt
+      || scorerCanonicalJson(attempt.assistanceSnapshot) !== scorerCanonicalJson(response.assistanceSnapshot)
+      || scorerCanonicalJson(attempt.validitySnapshot) !== scorerCanonicalJson(response.validitySnapshot)
+    ) {
+      return false
+    }
+  }
+  if (opportunity) {
+    if (
+      opportunity.userId !== attempt.userId
+      || opportunity._id !== execution.assessmentOpportunityId
+      || opportunity.submissionId !== execution.submissionId
+      || opportunity.scoringJobId !== job._id
+      || opportunity.authoritativeAttemptId !== attempt._id
+      || opportunity.evidenceStatus !== 'available'
+      || opportunity.invalidatedAt !== undefined
+      || opportunity.learningVoidId !== execution.learningVoidId
+      || opportunity.blueprintRevisionId !== execution.blueprintRevisionId
+      || opportunity.objectiveId !== execution.objectiveId
+      || opportunity.blueprintRecordRevision !== execution.blueprintRecordRevision
+      || opportunity.depth !== execution.depth
+      || opportunity.assessmentContractVersion !== execution.assessmentContractVersion
+      || opportunity.assessmentContractDigest !== execution.assessmentContractDigest
+      || scorerCanonicalJson(opportunity.scoringBinding) !== bindingJson
+      || scorerCanonicalJson(opportunity.assessmentPins) !== executionPinsJson
+      || (response !== undefined && !opportunityContextPinsMatchResponse(opportunity.contextPins, response.contextPins))
+    ) {
+      return false
+    }
+  }
+  if (attempt.kind === 'measurement_cold' || attempt.kind === 'measurement_delayed') {
+    if (!attempt.measurementStorage) return false
+  }
+  if (attempt.measurementStorage) {
+    const ms = attempt.measurementStorage
+    if (
+      ms.executionId !== execution._id
+      || ms.submissionId !== execution.submissionId
+      || ms.assessmentOpportunityId !== execution.assessmentOpportunityId
+      || scorerCanonicalJson(ms.scoringBinding) !== bindingJson
+      || execution.assessmentPins.kind !== 'measurement'
+      || scorerCanonicalJson(ms.itemPins) !== scorerCanonicalJson(execution.assessmentPins.itemPins)
+      || ms.scope.learningVoidId !== execution.learningVoidId
+      || ms.scope.blueprintRevisionId !== execution.blueprintRevisionId
+      || ms.scope.objectiveId !== execution.objectiveId
+      || ms.scope.blueprintRecordRevision !== execution.blueprintRecordRevision
+      || ms.scope.assessmentContractVersion !== execution.assessmentContractVersion
+      || ms.scope.assessmentContractDigest !== execution.assessmentContractDigest
+      || ms.scope.depth !== execution.depth
+      || ms.scoreCommittedAt !== attempt.scoreCommittedAt
+      || ms.acceptedAt !== attempt.acceptedAt
+      || ms.requestedScorerModel !== attempt.requestedScorerModel
+      || ms.returnedScorerModel !== attempt.returnedScorerModel
+      || (response && (
+        scorerCanonicalJson(ms.scope.contextPins) !== scorerCanonicalJson(response.contextPins)
+        || scorerCanonicalJson(ms.assistanceSnapshot) !== scorerCanonicalJson(response.assistanceSnapshot)
+        || scorerCanonicalJson(ms.validitySnapshot) !== scorerCanonicalJson(response.validitySnapshot)
+      ))
+    ) {
+      return false
+    }
+  }
+  let receipt: Omit<LearnScoringExecutionReceipt, 'authoritativeAttemptId' | 'committedAt'>
+  try {
+    const { authoritativeAttemptId: _attempt, committedAt: _committed, ...parsed } = receiptFields(execution)
+    receipt = parsed
+  }
+  catch (error) {
+    if (error instanceof z.ZodError || error instanceof LearnInputValidationError || error instanceof LearnScoringProtocolError) return false
+    throw error
+  }
+  if (
+    !receipt.verdict
+    || !Number.isSafeInteger(receipt.dispatchOrdinal)
+    || receipt.dispatchOrdinal < 1
+    || receipt.dispatchOrdinal > limits.maxDispatchAttemptsPerJob
+    || job.attempts !== receipt.dispatchOrdinal
+    || receipt.verdict.scorePercent !== attempt.serverScorePercent
+    || receipt.verdict.responseDigest !== receipt.responseDigest
+  ) {
+    return false
+  }
+  if (typeof attempt.criterionResultsJson !== 'string') {
+    return false
+  }
+  try {
+    const parsedCriterionResults: unknown = JSON.parse(attempt.criterionResultsJson)
+    if (scorerCanonicalJson(parsedCriterionResults) !== scorerCanonicalJson(receipt.verdict.criterionResults)) {
+      return false
+    }
+    if (attempt.misconceptionTagsJson !== undefined) {
+      const parsedMisconceptions: unknown = JSON.parse(attempt.misconceptionTagsJson)
+      if (scorerCanonicalJson(parsedMisconceptions) !== scorerCanonicalJson(receipt.verdict.misconceptionTags)) {
+        return false
+      }
+    }
+  }
+  catch {
+    return false
+  }
+
+  return await verifyLearnScoringReceiptIntegrity({
+    execution,
+    job,
+    binding,
+    receipt,
+    attempt,
+    deterministic: args.deterministic,
+    modelRequest: args.modelRequest,
+  })
 }
 
 export function receiptFields(row: Doc<'learnScoringExecutions'>) {

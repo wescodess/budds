@@ -52,6 +52,7 @@ import {
   type LearnV2HeldOutApplicationCandidate,
 } from '../../shared/learn-v2-session-content'
 import { getLiveFolder } from './folderAncestry'
+import { isDownstreamPublicSourceWithdrawn } from './learnPhaseGDownstreamAuthority'
 import { patchOrdinaryLearnCheckClosure } from './learnV2PilotCheckDisposition'
 import { defaultFollowUpWorkloadCapacityHook } from './learnV2ApplicationAuthority'
 import {
@@ -649,6 +650,9 @@ async function loadDelayedTestOnlyPrimaryEvidence(
     }
     const identity = await ctx.db.get(source.sourceIdentityId)
     if (!identity || identity.userId !== userId || identity.learningVoidId !== learningVoidId || identity.tombstonedAt !== undefined) {
+      throw new LearnSessionContentInputError('evidence_unavailable')
+    }
+    if (source.rightsStatus === 'permitted' && await isDownstreamPublicSourceWithdrawn(ctx, source, identity)) {
       throw new LearnSessionContentInputError('evidence_unavailable')
     }
     if (!await sourceBodyAvailable(ctx, userId, source._id)) {

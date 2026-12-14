@@ -57,6 +57,15 @@ import {
 } from '../server/utils/learn-open-weight-scorer'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { matchesLegacyFingerprint, privacyDigest } from './lib/learnV2ResponsePrivacy'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
+import {
+  areContentManifestPublicSourcesLive,
+  hasStoredDownstreamLessonProvenance,
+  isContentPublicSourceAuthorityRequired,
+  isDownstreamPublicSourceWithdrawn,
+  isVoidDownstreamAuditPending,
+  verifySessionContentPublicSourcesLive,
+} from './lib/learnPhaseGDownstreamAuthority'
 import {
   getScopedMasteryRecord,
   isQualifyingReadinessAttempt,
@@ -142,7 +151,8 @@ import { getFrozenLearnMeasurementProtocol } from './lib/learnV2MeasurementAssig
 import { appendLearnMeasurementFact, writeLearnResponseAcceptanceFact } from './lib/learnV2MeasurementFacts'
 import { stampPostSealTeachingAttempt } from './lib/learnV2PostSealStamp'
 import { requireSavedLearnScoringInput, reserveSavedLearnScoring, readSavedLearnScoringState, prepareSavedLearnModelScoring,
-  deterministicLearnScoringReceipt, saveLearnScoringExecution, saveLearnModelScoringResult, receiptFields, getLearnMeasurementScorer } from './lib/learnV2MeasurementScoring'
+  deterministicLearnScoringReceipt, saveLearnScoringExecution, saveLearnModelScoringResult, receiptFields, getLearnMeasurementScorer,
+  verifyUncommittedLearnScoringReceipt } from './lib/learnV2MeasurementScoring'
 import type { LearnScoringExecutionResult } from '../server/utils/learn-v2-mastery-scorer'
 
 const MAX_RESPONSE = 12_000
@@ -294,7 +304,7 @@ async function admitAdaptiveProductDispatch(ctx: MutationCtx, job: Doc<'learnJob
   return { kind: 'allowed' }
 }
 
-async function settleAdaptiveProductReservation(ctx: MutationCtx, job: Doc<'learnJobs'>, ambiguous: boolean, now: number) {
+export async function settleAdaptiveProductReservation(ctx: MutationCtx, job: Doc<'learnJobs'>, ambiguous: boolean, now: number) {
   if (job.providerProductPolicyVersion !== PRODUCT_POLICY_VERSION || job.providerReservationStatus !== 'outstanding') return
   const callCount = job.providerReservedCallCount ?? 1
   const { row } = await productBudgetRow(ctx, 'guardrail', now)
@@ -798,7 +808,22 @@ async function masteryScoringLedger(args: AttemptRequest, adaptiveAdmission?: Ad
   }
 }
 
-async function exactContentEvidence(ctx: MutationCtx | QueryCtx, userId: string, content: Doc<'sessionContent'>) {
+async function exactContentEvidence(
+  ctx: MutationCtx | QueryCtx,
+  userId: string,
+  content: Doc<'sessionContent'>,
+  learningVoidId: Id<'learningVoids'>,
+  blueprint?: Pick<Doc<'learnBlueprintRevisions'>, 'sourcePolicy'> | null,
+  learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null,
+) {
+  if (
+    !await areContentManifestPublicSourcesLive(ctx, userId, content, learningVoidId, {
+      blueprint,
+      learningVoid,
+    })
+  ) {
+    throw new Error('Started session evidence is unavailable')
+  }
   const claims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(33)
   if (!claims.length || claims.length > 32) throw new Error('Started session evidence is unavailable')
   const sourceIds = new Map<string, Id<'learnSourceSnapshots'>>()
@@ -829,7 +854,8 @@ async function exactContentEvidence(ctx: MutationCtx | QueryCtx, userId: string,
       const source = sourceId && await ctx.db.get(sourceId)
       if (!excerpt || excerpt.userId !== userId || excerpt.evidencePurgedAt !== undefined
         || !source || source.userId !== userId || source.evidencePurgedAt !== undefined || source.status !== 'user_accepted' || source.effectiveStatus !== 'user_accepted' || source.conflictStatus !== 'clear'
-        || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8) throw new Error('Started session evidence is unavailable')
+        || support.entailment !== 'entailed' || support.conflictStatus !== 'clear' || support.evidenceStatus !== 'evidence_available' || !support.verifierVersion?.trim() || (support.confidence ?? 0) < 0.8
+        || await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { learningVoid })) throw new Error('Started session evidence is unavailable')
       sourceIds.set(String(source._id), source._id)
       verifierVersions.add(support.verifierVersion)
       contentRevisionPins.push({ claimId: String(claim._id), supportId: String(support._id), sourceExcerptId: String(excerpt._id), sourceSnapshotId: String(source._id), sourceRevisionNumber: source.revision, sourceRecordRevision: source.recordRevision ?? 1, sourceRevision: source.sourceRevision ?? null, excerptLocator: excerpt.locator, verifierVersion: support.verifierVersion })
@@ -863,7 +889,7 @@ function localDayAtNineUtcMs(localDate: string, timezone: string) {
   return instant
 }
 
-async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: Pick<Awaited<ReturnType<typeof sessionScope>>, 'plan' | 'objective' | 'voidRow' | 'blueprint'>,
+async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: Pick<Awaited<ReturnType<typeof sessionScope>>, 'plan' | 'objective' | 'voidRow' | 'blueprint'> & { content?: Pick<Doc<'sessionContent'>, 'publicSourceSnapshotIds' | 'publicSourceAuditStatus'> },
   work?: Doc<'studySessions'> | Doc<'learnAssessmentOpportunities'>, testOnly?: boolean, attemptId: Id<'masteryAttempts'>, outcome: { state: string, remediation: boolean, setFirstIndependent: boolean }, now: number, timezone: string, firstIndependentLocalDate?: string, sourceIds: Id<'learnSourceSnapshots'>[],
   teachingRef?: StoredLearnTeachingExecutionRef, teachingGuard?: AnyTeachingTxGuard }) {
   const kind = input.outcome.remediation ? 'review' as const : input.outcome.state === 'guided' ? 'review' as const : input.outcome.setFirstIndependent ? 'retained_review' as const : null
@@ -906,7 +932,14 @@ async function createFollowUp(ctx: MutationCtx, input: { userId: string, scope: 
     ...(LEARN_MEASUREMENT_CAPABILITIES.responses ? { placementId: `mastery-followup:${input.attemptId}` } : {}), ...teachingPatch })
   if (kind === 'retained_review' && input.testOnly) return await resolveLearnRetainedShell(ctx, input.userId, sessionId, input.attemptId)
   const inputDigest = await digest({ attemptId: String(input.attemptId), planRevisionId: String(plan._id), sessionId: String(sessionId), objectiveId: String(input.scope.objective._id), sourceIds: input.sourceIds.map(String).sort() })
-  const jobId = await ctx.db.insert('learnJobs', { userId: input.userId, learningVoidId: input.scope.voidRow._id, blueprintRevisionId: input.scope.blueprint._id, studyPlanRevisionId: plan._id, studySessionId: sessionId, type: FOLLOW_UP_JOB_TYPE, status: 'queued', revision: 1, idempotencyKey: `mastery-followup:${input.attemptId}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: input.scope.voidRow.revision, expectedBlueprintRecordRevision: input.scope.blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: input.sourceIds, providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: isLearnOpenWeightRoutingEnabled() ? resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL) : (process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined), ...(isLearnOpenWeightRoutingEnabled() ? { modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}), providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: input.now, updatedAt: input.now, ...teachingPatch })
+  const followUpPublicSourceAuditStatus =
+    (input.scope.content !== undefined && hasStoredDownstreamLessonProvenance(input.scope.content))
+    || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(input.scope.voidRow)) && input.scope.blueprint.sourcePolicy !== 'folder_only')
+      ? ('web_tracked' as const)
+      : HAS_PHASE_G_CAPABILITIES
+        ? ('not_web' as const)
+        : undefined
+  const jobId = await ctx.db.insert('learnJobs', { userId: input.userId, learningVoidId: input.scope.voidRow._id, blueprintRevisionId: input.scope.blueprint._id, studyPlanRevisionId: plan._id, studySessionId: sessionId, type: FOLLOW_UP_JOB_TYPE, status: 'queued', revision: 1, idempotencyKey: `mastery-followup:${input.attemptId}`, requestFingerprint: inputDigest, inputDigest, expectedVoidRevision: input.scope.voidRow.revision, expectedBlueprintRecordRevision: input.scope.blueprint.recordRevision, expectedSessionRevision: 1, attempts: 0, dispatchSupportingSourceSnapshotIds: input.sourceIds, ...(followUpPublicSourceAuditStatus ? { publicSourceAuditStatus: followUpPublicSourceAuditStatus } : {}), providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true', providerModel: isLearnOpenWeightRoutingEnabled() ? resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL) : (process.env.LEARN_V2_SESSION_CONTENT_MODEL?.trim() || undefined), ...(isLearnOpenWeightRoutingEnabled() ? { modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}), providerPolicyVersion: 'learn-v2.session-content-provider.v1', createdAt: input.now, updatedAt: input.now, ...teachingPatch })
   await ctx.scheduler.runAfter(
     0,
     input.teachingRef
@@ -962,6 +995,9 @@ async function schedulePhaseDFollowUpContentGeneration(
     expectedSessionRevision: input.expectedSessionRevision ?? 1,
     attempts: 0,
     dispatchSupportingSourceSnapshotIds: input.sourceIds,
+    ...((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(input.voidRow))
+      ? { publicSourceAuditStatus: input.blueprint.sourcePolicy !== 'folder_only' ? ('web_tracked' as const) : (HAS_PHASE_G_CAPABILITIES ? ('not_web' as const) : undefined) }
+      : {}),
     providerEnabled: process.env.LEARN_V2_SESSION_CONTENT_PROVIDER_ENABLED === 'true',
     providerModel: isLearnOpenWeightRoutingEnabled()
       ? resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL)
@@ -1036,6 +1072,15 @@ const recordAssistanceUseTeaching = defineTeachingMutation({
     if (assessments.length > 2 || assessments.some(row => row?.userId !== userId
       || !row.submissionId && ['retained_transfer', 'measurement_cold', 'measurement_delayed'].includes(row.purpose.kind)))
       throw new Error('Assessment assistance is unavailable before sealing')
+    if (
+      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow)
+      && !(await verifySessionContentPublicSourcesLive(ctx, userId, scope.content, scope.voidRow._id, {
+        blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
+      })).ok
+    ) {
+      throw new Error('Requested assistance is unavailable')
+    }
     const blockKind = args.kind === 'substantive_hint' ? 'faded_example' : 'worked_example'
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', scope.content._id)).take(16)
     const matches = blocks.filter(block => block.kind === blockKind && block.content?.trim())
@@ -1220,6 +1265,16 @@ export const beginMasteryScoring = internalMutation({
       if (resolved.kind === 'stored_today') return resolved
       const { scope } = resolved
       if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+      if (
+        (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow) || existing.publicSourceAuditStatus === 'web_tracked')
+        && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
+          blueprint: scope.blueprint,
+          learningVoid: scope.voidRow,
+          forceCanonicalCheck: existing.publicSourceAuditStatus === 'web_tracked',
+        })).ok
+      ) {
+        throw new Error('Started session evidence is unavailable')
+      }
       if (args.adaptiveAdmission) {
         const authority = await adaptiveScoringAuthority(ctx, args.tokenIdentifier, scope, args.adaptiveAdmission, args)
         if (!authority.allowed) return { kind: authority.kind, code: authority.code, message: 'Adaptive scoring is unavailable.', retryable: false }
@@ -1267,7 +1322,14 @@ export const beginMasteryScoring = internalMutation({
             ...(existing.tieBreakerResponseId !== undefined ? { tieBreakerResponseId: undefined } : {}),
           }
         : {}
-      await ctx.db.patch(existing._id, { ...await masteryScoringLedger(args, args.adaptiveAdmission), requestFingerprint: fingerprints.digest, ...retryR5Patch, ...clearStaleRetryResponseIds, status: 'leased', leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', terminalReason: undefined, revision: existing.revision + 1, updatedAt: now })
+      const retryScoringPublicSourceAuditStatus =
+        existing.publicSourceAuditStatus !== 'web_tracked'
+        && (hasStoredDownstreamLessonProvenance(scope.content) || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(scope.voidRow)) && scope.blueprint.sourcePolicy !== 'folder_only'))
+          ? ('web_tracked' as const)
+          : existing.publicSourceAuditStatus === undefined && HAS_PHASE_G_CAPABILITIES
+            ? ('not_web' as const)
+            : undefined
+      await ctx.db.patch(existing._id, { ...await masteryScoringLedger(args, args.adaptiveAdmission), requestFingerprint: fingerprints.digest, ...retryR5Patch, ...clearStaleRetryResponseIds, ...(retryScoringPublicSourceAuditStatus ? { publicSourceAuditStatus: retryScoringPublicSourceAuditStatus } : {}), status: 'leased', leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', terminalReason: undefined, revision: existing.revision + 1, updatedAt: now })
       if (adaptiveActivity) {
         await ctx.db.patch(adaptiveActivity._id, { status: 'scoring', scoringJobId: existing._id, submittedResponse: args.response, reconciliationReason: undefined, recoveryFeedback: undefined, updatedAt: now })
         await emitAdaptiveMeaningfulResponse(ctx, { userId: args.tokenIdentifier, threadId: args.adaptiveAdmission!.threadId, activity: adaptiveActivity, jobId: existing._id, occurredAt: now })
@@ -1281,6 +1343,15 @@ export const beginMasteryScoring = internalMutation({
     if (resolved.kind === 'stored_today') return resolved
     const { scope } = resolved
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+    if (
+      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow)
+      && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
+        blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
+      })).ok
+    ) {
+      throw new Error('Started session evidence is unavailable')
+    }
     if (args.adaptiveAdmission) {
       const authority = await adaptiveScoringAuthority(ctx, args.tokenIdentifier, scope, args.adaptiveAdmission, args)
       if (!authority.allowed) return { kind: authority.kind, code: authority.code, message: authority.kind === 'denied' ? 'Adaptive scoring is unavailable.' : 'Adaptive pilot dispatch is not approved.', retryable: false }
@@ -1306,7 +1377,14 @@ export const beginMasteryScoring = internalMutation({
           modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION,
         }
       : {}
-    const jobId = await ctx.db.insert('learnJobs', { userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, blueprintRevisionId: scope.blueprint._id, studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, ...(adaptiveActivity && args.adaptiveAdmission ? { adaptiveThreadId: args.adaptiveAdmission.threadId, adaptiveActivityId: adaptiveActivity._id } : {}), type: SCORING_JOB_TYPE, status: 'leased', revision: 1, idempotencyKey: args.idempotencyKey, requestFingerprint: fingerprints.digest, ...await masteryScoringLedger(args, args.adaptiveAdmission), expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, expectedSessionRevision: args.expectedSessionRevision, attempts: 0, providerModel: scoringProviderModel, ...r5JobFields, leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', createdAt: now, updatedAt: now })
+    const scoringPublicSourceAuditStatus =
+      hasStoredDownstreamLessonProvenance(scope.content)
+      || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(scope.voidRow)) && scope.blueprint.sourcePolicy !== 'folder_only')
+        ? ('web_tracked' as const)
+        : HAS_PHASE_G_CAPABILITIES
+          ? ('not_web' as const)
+          : undefined
+    const jobId = await ctx.db.insert('learnJobs', { userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, blueprintRevisionId: scope.blueprint._id, studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, ...(adaptiveActivity && args.adaptiveAdmission ? { adaptiveThreadId: args.adaptiveAdmission.threadId, adaptiveActivityId: adaptiveActivity._id } : {}), type: SCORING_JOB_TYPE, status: 'leased', revision: 1, idempotencyKey: args.idempotencyKey, requestFingerprint: fingerprints.digest, ...await masteryScoringLedger(args, args.adaptiveAdmission), expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision, expectedSessionRevision: args.expectedSessionRevision, attempts: 0, ...(scoringPublicSourceAuditStatus ? { publicSourceAuditStatus: scoringPublicSourceAuditStatus } : {}), providerModel: scoringProviderModel, ...r5JobFields, leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', createdAt: now, updatedAt: now })
     if (adaptiveActivity) {
       await ctx.db.patch(adaptiveActivity._id, { status: 'scoring', scoringJobId: jobId, submittedResponse: args.response, updatedAt: now })
       await emitAdaptiveMeaningfulResponse(ctx, { userId: args.tokenIdentifier, threadId: args.adaptiveAdmission!.threadId, activity: adaptiveActivity, jobId, occurredAt: now })
@@ -1326,6 +1404,19 @@ export const markMasteryScoringDispatched = internalMutation({
     if (!job.studySessionId || !job.blueprintRevisionId) throw new Error('Mastery scoring authority is unavailable')
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId)
     if (scope.blueprint._id !== job.blueprintRevisionId) throw new Error('Active Blueprint pointer is unavailable')
+    if (
+      (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow) || job.publicSourceAuditStatus === 'web_tracked')
+      && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
+        blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
+        forceCanonicalCheck: job.publicSourceAuditStatus === 'web_tracked',
+      })).ok
+    ) {
+      if (args.adaptiveAdmission) {
+        return { kind: 'denied' as const, code: 'adaptive_evidence_unavailable' as const, retryable: false }
+      }
+      throw new Error('Started session evidence is unavailable')
+    }
     if (!job.providerRequestDigest || !job.providerRequestBytes || !job.providerRequestVersion || !job.providerPolicyVersion || !job.providerJobVersion
       || !job.providerPayloadPolicyVersion || !job.providerLogPolicyVersion || !job.providerRetentionPolicyVersion || !job.providerDeletionPolicyVersion
       || !job.providerTimeoutPolicyVersion || !job.providerQuotaPolicyVersion || !job.providerMaxRequestBytes || !job.providerMaxResponseBytes
@@ -1378,9 +1469,45 @@ export const authorizeMasteryScoringIo = internalMutation({
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId)
     if (!job || job.userId !== args.tokenIdentifier || job.type !== SCORING_JOB_TYPE || !isLegacyTeachingAllowed([job.teachingExecutionRef]) || job.status !== 'leased' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Mastery scoring lease unavailable')
-    if (!args.adaptiveAdmission) return { kind: 'allowed' as const }
-    if (!job.studySessionId || job.providerPilotManifestVersion !== args.adaptiveAdmission.manifestVersion) return { kind: 'denied' as const, code: 'adaptive_activity_authority_unavailable', retryable: false }
+    const checkPublicSources = HAS_PHASE_G_CAPABILITIES || job.publicSourceAuditStatus === 'web_tracked'
+    if (!args.adaptiveAdmission && !checkPublicSources) {
+      return { kind: 'allowed' as const }
+    }
+    if (!job.studySessionId) {
+      return {
+        kind: 'denied' as const,
+        code: args.adaptiveAdmission ? 'adaptive_activity_authority_unavailable' as const : 'evidence_unavailable' as const,
+        retryable: false,
+      }
+    }
+    if (args.adaptiveAdmission && job.providerPilotManifestVersion !== args.adaptiveAdmission.manifestVersion) {
+      return { kind: 'denied' as const, code: 'adaptive_activity_authority_unavailable' as const, retryable: false }
+    }
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId)
+    if (checkPublicSources) {
+      if (job.blueprintRevisionId && scope.blueprint._id !== job.blueprintRevisionId) {
+        return {
+          kind: 'denied' as const,
+          code: args.adaptiveAdmission ? 'adaptive_activity_authority_unavailable' as const : 'evidence_unavailable' as const,
+          retryable: false,
+        }
+      }
+      if (
+        (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow) || job.publicSourceAuditStatus === 'web_tracked')
+        && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
+          blueprint: scope.blueprint,
+          learningVoid: scope.voidRow,
+          forceCanonicalCheck: job.publicSourceAuditStatus === 'web_tracked',
+        })).ok
+      ) {
+        return {
+          kind: 'denied' as const,
+          code: args.adaptiveAdmission ? 'adaptive_evidence_unavailable' as const : 'evidence_unavailable' as const,
+          retryable: false,
+        }
+      }
+    }
+    if (!args.adaptiveAdmission) return { kind: 'allowed' as const }
     const authority = await adaptiveScoringAuthority(ctx, args.tokenIdentifier, scope, args.adaptiveAdmission, undefined, job)
     if (!authority.allowed) return { kind: authority.kind, code: authority.code, retryable: false }
     if (job.adaptiveThreadId !== args.adaptiveAdmission.threadId || job.adaptiveActivityId !== authority.activity._id || authority.activity.scoringJobId !== job._id) return { kind: 'denied' as const, code: 'adaptive_activity_authority_unavailable', retryable: false }
@@ -1661,7 +1788,7 @@ export const getMasteryScoringInput = internalQuery({
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint, scope.voidRow)
     const certifiedR5 = resolveCertifiedOpenWeightR5Pair()
     const openWeightR5Mode = certifiedR5 !== null
     const requireApprovedBaseline = !openWeightR5Mode
@@ -2522,6 +2649,9 @@ export const commitSealedMasteryAttempt = pilotInternalMutation({
     if (isR5SealedCommit && response.scoringBinding.kind === 'model') {
       assertSealedR5ExecutionProvenance(response.scoringBinding.requestedModel, job, execution, receipt)
     }
+    if (!await verifyUncommittedLearnScoringReceipt({ input, execution })) {
+      throw new Error('Learn verified receipt required')
+    }
     const scorePercent = receipt.verdict.scorePercent
     let essentialEvaluation: ReturnType<typeof evaluateEssentialMasteryPass> | null = null
     if (response.scoringBinding.kind === 'deterministic') {
@@ -3016,7 +3146,7 @@ export async function recordLegacyMasteryAttemptForOwner(ctx: MutationCtx, args:
     const publicFeedback = LEARN_MEASUREMENT_CAPABILITIES.responses
       ? storedControlledFeedback
       : projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: args.scorerVerdict.misconceptionTags })
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint, scope.voidRow)
     if (canonicalJson([...args.scorerVerdict.verifierVersions].sort()) !== canonicalJson(evidence.verifierVersions)) throw new Error('Server scorer verifier pins do not match the published content')
     const scoredSourceSnapshotIds = scoringJob ? args.scoredSourceSnapshotIds! : evidence.sourceSnapshotIds
     const scoredContentRevisionPins = scoringJob ? args.scoredContentRevisionPins! : evidence.contentRevisionPins
@@ -3118,6 +3248,15 @@ export async function recordAssistanceUseInTx(
     if (assessments.length > 2 || assessments.some(row => row?.userId !== userId
       || !row.submissionId && ['retained_transfer', 'measurement_cold', 'measurement_delayed'].includes(row.purpose.kind))) {
       throw new Error('Assessment assistance is unavailable before sealing')
+    }
+    if (
+      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow)
+      && !(await verifySessionContentPublicSourcesLive(ctx, userId, scope.content, scope.voidRow._id, {
+        blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
+      })).ok
+    ) {
+      throw new Error('Requested assistance is unavailable')
     }
     const blockKind = args.kind === 'substantive_hint' ? 'faded_example' : 'worked_example'
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', scope.content._id)).take(16)
@@ -3290,6 +3429,16 @@ export async function beginTreatmentMasteryScoringInTx(
         pilotAllows: !hasStoredPilotScope(existing),
       })
       if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+      if (
+        (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow) || existing.publicSourceAuditStatus === 'web_tracked')
+        && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
+          blueprint: scope.blueprint,
+          learningVoid: scope.voidRow,
+          forceCanonicalCheck: existing.publicSourceAuditStatus === 'web_tracked',
+        })).ok
+      ) {
+        throw new Error('Started session evidence is unavailable')
+      }
       const leaseToken = crypto.randomUUID()
       const certifiedR5 = resolveCertifiedOpenWeightR5Pair()
       const retryTreatmentScoringModel = certifiedR5
@@ -3326,13 +3475,29 @@ export async function beginTreatmentMasteryScoringInTx(
             ...(existing.tieBreakerResponseId !== undefined ? { tieBreakerResponseId: undefined } : {}),
           }
         : {}
-      await ctx.db.patch(existing._id, { ...await masteryScoringLedger(args), requestFingerprint: fingerprints.digest, ...retryTreatmentR5Patch, ...clearStaleTreatmentRetryResponseIds, status: 'leased', leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', terminalReason: undefined, revision: existing.revision + 1, updatedAt: now })
+      const retryTreatmentPublicSourceAuditStatus =
+        existing.publicSourceAuditStatus !== 'web_tracked'
+        && (hasStoredDownstreamLessonProvenance(scope.content) || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(scope.voidRow)) && scope.blueprint.sourcePolicy !== 'folder_only'))
+          ? ('web_tracked' as const)
+          : existing.publicSourceAuditStatus === undefined && HAS_PHASE_G_CAPABILITIES
+            ? ('not_web' as const)
+            : undefined
+      await ctx.db.patch(existing._id, { ...await masteryScoringLedger(args), requestFingerprint: fingerprints.digest, ...retryTreatmentR5Patch, ...clearStaleTreatmentRetryResponseIds, ...(retryTreatmentPublicSourceAuditStatus ? { publicSourceAuditStatus: retryTreatmentPublicSourceAuditStatus } : {}), status: 'leased', leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved', terminalReason: undefined, revision: existing.revision + 1, updatedAt: now })
       return { kind: 'acquired' as const, jobId: existing._id, leaseToken }
     }
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, args.studySessionId, guard)
     const teachingRef = scope.teachingRef
     if (!teachingRef) return { kind: 'unavailable' as const }
     if (scope.session.status !== 'in_progress' || scope.session.revision !== args.expectedSessionRevision || scope.content.revision !== args.expectedContentRevision || scope.planRecordRevision !== args.expectedPlanRecordRevision || scope.blueprint.recordRevision !== args.expectedBlueprintRecordRevision) throw new Error('Started session revision conflict')
+    if (
+      isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow)
+      && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
+        blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
+      })).ok
+    ) {
+      throw new Error('Started session evidence is unavailable')
+    }
     const leaseToken = crypto.randomUUID()
     const certifiedR5 = resolveCertifiedOpenWeightR5Pair()
     const treatmentR5Fields = certifiedR5
@@ -3344,12 +3509,20 @@ export async function beginTreatmentMasteryScoringInTx(
           modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION,
         }
       : {}
+    const treatmentScoringPublicSourceAuditStatus =
+      hasStoredDownstreamLessonProvenance(scope.content)
+      || ((HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(scope.voidRow)) && scope.blueprint.sourcePolicy !== 'folder_only')
+        ? ('web_tracked' as const)
+        : HAS_PHASE_G_CAPABILITIES
+          ? ('not_web' as const)
+          : undefined
     const jobId = await ctx.db.insert('learnJobs', {
       userId: args.tokenIdentifier, learningVoidId: scope.voidRow._id, blueprintRevisionId: scope.blueprint._id,
       studyPlanRevisionId: scope.plan._id, studySessionId: scope.session._id, type: SCORING_JOB_TYPE, status: 'leased',
       revision: 1, idempotencyKey: args.idempotencyKey, requestFingerprint: fingerprints.digest,
       ...await masteryScoringLedger(args), expectedBlueprintRecordRevision: args.expectedBlueprintRecordRevision,
       expectedSessionRevision: args.expectedSessionRevision, attempts: 0,
+      ...(treatmentScoringPublicSourceAuditStatus ? { publicSourceAuditStatus: treatmentScoringPublicSourceAuditStatus } : {}),
       providerModel: certifiedR5 ? certifiedR5.primaryModel : resolveLearnBaselineMasteryScorerModel(scope.content.providerModel, undefined, scope.content.modelRoutingVersion),
       ...treatmentR5Fields,
       leaseToken, leaseExpiresAt: now + SCORING_LEASE_MS, checkpoint: 'reserved',
@@ -3401,7 +3574,7 @@ export async function getTreatmentMasteryScoringInputInTx(
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', args.tokenIdentifier).eq('sessionContentId', scope.content._id)).take(16)
     const challenges = blocks.filter(block => block.kind === 'independent_application' && block.content?.trim())
     if (challenges.length !== 1) throw new Error('Independent application is unavailable')
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint, scope.voidRow)
     const certifiedR5 = resolveCertifiedOpenWeightR5Pair()
     const openWeightR5Mode = certifiedR5 !== null
     const requireApprovedTreatmentBaseline = !openWeightR5Mode
@@ -3516,6 +3689,21 @@ export async function transitionTreatmentMasteryScoringJobInTx(
     }
     if (job.status !== 'leased' || (job.leaseExpiresAt ?? 0) <= Date.now()) return { kind: 'unavailable' as const }
     if (args.action === 'authorize') {
+      if (HAS_PHASE_G_CAPABILITIES || job.publicSourceAuditStatus === 'web_tracked') {
+        const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId, guard)
+        if (scope.blueprint._id !== job.blueprintRevisionId) {
+          return { kind: 'denied' as const, code: 'evidence_unavailable', retryable: false }
+        }
+        if (
+          (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint) || job.publicSourceAuditStatus === 'web_tracked')
+          && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
+            blueprint: scope.blueprint,
+            forceCanonicalCheck: job.publicSourceAuditStatus === 'web_tracked',
+          })).ok
+        ) {
+          return { kind: 'denied' as const, code: 'evidence_unavailable', retryable: false }
+        }
+      }
       return { kind: 'allowed' as const }
     }
     if (args.action === 'record_payload') {
@@ -3529,6 +3717,16 @@ export async function transitionTreatmentMasteryScoringJobInTx(
     }
     const scope = await legacyScoringScope(ctx, args.tokenIdentifier, job.studySessionId, guard)
     if (scope.blueprint._id !== job.blueprintRevisionId) throw new Error('Active Blueprint pointer is unavailable')
+    if (
+      (isContentPublicSourceAuthorityRequired(scope.content, scope.blueprint, scope.voidRow) || job.publicSourceAuditStatus === 'web_tracked')
+      && !(await verifySessionContentPublicSourcesLive(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, {
+        blueprint: scope.blueprint,
+        learningVoid: scope.voidRow,
+        forceCanonicalCheck: job.publicSourceAuditStatus === 'web_tracked',
+      })).ok
+    ) {
+      throw new Error('Started session evidence is unavailable')
+    }
     if (!job.providerRequestDigest || !job.providerRequestBytes || !job.providerRequestVersion || !job.providerPolicyVersion || !job.providerJobVersion
       || !job.providerPayloadPolicyVersion || !job.providerLogPolicyVersion || !job.providerRetentionPolicyVersion || !job.providerDeletionPolicyVersion
       || !job.providerTimeoutPolicyVersion || !job.providerQuotaPolicyVersion || !job.providerMaxRequestBytes || !job.providerMaxResponseBytes
@@ -3642,7 +3840,7 @@ export async function recordTreatmentMasteryAttemptInTx(
     const publicFeedback = LEARN_MEASUREMENT_CAPABILITIES.responses
       ? storedControlledFeedback
       : projectControlledFeedback({ criteria: [], outcomes: [], misconceptionTags: args.scorerVerdict.misconceptionTags })
-    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content)
+    const evidence = await exactContentEvidence(ctx, args.tokenIdentifier, scope.content, scope.voidRow._id, scope.blueprint, scope.voidRow)
     if (canonicalJson([...args.scorerVerdict.verifierVersions].sort()) !== canonicalJson(evidence.verifierVersions)) throw new Error('Server scorer verifier pins do not match the published content')
     const scoredSourceSnapshotIds = args.scoredSourceSnapshotIds
     const scoredContentRevisionPins = args.scoredContentRevisionPins
@@ -4278,6 +4476,9 @@ export async function transitionTreatmentSealedMasteryScoringInTx(
       || !job.leaseToken || receipt.leaseIdentityHash !== await privacyDigest(job.leaseToken)) throw new Error('Learn verified receipt required')
     if (isR5SealedCommit && response.scoringBinding.kind === 'model') {
       assertSealedR5ExecutionProvenance(response.scoringBinding.requestedModel, job, execution, receipt)
+    }
+    if (!await verifyUncommittedLearnScoringReceipt({ input, execution })) {
+      throw new Error('Learn verified receipt required')
     }
     const scorePercent = receipt.verdict.scorePercent
     let essentialEvaluation: ReturnType<typeof evaluateEssentialMasteryPass> | null = null

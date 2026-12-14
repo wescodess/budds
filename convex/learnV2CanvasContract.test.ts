@@ -1638,3 +1638,98 @@ test('C7 awaiting-start: internal loadReadyCanvas callers skip start-reason chec
     .toMatchObject({ status: 'blocked', assessment: { reasonCode: 'awaiting_start' } })
   expect(grantReason).toHaveBeenCalledTimes(1)
 })
+
+test('#858-4: reviewed non-R5 baseline model saved replay fails closed on missing scoringExecutionId, mismatched measurementStorage.executionId, and single-field receipt/binding mutations (live and rollback)', async () => {
+  const s = await fixture()
+  vi.stubGlobal('fetch', vi.fn(async () => modelReply()))
+  const sealed = await s.owner.mutation(api.learnAdaptiveCanvas.submitCanvasResponse, s.stage)
+  if (sealed.kind !== 'accepted') throw new Error('Expected sealed canvas submission')
+  expect(await s.owner.action(api.learnAdaptive.submitResponse, {
+    threadId: s.stage.threadId, activityId: s.stage.activityId,
+    submissionId: sealed.submissionId, idempotencyKey: '858_4_baseline_submit_1234567890',
+  })).toMatchObject({ kind: 'accepted', status: 'completed' })
+
+  const rows = await s.t.run(async (ctx) => {
+    const opp = (await ctx.db.get(s.prepared.opportunityId))!
+    const attempt = (await ctx.db.get(opp.authoritativeAttemptId!))!
+    const execution = (await ctx.db.get(attempt.scoringExecutionId!))!
+    return { opp, attempt, execution }
+  })
+  if (!rows.attempt.measurementStorage || rows.attempt.scoringBinding?.kind !== 'model') {
+    throw new Error('Expected reviewed non-R5 measurement attempt with model binding')
+  }
+  const origBaselineAttemptBinding = rows.attempt.scoringBinding
+
+  const assertReplayOk = async (label: string) => {
+    for (const rollback of [false, true]) {
+      policy.scoring = !rollback
+      expect(await s.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: LEARN_V2_PUBLIC_API_VERSION, submissionId: sealed.submissionId,
+        idempotencyKey: `858_4_base_ok_${label}_${rollback}_12345`,
+      }), `${label} rollback=${rollback}`).toMatchObject({
+        status: 'scored',
+        result: { attemptId: rows.attempt._id, scorePercent: 100, feedbackCodes: ['pass'] },
+      })
+    }
+    policy.scoring = true
+  }
+
+  const assertReplayRejected = async (label: string) => {
+    for (const rollback of [false, true]) {
+      policy.scoring = !rollback
+      await expect(s.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: LEARN_V2_PUBLIC_API_VERSION, submissionId: sealed.submissionId,
+        idempotencyKey: `858_4_base_bad_${label}_${rollback}_12345`,
+      }), `${label} rollback=${rollback}`).rejects.toThrow(/Learn scored result unavailable/)
+    }
+    policy.scoring = true
+  }
+
+  // Positive control before mutations (live + rollback).
+  await assertReplayOk('baseline')
+
+  // Finding #2: removing ONLY attempt.scoringExecutionId or mismatching measurementStorage.executionId fails closed live + rollback!
+  await s.t.run(ctx => ctx.db.patch(rows.attempt._id, { scoringExecutionId: undefined }))
+  await assertReplayRejected('missing_exec_id')
+  await s.t.run(ctx => ctx.db.patch(rows.attempt._id, { scoringExecutionId: rows.attempt.scoringExecutionId }))
+
+  const decoyExecId = await s.t.run(async (ctx) => {
+    const { _id: _id, _creationTime: _time, ...copy } = rows.execution
+    return await ctx.db.insert('learnScoringExecutions', copy)
+  })
+  await s.t.run(ctx => ctx.db.patch(rows.attempt._id, {
+    measurementStorage: { ...rows.attempt.measurementStorage!, executionId: decoyExecId },
+  }))
+  await assertReplayRejected('mismatched_ms_exec_id')
+  await s.t.run(async (ctx) => {
+    await ctx.db.patch(rows.attempt._id, { measurementStorage: rows.attempt.measurementStorage })
+    await ctx.db.delete(decoyExecId)
+  })
+
+  // Finding #3: single-field mutations on assessmentContractDigest, attempt.scoringBinding.requestedModel,
+  // dispatchOrdinal, requestDigest, and transportSettingsDigest ALL fail closed live + rollback!
+  await s.t.run(ctx => ctx.db.patch(rows.execution._id, { assessmentContractDigest: `sha256:${'a'.repeat(64)}` }))
+  await assertReplayRejected('exec_contract_digest')
+  await s.t.run(ctx => ctx.db.patch(rows.execution._id, { assessmentContractDigest: rows.execution.assessmentContractDigest }))
+
+  await s.t.run(ctx => ctx.db.patch(rows.attempt._id, {
+    scoringBinding: { ...origBaselineAttemptBinding, requestedModel: 'openai/gpt-4o-mini' },
+  }))
+  await assertReplayRejected('attempt_requested_model')
+  await s.t.run(ctx => ctx.db.patch(rows.attempt._id, { scoringBinding: rows.attempt.scoringBinding }))
+
+  await s.t.run(ctx => ctx.db.patch(rows.execution._id, { dispatchOrdinal: 2 }))
+  await assertReplayRejected('exec_dispatch_ordinal')
+  await s.t.run(ctx => ctx.db.patch(rows.execution._id, { dispatchOrdinal: rows.execution.dispatchOrdinal }))
+
+  await s.t.run(ctx => ctx.db.patch(rows.execution._id, { requestDigest: `sha256:${'b'.repeat(64)}` }))
+  await assertReplayRejected('exec_request_digest')
+  await s.t.run(ctx => ctx.db.patch(rows.execution._id, { requestDigest: rows.execution.requestDigest }))
+
+  await s.t.run(ctx => ctx.db.patch(rows.execution._id, { transportSettingsDigest: `sha256:${'c'.repeat(64)}` }))
+  await assertReplayRejected('exec_transport_digest')
+  await s.t.run(ctx => ctx.db.patch(rows.execution._id, { transportSettingsDigest: rows.execution.transportSettingsDigest }))
+
+  // Positive control after restoring all fields (live + rollback).
+  await assertReplayOk('restored')
+})

@@ -21,6 +21,16 @@ import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx, QueryCtx } from '../_generated/server'
 import { privacyDigest, sourceBodyAvailable } from './learnV2ResponsePrivacy'
 import { readLearnAuthorityRows, requireLearnAuthorityReadRoom } from './learnV2AuthorityReads'
+import { HAS_PHASE_G_CAPABILITIES } from '../../shared/learn-phase-g-capabilities'
+import {
+  areContentManifestPublicSourcesLive,
+  hasStoredDownstreamLessonProvenance,
+  isDownstreamPublicSourceWithdrawn,
+  isOwnerDownstreamAuditPending,
+  isVoidDownstreamAuditPending,
+} from './learnPhaseGDownstreamAuthority'
+import { observedLearnOwner } from './learnV2Access'
+import { hasStoredPublicSourceProvenance } from './learnPhaseGSourceAuthority'
 
 const CARRY_EVIDENCE_BYTES = 512 * 1024
 const OBSOLETE_V2_BLOCK_KINDS = new Set<string>(LEARN_V2_OBSOLETE_GENERATED_KINDS)
@@ -110,9 +120,39 @@ export async function readLearnV2ContentEvidence(
   bound = supportManifestDigest !== undefined,
   promptDigest?: string,
   requireVerificationPins = false,
+  blueprint?: Pick<Doc<'learnBlueprintRevisions'>, 'sourcePolicy'> | null,
+  learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null,
 ) {
   if (content.userId !== userId || content.status !== 'published'
     || hasStoredPilotScope(content) && await isRetiringPilot(ctx, { learningVoidId }, userId)) return null
+  let resolvedLearningVoid = learningVoid
+  let preloadedOwnerAuditVoid: Doc<'learningVoids'> | null | undefined
+  if (
+    resolvedLearningVoid === undefined
+    && !HAS_PHASE_G_CAPABILITIES
+    && !hasStoredDownstreamLessonProvenance(content)
+    && content.publicSourceAuditStatus !== 'folder_only'
+    && isOwnerDownstreamAuditPending(observedLearnOwner(ctx, userId))
+  ) {
+    preloadedOwnerAuditVoid = await ctx.db.get(learningVoidId)
+    resolvedLearningVoid = preloadedOwnerAuditVoid
+  }
+  const manifestBlueprint = blueprint !== undefined
+    ? blueprint
+    : content.blueprintRevisionId
+        && (HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(resolvedLearningVoid))
+        && !hasStoredDownstreamLessonProvenance(content)
+        && content.publicSourceAuditStatus !== 'folder_only'
+      ? await ctx.db.get(content.blueprintRevisionId)
+      : null
+  if (
+    !await areContentManifestPublicSourcesLive(ctx, userId, content, learningVoidId, {
+      blueprint: manifestBlueprint,
+      learningVoid: resolvedLearningVoid,
+    })
+  ) {
+    return null
+  }
   const isV2 = content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
   let expectedEntailmentPairCount: number | null = null
   const hasVerificationPins = isV2 && hasLearnV2VerificationPins(content)
@@ -131,14 +171,37 @@ export async function readLearnV2ContentEvidence(
     }
 
     if (bound) await requireLearnAuthorityReadRoom(ctx, 4)
-    const learningVoid = await ctx.db.get(learningVoidId)
+    const loadedVoid = preloadedOwnerAuditVoid !== undefined
+      ? preloadedOwnerAuditVoid
+      : await ctx.db.get(learningVoidId)
     if (
-      !learningVoid
-      || learningVoid.userId !== userId
-      || learningVoid.status === 'archived'
-      || !await getLiveFolder(ctx, userId, learningVoid.folderId)
+      !loadedVoid
+      || loadedVoid.userId !== userId
+      || loadedVoid.status === 'archived'
+      || !await getLiveFolder(ctx, userId, loadedVoid.folderId)
     ) {
       return null
+    }
+    if (resolvedLearningVoid === undefined) {
+      resolvedLearningVoid = loadedVoid
+      if (
+        !HAS_PHASE_G_CAPABILITIES
+        && isVoidDownstreamAuditPending(resolvedLearningVoid)
+        && !hasStoredDownstreamLessonProvenance(content)
+        && content.publicSourceAuditStatus !== 'folder_only'
+      ) {
+        const v2Blueprint = blueprint !== undefined
+          ? blueprint
+          : (content.blueprintRevisionId ? await ctx.db.get(content.blueprintRevisionId) : null)
+        if (
+          !await areContentManifestPublicSourcesLive(ctx, userId, content, learningVoidId, {
+            blueprint: v2Blueprint,
+            learningVoid: resolvedLearningVoid,
+          })
+        ) {
+          return null
+        }
+      }
     }
 
     if (requireVerificationPins && !hasVerificationPins) return null
@@ -390,6 +453,29 @@ export async function readLearnV2ContentEvidence(
         && typeof source.contentHash === 'string' && !!source.contentHash.trim()
         && typeof source.sourceRevision === 'string' && !!source.sourceRevision.trim()
       if (!storedEvidence && !folderLocator) return null
+      if (
+        !HAS_PHASE_G_CAPABILITIES
+        && resolvedLearningVoid === undefined
+        && !hasStoredDownstreamLessonProvenance(content)
+        && content.publicSourceAuditStatus !== 'folder_only'
+        && (source.rightsKeysIndexed === true || hasStoredPublicSourceProvenance(source))
+      ) {
+        resolvedLearningVoid = await ctx.db.get(learningVoidId)
+        if (isVoidDownstreamAuditPending(resolvedLearningVoid)) {
+          const lazyBlueprint = blueprint !== undefined
+            ? blueprint
+            : (content.blueprintRevisionId ? await ctx.db.get(content.blueprintRevisionId) : null)
+          if (
+            !await areContentManifestPublicSourcesLive(ctx, userId, content, learningVoidId, {
+              blueprint: lazyBlueprint,
+              learningVoid: resolvedLearningVoid,
+            })
+          ) {
+            return null
+          }
+        }
+      }
+      if (await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { learningVoid: resolvedLearningVoid })) return null
       if (pinnedSourceByExcerptId !== null) {
         const pin = pinnedSourceByExcerptId.get(String(excerpt._id))
         const enforceSourceRevisionPin = supportManifestDigest !== undefined || requireVerificationPins

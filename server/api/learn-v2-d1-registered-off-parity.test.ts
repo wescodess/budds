@@ -43,7 +43,9 @@ const D1_REGISTERED_FUNCTIONS: Readonly<Record<string, 'slice2_internal_binder' 
   'learnV2Teaching:createLearningVoid': 'slice3_versioned_teaching',
   'learnV2Teaching:createPlanPreview': 'slice4_versioned_teaching',
   'learnV2Teaching:createThreadDraft': 'slice3_versioned_teaching',
+  'learnV2Teaching:deliverFormativeFeedback': 'slice5_versioned_teaching',
   'learnV2Teaching:deliverHelp': 'slice6_versioned_teaching',
+  'learnV2Teaching:deliverOpportunityAssistance': 'slice5_versioned_teaching',
   'learnV2Teaching:editPlanPreview': 'slice4_versioned_teaching',
   'learnV2Teaching:enrollMeasurementProspect': 'slice5_versioned_teaching',
   'learnV2Teaching:executeTreatmentSessionContentGeneration': 'slice4_versioned_teaching',
@@ -54,6 +56,9 @@ const D1_REGISTERED_FUNCTIONS: Readonly<Record<string, 'slice2_internal_binder' 
   'learnV2Teaching:getBlueprintGenerationJob': 'slice4_versioned_teaching',
   'learnV2Teaching:getBlueprintMap': 'slice4_versioned_teaching',
   'learnV2Teaching:getBlueprintRevision': 'slice3_versioned_teaching',
+  'learnV2Teaching:getFormativeFeedback': 'slice5_versioned_teaching',
+  'learnV2Teaching:getFormativeStageState': 'slice5_versioned_teaching',
+  'learnV2Teaching:getIndependentApplicationPrompt': 'slice5_versioned_teaching',
   'learnV2Teaching:getLearningVoid': 'slice3_versioned_teaching',
   'learnV2Teaching:getPlanPreview': 'slice4_versioned_teaching',
   'learnV2Teaching:getPostSealCitationSource': 'slice6_versioned_teaching',
@@ -74,6 +79,7 @@ const D1_REGISTERED_FUNCTIONS: Readonly<Record<string, 'slice2_internal_binder' 
   'learnV2Teaching:markExpiredSessionsMissed': 'slice4_versioned_teaching',
   'learnV2Teaching:markStudySessionMissed': 'slice4_versioned_teaching',
   'learnV2Teaching:markTreatmentBlueprintProviderDispatchStarted': 'slice4_versioned_teaching',
+  'learnV2Teaching:openIndependentApplication': 'slice5_versioned_teaching',
   'learnV2Teaching:openPostSealPractice': 'slice6_versioned_teaching',
   'learnV2Teaching:projectSession': 'slice4_versioned_teaching',
   'learnV2Teaching:publishPostSealFeedback': 'slice6_versioned_teaching',
@@ -95,6 +101,7 @@ const D1_REGISTERED_FUNCTIONS: Readonly<Record<string, 'slice2_internal_binder' 
   'learnV2Teaching:startStudySession': 'slice4_versioned_teaching',
   'learnV2Teaching:submitCalibrationAttempt': 'slice5_versioned_teaching',
   'learnV2Teaching:submitMasteryAttempt': 'slice5_versioned_teaching',
+  'learnV2Teaching:terminalizeOpportunityAuthority': 'slice5_versioned_teaching',
   'learnV2Teaching:terminalizeResponse': 'slice5_versioned_teaching',
   'learnV2Teaching:transitionTreatmentCalibrationScoring': 'slice5_versioned_teaching',
   'learnV2Teaching:transitionTreatmentMasteryScoringJob': 'slice5_versioned_teaching',
@@ -1424,6 +1431,118 @@ describe('D1 registered capability-off parity inventory (seeded from #620)', () 
         run: () => t.mutation(async (ctx) => {
           const result = await ctx.runMutation(internal.learnV2Teaching.recoverTreatmentDueWork, {
             userId, workId: seeded.workId,
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:openIndependentApplication',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.openIndependentApplication, {
+            contract,
+            version: 'learn-v2.open-independent-application.v1',
+            idempotencyKey: 'd1-slice5-off-open-app-01',
+            studySessionId: seeded.studySessionId,
+            expectedSessionRevision: 1,
+            expectedContentRevision: 1,
+            teachingEpisodeId: 'ep-off-01',
+            candidateCaseRef: 'srv_case_off_01',
+            flow: 'today',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:deliverOpportunityAssistance',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.deliverOpportunityAssistance, {
+            contract,
+            version: 'learn-v2.assistance-delivery.v1',
+            idempotencyKey: 'd1-slice5-off-opp-assist-01',
+            studySessionId: seeded.studySessionId,
+            expectedSessionRevision: 1,
+            assessmentOpportunityId: seeded.opportunityId,
+            supportKind: 'progressive_hint',
+            flow: 'today',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getIndependentApplicationPrompt',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.query(async (ctx) => {
+          const result = await ctx.runQuery(api.learnV2Teaching.getIndependentApplicationPrompt, {
+            contract,
+            studySessionId: seeded.studySessionId,
+            assessmentOpportunityId: seeded.opportunityId,
+            flow: 'today',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:terminalizeOpportunityAuthority',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.terminalizeOpportunityAuthority, {
+            contract,
+            assessmentOpportunityId: seeded.opportunityId,
+            expectedRevision: 1,
+            disposition: 'cancelled',
+            reasonCode: 'off_check',
+            idempotencyKey: 'd1-slice5-off-term-opp-01',
+            flow: 'today',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:deliverFormativeFeedback',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.mutation(async (ctx) => {
+          const result = await ctx.runMutation(api.learnV2Teaching.deliverFormativeFeedback, {
+            contract,
+            version: 'learn-v2.formative-feedback.v1',
+            idempotencyKey: 'd1-slice5-off-formative-fb-01',
+            responseSlotId: seeded.responseSlotId,
+            expectedSlotRevision: 1,
+            flow: 'today',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getFormativeFeedback',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.query(async (ctx) => {
+          const result = await ctx.runQuery(api.learnV2Teaching.getFormativeFeedback, {
+            contract,
+            version: 'learn-v2.formative-feedback.v1',
+            responseSlotId: seeded.responseSlotId,
+            flow: 'today',
+          })
+          return { result, metrics: await ctx.meta.getTransactionMetrics() }
+        }),
+      },
+      {
+        name: 'learnV2Teaching:getFormativeStageState',
+        expectedResult: { status: 'unavailable' },
+        maxQueries: 1,
+        run: () => owner.query(async (ctx) => {
+          const result = await ctx.runQuery(api.learnV2Teaching.getFormativeStageState, {
+            contract,
+            version: 'learn-v2.formative-practice.v1',
+            studySessionId: seeded.studySessionId,
+            flow: 'today',
           })
           return { result, metrics: await ctx.meta.getTransactionMetrics() }
         }),

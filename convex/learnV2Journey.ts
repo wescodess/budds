@@ -17,6 +17,9 @@ import { hasObservedPilotAuthority, hasStoredPilotScope } from './lib/learnV2Pil
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
 import { getScopedMasteryRecord } from './lib/learnV2MasteryScope'
 import { retainedSourceExcerpt, sourceBodyAvailable } from './lib/learnV2ResponsePrivacy'
+import { HAS_PHASE_G_CAPABILITIES } from '../shared/learn-phase-g-capabilities'
+import { hasStoredPublicSourceProvenance } from './lib/learnPhaseGSourceAuthority'
+import { isDownstreamPublicSourceWithdrawn, isVoidDownstreamAuditPending } from './lib/learnPhaseGDownstreamAuthority'
 import { createResponsePrivacyReadContext, privacyRead, responsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
 import {
   attemptSummary, blueprintSummary, canReadAssessmentTeaching, disclosureLiterals, mapSummary, masterySummary,
@@ -118,7 +121,7 @@ async function mapProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[0
   return { blueprint: projectFields(blueprintSummary.fields, blueprint), milestones: milestones.map(row => projectFields(milestoneSummary.fields, row)), objectives: objectiveViews }
 }
 
-async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, blueprint: BlueprintRow | null, summaryOnly = false) {
+async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, blueprint: BlueprintRow | null, summaryOnly = false, learningVoid?: Pick<VoidRow, 'phaseGDownstreamAuditPending'> | null) {
   if (!blueprint) return { items: [], counts: { total: 0, accepted: 0, evaluated: 0, rejected: 0, unavailable: 0, pending: 0 } }
   const teachingAllowed = summaryOnly && LEARN_MEASUREMENT_CAPABILITIES.responses ? false : await canReadAssessmentTeaching(ctx, blueprint.learningVoidId)
   const rows = await ctx.db.query('learnSourceSnapshots')
@@ -126,8 +129,15 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
     .take(MAX_SOURCES + 1)
   if (rows.length > MAX_SOURCES) throw new Error('Learn V2 source set exceeds its bounded contract')
   const counts = { total: rows.length, accepted: 0, evaluated: 0, rejected: 0, unavailable: 0, pending: 0 }
+  const withdrawnIds = new Set<string>()
   for (const source of rows) {
-    const status = source.effectiveStatus ?? source.status
+    const rawStatus = source.effectiveStatus ?? source.status
+    const withdrawn = (rawStatus === 'user_accepted' || rawStatus === 'evaluated')
+      && source.rightsStatus === 'permitted'
+      && (HAS_PHASE_G_CAPABILITIES || hasStoredPublicSourceProvenance(source) || isVoidDownstreamAuditPending(learningVoid))
+      && await isDownstreamPublicSourceWithdrawn(ctx, source, undefined, { learningVoid })
+    if (withdrawn) withdrawnIds.add(String(source._id))
+    const status = withdrawn ? 'unavailable' : rawStatus
     if (status === 'user_accepted') counts.accepted += 1
     else if (status === 'evaluated') counts.evaluated += 1
     else if (status === 'rejected') counts.rejected += 1
@@ -149,10 +159,11 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
   }
   const items = []
   for (const source of rows) {
-    const status = source.effectiveStatus ?? source.status
+    const withdrawn = withdrawnIds.has(String(source._id))
+    const status = withdrawn ? 'unavailable' : (source.effectiveStatus ?? source.status)
     const identity = await ctx.db.get(source.sourceIdentityId)
     const title = await readSourceReviewTitle(ctx, userId, source, identity, teachingAllowed)
-    const available = !LEARN_MEASUREMENT_CAPABILITIES.responses || teachingAllowed && await sourceBodyAvailable(ctx, userId, source._id)
+    const available = !withdrawn && (!LEARN_MEASUREMENT_CAPABILITIES.responses || teachingAllowed && await sourceBodyAvailable(ctx, userId, source._id))
     const excerpt = available ? await retainedSourceExcerpt(ctx, userId, source._id) : null
     items.push({
       _id: source._id,
@@ -160,13 +171,13 @@ async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess
       status: source.status,
       effectiveStatus: status,
       recordRevision: source.recordRevision ?? 1,
-      publicLocator: !LEARN_MEASUREMENT_CAPABILITIES.responses ? source.publicLocator ?? null : available ? sanitizePublicSourceLocator(source.publicLocator) ?? null : null,
+      publicLocator: withdrawn ? null : !LEARN_MEASUREMENT_CAPABILITIES.responses ? source.publicLocator ?? null : available ? sanitizePublicSourceLocator(source.publicLocator) ?? null : null,
       origin: identity?.origin ?? null,
       title,
       retrievedAt: source.fetchedAt ?? null,
-      excerpt: excerpt?.rightsStatus === 'permitted' && excerpt.evidencePurgedAt === undefined && excerpt.excerpt?.trim() ? { locator: LEARN_MEASUREMENT_CAPABILITIES.responses ? sanitizePublicSourceLocator(excerpt.locator) ?? null : excerpt.locator, text: excerpt.excerpt } : null,
+      excerpt: !withdrawn && excerpt?.rightsStatus === 'permitted' && excerpt.evidencePurgedAt === undefined && excerpt.excerpt?.trim() ? { locator: LEARN_MEASUREMENT_CAPABILITIES.responses ? sanitizePublicSourceLocator(excerpt.locator) ?? null : excerpt.locator, text: excerpt.excerpt } : null,
       mappedObjectives: mappedBySource.get(String(source._id)) ?? [],
-      rightsStatus: source.rightsStatus ?? null,
+      rightsStatus: withdrawn ? 'prohibited' : (source.rightsStatus ?? null),
       conflictStatus: source.conflictStatus ?? null,
     })
   }
@@ -262,7 +273,7 @@ async function journey(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], use
   const { brokenCarries, ...plan } = projection
   const metadataOnly = brokenCarries || plan.incomplete
   if (requireBrokenCarry && !metadataOnly) return null
-  const sources = await sourceProjection(ctx, userId, blueprint, metadataOnly)
+  const sources = await sourceProjection(ctx, userId, blueprint, metadataOnly, voidRow)
   const generation = await blueprintGenerationProjection(ctx, userId, blueprint)
   const metadata = { folder: { _id: folder._id, name: folder.name }, learningVoid: projectFields(voidSummary.fields, voidRow),
     currentBlueprint: blueprint ? projectFields(blueprintSummary.fields, blueprint) : null, generation,
@@ -352,7 +363,7 @@ export const listHub = query({
         if (!owned) continue
         const blueprint = await currentBlueprint(ctx, userId, row)
         if (blueprint && !isLegacyTeachingAllowed([row.teachingExecutionRef, blueprint.teachingExecutionRef])) continue
-        const sources = await sourceProjection(ctx, userId, LEARN_MEASUREMENT_CAPABILITIES.responses && row.status !== 'source_review' ? null : blueprint, true)
+        const sources = await sourceProjection(ctx, userId, LEARN_MEASUREMENT_CAPABILITIES.responses && row.status !== 'source_review' ? null : blueprint, true, row)
         const plan = await planProjection(ctx, userId, row, true)
         incomplete ||= !!plan.incomplete
         const scheduled = [...plan.sessions, ...(plan.fixedChecks ?? [])]

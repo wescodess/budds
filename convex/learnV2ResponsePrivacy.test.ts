@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
 import { LEARN_V2_RESPONSE_CONTRACT_VERSION, LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../shared/learn-v2-responses'
-import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import { canonicalizeMeasurementItemPins, seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 
@@ -103,9 +103,10 @@ async function fixture(kind: 'ordinary' | 'measurement' | 'calibration' = 'ordin
       const allocation = { ...assignment.allocation }
       if (allocation.kind !== 'three_case') throw new Error('Missing full allocation')
       for (const key of ['cold', 'day7', 'day30'] as const) {
-        allocation[key] = { ...allocation[key], promptDigest: HASH, scoringSpecDigest: HASH, supportManifestDigest: HASH }
-        await ctx.db.patch(allocation[key].itemId, { ...capability, promptDigest: HASH, scoringSpecDigest: HASH, supportManifestDigest: HASH })
-        await ctx.db.patch(allocation[key].scoringSpecId, { ...capability, digest: HASH, scoringBinding })
+        allocation[key] = await canonicalizeMeasurementItemPins(ctx, OWNER.tokenIdentifier, allocation[key], {
+          capability,
+          scoringBinding,
+        })
       }
       await ctx.db.patch(f.rows.learnMeasurementFamilies, { ...capability })
       await ctx.db.patch(f.rows.learnMeasurementValidations, { ...capability })
@@ -116,7 +117,7 @@ async function fixture(kind: 'ordinary' | 'measurement' | 'calibration' = 'ordin
       await ctx.db.patch(opportunity._id, { ...capability, contextPins: planned, assessmentPins: { kind: 'measurement', itemPins: allocation.cold },
         scoringBinding, phase: 'test_open', submissionId: undefined, revision: 1, openAt: NOW - 1000, closeAt: NOW + 100000,
         deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: false } })
-      await ctx.db.patch(f.rows.learnAssessmentExposures, { projectionDigest: HASH })
+      await ctx.db.patch(f.rows.learnAssessmentExposures, { projectionDigest: allocation.cold.promptDigest })
     }
   })
   const owner = t.withIdentity(OWNER)

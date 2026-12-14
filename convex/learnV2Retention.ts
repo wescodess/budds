@@ -31,6 +31,11 @@ import {
   isAnyPhaseECapabilityEnabled,
 } from './lib/learnPhaseERetention'
 import { deleteSnapshotRightsKeys, hasSnapshotRightsKeys } from './lib/learnPhaseGSourceAuthority'
+import {
+  backfillDownstreamSessionContentRow,
+  runWithdrawnVoidDownstreamProtectionStep,
+  type WithdrawnVoidDownstreamStage,
+} from './lib/learnPhaseGDownstreamAuthority'
 
 // This deliberately stays below the account-deletion batch. Folder deletion
 // only has live lifecycle producers today; later producers must add their
@@ -275,12 +280,80 @@ async function purgeDependentJob(ctx: MutationCtx, job: Doc<'learnJobs'>, source
   }
 }
 
+const MAX_DOWNSTREAM_PROTECTION_CONTINUATION_DEPTH = 256
+
+const DOWNSTREAM_PHASE_TO_STAGE: Readonly<Record<
+  'downstream_receipts' | 'downstream_brief_deps' | 'downstream_jobs' | 'downstream_plans',
+  WithdrawnVoidDownstreamStage
+>> = {
+  downstream_receipts: 'receipts',
+  downstream_brief_deps: 'brief_deps',
+  downstream_jobs: 'jobs',
+  downstream_plans: 'plans',
+}
+
 export const purgeLegacySourceCopies = internalMutation({
-  args: { userId: v.string(), sourceSnapshotId: v.id('learnSourceSnapshots'), phase: v.optional(v.union(v.literal('jobs'), v.literal('lifecycle'), v.literal('plans'), v.literal('plan_receipts'))), cursor: v.optional(v.string()), purgeClaims: v.optional(v.boolean()) },
+  args: {
+    userId: v.string(),
+    sourceSnapshotId: v.id('learnSourceSnapshots'),
+    phase: v.optional(v.union(
+      v.literal('jobs'),
+      v.literal('lifecycle'),
+      v.literal('plans'),
+      v.literal('plan_receipts'),
+      v.literal('downstream_receipts'),
+      v.literal('downstream_brief_deps'),
+      v.literal('downstream_jobs'),
+      v.literal('downstream_plans'),
+    )),
+    cursor: v.optional(v.string()),
+    purgeClaims: v.optional(v.boolean()),
+    planIndex: v.optional(v.number()),
+    continuationDepth: v.optional(v.number()),
+  },
   handler: async (ctx, args) => {
     const snapshot = await ctx.db.get(args.sourceSnapshotId)
     if (!snapshot || snapshot.userId !== args.userId
       || hasStoredPilotScope(snapshot) && await isRetiringPilot(ctx, { learningVoidId: snapshot.learningVoidId }, args.userId)) return
+    if (
+      args.phase === 'downstream_receipts'
+      || args.phase === 'downstream_brief_deps'
+      || args.phase === 'downstream_jobs'
+      || args.phase === 'downstream_plans'
+    ) {
+      const isWithdrawn = snapshot.rightsStatus === 'prohibited'
+        || (snapshot.effectiveStatus ?? snapshot.status) === 'unavailable'
+        || snapshot.evidencePurgedAt !== undefined
+      if (!isWithdrawn) return
+      const depth = typeof args.continuationDepth === 'number' && Number.isSafeInteger(args.continuationDepth) && args.continuationDepth >= 0
+        ? args.continuationDepth
+        : 0
+      const step = await runWithdrawnVoidDownstreamProtectionStep(ctx, {
+        userId: snapshot.userId,
+        learningVoidId: snapshot.learningVoidId,
+        sourceSnapshotId: snapshot._id,
+        stage: DOWNSTREAM_PHASE_TO_STAGE[args.phase],
+        cursor: args.cursor ?? null,
+        ...(args.planIndex !== undefined ? { planIndex: args.planIndex } : {}),
+      })
+      if (step.hasMore && step.nextStage && depth < MAX_DOWNSTREAM_PROTECTION_CONTINUATION_DEPTH) {
+        const nextPhase = `downstream_${step.nextStage}` as
+          | 'downstream_receipts'
+          | 'downstream_brief_deps'
+          | 'downstream_jobs'
+          | 'downstream_plans'
+        await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeLegacySourceCopies, {
+          userId: args.userId,
+          sourceSnapshotId: args.sourceSnapshotId,
+          phase: nextPhase,
+          ...(step.nextCursor ? { cursor: step.nextCursor } : {}),
+          ...(step.nextPlanIndex !== undefined ? { planIndex: step.nextPlanIndex } : {}),
+          purgeClaims: true,
+          continuationDepth: depth + 1,
+        })
+      }
+      return
+    }
     const shouldPurgeClaims = args.purgeClaims === true
     if (!args.phase) {
       const page = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_sourceSnapshotId', q => q.eq('userId', args.userId).eq('sourceSnapshotId', snapshot._id)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
@@ -299,6 +372,9 @@ export const purgeLegacySourceCopies = internalMutation({
             .take(BATCH_SIZE)
           for (const content of contents) {
             if (content.blueprintRevisionId !== undefined && job.blueprintRevisionId !== undefined && content.blueprintRevisionId !== job.blueprintRevisionId) continue
+            if (content.status === 'published' && content.publicSourceAuditStatus === undefined) {
+              await backfillDownstreamSessionContentRow(ctx, content)
+            }
             await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeContentCopies, {
               userId: args.userId,
               sessionContentId: content._id,
@@ -321,7 +397,13 @@ export const purgeLegacySourceCopies = internalMutation({
       return
     }
     const page = await ctx.db.query('learnPlanCommandReceipts').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', args.userId).eq('learningVoidId', snapshot.learningVoidId)).paginate({ cursor: args.cursor ?? null, numItems: BATCH_SIZE })
-    for (const receipt of page.page) await ctx.db.patch(receipt._id, { requestFingerprint: await digestLegacyFingerprint(receipt.requestFingerprint), response: JSON.stringify({ status: 'unavailable', reasonCode: 'evidence_unavailable' }) })
+    for (const receipt of page.page) await ctx.db.patch(receipt._id, {
+      requestFingerprint: await digestLegacyFingerprint(receipt.requestFingerprint),
+      response: JSON.stringify({ status: 'unavailable', reasonCode: 'evidence_unavailable' }),
+      ...(shouldPurgeClaims && receipt.command === 'startStudySession' && receipt.publicSourceAuditStatus === undefined
+        ? { publicSourceAuditStatus: 'web_tracked' as const }
+        : {}),
+    })
     if (!page.isDone) await ctx.scheduler.runAfter(0, internal.learnV2Retention.purgeLegacySourceCopies, { ...args, cursor: page.continueCursor })
   },
 })
@@ -335,6 +417,9 @@ export const purgeContentCopies = internalMutation({
       const marker = await pilotMarkerForOwner(ctx, args.userId, { learningVoidId: content.pilotSpaceId })
       if (marker?.retirement) return
       if (marker && content.status === 'published' && content.assessmentRubricSnapshot !== undefined) await revokePilotEvidence(ctx, marker)
+    }
+    if (args.purgeClaims === true && !args.phase && content.status === 'published' && content.publicSourceAuditStatus === undefined) {
+      await backfillDownstreamSessionContentRow(ctx, content)
     }
     await ctx.db.patch(content._id, {
       assessmentRubricSnapshot: undefined,

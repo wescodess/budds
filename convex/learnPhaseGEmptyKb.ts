@@ -8,7 +8,8 @@ import {
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
-import { canDeliverSource, isRightsGrantWithdrawn, sourceContentKey, sourceRepresentationRightsKey, sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
+import { canDeliverSource, ensurePhaseGProvenanceBackfilled, isRightsGrantWithdrawn, sourceContentKey, sourceRepresentationRightsKey, sourceRightsKey } from './lib/learnPhaseGSourceAuthority'
+import { ensurePhaseGDownstreamLessonProvenanceBackfilled } from './lib/learnPhaseGDownstreamAuthority'
 import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import {
   HAS_PHASE_G_CAPABILITIES,
@@ -920,6 +921,14 @@ export const recordFolderlessDiscoveredCandidates = internalMutation({
     }
     const now = args.nowMs ?? Date.now()
     if (await hasOpenAssessmentTest(ctx, args.tokenIdentifier, now)) {
+      return { recorded: 0, voidRevision: args.expectedVoidRevision }
+    }
+    const backfillReady = await ensurePhaseGProvenanceBackfilled(ctx)
+    if (!backfillReady.ok) {
+      return { recorded: 0, voidRevision: args.expectedVoidRevision }
+    }
+    const downstreamBackfillReady = await ensurePhaseGDownstreamLessonProvenanceBackfilled(ctx)
+    if (!downstreamBackfillReady.ok) {
       return { recorded: 0, voidRevision: args.expectedVoidRevision }
     }
     const voidRow = await ctx.db.get(args.folderlessVoidId)
