@@ -56,6 +56,8 @@ import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 type ReadCtx = QueryCtx | MutationCtx
 type Flow = 'today' | 'canvas'
 const command = 'grantAssessmentDelivery'
+const PHASE_E_DELAYED_CHECK_ELIGIBILITY_POLICY_VERSION = 'learn-v2.phase-e-delayed-check.v1'
+const PHASE_E_DELAYED_CHECK_PROTOCOL_VERSION = 'learn-v2.phase-e-mastery-ladder.v1'
 const provenance = (flow: Flow) => `learn-v2.assessment-delivery.${flow}.v1`
 const unavailable = (reasonCode: string) => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable' as const, reasonCodes: [reasonCode] })
 
@@ -268,7 +270,14 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
     if (!studyCase || studyCase.userId !== userId || !studyCase.identityValidationId)
       return deny(hasStoredPilotScope(row) ? 'evidence_unavailable' : 'novel_item_unavailable')
     if (!hasStoredPilotScope(row) && await measurementCaseExposed(ctx, userId, caseId, row._id)) return deny('novel_item_unavailable')
-    if (pins.data.kind === 'session_application' && !hasStoredPilotScope(row)) {
+    const isPhaseEDelayedCheckOpportunity = pins.data.kind === 'session_application'
+      && !hasStoredPilotScope(row)
+      && (
+        row.eligibilityPolicyVersion === PHASE_E_DELAYED_CHECK_ELIGIBILITY_POLICY_VERSION
+        || (purpose.data.kind === 'retained_transfer'
+          && purpose.data.clock.protocolVersion === PHASE_E_DELAYED_CHECK_PROTOCOL_VERSION)
+      )
+    if (isPhaseEDelayedCheckOpportunity) {
       if (
         studyCase.pilotSpaceId !== undefined
         || studyCase.usageClass !== 'instructional'

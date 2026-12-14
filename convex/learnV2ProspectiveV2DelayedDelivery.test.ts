@@ -2322,6 +2322,127 @@ describe('Issue #852: Prospective v2 blueprint issuance and registered delayed d
       expect(jobRow?.leaseToken).toBeUndefined()
       expect(jobRow?.checkpoint).toBeUndefined()
     }
+
+    // 3. Paired negative + positive regression for pre-dispatch source-rights revalidation with Phase E ON and Phase G OFF:
+    //    revoked source snapshot or revoked excerpt blocks v2 blueprint dispatch with zero provider calls;
+    //    unrevoked positive control permits dispatch and completes cleanly.
+    for (const mode of ['snapshot_revoked', 'excerpt_revoked', 'positive_live'] as const) {
+      control.hasPhaseE = true
+      control.generateCompletionMock.mockClear()
+      const { t, owner, folderId } = await setupTreatmentUser(PHASE_E_EPOCH)
+      const voidRes = await owner.mutation(api.learnV2Teaching.createLearningVoid, {
+        contract: TEACHING_CONTRACT, folderId, title: `Source Rights Guard ${mode}`, idempotencyKey: `bp-src-void-${mode}`,
+      })
+      if (voidRes.status !== 'ok') throw new Error('expected ok')
+      const draftRes = await owner.mutation(api.learnV2Teaching.createBlueprintDraft, {
+        contract: TEACHING_CONTRACT, learningVoidId: voidRes.learningVoid._id, expectedVoidRevision: 1, idempotencyKey: `bp-src-draft-${mode}`,
+      })
+      if (draftRes.status !== 'ok') throw new Error('expected ok')
+      const { sourceSnapshotId, sourceExcerptId } = await attachAcceptedSource(t, voidRes.learningVoid._id, draftRes.blueprintRevision._id)
+      const intentRes = await owner.mutation(api.learnV2Teaching.configureBlueprintIntent, {
+        contract: TEACHING_CONTRACT, blueprintRevisionId: draftRes.blueprintRevision._id, expectedBlueprintRecordRevision: 1,
+        desiredOutcome: 'Master momentum', mode: 'apply', desiredDepth: 'working', sourcePolicy: 'folder_plus_web',
+        targetLocalDate: null, sessionMinutes: 30, idempotencyKey: `bp-src-intent-${mode}`,
+      })
+      if (intentRes.status !== 'ok') throw new Error('expected ok')
+      await t.run(async (ctx) => {
+        await ctx.db.patch(voidRes.learningVoid._id, { status: 'source_review' })
+        await ctx.db.patch(draftRes.blueprintRevision._id, { status: 'source_review' })
+      })
+      const genJob = await owner.mutation(api.learnV2Teaching.startBlueprintGeneration, {
+        contract: TEACHING_CONTRACT, learningVoidId: voidRes.learningVoid._id, blueprintRevisionId: draftRes.blueprintRevision._id,
+        expectedVoidRevision: 2, expectedBlueprintRecordRevision: intentRes.outcome.recordRevision, idempotencyKey: `bp-src-gen-${mode}`,
+      })
+      if (genJob.status !== 'ok') throw new Error('expected ok')
+      const lease = await t.mutation(internal.learnV2Blueprints.leaseBlueprintGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: genJob.job._id, expectedRevision: 1,
+      })
+      if (lease.kind !== 'leased') throw new Error('expected leased')
+      const begun = await t.mutation(internal.learnV2Blueprints.beginBlueprintGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: genJob.job._id, leaseToken: lease.leaseToken, expectedRevision: lease.revision,
+      })
+      if (begun.status !== 'running') throw new Error('expected running')
+
+      if (mode === 'snapshot_revoked') {
+        await t.run(async (ctx) => {
+          await ctx.db.patch(sourceSnapshotId, {
+            rightsStatus: 'prohibited',
+            effectiveStatus: 'unavailable',
+            evidencePurgedAt: Date.now(),
+          })
+        })
+      }
+      else if (mode === 'excerpt_revoked') {
+        await t.run(async (ctx) => {
+          await ctx.db.patch(sourceExcerptId, {
+            rightsStatus: 'prohibited',
+            evidencePurgedAt: Date.now(),
+          })
+        })
+      }
+
+      const dispatch = await t.mutation(internal.learnV2Teaching.markTreatmentBlueprintProviderDispatchStarted, {
+        tokenIdentifier: OWNER.tokenIdentifier,
+        jobId: genJob.job._id,
+        leaseToken: lease.leaseToken,
+        expectedRevision: begun.revision,
+        supportingSourceSnapshotIds: [sourceSnapshotId],
+        assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+      })
+      if (mode === 'positive_live') {
+        expect(dispatch).toEqual({ status: 'running' })
+        const jobRow = await t.run(ctx => ctx.db.get(genJob.job._id))
+        expect(jobRow?.status).toBe('running')
+        expect(jobRow?.checkpoint).toBe('provider_dispatch_started')
+      }
+      else {
+        expect(dispatch).toEqual({ status: 'blocked', reason: 'source_input_unavailable' })
+        const jobRow = await t.run(ctx => ctx.db.get(genJob.job._id))
+        expect(jobRow?.status).toBe('blocked')
+        expect(jobRow?.terminalReason).toBe('source_input_unavailable')
+        expect(jobRow?.leaseToken).toBeUndefined()
+        expect(jobRow?.checkpoint).toBeUndefined()
+        expect(control.generateCompletionMock).not.toHaveBeenCalled()
+      }
+    }
+
+    // 4. End-to-end executeBlueprintGeneration with revoked source snapshot blocks with zero provider calls (Phase E ON, Phase G OFF).
+    {
+      control.hasPhaseE = true
+      control.generateCompletionMock.mockClear()
+      const { t, owner, folderId } = await setupTreatmentUser(PHASE_E_EPOCH)
+      const voidRes = await owner.mutation(api.learnV2Teaching.createLearningVoid, {
+        contract: TEACHING_CONTRACT, folderId, title: 'E2E Revoked Source Guard', idempotencyKey: 'bp-e2e-src-void',
+      })
+      if (voidRes.status !== 'ok') throw new Error('expected ok')
+      const draftRes = await owner.mutation(api.learnV2Teaching.createBlueprintDraft, {
+        contract: TEACHING_CONTRACT, learningVoidId: voidRes.learningVoid._id, expectedVoidRevision: 1, idempotencyKey: 'bp-e2e-src-draft',
+      })
+      if (draftRes.status !== 'ok') throw new Error('expected ok')
+      const { sourceSnapshotId } = await attachAcceptedSource(t, voidRes.learningVoid._id, draftRes.blueprintRevision._id)
+      const intentRes = await owner.mutation(api.learnV2Teaching.configureBlueprintIntent, {
+        contract: TEACHING_CONTRACT, blueprintRevisionId: draftRes.blueprintRevision._id, expectedBlueprintRecordRevision: 1,
+        desiredOutcome: 'Master momentum', mode: 'apply', desiredDepth: 'working', sourcePolicy: 'folder_plus_web',
+        targetLocalDate: null, sessionMinutes: 30, idempotencyKey: 'bp-e2e-src-intent',
+      })
+      if (intentRes.status !== 'ok') throw new Error('expected ok')
+      await t.run(async (ctx) => {
+        await ctx.db.patch(voidRes.learningVoid._id, { status: 'source_review' })
+        await ctx.db.patch(draftRes.blueprintRevision._id, { status: 'source_review' })
+      })
+      const genJob = await owner.mutation(api.learnV2Teaching.startBlueprintGeneration, {
+        contract: TEACHING_CONTRACT, learningVoidId: voidRes.learningVoid._id, blueprintRevisionId: draftRes.blueprintRevision._id,
+        expectedVoidRevision: 2, expectedBlueprintRecordRevision: intentRes.outcome.recordRevision, idempotencyKey: 'bp-e2e-src-gen',
+      })
+      if (genJob.status !== 'ok') throw new Error('expected ok')
+      await t.run(async (ctx) => {
+        await ctx.db.patch(sourceSnapshotId, { rightsStatus: 'prohibited', effectiveStatus: 'unavailable' })
+      })
+      expect(await t.action(internal.learnV2Blueprints.executeBlueprintGeneration, {
+        tokenIdentifier: OWNER.tokenIdentifier, jobId: genJob.job._id, expectedRevision: 1,
+      })).toEqual({ status: 'blocked' })
+      expect(control.generateCompletionMock).not.toHaveBeenCalled()
+    }
   }, 20_000)
 
   test('Stage A #4 (R1a P2 + R1b P2): historical v1 map accepted after Phase E enablement; v2 map edit validates retained rubrics & preserves/defaults depth', async () => {
@@ -2375,6 +2496,59 @@ describe('Issue #852: Prospective v2 blueprint issuance and registered delayed d
         idempotencyKey: 'hist-v1-accept-after-phase-e-on',
       })
       expect(acceptRes).toMatchObject({ status: 'ok', blueprintRevision: { status: 'accepted' } })
+
+      // Registered calibration continuation on the historical v1 map MUST succeed after Phase E enablement!
+      const prevCalModel = process.env.LEARN_V2_CALIBRATION_MODEL
+      process.env.LEARN_V2_CALIBRATION_MODEL = 'openai/gpt-4o-mini'
+      try {
+        const histObjectives = await t.run(ctx => ctx.db.query('learnObjectives')
+          .withIndex('by_userId_and_blueprintRevisionId_and_order', q =>
+            q.eq('userId', OWNER.tokenIdentifier).eq('blueprintRevisionId', draftRes.blueprintRevision._id))
+          .take(16))
+        expect(histObjectives.length).toBeGreaterThanOrEqual(6)
+        const bpAfterAccept = (await t.run(ctx => ctx.db.get(draftRes.blueprintRevision._id)))!
+        const voidAfterAccept = (await t.run(ctx => ctx.db.get(voidRes.learningVoid._id)))!
+        control.generateCompletionMock.mockImplementationOnce(async (params: GenerateParams): Promise<GenerateResponse> => ({
+          id: 'hist-v1-cal-score',
+          model: params.model,
+          choices: [{
+            index: 0,
+            finish_reason: 'stop',
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                criterionResults: [
+                  { key: 'accuracy', awarded: true, rationale: 'Correctly applies linear momentum conservation.' },
+                  { key: 'application', awarded: true, rationale: 'Explains zero net external force boundary.' },
+                ],
+              }),
+            },
+          }],
+          usage: { prompt_tokens: 50, completion_tokens: 40, total_tokens: 90 },
+        }))
+        const calRes = await owner.action(api.learnV2Teaching.submitCalibrationAttempt, {
+          contract: TEACHING_CONTRACT,
+          blueprintRevisionId: draftRes.blueprintRevision._id,
+          objectiveId: histObjectives[0]!._id,
+          expectedBlueprintRecordRevision: bpAfterAccept.recordRevision,
+          expectedVoidRevision: voidAfterAccept.revision,
+          response: 'In an isolated collision with zero net external force, total linear momentum is conserved.',
+          confidence: 4,
+          idempotencyKey: 'hist-v1-cal-after-phase-e-on',
+        })
+        expect(calRes).toMatchObject({
+          status: 'ok',
+          attempt: { status: 'completed', result: 'provisionally_known', replayed: false },
+        })
+        if (calRes.status !== 'ok' || calRes.attempt.status !== 'completed') throw new Error('expected completed')
+        const calAttemptId = calRes.attempt.attemptId
+        const calAttempt = await t.run(ctx => ctx.db.get(calAttemptId))
+        expect(calAttempt?.rubricVersion).toBe('learn-v2.assessment.v1')
+      }
+      finally {
+        if (prevCalModel === undefined) delete process.env.LEARN_V2_CALIBRATION_MODEL
+        else process.env.LEARN_V2_CALIBRATION_MODEL = prevCalModel
+      }
       void sourceSnapshotId
     }
 
@@ -2508,6 +2682,81 @@ describe('Issue #852: Prospective v2 blueprint issuance and registered delayed d
         idempotencyKey: 'v2-edit-reject-malformed-v2',
         candidate: baseEdit,
       })).rejects.toMatchObject({ data: { reasonCode: 'assessment_contract_unavailable' } })
+
+      // Restore valid v2 rubric on obj-1, accept v2 map, and verify prospective v2 calibration control:
+      // valid v2 objective succeeds with v2 rubric, while downgraded v1 objective on the v2 map fails closed!
+      await t.run(ctx => ctx.db.patch(afterEditObjs[0]!._id, { assessmentContract: CONTRACT_V2 }))
+      const bpBeforeV2Accept = (await t.run(ctx => ctx.db.get(draftRes.blueprintRevision._id)))!
+      const voidBeforeV2Accept = (await t.run(ctx => ctx.db.get(voidRes.learningVoid._id)))!
+      const v2AcceptRes = await owner.mutation(api.learnV2Teaching.acceptBlueprintMap, {
+        contract: TEACHING_CONTRACT,
+        blueprintRevisionId: draftRes.blueprintRevision._id,
+        expectedRecordRevision: bpBeforeV2Accept.recordRevision,
+        expectedVoidRevision: voidBeforeV2Accept.revision,
+        idempotencyKey: 'v2-cal-control-accept',
+      })
+      expect(v2AcceptRes).toMatchObject({ status: 'ok', blueprintRevision: { status: 'accepted' } })
+
+      const prevCalModel = process.env.LEARN_V2_CALIBRATION_MODEL
+      process.env.LEARN_V2_CALIBRATION_MODEL = 'openai/gpt-4o-mini'
+      try {
+        const bpV2Cal = (await t.run(ctx => ctx.db.get(draftRes.blueprintRevision._id)))!
+        const voidV2Cal = (await t.run(ctx => ctx.db.get(voidRes.learningVoid._id)))!
+        control.generateCompletionMock.mockImplementationOnce(async (params: GenerateParams): Promise<GenerateResponse> => ({
+          id: 'v2-cal-control-score',
+          model: params.model,
+          choices: [{
+            index: 0,
+            finish_reason: 'stop',
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                criterionResults: [
+                  { key: 'system-boundary', awarded: true, rationale: 'States zero net external force.' },
+                  { key: 'equation-setup', awarded: true, rationale: 'Sets up momentum conservation.' },
+                  { key: 'numeric-result', awarded: true, rationale: 'Computes exact coupled velocity.' },
+                ],
+              }),
+            },
+          }],
+          usage: { prompt_tokens: 50, completion_tokens: 40, total_tokens: 90 },
+        }))
+        const v2CalRes = await owner.action(api.learnV2Teaching.submitCalibrationAttempt, {
+          contract: TEACHING_CONTRACT,
+          blueprintRevisionId: draftRes.blueprintRevision._id,
+          objectiveId: afterEditObjs[0]!._id,
+          expectedBlueprintRecordRevision: bpV2Cal.recordRevision,
+          expectedVoidRevision: voidV2Cal.revision,
+          response: 'With zero net external force, initial momentum equals final coupled momentum.',
+          confidence: 4,
+          idempotencyKey: 'v2-cal-control-valid',
+        })
+        expect(v2CalRes).toMatchObject({
+          status: 'ok',
+          attempt: { status: 'completed', result: 'provisionally_known', replayed: false },
+        })
+        if (v2CalRes.status !== 'ok' || v2CalRes.attempt.status !== 'completed') throw new Error('expected completed')
+        const v2CalAttemptId = v2CalRes.attempt.attemptId
+        const v2CalAttempt = await t.run(ctx => ctx.db.get(v2CalAttemptId))
+        expect(v2CalAttempt?.rubricVersion).toBe(LEARN_V2_ASSESSMENT_V2_VERSION)
+
+        // Tamper obj-2 on the v2 map down to v1 -> calibration MUST reject with Calibration objective not found!
+        await t.run(ctx => ctx.db.patch(afterEditObjs[1]!._id, { assessmentContract: CONTRACT_V1 }))
+        await expect(owner.action(api.learnV2Teaching.submitCalibrationAttempt, {
+          contract: TEACHING_CONTRACT,
+          blueprintRevisionId: draftRes.blueprintRevision._id,
+          objectiveId: afterEditObjs[1]!._id,
+          expectedBlueprintRecordRevision: bpV2Cal.recordRevision,
+          expectedVoidRevision: voidV2Cal.revision,
+          response: 'Attempt on downgraded objective.',
+          confidence: 3,
+          idempotencyKey: 'v2-cal-control-reject-downgrade',
+        })).rejects.toThrow('Calibration objective not found')
+      }
+      finally {
+        if (prevCalModel === undefined) delete process.env.LEARN_V2_CALIBRATION_MODEL
+        else process.env.LEARN_V2_CALIBRATION_MODEL = prevCalModel
+      }
     }
   }, 20_000)
 

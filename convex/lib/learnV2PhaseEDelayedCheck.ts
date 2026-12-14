@@ -2057,6 +2057,8 @@ export async function startPhaseEDelayedTestOnlySessionInTx(
     || opportunity.blueprintRevisionId !== blueprint._id
     || opportunity.learningVoidId !== learningVoid._id
     || opportunity.purpose.kind !== 'retained_transfer'
+    || opportunity.purpose.clock.protocolVersion !== DELAYED_CHECK_PROTOCOL_VERSION
+    || opportunity.eligibilityPolicyVersion !== DELAYED_CHECK_ELIGIBILITY_POLICY_VERSION
     || opportunity.assessmentPins.kind !== 'session_application'
     || opportunity.contextPins.kind !== 'session'
     || opportunity.contextPins.studySessionId !== session._id

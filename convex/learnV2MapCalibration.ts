@@ -1317,7 +1317,7 @@ export async function getTreatmentCalibrationScoringInputInTx(
       pilotAllows: !guard.hasPilotScope(job),
     })
     if (blueprint.status !== 'accepted' || learningVoid.status !== 'calibration') throw new Error('Blueprint is not in calibration')
-    const expectedContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
+    const prospectiveContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
       teachingRef,
       blueprint.teachingExecutionRef,
       learningVoid.teachingExecutionRef,
@@ -1329,8 +1329,19 @@ export async function getTreatmentCalibrationScoringInputInTx(
       || objective.blueprintRevisionId !== blueprint._id
       || !objective.assessmentContract
       || typeof objective.assessmentContract !== 'object'
-      || objective.assessmentContract.version !== expectedContractVersion
     ) {
+      throw new Error('Calibration objective not found')
+    }
+    const blueprintObjectives = await ctx.db.query('learnObjectives')
+      .withIndex('by_userId_and_blueprintRevisionId_and_order', q =>
+        q.eq('userId', args.tokenIdentifier).eq('blueprintRevisionId', blueprint._id))
+      .take(16)
+    const expectedContractVersion = resolveStoredBlueprintMapContractVersion(
+      blueprint,
+      blueprintObjectives,
+      prospectiveContractVersion,
+    )
+    if (objective.assessmentContract.version !== expectedContractVersion) {
       throw new Error('Calibration objective not found')
     }
     if (expectedContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION) {

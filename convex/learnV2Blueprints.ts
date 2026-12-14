@@ -1294,8 +1294,92 @@ export async function markBlueprintProviderDispatchStartedInTx(
     if (liveContractVersion !== expectedContractVersion) {
       return await terminalizeDispatchRefusal('source_set_changed')
     }
+    const forceCanonicalCheck = job.publicSourceAuditStatus === 'web_tracked'
+    let liveAccepted: Doc<'learnSourceSnapshots'>[]
+    try {
+      liveAccepted = await acceptedSources(ctx, args.tokenIdentifier, blueprint)
+    }
+    catch {
+      return await terminalizeDispatchRefusal('source_input_unavailable')
+    }
+    const acceptedById = new Map(liveAccepted.map(source => [String(source._id), source]))
+    if (forceCanonicalCheck || isVoidDownstreamAuditPending(learningVoid)) {
+      for (const source of liveAccepted) {
+        if (source.rightsStatus !== 'permitted') continue
+        const identity = await ctx.db.get(source.sourceIdentityId)
+        if (
+          !identity
+          || identity._id !== source.sourceIdentityId
+          || identity.userId !== args.tokenIdentifier
+          || identity.learningVoidId !== job.learningVoidId
+          || await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { forceCanonicalCheck, learningVoid })
+        ) {
+          return await terminalizeDispatchRefusal('source_input_unavailable')
+        }
+      }
+    }
+    for (const sourceId of uniqueSupportingIds) {
+      const source = acceptedById.get(String(sourceId))
+      if (
+        !source
+        || source.userId !== args.tokenIdentifier
+        || source.learningVoidId !== job.learningVoidId
+        || source.blueprintRevisionId !== blueprint._id
+        || source.status !== 'user_accepted'
+        || (source.effectiveStatus !== undefined && source.effectiveStatus !== 'user_accepted')
+        || source.conflictStatus !== 'clear'
+        || source.evidencePurgedAt !== undefined
+        || source.rightsStatus === 'prohibited'
+      ) {
+        return await terminalizeDispatchRefusal('source_input_unavailable')
+      }
+      const identity = await ctx.db.get(source.sourceIdentityId)
+      if (
+        !identity
+        || identity._id !== source.sourceIdentityId
+        || identity.userId !== args.tokenIdentifier
+        || identity.learningVoidId !== job.learningVoidId
+      ) {
+        return await terminalizeDispatchRefusal('source_input_unavailable')
+      }
+      if (
+        source.rightsStatus === 'permitted'
+        && await isDownstreamPublicSourceWithdrawn(ctx, source, identity, { forceCanonicalCheck, learningVoid })
+      ) {
+        return await terminalizeDispatchRefusal('source_input_unavailable')
+      }
+      const excerpt = await ctx.db.query('learnSourceExcerpts')
+        .withIndex('by_userId_and_sourceSnapshotId', q =>
+          q.eq('userId', args.tokenIdentifier).eq('sourceSnapshotId', source._id))
+        .unique()
+      if (identity.origin === 'folder_document') {
+        if (excerpt && (excerpt.evidencePurgedAt !== undefined || excerpt.rightsStatus === 'prohibited')) {
+          return await terminalizeDispatchRefusal('source_input_unavailable')
+        }
+      }
+      else if (
+        source.rightsStatus !== 'permitted'
+        || !excerpt
+        || excerpt.rightsStatus !== 'permitted'
+        || excerpt.evidencePurgedAt !== undefined
+        || !excerpt.excerpt?.trim()
+      ) {
+        return await terminalizeDispatchRefusal('source_input_unavailable')
+      }
+    }
+    let liveInputDigest: string
+    try {
+      const reviewed = await reviewedSources(ctx, args.tokenIdentifier, blueprint, liveAccepted)
+      liveInputDigest = await generationInputDigest(ctx, args.tokenIdentifier, blueprint, blueprintIntent(blueprint), liveAccepted, reviewed)
+    }
+    catch {
+      return await terminalizeDispatchRefusal('source_input_unavailable')
+    }
+    if (liveInputDigest !== job.inputDigest) {
+      return await terminalizeDispatchRefusal('source_set_changed')
+    }
   }
-  if (HAS_PHASE_G_CAPABILITIES || job.publicSourceAuditStatus === 'web_tracked') {
+  else if (HAS_PHASE_G_CAPABILITIES || job.publicSourceAuditStatus === 'web_tracked') {
     const forceCanonicalCheck = job.publicSourceAuditStatus === 'web_tracked'
     let skipFolderOnly = false
     if (job.blueprintRevisionId) {
