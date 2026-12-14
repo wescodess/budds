@@ -80,6 +80,7 @@ async function insertAcceptedSource(
       recordRevision: 4,
       status: 'user_accepted',
       effectiveStatus: 'user_accepted',
+      privateLocator: `https://example.com/${suffix}`,
       contentHash: suffix.padEnd(64, 'a').slice(0, 64),
       sourceRevision: `sha256:${suffix.padEnd(64, 'a').slice(0, 64)}`,
       rightsStatus: 'permitted',

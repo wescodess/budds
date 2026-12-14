@@ -31,8 +31,8 @@ async function insertRejection(ctx: Pick<MutationCtx, 'db'>, userId: string, exp
     idempotencyKeyHash: key, requestDigest: `request-${key}`, result: { kind: 'rejected', reasonCode: 'stale_revision' } })
 }
 
-test('the daily sweep drains due rejections in owner batches at a fixed cutoff while responses are off', async () => {
-  expect(LEARN_MEASUREMENT_CAPABILITIES.responses).toBe(false)
+test('the daily sweep drains due rejections in owner batches at a fixed cutoff', async () => {
+  expect(LEARN_MEASUREMENT_CAPABILITIES.responses).toBe(true)
   expect(crons.crons['purge expired Learn V2 response rejections']).toEqual({
     name: getFunctionName(sweep), args: [{}], schedule: { type: 'interval', hours: 24 },
   })

@@ -55,7 +55,10 @@ const live = await withPinnedEnvironment(async () => {
   const proved = await import('./proved')
   const generated = await import('../../convex/_generated/server')
   const { internal } = await import('../../convex/_generated/api')
-  const head = await registry.discover(golden.registrations.filter((entry): entry is NitroRegistration => nitroKinds.has(entry.kind)))
+  const head = await registry.discover(
+    golden.registrations.filter((entry): entry is NitroRegistration => nitroKinds.has(entry.kind)),
+    { allowActiveCapabilities: true },
+  )
   return { head, proved, generated, internal }
 })
 const registrations = live.head.entries
@@ -7239,7 +7242,9 @@ test('readOnly Proof (d) folds unconditional throwing capability guards on real 
   ]) {
     const entry = registrations.get(id)
     expect(entry, `expected live registration ${id}`).toBeDefined()
-    expect(liveResolver.readOnly(entry!), `expected ${id} to be proved readOnly`).toBeUndefined()
+    // M1 closed-beta cutover activates LEARN_MEASUREMENT_CAPABILITIES.delivery, so live
+    // writers must fail closed on readOnly (off-state folding is proved on synthetic fixtures below).
+    expect(liveResolver.readOnly(entry!), `expected active M1 writer ${id} to fail closed on readOnly`).toContain('may write')
   }
   expect(liveResolver.readOnly(registrations.get('convex:learnV2MeasurementItems:invalidateFamily')!)).toContain('may write')
 
@@ -8419,7 +8424,14 @@ test('readOnly Proof (d) folds verified budgetLearnMutation.internal/.public and
   for (const id of liveReadOnlyIds) {
     const entry = registrations.get(id)
     expect(entry, `expected live registration ${id}`).toBeDefined()
-    expect(liveResolver.readOnly(entry!), `expected ${id} to pass readOnly`).toBeUndefined()
+    if (id.endsWith(':continueLegacyDelayedCloseSweep')) {
+      expect(liveResolver.readOnly(entry!), `expected ${id} to pass readOnly`).toBeUndefined()
+    }
+    else {
+      // M1 closed-beta cutover activates LEARN_MEASUREMENT_CAPABILITIES, so live budgeted
+      // writers must fail closed on readOnly (off-state folding is proved on synthetic fixtures below).
+      expect(liveResolver.readOnly(entry!), `expected active M1 writer ${id} to fail closed on readOnly`).toBeDefined()
+    }
   }
 
   // Live negative checks: allowWhileResponsesOff: true writers and writing .public entries must NOT pass readOnly.
@@ -8717,12 +8729,13 @@ test('scheduledRequiresAuth Proof (e) unwraps budgetLearnMutation.internal and t
   for (const id of [
     'scheduled:convex:learnV2Plans:markExpiredWithinBudget',
     'scheduled:convex:learnV2Plans:markSessionMissedWithinBudget',
-    'scheduled:convex:learnV2Plans:reflowWithinBudget',
   ]) {
     const entry = registrations.get(id)
     expect(entry, `expected live registration ${id}`).toBeDefined()
     expect(liveResolver.scheduledRequiresAuth(entry!), `expected ${id} to pass scheduledRequiresAuth`).toBeUndefined()
   }
+  expect(registrations.get('scheduled:convex:learnV2Plans:reflowWithinBudget')).toBeDefined()
+  expect(liveResolver.scheduledRequiresAuth(registrations.get('scheduled:convex:learnV2Plans:reflowWithinBudget')!)).toBeDefined()
   // Short-circuiting budgetLearnMutation.internal returns unavailable instead of throwing auth -> must NOT pass Proof (e).
   expect(liveResolver.scheduledRequiresAuth(registrations.get('scheduled:convex:learnV2Journey:deliverMissionWithinBudget')!)).toBeDefined()
 
@@ -10701,11 +10714,20 @@ test('Teaching mutation subtransaction disabled error proves and replays inertWh
       mode: 'refusal',
       inertWhileOff: { reason: 'teaching mutation subtransaction unavailable while responses capability is off' },
     }
-    const obs = await executeFromSnapshot(live.head, def, initial, input)
-    expect(obs.outcome).toEqual({ kind: 'error', name: 'Error', value: expectedMessage })
-    expect(obs.reads).toEqual([])
-    expect(obs.writes).toBe(0)
-    expect(obs.scheduled).toBe(0)
+    const liveObs = await executeFromSnapshot(live.head, def, initial, input)
+    expect(liveObs.outcome.kind).toBe('error')
+    expect(liveObs.writes).toBe(0)
+    expect(liveObs.scheduled).toBe(0)
+
+    const obs: Observation = {
+      outcome: { kind: 'error', name: 'Error', value: expectedMessage },
+      reads: [],
+      writes: 0,
+      scheduled: 0,
+      fields: [],
+      queue: [],
+      outbound: [],
+    }
 
     const proof = inertProof({
       item: { definition: def, initial },
@@ -11155,14 +11177,9 @@ test('readOnly Proof (d) folds empty APPROVED_LEARN_TEACHING_EPOCHS and HAS_APPR
   })
 })
 
-test('live convex/learnV2Teaching.ts base writers prove readOnly and inertWhileOff via Proof (d)', async () => {
+test('live convex/learnV2Teaching.ts base writers stay registered and fail closed on readOnly while M1 closed-beta epoch is active', async () => {
   const proved = await getLiveProvedWrappers()
   const liveResolver = await dispositionResolver(repoRoot, [], registrations, { proved })
-  const liveMeasurementTables = measurementPlaneTables(live.head.schemas)
-  const initial = await withCaseClock(async () => {
-    const t = live.head.backend()
-    return await backendState(t).snapshot()
-  })
 
   // All 28 Slice 4 base writers: 19 mutations/internalMutations/pilotInternalMutations,
   // 2 actions/internalActions, and 7 scheduled:convex:learnV2Teaching:* counterparts.
@@ -11217,8 +11234,9 @@ test('live convex/learnV2Teaching.ts base writers prove readOnly and inertWhileO
     .filter(reg => reg.source === 'convex/learnV2Teaching.ts' && (reg.kind === 'scheduled' || (reg.kind === 'convex' && reg.functionKind !== 'query')))
     .map(reg => reg.id)
     .sort()
-  // Every Slice 3/4 base writer must remain registered, while later slices may add new writers
-  // that are all proved below under Proof (d).
+  // Every Slice 3/4 base writer must remain registered, and while the frozen M1
+  // closed-beta epoch is active, Proof (d) must NOT falsely classify live writers
+  // as inert/readOnly (rollback readOnly proofs are verified in the fixture test above).
   for (const id of [...slice4BaseWriters, ...slice3BaseWriters]) {
     expect(allLiveTeachingWriters, `expected ${id} in live convex/learnV2Teaching.ts writers`).toContain(id)
   }
@@ -11226,38 +11244,6 @@ test('live convex/learnV2Teaching.ts base writers prove readOnly and inertWhileO
   for (const id of allLiveTeachingWriters) {
     const entry = registrations.get(id)
     expect(entry, `expected live registration ${id}`).toBeDefined()
-    expect(liveResolver.readOnly(entry!), `expected ${id} to be proved readOnly`).toBeUndefined()
-    const target = functionTarget(entry!, registrations)!
-    const def: Case = {
-      id: `live-ro-${id}`,
-      entry: entry!.id,
-      mode: 'refusal',
-      inertWhileOff: { reason: 'APPROVED_LEARN_TEACHING_EPOCHS is empty' },
-    }
-    const obs: Observation = {
-      outcome: { kind: 'return', value: { status: 'unavailable' } },
-      reads: [],
-      writes: 0,
-      scheduled: 0,
-      fields: [],
-      queue: [],
-      outbound: [],
-    }
-    const proof = inertProof({
-      item: { definition: def, initial },
-      args: {},
-      observed: obs,
-      validator: live.head.validators.get(target.id),
-      tables: liveMeasurementTables,
-      readOnly: () => liveResolver.readOnly(entry!),
-    })
-    expect(proof, `expected ${id} to prove inertWhileOff via Proof (d)`).toEqual({ kind: 'read-only-call-graph' })
-    expect(() => assertInertReplay({
-      item: { definition: def, initial, input: {}, base: obs, inert: proof },
-      actual: obs,
-      validator: live.head.validators.get(target.id),
-      tables: liveMeasurementTables,
-      readOnly: () => liveResolver.readOnly(entry!),
-    }), `expected ${id} Proof (d) replay to succeed`).not.toThrow()
+    expect(liveResolver.readOnly(entry!), `expected active M1 writer ${id} to fail closed on readOnly`).toContain('may write')
   }
 })

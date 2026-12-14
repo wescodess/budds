@@ -146,7 +146,7 @@ async function currentScope(ctx: ReadCtx, userId: string, row: Target, teachingG
   const folder = learningVoid && await getLiveFolder(ctx, userId, learningVoid.folderId)
   if (!learningVoid || !folder || !blueprint || !objective) reject('unavailable')
   if (learningVoid.activeBlueprintRevisionId !== blueprint._id || blueprint.status !== 'accepted'
-    || blueprint.recordRevision !== pins.blueprintRecordRevision || objective.depth !== pins.depth
+    || blueprint.recordRevision !== pins.blueprintRecordRevision || (objective.depth ?? 'working') !== pins.depth
     || typeof objective.assessmentContract !== 'object' || objective.assessmentContract.version !== pins.assessmentContractVersion
     || await digest(objective.assessmentContract) !== pins.assessmentContractDigest) reject('pins_mismatch')
   const context = pins.contextPins

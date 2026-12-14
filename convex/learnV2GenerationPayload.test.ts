@@ -130,13 +130,13 @@ function makeT0Payload(options: { withRetrieval?: boolean, excerptText?: string 
 }
 
 describe('Phase D9 learnV2GenerationPayload: policy, freezing, wire bounds, lower-tier contract, and reconciliation', () => {
-  test('preserves Phase D default-off admission controls and empty approved epoch registry', () => {
-    expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
-    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(false)
+  test('exposes M1 closed-beta Phase D admission controls and approved epoch registry', () => {
+    expect(APPROVED_LEARN_TEACHING_EPOCHS).toHaveLength(1)
+    expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(true)
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
-      phaseEAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
+      phaseEAdmission: true,
     })
   })
 

@@ -203,7 +203,7 @@ describe('inactive Phase C storage boundaries', () => {
     const b = await t.run(ctx => seedMeasurementStorage(ctx, foreign.tokenIdentifier))
     await t.run(ctx => ctx.db.patch(a.rows.learnArtifactLineages, { nextId: a.rows.learnArtifactLineages }))
     expect(Object.keys(a.rows).sort()).toEqual([...LEARN_MEASUREMENT_COLLECTIONS].sort())
-    expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).every(value => value === false)).toBe(true)
+    expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).every(Boolean)).toBe(true)
     for (const entry of LEARN_MEASUREMENT_STORAGE_MANIFEST) {
       const rows = await readAll(t, owner, entry.table)
       if (entry.export === 'withheld') expect(rows).toEqual([])

@@ -449,19 +449,26 @@ describe('teaching epoch contracts', () => {
     }
   })
 
-  test('ship both controls off and no approved epoch while routing observed ordinary traffic to dev', async () => {
+  test('ship M1 Closed-Beta controls and frozen initial epoch while routing observed ordinary traffic to dev', async () => {
     const registry = await vi.importActual<typeof import('./lib/learnV2TeachingEpochRegistry')>(
       './lib/learnV2TeachingEpochRegistry',
     )
     expect(registry.LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
-      phaseEAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
+      phaseEAdmission: true,
     })
     expect(Object.isFrozen(registry.LEARN_TEACHING_ADMISSION_CONTROLS)).toBe(true)
-    expect(registry.APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
+    expect(registry.APPROVED_LEARN_TEACHING_EPOCHS).toEqual([
+      registry.INITIAL_M1_CLOSED_BETA_TEACHING_EPOCH,
+    ])
     expect(Object.isFrozen(registry.APPROVED_LEARN_TEACHING_EPOCHS)).toBe(true)
-    expect(registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS).toEqual([])
+    expect(registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS).toEqual([
+      {
+        epochId: registry.M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+        digest: registry.M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+      },
+    ])
     expect(Object.isFrozen(registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS)).toBe(true)
     for (const priorRef of registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS) {
       expect(Object.isFrozen(priorRef)).toBe(true)
@@ -473,7 +480,13 @@ describe('teaching epoch contracts', () => {
         registry.PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS,
       ).size,
     ).toBe(registry.FROZEN_LEARN_TEACHING_EPOCH_REGISTRY.size)
-    expect(registry.FROZEN_LEARN_TEACHING_EPOCH_REGISTRY.size).toBe(0)
+    expect(registry.FROZEN_LEARN_TEACHING_EPOCH_REGISTRY.size).toBe(1)
+    expect(
+      registry.getFrozenLearnTeachingEpoch(
+        registry.M1_CLOSED_BETA_TEACHING_EPOCH_ID,
+        registry.M1_CLOSED_BETA_TEACHING_EPOCH_DIGEST,
+      ),
+    ).toEqual(registry.INITIAL_M1_CLOSED_BETA_TEACHING_EPOCH)
     expect(registry.getFrozenLearnTeachingEpoch(epoch.epochId, epoch.digest)).toBeNull()
 
     const offPathCaller = { registration: { kind: 'legacy' } as const, pilotAllows: false, storedWorkAllows: false }

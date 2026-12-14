@@ -526,9 +526,8 @@ async function admitOwnedLearnHelp(ctx: MutationCtx, userId: string, input: Lear
   return await admitLearnHelp(ctx, userId, input, delivery, false, baselineSessionContent, ordinarySecondary, documents, observedDenials, teachingGuard)
 }
 
-export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference, pilotReferences?: LearnHelpReference[] },
+export async function admitScopedLearnHelpForOwner(ctx: MutationCtx, userId: string, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference, pilotReferences?: LearnHelpReference[] },
   delivery = false, documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>): Promise<ScopedHelpAdmission> {
-  const userId = await requireAuth(ctx)
   const { pilotTarget, pilotReferences, ...request } = args
   const secondary = [...pilotReferences ?? [], ...(pilotTarget ? [pilotTarget] : [])].filter(reference =>
     !request.scope?.references.some(input => input.kind === reference.kind && input.id === reference.id))
@@ -537,6 +536,12 @@ export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequ
     if (!(error instanceof PilotHelpScope)) throw error
     return { version: LEARN_HELP_ADMISSION_VERSION, status: 'denied', reasonCode: PILOT_GENERATION_OFF }
   }
+}
+
+export async function admitScopedLearnHelp(ctx: MutationCtx, args: LearnHelpRequest & { pilotTarget?: LearnHelpReference, pilotReferences?: LearnHelpReference[] },
+  delivery = false, documents?: ReadonlyMap<Id<'documents'>, Doc<'documents'>>): Promise<ScopedHelpAdmission> {
+  const userId = await requireAuth(ctx)
+  return await admitScopedLearnHelpForOwner(ctx, userId, args, delivery, documents)
 }
 
 export function uncancelledLearnCheckPhase(ctx: ReadCtx, userId: string, phase: typeof LEARN_HELP_OPEN_PHASES[number],

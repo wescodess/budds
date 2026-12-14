@@ -50,6 +50,7 @@ const registryControl = vi.hoisted(() => ({
     scoring: false,
     dueWork: false,
     todayAdmission: false,
+    todayCanvasChecks: false,
     reports: false,
   },
   scorer: null as unknown,
@@ -234,6 +235,7 @@ function resetMeasurementCaps() {
     scoring: false,
     dueWork: false,
     todayAdmission: false,
+    todayCanvasChecks: false,
     reports: false,
   }
   registryControl.scorer = null
@@ -503,6 +505,7 @@ async function seedMasteryGraph(
       learningVoidId: voidId,
       origin: 'user_url',
       externalKey: 'slice5-source-01',
+      canonicalUrl: 'https://slice5.example/source-01',
     })
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
       userId: identity.tokenIdentifier,
@@ -513,7 +516,13 @@ async function seedMasteryGraph(
       effectiveStatus: 'user_accepted',
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
+      privateLocator: 'https://slice5.example/source-01',
+      contentHash: 'sha256:slice5-source-01-hash',
       createdAt: now,
+    })
+    await ctx.db.patch(sessionContentId, {
+      publicSourceSnapshotIds: [sourceSnapshotId],
+      publicSourceAuditStatus: 'web_tracked',
     })
     for (const objId of [objectiveId, ...extraObjectives]) {
       await ctx.db.insert('learnObjectiveSources', {
@@ -773,13 +782,13 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('D1 Slice 5: defaults, schema classification, and closed-off invariants', () => {
-  test('keeps default-off flags intact and classifies all 9 Slice 5 tables with export withheld', () => {
+describe('D1 Slice 5: M1 closed-beta controls, schema classification, and closed-off invariants', () => {
+  test('exposes M1 closed-beta admission controls and classifies all 9 Slice 5 tables with export withheld', () => {
     expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
     expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(false)
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
     })
 
     const validatorHasField = (val: unknown, field: string): boolean => {

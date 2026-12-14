@@ -646,6 +646,7 @@ test.each(['quiz', 'course'] as const)('activation accepts the retained source I
     const { markerId } = await t.run(ctx => seedInventoryRoots(ctx, 'https://inventory.example|source-pilot', Date.now()))
     const userId = 'https://inventory.example|source-owner'
     const owner = t.withIdentity({ tokenIdentifier: userId })
+    await owner.mutation(api.users.upsertUser, {})
     const folderId = await owner.mutation(api.folders.createFolder, { name: 'Ordinary sources' })
     const documentId = await owner.mutation(api.documents.createDocumentFromText, { folderId, filename: 'Lesson.md', text: 'Ordinary source' })
     await t.mutation(internal.documents.updateDocumentStatus, { id: documentId, status: 'success' })
@@ -658,7 +659,8 @@ test.each(['quiz', 'course'] as const)('activation accepts the retained source I
     await owner.mutation(api.documents.deleteDocument, { id: documentId })
     await t.mutation(internal.learnV2Retention.purgeFolderDocumentSources, { userId, documentId })
     expect(await t.run(ctx => ctx.db.get(documentId))).toBeNull()
-    if (quiz) expect((await owner.query(api.quizzes.getWithQuestions, { id: quiz.quizId }))?.questions).toMatchObject([{ sourceDocumentId: documentId }])
+    if (quiz) expect(await t.run(ctx => ctx.db.query('quizQuestions')
+      .withIndex('by_quizId', q => q.eq('quizId', quiz.quizId)).collect())).toMatchObject([{ sourceDocumentId: documentId }])
     if (course) expect(await t.run(ctx => ctx.db.query('courseSourceDocs')
       .withIndex('by_courseId', q => q.eq('courseId', course.courseId)).unique())).toMatchObject({ documentId })
     const table = kind === 'quiz' ? 'quizQuestions' : 'courseSourceDocs'

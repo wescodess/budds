@@ -489,6 +489,19 @@ describe('D1 slice 2 write-once binding semantics', () => {
     })
     await asUserA.mutation(internal.learnAdaptiveAccess.setCohortEntitlement, { enabled: true })
     await asUserA.mutation(api.learnAdaptiveAccess.setLocalE2eEntitlement, { enabled: true })
+    await t.run(async (ctx) => {
+      await ctx.db.insert('learnAssessmentCatalogs', {
+        userId: USER_A.tokenIdentifier,
+        storageVersion: 'learn-v2.measurement-storage.v1',
+        createdAt: Date.now(),
+        catalogRevision: 1,
+        instrumentationEpoch: 'fixture.epoch.v1',
+        historyCompleteness: 'prospective_complete',
+        historyBasisVersion: 'fixture.history.v1',
+        historyCoverageWatermark: 'fixture.coverage.v1',
+        measurementCapability: { enabled: true },
+      })
+    })
     await t.mutation(internal.learnV2PilotSpaces.create, {
       tokenIdentifier: USER_A.tokenIdentifier,
       idempotencyKey: 'pilot_key_no_bind_authority',
@@ -772,7 +785,8 @@ describe('D1 slice 2 retention, deletion, export withholding, and classification
       },
     })
 
-    // Controls remain default-off: baseline routes to dev; treatment refuses until controls are on.
+    // Controls closed: baseline routes to dev; treatment refuses until controls are on.
+    registryControl.controls = { phaseDAdmission: false, phaseDCanvasAdmission: false }
     const versionedReg = {
       kind: 'versioned' as const,
       adapterVersion: treatmentEpochA.convexAdapterVersion,

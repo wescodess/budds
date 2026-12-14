@@ -2,6 +2,13 @@ import { beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { getFunctionName } from 'convex/server'
 
+const capabilities = vi.hoisted(() => ({ responses: true }) as Record<string, boolean>)
+vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#shared/learn-v2-measurement-storage-manifest')>()
+  Object.assign(capabilities, actual.LEARN_MEASUREMENT_CAPABILITIES)
+  return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: capabilities }
+})
+
 const start = vi.fn()
 const recordMeaningfulStart = vi.fn()
 const assist = vi.fn()
@@ -413,24 +420,36 @@ describe('LearnV2TodaySession', () => {
   })
 
   it('matches dev while responses are off: a stale query error never hides content that later arrives', async () => {
-    content.value = null
-    contentError.value = new Error('SSR query failed')
-    const wrapper = await mount(); await startSession(wrapper)
-    expect(wrapper.text()).toContain('Preparing the supported material')
-    content.value = { revision: 2, blocks, adaptivePresentation }
-    await vi.waitFor(() => expect(wrapper.get('[data-testid="learn-v2-phase-retrieval"]').text()).toContain('retrieval content'))
-    expect(contentError.value).not.toBeNull()
-    expect(wrapper.find('[data-testid="learn-v2-content-error"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="learn-v2-content-paused"]').exists()).toBe(false)
-    expect(wrapper.get('[data-testid="learn-v2-continue"]').attributes('disabled')).toBeUndefined()
+    capabilities.responses = false
+    try {
+      content.value = null
+      contentError.value = new Error('SSR query failed')
+      const wrapper = await mount(); await startSession(wrapper)
+      expect(wrapper.text()).toContain('Preparing the supported material')
+      content.value = { revision: 2, blocks, adaptivePresentation }
+      await vi.waitFor(() => expect(wrapper.get('[data-testid="learn-v2-phase-retrieval"]').text()).toContain('retrieval content'))
+      expect(contentError.value).not.toBeNull()
+      expect(wrapper.find('[data-testid="learn-v2-content-error"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="learn-v2-content-paused"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="learn-v2-continue"]').attributes('disabled')).toBeUndefined()
+    }
+    finally {
+      capabilities.responses = true
+    }
   })
 
   it('ignores denial-shaped errors while responses are off', async () => {
-    content.value = { revision: 2, blocks, adaptivePresentation }
-    contentError.value = Object.assign(new Error('denied'), { data: { admission: { status: 'denied', reasonCode: 'test_open' } } })
-    const wrapper = await mount(); await startSession(wrapper)
-    expect(wrapper.get('[data-testid="learn-v2-phase-retrieval"]').text()).toContain('retrieval content')
-    expect(wrapper.find('[data-testid="learn-v2-content-paused"]').exists()).toBe(false)
+    capabilities.responses = false
+    try {
+      content.value = { revision: 2, blocks, adaptivePresentation }
+      contentError.value = Object.assign(new Error('denied'), { data: { admission: { status: 'denied', reasonCode: 'test_open' } } })
+      const wrapper = await mount(); await startSession(wrapper)
+      expect(wrapper.get('[data-testid="learn-v2-phase-retrieval"]').text()).toContain('retrieval content')
+      expect(wrapper.find('[data-testid="learn-v2-content-paused"]').exists()).toBe(false)
+    }
+    finally {
+      capabilities.responses = true
+    }
   })
 
   it('fixture teardown prevents a prior retry from reaching the next mock', async () => {

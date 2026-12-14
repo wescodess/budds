@@ -9,6 +9,11 @@ import schema from './schema'
 import { STORAGE_CANARIES, seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 
 const modules = { ...import.meta.glob('./**/*.ts'), ...legacyScoringModules }
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
+  const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES, todayCanvasChecks: false } }
+})
 const identity = { tokenIdentifier: 'https://auth.example.com|partial-source-loss', name: 'Partial Loss Owner' }
 const userId = identity.tokenIdentifier
 const HASH = 'a'.repeat(64)
@@ -42,7 +47,7 @@ async function seed() {
     await ctx.db.patch(learningVoidId, { activeBlueprintRevisionId: blueprintRevisionId })
     const objectiveId = await ctx.db.insert('learnObjectives', { userId, blueprintRevisionId, order: 0, title: 'Objective', capability: 'Capability', estimatedMinutes: 30, coverage: 'strong', assessmentContract: rubric })
     const urlIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId, origin: 'user_url', externalKey: 'https://example.com/a', canonicalUrl: 'https://example.com/a' })
-    const urlSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, sourceIdentityId: urlIdentityId, learningVoidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now })
+    const urlSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, sourceIdentityId: urlIdentityId, learningVoidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://example.com/a', contentHash: HASH, createdAt: now })
     const urlExcerptId = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId: urlSnapshotId, locator: 'paragraph:1', excerpt: 'url-excerpt-canary', rightsStatus: 'permitted' })
     const folderIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId, origin: 'folder_document', externalKey: String(documentId), folderDocumentId: documentId })
     const folderSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, sourceIdentityId: folderIdentityId, learningVoidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'unknown', conflictStatus: 'clear', contentHash: HASH, sourceRevision: REVISION, createdAt: now })
@@ -77,7 +82,7 @@ async function seed() {
     const created = await t.run(async ctx => {
       const now = Date.now()
       const sessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId: planRevisionId, primaryObjectiveId: ids.objectiveId, status: 'in_progress', revision: 7, scheduledStartAt: now, timezone: 'UTC', placementKind: 'learning' })
-      const contentId = await ctx.db.insert('sessionContent', { userId, studySessionId: sessionId, studyPlanRevisionId: planRevisionId, blueprintRevisionId: ids.blueprintRevisionId, objectiveId: ids.objectiveId, revision: 11, status: 'published', assessmentRubricSnapshot: JSON.stringify(rubric), providerModel: 'fixture/model', createdAt: now, publishedAt: now })
+      const contentId = await ctx.db.insert('sessionContent', { userId, studySessionId: sessionId, studyPlanRevisionId: planRevisionId, blueprintRevisionId: ids.blueprintRevisionId, objectiveId: ids.objectiveId, revision: 11, status: 'published', assessmentRubricSnapshot: JSON.stringify(rubric), providerModel: 'fixture/model', ...(used.includes('url') ? { publicSourceAuditStatus: 'web_tracked' as const, publicSourceSnapshotIds: [ids.url.snapshot] } : { publicSourceAuditStatus: 'folder_only' as const }), createdAt: now, publishedAt: now })
       await ctx.db.patch(sessionId, { startedSessionContentId: contentId, startedSessionContentRevision: 11 })
       await ctx.db.insert('sessionContentBlocks', { userId, sessionContentId: contentId, order: 3, kind: 'independent_application', content: 'Apply the evidence.' })
       for (const [order, kind] of used.entries()) {
@@ -111,8 +116,8 @@ describe('objective with several supporting sources', () => {
     const f = await seed()
     const survivor = other(kind)
     await f.t.run(async ctx => {
-      const identityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId: f.ids.learningVoidId, origin: 'user_url', externalKey: 'https://example.com/gap' })
-      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, sourceIdentityId: identityId, learningVoidId: f.ids.learningVoidId, blueprintRevisionId: f.ids.blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: Date.now() })
+      const identityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId: f.ids.learningVoidId, origin: 'user_url', externalKey: 'https://example.com/gap', canonicalUrl: 'https://example.com/gap' })
+      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, sourceIdentityId: identityId, learningVoidId: f.ids.learningVoidId, blueprintRevisionId: f.ids.blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://example.com/gap', contentHash: HASH, createdAt: Date.now() })
       await ctx.db.insert('learnObjectiveSources', { userId, objectiveId: f.ids.objectiveId, sourceSnapshotId, coverage: 'gap' })
     })
     await f.remove(kind)
@@ -433,8 +438,8 @@ describe('privacy of removed sources', () => {
       const contract = { ...rubric, instructions: 'Keep me.' }
       await ctx.db.patch(f.scope.objectiveId, { assessmentContract: contract })
       await ctx.db.insert('learnObjectiveSources', { userId, objectiveId: f.scope.objectiveId, sourceSnapshotId: f.sourceSnapshotId, coverage: 'strong' })
-      const identityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId: f.learningVoidId, origin: 'user_url', externalKey: 'https://example.com/live' })
-      const snapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, sourceIdentityId: identityId, learningVoidId: f.learningVoidId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: Date.now() })
+      const identityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId: f.learningVoidId, origin: 'user_url', externalKey: 'https://example.com/live', canonicalUrl: 'https://example.com/live' })
+      const snapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, sourceIdentityId: identityId, learningVoidId: f.learningVoidId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://example.com/live', contentHash: HASH, createdAt: Date.now() })
       await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId: snapshotId, locator: 'paragraph:1', excerpt: 'surviving text', rightsStatus: 'permitted' })
       await ctx.db.insert('learnObjectiveSources', { userId, objectiveId: f.scope.objectiveId, sourceSnapshotId: snapshotId, coverage: 'strong' })
       return { contract, exposure: (await ctx.db.get(f.rows.learnAssessmentExposures))! }

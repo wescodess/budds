@@ -109,9 +109,9 @@ function productionAuthModules(modules: Loaders): Loaders {
     !/^\.\/component\/(?:testProfiles\/|testTriggerHandlers\.[cm]?[jt]s$)/u.test(file)))
 }
 
-export async function discover(nitro: NitroRegistration[]) {
-  if (!Object.keys(LEARN_MEASUREMENT_CAPABILITIES).length ||
-    Object.values(LEARN_MEASUREMENT_CAPABILITIES).some(value => value !== false)) {
+export async function discover(nitro: NitroRegistration[], options: { allowActiveCapabilities?: boolean } = {}) {
+  if (!options.allowActiveCapabilities && (!Object.keys(LEARN_MEASUREMENT_CAPABILITIES).length ||
+    Object.values(LEARN_MEASUREMENT_CAPABILITIES).some(value => value !== false))) {
     throw new Error('Capability-off parity requires every measurement capability to be false')
   }
   const children = Reflect.get(app, '_childComponents') as [string, object, unknown, string | undefined][] | undefined

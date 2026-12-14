@@ -20,6 +20,16 @@ const accessCheckingRef = Vue.ref(false)
 const accessTreatmentContractRef = Vue.ref<'learn-v2.teaching.v1' | null>(null)
 const queryDataRef = Vue.ref<unknown>(null)
 const queryErrorRef = Vue.ref<Error | null>(null)
+let queryDataExplicitlySet = false
+const queryDataSubscribers = new Set<(value: unknown) => void>()
+
+function emitQueryData(value: unknown) {
+  queryDataExplicitlySet = true
+  queryDataRef.value = value
+  for (const subscriber of queryDataSubscribers) {
+    subscriber(value)
+  }
+}
 
 export interface LegacyConvexCall {
   kind: 'mutation' | 'action' | 'query'
@@ -64,6 +74,7 @@ Object.assign(globalThis, {
   reactive: Vue.reactive,
   toRef: Vue.toRef,
   toRefs: Vue.toRefs,
+  toValue: Vue.toValue,
   unref: Vue.unref,
   isRef: Vue.isRef,
   markRaw: Vue.markRaw,
@@ -82,6 +93,65 @@ Object.assign(globalThis, {
       const bridge = (globalThis as unknown as { __d15CommandBridge?: (cmd: string, payload: unknown) => Promise<unknown> }).__d15CommandBridge
       if (bridge) return await bridge(`convex:query:${name}`, args)
       return null
+    },
+    mutation: async (refFn: unknown, args: unknown) => {
+      const name = resolveFnName(refFn)
+      legacyConvexCalls.push({ kind: 'mutation', name, args })
+      const bridge = (globalThis as unknown as { __d15CommandBridge?: (cmd: string, payload: unknown) => Promise<unknown> }).__d15CommandBridge
+      if (bridge) return await bridge(`convex:mutation:${name}`, args)
+      return null
+    },
+    onUpdate: (
+      refFn: unknown,
+      _args: unknown,
+      onSuccess: (value: unknown) => void,
+      onError?: (err: unknown) => void,
+    ) => {
+      const name = resolveFnName(refFn)
+      if (!name.includes('getSessionContent')) {
+        onSuccess(null)
+        return () => {}
+      }
+      let active = true
+      const notify = (val: unknown) => {
+        if (active) onSuccess(val)
+      }
+      queryDataSubscribers.add(notify)
+      const bridge = (globalThis as unknown as { __d15CommandBridge?: (cmd: string, payload: unknown) => Promise<unknown> }).__d15CommandBridge
+      if (bridge) {
+        void Promise.resolve(bridge('refreshQuery', { name })).then((next) => {
+          if (!active) return
+          if (next && typeof next === 'object' && '__d15RefreshEnvelope' in next) {
+            const env = next as { queryData?: unknown, propsPatch?: Record<string, unknown> }
+            if (env.propsPatch && reactiveProps) Object.assign(reactiveProps, env.propsPatch)
+            if (env.queryData !== undefined) {
+              queryDataExplicitlySet = true
+              queryDataRef.value = env.queryData
+              onSuccess(env.queryData)
+            }
+            else if (queryDataExplicitlySet) {
+              onSuccess(queryDataRef.value)
+            }
+          }
+          else if (next !== undefined) {
+            queryDataExplicitlySet = true
+            queryDataRef.value = next
+            onSuccess(next)
+          }
+          else if (queryDataExplicitlySet) {
+            onSuccess(queryDataRef.value)
+          }
+        }).catch((err) => {
+          if (active) onError?.(err)
+        })
+      }
+      else if (queryDataExplicitlySet) {
+        onSuccess(queryDataRef.value)
+      }
+      return () => {
+        active = false
+        queryDataSubscribers.delete(notify)
+      }
     },
   }),
   useConvexMutation: (refFn: unknown) => {
@@ -238,6 +308,7 @@ function mountHost(
   if (options.clearStorage !== false) {
     sessionStorage.clear()
   }
+  queryDataExplicitlySet = options.queryData !== undefined
   queryDataRef.value = options.queryData ?? null
   queryErrorRef.value = null
 
@@ -297,7 +368,7 @@ const api = {
     Object.assign(reactiveProps, nextProps)
   },
   setQueryData: (data: unknown) => {
-    queryDataRef.value = data
+    emitQueryData(data)
   },
   setOnline: (online: boolean) => {
     onlineRef.value = online

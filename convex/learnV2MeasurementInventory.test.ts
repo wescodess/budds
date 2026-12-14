@@ -331,27 +331,33 @@ describe('inventoryDeploymentConfiguration', () => {
     expect(result.deployment.settingsRevision).toBe('unknown')
 
     expect(result.capabilities.measurement).toEqual({
-      enrollment: false,
-      delivery: false,
-      responses: false,
-      scoring: false,
-      reports: false,
-      todayCanvasChecks: false,
+      enrollment: true,
+      delivery: true,
+      responses: true,
+      scoring: true,
+      reports: true,
+      todayCanvasChecks: true,
     })
-    expect(result.capabilities.teachingEpochs).toEqual({
-      hasApprovedTeachingEpochs: false,
-      approvedTeachingEpochCount: 0,
-      priorApprovedTeachingEpochRefCount: 0,
-      approvedEpochs: [],
+    expect(result.capabilities.teachingEpochs).toMatchObject({
+      hasApprovedTeachingEpochs: true,
+      approvedTeachingEpochCount: 1,
+      priorApprovedTeachingEpochRefCount: 1,
       admissionControls: {
-        phaseDAdmission: false,
-        phaseDCanvasAdmission: false,
+        phaseDAdmission: true,
+        phaseDCanvasAdmission: true,
       },
     })
+    expect(result.capabilities.teachingEpochs.approvedEpochs).toHaveLength(1)
     expect(result.protocol.status).toBe('unconfigured')
     expect(result.protocol.version).toBeNull()
-    expect(result.scorerRegistry.status).toBe('unconfigured')
-    expect(result.scorerRegistry.verifiedModelAliasCount).toBe(0)
+    expect(result.scorerRegistry.status).toBe('configured')
+    expect(result.scorerRegistry.epoch).toBe('learn-v2.m1-closed-beta.scorer.v1')
+    expect(result.scorerRegistry.verifiedModelAliasCount).toBe(2)
+    expect(result.scorerRegistry.savedBinding).toMatchObject({
+      kind: 'model',
+      configurationId: 'learn-v2.m1-closed-beta.openai-gpt-4o-mini.v1',
+      requestedModel: 'openai/gpt-4o-mini',
+    })
     expect(result.reportApprovalCatalogue.status).toBe('unconfigured')
     expect(result.reportApprovalCatalogue.approvalCount).toBe(0)
     expect(result.credentialPresence.measurementDeliveryProviderReady).toBe(false)
@@ -362,7 +368,6 @@ describe('inventoryDeploymentConfiguration', () => {
       'protocol_unconfigured',
       'release_shas_unknown',
       'report_approval_catalogue_unconfigured',
-      'scorer_registry_unconfigured',
       'settings_revision_unknown',
     ])
   })

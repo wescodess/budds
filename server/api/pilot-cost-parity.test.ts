@@ -28,10 +28,23 @@ import { openOwnerCursor } from '../../convex/lib/ownerCursor'
 const policy = vi.hoisted(() => ({ responses: false, pointers: false, enrollment: false, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../../shared/learn-v2-measurement-storage-manifest', async original => {
   const actual = await original<typeof import('../../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: { ...actual.LEARN_MEASUREMENT_CAPABILITIES,
+  return { ...actual, LEARN_MEASUREMENT_CAPABILITIES: { reports: false,
     get responses() { return policy.responses }, get enrollment() { return policy.enrollment || policy.pointers },
     get delivery() { return policy.pointers }, get scoring() { return policy.pointers }, get todayCanvasChecks() { return policy.pointers } } }
 })
+vi.mock('../../shared/learn-phase-e-capabilities', async importOriginal => {
+  const original = await importOriginal<typeof import('../../shared/learn-phase-e-capabilities')>()
+  return { ...original, HAS_PHASE_E_CAPABILITIES: false, LEARN_PHASE_E_CAPABILITIES: { conceptIdentity: false, fsrsReviewClock: false, masteryLadder: false, learnerModel: false, learnerBriefModelContext: false, proofOfLearningUi: false } }
+})
+vi.mock('../../shared/learn-phase-g-capabilities', async importOriginal => {
+  const original = await importOriginal<typeof import('../../shared/learn-phase-g-capabilities')>()
+  return { ...original, HAS_PHASE_G_CAPABILITIES: false, LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(Object.keys(original.LEARN_PHASE_G_CAPABILITIES).map(key => [key, false])) }
+})
+vi.mock('../../convex/lib/learnV2TeachingEpochRegistry', async importOriginal => {
+  const original = await importOriginal<typeof import('../../convex/lib/learnV2TeachingEpochRegistry')>()
+  return { ...original, APPROVED_LEARN_TEACHING_EPOCHS: [], PRIOR_APPROVED_LEARN_TEACHING_EPOCH_REFS: [], FROZEN_LEARN_TEACHING_EPOCH_REGISTRY: original.buildLearnTeachingEpochRegistry([]), LEARN_TEACHING_ADMISSION_CONTROLS: { phaseDAdmission: false, phaseDCanvasAdmission: false, phaseEAdmission: false }, getFrozenLearnTeachingEpoch: () => null }
+})
+vi.mock('../../convex/lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
 vi.mock('../../convex/lib/learnV2MeasurementAssignment', async original => ({
   ...await original<typeof import('../../convex/lib/learnV2MeasurementAssignment')>(),
   getFrozenLearnMeasurementProtocol: () => policy.protocol,

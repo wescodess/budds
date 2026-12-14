@@ -670,6 +670,7 @@ async function attachAcceptedSource(
       recordRevision: 1,
       status: 'user_accepted',
       effectiveStatus: 'user_accepted',
+      privateLocator: 'https://physics.example.edu/momentum',
       contentHash: 'b'.repeat(64),
       sourceRevision: `sha256:${'b'.repeat(64)}`,
       rightsStatus: 'permitted',

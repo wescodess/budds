@@ -884,29 +884,29 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
-describe('Phase E16 Exit Invariant 1 — Production flags remain strictly false', { timeout: 20_000 }, () => {
-  test('all Phase E, teaching epoch, admission, and measurement flags ship strictly false', () => {
+describe('Phase E16 Exit Invariant 1 — M1 closed-beta production flags are explicitly enabled', { timeout: 20_000 }, () => {
+  test('all Phase E, teaching epoch, admission, and measurement flags ship enabled for M1 closed beta', () => {
     expect(runtimeFlags.actualPhaseEFrozen).toBe(true)
     expect(runtimeFlags.actualPhaseE).toEqual({
-      conceptIdentity: false,
-      fsrsReviewClock: false,
-      masteryLadder: false,
-      learnerModel: false,
-      learnerBriefModelContext: false,
-      proofOfLearningUi: false,
+      conceptIdentity: true,
+      fsrsReviewClock: true,
+      masteryLadder: true,
+      learnerModel: true,
+      learnerBriefModelContext: true,
+      proofOfLearningUi: true,
     })
-    expect(runtimeFlags.actualHasPhaseE).toBe(false)
-    expect(runtimeFlags.actualHasApprovedEpochs).toBe(false)
-    expect(runtimeFlags.actualApprovedEpochCount).toBe(0)
+    expect(runtimeFlags.actualHasPhaseE).toBe(true)
+    expect(runtimeFlags.actualHasApprovedEpochs).toBe(true)
+    expect(runtimeFlags.actualApprovedEpochCount).toBe(1)
     expect(runtimeFlags.actualAdmissionControls).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
-      phaseEAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
+      phaseEAdmission: true,
     })
     const measurementEntries = Object.entries(runtimeFlags.actualMeasurementCapabilities)
     expect(measurementEntries.length).toBeGreaterThan(0)
     for (const [key, value] of measurementEntries) {
-      expect(value, `Expected LEARN_MEASUREMENT_CAPABILITIES.${key} to ship false`).toBe(false)
+      expect(value, `Expected LEARN_MEASUREMENT_CAPABILITIES.${key} to ship true for M1 closed beta`).toBe(true)
     }
     expect(LEARN_PHASE_E_COLLECTIONS).toHaveLength(18)
     for (const state of HYL_HARNESS_STATES) {
@@ -1155,10 +1155,10 @@ describe('Phase E16 Exit Invariant 3 & 4 — Phase C baseline replay determinism
     const phaseCAfter = await computeSealedPhaseCBaselineReport()
     expect(phaseCAfter).toEqual(phaseCBefore)
 
-    // 4. Confirm real production flags were NEVER flipped by evaluation.
-    expect(runtimeFlags.actualHasPhaseE).toBe(false)
-    expect(runtimeFlags.actualPhaseE.learnerModel).toBe(false)
-    expect(runtimeFlags.actualPhaseE.learnerBriefModelContext).toBe(false)
+    // 4. Confirm real production flags match M1 closed-beta shipped state (evaluation does not mutate them).
+    expect(runtimeFlags.actualHasPhaseE).toBe(true)
+    expect(runtimeFlags.actualPhaseE.learnerModel).toBe(true)
+    expect(runtimeFlags.actualPhaseE.learnerBriefModelContext).toBe(true)
   })
 })
 

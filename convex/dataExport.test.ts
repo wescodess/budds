@@ -49,6 +49,9 @@ test('every projected archive page applies scope to its stored rows', async () =
   const owner = t.withIdentity(USER_A)
   const userId = USER_A.tokenIdentifier
   const raw = await t.run(async ctx => {
+    if (HAS_PHASE_G_CAPABILITIES) {
+      await ctx.db.insert('users', { tokenIdentifier: userId, name: USER_A.name, hasPhaseGSearchRecords: true })
+    }
     const result: Record<string, { _id: string }> = {}
     for (const collection of PERSONAL_EXPORT_COLLECTIONS) {
       if (collection === 'documents' || withholdsMeasurementExport(collection) || (!HAS_PHASE_G_CAPABILITIES && Object.hasOwn(PHASE_G_EXPORT_FLAGS, collection))) continue
@@ -405,9 +408,10 @@ describe('dataExport paginated queries', () => {
       })
       const folderId = await ctx.db.insert('folders', { userId: USER_A.tokenIdentifier, name: 'Live export evidence', documentCount: 0 })
       const learningVoidId = await ctx.db.insert('learningVoids', { userId: USER_A.tokenIdentifier, folderId, title: 'Export evidence', status: 'active', revision: 1, createdAt: 1, updatedAt: 1 })
-      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: USER_A.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'private-snapshot-id' })
+      const sourceUrl = 'https://export-evidence.example/private-snapshot-id'
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: USER_A.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'private-snapshot-id', canonicalUrl: sourceUrl })
       const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: USER_A.tokenIdentifier, learningVoidId, sourceIdentityId, revision: 1, recordRevision: 7,
-        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: 1 })
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: sourceUrl, contentHash: 'sha256:export-evidence-hash', createdAt: 1 })
       await ctx.db.insert('learnSourceExcerpts', { userId: USER_A.tokenIdentifier, sourceSnapshotId, rightsStatus: 'permitted', locator: 'page:1', excerpt: 'A supported explanation.' })
       await ctx.db.patch(activityId, {
         activityClass: 'factual',
@@ -1214,8 +1218,8 @@ describe('dataExport.getUserDataPage protected response-content continuations', 
 })
 
 describe('dataExport Phase G folderless rollback-safe pages', () => {
-  test('exports owned folderless voids and sources in off-mode with strict allowlist projection even when hasPhaseGFolderlessRecords is unset, while getExportMetadata keeps ordinary users at zero listings', async () => {
-    expect(HAS_PHASE_G_CAPABILITIES).toBe(false)
+  test('exports owned folderless voids and sources with strict allowlist projection even when hasPhaseGFolderlessRecords is unset, while getExportMetadata keeps ordinary users at zero listings', async () => {
+    expect(HAS_PHASE_G_CAPABILITIES).toBe(true)
     const t = convexTest(schema, modules)
     const owner = t.withIdentity(USER_A)
     const ownerIds = await t.run(async (ctx) => {

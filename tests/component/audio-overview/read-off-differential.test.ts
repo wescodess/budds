@@ -4,6 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ref, type Ref } from 'vue'
 import { createAudioOverviewPlayback } from '~/composables/useAudioOverviewStore'
 
+vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    LEARN_MEASUREMENT_CAPABILITIES: Object.freeze({
+      ...actual.LEARN_MEASUREMENT_CAPABILITIES,
+      responses: false,
+    }),
+  }
+})
+
 const v2 = {
   schemaVersion: 2 as const,
   title: 'Loaded overview',

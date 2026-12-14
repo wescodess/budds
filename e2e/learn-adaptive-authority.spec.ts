@@ -1,9 +1,17 @@
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test'
 import { recordConvexCalls } from './helpers/convex-calls'
+import { attachConvexDiagnostics } from './helpers/convex-diagnostics'
 import { waitForView } from './helpers/wait-for-view'
 
 const token = process.env.BUDDS_E2E_AUTH_TOKEN ?? 'e2e-local-token-please-do-not-use-outside-tests'
+const activeDiagnostics: Array<ReturnType<typeof attachConvexDiagnostics>> = []
+
+test.afterEach(async () => {
+  while (activeDiagnostics.length) {
+    await activeDiagnostics.pop()!.flush()
+  }
+})
 
 async function tabTo(page: Page, control: Locator) {
   if (await control.evaluate(element => element === document.activeElement)) await page.keyboard.press('Tab')
@@ -24,9 +32,10 @@ async function tabTo(page: Page, control: Locator) {
 }
 
 async function openLearningHome(page: Page, request: APIRequestContext) {
+  activeDiagnostics.push(attachConvexDiagnostics(page, test.info()))
   const bootstrap = await request.post('/api/e2e/session', {
     headers: { 'x-budds-e2e-token': token },
-    data: { email: `adaptive-${Date.now()}@e2e.budds.invalid`, password: 'disposable-e2e-password', name: 'Adaptive Browser Test' },
+    data: { email: `adaptive-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@e2e.budds.invalid`, password: 'disposable-e2e-password', name: 'Adaptive Browser Test' },
   })
   expect(bootstrap.ok()).toBeTruthy()
   for (const header of bootstrap.headersArray().filter(header => header.name.toLowerCase() === 'set-cookie')) {

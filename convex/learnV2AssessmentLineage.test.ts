@@ -463,7 +463,7 @@ test('metadata excludes scoring input and legacy review copies require current a
   await restrict(f, 'document')
   await restrict(f, 'audio_overview')
   await f.owner.run(async ctx => {
-    const allowed = ['accountDeletionJobs', 'courses', 'courseSections', 'folders', 'documents', 'courseSourceDocs', 'reviewItems', 'learnProfile', 'audioOverviewRooms', 'conversations', 'learnSourceIdentities', 'learnSourceSnapshots', 'learnArtifactLineages', 'learnArtifactValidations', 'learnArtifactSourceLinks', 'learnArtifactLineageOrigins', 'learnArtifactCaseBindings', 'learnAssessmentCatalogs', 'learnAssessmentCases', 'learnAssessmentOpportunities']
+    const allowed = ['accountDeletionJobs', 'courses', 'courseSections', 'folders', 'documents', 'courseSourceDocs', 'reviewItems', 'learnProfile', 'audioOverviewRooms', 'conversations', 'learnSourceIdentities', 'learnSourceSnapshots', 'learnArtifactLineages', 'learnArtifactValidations', 'learnArtifactSourceLinks', 'learnArtifactLineageOrigins', 'learnArtifactCaseBindings', 'learnAssessmentCatalogs', 'learnAssessmentCases', 'learnAssessmentOpportunities', 'learnMeasurementAssignments', 'learnMeasurementTodayLedgers']
     const read = async <T>(invoke: (readCtx: typeof ctx) => Promise<T>, markerBudget = 0) => {
       const trace = tracePrivacyReads(ctx)
       const output = await invoke(trace.ctx)

@@ -321,6 +321,7 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
       learningVoidId: voidId,
       origin: 'user_url',
       externalKey: 'primary-source-d10',
+      canonicalUrl: 'https://d10.example.invalid/primary',
     })
     const primarySourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
       userId,
@@ -332,6 +333,7 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
       effectiveStatus: 'user_accepted',
       conflictStatus: 'clear',
       rightsStatus: 'permitted',
+      privateLocator: 'https://d10.example.invalid/primary',
       contentHash: `sha256:${'1'.repeat(64)}`,
       sourceRevision: 'rev-primary-1',
       createdAt: NOW - 85_000,
@@ -349,6 +351,7 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
       learningVoidId: voidId,
       origin: 'user_url',
       externalKey: 'retrieval-source-d10',
+      canonicalUrl: 'https://d10.example.invalid/retrieval',
     })
     const retrievalSourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
       userId,
@@ -360,6 +363,7 @@ async function createFormativeFixture(options: FixtureOptions = {}): Promise<See
       effectiveStatus: 'user_accepted',
       conflictStatus: 'clear',
       rightsStatus: 'permitted',
+      privateLocator: 'https://d10.example.invalid/retrieval',
       contentHash: `sha256:${'3'.repeat(64)}`,
       sourceRevision: 'rev-retrieval-1',
       createdAt: NOW - 85_000,
@@ -1198,9 +1202,9 @@ afterEach(() => {
 })
 
 describe('Phase D10 formative response commit and reference-comparison feedback', () => {
-  test('remains default-off and obeys master phaseDAdmission before phaseDCanvasAdmission', async () => {
-    // Verify compiled production defaults remain strictly off.
-    expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
+  test('obeys master phaseDAdmission before phaseDCanvasAdmission on rollback', async () => {
+    // M1 Closed-Beta ships the initial frozen epoch; mocked controls below verify rollback-off behavior.
+    expect(APPROVED_LEARN_TEACHING_EPOCHS).toHaveLength(1)
     expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(false)
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
       phaseDAdmission: false,

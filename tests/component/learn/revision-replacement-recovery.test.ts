@@ -38,8 +38,8 @@ mockNuxtImport('useConvexAction', () => (reference: unknown) => {
 mockNuxtImport('useConvexQuery', () => (reference: unknown) => {
   const name = getFunctionName(reference as never) ?? ''
   return name.includes('getSessionContent')
-    ? { data: queryContent, error: queryError, refresh: refreshContentQuery }
-    : { data: ref(null), error: ref(null), refresh: vi.fn() }
+    ? { data: queryContent, error: queryError, status: ref('idle'), refresh: refreshContentQuery }
+    : { data: ref(null), error: ref(null), status: ref('idle'), refresh: vi.fn() }
 })
 
 let RevisionReplacementRecovery: typeof import('~/components/learn/RevisionReplacementRecovery.vue')['default']
@@ -151,6 +151,7 @@ function buildMultiBlockerPayload() {
 
 const todayCandidate = {
   studySessionId: FIXTURE_IDS.studySessionId,
+  status: 'in_progress',
   sessionRevision: 2,
   contentRevision: 1,
   planRecordRevision: 3,

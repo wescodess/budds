@@ -119,7 +119,12 @@ async function contributionDigest(value: string) {
   return `sha256:${[...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')}`
 }
 
-export async function loadContributionSource(ctx: QueryCtx | MutationCtx, userId: string, source: ContributionSource) {
+export async function loadContributionSource(
+  ctx: QueryCtx | MutationCtx,
+  userId: string,
+  source: ContributionSource,
+  options: { skipTeachingLineage?: boolean } = {},
+) {
   const withConceptProvenance = (revision: string) => (
     HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity
       ? { revision, conceptProvenance: buildContributionConceptProvenance(source.feature, String(source.id)) }
@@ -141,7 +146,9 @@ export async function loadContributionSource(ctx: QueryCtx | MutationCtx, userId
     if (!row || row.userId !== userId) return null
     const room = await ctx.db.get(row.roomId)
     if (!room || room.userId !== userId || !(await getLiveFolder(ctx, userId, room.folderId))) return null
-    await assertTeachingInputs(ctx, userId, [{ kind: 'flashcard_version', id: row._id }])
+    if (!options.skipTeachingLineage) {
+      await assertTeachingInputs(ctx, userId, [{ kind: 'flashcard_version', id: row._id }])
+    }
     return withConceptProvenance(await contributionDigest(JSON.stringify(row)))
   }
   if (source.feature === 'quiz') {
@@ -151,7 +158,9 @@ export async function loadContributionSource(ctx: QueryCtx | MutationCtx, userId
     const questions = await ctx.db.query('quizQuestions')
       .withIndex('by_quizId', q => q.eq('quizId', row._id)).take(201)
     if (questions.length > 200 || questions.some(question => question.userId !== userId)) return null
-    await assertQuizTeaching(ctx, userId, row._id)
+    if (!options.skipTeachingLineage) {
+      await assertQuizTeaching(ctx, userId, row._id)
+    }
     const sourceRecord = JSON.stringify([row, questions])
     if (new TextEncoder().encode(sourceRecord).length > 500_000) return null
     return withConceptProvenance(await contributionDigest(sourceRecord))
@@ -159,13 +168,17 @@ export async function loadContributionSource(ctx: QueryCtx | MutationCtx, userId
   if (source.feature === 'podcast') {
     const row = await ctx.db.get(source.id)
     if (!row || row.userId !== userId || row.status !== 'ready' || !(await getLiveFolder(ctx, userId, row.folderId))) return null
-    await assertAudioTeaching(ctx, row)
+    if (!options.skipTeachingLineage) {
+      await assertAudioTeaching(ctx, row)
+    }
     return withConceptProvenance(await contributionDigest(JSON.stringify(row)))
   }
   const row = await ctx.db.get(source.id)
   if (!row || row.userId !== userId || !(await getLiveFolder(ctx, userId, row.folderId))) return null
   if (row.status !== 'success') return null
-  await assertTeachingInputs(ctx, userId, [{ kind: 'document', id: row._id }])
+  if (!options.skipTeachingLineage) {
+    await assertTeachingInputs(ctx, userId, [{ kind: 'document', id: row._id }])
+  }
   return withConceptProvenance(await contributionDigest(JSON.stringify(row)))
 }
 
@@ -1978,14 +1991,35 @@ export const submitResponse = pilotAction({
         return { kind: 'denied', code: 'adaptive_submission_unavailable', message: 'Canvas scoring is unavailable.', retryable: false }
       }
     }
-    if (LEARN_MEASUREMENT_CAPABILITIES.responses) return { kind: 'invalid', code: 'saved_submission_required', message: 'A saved Canvas submission is required.', retryable: false }
+    if (LEARN_MEASUREMENT_CAPABILITIES.responses) {
+      const status: AdaptiveLearnPublicStatus = await ctx.runQuery(api.learnAdaptiveAccess.adaptiveStatus, {})
+      if (status.kind === 'denied') {
+        return { kind: 'denied' as const, code: 'adaptive_gate_unavailable', message: 'Adaptive Learn is unavailable.', retryable: false, fallbackRoute: status.fallbackRoute }
+      }
+      if (args.assessmentOpportunityId !== undefined
+        || args.studySessionId === undefined || args.expectedSessionRevision === undefined || args.expectedContentRevision === undefined
+        || args.expectedPlanRecordRevision === undefined || args.expectedBlueprintRecordRevision === undefined
+        || args.response === undefined || args.confidence === undefined) {
+        return { kind: 'invalid', code: 'saved_submission_required', message: 'A saved Canvas submission is required.', retryable: false }
+      }
+    }
     const { threadId, activityId, studySessionId, expectedSessionRevision, expectedContentRevision, expectedPlanRecordRevision, expectedBlueprintRecordRevision, response, confidence, idempotencyKey } = args
     if (studySessionId === undefined || expectedSessionRevision === undefined || expectedContentRevision === undefined
       || expectedPlanRecordRevision === undefined || expectedBlueprintRecordRevision === undefined || response === undefined || confidence === undefined) throw new Error('Canvas scoring request is incomplete')
-    const result = await submitMasteryAttemptForOwner(ctx, identity.tokenIdentifier, {
-      studySessionId, expectedSessionRevision, expectedContentRevision, expectedPlanRecordRevision, expectedBlueprintRecordRevision, response, confidence, idempotencyKey,
-    }, { assessmentOpportunityId: args.assessmentOpportunityId,
-      adaptiveAdmission: { threadId, activityId, manifestVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST?.trim() ?? '' } })
+    let result: Awaited<ReturnType<typeof submitMasteryAttemptForOwner>>
+    try {
+      result = await submitMasteryAttemptForOwner(ctx, identity.tokenIdentifier, {
+        studySessionId, expectedSessionRevision, expectedContentRevision, expectedPlanRecordRevision, expectedBlueprintRecordRevision, response, confidence, idempotencyKey,
+      }, { assessmentOpportunityId: args.assessmentOpportunityId,
+        adaptiveAdmission: { threadId, activityId, manifestVersion: process.env.LEARN_ADAPTIVE_V2_PILOT_MANIFEST?.trim() ?? '' } })
+    }
+    catch (error) {
+      if (LEARN_MEASUREMENT_CAPABILITIES.responses && error instanceof Error
+        && error.message.includes('Saved submission and verified execution receipt required')) {
+        return { kind: 'invalid', code: 'saved_submission_required', message: 'A saved Canvas submission is required.', retryable: false }
+      }
+      throw error
+    }
     const admission = toAdaptiveSubmissionAdmission(result)
     if (admission.kind === 'denied' && admission.code === 'adaptive_gate_unavailable') {
       const status: AdaptiveLearnPublicStatus = await ctx.runQuery(api.learnAdaptiveAccess.adaptiveStatus, {})

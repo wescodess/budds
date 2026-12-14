@@ -26,8 +26,9 @@ import type { Id } from './_generated/dataModel'
 const policy = vi.hoisted(() => ({ enrollment: true, scoring: false, protocol: null as unknown, scorer: null as unknown }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async original => {
   const value = await original<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES, responses: true, get scoring() { return policy.scoring }, get enrollment() { return policy.enrollment } } }
+  return { ...value, LEARN_MEASUREMENT_CAPABILITIES: { ...value.LEARN_MEASUREMENT_CAPABILITIES, responses: true, delivery: false, reports: false, todayCanvasChecks: false, get scoring() { return policy.scoring }, get enrollment() { return policy.enrollment } } }
 })
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
 vi.mock('./lib/learnV2MeasurementAssignment', async original => {
   const value = await original<typeof import('./lib/learnV2MeasurementAssignment')>()
   return { ...value, getFrozenLearnMeasurementProtocol: () => policy.protocol }
@@ -88,9 +89,9 @@ async function fixture(coreCount: 2 | 3 = 3, reserve = false) {
     await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
     const studySessionId = await ctx.db.insert('studySessions', { userId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'ready', revision: 1, scheduledStartAt: NOW, timezone: 'America/Toronto' })
     const catalogId = await ctx.db.insert('learnAssessmentCatalogs', { ...base, catalogRevision: 1, instrumentationEpoch: 'synthetic.instrumentation.v1', historyCompleteness: 'prospective_complete', historyBasisVersion: 'synthetic.history.v1', historyCoverageWatermark: 'synthetic.coverage.v1' })
-    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId, origin: 'user_url', externalKey: 'synthetic-source' })
+    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId, learningVoidId, origin: 'user_url', externalKey: 'synthetic-source', canonicalUrl: 'https://synthetic.example/source' })
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId, learningVoidId, sourceIdentityId, revision: 1, recordRevision: 1,
-      status: 'user_accepted', effectiveStatus: 'user_accepted', conflictStatus: 'clear', rightsStatus: 'permitted', contentHash: HASH, sourceRevision: 'source.v1', createdAt: NOW })
+      status: 'user_accepted', effectiveStatus: 'user_accepted', conflictStatus: 'clear', rightsStatus: 'permitted', privateLocator: 'https://synthetic.example/source', contentHash: HASH, sourceRevision: 'source.v1', createdAt: NOW })
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', { userId, sourceSnapshotId, locator: 'rule', excerpt: 'The source rule.', rightsStatus: 'permitted' })
     const familyId = await ctx.db.insert('learnMeasurementFamilies', { ...base, ...capability, evidenceStatus: 'available', familyKey: 'synthetic-family', revision: 1, recordRevision: 1,
       equivalenceVersion: 'synthetic.equivalence.v1', equivalenceDescriptor: { operation: 'apply', contentCoverage: 'rule', transferDemand: 'distinct case', responseModality: 'keyed', scoreScale: 'percent_0_100', criteriaDigest: HASH, thresholdVersion: 'threshold.v1', rationale: 'Synthetic fixture only.', difficultyPrior: 'unknown' },
@@ -201,11 +202,11 @@ test('missing owner protocol and disabled capability cannot admit or schedule', 
   expect(await f.opportunities()).toHaveLength(0)
 })
 
-test('checked-in protocol and capability remain default-off', async () => {
+test('checked-in protocol stays unfrozen while M1 measurement enrollment capability is enabled', async () => {
   const actualProtocol = await vi.importActual<typeof import('./lib/learnV2MeasurementAssignment')>('./lib/learnV2MeasurementAssignment')
   const actualManifest = await vi.importActual<typeof import('../shared/learn-v2-measurement-storage-manifest')>('../shared/learn-v2-measurement-storage-manifest')
   expect(actualProtocol.getFrozenLearnMeasurementProtocol()).toBeNull()
-  expect(actualManifest.LEARN_MEASUREMENT_CAPABILITIES.enrollment).toBe(false)
+  expect(actualManifest.LEARN_MEASUREMENT_CAPABILITIES.enrollment).toBe(true)
 })
 
 test('concurrent route retries share a single persisted episode and cold slot', async () => {
@@ -760,7 +761,8 @@ async function ordinaryFixture() {
     const rubricSnapshot = JSON.stringify(objective.assessmentContract)
     const contentId = await ctx.db.insert('sessionContent', { userId, studySessionId: session._id, studyPlanRevisionId: plan._id,
       blueprintRevisionId: f.f.capability.blueprintRevisionId, objectiveId: objective._id, revision: 1, status: 'published',
-      inputDigest: HASH, generatorVersion: 'synthetic.generator.v1', providerModel: 'different/generator', assessmentRubricSnapshot: rubricSnapshot, createdAt: NOW, publishedAt: NOW })
+      inputDigest: HASH, generatorVersion: 'synthetic.generator.v1', providerModel: 'different/generator', assessmentRubricSnapshot: rubricSnapshot,
+      publicSourceSnapshotIds: [f.f.sourceSnapshotId], publicSourceAuditStatus: 'web_tracked', createdAt: NOW, publishedAt: NOW })
     await ctx.db.insert('sessionContentBlocks', { userId, sessionContentId: contentId, order: 0, kind: 'transfer_challenge', content: prompt })
     await ctx.db.insert('sessionContentBlocks', { userId, sessionContentId: contentId, order: 1, kind: 'worked_example', content: 'Separate-case support.' })
     await ctx.db.insert('sessionContentBlocks', { userId, sessionContentId: contentId, order: 2, kind: 'faded_example', content: 'Separate-case hint.' })

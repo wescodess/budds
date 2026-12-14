@@ -116,7 +116,20 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
       get responses() { return control.measurement },
       get scoring() { return control.measurement },
       get delivery() { return control.measurement },
+      get reports() { return control.measurement },
+      get todayCanvasChecks() { return control.measurement },
     },
+  }
+})
+
+vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  return {
+    ...actual,
+    HAS_PHASE_G_CAPABILITIES: false,
+    LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(
+      Object.keys(actual.LEARN_PHASE_G_CAPABILITIES).map(key => [key, false]),
+    ),
   }
 })
 
@@ -552,6 +565,7 @@ async function seedLegacyV1Graph(opts: {
       learningVoidId: voidId,
       origin: 'user_url',
       externalKey: 'momentum-source-v1',
+      canonicalUrl: 'https://momentum.example.invalid/source-v1',
       title: 'Classical Mechanics Notes',
     })
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
@@ -565,6 +579,8 @@ async function seedLegacyV1Graph(opts: {
       effectiveStatus: 'user_accepted',
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
+      privateLocator: 'https://momentum.example.invalid/source-v1',
+      contentHash: 'a'.repeat(64),
       createdAt: now,
       updatedAt: now,
     })
@@ -799,6 +815,7 @@ async function seedPhaseDV1Session(opts: {
       learningVoidId: voidId,
       origin: 'user_url',
       externalKey: `src-${opts.tag}`,
+      canonicalUrl: `https://mechanics.example.invalid/src-${opts.tag}`,
       title: 'Mechanics Reference',
     })
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
@@ -812,6 +829,8 @@ async function seedPhaseDV1Session(opts: {
       effectiveStatus: 'user_accepted',
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
+      privateLocator: `https://mechanics.example.invalid/src-${opts.tag}`,
+      contentHash: 'a'.repeat(64),
       createdAt: now,
       updatedAt: now,
     })
@@ -1542,7 +1561,7 @@ describe('Issue #856: pre-assessment v1 rubric echo & payload isolation guards',
     expect(LEARN_V2_LEARNER_BRIEF_VERSION).toBe('learn-v2.learner-brief.v1')
   })
 
-  test('paired control/variant: direct commitPhaseDV2SessionContentAtomically bypass publishes clean control and fails closed on rubric echo, with all capability flag defaults strictly false', async () => {
+  test('paired control/variant: direct commitPhaseDV2SessionContentAtomically bypass publishes clean control and fails closed on rubric echo, with M1 Closed-Beta capability flags enabled', async () => {
     const actualManifest = await vi.importActual<typeof import('../shared/learn-v2-measurement-storage-manifest')>(
       '../shared/learn-v2-measurement-storage-manifest',
     )
@@ -1550,10 +1569,10 @@ describe('Issue #856: pre-assessment v1 rubric echo & payload isolation guards',
       './lib/learnV2TeachingEpochRegistry',
     )
     for (const [flag, value] of Object.entries(actualManifest.LEARN_MEASUREMENT_CAPABILITIES)) {
-      expect(value, `LEARN_MEASUREMENT_CAPABILITIES.${flag}`).toBe(false)
+      expect(value, `LEARN_MEASUREMENT_CAPABILITIES.${flag}`).toBe(true)
     }
     for (const [flag, value] of Object.entries(actualRegistry.LEARN_TEACHING_ADMISSION_CONTROLS)) {
-      expect(value, `LEARN_TEACHING_ADMISSION_CONTROLS.${flag}`).toBe(false)
+      expect(value, `LEARN_TEACHING_ADMISSION_CONTROLS.${flag}`).toBe(true)
     }
 
     const runDirectPhaseDCommit = async (opts: { tag: string, surfacePrefix?: string }) => {
@@ -2107,8 +2126,8 @@ describe('Issue #856: pre-assessment v1 rubric echo & payload isolation guards',
         const studyPlanId = await ctx.db.insert('studyPlans', { userId: OWNER.tokenIdentifier, learningVoidId, revision: 1, createdAt: now })
         const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId: OWNER.tokenIdentifier, studyPlanId, learningVoidId, revision: 1, recordRevision: 1, status: 'accepted', blueprintRevisionId, blueprintRecordRevision: 1, timezone: 'UTC', createdAt: now, acceptedAt: now })
         await ctx.db.patch(studyPlanId, { activeRevisionId: studyPlanRevisionId })
-        const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'canvas-app-src' })
-        const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId, learningVoidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now, updatedAt: now })
+        const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId, origin: 'user_url', externalKey: 'canvas-app-src', canonicalUrl: 'https://canvas-app.example.invalid/src' })
+        const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId, learningVoidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://canvas-app.example.invalid/src', contentHash: 'b'.repeat(64), createdAt: now, updatedAt: now })
         const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', { userId: OWNER.tokenIdentifier, sourceSnapshotId, locator: 'p:1', excerpt: 'Total momentum is conserved in isolated collisions.', rightsStatus: 'permitted' })
         await ctx.db.insert('learnObjectiveSources', { userId: OWNER.tokenIdentifier, objectiveId, sourceSnapshotId, coverage: 'strong' })
         const sessionId = await ctx.db.insert('studySessions', {
@@ -2693,13 +2712,13 @@ describe('Issue #856: pre-assessment v1 rubric echo & payload isolation guards',
         const planRevisionId = await ctx.db.insert('studyPlanRevisions', { userId: OWNER.tokenIdentifier, studyPlanId: planId, learningVoidId: voidId, revision: 1, recordRevision: 1, status: 'accepted', blueprintRevisionId, blueprintRecordRevision: 1, timezone: 'UTC', createdAt: now, acceptedAt: now })
         await ctx.db.patch(planId, { activeRevisionId: planRevisionId })
 
-        const retSourceId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, origin: 'user_url', externalKey: `ret-src-${tag}`, title: 'Inertia Notes' })
-        const retSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId: retSourceId, learningVoidId: voidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now, updatedAt: now })
+        const retSourceId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, origin: 'user_url', externalKey: `ret-src-${tag}`, canonicalUrl: `https://inertia.example.invalid/ret-${tag}`, title: 'Inertia Notes' })
+        const retSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId: retSourceId, learningVoidId: voidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: `https://inertia.example.invalid/ret-${tag}`, contentHash: 'c'.repeat(64), createdAt: now, updatedAt: now })
         await ctx.db.insert('learnSourceExcerpts', { userId: OWNER.tokenIdentifier, sourceSnapshotId: retSnapshotId, locator: 'p:1', excerpt: 'Greater mass increases resistance to changes in velocity.', rightsStatus: 'permitted' })
         await ctx.db.insert('learnObjectiveSources', { userId: OWNER.tokenIdentifier, objectiveId: retrievalObjectiveId, sourceSnapshotId: retSnapshotId, coverage: 'strong' })
 
-        const primSourceId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, origin: 'user_url', externalKey: `prim-src-${tag}`, title: 'Momentum Notes' })
-        const primSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId: primSourceId, learningVoidId: voidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now, updatedAt: now })
+        const primSourceId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, origin: 'user_url', externalKey: `prim-src-${tag}`, canonicalUrl: `https://momentum.example.invalid/prim-${tag}`, title: 'Momentum Notes' })
+        const primSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId: primSourceId, learningVoidId: voidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: `https://momentum.example.invalid/prim-${tag}`, contentHash: 'd'.repeat(64), createdAt: now, updatedAt: now })
         await ctx.db.insert('learnSourceExcerpts', { userId: OWNER.tokenIdentifier, sourceSnapshotId: primSnapshotId, locator: 'p:1', excerpt: 'In an isolated system with zero net external force, total linear momentum is conserved.', rightsStatus: 'permitted' })
         await ctx.db.insert('learnObjectiveSources', { userId: OWNER.tokenIdentifier, objectiveId: primaryObjectiveId, sourceSnapshotId: primSnapshotId, coverage: 'strong' })
 
@@ -3518,13 +3537,13 @@ describe('Issue #856: pre-assessment v1 rubric echo & payload isolation guards',
       const planRevisionId = await ctx.db.insert('studyPlanRevisions', { userId: OWNER.tokenIdentifier, studyPlanId: planId, learningVoidId: voidId, revision: 1, recordRevision: 1, status: 'accepted', blueprintRevisionId, blueprintRecordRevision: 1, timezone: 'UTC', createdAt: now, acceptedAt: now })
       await ctx.db.patch(planId, { activeRevisionId: planRevisionId })
 
-      const retSourceId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, origin: 'user_url', externalKey: 'r2-f3-ret-src', title: 'Inertia Notes' })
-      const retSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId: retSourceId, learningVoidId: voidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now, updatedAt: now })
+      const retSourceId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, origin: 'user_url', externalKey: 'r2-f3-ret-src', canonicalUrl: 'https://inertia.example.invalid/r2-f3-ret', title: 'Inertia Notes' })
+      const retSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId: retSourceId, learningVoidId: voidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://inertia.example.invalid/r2-f3-ret', contentHash: 'e'.repeat(64), createdAt: now, updatedAt: now })
       await ctx.db.insert('learnSourceExcerpts', { userId: OWNER.tokenIdentifier, sourceSnapshotId: retSnapshotId, locator: 'p:1', excerpt: 'Greater mass increases resistance to changes in velocity.', rightsStatus: 'permitted' })
       await ctx.db.insert('learnObjectiveSources', { userId: OWNER.tokenIdentifier, objectiveId: retrievalObjectiveId, sourceSnapshotId: retSnapshotId, coverage: 'strong' })
 
-      const primSourceId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, origin: 'user_url', externalKey: 'r2-f3-prim-src', title: 'Momentum Notes' })
-      const primSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId: primSourceId, learningVoidId: voidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now, updatedAt: now })
+      const primSourceId = await ctx.db.insert('learnSourceIdentities', { userId: OWNER.tokenIdentifier, learningVoidId: voidId, origin: 'user_url', externalKey: 'r2-f3-prim-src', canonicalUrl: 'https://momentum.example.invalid/r2-f3-prim', title: 'Momentum Notes' })
+      const primSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: OWNER.tokenIdentifier, sourceIdentityId: primSourceId, learningVoidId: voidId, blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://momentum.example.invalid/r2-f3-prim', contentHash: 'f'.repeat(64), createdAt: now, updatedAt: now })
       await ctx.db.insert('learnSourceExcerpts', { userId: OWNER.tokenIdentifier, sourceSnapshotId: primSnapshotId, locator: 'p:1', excerpt: 'In an isolated system with zero net external force, total linear momentum is conserved.', rightsStatus: 'permitted' })
       await ctx.db.insert('learnObjectiveSources', { userId: OWNER.tokenIdentifier, objectiveId: primaryObjectiveId, sourceSnapshotId: primSnapshotId, coverage: 'strong' })
 

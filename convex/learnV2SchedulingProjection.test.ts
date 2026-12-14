@@ -8,8 +8,11 @@ import { createSchedulingPreview, schedulingCases } from '../tests/fixtures/c4-o
 const policy = vi.hoisted(() => ({ responses: false }))
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, get responses() { return policy.responses } } }
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
+    enrollment: false, delivery: false, scoring: false, reports: false, todayCanvasChecks: false,
+    get responses() { return policy.responses } } }
 })
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
 const modules = import.meta.glob('./**/*.ts')
 beforeEach(() => { vi.stubEnv('LEARN_V2_ENABLED', 'true'); vi.useFakeTimers(); vi.setSystemTime(Date.parse('2030-09-01T12:00:00Z')) })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs() })

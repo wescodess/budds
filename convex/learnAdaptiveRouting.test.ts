@@ -1,12 +1,27 @@
 /// <reference types="vite/client" />
 import { authorizeExport } from '../tests/fixtures/learn-v2-personal-export'
 import { convexTest } from 'convex-test'
-import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 import { api, internal } from './_generated/api'
 import schema from './schema'
 import { writeLearnActivityEvent } from './lib/learnAdaptiveEvents'
 import { masteryScopeKey } from './lib/learnV2MasteryScope'
 import type { AdaptiveOverrideOption } from '../shared/learn-adaptive-controls'
+
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    LEARN_MEASUREMENT_CAPABILITIES: Object.freeze({
+      enrollment: false,
+      delivery: false,
+      responses: false,
+      scoring: false,
+      reports: false,
+      todayCanvasChecks: false,
+    }),
+  }
+})
 
 const modules = import.meta.glob('./**/*.ts')
 const ownerId = 'https://auth.example.com|routing-owner'
@@ -64,10 +79,10 @@ async function factualFixture(twoSources = false) {
     await ctx.db.insert('sessionContentBlocks', { userId: ownerId, sessionContentId, order: 1, kind: 'independent_application',
       content: 'Explain why an apple falls.', claimOrdersJson: twoSources ? '[0,1]' : '[0]' })
     const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: ownerId, learningVoidId,
-      origin: 'user_url', externalKey: 'gravity-source' })
+      origin: 'user_url', externalKey: 'gravity-source', canonicalUrl: 'https://gravity.example.invalid/source-1' })
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: ownerId, sourceIdentityId, learningVoidId,
       blueprintRevisionId, revision: 1, recordRevision: 7, status: 'user_accepted', effectiveStatus: 'user_accepted',
-      rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now })
+      rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://gravity.example.invalid/source-1', contentHash: 'a'.repeat(64), createdAt: now })
     await ctx.db.insert('learnObjectiveSources', { userId: ownerId, objectiveId, sourceSnapshotId, coverage: 'strong' })
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', { userId: ownerId, sourceSnapshotId,
       locator: 'private-page-1', excerpt: 'PRIVATE SOURCE TEXT', rightsStatus: 'permitted' })
@@ -76,12 +91,14 @@ async function factualFixture(twoSources = false) {
     await ctx.db.insert('learnClaimSupports', { userId: ownerId, sessionContentClaimId: claimId, sourceExcerptId,
       sourceSnapshotId, entailment: 'entailed', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.95,
       conflictStatus: 'clear', evidenceStatus: 'evidence_available' })
+    const publicSourceSnapshotIds = [sourceSnapshotId]
     if (twoSources) {
       const secondIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: ownerId, learningVoidId,
-        origin: 'user_url', externalKey: 'gravity-source-two' })
+        origin: 'user_url', externalKey: 'gravity-source-two', canonicalUrl: 'https://gravity.example.invalid/source-2' })
       const secondSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: ownerId,
         sourceIdentityId: secondIdentityId, learningVoidId, blueprintRevisionId, revision: 1, recordRevision: 2,
-        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: now })
+        status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://gravity.example.invalid/source-2', contentHash: 'b'.repeat(64), createdAt: now })
+      publicSourceSnapshotIds.push(secondSnapshotId)
       await ctx.db.insert('learnObjectiveSources', { userId: ownerId, objectiveId, sourceSnapshotId: secondSnapshotId, coverage: 'strong' })
       const secondExcerptId = await ctx.db.insert('learnSourceExcerpts', { userId: ownerId,
         sourceSnapshotId: secondSnapshotId, locator: 'private-page-2', excerpt: 'PRIVATE SOURCE TWO', rightsStatus: 'permitted' })
@@ -91,6 +108,7 @@ async function factualFixture(twoSources = false) {
         sourceExcerptId: secondExcerptId, sourceSnapshotId: secondSnapshotId, entailment: 'entailed',
         verifierVersion: 'learn-v2.entailment.v2', confidence: 0.95, conflictStatus: 'clear', evidenceStatus: 'evidence_available' })
     }
+    await ctx.db.patch(sessionContentId, { publicSourceAuditStatus: 'web_tracked', publicSourceSnapshotIds })
     return { folderId, learningVoidId, blueprintRevisionId, objectiveId, studySessionId, studyPlanRevisionId, sessionContentId, sourceSnapshotId }
   })
   const attached = await owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {

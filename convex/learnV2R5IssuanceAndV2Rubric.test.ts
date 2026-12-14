@@ -96,7 +96,7 @@ import { syntheticDeliveryProtocol } from '../tests/fixtures/learn-v2-assessment
 import { canonicalizeMeasurementItemPins } from '../tests/fixtures/learn-v2-measurement-storage'
 
 // Deliberately NO mock on ./lib/learnV2MeasurementScorerInventory:
-// all tests execute against the real production empty baseline inventory.
+// all tests execute against the real production closed M1 baseline inventory.
 const modules = import.meta.glob(['./**/*.ts', '!./**/*.test.ts'])
 
 const OWNER = {
@@ -156,6 +156,7 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
       get responses() { return control.measurement },
       get scoring() { return control.measurement },
       get delivery() { return control.delivery ?? control.measurement },
+      todayCanvasChecks: false,
     },
   }
 })
@@ -805,11 +806,13 @@ async function seedPhaseDSessionReadyForGeneration(opts: {
       assessmentContract: opts.rubric,
     })
 
+    const sourceUrl = `https://physics.example.org/momentum-${opts.tag}`
     const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', {
       userId: OWNER.tokenIdentifier,
       learningVoidId: voidId,
       origin: 'user_url',
-      externalKey: `https://physics.example.org/momentum-${opts.tag}`,
+      externalKey: sourceUrl,
+      canonicalUrl: sourceUrl,
     })
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
       userId: OWNER.tokenIdentifier,
@@ -822,6 +825,8 @@ async function seedPhaseDSessionReadyForGeneration(opts: {
       effectiveStatus: 'user_accepted',
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
+      privateLocator: sourceUrl,
+      contentHash: 'a'.repeat(64),
       createdAt: now,
     })
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', {
@@ -1976,7 +1981,8 @@ describe('Certified R5 application issuance with the production scorer inventory
     const bind = () => owner.run(async ctx => bindSessionApplication(ctx, OWNER.tokenIdentifier,
       (await ctx.db.get(ids.sessionId))!, (await ctx.db.get(published._id))!, 'today'))
     vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, 'false')
-    await t.run(ctx => ctx.db.patch(published._id, { providerModel: 'openai/gpt-4o-mini', modelRoutingVersion: undefined }))
+    // Unreviewed proprietary/arbitrary models stay rejected by the closed M1 baseline inventory.
+    await t.run(ctx => ctx.db.patch(published._id, { providerModel: 'openai/gpt-4.1-unreviewed', modelRoutingVersion: undefined }))
     await expect(owner.mutation(api.learnV2Mastery.openIndependentApplication, request))
       .rejects.toThrow('Published scorer is outside the closed baseline inventory')
     vi.stubEnv(LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY, 'true')
@@ -1984,6 +1990,22 @@ describe('Certified R5 application issuance with the production scorer inventory
     vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, 'true')
     const id = await bind()
     expect(await t.run(ctx => ctx.db.get(id!))).toMatchObject({ scoringBinding: (await sealOpenWeightR5ScorerConfiguration())!.binding })
+
+    // Reviewed closed M1 baseline proprietary scorer (openai/gpt-4o-mini) opens cleanly when R5 certification is off.
+    const baseline = await publish(CONTRACT_V1, 'closed-m1-baseline')
+    vi.stubEnv(LEARN_OPEN_WEIGHT_ROUTING_ENV_KEY, 'false')
+    vi.stubEnv(LEARN_OPEN_WEIGHT_R5_CERTIFIED_ENV_KEY, 'false')
+    await baseline.t.run(ctx => ctx.db.patch(baseline.published._id, { providerModel: 'openai/gpt-4o-mini', modelRoutingVersion: undefined }))
+    const opened = await baseline.owner.mutation(api.learnV2Mastery.openIndependentApplication, baseline.request)
+    expect(opened).toMatchObject({ status: 'opened' })
+    if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
+    expect(await baseline.t.run(ctx => ctx.db.get(opened.assessmentOpportunityId))).toMatchObject({
+      scoringBinding: {
+        kind: 'model',
+        configurationId: 'learn-v2.m1-closed-beta.openai-gpt-4o-mini.v1',
+        requestedModel: 'openai/gpt-4o-mini',
+      },
+    })
   })
 
   test('rejects an undeclared essential key before dispatch', async () => {
@@ -3639,12 +3661,12 @@ describe('Certified R5 application issuance with the production scorer inventory
     // (a3) Historical basis source-pin drift MUST block ALL THREE identically!
     const otherSourceId = await t.run(async (ctx) => {
       const identId = await ctx.db.insert('learnSourceIdentities', {
-        userId, learningVoidId: ids.voidId, origin: 'user_url', externalKey: 'https://example.com/other-source',
+        userId, learningVoidId: ids.voidId, origin: 'user_url', externalKey: 'https://example.com/other-source', canonicalUrl: 'https://example.com/other-source',
       })
       return await ctx.db.insert('learnSourceSnapshots', {
         userId, sourceIdentityId: identId, learningVoidId: ids.voidId, blueprintRevisionId: ids.blueprintRevisionId,
         revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted',
-        rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: BASE_NOW,
+        rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://example.com/other-source', contentHash: 'b'.repeat(64), createdAt: BASE_NOW,
       })
     })
     await t.run(ctx => ctx.db.patch(middleAttempt._id, { sourceSnapshotIdsJson: JSON.stringify([String(otherSourceId)]) }))
@@ -5433,6 +5455,7 @@ describe('Final surgical commit 2A regressions (F1-F8)', () => {
           inputDigest: sha256LearnDigest(`v1-input-${idx}`),
           generatorVersion: legacyCase.generatorVersion,
           providerModel: legacyCase.providerModel,
+          publicSourceAuditStatus: 'folder_only',
           assessmentRubricSnapshot: JSON.stringify(CONTRACT_V1),
           createdAt: now,
           publishedAt: now,
@@ -6179,6 +6202,7 @@ describe('Option 1 final surgical regressions (#1-#4)', () => {
         inputDigest,
         generatorVersion: 'legacy-v1-gen',
         providerModel: 'openai/gpt-4o-mini',
+        publicSourceAuditStatus: 'folder_only',
         assessmentRubricSnapshot: JSON.stringify(CONTRACT_V1),
         createdAt: now,
         publishedAt: now,
@@ -11197,12 +11221,12 @@ describe('Issue #858 regressions: cold measurement scoring pins, historical ladd
     // 2a: Replace middle content support with another live same-owner source + excerpt -> ALL THREE fail closed!
     const altSource = await f.t.run(async (ctx) => {
       const identId = await ctx.db.insert('learnSourceIdentities', {
-        userId: f.userId, learningVoidId: f.ids.voidId, origin: 'user_url', externalKey: 'https://example.com/858-alt-live-source',
+        userId: f.userId, learningVoidId: f.ids.voidId, origin: 'user_url', externalKey: 'https://example.com/858-alt-live-source', canonicalUrl: 'https://example.com/858-alt-live-source',
       })
       const snapshotId = await ctx.db.insert('learnSourceSnapshots', {
         userId: f.userId, sourceIdentityId: identId, learningVoidId: f.ids.voidId, blueprintRevisionId: f.ids.blueprintRevisionId,
         revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted',
-        rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: BASE_NOW,
+        rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://example.com/858-alt-live-source', contentHash: 'c'.repeat(64), createdAt: BASE_NOW,
       })
       const excerptId = await ctx.db.insert('learnSourceExcerpts', {
         userId: f.userId, sourceSnapshotId: snapshotId, locator: 'p.99',
@@ -13217,6 +13241,7 @@ describe('Issue #858 regressions: cold measurement scoring pins, historical ladd
         learningVoidId: ids.voidId,
         origin: 'user_url',
         externalKey: 'https://example.com/858-b4-extra-source',
+        canonicalUrl: 'https://example.com/858-b4-extra-source',
       })
       const snapId = await ctx.db.insert('learnSourceSnapshots', {
         userId: run.userId,
@@ -13229,6 +13254,8 @@ describe('Issue #858 regressions: cold measurement scoring pins, historical ladd
         effectiveStatus: 'user_accepted',
         rightsStatus: 'permitted',
         conflictStatus: 'clear',
+        privateLocator: 'https://example.com/858-b4-extra-source',
+        contentHash: 'd'.repeat(64),
         createdAt: BASE_NOW,
       })
       return await ctx.db.insert('learnResponseEvidenceLinks', {

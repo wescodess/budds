@@ -3307,5 +3307,12 @@ describe('Stage B declared legacy document pins', () => {
 
 vi.mock('../shared/learn-v2-measurement-storage-manifest', async importOriginal => {
   const original = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
-  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES, responses: true } }
+  return { ...original, LEARN_MEASUREMENT_CAPABILITIES: { ...original.LEARN_MEASUREMENT_CAPABILITIES,
+    enrollment: false, delivery: false, scoring: false, reports: false, todayCanvasChecks: false,
+    responses: true } }
+})
+vi.mock('./lib/learnV2TeachingEpochFlag', () => ({ HAS_APPROVED_LEARN_TEACHING_EPOCHS: false }))
+vi.mock('../shared/learn-phase-g-capabilities', async importOriginal => {
+  const original = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  return { ...original, HAS_PHASE_G_CAPABILITIES: false, LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(Object.keys(original.LEARN_PHASE_G_CAPABILITIES).map(k => [k, false])) }
 })

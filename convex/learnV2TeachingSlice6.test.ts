@@ -61,6 +61,7 @@ const registryControl = vi.hoisted(() => ({
     scoring: false,
     dueWork: false,
     todayAdmission: false,
+    todayCanvasChecks: false,
     reports: false,
   },
   protocol: null as unknown,
@@ -397,19 +398,19 @@ async function seedStampedPostSealFixture(options: {
   return { ...f, contentId, opportunity, stamp, submissionId, reference }
 }
 
-describe('D1 Slice 6: 26/26 schema completeness, storage validation, and default-off controls', () => {
-  test('declares optional teachingExecutionRef on all 26/26 classified tables and keeps all production defaults OFF', () => {
+describe('D1 Slice 6: 26/26 schema completeness, storage validation, and M1 closed-beta controls', () => {
+  test('declares optional teachingExecutionRef on all 26/26 classified tables and exposes M1 closed-beta defaults', () => {
     expect(Object.keys(LEARN_TEACHING_FIELD_CLASSIFICATION)).toHaveLength(26)
-    expect(registryControl.actualApprovedEpochs).toEqual([])
+    expect(registryControl.actualApprovedEpochs).toHaveLength(1)
     expect(APPROVED_LEARN_TEACHING_EPOCHS).toEqual([])
     expect(HAS_APPROVED_LEARN_TEACHING_EPOCHS).toBe(false)
     expect(registryControl.actualControls).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
     })
     expect(LEARN_TEACHING_ADMISSION_CONTROLS).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
     })
     expect(LEARN_TEACHING_OWNER_DEFAULTS.treatmentMeasurementEnrollment).toBe('refuse')
 
@@ -2058,6 +2059,7 @@ describe('D1 Slice 6 Stage A Round 1 regression guards (P1 #1-#2, P2 #4-#6)', ()
         learningVoidId: voidAId,
         origin: 'user_url',
         externalKey: 'slice6-r2-void-a-source',
+        canonicalUrl: 'https://slice6.example/void-a-source',
       })
       const snapAId = await ctx.db.insert('learnSourceSnapshots', {
         userId,
@@ -2071,10 +2073,15 @@ describe('D1 Slice 6 Stage A Round 1 regression guards (P1 #1-#2, P2 #4-#6)', ()
         effectiveStatus: 'user_accepted',
         rightsStatus: 'permitted',
         conflictStatus: 'clear',
+        privateLocator: 'https://slice6.example/void-a-source',
         contentHash: 'd'.repeat(64),
         sourceRevision: 'source-a.v1',
         createdAt: BASE_NOW,
         updatedAt: BASE_NOW,
+      })
+      await ctx.db.patch(contentAId, {
+        publicSourceSnapshotIds: [snapAId],
+        publicSourceAuditStatus: 'web_tracked',
       })
       const excerptAId = await ctx.db.insert('learnSourceExcerpts', {
         userId,

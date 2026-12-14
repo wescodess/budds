@@ -6,16 +6,16 @@
  */
 
 export const LEARN_PHASE_G_CAPABILITIES = Object.freeze({
-  discoveryWaterfall: false,
-  sharedPublicSourceCache: false,
-  curatedOerCatalog: false,
-  nominatedUrlDiscovery: false,
-  citationHopDiscovery: false,
-  openDatabaseWikimedia: false,
-  openDatabaseCrossref: false,
-  freeWebSearch: false,
-  paidOverflowExaLite: false,
-  sharedReservationLedger: false,
+  discoveryWaterfall: true,
+  sharedPublicSourceCache: true,
+  curatedOerCatalog: true,
+  nominatedUrlDiscovery: true,
+  citationHopDiscovery: true,
+  openDatabaseWikimedia: true,
+  openDatabaseCrossref: true,
+  freeWebSearch: true,
+  paidOverflowExaLite: true,
+  sharedReservationLedger: true,
 } as const)
 
 export type LearnPhaseGCapabilityKey = keyof typeof LEARN_PHASE_G_CAPABILITIES
@@ -24,7 +24,7 @@ export type LearnPhaseGCapabilityKey = keyof typeof LEARN_PHASE_G_CAPABILITIES
  * Module-load-pure companion to `Object.values(LEARN_PHASE_G_CAPABILITIES).some(Boolean)`.
  * Locked by unit tests to match the capability map verbatim.
  */
-export const HAS_PHASE_G_CAPABILITIES = false
+export const HAS_PHASE_G_CAPABILITIES = true
 
 export const LEARN_PHASE_G_STORAGE_VERSION = 'learn-v2.phase-g-storage.v1' as const
 export const LEARN_PHASE_G_WATERFALL_POLICY_VERSION = 'learn-v2.phase-g-waterfall.v1' as const

@@ -38,8 +38,9 @@ async function fixture() {
     const studyPlanRevisionId = await ctx.db.insert('studyPlanRevisions', { userId: ownerId, studyPlanId, learningVoidId, revision: 1, status: 'active', blueprintRevisionId, blueprintRecordRevision: 5, createdAt: now })
     const studySessionId = await ctx.db.insert('studySessions', { userId: ownerId, studyPlanRevisionId, primaryObjectiveId: objectiveId, status: 'ready', revision: 1, scheduledStartAt: now })
     const sessionContentId = await ctx.db.insert('sessionContent', { userId: ownerId, studySessionId, studyPlanRevisionId, blueprintRevisionId, objectiveId, revision: 2, status: 'published', inputDigest: `sha256:${'a'.repeat(64)}`, generatorVersion: 'learn-v2.session-content.v1', createdAt: now, publishedAt: now })
-    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: ownerId, learningVoidId, origin: 'user_url', externalKey: 'source-1', privateLocator: 'https://private.example/source' })
-    const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: ownerId, sourceIdentityId, learningVoidId, blueprintRevisionId, revision: 3, recordRevision: 7, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'r2://private-snapshot', createdAt: now })
+    const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: ownerId, learningVoidId, origin: 'user_url', externalKey: 'source-1', canonicalUrl: 'https://private.example/source', privateLocator: 'https://private.example/source' })
+    const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: ownerId, sourceIdentityId, learningVoidId, blueprintRevisionId, revision: 3, recordRevision: 7, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://private.example/source', contentHash: 'a'.repeat(64), createdAt: now })
+    await ctx.db.patch(sessionContentId, { publicSourceAuditStatus: 'web_tracked', publicSourceSnapshotIds: [sourceSnapshotId] })
     const sourceExcerptId = await ctx.db.insert('learnSourceExcerpts', { userId: ownerId, sourceSnapshotId, locator: 'page:1', privateLocator: 'r2://private-excerpt', excerpt: 'Protected source passage.', rightsStatus: 'permitted' })
     const claimId = await ctx.db.insert('sessionContentClaims', { userId: ownerId, sessionContentId, order: 0, claim: 'Plants convert light energy.', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.95 })
     const supportId = await ctx.db.insert('learnClaimSupports', { userId: ownerId, sessionContentClaimId: claimId, sourceExcerptId, sourceSnapshotId, entailment: 'entailed', verifierVersion: 'learn-v2.entailment.v2', confidence: 0.95, conflictStatus: 'clear', evidenceStatus: 'evidence_available' })
@@ -160,8 +161,8 @@ describe('Adaptive activity evidence projection', () => {
   test('drains two source links with distinct reasons without dedupe conflicts', async () => {
     const { t, ids } = await fixture()
     const second = await t.run(async (ctx) => {
-      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: ownerId, learningVoidId: ids.learningVoidId, origin: 'user_url', externalKey: 'source-2' })
-      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: ownerId, sourceIdentityId, learningVoidId: ids.learningVoidId, blueprintRevisionId: ids.blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: 1 })
+      const sourceIdentityId = await ctx.db.insert('learnSourceIdentities', { userId: ownerId, learningVoidId: ids.learningVoidId, origin: 'user_url', externalKey: 'source-2', canonicalUrl: 'https://private.example/source-2' })
+      const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: ownerId, sourceIdentityId, learningVoidId: ids.learningVoidId, blueprintRevisionId: ids.blueprintRevisionId, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted', rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://private.example/source-2', contentHash: 'b'.repeat(64), createdAt: 1 })
       await ctx.db.insert('learnActivityEvidenceLinks', { userId: ownerId, threadId: ids.threadId, activityId: ids.activityId, sourceSnapshotId, boundaryOrdinal: 1, createdAt: 1 })
       return { sourceIdentityId }
     })
@@ -260,7 +261,7 @@ describe('Adaptive activity evidence projection', () => {
       eligibility: 'blocked',
       readOnly: false,
       integrityState,
-      claims: [{ claimStatus: 'unknown', integrityState }],
+      claims: integrityState === 'unavailable' ? [] : [{ claimStatus: 'unknown', integrityState }],
     })
   })
 
@@ -281,7 +282,7 @@ describe('Adaptive activity evidence projection', () => {
       eligibility: 'historical',
       readOnly: true,
       integrityState: 'unavailable',
-      claims: [{ claimStatus: 'unknown', integrityState: 'unavailable', source: { locator: null } }],
+      claims: [],
     })
     expect(await t.run(ctx => ctx.db.get(before.attemptId))).toEqual(before.attempt)
     expect(await t.run(ctx => ctx.db.get(ids.activityId))).toEqual(before.activity)

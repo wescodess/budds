@@ -17,6 +17,21 @@ import {
 } from './lib/learnV2PublicContract'
 import type { z } from 'zod'
 
+vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    LEARN_MEASUREMENT_CAPABILITIES: Object.freeze({
+      enrollment: false,
+      delivery: false,
+      responses: false,
+      scoring: false,
+      reports: false,
+      todayCanvasChecks: false,
+    }),
+  }
+})
+
 const modules = import.meta.glob('./**/*.ts')
 const OWNER = { tokenIdentifier: 'https://owner.example|learner', subject: 'learner' }
 const FOREIGN = { tokenIdentifier: 'https://foreign.example|learner', subject: 'learner' }

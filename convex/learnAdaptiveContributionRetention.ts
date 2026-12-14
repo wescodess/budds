@@ -36,7 +36,7 @@ export const purgeUnavailableContributions = internalMutation({
     for (const row of page.page) {
       if (row.sourceStatus === 'source_unavailable') continue
       const source = contributionSource(ctx, row)
-      const current = source ? await loadContributionSource(ctx, args.userId, source) : null
+      const current = source ? await loadContributionSource(ctx, args.userId, source, { skipTeachingLineage: true }) : null
       // A live source may have a newer revision; its historical contribution
       // still keeps the original origin. Only lost access/deletion purges it.
       if (current) continue

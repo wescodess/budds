@@ -1,8 +1,8 @@
 import { execFile as execFileCallback } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { buildNuxt, loadNuxt, writeTypes } from 'nuxt/kit'
 import { cleanupStack, createStartupOutput, ensureDisposableLearner, forwardChildOutput, redactStartupOutput, spawnOwnedChild, stopChild, waitForConvexReady, waitForPortsClosed } from './e2e-stack-runtime.mjs'
@@ -15,6 +15,12 @@ const token = process.env.BUDDS_E2E_AUTH_TOKEN || 'e2e-local-token-please-do-not
 const baseUrl = assertLoopbackUrl(process.env.BUDDS_E2E_BASE_URL || 'http://127.0.0.1:3102', 'BUDDS_E2E_BASE_URL')
 const realAdaptiveCanvas = process.env.BUDDS_E2E_REAL_ADAPTIVE_CANVAS === 'true'
 const syntheticApproval = process.env.BUDDS_E2E_SYNTHETIC_ADAPTIVE_APPROVAL === 'true'
+const suiteName = realAdaptiveCanvas ? 'authority' : 'learn'
+const SAFE_FUNCTION_NAME_PATTERN = /^[A-Za-z0-9_/-]+:[A-Za-z0-9_]+$/u
+const SAFE_HTTP_PATH_PATTERN = /^\/[A-Za-z0-9_./-]+$/u
+const ALLOWED_UDF_TYPES = new Set(['Query', 'Mutation', 'Action', 'HttpAction'])
+const TIMEOUT_ERROR_PATTERN = /function execution timed out|timed out/iu
+const MAX_DIAGNOSTIC_EVENTS = 50_000
 
 if (process.env.NODE_ENV === 'production' || process.env.CONVEX_DEPLOY_KEY || process.env.CF_PAGES_ENVIRONMENT) throw new Error('E2E stack refuses production mode, Cloudflare Pages environments, and Convex deploy keys')
 if (process.env.BUDDS_E2E_CONVEX_URL) throw new Error('BUDDS_E2E_CONVEX_URL is unsupported: the runner creates its own disposable local Convex deployment')
@@ -33,8 +39,311 @@ let builder
 let cleaned = false
 let cleanupPromise
 let convexPorts = []
+let diagnosticsCollector
 let stage = 'creating disposable checkout'
 const secrets = new Set([token, ...Object.entries(inheritedEnv).filter(([key]) => /SECRET|TOKEN|KEY|PASSWORD/.test(key)).map(([, value]) => value)])
+
+function sanitizeFunctionIdentifier(identifier, udfType) {
+  if (typeof identifier !== 'string') return 'unknown'
+  const normalized = identifier.trim().replace(/\.js:/u, ':')
+  if (SAFE_FUNCTION_NAME_PATTERN.test(normalized)) return normalized
+  if (udfType === 'HttpAction') {
+    const pathOnly = normalized.split('?')[0] ?? ''
+    if (SAFE_HTTP_PATH_PATTERN.test(pathOnly)) return `http:${pathOnly}`
+  }
+  return 'unknown'
+}
+
+function percentileMs(sortedValues, percentile) {
+  if (!sortedValues.length) return 0
+  const index = Math.min(sortedValues.length - 1, Math.max(0, Math.ceil((percentile / 100) * sortedValues.length) - 1))
+  return sortedValues[index] ?? 0
+}
+
+function summarizeBackendEvents(events) {
+  const durations = events.map(event => event.executionTimeMs).sort((a, b) => a - b)
+  const byUdfType = {}
+  const byFunctionMap = new Map()
+  let timeoutCount = 0
+  let errorCount = 0
+  let slowOver500MsCount = 0
+
+  for (const event of events) {
+    byUdfType[event.udfType] = (byUdfType[event.udfType] ?? 0) + 1
+    if (event.timedOut) timeoutCount += 1
+    if (event.failed) errorCount += 1
+    if (event.executionTimeMs >= 500) slowOver500MsCount += 1
+
+    const key = `${event.udfType}|${event.functionName}`
+    let bucket = byFunctionMap.get(key)
+    if (!bucket) {
+      bucket = { functionName: event.functionName, udfType: event.udfType, durations: [], timeoutCount: 0, errorCount: 0 }
+      byFunctionMap.set(key, bucket)
+    }
+    bucket.durations.push(event.executionTimeMs)
+    if (event.timedOut) bucket.timeoutCount += 1
+    if (event.failed) bucket.errorCount += 1
+  }
+
+  const byFunction = [...byFunctionMap.values()]
+    .map((bucket) => {
+      const sorted = [...bucket.durations].sort((a, b) => a - b)
+      const total = sorted.reduce((sum, value) => sum + value, 0)
+      return {
+        functionName: bucket.functionName,
+        udfType: bucket.udfType,
+        calls: sorted.length,
+        timeoutCount: bucket.timeoutCount,
+        errorCount: bucket.errorCount,
+        p50Ms: percentileMs(sorted, 50),
+        p95Ms: percentileMs(sorted, 95),
+        maxMs: sorted.at(-1) ?? 0,
+        avgMs: sorted.length ? Math.round(total / sorted.length) : 0,
+      }
+    })
+    .sort((a, b) => b.timeoutCount - a.timeoutCount || b.maxMs - a.maxMs || b.calls - a.calls || a.functionName.localeCompare(b.functionName))
+
+  const timedOutFunctions = byFunction
+    .filter(entry => entry.timeoutCount > 0)
+    .map(entry => ({
+      functionName: entry.functionName,
+      udfType: entry.udfType,
+      count: entry.timeoutCount,
+      maxMs: entry.maxMs,
+    }))
+
+  return {
+    summary: {
+      totalCalls: events.length,
+      timeoutCount,
+      errorCount,
+      slowOver500MsCount,
+      p50Ms: percentileMs(durations, 50),
+      p95Ms: percentileMs(durations, 95),
+      maxMs: durations.at(-1) ?? 0,
+      byUdfType,
+      topSlowestFunctions: byFunction.slice(0, 15),
+      timedOutFunctions,
+    },
+    byFunction,
+  }
+}
+
+function correlateWorkerWindows(events, workerReport) {
+  const tests = Array.isArray(workerReport?.tests) ? workerReport.tests : []
+  const byTest = tests.map((testWindow) => {
+    const start = Number(testWindow.startedAtMs) || 0
+    const end = Number(testWindow.endedAtMs) || start
+    const overlappingWorkers = new Set()
+    for (const candidate of tests) {
+      const cStart = Number(candidate.startedAtMs) || 0
+      const cEnd = Number(candidate.endedAtMs) || cStart
+      if (cStart <= end && cEnd >= start) overlappingWorkers.add(candidate.workerIndex)
+    }
+    const matchingEvents = events.filter(event => event.timestampMs >= start - 100 && event.timestampMs <= end + 100)
+    const { summary } = summarizeBackendEvents(matchingEvents)
+    return {
+      testFile: testWindow.testFile,
+      testTitle: testWindow.testTitle,
+      workerIndex: testWindow.workerIndex,
+      retry: testWindow.retry,
+      status: testWindow.status,
+      durationMs: testWindow.durationMs,
+      maxConcurrentWorkers: overlappingWorkers.size || 1,
+      overlappingBackend: {
+        calls: summary.totalCalls,
+        timeoutCount: summary.timeoutCount,
+        errorCount: summary.errorCount,
+        slowOver500MsCount: summary.slowOver500MsCount,
+        p50Ms: summary.p50Ms,
+        p95Ms: summary.p95Ms,
+        maxMs: summary.maxMs,
+        timedOutFunctions: summary.timedOutFunctions,
+      },
+      ...(testWindow.browserConvex ? { browserConvex: testWindow.browserConvex } : {}),
+    }
+  })
+
+  const byWorkerMap = new Map()
+  for (const item of byTest) {
+    let worker = byWorkerMap.get(item.workerIndex)
+    if (!worker) {
+      worker = {
+        workerIndex: item.workerIndex,
+        testRuns: 0,
+        passed: 0,
+        failed: 0,
+        timedOut: 0,
+        maxConcurrentWorkers: 1,
+        overlappingBackendCalls: 0,
+        overlappingBackendTimeouts: 0,
+        overlappingBackendErrors: 0,
+        maxOverlappingBackendMs: 0,
+        browserConvexCalls: 0,
+        browserConvexTimeouts: 0,
+        browserConvexErrors: 0,
+        maxBrowserConvexMs: 0,
+      }
+      byWorkerMap.set(item.workerIndex, worker)
+    }
+    worker.testRuns += 1
+    if (item.status === 'passed') worker.passed += 1
+    else if (item.status === 'timedOut') worker.timedOut += 1
+    else if (item.status !== 'skipped') worker.failed += 1
+    worker.maxConcurrentWorkers = Math.max(worker.maxConcurrentWorkers, item.maxConcurrentWorkers)
+    worker.overlappingBackendCalls += item.overlappingBackend.calls
+    worker.overlappingBackendTimeouts += item.overlappingBackend.timeoutCount
+    worker.overlappingBackendErrors += item.overlappingBackend.errorCount
+    worker.maxOverlappingBackendMs = Math.max(worker.maxOverlappingBackendMs, item.overlappingBackend.maxMs)
+    if (item.browserConvex) {
+      worker.browserConvexCalls += item.browserConvex.totalCalls
+      worker.browserConvexTimeouts += item.browserConvex.timeoutCount
+      worker.browserConvexErrors += item.browserConvex.errorCount
+      worker.maxBrowserConvexMs = Math.max(worker.maxBrowserConvexMs, item.browserConvex.maxMs)
+    }
+  }
+
+  return {
+    configuredWorkers: typeof workerReport?.configuredWorkers === 'number' ? workerReport.configuredWorkers : null,
+    playwrightStatus: typeof workerReport?.status === 'string' ? workerReport.status : null,
+    totalWallDurationMs: typeof workerReport?.totalWallDurationMs === 'number' ? workerReport.totalWallDurationMs : null,
+    byWorker: [...byWorkerMap.values()].sort((a, b) => a.workerIndex - b.workerIndex),
+    byTest,
+  }
+}
+
+function startLocalConvexDiagnostics(convexUrl, adminKey, localBackendVersion) {
+  if (!adminKey) return undefined
+  const events = []
+  let cursor = 0
+  let inFlight = null
+  let stopped = false
+  let pollErrors = 0
+  let truncated = false
+  let lastWrittenEventCount = -1
+  let lastWriteAtMs = 0
+
+  const resolveBackendVersion = () => {
+    for (const candidate of [process.env.BUDDS_E2E_CONVEX_BACKEND_VERSION, localBackendVersion]) {
+      if (typeof candidate === 'string' && /^[A-Za-z0-9._-]+$/u.test(candidate)) return candidate
+    }
+    return null
+  }
+
+  const writeSnapshot = async (final) => {
+    const workerWindowsPath = process.env.BUDDS_E2E_WORKER_WINDOWS_FILE || join(root, 'test-results', suiteName, 'worker-test-windows.json')
+    const diagnosticsPath = process.env.BUDDS_E2E_DIAGNOSTICS_FILE || join(root, 'test-results', suiteName, 'local-convex-diagnostics.json')
+    let workerReport = null
+    try {
+      workerReport = JSON.parse(await readFile(workerWindowsPath, 'utf8'))
+    }
+    catch {
+      // Optional reporter window artifact may be absent mid-run or if tests exited early.
+    }
+
+    const { summary, byFunction } = summarizeBackendEvents(events)
+    const correlation = correlateWorkerWindows(events, workerReport)
+    const report = {
+      schemaVersion: 'budds.e2e-local-convex-diagnostics.v1',
+      suite: suiteName,
+      generatedAt: new Date().toISOString(),
+      final,
+      backendVersion: resolveBackendVersion(),
+      pollErrors,
+      truncated,
+      configuredWorkers: correlation.configuredWorkers,
+      playwrightStatus: correlation.playwrightStatus,
+      totalWallDurationMs: correlation.totalWallDurationMs,
+      summary,
+      byWorker: correlation.byWorker,
+      byTest: correlation.byTest,
+      byFunction,
+    }
+
+    await mkdir(dirname(diagnosticsPath), { recursive: true })
+    await writeFile(diagnosticsPath, `${JSON.stringify(report, null, 2)}\n`, 'utf8')
+    lastWrittenEventCount = events.length
+    lastWriteAtMs = Date.now()
+    if (final) {
+      const workerLabel = correlation.configuredWorkers ? ` workers=${correlation.configuredWorkers}` : ''
+      console.log(`E2E local Convex diagnostics (${suiteName}${workerLabel}): ${summary.totalCalls} calls, ${summary.timeoutCount} timeouts, ${summary.errorCount} errors, p50 ${summary.p50Ms}ms, p95 ${summary.p95Ms}ms, max ${summary.maxMs}ms`)
+    }
+  }
+
+  const pollOnce = async (timeoutMs = 3500) => {
+    if (inFlight) return inFlight
+    inFlight = (async () => {
+      try {
+        const response = await fetch(`${convexUrl}/api/stream_function_logs?cursor=${encodeURIComponent(String(cursor))}`, {
+          method: 'GET',
+          headers: { Authorization: `Convex ${adminKey}` },
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+        if (!response.ok) {
+          pollErrors += 1
+          return
+        }
+        const payload = await response.json()
+        if (typeof payload?.newCursor === 'number' && Number.isFinite(payload.newCursor)) cursor = payload.newCursor
+        const entries = Array.isArray(payload?.entries) ? payload.entries : []
+        for (const entry of entries) {
+          if (!entry || typeof entry !== 'object') continue
+          const failed = Boolean(entry.error)
+          const hasExecution = entry.kind === 'Completion' || typeof entry.executionTime === 'number'
+          if (!hasExecution && !failed) continue
+          if (events.length >= MAX_DIAGNOSTIC_EVENTS) {
+            truncated = true
+            continue
+          }
+          const udfType = ALLOWED_UDF_TYPES.has(entry.udfType) ? entry.udfType : 'Unknown'
+          const executionTimeMs = typeof entry.executionTime === 'number' && Number.isFinite(entry.executionTime)
+            ? Math.max(0, Math.round(entry.executionTime * 1000))
+            : 0
+          const timestampMs = typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp)
+            ? Math.round(entry.timestamp * 1000)
+            : Date.now()
+          const timedOut = typeof entry.error === 'string' && TIMEOUT_ERROR_PATTERN.test(entry.error)
+          events.push({
+            timestampMs,
+            functionName: sanitizeFunctionIdentifier(entry.identifier, udfType),
+            udfType,
+            executionTimeMs,
+            timedOut,
+            failed,
+          })
+        }
+        if (!stopped && events.length !== lastWrittenEventCount && Date.now() - lastWriteAtMs >= 5000) {
+          await writeSnapshot(false).catch(() => {})
+        }
+      }
+      catch (error) {
+        // stream_function_logs long-polls when idle; timeout aborts are normal.
+        const name = error instanceof Error ? error.name : ''
+        if (name !== 'TimeoutError' && name !== 'AbortError') pollErrors += 1
+      }
+      finally {
+        inFlight = null
+      }
+    })()
+    return inFlight
+  }
+
+  const timer = setInterval(() => {
+    if (!stopped) void pollOnce(3500)
+  }, 500)
+  timer.unref?.()
+  void pollOnce(3500)
+
+  return {
+    async flushAndWrite() {
+      if (stopped) return
+      stopped = true
+      clearInterval(timer)
+      await pollOnce(1500)
+      await writeSnapshot(true)
+    },
+  }
+}
 
 async function run(label, command, args, options) {
   stage = label
@@ -58,14 +367,19 @@ async function run(label, command, args, options) {
 function cleanup() {
   if (cleanupPromise) return cleanupPromise
   cleaned = true
-  cleanupPromise = cleanupStack({
-    server: nuxt, backend: convex, ports: convexPorts, builder,
-    removeWorktree: isolatedRoot ? () => execFile('git', ['worktree', 'remove', '--force', isolatedRoot], { cwd: root }) : undefined,
-    removeWorkspace: workspace ? () => rm(workspace, { recursive: true, force: true }) : undefined,
-  }).then(errors => {
+  cleanupPromise = (async () => {
+    if (diagnosticsCollector) {
+      try { await diagnosticsCollector.flushAndWrite() }
+      catch (error) { console.error(`E2E diagnostics flush failed: ${redactStartupOutput(error instanceof Error ? error.message : error, secrets)}`) }
+    }
+    const errors = await cleanupStack({
+      server: nuxt, backend: convex, ports: convexPorts, builder,
+      removeWorktree: isolatedRoot ? () => execFile('git', ['worktree', 'remove', '--force', isolatedRoot], { cwd: root }) : undefined,
+      removeWorkspace: workspace ? () => rm(workspace, { recursive: true, force: true }) : undefined,
+    })
     for (const { label, error } of errors) console.error(`E2E cleanup failed while ${label}: ${redactStartupOutput(error.message, secrets)}`)
     return errors.length
-  })
+  })()
   return cleanupPromise
 }
 
@@ -164,6 +478,7 @@ async function main() {
     await startConvex(isolatedRoot)
     await waitForLocalConvex(isolatedRoot)
   }
+  diagnosticsCollector = startLocalConvexDiagnostics(convexUrl, localConfig.adminKey, localConfig.backendVersion)
 
   stage = 'building Nuxt'
   const appEnv = { ...inheritedEnv, NODE_ENV: 'test', BUDDS_E2E_MODE: 'true', BUDDS_E2E_BASE_URL: baseUrl, BUDDS_E2E_AUTH_TOKEN: token, LEARN_V2_ENABLED: 'true', CONVEX_URL: convexUrl, NUXT_PUBLIC_CONVEX_URL: convexUrl, AUTH_PROXY_TARGET_URL: convexSiteUrl, CONVEX_SITE_URL: convexSiteUrl, NUXT_PUBLIC_SITE_URL: baseUrl, SITE_URL: baseUrl }

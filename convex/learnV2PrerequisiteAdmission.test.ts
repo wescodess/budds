@@ -97,6 +97,8 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
     ...actual,
     LEARN_MEASUREMENT_CAPABILITIES: {
       ...actual.LEARN_MEASUREMENT_CAPABILITIES,
+      reports: false,
+      todayCanvasChecks: false,
       get responses() {
         return flags.responses
       },
@@ -110,6 +112,22 @@ vi.mock('../shared/learn-v2-measurement-storage-manifest', async (importOriginal
         return flags.scoring
       },
     },
+  }
+})
+vi.mock('../shared/learn-phase-e-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-e-capabilities')>()
+  return {
+    ...actual,
+    HAS_PHASE_E_CAPABILITIES: false,
+    LEARN_PHASE_E_CAPABILITIES: Object.fromEntries(Object.keys(actual.LEARN_PHASE_E_CAPABILITIES).map(k => [k, false])),
+  }
+})
+vi.mock('../shared/learn-phase-g-capabilities', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../shared/learn-phase-g-capabilities')>()
+  return {
+    ...actual,
+    HAS_PHASE_G_CAPABILITIES: false,
+    LEARN_PHASE_G_CAPABILITIES: Object.fromEntries(Object.keys(actual.LEARN_PHASE_G_CAPABILITIES).map(k => [k, false])),
   }
 })
 
@@ -281,7 +299,7 @@ async function seedGraph(options: {
       learningVoidId,
       origin: options.folderBackedSource ? 'folder_document' : 'user_url',
       externalKey: options.folderBackedSource ? `folder-doc-${String(documentId)}` : 'thermo-source-main',
-      ...(options.folderBackedSource ? { folderDocumentId: documentId } : {}),
+      ...(options.folderBackedSource ? { folderDocumentId: documentId } : { canonicalUrl: 'https://thermo.example.invalid/main' }),
     })
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', {
       userId,
@@ -294,6 +312,7 @@ async function seedGraph(options: {
       effectiveStatus: 'user_accepted',
       rightsStatus: 'permitted',
       conflictStatus: 'clear',
+      ...(options.folderBackedSource ? {} : { privateLocator: 'https://thermo.example.invalid/main' }),
       contentHash: 'sha256:doc-energy-v1',
       sourceRevision: 'doc-rev-1',
       createdAt: BASE_NOW,
@@ -1234,12 +1253,12 @@ async function seedValidCalibrationCredit(
 }
 
 describe('Phase D5: Prerequisite readiness & live session admission', () => {
-  test('keeps default-off admission controls untouched and enforces master phaseDAdmission kill-switch over Canvas', async () => {
-    expect(flags.actualEpochCount).toBe(0)
-    expect(flags.actualHasEpochs).toBe(false)
+  test('enables M1 Closed-Beta admission controls and enforces master phaseDAdmission kill-switch over Canvas', async () => {
+    expect(flags.actualEpochCount).toBe(1)
+    expect(flags.actualHasEpochs).toBe(true)
     expect(flags.actualControls).toEqual({
-      phaseDAdmission: false,
-      phaseDCanvasAdmission: false,
+      phaseDAdmission: true,
+      phaseDCanvasAdmission: true,
     })
 
     // Master phaseDAdmission=false overrides phaseDCanvasAdmission=true.

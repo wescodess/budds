@@ -3,6 +3,14 @@ import { getFunctionName } from 'convex/server'
 import { mountSuspended, mockNuxtImport } from '@nuxt/test-utils/runtime'
 import { flushPromises } from '@vue/test-utils'
 
+vi.mock('#shared/learn-v2-measurement-storage-manifest', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('#shared/learn-v2-measurement-storage-manifest')>()
+  return {
+    ...actual,
+    LEARN_MEASUREMENT_CAPABILITIES: { ...actual.LEARN_MEASUREMENT_CAPABILITIES, responses: false },
+  }
+})
+
 const isOnline = ref(false)
 const section = ref<Record<string, unknown> | null>(null)
 const sectionError = ref<Error | null>(null)

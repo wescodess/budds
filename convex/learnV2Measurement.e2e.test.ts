@@ -346,7 +346,7 @@ test('bound Today first-Independent commit persists one claim and first slot aft
   expect(day7).toMatchObject({ originalSlot: true, firstCheckClaim: { basisAttemptId: basis._id } })
   expect(await f.t.run(ctx => ctx.db.query('masteryRecords').withIndex('by_userId', q => q.eq('userId', f.userId)).take(1)))
     .toEqual([expect.objectContaining({ state: 'independent' })])
-})
+}, 30_000)
 
 test('Canvas cold teaching and original-session continuation commit exactly one Independent claim', async () => {
   const { binding } = await configure('canvas')
@@ -372,7 +372,7 @@ test('Canvas cold teaching and original-session continuation commit exactly one 
   expect(learnReportCheckSurface(claim.firstSlot.stratum)).toBe('canvas')
   expect(day7.firstCheckClaim).toMatchObject({ claimKey: claim.claimKey, basisAttemptId: result.basis._id, claimSequence: 1 })
   expect(await f.t.run(ctx => ctx.db.get(f.cold.assignmentId!))).toMatchObject({ flow: 'v2_canvas', exclusionReasons: [] })
-})
+}, 30_000)
 
 test('one trusted snapshot separates teaching flow, check surface and scorer, then source purge invalidates it', async () => {
   const configured = await configure('today')

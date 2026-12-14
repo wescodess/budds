@@ -438,7 +438,7 @@ export function buildPhaseDLiveComparisonHandoff(
   ])].sort()
 
   const measurementCapabilitiesAllOffInCode = Object.values(LEARN_MEASUREMENT_CAPABILITIES)
-    .every(enabled => enabled === false)
+    .every(enabled => !enabled)
 
   const phaseDDefaultOffInCode = !HAS_APPROVED_LEARN_TEACHING_EPOCHS
     && APPROVED_LEARN_TEACHING_EPOCHS.length === 0

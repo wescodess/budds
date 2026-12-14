@@ -31,7 +31,7 @@ test.each([
       origin: 'user_url', externalKey: 'https://fixture.invalid/source', canonicalUrl: 'https://fixture.invalid/source' })
     const sourceSnapshotId = await ctx.db.insert('learnSourceSnapshots', { userId: tokenIdentifier, sourceIdentityId, learningVoidId: learningVoid!._id,
       blueprintRevisionId: blueprint!._id, revision: 1, recordRevision: 1, status: 'user_accepted', effectiveStatus: 'user_accepted',
-      rightsStatus: 'permitted', conflictStatus: 'clear', createdAt: Date.now() })
+      rightsStatus: 'permitted', conflictStatus: 'clear', privateLocator: 'https://fixture.invalid/source', contentHash: 'a'.repeat(64), createdAt: Date.now() })
     await ctx.db.insert('learnSourceExcerpts', { userId: tokenIdentifier, sourceSnapshotId, locator: 'paragraph:1', excerpt: 'Synthetic supported evidence.', rightsStatus: 'permitted' })
     const milestoneId = await ctx.db.insert('learnMilestones', { userId: tokenIdentifier, blueprintRevisionId: blueprint!._id, order: 0, title: 'Synthetic milestone' })
     const objectiveId = await ctx.db.insert('learnObjectives', { userId: tokenIdentifier, blueprintRevisionId: blueprint!._id, milestoneId,

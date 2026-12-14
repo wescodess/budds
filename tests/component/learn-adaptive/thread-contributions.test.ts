@@ -20,9 +20,14 @@ mockNuxtImport('useConvexMutation', () => (reference: never) => ({
   mutate: getFunctionName(reference) === 'learnAdaptive:convertContributionToActivity' ? convert
     : getFunctionName(reference) === 'learnAdaptive:recordContribution' ? record : vi.fn().mockResolvedValue({ kind: 'ok' }),
 }))
-mockNuxtImport('useConvex', () => () => ({ query: inspect, onUpdate: (_reference: unknown, _args: unknown, callback: (rows: Record<string, unknown>[]) => void) => {
-  callback(documents.value)
-  return vi.fn()
+mockNuxtImport('useConvex', () => () => ({ query: inspect, mutation: vi.fn(), onUpdate: (reference: never, _args: unknown, callback: (rows: unknown) => void) => {
+  const name = getFunctionName(reference)
+  const source = name === 'users:getUser' ? user
+    : name === 'learnAdaptive:getThread' ? projection
+      : name === 'learnAdaptive:listThreadContributions' ? contributions
+        : name === 'documents:listDocumentsByFolder' ? documents
+          : name === 'quizzes:listByFolder' ? quizzes : ref(null)
+  return watch(source, value => callback(value), { immediate: true, flush: 'sync' })
 } }))
 mockNuxtImport('useConvexQuery', () => (reference: never) => {
   const name = getFunctionName(reference)

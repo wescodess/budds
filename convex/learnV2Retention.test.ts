@@ -376,8 +376,8 @@ describe('Learn V2 source retention seam', () => {
     expect(afterVoidPurge.phaseGLease).not.toBeNull()
   })
 
-  test('Stage A R2 Finding #1 (#642): off-mode folder cleanup preserves exact #850 parity for inherited proofs while detaching #851 proofs', async () => {
-    expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).every(v => v === false)).toBe(true)
+  test('Stage A R2 Finding #1 (#642): folder cleanup preserves exact #850 parity for inherited proofs while detaching #851 proofs', async () => {
+    expect(Object.values(LEARN_MEASUREMENT_CAPABILITIES).every(Boolean)).toBe(true)
 
     const seedFolderWithProof = async (promptVersion: string, tag: string) => {
       const t = convexTest(schema, modules)
@@ -439,8 +439,8 @@ describe('Learn V2 source retention seam', () => {
       return { t, ids }
     }
 
-    // Control: inherited #850 proof with all 22 capability flags false and measurement capability disabled ->
-    // deletes validation row with zero extra case read/patch (exact base parity).
+    // Control: inherited #850 proof with capabilities ON ->
+    // deletes validation row AND detaches identityValidationId + resets usageClass to unknown.
     const control = await seedFolderWithProof(MEASUREMENT_PUBLICATION_VERSION, 'r2-f1-control-850')
     expect(await control.t.mutation(internal.learnV2Retention.deleteFolderFoundation, {
       userId,
@@ -451,8 +451,8 @@ describe('Learn V2 source retention seam', () => {
       caseRow: (await ctx.db.get(control.ids.caseId))!,
     }))
     expect(controlAfter.val).toBeNull()
-    expect(controlAfter.caseRow.identityValidationId).toBe(control.ids.validationId)
-    expect(controlAfter.caseRow.usageClass).toBe('instructional')
+    expect(controlAfter.caseRow.identityValidationId).toBeUndefined()
+    expect(controlAfter.caseRow.usageClass).toBe('unknown')
 
     // Variant: #851-created proof under folder cleanup ->
     // deletes validation row AND detaches identityValidationId + resets usageClass to unknown.

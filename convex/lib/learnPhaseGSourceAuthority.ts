@@ -155,8 +155,28 @@ export function sourceRightsMetadataKey(metadata: {
   return privacyDigest(['phase-g.rights-meta.v1', provenance, license, licenseUrl, policyVersion])
 }
 
-function sharedRow(ctx: ReadCtx, key: string) {
-  return ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', key)).unique()
+const transactionSharedRows = new WeakMap<ReadCtx['db'], Map<string, Promise<Shared | null>>>()
+
+export function invalidatePhaseGSharedRowCache(ctx: ReadCtx) {
+  transactionSharedRows.delete(ctx.db)
+}
+
+function sharedRow(ctx: ReadCtx, key: string): Promise<Shared | null> {
+  let cache = transactionSharedRows.get(ctx.db)
+  if (!cache) {
+    cache = new Map()
+    transactionSharedRows.set(ctx.db, cache)
+  }
+  let row = cache.get(key)
+  if (!row) {
+    row = ctx.db.query('phaseGSharedPublicSources').withIndex('by_canonicalUrl', q => q.eq('canonicalUrl', key)).unique()
+      .catch((error) => {
+        cache!.delete(key)
+        throw error
+      })
+    cache.set(key, row)
+  }
+  return row
 }
 
 const SNAPSHOT_RIGHTS_SENTINEL_KEYS = new Set(['local', 'purged', 'denied'])
@@ -257,14 +277,17 @@ export async function backfillSharedPublicSourceRow(
   if (row.normalizedPathKey !== undefined) return 'skipped'
   if (isPhaseGMetaKey(row.canonicalUrl)) {
     await ctx.db.patch(row._id, { normalizedPathKey: 'meta' })
+    invalidatePhaseGSharedRowCache(ctx)
     return 'marked_meta'
   }
   if (row.canonicalUrl.startsWith('sha256:') || row.canonicalUrl.startsWith('repr:')) {
     await ctx.db.patch(row._id, { normalizedPathKey: 'authority' })
+    invalidatePhaseGSharedRowCache(ctx)
     return 'marked_authority'
   }
   const pathKey = await sourceRightsKey(row.canonicalUrl)
   await ctx.db.patch(row._id, { normalizedPathKey: pathKey ?? 'invalid' })
+  invalidatePhaseGSharedRowCache(ctx)
   return 'backfilled_cache'
 }
 
@@ -756,6 +779,7 @@ async function writePathBarrierAuthority(
   if (entry.cache && entry.denied) await ctx.db.delete(entry.cache._id)
   if (entry.root) await ctx.db.replace(entry.root._id, row)
   const id = entry.root?._id ?? await ctx.db.insert('phaseGSharedPublicSources', row)
+  invalidatePhaseGSharedRowCache(ctx)
   return { id, key: entry.key, revision: entry.revision, pathOnly: true as const }
 }
 
@@ -1038,6 +1062,7 @@ async function writeAuthority(
   if (cacheEvicted && entry.cache) await ctx.db.delete(entry.cache._id)
   if (entry.root) await ctx.db.replace(entry.root._id, row)
   const id = entry.root?._id ?? await ctx.db.insert('phaseGSharedPublicSources', row)
+  invalidatePhaseGSharedRowCache(ctx)
   return { id, key: entry.key, revision, cacheEvicted }
 }
 
@@ -1306,6 +1331,7 @@ export async function commitVerifiedPublicAccess(
         if (sweepAmbiguousLegacy && plan.entry.root) {
           if (!plan.entry.root.sweepPending) {
             await ctx.db.patch(plan.entry.root._id, { sweepPending: true })
+            invalidatePhaseGSharedRowCache(ctx)
           }
           corrections.push({ id: plan.entry.root._id, revision: plan.entry.revision })
         }
@@ -1346,6 +1372,7 @@ export async function commitVerifiedPublicAccess(
             sweepPending: true,
             ...(check.reprEntry.root.rightsMetadataHash !== rightsMetadataHash ? { rightsMetadataHash } : {}),
           })
+          invalidatePhaseGSharedRowCache(ctx)
         }
         corrections.push({ id: check.reprEntry.root._id, revision: check.reprEntry.revision })
       }
@@ -1839,17 +1866,25 @@ export async function isPhaseGSnapshotWithdrawn(
   const fetched = snapshot.privateLocator ?? snapshot.publicLocator ?? submitted
   const contentKey = await sourceContentKey(snapshot.contentHash)
 
+  const pathEntries = new Map<string, Authority | null>()
+  const loadPathEntry = async (url: string | undefined): Promise<Authority | null> => {
+    if (!url) return null
+    if (pathEntries.has(url)) return pathEntries.get(url) ?? null
+    const loaded = await readAuthority(ctx, url)
+    pathEntries.set(url, loaded)
+    return loaded
+  }
+
   for (const [url, pin] of [[submitted, pins?.submitted], [fetched, pins?.fetched]] as const) {
     const pathOnly = pin ? Boolean(pin.pathOnly) : hasRepresentationQuery(url)
-    if (await isCanonicalSharedSourceWithdrawn(
-      ctx,
-      url,
-      pin?.revision,
-      pathOnly ? undefined : snapshot.contentHash,
-      pin?.key,
-      Boolean(pin) && !pins?.backfilled,
-      pathOnly ? undefined : pins?.rightsMetadataHash,
-    )) return true
+    const entry = await loadPathEntry(url)
+    const requireRoot = Boolean(pin) && !pins?.backfilled
+    if ((requireRoot && !entry?.root)
+      || !permits(entry, pin?.revision ?? 0, pathOnly ? undefined : contentKey)
+      || (pin?.key !== undefined && pin.key !== entry.key)
+      || (!pathOnly && pins?.rightsMetadataHash !== undefined && !!entry.rightsMetadataHash && entry.rightsMetadataHash !== pins.rightsMetadataHash)) {
+      return true
+    }
     if (submitted === fetched && pins?.submitted.key === pins?.fetched.key
       && pins?.submitted.revision === pins?.fetched.revision
       && pins?.submitted.pathOnly === pins?.fetched.pathOnly) break
@@ -1876,7 +1911,9 @@ export async function isPhaseGSnapshotWithdrawn(
     const reprKey = await sourceRepresentationRightsKey(url)
     if (!reprKey || checkedReprKeys.has(reprKey)) continue
     checkedReprKeys.add(reprKey)
-    const reprEntry = await readRepresentationAuthority(ctx, url)
+    const pathEntry = url ? pathEntries.get(url) : undefined
+    const bareCache = pathEntry !== undefined ? (pathEntry?.cache ?? null) : undefined
+    const reprEntry = await readRepresentationAuthority(ctx, url, bareCache)
     const matchingReprHop = pins?.hops?.find(h => h.key === reprKey)
     const expectedReprRev = matchingReprHop
       ? matchingReprHop.revision
@@ -1887,9 +1924,9 @@ export async function isPhaseGSnapshotWithdrawn(
       return true
     }
     if ((!pins || pins.backfilled) && !hasRepresentationQuery(url) && !reprEntry?.root) {
-      const pathEntry = await readAuthority(ctx, url)
-      if (pathEntry && ((pathEntry.contentKey && pathEntry.contentKey !== contentKey)
-        || (pathEntry.rightsMetadataHash && !ordinarySnapshotMatchesObservedRightsMetadata(snapshot, pathEntry.rightsMetadataHash)))) {
+      const bareEntry = await loadPathEntry(url)
+      if (bareEntry && ((bareEntry.contentKey && bareEntry.contentKey !== contentKey)
+        || (bareEntry.rightsMetadataHash && !ordinarySnapshotMatchesObservedRightsMetadata(snapshot, bareEntry.rightsMetadataHash)))) {
         return true
       }
     }
