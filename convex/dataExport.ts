@@ -15,6 +15,10 @@ import {
   projectSubjectPortfolioProfileForOwnerExport,
   projectWeeklyAvailabilityProfileForOwnerExport,
 } from './learnM2DailyLoop'
+import {
+  isTutorTurnSourceWithdrawnInTx,
+  projectSessionTutorTurnForOwnerExport,
+} from './learnM2Tutor'
 import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportPersonalSourceExcerpt, exportPersonalSourceSnapshot, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
@@ -208,6 +212,19 @@ export const getUserDataPage = pilotQuery({
         page: await Promise.all(page.page.map(async row => projectFolderlessSourceForOwnerExport(row, {
           openAssessmentActive,
           canonicallyWithdrawn: await isFolderlessSourceWithdrawn(ctx, row),
+        }))),
+      }
+    }
+    if (args.collection === 'learnSessionTutorTurns') {
+      const page = await ordinaryPage('learnSessionTutorTurns')
+      if (page.page.length === 0) return { ...page, page: [] }
+      const openAssessmentActive = await hasOpenAssessmentTest(ctx, userId, Date.now())
+      const withdrawnCache = new Map<string, boolean>()
+      return {
+        ...page,
+        page: await Promise.all(page.page.map(async row => projectSessionTutorTurnForOwnerExport(row, {
+          openAssessmentActive,
+          sourceWithdrawn: await isTutorTurnSourceWithdrawnInTx(ctx, userId, row, withdrawnCache),
         }))),
       }
     }

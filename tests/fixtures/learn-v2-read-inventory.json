@@ -373,6 +373,10 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnM2Tutor.getSessionTutorContext",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnPhaseGEmptyKb.getFolderlessVoidWorkspace",
     "handling": "summary_or_own_work"
   },

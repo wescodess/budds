@@ -8,12 +8,13 @@
 export const LEARN_M2_DAILY_LOOP_CAPABILITIES = Object.freeze({
   dailyLoop: false,
   expandingMaps: false,
+  inSessionTutor: false,
 } as const)
 
 export const LEARN_M2_CAPABILITIES = LEARN_M2_DAILY_LOOP_CAPABILITIES
 
 export type LearnM2DailyLoopCapabilityKey = keyof typeof LEARN_M2_DAILY_LOOP_CAPABILITIES
-export type LearnM2CapabilityKey = LearnM2DailyLoopCapabilityKey
+export type LearnM2CapabilityKey = keyof typeof LEARN_M2_CAPABILITIES
 
 /**
  * Module-load-pure companion to `Object.values(LEARN_M2_DAILY_LOOP_CAPABILITIES).some(Boolean)`.
@@ -30,6 +31,7 @@ export const HAS_M2_EXPANDING_MAPS_CAPABILITY = false
 export const LEARN_M2_DAILY_LOOP_STORAGE_VERSION = 'learn-v2.m2-daily-loop-storage.v1' as const
 export const LEARN_M2_DAILY_LOOP_POLICY_VERSION = 'learn-v2.m2-daily-loop.v1' as const
 export const LEARN_M2_EXPANDING_MAPS_POLICY_VERSION = 'learn-v2.m2-expanding-maps.v1' as const
+export const LEARN_M2_TUTOR_POLICY_VERSION = 'learn-v2.m2-tutor.v1' as const
 export const LEARN_M2_DAILY_LOOP_CLEANUP_BATCH_SIZE = 8 as const
 
 export function isLearnM2ExpandingMapsEnabled(): boolean {
@@ -41,6 +43,7 @@ export function isLearnM2ExpandingMapsEnabled(): boolean {
  * account deletion, owner personal export, and pilot retirement isolation.
  */
 export const LEARN_M2_DAILY_LOOP_COLLECTIONS = Object.freeze([
+  'learnSessionTutorTurns',
   'learnSessionWorkingState',
   'learnMisconceptionResolutions',
   'learnSubjectPortfolioProfiles',

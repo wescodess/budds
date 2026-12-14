@@ -72,6 +72,13 @@ import {
   m2SubjectPriorityValidator,
   m2TimerStateValidator,
 } from '../shared/learn-m2-timetable'
+import {
+  m2DisclosedHintTierValidator,
+  m2HintTierCodeValidator,
+  m2ProvenanceTierValidator,
+  m2T2TeachingUseValidator,
+  m2TutorActionValidator,
+} from '../shared/learn-m2-tutor'
 import { QUIZ_RUBRIC_GRADE_VERSION, quizGradingCriterionValidator, quizCriterionResultValidator, quizGradeSourceValidator } from '../shared/quiz-grading'
 
 const teachingExecutionRefField = v.optional(v.object({
@@ -3200,4 +3207,39 @@ export default defineSchema({
     .index('by_userId_and_resolutionKey', ['userId', 'resolutionKey'])
     .index('by_userId_and_status', ['userId', 'status'])
     .index('by_userId_and_objectiveId', ['userId', 'objectiveId']),
+
+  learnSessionTutorTurns: defineTable({
+    storageVersion: v.literal(LEARN_M2_DAILY_LOOP_STORAGE_VERSION),
+    userId: v.string(),
+    studySessionId: v.id('studySessions'),
+    learningVoidId: v.id('learningVoids'),
+    objectiveId: v.id('learnObjectives'),
+    stepKey: v.string(),
+    attemptCycle: v.number(),
+    turnSequence: v.number(),
+    action: m2TutorActionValidator,
+    hintTierDisclosed: v.optional(m2DisclosedHintTierValidator),
+    hintTierCode: v.optional(m2HintTierCodeValidator),
+    currentHintTierAfter: m2HintTierValidator,
+    assistedAttemptContaminated: v.boolean(),
+    provenanceTier: m2ProvenanceTierValidator,
+    provenanceLabel: v.string(),
+    t2TeachingUse: v.optional(m2T2TeachingUseValidator),
+    awardsMastery: v.literal(false),
+    learnerPrompt: v.optional(v.string()),
+    tutorResponse: v.string(),
+    mermaidSource: v.optional(v.string()),
+    mermaidDescription: v.optional(v.string()),
+    citedSourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
+    pinnedSourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
+    submissionId: v.optional(v.id('learnResponses')),
+    inheritedSubmissionIds: v.optional(v.array(v.id('learnResponses'))),
+    freshProblemHandoffToken: v.optional(v.string()),
+    createdAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_studySessionId', ['userId', 'studySessionId'])
+    .index('by_userId_and_studySessionId_and_turnSequence', ['userId', 'studySessionId', 'turnSequence'])
+    .index('by_userId_and_studySessionId_and_stepKey_and_turnSequence', ['userId', 'studySessionId', 'stepKey', 'turnSequence'])
+    .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']),
 })
