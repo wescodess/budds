@@ -116,6 +116,22 @@ async function assertCanvasScoringAdmission(
     }).allowed)) throw new LearnScoringInputError('Adaptive scoring admission unavailable')
 }
 
+function opportunityContextPinsMatchResponse(
+  opportunityPins: Doc<'learnAssessmentOpportunities'>['contextPins'],
+  responsePins: SealedV2LearnResponse['contextPins'],
+): boolean {
+  if (opportunityPins.kind !== responsePins.kind) return false
+  if (opportunityPins.kind === 'calibration' && responsePins.kind === 'calibration') {
+    return opportunityPins.origin === undefined || opportunityPins.origin === responsePins.origin
+  }
+  if (opportunityPins.kind === 'session' && responsePins.kind === 'session') {
+    return opportunityPins.sessionRevision >= responsePins.sessionRevision
+      && scorerCanonicalJson({ ...opportunityPins, sessionRevision: responsePins.sessionRevision })
+      === scorerCanonicalJson(responsePins)
+  }
+  return scorerCanonicalJson(opportunityPins) === scorerCanonicalJson(responsePins)
+}
+
 export async function requireSavedLearnScoringInput(
   ctx: ReadCtx,
   userId: string,
@@ -167,7 +183,8 @@ export async function requireSavedLearnScoringInput(
     || opportunity.learningVoidId !== response.learningVoidId || opportunity.objectiveId !== response.objectiveId
     || opportunity.blueprintRevisionId !== response.blueprintRevisionId || opportunity.blueprintRecordRevision !== response.blueprintRecordRevision
     || scorerCanonicalJson(opportunity.scoringBinding) !== scorerCanonicalJson(response.scoringBinding)
-    || scorerCanonicalJson(opportunity.assessmentPins) !== scorerCanonicalJson(response.assessmentPins)) throw new LearnScoringInputError('Learn scoring pins mismatch')
+    || scorerCanonicalJson(opportunity.assessmentPins) !== scorerCanonicalJson(response.assessmentPins)
+    || !opportunityContextPinsMatchResponse(opportunity.contextPins, response.contextPins)) throw new LearnScoringInputError('Learn scoring pins mismatch')
   const state = await getLearnResponseStateForOwner(ctx, userId, { assessmentOpportunityId: opportunity._id }, response._id, teachingGuard)
   if (state.status !== 'available' || state.work?.body.bodyAvailability !== 'available'
     || response.currentEligibility === 'unknown' || response.invalidatedAt !== undefined || opportunity.invalidatedAt !== undefined) throw new LearnScoringInputError('Learn scoring evidence unavailable')
@@ -1197,6 +1214,7 @@ export async function verifyCommittedLearnScoringReceipt(args: {
       || opportunity.assessmentContractDigest !== execution.assessmentContractDigest
       || scorerCanonicalJson(opportunity.scoringBinding) !== bindingJson
       || scorerCanonicalJson(opportunity.assessmentPins) !== executionPinsJson
+      || (response !== undefined && !opportunityContextPinsMatchResponse(opportunity.contextPins, response.contextPins))
     ) {
       return false
     }

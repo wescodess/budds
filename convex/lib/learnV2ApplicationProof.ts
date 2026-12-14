@@ -344,17 +344,25 @@ async function inspectLadderNonV2Evidence(
     ? readSealedSupportManifestDigest(response.assessmentPins)
     : undefined
   const attemptManifestDigest = readSealedSupportManifestDigest(attempt.assessmentPins)
-  if (
-    responseManifestDigest !== undefined
-    && attemptManifestDigest !== undefined
-    && responseManifestDigest !== attemptManifestDigest
+  if ('assessmentPins' in response) {
+    if (
+      attempt.assessmentPins === undefined
+      || canonicalPrivacyJson(attempt.assessmentPins) !== canonicalPrivacyJson(response.assessmentPins)
+      || responseManifestDigest === undefined
+      || attemptManifestDigest === undefined
+      || !responseManifestDigest.trim()
+      || responseManifestDigest !== attemptManifestDigest
+    ) {
+      return unavailable
+    }
+  }
+  else if (
+    attemptManifestDigest !== undefined
+    && !attemptManifestDigest.trim()
   ) {
     return unavailable
   }
   const expectedSupportManifestDigest = responseManifestDigest ?? attemptManifestDigest
-  if (expectedSupportManifestDigest !== undefined && !expectedSupportManifestDigest.trim()) {
-    return unavailable
-  }
 
   // 2. Verify canonical submission evidence links.
   const links = await ctx.db.query('learnResponseEvidenceLinks')
@@ -1264,8 +1272,10 @@ export async function readPhaseEMasteryLadderAncestorProof(
       }
       if (
         'assessmentPins' in rawResponse
-        && attempt.assessmentPins !== undefined
-        && canonicalPrivacyJson(attempt.assessmentPins) !== canonicalPrivacyJson(rawResponse.assessmentPins)
+        && (
+          attempt.assessmentPins === undefined
+          || canonicalPrivacyJson(attempt.assessmentPins) !== canonicalPrivacyJson(rawResponse.assessmentPins)
+        )
       ) {
         return null
       }

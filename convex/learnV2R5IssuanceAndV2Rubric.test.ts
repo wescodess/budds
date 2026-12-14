@@ -10968,4 +10968,124 @@ describe('Issue #858 regressions: cold measurement scoring pins, historical ladd
     }
     control.measurement = true
   })
+
+  test('#858-B6: historical sealed assessment attempt lacking assessmentPins is withheld across Admission, Brief, and Open', async () => {
+    vi.setSystemTime(BASE_NOW)
+    const f = await seedThreePassPhaseELadderWithDependent('858-b6-missing-pins')
+    const origPins = (await f.t.run(ctx => ctx.db.get(f.middleAttempt._id)))?.assessmentPins
+    if (!origPins) throw new Error('Expected middle attempt assessmentPins')
+
+    // Negative control: removing ONLY attempt.assessmentPins MUST block Admission, Brief, and Open!
+    await f.t.run(ctx => ctx.db.patch(f.middleAttempt._id, { assessmentPins: undefined }))
+    await f.assertAllThreeBlocked('hist-missing-attempt-pins')
+
+    // Positive control: restoring attempt.assessmentPins restores Admission, Brief, and Open!
+    await f.t.run(ctx => ctx.db.patch(f.middleAttempt._id, { assessmentPins: origPins }))
+    await f.assertAdmissionAndBriefReady('hist-pins-restored')
+    expect(await f.openDependentApplication('hist-pins-restored')).toMatchObject({ status: 'opened' })
+  })
+
+  test('#858-B7: contradictory opportunity contextPins.contentRevision fails closed pre-commit and on live/rollback replay while preserving sessionRevision advancement', async () => {
+    const run = await publish(CONTRACT_V2, '858-b7-ctx-rev', { missEssential: false })
+    const opened = await run.owner.mutation(api.learnV2Mastery.openIndependentApplication, run.request)
+    if (opened.status !== 'opened') throw new Error(JSON.stringify(opened))
+    const accepted = await run.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, {
+      submission: {
+        version: LEARN_V2_RESPONSE_CONTRACT_VERSION,
+        idempotencyKey: '858-b7-accept-0001',
+        response: {
+          target: { assessmentOpportunityId: opened.assessmentOpportunityId },
+          expectedRevision: opened.revision,
+          payload: { kind: 'text', text: 'Zero external net force acts. Speed is 1 m/s.' },
+          confidence: 5,
+        },
+      },
+    })
+    if (accepted.kind !== 'accepted') throw new Error(JSON.stringify(accepted))
+
+    const acquired = await run.owner.mutation(internal.learnV2Mastery.beginSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: accepted.submissionId,
+    })
+    if (acquired.kind !== 'acquired') throw new Error(JSON.stringify(acquired))
+    const scoringInput = await run.owner.query(internal.learnV2Mastery.getSealedMasteryScoringInput, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: accepted.submissionId,
+    })
+    const { service, prepared } = await prepareSavedLearnModelScoring(scoringInput, {
+      dispatchedAt: Date.now(),
+      dispatchOrdinal: 1,
+      leaseIdentityHash: await privacyDigest(acquired.leaseToken),
+    })
+    const execId = await run.owner.mutation(internal.learnV2Mastery.registerSealedMasteryScoring, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: accepted.submissionId,
+      receiptJson: JSON.stringify(prepared.receipt),
+    })
+    const dispatch = await service.dispatch(prepared)
+    expect(await run.owner.mutation(internal.learnV2Mastery.recordMasteryScoringReceipt, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      executionId: execId,
+      resultJson: JSON.stringify(dispatch),
+    })).toBe(true)
+
+    const origOpp = (await run.t.run(ctx => ctx.db.get(opened.assessmentOpportunityId)))!
+    if (origOpp.contextPins.kind !== 'session') throw new Error('Expected session contextPins')
+    const origPins = origOpp.contextPins
+
+    // Pre-commit negative control: incrementing ONLY opportunity.contextPins.contentRevision MUST reject BEFORE commit!
+    await run.t.run(ctx => ctx.db.patch(opened.assessmentOpportunityId, {
+      contextPins: { ...origPins, contentRevision: origPins.contentRevision + 1 },
+    }))
+    await expect(run.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+      version: 'learn-v2.public-api.v1',
+      submissionId: accepted.submissionId,
+      idempotencyKey: '858-b7-precommit-content-rev-drift',
+    })).rejects.toThrow(/Learn scoring pins mismatch/)
+    await expect(run.owner.mutation(internal.learnV2Mastery.commitSealedMasteryAttempt, {
+      tokenIdentifier: OWNER.tokenIdentifier,
+      submissionId: accepted.submissionId,
+      executionId: execId,
+    })).rejects.toThrow(/Learn scoring pins mismatch|Learn verified receipt required/)
+    const precommitState = await run.t.run(async (ctx) => {
+      const opp = (await ctx.db.get(opened.assessmentOpportunityId))!
+      const attempts = await ctx.db.query('masteryAttempts').collect()
+      return { phase: opp.phase, authoritativeAttemptId: opp.authoritativeAttemptId, attemptCount: attempts.length }
+    })
+    expect(precommitState).toEqual({ phase: 'scoring_pending', authoritativeAttemptId: undefined, attemptCount: 0 })
+
+    // Positive control: restoring contentRevision while advancing sessionRevision commits and replays cleanly!
+    const advancedSessionPins = { ...origPins, sessionRevision: origPins.sessionRevision + 1 }
+    await run.t.run(ctx => ctx.db.patch(opened.assessmentOpportunityId, { contextPins: advancedSessionPins }))
+    expect(await run.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+      version: 'learn-v2.public-api.v1',
+      submissionId: accepted.submissionId,
+      idempotencyKey: '858-b7-commit-session-rev-advanced',
+    })).toMatchObject({ status: 'scored', result: { scorePercent: 100, feedbackCodes: ['pass'] } })
+
+    // Post-commit negative control: incrementing ONLY contentRevision fails closed on live AND rollback replay!
+    await run.t.run(ctx => ctx.db.patch(opened.assessmentOpportunityId, {
+      contextPins: { ...advancedSessionPins, contentRevision: origPins.contentRevision + 1 },
+    }))
+    for (const rollback of [false, true]) {
+      control.measurement = !rollback
+      await expect(run.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: 'learn-v2.public-api.v1',
+        submissionId: accepted.submissionId,
+        idempotencyKey: `858-b7-replay-content-rev-drift-${rollback}`,
+      }), `mutated contentRevision rollback=${rollback}`).rejects.toThrow(/Learn scoring pins mismatch/)
+    }
+
+    // Positive control: restoring contentRevision restores live and rollback replay with advanced sessionRevision!
+    await run.t.run(ctx => ctx.db.patch(opened.assessmentOpportunityId, { contextPins: advancedSessionPins }))
+    for (const rollback of [false, true]) {
+      control.measurement = !rollback
+      expect(await run.owner.action(api.learnV2Mastery.scoreMasterySubmission, {
+        version: 'learn-v2.public-api.v1',
+        submissionId: accepted.submissionId,
+        idempotencyKey: `858-b7-replay-restored-${rollback}`,
+      })).toMatchObject({ status: 'scored', result: { scorePercent: 100, feedbackCodes: ['pass'] } })
+    }
+    control.measurement = true
+  })
 })
