@@ -58,6 +58,10 @@ import {
 } from '../shared/learn-v2-learner-model'
 import { LEARN_M2_DAILY_LOOP_STORAGE_VERSION } from '../shared/learn-m2-capabilities'
 import {
+  m2ProgressionDepthValidator,
+  m2ProgressionStatusValidator,
+} from '../shared/learn-m2-expanding-maps'
+import {
   m2DailyEnergyModeValidator,
   m2DailyWindowValidator,
   m2HintTierValidator,
@@ -3140,13 +3144,23 @@ export default defineSchema({
     lifecycle: m2SubjectLifecycleValidator,
     priority: m2SubjectPriorityValidator,
     targetWeeklyMinutes: v.optional(v.number()),
+    progressionLevel: v.optional(v.number()),
+    parentLearningVoidId: v.optional(v.id('learningVoids')),
+    progressionStatus: v.optional(m2ProgressionStatusValidator),
+    maintenanceCadenceDays: v.optional(v.number()),
+    advancedToLearningVoidId: v.optional(v.id('learningVoids')),
+    advanceIdempotencyKey: v.optional(v.string()),
+    advanceRequestDigest: v.optional(v.string()),
+    targetDepth: v.optional(m2ProgressionDepthValidator),
+    carriedConceptKeys: v.optional(v.array(v.string())),
     revision: v.number(),
     createdAt: v.number(),
     updatedAt: v.number(),
   })
     .index('by_userId', ['userId'])
     .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
-    .index('by_userId_and_lifecycle', ['userId', 'lifecycle']),
+    .index('by_userId_and_lifecycle', ['userId', 'lifecycle'])
+    .index('by_userId_and_parentLearningVoidId', ['userId', 'parentLearningVoidId']),
 
   learnWeeklyAvailabilityProfiles: defineTable({
     storageVersion: v.literal(LEARN_M2_DAILY_LOOP_STORAGE_VERSION),

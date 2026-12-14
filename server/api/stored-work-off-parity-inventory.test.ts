@@ -12,7 +12,7 @@ import { LEARN_M2_ICS_EXPORT_VERSION, LEARN_M2_ICS_MIME_TYPE, LEARN_M2_ICS_PRODI
 import { LEARN_M2_TRANSCRIPT_VERSION } from '../../shared/learn-m2-transcript-export'
 import { LEARN_V2_PROOF_OF_LEARNING_VERSION } from '../../shared/learn-v2-proof-of-learning'
 import { LEARN_PHASE_G_LEDGER_POLICY_VERSION, LEARN_PHASE_G_PROVENANCE_POLICY_VERSION, LEARN_PHASE_G_WATERFALL_POLICY_VERSION } from '../../shared/learn-phase-g-capabilities'
-import { LEARN_M2_DAILY_LOOP_POLICY_VERSION } from '../../shared/learn-m2-capabilities'
+import { LEARN_M2_DAILY_LOOP_POLICY_VERSION, LEARN_M2_EXPANDING_MAPS_POLICY_VERSION } from '../../shared/learn-m2-capabilities'
 import { ALLOWED_T2_TEACHING_USES, T2_REQUIRED_LABEL } from '../../shared/learn-phase-g-discovery'
 import schema from '../../convex/schema'
 import {
@@ -100,6 +100,15 @@ const m2DailyLoopDisabledOutcome: Sample['outcome'] = {
   },
 }
 
+const m2ExpandingMapsDisabledOutcome: Sample['outcome'] = {
+  status: 'ok',
+  value: {
+    enabled: false,
+    policyVersion: LEARN_M2_EXPANDING_MAPS_POLICY_VERSION,
+    reason: 'm2_expanding_maps_disabled',
+  },
+}
+
 const learnerModelControlsDisabledOutcome: Sample['outcome'] = {
   status: 'ok',
   value: {
@@ -184,6 +193,9 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnM2DailyLoop:updateMisconceptionStatus': m2DailyLoopDisabledOutcome,
   'learnM2DailyLoop:upsertLearnerWeeklyBudget': m2DailyLoopDisabledOutcome,
   'learnM2DailyLoop:upsertSubjectPortfolioSettings': m2DailyLoopDisabledOutcome,
+  'learnM2ExpandingMaps:advanceMissionToNextLevel': m2ExpandingMapsDisabledOutcome,
+  'learnM2ExpandingMaps:getMissionProgressionProposal': m2ExpandingMapsDisabledOutcome,
+  'learnM2ExpandingMaps:moveMissionToMaintenance': m2ExpandingMapsDisabledOutcome,
   'learnPhaseGDiscoveryAction:discoverSources': phaseGDiscoveryActionDisabledOutcome,
   'learnPhaseGEmptyKb:createOrResumeFolderlessVoid': {
     status: 'ok',

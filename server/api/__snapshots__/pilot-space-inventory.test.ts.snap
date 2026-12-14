@@ -478,6 +478,11 @@ learnM2DailyLoop
   upsertLearnerWeeklyBudget [shared guard]
   upsertSubjectPortfolioSettings [shared guard]: learningVoidId -> learningVoids
 
+learnM2ExpandingMaps
+  advanceMissionToNextLevel [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
+  getMissionProgressionProposal [shared guard]: learningVoidId -> learningVoids
+  moveMissionToMaintenance [shared guard]: learningVoidId -> learningVoids
+
 learnM2Exports
   exportStudyScheduleIcs [shared guard]: learningVoidId -> learningVoids
   exportVerifiedAcademicTranscript [shared guard]: learningVoidId -> learningVoids
@@ -1994,7 +1999,9 @@ learnSourceSnapshots [owner]
   learningVoidId -> learningVoids
   sourceIdentityId -> learnSourceIdentities
 learnSubjectPortfolioProfiles [owner]
+  advancedToLearningVoidId -> learningVoids
   learningVoidId -> learningVoids
+  parentLearningVoidId -> learningVoids
 learnVoidReplacementGuards [owner]
   learningVoidId -> learningVoids
 learningThreadActivities [owner]
