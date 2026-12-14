@@ -10,6 +10,7 @@ import { SafeFetchError } from '../server/utils/learn-v2-safe-fetch'
 import { orchestrateSourceFetch } from './learnV2SourceActions'
 import {
   commitVerifiedPublicAccess,
+  markLearningVoidDownstreamAuditPending,
   withdrawObservedPublicAccess,
 } from './lib/learnPhaseGSourceAuthority'
 import { resolveAssessmentDisclosureContextForOwner } from './lib/learnV2AssessmentDisclosure'
@@ -6434,6 +6435,446 @@ describe('Phase G live public-source rights enforcement across downstream teachi
     expect(cleanOff.replayMetrics.status).toBe('in_progress')
     expect(cleanOff.missionMetrics.hasMission).toBe(true)
     expect(offWithUnrelatedPendingVoid).toEqual(cleanOff)
+    vi.clearAllTimers()
+  }, 60_000)
+
+  test('Option 1B Finding #2: adaptive replay, public/internal evidence, canvas, and recordMeaningfulActivityStarted fail closed when cited S1 is unindexed, uncited S2 is withdrawn, and phaseGDownstreamAuditPending is true (+ positive controls & exact off-mode parity)', async () => {
+    const now = 1_800_000_400_000
+    vi.setSystemTime(now)
+
+    // 1. Seed a legacy unmarked lesson with cited S1 (unindexed) + uncited S2 (unindexed) while Phase G is OFF.
+    phaseGFlags.enabled = false
+    const t = convexTest({ schema, modules, transactionLimits: true })
+    const graph = await seedPublicWebGraph({
+      runtime: t,
+      legacyUnmarked: true,
+      includeSecondUnmarkedWebSource: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    const contentId = await publishLessonThroughRegisteredPipeline(graph)
+
+    // Attach Canvas session (which creates the factual cited_explanation adaptive activity bound to contentId)
+    // and start the study session through the registered pipeline.
+    const readySession = (await t.run(ctx => ctx.db.get(graph.sessionId)))!
+    const attached = await graph.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+      studySessionId: graph.sessionId,
+      expectedSessionRevision: readySession.revision,
+      idempotencyKey: 'opt1b-f2-attach-canvas',
+    })
+    expect(attached).toMatchObject({ kind: 'attached' })
+    const { threadId, activityId } = attached as {
+      kind: 'attached'
+      threadId: Id<'learningThreads'>
+      activityId: string
+    }
+    const activityDocId = (await t.run(async ctx =>
+      (await ctx.db.get(threadId))?.currentActivityId,
+    ))!
+
+    await startLesson(graph, 'opt1b-f2-start')
+
+    // Positive control BEFORE withdrawal: all 4 adaptive surfaces are live and operable.
+    const liveReplay = await graph.owner.query(internal.learnAdaptiveActivities.replayActivityPlan, {
+      activityId,
+    })
+    expect(liveReplay.ok).toBe(true)
+    const livePublicEvidence = await graph.owner.query(api.learnAdaptiveEvidence.getThreadActivityEvidence, {
+      threadId,
+      activityId,
+    })
+    expect(livePublicEvidence?.eligibility).toBe('eligible')
+    expect(livePublicEvidence?.integrityState).toBe('accepted')
+    const liveInternalEvidence = await graph.owner.query(internal.learnAdaptiveEvidence.getActivityEvidence, {
+      activityId,
+    })
+    expect(liveInternalEvidence?.eligibility).toBe('eligible')
+    const liveCanvas = await graph.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId })
+    expect(liveCanvas?.status).toBe('started')
+    expect(liveCanvas?.activity.primitive).not.toBeNull()
+
+    // 2. Simulate interrupted rollback where cited S1 remains unindexed, sessionContent remains unmarked,
+    //    uncited S2 is withdrawn, and phaseGDownstreamAuditPending: true is stamped on void + owner.
+    await t.run(async (ctx) => {
+      await markLearningVoidDownstreamAuditPending(ctx, graph.voidId)
+      await withdrawObservedPublicAccess(ctx, { urls: [SECOND_URL], reason: 'robots_denied', now: now + 1000 })
+      // Keep sessionContent unmarked and cited S1 unindexed (exact Finding #2 reproduction state).
+      await ctx.db.patch(contentId, {
+        publicSourceAuditStatus: undefined,
+        publicSourceSnapshotIds: undefined,
+      })
+      await ctx.db.patch(graph.snapshotId, {
+        rightsKeysIndexed: undefined,
+        publicAccess: undefined,
+        publicRightsKey: undefined,
+        publicRightsRevision: undefined,
+      })
+    })
+    const stampedState = await t.run(async (ctx) => {
+      const voidRow = await ctx.db.get(graph.voidId)
+      const userRow = await ctx.db.query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', graph.userId))
+        .unique()
+      const s1 = await ctx.db.get(graph.snapshotId)
+      const sc = await ctx.db.get(contentId)
+      return {
+        voidPending: voidRow?.phaseGDownstreamAuditPending,
+        userPending: userRow?.phaseGDownstreamAuditPending,
+        s1Indexed: s1?.rightsKeysIndexed,
+        scAudit: sc?.publicSourceAuditStatus,
+      }
+    })
+    expect(stampedState).toEqual({
+      voidPending: true,
+      userPending: true,
+      s1Indexed: undefined,
+      scAudit: undefined,
+    })
+
+    // Verify users.phaseGDownstreamAuditPending is never leaked in getExportMetadata or users:getUser.
+    const exportMeta = await graph.owner.query(api.dataExport.getExportMetadata, {})
+    expect(JSON.stringify(exportMeta)).not.toContain('phaseGDownstreamAuditPending')
+    const userDto = await graph.owner.query(api.users.getUser, {})
+    expect(JSON.stringify(userDto)).not.toContain('phaseGDownstreamAuditPending')
+
+    // 3. Under rollback (phaseGFlags.enabled = false), ALL adaptive surfaces MUST fail closed!
+    phaseGFlags.enabled = false
+    const blockedReplay = await graph.owner.query(internal.learnAdaptiveActivities.replayActivityPlan, {
+      activityId,
+    })
+    expect(blockedReplay).toEqual({ ok: false, reason: 'evidence_unavailable' })
+
+    const blockedPublicEvidence = await graph.owner.query(api.learnAdaptiveEvidence.getThreadActivityEvidence, {
+      threadId,
+      activityId,
+    })
+    expect(blockedPublicEvidence).toMatchObject({
+      eligibility: 'blocked',
+      integrityState: 'unavailable',
+      claims: [],
+    })
+
+    const blockedInternalEvidence = await graph.owner.query(internal.learnAdaptiveEvidence.getActivityEvidence, {
+      activityId,
+    })
+    expect(blockedInternalEvidence).toMatchObject({
+      eligibility: 'blocked',
+      integrityState: 'unavailable',
+      claims: [],
+    })
+
+    const blockedCanvas = await graph.owner.query(api.learnAdaptiveCanvas.getCanvas, { threadId })
+    expect(blockedCanvas?.status).toBe('blocked')
+    expect(blockedCanvas?.activity.primitive).toBeNull()
+    expect(blockedCanvas?.responsePrompt).toBeNull()
+
+    await expect(graph.owner.mutation(api.learnV2SessionContent.recordMeaningfulActivityStarted, {
+      studySessionId: graph.sessionId,
+      expectedContentRevision: 1,
+    })).rejects.toThrow(/Adaptive activity is not ready/)
+    const writtenEventsAfterRefusal = await t.run(async (ctx) => {
+      const events = await ctx.db.query('learnActivityEvents')
+        .withIndex('by_userId_and_threadId_and_occurredAt', q =>
+          q.eq('userId', graph.userId).eq('threadId', threadId))
+        .collect()
+      return events.filter(e => e.activityId === activityDocId && e.eventType === 'meaningful_activity_started')
+    })
+    expect(writtenEventsAfterRefusal).toHaveLength(0)
+
+    // 4. Positive control: unwithdrawn lesson stays operable both when pending audit clears and after global drain clears users.phaseGDownstreamAuditPending.
+    phaseGFlags.enabled = false
+    const cleanT = convexTest({ schema, modules, transactionLimits: true })
+    const cleanGraph = await seedPublicWebGraph({
+      runtime: cleanT,
+      legacyUnmarked: true,
+      includeSecondUnmarkedWebSource: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    await publishLessonThroughRegisteredPipeline(cleanGraph)
+    const cleanReadyRev = (await cleanT.run(ctx => ctx.db.get(cleanGraph.sessionId)))!.revision
+    const cleanAttached = await cleanGraph.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+      studySessionId: cleanGraph.sessionId,
+      expectedSessionRevision: cleanReadyRev,
+      idempotencyKey: 'opt1b-f2-clean-attach',
+    })
+    const { threadId: cleanThreadId, activityId: cleanActivityId } = cleanAttached as {
+      kind: 'attached'
+      threadId: Id<'learningThreads'>
+      activityId: string
+    }
+    await startLesson(cleanGraph, 'opt1b-f2-clean-start')
+
+    // Stamp pending audit, then drain via backfillPhaseGDownstreamLessonProvenance to clear BOTH void & user markers.
+    await cleanT.run(ctx => markLearningVoidDownstreamAuditPending(ctx, cleanGraph.voidId))
+    phaseGFlags.enabled = true
+    let drained = false
+    for (let step = 0; step < 10; step++) {
+      const batch = await cleanT.mutation(internal.learnV2SessionContent.backfillPhaseGDownstreamLessonProvenance, { batchSize: 16 })
+      if (batch.ok && !batch.hasMore) {
+        drained = true
+        break
+      }
+    }
+    expect(drained).toBe(true)
+    const clearedFlags = await cleanT.run(async (ctx) => {
+      const voidRow = await ctx.db.get(cleanGraph.voidId)
+      const userRow = await ctx.db.query('users')
+        .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', cleanGraph.userId))
+        .unique()
+      return {
+        voidPending: voidRow?.phaseGDownstreamAuditPending,
+        userPending: userRow?.phaseGDownstreamAuditPending,
+      }
+    })
+    expect(clearedFlags).toEqual({ voidPending: undefined, userPending: undefined })
+
+    // Positive control under rollback after clearing: all adaptive surfaces + recordMeaningfulActivityStarted succeed!
+    phaseGFlags.enabled = false
+    expect((await cleanGraph.owner.query(internal.learnAdaptiveActivities.replayActivityPlan, {
+      activityId: cleanActivityId,
+    })).ok).toBe(true)
+    expect((await cleanGraph.owner.query(api.learnAdaptiveEvidence.getThreadActivityEvidence, {
+      threadId: cleanThreadId,
+      activityId: cleanActivityId,
+    }))?.eligibility).toBe('eligible')
+    expect((await cleanGraph.owner.query(api.learnAdaptiveCanvas.getCanvas, {
+      threadId: cleanThreadId,
+    }))?.status).toBe('started')
+    expect(await cleanGraph.owner.mutation(api.learnV2SessionContent.recordMeaningfulActivityStarted, {
+      studySessionId: cleanGraph.sessionId,
+      expectedContentRevision: 1,
+    })).toEqual({ status: 'recorded', replayed: false })
+
+    // 5. Exact +0 off-mode parity across adaptive surfaces (both folder_only and folder_plus_web)
+    //    even when an unrelated user has users.phaseGDownstreamAuditPending: true + learningVoids.phaseGDownstreamAuditPending: true!
+    for (const sourcePolicy of ['folder_only', 'folder_plus_web'] as const) {
+      const measureAdaptiveOffMode = async (withUnrelatedPendingOwner: boolean) => {
+        phaseGFlags.enabled = false
+        const parityT = convexTest({ schema, modules, transactionLimits: true })
+        const pGraph = await seedPublicWebGraph({
+          runtime: parityT,
+          legacyUnmarked: true,
+          sourcePolicy,
+        })
+        await publishLessonThroughRegisteredPipeline(pGraph)
+        const pReadyRev = (await parityT.run(ctx => ctx.db.get(pGraph.sessionId)))!.revision
+        const pAttached = await pGraph.owner.mutation(api.learnAdaptiveCanvas.attachReadySession, {
+          studySessionId: pGraph.sessionId,
+          expectedSessionRevision: pReadyRev,
+          idempotencyKey: `opt1b-f2-parity-attach-${sourcePolicy}`,
+        })
+        const { threadId: pThreadId, activityId: pActivityId } = pAttached as {
+          kind: 'attached'
+          threadId: Id<'learningThreads'>
+          activityId: string
+        }
+        await startLesson(pGraph, `opt1b-f2-parity-start-${sourcePolicy}`)
+        if (withUnrelatedPendingOwner) {
+          const other = await seedPublicWebGraph({
+            runtime: parityT,
+            identity: OWNER_B,
+            submittedUrl: 'https://other-parity-owner.example.org/doc',
+            fetchedUrl: 'https://other-parity-owner.example.org/doc',
+            legacyUnmarked: true,
+            sourcePolicy: 'folder_plus_web',
+          })
+          await parityT.run(ctx => markLearningVoidDownstreamAuditPending(ctx, other.voidId))
+        }
+        const replayM = await pGraph.owner.query(async (ctx) => {
+          const res = await ctx.runQuery(internal.learnAdaptiveActivities.replayActivityPlan, {
+            activityId: pActivityId,
+          })
+          const m = await ctx.meta.getTransactionMetrics()
+          return { ok: res.ok, ranges: m.databaseQueries.used, docs: m.documentsRead.used, bytes: m.bytesRead.used, writes: m.documentsWritten.used }
+        })
+        const evidenceM = await pGraph.owner.query(async (ctx) => {
+          const res = await ctx.runQuery(api.learnAdaptiveEvidence.getThreadActivityEvidence, {
+            threadId: pThreadId,
+            activityId: pActivityId,
+          })
+          const m = await ctx.meta.getTransactionMetrics()
+          return { eligibility: res?.eligibility, ranges: m.databaseQueries.used, docs: m.documentsRead.used, bytes: m.bytesRead.used, writes: m.documentsWritten.used }
+        })
+        const canvasM = await pGraph.owner.query(async (ctx) => {
+          const res = await ctx.runQuery(api.learnAdaptiveCanvas.getCanvas, {
+            threadId: pThreadId,
+          })
+          const m = await ctx.meta.getTransactionMetrics()
+          return { status: res?.status, ranges: m.databaseQueries.used, docs: m.documentsRead.used, bytes: m.bytesRead.used, writes: m.documentsWritten.used }
+        })
+        const meaningfulM = await pGraph.owner.mutation(async (ctx) => {
+          const res = await ctx.runMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted, {
+            studySessionId: pGraph.sessionId,
+            expectedContentRevision: 1,
+          })
+          const m = await ctx.meta.getTransactionMetrics()
+          return { status: res.status, ranges: m.databaseQueries.used, docs: m.documentsRead.used, bytes: m.bytesRead.used, writes: m.documentsWritten.used }
+        })
+        return { replayM, evidenceM, canvasM, meaningfulM }
+      }
+      const baseline = await measureAdaptiveOffMode(false)
+      const withOtherPending = await measureAdaptiveOffMode(true)
+      expect(baseline.replayM.ok).toBe(true)
+      expect(baseline.evidenceM.eligibility).toBe('eligible')
+      expect(baseline.canvasM.status).toBe('started')
+      expect(baseline.meaningfulM.status).toBe('recorded')
+      expect(withOtherPending).toEqual(baseline)
+    }
+
+    vi.clearAllTimers()
+  }, 60_000)
+
+  test('Option 1B Finding #3: 581 empty sessions + unmarked nested jobs (both keyed and unkeyed variants) never exceed 600 DB ranges or budget.used and return hasMore: true (+ positive control)', async () => {
+    const now = 1_800_000_450_000
+    vi.setSystemTime(now)
+    phaseGFlags.enabled = false
+
+    for (const variant of ['keyed', 'unkeyed'] as const) {
+      const t = convexTest({ schema, modules, transactionLimits: true })
+      const graph = await seedPublicWebGraph({
+        runtime: t,
+        legacyUnmarked: variant === 'unkeyed',
+        includeSecondWebSource: variant === 'keyed',
+        includeSecondUnmarkedWebSource: variant === 'unkeyed',
+        sourcePolicy: 'folder_plus_web',
+      })
+
+      const unmarkedJobIds: Id<'learnJobs'>[] = []
+      await t.run(async (ctx) => {
+        // Seed 581 empty sessions across 10 superseded plans (9 plans x 64 + 1 plan x 5 = 581 sessions)
+        // plus the 1 initial seeded session, consuming ~597 range ops before entering unmarked jobs.
+        let remainingSessions = 581
+        for (let p = 0; p < 10 && remainingSessions > 0; p++) {
+          const supPlanRevId = await ctx.db.insert('studyPlanRevisions', {
+            userId: graph.userId,
+            studyPlanId: graph.planId,
+            learningVoidId: graph.voidId,
+            revision: 100 + p,
+            recordRevision: 1,
+            status: 'superseded',
+            blueprintRevisionId: graph.blueprintRevisionId,
+            blueprintRecordRevision: 1,
+            timezone: 'America/Toronto',
+            createdAt: now - 30_000 + p,
+            updatedAt: now - 30_000 + p,
+          })
+          const batchCount = Math.min(64, remainingSessions)
+          for (let s = 0; s < batchCount; s++) {
+            await ctx.db.insert('studySessions', {
+              userId: graph.userId,
+              studyPlanRevisionId: supPlanRevId,
+              primaryObjectiveId: graph.objectiveId,
+              status: 'planned',
+              revision: 1,
+              scheduledStartAt: now - 20_000 + p * 100 + s,
+              timezone: 'America/Toronto',
+            })
+          }
+          remainingSessions -= batchCount
+        }
+        // Seed multiple unmarked queued session_content_generation jobs pointing at S1 + S2
+        // (each requiring blueprint + snapshot + identity reads, plus 4-op provenance backfill on unkeyed variant).
+        const snapIds = [graph.snapshotId, ...(graph.secondSnapshotId ? [graph.secondSnapshotId] : [])]
+        for (let j = 0; j < 4; j++) {
+          const jobId = await ctx.db.insert('learnJobs', {
+            userId: graph.userId,
+            learningVoidId: graph.voidId,
+            studyPlanRevisionId: graph.planRevisionId,
+            blueprintRevisionId: graph.blueprintRevisionId,
+            studySessionId: graph.sessionId,
+            type: 'session_content_generation',
+            status: 'queued',
+            revision: 1,
+            idempotencyKey: `opt1b-f3-${variant}-job-${j}`,
+            inputDigest: `sha256:${'b'.repeat(64)}`,
+            expectedVoidRevision: 2,
+            expectedBlueprintRecordRevision: 1,
+            expectedSessionRevision: 1,
+            attempts: 0,
+            dispatchSupportingSourceSnapshotIds: snapIds,
+            createdAt: now - 5_000 + j,
+            updatedAt: now - 5_000 + j,
+          })
+          unmarkedJobIds.push(jobId)
+        }
+      })
+
+      const metrics = await t.mutation(async (ctx) => {
+        const budget = { used: 0, limit: PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS }
+        const result = await protectWithdrawnSnapshotDownstreamRows(ctx, {
+          userId: graph.userId,
+          learningVoidId: graph.voidId,
+          sourceSnapshotId: graph.snapshotId,
+        }, budget)
+        const m = await ctx.meta.getTransactionMetrics()
+        return {
+          result,
+          downstreamWorkUsed: budget.used,
+          databaseQueriesUsed: m.databaseQueries.used,
+        }
+      })
+
+      expect(metrics.databaseQueriesUsed, `${variant} exercises 600-op cliff`).toBeGreaterThanOrEqual(590)
+      expect(metrics.databaseQueriesUsed, `${variant} actual DB ranges <= 600`).toBeLessThanOrEqual(PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS)
+      expect(metrics.downstreamWorkUsed, `${variant} budget.used exercises 600-op cliff`).toBeGreaterThanOrEqual(590)
+      expect(metrics.downstreamWorkUsed, `${variant} budget.used <= 600`).toBeLessThanOrEqual(PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS)
+      expect(metrics.result.hasMore, `${variant} stops cleanly with hasMore: true`).toBe(true)
+
+      // Any job that could not complete inside budget MUST stay unmarked (never misclassified as not_web).
+      const jobStatuses = await t.run(async ctx =>
+        await Promise.all(unmarkedJobIds.map(async id => (await ctx.db.get(id))?.publicSourceAuditStatus ?? null)),
+      )
+      expect(jobStatuses.some(status => status === null), `${variant} leaves deferred jobs unmarked for continuation`).toBe(true)
+      expect(jobStatuses.every(status => status === null || status === 'web_tracked')).toBe(true)
+    }
+
+    // Positive control: small void with unmarked unkeyed job fits well inside 600-op ceiling and finishes with hasMore: false.
+    const smallT = convexTest({ schema, modules, transactionLimits: true })
+    const smallGraph = await seedPublicWebGraph({
+      runtime: smallT,
+      legacyUnmarked: true,
+      includeSecondUnmarkedWebSource: true,
+      sourcePolicy: 'folder_plus_web',
+    })
+    const smallJobId = await smallT.run(async (ctx) => {
+      return await ctx.db.insert('learnJobs', {
+        userId: smallGraph.userId,
+        learningVoidId: smallGraph.voidId,
+        studyPlanRevisionId: smallGraph.planRevisionId,
+        blueprintRevisionId: smallGraph.blueprintRevisionId,
+        studySessionId: smallGraph.sessionId,
+        type: 'session_content_generation',
+        status: 'queued',
+        revision: 1,
+        idempotencyKey: 'opt1b-f3-small-control-job',
+        inputDigest: `sha256:${'c'.repeat(64)}`,
+        expectedVoidRevision: 2,
+        expectedBlueprintRecordRevision: 1,
+        expectedSessionRevision: 1,
+        attempts: 0,
+        dispatchSupportingSourceSnapshotIds: [smallGraph.snapshotId, smallGraph.secondSnapshotId!],
+        createdAt: now - 5_000,
+        updatedAt: now - 5_000,
+      })
+    })
+    const smallMetrics = await smallT.mutation(async (ctx) => {
+      const budget = { used: 0, limit: PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS }
+      const result = await protectWithdrawnSnapshotDownstreamRows(ctx, {
+        userId: smallGraph.userId,
+        learningVoidId: smallGraph.voidId,
+        sourceSnapshotId: smallGraph.snapshotId,
+      }, budget)
+      const m = await ctx.meta.getTransactionMetrics()
+      return {
+        result,
+        downstreamWorkUsed: budget.used,
+        databaseQueriesUsed: m.databaseQueries.used,
+      }
+    })
+    expect(smallMetrics.result.hasMore).toBe(false)
+    expect(smallMetrics.result.backfilledJobs).toBeGreaterThanOrEqual(1)
+    expect(smallMetrics.databaseQueriesUsed).toBeLessThanOrEqual(PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS)
+    expect(smallMetrics.downstreamWorkUsed).toBeLessThanOrEqual(PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS)
+    expect((await smallT.run(ctx => ctx.db.get(smallJobId)))?.publicSourceAuditStatus).toBe('web_tracked')
     vi.clearAllTimers()
   }, 60_000)
 })

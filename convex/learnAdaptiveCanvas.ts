@@ -1901,7 +1901,7 @@ async function attachReadySessionLegacyCore(
     }
     if (sourceIds.size > 8) throw new Error('Ready Canvas evidence is unavailable')
     const evidence = await loadAdaptiveClaimProjection(ctx, {
-      userId, historical: false, sessionContentId: content._id, sessionContentRevision: content.revision, evidenceReferences,
+      userId, historical: false, learningVoidId: learningVoid._id, learningVoid, blueprint, sessionContentId: content._id, sessionContentRevision: content.revision, evidenceReferences,
     })
     if (evidence.integrityState !== 'accepted') throw new Error('Ready Canvas evidence is unavailable')
   }
@@ -2139,11 +2139,11 @@ async function loadLegacyReadyCanvas(ctx: QueryCtx | MutationCtx, userId: string
       .withIndex('by_userId_and_activityId_and_createdAt', q => q.eq('userId', userId).eq('activityId', activity._id))
       .order('desc').first()
     const evidence = !isTeachingOnlyPhaseDV2 && activity.evidenceReferences.length > 0 && activity.generationInputs.sessionContentRevision !== null
-      ? await privacyRead(ctx, userId, ['canvas-evidence', activity._id], null, async ctx => await loadAdaptiveClaimProjection(ctx, { userId, historical: false, sessionContentId: content._id, sessionContentRevision: activity.generationInputs.sessionContentRevision!, evidenceReferences: activity.evidenceReferences }))
+      ? await privacyRead(ctx, userId, ['canvas-evidence', activity._id], null, async ctx => await loadAdaptiveClaimProjection(ctx, { userId, historical: false, learningVoidId: learningVoid._id, learningVoid, blueprint, sessionContentId: content._id, sessionContentRevision: activity.generationInputs.sessionContentRevision!, evidenceReferences: activity.evidenceReferences }))
       : null
     const contentEvidenceReady = isTeachingOnlyPhaseDV2
       ? true
-      : await privacyRead(ctx, userId, ['canvas-content', content._id], false, async ctx => await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, false, undefined, false, undefined, learningVoid))
+      : await privacyRead(ctx, userId, ['canvas-content', content._id], false, async ctx => await isLearnV2ContentEvidenceReady(ctx, userId, content, learningVoid._id, undefined, false, undefined, false, blueprint, learningVoid))
     const sourceReady = await privacyRead(ctx, userId, ['canvas-scope', thread._id], false, async ctx => (await liveEvidenceState(ctx, thread)) === 'ready')
     let bodyAuthority = sourceReady && learningVoid.status !== 'archived' && folder?.userId === userId
       && (isTeachingOnlyPhaseDV2
@@ -3247,8 +3247,8 @@ export const submitCanvasResponse = pilotMutation({
           || !(await hasLearnActivityEvent(commandCtx, userId, activity._id, 'activity_started'))) throw new Error('Started Canvas activity is unavailable')
         await requireActiveBlueprint(commandCtx, userId, learningVoid, blueprint._id)
         if (activity.evidenceReferences.length < 1 || activity.generationInputs.sessionContentRevision !== content.revision
-          || (await loadAdaptiveClaimProjection(commandCtx, { userId, historical: false, learningVoidId: learningVoid._id, learningVoid, sessionContentId: content._id, sessionContentRevision: content.revision, evidenceReferences: activity.evidenceReferences })).integrityState !== 'accepted'
-          || !(await isLearnV2ContentEvidenceReady(commandCtx, userId, content, learningVoid._id, undefined, false, undefined, false, undefined, learningVoid))) throw new Error('Started Canvas evidence is unavailable')
+          || (await loadAdaptiveClaimProjection(commandCtx, { userId, historical: false, learningVoidId: learningVoid._id, learningVoid, blueprint, sessionContentId: content._id, sessionContentRevision: content.revision, evidenceReferences: activity.evidenceReferences })).integrityState !== 'accepted'
+          || !(await isLearnV2ContentEvidenceReady(commandCtx, userId, content, learningVoid._id, undefined, false, undefined, false, blueprint, learningVoid))) throw new Error('Started Canvas evidence is unavailable')
         const primitive = activity.primitivePlan[0]
         if (primitive?.type === 'source_comparison') {
           const pinnedSourceRefs = new Set(activity.evidenceReferences.map(reference => String(reference.sourceSnapshotId)))

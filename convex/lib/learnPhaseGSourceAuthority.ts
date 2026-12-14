@@ -293,21 +293,33 @@ export async function stampActivePreEnablementFetchLeases(
   return unversioned.length
 }
 
-// O(1) void-level rollback guard: stamps `phaseGDownstreamAuditPending: true`
-// onto a Learning Void whenever Phase G source migration or a carried-fetch
-// withdrawal touches a web snapshot in that void, so interrupted downstream
-// migrations stay fail-closed across rollback with zero extra reads on
-// ordinary all-off voids (`phaseGDownstreamAuditPending === undefined`).
+// O(1) void- and owner-level rollback guard: stamps `phaseGDownstreamAuditPending: true`
+// onto both the Learning Void and its owner `users` row whenever Phase G source
+// migration or a carried-fetch withdrawal touches a web snapshot in that void,
+// so interrupted downstream migrations stay fail-closed across rollback (even on
+// surfaces that only hold the already-loaded `observedLearnOwner`) with zero
+// extra reads on ordinary all-off voids (`phaseGDownstreamAuditPending === undefined`).
 export async function markLearningVoidDownstreamAuditPending(
   ctx: MutationCtx,
   learningVoidId: Id<'learningVoids'>,
 ): Promise<boolean> {
   const learningVoid = await ctx.db.get(learningVoidId)
-  if (!learningVoid || learningVoid.phaseGDownstreamAuditPending === true) {
+  if (!learningVoid) {
     return false
   }
-  await ctx.db.patch(learningVoid._id, { phaseGDownstreamAuditPending: true as const })
-  return true
+  let stamped = false
+  if (learningVoid.phaseGDownstreamAuditPending !== true) {
+    await ctx.db.patch(learningVoid._id, { phaseGDownstreamAuditPending: true as const })
+    stamped = true
+  }
+  const owner = await ctx.db.query('users')
+    .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', learningVoid.userId))
+    .unique()
+  if (owner && owner.phaseGDownstreamAuditPending !== true) {
+    await ctx.db.patch(owner._id, { phaseGDownstreamAuditPending: true as const })
+    stamped = true
+  }
+  return stamped
 }
 
 // Pre-activation migration helper: stamps normalized canonical provenance onto a

@@ -9,6 +9,7 @@ import {
 } from '../shared/learn-adaptive-activity-plan'
 import { projectAdaptiveClaimAuthority } from '../shared/adaptive-claim-adapter'
 import { requireAdaptiveQueryAccess } from './lib/adaptiveLearnAccess'
+import { observedLearnOwner } from './lib/learnV2Access'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { loadAdaptiveClaimGraph, loadAdaptiveClaimProjection } from './lib/adaptiveClaimProjection'
 import {
@@ -300,6 +301,7 @@ export const replayActivityPlan = internalQuery({
       const historical = thread.currentActivityId !== row._id
         || row.status === 'replaced'
         || row.status === 'ended'
+      const owner = observedLearnOwner(ctx, userId)
       const projection = await loadAdaptiveClaimProjection(ctx, {
         userId,
         historical,
@@ -307,6 +309,7 @@ export const replayActivityPlan = internalQuery({
         sessionContentRevision: row.generationInputs.sessionContentRevision,
         evidenceReferences: row.evidenceReferences,
         learningVoidId: row.learningVoidId ?? thread.learningVoidId ?? undefined,
+        ...(owner !== undefined ? { owner } : {}),
       })
       if (projection.integrityState !== 'accepted') {
         return {

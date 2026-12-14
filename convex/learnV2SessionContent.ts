@@ -94,6 +94,7 @@ import {
 } from "./lib/pilotSpaceFunctions"
 import {
   hasLearnV2Access,
+  observedLearnOwner,
   requireLearnV2MutationAccess,
   requireLearnV2QueryAccess,
 } from "./lib/learnV2Access";
@@ -215,6 +216,7 @@ import {
   hasStoredDownstreamLessonProvenance,
   isContentPublicSourceAuthorityRequired,
   isDownstreamPublicSourceWithdrawn,
+  isOwnerDownstreamAuditPending,
   isVoidDownstreamAuditPending,
   PHASE_G_DOWNSTREAM_BACKFILL_BATCH_SIZE,
   runPhaseGDownstreamLessonProvenanceBackfillBatch,
@@ -2822,12 +2824,15 @@ async function isAuthoritativeReadyAdaptiveSessionActivity(
   content: Doc<"sessionContent">,
   options?: {
     learningVoidId?: Id<"learningVoids">;
+    learningVoid?: Pick<Doc<"learningVoids">, "phaseGDownstreamAuditPending"> | null;
+    owner?: Pick<Doc<"users">, "phaseGDownstreamAuditPending"> | null;
     blueprint?: Pick<Doc<"learnBlueprintRevisions">, "sourcePolicy"> | null;
   },
 ) {
   if (!isMeaningfulAdaptiveSessionActivity(activity, content)
     || !activity.sessionContentId || activity.generationInputs.sessionContentRevision === null) return false;
   const learningVoidId = options?.learningVoidId ?? activity.learningVoidId ?? undefined;
+  const owner = options?.owner !== undefined ? options.owner : observedLearnOwner(ctx, userId);
   const projection = await loadAdaptiveClaimProjection(ctx, {
     userId,
     historical: false,
@@ -2836,6 +2841,8 @@ async function isAuthoritativeReadyAdaptiveSessionActivity(
     evidenceReferences: activity.evidenceReferences,
     preloadedSessionContent: content,
     ...(learningVoidId ? { learningVoidId } : {}),
+    ...(options?.learningVoid !== undefined ? { learningVoid: options.learningVoid } : {}),
+    ...(owner !== undefined ? { owner } : {}),
     ...(options?.blueprint !== undefined ? { blueprint: options.blueprint } : {}),
   });
   return projection.integrityState === "accepted";
@@ -10375,6 +10382,7 @@ const studyStart = budgetLearnMutation((ctx, args) => ctx.runMutation(makeFuncti
     const meaningfulAdaptive = adaptive?.activity.status === "eligible"
       && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content, {
         learningVoidId: learningVoid._id,
+        learningVoid,
         blueprint,
       }) ? adaptive : null;
     if (adaptive?.activity.boundaryOrdinal === 1) {
@@ -10496,24 +10504,52 @@ export const recordMeaningfulActivityStarted = pilotMutation({
       || !(await hasLearnActivityEvent(ctx, userId, adaptive.activity._id, "activity_started"))) {
       throw new LearnSessionContentInputError("Adaptive activity is not ready");
     }
-    const meaningfulLearningVoidId = adaptive.activity.learningVoidId ?? adaptive.thread.learningVoidId;
-    const meaningfulBlueprint = HAS_PHASE_G_CAPABILITIES
-      && !hasStoredDownstreamLessonProvenance(content)
-      && content.publicSourceAuditStatus !== "folder_only"
+    const meaningfulOwner = observedLearnOwner(ctx, userId);
+    const meaningfulAuditPending = isOwnerDownstreamAuditPending(meaningfulOwner);
+    const meaningfulUnmarkedNonFolder = !hasStoredDownstreamLessonProvenance(content)
+      && content.publicSourceAuditStatus !== "folder_only";
+    let meaningfulLearningVoidId = adaptive.activity.learningVoidId ?? adaptive.thread.learningVoidId;
+    let meaningfulBlueprint = HAS_PHASE_G_CAPABILITIES
+      && meaningfulUnmarkedNonFolder
       && content.blueprintRevisionId
       ? await ctx.db.get(content.blueprintRevisionId)
       : null;
     if (
-      meaningfulLearningVoidId
-      && isContentPublicSourceAuthorityRequired(content, meaningfulBlueprint)
-      && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, meaningfulLearningVoidId, {
-        blueprint: meaningfulBlueprint,
-      })).ok
+      meaningfulAuditPending
+      && !meaningfulLearningVoidId
+      && !meaningfulBlueprint
+      && meaningfulUnmarkedNonFolder
+      && content.blueprintRevisionId
+    ) {
+      meaningfulBlueprint = await ctx.db.get(content.blueprintRevisionId);
+      meaningfulLearningVoidId = meaningfulBlueprint?.learningVoidId;
+    }
+    const meaningfulLearningVoid = meaningfulAuditPending && meaningfulUnmarkedNonFolder && meaningfulLearningVoidId
+      ? await ctx.db.get(meaningfulLearningVoidId)
+      : undefined;
+    if (
+      !meaningfulBlueprint
+      && isVoidDownstreamAuditPending(meaningfulLearningVoid)
+      && meaningfulUnmarkedNonFolder
+      && content.blueprintRevisionId
+    ) {
+      meaningfulBlueprint = await ctx.db.get(content.blueprintRevisionId);
+    }
+    if (
+      (meaningfulLearningVoidId
+        && isContentPublicSourceAuthorityRequired(content, meaningfulBlueprint, meaningfulLearningVoid)
+        && !(await verifySessionContentPublicSourcesLive(ctx, userId, content, meaningfulLearningVoidId, {
+          blueprint: meaningfulBlueprint,
+          learningVoid: meaningfulLearningVoid,
+        })).ok)
+      || (meaningfulAuditPending && meaningfulUnmarkedNonFolder && (!meaningfulLearningVoidId || !meaningfulLearningVoid))
     ) {
       throw new LearnSessionContentInputError("Adaptive activity is not ready");
     }
     if (!(await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content, {
       ...(meaningfulLearningVoidId ? { learningVoidId: meaningfulLearningVoidId } : {}),
+      ...(meaningfulLearningVoid !== undefined ? { learningVoid: meaningfulLearningVoid } : {}),
+      ...(meaningfulOwner !== undefined ? { owner: meaningfulOwner } : {}),
       blueprint: meaningfulBlueprint,
     }))) {
       throw new LearnSessionContentInputError("Adaptive activity is not ready");
@@ -10808,6 +10844,7 @@ const getSessionContentRead = defineTeachingRead({
       && await hasLearnActivityEvent(ctx, userId, adaptive.activity._id, "activity_started")
       && await isAuthoritativeReadyAdaptiveSessionActivity(ctx, userId, adaptive.activity, content, {
         learningVoidId: learningVoid._id,
+        learningVoid,
         blueprint,
       })
       ? {

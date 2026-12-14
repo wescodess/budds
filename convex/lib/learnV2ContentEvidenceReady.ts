@@ -26,8 +26,10 @@ import {
   areContentManifestPublicSourcesLive,
   hasStoredDownstreamLessonProvenance,
   isDownstreamPublicSourceWithdrawn,
+  isOwnerDownstreamAuditPending,
   isVoidDownstreamAuditPending,
 } from './learnPhaseGDownstreamAuthority'
+import { observedLearnOwner } from './learnV2Access'
 import { hasStoredPublicSourceProvenance } from './learnPhaseGSourceAuthority'
 
 const CARRY_EVIDENCE_BYTES = 512 * 1024
@@ -124,6 +126,17 @@ export async function readLearnV2ContentEvidence(
   if (content.userId !== userId || content.status !== 'published'
     || hasStoredPilotScope(content) && await isRetiringPilot(ctx, { learningVoidId }, userId)) return null
   let resolvedLearningVoid = learningVoid
+  let preloadedOwnerAuditVoid: Doc<'learningVoids'> | null | undefined
+  if (
+    resolvedLearningVoid === undefined
+    && !HAS_PHASE_G_CAPABILITIES
+    && !hasStoredDownstreamLessonProvenance(content)
+    && content.publicSourceAuditStatus !== 'folder_only'
+    && isOwnerDownstreamAuditPending(observedLearnOwner(ctx, userId))
+  ) {
+    preloadedOwnerAuditVoid = await ctx.db.get(learningVoidId)
+    resolvedLearningVoid = preloadedOwnerAuditVoid
+  }
   const manifestBlueprint = blueprint !== undefined
     ? blueprint
     : content.blueprintRevisionId
@@ -158,7 +171,9 @@ export async function readLearnV2ContentEvidence(
     }
 
     if (bound) await requireLearnAuthorityReadRoom(ctx, 4)
-    const loadedVoid = await ctx.db.get(learningVoidId)
+    const loadedVoid = preloadedOwnerAuditVoid !== undefined
+      ? preloadedOwnerAuditVoid
+      : await ctx.db.get(learningVoidId)
     if (
       !loadedVoid
       || loadedVoid.userId !== userId

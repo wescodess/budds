@@ -64,11 +64,28 @@ export const PHASE_G_DOWNSTREAM_BACKFILL_MAX_RANGE_OPS = 1_200
 export const PHASE_G_DOWNSTREAM_INLINE_MAX_RANGE_OPS = 800
 export const PHASE_G_WITHDRAWN_VOID_INLINE_MAX_RANGE_OPS = 600
 
-export type WorkBudget = { used: number, limit: number }
+export type WorkBudget = {
+  used: number
+  limit: number
+  strict?: boolean
+  exhausted?: boolean
+}
 export type WithdrawnVoidDownstreamStage = 'receipts' | 'brief_deps' | 'jobs' | 'plans'
+
+const BACKFILL_SNAPSHOT_PROVENANCE_MAX_RANGE_OPS = 4
 
 function chargeWork(budget: WorkBudget | undefined, ops = 1): void {
   if (budget) budget.used += ops
+}
+
+function tryChargeWork(budget: WorkBudget | undefined, ops = 1): boolean {
+  if (!budget) return true
+  if (budget.strict && budget.used + ops > budget.limit) {
+    budget.exhausted = true
+    return false
+  }
+  budget.used += ops
+  return true
 }
 
 /**
@@ -82,6 +99,18 @@ export function isVoidDownstreamAuditPending(
   learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null,
 ): boolean {
   return learningVoid?.phaseGDownstreamAuditPending === true
+}
+
+/**
+ * Pure O(1) owner-level rollback guard read directly from an already-loaded
+ * `users` document (`observedLearnOwner`): `undefined` on all ordinary off-mode
+ * accounts (exact +0 DB ops), `true` whenever any Learning Void owned by this
+ * user has a pending Phase G downstream provenance audit.
+ */
+export function isOwnerDownstreamAuditPending(
+  owner?: Pick<Doc<'users'>, 'phaseGDownstreamAuditPending'> | null,
+): boolean {
+  return owner?.phaseGDownstreamAuditPending === true
 }
 
 /**
@@ -171,19 +200,23 @@ async function isVerifiedPilotFixtureSnapshot(
   snapshot: Snapshot,
   identity: Identity | null | undefined,
   budget?: WorkBudget,
-): Promise<boolean> {
+): Promise<boolean | 'budget_exhausted'> {
   if (!hasPilotFixtureSnapshotShape(snapshot, identity) || !identity) {
     return false
   }
   if (identity.userId !== snapshot.userId || identity.learningVoidId !== snapshot.learningVoidId) {
     return false
   }
-  chargeWork(budget)
+  if (!tryChargeWork(budget)) {
+    return 'budget_exhausted'
+  }
   const learningVoid = await ctx.db.get(snapshot.learningVoidId)
   if (!learningVoid || learningVoid.userId !== snapshot.userId || learningVoid.pilotScoped !== true) {
     return false
   }
-  chargeWork(budget)
+  if (!tryChargeWork(budget)) {
+    return 'budget_exhausted'
+  }
   const marker = await ctx.db.query('learnPilotFolderTombstones')
     .withIndex('by_learningVoidId', q => q.eq('learningVoidId', snapshot.learningVoidId))
     .unique()
@@ -326,7 +359,7 @@ export async function isDownstreamPublicSourceWithdrawn(
   if (resolvedIdentity.origin === 'folder_document') {
     return snapshot.publicAccess !== undefined
   }
-  if (await isVerifiedPilotFixtureSnapshot(ctx, snapshot, resolvedIdentity)) {
+  if (await isVerifiedPilotFixtureSnapshot(ctx, snapshot, resolvedIdentity) === true) {
     return false
   }
   if (!snapshot.contentHash?.trim()) {
@@ -439,7 +472,7 @@ async function verifyAcceptedSnapshotLive(
     }
     return { ok: true, isPublicWeb: false }
   }
-  if (await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity)) {
+  if (await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity) === true) {
     if (requirePublicManifestMember || snapshot.publicAccess !== undefined) {
       return { ok: false }
     }
@@ -462,6 +495,7 @@ type LegacyLineageResult =
   | { kind: 'established', snapshotIds: Id<'learnSourceSnapshots'>[] }
   | { kind: 'missing_lineage' }
   | { kind: 'incomplete' }
+  | { kind: 'budget_exhausted' }
 
 /**
  * Single authoritative predicate shared by live verification and provenance
@@ -515,7 +549,7 @@ async function reconstructLegacyContentGenerationDependencies(
   }
 
   if (content.briefSnapshotId !== undefined) {
-    chargeWork(budget)
+    if (!tryChargeWork(budget)) return { kind: 'budget_exhausted' }
     const brief = await ctx.db.get(content.briefSnapshotId)
     if (
       !brief
@@ -530,7 +564,7 @@ async function reconstructLegacyContentGenerationDependencies(
     for (const pin of brief.selectedPins.sourceSnapshotPins) {
       if (!addId(pin.sourceSnapshotId)) return { kind: 'incomplete' }
     }
-    chargeWork(budget)
+    if (!tryChargeWork(budget)) return { kind: 'budget_exhausted' }
     const briefDeps = await ctx.db.query('learnLearnerBriefDependencies')
       .withIndex('by_userId_and_briefSnapshotId', q =>
         q.eq('userId', userId).eq('briefSnapshotId', brief._id))
@@ -544,7 +578,7 @@ async function reconstructLegacyContentGenerationDependencies(
       }
     }
     if (brief.generationJobId !== undefined) {
-      chargeWork(budget)
+      if (!tryChargeWork(budget)) return { kind: 'budget_exhausted' }
       const job = await ctx.db.get(brief.generationJobId)
       if (
         !job
@@ -567,7 +601,7 @@ async function reconstructLegacyContentGenerationDependencies(
   // teaching rubric) reconstruct dependencies directly from the authoritative
   // opportunity's validated measurement supports — NEVER from `generatorVersion`.
   if (content.assessmentOpportunityId !== undefined && content.assessmentRubricSnapshot === undefined) {
-    chargeWork(budget)
+    if (!tryChargeWork(budget)) return { kind: 'budget_exhausted' }
     const opportunity = await ctx.db.get(content.assessmentOpportunityId)
     if (
       !opportunity
@@ -579,7 +613,7 @@ async function reconstructLegacyContentGenerationDependencies(
       return { kind: 'incomplete' }
     }
     const measurementItemId = opportunity.assessmentPins.itemPins.itemId
-    chargeWork(budget)
+    if (!tryChargeWork(budget)) return { kind: 'budget_exhausted' }
     const itemSupports = await ctx.db.query('learnMeasurementSupports')
       .withIndex('by_userId_and_itemId', q =>
         q.eq('userId', userId).eq('itemId', measurementItemId))
@@ -593,7 +627,7 @@ async function reconstructLegacyContentGenerationDependencies(
     return { kind: 'established', snapshotIds: [...collected.values()] }
   }
 
-  chargeWork(budget)
+  if (!tryChargeWork(budget)) return { kind: 'budget_exhausted' }
   const succeededJobs = await ctx.db.query('learnJobs')
     .withIndex('by_userId_and_studySessionId_and_type_and_status', q =>
       q
@@ -626,7 +660,7 @@ async function reconstructLegacyContentGenerationDependencies(
     // generation job) bind source dependencies through their authored
     // `learningThreadActivities.evidenceReferences`.
     if (content.assessmentPurpose === 'measurement_cold' && content.assessmentRubricSnapshot === undefined) {
-      chargeWork(budget)
+      if (!tryChargeWork(budget)) return { kind: 'budget_exhausted' }
       const activities = await ctx.db.query('learningThreadActivities')
         .withIndex('by_userId_and_sessionContentId_and_updatedAt', q =>
           q.eq('userId', userId).eq('sessionContentId', content._id))
@@ -689,7 +723,7 @@ export async function areContentManifestPublicSourcesLive(
       return false
     }
     const lineage = await reconstructLegacyContentGenerationDependencies(ctx, userId, content, learningVoidId)
-    if (lineage.kind === 'incomplete') {
+    if (lineage.kind === 'incomplete' || lineage.kind === 'budget_exhausted') {
       return false
     }
     if (lineage.kind === 'missing_lineage') {
@@ -809,7 +843,7 @@ export async function verifySessionContentPublicSourcesLive(
   }
   else {
     legacyLineage = await reconstructLegacyContentGenerationDependencies(ctx, userId, content, learningVoidId)
-    if (legacyLineage.kind === 'incomplete') {
+    if (legacyLineage.kind === 'incomplete' || legacyLineage.kind === 'budget_exhausted') {
       return { ok: false }
     }
     if (legacyLineage.kind === 'established') {
@@ -950,7 +984,7 @@ export async function classifyMeasurementItemPublicSources(
   }
   for (const { snapshot, identity } of pairs) {
     if (identity.origin === 'folder_document') continue
-    if (await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity)) continue
+    if (await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity) === true) continue
     return { publicSourceAuditStatus: 'incomplete_lineage' }
   }
   return { publicSourceAuditStatus: 'folder_only' }
@@ -961,15 +995,18 @@ async function backfillValidWebSnapshotProvenanceIfNeeded(
   snapshot: Snapshot,
   identity: Identity,
   budget?: WorkBudget,
-): Promise<void> {
-  if (hasStoredPublicSourceProvenance(snapshot)) return
-  if (identity.origin === 'folder_document') return
+): Promise<'ok' | 'budget_exhausted'> {
+  if (hasStoredPublicSourceProvenance(snapshot)) return 'ok'
+  if (identity.origin === 'folder_document') return 'ok'
   // Never synthesize `publicAccess.hops` on broken/incomplete snapshots;
   // keeping them unkeyed while pinning them in `publicSourceSnapshotIds` ensures
   // `resolveCompletePublicWebLocators` continues to fail closed on them.
-  if (!resolveCompletePublicWebLocators(snapshot, identity).ok) return
-  chargeWork(budget, 3)
-  await backfillSnapshotProvenanceRow(ctx, snapshot)
+  if (!resolveCompletePublicWebLocators(snapshot, identity).ok) return 'ok'
+  if (!tryChargeWork(budget, BACKFILL_SNAPSHOT_PROVENANCE_MAX_RANGE_OPS)) {
+    return 'budget_exhausted'
+  }
+  await backfillSnapshotProvenanceRow(ctx, snapshot, identity)
+  return 'ok'
 }
 
 /**
@@ -986,7 +1023,7 @@ export async function backfillDownstreamSessionContentRow(
   ctx: MutationCtx,
   content: SessionContent,
   budget?: WorkBudget,
-): Promise<'backfilled_web' | 'marked_folder_only' | 'marked_incomplete' | 'skipped'> {
+): Promise<'backfilled_web' | 'marked_folder_only' | 'marked_incomplete' | 'skipped' | 'budget_exhausted'> {
   if (content.publicSourceAuditStatus !== undefined) {
     return 'skipped'
   }
@@ -999,15 +1036,17 @@ export async function backfillDownstreamSessionContentRow(
       return 'marked_incomplete'
     }
     for (const snapshotId of content.publicSourceSnapshotIds) {
-      chargeWork(budget)
+      if (!tryChargeWork(budget)) return 'budget_exhausted'
       const snapshot = await ctx.db.get(snapshotId)
       let identity: Identity | null = null
       if (snapshot) {
-        chargeWork(budget)
+        if (!tryChargeWork(budget)) return 'budget_exhausted'
         identity = await ctx.db.get(snapshot.sourceIdentityId)
       }
       if (snapshot && identity) {
-        await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity, budget)
+        if (await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity, budget) === 'budget_exhausted') {
+          return 'budget_exhausted'
+        }
       }
     }
     await ctx.db.patch(content._id, { publicSourceAuditStatus: 'web_tracked' })
@@ -1016,26 +1055,26 @@ export async function backfillDownstreamSessionContentRow(
 
   let blueprint: BlueprintRevision | null = null
   if (content.blueprintRevisionId) {
-    chargeWork(budget)
+    if (!tryChargeWork(budget)) return 'budget_exhausted'
     blueprint = await ctx.db.get(content.blueprintRevisionId)
   }
   let learningVoidId = blueprint?.learningVoidId ?? content.pilotSpaceId
   if (!blueprint || !learningVoidId) {
     let planId = content.studyPlanRevisionId
     if (!planId) {
-      chargeWork(budget)
+      if (!tryChargeWork(budget)) return 'budget_exhausted'
       planId = (await ctx.db.get(content.studySessionId))?.studyPlanRevisionId
     }
     let plan: Doc<'studyPlanRevisions'> | null = null
     if (planId) {
-      chargeWork(budget)
+      if (!tryChargeWork(budget)) return 'budget_exhausted'
       plan = await ctx.db.get(planId)
     }
     if (!learningVoidId && plan) {
       learningVoidId = plan.learningVoidId
     }
     if (!blueprint && plan?.blueprintRevisionId) {
-      chargeWork(budget)
+      if (!tryChargeWork(budget)) return 'budget_exhausted'
       blueprint = await ctx.db.get(plan.blueprintRevisionId)
       if (!learningVoidId && blueprint) {
         learningVoidId = blueprint.learningVoidId
@@ -1059,6 +1098,9 @@ export async function backfillDownstreamSessionContentRow(
     learningVoidId,
     budget,
   )
+  if (lineage.kind === 'budget_exhausted') {
+    return 'budget_exhausted'
+  }
 
   const collected = new Map<string, Id<'learnSourceSnapshots'>>()
   let overflow = false
@@ -1078,7 +1120,7 @@ export async function backfillDownstreamSessionContentRow(
     }
   }
 
-  chargeWork(budget)
+  if (!tryChargeWork(budget)) return 'budget_exhausted'
   const claims = await ctx.db.query('sessionContentClaims')
     .withIndex('by_userId_and_sessionContentId_and_order', q =>
       q.eq('userId', content.userId).eq('sessionContentId', content._id))
@@ -1089,7 +1131,7 @@ export async function backfillDownstreamSessionContentRow(
   let missingSupportSnapshot = false
   const excerptSnapshotCache = new Map<string, Id<'learnSourceSnapshots'> | undefined>()
   for (const claim of claims.slice(0, MAX_CONTENT_CLAIMS)) {
-    chargeWork(budget)
+    if (!tryChargeWork(budget)) return 'budget_exhausted'
     const supports = await ctx.db.query('learnClaimSupports')
       .withIndex('by_userId_and_sessionContentClaimId', q =>
         q.eq('userId', content.userId).eq('sessionContentClaimId', claim._id))
@@ -1106,7 +1148,7 @@ export async function backfillDownstreamSessionContentRow(
           snapshotId = excerptSnapshotCache.get(excerptKey)
         }
         else {
-          chargeWork(budget)
+          if (!tryChargeWork(budget)) return 'budget_exhausted'
           snapshotId = (await ctx.db.get(support.sourceExcerptId))?.sourceSnapshotId
           excerptSnapshotCache.set(excerptKey, snapshotId)
         }
@@ -1123,11 +1165,11 @@ export async function backfillDownstreamSessionContentRow(
   let hasInvalidReference = false
   let allPositiveFolderDocuments = collected.size > 0
   for (const snapshotId of collected.values()) {
-    chargeWork(budget)
+    if (!tryChargeWork(budget)) return 'budget_exhausted'
     const snapshot = await ctx.db.get(snapshotId)
     let identity: Identity | null = null
     if (snapshot) {
-      chargeWork(budget)
+      if (!tryChargeWork(budget)) return 'budget_exhausted'
       identity = await ctx.db.get(snapshot.sourceIdentityId)
     }
     if (
@@ -1143,15 +1185,21 @@ export async function backfillDownstreamSessionContentRow(
       allPositiveFolderDocuments = false
       continue
     }
-    if (
-      (identity.origin === 'folder_document' && snapshot.publicAccess === undefined)
-      || await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity, budget)
-    ) {
+    if (identity.origin === 'folder_document' && snapshot.publicAccess === undefined) {
+      continue
+    }
+    const pilotFixture = await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity, budget)
+    if (pilotFixture === 'budget_exhausted') {
+      return 'budget_exhausted'
+    }
+    if (pilotFixture) {
       continue
     }
     allPositiveFolderDocuments = false
     webSnapshotIds.set(String(snapshot._id), snapshot._id)
-    await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity, budget)
+    if (await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity, budget) === 'budget_exhausted') {
+      return 'budget_exhausted'
+    }
   }
 
   const sortedWebIds = [...webSnapshotIds.values()].sort((a, b) => String(a).localeCompare(String(b)))
@@ -1203,7 +1251,7 @@ export async function backfillDownstreamStartReceiptRow(
   ctx: MutationCtx,
   receipt: PlanCommandReceipt,
   budget?: WorkBudget,
-): Promise<'web_tracked' | 'not_web' | 'skipped'> {
+): Promise<'web_tracked' | 'not_web' | 'skipped' | 'budget_exhausted'> {
   if (receipt.publicSourceAuditStatus !== undefined) {
     return 'skipped'
   }
@@ -1223,11 +1271,12 @@ export async function backfillDownstreamStartReceiptRow(
     await ctx.db.patch(receipt._id, { publicSourceAuditStatus: 'web_tracked' })
     return 'web_tracked'
   }
-  chargeWork(budget)
+  if (!tryChargeWork(budget)) return 'budget_exhausted'
   let content = await ctx.db.get(normalizedContentId)
   if (content && content.status === 'published' && content.publicSourceAuditStatus === undefined) {
-    await backfillDownstreamSessionContentRow(ctx, content, budget)
-    chargeWork(budget)
+    const contentOutcome = await backfillDownstreamSessionContentRow(ctx, content, budget)
+    if (contentOutcome === 'budget_exhausted') return 'budget_exhausted'
+    if (!tryChargeWork(budget)) return 'budget_exhausted'
     content = await ctx.db.get(normalizedContentId)
   }
   if (content && content.publicSourceAuditStatus === 'folder_only' && content.publicSourceSnapshotIds === undefined) {
@@ -1249,7 +1298,7 @@ export async function backfillDownstreamJobRow(
   ctx: MutationCtx,
   job: LearnJob,
   budget?: WorkBudget,
-): Promise<'web_tracked' | 'not_web' | 'skipped'> {
+): Promise<'web_tracked' | 'not_web' | 'skipped' | 'budget_exhausted'> {
   if (job.publicSourceAuditStatus !== undefined) {
     return 'skipped'
   }
@@ -1260,7 +1309,7 @@ export async function backfillDownstreamJobRow(
 
   let blueprint: BlueprintRevision | null = null
   if (job.blueprintRevisionId) {
-    chargeWork(budget)
+    if (!tryChargeWork(budget)) return 'budget_exhausted'
     blueprint = await ctx.db.get(job.blueprintRevisionId)
   }
 
@@ -1276,17 +1325,18 @@ export async function backfillDownstreamJobRow(
   if (job.type === 'mastery_scoring') {
     let session: Doc<'studySessions'> | null = null
     if (job.studySessionId) {
-      chargeWork(budget)
+      if (!tryChargeWork(budget)) return 'budget_exhausted'
       session = await ctx.db.get(job.studySessionId)
     }
     let content: SessionContent | null = null
     if (session?.startedSessionContentId) {
-      chargeWork(budget)
+      if (!tryChargeWork(budget)) return 'budget_exhausted'
       content = await ctx.db.get(session.startedSessionContentId)
     }
     if (content && content.status === 'published' && content.publicSourceAuditStatus === undefined) {
-      await backfillDownstreamSessionContentRow(ctx, content, budget)
-      chargeWork(budget)
+      const contentOutcome = await backfillDownstreamSessionContentRow(ctx, content, budget)
+      if (contentOutcome === 'budget_exhausted') return 'budget_exhausted'
+      if (!tryChargeWork(budget)) return 'budget_exhausted'
       content = await ctx.db.get(content._id)
     }
     if (
@@ -1311,7 +1361,7 @@ export async function backfillDownstreamJobRow(
     jobSnapshotIds.set(String(snapshotId), snapshotId)
   }
   if (job.briefSnapshotId !== undefined) {
-    chargeWork(budget)
+    if (!tryChargeWork(budget)) return 'budget_exhausted'
     const brief = await ctx.db.get(job.briefSnapshotId)
     if (!brief || brief.userId !== job.userId || brief.learningVoidId !== job.learningVoidId) {
       jobOverflow = true
@@ -1324,7 +1374,7 @@ export async function backfillDownstreamJobRow(
         }
         jobSnapshotIds.set(String(pin.sourceSnapshotId), pin.sourceSnapshotId)
       }
-      chargeWork(budget)
+      if (!tryChargeWork(budget)) return 'budget_exhausted'
       const briefDeps = await ctx.db.query('learnLearnerBriefDependencies')
         .withIndex('by_userId_and_briefSnapshotId', q =>
           q.eq('userId', job.userId).eq('briefSnapshotId', brief._id))
@@ -1347,26 +1397,32 @@ export async function backfillDownstreamJobRow(
   let sawWeb = false
   let allFolder = !jobOverflow && dispatchIds.length > 0
   for (const snapshotId of dispatchIds) {
-    chargeWork(budget)
+    if (!tryChargeWork(budget)) return 'budget_exhausted'
     const snapshot = await ctx.db.get(snapshotId)
     let identity: Identity | null = null
     if (snapshot) {
-      chargeWork(budget)
+      if (!tryChargeWork(budget)) return 'budget_exhausted'
       identity = await ctx.db.get(snapshot.sourceIdentityId)
     }
     if (!snapshot || !identity) {
       allFolder = false
       continue
     }
-    if (
-      (identity.origin === 'folder_document' && snapshot.publicAccess === undefined)
-      || await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity, budget)
-    ) {
+    if (identity.origin === 'folder_document' && snapshot.publicAccess === undefined) {
+      continue
+    }
+    const pilotFixture = await isVerifiedPilotFixtureSnapshot(ctx, snapshot, identity, budget)
+    if (pilotFixture === 'budget_exhausted') {
+      return 'budget_exhausted'
+    }
+    if (pilotFixture) {
       continue
     }
     allFolder = false
     sawWeb = true
-    await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity, budget)
+    if (await backfillValidWebSnapshotProvenanceIfNeeded(ctx, snapshot, identity, budget) === 'budget_exhausted') {
+      return 'budget_exhausted'
+    }
   }
   if (!sawWeb && !jobOverflow && (blueprint?.sourcePolicy === 'folder_only' || allFolder)) {
     await ctx.db.patch(job._id, { publicSourceAuditStatus: 'not_web' })
@@ -1429,7 +1485,12 @@ async function hasAnyRemainingUnmarkedDownstreamRow(ctx: ReadCtx): Promise<boole
     .withIndex('by_phaseGDownstreamAuditPending', q =>
       q.eq('phaseGDownstreamAuditPending', true))
     .first()
-  return pendingVoid !== null
+  if (pendingVoid !== null) return true
+  const pendingUser = await ctx.db.query('users')
+    .withIndex('by_phaseGDownstreamAuditPending', q =>
+      q.eq('phaseGDownstreamAuditPending', true))
+    .first()
+  return pendingUser !== null
 }
 
 /**
@@ -1496,13 +1557,16 @@ export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
     return { ok: false, reason: 'downstream_provenance_backfill_required' }
   }
 
-  const budget: WorkBudget = { used: probeCost, limit: maxRangeOps }
+  const budget: WorkBudget = { used: probeCost, limit: maxRangeOps, strict: true }
   let backfilledContent = 0
   for (const content of contentProbe) {
     if (budget.used >= budget.limit) {
       return { ok: false, reason: 'downstream_provenance_backfill_required' }
     }
     const outcome = await backfillDownstreamSessionContentRow(ctx, content, budget)
+    if (outcome === 'budget_exhausted' || budget.exhausted) {
+      return { ok: false, reason: 'downstream_provenance_backfill_required' }
+    }
     if (outcome !== 'skipped') backfilledContent++
   }
   let backfilledReceipts = 0
@@ -1511,6 +1575,9 @@ export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
       return { ok: false, reason: 'downstream_provenance_backfill_required' }
     }
     const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt, budget)
+    if (outcome === 'budget_exhausted' || budget.exhausted) {
+      return { ok: false, reason: 'downstream_provenance_backfill_required' }
+    }
     if (outcome !== 'skipped') backfilledReceipts++
   }
   let backfilledJobs = 0
@@ -1519,20 +1586,31 @@ export async function ensurePhaseGDownstreamLessonProvenanceBackfilled(
       return { ok: false, reason: 'downstream_provenance_backfill_required' }
     }
     const outcome = await backfillDownstreamJobRow(ctx, job, budget)
+    if (outcome === 'budget_exhausted' || budget.exhausted) {
+      return { ok: false, reason: 'downstream_provenance_backfill_required' }
+    }
     if (outcome !== 'skipped') backfilledJobs++
   }
   // Global downstream provenance is now 100% drained (0 unmarked published
   // lessons, start receipts, or migratable jobs remain). Best-effort clear
-  // pending void-level rollback guards within remaining budget.
-  if (budget.used < budget.limit) {
-    chargeWork(budget)
+  // pending void-level and owner-level rollback guards within remaining budget.
+  if (tryChargeWork(budget)) {
     const pendingVoids = await ctx.db.query('learningVoids')
       .withIndex('by_phaseGDownstreamAuditPending', q =>
         q.eq('phaseGDownstreamAuditPending', true))
-      .take(PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT)
-    for (const voidRow of pendingVoids) {
-      if (budget.used >= budget.limit) break
+      .take(PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT + 1)
+    const voidsDrained = pendingVoids.length <= PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT
+    for (const voidRow of pendingVoids.slice(0, PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT)) {
       await ctx.db.patch(voidRow._id, { phaseGDownstreamAuditPending: undefined })
+    }
+    if (voidsDrained && tryChargeWork(budget)) {
+      const pendingUsers = await ctx.db.query('users')
+        .withIndex('by_phaseGDownstreamAuditPending', q =>
+          q.eq('phaseGDownstreamAuditPending', true))
+        .take(PHASE_G_DOWNSTREAM_INLINE_BACKFILL_LIMIT)
+      for (const userRow of pendingUsers) {
+        await ctx.db.patch(userRow._id, { phaseGDownstreamAuditPending: undefined })
+      }
     }
   }
   return { ok: true, backfilledContent, backfilledReceipts, backfilledJobs }
@@ -1590,17 +1668,24 @@ export async function protectWithdrawnSnapshotDownstreamRows(
   let hasMore = false
   let stoppedForBudget = false
 
+  const strictBudget: WorkBudget = {
+    get used() { return budget.used },
+    set used(value: number) { budget.used = value },
+    get limit() { return budget.limit },
+    strict: true,
+    exhausted: false,
+  }
+
   const consumeBudget = (ops = 1): boolean => {
-    if (budget.used + ops > budget.limit) {
+    if (!tryChargeWork(strictBudget, ops)) {
       hasMore = true
       stoppedForBudget = true
       return false
     }
-    chargeWork(budget, ops)
     return true
   }
   const hasRemainingBudget = (): boolean => {
-    if (budget.used >= budget.limit) {
+    if (strictBudget.exhausted || strictBudget.used >= strictBudget.limit) {
       hasMore = true
       stoppedForBudget = true
       return false
@@ -1621,7 +1706,12 @@ export async function protectWithdrawnSnapshotDownstreamRows(
     for (const receipt of receipts.slice(0, INLINE_RECEIPT_LIMIT)) {
       if (receipt.command !== 'startStudySession' || receipt.publicSourceAuditStatus !== undefined) continue
       if (!hasRemainingBudget()) break
-      const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt, budget)
+      const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt, strictBudget)
+      if (outcome === 'budget_exhausted' || strictBudget.exhausted) {
+        hasMore = true
+        stoppedForBudget = true
+        break
+      }
       if (outcome !== 'skipped') {
         backfilledReceipts++
         processed++
@@ -1641,7 +1731,12 @@ export async function protectWithdrawnSnapshotDownstreamRows(
     checkedContentIds.add(key)
     if (content.status !== 'published' || content.publicSourceAuditStatus !== undefined) return
     if (!hasRemainingBudget()) return
-    const outcome = await backfillDownstreamSessionContentRow(ctx, content, budget)
+    const outcome = await backfillDownstreamSessionContentRow(ctx, content, strictBudget)
+    if (outcome === 'budget_exhausted' || strictBudget.exhausted) {
+      hasMore = true
+      stoppedForBudget = true
+      return
+    }
     if (outcome !== 'skipped') {
       backfilledContent++
       processed++
@@ -1749,7 +1844,11 @@ export async function protectWithdrawnSnapshotDownstreamRows(
     for (const job of voidJobs) {
       if (job.publicSourceAuditStatus !== undefined || !MIGRATABLE_JOB_STATUS_SET.has(job.status)) continue
       if (!hasRemainingBudget()) break
-      const outcome = await backfillDownstreamJobRow(ctx, job, budget)
+      const outcome = await backfillDownstreamJobRow(ctx, job, strictBudget)
+      if (outcome === 'budget_exhausted' || strictBudget.exhausted) {
+        hasMore = true
+        break
+      }
       if (outcome !== 'skipped') {
         backfilledJobs++
         processed++
@@ -1808,7 +1907,11 @@ export async function runWithdrawnVoidDownstreamProtectionStep(
   let backfilledJobs = 0
   let stoppedForBudget = false
 
-  const recordContentOutcome = (outcome: 'backfilled_web' | 'marked_folder_only' | 'marked_incomplete' | 'skipped') => {
+  const recordContentOutcome = (outcome: 'backfilled_web' | 'marked_folder_only' | 'marked_incomplete' | 'skipped' | 'budget_exhausted') => {
+    if (outcome === 'budget_exhausted') {
+      stoppedForBudget = true
+      return
+    }
     if (outcome === 'skipped') return
     if (outcome === 'backfilled_web') backfilledWebContent++
     else if (outcome === 'marked_folder_only') markedFolderOnlyContent++
@@ -1845,6 +1948,10 @@ export async function runWithdrawnVoidDownstreamProtectionStep(
         break
       }
       const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt, budget)
+      if (outcome === 'budget_exhausted') {
+        stoppedForBudget = true
+        break
+      }
       if (outcome !== 'skipped') {
         backfilledReceipts++
         processed++
@@ -1952,6 +2059,10 @@ export async function runWithdrawnVoidDownstreamProtectionStep(
           break
         }
         const outcome = await backfillDownstreamJobRow(ctx, job, budget)
+        if (outcome === 'budget_exhausted') {
+          stoppedForBudget = true
+          break
+        }
         if (outcome !== 'skipped') {
           backfilledJobs++
           processed++
@@ -2108,6 +2219,11 @@ export async function runPhaseGDownstreamLessonProvenanceBackfillBatch(
         break
       }
       const outcome = await backfillDownstreamSessionContentRow(ctx, content, budget)
+      if (outcome === 'budget_exhausted') {
+        hasMore = true
+        stoppedForBudget = true
+        break
+      }
       if (outcome === 'backfilled_web') backfilledWebContent++
       else if (outcome === 'marked_folder_only') markedFolderOnlyContent++
       else if (outcome === 'marked_incomplete') markedIncompleteContent++
@@ -2135,6 +2251,11 @@ export async function runPhaseGDownstreamLessonProvenanceBackfillBatch(
           break
         }
         const outcome = await backfillDownstreamStartReceiptRow(ctx, receipt, budget)
+        if (outcome === 'budget_exhausted') {
+          hasMore = true
+          stoppedForBudget = true
+          break
+        }
         if (outcome !== 'skipped') backfilledReceipts++
         processed++
         remaining--
@@ -2157,6 +2278,11 @@ export async function runPhaseGDownstreamLessonProvenanceBackfillBatch(
           break
         }
         const outcome = await backfillDownstreamJobRow(ctx, job, budget)
+        if (outcome === 'budget_exhausted') {
+          hasMore = true
+          stoppedForBudget = true
+          break
+        }
         if (outcome !== 'skipped') backfilledJobs++
         processed++
         remaining--
@@ -2185,6 +2311,32 @@ export async function runPhaseGDownstreamLessonProvenanceBackfillBatch(
           break
         }
         await ctx.db.patch(voidRow._id, { phaseGDownstreamAuditPending: undefined })
+        processed++
+        remaining--
+      }
+    }
+  }
+
+  // 5. Clear owner-level `users.phaseGDownstreamAuditPending` markers ONLY once
+  //    every pending Learning Void rollback guard has also drained.
+  if (!hasMore && !stoppedForBudget && remaining > 0) {
+    if (processed > 0 && budget.used >= budget.limit) {
+      stoppedForBudget = true
+    }
+    else {
+      chargeWork(budget)
+      const pendingUsers = await ctx.db.query('users')
+        .withIndex('by_phaseGDownstreamAuditPending', q =>
+          q.eq('phaseGDownstreamAuditPending', true))
+        .take(remaining + 1)
+      if (pendingUsers.length > remaining) hasMore = true
+      for (const userRow of pendingUsers.slice(0, remaining)) {
+        if (processed > 0 && budget.used >= budget.limit) {
+          hasMore = true
+          stoppedForBudget = true
+          break
+        }
+        await ctx.db.patch(userRow._id, { phaseGDownstreamAuditPending: undefined })
         processed++
         remaining--
       }

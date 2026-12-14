@@ -107,6 +107,7 @@ export default defineSchema({
     hasLearnerModelRecords: v.optional(v.boolean()),
     hasPhaseGSearchRecords: v.optional(v.boolean()),
     hasPhaseGFolderlessRecords: v.optional(v.boolean()),
+    phaseGDownstreamAuditPending: v.optional(v.literal(true)),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
       opportunityId: v.id('learnAssessmentOpportunities'), studySessionId: v.id('studySessions'),
@@ -120,7 +121,8 @@ export default defineSchema({
       boundAt: v.number(),
     })),
   }).index('by_tokenIdentifier', ['tokenIdentifier'])
-    .index('by_tokenIdentifier_and_hasTodayAdmissions', ['tokenIdentifier', 'hasTodayAdmissions']),
+    .index('by_tokenIdentifier_and_hasTodayAdmissions', ['tokenIdentifier', 'hasTodayAdmissions'])
+    .index('by_phaseGDownstreamAuditPending', ['phaseGDownstreamAuditPending']),
 
   learnPilotFolderTombstones: defineTable({
     folderId: v.id('folders'),

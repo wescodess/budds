@@ -13,9 +13,11 @@ import {
   hasStoredDownstreamLessonProvenance,
   isContentPublicSourceAuthorityRequired,
   isDownstreamPublicSourceWithdrawn,
+  isOwnerDownstreamAuditPending,
   isVoidDownstreamAuditPending,
   verifySessionContentPublicSourcesLive,
 } from './learnPhaseGDownstreamAuthority'
+import { observedLearnOwner } from './learnV2Access'
 import { hasStoredPublicSourceProvenance } from './learnPhaseGSourceAuthority'
 
 const MAX_ACTIVITY_EVIDENCE_REFERENCES = 16
@@ -79,6 +81,7 @@ export async function loadAdaptiveClaimProjection(
     evidenceReferences: EvidenceReference[]
     learningVoidId?: Id<'learningVoids'>
     learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null
+    owner?: Pick<Doc<'users'>, 'phaseGDownstreamAuditPending'> | null
     blueprint?: (Pick<Doc<'learnBlueprintRevisions'>, 'sourcePolicy'> & Partial<Pick<Doc<'learnBlueprintRevisions'>, 'learningVoidId'>>) | null
     preloadedSessionContent?: Doc<'sessionContent'> | null
   },
@@ -88,31 +91,55 @@ export async function loadAdaptiveClaimProjection(
     : await ctx.db.get(input.sessionContentId)
   const graph = await loadAdaptiveClaimGraph(ctx, input.evidenceReferences)
   let resolvedLearningVoid = input.learningVoid
+  const resolvedOwner = input.owner !== undefined
+    ? input.owner
+    : ('meta' in ctx && ctx.meta !== undefined ? observedLearnOwner(ctx as QueryCtx, input.userId) : undefined)
+  const ownerAuditPending = isOwnerDownstreamAuditPending(resolvedOwner)
+  let preloadedBlueprintForAudit: Doc<'learnBlueprintRevisions'> | null | undefined
   if (
     resolvedLearningVoid === undefined
     && !HAS_PHASE_G_CAPABILITIES
     && sessionContent
     && !hasStoredDownstreamLessonProvenance(sessionContent)
     && sessionContent.publicSourceAuditStatus !== 'folder_only'
-    && graph.some(entry => entry.snapshot !== null && (entry.snapshot.rightsKeysIndexed === true || hasStoredPublicSourceProvenance(entry.snapshot)))
+    && (
+      ownerAuditPending
+      || graph.some(entry => entry.snapshot !== null && (entry.snapshot.rightsKeysIndexed === true || hasStoredPublicSourceProvenance(entry.snapshot)))
+    )
   ) {
-    const voidIdForAudit = input.learningVoidId
+    let voidIdForAudit = input.learningVoidId
       ?? graph.find(entry => entry.snapshot)?.snapshot?.learningVoidId
       ?? input.blueprint?.learningVoidId
+    if (!voidIdForAudit && sessionContent.blueprintRevisionId) {
+      preloadedBlueprintForAudit = await ctx.db.get(sessionContent.blueprintRevisionId)
+      voidIdForAudit = preloadedBlueprintForAudit?.learningVoidId
+    }
     if (voidIdForAudit) {
       resolvedLearningVoid = await ctx.db.get(voidIdForAudit)
     }
   }
   let manifestWithdrawn = false
-  if (sessionContent && isContentPublicSourceAuthorityRequired(sessionContent, input.blueprint, resolvedLearningVoid)) {
+  if (
+    ownerAuditPending
+    && !HAS_PHASE_G_CAPABILITIES
+    && sessionContent
+    && !hasStoredDownstreamLessonProvenance(sessionContent)
+    && sessionContent.publicSourceAuditStatus !== 'folder_only'
+    && !resolvedLearningVoid
+  ) {
+    manifestWithdrawn = true
+  }
+  else if (sessionContent && isContentPublicSourceAuthorityRequired(sessionContent, input.blueprint ?? preloadedBlueprintForAudit, resolvedLearningVoid)) {
     const resolvedBlueprint = input.blueprint !== undefined
       ? input.blueprint
-      : (HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(resolvedLearningVoid))
-        && !hasStoredDownstreamLessonProvenance(sessionContent)
-        && sessionContent.publicSourceAuditStatus !== 'folder_only'
-        && sessionContent.blueprintRevisionId
-        ? await ctx.db.get(sessionContent.blueprintRevisionId)
-        : null
+      : preloadedBlueprintForAudit !== undefined
+        ? preloadedBlueprintForAudit
+        : (HAS_PHASE_G_CAPABILITIES || isVoidDownstreamAuditPending(resolvedLearningVoid))
+            && !hasStoredDownstreamLessonProvenance(sessionContent)
+            && sessionContent.publicSourceAuditStatus !== 'folder_only'
+            && sessionContent.blueprintRevisionId
+          ? await ctx.db.get(sessionContent.blueprintRevisionId)
+          : null
     if (isContentPublicSourceAuthorityRequired(sessionContent, resolvedBlueprint, resolvedLearningVoid)) {
       const resolvedVoidId = input.learningVoidId
         ?? graph.find(entry => entry.snapshot)?.snapshot?.learningVoidId
@@ -224,6 +251,7 @@ export async function loadPhaseDAdaptiveClaimProjection(
     surfaceRolesByOrder: ReadonlyMap<number, LearnTeachingSurfaceRole[]>
     blueprint?: Pick<Doc<'learnBlueprintRevisions'>, 'sourcePolicy'> | null
     learningVoid?: Pick<Doc<'learningVoids'>, 'phaseGDownstreamAuditPending'> | null
+    owner?: Pick<Doc<'users'>, 'phaseGDownstreamAuditPending'> | null
     preloadedSessionContent?: Doc<'sessionContent'> | null
   },
 ): Promise<LoadedPhaseDAdaptiveClaimProjection> {
@@ -242,11 +270,24 @@ export async function loadPhaseDAdaptiveClaimProjection(
   ) {
     return { claims: [], integrityState: 'unavailable' }
   }
+  const resolvedOwner = input.owner !== undefined
+    ? input.owner
+    : ('meta' in ctx && ctx.meta !== undefined ? observedLearnOwner(ctx as QueryCtx, input.userId) : undefined)
+  let resolvedLearningVoid = input.learningVoid
   if (
-    isContentPublicSourceAuthorityRequired(sessionContent, input.blueprint, input.learningVoid)
+    resolvedLearningVoid === undefined
+    && !HAS_PHASE_G_CAPABILITIES
+    && !hasStoredDownstreamLessonProvenance(sessionContent)
+    && sessionContent.publicSourceAuditStatus !== 'folder_only'
+    && isOwnerDownstreamAuditPending(resolvedOwner)
+  ) {
+    resolvedLearningVoid = await ctx.db.get(input.learningVoidId)
+  }
+  if (
+    isContentPublicSourceAuthorityRequired(sessionContent, input.blueprint, resolvedLearningVoid)
     && !(await verifySessionContentPublicSourcesLive(ctx, input.userId, sessionContent, input.learningVoidId, {
       blueprint: input.blueprint,
-      learningVoid: input.learningVoid,
+      learningVoid: resolvedLearningVoid,
     })).ok
   ) {
     return { claims: [], integrityState: 'unavailable' }
@@ -410,7 +451,7 @@ export async function loadPhaseDAdaptiveClaimProjection(
         },
       })
 
-      const publicSourceWithdrawn = snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { learningVoid: input.learningVoid })
+      const publicSourceWithdrawn = snapshot !== null && await isDownstreamPublicSourceWithdrawn(ctx, snapshot, identity, { learningVoid: resolvedLearningVoid })
       const normalized = folderDocumentMissing
         ? {
             ...candidate,
@@ -435,7 +476,7 @@ export async function loadPhaseDAdaptiveClaimProjection(
       }
       if (normalized.integrityState === 'accepted') {
         bestProjection = normalized
-        if (!HAS_PHASE_G_CAPABILITIES && !hasStoredDownstreamLessonProvenance(sessionContent) && !isVoidDownstreamAuditPending(input.learningVoid)) {
+        if (!HAS_PHASE_G_CAPABILITIES && !hasStoredDownstreamLessonProvenance(sessionContent) && !isVoidDownstreamAuditPending(resolvedLearningVoid)) {
           break
         }
         continue
