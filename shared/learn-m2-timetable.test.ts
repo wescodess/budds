@@ -530,5 +530,32 @@ describe('computeGuiltFreeMissedSessionReflow', () => {
     expect(cap45TwoWeeks.unplacedSessions).toEqual([
       { studySessionId: 'm3', learningVoidId: 'void_la', reason: 'weekly_budget_exhausted' },
     ])
+
+    // 3. Cross-week occupied session (Sunday 23:30–Monday 00:30 UTC) allocates 30m into Monday's week:
+    //    under a 60m weekly cap, a 60m Monday reflow exceeds budget (30+60=90>60) and stays unplaced.
+    const crossWeek = computeGuiltFreeMissedSessionReflow({
+      nowUtcMs: MONDAY_MORNING_UTC,
+      horizonDays: 7,
+      budget: standardBudget({
+        weeklyMinutesCap: 60,
+        dailyWindows: [{ weekday: 1, start: '09:00', end: '12:00' }],
+      }),
+      missedSessions: [
+        { studySessionId: 'm_60', learningVoidId: 'void_la', subjectTitle: 'Linear Algebra', originalStartAt: Date.UTC(2026, 11, 13, 10, 0, 0), durationMinutes: 60 },
+      ],
+      occupiedSessions: [
+        {
+          studySessionId: 'sunday_crossing_monday',
+          learningVoidId: 'void_sql',
+          status: 'completed',
+          startAt: Date.UTC(2026, 11, 13, 23, 30, 0), // Sunday 23:30 UTC
+          endAt: Date.UTC(2026, 11, 14, 0, 30, 0), // Monday 00:30 UTC (+30m into Monday's week)
+        },
+      ],
+    })
+    expect(crossWeek.totalReflowed).toBe(0)
+    expect(crossWeek.unplacedSessions).toEqual([
+      { studySessionId: 'm_60', learningVoidId: 'void_la', reason: 'weekly_budget_exhausted' },
+    ])
   })
 })

@@ -894,6 +894,90 @@ describe('2 & 3. Multi-subject portfolio, weekly budget, conflict-free timetable
     expect(await t.run(ctx => ctx.db.get(graph.studySessionId))).toMatchObject({ status: 'planned', revision: 2 })
     expect(await t.run(ctx => ctx.db.get(missed2Id))).toMatchObject({ status: 'missed', revision: 1 })
   })
+
+  test('260 historical completed compact states do not truncate current planning/reflow, and cross-week Sunday-Monday commitments count toward Monday weekly cap', async () => {
+    const t = convexTest(schema, modules)
+    const graph = await seedSubjectGraph(t, USER_A, {
+      title: 'Operating Systems',
+      sessionStartAt: Date.UTC(2026, 11, 13, 9, 0, 0),
+      sessionEndAt: Date.UTC(2026, 11, 13, 10, 0, 0),
+      sessionStatus: 'missed',
+    })
+    const asA = t.withIdentity(USER_A)
+    await asA.mutation(api.learnM2DailyLoop.upsertLearnerWeeklyBudget, {
+      timezone: 'UTC',
+      weeklyMinutesCap: 60,
+      minRestMinutes: 10,
+      dailyWindows: [{ weekday: 1, start: '09:00', end: '12:00' }],
+    })
+
+    // Seed 260 historical completed sessions WITH valid compact learnSessionStates rows.
+    await t.run(async (ctx) => {
+      for (let i = 0; i < 260; i++) {
+        const startAt = Date.UTC(2025, 0, 1, 8, 0, 0) + i * 3_600_000
+        const sessionId = await ctx.db.insert('studySessions', {
+          userId: USER_A.tokenIdentifier,
+          studyPlanRevisionId: graph.studyPlanRevisionId,
+          primaryObjectiveId: graph.objectiveId,
+          status: 'completed',
+          revision: 1,
+          scheduledStartAt: startAt,
+          scheduledEndAt: startAt + 25 * 60_000,
+          effectiveDurationMinutes: 25,
+          hasCompactState: true,
+        })
+        await ctx.db.insert('learnSessionStates', {
+          userId: USER_A.tokenIdentifier,
+          studyPlanRevisionId: graph.studyPlanRevisionId,
+          primaryObjectiveId: graph.objectiveId,
+          status: 'completed',
+          revision: 1,
+          scheduledStartAt: startAt,
+          scheduledEndAt: startAt + 25 * 60_000,
+          effectiveDurationMinutes: 25,
+          sessionId,
+          sessionCreatedAt: startAt,
+          fixed: false,
+        })
+      }
+    })
+
+    // Planning must NOT truncate on 260 historical completed compact states.
+    const tt = await asA.query(api.learnM2DailyLoop.computeCrossSubjectTimetable, {
+      nowUtcMs: BASE_TIME,
+      startLocalDate: '2026-12-14',
+      horizonDays: 7,
+    })
+    if (!tt.enabled) throw new Error('Expected enabled timetable')
+    expect(tt.inventoryTruncated).toBe(false)
+    expect(tt.timetable.blocks.length).toBeGreaterThan(0)
+
+    // Seed a completed Sunday 23:30 - Monday 00:30 UTC session (30m spills into Monday's week).
+    await t.run(ctx => ctx.db.insert('studySessions', {
+      userId: USER_A.tokenIdentifier,
+      studyPlanRevisionId: graph.studyPlanRevisionId,
+      primaryObjectiveId: graph.objectiveId,
+      status: 'completed',
+      revision: 1,
+      scheduledStartAt: Date.UTC(2026, 11, 13, 23, 30, 0),
+      scheduledEndAt: Date.UTC(2026, 11, 14, 0, 30, 0),
+      effectiveDurationMinutes: 60,
+    }))
+
+    // Under a 60m cap, the 60m missed session cannot be placed into Monday's week (30 + 60 = 90 > 60).
+    const crossWeekReflow = await asA.mutation(api.learnM2DailyLoop.reflowCrossSubjectMissedSessions, {
+      nowUtcMs: BASE_TIME,
+      horizonDays: 7,
+      apply: true,
+    })
+    if (!crossWeekReflow.enabled) throw new Error('Expected enabled reflow')
+    expect(crossWeekReflow.inventoryTruncated).toBe(false)
+    expect(crossWeekReflow.result.totalReflowed).toBe(0)
+    expect(crossWeekReflow.result.unplacedSessions).toEqual([
+      { studySessionId: String(graph.studySessionId), learningVoidId: String(graph.learningVoidId), reason: 'weekly_budget_exhausted' },
+    ])
+    expect(await t.run(ctx => ctx.db.get(graph.studySessionId))).toMatchObject({ status: 'missed', revision: 1 })
+  })
 })
 
 describe('4 & 5. Misconception register (#20 isolation) & weekly review summary', () => {

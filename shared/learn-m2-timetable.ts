@@ -1182,14 +1182,24 @@ export function computeGuiltFreeMissedSessionReflow(input: MissedSessionReflowIn
     }
   }
 
-  // Track committed blocking minutes per local ISO calendar week so reflow strictly
-  // respects effectiveWeeklyBudgetMinutes alongside existing weekly commitments.
+  // Track committed blocking minutes per local ISO calendar week, splitting any
+  // interval crossing a local week boundary across every intersected week.
   const committedMinutesByWeek = new Map<string, number>()
   for (const busy of blockingOccupied) {
-    const busyLocalDate = localDateAtInstant(busy.startAt, budget.timezone)
-    const weekKey = weekStartLocalDate(busyLocalDate)
-    const busyMinutes = Math.max(1, Math.round((busy.endAt - busy.startAt) / MINUTE_MS))
-    committedMinutesByWeek.set(weekKey, (committedMinutesByWeek.get(weekKey) ?? 0) + busyMinutes)
+    let cursor = busy.startAt
+    while (cursor < busy.endAt) {
+      const weekKey = weekStartLocalDate(localDateAtInstant(cursor, budget.timezone))
+      const nextWeekStartMs = resolveLocalInstant(
+        parseLocalDate(weekKey, 'weekKey').add({ days: 7 }),
+        { hour: 0, minute: 0 },
+        budget.timezone,
+      ).instantMs
+      const segmentEnd = nextWeekStartMs > cursor ? Math.min(busy.endAt, nextWeekStartMs) : busy.endAt
+      const segmentMinutes = Math.max(1, Math.ceil((segmentEnd - cursor) / MINUTE_MS))
+      committedMinutesByWeek.set(weekKey, (committedMinutesByWeek.get(weekKey) ?? 0) + segmentMinutes)
+      if (segmentEnd <= cursor) break
+      cursor = segmentEnd
+    }
   }
 
   const reflowedSessions: M2ReflowedSession[] = []

@@ -504,41 +504,57 @@ async function loadOwnedStudySessionsWithVoid(
   voidById: ReadonlyMap<Id<'learningVoids'>, Doc<'learningVoids'>>,
   slices: readonly SessionSliceSpec[],
 ): Promise<{ sessions: OwnedStudySessionEntry[], truncated: boolean }> {
-  const [slicePages, compactRowsRaw] = await Promise.all([
+  type ScheduledStartRange<R> = {
+    gte: (field: 'scheduledStartAt', value: number) => {
+      lt: (field: 'scheduledStartAt', value: number) => R
+      lte: (field: 'scheduledStartAt', value: number) => R
+    } & R
+    lt: (field: 'scheduledStartAt', value: number) => R
+    lte: (field: 'scheduledStartAt', value: number) => R
+  } & R
+  const applySliceRange = <R>(
+    base: ScheduledStartRange<R>,
+    slice: SessionSliceSpec,
+  ): R => {
+    if (slice.minStartAt !== undefined && slice.maxStartAt !== undefined) {
+      return slice.maxExclusive
+        ? base.gte('scheduledStartAt', slice.minStartAt).lt('scheduledStartAt', slice.maxStartAt)
+        : base.gte('scheduledStartAt', slice.minStartAt).lte('scheduledStartAt', slice.maxStartAt)
+    }
+    if (slice.minStartAt !== undefined) return base.gte('scheduledStartAt', slice.minStartAt)
+    if (slice.maxStartAt !== undefined) {
+      return slice.maxExclusive
+        ? base.lt('scheduledStartAt', slice.maxStartAt)
+        : base.lte('scheduledStartAt', slice.maxStartAt)
+    }
+    return base
+  }
+  const [slicePages, compactSlicePages] = await Promise.all([
     Promise.all(slices.map(slice =>
       ctx.db
         .query('studySessions')
-        .withIndex('by_userId_and_status_and_scheduledStartAt', (q) => {
-          const base = q.eq('userId', userId).eq('status', slice.status)
-          if (slice.minStartAt !== undefined && slice.maxStartAt !== undefined) {
-            return slice.maxExclusive
-              ? base.gte('scheduledStartAt', slice.minStartAt).lt('scheduledStartAt', slice.maxStartAt)
-              : base.gte('scheduledStartAt', slice.minStartAt).lte('scheduledStartAt', slice.maxStartAt)
-          }
-          if (slice.minStartAt !== undefined) {
-            return base.gte('scheduledStartAt', slice.minStartAt)
-          }
-          if (slice.maxStartAt !== undefined) {
-            return slice.maxExclusive
-              ? base.lt('scheduledStartAt', slice.maxStartAt)
-              : base.lte('scheduledStartAt', slice.maxStartAt)
-          }
-          return base
-        })
+        .withIndex('by_userId_and_status_and_scheduledStartAt', q =>
+          applySliceRange(q.eq('userId', userId).eq('status', slice.status), slice))
         .take(MAX_SESSIONS_SCAN + 1),
     )),
-    ctx.db
-      .query('learnSessionStates')
-      .withIndex('by_userId', q => q.eq('userId', userId))
-      .take(MAX_SESSIONS_SCAN + 1),
+    Promise.all(slices.map(slice =>
+      ctx.db
+        .query('learnSessionStates')
+        .withIndex('by_userId_and_status_and_scheduledStartAt', q =>
+          applySliceRange(q.eq('userId', userId).eq('status', slice.status), slice))
+        .take(MAX_SESSIONS_SCAN + 1),
+    )),
   ])
 
-  let truncated = compactRowsRaw.length > MAX_SESSIONS_SCAN
+  let truncated = false
   const compactBySessionId = new Map<Id<'studySessions'>, Doc<'studySessions'>>()
-  for (const stateRow of compactRowsRaw.slice(0, MAX_SESSIONS_SCAN)) {
-    if (stateRow.userId !== userId || hasStoredPilotScope(stateRow)) continue
-    const projected = projectLearnSessionState(stateRow)
-    compactBySessionId.set(projected._id, projected)
+  for (const compactPage of compactSlicePages) {
+    if (compactPage.length > MAX_SESSIONS_SCAN) truncated = true
+    for (const stateRow of compactPage.slice(0, MAX_SESSIONS_SCAN)) {
+      if (stateRow.userId !== userId || hasStoredPilotScope(stateRow)) continue
+      const projected = projectLearnSessionState(stateRow)
+      compactBySessionId.set(projected._id, projected)
+    }
   }
 
   const candidateById = new Map<Id<'studySessions'>, Doc<'studySessions'>>()
