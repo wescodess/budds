@@ -56,6 +56,18 @@ import {
   learnLearnerModelProjectionFields,
   learnLearnerModelStateFields,
 } from '../shared/learn-v2-learner-model'
+import { LEARN_M2_DAILY_LOOP_STORAGE_VERSION } from '../shared/learn-m2-capabilities'
+import {
+  m2DailyEnergyModeValidator,
+  m2DailyWindowValidator,
+  m2HintTierValidator,
+  m2MisconceptionStatusValidator,
+  m2ResumePhaseValidator,
+  m2SessionPhaseValidator,
+  m2SubjectLifecycleValidator,
+  m2SubjectPriorityValidator,
+  m2TimerStateValidator,
+} from '../shared/learn-m2-timetable'
 import { QUIZ_RUBRIC_GRADE_VERSION, quizGradingCriterionValidator, quizCriterionResultValidator, quizGradeSourceValidator } from '../shared/quiz-grading'
 
 const teachingExecutionRefField = v.optional(v.object({
@@ -107,6 +119,7 @@ export default defineSchema({
     hasLearnerModelRecords: v.optional(v.boolean()),
     hasPhaseGSearchRecords: v.optional(v.boolean()),
     hasPhaseGFolderlessRecords: v.optional(v.boolean()),
+    hasM2DailyLoopRecords: v.optional(v.boolean()),
     phaseGDownstreamAuditPending: v.optional(v.literal(true)),
     hasTodayAdmissions: v.optional(v.literal(true)),
     activeTodayAdmissions: v.optional(v.array(v.object({
@@ -1894,7 +1907,8 @@ export default defineSchema({
     .index('by_userId_and_studyPlanRevisionId_and_fixed', ['userId', 'studyPlanRevisionId', 'fixed'])
     .index('by_userId_and_carriedPlanRevisionId', ['userId', 'carriedPlanRevisionId'])
     .index('by_userId_and_status_and_fixed_and_carriedPlanRevisionId', ['userId', 'status', 'fixed', 'carriedPlanRevisionId'])
-    .index('by_owner_pilot_status_fixed_carriedPlanRevisionId', ['userId', 'pilotScoped', 'status', 'fixed', 'carriedPlanRevisionId']),
+    .index('by_owner_pilot_status_fixed_carriedPlanRevisionId', ['userId', 'pilotScoped', 'status', 'fixed', 'carriedPlanRevisionId'])
+    .index('by_userId_and_status_and_scheduledStartAt', ['userId', 'status', 'scheduledStartAt']),
   learnPlanCommandReceipts: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), learningVoidId: v.id('learningVoids'), idempotencyKey: v.string(), command: v.string(), requestFingerprint: v.string(), response: v.string(), publicSourceAuditStatus: v.optional(v.union(v.literal('web_tracked'), v.literal('not_web'))), teachingExecutionRef: teachingExecutionRefField, createdAt: v.number() }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_idempotencyKey', ['userId', 'idempotencyKey']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_command_and_publicSourceAuditStatus', ['command', 'publicSourceAuditStatus']),
   learnPlanAuditEvents: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), learningVoidId: v.id('learningVoids'), studyPlanRevisionId: v.optional(v.id('studyPlanRevisions')), studySessionId: v.optional(v.id('studySessions')), reasonCode: v.string(), details: v.string(), createdAt: v.number() }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_learningVoidId', ['userId', 'learningVoidId']).index('by_userId_and_studyPlanRevisionId', ['userId', 'studyPlanRevisionId']),
   studySessionRetrievalObjectives: defineTable({ pilotScoped: v.optional(v.literal(true)), userId: v.string(), studySessionId: v.id('studySessions'), objectiveId: v.id('learnObjectives'), order: v.number(), selectionMode: v.optional(v.union(v.literal('prior_exposure'), v.literal('prerequisite_review'), v.literal('legacy'))), priorDeliveryExposureId: v.optional(v.id('learnAssessmentExposures')), blueprintRevisionId: v.optional(v.id('learnBlueprintRevisions')) }).index('by_userId', ['userId']).index('by_owner_pilot', ['userId', 'pilotScoped']).index('by_userId_and_studySessionId_and_order', ['userId', 'studySessionId', 'order']),
@@ -3093,4 +3107,83 @@ export default defineSchema({
     updatedAt: v.number(),
   })
     .index('by_productMonthKey_and_lane', ['productMonthKey', 'lane']),
+
+  // Milestone M2 Personal University Daily Loop & In-Session Tutor Backend (strictly additive).
+  learnSessionWorkingState: defineTable({
+    storageVersion: v.literal(LEARN_M2_DAILY_LOOP_STORAGE_VERSION),
+    userId: v.string(),
+    studySessionId: v.id('studySessions'),
+    learningVoidId: v.id('learningVoids'),
+    phase: m2SessionPhaseValidator,
+    resumePhase: v.optional(m2ResumePhaseValidator),
+    draftText: v.string(),
+    draftRevision: v.number(),
+    activeStudySeconds: v.number(),
+    activeStudyMinutes: v.number(),
+    hintTierUsed: m2HintTierValidator,
+    assistedHelpUsed: v.boolean(),
+    timerState: m2TimerStateValidator,
+    lastSavedAt: v.number(),
+    endedPartiallyAt: v.optional(v.number()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_studySessionId', ['userId', 'studySessionId'])
+    .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
+    .index('by_userId_and_lastSavedAt', ['userId', 'lastSavedAt']),
+
+  learnSubjectPortfolioProfiles: defineTable({
+    storageVersion: v.literal(LEARN_M2_DAILY_LOOP_STORAGE_VERSION),
+    userId: v.string(),
+    learningVoidId: v.id('learningVoids'),
+    lifecycle: m2SubjectLifecycleValidator,
+    priority: m2SubjectPriorityValidator,
+    targetWeeklyMinutes: v.optional(v.number()),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_learningVoidId', ['userId', 'learningVoidId'])
+    .index('by_userId_and_lifecycle', ['userId', 'lifecycle']),
+
+  learnWeeklyAvailabilityProfiles: defineTable({
+    storageVersion: v.literal(LEARN_M2_DAILY_LOOP_STORAGE_VERSION),
+    userId: v.string(),
+    timezone: v.string(),
+    weeklyMinutesCap: v.number(),
+    dailyWindows: v.array(m2DailyWindowValidator),
+    minRestMinutes: v.number(),
+    preferredEnergyMode: v.optional(m2DailyEnergyModeValidator),
+    dailyEnergySelection: v.optional(v.object({
+      localDate: v.string(),
+      mode: m2DailyEnergyModeValidator,
+      selectedAt: v.number(),
+    })),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId']),
+
+  learnMisconceptionResolutions: defineTable({
+    storageVersion: v.literal(LEARN_M2_DAILY_LOOP_STORAGE_VERSION),
+    userId: v.string(),
+    tag: v.string(),
+    objectiveId: v.optional(v.id('learnObjectives')),
+    learningVoidId: v.optional(v.id('learningVoids')),
+    conceptKey: v.optional(v.string()),
+    resolutionKey: v.string(),
+    status: m2MisconceptionStatusValidator,
+    resolvedAt: v.optional(v.number()),
+    learnerNote: v.optional(v.string()),
+    revision: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_userId', ['userId'])
+    .index('by_userId_and_resolutionKey', ['userId', 'resolutionKey'])
+    .index('by_userId_and_status', ['userId', 'status'])
+    .index('by_userId_and_objectiveId', ['userId', 'objectiveId']),
 })

@@ -22,6 +22,7 @@ import { isAnyPhaseDProgressionEnabled } from './lib/learnV2RevisionReplacement'
 import { isAnyPhaseDTeachingEnabled } from './lib/learnV2LearnerBrief'
 import { HAS_PHASE_E_CAPABILITIES, isLearnPhaseECollection } from '../shared/learn-phase-e-capabilities'
 import { HAS_PHASE_G_CAPABILITIES, isLearnPhaseGCollection } from '../shared/learn-phase-g-capabilities'
+import { HAS_M2_DAILY_LOOP_CAPABILITIES, isLearnM2DailyLoopCollection } from '../shared/learn-m2-capabilities'
 import { isLearnProgressionCollection } from '../shared/learn-v2-progression-storage-manifest'
 import { isLearnTeachingBriefCollection } from '../shared/learn-v2-teaching-storage-manifest'
 import { PHASE_G_DELETED_OWNER, preparePhaseGReservationForAccountDeletion } from './learnPhaseGSearch'
@@ -61,14 +62,14 @@ const baseTables = Object.entries(retirementTablePolicy).flatMap(([table, policy
   policy.kind === 'owner' && !isLearnPhaseGCollection(table) ? [{ table: table as TableNames, index: policy.index }] : [])
 const phaseGTables = Object.entries(retirementTablePolicy).flatMap(([table, policy]) =>
   policy.kind === 'owner' && isLearnPhaseGCollection(table) ? [{ table: table as TableNames, index: policy.index }] : [])
-const tables = [...baseTables, ...phaseGTables]
 
 const inventoryTables = Object.entries(retirementTablePolicy)
   .filter(([table, policy]) => policy.kind !== 'authority'
     && (isAnyPhaseDProgressionEnabled() || !isLearnProgressionCollection(table))
     && (isAnyPhaseDTeachingEnabled() || !isLearnTeachingBriefCollection(table))
     && (HAS_PHASE_E_CAPABILITIES || !isLearnPhaseECollection(table))
-    && (HAS_PHASE_G_CAPABILITIES || !isLearnPhaseGCollection(table)))
+    && (HAS_PHASE_G_CAPABILITIES || !isLearnPhaseGCollection(table))
+    && (HAS_M2_DAILY_LOOP_CAPABILITIES || !isLearnM2DailyLoopCollection(table)))
   .map(([table]) => table as TableNames)
 inventoryTables.push('learnPilotRetirementRows')
 export const activationInventoryTables: readonly TableNames[] = inventoryTables
@@ -590,9 +591,12 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
     ...membership.slice(0, membershipBatchSize).flatMap(entry => membershipTarget(ctx, entry) ?? [])])
   let paginated = false
   const db = ctx.db as GenericDatabaseWriter<GenericDataModel>
-  const activeTableCount = HAS_PHASE_G_CAPABILITIES ? tables.length : baseTables.length
-  for (let checked = 0; checked < 24 && table < activeTableCount; checked++) {
-    const entry = tables[table]!
+  const activeTables = [
+    ...baseTables,
+    ...(HAS_PHASE_G_CAPABILITIES ? phaseGTables : []),
+  ]
+  for (let checked = 0; checked < 24 && table < activeTables.length; checked++) {
+    const entry = activeTables[table]!
     if (entry.table === 'phaseGSearchReservations') {
       const owner = await ctx.db
         .query('users')
@@ -653,7 +657,7 @@ async function scan(ctx: MutationCtx, marker: OwnedMarker, state: Retirement): P
     cursor = null
     table++
   }
-  if (table < activeTableCount) return { ...state, table, cursor, found }
+  if (table < activeTables.length) return { ...state, table, cursor, found }
   // Each pass uses a bounded membership slice even when a single row has thousands of references.
   if (membership.length > membershipBatchSize) return { ...initial, phase: state.phase, found, memberAfter: membership[membershipBatchSize - 1]!.rowId }
   if (found) return initial

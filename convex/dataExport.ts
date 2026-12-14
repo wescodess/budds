@@ -9,13 +9,19 @@ import { exportPhaseEPage } from './lib/learnPhaseEExport'
 import { hasOpenAssessmentTest, isFolderlessSourceWithdrawn, projectPhaseGReservationForOwnerExport } from './learnPhaseGSearch'
 import { isSnapshotWithdrawnForExport } from './lib/learnPhaseGSourceAuthority'
 import { projectFolderlessSourceForOwnerExport, projectFolderlessVoidForOwnerExport } from './learnPhaseGEmptyKb'
+import {
+  projectMisconceptionResolutionForOwnerExport,
+  projectSessionWorkingStateForOwnerExport,
+  projectSubjectPortfolioProfileForOwnerExport,
+  projectWeeklyAvailabilityProfileForOwnerExport,
+} from './learnM2DailyLoop'
 import { pilotMutation, pilotQuery } from './lib/pilotSpaceFunctions'
 import { authorizePersonalExportPage, requirePersonalExportAuthorization, PERSONAL_METADATA, exportPersonalResponse, exportPersonalResponseBody, exportPersonalSourceExcerpt, exportPersonalSourceSnapshot, exportLegacyAttempt, exportActivity, exportThread, exportDecision } from './lib/learnV2PersonalExport'
 import { personalExportResponseContext, privateFields } from './lib/learnV2ResponsePrivacy'
 import { requireAuth } from './lib/auth'
 import { createLiveFolderChecker, filterLiveFolders, getLiveFolder } from './lib/folderAncestry'
 import { createResponsePrivacyReadContext } from './lib/learnV2PrivacyReadContext'
-import { PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
+import { M2_DAILY_LOOP_EXPORT_FLAGS, PERSONAL_EXPORT_COLLECTIONS, PHASE_E_EXPORT_FLAGS, PHASE_G_EXPORT_FLAGS, PHASE_G_FOLDERLESS_EXPORT_FLAGS, PILOT_EXPORT_FLAGS, PROGRESSION_EXPORT_FLAGS, TEACHING_BRIEF_EXPORT_FLAGS, type PersonalExportCollection } from './lib/learnV2PersonalExportCollections'
 import { personalOwnerPage, personalResponsePage, usesOrdinaryExportPartition } from './lib/learnV2PersonalExportPage'
 import { exportTeachingCopy } from './lib/learnV2TeachingExport'
 import { publicTask } from './lib/publicTask'
@@ -104,6 +110,8 @@ export const getExportMetadata = pilotQuery({
       ...(Object.keys(PHASE_G_FOLDERLESS_EXPORT_FLAGS) as (keyof typeof PHASE_G_FOLDERLESS_EXPORT_FLAGS)[])
         .filter(collection => userRow?.[PHASE_G_FOLDERLESS_EXPORT_FLAGS[collection]] === true),
     ]
+    const m2DailyLoopCollections = (Object.keys(M2_DAILY_LOOP_EXPORT_FLAGS) as (keyof typeof M2_DAILY_LOOP_EXPORT_FLAGS)[])
+      .filter(collection => userRow?.[M2_DAILY_LOOP_EXPORT_FLAGS[collection]] === true)
 
     return {
       userId,
@@ -112,6 +120,7 @@ export const getExportMetadata = pilotQuery({
       ...(teachingBriefCollections.length ? { teachingBriefCollections } : {}),
       ...(phaseECollections.length ? { phaseECollections } : {}),
       ...(phaseGCollections.length ? { phaseGCollections } : {}),
+      ...(m2DailyLoopCollections.length ? { m2DailyLoopCollections } : {}),
       user: userRow
         ? {
             name: userRow.name,
@@ -201,6 +210,26 @@ export const getUserDataPage = pilotQuery({
           canonicallyWithdrawn: await isFolderlessSourceWithdrawn(ctx, row),
         }))),
       }
+    }
+    if (args.collection === 'learnSessionWorkingState') {
+      const page = await ordinaryPage('learnSessionWorkingState')
+      if (page.page.length === 0) return { ...page, page: [] }
+      const openAssessmentActive = await hasOpenAssessmentTest(ctx, userId, Date.now())
+      return { ...page, page: page.page.map(row => projectSessionWorkingStateForOwnerExport(row, { openAssessmentActive })) }
+    }
+    if (args.collection === 'learnSubjectPortfolioProfiles') {
+      const page = await ordinaryPage('learnSubjectPortfolioProfiles')
+      return { ...page, page: page.page.map(projectSubjectPortfolioProfileForOwnerExport) }
+    }
+    if (args.collection === 'learnWeeklyAvailabilityProfiles') {
+      const page = await ordinaryPage('learnWeeklyAvailabilityProfiles')
+      return { ...page, page: page.page.map(projectWeeklyAvailabilityProfileForOwnerExport) }
+    }
+    if (args.collection === 'learnMisconceptionResolutions') {
+      const page = await ordinaryPage('learnMisconceptionResolutions')
+      if (page.page.length === 0) return { ...page, page: [] }
+      const openAssessmentActive = await hasOpenAssessmentTest(ctx, userId, Date.now())
+      return { ...page, page: page.page.map(row => projectMisconceptionResolutionForOwnerExport(row, { openAssessmentActive })) }
     }
     if (args.collection === 'messages') {
       const page = await ordinaryPage('messages')

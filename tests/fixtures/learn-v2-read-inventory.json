@@ -333,6 +333,34 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnM2DailyLoop.computeCrossSubjectTimetable",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM2DailyLoop.getLearnerWeeklyBudget",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM2DailyLoop.getMisconceptionRegister",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM2DailyLoop.getSessionWorkingState",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM2DailyLoop.getWeeklyReviewSummary",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM2DailyLoop.listSubjectPortfolio",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnM2DailyLoop.previewSubjectFeasibility",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnM2Exports.exportStudyScheduleIcs",
     "handling": "summary_or_own_work"
   },

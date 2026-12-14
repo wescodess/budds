@@ -462,6 +462,22 @@ learnConcepts
   renameConcept [shared guard]
   revokeConceptMapping [shared guard]: idempotencyKey -> identifier or key, mappingId -> learnConceptMappings
 
+learnM2DailyLoop
+  computeCrossSubjectTimetable [shared guard]
+  endSessionPartially [shared guard]: studySessionId -> studySessions
+  getLearnerWeeklyBudget [shared guard]
+  getMisconceptionRegister [shared guard]: learningVoidId -> learningVoids
+  getSessionWorkingState [shared guard]: studySessionId -> studySessions
+  getWeeklyReviewSummary [shared guard]
+  listSubjectPortfolio [shared guard]
+  previewSubjectFeasibility [shared guard]: learningVoidId -> learningVoids
+  reflowCrossSubjectMissedSessions [shared guard]
+  saveSessionWorkingState [shared guard]: studySessionId -> studySessions
+  selectDailyEnergyMode [shared guard]
+  updateMisconceptionStatus [shared guard]: conceptKey -> identifier or key, objectiveId -> learnObjectives
+  upsertLearnerWeeklyBudget [shared guard]
+  upsertSubjectPortfolioSettings [shared guard]: learningVoidId -> learningVoids
+
 learnM2Exports
   exportStudyScheduleIcs [shared guard]: learningVoidId -> learningVoids
   exportVerifiedAcademicTranscript [shared guard]: learningVoidId -> learningVoids
@@ -1740,6 +1756,9 @@ learnMeasurementValidations [owner]
   subject.scoringSpecId -> learnMeasurementScoringSpecs
 learnMilestones [owner]
   blueprintRevisionId -> learnBlueprintRevisions
+learnMisconceptionResolutions [owner]
+  learningVoidId -> learningVoids
+  objectiveId -> learnObjectives
 learnObjectivePrerequisites [owner]
   blueprintRevisionId -> learnBlueprintRevisions
   objectiveId -> learnObjectives
@@ -1951,6 +1970,9 @@ learnSessionStates [owner]
   studyPlanRevisionId -> studyPlanRevisions
   workPlanPinId -> learnPlanWorkPins
   workloadProofAttemptId -> masteryAttempts
+learnSessionWorkingState [owner]
+  learningVoidId -> learningVoids
+  studySessionId -> studySessions
 learnSourceCommandReceipts [owner]
   learningVoidId -> learningVoids
   sourceSnapshotId -> learnSourceSnapshots
@@ -1971,6 +1993,8 @@ learnSourceSnapshots [owner]
   folderManifestId -> learnFolderSourceManifests
   learningVoidId -> learningVoids
   sourceIdentityId -> learnSourceIdentities
+learnSubjectPortfolioProfiles [owner]
+  learningVoidId -> learningVoids
 learnVoidReplacementGuards [owner]
   learningVoidId -> learningVoids
 learningThreadActivities [owner]

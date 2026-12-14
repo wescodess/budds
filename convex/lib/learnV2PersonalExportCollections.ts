@@ -65,6 +65,16 @@ export const PHASE_G_FOLDERLESS_EXPORT_FLAGS = {
   phaseGFolderlessSources: 'hasPhaseGFolderlessRecords',
 } as const satisfies Record<'phaseGFolderlessVoids' | 'phaseGFolderlessSources', keyof Doc<'users'>>
 
+export const M2_DAILY_LOOP_EXPORT_FLAGS = {
+  learnSessionWorkingState: 'hasM2DailyLoopRecords',
+  learnSubjectPortfolioProfiles: 'hasM2DailyLoopRecords',
+  learnWeeklyAvailabilityProfiles: 'hasM2DailyLoopRecords',
+  learnMisconceptionResolutions: 'hasM2DailyLoopRecords',
+} as const satisfies Record<
+  'learnSessionWorkingState' | 'learnSubjectPortfolioProfiles' | 'learnWeeklyAvailabilityProfiles' | 'learnMisconceptionResolutions',
+  keyof Doc<'users'>
+>
+
 export async function setPilotExportFlag(ctx: Pick<MutationCtx, 'db'>, userId: string, collection: keyof typeof PILOT_EXPORT_FLAGS, present: true | undefined) {
   const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
   const field = PILOT_EXPORT_FLAGS[collection]
@@ -243,6 +253,10 @@ export const PERSONAL_EXPORT_COLLECTION_POLICY = {
   phaseGSearchReservations: 'metadata',
   phaseGFolderlessVoids: 'metadata',
   phaseGFolderlessSources: 'metadata',
+  learnSessionWorkingState: 'metadata',
+  learnSubjectPortfolioProfiles: 'metadata',
+  learnWeeklyAvailabilityProfiles: 'metadata',
+  learnMisconceptionResolutions: 'metadata',
 } as const satisfies Record<RegisteredCollection, ContentKind> & Record<string, ContentKind>
 
 export type PersonalExportCollection = keyof typeof PERSONAL_EXPORT_COLLECTION_POLICY
