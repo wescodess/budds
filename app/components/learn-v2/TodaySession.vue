@@ -28,6 +28,7 @@ import { createSsrMutationStub } from '~/utils/convexSsrMutation'
 import { useOnlineStatus } from '~/composables/useOnlineStatus'
 import { isVerificationIncomplete, useVerificationRetry } from '~/composables/useVerificationRetry'
 import type { LearnTodayPlanNotice } from '~/utils/learn-today-plan'
+import { adaptTreatmentSessionContent, isLearnTeachingRouteUnavailableError, readTeachingContract, routeTeachingCommand } from '~/utils/learn-v2-teaching-router'
 
 type Candidate = {
   studySessionId: string
@@ -110,10 +111,36 @@ const emit = defineEmits<{
 const slots = useSlots()
 const { isOnline } = useOnlineStatus()
 
-const startMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
-const meaningfulStartMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
-const assistanceMutation = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
-const submitMutation = import.meta.client ? useConvexAction(api.learnV2Mastery.submitMasteryAttempt) : { mutate: async () => ({}) }
+// Treatment accounts send session commands to the versioned registrations; the
+// contract is read at call time so a late access resolution never misroutes.
+const { treatmentContract } = useLearnV2Access()
+const treatment = computed(() => readTeachingContract(treatmentContract))
+const ordinaryStart = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
+const ordinaryMeaningfulStart = import.meta.client ? useConvexMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
+const ordinaryAssistance = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
+const ordinarySubmit = import.meta.client ? useConvexAction(api.learnV2Mastery.submitMasteryAttempt) : { mutate: async () => ({}) }
+const treatmentStart = import.meta.client ? useConvexMutation(api.learnV2Teaching.startStudySession) : { mutate: async () => ({}) }
+const treatmentMeaningfulStart = import.meta.client ? useConvexMutation(api.learnV2Teaching.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
+const treatmentAssistance = import.meta.client ? useConvexMutation(api.learnV2Teaching.recordAssistanceUse) : { mutate: async () => ({}) }
+const treatmentSubmit = import.meta.client ? useConvexAction(api.learnV2Teaching.submitMasteryAttempt) : { mutate: async () => ({}) }
+type StartArgs = { studySessionId: never, expectedSessionRevision: number, expectedContentRevision: number, idempotencyKey: string, assessmentOpportunityId?: unknown }
+type SubmitArgs = { studySessionId: never, expectedSessionRevision: number, expectedContentRevision: number, expectedPlanRecordRevision: number, expectedBlueprintRecordRevision: number, response: string, confidence: number, idempotencyKey: string, assessmentOpportunityId?: unknown }
+const startMutation = { mutate: routeTeachingCommand(treatment,
+  (args: StartArgs) => ordinaryStart.mutate(args as never) as Promise<unknown>,
+  ({ contract, studySessionId, expectedSessionRevision, expectedContentRevision, idempotencyKey }) => treatmentStart.mutate({ contract, studySessionId, expectedSessionRevision, expectedContentRevision, idempotencyKey } as never),
+  'result') }
+const meaningfulStartMutation = { mutate: routeTeachingCommand(treatment,
+  (args: { studySessionId: never, expectedContentRevision: number }) => ordinaryMeaningfulStart.mutate(args as never) as Promise<unknown>,
+  args => treatmentMeaningfulStart.mutate(args as never),
+  'result') }
+const assistanceMutation = { mutate: routeTeachingCommand(treatment,
+  (args: ReturnType<typeof studySessionAssistanceArgs>) => ordinaryAssistance.mutate(args),
+  ({ contract, studySessionId, expectedSessionRevision, kind }) => treatmentAssistance.mutate({ contract, studySessionId, expectedSessionRevision, kind } as never),
+  'result') }
+const submitMutation = { mutate: routeTeachingCommand(treatment,
+  (args: SubmitArgs) => ordinarySubmit.mutate(args as never) as Promise<unknown>,
+  ({ assessmentOpportunityId: _assessmentOpportunityId, ...args }) => treatmentSubmit.mutate(args as never),
+  'attempt') }
 
 const started = ref(candidate.status === 'in_progress' || candidate.status === 'completed')
 const sessionRevision = ref(candidate.sessionRevision)
@@ -195,9 +222,20 @@ function makeKey(prefix: string) {
   return `${prefix}:${id}`
 }
 
-const contentQuery = import.meta.client
-  ? useTeachingQuery(api.learnV2SessionContent.getSessionContent, () => ({ studySessionId: candidate.studySessionId as never, ...assessmentAddress(assessmentOpportunityId.value) }), { enabled: started })
+const ordinaryContentQuery = import.meta.client
+  ? useTeachingQuery(api.learnV2SessionContent.getSessionContent, () => ({ studySessionId: candidate.studySessionId as never, ...assessmentAddress(assessmentOpportunityId.value) }), { enabled: computed(() => started.value && !treatment.value) })
   : { data: ref<SessionContent>(null), pending: ref(false), status: ref<'idle' | 'pending' | 'success' | 'error'>('idle'), failure: computed(() => null), refresh: async () => {} }
+const treatmentContentQuery = import.meta.client
+  ? useTeachingQuery(api.learnV2Teaching.getSessionContent, () => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const, studySessionId: candidate.studySessionId as never }), { enabled: computed(() => started.value && !!treatment.value) })
+  : { data: ref<unknown>(null), pending: ref(false), status: ref<'idle' | 'pending' | 'success' | 'error'>('idle'), failure: computed(() => null), refresh: async () => {} }
+const activeContentQuery = () => treatment.value ? treatmentContentQuery : ordinaryContentQuery
+const contentQuery = {
+  data: computed(() => (treatment.value ? adaptTreatmentSessionContent(treatmentContentQuery.data?.value) : ordinaryContentQuery.data?.value) as SessionContent | undefined),
+  pending: computed(() => Boolean(activeContentQuery().pending?.value)),
+  status: computed(() => activeContentQuery().status?.value),
+  failure: computed(() => activeContentQuery().failure.value),
+  refresh: () => activeContentQuery().refresh(),
+}
 const contentFailure = computed(() => contentQuery.failure.value)
 const contentPaused = computed(() => contentFailure.value && !contentFailure.value.retryable ? contentFailure.value : null)
 const contentRevoked = computed(() => contentFailure.value?.revoked === true)
@@ -560,6 +598,7 @@ function scheduleMeaningfulStartRetry() {
 }
 
 function isTerminalMeaningfulStartError(cause: unknown) {
+  if (isLearnTeachingRouteUnavailableError(cause)) return true
   const message = getErrorMessage(cause, '')
   return [
     'Adaptive Learn access denied',
@@ -746,6 +785,7 @@ async function retryScore() { await submit() }
       :initial-application-grant="initialApplicationGrant"
       :initial-assistance-state="initialAssistanceState"
       :commands="phaseDFlowCommands"
+      :treatment-contract="treatment"
       :teaching-epoch-id="teachingEpochId"
       :forbidden-link-origins="forbiddenLinkOrigins"
       :plain-text-fallback-only="plainTextFallbackOnly"

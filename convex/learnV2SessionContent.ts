@@ -11169,20 +11169,40 @@ export const recordMeaningfulActivityStarted = pilotMutation({
   handler: async (ctx, args) => {
     const userId = await requireLearnV2MutationAccess(ctx);
     if (!(await hasAdaptiveExperienceAccess(ctx, userId))) throw new LearnSessionContentInputError("Adaptive Learn access denied");
+    return await recordMeaningfulActivityStartedInTx(ctx, args, userId);
+  },
+});
+
+/**
+ * Shared meaningful-start acknowledgement. Ordinary callers omit `teachingGuard`
+ * and keep the closed legacy refusal for stamped rows; the versioned treatment
+ * registration passes its guard so only agreeing approved treatment stamps pass.
+ */
+export async function recordMeaningfulActivityStartedInTx(
+  ctx: MutationCtx,
+  args: { studySessionId: Id<"studySessions">; expectedContentRevision: number },
+  userId: string,
+  teachingGuard?: VersionedTeachingTxGuard,
+) {
+    // Legacy keeps its exact per-row refusal; treatment requires every row in
+    // the chain to agree on one approved stamp.
+    const allows = (legacyRefs: readonly unknown[], treatmentRefs: readonly unknown[], pilotAllows: boolean, surface?: "canvas") => teachingGuard
+      ? teachingGuard.resolveContinue({ rawRefs: treatmentRefs, pilotAllows, ...(surface ? { surface } : {}) }).allowed
+      : isLegacyTeachingAllowed(legacyRefs, surface ? { surface } : undefined);
     const session = await getLearnSession(ctx, args.studySessionId);
-    if (!session || session.userId !== userId || !isLegacyTeachingAllowed([session.teachingExecutionRef])
+    if (!session || session.userId !== userId || !allows([session.teachingExecutionRef], [session.teachingExecutionRef], !hasStoredPilotScope(session))
       || !["in_progress", "completed"].includes(session.status)
       || session.startedSessionContentRevision !== args.expectedContentRevision
       || !session.startedSessionContentId) throw new LearnSessionContentInputError("Study session is not in progress");
     const content = await ctx.db.get(session.startedSessionContentId);
-    if (!content || content.userId !== userId || !isLegacyTeachingAllowed([content.teachingExecutionRef])
+    if (!content || content.userId !== userId || !allows([content.teachingExecutionRef], [session.teachingExecutionRef, content.teachingExecutionRef], !hasStoredPilotScope(content))
       || content.status !== "published"
       || content.revision !== args.expectedContentRevision || content.studySessionId !== session._id) {
       throw new LearnSessionContentInputError("Published session content is unavailable");
     }
     const adaptive = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["started", "submitted", "scoring", "feedback", "reconciling", "blocked"] as const));
     if (!adaptive || adaptive.activity.boundaryOrdinal !== 1
-      || !isLegacyTeachingAllowed([adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef], { surface: 'canvas' })
+      || !allows([adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef], [session.teachingExecutionRef, adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef], !hasStoredPilotScope(adaptive.thread), "canvas")
       || !(await hasLearnActivityEvent(ctx, userId, adaptive.activity._id, "activity_started"))) {
       throw new LearnSessionContentInputError("Adaptive activity is not ready");
     }
@@ -11252,8 +11272,7 @@ export const recordMeaningfulActivityStarted = pilotMutation({
       metadata: { activityClass: adaptive.activity.activityClass, boundaryOrdinal: adaptive.activity.boundaryOrdinal, planRevision: adaptive.activity.planRevision, opportunityOrdinal: 1 },
     });
     return { status: "recorded" as const, replayed: result.replayed };
-  },
-});
+}
 
 const pilotDeliveryRefusals = new WeakMap<QueryCtx['meta'], string>();
 

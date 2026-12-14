@@ -65,7 +65,7 @@ import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentStateForOwner 
 import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
 import { computeLearnV2SupportManifestDigest } from './learnV2ContentEvidenceReady'
 import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
-import { hasLearnSessionReflowAuthority, requireLearnActiveWorkPlan } from './learnV2FixedChecks'
+import { hasLearnSessionReflowAuthority, readLearnSessionPlanAuthority, requireLearnActiveWorkPlan } from './learnV2FixedChecks'
 import {
   buildFrozenHeldOutApplicationRequest,
   classifyProviderDispatchFailure,
@@ -2362,6 +2362,10 @@ export type TreatmentTodayResult =
     assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
     objectiveId: Id<'learnObjectives'>
     objectiveTitle: string
+    objectiveCapability: string | null
+    estimatedMinutes: number | null
+    planRecordRevision: number
+    blueprintRecordRevision: number
     scheduledStartAt: number
     scheduledEndAt: number | null
     timezone: string
@@ -2410,6 +2414,9 @@ export async function getTreatmentTodayInTx(
     session: Doc<'studySessions'>
     contentRevision: number
     objective: Doc<'learnObjectives'>
+    plan: Doc<'studyPlanRevisions'>
+    root: Doc<'studyPlans'>
+    blueprint: Doc<'learnBlueprintRevisions'>
     timezone: string
     assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
   }
@@ -2535,6 +2542,9 @@ export async function getTreatmentTodayInTx(
         session,
         contentRevision: content.revision,
         objective,
+        plan,
+        root,
+        blueprint,
         timezone,
         assessmentOpportunityId: opp._id,
       })
@@ -2555,6 +2565,9 @@ export async function getTreatmentTodayInTx(
       session,
       contentRevision: content.revision,
       objective,
+      plan,
+      root,
+      blueprint,
       timezone,
       ...(session.assessmentOpportunityId ? { assessmentOpportunityId: session.assessmentOpportunityId } : {}),
     })
@@ -2567,6 +2580,8 @@ export async function getTreatmentTodayInTx(
       || String(a.session._id).localeCompare(String(b.session._id)),
     )
     const best = readyCandidates[0]!
+    // Revision pins the shipped Today session needs to start and submit work.
+    const planAuthority = await readLearnSessionPlanAuthority(ctx, userId, best.session, best.plan, best.root)
     return {
       kind: 'ready',
       sessionId: best.session._id,
@@ -2578,6 +2593,10 @@ export async function getTreatmentTodayInTx(
       ...(best.assessmentOpportunityId ? { assessmentOpportunityId: best.assessmentOpportunityId } : {}),
       objectiveId: best.objective._id,
       objectiveTitle: best.objective.title,
+      objectiveCapability: best.objective.capability ?? null,
+      estimatedMinutes: best.objective.estimatedMinutes ?? null,
+      planRecordRevision: planAuthority?.recordRevision ?? best.plan.recordRevision ?? 1,
+      blueprintRecordRevision: best.blueprint.recordRevision,
       scheduledStartAt: best.session.scheduledStartAt,
       scheduledEndAt: best.session.scheduledEndAt ?? null,
       timezone: best.timezone,

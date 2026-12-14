@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { LearnTeachingContract } from '~/utils/learn-v2-teaching-router'
 import { computed, nextTick, onMounted, onScopeDispose, reactive, ref, shallowRef, useId, watch } from 'vue'
 import {
   ArrowLeft,
@@ -97,6 +98,7 @@ const props = withDefaults(defineProps<{
   forbiddenLinkOrigins?: readonly string[]
   plainTextFallbackOnly?: boolean
   active?: boolean
+  treatmentContract?: LearnTeachingContract | null
 }>(), {
   assessmentOpportunityId: null,
   ownerId: null,
@@ -112,6 +114,7 @@ const props = withDefaults(defineProps<{
   forbiddenLinkOrigins: () => [],
   plainTextFallbackOnly: false,
   active: true,
+  treatmentContract: null,
 })
 
 const emit = defineEmits<{
@@ -123,7 +126,8 @@ const emit = defineEmits<{
 
 const { isOnline } = useOnlineStatus()
 const id = useId()
-const defaultCommands = createDefaultConvexFlowCommands(props.host)
+// The contract getter is read per command so late access resolution never misroutes.
+const defaultCommands = createDefaultConvexFlowCommands(props.host, () => props.treatmentContract)
 const effectiveCommands = computed<LearnSessionFlowCommands>(() => ({
   ...defaultCommands,
   ...(props.commands ?? {}),

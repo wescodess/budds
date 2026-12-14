@@ -4,6 +4,18 @@ import { hasAccountDeletionTombstone } from './accountDeletionTombstone'
 import { hasMeasurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyRead } from './learnV2PrivacyReadContext'
 import { observePilotAuthority } from './learnV2PilotBoundary'
+import { LEARN_TEACHING_CONTRACTS, observeLearnTeachingMembership, type LearnTeachingContract } from './learnV2TeachingEpochContract'
+import { APPROVED_LEARN_TEACHING_EPOCHS, getFrozenLearnTeachingEpoch, LEARN_TEACHING_ADMISSION_CONTROLS } from './learnV2TeachingEpochRegistry'
+
+/**
+ * Server-authorized routing hint for enrolled treatment accounts. It only tells
+ * the client which registered entrypoints to call; every `learnV2Teaching.*`
+ * call re-authorizes the caller, membership, epoch and contract server-side.
+ */
+export type LearnV2TeachingExecutionSignal = {
+  arm: 'treatment'
+  contract: LearnTeachingContract
+}
 
 export type LearnV2PublicStatus =
   | {
@@ -14,6 +26,7 @@ export type LearnV2PublicStatus =
       write: true
       jobAdmission: true
     }
+    teachingExecution?: LearnV2TeachingExecutionSignal
   }
   | {
     kind: 'denied'
@@ -41,7 +54,7 @@ export function observedTodayAdmission(ctx: AuthenticatedContext, userId: string
     && ('studySessionId' in target ? entry.studySessionId === target.studySessionId : entry.canvasThreadId === target.canvasThreadId)) ?? null
 }
 
-function allowed(): LearnV2PublicStatus {
+function allowed(): Extract<LearnV2PublicStatus, { kind: 'allowed' }> {
   return {
     kind: 'allowed',
     capabilities: { entry: true, read: true, write: true, jobAdmission: true },
@@ -88,7 +101,27 @@ export async function getLearnV2PublicStatus(
   // rollout states.
   const identity = await ctx.auth.getUserIdentity()
   if (!identity) return denied()
-  return await hasLearnV2Access(ctx, identity.tokenIdentifier) ? allowed() : denied()
+  if (!await hasLearnV2Access(ctx, identity.tokenIdentifier)) return denied()
+  // Off-mode and ordinary accounts keep the exact unchanged response: the
+  // signal is derived only from the already-observed `users` row (0 extra reads).
+  if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0 || LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission !== true) return allowed()
+  const teachingExecution = treatmentTeachingExecutionSignal(observedLearnOwner(ctx, identity.tokenIdentifier))
+  return teachingExecution ? { ...allowed(), teachingExecution } : allowed()
+}
+
+/**
+ * Resolves the routing signal from the observed owner row only when the account
+ * holds a valid treatment membership whose epoch is in the frozen approved
+ * registry and supports a contract this adapter registers.
+ */
+export function treatmentTeachingExecutionSignal(owner: Doc<'users'> | null | undefined): LearnV2TeachingExecutionSignal | null {
+  if (!owner) return null
+  const observed = observeLearnTeachingMembership(owner.learnTeachingMembership)
+  if (observed.kind !== 'valid' || observed.membership.arm !== 'treatment') return null
+  const epoch = getFrozenLearnTeachingEpoch(observed.membership.ref.epochId, observed.membership.ref.digest)
+  if (!epoch || epoch.arm !== 'treatment') return null
+  const contract = LEARN_TEACHING_CONTRACTS.find(candidate => epoch.supportedContracts.includes(candidate))
+  return contract ? { arm: 'treatment', contract } : null
 }
 
 async function requireLearnV2AuthenticatedAccess(ctx: AuthenticatedContext, observeOwner?: (owner: Doc<'users'> | null) => void): Promise<string> {

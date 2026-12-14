@@ -8,6 +8,8 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-sto
 import { LEARN_TODAY_CHECK_POINTER_VERSION, learnTodayCheckPointerSchema } from '#shared/learn-v2-today-check'
 import { learnTodayPlanNotice } from '~/utils/learn-today-plan'
 import type { LearnTodayCheckPointer } from '#shared/learn-v2-today-check'
+import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
+import { adaptTreatmentToday, readTeachingContract, routeTeachingCommand } from '~/utils/learn-v2-teaching-router'
 
 type TodayCheckEnvelope = Infer<typeof todayCheckPointersValidator>
 type TodayResult = ({ status: 'ready', sessionId: string, sessionRevision: number, sessionStatus?: string, content: { revision: number }, plan: { recordRevision: number, blueprintRecordRevision: number }, objective: { title: string, capability?: string | null, estimatedMinutes?: number | null }, scheduledStartAt: number, scheduledEndAt?: number | null, timezone: string, mastery?: { state?: string, nextReviewAt?: number | null }, nextScheduledAt?: number | null, assessment?: { kind: string, check?: unknown }, reason?: string } | { status: 'pending' | 'blocked' | 'empty', reason?: string, sessionId?: string, sessionRevision?: number, canRetryGeneration?: boolean, nextScheduledAt?: number | null }) & {
@@ -15,11 +17,22 @@ type TodayResult = ({ status: 'ready', sessionId: string, sessionRevision: numbe
   admittedChecks?: FunctionReturnType<typeof api.learnV2Today.getToday>['admittedChecks']
   planRoute?: string
   planIncomplete?: true
+  treatmentAssessmentOpportunityId?: string
 }
-const { allowed, checkingAccess } = useLearnV2Access()
-const today = import.meta.client ? useConvexQuery(api.learnV2Today.getToday, LEARN_MEASUREMENT_CAPABILITIES.responses ? { pointerVersion: LEARN_TODAY_CHECK_POINTER_VERSION } : {}, { enabled: allowed }) : { data: ref<TodayResult | null>(null) }
-const retryMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.retrySessionContentGeneration) : { mutate: async () => ({}) }
-const result = computed(() => today.data?.value as TodayResult | null | undefined)
+const { allowed, checkingAccess, treatmentContract } = useLearnV2Access()
+// Treatment accounts discover Today through the versioned registration; ordinary
+// accounts keep the unchanged ordinary query and retry command.
+const treatment = computed(() => readTeachingContract(treatmentContract))
+const ordinaryAllowed = computed(() => allowed.value && !treatment.value)
+const today = import.meta.client ? useConvexQuery(api.learnV2Today.getToday, LEARN_MEASUREMENT_CAPABILITIES.responses ? { pointerVersion: LEARN_TODAY_CHECK_POINTER_VERSION } : {}, { enabled: ordinaryAllowed }) : { data: ref<TodayResult | null>(null) }
+const treatmentToday = import.meta.client
+  ? useTreatmentTeachingQuery(api.learnV2Teaching.getToday, computed(() => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const })), { enabled: computed(() => allowed.value && !!treatment.value) })
+  : { data: ref<unknown>(null) }
+const ordinaryRetry = import.meta.client ? useConvexMutation(api.learnV2SessionContent.retrySessionContentGeneration) : { mutate: async () => ({}) }
+const treatmentRetry = import.meta.client ? useConvexMutation(api.learnV2Teaching.retrySessionContentGeneration) : { mutate: async () => ({}) }
+type RetryArgs = { studySessionId: never, expectedSessionRevision: number, idempotencyKey: string }
+const retryMutation = { mutate: routeTeachingCommand(treatment, (args: RetryArgs) => ordinaryRetry.mutate(args) as Promise<unknown>, args => treatmentRetry.mutate(args as never), 'result') }
+const result = computed(() => (treatment.value ? adaptTreatmentToday(treatmentToday.data?.value) : today.data?.value) as TodayResult | null | undefined)
 const planNotice = computed(() => learnTodayPlanNotice(result.value))
 const retrying = ref(false)
 const retryError = ref<string | null>(null)
@@ -54,7 +67,7 @@ const liveCandidate = computed(() => {
   if (result.value?.status !== 'ready') return null
   const row = result.value
   const admission = row.admittedChecks?.find(({ destination }) => destination.kind === 'today' && destination.studySessionId === row.sessionId)
-  return { studySessionId: row.sessionId, ...(row.sessionStatus ? { status: row.sessionStatus } : {}), assessmentOpportunityId: admission?.assessmentOpportunityId, sessionRevision: row.sessionRevision, contentRevision: row.content.revision, planRecordRevision: row.plan.recordRevision, blueprintRecordRevision: row.plan.blueprintRecordRevision, objectiveTitle: row.objective.title, capability: row.objective.capability ?? undefined, estimatedMinutes: row.objective.estimatedMinutes ?? 10, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt ?? undefined, timezone: row.timezone, reason: 'today', masteryState: row.mastery?.state, nextScheduledAt: row.nextScheduledAt ?? row.mastery?.nextReviewAt ?? undefined, progress: { retained: 0, independent: 0, total: 0 } }
+  return { studySessionId: row.sessionId, ...(row.sessionStatus ? { status: row.sessionStatus } : {}), assessmentOpportunityId: admission?.assessmentOpportunityId ?? row.treatmentAssessmentOpportunityId, sessionRevision: row.sessionRevision, contentRevision: row.content.revision, planRecordRevision: row.plan.recordRevision, blueprintRecordRevision: row.plan.blueprintRecordRevision, objectiveTitle: row.objective.title, capability: row.objective.capability ?? undefined, estimatedMinutes: row.objective.estimatedMinutes ?? 10, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt ?? undefined, timezone: row.timezone, reason: 'today', masteryState: row.mastery?.state, nextScheduledAt: row.nextScheduledAt ?? row.mastery?.nextReviewAt ?? undefined, progress: { retained: 0, independent: 0, total: 0 } }
 })
 const retainedCandidate = shallowRef<NonNullable<typeof liveCandidate.value> | null>(null)
 watch(liveCandidate, (value) => {
@@ -75,7 +88,7 @@ const checkLock = computed(() => {
 const todayRoot = useTemplateRef<HTMLElement>('todayRoot')
 useTodayCheckPresentation({
   root: todayRoot,
-  firstPage: () => allowed.value ? today.data?.value as FunctionReturnType<typeof api.learnV2Today.getToday> | null | undefined : null,
+  firstPage: () => ordinaryAllowed.value ? today.data?.value as FunctionReturnType<typeof api.learnV2Today.getToday> | null | undefined : null,
   nativeSessionId: () => sessionActive.value || checkLock.value ? null : liveCandidate.value?.studySessionId,
 })
 function beginSession() {

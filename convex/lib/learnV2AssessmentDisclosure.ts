@@ -468,16 +468,18 @@ export async function resolveAssessmentDisclosureContextForOwner(ctx: ReadCtx, u
 
 // Contextual teaching reads examine the entire bounded Void, including old
 // wrappers. Overflow and unknown authority cannot imply that no check is open.
-export async function canReadAssessmentTeaching(ctx: ReadCtx, learningVoidId: Id<'learningVoids'>): Promise<boolean> {
+export async function canReadAssessmentTeaching(ctx: ReadCtx, learningVoidId: Id<'learningVoids'>, teachingGuard?: AnyTeachingTxGuard): Promise<boolean> {
   const userId = await requireAuth(ctx)
   const voidRow = await ctx.db.get(learningVoidId)
-  if (!voidRow || voidRow.userId !== userId || !isLegacyTeachingAllowed([voidRow.teachingExecutionRef]) || !(await getLiveFolder(ctx, userId, voidRow.folderId))) return false
+  if (!voidRow || voidRow.userId !== userId || !matchesTeachingCohort(voidRow.teachingExecutionRef, [], teachingGuard) || !(await getLiveFolder(ctx, userId, voidRow.folderId))) return false
   if (!LEARN_MEASUREMENT_CAPABILITIES.responses) return true
   const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(9)
   if (rows.length > 8) return false
   for (const row of rows) {
-    if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) return false
-    const context = await resolveAssessmentDisclosureContext(ctx, row._id)
+    if (!matchesTeachingCohort(row.teachingExecutionRef, [], teachingGuard)) return false
+    const context = teachingGuard
+      ? await resolveAssessmentDisclosureContextForOwner(ctx, userId, row._id, false, teachingGuard)
+      : await resolveAssessmentDisclosureContext(ctx, row._id)
     if (!context || !context.pinsMatch || !context.accessAvailable || !context.evidenceAvailable) return false
     if (['retained_transfer', 'measurement_cold', 'measurement_delayed'].includes(context.lifecycle.purpose.kind)
       && !context.lifecycle.submissionId && !['cancelled', 'abandoned'].includes(context.lifecycle.phase)) return false
@@ -500,14 +502,17 @@ export function projectUnavailableAttempt(row: Doc<'masteryAttempts'>) {
   return safe
 }
 
-export async function projectAttempt(ctx: ReadCtx, row: Doc<'masteryAttempts'>, discloseBody = true) {
+export async function projectAttempt(ctx: ReadCtx, row: Doc<'masteryAttempts'>, discloseBody = true, teachingGuard?: AnyTeachingTxGuard) {
   const userId = await requireAuth(ctx)
-  if (row.userId !== userId || !isLegacyTeachingAllowed([row.teachingExecutionRef])) throw new Error('Assessment history is unavailable')
+  if (row.userId !== userId || !matchesTeachingCohort(row.teachingExecutionRef, [], teachingGuard)) throw new Error('Assessment history is unavailable')
+  const disclosureContext = (id: Id<'learnAssessmentOpportunities'>) => teachingGuard
+    ? resolveAssessmentDisclosureContextForOwner(ctx, userId, id, false, teachingGuard)
+    : resolveAssessmentDisclosureContext(ctx, id)
   const safe = projectFields(attemptSummary.fields, row)
   delete safe.response
   delete safe.work
   if (row.assessmentOpportunityId) {
-    const context = await resolveAssessmentDisclosureContext(ctx, row.assessmentOpportunityId)
+    const context = await disclosureContext(row.assessmentOpportunityId)
     if (!context || context.lifecycle.authoritativeAttemptId !== row._id || !['scored_pass', 'scored_fail'].includes(context.lifecycle.phase)) {
       delete safe.serverScorePercent
       delete safe.masteryStateAfter
@@ -516,8 +521,8 @@ export async function projectAttempt(ctx: ReadCtx, row: Doc<'masteryAttempts'>, 
   if (!discloseBody) return { ...safe, bodyAvailability: 'unavailable' as const, bodyUnavailableReason: 'evidence_unavailable' as const }
   if (row.submissionId) {
     const submission = await ctx.db.get(row.submissionId)
-    if (submission && !isLegacyTeachingAllowed([submission.teachingExecutionRef])) return { ...safe, bodyAvailability: 'unavailable' as const, bodyUnavailableReason: 'evidence_unavailable' as const }
-    const context = row.assessmentOpportunityId ? await resolveAssessmentDisclosureContext(ctx, row.assessmentOpportunityId) : null
+    if (submission && !matchesTeachingCohort(submission.teachingExecutionRef, [], teachingGuard)) return { ...safe, bodyAvailability: 'unavailable' as const, bodyUnavailableReason: 'evidence_unavailable' as const }
+    const context = row.assessmentOpportunityId ? await disclosureContext(row.assessmentOpportunityId) : null
     if (!row.assessmentOpportunityId && submission?.userId === userId && submission.scopeKind === 'v2'
       && submission.objectiveId === row.objectiveId && submission.blueprintRevisionId === row.blueprintRevisionId) {
       const payload = await retainedResponsePayload(ctx, userId, submission)
@@ -555,13 +560,15 @@ export async function projectAttempt(ctx: ReadCtx, row: Doc<'masteryAttempts'>, 
   return safe
 }
 
-export async function projectCalibrationDelivery(ctx: ReadCtx, objective: Doc<'learnObjectives'>, learningVoidId: Id<'learningVoids'>) {
+export async function projectCalibrationDelivery(ctx: ReadCtx, objective: Doc<'learnObjectives'>, learningVoidId: Id<'learningVoids'>, teachingGuard?: AnyTeachingTxGuard) {
   const userId = await requireAuth(ctx)
   const rows = await ctx.db.query('learnAssessmentOpportunities').withIndex('by_userId_and_learningVoidId', q => q.eq('userId', userId).eq('learningVoidId', learningVoidId)).take(9)
   if (rows.length > 8) return null
-  const candidates = rows.filter(row => row.objectiveId === objective._id && row.blueprintRevisionId === objective.blueprintRevisionId && row.purpose.kind === 'calibration' && row.deliveryGrantId && isLegacyTeachingAllowed([row.teachingExecutionRef]))
+  const candidates = rows.filter(row => row.objectiveId === objective._id && row.blueprintRevisionId === objective.blueprintRevisionId && row.purpose.kind === 'calibration' && row.deliveryGrantId && matchesTeachingCohort(row.teachingExecutionRef, [], teachingGuard))
   if (candidates.length !== 1) return null
-  const context = await resolveAssessmentDisclosureContext(ctx, candidates[0]!._id)
+  const context = teachingGuard
+    ? await resolveAssessmentDisclosureContextForOwner(ctx, userId, candidates[0]!._id, false, teachingGuard)
+    : await resolveAssessmentDisclosureContext(ctx, candidates[0]!._id)
   const contract = objective.assessmentContract
   if (!context || !context.grant || !contract || typeof contract !== 'object') return null
   const digest = await disclosureDigest(contract)

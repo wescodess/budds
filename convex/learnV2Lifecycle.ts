@@ -127,10 +127,6 @@ async function requireLiveOwnedVoidWithFolder(ctx: MutationCtx, userId: string, 
   return { learningVoid, folder }
 }
 
-async function requireLiveOwnedVoid(ctx: MutationCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
-  return (await requireLiveOwnedVoidWithFolder(ctx, userId, learningVoidId)).learningVoid
-}
-
 async function isLiveOwnedVoid(ctx: QueryCtx, userId: string, learningVoidId: Id<'learningVoids'>) {
   const learningVoid = await ctx.db.get(learningVoidId)
   if (!learningVoid || learningVoid.userId !== userId) return null
@@ -211,6 +207,53 @@ export const createLearningVoid = mutation({
   },
 })
 
+export async function updateLearningVoidDraftInTx(
+  ctx: MutationCtx,
+  args: { learningVoidId: Id<'learningVoids'>, title: string, expectedRevision: number, idempotencyKey: string },
+  userId: string,
+  registration: LearnTeachingRegistrationMode,
+) {
+  assertNonEmptyText(args.title, 'Learning Void title')
+  assertTextAtMost(args.title, MAX_LEARNING_VOID_TITLE_LENGTH, 'Learning Void title')
+  assertPositiveInteger(args.expectedRevision, 'Expected Learning Void revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const requestFingerprint = fingerprint('updateLearningVoidDraft', args)
+  const replay = await replayOrReject(ctx, userId, args.idempotencyKey, requestFingerprint, registration)
+  if (replay) {
+    if (replay.unavailable) {
+      if (registration.kind === 'legacy') throw new Error('Learning Void is unavailable')
+      return null
+    }
+    return learningVoidReceiptOutcome(replay.receipt)
+  }
+  const { learningVoid: row, folder } = await requireLiveOwnedVoidWithFolder(ctx, userId, args.learningVoidId)
+  const teachingExecutionRef = existingTeachingStamp(registration, [row.teachingExecutionRef], !hasStoredPilotScope(row) && !hasStoredPilotScope(folder))
+  if (teachingExecutionRef === null) {
+    if (registration.kind === 'legacy') throw new Error('Learning Void is unavailable')
+    return null
+  }
+  if (row.status !== 'draft' || row.revision !== args.expectedRevision) throw new Error('Learning Void draft is no longer editable')
+  const revision = row.revision + 1
+  await ctx.db.patch(row._id, { title: args.title.trim(), revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: Date.now() })
+  await persistReceipt(ctx, { userId, learningVoidId: row._id, idempotencyKey: args.idempotencyKey, command: 'updateLearningVoidDraft', requestFingerprint, revision, status: 'draft', blueprintRevisionId: row.activeBlueprintRevisionId, ...teachingExecutionRef })
+  return learningVoidOutcome({ learningVoidId: row._id, status: 'draft', revision, activeBlueprintRevisionId: row.activeBlueprintRevisionId })
+}
+
+/**
+ * Legacy registrations keep the closed `isLegacyTeachingAllowed` refusal for any
+ * stamped row; versioned registrations require an agreeing approved treatment
+ * stamp and return the receipt stamp to persist. `null` means unavailable.
+ */
+function existingTeachingStamp(
+  registration: LearnTeachingRegistrationMode,
+  rawRefs: readonly unknown[],
+  pilotAllows: boolean,
+): { teachingExecutionRef: StoredLearnTeachingExecutionRef } | Record<string, never> | null {
+  if (registration.kind === 'legacy') return isLegacyTeachingAllowed(rawRefs) ? {} : null
+  const decision = resolveExistingTeaching({ rawRefs, registration, pilotAllows })
+  return decision.kind === 'treatment' ? { teachingExecutionRef: toStoredLearnTeachingExecutionRef(decision.ref) } : null
+}
+
 export const updateLearningVoidDraft = mutation({
   args: { learningVoidId: v.id('learningVoids'), title: v.string(), expectedRevision: v.number(), idempotencyKey: v.string() },
   handler: async (ctx, args) => {
@@ -219,21 +262,44 @@ export const updateLearningVoidDraft = mutation({
     assertPositiveInteger(args.expectedRevision, 'Expected Learning Void revision')
     assertIdempotencyKey(args.idempotencyKey)
     const userId = await requireLearnV2MutationAccess(ctx)
-    const requestFingerprint = fingerprint('updateLearningVoidDraft', args)
-    const replay = await replayOrReject(ctx, userId, args.idempotencyKey, requestFingerprint)
-    if (replay) {
-      if (replay.unavailable) throw new Error('Learning Void is unavailable')
-      return learningVoidReceiptOutcome(replay.receipt)
-    }
-    const row = await requireLiveOwnedVoid(ctx, userId, args.learningVoidId)
-    if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) throw new Error('Learning Void is unavailable')
-    if (row.status !== 'draft' || row.revision !== args.expectedRevision) throw new Error('Learning Void draft is no longer editable')
-    const revision = row.revision + 1
-    await ctx.db.patch(row._id, { title: args.title.trim(), revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: Date.now() })
-    await persistReceipt(ctx, { userId, learningVoidId: row._id, idempotencyKey: args.idempotencyKey, command: 'updateLearningVoidDraft', requestFingerprint, revision, status: 'draft', blueprintRevisionId: row.activeBlueprintRevisionId })
-    return learningVoidOutcome({ learningVoidId: row._id, status: 'draft', revision, activeBlueprintRevisionId: row.activeBlueprintRevisionId })
+    return (await updateLearningVoidDraftInTx(ctx, args, userId, LEGACY_TEACHING_REGISTRATION))!
   },
 })
+
+export async function transitionLearningVoidInTx(
+  ctx: MutationCtx,
+  args: { learningVoidId: Id<'learningVoids'>, status: VoidStatus, expectedRevision: number, idempotencyKey: string },
+  userId: string,
+  registration: LearnTeachingRegistrationMode,
+) {
+  assertPositiveInteger(args.expectedRevision, 'Expected Learning Void revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const requestFingerprint = fingerprint('transitionLearningVoid', args)
+  const replay = await replayOrReject(ctx, userId, args.idempotencyKey, requestFingerprint, registration)
+  if (replay) {
+    if (replay.unavailable) {
+      if (registration.kind === 'legacy') throw new Error('Learning Void is unavailable')
+      return null
+    }
+    return learningVoidReceiptOutcome(replay.receipt)
+  }
+  const { learningVoid: row, folder } = await requireLiveOwnedVoidWithFolder(ctx, userId, args.learningVoidId)
+  const teachingExecutionRef = existingTeachingStamp(registration, [row.teachingExecutionRef], !hasStoredPilotScope(row) && !hasStoredPilotScope(folder))
+  if (teachingExecutionRef === null) {
+    if (registration.kind === 'legacy') throw new Error('Learning Void is unavailable')
+    return null
+  }
+  if (row.revision !== args.expectedRevision) throw new Error('Learning Void revision conflict')
+  if (['map_review', 'calibration', 'plan_review', 'scheduled', 'active', 'completed'].includes(args.status)) {
+    throw new Error('Learning Void forward transition requires its dedicated domain command')
+  }
+  assertUnguardedTransition('learningVoid', row.status, args.status)
+  const revision = row.revision + 1
+  if (args.status === 'archived' && row.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [row._id])
+  await ctx.db.patch(row._id, { status: args.status, revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: Date.now() })
+  await persistReceipt(ctx, { userId, learningVoidId: row._id, idempotencyKey: args.idempotencyKey, command: 'transitionLearningVoid', requestFingerprint, revision, status: args.status, blueprintRevisionId: row.activeBlueprintRevisionId, ...teachingExecutionRef })
+  return learningVoidOutcome({ learningVoidId: row._id, status: args.status, revision, activeBlueprintRevisionId: row.activeBlueprintRevisionId })
+}
 
 export const transitionLearningVoid = mutation({
   args: { learningVoidId: v.id('learningVoids'), status: voidStatus, expectedRevision: v.number(), idempotencyKey: v.string() },
@@ -241,24 +307,7 @@ export const transitionLearningVoid = mutation({
     assertPositiveInteger(args.expectedRevision, 'Expected Learning Void revision')
     assertIdempotencyKey(args.idempotencyKey)
     const userId = await requireLearnV2MutationAccess(ctx)
-    const requestFingerprint = fingerprint('transitionLearningVoid', args)
-    const replay = await replayOrReject(ctx, userId, args.idempotencyKey, requestFingerprint)
-    if (replay) {
-      if (replay.unavailable) throw new Error('Learning Void is unavailable')
-      return learningVoidReceiptOutcome(replay.receipt)
-    }
-    const row = await requireLiveOwnedVoid(ctx, userId, args.learningVoidId)
-    if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) throw new Error('Learning Void is unavailable')
-    if (row.revision !== args.expectedRevision) throw new Error('Learning Void revision conflict')
-    if (['map_review', 'calibration', 'plan_review', 'scheduled', 'active', 'completed'].includes(args.status)) {
-      throw new Error('Learning Void forward transition requires its dedicated domain command')
-    }
-    assertUnguardedTransition('learningVoid', row.status, args.status)
-    const revision = row.revision + 1
-    if (args.status === 'archived' && row.hasTodayAuthorities) await invalidateTodayAuthority(ctx, userId, [row._id])
-    await ctx.db.patch(row._id, { status: args.status, revision, lastIdempotencyKey: args.idempotencyKey, updatedAt: Date.now() })
-    await persistReceipt(ctx, { userId, learningVoidId: row._id, idempotencyKey: args.idempotencyKey, command: 'transitionLearningVoid', requestFingerprint, revision, status: args.status, blueprintRevisionId: row.activeBlueprintRevisionId })
-    return learningVoidOutcome({ learningVoidId: row._id, status: args.status, revision, activeBlueprintRevisionId: row.activeBlueprintRevisionId })
+    return (await transitionLearningVoidInTx(ctx, args, userId, LEGACY_TEACHING_REGISTRATION))!
   },
 })
 
@@ -484,6 +533,83 @@ export const forkBlueprintDraft = mutation({
   },
 })
 
+export async function transitionBlueprintRevisionInTx(
+  ctx: MutationCtx,
+  args: { blueprintRevisionId: Id<'learnBlueprintRevisions'>, status: BlueprintStatus, expectedRecordRevision: number, expectedVoidRevision?: number, idempotencyKey: string },
+  userId: string,
+  registration: LearnTeachingRegistrationMode,
+) {
+  assertPositiveInteger(args.expectedRecordRevision, 'Expected Blueprint record revision')
+  if (args.expectedVoidRevision !== undefined) assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision')
+  assertIdempotencyKey(args.idempotencyKey)
+  const requestFingerprint = fingerprint('transitionBlueprintRevision', args)
+  const replay = await replayOrReject(ctx, userId, args.idempotencyKey, requestFingerprint, registration)
+  if (replay) {
+    if (replay.unavailable) {
+      if (registration.kind === 'legacy') throw new Error('Blueprint revision is unavailable')
+      return null
+    }
+    return blueprintRevisionReceiptOutcome(replay.receipt)
+  }
+  const row = await ctx.db.get(args.blueprintRevisionId)
+  if (!row || row.userId !== userId) throw new Error('Blueprint revision not found')
+  if (existingTeachingStamp(registration, [row.teachingExecutionRef], !hasStoredPilotScope(row)) === null) {
+    if (registration.kind === 'legacy') throw new Error('Blueprint revision is unavailable')
+    return null
+  }
+  if (row.recordRevision !== args.expectedRecordRevision) throw new Error('Blueprint revision conflict')
+  if (['map_review', 'accepted', 'active'].includes(args.status)) {
+    throw new Error('Blueprint forward transition requires its dedicated domain command')
+  }
+  assertUnguardedTransition('blueprintRevision', row.status, args.status)
+  const { learningVoid, folder } = await requireLiveOwnedVoidWithFolder(ctx, userId, row.learningVoidId)
+  const teachingExecutionRef = existingTeachingStamp(
+    registration,
+    [row.teachingExecutionRef, learningVoid.teachingExecutionRef],
+    !hasStoredPilotScope(row) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
+  )
+  if (teachingExecutionRef === null) {
+    if (registration.kind === 'legacy') throw new Error('Blueprint revision is unavailable')
+    return null
+  }
+  if (args.status === 'superseded') {
+    if (isRevisionReplacementGuardActive(learningVoid)) {
+      const decision = await evaluateRevisionReplacementGuard(ctx, {
+        userId,
+        learningVoidId: learningVoid._id,
+        replacementKind: 'blueprint_replacement',
+        activeBlueprintRevisionId: learningVoid.activeBlueprintRevisionId,
+      })
+      throwDirectSupersessionBlocked(
+        learningVoid,
+        decision.status === 'blocked' ? decision.reasonCodes : [],
+        decision.status === 'blocked' ? decision.blockingReferences : [],
+      )
+    }
+    throwDirectSupersessionBlocked(learningVoid)
+  }
+  const now = Date.now()
+  const recordRevision = row.recordRevision + 1
+  if (args.status === 'active') {
+    if (args.expectedVoidRevision === undefined) throw new Error('Activation requires an expected Learning Void revision')
+    if (learningVoid.revision !== args.expectedVoidRevision) throw new Error('Learning Void revision conflict')
+  }
+  else if (args.expectedVoidRevision !== undefined) {
+    throw new Error('Expected Learning Void revision is only valid for activation')
+  }
+  if (args.status === 'active') {
+    const current = learningVoid.activeBlueprintRevisionId && await ctx.db.get(learningVoid.activeBlueprintRevisionId)
+    if (current && current.userId === userId && current._id !== row._id) {
+      if (!isLearnV2TransitionAllowed('blueprintRevision', current.status, 'superseded', 'replacement_revision_activated')) throw new Error('Active blueprint cannot be superseded')
+      await ctx.db.patch(current._id, { status: 'superseded', recordRevision: current.recordRevision + 1, updatedAt: now })
+    }
+    await ctx.db.patch(learningVoid._id, { activeBlueprintRevisionId: row._id, revision: learningVoid.revision + 1, updatedAt: now })
+  }
+  await ctx.db.patch(row._id, { status: args.status, recordRevision, acceptedAt: args.status === 'accepted' ? now : row.acceptedAt, updatedAt: now })
+  await persistReceipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'transitionBlueprintRevision', requestFingerprint, revision: recordRevision, status: args.status, blueprintRevisionId: row._id, blueprintRevisionOrdinal: row.revision, blueprintRecordRevision: recordRevision, ...teachingExecutionRef })
+  return blueprintRevisionOutcome({ blueprintRevisionId: row._id, status: args.status, blueprintRevisionOrdinal: row.revision, blueprintRecordRevision: recordRevision })
+}
+
 export const transitionBlueprintRevision = mutation({
   args: { blueprintRevisionId: v.id('learnBlueprintRevisions'), status: blueprintStatus, expectedRecordRevision: v.number(), expectedVoidRevision: v.optional(v.number()), idempotencyKey: v.string() },
   handler: async (ctx, args) => {
@@ -491,58 +617,7 @@ export const transitionBlueprintRevision = mutation({
     if (args.expectedVoidRevision !== undefined) assertPositiveInteger(args.expectedVoidRevision, 'Expected Learning Void revision')
     assertIdempotencyKey(args.idempotencyKey)
     const userId = await requireLearnV2MutationAccess(ctx)
-    const requestFingerprint = fingerprint('transitionBlueprintRevision', args)
-    const replay = await replayOrReject(ctx, userId, args.idempotencyKey, requestFingerprint)
-    if (replay) {
-      if (replay.unavailable) throw new Error('Blueprint revision is unavailable')
-      return blueprintRevisionReceiptOutcome(replay.receipt)
-    }
-    const row = await ctx.db.get(args.blueprintRevisionId)
-    if (!row || row.userId !== userId) throw new Error('Blueprint revision not found')
-    if (!isLegacyTeachingAllowed([row.teachingExecutionRef])) throw new Error('Blueprint revision is unavailable')
-    if (row.recordRevision !== args.expectedRecordRevision) throw new Error('Blueprint revision conflict')
-    if (['map_review', 'accepted', 'active'].includes(args.status)) {
-      throw new Error('Blueprint forward transition requires its dedicated domain command')
-    }
-    assertUnguardedTransition('blueprintRevision', row.status, args.status)
-    const learningVoid = await requireLiveOwnedVoid(ctx, userId, row.learningVoidId)
-    if (!isLegacyTeachingAllowed([row.teachingExecutionRef, learningVoid.teachingExecutionRef])) throw new Error('Blueprint revision is unavailable')
-    if (args.status === 'superseded') {
-      if (isRevisionReplacementGuardActive(learningVoid)) {
-        const decision = await evaluateRevisionReplacementGuard(ctx, {
-          userId,
-          learningVoidId: learningVoid._id,
-          replacementKind: 'blueprint_replacement',
-          activeBlueprintRevisionId: learningVoid.activeBlueprintRevisionId,
-        })
-        throwDirectSupersessionBlocked(
-          learningVoid,
-          decision.status === 'blocked' ? decision.reasonCodes : [],
-          decision.status === 'blocked' ? decision.blockingReferences : [],
-        )
-      }
-      throwDirectSupersessionBlocked(learningVoid)
-    }
-    const now = Date.now()
-    const recordRevision = row.recordRevision + 1
-    if (args.status === 'active') {
-      if (args.expectedVoidRevision === undefined) throw new Error('Activation requires an expected Learning Void revision')
-      if (learningVoid.revision !== args.expectedVoidRevision) throw new Error('Learning Void revision conflict')
-    }
-    else if (args.expectedVoidRevision !== undefined) {
-      throw new Error('Expected Learning Void revision is only valid for activation')
-    }
-    if (args.status === 'active') {
-      const current = learningVoid.activeBlueprintRevisionId && await ctx.db.get(learningVoid.activeBlueprintRevisionId)
-      if (current && current.userId === userId && current._id !== row._id) {
-        if (!isLearnV2TransitionAllowed('blueprintRevision', current.status, 'superseded', 'replacement_revision_activated')) throw new Error('Active blueprint cannot be superseded')
-        await ctx.db.patch(current._id, { status: 'superseded', recordRevision: current.recordRevision + 1, updatedAt: now })
-      }
-      await ctx.db.patch(learningVoid._id, { activeBlueprintRevisionId: row._id, revision: learningVoid.revision + 1, updatedAt: now })
-    }
-    await ctx.db.patch(row._id, { status: args.status, recordRevision, acceptedAt: args.status === 'accepted' ? now : row.acceptedAt, updatedAt: now })
-    await persistReceipt(ctx, { userId, learningVoidId: learningVoid._id, idempotencyKey: args.idempotencyKey, command: 'transitionBlueprintRevision', requestFingerprint, revision: recordRevision, status: args.status, blueprintRevisionId: row._id, blueprintRevisionOrdinal: row.revision, blueprintRecordRevision: recordRevision })
-    return blueprintRevisionOutcome({ blueprintRevisionId: row._id, status: args.status, blueprintRevisionOrdinal: row.revision, blueprintRecordRevision: recordRevision })
+    return (await transitionBlueprintRevisionInTx(ctx, args, userId, LEGACY_TEACHING_REGISTRATION))!
   },
 })
 

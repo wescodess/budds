@@ -23,6 +23,7 @@ import { useStableCheckIdentity, type CanvasCheckCitationRequest } from '~/compo
 import { isVerificationIncomplete, useVerificationRetry } from '~/composables/useVerificationRetry'
 import { canvasCheckBinding, type CanvasCheckProjection } from '~/utils/learn-canvas-check'
 import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
+import { readTeachingContract, routeTeachingCommand } from '~/utils/learn-v2-teaching-router'
 import type { AdaptiveFixedNextPlan, AdaptiveOverrideOption } from '~~/shared/learn-adaptive-controls'
 import { adaptiveActivityFallbackForReason, type AdaptiveActivityValidationReason, type ValidatedAdaptiveActivityPrimitive } from '~~/shared/learn-adaptive-activity-registry'
 import { resolveAdaptiveActivityRenderer } from '~~/shared/learn-adaptive-renderer-contract'
@@ -130,10 +131,29 @@ function isReplacementRecoveryActive() {
 const checkIdentity = useStableCheckIdentity(() => checkBinding.value)
 const checkReplaced = ref(false)
 watch(checkIdentity, (next, previous) => { if (next && previous && next !== previous) checkReplaced.value = true })
-const startMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
-const assistanceMutation = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
+// Treatment accounts send session commands to the versioned registrations; the
+// contract is read at call time so a late access resolution never misroutes.
+const { treatmentContract } = useLearnV2Access()
+const treatment = computed(() => readTeachingContract(treatmentContract))
+const ordinaryStart = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
+const ordinaryAssistance = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
+const treatmentStart = import.meta.client ? useConvexMutation(api.learnV2Teaching.startStudySession) : { mutate: async () => ({}) }
+const treatmentAssistance = import.meta.client ? useConvexMutation(api.learnV2Teaching.recordAssistanceUse) : { mutate: async () => ({}) }
+const treatmentMeaningfulStart = import.meta.client ? useConvexMutation(api.learnV2Teaching.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
+const startMutation = { mutate: routeTeachingCommand(treatment,
+  (args: { studySessionId: never, expectedSessionRevision: number, expectedContentRevision: number, idempotencyKey: string }) => ordinaryStart.mutate(args as never) as Promise<unknown>,
+  args => treatmentStart.mutate(args as never),
+  'result') }
+const assistanceMutation = { mutate: routeTeachingCommand(treatment,
+  (args: ReturnType<typeof studySessionAssistanceArgs>) => ordinaryAssistance.mutate(args),
+  ({ contract, studySessionId, expectedSessionRevision, kind }) => treatmentAssistance.mutate({ contract, studySessionId, expectedSessionRevision, kind } as never),
+  'result') }
 const stageMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveCanvas.submitCanvasResponse) : { mutate: async () => ({}) }
-const meaningfulStartMutation = import.meta.client ? useConvexMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
+const ordinaryMeaningfulStart = import.meta.client ? useConvexMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
+const meaningfulStartMutation = { mutate: routeTeachingCommand(treatment,
+  (args: { studySessionId: never, expectedContentRevision: number }) => ordinaryMeaningfulStart.mutate(args as never) as Promise<unknown>,
+  args => treatmentMeaningfulStart.mutate(args as never),
+  'result') }
 const reportRenderFailureMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveCanvas.reportRenderFailure) : { mutate: async () => ({}) }
 const submitAction = import.meta.client ? useConvexAction(api.learnAdaptive.submitResponse) : { mutate: async () => ({}) }
 
@@ -790,6 +810,7 @@ async function submitWithValidation() {
       :initial-application-grant="initialApplicationGrant"
       :initial-assistance-state="initialAssistanceState"
       :commands="phaseDFlowCommands"
+      :treatment-contract="treatment"
       :teaching-epoch-id="teachingEpochId"
       :forbidden-link-origins="forbiddenLinkOrigins"
       :plain-text-fallback-only="plainTextFallbackOnly"

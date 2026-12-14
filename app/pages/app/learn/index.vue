@@ -6,12 +6,15 @@ import { learnVoidRoute } from '~/utils/learn-void-routes'
 import { getErrorMessage } from '~~/shared/errors'
 import { api } from '#convex/api'
 import type { NeedFirstDraftInput } from '~~/shared/learn-adaptive-draft'
+import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
+import { adaptTreatmentToday, readTeachingContract, routeTeachingCommand } from '~/utils/learn-v2-teaching-router'
 
 type Intent = NeedFirstDraftInput['intent']
 
 const router = useRouter()
 const route = useRoute()
-const { allowed, checkingAccess, hub } = useLearnV2Journey()
+const { allowed, checkingAccess, hub, treatmentContract } = useLearnV2Journey()
+const treatment = computed(() => readTeachingContract(treatmentContract))
 const { allowed: adaptiveAllowed, checkingAccess: checkingAdaptiveAccess } = useLearnAdaptiveAccess()
 const legacyV2Mode = computed(() => adaptiveAllowed.value && route.query.legacy === 'v2')
 const createDraftMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveDrafts.createThreadDraft) : { mutate: async () => null }
@@ -20,9 +23,14 @@ const resolveClarificationMutation = import.meta.client ? useConvexMutation(api.
 const setIntentMutation = import.meta.client ? useConvexMutation(api.learnAdaptive.setIntent) : { mutate: async () => null }
 const convex = import.meta.client ? useConvex() : null
 const userQuery = import.meta.client ? useConvexQuery(api.users.getUser, {}, { ssr: false }) : { data: ref<{ _id: string } | null>(null) }
-const readyTodayQuery = import.meta.client ? useConvexQuery(api.learnV2Today.getToday, {}, { enabled: adaptiveAllowed }) : { data: ref(null) }
-const attachReadyMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveCanvas.attachReadySession) : { mutate: async () => null }
-const readyToday = computed(() => readyTodayQuery.data.value as { status: string, sessionId?: string, sessionRevision?: number, objective?: { title: string } } | null)
+const readyTodayQuery = import.meta.client ? useConvexQuery(api.learnV2Today.getToday, {}, { enabled: computed(() => adaptiveAllowed.value && !treatment.value) }) : { data: ref(null) }
+const treatmentReadyTodayQuery = import.meta.client
+  ? useTreatmentTeachingQuery(api.learnV2Teaching.getToday, computed(() => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const })), { enabled: computed(() => adaptiveAllowed.value && !!treatment.value) })
+  : { data: ref<unknown>(null) }
+const ordinaryAttachReady = import.meta.client ? useConvexMutation(api.learnAdaptiveCanvas.attachReadySession) : { mutate: async () => null }
+const treatmentAttachReady = import.meta.client ? useConvexMutation(api.learnV2Teaching.attachReadySession) : { mutate: async () => null }
+const attachReadyMutation = { mutate: routeTeachingCommand(treatment, (args: { studySessionId: never, expectedSessionRevision: number, idempotencyKey: string }) => ordinaryAttachReady.mutate(args), args => treatmentAttachReady.mutate(args), 'attachment') }
+const readyToday = computed(() => (treatment.value ? adaptTreatmentToday(treatmentReadyTodayQuery.data.value) ?? null : readyTodayQuery.data.value) as { status: string, sessionId?: string, sessionRevision?: number, objective?: { title: string } } | null)
 const readySession = computed(() => readyToday.value?.status === 'ready' && readyToday.value.sessionId && readyToday.value.sessionRevision !== undefined ? { id: readyToday.value.sessionId, revision: readyToday.value.sessionRevision, title: readyToday.value.objective?.title ?? 'Ready study session' } : null)
 const attachBusy = ref(false)
 const attachError = ref<string | null>(null)
