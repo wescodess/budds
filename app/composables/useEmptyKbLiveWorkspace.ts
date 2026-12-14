@@ -157,6 +157,8 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
 
   // Monotonic generation tokens (Learn Standard #14)
   let workspaceSyncEpoch = 0
+  let workspaceT2SuppressionEpoch = 0
+  let workspaceT2Suppressed = false
   let discoveryEpoch = 0
   let discoveryInFlight = false
   let mutationEpoch = 0
@@ -373,10 +375,39 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     currentIntent.value = { ...workspace.intent }
     liveSources.value = workspace.sources
 
+    const hasWithdrawnSource = workspace.sources.some(
+      source => source.rightsWithdrawn === true || source.rightsStatus === 'prohibited',
+    )
+    const activeSourceCount = workspace.sources.filter(
+      source => source.rightsWithdrawn !== true && source.rightsStatus !== 'prohibited',
+    ).length
+    const activeT0Count = workspace.sources.filter(
+      source => source.tier === 'T0' && source.rightsWithdrawn !== true && source.rightsStatus !== 'prohibited',
+    ).length
+
     const isReflectionRedacted = workspace.reflectionRedactedForAssessment === true
     reflectionRedacted.value = isReflectionRedacted
     const assessmentOpen = isReflectionRedacted
       || workspace.sources.some(source => source.excerptRedactedForAssessment === true)
+    const workspaceSuppressesT2ForAssessment = assessmentOpen || (
+      workspace.allowLabelledT2Teaching === false
+      && (
+        activeSourceCount === 0
+        || workspace.stage === 'not-measurable'
+        || workspace.stage === 'recovery'
+      )
+    )
+    if (workspaceSuppressesT2ForAssessment) {
+      workspaceT2Suppressed = true
+      workspaceT2SuppressionEpoch += 1
+    }
+    else if (workspace.allowLabelledT2Teaching === true && !assessmentOpen) {
+      workspaceT2Suppressed = false
+      assessmentPaused.value = false
+      if (liveNotice.value === ASSESSMENT_PAUSED_NOTICE) {
+        liveNotice.value = null
+      }
+    }
     if (workspace.allowLabelledT2Teaching !== undefined) {
       allowLabelledT2Teaching.value = workspace.allowLabelledT2Teaching
     }
@@ -394,16 +425,6 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     serverMasteryMeasurementAllowed.value = workspace.provenance.masteryMeasurementAllowed === true
       && workspace.provenance.hasEntailmentVerifiedT0Block === true
       && workspace.provenance.acceptedT0Count > 0
-
-    const hasWithdrawnSource = workspace.sources.some(
-      source => source.rightsWithdrawn === true || source.rightsStatus === 'prohibited',
-    )
-    const activeSourceCount = workspace.sources.filter(
-      source => source.rightsWithdrawn !== true && source.rightsStatus !== 'prohibited',
-    ).length
-    const activeT0Count = workspace.sources.filter(
-      source => source.tier === 'T0' && source.rightsWithdrawn !== true && source.rightsStatus !== 'prohibited',
-    ).length
 
     const patch: EmptyKbWorkspaceHydrationPatch = {
       intent: { ...workspace.intent },
@@ -453,6 +474,8 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     allowLabelledT2Teaching.value = true
     t2OrientationBlock.value = null
     uploadEpoch += 1
+    workspaceT2Suppressed = false
+    workspaceT2SuppressionEpoch += 1
     uploadBusy.value = false
     uploadNotice.value = null
     uploadError.value = null
@@ -658,9 +681,17 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
   function applyDiscoveryOutcome(
     result: LiveClientDiscoveryResult | null,
     outcome: ReturnType<typeof classifyDiscoveryOutcome>,
+    preserveNewerWorkspaceT2Suppression = false,
   ) {
     // Lane UI comes strictly from server-confirmed `executedLanes`.
     discoveryLanes.value = buildExecutedDiscoveryLanes(result?.executedLanes)
+    if (preserveNewerWorkspaceT2Suppression) {
+      allowLabelledT2Teaching.value = false
+      assessmentPaused.value = true
+      t2OrientationBlock.value = null
+      liveNotice.value = ASSESSMENT_PAUSED_NOTICE
+      return
+    }
     allowLabelledT2Teaching.value = outcome.allowLabelledT2Teaching
     assessmentPaused.value = outcome.assessmentPaused
     t2OrientationBlock.value = outcome.allowLabelledT2Teaching && !outcome.assessmentPaused
@@ -687,6 +718,7 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
     expectedRevision: number,
     runToken: number,
   ): Promise<void> {
+    const startT2SuppressionEpoch = workspaceT2SuppressionEpoch
     discoveryInFlight = true
     // Truthful in-flight state: no client timer ever advances lanes (and never
     // into paid web search) before the server confirms what ran.
@@ -726,9 +758,11 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
         withdrawWorkspaceAccess()
         return
       }
-      applyDiscoveryOutcome(result, outcome)
+      const preserveNewerWorkspaceT2Suppression = workspaceT2Suppressed
+        && workspaceT2SuppressionEpoch > startT2SuppressionEpoch
+      applyDiscoveryOutcome(result, outcome, preserveNewerWorkspaceT2Suppression)
 
-      if (result && !outcome.assessmentPaused) {
+      if (result && !outcome.assessmentPaused && !preserveNewerWorkspaceT2Suppression) {
         // Only committed handles from this run (plus accepted T0) stay selectable.
         liveSources.value = reconcileCommittedDiscoverySources(
           liveSources.value,
@@ -750,7 +784,9 @@ export function useEmptyKbLiveWorkspace(options: UseEmptyKbLiveWorkspaceOptions 
       if (!outcome.assessmentPaused && tryHydrateExternalSupersedingTerminal(targetVoidId, expectedRevision)) {
         return
       }
-      applyDiscoveryOutcome(null, outcome)
+      const preserveNewerWorkspaceT2Suppression = workspaceT2Suppressed
+        && workspaceT2SuppressionEpoch > startT2SuppressionEpoch
+      applyDiscoveryOutcome(null, outcome, preserveNewerWorkspaceT2Suppression)
       transitionAfterDiscovery(outcome)
     }
     finally {

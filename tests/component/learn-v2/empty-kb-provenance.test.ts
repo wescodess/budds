@@ -4270,4 +4270,77 @@ describe('#846 Empty-KB live workspace wiring against #845 contracts', () => {
     expect(exhaustedWrapper.text()).not.toContain('web search budget reached')
     exhaustedWrapper.unmount()
   })
+
+  it('Finding 3 regression (Stage A F1): older discovery reply never restores T2 after a newer source-free, reflection-free open-assessment workspace projection suppresses T2', async () => {
+    let resolvePendingDiscovery!: (value: unknown) => void
+    const wrapper = await startFreshDiscovery(() => new Promise((resolve) => {
+      resolvePendingDiscovery = resolve
+    }))
+
+    // Move to the grounded lesson preview while discovery is still pending.
+    await wrapper.get('[data-testid="discovery-continue-lesson-btn"]').trigger('click')
+    await settle()
+    expect(wrapper.find('[data-testid="lesson-block-t2-block-t2-exploratory-bridge"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain(serverOrientation.explanation)
+
+    // A newer authoritative workspace projection arrives for an open assessment
+    // with zero sources and no saved reflection (so no excerpt/reflection redaction flags).
+    workspaceQueryData.value = {
+      enabled: true,
+      workspace: makeWorkspace({
+        revision: 1,
+        stage: 'discovery',
+        sources: [],
+        exploratoryReflection: '',
+        reflectionUpdatedAt: null,
+        allowLabelledT2Teaching: false,
+        t2OrientationBlock: null,
+      }),
+    }
+    await settle()
+    expect(wrapper.find('[data-testid="lesson-block-t2-block-t2-exploratory-bridge"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain(serverOrientation.explanation)
+
+    // The earlier in-flight discovery reply now resolves with allowLabelledT2Teaching=true
+    // and a valid T2 block; the newer assessment suppression must remain intact.
+    const staleOrientation = {
+      ...serverOrientation,
+      explanation: 'Stale discovery explanation that must stay suppressed during open assessment.',
+      exampleOrAnalogy: 'Stale discovery analogy that must stay suppressed during open assessment.',
+    }
+    resolvePendingDiscovery(makeDiscovery({
+      candidates: [],
+      verifiedCoverageCount: 0,
+      coverageMet: false,
+      allowLabelledT2Teaching: true,
+      reason: 'waterfall_exhausted',
+      t2FallbackNotice: { tier: 'T2', label: 'not source-checked', reason: 'waterfall_exhausted' },
+      t2OrientationBlock: staleOrientation,
+    }))
+    await settle()
+
+    expect(wrapper.find('[data-testid="lesson-block-t2-block-t2-exploratory-bridge"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain(staleOrientation.explanation)
+    expect(wrapper.text()).not.toContain(staleOrientation.exampleOrAnalogy)
+    expect(wrapper.text()).toContain('paused while an assessment is open')
+
+    // Once the assessment closes and a newer workspace projection explicitly restores T2,
+    // teaching becomes visible again.
+    workspaceQueryData.value = {
+      enabled: true,
+      workspace: makeWorkspace({
+        revision: 2,
+        stage: 'not-measurable',
+        sources: [],
+        exploratoryReflection: '',
+        reflectionUpdatedAt: null,
+        allowLabelledT2Teaching: true,
+        t2OrientationBlock: serverOrientation,
+      }),
+    }
+    await settle()
+    expect(wrapper.find('[data-testid="lesson-block-t2-block-t2-exploratory-bridge"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain(serverOrientation.explanation)
+    wrapper.unmount()
+  })
 })
