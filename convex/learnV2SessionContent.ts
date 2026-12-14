@@ -136,6 +136,10 @@ import {
 import { hasAccountDeletionTombstone } from "./lib/accountDeletionTombstone";
 import { localDateAt } from "../shared/learn-v2-mastery";
 import {
+  HAS_PHASE_E_CAPABILITIES,
+  LEARN_PHASE_E_CAPABILITIES,
+} from "../shared/learn-phase-e-capabilities";
+import {
   LEARN_V2_ASSESSMENT_V2_VERSION,
   isLearnV2StructuredAssessmentContract,
   validateLearnV2AssessmentContractV2,
@@ -158,6 +162,7 @@ import {
   publishInstructionalSessionCases,
   readMeasurementCorpusDigestForCatalog,
   rebindInstructionalNoveltyValidations,
+  rebindUnaffectedSiblingInstructionalValidations,
   sessionMeasurementScope,
   validatedSessionMeasurement,
 } from "./lib/learnV2MeasurementItems";
@@ -266,6 +271,17 @@ import {
 } from './lib/learnV2SessionContentRetryEligibility';
 import { PILOT_GENERATION_OFF } from '../shared/learn-v2-pilot-space';
 import { observePilotTodayRouteLoss, recordPilotDeliveryWitness, recordPilotSessionCapabilityDenial } from './lib/learnV2PilotDeliveryWindow';
+import {
+  commitPhaseEDelayedTestOnlyAtomically,
+  executePhaseEDelayedTestOnlyPipeline,
+  isPhaseEDelayedTestOnlyJob,
+  loadPhaseEDelayedTestOnlyInputForOwner,
+  retryPhaseEDelayedTestOnlySessionInTx,
+  startPhaseEDelayedTestOnlySessionInTx,
+  verifyPhaseEDelayedTestOnlyBasisAttempt,
+  verifyPhaseEDelayedTestOnlyDispatchAuthorityInTx,
+  type PhaseEDelayedTestOnlySerializedInput,
+} from './lib/learnV2PhaseEDelayedCheck';
 
 const TYPE = "session_content_generation";
 const LEASE_MS = 5 * 60_000;
@@ -3462,7 +3478,7 @@ async function block(
   reconciliationState?: "not_required" | "required",
 ) {
   const now = Date.now();
-  if (job.briefSnapshotId !== undefined || isPhaseDTrackedJob(job)) {
+  if (job.briefSnapshotId !== undefined || job.assessmentPurpose === "retained_transfer" || isPhaseDTrackedJob(job)) {
     await invalidateStaleBriefOnTerminalFailure(ctx, job.userId, job.briefSnapshotId, reason, now);
     if (job.studySessionId) {
       const session = await getLearnSession(ctx, job.studySessionId);
@@ -3498,7 +3514,7 @@ async function blockGuarded(
   reconciliationState?: "not_required" | "required",
 ) {
   const now = Date.now();
-  if (job.briefSnapshotId !== undefined || isPhaseDTrackedJob(job)) {
+  if (job.briefSnapshotId !== undefined || job.assessmentPurpose === "retained_transfer" || isPhaseDTrackedJob(job)) {
     await invalidateStaleBriefOnTerminalFailure(ctx, job.userId, job.briefSnapshotId, reason, now);
     if (job.studySessionId) {
       const session = await getLearnSession(ctx, job.studySessionId);
@@ -3681,9 +3697,11 @@ async function inputs(
       q.eq("userId", userId).eq("studySessionId", session._id),
     )
     .take(16);
-  const assessment = isTestOnlyMeasurementSession(session)
-    ? await validatedSessionMeasurement(ctx, userId, session)
-    : null;
+  const assessment = isPhaseEDelayedTestOnlyJob(session, job)
+    ? (await verifyPhaseEDelayedTestOnlyBasisAttempt(ctx, userId, session, blueprint), null)
+    : isTestOnlyMeasurementSession(session)
+      ? await validatedSessionMeasurement(ctx, userId, session)
+      : null;
   if (job.assessmentPurpose !== undefined && job.assessmentPurpose !== session.assessmentPurpose)
     throw new LearnSessionContentInputError("assessment_purpose_conflict");
   return { session, plan, blueprint, retrieval, assessment, learningVoid };
@@ -3761,9 +3779,11 @@ async function inputsGuarded(
       q.eq("userId", userId).eq("studySessionId", session._id),
     )
     .take(16);
-  const assessment = isTestOnlyMeasurementSession(session)
-    ? await validatedSessionMeasurement(ctx, userId, session)
-    : null;
+  const assessment = isPhaseEDelayedTestOnlyJob(session, job)
+    ? (await verifyPhaseEDelayedTestOnlyBasisAttempt(ctx, userId, session, blueprint), null)
+    : isTestOnlyMeasurementSession(session)
+      ? await validatedSessionMeasurement(ctx, userId, session)
+      : null;
   if (job.assessmentPurpose !== undefined && job.assessmentPurpose !== session.assessmentPurpose)
     throw new LearnSessionContentInputError("assessment_purpose_conflict");
   return { session, plan, stable, blueprint, retrieval, assessment, learningVoid, teachingDecision };
@@ -4078,6 +4098,42 @@ export async function beginSessionContentGenerationInTx(
       : job.publicSourceAuditStatus === undefined && HAS_PHASE_G_CAPABILITIES
         ? ("not_web" as const)
         : undefined;
+  if (isPhaseEDelayedTestOnlyJob(loadedInput.session, job)) {
+    if (!isLivePhaseDProviderEnabled(job)) {
+      if (loadedInput.session.status === "planned") {
+        await patchLearnSession(ctx, loadedInput.session._id, {
+          status: "blocked",
+          revision: loadedInput.session.revision + 1,
+          auditReasonCode: "provider_unavailable",
+        });
+      }
+      await blockGuarded(ctx, job, "provider_unavailable", guard, "not_required");
+      return { status: "blocked" as const, revision: job.revision + 1 };
+    }
+    try {
+      await loadPhaseEDelayedTestOnlyInputForOwner(ctx, args.tokenIdentifier, loadedInput, job);
+    } catch (error) {
+      const reason = error instanceof LearnSessionContentInputError ? error.message : "evidence_unavailable";
+      if (loadedInput.session.status === "planned") {
+        await patchLearnSession(ctx, loadedInput.session._id, {
+          status: "blocked",
+          revision: loadedInput.session.revision + 1,
+          auditReasonCode: reason,
+        });
+      }
+      await blockGuarded(ctx, job, reason, guard, "not_required");
+      return { status: "blocked" as const, revision: job.revision + 1 };
+    }
+    await ctx.db.patch(job._id, {
+      status: "running",
+      checkpoint: "preparing_input",
+      revision: job.revision + 1,
+      reconciliationState: "not_required",
+      ...(jobBeginAuditStatus !== undefined ? { publicSourceAuditStatus: jobBeginAuditStatus } : {}),
+      updatedAt: now,
+    });
+    return { status: "running" as const, revision: job.revision + 1 };
+  }
   if (
     !loadedInput.assessment
     && !isTestOnlyMeasurementSession(loadedInput.session)
@@ -4285,6 +4341,21 @@ export async function getSessionContentGenerationInputInTx(
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
     if (!objective?.assessmentContract)
       throw new LearnSessionContentInputError("objective_rubric_unavailable");
+    if (isPhaseEDelayedTestOnlyJob(input.session, job)) {
+      const delayed = await loadPhaseEDelayedTestOnlyInputForOwner(ctx, args.tokenIdentifier, input, job);
+      return {
+        providerEnabled: isLivePhaseDProviderEnabled(job),
+        model: job.providerModel ?? null,
+        ...(job.modelRoutingVersion ? { modelRoutingVersion: job.modelRoutingVersion } : {}),
+        objective: {
+          title: objective.title,
+          capability: objective.capability ?? "",
+          assessmentRubric: null,
+        },
+        sources: delayed.compatSources,
+        phaseEDelayed: delayed.serialized,
+      };
+    }
     if (
       job.briefSnapshotId !== undefined
       && !isTestOnlyMeasurementSession(input.session)
@@ -4437,6 +4508,21 @@ export const getSessionContentGenerationInput = internalQuery({
     const objective = await ctx.db.get(input.session.primaryObjectiveId);
     if (!objective?.assessmentContract)
       throw new LearnSessionContentInputError("objective_rubric_unavailable");
+    if (isPhaseEDelayedTestOnlyJob(input.session, job)) {
+      const delayed = await loadPhaseEDelayedTestOnlyInputForOwner(ctx, args.tokenIdentifier, input, job);
+      return {
+        providerEnabled: isLivePhaseDProviderEnabled(job),
+        model: job.providerModel ?? null,
+        ...(job.modelRoutingVersion ? { modelRoutingVersion: job.modelRoutingVersion } : {}),
+        objective: {
+          title: objective.title,
+          capability: objective.capability ?? "",
+          assessmentRubric: null,
+        },
+        sources: delayed.compatSources,
+        phaseEDelayed: delayed.serialized,
+      };
+    }
     if (
       job.briefSnapshotId !== undefined
       && !isTestOnlyMeasurementSession(input.session)
@@ -4946,6 +5032,7 @@ export async function markSessionContentDispatchStartedInTx(
     guard !== undefined
     || job.teachingExecutionRef !== undefined
     || job.briefSnapshotId !== undefined
+    || job.assessmentPurpose === "retained_transfer"
     || isPhaseDTrackedJob(job)
     || routingEnabled
     || args.dispatchRouteSnapshotR2?.mode === "open_weight_default"
@@ -4982,7 +5069,7 @@ export async function markSessionContentDispatchStartedInTx(
       throw new LearnSessionContentInputError("access_revoked");
     }
   }
-  if (job.briefSnapshotId !== undefined && !isLivePhaseDProviderEnabled(job)) {
+  if ((job.briefSnapshotId !== undefined || job.assessmentPurpose === "retained_transfer") && !isLivePhaseDProviderEnabled(job)) {
     await handleDispatchMarkerRefusal(ctx, job, {
       isInFlightReplay: isCall1InFlightReplay || isInFlightProviderDispatchCheckpoint(job.checkpoint),
       reason: "provider_unavailable",
@@ -5009,6 +5096,23 @@ export async function markSessionContentDispatchStartedInTx(
       || Boolean(job.modelRoutingVersion))
   ) {
     throw new LearnSessionContentInputError("Session-content provider routing rolled back");
+  }
+  if (job.assessmentPurpose === "retained_transfer" && job.briefSnapshotId === undefined) {
+    const delayedAuthority = await verifyPhaseEDelayedTestOnlyDispatchAuthorityInTx(ctx, {
+      userId: args.tokenIdentifier,
+      job,
+    });
+    if (!delayedAuthority.ok) {
+      await handleDispatchMarkerRefusal(ctx, job, {
+        isInFlightReplay: isCall1InFlightReplay || isInFlightProviderDispatchCheckpoint(job.checkpoint),
+        reason: delayedAuthority.reason,
+        guard,
+        useGuardedBlock: true,
+        now,
+        reconciliationStateOnFresh: "not_required",
+      });
+      return { status: "blocked" as const, reason: delayedAuthority.reason };
+    }
   }
   if (routingEnabled && call1Transition === "fresh" && !job.providerRequestDigest) {
     const liveR2Route = resolveLearnModelRoute("R2_session_content", { legacyModel: "" });
@@ -5520,6 +5624,7 @@ export const markSessionContentDispatchStarted = internalMutation({
     if (
       job.teachingExecutionRef !== undefined
       || job.briefSnapshotId !== undefined
+      || job.assessmentPurpose === "retained_transfer"
       || isPhaseDTrackedJob(job)
       || routingEnabled
       || args.dispatchRouteSnapshotR2?.mode === "open_weight_default"
@@ -5552,7 +5657,7 @@ export const markSessionContentDispatchStarted = internalMutation({
         throw new LearnSessionContentInputError("access_revoked");
       }
     }
-    if (job.briefSnapshotId !== undefined && !isLivePhaseDProviderEnabled(job)) {
+    if ((job.briefSnapshotId !== undefined || job.assessmentPurpose === "retained_transfer") && !isLivePhaseDProviderEnabled(job)) {
       await handleDispatchMarkerRefusal(ctx, job, {
         isInFlightReplay: isCall1InFlightReplay || isInFlightProviderDispatchCheckpoint(job.checkpoint),
         reason: "provider_unavailable",
@@ -5577,6 +5682,21 @@ export const markSessionContentDispatchStarted = internalMutation({
         || Boolean(job.modelRoutingVersion))
     ) {
       throw new LearnSessionContentInputError("Session-content provider routing rolled back");
+    }
+    if (job.assessmentPurpose === "retained_transfer" && job.briefSnapshotId === undefined) {
+      const delayedAuthority = await verifyPhaseEDelayedTestOnlyDispatchAuthorityInTx(ctx, {
+        userId: args.tokenIdentifier,
+        job,
+      });
+      if (!delayedAuthority.ok) {
+        await handleDispatchMarkerRefusal(ctx, job, {
+          isInFlightReplay: isCall1InFlightReplay || isInFlightProviderDispatchCheckpoint(job.checkpoint),
+          reason: delayedAuthority.reason,
+          now,
+          reconciliationStateOnFresh: "not_required",
+        });
+        return { status: "blocked" as const, reason: delayedAuthority.reason };
+      }
     }
     if (routingEnabled && call1Transition === "fresh" && !job.providerRequestDigest) {
       const liveR2Route = resolveLearnModelRoute("R2_session_content", { legacyModel: "" });
@@ -5747,6 +5867,7 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     guard !== undefined
     || job.teachingExecutionRef !== undefined
     || job.briefSnapshotId !== undefined
+    || job.assessmentPurpose === "retained_transfer"
     || isPhaseDTrackedJob(job)
     || routingEnabled
     || args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
@@ -5784,7 +5905,7 @@ export async function markSessionContentVerifierDispatchStartedInTx(
       throw new LearnSessionContentInputError("access_revoked");
     }
   }
-  if (job.briefSnapshotId !== undefined && !isLivePhaseDProviderEnabled(job)) {
+  if ((job.briefSnapshotId !== undefined || job.assessmentPurpose === "retained_transfer") && !isLivePhaseDProviderEnabled(job)) {
     await handleDispatchMarkerRefusal(ctx, job, {
       isInFlightReplay: isVerifierInFlightReplay || isInFlightProviderDispatchCheckpoint(job.checkpoint),
       reason: "provider_unavailable",
@@ -5876,6 +5997,23 @@ export async function markSessionContentVerifierDispatchStartedInTx(
         invalidateBriefOnInFlightReplay: true,
       });
       return { status: "stale" as const, reason: "stale_brief_input" as const };
+    }
+  }
+  if (job.assessmentPurpose === "retained_transfer" && job.briefSnapshotId === undefined) {
+    const delayedAuthority = await verifyPhaseEDelayedTestOnlyDispatchAuthorityInTx(ctx, {
+      userId: args.tokenIdentifier,
+      job,
+    });
+    if (!delayedAuthority.ok) {
+      await handleDispatchMarkerRefusal(ctx, job, {
+        isInFlightReplay: isVerifierInFlightReplay,
+        reason: delayedAuthority.reason,
+        guard,
+        useGuardedBlock: true,
+        now,
+        reconciliationStateOnFresh: "not_required",
+      });
+      return { status: "blocked" as const, reason: delayedAuthority.reason };
     }
   }
   if (routingEnabled && verifierTransition === "fresh") {
@@ -5970,6 +6108,7 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
     if (
       job.teachingExecutionRef !== undefined
       || job.briefSnapshotId !== undefined
+      || job.assessmentPurpose === "retained_transfer"
       || isPhaseDTrackedJob(job)
       || routingEnabled
       || args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
@@ -6003,7 +6142,7 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
         throw new LearnSessionContentInputError("access_revoked");
       }
     }
-    if (job.briefSnapshotId !== undefined && !isLivePhaseDProviderEnabled(job)) {
+    if ((job.briefSnapshotId !== undefined || job.assessmentPurpose === "retained_transfer") && !isLivePhaseDProviderEnabled(job)) {
       await handleDispatchMarkerRefusal(ctx, job, {
         isInFlightReplay: isVerifierInFlightReplay || isInFlightProviderDispatchCheckpoint(job.checkpoint),
         reason: "provider_unavailable",
@@ -6089,6 +6228,21 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
           invalidateBriefOnInFlightReplay: true,
         });
         return { status: "stale" as const, reason: "stale_brief_input" as const };
+      }
+    }
+    if (job.assessmentPurpose === "retained_transfer" && job.briefSnapshotId === undefined) {
+      const delayedAuthority = await verifyPhaseEDelayedTestOnlyDispatchAuthorityInTx(ctx, {
+        userId: args.tokenIdentifier,
+        job,
+      });
+      if (!delayedAuthority.ok) {
+        await handleDispatchMarkerRefusal(ctx, job, {
+          isInFlightReplay: isVerifierInFlightReplay,
+          reason: delayedAuthority.reason,
+          now,
+          reconciliationStateOnFresh: "not_required",
+        });
+        return { status: "blocked" as const, reason: delayedAuthority.reason };
       }
     }
     if (routingEnabled && verifierTransition === "fresh") {
@@ -7608,6 +7762,28 @@ async function commitPhaseDV2SessionContentAtomically(
             evidenceStatus: "available",
           });
           await ctx.db.patch(targetCaseId, { identityValidationId, usageClass: "instructional" });
+          if (
+            !publishedContent.pilotSpaceId
+            && HAS_PHASE_E_CAPABILITIES
+            && LEARN_PHASE_E_CAPABILITIES.masteryLadder
+            && comparedCorpusDigest !== corpusRes.digest
+          ) {
+            const priorHarnessArtifactDigest = await measurementDigest({
+              policy: MEASUREMENT_NOVELTY_VERSION,
+              corpus: corpusRes.digest,
+            });
+            await rebindUnaffectedSiblingInstructionalValidations(ctx, args.tokenIdentifier, {
+              priorCases: corpusRes.cases,
+              priorCatalog: liveCatalog,
+              priorCorpusDigest: corpusRes.digest,
+              priorHarnessArtifactDigest,
+              committedCatalog: liveCatalog,
+              committedCorpusDigest: comparedCorpusDigest,
+              harnessArtifactDigest,
+              excludeCaseIds: new Set<Id<"learnAssessmentCases">>([targetCaseId]),
+              newFingerprints: [fp],
+            });
+          }
         }
       }
     }
@@ -7709,6 +7885,54 @@ export async function commitTreatmentSessionContentCandidateInTx(
   }
   if (input.assessment)
     throw new LearnSessionContentInputError("Session-content lease unavailable");
+  if (isPhaseEDelayedTestOnlyJob(input.session, job)) {
+    const delayedRes = await commitPhaseEDelayedTestOnlyAtomically(ctx, {
+      tokenIdentifier: args.tokenIdentifier,
+      job,
+      input,
+      candidateJson: args.candidateJson,
+      verifierDecisionsJson: args.verifierDecisionsJson,
+      providerRequestDigest: args.providerRequestDigest,
+      verifierRequestDigest: args.verifierRequestDigest,
+      verifierResponseEnvelopeJson: args.verifierResponseEnvelopeJson,
+      transientFolderEvidenceJson: args.transientFolderEvidenceJson,
+      verifierObservedModel: args.verifierObservedModel,
+      teachingPatch: input.teachingDecision.patch,
+      isLiveProviderEnabled: isLivePhaseDProviderEnabled,
+      insertPublishedSessionContentRow: (tx, row) => insertPublishedSessionContentRow(tx, row as Parameters<typeof insertPublishedSessionContentRow>[1]),
+      failAndTerminalize: async (reason, sessionStatus) => {
+        if (input.session.status === "planned") {
+          await patchLearnSession(ctx, input.session._id, {
+            status: sessionStatus,
+            revision: input.session.revision + 1,
+            auditReasonCode: reason,
+          });
+        }
+        if (sessionStatus === "blocked") {
+          await blockGuarded(ctx, job, reason, guard, "not_required");
+        } else {
+          await ctx.db.patch(job._id, {
+            status: "failed",
+            terminalReason: reason,
+            revision: job.revision + 1,
+            ...(job.followUpJobId ? { followUpJobId: undefined } : {}),
+            ...(job.fallbackScheduledId ? { fallbackScheduledId: undefined } : {}),
+            leaseToken: undefined,
+            leaseExpiresAt: undefined,
+            checkpoint: undefined,
+            reconciliationState: "not_required",
+            updatedAt: Date.now(),
+          });
+          await dispatchFollowUpSessionContentJobGuarded(ctx, job, guard);
+        }
+        return { status: sessionStatus };
+      },
+    });
+    if (delayedRes.status === "ready") {
+      await dispatchFollowUpSessionContentJobGuarded(ctx, job, guard);
+    }
+    return delayedRes;
+  }
   let parsedVersion: unknown;
   try {
     const parsedObj = JSON.parse(args.candidateJson) as { version?: unknown };
@@ -8551,11 +8775,21 @@ export interface PhaseDSessionContentMutationBridge {
 
 export async function executePhaseDSessionContentPipeline(input: {
   tokenIdentifier: string;
-  phaseD: PhaseDSerializedGenerationInput;
+  phaseD: PhaseDSerializedGenerationInput | PhaseEDelayedTestOnlySerializedInput;
   sessionContentRoute: ResolvedLearnModelRoute;
   bridge: PhaseDSessionContentMutationBridge;
 }): Promise<{ status: string; sessionContentId?: Id<"sessionContent"> }> {
-  const { phaseD, bridge } = input;
+  const phaseDInput = input.phaseD;
+  if ("delayedTestOnly" in phaseDInput) {
+    return await executePhaseEDelayedTestOnlyPipeline({
+      tokenIdentifier: input.tokenIdentifier,
+      delayedInput: phaseDInput,
+      sessionContentRoute: input.sessionContentRoute,
+      bridge: input.bridge,
+    });
+  }
+  const phaseD = phaseDInput;
+  const { bridge } = input;
   let sessionContentRoute = phaseD.r2RouteSnapshot
     ? reconstructLearnModelRouteFromDispatchSnapshot(phaseD.r2RouteSnapshot)
     : input.sessionContentRoute;
@@ -9479,7 +9713,7 @@ export const executeSessionContentGeneration = internalAction({
         },
       );
     if (begun.status !== "running") return begun;
-    let input: ProviderInput & { phaseD?: PhaseDSerializedGenerationInput };
+    let input: ProviderInput & { phaseD?: PhaseDSerializedGenerationInput; phaseEDelayed?: PhaseEDelayedTestOnlySerializedInput };
     try {
       const generationInput = await ctx.runQuery(
         internal.learnV2SessionContent.getSessionContentGenerationInput,
@@ -9494,7 +9728,7 @@ export const executeSessionContentGeneration = internalAction({
           ...workArgs, leaseToken: lease.leaseToken, expectedRevision: begun.revision, candidateJson: "", verifierDecisionsJson: "",
         });
       }
-      input = generationInput as ProviderInput & { phaseD?: PhaseDSerializedGenerationInput };
+      input = generationInput as ProviderInput & { phaseD?: PhaseDSerializedGenerationInput; phaseEDelayed?: PhaseEDelayedTestOnlySerializedInput };
     } catch (error) {
       if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof LearnSessionContentInputError || error instanceof LearnBlueprintAuthorityError)) throw error
       const reason = error instanceof LearnSessionContentInputError && isBlockingPhaseDFailureReason(error.message)
@@ -9518,8 +9752,9 @@ export const executeSessionContentGeneration = internalAction({
       undefined,
       input.modelRoutingVersion,
     );
-    const sessionContentRoute = input.phaseD?.r2RouteSnapshot
-      ? reconstructLearnModelRouteFromDispatchSnapshot(input.phaseD.r2RouteSnapshot)
+    const phaseDOrDelayed = input.phaseD ?? input.phaseEDelayed;
+    const sessionContentRoute = phaseDOrDelayed?.r2RouteSnapshot
+      ? reconstructLearnModelRouteFromDispatchSnapshot(phaseDOrDelayed.r2RouteSnapshot)
       : resolveLearnModelRoute("R2_session_content", {
           legacyModel: rollbackSafeLegacyModel,
         });
@@ -9533,17 +9768,17 @@ export const executeSessionContentGeneration = internalAction({
           expectedRevision: begun.revision,
           reason: "provider_unavailable",
           sessionStatus: "generation_failed",
-          ...(input.phaseD ? { reconciliationState: "not_required" as const } : {}),
+          ...(phaseDOrDelayed ? { reconciliationState: "not_required" as const } : {}),
         },
       );
       return { status: "generation_failed" };
     }
 
     // Phase D v2 generation, independent D9 publication verification, and atomic commit.
-    if (input.phaseD) {
+    if (phaseDOrDelayed) {
       return await executePhaseDSessionContentPipeline({
         tokenIdentifier: args.tokenIdentifier,
-        phaseD: input.phaseD,
+        phaseD: phaseDOrDelayed,
         sessionContentRoute,
         bridge: {
           markDispatch: async (dispatchArgs) =>
@@ -11512,7 +11747,28 @@ export async function retrySessionContentGenerationInTx(
   });
   if (!decision.allowed || !("teachingExecutionRef" in decision.patch)) return null;
   const teachingExecutionRef = decision.patch.teachingExecutionRef;
-  if (isTestOnlyMeasurementSession(session)) throw new LearnSessionContentInputError("Assessment generation cannot be retried");
+  if (isTestOnlyMeasurementSession(session)) {
+    return await retryPhaseEDelayedTestOnlySessionInTx(ctx, {
+      userId,
+      session,
+      plan,
+      root,
+      learningVoid,
+      blueprint,
+      expectedSessionRevision: args.expectedSessionRevision,
+      idempotencyKey: args.idempotencyKey,
+      requestFingerprint,
+      teachingExecutionRef,
+      guard,
+      scheduleDelayedJob: async (jobId) => {
+        await ctx.scheduler.runAfter(0, internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+          tokenIdentifier: userId,
+          jobId,
+          expectedRevision: 1,
+        });
+      },
+    });
+  }
   if (session.revision !== args.expectedSessionRevision || !["blocked", "generation_failed"].includes(session.status))
     throw new LearnSessionContentInputError("Study session is not retryable");
   if (root.activeRevisionId !== plan._id || plan.status !== "accepted" || blueprint.status !== "accepted"
@@ -11869,7 +12125,22 @@ export async function startStudySessionInTx(
   });
   if (!decision.allowed || !("teachingExecutionRef" in decision.patch)) return null;
   const teachingExecutionRef = decision.patch.teachingExecutionRef;
-  if (isTestOnlyMeasurementSession(session)) throw new LearnSessionContentInputError("Assessment delivery is unavailable");
+  if (isTestOnlyMeasurementSession(session)) {
+    return await startPhaseEDelayedTestOnlySessionInTx(ctx, {
+      userId,
+      session,
+      plan,
+      stable,
+      learningVoid,
+      blueprint,
+      expectedSessionRevision: args.expectedSessionRevision,
+      expectedContentRevision: args.expectedContentRevision,
+      idempotencyKey: args.idempotencyKey,
+      requestFingerprint: fingerprint,
+      teachingExecutionRef,
+      guard,
+    });
+  }
   if ((stable.activeRevisionId !== plan._id || plan.status !== "accepted")
     && !(await hasLearnSessionReflowAuthority(ctx, userId, session, plan)))
     throw new LearnSessionContentInputError("Study session is not current");

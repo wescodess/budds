@@ -611,6 +611,10 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2Teaching.getToday",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnV2Teaching.listCalendarProjections",
     "handling": "summary_or_own_work"
   },

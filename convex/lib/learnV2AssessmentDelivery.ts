@@ -20,7 +20,13 @@ import {
   type LearnV2AssessmentDelivery, type LearnV2AssessmentState, type LearnV2DeliveryGrant,
 } from './learnV2PublicContract'
 import { resolveAssessmentDisclosureContextForOwner } from './learnV2AssessmentDisclosure'
-import { getValidatedMeasurementFamily, measurementCanonical, requireMeasurementCapability, MeasurementValidationError } from './learnV2MeasurementItems'
+import {
+  getValidatedMeasurementFamily,
+  measurementCanonical,
+  requireMeasurementCapability,
+  verifyInstructionalNoveltyBinding,
+  MeasurementValidationError,
+} from './learnV2MeasurementItems'
 import { measurementCaseExposed, measurementItemReason, measurementPromptMatches, measurementScopeReason, writeMeasurementOpportunityFact } from './learnV2Measurement'
 import { getFrozenLearnMeasurementProtocol, matchesLearnMeasurementWindowPolicy } from './learnV2MeasurementAssignment'
 import { getScopedMasteryRecord } from './learnV2MasteryScope'
@@ -51,6 +57,8 @@ import type { AnyTeachingTxGuard } from './learnV2TeachingSlice5Guards'
 type ReadCtx = QueryCtx | MutationCtx
 type Flow = 'today' | 'canvas'
 const command = 'grantAssessmentDelivery'
+const PHASE_E_DELAYED_CHECK_ELIGIBILITY_POLICY_VERSION = 'learn-v2.phase-e-delayed-check.v1'
+const PHASE_E_DELAYED_CHECK_PROTOCOL_VERSION = 'learn-v2.phase-e-mastery-ladder.v1'
 const provenance = (flow: Flow) => `learn-v2.assessment-delivery.${flow}.v1`
 const unavailable = (reasonCode: string) => ({ version: LEARN_V2_PUBLIC_API_VERSION, status: 'unavailable' as const, reasonCodes: [reasonCode] })
 
@@ -252,7 +260,8 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
   }
   let studyCase: Doc<'learnAssessmentCases'> | null = null
   if (isLearnAssessmentTestOnly(purpose.data)) {
-    try { await requireMeasurementCapability(ctx, userId) }
+    let catalog: Doc<'learnAssessmentCatalogs'>
+    try { catalog = await requireMeasurementCapability(ctx, userId) }
     catch (error) {
       if (!(error instanceof MeasurementValidationError) && !(error instanceof MeasurementItemBoundsError) && !(error instanceof ZodError)) throw error
       return deny('unknown_history')
@@ -262,6 +271,50 @@ async function deliveryAuthority(ctx: ReadCtx, userId: string, id: Id<'learnAsse
     if (!studyCase || studyCase.userId !== userId || !studyCase.identityValidationId)
       return deny(hasStoredPilotScope(row) ? 'evidence_unavailable' : 'novel_item_unavailable')
     if (!hasStoredPilotScope(row) && await measurementCaseExposed(ctx, userId, caseId, row._id)) return deny('novel_item_unavailable')
+    const isPhaseEDelayedCheckOpportunity = pins.data.kind === 'session_application'
+      && !hasStoredPilotScope(row)
+      && (
+        row.eligibilityPolicyVersion === PHASE_E_DELAYED_CHECK_ELIGIBILITY_POLICY_VERSION
+        || (purpose.data.kind === 'retained_transfer'
+          && purpose.data.clock.protocolVersion === PHASE_E_DELAYED_CHECK_PROTOCOL_VERSION)
+      )
+    if (isPhaseEDelayedCheckOpportunity) {
+      if (
+        studyCase.pilotSpaceId !== undefined
+        || studyCase.usageClass !== 'instructional'
+        || studyCase.reservedAt !== undefined
+      ) {
+        return deny('novel_item_unavailable')
+      }
+      const validation = await ctx.db.get(studyCase.identityValidationId)
+      if (
+        !validation
+        || validation.userId !== userId
+        || validation.evidenceStatus !== 'available'
+        || validation.invalidatedAt !== undefined
+        || validation.subject.kind !== 'case'
+        || validation.subject.caseId !== studyCase._id
+        || validation.check !== 'same_case_novelty'
+        || validation.decision !== 'pass'
+        || !validation.coverageWatermark
+        || validation.comparedCatalogRevision !== catalog.catalogRevision
+        || validation.coverageWatermark !== catalog.historyCoverageWatermark
+      ) {
+        return deny('novel_item_unavailable')
+      }
+      const bindingCheck = await verifyInstructionalNoveltyBinding(ctx, userId, catalog, studyCase, validation, {
+        learningVoidId: row.learningVoidId,
+        blueprintRevisionId: row.blueprintRevisionId,
+        blueprintRecordRevision: row.blueprintRecordRevision,
+        objectiveId: row.objectiveId,
+        assessmentContractVersion: row.assessmentContractVersion,
+        assessmentContractDigest: row.assessmentContractDigest,
+        depth: row.depth,
+      })
+      if (!bindingCheck.ok) {
+        return deny('novel_item_unavailable')
+      }
+    }
   }
   if (pins.data.kind === 'measurement') {
     const protocol = getFrozenLearnMeasurementProtocol()

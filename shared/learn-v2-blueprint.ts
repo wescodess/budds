@@ -5,8 +5,17 @@ import {
 } from './learn-phase-e-capabilities'
 import { LearnInputValidationError } from './learn-v2-errors'
 export const LEARN_V2_BLUEPRINT_CANDIDATE_VERSION = 'learn-v2.blueprint-candidate.v1' as const
+export const LEARN_V2_BLUEPRINT_GENERATOR_V2_VERSION = 'learn-v2.blueprint-generator.v2' as const
 export const LEARN_V2_ASSESSMENT_VERSION = 'learn-v2.assessment.v1' as const
 export { LEARN_V2_ASSESSMENT_V2_VERSION }
+
+export function deriveBlueprintV2ObjectiveDepth(
+  desiredDepth: 'overview' | 'working' | 'deep' | undefined,
+): 'foundational' | 'working' | 'advanced' {
+  if (desiredDepth === 'overview') return 'foundational'
+  if (desiredDepth === 'deep') return 'advanced'
+  return 'working'
+}
 export const LEARN_V2_BLUEPRINT_LIMITS = {
   minimumMilestones: 3,
   maximumMilestones: 6,
@@ -71,6 +80,14 @@ export type LearnV2AssessmentV2PassEvaluation = Readonly<{
   thresholdPolicyVersion: typeof LEARN_V2_MASTERY_LADDER_THRESHOLD_VERSION
 }>
 
+export type LearnV2BlueprintAssessmentContractVersion =
+  | typeof LEARN_V2_ASSESSMENT_VERSION
+  | typeof LEARN_V2_ASSESSMENT_V2_VERSION
+
+export type LearnV2BlueprintValidationOptions = {
+  readonly assessmentContractVersion?: LearnV2BlueprintAssessmentContractVersion
+}
+
 export type LearnV2BlueprintCandidate = {
   version: typeof LEARN_V2_BLUEPRINT_CANDIDATE_VERSION
   generatorVersion: string
@@ -93,7 +110,7 @@ export type LearnV2BlueprintCandidate = {
     sourceSnapshotIds: string[]
     gapSourceSnapshotIds: string[]
     prerequisiteObjectiveKeys: string[]
-    assessmentContract: LearnV2AssessmentContract
+    assessmentContract: LearnV2StructuredAssessmentContract
   }>
 }
 
@@ -344,7 +361,15 @@ export function validateLearnV2BlueprintCandidate(
   input: unknown,
   acceptedSourceSnapshotIds: readonly string[],
   gapAttributionSourceSnapshotIds: readonly string[] = acceptedSourceSnapshotIds,
+  options?: LearnV2BlueprintValidationOptions,
 ): LearnV2BlueprintCandidate {
+  const expectedAssessmentContractVersion = options?.assessmentContractVersion ?? LEARN_V2_ASSESSMENT_VERSION
+  if (
+    expectedAssessmentContractVersion !== LEARN_V2_ASSESSMENT_VERSION
+    && expectedAssessmentContractVersion !== LEARN_V2_ASSESSMENT_V2_VERSION
+  ) {
+    throw new LearnInputValidationError('Blueprint candidate requests an unsupported assessment contract version')
+  }
   if ((acceptedSourceSnapshotIds.length === 0 && gapAttributionSourceSnapshotIds.length === 0)
     || acceptedSourceSnapshotIds.length > LEARN_V2_BLUEPRINT_LIMITS.maximumAcceptedSources
     || gapAttributionSourceSnapshotIds.length > LEARN_V2_BLUEPRINT_LIMITS.maximumAcceptedSources) {
@@ -431,7 +456,9 @@ export function validateLearnV2BlueprintCandidate(
       sourceSnapshotIds,
       gapSourceSnapshotIds,
       prerequisiteObjectiveKeys,
-      assessmentContract: validateLearnV2AssessmentContract(item.assessmentContract, objectiveKey),
+      assessmentContract: expectedAssessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+        ? validateLearnV2AssessmentContractV2(item.assessmentContract, objectiveKey)
+        : validateLearnV2AssessmentContract(item.assessmentContract, objectiveKey),
     }
   })
   unique(objectives.map(item => item.key), 'Objective keys')
@@ -463,6 +490,7 @@ export function parseLearnV2BlueprintCandidate(
   json: string,
   acceptedSourceSnapshotIds: readonly string[],
   gapAttributionSourceSnapshotIds?: readonly string[],
+  options?: LearnV2BlueprintValidationOptions,
 ): LearnV2BlueprintCandidate {
   if (json.length > 128_000) throw new LearnInputValidationError('Blueprint candidate exceeds the maximum payload size')
   let parsed: unknown
@@ -473,13 +501,14 @@ export function parseLearnV2BlueprintCandidate(
     if (LEARN_MEASUREMENT_CAPABILITIES.responses && !(error instanceof SyntaxError)) throw error
     throw new LearnInputValidationError('Blueprint candidate is not valid JSON')
   }
-  return validateLearnV2BlueprintCandidate(parsed, acceptedSourceSnapshotIds, gapAttributionSourceSnapshotIds)
+  return validateLearnV2BlueprintCandidate(parsed, acceptedSourceSnapshotIds, gapAttributionSourceSnapshotIds, options)
 }
 
 export function parseLearnV2BlueprintAliasCandidate(
   json: string,
   supportingAliases: readonly string[],
   gapAliases: readonly string[],
+  options?: LearnV2BlueprintValidationOptions,
 ): LearnV2BlueprintCandidate {
   if (json.length > 128_000) throw new LearnInputValidationError('Blueprint candidate exceeds the maximum payload size')
   let parsed: unknown
@@ -519,5 +548,5 @@ export function parseLearnV2BlueprintAliasCandidate(
     generatorVersion: 'learn-v2.blueprint-generator.v1',
     milestones,
     objectives,
-  }, supportingAliases, gapAliases)
+  }, supportingAliases, gapAliases, options)
 }

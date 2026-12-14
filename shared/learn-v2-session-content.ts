@@ -189,7 +189,7 @@ export function validateLearnV2SessionContentCandidate(input: unknown, acceptedS
 /** Fail closed: each generated claim/source pair needs one exact-excerpt verifier decision. */
 export function validateLearnV2EntailmentDecisions(
   input: unknown,
-  candidate: LearnV2SessionContentCandidate,
+  candidate: Pick<LearnV2SessionContentCandidate, 'claims'>,
   evidence: ReadonlyMap<string, { sourceExcerptId: string }>,
 ): LearnV2EntailmentDecision[] {
   const envelope = object(input, 'Entailment verification')

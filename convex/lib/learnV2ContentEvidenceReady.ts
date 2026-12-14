@@ -385,7 +385,7 @@ export async function readLearnV2ContentEvidence(
             loadedBrief.selectedPins.sourceSnapshotPins.map(pin => [String(pin.excerptId), pin]),
           )
         }
-        else if (requireVerificationPins) {
+        else if (requireVerificationPins && content.assessmentPurpose !== 'retained_transfer') {
           return null
         }
       }

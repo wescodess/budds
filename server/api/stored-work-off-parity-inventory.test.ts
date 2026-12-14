@@ -276,6 +276,7 @@ const pilotOnlyDisabledOutcomes: Readonly<Record<string, Sample['outcome']>> = {
   'learnV2Teaching:getResponseState': { status: 'ok', value: { status: 'unavailable' } },
   'learnV2Teaching:getSessionContent': { status: 'ok', value: { status: 'unavailable' } },
   'learnV2Teaching:getThreadDraft': { status: 'ok', value: { status: 'unavailable' } },
+  'learnV2Teaching:getToday': { status: 'ok', value: { status: 'unavailable' } },
   'learnV2Teaching:grantAssessmentDelivery': { status: 'ok', value: { status: 'unavailable' } },
   'learnV2Teaching:listCalendarProjections': { status: 'ok', value: { status: 'unavailable' } },
   'learnV2Teaching:listCalendarProposals': { status: 'ok', value: { status: 'unavailable' } },
