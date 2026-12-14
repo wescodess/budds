@@ -4020,9 +4020,44 @@ describe('LA2-12 server-scored mastery attempts', () => {
         keyInsufficientReason: 'Open-ended reasoning requires rubric evaluation.',
         criteria: [{ key: 'core', description: 'Core concept', weightPercent: 100 }],
       }
-      const scoringSpecDigest = await privacyDigest(payload)
-      const supports = await ctx.db.query('learnMeasurementSupports').collect()
-      const supportManifestDigest = await privacyDigest(supports.map(row => row._id))
+      const { measurementSupportPins } = await import('./lib/learnV2MeasurementEvidenceReads')
+      const seededSpec = (await ctx.db.get(seeded.rows.learnMeasurementScoringSpecs))!
+      const scoringSpecDigest = await privacyDigest({
+        payload,
+        referenceSolution: seededSpec.referenceSolution,
+        derivation: seededSpec.derivation,
+        scoringBinding: sealedWithTb!.binding,
+      })
+      const claims = await ctx.db.query('learnMeasurementClaims')
+        .withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', OWNER.tokenIdentifier).eq('itemId', seeded.rows.learnMeasurementItems))
+        .collect()
+      const manifest = []
+      for (const claim of claims) {
+        const claimDigest = await privacyDigest(claim.claim ?? '')
+        await ctx.db.patch(claim._id, {
+          assessmentContractVersion: contract.version,
+          assessmentContractDigest: contractDigest,
+          claimDigest,
+        })
+        const supports = await ctx.db.query('learnMeasurementSupports')
+          .withIndex('by_userId_and_claimId', q => q.eq('userId', OWNER.tokenIdentifier).eq('claimId', claim._id))
+          .collect()
+        const pinnedSupports = []
+        for (const support of supports) {
+          const excerpt = (await ctx.db.get(support.sourceExcerptId))!
+          const excerptDigest = await privacyDigest(excerpt.excerpt)
+          const locatorDigest = await privacyDigest(excerpt.locator)
+          await ctx.db.patch(support._id, {
+            assessmentContractVersion: contract.version,
+            assessmentContractDigest: contractDigest,
+            excerptDigest,
+            locatorDigest,
+          })
+          pinnedSupports.push(measurementSupportPins((await ctx.db.get(support._id))!))
+        }
+        manifest.push({ order: claim.order, part: claim.part, claim: claim.claim, claimDigest, revision: claim.revision, supports: pinnedSupports })
+      }
+      const supportManifestDigest = await privacyDigest(manifest)
       await ctx.db.patch(seeded.learningVoidId, { activeBlueprintRevisionId: seeded.scope.blueprintRevisionId })
       await ctx.db.patch(seeded.scope.blueprintRevisionId, { status: 'accepted', acceptedAt: 1_800_000_000_000 })
       await ctx.db.patch(seeded.scope.contextPins.studyPlanId, { activeRevisionId: seeded.scope.contextPins.studyPlanRevisionId })
@@ -4033,6 +4068,10 @@ describe('LA2-12 server-scored mastery attempts', () => {
         blueprintRecordRevision: 1,
       })
       await ctx.db.patch(seeded.scope.objectiveId, { depth: 'working', assessmentContract: contract })
+      await ctx.db.patch(seeded.rows.learnMeasurementValidations, {
+        assessmentContractVersion: contract.version,
+        assessmentContractDigest: contractDigest,
+      })
       await ctx.db.patch(seeded.rows.learnMeasurementFamilies, {
         assessmentContractVersion: contract.version,
         assessmentContractDigest: contractDigest,
@@ -4085,8 +4124,23 @@ describe('LA2-12 server-scored mastery attempts', () => {
     await expect(f5T.run(async (ctx) => {
       const badBinding = { ...sealedWithTb!.binding, scorerVersion: 'learn-v2.mastery-scorer.v1' }
       if (f5Opp.assessmentPins.kind !== 'measurement') throw new Error('expected measurement pins')
-      await ctx.db.patch(f5Opp.assessmentPins.itemPins.scoringSpecId, { scoringBinding: badBinding })
-      return await readLearnAssessmentScoringInput(ctx, OWNER.tokenIdentifier, { ...f5Opp, scoringBinding: badBinding }, 'recovery', 'Learner response for bounded rubric')
+      const specRow = (await ctx.db.get(f5Opp.assessmentPins.itemPins.scoringSpecId))!
+      const badSpecDigest = await privacyDigest({
+        payload: specRow.payload,
+        referenceSolution: specRow.referenceSolution,
+        derivation: specRow.derivation,
+        scoringBinding: badBinding,
+      })
+      await ctx.db.patch(f5Opp.assessmentPins.itemPins.scoringSpecId, { scoringBinding: badBinding, digest: badSpecDigest })
+      await ctx.db.patch(f5Opp.assessmentPins.itemPins.itemId, { scoringSpecDigest: badSpecDigest })
+      return await readLearnAssessmentScoringInput(ctx, OWNER.tokenIdentifier, {
+        ...f5Opp,
+        scoringBinding: badBinding,
+        assessmentPins: {
+          kind: 'measurement',
+          itemPins: { ...f5Opp.assessmentPins.itemPins, scoringSpecDigest: badSpecDigest },
+        },
+      }, 'recovery', 'Learner response for bounded rubric')
     })).rejects.toThrow(/Learn declared stimulus scorer configuration required/)
   })
 

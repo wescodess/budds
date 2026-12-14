@@ -44,10 +44,13 @@ export async function backingResponseFixture(t: TestConvex<typeof schema>, userI
     await ctx.db.patch(f.scope.contextPins.sessionContentId, { blueprintRevisionId: f.scope.blueprintRevisionId })
     await ctx.db.patch(f.activityId, { sessionContentId: f.scope.contextPins.sessionContentId, status: 'submitted', submittedResponse: STORAGE_CANARIES.answer,
       decisionInputs: { ...activity.decisionInputs, sourceInputs: [{ sourceSnapshotId: String(f.sourceSnapshotId), effectiveStatus: 'user_accepted', recordRevision: 1 }] } })
-    await ctx.db.patch(f.rows.learnResponses, { contextPins })
-    await ctx.db.patch(f.rows.learnAssessmentOpportunities, { contextPins })
+    const manifestDigest = `sha256:${'a'.repeat(64)}`
+    const assessmentPins = { kind: 'measurement' as const, itemPins: { ...f.itemPins, supportManifestDigest: manifestDigest } }
+    await ctx.db.patch(f.itemPins.itemId, { supportManifestDigest: manifestDigest })
+    await ctx.db.patch(f.rows.learnResponses, { contextPins, assessmentPins })
+    await ctx.db.patch(f.rows.learnAssessmentOpportunities, { contextPins, assessmentPins })
     await ctx.db.patch(f.rows.learnResponseEvidenceLinks, { dependency: { kind: 'snapshot', sourceSnapshotId: f.sourceSnapshotId,
-      sourceSnapshotRevision: 1, sourceRecordRevision: 1, supportManifestDigest: `sha256:${'a'.repeat(64)}` } })
+      sourceSnapshotRevision: 1, sourceRecordRevision: 1, supportManifestDigest: manifestDigest } })
     await ctx.db.insert('learnActivityEvidenceLinks', { userId, threadId: f.threadId, activityId: f.activityId,
       sourceSnapshotId: f.sourceSnapshotId, boundaryOrdinal: 1, createdAt: f.base.createdAt })
   })

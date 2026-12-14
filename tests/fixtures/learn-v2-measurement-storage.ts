@@ -1,9 +1,10 @@
 import { privacyDigest } from '../../convex/lib/learnV2ResponsePrivacy'
+import { measurementSupportPins } from '../../convex/lib/learnV2MeasurementEvidenceReads'
 import { seedPostSealStorage } from './learn-v2-post-seal-storage'
 import { deriveLearnScorerConfiguration } from '../../shared/learn-v2-measurement'
 import { composeAdaptiveActivityPlan } from '../../shared/learn-adaptive-activity-plan'
 import type { MutationCtx } from '../../convex/_generated/server'
-import type { Id } from '../../convex/_generated/dataModel'
+import type { Doc, Id } from '../../convex/_generated/dataModel'
 import type { LearnMeasurementCollection } from '../../shared/learn-v2-measurement-storage-manifest'
 import { LEARN_V2_MEASUREMENT_REPORT_VERSION, LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, deriveLearnReportComputationKeys } from '../../shared/learn-v2-measurement-report'
 import { emptyMeasurementReportCell } from './learn-v2-measurement-report'
@@ -189,3 +190,99 @@ export const LINEAGE_EXPORT_FIELDS = {
   learnArtifactValidations: ['decision', 'coverage', 'evidenceStatus', 'invalidatedAt'],
   learnArtifactSourceLinks: ['evidenceStatus', 'invalidatedAt'],
 } as const
+
+export async function canonicalizeMeasurementItemPins<
+  TPin extends {
+    itemId: Id<'learnMeasurementItems'>
+    scoringSpecId: Id<'learnMeasurementScoringSpecs'>
+    promptDigest: string
+    scoringSpecDigest: string
+    supportManifestDigest: string
+  },
+>(
+  ctx: Pick<MutationCtx, 'db'>,
+  userId: string,
+  pin: TPin,
+  overrides: {
+    capability?: Partial<Pick<Doc<'learnMeasurementItems'>, 'learningVoidId' | 'blueprintRevisionId' | 'objectiveId' | 'blueprintRecordRevision' | 'assessmentContractVersion' | 'assessmentContractDigest' | 'depth'>>
+    scoringBinding?: Doc<'learnMeasurementScoringSpecs'>['scoringBinding']
+    responseSpec?: Doc<'learnMeasurementItems'>['responseSpec']
+    payload?: Doc<'learnMeasurementScoringSpecs'>['payload']
+  } = {},
+): Promise<TPin> {
+  const item = (await ctx.db.get(pin.itemId))!
+  const spec = (await ctx.db.get(pin.scoringSpecId))!
+  if (spec.evidenceStatus !== 'available') throw new Error('Expected available measurement scoring spec')
+  const responseSpec = overrides.responseSpec ?? item.responseSpec
+  const payload = overrides.payload ?? (
+    spec.payload.kind === responseSpec.kind
+      ? spec.payload
+      : responseSpec.kind === 'bounded_rubric'
+        ? {
+            kind: 'bounded_rubric' as const,
+            keyInsufficientReason: 'Reasoning required',
+            criteria: [{ key: STORAGE_CANARIES.key, description: STORAGE_CANARIES.rubric, weightPercent: 100 }],
+          }
+        : spec.payload
+  )
+  const scoringBinding = overrides.scoringBinding ?? spec.scoringBinding
+  const capability = overrides.capability ?? {}
+  const promptDigest = await privacyDigest({
+    prompt: item.prompt,
+    declaredStimulus: item.declaredStimulus ?? null,
+    responseSpec,
+  })
+  const scoringSpecDigest = await privacyDigest({
+    payload,
+    referenceSolution: spec.referenceSolution,
+    derivation: spec.derivation,
+    scoringBinding,
+  })
+  const claims = await ctx.db.query('learnMeasurementClaims')
+    .withIndex('by_userId_and_itemId_and_order', q => q.eq('userId', userId).eq('itemId', item._id))
+    .collect()
+  const manifest = []
+  for (const claim of claims) {
+    const claimDigest = await privacyDigest(claim.claim ?? '')
+    await ctx.db.patch(claim._id, { ...capability, claimDigest })
+    const supports = await ctx.db.query('learnMeasurementSupports')
+      .withIndex('by_userId_and_claimId', q => q.eq('userId', userId).eq('claimId', claim._id))
+      .collect()
+    const pinnedSupports = []
+    for (const support of supports) {
+      const excerpt = (await ctx.db.get(support.sourceExcerptId))!
+      const excerptDigest = await privacyDigest(excerpt.excerpt)
+      const locatorDigest = await privacyDigest(excerpt.locator)
+      await ctx.db.patch(support._id, { ...capability, excerptDigest, locatorDigest })
+      pinnedSupports.push(measurementSupportPins((await ctx.db.get(support._id))!))
+    }
+    manifest.push({
+      order: claim.order,
+      part: claim.part,
+      claim: claim.claim,
+      claimDigest,
+      revision: claim.revision,
+      supports: pinnedSupports,
+    })
+  }
+  const supportManifestDigest = await privacyDigest(manifest)
+  await ctx.db.patch(item._id, {
+    ...capability,
+    responseSpec,
+    promptDigest,
+    scoringSpecDigest,
+    supportManifestDigest,
+  })
+  await ctx.db.patch(spec._id, {
+    ...capability,
+    payload,
+    scoringBinding,
+    digest: scoringSpecDigest,
+  })
+  return {
+    ...pin,
+    promptDigest,
+    scoringSpecDigest,
+    supportManifestDigest,
+  }
+}

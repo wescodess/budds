@@ -19,7 +19,7 @@ import {
   LEARN_V2_ASSISTANCE_POLICY_VERSION, LEARN_V2_VALIDITY_POLICY_VERSION,
   type LearnResponseReceipt,
 } from '../shared/learn-v2-responses'
-import { seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
+import { canonicalizeMeasurementItemPins, seedMeasurementStorage } from '../tests/fixtures/learn-v2-measurement-storage'
 import { ordinaryResponseRejection as devRejection } from '../tests/fixtures/learn-v2-pilot-cost/dev-24532072.json'
 import { withPilotMembership } from './lib/learnV2PilotBoundary'
 import { LEARN_V2_MEASUREMENT_REPORT_SOURCE_VERSION, LEARN_V2_FIRST_INDEPENDENT_CLAIM_VERSION, deriveLearnReportLearnerKey,
@@ -152,9 +152,10 @@ async function fixture(kind: 'ordinary' | 'measurement' = 'ordinary') {
       const allocation = { ...assignment.allocation }
       if (allocation.kind !== 'three_case') throw new Error('Missing full allocation')
       for (const key of ['cold', 'day7', 'day30'] as const) {
-        allocation[key] = { ...allocation[key], promptDigest: HASH, scoringSpecDigest: HASH, supportManifestDigest: HASH }
-        await ctx.db.patch(allocation[key].itemId, { ...capability, promptDigest: HASH, scoringSpecDigest: HASH, supportManifestDigest: HASH })
-        await ctx.db.patch(allocation[key].scoringSpecId, { ...capability, digest: HASH, scoringBinding })
+        allocation[key] = await canonicalizeMeasurementItemPins(ctx, OWNER.tokenIdentifier, allocation[key], {
+          capability,
+          scoringBinding,
+        })
       }
       await ctx.db.patch(f.rows.learnMeasurementFamilies, { ...capability })
       await ctx.db.patch(f.rows.learnMeasurementValidations, { ...capability })
@@ -165,7 +166,7 @@ async function fixture(kind: 'ordinary' | 'measurement' = 'ordinary') {
       await ctx.db.patch(opportunity._id, { ...capability, contextPins: planned, assessmentPins: { kind: 'measurement', itemPins: allocation.cold },
         scoringBinding, phase: 'test_open', submissionId: undefined, revision: 1, openAt: NOW - 1000, closeAt: NOW + 100000,
         deliveryPins: { version: LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION, confidenceRequested: false } })
-      await ctx.db.patch(f.rows.learnAssessmentExposures, { projectionDigest: HASH })
+      await ctx.db.patch(f.rows.learnAssessmentExposures, { projectionDigest: allocation.cold.promptDigest })
     }
   })
   const owner = t.withIdentity(OWNER)
@@ -281,8 +282,17 @@ test.each(['units', 'different-units'])('numeric response unit %s must match the
   const f = await fixture('measurement')
   const opportunity = (await f.t.run(ctx => ctx.db.get(f.assessmentTarget.assessmentOpportunityId)))!
   if (opportunity.assessmentPins.kind !== 'measurement') throw new Error('Expected measurement')
-  const itemId = opportunity.assessmentPins.itemPins.itemId
-  await f.t.run(ctx => ctx.db.patch(itemId, { responseSpec: { kind: 'numeric', version: 'response.v1', unit: 'units' } }))
+  await f.t.run(async ctx => {
+    const assignment = (await ctx.db.get(f.f.rows.learnMeasurementAssignments))!
+    if (assignment.status !== 'admitted' || assignment.allocation.kind !== 'three_case') throw new Error('Expected admitted three-case allocation')
+    const numericPin = await canonicalizeMeasurementItemPins(ctx, OWNER.tokenIdentifier, assignment.allocation.cold, {
+      responseSpec: { kind: 'numeric', version: 'response.v1', unit: 'units' },
+      payload: { kind: 'numeric', expected: 42, unit: 'units', absoluteTolerance: 0, relativeTolerance: 0, normalizationVersion: 'normalization.v1' },
+    })
+    await ctx.db.patch(assignment._id, { allocation: { ...assignment.allocation, cold: numericPin } })
+    await ctx.db.patch(opportunity._id, { assessmentPins: { kind: 'measurement', itemPins: numericPin } })
+    await ctx.db.patch(f.f.rows.learnAssessmentExposures, { projectionDigest: numericPin.promptDigest })
+  })
   const submission = { ...f.submission, response: { ...f.submission.response, payload: { kind: 'numeric' as const, value: 42, unit } } }
   const result = await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission })
   expect(result).toMatchObject(unit === 'units' ? { kind: 'accepted' } : { kind: 'rejected', reasonCode: 'invalid_payload' })
@@ -696,11 +706,18 @@ describe('atomic scalar report facts', () => {
     const binding = kind === 'model' ? assignment.scoringBinding : { kind: 'deterministic' as const, engineVersion: 'fixture-engine.v1',
       thresholdVersion: 'threshold.v1', thresholdPercent: 80 as const, transitionVersion: 'learn-v2.mastery-transition.v1' as const }
     if (kind === 'deterministic') await f.t.run(async ctx => {
-      await ctx.db.patch(assignment._id, { scoringBinding: binding })
-      await ctx.db.patch(f.assessmentTarget.assessmentOpportunityId, { scoringBinding: binding })
-      const allocation = assignment.allocation
-      const pins = allocation.kind === 'three_case' ? [allocation.cold, allocation.day7, allocation.day30] : [allocation.cold, allocation.delayed]
-      for (const pin of pins) await ctx.db.patch(pin.scoringSpecId, { scoringBinding: binding })
+      const allocation = { ...assignment.allocation }
+      if (allocation.kind !== 'three_case') throw new Error('Expected three-case allocation')
+      for (const horizon of ['cold', 'day7', 'day30'] as const) {
+        allocation[horizon] = await canonicalizeMeasurementItemPins(ctx, OWNER.tokenIdentifier, allocation[horizon], {
+          scoringBinding: binding,
+        })
+      }
+      await ctx.db.patch(assignment._id, { scoringBinding: binding, allocation })
+      await ctx.db.patch(f.assessmentTarget.assessmentOpportunityId, {
+        scoringBinding: binding,
+        assessmentPins: { kind: 'measurement', itemPins: allocation.cold },
+      })
     })
     const result = accepted(await f.owner.mutation(api.learnV2Mastery.acceptMasterySubmission, { submission: f.submission }))
     await f.owner.mutation(integrity, { submissionId: result.submissionId, kind: 'pre_seal_contamination', effectiveAt: NOW })
