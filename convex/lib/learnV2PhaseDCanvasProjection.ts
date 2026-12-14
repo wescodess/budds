@@ -1064,6 +1064,37 @@ export function buildTodayTeachingProjection(
  * and delivery grants, retrieval target, workload/duration treatment, and epoch
  * strictly from the single V2 authorities (D10 + D11 + response/exposure tables).
  */
+async function resolveDistinctRetrievalRubricsForProjection(
+  ctx: ReadCtx,
+  userId: string,
+  primaryObjectiveId: Id<'learnObjectives'>,
+  candidateObjectiveIds: ReadonlyArray<Id<'learnObjectives'> | null | undefined>,
+  precomputedRubrics?: ReadonlyArray<unknown>,
+): Promise<unknown[]> {
+  if (precomputedRubrics !== undefined) {
+    return [...precomputedRubrics]
+  }
+  const distinctIds: Id<'learnObjectives'>[] = []
+  const seen = new Set<string>([String(primaryObjectiveId)])
+  for (const id of candidateObjectiveIds) {
+    if (!id) continue
+    const key = String(id)
+    if (seen.has(key)) continue
+    seen.add(key)
+    distinctIds.push(id)
+    if (distinctIds.length >= 2) break
+  }
+  if (distinctIds.length === 0) return []
+  const rubrics: unknown[] = []
+  for (const id of distinctIds) {
+    const obj = await ctx.db.get(id)
+    if (obj && obj.userId === userId && obj.assessmentContract !== undefined) {
+      rubrics.push(obj.assessmentContract)
+    }
+  }
+  return rubrics
+}
+
 export async function loadPhaseDSessionProjectionForOwner(
   ctx: ReadCtx,
   userId: string,
@@ -1254,8 +1285,19 @@ export async function loadPhaseDSessionProjectionForOwner(
     for (const claim of claims) {
       readyEchoTexts.push({ label: `claim:${claim.order}`, text: claim.claim })
     }
+    const readyRetrievalRubrics = await resolveDistinctRetrievalRubricsForProjection(
+      ctx,
+      userId,
+      session.primaryObjectiveId,
+      [
+        readyProjection.retrievalState.status === 'selected' ? readyProjection.retrievalState.targetObjectiveId : null,
+        ...surfaces.map(surface => surface.targetObjectiveId),
+        ...claims.map(claim => claim.targetObjectiveId),
+      ],
+      precomputed?.internals.retrievalObjectiveRubrics,
+    )
     if (detectPrivateRubricEcho({
-      rubrics: [content.assessmentRubricSnapshot, objective.assessmentContract],
+      rubrics: [content.assessmentRubricSnapshot, objective.assessmentContract, ...readyRetrievalRubrics],
       texts: readyEchoTexts,
     }).leaked) {
       return null
@@ -1518,8 +1560,19 @@ export async function loadPhaseDSessionProjectionForOwner(
   for (const claim of claims) {
     inProgressEchoTexts.push({ label: `claim:${claim.order}`, text: claim.claim })
   }
+  const inProgressRetrievalRubrics = await resolveDistinctRetrievalRubricsForProjection(
+    ctx,
+    userId,
+    session.primaryObjectiveId,
+    [
+      briefSnapshot?.retrievalObjectiveId,
+      ...surfaces.map(surface => surface.targetObjectiveId),
+      ...claims.map(claim => claim.targetObjectiveId),
+    ],
+    precomputed?.internals.retrievalObjectiveRubrics,
+  )
   if (detectPrivateRubricEcho({
-    rubrics: [content.assessmentRubricSnapshot, objective.assessmentContract],
+    rubrics: [content.assessmentRubricSnapshot, objective.assessmentContract, ...inProgressRetrievalRubrics],
     texts: inProgressEchoTexts,
   }).leaked) {
     return null

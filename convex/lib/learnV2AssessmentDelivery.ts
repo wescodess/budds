@@ -39,6 +39,7 @@ import {
 import { learnAssessmentPinsSchema, learnMeasurementItemPinsSchema, learnScorerBindingSchema, learnAssessmentBoundSurface } from '../../shared/learn-v2-measurement'
 import { LEARN_V2_RESPONSE_DELIVERY_PINS_VERSION } from '../../shared/learn-v2-responses'
 import { LEARN_V2_ASSESSMENT_DISCLOSURE_VERSION, projectDeliveredAssessment } from '../../shared/learn-v2-assessment-disclosure'
+import { detectPrivateRubricEcho } from '../../shared/learn-v2-rubric-echo-guard'
 import { invalidateTodayAuthority, readTodayAdmission, transitionTodayAdmission, usesTodayAdmission } from './learnV2TodayAdmission'
 import { relevantOpenLearnCheck } from './learnV2HelpAdmission'
 import { requireAuth } from './auth'
@@ -346,6 +347,12 @@ async function assessmentProjection(ctx: ReadCtx, userId: string, row: Doc<'lear
   const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
   const prompts = blocks.filter(block => (block.kind === 'independent_application' || block.kind === 'transfer_challenge') && block.content)
   if (blocks.length > 16 || prompts.length !== 1 || await privacyDigest(prompts[0]!.content) !== pins.promptDigest) return null
+  if (detectPrivateRubricEcho({
+    rubrics: [rubric, objective.assessmentContract],
+    texts: [{ label: `assessment:${prompts[0]!.kind}`, text: prompts[0]!.content! }],
+  }).leaked) {
+    return null
+  }
   return { identity: { kind: 'session_application' as const, sessionContentId: content._id, contentRevision: content.revision, promptDigest: pins.promptDigest },
     prompt: prompts[0]!.content!, declaredStimulus: null, instructions: 'Respond to the check.', responseSpec, projectionDigest: pins.promptDigest,
     sourceSnapshotIds: [...sources] }

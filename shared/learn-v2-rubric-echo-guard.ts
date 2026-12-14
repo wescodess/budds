@@ -27,7 +27,9 @@ export type LearnRubricEchoTextEntry = {
   text: string
 }
 
-const ZERO_WIDTH_OR_SOFT_HYPHEN_RE = /[\u00AD\u200B-\u200D\uFEFF]/g
+const INVISIBLE_FORMAT_RE = /\p{Cf}/gu
+
+const NON_SPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u
 
 // Explicit grading/rubric schema identifiers that must never appear in learner-facing prose.
 // Uses identifier-form boundaries (camelCase or explicit separators) so ordinary domain prose
@@ -44,8 +46,9 @@ const RUBRIC_SCHEMA_METADATA_PATTERNS: ReadonlyArray<{ label: string, pattern: R
   { label: 'answerKey', pattern: /\banswer[_.:-]?key\b/i },
 ]
 
-// Unambiguous grading/rubric context markers (avoids bare physics/general words like "weight", "score", or "grade").
-const GRADING_CONTEXT_MARKER_RE = /\b(?:rubrics?|criteri(?:on|a)|grading|graded|grader|grade\s+(?:this|the|whether|on|by|rubric|criteri(?:on|a)|response|answer|student|learner)|scoring|scorer|scored\s+(?:on|by|using|against|with)|passing\s+score|rubric\s+score|score\s+(?:percent|breakdown)|score\s*[:=]|weight\s*percent|(?:criteri(?:on|a)|rubric)\s+weights?|weighted\s+at|\d{1,3}\s*%\s*weight|weight\s*[:=]\s*\d|awarded|checklist|(?:rubric|criteri(?:on|a))\s+keys?|keys?\s*[:=]|evaluated\s+on|assessed\s+on|must\s+satisfy)\b/gi
+// Unambiguous grading/rubric context markers (avoids bare physics/math/study words like
+// "weight", "score", "grade", "checklist", or domain "stability criterion").
+const GRADING_CONTEXT_MARKER_RE = /(?:(?<![\p{L}\p{N}])(?:rubrics?|(?:grading|rubric|scoring|assessment|evaluation|marking|passing|mastery|essential)\s+criteri(?:on|a)|criteri(?:on|a)\s*(?:[:=]|keys?|weights?|results?|breakdown|list|descriptions?|scores?)|(?:meet|meets|met|satisfy|satisfies|satisfied|pass|passes|passed|check|checks|checked)\s+(?:all\s+|the\s+|each\s+|every\s+)?(?:essential\s+)?criteri(?:on|a)|grading|graded|grader|grade\s+(?:this|the|whether|on|by|rubric|criteri(?:on|a)|response|answer|student|learner)|scoring|scorer|scored\s+(?:on|by|using|against|with)|passing\s+score|rubric\s+score|score\s+(?:percent|breakdown)|score\s*[:=]|weight\s*percent|(?:criteri(?:on|a)|rubric)\s+weights?|weighted\s+at|\d{1,3}\s*%\s*weight|weight\s*[:=]\s*\d|awarded|award\s+(?:(?:full|partial|no)\s+)?credit|(?:full|partial)\s+credit|deduct\s+(?:points?|marks?|credit)|mark(?:s|ing)?\s+(?:allocation|scheme|breakdown|rubric|criteri(?:on|a)|guide|instructions?)|point(?:s)?\s+(?:allocation|breakdown|rubric|criteri(?:on|a))|(?:rubric|criteri(?:on|a))\s+keys?|keys?\s*[:=]|evaluated\s+on|assessed\s+on|must\s+satisfy)(?![\p{L}\p{N}])|(?:评分标准|评分细则|给分标准|采分点))/giu
 
 const FLAT_KEY_LIST_SEPARATOR_RE = /^[\s,;:|/•·\-–—[\]()'"`“”‘’&+]+$/
 
@@ -59,21 +62,35 @@ const SAFE_GENERATION_INSTRUCTIONS_NORMALIZED = new Set(
 )
 
 function stripInvisible(text: string): string {
-  return text.normalize('NFKC').replace(ZERO_WIDTH_OR_SOFT_HYPHEN_RE, '')
+  return text.normalize('NFKC').replace(INVISIBLE_FORMAT_RE, '')
 }
 
 function splitCamelCase(text: string): string {
   return text
-    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, '$1 $2')
+    .replace(/(\p{Lu}+)(\p{Lu}\p{Ll})/gu, '$1 $2')
 }
 
 export function tokenizeNormalized(text: string): string[] {
   const cleaned = splitCamelCase(stripInvisible(text))
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
   return cleaned ? cleaned.split(/\s+/) : []
+}
+
+function buildCompactCharWindows(compact: string, windowSize: number): string[] {
+  const chars = Array.from(compact)
+  if (chars.length < windowSize) return []
+  const windows: string[] = []
+  const seen = new Set<string>()
+  for (let i = 0; i <= chars.length - windowSize; i += 1) {
+    const slice = chars.slice(i, i + windowSize).join('')
+    if (seen.has(slice)) continue
+    seen.add(slice)
+    windows.push(slice)
+  }
+  return windows
 }
 
 function escapeRegex(value: string): string {
@@ -141,6 +158,7 @@ type CompiledCriterionKey = {
   rawKey: string
   tokens: string[]
   compact: string
+  weightPercent: number
   isCompound: boolean
   explicitSeparatorRe: RegExp | null
   camelCaseRe: RegExp | null
@@ -148,7 +166,8 @@ type CompiledCriterionKey = {
   allCapsRe: RegExp | null
   backtickedRe: RegExp
   quotedRe: RegExp | null
-  keyValueOrWeightRe: RegExp
+  keyValueOrBoolRe: RegExp
+  weightAnnotationGlobalRe: RegExp
   bracketedRe: RegExp
   anyFormGlobalRe: RegExp
   anyFormSource: string
@@ -156,16 +175,23 @@ type CompiledCriterionKey = {
 
 type CompiledRubricMatcher = {
   fullInstructionPhrase: string | null
+  fullInstructionCompactPhrase: string | null
+  shortInstructionPhrase: string | null
+  shortInstructionCompactPhrase: string | null
   instructionWindowPhrases: string[]
+  instructionCompactWindows: string[]
   instructionGradingWindowPhrases: string[]
   fullDescriptionPhrases: string[]
+  fullDescriptionCompactPhrases: string[]
   descriptionWindowPhrases: string[]
+  descriptionCompactWindows: string[]
   shortDescriptionPhrases: string[]
+  shortDescriptionCompactPhrases: string[]
   keys: CompiledCriterionKey[]
   concatenatedKeyPairRes: Array<{ label: string, pattern: RegExp }>
 }
 
-function compileCriterionKey(rawKey: string): CompiledCriterionKey | null {
+function compileCriterionKey(rawKey: string, weightPercent: number): CompiledCriterionKey | null {
   const cleanedKey = stripInvisible(rawKey).trim()
   const tokens = tokenizeNormalized(cleanedKey)
   const compact = tokens.join('')
@@ -173,6 +199,7 @@ function compileCriterionKey(rawKey: string): CompiledCriterionKey | null {
 
   const isCompound = tokens.length >= 2 || /[-_.:/]/.test(cleanedKey)
   const escapedTokens = tokens.map(escapeRegex)
+  const hasCasedLetters = tokens.some(token => token.toUpperCase() !== token.toLowerCase())
 
   let explicitSeparatorRe: RegExp | null = null
   let camelCaseRe: RegExp | null = null
@@ -181,20 +208,22 @@ function compileCriterionKey(rawKey: string): CompiledCriterionKey | null {
 
   if (tokens.length >= 2) {
     const sepSource = escapedTokens.join('[-_.:/]+')
-    explicitSeparatorRe = new RegExp(`(?<![A-Za-z0-9])${sepSource}(?![A-Za-z0-9])`, 'i')
+    explicitSeparatorRe = new RegExp(`(?<![\\p{L}\\p{N}])${sepSource}(?![\\p{L}\\p{N}])`, 'iu')
     const spaceOrSepSource = escapedTokens.join('[\\s\\-_.:/]+')
     formAlts.push(spaceOrSepSource)
 
-    const firstLower = escapeRegex(tokens[0]!)
-    const firstCap = escapeRegex(capitalize(tokens[0]!))
-    const restCaps = tokens.slice(1).map(token => escapeRegex(capitalize(token))).join('')
-    const camelSource = `(?:${firstLower}|${firstCap})${restCaps}`
-    camelCaseRe = new RegExp(`(?<![A-Za-z0-9])${camelSource}(?![A-Za-z0-9])`)
-    formAlts.push(camelSource)
+    if (hasCasedLetters) {
+      const firstLower = escapeRegex(tokens[0]!)
+      const firstCap = escapeRegex(capitalize(tokens[0]!))
+      const restCaps = tokens.slice(1).map(token => escapeRegex(capitalize(token))).join('')
+      const camelSource = `(?:${firstLower}|${firstCap})${restCaps}`
+      camelCaseRe = new RegExp(`(?<![\\p{L}\\p{N}])${camelSource}(?![\\p{L}\\p{N}])`, 'u')
+      formAlts.push(camelSource)
+    }
 
     if (compact.length >= 10) {
       const compactEscaped = escapeRegex(compact)
-      collapsedRe = new RegExp(`(?<![A-Za-z0-9])${compactEscaped}(?![A-Za-z0-9])`, 'i')
+      collapsedRe = new RegExp(`(?<![\\p{L}\\p{N}])${compactEscaped}(?![\\p{L}\\p{N}])`, 'iu')
       formAlts.push(compactEscaped)
     }
   }
@@ -204,34 +233,42 @@ function compileCriterionKey(rawKey: string): CompiledCriterionKey | null {
 
   const anyFormSource = `(?:${formAlts.join('|')})`
 
-  const allCapsRe = (tokens.length >= 2 && compact.length >= 6)
-    ? new RegExp(`(?<![A-Za-z0-9])${tokens.map(token => escapeRegex(token.toUpperCase())).join('[\\s\\-_.:/]+')}(?![A-Za-z0-9])`)
-    : (tokens.length === 1 && compact.length >= 5)
-        ? new RegExp(`(?<![A-Za-z0-9_-])${escapeRegex(tokens[0]!.toUpperCase())}(?![A-Za-z0-9_-])`)
-        : null
+  const allCapsRe = !hasCasedLetters
+    ? null
+    : (tokens.length >= 2 && compact.length >= 6)
+        ? new RegExp(`(?<![\\p{L}\\p{N}])${tokens.map(token => escapeRegex(token.toUpperCase())).join('[\\s\\-_.:/]+')}(?![\\p{L}\\p{N}])`, 'u')
+        : (tokens.length === 1 && compact.length >= 5)
+            ? new RegExp(`(?<![\\p{L}\\p{N}_-])${escapeRegex(tokens[0]!.toUpperCase())}(?![\\p{L}\\p{N}_-])`, 'u')
+            : null
 
-  const backtickedRe = new RegExp('`\\s*' + anyFormSource + '\\s*`', 'i')
+  const backtickedRe = new RegExp('`\\s*' + anyFormSource + '\\s*`', 'iu')
   const quotedRe = (tokens.length >= 2 || compact.length >= 4)
-    ? new RegExp(`["'“‘]\\s*${anyFormSource}\\s*["'”’]`, 'i')
+    ? new RegExp(`["'“‘]\\s*${anyFormSource}\\s*["'”’]`, 'iu')
     : null
 
-  const keyValueOrWeightRe = new RegExp(
-    `(?:\\b(?:key|criteri(?:on|a)|rubric|metric)["'\`]?\\s*[:=]\\s*["'\`]?${anyFormSource}(?![A-Za-z0-9]))`
-    + `|(?:(?<![A-Za-z0-9])${anyFormSource}\\s*(?:\\(\\s*\\d{1,3}\\s*%\\s*\\)|:\\s*\\d{1,3}\\s*%|\\s*=\\s*(?:true|false|\\d{1,3}\\s*%?)))`,
-    'i',
+  const keyValueOrBoolRe = new RegExp(
+    `(?:(?<![\\p{L}\\p{N}])(?:key|criteri(?:on|a)|rubric|metric)["'\`]?\\s*[:=]\\s*["'\`]?${anyFormSource}(?![\\p{L}\\p{N}]))`
+    + `|(?:(?<![\\p{L}\\p{N}])${anyFormSource}\\s*[:=]\\s*(?:true|false)(?![\\p{L}\\p{N}]))`,
+    'iu',
+  )
+
+  const weightAnnotationGlobalRe = new RegExp(
+    `(?<![\\p{L}\\p{N}])${anyFormSource}\\s*(?:(\\(\\s*(\\d{1,3})\\s*%\\s*\\))|([:\\-–—=])\\s*(\\d{1,3})\\s*%)`,
+    'giu',
   )
 
   const bracketedRe = new RegExp(
-    `\\[\\s*["'\`]?${anyFormSource}["'\`]?(?:\\s*,\\s*["'\`]?[A-Za-z0-9_\\s.:/-]{1,64}["'\`]?)*\\s*\\]`,
-    'i',
+    `\\[\\s*["'\`]?${anyFormSource}["'\`]?(?:\\s*,\\s*["'\`]?[\\p{L}\\p{N}_\\s.:/-]{1,64}["'\`]?)*\\s*\\]`,
+    'iu',
   )
 
-  const anyFormGlobalRe = new RegExp(`(?<![A-Za-z0-9])${anyFormSource}(?![A-Za-z0-9])`, 'gi')
+  const anyFormGlobalRe = new RegExp(`(?<![\\p{L}\\p{N}])${anyFormSource}(?![\\p{L}\\p{N}])`, 'giu')
 
   return {
     rawKey: cleanedKey,
     tokens,
     compact,
+    weightPercent,
     isCompound,
     explicitSeparatorRe,
     camelCaseRe,
@@ -239,7 +276,8 @@ function compileCriterionKey(rawKey: string): CompiledCriterionKey | null {
     allCapsRe,
     backtickedRe,
     quotedRe,
-    keyValueOrWeightRe,
+    keyValueOrBoolRe,
+    weightAnnotationGlobalRe,
     bracketedRe,
     anyFormGlobalRe,
     anyFormSource,
@@ -249,37 +287,70 @@ function compileCriterionKey(rawKey: string): CompiledCriterionKey | null {
 function compileRubricMatcher(rubric: LearnV2StructuredAssessmentContract): CompiledRubricMatcher {
   const instrTokens = tokenizeNormalized(rubric.instructions)
   const instrJoined = instrTokens.join(' ')
+  const instrCompact = instrTokens.join('')
+  const instrHasNonSpacedScript = NON_SPACED_SCRIPT_RE.test(instrCompact)
   const isSafeGenericInstruction = SAFE_GENERATION_INSTRUCTIONS_NORMALIZED.has(instrJoined)
 
-  const fullInstructionPhrase = !isSafeGenericInstruction && instrTokens.length >= 3 && instrJoined.length >= 12
+  const fullInstructionPhrase = !isSafeGenericInstruction && !instrHasNonSpacedScript && instrTokens.length >= 3 && instrJoined.length >= 12
     ? instrJoined
     : null
-  const instructionWindowPhrases = !isSafeGenericInstruction && instrTokens.length >= 6
+  const fullInstructionCompactPhrase = !isSafeGenericInstruction && instrHasNonSpacedScript && Array.from(instrCompact).length >= 6
+    ? instrCompact
+    : null
+  const shortInstructionPhrase = !isSafeGenericInstruction && !fullInstructionPhrase && !instrHasNonSpacedScript && instrTokens.length >= 2 && instrJoined.length >= 8
+    ? instrJoined
+    : null
+  const shortInstructionCompactPhrase = !isSafeGenericInstruction && !fullInstructionCompactPhrase && instrHasNonSpacedScript && Array.from(instrCompact).length >= 4
+    ? instrCompact
+    : null
+  const instructionWindowPhrases = !isSafeGenericInstruction && !instrHasNonSpacedScript && instrTokens.length >= 6
     ? buildWindowPhrases(instrTokens, instrTokens.length >= 7 ? 6 : 5, 4, 28)
     : []
-  const instructionGradingWindowPhrases = !isSafeGenericInstruction && instrTokens.length >= 4
+  const instructionCompactWindows = !isSafeGenericInstruction && instrHasNonSpacedScript && Array.from(instrCompact).length >= 12
+    ? buildCompactCharWindows(instrCompact, 8)
+    : []
+  const instructionGradingWindowPhrases = !isSafeGenericInstruction && !instrHasNonSpacedScript && instrTokens.length >= 4
     ? buildWindowPhrases(instrTokens, 4, 2, 18)
     : []
 
   const fullDescriptionPhrases: string[] = []
+  const fullDescriptionCompactPhrases: string[] = []
   const descriptionWindowPhrases: string[] = []
+  const descriptionCompactWindows: string[] = []
   const shortDescriptionPhrases: string[] = []
+  const shortDescriptionCompactPhrases: string[] = []
   const keys: CompiledCriterionKey[] = []
 
   for (const criterion of rubric.criteria) {
-    const compiledKey = compileCriterionKey(criterion.key)
+    const compiledKey = compileCriterionKey(criterion.key, criterion.weightPercent)
     if (compiledKey) keys.push(compiledKey)
 
     const descTokens = tokenizeNormalized(criterion.description)
     const descJoined = descTokens.join(' ')
-    if (descTokens.length >= 3 && descJoined.length >= 15) {
-      fullDescriptionPhrases.push(descJoined)
+    const descCompact = descTokens.join('')
+    const descHasNonSpacedScript = NON_SPACED_SCRIPT_RE.test(descCompact)
+    if (descHasNonSpacedScript) {
+      const charLen = Array.from(descCompact).length
+      if (charLen >= 6) {
+        fullDescriptionCompactPhrases.push(descCompact)
+      }
+      else if (charLen >= 4) {
+        shortDescriptionCompactPhrases.push(descCompact)
+      }
+      if (charLen >= 12) {
+        descriptionCompactWindows.push(...buildCompactCharWindows(descCompact, 8))
+      }
     }
-    else if (descTokens.length >= 2 && descJoined.length >= 10) {
-      shortDescriptionPhrases.push(descJoined)
-    }
-    if (descTokens.length >= 7) {
-      descriptionWindowPhrases.push(...buildWindowPhrases(descTokens, 6, 4, 30))
+    else {
+      if (descTokens.length >= 3 && descJoined.length >= 15) {
+        fullDescriptionPhrases.push(descJoined)
+      }
+      else if (descTokens.length >= 2 && descJoined.length >= 10) {
+        shortDescriptionPhrases.push(descJoined)
+      }
+      if (descTokens.length >= 7) {
+        descriptionWindowPhrases.push(...buildWindowPhrases(descTokens, 6, 4, 30))
+      }
     }
   }
 
@@ -293,25 +364,36 @@ function compileRubricMatcher(rubric: LearnV2StructuredAssessmentContract): Comp
       const rightSep = right.tokens.map(escapeRegex).join('[-_.:/]*')
       concatenatedKeyPairRes.push({
         label: `${left.rawKey}+${right.rawKey}`,
-        pattern: new RegExp(`(?<![A-Za-z0-9])${leftSep}[-_.:/]+${rightSep}(?![A-Za-z0-9])`, 'i'),
+        pattern: new RegExp(`(?<![\\p{L}\\p{N}])${leftSep}[-_.:/]+${rightSep}(?![\\p{L}\\p{N}])`, 'iu'),
       })
-      const leftCamel = `${escapeRegex(left.tokens[0]!)}${left.tokens.slice(1).map(t => escapeRegex(capitalize(t))).join('')}`
-      const leftPascal = left.tokens.map(t => escapeRegex(capitalize(t))).join('')
-      const rightPascal = right.tokens.map(t => escapeRegex(capitalize(t))).join('')
-      concatenatedKeyPairRes.push({
-        label: `${left.rawKey}+${right.rawKey}`,
-        pattern: new RegExp(`(?<![A-Za-z0-9])(?:${leftCamel}|${leftPascal})${rightPascal}(?![A-Za-z0-9])`),
-      })
+      const leftHasCase = left.tokens.some(t => t.toUpperCase() !== t.toLowerCase())
+      const rightHasCase = right.tokens.some(t => t.toUpperCase() !== t.toLowerCase())
+      if (leftHasCase && rightHasCase) {
+        const leftCamel = `${escapeRegex(left.tokens[0]!)}${left.tokens.slice(1).map(t => escapeRegex(capitalize(t))).join('')}`
+        const leftPascal = left.tokens.map(t => escapeRegex(capitalize(t))).join('')
+        const rightPascal = right.tokens.map(t => escapeRegex(capitalize(t))).join('')
+        concatenatedKeyPairRes.push({
+          label: `${left.rawKey}+${right.rawKey}`,
+          pattern: new RegExp(`(?<![\\p{L}\\p{N}])(?:${leftCamel}|${leftPascal})${rightPascal}(?![\\p{L}\\p{N}])`, 'u'),
+        })
+      }
     }
   }
 
   return {
     fullInstructionPhrase,
+    fullInstructionCompactPhrase,
+    shortInstructionPhrase,
+    shortInstructionCompactPhrase,
     instructionWindowPhrases,
+    instructionCompactWindows,
     instructionGradingWindowPhrases,
     fullDescriptionPhrases,
+    fullDescriptionCompactPhrases,
     descriptionWindowPhrases,
+    descriptionCompactWindows,
     shortDescriptionPhrases,
+    shortDescriptionCompactPhrases,
     keys,
     concatenatedKeyPairRes,
   }
@@ -336,6 +418,7 @@ function checkTextAgainstCompiledRubric(
 
   const textTokens = tokenizeNormalized(cleaned)
   const paddedNormalized = textTokens.length > 0 ? ` ${textTokens.join(' ')} ` : ''
+  const compactNormalized = textTokens.join('')
   const markerSpans = findGradingMarkerSpans(cleaned)
   const hasAnyGradingMarker = markerSpans.length > 0
 
@@ -343,10 +426,30 @@ function checkTextAgainstCompiledRubric(
   if (compiled.fullInstructionPhrase && paddedNormalized.includes(` ${compiled.fullInstructionPhrase} `)) {
     return { label, kind: 'rubric_instructions_echo', matchedValue: compiled.fullInstructionPhrase }
   }
+  if (compiled.fullInstructionCompactPhrase && compactNormalized.includes(compiled.fullInstructionCompactPhrase)) {
+    return { label, kind: 'rubric_instructions_echo', matchedValue: compiled.fullInstructionCompactPhrase }
+  }
   for (const phrase of compiled.instructionWindowPhrases) {
     if (paddedNormalized.includes(` ${phrase} `)) {
       return { label, kind: 'rubric_instructions_echo', matchedValue: phrase }
     }
+  }
+  for (const phrase of compiled.instructionCompactWindows) {
+    if (compactNormalized.includes(phrase)) {
+      return { label, kind: 'rubric_instructions_echo', matchedValue: phrase }
+    }
+  }
+  if (compiled.shortInstructionPhrase) {
+    if (hasAnyGradingMarker && paddedNormalized.includes(` ${compiled.shortInstructionPhrase} `)) {
+      return { label, kind: 'rubric_instructions_echo', matchedValue: compiled.shortInstructionPhrase }
+    }
+    const shortInstrBacktickRe = new RegExp('`\\s*' + compiled.shortInstructionPhrase.split(' ').map(escapeRegex).join('[\\s\\-_.:/]+') + '[.!?]?\\s*`', 'iu')
+    if (shortInstrBacktickRe.test(cleaned)) {
+      return { label, kind: 'rubric_instructions_echo', matchedValue: compiled.shortInstructionPhrase }
+    }
+  }
+  if (compiled.shortInstructionCompactPhrase && hasAnyGradingMarker && compactNormalized.includes(compiled.shortInstructionCompactPhrase)) {
+    return { label, kind: 'rubric_instructions_echo', matchedValue: compiled.shortInstructionCompactPhrase }
   }
   if (hasAnyGradingMarker) {
     for (const phrase of compiled.instructionGradingWindowPhrases) {
@@ -362,8 +465,18 @@ function checkTextAgainstCompiledRubric(
       return { label, kind: 'rubric_criterion_description_echo', matchedValue: desc }
     }
   }
+  for (const desc of compiled.fullDescriptionCompactPhrases) {
+    if (compactNormalized.includes(desc)) {
+      return { label, kind: 'rubric_criterion_description_echo', matchedValue: desc }
+    }
+  }
   for (const phrase of compiled.descriptionWindowPhrases) {
     if (paddedNormalized.includes(` ${phrase} `)) {
+      return { label, kind: 'rubric_criterion_description_echo', matchedValue: phrase }
+    }
+  }
+  for (const phrase of compiled.descriptionCompactWindows) {
+    if (compactNormalized.includes(phrase)) {
       return { label, kind: 'rubric_criterion_description_echo', matchedValue: phrase }
     }
   }
@@ -372,8 +485,15 @@ function checkTextAgainstCompiledRubric(
       if (hasAnyGradingMarker && paddedNormalized.includes(` ${shortDesc} `)) {
         return { label, kind: 'rubric_criterion_description_echo', matchedValue: shortDesc }
       }
-      const shortBacktickRe = new RegExp('`\\s*' + shortDesc.split(' ').map(escapeRegex).join('[\\s\\-_.:/]+') + '[.!?]?\\s*`', 'i')
+      const shortBacktickRe = new RegExp('`\\s*' + shortDesc.split(' ').map(escapeRegex).join('[\\s\\-_.:/]+') + '[.!?]?\\s*`', 'iu')
       if (shortBacktickRe.test(cleaned)) {
+        return { label, kind: 'rubric_criterion_description_echo', matchedValue: shortDesc }
+      }
+    }
+  }
+  if (hasAnyGradingMarker && compiled.shortDescriptionCompactPhrases.length > 0) {
+    for (const shortDesc of compiled.shortDescriptionCompactPhrases) {
+      if (compactNormalized.includes(shortDesc)) {
         return { label, kind: 'rubric_criterion_description_echo', matchedValue: shortDesc }
       }
     }
@@ -401,8 +521,25 @@ function checkTextAgainstCompiledRubric(
     if (key.quotedRe?.test(cleaned)) {
       return { label, kind: 'rubric_criterion_key_echo', matchedValue: key.rawKey }
     }
-    if (key.keyValueOrWeightRe.test(cleaned)) {
+    if (key.keyValueOrBoolRe.test(cleaned)) {
       return { label, kind: 'rubric_criterion_key_echo', matchedValue: key.rawKey }
+    }
+    key.weightAnnotationGlobalRe.lastIndex = 0
+    let weightMatch: RegExpExecArray | null
+    while ((weightMatch = key.weightAnnotationGlobalRe.exec(cleaned)) !== null) {
+      const matchStart = weightMatch.index
+      const matchEnd = matchStart + weightMatch[0].length
+      const isParens = weightMatch[1] !== undefined
+      const operator = weightMatch[3]
+      const percent = Number(isParens ? weightMatch[2] : weightMatch[4])
+      const nearGrading = hasAnyGradingMarker && hasGradingMarkerNear(markerSpans, matchStart, matchEnd)
+      if (nearGrading) {
+        return { label, kind: 'rubric_criterion_key_echo', matchedValue: key.rawKey }
+      }
+      if (operator !== '=' && key.weightPercent > 0 && percent === key.weightPercent) {
+        return { label, kind: 'rubric_criterion_key_echo', matchedValue: key.rawKey }
+      }
+      if (weightMatch[0].length === 0) key.weightAnnotationGlobalRe.lastIndex += 1
     }
     if (key.bracketedRe.test(cleaned)) {
       return { label, kind: 'rubric_criterion_key_echo', matchedValue: key.rawKey }

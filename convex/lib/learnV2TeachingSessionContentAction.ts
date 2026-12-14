@@ -560,6 +560,7 @@ export async function runTreatmentSessionContentGeneration(
   const echoCheck = detectPrivateRubricEcho({
     rubrics: [legacyAssessmentRubric],
     texts: [
+      { label: 'metadata:generatorVersion', text: generated.generatorVersion },
       ...generated.blocks.map(block => ({ label: `block:${block.kind}`, text: block.content })),
       ...generated.claims.map(claim => ({ label: `claim:${claim.order}`, text: claim.claim })),
     ],

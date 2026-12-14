@@ -968,6 +968,12 @@ async function verifyPhaseDCanvasOpportunityAuthority(
   ) {
     return false
   }
+  if (detectPrivateRubricEcho({
+    rubrics: [rubric, objective.assessmentContract],
+    texts: [{ label: `assessment:${promptBlock.kind}`, text: promptBlock.content }],
+  }).leaked) {
+    return false
+  }
   if (promptBlock.richBodyJson !== undefined) {
     let parsedRichBody: unknown
     try {
@@ -1189,6 +1195,12 @@ async function canvasAssessmentAttachmentScope(ctx: QueryCtx | MutationCtx, user
     const blocks = await ctx.db.query('sessionContentBlocks').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(17)
     const prompts = blocks.filter(block => block.kind === (opportunity.purpose.kind === 'independent_application' ? 'independent_application' : 'transfer_challenge'))
     if (blocks.length > 16 || prompts.length !== 1 || !assessmentPrimitive(prompts[0]?.content).ok) return denied('response_format_unavailable')
+    if (detectPrivateRubricEcho({
+      rubrics: content.assessmentRubricSnapshot !== undefined ? [content.assessmentRubricSnapshot] : [],
+      texts: [{ label: `assessment:${prompts[0]!.kind}`, text: prompts[0]!.content! }],
+    }).leaked) {
+      return denied('evidence_unavailable')
+    }
     const isPhaseDV2Content = content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
     const rawTeachingClaims = await ctx.db.query('sessionContentClaims').withIndex('by_userId_and_sessionContentId_and_order', q => q.eq('userId', userId).eq('sessionContentId', content._id)).take(isPhaseDV2Content ? 33 : 17)
     if (!rawTeachingClaims.length || rawTeachingClaims.length > (isPhaseDV2Content ? 32 : 16)) return denied('evidence_unavailable')
@@ -2963,7 +2975,16 @@ async function loadAssessmentCanvas(ctx: QueryCtx | MutationCtx, userId: string,
       throw error
     }) : 'not_admitted'
   const awaitingStart = startReason === null
-  const delivered = !admissionDenied && !phaseDProjectionFailed && assessment?.status === 'delivered' && assessment.responseSpec.kind === 'bounded_rubric' ? assessment : null
+  const rawDelivered = !admissionDenied && !phaseDProjectionFailed && assessment?.status === 'delivered' && assessment.responseSpec.kind === 'bounded_rubric' ? assessment : null
+  const delivered = rawDelivered && !(
+    opportunity.assessmentPins.kind === 'session_application'
+    && detectPrivateRubricEcho({
+      rubrics: content.assessmentRubricSnapshot !== undefined ? [content.assessmentRubricSnapshot] : [],
+      texts: [{ label: 'assessment:session_application', text: rawDelivered.prompt }],
+    }).leaked
+  )
+    ? rawDelivered
+    : null
   const state = options.includeSavedResponse !== false && allowed && !admissionDenied && !phaseDProjectionFailed
     && (!isOrdinaryPhaseDCanvasAssessment || phaseDAssessmentVerified)
     && !(isPhaseDAssessmentSession && paused)

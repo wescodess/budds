@@ -68,6 +68,7 @@ import {
 import { LEARN_TEACHING_BRIEF_STORAGE_LIMITS } from '../shared/learn-v2-teaching-storage-manifest'
 import {
   detectPrivateRubricEcho,
+  parseStructuredAssessmentRubric,
   type LearnRubricEchoTextEntry,
 } from '../shared/learn-v2-rubric-echo-guard'
 import { measurementReadContext } from './lib/learnV2MeasurementReadContext'
@@ -290,6 +291,7 @@ export type PhaseDSerializedGenerationInput = {
   assessmentContract: LearnGenerationProviderPayload["assessmentContract"];
   assessmentContractDigest: string;
   assessmentRubric: LearnV2AssessmentContract | null;
+  retrievalAssessmentRubric?: LearnV2AssessmentContract | null;
   primaryObjective: LearnV2ObjectiveVerificationTarget;
   retrievalTarget: LearnV2RetrievalVerificationContext | null;
   primarySources: Array<{
@@ -1584,6 +1586,11 @@ async function loadPhaseDGenerationContextForOwner(
   const serializedAssessmentRubric: LearnV2AssessmentContract | null = isV2Assessment
     ? null
     : authoritativeAssessmentRubric;
+  const parsedRetrievalRubric = parseStructuredAssessmentRubric(retrievalObjectiveRubric);
+  const serializedRetrievalAssessmentRubric: LearnV2AssessmentContract | null =
+    parsedRetrievalRubric && parsedRetrievalRubric.version !== LEARN_V2_ASSESSMENT_V2_VERSION
+      ? parsedRetrievalRubric
+      : null;
   const assessmentContractDigest = sha256LearnDigest(authoritativeAssessmentRubric);
   try {
     assertPhaseDV2GenerationBoundarySeparated({
@@ -1625,6 +1632,7 @@ async function loadPhaseDGenerationContextForOwner(
       assessmentContract: assembled.assessmentContract,
       assessmentContractDigest,
       assessmentRubric: serializedAssessmentRubric,
+      ...(serializedRetrievalAssessmentRubric ? { retrievalAssessmentRubric: serializedRetrievalAssessmentRubric } : {}),
       primaryObjective: {
         objectiveId: String(primaryObjective._id),
         title: primaryObjective.title,
@@ -2331,6 +2339,7 @@ export interface PhaseDV2ProjectionInternals {
   rawClaims: Doc<"sessionContentClaims">[];
   rawSupportsByClaimId: ReadonlyMap<string, Doc<"learnClaimSupports">[]>;
   stageState: Extract<Awaited<ReturnType<typeof readFormativeStageStateForOwner>>, { status: "available" }> | null;
+  retrievalObjectiveRubrics: unknown[];
 }
 
 export async function projectPhaseDV2SessionContentForOwner(
@@ -2779,8 +2788,31 @@ export async function projectPhaseDV2SessionContentForOwner(
   for (const claim of visibleClaims) {
     projectionEchoTexts.push({ label: `claim:${claim.order}`, text: claim.claim });
   }
+  const distinctRetrievalObjectiveIds: Id<"learnObjectives">[] = [];
+  const seenRetrievalObjectiveIds = new Set<string>([String(session.primaryObjectiveId)]);
+  const pushDistinctRetrievalObjectiveId = (candidateId: Id<"learnObjectives"> | undefined) => {
+    if (!candidateId || distinctRetrievalObjectiveIds.length >= 2) return;
+    const key = String(candidateId);
+    if (seenRetrievalObjectiveIds.has(key)) return;
+    seenRetrievalObjectiveIds.add(key);
+    distinctRetrievalObjectiveIds.push(candidateId);
+  };
+  pushDistinctRetrievalObjectiveId(briefSnapshot?.retrievalObjectiveId);
+  for (const surface of surfaces) {
+    pushDistinctRetrievalObjectiveId(surface.targetObjectiveId);
+  }
+  for (const claim of visibleClaims) {
+    pushDistinctRetrievalObjectiveId(claim.targetObjectiveId);
+  }
+  const retrievalObjectiveRubrics: unknown[] = [];
+  for (const retObjId of distinctRetrievalObjectiveIds) {
+    const retObj = await ctx.db.get(retObjId);
+    if (retObj && retObj.userId === userId && retObj.assessmentContract !== undefined) {
+      retrievalObjectiveRubrics.push(retObj.assessmentContract);
+    }
+  }
   if (detectPrivateRubricEcho({
-    rubrics: [content.assessmentRubricSnapshot, objective.assessmentContract],
+    rubrics: [content.assessmentRubricSnapshot, objective.assessmentContract, ...retrievalObjectiveRubrics],
     texts: projectionEchoTexts,
   }).leaked) {
     return null;
@@ -2794,6 +2826,7 @@ export async function projectPhaseDV2SessionContentForOwner(
       rawClaims,
       rawSupportsByClaimId,
       stageState: inProgressStageState,
+      retrievalObjectiveRubrics,
     });
   }
 
@@ -7583,6 +7616,7 @@ export async function commitTreatmentSessionContentCandidateInTx(
   const treatmentV1Echo = detectPrivateRubricEcho({
     rubrics: [candidate.assessmentRubric],
     texts: [
+      { label: "metadata:generatorVersion", text: candidate.generatorVersion },
       ...candidate.blocks.map(item => ({ label: `block:${item.kind}`, text: item.content })),
       ...candidate.claims.map(item => ({ label: `claim:${item.order}`, text: item.claim })),
     ],
@@ -7949,6 +7983,7 @@ export const commitSessionContentCandidate = pilotInternalMutation({
     const legacyV1Echo = detectPrivateRubricEcho({
       rubrics: [candidate.assessmentRubric],
       texts: [
+        { label: "metadata:generatorVersion", text: candidate.generatorVersion },
         ...candidate.blocks.map(item => ({ label: `block:${item.kind}`, text: item.content })),
         ...candidate.claims.map(item => ({ label: `claim:${item.order}`, text: item.claim })),
       ],
@@ -8581,7 +8616,7 @@ export async function executePhaseDSessionContentPipeline(input: {
   }
 
   const call1EchoCheck = detectPrivateRubricEcho({
-    rubrics: [phaseD.assessmentRubric],
+    rubrics: [phaseD.assessmentRubric, phaseD.retrievalAssessmentRubric],
     texts: collectPhaseDCandidateEchoTexts(canonicalCandidate),
   });
   if (call1EchoCheck.leaked) {
@@ -8815,6 +8850,25 @@ export async function executePhaseDSessionContentPipeline(input: {
         if (!checkLeaseUnavailable(termError)) throw termError;
       }
       return { status: sessionStatus };
+    }
+    const call2EchoCheck = detectPrivateRubricEcho({
+      rubrics: [phaseD.assessmentRubric, phaseD.retrievalAssessmentRubric],
+      texts: collectPhaseDCandidateEchoTexts(canonicalCandidate),
+    });
+    if (call2EchoCheck.leaked) {
+      try {
+        await bridge.terminalize({
+          reason: "protected_payload_blocked",
+          sessionStatus: "blocked",
+          reconciliationState: "not_required",
+          providerRequestDigest: frozenGen.frozen.providerRequestDigest,
+          heldOutApplicationRequestDigest,
+          candidateDigest,
+        });
+      } catch (termError) {
+        if (!checkLeaseUnavailable(termError)) throw termError;
+      }
+      return { status: "blocked" };
     }
   }
 
@@ -9483,6 +9537,7 @@ export const executeSessionContentGeneration = internalAction({
     const legacyEchoCheck = detectPrivateRubricEcho({
       rubrics: [legacyAssessmentRubric],
       texts: [
+        { label: "metadata:generatorVersion", text: generated.generatorVersion },
         ...generated.blocks.map(block => ({ label: `block:${block.kind}`, text: block.content })),
         ...generated.claims.map(claim => ({ label: `claim:${claim.order}`, text: claim.claim })),
       ],
@@ -10659,10 +10714,12 @@ const getSessionContentRead = defineTeachingRead({
       if (proofs === 'incomplete') throw new ConvexError(SEPARATION_VERIFICATION_INCOMPLETE);
       if (!proofs) return null;
     }
+    let loadedObjective: Doc<"learnObjectives"> | null = null;
     if (isPhaseDProgressionEnabled('today')) {
       if (session.status === 'ready') {
         const objective = await ctx.db.get(session.primaryObjectiveId);
         if (!objective || objective.userId !== userId || objective.blueprintRevisionId !== blueprint._id) return null;
+        loadedObjective = objective;
         const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
           flow: 'today',
           learningVoid,
@@ -10821,6 +10878,9 @@ const getSessionContentRead = defineTeachingRead({
         }
       : null;
     const legacyReadTexts: LearnRubricEchoTextEntry[] = [
+      ...(content.generatorVersion !== undefined
+        ? [{ label: "metadata:generatorVersion", text: content.generatorVersion }]
+        : []),
       ...visibleBlocks.flatMap(block => block.content ? [{ label: `block:${block.kind}:${block.order}`, text: block.content }] : []),
       ...claims.map(claim => ({ label: `claim:${claim.order}`, text: claim.claim })),
       ...(adaptivePresentation
@@ -10834,7 +10894,9 @@ const getSessionContentRead = defineTeachingRead({
       const rubricsToCheck: unknown[] = [];
       if (content.assessmentRubricSnapshot !== undefined) {
         rubricsToCheck.push(content.assessmentRubricSnapshot);
-      } else {
+      } else if (loadedObjective?.assessmentContract) {
+        rubricsToCheck.push(loadedObjective.assessmentContract);
+      } else if (isPhaseDProgressionEnabled('today')) {
         const fallbackObjective = await ctx.db.get(session.primaryObjectiveId);
         if (fallbackObjective?.assessmentContract) {
           rubricsToCheck.push(fallbackObjective.assessmentContract);
@@ -11612,10 +11674,12 @@ export async function getSessionContentInTx(
   if (!decision.allowed) return null;
   try { await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id); }
   catch { return null; }
+  let loadedTreatmentObjective: Doc<"learnObjectives"> | null = null;
   if (isPhaseDProgressionEnabled('today')) {
     if (session.status === 'ready') {
       const objective = await ctx.db.get(session.primaryObjectiveId);
       if (!objective || objective.userId !== userId || objective.blueprintRevisionId !== blueprint._id) return null;
+      loadedTreatmentObjective = objective;
       const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
         flow: 'today',
         learningVoid,
@@ -11715,6 +11779,9 @@ export async function getSessionContentInTx(
     }
   }
   const treatmentLegacyTexts: LearnRubricEchoTextEntry[] = [
+    ...(content.generatorVersion !== undefined
+      ? [{ label: "metadata:generatorVersion", text: content.generatorVersion }]
+      : []),
     ...visibleBlocks.flatMap(block => block.content ? [{ label: `block:${block.kind}:${block.order}`, text: block.content }] : []),
     ...claims.map(claim => ({ label: `claim:${claim.order}`, text: claim.claim })),
   ];
@@ -11722,7 +11789,9 @@ export async function getSessionContentInTx(
     const rubricsToCheck: unknown[] = [];
     if (content.assessmentRubricSnapshot !== undefined) {
       rubricsToCheck.push(content.assessmentRubricSnapshot);
-    } else {
+    } else if (loadedTreatmentObjective?.assessmentContract) {
+      rubricsToCheck.push(loadedTreatmentObjective.assessmentContract);
+    } else if (isPhaseDProgressionEnabled('today')) {
       const fallbackObjective = await ctx.db.get(session.primaryObjectiveId);
       if (fallbackObjective?.assessmentContract) {
         rubricsToCheck.push(fallbackObjective.assessmentContract);

@@ -22,6 +22,7 @@ import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
 import { observeRootTeachingAccount } from './lib/learnV2TeachingExecution'
 import { isProspectivePhaseDSession } from './lib/learnV2ApplicationAuthority'
 import { LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION } from '../shared/learn-v2-session-content'
+import { detectPrivateRubricEcho } from '../shared/learn-v2-rubric-echo-guard'
 import { getLiveFolder } from './lib/folderAncestry'
 import { readLearnSessionPlanAuthority } from './lib/learnV2FixedChecks'
 import {
@@ -347,6 +348,18 @@ async function readActivityEvidence(
     evidenceReferences: activity.evidenceReferences,
     preloadedSessionContent: preloadedContent,
   })
+  const legacyClaimEchoTexts = claims.flatMap(claim =>
+    claim.claimText ? [{ label: `claim:${claim.claimId}`, text: claim.claimText }] : [],
+  )
+  if (
+    legacyClaimEchoTexts.length > 0
+    && detectPrivateRubricEcho({
+      rubrics: preloadedContent?.assessmentRubricSnapshot !== undefined ? [preloadedContent.assessmentRubricSnapshot] : [],
+      texts: legacyClaimEchoTexts,
+    }).leaked
+  ) {
+    return blockedResult('unavailable')
+  }
   const statusAllowsEligibility = !['blocked', 'ended', 'replaced'].includes(activity.status)
   if (sourceState !== 'ready') {
     const sourceIntegrity: AdaptiveEvidenceIntegrityState = sourceState === 'invalidated' ? 'deleted'

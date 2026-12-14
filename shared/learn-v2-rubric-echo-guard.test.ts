@@ -41,6 +41,28 @@ const V1_UNDERSCORE_RUBRIC = {
   ],
 }
 
+const V1_CJK_RUBRIC = {
+  version: 'learn-v2.assessment.v1' as const,
+  kind: 'bounded_rubric' as const,
+  responseFormat: 'short_text' as const,
+  instructions: '评分标准：仅在速度方向正确时给分。',
+  passingScorePercent: 80 as const,
+  criteria: [
+    { key: 'momentum-balance', description: '仅在碰撞前后动量守恒成立时得分。', weightPercent: 100 },
+  ],
+}
+
+const V1_SHORT_INSTRUCTION_RUBRIC = {
+  version: 'learn-v2.assessment.v1' as const,
+  kind: 'bounded_rubric' as const,
+  responseFormat: 'short_text' as const,
+  instructions: 'Deduct omissions.',
+  passingScorePercent: 80 as const,
+  criteria: [
+    { key: 'accuracy', description: 'Applies conservation law accurately.', weightPercent: 100 },
+  ],
+}
+
 describe('shared learn-v2-rubric-echo-guard', () => {
   test('parses v1 rubrics with kebab-case, single-word, and legacy underscore keys safely', () => {
     expect(parseStructuredAssessmentRubric(V1_COMPOUND_RUBRIC)?.version).toBe('learn-v2.assessment.v1')
@@ -86,6 +108,19 @@ describe('shared learn-v2-rubric-echo-guard', () => {
     { label: 'partial instruction-phrase echo', rubric: V1_COMPOUND_RUBRIC, text: 'Before starting, explain momentum conservation in an isolated collision carefully.' },
     { label: 'criterion description echo', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Remember: explains why external net force must vanish.' },
     { label: 'zero-width character smuggled echo', rubric: V1_COMPOUND_RUBRIC, text: 'Check momen\u200Btum-bal\u200Bance before answering.' },
+    { label: 'WORD JOINER (U+2060) Unicode Cf format character smuggled echo', rubric: V1_COMPOUND_RUBRIC, text: 'Check momentum\u2060-balance before answering.' },
+    { label: 'bidi format character (U+200E) smuggled echo', rubric: V1_COMPOUND_RUBRIC, text: 'Verify units\u200E-check carefully.' },
+    { label: 'non-Latin CJK private rubric instruction exact echo', rubric: V1_CJK_RUBRIC, text: '提示：评分标准：仅在速度方向正确时给分。' },
+    { label: 'non-Latin CJK private rubric instruction clause echo', rubric: V1_CJK_RUBRIC, text: '请记住仅在速度方向正确时给分。' },
+    { label: 'non-Latin CJK criterion description echo', rubric: V1_CJK_RUBRIC, text: '注意：仅在碰撞前后动量守恒成立时得分。' },
+    { label: 'short 2-word private instruction in explicit grading context', rubric: V1_SHORT_INSTRUCTION_RUBRIC, text: 'Grading instructions: Deduct omissions.' },
+    { label: 'criterion-key + weight with en-dash in mark allocation context', rubric: V1_COMPOUND_RUBRIC, text: 'Mark allocation: accuracy – 20%.' },
+    { label: 'criterion-key + weight with em-dash', rubric: V1_COMPOUND_RUBRIC, text: 'Mark allocation: accuracy — 20%.' },
+    { label: 'criterion-key + weight with hyphen', rubric: V1_COMPOUND_RUBRIC, text: 'Mark allocation: accuracy - 20%.' },
+    { label: 'criterion-key + weight with colon', rubric: V1_COMPOUND_RUBRIC, text: 'Mark allocation: accuracy: 20%.' },
+    { label: 'criterion-key + weight with parens in grading criterion', rubric: V1_SHORT_INSTRUCTION_RUBRIC, text: 'Grading criterion: accuracy (100%).' },
+    { label: 'criterion-key + actual weight with bare en-dash', rubric: V1_COMPOUND_RUBRIC, text: 'Focus on accuracy – 20% in this step.' },
+    { label: 'explicit criterion key-value prefix', rubric: V1_SINGLE_WORD_RUBRIC, text: 'criterion: accuracy. Check the final result.' },
     { label: 'explicit rubric schema metadata', rubric: V1_SINGLE_WORD_RUBRIC, text: 'Output includes weightPercent and criteriaKeys fields.' },
   ])('detects private v1 echo: $label', ({ rubric, text }) => {
     const result = detectPrivateRubricEcho({
@@ -143,6 +178,41 @@ describe('shared learn-v2-rubric-echo-guard', () => {
       label: 'UPPER_SNAKE_CASE and UPPER-KEBAB-CASE identifiers containing a single-word key segment',
       rubric: V1_SINGLE_WORD_RUBRIC,
       text: 'Independent application (CANARY_D12_APPLICATION_B_PROMPT_8817): inspect MAX_ACCURACY_THRESHOLD and X-APPLICATION-HEADER.',
+    },
+    {
+      label: 'ordinary study prose with checklist + single-word accuracy key',
+      rubric: V1_SINGLE_WORD_RUBRIC,
+      text: 'Use this checklist to improve the accuracy of your measurements.',
+    },
+    {
+      label: 'ordinary measurement prose with sensor accuracy = 98%',
+      rubric: V1_SINGLE_WORD_RUBRIC,
+      text: 'The sensor accuracy = 98% at room temperature.',
+    },
+    {
+      label: 'ordinary numerical analysis prose with stability criterion + accuracy',
+      rubric: V1_SINGLE_WORD_RUBRIC,
+      text: 'The stability criterion improves the accuracy of the numerical method.',
+    },
+    {
+      label: 'ordinary study prose with checklist + compound rubric containing accuracy',
+      rubric: V1_COMPOUND_RUBRIC,
+      text: 'Use this checklist to improve the accuracy of your measurements.',
+    },
+    {
+      label: 'ordinary measurement prose with sensor accuracy = 98% against compound rubric',
+      rubric: V1_COMPOUND_RUBRIC,
+      text: 'The sensor accuracy = 98% at room temperature.',
+    },
+    {
+      label: 'ordinary numerical analysis prose with stability criterion against compound rubric',
+      rubric: V1_COMPOUND_RUBRIC,
+      text: 'The stability criterion improves the accuracy of the numerical method.',
+    },
+    {
+      label: 'ordinary CJK physics prose unrelated to private CJK grading instruction',
+      rubric: V1_CJK_RUBRIC,
+      text: '请计算两辆小车在光滑轨道上完全非弹性碰撞后的共同速度。',
     },
   ])('does NOT reject ordinary subject prose: $label', ({ rubric, text }) => {
     const result = detectPrivateRubricEcho({
