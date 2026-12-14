@@ -96,6 +96,24 @@ import {
   postSealTeachingOutcomeValidator,
   publishTreatmentPostSealTeachingResultValidator,
 } from './lib/learnV2TeachingSlice6Validators'
+import {
+  deliverOpportunityAssistanceArgs,
+  deliverOpportunityAssistanceResultValidator,
+  getIndependentApplicationPromptArgs,
+  getIndependentApplicationPromptResultValidator,
+  openIndependentApplicationArgs,
+  openIndependentApplicationResultValidator,
+  terminalizeOpportunityAuthorityArgs,
+  terminalizeOpportunityAuthorityResultValidator,
+} from './lib/learnV2ApplicationRegistrationValidators'
+import {
+  deliverFormativeFeedbackArgs,
+  deliverFormativeFeedbackResultValidator,
+  getFormativeFeedbackArgs,
+  getFormativeFeedbackResultValidator,
+  getFormativeStageStateArgs,
+  getFormativeStageStateResultValidator,
+} from './lib/learnV2FormativeRegistrationValidators'
 
 const unavailableResult = { status: 'unavailable' as const }
 const unavailableValidator = v.object({ status: v.literal('unavailable') })
@@ -737,6 +755,14 @@ export const getSessionContent = query({
   returns: v.union(
     unavailableValidator,
     v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, content: sessionContentSummaryValidator }),
+    v.object({
+      status: v.literal('blocked'),
+      contract: learnTeachingContractValidator,
+      reason: v.string(),
+      sessionId: v.id('studySessions'),
+      sessionRevision: v.number(),
+      canRetryGeneration: v.boolean(),
+    }),
   ),
   handler: async (ctx, { contract, studySessionId }) => {
     if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
@@ -746,8 +772,19 @@ export const getSessionContent = query({
       import('./learnV2SessionContent'),
       import('./lib/learnV2TeachingSlice4Guards'),
     ])
-    const content = await getSessionContentInTx(ctx, studySessionId, access.userId, createVersionedTeachingTxGuard(contract))
-    return content ? { status: 'available' as const, contract, content } : { status: 'unavailable' as const }
+    const result = await getSessionContentInTx(ctx, studySessionId, access.userId, createVersionedTeachingTxGuard(contract))
+    if (!result) return { status: 'unavailable' as const }
+    if ('kind' in result && result.kind === 'blocked') {
+      return {
+        status: 'blocked' as const,
+        contract,
+        reason: result.reason,
+        sessionId: result.sessionId,
+        sessionRevision: result.sessionRevision,
+        canRetryGeneration: result.canRetryGeneration,
+      }
+    }
+    return { status: 'available' as const, contract, content: result }
   },
 })
 
@@ -2222,5 +2259,289 @@ export const publishTreatmentPostSealTeaching = pilotInternalMutation({
       import('./lib/learnV2TeachingSlice5Guards'),
     ])
     return await publishTreatmentPostSealTeachingInternalInTx(ctx, args, createInternalTeachingContinuationGuard())
+  },
+})
+
+const openIndependentApplicationOutcomeValidator = v.union(
+  unavailableValidator,
+  v.object({
+    status: v.literal('ok'),
+    contract: learnTeachingContractValidator,
+    result: openIndependentApplicationResultValidator,
+  }),
+)
+
+const deliverOpportunityAssistanceOutcomeValidator = v.union(
+  unavailableValidator,
+  v.object({
+    status: v.literal('ok'),
+    contract: learnTeachingContractValidator,
+    result: deliverOpportunityAssistanceResultValidator,
+  }),
+)
+
+const getIndependentApplicationPromptOutcomeValidator = v.union(
+  unavailableValidator,
+  v.object({
+    status: v.literal('ok'),
+    contract: learnTeachingContractValidator,
+    result: getIndependentApplicationPromptResultValidator,
+  }),
+)
+
+const terminalizeOpportunityAuthorityOutcomeValidator = v.union(
+  unavailableValidator,
+  v.object({
+    status: v.literal('ok'),
+    contract: learnTeachingContractValidator,
+    result: terminalizeOpportunityAuthorityResultValidator,
+  }),
+)
+
+const deliverFormativeFeedbackOutcomeValidator = v.union(
+  unavailableValidator,
+  v.object({
+    status: v.literal('ok'),
+    contract: learnTeachingContractValidator,
+    result: deliverFormativeFeedbackResultValidator,
+  }),
+)
+
+const getFormativeFeedbackOutcomeValidator = v.union(
+  unavailableValidator,
+  v.object({
+    status: v.literal('ok'),
+    contract: learnTeachingContractValidator,
+    result: getFormativeFeedbackResultValidator,
+  }),
+)
+
+const getFormativeStageStateOutcomeValidator = v.union(
+  unavailableValidator,
+  v.object({
+    status: v.literal('ok'),
+    contract: learnTeachingContractValidator,
+    result: getFormativeStageStateResultValidator,
+  }),
+)
+
+export const openIndependentApplication = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    ...openIndependentApplicationArgs,
+  },
+  returns: openIndependentApplicationOutcomeValidator,
+  handler: async (ctx, { contract, ...rest }): Promise<Infer<typeof openIndependentApplicationOutcomeValidator>> => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return unavailableResult
+    const [
+      { isPhaseDProgressionEnabled },
+      { openIndependentApplicationForOwner },
+      { createVersionedTeachingTxGuard },
+    ] = await Promise.all([
+      import('./lib/learnV2RevisionReplacement'),
+      import('./lib/learnV2ApplicationAuthority'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    if (!isPhaseDProgressionEnabled(rest.flow)) return unavailableResult
+    const result = await openIndependentApplicationForOwner(
+      ctx,
+      identity.tokenIdentifier,
+      rest,
+      createVersionedTeachingTxGuard(contract),
+    )
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+export const deliverOpportunityAssistance = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    ...deliverOpportunityAssistanceArgs,
+  },
+  returns: deliverOpportunityAssistanceOutcomeValidator,
+  handler: async (ctx, { contract, ...rest }): Promise<Infer<typeof deliverOpportunityAssistanceOutcomeValidator>> => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return unavailableResult
+    const [
+      { isPhaseDProgressionEnabled },
+      { deliverOpportunityAssistanceForOwner },
+      { createVersionedTeachingTxGuard },
+      { LearnTeachingUnavailableError },
+    ] = await Promise.all([
+      import('./lib/learnV2RevisionReplacement'),
+      import('./lib/learnV2ApplicationAuthority'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+      import('./lib/learnV2TeachingErrors'),
+    ])
+    if (!isPhaseDProgressionEnabled(rest.flow)) return unavailableResult
+    try {
+      const result = await deliverOpportunityAssistanceForOwner(
+        ctx,
+        identity.tokenIdentifier,
+        rest,
+        createVersionedTeachingTxGuard(contract),
+      )
+      return { status: 'ok' as const, contract, result }
+    }
+    catch (error) {
+      if (error instanceof LearnTeachingUnavailableError) return unavailableResult
+      throw error
+    }
+  },
+})
+
+export const getIndependentApplicationPrompt = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    ...getIndependentApplicationPromptArgs,
+  },
+  returns: getIndependentApplicationPromptOutcomeValidator,
+  handler: async (ctx, { contract, ...rest }): Promise<Infer<typeof getIndependentApplicationPromptOutcomeValidator>> => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return unavailableResult
+    const [
+      { isPhaseDProgressionEnabled },
+      { readIndependentApplicationPromptForOwner },
+      { createVersionedTeachingTxGuard },
+    ] = await Promise.all([
+      import('./lib/learnV2RevisionReplacement'),
+      import('./lib/learnV2ApplicationAuthority'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    if (!isPhaseDProgressionEnabled(rest.flow)) return unavailableResult
+    const result = await readIndependentApplicationPromptForOwner(
+      ctx,
+      identity.tokenIdentifier,
+      rest,
+      createVersionedTeachingTxGuard(contract),
+    )
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+export const terminalizeOpportunityAuthority = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    ...terminalizeOpportunityAuthorityArgs,
+  },
+  returns: terminalizeOpportunityAuthorityOutcomeValidator,
+  handler: async (ctx, { contract, ...rest }): Promise<Infer<typeof terminalizeOpportunityAuthorityOutcomeValidator>> => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return unavailableResult
+    const [
+      { isPhaseDProgressionEnabled },
+      { terminalizeOpportunityForOwner },
+      { settleAdaptiveProductReservation },
+      { createVersionedTeachingTxGuard },
+    ] = await Promise.all([
+      import('./lib/learnV2RevisionReplacement'),
+      import('./lib/learnV2ApplicationAuthority'),
+      import('./lib/learnV2TeachingSlice5Mastery'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    if (!isPhaseDProgressionEnabled(rest.flow)) return unavailableResult
+    const result = await terminalizeOpportunityForOwner(
+      ctx,
+      identity.tokenIdentifier,
+      rest,
+      createVersionedTeachingTxGuard(contract),
+      { settleJobReservation: settleAdaptiveProductReservation },
+    )
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+export const deliverFormativeFeedback = mutation({
+  args: {
+    contract: learnTeachingContractValidator,
+    ...deliverFormativeFeedbackArgs,
+  },
+  returns: deliverFormativeFeedbackOutcomeValidator,
+  handler: async (ctx, { contract, ...rest }): Promise<Infer<typeof deliverFormativeFeedbackOutcomeValidator>> => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return unavailableResult
+    const [
+      { isPhaseDProgressionEnabled },
+      { grantFormativeFeedbackForOwner },
+      { createVersionedTeachingTxGuard },
+    ] = await Promise.all([
+      import('./lib/learnV2RevisionReplacement'),
+      import('./lib/learnV2FormativeFeedback'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    if (!isPhaseDProgressionEnabled(rest.flow)) return unavailableResult
+    const result = await grantFormativeFeedbackForOwner(
+      ctx,
+      identity.tokenIdentifier,
+      rest,
+      createVersionedTeachingTxGuard(contract),
+    )
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+export const getFormativeFeedback = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    ...getFormativeFeedbackArgs,
+  },
+  returns: getFormativeFeedbackOutcomeValidator,
+  handler: async (ctx, { contract, ...rest }): Promise<Infer<typeof getFormativeFeedbackOutcomeValidator>> => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return unavailableResult
+    const [
+      { isPhaseDProgressionEnabled },
+      { readFormativeFeedbackForOwner },
+      { createVersionedTeachingTxGuard },
+    ] = await Promise.all([
+      import('./lib/learnV2RevisionReplacement'),
+      import('./lib/learnV2FormativeFeedback'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    if (!isPhaseDProgressionEnabled(rest.flow)) return unavailableResult
+    const result = await readFormativeFeedbackForOwner(
+      ctx,
+      identity.tokenIdentifier,
+      rest,
+      createVersionedTeachingTxGuard(contract),
+    )
+    return { status: 'ok' as const, contract, result }
+  },
+})
+
+export const getFormativeStageState = query({
+  args: {
+    contract: learnTeachingContractValidator,
+    ...getFormativeStageStateArgs,
+  },
+  returns: getFormativeStageStateOutcomeValidator,
+  handler: async (ctx, { contract, ...rest }): Promise<Infer<typeof getFormativeStageStateOutcomeValidator>> => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return unavailableResult
+    const identity = await ctx.auth.getUserIdentity()
+    if (!identity) return unavailableResult
+    const [
+      { isPhaseDProgressionEnabled },
+      { readFormativeStageStateForOwner },
+      { createVersionedTeachingTxGuard },
+    ] = await Promise.all([
+      import('./lib/learnV2RevisionReplacement'),
+      import('./lib/learnV2FormativeFeedback'),
+      import('./lib/learnV2TeachingSlice5Guards'),
+    ])
+    if (!isPhaseDProgressionEnabled(rest.flow)) return unavailableResult
+    const result = await readFormativeStageStateForOwner(
+      ctx,
+      identity.tokenIdentifier,
+      rest,
+      createVersionedTeachingTxGuard(contract),
+    )
+    return { status: 'ok' as const, contract, result }
   },
 })
