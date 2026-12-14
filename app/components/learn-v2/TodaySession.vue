@@ -4,9 +4,13 @@ import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQue
 import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
-import { computed, defineComponent, h, nextTick, onBeforeUnmount, ref, useSlots, watch } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, ref, useSlots, watch, type Component } from 'vue'
 import { ArrowLeft, BookOpenCheck, ChevronRight, CircleCheck, Eye, Lightbulb, Lock, ShieldCheck } from '@lucide/vue'
 import LearnV2SessionFlowPlayer from '~/components/learn-v2/SessionFlowPlayer.vue'
+import {
+  InSessionTutorEntry,
+  LEARN_M2_IN_SESSION_TUTOR_ENTRY_ENABLED,
+} from '~/lib/learn-m2-in-session-tutor-entry'
 import {
   createSessionCommandKey,
   parseTodayTeachingProjection,
@@ -89,6 +93,8 @@ const {
   plainTextFallbackOnly = false,
   prerequisiteRecovery = null,
   replacementRecovery = null,
+  inSessionTutorEnabled = null,
+  inSessionTutorComponent = null,
 } = defineProps<{
   candidate: Candidate
   checkPointers?: TodayCheckEnvelope | null
@@ -103,6 +109,8 @@ const {
   plainTextFallbackOnly?: boolean
   prerequisiteRecovery?: LearnSessionPrerequisiteRecoverySeam | null
   replacementRecovery?: LearnSessionReplacementRecoverySeam | null
+  inSessionTutorEnabled?: boolean | null
+  inSessionTutorComponent?: Component | null
 }>()
 const emit = defineEmits<{
   leave: []
@@ -240,11 +248,13 @@ function makeKey(prefix: string) {
 }
 
 const DELAYED_ASSESSMENT_PURPOSES = new Set(['retained_transfer', 'measurement_delayed', 'measurement_cold'])
+const isLockedAssessmentPurpose = computed(() =>
+  typeof candidate.assessmentPurpose === 'string' && DELAYED_ASSESSMENT_PURPOSES.has(candidate.assessmentPurpose),
+)
 const isTreatmentDelayedCheck = computed(() => Boolean(
   treatment.value
   && assessmentOpportunityId.value
-  && typeof candidate.assessmentPurpose === 'string'
-  && DELAYED_ASSESSMENT_PURPOSES.has(candidate.assessmentPurpose),
+  && isLockedAssessmentPurpose.value,
 ))
 const delayedLoading = ref(false)
 const delayedPrompt = ref<string | null>(null)
@@ -420,6 +430,21 @@ function isPrerequisiteRecoveryActive() {
 function isReplacementRecoveryActive() {
   return Boolean(replacementRecovery?.active && (slots['replacement-recovery'] || replacementRecovery.component))
 }
+const resolvedInSessionTutorEnabled = computed(() =>
+  inSessionTutorEnabled !== null ? inSessionTutorEnabled : LEARN_M2_IN_SESSION_TUTOR_ENTRY_ENABLED,
+)
+const resolvedInSessionTutorComponent = computed<Component | null>(() =>
+  inSessionTutorComponent ?? InSessionTutorEntry,
+)
+const showInSessionTutor = computed(() => Boolean(
+  resolvedInSessionTutorEnabled.value
+  && resolvedInSessionTutorComponent.value
+  && !lessonLock.value
+  && !isTreatmentDelayedCheck.value
+  && !isLockedAssessmentPurpose.value
+  && !isPrerequisiteRecoveryActive()
+  && !candidateNonPlayable.value,
+))
 const prerequisiteRecoveryContext = computed<LearnSessionPrerequisiteRecoveryContext>(() => ({
   host: 'today',
   studySessionId: candidate.studySessionId,
@@ -1018,8 +1043,20 @@ async function retryScore() {
 </script>
 
 <template>
+  <component
+    :is="resolvedInSessionTutorComponent"
+    v-if="showInSessionTutor"
+    :study-session-id="candidate.studySessionId"
+    :fallback-subject-title="candidate.reason === 'today' ? 'Today’s study session' : 'Focused study session'"
+    :fallback-objective-title="candidate.objectiveTitle"
+    :fallback-capability="candidate.capability ?? ''"
+    :checking-access="checkingAccess"
+    :enabled="resolvedInSessionTutorEnabled"
+    :plain-text-fallback-only="plainTextFallbackOnly"
+    @leave="emit('leave')"
+  />
   <section
-    v-if="isPrerequisiteRecoveryActive() || (!isTreatmentDelayedCheck && phaseDSessionProjection)"
+    v-else-if="isPrerequisiteRecoveryActive() || (!isTreatmentDelayedCheck && phaseDSessionProjection)"
     :aria-labelledby="isPrerequisiteRecoveryActive() ? undefined : 'today-session-title'"
     :aria-label="isPrerequisiteRecoveryActive() ? 'Session recovery' : undefined"
     data-testid="learn-v2-session"
