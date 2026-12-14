@@ -7,6 +7,7 @@
 
 export const LEARN_M2_DAILY_LOOP_CAPABILITIES = Object.freeze({
   dailyLoop: false,
+  expandingMaps: false,
   inSessionTutor: false,
 } as const)
 
@@ -21,10 +22,21 @@ export type LearnM2CapabilityKey = keyof typeof LEARN_M2_CAPABILITIES
  */
 export const HAS_M2_DAILY_LOOP_CAPABILITIES = false
 
+/**
+ * Module-load-pure companion to `LEARN_M2_CAPABILITIES.expandingMaps`.
+ * Locked by unit tests to guarantee exact +0 off-mode parity when default-off.
+ */
+export const HAS_M2_EXPANDING_MAPS_CAPABILITY = false
+
 export const LEARN_M2_DAILY_LOOP_STORAGE_VERSION = 'learn-v2.m2-daily-loop-storage.v1' as const
 export const LEARN_M2_DAILY_LOOP_POLICY_VERSION = 'learn-v2.m2-daily-loop.v1' as const
+export const LEARN_M2_EXPANDING_MAPS_POLICY_VERSION = 'learn-v2.m2-expanding-maps.v1' as const
 export const LEARN_M2_TUTOR_POLICY_VERSION = 'learn-v2.m2-tutor.v1' as const
 export const LEARN_M2_DAILY_LOOP_CLEANUP_BATCH_SIZE = 8 as const
+
+export function isLearnM2ExpandingMapsEnabled(): boolean {
+  return HAS_M2_EXPANDING_MAPS_CAPABILITY && LEARN_M2_CAPABILITIES.expandingMaps
+}
 
 /**
  * Child-first ordered additive M2 tables in `convex/schema.ts` for bounded

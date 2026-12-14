@@ -361,6 +361,10 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnM2ExpandingMaps.getMissionProgressionProposal",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnM2Exports.exportStudyScheduleIcs",
     "handling": "summary_or_own_work"
   },
