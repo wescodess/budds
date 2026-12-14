@@ -1,14 +1,26 @@
-# Neon dev guardrails (Astra 6.3 -> Neon Immunity System)
+# Neon dev guardrails (Stage A Sol 6.1 / Stage B Astra 6.3 -> Neon Immunity System)
 
-Mandatory pre-flight checklist and closed-loop anti-regression ledger for every `gemini-4-neon` (`antigravity`) development and fix task. Its goal is to prevent recurring defect families identified during prior reviews from ever reaching review a second time.
+Mandatory pre-flight checklist and closed-loop anti-regression ledger for every `gemini-4-neon` (`antigravity`) development, fix, and (under the temporary Opus-OFF override) UI/UX task. Its goal is to prevent recurring defect families identified during prior Stage A (`1× Tuned Sol 6.1 @ max`, or `@ high` for narrow deltas and docs-only) and conditional high-risk Stage B (`1× Astra 6.3 @ high|xhigh`) reviews from ever reaching review a second time.
 
 ## Pre-flight & pre-push self-audit protocol
 
-1. **Read before editing:** Every `gemini-4-neon` implementer or fixer brief must read this file before changing code.
-2. **Pre-push self-audit (required before Astra 6.3 review):** Include the concise `G-01`..`G-08` Guardrail Self-Audit table below in the PR description or round handoff alongside the [review-gate pre-push proof gate](../../.agents/skills/review-gate/SKILL.md#pre-push-proof-gate). Mark every applicable row `PASS` with exact proof (test/command/artifact check) or `N/A` with a one-line reason. Never skip rows silently.
-3. **Closed-loop promotion rule:** After every confirmed Astra finding:
+1. **Read before editing:** Every `gemini-4-neon` implementer, fixer, or UI/UX brief must read this file before changing code.
+2. **Pre-push self-audit (required before Stage A `1× Tuned Sol 6.1 @ max` or conditional high-risk Stage B `1× Astra 6.3 @ high|xhigh` review):** Include the concise `G-01`..`G-08` Guardrail Self-Audit table below in the PR description or round handoff alongside the [review-gate pre-push proof gate](../../.agents/skills/review-gate/SKILL.md#pre-push-proof-gate). Mark every applicable row `PASS` with exact proof (test/command/artifact check) or `N/A` with a one-line reason. Never skip rows silently.
+3. **Closed-loop promotion rule:** After every confirmed Stage A (`1× Tuned Sol 6.1`) or conditional high-risk Stage B (`1× Astra 6.3`) review finding:
    - **Code/automation first:** Promote the defect into an automated test, lint rule, ratchet, or build-artifact assertion so regressions fail deterministically in CI.
    - **Ledger second (anti-bloat):** Update this ledger *only* when the finding exposes a genuinely new recurring error class or sharpens an existing `G-01`..`G-08` invariant. Refine an existing family rather than adding duplicate bullets.
+
+## 5-Point Neon Opus-Bar Protocol
+
+While `claude-opus-5-5` is temporarily **OFF** on both `claudeAgent` and `antigravity` until the owner explicitly re-enables Opus, all dev, fixes, and UI/UX work route to `antigravity / gemini-4-neon` (`thought_level: "xhigh"` for UI/UX design concepts, new components/screens, visual polish, and complex cross-surface `app/**` <-> Convex wiring; `thought_level: "high"` for localized backend, docs, and small fixes `<= 30` non-test lines fixed directly in the worktree). Human visual approval under [ui-design-gate](../../.agents/skills/ui-design-gate/SKILL.md) remains strictly mandatory (never bypassed by the temporary model override); Opus 5.5 (`claudeAgent`, `claude-opus-5-5`) remains the standing default once re-enabled by the owner.
+
+Every UI/UX and complex cross-surface `gemini-4-neon @ xhigh` task must follow all 5 points:
+
+1. **Read design inputs first:** Read [DESIGN.md](../../DESIGN.md), [design-skills.md](design-skills.md), and any existing `docs/design/<slug>/approved.html` + `decision.md` before editing.
+2. **Design-system craft & concept divergence:** Enforce semantic design tokens (zero raw hardcoded hex), Budds quiet editorial hierarchy (no generic AI card-soup or unapproved tabs), dark + light parity, and genuine layout/mental-model divergence across 5 `ui-design-gate` concepts.
+3. **Render, inspect, and self-critique:** Render and visually inspect output across desktop (`1200px`) + mobile (`390px`/`320px`) and dark + light (`pnpm design:capture` / `html_preview` + screenshot inspection), verifying WCAG 2.1 AA contrast, keyboard focus retention across async swaps, `0` console errors, and worst-case states (empty, long text, error/recovery, rapid clicks), completing at least **1 self-critique polish pass** before push/delivery.
+4. **User-Journey Seam Trace & pre-push proofs:** Write an explicit **User-Journey Seam Trace** (`user action -> composable -> registered Convex/HTTP entrypoint -> DB/rights check -> UI hydration/error/empty -> reload/reset`) alongside the `G-01`..`G-08` self-audit, mutation/revert proof, CI-env `NUXT_PUBLIC_CONVEX_URL` parity check, pending-access (`checkingAccess`) CTA disable check, and client-to-validator contract checks.
+5. **Closed-loop guardrail promotion:** Promote any recurring review misses into this file (`docs/agents/neon-dev-guardrails.md`) after encoding deterministic test/lint/ratchet checks first.
 
 ## Recurring defect families (`G-01`..`G-08`)
 
@@ -20,9 +32,9 @@ Mandatory pre-flight checklist and closed-loop anti-regression ledger for every 
 
 ### `G-02` End-to-end registered proof, not stubbed helpers (`#844`, `#845`, `#820`, `#826`)
 
-- **Rule:** Never mark a feature complete when tests only invoke internal helpers directly or substitute mock inventories. Every new pipeline (`openIndependentApplication -> submitMasteryAttempt -> score`, `promoteDiscoveredSourceToT0 -> verification -> hasEntailmentVerifiedT0Block: true`, Phase D -> Phase E v2 rubric readiness) must pass a real registered end-to-end test with zero bypassed callers.
-- **Failure signature:** Helper unit tests are green while real registered Convex functions, HTTP routes, or stage handoffs fail, drop required fields, or never wire the guard in production.
-- **Required pre-push proof:** Passing end-to-end test through the real registered entrypoint(s) plus mutation/revert proof showing the test fails when the guard or live wiring is reverted.
+- **Rule:** Never mark a feature complete when tests only invoke internal helpers directly or substitute mock inventories. Every new pipeline (`openIndependentApplication -> submitMasteryAttempt -> score`, `promoteDiscoveredSourceToT0 -> verification -> hasEntailmentVerifiedT0Block: true`, Phase D -> Phase E v2 rubric readiness) must pass a real registered end-to-end test with zero bypassed callers. Verify CI-env `NUXT_PUBLIC_CONVEX_URL` parity (test and build under CI env vars so runtime/client wiring does not silently depend on local `.env` values), prove every client-to-server payload, ID, and format against the real shared server validators/regexes (no loose or duplicated client shapes), and apply cheap pre-DB short-circuits where applicable to reject invalid/malformed inputs or unmet preconditions before running DB queries/writes or external calls.
+- **Failure signature:** Helper unit tests are green while real registered Convex functions, HTTP routes, or stage handoffs fail, drop required fields, or never wire the guard in production; CI builds or tests diverge under `NUXT_PUBLIC_CONVEX_URL`; client-submitted payloads/IDs fail or drift from shared server validators/regexes; or unvalidated inputs trigger unnecessary DB reads/writes before failing.
+- **Required pre-push proof:** Passing end-to-end test through the real registered entrypoint(s) plus mutation/revert proof showing the test fails when the guard or live wiring is reverted, CI-env `NUXT_PUBLIC_CONVEX_URL` test/build parity verification, automated client-to-validator contract checks against real shared server validators/regexes, and test coverage confirming cheap pre-DB short-circuits reject invalid inputs before DB access where applicable.
 
 ### `G-03` Structural isolation over blacklists and regexes (`#847`, `#828`, `#833`, `#856`)
 
@@ -44,9 +56,9 @@ Mandatory pre-flight checklist and closed-loop anti-regression ledger for every 
 
 ### `G-06` Server-confirmed UI state only (`#846`)
 
-- **Rule:** Never let client timers fabricate server lane progress, never render unpersisted or capped candidates the server will not promote, and map distinct backend failure reasons (`budget_exhausted`, `deadline_exceeded`, `waterfall_exhausted`, `provider_unavailable`) truthfully without conflating them.
-- **Failure signature:** Progress UI advances on client intervals ahead of server confirmation, displays candidates the server dropped/capped, or collapses distinct backend failure codes into one misleading banner.
-- **Required pre-push proof:** Component/integration tests confirming UI state advances only on server responses, capped/unpersisted candidates are never rendered as promotable, and each backend failure reason renders its distinct truthful state.
+- **Rule:** Never let client timers fabricate server lane progress, never render unpersisted or capped candidates the server will not promote, never enable gated action CTAs while access/entitlement confirmation (`checkingAccess`) is still pending (see also `G-08`), and map distinct backend failure reasons (`budget_exhausted`, `deadline_exceeded`, `waterfall_exhausted`, `provider_unavailable`) truthfully without conflating them.
+- **Failure signature:** Progress UI advances on client intervals ahead of server confirmation, action CTAs remain clickable before `checkingAccess` resolves, UI displays candidates the server dropped/capped, or distinct backend failure codes collapse into one misleading banner.
+- **Required pre-push proof:** Component/integration tests confirming UI state advances only on server responses, gated action CTAs stay disabled while `checkingAccess` is pending, capped/unpersisted candidates are never rendered as promotable, and each backend failure reason renders its distinct truthful state.
 
 ### `G-07` Built-artifact & SSR prefetch off-mode verification (`#827`, `#841`)
 
@@ -56,13 +68,13 @@ Mandatory pre-flight checklist and closed-loop anti-regression ledger for every 
 
 ### `G-08` Framework & schema traps (`#827`, `#825`, `#844`)
 
-- **Rule:** Watch Vue optional `boolean` props coercing `undefined -> false`, preserve additive-only schema indexes (`assertAdditiveSchema`), construct abort errors as `new DOMException('Aborted', 'AbortError')` (so `error.name === 'AbortError'`, never single-argument `DOMException('AbortError')` which produces `name === 'Error'` and misclassifies timeouts as unavailable), guard async UI/session controllers with monotonic generation tokens from commit 1 (checked before state writes, after `nextTick`, and in `finally`), enforce monotonic server-side checkpoint guards on async provider receipt mutations (idempotent exact replay without checkpoint regression, reject conflicting late receipts), preserve focus across async state swaps, and always run `pnpm typecheck:convex` before pushing.
-- **Failure signature:** Omitted optional boolean props flip semantics to `false`, schema changes drop/rename indexes, cancelled fetches throw wrong error shapes (e.g. `DOMException` with `name === 'Error'` misclassifying timeouts as unavailable), stale async completions or late provider receipts overwrite newer state or rewind job checkpoints, async swaps drop keyboard focus, or Convex-only TypeScript errors slip past root `pnpm typecheck`.
-- **Required pre-push proof:** Targeted tests covering omitted optional boolean props, `assertAdditiveSchema`, `new DOMException('Aborted', 'AbortError')` cancellation explicitly asserting `error.name === 'AbortError'`, stale-epoch rejection via monotonic generation tokens, monotonic server-side checkpoint guards on provider receipt mutations, focus retention across async swaps, and `pnpm typecheck:convex` exit 0.
+- **Rule:** Watch Vue optional `boolean` props coercing `undefined -> false`, disable action CTAs while access/entitlement checks (`checkingAccess`) are pending so learners cannot fire premature actions before server confirmation (see also `G-06`), preserve additive-only schema indexes (`assertAdditiveSchema`), construct abort errors as `new DOMException('Aborted', 'AbortError')` (so `error.name === 'AbortError'`, never single-argument `DOMException('AbortError')` which produces `name === 'Error'` and misclassifies timeouts as unavailable), guard async UI/session controllers with monotonic generation tokens from commit 1 (checked before state writes, after `nextTick`, and in `finally`), enforce monotonic server-side checkpoint guards on async provider receipt mutations (idempotent exact replay without checkpoint regression, reject conflicting late receipts), preserve focus across async state swaps, and always run `pnpm typecheck:convex` before pushing.
+- **Failure signature:** Omitted optional boolean props flip semantics to `false`, learners fire gated actions while `checkingAccess` is still pending, schema changes drop/rename indexes, cancelled fetches throw wrong error shapes (e.g. `DOMException` with `name === 'Error'` misclassifying timeouts as unavailable), stale async completions or late provider receipts overwrite newer state or rewind job checkpoints, async swaps drop keyboard focus, or Convex-only TypeScript errors slip past root `pnpm typecheck`.
+- **Required pre-push proof:** Targeted tests covering omitted optional boolean props, disabled action CTAs while `checkingAccess` is pending, `assertAdditiveSchema`, `new DOMException('Aborted', 'AbortError')` cancellation explicitly asserting `error.name === 'AbortError'`, stale-epoch rejection via monotonic generation tokens, monotonic server-side checkpoint guards on provider receipt mutations, focus retention across async swaps, and `pnpm typecheck:convex` exit 0.
 
 ## Pre-push guardrail self-audit template
 
-Paste and complete in every PR description or round handoff before invoking Astra 6.3 review (see also [review brief template](review-brief-template.md)):
+Paste and complete in every PR description or round handoff before invoking Stage A (`1× Tuned Sol 6.1 @ max` for full code/runtime, `@ high` for narrow deltas and docs-only) or conditional high-risk Stage B (`1× Astra 6.3 @ high|xhigh`) review (see also [review brief template](review-brief-template.md)):
 
 ```markdown
 ### Guardrail Self-Audit (`G-01`..`G-08`)
@@ -70,11 +82,11 @@ Paste and complete in every PR description or round handoff before invoking Astr
 | ID | Status | Proof or `N/A` reason |
 | --- | --- | --- |
 | G-01 | PASS / N/A | <live tombstone/suppression boundary & client wipe proof, or why N/A> |
-| G-02 | PASS / N/A | <registered E2E test + mutation/revert proof, or why N/A> |
+| G-02 | PASS / N/A | <registered E2E test + mutation/revert proof + CI-env `NUXT_PUBLIC_CONVEX_URL` / client-to-validator / pre-DB short-circuit proof, or why N/A> |
 | G-03 | PASS / N/A | <allowlist/structural isolation assertion, or why N/A> |
 | G-04 | PASS / N/A | <dual-gate flag-flip & row-provenance off-mode parity proof, or why N/A> |
 | G-05 | PASS / N/A | <1-hop grep targets & sibling/export/deletion/retirement/fixture check> |
-| G-06 | PASS / N/A | <server-confirmed UI state & failure-reason mapping test, or why N/A> |
+| G-06 | PASS / N/A | <server-confirmed UI state, pending `checkingAccess` CTA disable & failure-reason mapping test, or why N/A> |
 | G-07 | PASS / N/A | <built dist/_nuxt, precomputed.mjs, SSR prefetch & registrations check, or why N/A> |
-| G-08 | PASS / N/A | <Vue boolean prop, additive schema, `new DOMException('Aborted', 'AbortError')` (`error.name === 'AbortError'`), gen-token & focus proof, or why N/A> |
+| G-08 | PASS / N/A | <Vue boolean prop, pending `checkingAccess` CTA disable, additive schema, `new DOMException('Aborted', 'AbortError')` (`error.name === 'AbortError'`), gen-token & focus proof, or why N/A> |
 ```

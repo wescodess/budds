@@ -2,8 +2,8 @@
 
 Use for the Lean Beta Reset review workflow ([review-gate](../../.agents/skills/review-gate/SKILL.md#routing-and-preparation)):
 
-- **Stage A (Every PR):** **`1×` (NOT `2×` parallel) `codex / gpt-6.1-sol`** at **`reasoningEffort: "max"`** for full code/runtime reviews and **`reasoningEffort: "high"`** for docs-only PRs (NEVER `"ultra"` on routine PRs) with the mandatory [6-Point Astra-6.3-Style Daybreak-Safe Review Protocol](#tuned-sol-61-gpt-61-sol-6-point-astra-63-style-daybreak-safe-review-protocol) below. Fall back immediately to `codex / gpt-6.3-astra @ high` if Daybreak ever triggers.
-- **Narrow delta check:** **`1×` focused `codex / gpt-6.1-sol` @ `reasoningEffort: "high"`** (with the 6-point protocol) only when a follow-up fix (`<= 30` non-test lines) changes runtime logic; test-only and docs-only follow-ups verify via targeted tests + CI (`20/20`) without resetting clean reviews.
+- **Stage A (Every PR):** **`1×` (NOT `2×` parallel) `codex / gpt-6.1-sol`** at **`reasoningEffort: "max"`** for full code/runtime reviews and **`reasoningEffort: "high"`** for docs-only PRs (NEVER `"ultra"` on routine PRs) with the mandatory [7-Point Astra-6.3-Style Daybreak-Safe Review Protocol](#tuned-sol-61-gpt-61-sol-7-point-astra-63-style-daybreak-safe-review-protocol) below. Fall back immediately to `codex / gpt-6.3-astra @ high` if Daybreak ever triggers.
+- **Narrow delta check:** **`1×` focused `codex / gpt-6.1-sol` @ `reasoningEffort: "high"`** (with the 7-point protocol) only when a follow-up fix (`<= 30` non-test lines) changes runtime logic; test-only and docs-only follow-ups verify via targeted tests + CI (`20/20`) without resetting clean reviews.
 - **Stage B (High-risk gates ONLY):** **SKIP Stage B completely** on ordinary feature, UI, bugfix, and docs PRs once `1× Tuned gpt-6.1-sol` (`"max"` full code/runtime, `"high"` docs-only) + CI (`20/20`) are green. Run **`1× codex / gpt-6.3-astra` @ `high`** (`"xhigh"` only for schema or auth) **ONLY** on high-risk **auth, security/privacy isolation (`#20`), schema, or release-gate** PRs. Reserve **`"ultra"`** strictly for the final integrated pre-release **`#817`** audit — **NEVER** on routine per-PR reviews.
 
 Replace the angle-bracket fields before dispatch. Describe product behaviour plainly in neutral product-correctness terms, including the action, state, or result the reviewer must verify.
@@ -13,7 +13,7 @@ Replace the angle-bracket fields before dispatch. Describe product behaviour pla
 - PR and ticket or spec: `<PR URL>` and `<ticket or spec>`
 - Fetch `<PR head ref>` from `<remote>` and verify it resolves to `<head SHA>`. Review that SHA. Report any mismatch before reviewing.
 - Use `<base SHA>` as the diff base. Read `git diff <base SHA> <head SHA>`.
-- Review scope: `<Stage A: 1x Tuned Sol 6.1 @ high | Narrow delta check: 1x Tuned Sol 6.1 @ high | High-risk Stage B: 1x Astra 6.3 @ high (or xhigh for schema/auth) | Pre-release #817 audit: Astra 6.3 @ ultra>`.
+- Review scope: `<Stage A: 1x Tuned Sol 6.1 @ max (or high for docs-only) | Narrow delta check: 1x Tuned Sol 6.1 @ high | High-risk Stage B: 1x Astra 6.3 @ high (or xhigh for schema/auth) | Pre-release #817 audit: Astra 6.3 @ ultra>`.
 - Dismissed findings and reasons: `<ledger link or none>`.
 
 ## Read
@@ -40,9 +40,10 @@ Replace the angle-bracket fields before dispatch. Describe product behaviour pla
 - Severity scale: **P0** (critical), **P1** (high), **P2** (material medium vs `P2-low`), **P3** (low).
 
 <a id="tuned-sol-62-gpt-62-sol-5-tweak-daybreak-safe-review-protocol"></a>
-## Tuned Sol 6.1 (`gpt-6.1-sol`) 6-Point Astra-6.3-Style Daybreak-Safe Review Protocol
+<a id="tuned-sol-61-gpt-61-sol-6-point-astra-63-style-daybreak-safe-review-protocol"></a>
+## Tuned Sol 6.1 (`gpt-6.1-sol`) 7-Point Astra-6.3-Style Daybreak-Safe Review Protocol
 
-Include all six requirements below whenever dispatching `codex / gpt-6.1-sol` (`"max"` for full code/runtime Stage A, `"high"` for narrow delta checks and docs-only PRs), and apply the same technical verification discipline on high-risk `codex / gpt-6.3-astra` Stage B runs. If a Daybreak filter abort ever occurs on `gpt-6.1-sol`, do **not** retry `gpt-6.1-sol` — fall back immediately to `codex / gpt-6.3-astra @ high` and record the fallback in the review ledger.
+Include all seven requirements below whenever dispatching `codex / gpt-6.1-sol` (`"max"` for full code/runtime Stage A, `"high"` for narrow delta checks and docs-only PRs), and apply the same technical verification discipline on high-risk `codex / gpt-6.3-astra` Stage B runs. If a Daybreak filter abort ever occurs on `gpt-6.1-sol`, do **not** retry `gpt-6.1-sol` — fall back immediately to `codex / gpt-6.3-astra @ high` and record the fallback in the review ledger.
 
 1. **Zero-Edit `/tmp` Vite-Plugin Runtime Probe Recipe (skip with explicit `N/A` note if docs/policy-only):**
    Never edit tracked repository files to run runtime or mutation probes. Create a unique temp directory per concurrent reviewer (`/tmp/probe-<slot>`, e.g., `/tmp/probe-sa1`), verify `git status --porcelain` is empty at start and end, and remove `/tmp/probe-<slot>` before returning:
@@ -83,27 +84,31 @@ Include all six requirements below whenever dispatching `codex / gpt-6.1-sol` (`
 4. **1-Hop Blast-Radius Grep + Built-Artifact Check:**
    Grep repo-wide for sibling callers, projections, `convex/dataExport.ts`, `convex/accountDeletion.ts`, `convex/learnV2PilotRetirement.ts`, `convex/learnV2Retention.ts`, and (when touching Learn parity/lineage) `tests/fixtures/learn-v2-pilot-cost/dev-*.json`, `convex/learnV2ArtifactLineage.coverage.test.ts`, and `tests/capability-off-parity/sentinels.test.ts` (mark `N/A` explicitly if docs/policy-only or non-Learn), plus `dist/_nuxt/` and SSR `<link rel="prefetch">` output whenever UI or routes are touched. Verify every new validator, guard, route, or policy is wired into its real production, CI, or agent entrypoint (not fixture-only).
 
-5. **Strict Neutral Product-Correctness Vocabulary (Daybreak-Safe):**
-   Frame both the review brief and every finding strictly in neutral product-correctness terms: use **`invariant mismatch`**, **`unexpected fallback`**, **`unintended field visibility`**, **`boundary check`**, **`contract divergence`**, and **`state transition defect`**. Avoid security-trigger wording that causes false-positive filter aborts. If Daybreak ever triggers anyway, do not retry `gpt-6.1-sol` — fall back immediately to `codex / gpt-6.3-astra @ high`.
+5. **Cross-Layer Payload & Branch-Precedence Probe (explicit `N/A` if docs/policy-only):**
+   Verify every client-to-server payload, ID, and format touched by the diff against the real shared server validators and regexes (confirming zero contract divergence between UI/composables and server handlers), AND trace multi-branch state precedence (such as reopen, resume, pending access, and fallback ordering) to confirm higher-precedence branches cannot be shadowed or out-of-order.
 
-6. **Mandatory Anti-Short-Circuit Checklist Output:**
-   Before emitting `CLEAN` or `NOT CLEAN`, output an explicit **`PASS` / `DEFECT` / `N/A`** line with concrete evidence (command, file/line, or grep result) for **each of the 4 Lean Beta Safety Invariants** and **each of the 6 protocol steps**. Never emit a bare verdict without completing every row.
+6. **Strict Neutral Product-Correctness Vocabulary (Daybreak-Safe):**
+   Frame both the review brief and every finding strictly in neutral product-correctness terms: use **`invariant mismatch`**, **`unexpected fallback`**, **`unintended field visibility`**, **`boundary check`**, **`contract divergence`**, and **`state transition defect`** — never `bypass`, `exploit`, `adversarial`, `attack`, `malicious`, or `spoof` (which trigger false-positive Daybreak filter aborts). If Daybreak ever triggers anyway, do not retry `gpt-6.1-sol` — fall back immediately to `codex / gpt-6.3-astra @ high`.
+
+7. **Mandatory Anti-Short-Circuit Checklist Output:**
+   Before emitting `CLEAN` or `NOT CLEAN`, output an explicit **`PASS` / `DEFECT` / `N/A`** line with concrete evidence (command, file/line, or grep result) for **each of the 4 Lean Beta Safety Invariants** and **each of the 7 protocol steps**. Never emit a bare verdict without completing every row.
 
 ### Copy-paste addendum for Tuned Sol 6.1 (`gpt-6.1-sol`) briefs
 
 ```markdown
-## Tuned Sol 6.1 (gpt-6.1-sol @ max full / high delta & docs) 6-point execution protocol (mandatory)
+## Tuned Sol 6.1 (gpt-6.1-sol @ max full / high delta & docs) 7-point execution protocol (mandatory)
 1. **Zero-edit `/tmp` Vite-plugin runtime probes (explicit `N/A` if docs/policy-only):** Put throwaway probe configs in a unique `/tmp/probe-<slot>/probe.config.mjs` (Vite `transform` plugin wrapping `<REPO_ROOT>/vitest.config.ts`) and run `node_modules/.bin/vitest run --config /tmp/probe-<slot>/probe.config.mjs --no-cache --no-file-parallelism --maxWorkers=1 -t '<TAG>'`. Never edit repo files; remove `/tmp/probe-<slot>` before exit and confirm `git status --porcelain` is empty at start and end.
 2. **Paired `(control, variant)` differential probing (`>= 2` targeted probes; explicit `N/A` if docs/policy-only):** Run `>= 2` paired positive/negative runtime probes comparing unmodified `(control)` vs injected `(variant)` runs across real registered entrypoints and boundary transitions.
 3. **Output-surface field-origin audit:** Enumerate every serialized learner/client projection field and persisted record field touched by the diff and classify each as `server-issued` vs `provider-returned` vs `cached-snapshot` (explicit `N/A` if none touched).
 4. **1-hop blast-radius grep + built-artifact check:** Grep sibling callers, projections, `convex/dataExport.ts`, `convex/accountDeletion.ts`, `convex/learnV2PilotRetirement.ts`, `convex/learnV2Retention.ts` (mark `N/A` if docs/policy-only or non-Learn), verify real entrypoint wiring, and check `dist/_nuxt/` and SSR `<link rel="prefetch">` if UI or routes are touched.
-5. **Strict neutral product-correctness vocabulary (Daybreak-safe):** State all findings in neutral product-correctness terms (`invariant mismatch`, `unexpected fallback`, `unintended field visibility`, `boundary check`, `contract divergence`, `state transition defect`). If Daybreak triggers, abort and fall back immediately to `codex / gpt-6.3-astra @ high`.
-6. **Mandatory anti-short-circuit checklist output:** Emit an explicit `PASS` / `DEFECT` / `N/A` line with concrete evidence for each of the 4 Lean Beta Safety Invariants and all 6 protocol steps before emitting `CLEAN` or `NOT CLEAN`.
+5. **Cross-layer payload & branch-precedence probe (explicit `N/A` if docs/policy-only):** Verify every client-to-server payload, ID, and format against the real shared server validators/regexes AND trace multi-branch state precedence (e.g. reopen, resume, fallback ordering).
+6. **Strict neutral product-correctness vocabulary (Daybreak-safe):** State all findings in neutral product-correctness terms (`invariant mismatch`, `unexpected fallback`, `unintended field visibility`, `boundary check`, `contract divergence`, `state transition defect`). If Daybreak triggers, abort and fall back immediately to `codex / gpt-6.3-astra @ high`.
+7. **Mandatory anti-short-circuit checklist output:** Emit an explicit `PASS` / `DEFECT` / `N/A` line with concrete evidence for each of the 4 Lean Beta Safety Invariants and all 7 protocol steps before emitting `CLEAN` or `NOT CLEAN`.
 ```
 
 ## Checks
 
-Run only `<targeted tests and probes>` plus the applicable 6-point runtime, 1-hop blast-radius, and built-artifact checks (explicitly noting `N/A` on docs/policy-only or non-UI/non-Learn PRs). CI runs the full `20/20` suite. Report which checks ran and which were unrun or `N/A`. Confirm `git status --porcelain` is empty before returning. Stop only processes you started, by PID; pattern-based kills are prohibited.
+Run only `<targeted tests and probes>` plus the applicable 7-point runtime, cross-layer payload/branch-precedence, 1-hop blast-radius, and built-artifact checks (explicitly noting `N/A` on docs/policy-only or non-UI/non-Learn PRs). CI runs the full `20/20` suite. Report which checks ran and which were unrun or `N/A`. Confirm `git status --porcelain` is empty before returning. Stop only processes you started, by PID; pattern-based kills are prohibited.
 
 ## Return
 
@@ -120,8 +125,9 @@ Protocol 1 (Zero-edit /tmp Vite-plugin probe recipe): <PASS | DEFECT | N/A> — 
 Protocol 2 (Paired control/variant differential probes >= 2): <PASS | DEFECT | N/A> — <concrete evidence>
 Protocol 3 (Output-surface field-origin audit): <PASS | DEFECT | N/A> — <concrete evidence>
 Protocol 4 (1-hop blast-radius grep + built-artifact check): <PASS | DEFECT | N/A> — <concrete evidence>
-Protocol 5 (Neutral product-correctness vocabulary): <PASS | DEFECT | N/A> — <concrete evidence>
-Protocol 6 (Checklist completed prior to verdict): <PASS | DEFECT> — <concrete evidence>
+Protocol 5 (Cross-layer payload & branch-precedence probe): <PASS | DEFECT | N/A> — <concrete evidence>
+Protocol 6 (Neutral product-correctness vocabulary): <PASS | DEFECT | N/A> — <concrete evidence>
+Protocol 7 (Checklist completed prior to verdict): <PASS | DEFECT> — <concrete evidence>
 ```
 
 ### Verdict
