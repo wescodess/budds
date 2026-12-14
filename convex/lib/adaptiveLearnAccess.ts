@@ -1,6 +1,7 @@
 import { internalQuery, type MutationCtx, type QueryCtx } from './pilotSpaceFunctions'
 import { ConvexError, v } from 'convex/values'
-import { hasLearnV2Access } from './learnV2Access'
+import { hasLearnV2Access, observedLearnOwner, treatmentTeachingExecutionSignal, type LearnV2TeachingExecutionSignal } from './learnV2Access'
+import { APPROVED_LEARN_TEACHING_EPOCHS, LEARN_TEACHING_ADMISSION_CONTROLS } from './learnV2TeachingEpochRegistry'
 import { hasMeasurementReadContext } from './learnV2MeasurementReadContext'
 import { privacyRead } from './learnV2PrivacyReadContext'
 import type { Doc } from '../_generated/dataModel'
@@ -13,7 +14,7 @@ export const CURRENT_V2_FALLBACK_ROUTE = { name: 'app-learn', href: '/app/learn?
 export const CLASSIC_LEARN_FALLBACK_ROUTE = { name: 'index', href: '/', label: 'Open your folders for classic Voids' } as const
 
 export type AdaptiveLearnPublicStatus =
-  | { kind: 'allowed', capabilities: { entry: true, read: true, write: true, jobAdmission: true } }
+  | { kind: 'allowed', capabilities: { entry: true, read: true, write: true, jobAdmission: true }, teachingExecution?: LearnV2TeachingExecutionSignal }
   | { kind: 'denied', capabilities: { entry: false, read: false, write: false, jobAdmission: false }, fallbackRoute: AdaptiveLearnFallbackRoute }
 
 // AD-15 permits only the existing V2 scoring orchestration behind an adaptive
@@ -42,7 +43,10 @@ async function currentAdaptiveExperienceAccess(ctx: QueryCtx | MutationCtx, toke
 export async function getAdaptiveLearnPublicStatus(ctx: QueryCtx | MutationCtx): Promise<AdaptiveLearnPublicStatus> {
   const identity = await ctx.auth.getUserIdentity()
   if (identity && await hasAdaptiveExperienceAccess(ctx, identity.tokenIdentifier)) {
-    return { kind: 'allowed', capabilities: { entry: true, read: true, write: true, jobAdmission: true } }
+    const base = { kind: 'allowed' as const, capabilities: { entry: true as const, read: true as const, write: true as const, jobAdmission: true as const } }
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0 || LEARN_TEACHING_ADMISSION_CONTROLS.phaseDAdmission !== true) return base
+    const teachingExecution = treatmentTeachingExecutionSignal(observedLearnOwner(ctx, identity.tokenIdentifier))
+    return teachingExecution ? { ...base, teachingExecution } : base
   }
   return { kind: 'denied', capabilities: { entry: false, read: false, write: false, jobAdmission: false },
     fallbackRoute: await fallbackRoute(ctx, identity?.tokenIdentifier) }

@@ -133,7 +133,9 @@ const checkReplaced = ref(false)
 watch(checkIdentity, (next, previous) => { if (next && previous && next !== previous) checkReplaced.value = true })
 // Treatment accounts send session commands to the versioned registrations; the
 // contract is read at call time so a late access resolution never misroutes.
-const { treatmentContract } = useLearnV2Access()
+const { checkingAccess, treatmentContract } = typeof useLearnV2Access === 'function'
+  ? useLearnV2Access()
+  : { checkingAccess: ref(false), treatmentContract: ref(null) }
 const treatment = computed(() => readTeachingContract(treatmentContract))
 const ordinaryStart = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
 const ordinaryAssistance = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
@@ -512,6 +514,9 @@ async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedRe
       contentRevision: props.canvas.session.contentRevision,
     }
   }
+  if (checkingAccess.value) {
+    return { started: false, reason: 'checking_access' }
+  }
   if (!isOnline.value) {
     return { started: false, reason: 'offline' }
   }
@@ -578,16 +583,18 @@ watch(
     () => props.canvas.session.studySessionId,
     () => props.canvas.status,
     started,
+    checkingAccess,
     isOnline,
     () => props.active,
     () => props.initialApplicationGrant,
     () => props.prerequisiteRecovery?.active,
   ],
-  ([proj, , status, hasStarted, online, isActive, initialGrant]) => {
+  ([proj, , status, hasStarted, isCheckingAccess, online, isActive, initialGrant]) => {
     if (
       proj?.status === 'available'
       && status === 'ready'
       && !hasStarted
+      && !isCheckingAccess
       && online
       && isActive
       && !initialGrant
@@ -607,7 +614,7 @@ const phaseDFlowCommands = computed<LearnSessionFlowCommands>(() => ({
 }))
 
 async function start() {
-  if (!isOnline.value || busy.value || started.value || props.canvas.status !== 'ready') return
+  if (!isOnline.value || checkingAccess.value || busy.value || started.value || props.canvas.status !== 'ready') return
   busy.value = true; error.value = null
   startKey.value ??= key('adaptive-canvas-start')
   try {

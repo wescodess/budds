@@ -7,7 +7,7 @@ import { getErrorMessage } from '~~/shared/errors'
 import { api } from '#convex/api'
 import type { NeedFirstDraftInput } from '~~/shared/learn-adaptive-draft'
 import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
-import { adaptTreatmentToday, readTeachingContract, routeTeachingCommand } from '~/utils/learn-v2-teaching-router'
+import { adaptTreatmentToday, isLearnTeachingRouteUnavailableError, readTeachingContract, routeTeachingCommand, teachingQueryPayload } from '~/utils/learn-v2-teaching-router'
 
 type Intent = NeedFirstDraftInput['intent']
 
@@ -17,10 +17,18 @@ const { allowed, checkingAccess, hub, treatmentContract } = useLearnV2Journey()
 const treatment = computed(() => readTeachingContract(treatmentContract))
 const { allowed: adaptiveAllowed, checkingAccess: checkingAdaptiveAccess } = useLearnAdaptiveAccess()
 const legacyV2Mode = computed(() => adaptiveAllowed.value && route.query.legacy === 'v2')
-const createDraftMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveDrafts.createThreadDraft) : { mutate: async () => null }
-const prepareDecisionMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveClarifications.prepareInitialDecision) : { mutate: async () => null }
-const resolveClarificationMutation = import.meta.client ? useConvexMutation(api.learnAdaptiveClarifications.resolveClarification) : { mutate: async () => null }
-const setIntentMutation = import.meta.client ? useConvexMutation(api.learnAdaptive.setIntent) : { mutate: async () => null }
+const ordinaryCreateDraft = import.meta.client ? useConvexMutation(api.learnAdaptiveDrafts.createThreadDraft) : { mutate: async () => null }
+const treatmentCreateDraft = import.meta.client ? useConvexMutation(api.learnV2Teaching.createThreadDraft) : { mutate: async () => null }
+const createDraftMutation = { mutate: routeTeachingCommand(treatment, (args: Record<string, unknown>) => ordinaryCreateDraft.mutate(args as never), args => treatmentCreateDraft.mutate(args as never), 'result') }
+const ordinaryPrepareDecision = import.meta.client ? useConvexMutation(api.learnAdaptiveClarifications.prepareInitialDecision) : { mutate: async () => null }
+const treatmentPrepareDecision = import.meta.client ? useConvexMutation(api.learnV2Teaching.prepareInitialDecision) : { mutate: async () => null }
+const prepareDecisionMutation = { mutate: routeTeachingCommand(treatment, (args: Record<string, unknown>) => ordinaryPrepareDecision.mutate(args as never), args => treatmentPrepareDecision.mutate(args as never), 'decision') }
+const ordinaryResolveClarification = import.meta.client ? useConvexMutation(api.learnAdaptiveClarifications.resolveClarification) : { mutate: async () => null }
+const treatmentResolveClarification = import.meta.client ? useConvexMutation(api.learnV2Teaching.resolveClarification) : { mutate: async () => null }
+const resolveClarificationMutation = { mutate: routeTeachingCommand(treatment, (args: Record<string, unknown>) => ordinaryResolveClarification.mutate(args as never), args => treatmentResolveClarification.mutate(args as never), 'decision') }
+const ordinarySetIntent = import.meta.client ? useConvexMutation(api.learnAdaptive.setIntent) : { mutate: async () => null }
+const treatmentSetIntent = import.meta.client ? useConvexMutation(api.learnV2Teaching.setIntent) : { mutate: async () => null }
+const setIntentMutation = { mutate: routeTeachingCommand(treatment, (args: Record<string, unknown>) => ordinarySetIntent.mutate(args as never), args => treatmentSetIntent.mutate(args as never), 'result') }
 const convex = import.meta.client ? useConvex() : null
 const userQuery = import.meta.client ? useConvexQuery(api.users.getUser, {}, { ssr: false }) : { data: ref<{ _id: string } | null>(null) }
 const readyTodayQuery = import.meta.client ? useConvexQuery(api.learnV2Today.getToday, {}, { enabled: computed(() => adaptiveAllowed.value && !treatment.value) }) : { data: ref(null) }
@@ -30,8 +38,17 @@ const treatmentReadyTodayQuery = import.meta.client
 const ordinaryAttachReady = import.meta.client ? useConvexMutation(api.learnAdaptiveCanvas.attachReadySession) : { mutate: async () => null }
 const treatmentAttachReady = import.meta.client ? useConvexMutation(api.learnV2Teaching.attachReadySession) : { mutate: async () => null }
 const attachReadyMutation = { mutate: routeTeachingCommand(treatment, (args: { studySessionId: never, expectedSessionRevision: number, idempotencyKey: string }) => ordinaryAttachReady.mutate(args), args => treatmentAttachReady.mutate(args), 'attachment') }
-const readyToday = computed(() => (treatment.value ? adaptTreatmentToday(treatmentReadyTodayQuery.data.value) ?? null : readyTodayQuery.data.value) as { status: string, sessionId?: string, sessionRevision?: number, objective?: { title: string } } | null)
-const readySession = computed(() => readyToday.value?.status === 'ready' && readyToday.value.sessionId && readyToday.value.sessionRevision !== undefined ? { id: readyToday.value.sessionId, revision: readyToday.value.sessionRevision, title: readyToday.value.objective?.title ?? 'Ready study session' } : null)
+const readyToday = computed(() => (treatment.value ? adaptTreatmentToday(treatmentReadyTodayQuery.data.value) ?? null : readyTodayQuery.data.value) as { status: string, learningVoidId?: string, sessionId?: string, sessionRevision?: number, sessionStatus?: string, assessmentPurpose?: string, objective?: { title: string } } | null)
+const readySession = computed(() => readyToday.value?.status === 'ready' && readyToday.value.sessionId && readyToday.value.sessionRevision !== undefined
+  ? {
+      id: readyToday.value.sessionId,
+      revision: readyToday.value.sessionRevision,
+      title: readyToday.value.objective?.title ?? 'Ready study session',
+      learningVoidId: readyToday.value.learningVoidId ?? null,
+      sessionStatus: readyToday.value.sessionStatus ?? 'ready',
+      assessmentPurpose: readyToday.value.assessmentPurpose ?? null,
+    }
+  : null)
 const attachBusy = ref(false)
 const attachError = ref<string | null>(null)
 const attachKey = ref<string | null>(null)
@@ -87,9 +104,18 @@ function readDecisionPointer(ownerId: string) {
   }
   catch { clearDecisionAnswers(ownerId); clearDecisionPointer(ownerId); return null }
 }
+async function queryInitialDecision(threadId: string): Promise<InitialProjection | null> {
+  if (!convex) return null
+  const activeContract = readTeachingContract(treatmentContract)
+  if (activeContract) {
+    const envelope = await convex.query(api.learnV2Teaching.getInitialDecision, { contract: activeContract, threadId: threadId as never })
+    return teachingQueryPayload<InitialProjection>(envelope, 'decision') ?? null
+  }
+  return await convex.query(api.learnAdaptiveClarifications.getInitialDecision, { threadId: threadId as never }) as InitialProjection | null
+}
 async function hydrateInitialDecision(threadId: string, ownerId: string, epoch: number) {
   if (!convex) return null
-  const projection = await convex.query(api.learnAdaptiveClarifications.getInitialDecision, { threadId: threadId as never }) as InitialProjection | null
+  const projection = await queryInitialDecision(threadId)
   if (currentOwnerId.value !== ownerId || ownerEpoch.value !== epoch) return null
   if (!projection) { clearDecisionAnswers(ownerId, threadId); clearDecisionPointer(ownerId); initialDecision.value = null; return null }
   initialDecision.value = { threadId, originalNeed: projection.originalNeed, intent: projection.intent, revision: projection.revision, decision: projection }
@@ -98,7 +124,7 @@ async function hydrateInitialDecision(threadId: string, ownerId: string, epoch: 
 }
 async function reconcileClarificationConflict(threadId: string, ownerId: string, epoch: number) {
   if (!convex) return false
-  const projection = await convex.query(api.learnAdaptiveClarifications.getInitialDecision, { threadId: threadId as never }) as InitialProjection | null
+  const projection = await queryInitialDecision(threadId)
   if (currentOwnerId.value !== ownerId || ownerEpoch.value !== epoch || !projection) return false
   if (projection.status === 'pending') {
     if (initialDecision.value?.threadId === threadId && initialDecision.value.revision === projection.revision) return false
@@ -171,11 +197,20 @@ function openDiagnosticThread(threadId: string) {
   void router.push(learnVoidRoute(threadId))
 }
 watch(() => readySession.value && `${readySession.value.id}:${readySession.value.revision}`, (value, previous) => { if (value !== previous) attachKey.value = null })
+const DELAYED_HANDOFF_PURPOSES = new Set(['retained_transfer', 'measurement_delayed', 'measurement_cold'])
 async function continueReadySession() {
   const selected = readySession.value
   const ownerId = currentOwnerId.value
   const epoch = ownerEpoch.value
   if (!selected || !ownerId || attachBusy.value) return
+  const activeContract = readTeachingContract(treatmentContract)
+  const fallbackSessionRoute = selected.learningVoidId
+    ? `/app/learn/${encodeURIComponent(selected.learningVoidId)}/sessions/${encodeURIComponent(selected.id)}`
+    : '/app/learn/today'
+  if (activeContract && selected.assessmentPurpose && DELAYED_HANDOFF_PURPOSES.has(selected.assessmentPurpose)) {
+    await router.push(fallbackSessionRoute)
+    return
+  }
   attachBusy.value = true
   attachError.value = null
   attachKey.value ??= `adaptive-ready-${crypto.randomUUID?.() ?? Date.now()}`
@@ -185,7 +220,14 @@ async function continueReadySession() {
     if (result.kind !== 'attached' || !result.threadId) throw new Error('Could not open the ready Void.')
     await router.push(learnVoidRoute(result.threadId))
   }
-  catch (cause) { if (ownerEpoch.value === epoch && currentOwnerId.value === ownerId) attachError.value = getErrorMessage(cause, 'Could not open the ready session. Try again.') }
+  catch (cause) {
+    if (ownerEpoch.value !== epoch || currentOwnerId.value !== ownerId) return
+    if (activeContract && isLearnTeachingRouteUnavailableError(cause)) {
+      await router.push(fallbackSessionRoute)
+      return
+    }
+    attachError.value = getErrorMessage(cause, 'Could not open the ready session. Try again.')
+  }
   finally { if (ownerEpoch.value === epoch && currentOwnerId.value === ownerId) attachBusy.value = false }
 }
 async function createNeedDraft(payload: DraftPayload) {

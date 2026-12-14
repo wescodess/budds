@@ -592,9 +592,15 @@ export async function relevantOpenLearnCheck(ctx: ReadCtx, userId: string, oppor
   }
 }
 
-export async function inspectLearnHelpForOwner(ctx: QueryCtx, userId: string, input: LearnHelpRequest, baselineSessionContent: Id<'sessionContent'> | null = null): Promise<LearnHelpAdmission> {
+export async function inspectLearnHelpForOwner(
+  ctx: ReadCtx,
+  userId: string,
+  input: LearnHelpRequest,
+  baselineSessionContent: Id<'sessionContent'> | null = null,
+  teachingGuard?: AnyTeachingTxGuard,
+): Promise<LearnHelpAdmission> {
   if (await requireAuth(ctx) !== userId) throw new Error('Learn access denied')
-  return await admitLearnHelp(ctx, userId, input, false, true, baselineSessionContent)
+  return await admitLearnHelp(ctx, userId, input, false, true, baselineSessionContent, undefined, undefined, undefined, teachingGuard)
 }
 
 export async function admitLearnHelpForAudioJob(ctx: MutationCtx, job: Doc<'audioOverviewJobs'>): Promise<LearnHelpAdmission> {

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
+import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
 import { assessmentAddress, studySessionAssistanceArgs } from '~/utils/learn-session-requests'
 import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-storage-manifest'
 
@@ -28,11 +29,12 @@ import { createSsrMutationStub } from '~/utils/convexSsrMutation'
 import { useOnlineStatus } from '~/composables/useOnlineStatus'
 import { isVerificationIncomplete, useVerificationRetry } from '~/composables/useVerificationRetry'
 import type { LearnTodayPlanNotice } from '~/utils/learn-today-plan'
-import { adaptTreatmentSessionContent, isLearnTeachingRouteUnavailableError, readTeachingContract, routeTeachingCommand } from '~/utils/learn-v2-teaching-router'
+import { adaptTreatmentSessionContent, isLearnTeachingRouteUnavailableError, readTeachingContract, routeTeachingCommand, unwrapTeachingResult } from '~/utils/learn-v2-teaching-router'
 
 type Candidate = {
   studySessionId: string
   status?: string
+  assessmentPurpose?: string
   assessmentOpportunityId?: string
   sessionRevision: number
   contentRevision: number
@@ -113,8 +115,20 @@ const { isOnline } = useOnlineStatus()
 
 // Treatment accounts send session commands to the versioned registrations; the
 // contract is read at call time so a late access resolution never misroutes.
-const { treatmentContract } = useLearnV2Access()
+const { checkingAccess, treatmentContract } = typeof useLearnV2Access === 'function'
+  ? useLearnV2Access()
+  : { checkingAccess: ref(false), treatmentContract: ref(null) }
 const treatment = computed(() => readTeachingContract(treatmentContract))
+function tryUseConvex() {
+  if (!import.meta.client) return null
+  try {
+    return useConvex()
+  }
+  catch {
+    return null
+  }
+}
+const convexClient = tryUseConvex()
 const ordinaryStart = import.meta.client ? useConvexMutation(api.learnV2SessionContent.startStudySession) : { mutate: async () => ({}) }
 const ordinaryMeaningfulStart = import.meta.client ? useConvexMutation(api.learnV2SessionContent.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
 const ordinaryAssistance = import.meta.client ? useConvexMutation(api.learnV2Mastery.recordAssistanceUse) : createSsrMutationStub<typeof api.learnV2Mastery.recordAssistanceUse>()
@@ -123,6 +137,9 @@ const treatmentStart = import.meta.client ? useConvexMutation(api.learnV2Teachin
 const treatmentMeaningfulStart = import.meta.client ? useConvexMutation(api.learnV2Teaching.recordMeaningfulActivityStarted) : { mutate: async () => ({}) }
 const treatmentAssistance = import.meta.client ? useConvexMutation(api.learnV2Teaching.recordAssistanceUse) : { mutate: async () => ({}) }
 const treatmentSubmit = import.meta.client ? useConvexAction(api.learnV2Teaching.submitMasteryAttempt) : { mutate: async () => ({}) }
+const treatmentGrantDelivery = import.meta.client ? useConvexMutation(api.learnV2Teaching.grantAssessmentDelivery) : { mutate: async () => null }
+const treatmentAcceptMasterySubmission = import.meta.client ? useConvexMutation(api.learnV2Teaching.acceptMasterySubmission) : { mutate: async () => null }
+const treatmentScoreMasterySubmission = import.meta.client ? useConvexAction(api.learnV2Teaching.scoreMasterySubmission) : { mutate: async () => null }
 type StartArgs = { studySessionId: never, expectedSessionRevision: number, expectedContentRevision: number, idempotencyKey: string, assessmentOpportunityId?: unknown }
 type SubmitArgs = { studySessionId: never, expectedSessionRevision: number, expectedContentRevision: number, expectedPlanRecordRevision: number, expectedBlueprintRecordRevision: number, response: string, confidence: number, idempotencyKey: string, assessmentOpportunityId?: unknown }
 const startMutation = { mutate: routeTeachingCommand(treatment,
@@ -222,15 +239,51 @@ function makeKey(prefix: string) {
   return `${prefix}:${id}`
 }
 
+const DELAYED_ASSESSMENT_PURPOSES = new Set(['retained_transfer', 'measurement_delayed', 'measurement_cold'])
+const isTreatmentDelayedCheck = computed(() => Boolean(
+  treatment.value
+  && assessmentOpportunityId.value
+  && typeof candidate.assessmentPurpose === 'string'
+  && DELAYED_ASSESSMENT_PURPOSES.has(candidate.assessmentPurpose),
+))
+const delayedLoading = ref(false)
+const delayedPrompt = ref<string | null>(null)
+const delayedStimulus = ref<string | null>(null)
+const delayedInstructions = ref<string | null>(null)
+const delayedExpectedRevision = ref<number | null>(null)
+const delayedSubmissionId = ref<string | null>(null)
+const delayedError = ref<string | null>(null)
+const delayedDeliveryKey = ref<string | null>(null)
+const delayedSubmitKey = ref<string | null>(null)
+const delayedScoreKey = ref<string | null>(null)
+let delayedGeneration = 0
+
+function resetDelayedAssessmentState() {
+  delayedGeneration += 1
+  delayedLoading.value = false
+  delayedPrompt.value = null
+  delayedStimulus.value = null
+  delayedInstructions.value = null
+  delayedExpectedRevision.value = null
+  delayedSubmissionId.value = null
+  delayedError.value = null
+  delayedDeliveryKey.value = null
+  delayedSubmitKey.value = null
+  delayedScoreKey.value = null
+}
+
+const treatmentContentEnabled = computed(() => started.value && !!treatment.value && !isTreatmentDelayedCheck.value)
 const ordinaryContentQuery = import.meta.client
   ? useTeachingQuery(api.learnV2SessionContent.getSessionContent, () => ({ studySessionId: candidate.studySessionId as never, ...assessmentAddress(assessmentOpportunityId.value) }), { enabled: computed(() => started.value && !treatment.value) })
   : { data: ref<SessionContent>(null), pending: ref(false), status: ref<'idle' | 'pending' | 'success' | 'error'>('idle'), failure: computed(() => null), refresh: async () => {} }
 const treatmentContentQuery = import.meta.client
-  ? useTeachingQuery(api.learnV2Teaching.getSessionContent, () => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const, studySessionId: candidate.studySessionId as never }), { enabled: computed(() => started.value && !!treatment.value) })
+  ? useTreatmentTeachingQuery(api.learnV2Teaching.getSessionContent, () => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const, studySessionId: candidate.studySessionId as never }), { enabled: treatmentContentEnabled })
   : { data: ref<unknown>(null), pending: ref(false), status: ref<'idle' | 'pending' | 'success' | 'error'>('idle'), failure: computed(() => null), refresh: async () => {} }
 const activeContentQuery = () => treatment.value ? treatmentContentQuery : ordinaryContentQuery
 const contentQuery = {
-  data: computed(() => (treatment.value ? adaptTreatmentSessionContent(treatmentContentQuery.data?.value) : ordinaryContentQuery.data?.value) as SessionContent | undefined),
+  data: computed(() => (treatment.value
+    ? (treatmentContentEnabled.value ? adaptTreatmentSessionContent(treatmentContentQuery.data?.value) : undefined)
+    : ordinaryContentQuery.data?.value) as SessionContent | undefined),
   pending: computed(() => Boolean(activeContentQuery().pending?.value)),
   status: computed(() => activeContentQuery().status?.value),
   failure: computed(() => activeContentQuery().failure.value),
@@ -270,7 +323,7 @@ const propTodayProjection = computed<LearnTodayTeachingProjection | null>(() => 
   return parsed
 })
 const contentEnvelopeBlocked = computed(() =>
-  !queryTodayProjection.value && isRawContentBlockedOrUnavailable(contentQuery.data?.value),
+  started.value && !queryTodayProjection.value && isRawContentBlockedOrUnavailable(contentQuery.data?.value),
 )
 const contentQueryPending = computed(() =>
   Boolean(contentQuery.pending?.value) || contentQuery.status?.value === 'pending',
@@ -433,6 +486,9 @@ async function ensurePhaseDSessionStarted(): Promise<LearnEnsureSessionStartedRe
       contentRevision: contentRevision.value,
     }
   }
+  if (checkingAccess.value) {
+    return { started: false, reason: 'checking_access' }
+  }
   if (!isOnline.value) {
     return { started: false, reason: 'offline' }
   }
@@ -519,16 +575,18 @@ watch(
     () => candidate.studySessionId,
     () => candidate.status,
     started,
+    checkingAccess,
     isOnline,
     lessonLock,
     () => initialApplicationGrant,
     () => prerequisiteRecovery?.active,
   ],
-  ([proj, , status, hasStarted, online, lock, initialGrant]) => {
+  ([proj, , status, hasStarted, isCheckingAccess, online, lock, initialGrant]) => {
     if (
       proj?.status === 'available'
       && status === 'ready'
       && !hasStarted
+      && !isCheckingAccess
       && online
       && !lock
       && !initialGrant
@@ -541,6 +599,225 @@ watch(
   },
   { immediate: true },
 )
+
+async function loadTreatmentDelayedAssessment() {
+  const activeContract = readTeachingContract(treatmentContract)
+  const oppId = assessmentOpportunityId.value
+  if (!activeContract || !oppId || !convexClient || !started.value || checkingAccess.value || !isTreatmentDelayedCheck.value) return
+  const gen = ++delayedGeneration
+  delayedLoading.value = true
+  delayedError.value = null
+  try {
+    const readState = async () => unwrapTeachingResult<{
+      status: string
+      revision?: number
+      phase?: string
+      submissionId?: string | null
+      capabilities?: { canDeliver?: boolean, canSubmit?: boolean }
+    }>(await convexClient.query(api.learnV2Teaching.getAssessmentState, {
+      contract: activeContract,
+      version: 'learn-v2.public-api.v1',
+      assessmentOpportunityId: oppId as never,
+      flow: 'today',
+    }), 'assessmentState')
+    let state = await readState()
+    if (gen !== delayedGeneration || isUnmounted) return
+    if (state.status !== 'available') {
+      delayedError.value = 'This delayed check is not available right now. Refresh or try again.'
+      return
+    }
+    if (state.phase === 'ready' && state.capabilities?.canDeliver && state.revision !== undefined) {
+      delayedDeliveryKey.value ??= makeKey('learn-v2-delayed-deliver')
+      const delivery = unwrapTeachingResult<{ status: string }>(await treatmentGrantDelivery.mutate({
+        contract: activeContract,
+        version: 'learn-v2.public-api.v1',
+        assessmentOpportunityId: oppId as never,
+        expectedRevision: state.revision,
+        idempotencyKey: delayedDeliveryKey.value,
+        flow: 'today',
+      } as never), 'delivery')
+      if (gen !== delayedGeneration || isUnmounted) return
+      if (delivery.status !== 'granted') {
+        delayedError.value = 'This delayed check could not be opened right now. Try again.'
+        return
+      }
+      state = await readState()
+      if (gen !== delayedGeneration || isUnmounted) return
+      if (state.status !== 'available') {
+        delayedError.value = 'This delayed check is not available right now. Refresh or try again.'
+        return
+      }
+    }
+    if (state.submissionId) {
+      delayedSubmissionId.value = state.submissionId
+      const responseState = unwrapTeachingResult<{
+        status: string
+        state?: string
+        work?: { result?: { scorePercent?: number } | null } | null
+      }>(await convexClient.query(api.learnV2Teaching.getResponseState, {
+        contract: activeContract,
+        target: { assessmentOpportunityId: oppId as never },
+        submissionId: state.submissionId as never,
+      }), 'state')
+      if (gen !== delayedGeneration || isUnmounted) return
+      if (responseState.status === 'available' && responseState.work?.result) {
+        feedback.value = { scorePercent: responseState.work.result.scorePercent }
+        scorePending.value = false
+        emit('completed')
+        move('feedback')
+        return
+      }
+      if (responseState.status === 'available' && responseState.state === 'accepted') {
+        scorePending.value = true
+        phase.value = 'transfer'
+        notice.value = 'Scoring is still in progress. Use retry to reconcile this attempt.'
+        return
+      }
+    }
+    const assessment = unwrapTeachingResult<{
+      status: string
+      prompt?: string
+      declaredStimulus?: string | null
+      instructions?: string | null
+    }>(await convexClient.query(api.learnV2Teaching.getAssessment, {
+      contract: activeContract,
+      version: 'learn-v2.public-api.v1',
+      assessmentOpportunityId: oppId as never,
+      flow: 'today',
+    }), 'assessment')
+    if (gen !== delayedGeneration || isUnmounted) return
+    if (assessment.status !== 'delivered' || !assessment.prompt) {
+      delayedError.value = 'This delayed check prompt could not be loaded. Try again.'
+      return
+    }
+    delayedPrompt.value = assessment.prompt
+    delayedStimulus.value = assessment.declaredStimulus ?? null
+    delayedInstructions.value = assessment.instructions ?? null
+    delayedExpectedRevision.value = state.revision ?? null
+    phase.value = 'transfer'
+    notice.value = 'Delayed check ready.'
+  }
+  catch (cause) {
+    if (gen !== delayedGeneration || isUnmounted) return
+    delayedError.value = getErrorMessage(cause, 'Could not load this delayed check. Try again.')
+  }
+  finally {
+    if (gen === delayedGeneration && !isUnmounted) delayedLoading.value = false
+  }
+}
+
+watch(
+  [isTreatmentDelayedCheck, () => candidate.studySessionId, assessmentOpportunityId],
+  ([active]) => {
+    resetDelayedAssessmentState()
+    if (active && started.value && !checkingAccess.value) {
+      void loadTreatmentDelayedAssessment()
+    }
+  },
+  { flush: 'sync' },
+)
+
+watch(
+  [started, isTreatmentDelayedCheck, checkingAccess],
+  ([hasStarted, active, isChecking]) => {
+    if (hasStarted && active && !isChecking && !delayedPrompt.value && !delayedLoading.value && !delayedSubmissionId.value && phase.value !== 'feedback' && phase.value !== 'next_review') {
+      void loadTreatmentDelayedAssessment()
+    }
+  },
+  { immediate: true },
+)
+
+const canSubmitTreatmentDelayed = computed(() =>
+  isOnline.value
+  && !busy.value
+  && !delayedLoading.value
+  && Boolean(delayedPrompt.value)
+  && delayedExpectedRevision.value !== null
+  && transferResponse.value.trim().length > 0
+  && confidence.value !== null,
+)
+
+async function scoreDelayedSubmission(submissionId: string) {
+  const activeContract = readTeachingContract(treatmentContract)
+  if (!activeContract) {
+    error.value = 'This delayed check is unavailable right now. Refresh and try again.'
+    return
+  }
+  delayedScoreKey.value ??= makeKey('learn-v2-delayed-score')
+  const scoring = unwrapTeachingResult<{
+    status: string
+    result?: { scorePercent?: number }
+    reasonCodes?: string[]
+  }>(await treatmentScoreMasterySubmission.mutate({
+    contract: activeContract,
+    version: 'learn-v2.public-api.v1',
+    submissionId: submissionId as never,
+    idempotencyKey: delayedScoreKey.value,
+  } as never), 'scoring')
+  if (scoring.status === 'scored') {
+    feedback.value = { scorePercent: scoring.result?.scorePercent }
+    scorePending.value = false
+    emit('completed')
+    move('feedback')
+    return
+  }
+  if (scoring.status === 'scoring_pending' || scoring.status === 'retryable_failure' || scoring.status === 'reconciliation_required') {
+    scorePending.value = true
+    notice.value = 'Scoring is still in progress. Use retry to reconcile this attempt.'
+    return
+  }
+  error.value = 'Could not score your delayed check response. Try again.'
+}
+
+async function submitTreatmentDelayed() {
+  const activeContract = readTeachingContract(treatmentContract)
+  const oppId = assessmentOpportunityId.value
+  if (!activeContract || !oppId || !isOnline.value || busy.value) return
+  if (!delayedSubmissionId.value && !canSubmitTreatmentDelayed.value) return
+  busy.value = true
+  error.value = null
+  const gen = delayedGeneration
+  try {
+    if (delayedSubmissionId.value) {
+      await scoreDelayedSubmission(delayedSubmissionId.value)
+      return
+    }
+    const responseText = transferResponse.value.trim()
+    delayedSubmitKey.value ??= makeKey('learn-v2-delayed-submit')
+    const receipt = unwrapTeachingResult<{
+      kind: string
+      submissionId?: string
+      reasonCode?: string
+    }>(await treatmentAcceptMasterySubmission.mutate({
+      contract: activeContract,
+      submission: {
+        version: 'learn-v2.responses.v1',
+        idempotencyKey: delayedSubmitKey.value,
+        response: {
+          target: { assessmentOpportunityId: oppId as never },
+          expectedRevision: delayedExpectedRevision.value!,
+          payload: { kind: 'text', text: responseText },
+          confidence: confidence.value!,
+        },
+      },
+    } as never), 'receipt')
+    if (gen !== delayedGeneration || isUnmounted) return
+    if (receipt.kind !== 'accepted' || !receipt.submissionId) {
+      if (receipt.kind === 'rejected') delayedSubmitKey.value = null
+      error.value = 'Could not submit your delayed check response. Try again.'
+      return
+    }
+    delayedSubmissionId.value = receipt.submissionId
+    await scoreDelayedSubmission(receipt.submissionId)
+  }
+  catch (cause) {
+    if (gen !== delayedGeneration || isUnmounted) return
+    error.value = getErrorMessage(cause, 'Could not submit your delayed check response. Try again.')
+  }
+  finally {
+    if (gen === delayedGeneration && !isUnmounted) busy.value = false
+  }
+}
 
 const phaseDFlowCommands = computed<LearnSessionFlowCommands | null>(() => {
   const base: LearnSessionFlowCommands = {
@@ -652,7 +929,7 @@ function canvasLock(result: { status?: string, assessment?: { kind?: string, che
   return parsed.success && parsed.data.state === 'ready' ? parsed.data : null
 }
 async function start() {
-  if (!isOnline.value || busy.value || started.value || lessonLock.value) return
+  if (checkingAccess.value || !isOnline.value || busy.value || started.value || lessonLock.value) return
   busy.value = true; error.value = null
   startKey.value ??= makeKey('learn-v2-start')
   const requestedVersion = authoritativeVersion
@@ -677,7 +954,7 @@ async function start() {
     if (result.deliveryGrant?.status === 'granted') grantedAssessmentId.value = result.deliveryGrant.assessmentOpportunityId ?? null
     started.value = true
     emit('started')
-    move('retrieval')
+    move(isTreatmentDelayedCheck.value ? 'transfer' : 'retrieval')
   } catch (cause) { error.value = getErrorMessage(cause, 'Could not start this study session. Try again.') }
   finally { busy.value = false }
 }
@@ -731,7 +1008,13 @@ async function submit() {
   }
   finally { busy.value = false }
 }
-async function retryScore() { await submit() }
+async function retryScore() {
+  if (isTreatmentDelayedCheck.value && delayedSubmissionId.value) {
+    await submitTreatmentDelayed()
+    return
+  }
+  await submit()
+}
 </script>
 
 <template>
@@ -844,13 +1127,43 @@ async function retryScore() { await submit() }
         </div>
       </details>
 
-      <article v-if="phase === 'start'" class="rounded-xl border border-border bg-card p-5 sm:p-6 forced-colors:border-current">
+      <article v-if="!started && phase === 'start'" class="rounded-xl border border-border bg-card p-5 sm:p-6 forced-colors:border-current">
         <BookOpenCheck class="h-6 w-6 text-primary" aria-hidden="true" />
-        <h2 class="mt-4 font-dm-sans text-xl font-semibold text-foreground">A focused, evidence-grounded session</h2>
-        <p class="mt-2 max-w-xl leading-7 text-muted-foreground">You will retrieve what you know, work through one capability, and finish with an independent application. Take the time you need.</p>
+        <h2 class="mt-4 font-dm-sans text-xl font-semibold text-foreground">{{ isTreatmentDelayedCheck ? 'Delayed retention check' : 'A focused, evidence-grounded session' }}</h2>
+        <p class="mt-2 max-w-xl leading-7 text-muted-foreground">{{ isTreatmentDelayedCheck ? 'Answer independently without hints or lesson notes to check what stayed durable.' : 'You will retrieve what you know, work through one capability, and finish with an independent application. Take the time you need.' }}</p>
         <p v-if="lessonLock" data-testid="learn-v2-session-locked" class="mt-6 inline-flex items-center gap-1.5 rounded-full border border-border px-2.5 py-1 font-inter text-xs font-medium text-muted-foreground forced-colors:border-current"><Lock class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />Opens after your check</p>
-        <button v-else type="button" data-testid="learn-v2-start" :disabled="busy || !isOnline" :aria-describedby="!isOnline ? 'learn-v2-offline-notice' : undefined" class="mt-6 inline-flex min-h-11 items-center gap-2 rounded-lg bg-primary px-5 py-2.5 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none" @click="start">{{ busy ? 'Starting…' : 'Start' }}<ChevronRight v-if="!busy" class="h-4 w-4" aria-hidden="true" /></button>
+        <button v-else type="button" data-testid="learn-v2-start" :disabled="busy || checkingAccess || !isOnline" :aria-describedby="!isOnline ? 'learn-v2-offline-notice' : undefined" class="mt-6 inline-flex min-h-11 items-center gap-2 rounded-lg bg-primary px-5 py-2.5 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none" @click="start">{{ busy ? 'Starting…' : 'Start' }}<ChevronRight v-if="!busy" class="h-4 w-4" aria-hidden="true" /></button>
       </article>
+
+      <template v-else-if="isTreatmentDelayedCheck">
+        <article v-if="phase !== 'feedback' && phase !== 'next_review'" data-testid="learn-v2-delayed-check" class="rounded-xl border border-border bg-card p-5 sm:p-6 forced-colors:border-current">
+          <p class="font-inter text-xs font-medium text-primary">Delayed check</p>
+          <h2 class="mt-2 font-dm-sans text-xl font-semibold text-foreground">Demonstrate what stayed durable</h2>
+          <div v-if="delayedError" role="alert" data-testid="learn-v2-delayed-error" class="mt-5 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm leading-6 text-destructive forced-colors:border-current">
+            <p>{{ delayedError }}</p>
+            <button type="button" data-testid="learn-v2-delayed-retry" :disabled="delayedLoading || !isOnline" class="mt-2 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50" @click="loadTreatmentDelayedAssessment">Try again</button>
+          </div>
+          <p v-else-if="delayedLoading || (!delayedPrompt && !scorePending)" role="status" data-testid="learn-v2-delayed-loading" class="mt-5 text-sm leading-6 text-muted-foreground">Loading your delayed check…</p>
+          <template v-else-if="delayedPrompt && !scorePending">
+            <p v-if="delayedStimulus" data-testid="learn-v2-delayed-stimulus" class="mt-4 whitespace-pre-wrap rounded-lg border border-border bg-background/60 p-4 text-sm leading-6 text-foreground">{{ delayedStimulus }}</p>
+            <p data-testid="learn-v2-delayed-prompt" class="mt-5 whitespace-pre-wrap text-[15px] leading-7 text-foreground">{{ delayedPrompt }}</p>
+            <p v-if="delayedInstructions && delayedInstructions !== delayedPrompt" class="mt-2 text-sm leading-6 text-muted-foreground">{{ delayedInstructions }}</p>
+            <label class="mt-6 block text-sm font-medium text-foreground">Your response<textarea v-model="transferResponse" data-testid="learn-v2-delayed-response" aria-label="Your delayed check response" placeholder="Write your independent answer in your own words." class="mt-2 min-h-36 w-full rounded-lg border border-input bg-background px-3 py-3 text-sm leading-6 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring forced-colors:border-current" /></label>
+            <fieldset class="mt-5" aria-describedby="delayed-confidence-help">
+              <legend class="text-sm font-medium text-foreground">How confident do you feel?</legend>
+              <p id="delayed-confidence-help" class="mt-1 text-sm leading-6 text-muted-foreground">This helps Budds tailor review. It does not change your score.</p>
+              <div class="mt-3 grid grid-cols-5 gap-2" role="radiogroup" aria-label="Confidence from one to five">
+                <label v-for="value in 5" :key="value" :data-testid="`learn-v2-confidence-${value}`" class="cursor-pointer"><input v-model="confidence" type="radio" name="delayed-confidence" :value="value" class="peer sr-only"><span class="flex min-h-11 items-center justify-center rounded-lg border border-input bg-background text-sm font-medium text-muted-foreground transition-colors peer-checked:border-primary peer-checked:bg-primary/15 peer-checked:text-foreground peer-focus-visible:ring-2 peer-focus-visible:ring-ring hover:border-stone-600 motion-reduce:transition-none forced-colors:border-current">{{ value }}</span><span class="sr-only">{{ value }} out of 5</span></label>
+              </div>
+            </fieldset>
+            <button type="button" data-testid="learn-v2-delayed-submit" :disabled="!canSubmitTreatmentDelayed" :aria-describedby="!isOnline ? 'learn-v2-offline-notice' : undefined" class="mt-7 inline-flex min-h-11 items-center gap-2 rounded-lg bg-primary px-5 py-2.5 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none" @click="submitTreatmentDelayed">{{ busy ? 'Submitting…' : 'Submit check' }}<ChevronRight v-if="!busy" class="h-4 w-4" aria-hidden="true" /></button>
+          </template>
+        </article>
+
+        <article v-if="scorePending" data-testid="learn-v2-score-pending" class="rounded-xl border border-border bg-card p-5 text-sm leading-6 text-muted-foreground forced-colors:border-current" role="status"><p class="font-medium text-foreground">Your response is being scored.</p><p class="mt-1">Keep this page open, or retry safely when you are ready.</p><button type="button" data-testid="learn-v2-score-retry" :disabled="busy || !isOnline" :aria-describedby="!isOnline ? 'learn-v2-offline-notice' : undefined" class="mt-4 font-medium text-primary underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50" @click="retryScore">Retry scoring</button></article>
+
+        <article v-if="phase === 'feedback'" data-testid="learn-v2-feedback" class="rounded-xl border border-border bg-card p-5 sm:p-6 forced-colors:border-current"><CircleCheck class="h-6 w-6 text-primary" aria-hidden="true" /><p class="mt-4 font-inter text-xs font-medium text-muted-foreground">Session reflection</p><h2 class="mt-2 font-dm-sans text-xl font-semibold text-foreground">Here is what you demonstrated</h2><div v-if="feedback?.scorePercent !== undefined" class="mt-5 rounded-lg border border-border bg-background/60 px-4 py-3 forced-colors:border-current"><p class="text-sm text-muted-foreground">Score</p><p class="mt-1 text-2xl font-semibold text-foreground">Score: {{ feedback.scorePercent }}%</p></div><button type="button" data-testid="learn-v2-complete-leave" class="mt-6 inline-flex min-h-11 items-center gap-2 rounded-lg border border-border px-4 py-2 text-sm font-medium text-foreground transition-colors hover:border-stone-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none forced-colors:border-current" @click="emit('leave')"><ArrowLeft class="h-4 w-4" aria-hidden="true" />Back to workspace</button></article>
+      </template>
 
       <template v-else>
         <div v-if="adaptivePresentation" data-testid="learn-v2-adaptive-context" class="rounded-lg border border-border bg-card/50 px-4 py-3 text-sm leading-6 forced-colors:border-current">

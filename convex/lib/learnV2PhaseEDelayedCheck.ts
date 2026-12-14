@@ -63,6 +63,14 @@ import {
 import { advancePublicationCatalog, normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentStateForOwner } from './learnV2AssessmentDelivery'
 import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
+import type { LearnTodayTeachingProjection } from '../../shared/learn-v2-teaching-api'
+import {
+  buildTodayTeachingProjection,
+  loadPhaseDSessionProjectionForOwner,
+  resolveCallerPhaseDEligibility,
+  shouldFailClosedOnPhaseDRecord,
+} from './learnV2PhaseDCanvasProjection'
+import { observeRootTeachingAccount } from './learnV2TeachingExecution'
 import { computeLearnV2SupportManifestDigest } from './learnV2ContentEvidenceReady'
 import { equalGroupsTeachingSolution } from './learnV2EqualGroupsPack'
 import { hasLearnSessionReflowAuthority, readLearnSessionPlanAuthority, requireLearnActiveWorkPlan } from './learnV2FixedChecks'
@@ -80,6 +88,7 @@ import {
   MEASUREMENT_PUBLICATION_VERSION,
   MeasurementValidationError,
   computeMeasurementCorpusDigest,
+  isTestOnlyMeasurementSession,
   measurementDigest,
   measurementItemAdapters,
   rebindUnaffectedSiblingInstructionalValidations,
@@ -2353,6 +2362,7 @@ export async function retryPhaseEDelayedTestOnlySessionInTx(
 export type TreatmentTodayResult =
   | {
     kind: 'ready'
+    learningVoidId?: Id<'learningVoids'>
     sessionId: Id<'studySessions'>
     sessionRevision: number
     sessionStatus: 'ready' | 'in_progress'
@@ -2370,6 +2380,7 @@ export type TreatmentTodayResult =
     scheduledEndAt: number | null
     timezone: string
     nextScheduledAt: number | null
+    teachingProjection?: Extract<LearnTodayTeachingProjection, { status: 'available' }>
   }
   | {
     kind: 'blocked'
@@ -2396,6 +2407,12 @@ export async function getTreatmentTodayInTx(
   guard: VersionedTeachingTxGuard,
 ): Promise<TreatmentTodayResult> {
   const now = Date.now()
+  const owner = await ctx.db.query('users')
+    .withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId))
+    .unique()
+  if (!owner || observeRootTeachingAccount(owner) === 'invalid') {
+    return { kind: 'empty', nextScheduledAt: null }
+  }
   const rawSessions: Doc<'studySessions'>[] = []
   for (const status of ['in_progress', 'ready', 'blocked', 'generation_failed'] as const) {
     const rows = await ctx.db.query('studySessions')
@@ -2412,10 +2429,12 @@ export async function getTreatmentTodayInTx(
   type ReadyCandidate = {
     priority: number
     session: Doc<'studySessions'>
+    content: Doc<'sessionContent'>
     contentRevision: number
     objective: Doc<'learnObjectives'>
     plan: Doc<'studyPlanRevisions'>
     root: Doc<'studyPlans'>
+    voidRow: Doc<'learningVoids'>
     blueprint: Doc<'learnBlueprintRevisions'>
     timezone: string
     assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
@@ -2485,6 +2504,7 @@ export async function getTreatmentTodayInTx(
 
     const timezone = session.timezone ?? plan.timezone ?? 'UTC'
     if (session.status === 'blocked' || session.status === 'generation_failed') {
+      if (isTestOnlyMeasurementSession(session) && !isPhaseEDelayedTestOnlySession(session)) continue
       if (session.scheduledEndAt !== undefined && session.scheduledEndAt < now) continue
       const isDelayed = session.placementKind === 'retained_review' && session.assessmentPurpose === 'retained_transfer'
       const candidatePriority = isDelayed ? 1 : 2
@@ -2499,28 +2519,42 @@ export async function getTreatmentTodayInTx(
       continue
     }
 
-    const content = await ctx.db.query('sessionContent')
-      .withIndex('by_userId_and_studySessionId_and_revision', q =>
-        q.eq('userId', userId).eq('studySessionId', session._id))
-      .order('desc')
-      .first()
-    if (!content || content.status !== 'published') continue
+    const content = session.status === 'in_progress' && session.startedSessionContentRevision !== undefined
+      ? await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q =>
+          q.eq('userId', userId).eq('studySessionId', session._id).eq('revision', session.startedSessionContentRevision!))
+        .unique()
+      : await ctx.db.query('sessionContent')
+        .withIndex('by_userId_and_studySessionId_and_revision', q =>
+          q.eq('userId', userId).eq('studySessionId', session._id))
+        .order('desc')
+        .first()
+    if (!content || content.status !== 'published'
+      || (session.status === 'in_progress' && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) {
+      continue
+    }
     const contentDecision = guard.resolveContinue({
       rawRefs: [session.teachingExecutionRef, content.teachingExecutionRef],
       pilotAllows: !hasStoredPilotScope(content),
     })
     if (!contentDecision.allowed) continue
 
-    if (isPhaseEDelayedTestOnlySession(session)) {
+    if (isTestOnlyMeasurementSession(session) || isTestOnlyMeasurementSession(content)) {
+      if (!isPhaseEDelayedTestOnlySession(session)) continue
       const opp = session.assessmentOpportunityId ? await ctx.db.get(session.assessmentOpportunityId) : null
       if (!opp || opp.userId !== userId || opp.submissionId !== undefined) continue
+      const oppDecision = guard.resolveContinue({
+        rawRefs: [session.teachingExecutionRef, opp.teachingExecutionRef],
+        pilotAllows: !hasStoredPilotScope(opp),
+      })
+      if (!oppDecision.allowed) continue
       if (now < opp.openAt) {
         recordNext(opp.openAt)
         continue
       }
       if (now >= opp.closeAt || (session.scheduledEndAt !== undefined && session.scheduledEndAt < now)) continue
       const state = await readLearnAssessmentStateForOwner(ctx, userId, opp._id, 'today', undefined, undefined, guard)
-      if (state.status !== 'available') {
+      if (state.status !== 'available' || (session.status !== 'in_progress' && !state.capabilities.canDeliver && !state.capabilities.canSubmit)) {
         const canRetry = session.status === 'ready'
           && opp.phase === 'ready'
           && opp.deliveryGrantId === undefined
@@ -2540,10 +2574,12 @@ export async function getTreatmentTodayInTx(
       readyCandidates.push({
         priority: session.status === 'in_progress' ? 0 : 1,
         session,
+        content,
         contentRevision: content.revision,
         objective,
         plan,
         root,
+        voidRow,
         blueprint,
         timezone,
         assessmentOpportunityId: opp._id,
@@ -2551,6 +2587,7 @@ export async function getTreatmentTodayInTx(
       continue
     }
 
+    if (shouldFailClosedOnPhaseDRecord(owner, 'today', session, content)) continue
     if (session.status !== 'in_progress') {
       if (session.scheduledEndAt !== undefined && session.scheduledEndAt < now) continue
       const isDueToday = session.scheduledStartAt <= now
@@ -2563,10 +2600,12 @@ export async function getTreatmentTodayInTx(
     readyCandidates.push({
       priority: session.status === 'in_progress' ? 0 : 2,
       session,
+      content,
       contentRevision: content.revision,
       objective,
       plan,
       root,
+      voidRow,
       blueprint,
       timezone,
       ...(session.assessmentOpportunityId ? { assessmentOpportunityId: session.assessmentOpportunityId } : {}),
@@ -2579,28 +2618,61 @@ export async function getTreatmentTodayInTx(
       || a.session.scheduledStartAt - b.session.scheduledStartAt
       || String(a.session._id).localeCompare(String(b.session._id)),
     )
-    const best = readyCandidates[0]!
-    // Revision pins the shipped Today session needs to start and submit work.
-    const planAuthority = await readLearnSessionPlanAuthority(ctx, userId, best.session, best.plan, best.root)
-    return {
-      kind: 'ready',
-      sessionId: best.session._id,
-      sessionRevision: best.session.revision,
-      sessionStatus: best.session.status === 'in_progress' ? 'in_progress' : 'ready',
-      contentRevision: best.contentRevision,
-      placementKind: best.session.placementKind === 'retained_review' ? 'retained_review' : 'learning',
-      ...(best.session.assessmentPurpose ? { assessmentPurpose: best.session.assessmentPurpose } : {}),
-      ...(best.assessmentOpportunityId ? { assessmentOpportunityId: best.assessmentOpportunityId } : {}),
-      objectiveId: best.objective._id,
-      objectiveTitle: best.objective.title,
-      objectiveCapability: best.objective.capability ?? null,
-      estimatedMinutes: best.objective.estimatedMinutes ?? null,
-      planRecordRevision: planAuthority?.recordRevision ?? best.plan.recordRevision ?? 1,
-      blueprintRecordRevision: best.blueprint.recordRevision,
-      scheduledStartAt: best.session.scheduledStartAt,
-      scheduledEndAt: best.session.scheduledEndAt ?? null,
-      timezone: best.timezone,
-      nextScheduledAt,
+    const phaseDEnabled = resolveCallerPhaseDEligibility(owner, 'today').phaseDEnabled
+    for (const best of readyCandidates) {
+      let teachingProjection: Extract<LearnTodayTeachingProjection, { status: 'available' }> | undefined
+      let estimatedMinutes: number | null = best.objective.estimatedMinutes ?? null
+      if (
+        phaseDEnabled
+        && !isTestOnlyMeasurementSession(best.session)
+        && best.content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION
+      ) {
+        const projected = await loadPhaseDSessionProjectionForOwner(ctx, userId, {
+          flow: 'today',
+          owner,
+          session: best.session,
+          plan: best.plan,
+          learningVoid: best.voidRow,
+          blueprint: best.blueprint,
+          objective: best.objective,
+          content: best.content,
+          includeSavedResponse: false,
+          guard,
+        })
+        const apiProjection = projected
+          ? buildTodayTeachingProjection(projected, {
+              studySessionId: best.session._id,
+              sessionStatus: best.session.status,
+            })
+          : null
+        if (!projected || !apiProjection) continue
+        teachingProjection = apiProjection
+        estimatedMinutes = projected.workload.effectiveDurationMinutes
+      }
+      // Revision pins the shipped Today session needs to start and submit work.
+      const planAuthority = await readLearnSessionPlanAuthority(ctx, userId, best.session, best.plan, best.root)
+      return {
+        kind: 'ready',
+        learningVoidId: best.voidRow._id,
+        sessionId: best.session._id,
+        sessionRevision: best.session.revision,
+        sessionStatus: best.session.status === 'in_progress' ? 'in_progress' : 'ready',
+        contentRevision: best.contentRevision,
+        placementKind: best.session.placementKind === 'retained_review' ? 'retained_review' : 'learning',
+        ...(best.session.assessmentPurpose ? { assessmentPurpose: best.session.assessmentPurpose } : {}),
+        ...(best.assessmentOpportunityId ? { assessmentOpportunityId: best.assessmentOpportunityId } : {}),
+        objectiveId: best.objective._id,
+        objectiveTitle: best.objective.title,
+        objectiveCapability: best.objective.capability ?? null,
+        estimatedMinutes,
+        planRecordRevision: planAuthority?.recordRevision ?? best.plan.recordRevision ?? 1,
+        blueprintRecordRevision: best.blueprint.recordRevision,
+        scheduledStartAt: best.session.scheduledStartAt,
+        scheduledEndAt: best.session.scheduledEndAt ?? null,
+        timezone: best.timezone,
+        nextScheduledAt,
+        ...(teachingProjection ? { teachingProjection } : {}),
+      }
     }
   }
   if (blockedCandidate) {

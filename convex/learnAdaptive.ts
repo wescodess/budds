@@ -1,4 +1,4 @@
-import { assertPilotGenerationAllowed, hasObservedPilotAuthority, observedPilotVoidId, pilotPartitionPage, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
+import { assertPilotGenerationAllowed, hasObservedPilotAuthority, hasStoredPilotScope, observedPilotVoidId, pilotPartitionPage, takeWithoutLegacyPilotRows } from './lib/learnV2PilotBoundary'
 import { contributionSourceTables } from './lib/learnV2PilotReferences'
 import { readLearnSessionAssessment, releaseLearnPlanPin } from './lib/learnV2PlanPins'
 import { getLiveFolder } from './lib/folderAncestry'
@@ -19,6 +19,7 @@ import {
 } from './lib/learnConceptLineage'
 import { defineTeachingRead } from './lib/learnV2TeachingReads'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
+import type { VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
 import { isDownstreamPublicSourceWithdrawn } from './lib/learnPhaseGDownstreamAuthority'
 import { teachingReadScope } from './lib/learnV2TeachingReadScope'
 import { v, type Infer } from 'convex/values'
@@ -31,7 +32,7 @@ import { AdaptiveCommandRejection, executeAdaptiveThreadCommand, initiateAdaptiv
 import { requireAdaptiveMutationAccess, requireAdaptiveQueryAccess, CURRENT_V2_FALLBACK_ROUTE, CLASSIC_LEARN_FALLBACK_ROUTE, type AdaptiveLearnFallbackRoute, type AdaptiveLearnPublicStatus } from './lib/adaptiveLearnAccess'
 import { isOperableDiagnosticActivity, liveEvidenceState, storedPlan } from './learnAdaptiveRecovery'
 import { composeAdaptiveActivityPlan, replayAdaptiveActivityPlan } from '../shared/learn-adaptive-activity-plan'
-import { loadReadyCanvas } from './learnAdaptiveCanvas'
+import { loadReadyCanvas, loadTreatmentReadyCanvasInTx } from './learnAdaptiveCanvas'
 import { requireAuth } from './lib/auth'
 import { masteryAttemptArgs, masteryAttemptReturnValidator, scoreMasterySubmissionForOwner, submitMasteryAttemptForOwner, type MasteryAttemptActionResult } from './learnV2Mastery'
 import { LEARN_V2_PUBLIC_API_VERSION } from './lib/learnV2PublicContract'
@@ -99,8 +100,8 @@ const artifactSummary = v.object({ id: v.id('learningThreadArtifacts'), activity
 const conversionSummary = v.object({ activityDocumentId: v.id('learningThreadActivities'), activityId: v.string(), activityClass: v.literal('non_factual'),
   boundaryOrdinal: v.number(), planRevision: v.number(), replacesActivityId: v.union(v.string(), v.null()) })
 
-async function canReadActivitySummary(ctx: QueryCtx | MutationCtx, thread: Doc<'learningThreads'>, activity: Doc<'learningThreadActivities'>) {
-  if (!await canReadActivityTeaching(ctx, thread, activity)) return false
+async function canReadActivitySummary(ctx: QueryCtx | MutationCtx, thread: Doc<'learningThreads'>, activity: Doc<'learningThreadActivities'>, teachingGuard?: VersionedTeachingTxGuard) {
+  if (!await canReadActivityTeaching(ctx, thread, activity, teachingGuard)) return false
   return !LEARN_MEASUREMENT_CAPABILITIES.responses || (await replayAdaptiveActivityPlan(storedPlan(activity))).ok
 }
 
@@ -1012,12 +1013,16 @@ export const decideReflectionNextMove = mutation({
   }),
 })
 
-export const setIntent = mutation({
-  args: { threadId: v.id('learningThreads'), intent: needFirstDraftArgsValidator.intent, expectedRevision: v.number(), idempotencyKey: v.string() },
-  handler: async (ctx, args) => await executeAdaptiveThreadCommand(ctx, {
+export async function setIntentInTx(
+  ctx: MutationCtx,
+  args: { threadId: Id<'learningThreads'>, intent: Infer<typeof needFirstDraftArgsValidator.intent>, expectedRevision: number, idempotencyKey: string },
+  teachingGuard?: VersionedTeachingTxGuard,
+) {
+  return await executeAdaptiveThreadCommand(ctx, {
     threadId: args.threadId,
     expectedRevision: args.expectedRevision,
     idempotencyKey: args.idempotencyKey,
+    ...(teachingGuard ? { teachingGuard } : {}),
     commandName: 'setIntent',
     payload: { intent: args.intent },
     allowNoop: true,
@@ -1028,7 +1033,12 @@ export const setIntent = mutation({
       await commandCtx.db.patch(thread._id, { intent: args.intent, revision, updatedAt: Date.now() })
       return { value: { intent: args.intent }, revision }
     },
-  }),
+  })
+}
+
+export const setIntent = mutation({
+  args: { threadId: v.id('learningThreads'), intent: needFirstDraftArgsValidator.intent, expectedRevision: v.number(), idempotencyKey: v.string() },
+  handler: async (ctx, args) => await setIntentInTx(ctx, args),
 })
 
 // A closed learner preference for the next boundary. The current activity and
@@ -1591,12 +1601,15 @@ function unavailableThreadProjection(thread: Doc<'learningThreads'>, ownerId: Id
   }
 }
 
-async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learningThreads'>) {
+async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learningThreads'>, teachingGuard?: VersionedTeachingTxGuard) {
+  const allowsCanvas = (rawRefs: readonly unknown[], pilotAllows: boolean) => teachingGuard
+    ? teachingGuard.resolveContinue({ rawRefs, pilotAllows, surface: 'canvas' }).allowed
+    : isLegacyTeachingAllowed(rawRefs, { surface: 'canvas' })
   const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
   if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
   const activity = thread.currentActivityId ? await ctx.db.get(thread.currentActivityId) : null
   if (activity && (activity.userId !== userId || activity.threadId !== thread._id
-    || !isLegacyTeachingAllowed([thread.teachingExecutionRef, activity.teachingExecutionRef], { surface: 'canvas' }))) return null
+    || !allowsCanvas([thread.teachingExecutionRef, activity.teachingExecutionRef], !hasStoredPilotScope(thread) && !hasStoredPilotScope(activity)))) return null
   if (
     activity?.activityClass === 'factual'
     && activity.sessionContentId
@@ -1614,19 +1627,26 @@ async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learnin
   }
   if (thread.authorityKind === 'v2_mission') {
     const learningVoid = thread.learningVoidId && await ctx.db.get(thread.learningVoidId)
+    const folder = learningVoid && teachingGuard ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null
     if (!learningVoid || learningVoid.userId !== userId
-      || !isLegacyTeachingAllowed([learningVoid.teachingExecutionRef], { surface: 'canvas' })
+      || (teachingGuard && (!folder || hasStoredPilotScope(folder)))
+      || !allowsCanvas([thread.teachingExecutionRef, learningVoid.teachingExecutionRef], !hasStoredPilotScope(learningVoid))
       || activity?.activityClass === 'factual' && activity.learningVoidId !== learningVoid._id) return null
   }
   const sourceEvidenceState = await liveEvidenceState(ctx, thread)
-  const teachingAllowed = !activity || await canReadActivityTeaching(ctx, thread, activity)
+  const teachingAllowed = !activity || await canReadActivityTeaching(ctx, thread, activity, teachingGuard)
   const planValid = !LEARN_MEASUREMENT_CAPABILITIES.responses || !activity || (await replayAdaptiveActivityPlan(storedPlan(activity))).ok
   let phaseDFailClosed = false
   const factualCanvas = teachingAllowed && activity?.activityClass === 'factual'
-    ? await loadReadyCanvas(ctx, userId, thread._id, {
-        includeSavedResponse: false,
-        onPhaseDFailClosed: () => { phaseDFailClosed = true },
-      })
+    ? teachingGuard
+      ? await loadTreatmentReadyCanvasInTx(ctx, userId, thread._id, teachingGuard, {
+          includeSavedResponse: false,
+          onPhaseDFailClosed: () => { phaseDFailClosed = true },
+        })
+      : await loadReadyCanvas(ctx, userId, thread._id, {
+          includeSavedResponse: false,
+          onPhaseDFailClosed: () => { phaseDFailClosed = true },
+        })
     : null
   if (phaseDFailClosed) return null
   if (!teachingAllowed && activity?.activityClass === 'factual' && activity.sessionContentId) {
@@ -1653,11 +1673,11 @@ async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learnin
   const recent = await ctx.db.query('learningThreadActivities')
     .withIndex('by_userId_and_threadId_and_boundaryOrdinal', q => q.eq('userId', userId).eq('threadId', thread._id))
     .order('desc').take(HISTORY_LIMIT + 1)
-  if (recent.some(row => !isLegacyTeachingAllowed([thread.teachingExecutionRef, row.teachingExecutionRef], { surface: 'canvas' }))) return null
+  if (recent.some(row => !allowsCanvas([thread.teachingExecutionRef, row.teachingExecutionRef], !hasStoredPilotScope(row)))) return null
   const currentAttribution = activity ? await projectActivityAttribution(ctx, userId, activity) : null
   const history = await Promise.all(recent.filter(row => row._id !== thread.currentActivityId).slice(0, HISTORY_LIMIT).map(async row => ({
     id: row.activityId, status: row.status, activityClass: row.activityClass,
-    purpose: await canReadActivitySummary(ctx, thread, row) ? row.purpose : '', reasonCode: row.reasonCode, boundaryOrdinal: row.boundaryOrdinal,
+    purpose: await canReadActivitySummary(ctx, thread, row, teachingGuard) ? row.purpose : '', reasonCode: row.reasonCode, boundaryOrdinal: row.boundaryOrdinal,
     attribution: await projectActivityAttribution(ctx, userId, row),
     planRevision: row.planRevision, replacesActivityId: row.replacesActivityId,
     updatedAt: row.updatedAt,
@@ -1687,6 +1707,31 @@ async function projectThread(ctx: QueryCtx, userId: string, thread: Doc<'learnin
     history,
     nextAction: projectFields(adaptiveThreadSummary.fields.nextAction.fields, presentNextAction(nextThreadAction(planValid && (teachingAllowed || sourceEvidenceState !== 'ready') ? thread : { ...thread, lifecycle: 'blocked' }, activity, factualCanvas, sourceEvidenceState, completion, reflectionDecisionValid, artifactActionValid))),
   }
+}
+
+export async function getTreatmentThreadInTx(
+  ctx: QueryCtx,
+  rawThreadId: Id<'learningThreads'> | string,
+  userId: string,
+  teachingGuard: VersionedTeachingTxGuard,
+) {
+  ctx = createResponsePrivacyReadContext(ctx, userId).ctx
+  const threadId = ctx.db.normalizeId('learningThreads', rawThreadId)
+  if (!threadId) return null
+  const thread = await ctx.db.get(threadId)
+  if (!thread || thread.userId !== userId || thread.deletionStartedAt !== undefined) return null
+  if (!teachingGuard.resolveContinue({ rawRefs: [thread.teachingExecutionRef], pilotAllows: !hasStoredPilotScope(thread), surface: 'canvas' }).allowed) {
+    return null
+  }
+  const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
+  if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
+  return await privacyRead<Awaited<ReturnType<typeof projectThread>>>(
+    ctx,
+    userId,
+    ['treatment-thread-projection', thread._id],
+    unavailableThreadProjection(thread, owner._id),
+    async scoped => await projectThread(scoped, userId, thread, teachingGuard),
+  )
 }
 
 export const getThread = query({

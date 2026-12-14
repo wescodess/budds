@@ -8,11 +8,12 @@ import { LEARN_MEASUREMENT_CAPABILITIES } from '#shared/learn-v2-measurement-sto
 import { LEARN_TODAY_CHECK_POINTER_VERSION, learnTodayCheckPointerSchema } from '#shared/learn-v2-today-check'
 import { learnTodayPlanNotice } from '~/utils/learn-today-plan'
 import type { LearnTodayCheckPointer } from '#shared/learn-v2-today-check'
+import type { LearnTodayTeachingProjection } from '#shared/learn-v2-teaching-api'
 import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
 import { adaptTreatmentToday, readTeachingContract, routeTeachingCommand } from '~/utils/learn-v2-teaching-router'
 
 type TodayCheckEnvelope = Infer<typeof todayCheckPointersValidator>
-type TodayResult = ({ status: 'ready', sessionId: string, sessionRevision: number, sessionStatus?: string, content: { revision: number }, plan: { recordRevision: number, blueprintRecordRevision: number }, objective: { title: string, capability?: string | null, estimatedMinutes?: number | null }, scheduledStartAt: number, scheduledEndAt?: number | null, timezone: string, mastery?: { state?: string, nextReviewAt?: number | null }, nextScheduledAt?: number | null, assessment?: { kind: string, check?: unknown }, reason?: string } | { status: 'pending' | 'blocked' | 'empty', reason?: string, sessionId?: string, sessionRevision?: number, canRetryGeneration?: boolean, nextScheduledAt?: number | null }) & {
+type TodayResult = ({ status: 'ready', learningVoidId?: string, sessionId: string, sessionRevision: number, sessionStatus?: string, content: { revision: number }, plan: { recordRevision: number, blueprintRecordRevision: number }, objective: { title: string, capability?: string | null, estimatedMinutes?: number | null }, scheduledStartAt: number, scheduledEndAt?: number | null, timezone: string, mastery?: { state?: string, nextReviewAt?: number | null }, nextScheduledAt?: number | null, assessment?: { kind: string, check?: unknown }, assessmentPurpose?: string, teachingProjection?: LearnTodayTeachingProjection | null, reason?: string } | { status: 'pending' | 'blocked' | 'empty', reason?: string, sessionId?: string, sessionRevision?: number, canRetryGeneration?: boolean, nextScheduledAt?: number | null }) & {
   checkPointers?: TodayCheckEnvelope
   admittedChecks?: FunctionReturnType<typeof api.learnV2Today.getToday>['admittedChecks']
   planRoute?: string
@@ -67,7 +68,7 @@ const liveCandidate = computed(() => {
   if (result.value?.status !== 'ready') return null
   const row = result.value
   const admission = row.admittedChecks?.find(({ destination }) => destination.kind === 'today' && destination.studySessionId === row.sessionId)
-  return { studySessionId: row.sessionId, ...(row.sessionStatus ? { status: row.sessionStatus } : {}), assessmentOpportunityId: admission?.assessmentOpportunityId ?? row.treatmentAssessmentOpportunityId, sessionRevision: row.sessionRevision, contentRevision: row.content.revision, planRecordRevision: row.plan.recordRevision, blueprintRecordRevision: row.plan.blueprintRecordRevision, objectiveTitle: row.objective.title, capability: row.objective.capability ?? undefined, estimatedMinutes: row.objective.estimatedMinutes ?? 10, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt ?? undefined, timezone: row.timezone, reason: 'today', masteryState: row.mastery?.state, nextScheduledAt: row.nextScheduledAt ?? row.mastery?.nextReviewAt ?? undefined, progress: { retained: 0, independent: 0, total: 0 } }
+  return { studySessionId: row.sessionId, ...(row.sessionStatus ? { status: row.sessionStatus } : {}), ...(row.assessmentPurpose ? { assessmentPurpose: row.assessmentPurpose } : {}), assessmentOpportunityId: admission?.assessmentOpportunityId ?? row.treatmentAssessmentOpportunityId, sessionRevision: row.sessionRevision, contentRevision: row.content.revision, planRecordRevision: row.plan.recordRevision, blueprintRecordRevision: row.plan.blueprintRecordRevision, objectiveTitle: row.objective.title, capability: row.objective.capability ?? undefined, estimatedMinutes: row.objective.estimatedMinutes ?? 10, scheduledStartAt: row.scheduledStartAt, scheduledEndAt: row.scheduledEndAt ?? undefined, timezone: row.timezone, reason: 'today', masteryState: row.mastery?.state, nextScheduledAt: row.nextScheduledAt ?? row.mastery?.nextReviewAt ?? undefined, teachingProjection: row.teachingProjection ?? null, progress: { retained: 0, independent: 0, total: 0 } }
 })
 const retainedCandidate = shallowRef<NonNullable<typeof liveCandidate.value> | null>(null)
 watch(liveCandidate, (value) => {
@@ -134,7 +135,7 @@ function leaveSession() {
       <div v-for="plan in sidePlanNotices" :key="plan.kind" class="mx-auto max-w-2xl px-6 pb-6"><LearnV2TodayPlanNotice :notice="plan" context="alongside" /></div>
     </template>
     <template v-else-if="candidate">
-      <LearnV2TodaySession :candidate :check-pointers="checkPointers" :check-lock="checkLock" :plan-notice="planNotice" @started="beginSession" @completed="completeSession" @leave="leaveSession" />
+      <LearnV2TodaySession :candidate :teaching-projection="candidate.teachingProjection ?? null" :check-pointers="checkPointers" :check-lock="checkLock" :plan-notice="planNotice" @started="beginSession" @completed="completeSession" @leave="leaveSession" />
       <div class="mx-auto w-full max-w-3xl px-4 pb-6 sm:px-6">
         <LearnV2CalendarProjectionCard :study-session-id="candidate.studySessionId" :scheduled-start-at="candidate.scheduledStartAt" />
       </div>

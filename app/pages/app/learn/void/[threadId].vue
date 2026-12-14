@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { useTeachingQuery } from '~/composables/useTeachingQuery'
+import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
 import { useLearnDeepLinkQuery } from '~/composables/useLearnDeepLinkQuery'
 import { isInvalidLearnDeepLinkParam, resolveLearnDeepLinkState } from '~/utils/learn-deep-link-recovery'
+import { readTeachingContract, teachingQueryPayload } from '~/utils/learn-v2-teaching-router'
 
 import { CircleAlert } from '@lucide/vue'
 import { api } from '#convex/api'
@@ -16,10 +18,22 @@ const router = useRouter()
 const threadId = computed(() => String(route.params.threadId ?? ''))
 const invalidThreadId = computed(() => isInvalidLearnDeepLinkParam(threadId.value))
 const checkReference = computed(() => LEARN_MEASUREMENT_CAPABILITIES.responses && typeof route.query.check === 'string' && route.query.check ? route.query.check : null)
-const { allowed, checkingAccess, fallbackRoute } = useLearnAdaptiveAccess()
-const threadQuery = import.meta.client
-  ? useLearnDeepLinkQuery(api.learnAdaptive.getThread, computed(() => ({ threadId: threadId.value as never })), { enabled: computed(() => allowed.value && !invalidThreadId.value) })
+const { allowed, checkingAccess, fallbackRoute, treatmentContract } = useLearnAdaptiveAccess()
+const treatment = computed(() => readTeachingContract(treatmentContract))
+const ordinaryThreadAllowed = computed(() => allowed.value && !checkingAccess.value && !treatment.value && !invalidThreadId.value)
+const treatmentThreadAllowed = computed(() => allowed.value && !checkingAccess.value && !!treatment.value && !invalidThreadId.value)
+const ordinaryThreadQuery = import.meta.client
+  ? useLearnDeepLinkQuery(api.learnAdaptive.getThread, computed(() => ({ threadId: threadId.value as never })), { enabled: ordinaryThreadAllowed })
   : { data: ref(null), pending: ref(false), error: ref<Error | null>(null), status: ref<'idle'>('idle'), refresh: async () => {} }
+const treatmentThreadQuery = import.meta.client
+  ? useTreatmentTeachingQuery(api.learnV2Teaching.getThread, computed(() => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const, threadId: threadId.value })), { enabled: treatmentThreadAllowed })
+  : { data: ref<unknown>(null), pending: ref(false), error: ref<Error | null>(null), status: ref<'idle'>('idle'), refresh: async () => {} }
+const threadQuery = {
+  data: computed(() => (treatment.value ? teachingQueryPayload(treatmentThreadQuery.data.value, 'thread') : ordinaryThreadQuery.data.value) as typeof ordinaryThreadQuery.data.value),
+  pending: computed(() => Boolean((treatment.value ? treatmentThreadQuery : ordinaryThreadQuery).pending.value)),
+  error: computed(() => (treatment.value ? treatmentThreadQuery : ordinaryThreadQuery).error.value ?? null),
+  refresh: () => (treatment.value ? treatmentThreadQuery : ordinaryThreadQuery).refresh(),
+}
 const userQuery = import.meta.client
   ? useLearnDeepLinkQuery(api.users.getUser, {}, { enabled: allowed })
   : { data: ref(null), pending: ref(false), error: ref<Error | null>(null), status: ref<'idle'>('idle'), refresh: async () => {} }
@@ -31,17 +45,27 @@ const thread = computed(() => {
   return allowed.value && value?.thread.id === threadId.value && value.ownerId === ownerId.value ? value : null
 })
 const threadDetailEnabled = computed(() => allowed.value && !invalidThreadId.value && Boolean(thread.value))
-const canvasQuery = import.meta.client
-  ? useTeachingQuery(api.learnAdaptiveCanvas.getCanvas, computed(() => checkReference.value ? { threadId: threadId.value as never, checkReference: checkReference.value } : { threadId: threadId.value as never }), { enabled: threadDetailEnabled, deepLinkRecovery: true })
+const ordinaryDetailEnabled = computed(() => threadDetailEnabled.value && !treatment.value)
+const ordinaryCanvasQuery = import.meta.client
+  ? useTeachingQuery(api.learnAdaptiveCanvas.getCanvas, computed(() => checkReference.value ? { threadId: threadId.value as never, checkReference: checkReference.value } : { threadId: threadId.value as never }), { enabled: ordinaryDetailEnabled, deepLinkRecovery: true })
   : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
+const treatmentCanvasQuery = import.meta.client
+  ? useTreatmentTeachingQuery(api.learnV2Teaching.getCanvas, computed(() => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const, threadId: threadId.value as never })), { enabled: computed(() => threadDetailEnabled.value && !!treatment.value) })
+  : { data: ref<unknown>(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
+const canvasQuery = {
+  data: computed(() => (treatment.value ? teachingQueryPayload(treatmentCanvasQuery.data.value, 'canvas') : ordinaryCanvasQuery.data.value) as typeof ordinaryCanvasQuery.data.value),
+  pending: computed(() => Boolean((treatment.value ? treatmentCanvasQuery : ordinaryCanvasQuery).pending.value)),
+  failure: computed(() => (treatment.value ? treatmentCanvasQuery : ordinaryCanvasQuery).failure.value),
+  refresh: () => (treatment.value ? treatmentCanvasQuery : ordinaryCanvasQuery).refresh(),
+}
 const diagnosticQuery = import.meta.client
-  ? useLearnDeepLinkQuery(api.learnAdaptiveRecovery.getDiagnosticCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: threadDetailEnabled })
+  ? useLearnDeepLinkQuery(api.learnAdaptiveRecovery.getDiagnosticCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: ordinaryDetailEnabled })
   : { data: ref(null), pending: ref(false) }
 const artifactQuery = import.meta.client
-  ? useTeachingQuery(api.learnAdaptive.getArtifactCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: threadDetailEnabled, deepLinkRecovery: true })
+  ? useTeachingQuery(api.learnAdaptive.getArtifactCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: ordinaryDetailEnabled, deepLinkRecovery: true })
   : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
 const reflectionQuery = import.meta.client
-  ? useTeachingQuery(api.learnAdaptive.getReflectionCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: threadDetailEnabled, deepLinkRecovery: true })
+  ? useTeachingQuery(api.learnAdaptive.getReflectionCanvas, computed(() => ({ threadId: threadId.value as never })), { enabled: ordinaryDetailEnabled, deepLinkRecovery: true })
   : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
 const CONTRIBUTION_FEATURE_LABELS: Record<string, string> = { chat: 'Chat', quiz: 'Quiz', flashcards: 'Flashcards', podcast: 'Audio Overview', documents: 'Document' }
 function contributionOrigin(feature: string, classification: string, sourceStatus: string) {
@@ -51,7 +75,7 @@ function contributionOrigin(feature: string, classification: string, sourceStatu
   return `From ${CONTRIBUTION_FEATURE_LABELS[feature] ?? 'another feature'} · ${kind}${sourceStatus === 'available' ? '' : sourceStatus === 'source_revision_changed' ? ' · source changed' : ' · source unavailable'}`
 }
 const memoryQuery = import.meta.client
-  ? useLearnDeepLinkQuery(api.learnAdaptive.getMemory, computed(() => ({ threadId: threadId.value as never })), { enabled: threadDetailEnabled })
+  ? useLearnDeepLinkQuery(api.learnAdaptive.getMemory, computed(() => ({ threadId: threadId.value as never })), { enabled: ordinaryDetailEnabled })
   : { data: ref(null), pending: ref(false) }
 const memory = computed(() => {
   const value = memoryQuery.data.value
@@ -64,7 +88,7 @@ type ContributionPage = { page: ContributionRow[], isDone: boolean, continueCurs
 const contributionsQuery = import.meta.client
   ? useLearnDeepLinkQuery(api.learnAdaptive.listThreadContributions,
     computed(() => ({ threadId: threadId.value as never, paginationOpts: { numItems: 20, cursor: null } })),
-    { enabled: threadDetailEnabled })
+    { enabled: ordinaryDetailEnabled })
   : { data: ref<ContributionPage | null>(null), pending: ref(false) }
 const contributions = computed(() => {
   const current = thread.value
@@ -476,7 +500,7 @@ function activityRoute(activityId: string) {
 }
 const evidenceActivityId = computed(() => checkBound.value ? null : selectedHistory.value?.id ?? (showCurrent.value ? thread.value?.currentActivity?.id : null))
 const evidenceQuery = import.meta.client
-  ? useTeachingQuery(api.learnAdaptiveEvidence.getThreadActivityEvidence, computed(() => ({ threadId: threadId.value as never, activityId: evidenceActivityId.value ?? '' })), { enabled: computed(() => threadDetailEnabled.value && Boolean(evidenceActivityId.value)), deepLinkRecovery: true })
+  ? useTeachingQuery(api.learnAdaptiveEvidence.getThreadActivityEvidence, computed(() => ({ threadId: threadId.value as never, activityId: evidenceActivityId.value ?? '' })), { enabled: computed(() => ordinaryDetailEnabled.value && Boolean(evidenceActivityId.value)), deepLinkRecovery: true })
   : { data: ref(null), pending: ref(false), failure: computed(() => null), refresh: async () => {} }
 const evidence = computed(() => {
   const value = evidenceQuery.data.value
@@ -671,7 +695,7 @@ function goToday() { void router.push('/app/learn/today') }
           <NuxtLink :to="safeDestination" class="mt-3 inline-flex min-h-11 items-center text-sm text-[var(--learn-action)] underline">{{ safeDestinationLabel }}</NuxtLink>
         </div>
         <div v-show="currentCanvasVisible">
-          <LearnAdaptiveReadySessionCanvas v-if="canvas" :key="checkBound ? `${ownerId}:${canvas.thread.id}:check` : `${ownerId}:${canvas.thread.id}:${canvas.activity.id}`" :canvas="canvas as never" :authoritative-revision="Math.max(thread.thread.revision, canvas.thread.revision)" :show-header="false" :active="currentCanvasVisible" @leave="leaveCanvas" @today="goToday" @inspect-evidence="inspectEvidence" @inspect-citation="inspectCitation" />
+          <LearnAdaptiveReadySessionCanvas v-if="canvas" :key="checkBound ? `${ownerId}:${canvas.thread.id}:check` : `${ownerId}:${canvas.thread.id}:${canvas.activity.id}`" :canvas="canvas as never" :authoritative-revision="Math.max(thread.thread.revision, canvas.thread.revision)" :show-header="false" :active="currentCanvasVisible" :flow-commands="{ refreshProjection: () => canvasQuery.refresh() }" @leave="leaveCanvas" @today="goToday" @inspect-evidence="inspectEvidence" @inspect-citation="inspectCitation" />
           <LearnAdaptiveArtifactWorkspace v-else-if="artifact" :key="`${ownerId}:${artifact.thread.id}:${artifact.activity.id}`" :canvas="artifact as never" :authoritative-revision="Math.max(thread.thread.revision, artifact.thread.revision)" :active="currentCanvasVisible" @leave="leave" />
           <LearnAdaptiveReflectionNextMove v-else-if="reflection" :key="`${ownerId}:${reflection.thread.id}:${reflection.activity.id}`" :canvas="reflection as never" :authoritative-revision="Math.max(thread.thread.revision, reflection.thread.revision)" :active="currentCanvasVisible" @leave="leave" />
           <LearnAdaptiveDiagnosticCanvas v-else-if="diagnostic" :key="`${ownerId}:${diagnostic.thread.id}:${diagnostic.activity?.id ?? 'draft'}`" :canvas="diagnostic as never" :authoritative-revision="Math.max(thread.thread.revision, diagnostic.thread.revision)" :show-header="false" :active="currentCanvasVisible" @leave="leave" />

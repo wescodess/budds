@@ -1,5 +1,6 @@
 import type { FunctionArgs, FunctionReference, FunctionReturnType } from 'convex/server'
-import { onScopeDispose, shallowRef, toValue, watch, type MaybeRefOrGetter, type Ref } from 'vue'
+import { computed, onScopeDispose, shallowRef, toValue, watch, type ComputedRef, type MaybeRefOrGetter, type Ref } from 'vue'
+import type { TeachingReadFailure } from './useTeachingQuery'
 
 type QueryReference = FunctionReference<'query'>
 
@@ -10,6 +11,15 @@ type ConvexSubscribableClient = {
     onResult: (value: FunctionReturnType<Q>) => void,
     onError?: (error: Error) => void,
   ) => () => void
+}
+
+export type TreatmentTeachingQueryResult<Q extends QueryReference> = {
+  data: Ref<FunctionReturnType<Q> | null | undefined>
+  pending: Ref<boolean>
+  status: Ref<'idle' | 'pending' | 'success' | 'error'>
+  error: Ref<Error | null>
+  failure: ComputedRef<TeachingReadFailure | null>
+  refresh: () => Promise<void>
 }
 
 function argsCacheKey(value: unknown): string {
@@ -32,9 +42,16 @@ export function useTreatmentTeachingQuery<Q extends QueryReference>(
   query: Q,
   args: MaybeRefOrGetter<FunctionArgs<Q>>,
   options: { enabled: MaybeRefOrGetter<boolean> },
-): { data: Ref<FunctionReturnType<Q> | null | undefined> } {
+): TreatmentTeachingQueryResult<Q> {
   if (!import.meta.client) {
-    return { data: shallowRef<FunctionReturnType<Q> | null | undefined>(null) }
+    return {
+      data: shallowRef<FunctionReturnType<Q> | null | undefined>(null),
+      pending: shallowRef(false),
+      status: shallowRef<'idle' | 'pending' | 'success' | 'error'>('idle'),
+      error: shallowRef<Error | null>(null),
+      failure: computed(() => null),
+      refresh: async () => {},
+    }
   }
 
   let client: ConvexSubscribableClient | null = null
@@ -47,6 +64,10 @@ export function useTreatmentTeachingQuery<Q extends QueryReference>(
 
   if (client && typeof client.onUpdate === 'function') {
     const data = shallowRef<FunctionReturnType<Q> | null | undefined>(undefined)
+    const pending = shallowRef(false)
+    const status = shallowRef<'idle' | 'pending' | 'success' | 'error'>('idle')
+    const error = shallowRef<Error | null>(null)
+    const failure = computed<TeachingReadFailure | null>(() => null)
     let stop: (() => void) | undefined
     let generation = 0
     let disposed = false
@@ -58,9 +79,15 @@ export function useTreatmentTeachingQuery<Q extends QueryReference>(
       stop = undefined
       if (!toValue(options.enabled)) {
         data.value = undefined
+        pending.value = false
+        status.value = 'idle'
+        error.value = null
         return
       }
       data.value = undefined
+      pending.value = true
+      status.value = 'pending'
+      error.value = null
       try {
         const unsubscribe = client!.onUpdate!(
           query,
@@ -68,18 +95,27 @@ export function useTreatmentTeachingQuery<Q extends QueryReference>(
           (value) => {
             if (current !== generation || disposed) return
             data.value = value
+            pending.value = false
+            status.value = 'success'
+            error.value = null
           },
-          () => {
+          (cause) => {
             if (current !== generation || disposed) return
             data.value = null
+            pending.value = false
+            status.value = 'error'
+            error.value = cause instanceof Error ? cause : new Error(String(cause))
           },
         )
         if (current !== generation || disposed) unsubscribe()
         else stop = unsubscribe
       }
-      catch {
+      catch (cause) {
         if (current !== generation || disposed) return
         data.value = null
+        pending.value = false
+        status.value = 'error'
+        error.value = cause instanceof Error ? cause : new Error(String(cause))
       }
     }
 
@@ -96,12 +132,31 @@ export function useTreatmentTeachingQuery<Q extends QueryReference>(
       stop = undefined
     })
 
-    return { data }
+    return {
+      data,
+      pending,
+      status,
+      error,
+      failure,
+      refresh: async () => { subscribe() },
+    }
   }
 
   // Fallback for isolated test harnesses that mock `useConvexQuery` without an
   // `onUpdate`-capable Convex client.
-  return useConvexQuery(query, args, options as Parameters<typeof useConvexQuery>[2]) as {
+  const fallback = useConvexQuery(query, args, options as Parameters<typeof useConvexQuery>[2]) as {
     data: Ref<FunctionReturnType<Q> | null | undefined>
+    pending?: Ref<boolean>
+    status?: Ref<'idle' | 'pending' | 'success' | 'error'>
+    error?: Ref<Error | null>
+    refresh?: () => Promise<void>
+  }
+  return {
+    data: fallback.data,
+    pending: fallback.pending ?? shallowRef(false),
+    status: fallback.status ?? shallowRef<'idle' | 'pending' | 'success' | 'error'>('success'),
+    error: fallback.error ?? shallowRef<Error | null>(null),
+    failure: computed(() => null),
+    refresh: fallback.refresh ?? (async () => {}),
   }
 }

@@ -215,6 +215,7 @@ import {
   loadPhaseDSessionProjectionForOwner,
   shouldFailClosedOnPhaseDRecord,
 } from "./lib/learnV2PhaseDCanvasProjection";
+import { observeRootTeachingAccount } from "./lib/learnV2TeachingExecution";
 import type { LearnTodayTeachingProjection } from "../shared/learn-v2-teaching-api";
 import { LEARN_MEASUREMENT_CAPABILITIES, LEARN_MEASUREMENT_STORAGE_VERSION } from "../shared/learn-v2-measurement-storage-manifest";
 import { isFrozenTodayCanvasAssignment, todayCanvasChecksEnabled } from "../shared/learn-v2-today-check";
@@ -11202,9 +11203,26 @@ export async function recordMeaningfulActivityStartedInTx(
     }
     const adaptive = await findCurrentAdaptiveActivityForSessionContent(ctx, userId, content._id, new Set(["started", "submitted", "scoring", "feedback", "reconciling", "blocked"] as const));
     if (!adaptive || adaptive.activity.boundaryOrdinal !== 1
-      || !allows([adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef], [session.teachingExecutionRef, adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef], !hasStoredPilotScope(adaptive.thread), "canvas")
+      || !allows([adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef], [session.teachingExecutionRef, adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef], !hasStoredPilotScope(adaptive.thread) && !hasStoredPilotScope(adaptive.activity), "canvas")
       || !(await hasLearnActivityEvent(ctx, userId, adaptive.activity._id, "activity_started"))) {
       throw new LearnSessionContentInputError("Adaptive activity is not ready");
+    }
+    if (teachingGuard) {
+      const plan = await ctx.db.get(session.studyPlanRevisionId);
+      const stablePlan = plan ? await ctx.db.get(plan.studyPlanId) : null;
+      const blueprint = plan?.blueprintRevisionId ? await ctx.db.get(plan.blueprintRevisionId) : null;
+      const learningVoid = plan ? await ctx.db.get(plan.learningVoidId) : null;
+      const folder = learningVoid ? await getLiveFolder(ctx, userId, learningVoid.folderId) : null;
+      if (!plan || plan.userId !== userId || !stablePlan || stablePlan.userId !== userId
+        || !blueprint || blueprint.userId !== userId || !learningVoid || learningVoid.userId !== userId || !folder
+        || !allows(
+          [],
+          [session.teachingExecutionRef, content.teachingExecutionRef, adaptive.thread.teachingExecutionRef, adaptive.activity.teachingExecutionRef, plan.teachingExecutionRef, stablePlan.teachingExecutionRef, blueprint.teachingExecutionRef, learningVoid.teachingExecutionRef],
+          !hasStoredPilotScope(plan) && !hasStoredPilotScope(stablePlan) && !hasStoredPilotScope(blueprint) && !hasStoredPilotScope(learningVoid) && !hasStoredPilotScope(folder),
+          "canvas",
+        )) {
+        throw new LearnSessionContentInputError("Adaptive activity is not ready");
+      }
     }
     const meaningfulOwner = observedLearnOwner(ctx, userId);
     const meaningfulAuditPending = isOwnerDownstreamAuditPending(meaningfulOwner);
@@ -12409,7 +12427,8 @@ export async function getSessionContentInTx(
   const session = await getLearnSession(ctx, studySessionId);
   if (!session || session.userId !== userId || isTestOnlyMeasurementSession(session)) return null;
   const isBlockedRecovery = session.status === "blocked" || session.status === "generation_failed";
-  if (session.status !== "ready" && session.status !== "in_progress" && !isBlockedRecovery) return null;
+  const isStartedStatus = session.status === "in_progress" || session.status === "completed";
+  if (session.status !== "ready" && !isStartedStatus && !isBlockedRecovery) return null;
   const plan = await ctx.db.get(session.studyPlanRevisionId);
   if (!plan || plan.userId !== userId) return null;
   const hasWorkReference = session.workPlanPinId !== undefined || session.assessmentOpportunityId !== undefined || session.carriedPlanRevisionId !== undefined;
@@ -12455,13 +12474,19 @@ export async function getSessionContentInTx(
       canRetryGeneration: eligibility.eligible,
     };
   }
-  const content = session.status === "in_progress"
+  if (isStartedStatus && (session.startedSessionContentId === undefined || session.startedSessionContentRevision === undefined)) {
+    return null;
+  }
+  const content = isStartedStatus
     ? await ctx.db.query("sessionContent").withIndex("by_userId_and_studySessionId_and_revision", (q) => q.eq("userId", userId).eq("studySessionId", session._id).eq("revision", session.startedSessionContentRevision!)).unique()
     : await ctx.db.query("sessionContent").withIndex("by_userId_and_studySessionId_and_revision", (q) => q.eq("userId", userId).eq("studySessionId", session._id)).order("desc").first();
   if (!content || content.status !== "published" || isTestOnlyMeasurementSession(content)
     || content.studyPlanRevisionId !== plan._id || content.blueprintRevisionId !== blueprint._id
     || content.objectiveId !== session.primaryObjectiveId
-    || (session.status === "in_progress" && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) {
+    || (isStartedStatus && (session.startedSessionContentId !== content._id || session.startedSessionContentRevision !== content.revision))) {
+    return null;
+  }
+  if (session.status === "completed" && content.contentVersion !== LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
     return null;
   }
   const decision = guard.resolveContinue({
@@ -12473,6 +12498,7 @@ export async function getSessionContentInTx(
   if (!decision.allowed) return null;
   try { await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id); }
   catch { return null; }
+  const phaseDRuntimeActive = isPhaseDTeachingRuntimeActive();
   let loadedTreatmentObjective: Doc<"learnObjectives"> | null = null;
   if (isPhaseDProgressionEnabled('today')) {
     if (session.status === 'ready') {
@@ -12503,8 +12529,12 @@ export async function getSessionContentInTx(
         sessionContent: content,
       })) return null;
     }
+    else if (session.status === 'completed') {
+      if (learningVoid.status === 'archived' || learningVoid.status === 'failed') return null;
+    }
   }
   if (content.contentVersion === LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION) {
+    let projectionInternals: PhaseDV2ProjectionInternals | null = null;
     const projected = await projectPhaseDV2SessionContentForOwner(ctx, userId, {
       session,
       plan,
@@ -12512,8 +12542,47 @@ export async function getSessionContentInTx(
       blueprint,
       content,
       guard,
+      ...(phaseDRuntimeActive
+        ? { onProjectionInternals: (internals) => { projectionInternals = internals; } }
+        : {}),
     });
     if (!projected) return null;
+    let teachingProjection: Extract<LearnTodayTeachingProjection, { status: 'available' }> | null = null;
+    if (phaseDRuntimeActive && projectionInternals !== null) {
+      const capturedInternals: PhaseDV2ProjectionInternals = projectionInternals;
+      const owner = await ctx.db.query("users")
+        .withIndex("by_tokenIdentifier", (q) => q.eq("tokenIdentifier", userId))
+        .unique();
+      if (!owner || observeRootTeachingAccount(owner) === 'invalid') {
+        if (session.status === "completed" || shouldFailClosedOnPhaseDRecord(null, 'today', session, content)) {
+          return null;
+        }
+      }
+      else {
+        const shared = await loadPhaseDSessionProjectionForOwner(ctx, userId, {
+          flow: 'today',
+          owner,
+          session,
+          plan,
+          learningVoid,
+          blueprint,
+          objective: capturedInternals.objective,
+          content,
+          includeSavedResponse: false,
+          guard,
+          precomputed: {
+            readyProjection: session.status === 'ready' ? projected : null,
+            internals: capturedInternals,
+          },
+        });
+        if (!shared) return null;
+        teachingProjection = buildTodayTeachingProjection(shared, {
+          studySessionId: session._id,
+          sessionStatus: session.status,
+        });
+        if (!teachingProjection) return null;
+      }
+    }
     return {
       _id: content._id,
       studySessionId: content.studySessionId,
@@ -12540,6 +12609,7 @@ export async function getSessionContentInTx(
         verifierVersion: row.verifierVersion,
         confidence: row.confidence,
       })),
+      ...(teachingProjection ? { teachingProjection } : {}),
     };
   }
   const blocks = await ctx.db.query("sessionContentBlocks")

@@ -571,6 +571,10 @@
     "handling": "summary_or_own_work"
   },
   {
+    "path": "learnV2Teaching.getCanvas",
+    "handling": "summary_or_own_work"
+  },
+  {
     "path": "learnV2Teaching.getFormativeFeedback",
     "handling": "assessment_or_own_response"
   },
@@ -581,6 +585,10 @@
   {
     "path": "learnV2Teaching.getIndependentApplicationPrompt",
     "handling": "assessment_or_own_response"
+  },
+  {
+    "path": "learnV2Teaching.getInitialDecision",
+    "handling": "summary_or_own_work"
   },
   {
     "path": "learnV2Teaching.getLearningVoid",
@@ -612,6 +620,10 @@
   },
   {
     "path": "learnV2Teaching.getSessionContent",
+    "handling": "summary_or_own_work"
+  },
+  {
+    "path": "learnV2Teaching.getThread",
     "handling": "summary_or_own_work"
   },
   {

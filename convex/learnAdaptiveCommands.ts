@@ -12,6 +12,7 @@ import { internalMutation, pilotInternalMutation as retentionMutation, type Muta
 import { boundedAdaptiveCommandReference, prepareAdaptiveCommand } from '../shared/adaptive-command-authority'
 import { requireAdaptiveMutationAccess } from './lib/adaptiveLearnAccess'
 import { isLegacyTeachingAllowed } from './lib/learnV2TeachingLegacyGuard'
+import type { VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
 import { queueAdaptiveArtifactDeletion } from './lib/learnAdaptiveArtifacts'
 
 const RECEIPT_DETAIL_TTL_MS = 30 * 24 * 60 * 60 * 1000
@@ -79,6 +80,7 @@ type CommandInput<T> = {
   commandName: string
   payload: Record<string, unknown>
   ordinaryTargets?: PilotTarget[]
+  teachingGuard?: VersionedTeachingTxGuard
   allowNoop?: boolean
   returnBlockedWhenDeleting?: boolean
   replayExpiredResult?: (ctx: MutationCtx, receipt: Doc<'learnActivityCommandReceipts'>, userId: string) => Promise<AdaptiveResult<T> | null>
@@ -111,7 +113,10 @@ export async function executeAdaptiveThreadCommand<T, Early = never>(ctx: Mutati
     .withIndex('by_userId_and_idempotencyKeyHash', q => q.eq('userId', userId).eq('idempotencyKeyHash', prepared.idempotencyKeyHash))
     .unique()
   if (prior) {
-    if (!isLegacyTeachingAllowed([prior.teachingExecutionRef], { surface: 'canvas' })) return { kind: 'blocked', code: 'unavailable', message: 'Thread is unavailable', retryable: false }
+    const priorAllowed = input.teachingGuard
+      ? input.teachingGuard.resolveContinue({ rawRefs: [prior.teachingExecutionRef], pilotAllows: !hasStoredPilotScope(prior), surface: 'canvas' }).allowed
+      : isLegacyTeachingAllowed([prior.teachingExecutionRef], { surface: 'canvas' })
+    if (!priorAllowed) return { kind: 'blocked', code: 'unavailable', message: 'Thread is unavailable', retryable: false }
     if (prior.requestFingerprint !== prepared.requestFingerprint) return { kind: 'conflict', code: 'duplicate_key', expectedRevision: input.expectedRevision, actualRevision: prior.targetRevision, authority: 'convex' }
     if (prior.resultRedactedAt !== undefined || prior.resultReference === null) {
       const durable = await input.replayExpiredResult?.(ctx, prior, userId)
@@ -121,7 +126,19 @@ export async function executeAdaptiveThreadCommand<T, Early = never>(ctx: Mutati
   }
   const thread = await ctx.db.get(input.threadId)
   if (!thread || thread.userId !== userId) throw new Error('Thread not found')
-  if (!isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) return { kind: 'blocked', code: 'unavailable', message: 'Thread is unavailable', retryable: false }
+  let receiptTeachingPatch: Record<string, unknown> = {}
+  if (input.teachingGuard) {
+    const threadDecision = input.teachingGuard.resolveContinue({
+      rawRefs: [thread.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(thread),
+      surface: 'canvas',
+    })
+    if (!threadDecision.allowed) return { kind: 'blocked', code: 'unavailable', message: 'Thread is unavailable', retryable: false }
+    receiptTeachingPatch = threadDecision.patch
+  }
+  else if (!isLegacyTeachingAllowed([thread.teachingExecutionRef], { surface: 'canvas' })) {
+    return { kind: 'blocked', code: 'unavailable', message: 'Thread is unavailable', retryable: false }
+  }
   const now = Date.now()
   const persistConflict = async (code: 'stale_revision' | 'activity_boundary_changed', actualRevision: number): Promise<AdaptiveResult<T>> => {
     const receiptId = await ctx.db.insert('learnActivityCommandReceipts', {
@@ -129,6 +146,7 @@ export async function executeAdaptiveThreadCommand<T, Early = never>(ctx: Mutati
       requestFingerprint: prepared.requestFingerprint, commandName: input.commandName,
       targetRevision: input.expectedRevision, resultKind: 'conflict', resultReference: null,
       errorReference: boundedAdaptiveCommandReference({ code, actualRevision }),
+      ...receiptTeachingPatch,
       createdAt: now, resultExpiresAt: now + RECEIPT_DETAIL_TTL_MS, redactionStatus: 'pending',
     })
     const result = { kind: 'conflict' as const, code, expectedRevision: input.expectedRevision, actualRevision, authority: 'convex' as const }
@@ -142,6 +160,7 @@ export async function executeAdaptiveThreadCommand<T, Early = never>(ctx: Mutati
       requestFingerprint: prepared.requestFingerprint, commandName: input.commandName,
       targetRevision: input.expectedRevision, resultKind: rejection.kind,
       resultReference: boundedAdaptiveCommandReference(result), errorReference: boundedAdaptiveCommandReference({ code: rejection.code }),
+      ...receiptTeachingPatch,
       createdAt: now, resultExpiresAt: now + RECEIPT_DETAIL_TTL_MS, redactionStatus: 'pending',
     })
     return result
@@ -178,7 +197,7 @@ export async function executeAdaptiveThreadCommand<T, Early = never>(ctx: Mutati
     userId, threadId: thread._id, idempotencyKeyHash: prepared.idempotencyKeyHash,
     requestFingerprint: prepared.requestFingerprint, commandName: input.commandName,
     targetRevision: input.expectedRevision, resultKind: 'ok', resultReference: null,
-    errorReference: null, createdAt: now, resultExpiresAt: now + RECEIPT_DETAIL_TTL_MS, redactionStatus: 'pending',
+    errorReference: null, ...receiptTeachingPatch, createdAt: now, resultExpiresAt: now + RECEIPT_DETAIL_TTL_MS, redactionStatus: 'pending',
   })
   const result = { kind: 'ok' as const, value: committed.value, revision: committed.revision, receiptId: String(receiptId) }
   await ctx.db.patch(receiptId, { resultReference: boundedAdaptiveCommandReference(result) })

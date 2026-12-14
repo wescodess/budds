@@ -2,7 +2,7 @@ import { v } from 'convex/values'
 import { attemptSummary, blueprintSummary, disclosureLiterals, mapSummary, masterySummary, planRootSummary, planSummary, sessionSummary, voidSummary } from './learnV2AssessmentDisclosure'
 import { assessmentDeliveryValidator } from './learnV2PublicContract'
 import { learnSessionAdmissionBlockValidator } from '../../shared/learn-v2-prerequisites'
-import { learnTodayTeachingAvailableValidator, learnV2JourneyPhaseDSummaryValidator } from './learnV2PhaseDCanvasProjection'
+import { learnTodayTeachingAvailableValidator, learnV2JourneyPhaseDSummaryValidator } from './learnV2PhaseDTeachingValidators'
 
 // Shared by the ordinary `learnV2Journey.*` projections and the versioned
 // `learnV2Teaching.*` treatment projections so both return identical shapes.
@@ -33,6 +33,13 @@ export const journeyHubValidator = v.object({ status: v.optional(v.literal('unav
 
 export const journeySessionCandidateValidator = v.object({ status: sessionSummary.fields.status, studySessionId: v.id('studySessions'), sessionRevision: v.number(),
     scheduledStartAt: v.number(), scheduledEndAt: v.optional(v.number()), timezone: v.optional(v.string()),
+    assessmentPurpose: v.optional(v.union(
+      v.literal('calibration'),
+      v.literal('independent_application'),
+      v.literal('retained_transfer'),
+      v.literal('measurement_cold'),
+      v.literal('measurement_delayed'),
+    )),
     assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
     objective: v.object({ title: v.string(), capability: v.optional(v.string()), estimatedMinutes: v.union(v.number(), v.null()) }),
     plan: v.object({ recordRevision: v.number() }), blueprint: v.object({ recordRevision: v.number() }), content: v.union(v.object({ revision: v.number() }), v.null()),

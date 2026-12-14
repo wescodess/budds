@@ -90,10 +90,13 @@ export function routeTeachingCommand<Args extends object, Result>(
 type TreatmentToday =
   | {
     kind: 'ready'
+    learningVoidId?: string
     sessionId: string
     sessionRevision: number
     sessionStatus: 'ready' | 'in_progress'
     contentRevision: number
+    placementKind?: 'learning' | 'retained_review'
+    assessmentPurpose?: 'calibration' | 'independent_application' | 'retained_transfer' | 'measurement_cold' | 'measurement_delayed'
     assessmentOpportunityId?: string
     objectiveTitle: string
     objectiveCapability: string | null
@@ -104,6 +107,7 @@ type TreatmentToday =
     scheduledEndAt: number | null
     timezone: string
     nextScheduledAt: number | null
+    teachingProjection?: unknown
   }
   | { kind: 'blocked', reason: string, sessionId: string, sessionRevision: number, canRetryGeneration: boolean, nextScheduledAt: number | null }
   | { kind: 'empty', nextScheduledAt: number | null }
@@ -122,6 +126,7 @@ export function adaptTreatmentToday(envelope: unknown) {
   }
   return {
     status: 'ready' as const,
+    ...(today.learningVoidId ? { learningVoidId: today.learningVoidId } : {}),
     sessionId: today.sessionId,
     sessionRevision: today.sessionRevision,
     sessionStatus: today.sessionStatus,
@@ -132,7 +137,9 @@ export function adaptTreatmentToday(envelope: unknown) {
     scheduledEndAt: today.scheduledEndAt,
     timezone: today.timezone,
     nextScheduledAt: today.nextScheduledAt,
+    ...(today.assessmentPurpose ? { assessmentPurpose: today.assessmentPurpose } : {}),
     ...(today.assessmentOpportunityId ? { treatmentAssessmentOpportunityId: today.assessmentOpportunityId } : {}),
+    ...(today.teachingProjection ? { teachingProjection: today.teachingProjection } : {}),
   }
 }
 

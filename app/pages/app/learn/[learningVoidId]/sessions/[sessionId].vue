@@ -3,6 +3,7 @@ import { useNow } from '@vueuse/core'
 import { api } from '#convex/api'
 import type { LearnTodayTeachingProjection } from '#shared/learn-v2-teaching-api'
 import { useLearnDeepLinkQuery } from '~/composables/useLearnDeepLinkQuery'
+import { useTreatmentTeachingQuery } from '~/composables/useTreatmentTeachingQuery'
 import { isInvalidLearnDeepLinkParam, resolveLearnDeepLinkState } from '~/utils/learn-deep-link-recovery'
 import { readTeachingContract, teachingQueryPayload } from '~/utils/learn-v2-teaching-router'
 
@@ -20,7 +21,7 @@ const ordinaryCandidateQuery = import.meta.client
   : { data: ref(null), pending: ref(false), error: ref<Error | null>(null), status: ref<'idle'>('idle'), refresh: async () => {} }
 const treatmentCandidateArgs = computed(() => ({ contract: treatment.value ?? 'learn-v2.teaching.v1' as const, learningVoidId: voidId.value, studySessionId: id.value }))
 const treatmentCandidateQuery = import.meta.client
-  ? useLearnDeepLinkQuery(api.learnV2Teaching.getSessionCandidate, treatmentCandidateArgs, { enabled: computed(() => allowed.value && !!treatment.value && !invalidParams.value) })
+  ? useTreatmentTeachingQuery(api.learnV2Teaching.getSessionCandidate, treatmentCandidateArgs, { enabled: computed(() => allowed.value && !!treatment.value && !invalidParams.value) })
   : { data: ref(null), pending: ref(false), error: ref<Error | null>(null), status: ref<'idle'>('idle'), refresh: async () => {} }
 const candidateQuery = {
   data: computed(() => treatment.value ? teachingQueryPayload(treatmentCandidateQuery.data.value, 'candidate') : ordinaryCandidateQuery.data.value),
@@ -28,7 +29,7 @@ const candidateQuery = {
   error: computed(() => (treatment.value ? treatmentCandidateQuery : ordinaryCandidateQuery).error.value ?? null),
   refresh: () => (treatment.value ? treatmentCandidateQuery : ordinaryCandidateQuery).refresh(),
 }
-const candidate = computed(() => candidateQuery.data.value as { status: string, studySessionId: string, assessmentOpportunityId?: string, sessionRevision: number, scheduledStartAt: number, scheduledEndAt: number, timezone: string, objective: { title: string, capability: string, estimatedMinutes: number | null }, plan: { recordRevision: number }, blueprint: { recordRevision: number }, content: { revision: number } | null, teachingProjection?: LearnTodayTeachingProjection | null } | null)
+const candidate = computed(() => candidateQuery.data.value as { status: string, studySessionId: string, assessmentPurpose?: string, assessmentOpportunityId?: string, sessionRevision: number, scheduledStartAt: number, scheduledEndAt: number, timezone: string, objective: { title: string, capability: string, estimatedMinutes: number | null }, plan: { recordRevision: number }, blueprint: { recordRevision: number }, content: { revision: number } | null, teachingProjection?: LearnTodayTeachingProjection | null } | null)
 const candidatePending = computed(() => Boolean(candidateQuery.pending.value))
 const candidateError = computed(() => candidateQuery.error.value ?? null)
 const deepLinkState = computed(() => resolveLearnDeepLinkState({
@@ -70,7 +71,7 @@ const isFuture = computed(() => Boolean(candidate.value && candidate.value.sched
     <section v-else-if="isFuture" data-testid="learn-v2-session-scheduled" class="mx-auto max-w-2xl p-6" aria-live="polite">This session is scheduled for a future time. It will become available at its planned start.</section>
     <LearnV2TodaySession
       v-else
-      :candidate="{ studySessionId: candidate.studySessionId, status: candidate.status, assessmentOpportunityId: candidate.assessmentOpportunityId, sessionRevision: candidate.sessionRevision, contentRevision: candidate.content.revision, planRecordRevision: candidate.plan.recordRevision, blueprintRecordRevision: candidate.blueprint.recordRevision, objectiveTitle: candidate.objective.title, capability: candidate.objective.capability, estimatedMinutes: candidate.objective.estimatedMinutes ?? 25, scheduledStartAt: candidate.scheduledStartAt, scheduledEndAt: candidate.scheduledEndAt, timezone: candidate.timezone, reason: 'workspace', progress: { retained: 0, independent: 0, total: 0 } }"
+      :candidate="{ studySessionId: candidate.studySessionId, status: candidate.status, ...(candidate.assessmentPurpose ? { assessmentPurpose: candidate.assessmentPurpose } : {}), assessmentOpportunityId: candidate.assessmentOpportunityId, sessionRevision: candidate.sessionRevision, contentRevision: candidate.content.revision, planRecordRevision: candidate.plan.recordRevision, blueprintRecordRevision: candidate.blueprint.recordRevision, objectiveTitle: candidate.objective.title, capability: candidate.objective.capability, estimatedMinutes: candidate.objective.estimatedMinutes ?? 25, scheduledStartAt: candidate.scheduledStartAt, scheduledEndAt: candidate.scheduledEndAt, timezone: candidate.timezone, reason: 'workspace', progress: { retained: 0, independent: 0, total: 0 } }"
       :teaching-projection="candidate.teachingProjection ?? null"
       @leave="router.back()"
     />

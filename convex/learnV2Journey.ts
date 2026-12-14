@@ -48,6 +48,8 @@ import {
   shouldFailClosedOnPhaseDRecord,
 } from './lib/learnV2PhaseDCanvasProjection'
 import { observeRootTeachingAccount } from './lib/learnV2TeachingExecution'
+import { isPhaseEDelayedTestOnlySession } from './lib/learnV2PhaseEDelayedCheck'
+import { isTestOnlyMeasurementSession } from './lib/learnV2MeasurementItems'
 import type { VersionedTeachingTxGuard } from './lib/learnV2TeachingSlice4Guards'
 import { journeyHubValidator, journeySessionCandidateValidator, journeyValidator, type nextActionValidator } from './lib/learnV2JourneyValidators'
 
@@ -137,9 +139,9 @@ async function mapProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[0
   return { blueprint: projectFields(blueprintSummary.fields, blueprint), milestones: milestones.map(row => projectFields(milestoneSummary.fields, row)), objectives: objectiveViews }
 }
 
-async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, blueprint: BlueprintRow | null, summaryOnly = false, learningVoid?: Pick<VoidRow, 'phaseGDownstreamAuditPending'> | null, cohort: JourneyTeachingCohort = LEGACY_JOURNEY_COHORT) {
+async function sourceProjection(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, blueprint: BlueprintRow | null, summaryOnly = false, learningVoid?: Pick<VoidRow, 'phaseGDownstreamAuditPending'> | null, cohort: JourneyTeachingCohort = LEGACY_JOURNEY_COHORT, redactTeachingContent = false) {
   if (!blueprint) return { items: [], counts: { total: 0, accepted: 0, evaluated: 0, rejected: 0, unavailable: 0, pending: 0 } }
-  const teachingAllowed = summaryOnly && LEARN_MEASUREMENT_CAPABILITIES.responses ? false : await canReadAssessmentTeaching(ctx, blueprint.learningVoidId, cohort.teachingGuard)
+  const teachingAllowed = redactTeachingContent || (summaryOnly && LEARN_MEASUREMENT_CAPABILITIES.responses) ? false : await canReadAssessmentTeaching(ctx, blueprint.learningVoidId, cohort.teachingGuard)
   const rows = await ctx.db.query('learnSourceSnapshots')
     .withIndex('by_userId_and_blueprintRevisionId', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id))
     .take(MAX_SOURCES + 1)
@@ -276,13 +278,13 @@ function nextAction(voidRow: VoidRow, blueprint: BlueprintRow | null, sourceCoun
   return voidRow.status
 }
 
-async function journey(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, voidRow: VoidRow, folder: Doc<'folders'>, requireBrokenCarry = false, cohort: JourneyTeachingCohort = LEGACY_JOURNEY_COHORT) {
+async function journey(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, voidRow: VoidRow, folder: Doc<'folders'>, requireBrokenCarry = false, cohort: JourneyTeachingCohort = LEGACY_JOURNEY_COHORT, redactTeachingContent = false) {
   if (isPhaseDTeachingRuntimeActive()) {
     const owner = await ctx.db.query('users').withIndex('by_tokenIdentifier', q => q.eq('tokenIdentifier', userId)).unique()
     if (!owner || observeRootTeachingAccount(owner) === 'invalid') return null
   }
   const blueprint = await currentBlueprint(ctx, userId, voidRow)
-  if (blueprint && !cohort.allows([voidRow.teachingExecutionRef, blueprint.teachingExecutionRef])) return null
+  if (blueprint && (!cohort.allows([voidRow.teachingExecutionRef, blueprint.teachingExecutionRef]) || (cohort.teachingGuard && hasStoredPilotScope(blueprint)))) return null
   const projection = LEARN_MEASUREMENT_CAPABILITIES.responses
     ? await privacyRead(ctx, userId, ['mission-plan', voidRow._id], null, ctx => planProjection(ctx, userId, voidRow, false, cohort))
     : await planProjection(ctx, userId, voidRow, false, cohort)
@@ -290,7 +292,7 @@ async function journey(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], use
   const { brokenCarries, ...plan } = projection
   const metadataOnly = brokenCarries || plan.incomplete
   if (requireBrokenCarry && !metadataOnly) return null
-  const sources = await sourceProjection(ctx, userId, blueprint, metadataOnly, voidRow, cohort)
+  const sources = await sourceProjection(ctx, userId, blueprint, metadataOnly, voidRow, cohort, redactTeachingContent)
   const generation = await blueprintGenerationProjection(ctx, userId, blueprint, cohort)
   const metadata = { folder: { _id: folder._id, name: folder.name }, learningVoid: projectFields(voidSummary.fields, voidRow),
     currentBlueprint: blueprint ? projectFields(blueprintSummary.fields, blueprint) : null, generation,
@@ -361,7 +363,7 @@ export async function readJourneyHub(ctx: Parameters<typeof requireLearnV2QueryA
         const owned = await ownedVoid(ctx, userId, row._id, false, cohort)
         if (!owned) continue
         const blueprint = await currentBlueprint(ctx, userId, row)
-        if (blueprint && !cohort.allows([row.teachingExecutionRef, blueprint.teachingExecutionRef])) continue
+        if (blueprint && (!cohort.allows([row.teachingExecutionRef, blueprint.teachingExecutionRef]) || (cohort.teachingGuard && hasStoredPilotScope(blueprint)))) continue
         const sources = await sourceProjection(ctx, userId, LEARN_MEASUREMENT_CAPABILITIES.responses && row.status !== 'source_review' ? null : blueprint, true, row, cohort)
         const plan = await planProjection(ctx, userId, row, true, cohort)
         incomplete ||= !!plan.incomplete
@@ -375,18 +377,23 @@ export async function readJourneyHub(ctx: Parameters<typeof requireLearnV2QueryA
     return incomplete ? { items, status: 'unavailable' as const } : { items }
 }
 
-export async function readJourneyMission(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], id: Id<'learningVoids'> | string | null, cohort: JourneyTeachingCohort) {
-  return await mission(ctx, id, false, cohort)
+export async function readJourneyMission(
+  ctx: Parameters<typeof requireLearnV2QueryAccess>[0],
+  id: Id<'learningVoids'> | string | null,
+  cohort: JourneyTeachingCohort,
+  options?: { requireBrokenCarry?: boolean, redactTeachingContent?: boolean },
+) {
+  return await mission(ctx, id, options?.requireBrokenCarry ?? false, cohort, options?.redactTeachingContent ?? false)
 }
 
-async function mission(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], id?: Id<'learningVoids'> | string | null, requireBrokenCarry = false, cohort: JourneyTeachingCohort = LEGACY_JOURNEY_COHORT) {
+async function mission(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], id?: Id<'learningVoids'> | string | null, requireBrokenCarry = false, cohort: JourneyTeachingCohort = LEGACY_JOURNEY_COHORT, redactTeachingContent = false) {
   const userId = await requireLearnV2QueryAccess(ctx)
   ctx = responsePrivacyReadContext(ctx, userId)
   const target = id === undefined ? await currentMissionId(ctx, userId)
     : typeof id === 'string' ? ctx.db.normalizeId('learningVoids', id) : null
   if (!target) return null
   const owned = await ownedVoid(ctx, userId, target, LEARN_MEASUREMENT_CAPABILITIES.responses && !requireBrokenCarry, cohort)
-  return owned ? await journey(ctx, userId, owned.row, owned.folder, requireBrokenCarry, cohort) : null
+  return owned ? await journey(ctx, userId, owned.row, owned.folder, requireBrokenCarry, cohort, redactTeachingContent) : null
 }
 
 async function currentMissionId(ctx: Parameters<typeof requireLearnV2QueryAccess>[0], userId: string, requireBounded = true) {
@@ -460,6 +467,11 @@ export async function readJourneySessionCandidate(
     const session = await getLearnSession(ctx, studySessionId)
     if (!session || session.userId !== userId || !cohort.allows([owned.row.teachingExecutionRef, session.teachingExecutionRef]) || (cohort.teachingGuard && hasStoredPilotScope(session))) return null
     if (!LEARN_MEASUREMENT_CAPABILITIES.responses && isStoredDedicatedLearnCheck(session)) return null
+    if (cohort.teachingGuard && isTestOnlyMeasurementSession(session)) {
+      if (!isPhaseEDelayedTestOnlySession(session)) return null
+      const opp = session.assessmentOpportunityId ? await ctx.db.get(session.assessmentOpportunityId) : null
+      if (!opp || opp.userId !== userId || !cohort.allows([owned.row.teachingExecutionRef, opp.teachingExecutionRef]) || hasStoredPilotScope(opp)) return null
+    }
     const plan = await ctx.db.get(session.studyPlanRevisionId)
     if (!plan || plan.userId !== userId || plan.learningVoidId !== owned.row._id || !cohort.allows([owned.row.teachingExecutionRef, session.teachingExecutionRef, plan.teachingExecutionRef]) || (cohort.teachingGuard && hasStoredPilotScope(plan))) return null
     const authority = await readLearnSessionPlanAuthority(ctx, userId, session, plan)
@@ -521,6 +533,8 @@ export async function readJourneySessionCandidate(
         if (
           !studyPlan
           || studyPlan.userId !== userId
+          || !cohort.allows([owned.row.teachingExecutionRef, studyPlan.teachingExecutionRef])
+          || (cohort.teachingGuard && hasStoredPilotScope(studyPlan))
           || owned.row.status === 'archived'
           || owned.row.status === 'failed'
           || !await getLiveFolder(ctx, userId, owned.row.folderId)
@@ -545,7 +559,7 @@ export async function readJourneySessionCandidate(
       else if (session.status === 'ready') {
         if (contentIsPinned && content) {
           const studyPlan = await ctx.db.get(plan.studyPlanId)
-          if (!studyPlan || studyPlan.userId !== userId) return null
+          if (!studyPlan || studyPlan.userId !== userId || !cohort.allows([owned.row.teachingExecutionRef, studyPlan.teachingExecutionRef]) || (cohort.teachingGuard && hasStoredPilotScope(studyPlan))) return null
           const admission = await evaluateSessionAdmissionForOwner(ctx, userId, {
             flow: 'today',
             learningVoid: owned.row,
@@ -578,7 +592,7 @@ export async function readJourneySessionCandidate(
       }
       else if (session.status === 'in_progress' && contentIsPinned && content) {
         const studyPlan = await ctx.db.get(plan.studyPlanId)
-        if (!studyPlan || !await isAdmittedSessionContinuationValid(ctx, userId, {
+        if (!studyPlan || studyPlan.userId !== userId || !cohort.allows([owned.row.teachingExecutionRef, studyPlan.teachingExecutionRef]) || (cohort.teachingGuard && hasStoredPilotScope(studyPlan)) || !await isAdmittedSessionContinuationValid(ctx, userId, {
           learningVoid: owned.row,
           blueprintRevision: blueprint,
           studyPlan,
@@ -615,6 +629,7 @@ export async function readJourneySessionCandidate(
         objective,
         content,
         includeSavedResponse: false,
+        ...(cohort.teachingGuard ? { guard: cohort.teachingGuard } : {}),
       })
       const apiProjection = projected
         ? buildTodayTeachingProjection(projected, {
@@ -660,6 +675,7 @@ export async function readJourneySessionCandidate(
       ? admission.opportunityId
       : (cohort.teachingGuard && exposeContent ? session.assessmentOpportunityId : undefined)
     return { status: session.status, studySessionId: session._id, sessionRevision: session.revision, scheduledStartAt: session.scheduledStartAt, scheduledEndAt: session.scheduledEndAt, timezone: session.timezone, objective: { title: objective.title, capability: objective.capability, estimatedMinutes: projectedEstimatedMinutes }, plan: { recordRevision: authority.recordRevision ?? 1 }, blueprint: { recordRevision: blueprint.recordRevision }, content: exposeContent && content ? { revision: content.revision } : null,
+      ...(cohort.teachingGuard && session.assessmentPurpose ? { assessmentPurpose: session.assessmentPurpose } : {}),
       ...(readinessBlock ? { readiness: readinessBlock } : {}),
       ...(teachingPhaseD ? { teachingPhaseD } : {}),
       ...(teachingProjection ? { teachingProjection } : {}),
