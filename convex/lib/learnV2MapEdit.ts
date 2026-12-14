@@ -3,6 +3,7 @@ import { ConvexError, v, type Infer } from 'convex/values'
 import type { Doc, Id } from '../_generated/dataModel'
 import type { MutationCtx } from '../_generated/server'
 import {
+  deriveBlueprintV2ObjectiveDepth,
   LEARN_V2_ASSESSMENT_V2_VERSION,
   LEARN_V2_ASSESSMENT_VERSION,
   LEARN_V2_BLUEPRINT_LIMITS,
@@ -12,6 +13,7 @@ import {
   type LearnV2BlueprintAssessmentContractVersion,
   type LearnV2StructuredAssessmentContract,
 } from '../../shared/learn-v2-blueprint'
+import { resolveStoredBlueprintMapContractVersion } from './learnV2BlueprintAssessmentPolicy'
 
 export const mapEditCandidateValidator = v.object({
   version: v.literal('learn-v2.blueprint-candidate.v1'),
@@ -78,15 +80,24 @@ export async function resolveMapEditCandidate(
   input: Infer<typeof mapEditCandidateValidator>,
   supportingSourceIds: string[],
   gapSourceIds: string[],
-  expectedContractVersion: LearnV2BlueprintAssessmentContractVersion = LEARN_V2_ASSESSMENT_VERSION,
+  prospectiveContractVersion: LearnV2BlueprintAssessmentContractVersion = LEARN_V2_ASSESSMENT_VERSION,
+  options?: {
+    blueprintGeneratorVersion?: string
+    blueprintDesiredDepth?: 'overview' | 'working' | 'deep'
+  },
 ) {
-  // Validate editable fields without normalizing or replacing stored contracts.
-  const candidate = validateLearnV2BlueprintCandidate({ ...input, objectives: input.objectives.map(({ splitFromObjectiveKey: _parent, ...objective }) => ({
-    ...objective, assessmentContract: defaultMapObjectiveContract(expectedContractVersion),
-  })) }, supportingSourceIds, gapSourceIds, { assessmentContractVersion: expectedContractVersion })
   const rows = await ctx.db.query('learnObjectives').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q
     .eq('userId', userId).eq('blueprintRevisionId', blueprintRevisionId)).take(LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives + 1)
   if (rows.length > LEARN_V2_BLUEPRINT_LIMITS.maximumObjectives) rejectMapEdit('objective_identity_unavailable')
+  const resolvedContractVersion = resolveStoredBlueprintMapContractVersion(
+    { generatorVersion: options?.blueprintGeneratorVersion },
+    rows,
+    prospectiveContractVersion,
+  )
+  // Validate editable fields without normalizing or replacing stored contracts.
+  const candidate = validateLearnV2BlueprintCandidate({ ...input, objectives: input.objectives.map(({ splitFromObjectiveKey: _parent, ...objective }) => ({
+    ...objective, assessmentContract: defaultMapObjectiveContract(resolvedContractVersion),
+  })) }, supportingSourceIds, gapSourceIds, { assessmentContractVersion: resolvedContractVersion })
   const existing = new Map<string, Doc<'learnObjectives'>>()
   for (const row of rows) {
     const key = row.stableKey ?? `objective-${row.order + 1}`
@@ -95,20 +106,34 @@ export async function resolveMapEditCandidate(
   }
   const retained = new Set(candidate.objectives.map(row => row.key))
   const parents = new Map(candidate.objectives.map((row, index) => [row.key, input.objectives[index]!.splitFromObjectiveKey]))
-  return { ...candidate, objectives: candidate.objectives.map(objective => {
-    const original = existing.get(objective.key)
-    const parentKey = parents.get(objective.key)
-    let contract = original?.assessmentContract
-    if (original) {
-      if (parentKey !== undefined) rejectMapEdit('invalid_split_parent')
-    }
-    else if (parentKey !== undefined) {
-      const parent = existing.get(parentKey)
-      if (!parent || !retained.has(parentKey)) rejectMapEdit('invalid_split_parent')
-      requireServerAssessmentContract(parent.assessmentContract, expectedContractVersion)
-      contract = parent.assessmentContract
-    }
-    else contract = defaultMapObjectiveContract(expectedContractVersion)
-    return { ...objective, assessmentContract: contract }
-  }) }
+  const fallbackV2Depth = deriveBlueprintV2ObjectiveDepth(options?.blueprintDesiredDepth)
+  return {
+    ...candidate,
+    resolvedContractVersion,
+    objectives: candidate.objectives.map((objective) => {
+      const original = existing.get(objective.key)
+      const parentKey = parents.get(objective.key)
+      let contract = original?.assessmentContract
+      let depth = objective.depth
+      if (original) {
+        if (parentKey !== undefined) rejectMapEdit('invalid_split_parent')
+        if (resolvedContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION) {
+          requireServerAssessmentContract(original.assessmentContract, resolvedContractVersion)
+        }
+        depth = objective.depth ?? original.depth ?? (resolvedContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION ? fallbackV2Depth : undefined)
+      }
+      else if (parentKey !== undefined) {
+        const parent = existing.get(parentKey)
+        if (!parent || !retained.has(parentKey)) rejectMapEdit('invalid_split_parent')
+        requireServerAssessmentContract(parent.assessmentContract, resolvedContractVersion)
+        contract = parent.assessmentContract
+        depth = objective.depth ?? parent.depth ?? (resolvedContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION ? fallbackV2Depth : undefined)
+      }
+      else {
+        contract = defaultMapObjectiveContract(resolvedContractVersion)
+        depth = objective.depth ?? (resolvedContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION ? fallbackV2Depth : undefined)
+      }
+      return { ...objective, depth, assessmentContract: contract }
+    }),
+  }
 }

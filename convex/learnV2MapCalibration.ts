@@ -9,11 +9,15 @@ import { internal } from './_generated/api'
 import { hasLearnV2Access, requireLearnV2MutationAccess } from './lib/learnV2Access'
 import {
   LEARN_V2_ASSESSMENT_V2_VERSION,
+  LEARN_V2_BLUEPRINT_GENERATOR_V2_VERSION,
   LEARN_V2_BLUEPRINT_LIMITS,
   validateLearnV2AssessmentContractV2,
   type LearnV2BlueprintAssessmentContractVersion,
 } from '../shared/learn-v2-blueprint'
-import { resolveProspectiveBlueprintAssessmentContractVersion } from './lib/learnV2BlueprintAssessmentPolicy'
+import {
+  resolveProspectiveBlueprintAssessmentContractVersion,
+  resolveStoredBlueprintMapContractVersion,
+} from './lib/learnV2BlueprintAssessmentPolicy'
 import { mapEditCandidateValidator, rejectStaleMapEdit, requireServerAssessmentContract, resolveMapEditCandidate } from './lib/learnV2MapEdit'
 import { deriveMastery } from '../shared/learn-v2-mastery'
 import { requireActiveBlueprint } from './lib/learnV2BlueprintAuthority'
@@ -301,7 +305,7 @@ export async function replaceDraftMapInTx(
   const supportingSourceIds = []
   for (const source of sources) if (await sourceCanSupport(ctx, userId, blueprint, source)) supportingSourceIds.push(String(source._id))
   const gapSourceIds = sources.filter(source => source.evidencePurgedAt === undefined && source.status !== 'rejected').map(source => String(source._id))
-  const expectedContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
+  const prospectiveContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
     blueprint.teachingExecutionRef,
     learningVoid.teachingExecutionRef,
   ])
@@ -312,7 +316,11 @@ export async function replaceDraftMapInTx(
     args.candidate,
     supportingSourceIds,
     gapSourceIds,
-    expectedContractVersion,
+    prospectiveContractVersion,
+    {
+      blueprintGeneratorVersion: blueprint.generatorVersion,
+      blueprintDesiredDepth: blueprint.desiredDepth,
+    },
   )
   if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity) {
     await invalidateDraftBlueprintConceptMappingsInTx(ctx, userId, {
@@ -341,7 +349,10 @@ export async function replaceDraftMapInTx(
   }
   const now = Date.now()
   const recordRevision = blueprint.recordRevision + 1
-  await ctx.db.patch(blueprint._id, { status: 'map_review', recordRevision, generatorVersion: candidate.generatorVersion, updatedAt: now })
+  const persistedGeneratorVersion = candidate.resolvedContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+    ? LEARN_V2_BLUEPRINT_GENERATOR_V2_VERSION
+    : candidate.generatorVersion
+  await ctx.db.patch(blueprint._id, { status: 'map_review', recordRevision, generatorVersion: persistedGeneratorVersion, updatedAt: now })
   if (!preserveLiveVoidAuthority) {
     await ctx.db.patch(learningVoid._id, { revision: learningVoid.revision + 1, lastIdempotencyKey: args.idempotencyKey, updatedAt: now })
   }
@@ -377,6 +388,7 @@ async function validateStoredMap(
   const milestones = await ctx.db.query('learnMilestones').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id)).take(7)
   const objectives = await ctx.db.query('learnObjectives').withIndex('by_userId_and_blueprintRevisionId_and_order', q => q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id)).take(16)
   if (milestones.length < 3 || milestones.length > 6 || objectives.length < 6 || objectives.length > 15) throw new Error('Blueprint map is incomplete')
+  const mapContractVersion = resolveStoredBlueprintMapContractVersion(blueprint, objectives, expectedContractVersion)
   const milestoneIds = new Set(milestones.map(row => String(row._id)))
   const usedMilestoneIds = new Set<string>()
   const objectiveIds = new Set(objectives.map(row => String(row._id)))
@@ -386,7 +398,7 @@ async function validateStoredMap(
   for (const objective of objectives) {
     if (!objective.milestoneId || !milestoneIds.has(String(objective.milestoneId))) throw new Error('Blueprint objective milestone scope mismatch')
     usedMilestoneIds.add(String(objective.milestoneId))
-    requireServerAssessmentContract(objective.assessmentContract, expectedContractVersion)
+    requireServerAssessmentContract(objective.assessmentContract, mapContractVersion)
     const links = await ctx.db.query('learnObjectiveSources').withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q => q.eq('userId', userId).eq('objectiveId', objective._id)).take(LEARN_V2_BLUEPRINT_LIMITS.maximumSourcesPerObjective + 1)
     if (links.length > LEARN_V2_BLUEPRINT_LIMITS.maximumSourcesPerObjective) throw new Error('Blueprint objective source set exceeds its bounded contract')
     sourceLinkCount += links.length

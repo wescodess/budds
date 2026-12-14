@@ -85,11 +85,8 @@ import {
   publicationCatalog,
 } from './learnV2ArtifactLineage'
 import {
-  MEASUREMENT_NOVELTY_VERSION,
-  MEASUREMENT_PUBLICATION_VERSION,
-  measurementDigest,
-  measurementItemAdapters,
-  readMeasurementCorpusDigestForCatalog,
+  verifyInstructionalNoveltyBinding,
+  type NoveltyValidationScope,
 } from './learnV2MeasurementItems'
 import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
 import {
@@ -844,60 +841,6 @@ type CaseNoveltyAssessment =
   | { status: 'paraphrase_exposed', reasonCodes: string[] }
   | { status: 'unknown', reasonCodes: string[] }
   | { status: 'unavailable', reasonCodes: string[] }
-
-type NoveltyValidationScope = {
-  learningVoidId: Id<'learningVoids'>
-  blueprintRevisionId: Id<'learnBlueprintRevisions'>
-  blueprintRecordRevision: number
-  objectiveId: Id<'learnObjectives'>
-  assessmentContractVersion: string
-  assessmentContractDigest: string
-  depth: Doc<'learnMeasurementValidations'>['depth']
-}
-
-async function verifyInstructionalNoveltyBinding(
-  ctx: ReadCtx,
-  userId: string,
-  catalog: Doc<'learnAssessmentCatalogs'> | null,
-  caseRow: Doc<'learnAssessmentCases'>,
-  validation: Doc<'learnMeasurementValidations'>,
-  scope: NoveltyValidationScope,
-): Promise<{ ok: true } | { ok: false, reasonCode: 'case_novelty_validation_mismatch' | 'case_novelty_validation_stale' }> {
-  const expectedSubjectDigest = await measurementDigest({
-    scenarioFingerprint: caseRow.scenarioFingerprint,
-    solutionFingerprint: caseRow.solutionFingerprint,
-  })
-  if (
-    validation.reasonCode !== 'instructional_holdout_checked'
-    || validation.learningVoidId !== scope.learningVoidId
-    || validation.blueprintRevisionId !== scope.blueprintRevisionId
-    || validation.blueprintRecordRevision !== scope.blueprintRecordRevision
-    || validation.objectiveId !== scope.objectiveId
-    || validation.assessmentContractVersion !== scope.assessmentContractVersion
-    || validation.assessmentContractDigest !== scope.assessmentContractDigest
-    || validation.depth !== scope.depth
-    || validation.subjectDigest !== expectedSubjectDigest
-    || validation.validatorVersion !== measurementItemAdapters.version
-    || validation.promptVersion !== MEASUREMENT_PUBLICATION_VERSION
-  ) {
-    return { ok: false, reasonCode: 'case_novelty_validation_mismatch' }
-  }
-  const expectedHarnessDigest = await measurementDigest({
-    policy: MEASUREMENT_NOVELTY_VERSION,
-    corpus: validation.corpusDigest,
-  })
-  if (validation.harnessArtifactDigest !== expectedHarnessDigest) {
-    return { ok: false, reasonCode: 'case_novelty_validation_stale' }
-  }
-  if (!catalog) {
-    return { ok: false, reasonCode: 'case_novelty_validation_stale' }
-  }
-  const liveCorpus = await readMeasurementCorpusDigestForCatalog(ctx, userId, catalog, caseRow.pilotSpaceId)
-  if (liveCorpus.status !== 'ok' || validation.corpusDigest !== liveCorpus.digest) {
-    return { ok: false, reasonCode: 'case_novelty_validation_stale' }
-  }
-  return { ok: true }
-}
 
 async function checkCandidateCaseNovelty(
   ctx: ReadCtx,

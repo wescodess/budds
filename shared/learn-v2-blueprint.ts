@@ -5,8 +5,17 @@ import {
 } from './learn-phase-e-capabilities'
 import { LearnInputValidationError } from './learn-v2-errors'
 export const LEARN_V2_BLUEPRINT_CANDIDATE_VERSION = 'learn-v2.blueprint-candidate.v1' as const
+export const LEARN_V2_BLUEPRINT_GENERATOR_V2_VERSION = 'learn-v2.blueprint-generator.v2' as const
 export const LEARN_V2_ASSESSMENT_VERSION = 'learn-v2.assessment.v1' as const
 export { LEARN_V2_ASSESSMENT_V2_VERSION }
+
+export function deriveBlueprintV2ObjectiveDepth(
+  desiredDepth: 'overview' | 'working' | 'deep' | undefined,
+): 'foundational' | 'working' | 'advanced' {
+  if (desiredDepth === 'overview') return 'foundational'
+  if (desiredDepth === 'deep') return 'advanced'
+  return 'working'
+}
 export const LEARN_V2_BLUEPRINT_LIMITS = {
   minimumMilestones: 3,
   maximumMilestones: 6,

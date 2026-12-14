@@ -12,6 +12,7 @@ import {
   type QueryCtx,
 } from './lib/pilotSpaceFunctions'
 import { internalAction } from './_generated/server'
+import { hasAccountDeletionTombstone } from './lib/accountDeletionTombstone'
 import { hasLearnV2Access, requireLearnV2MutationAccess, requireLearnV2QueryAccess } from './lib/learnV2Access'
 import { requireLearnV2RootAccess, type LearnV2RootAccess } from './lib/learnV2TeachingRootAccess'
 import { hasStoredPilotScope } from './lib/learnV2PilotBoundary'
@@ -28,14 +29,16 @@ import {
   type LearnTeachingRegistrationMode,
 } from './lib/learnV2TeachingExecution'
 import {
+  deriveBlueprintV2ObjectiveDepth,
   LEARN_V2_ASSESSMENT_V2_VERSION,
   LEARN_V2_ASSESSMENT_VERSION,
+  LEARN_V2_BLUEPRINT_GENERATOR_V2_VERSION,
   LEARN_V2_BLUEPRINT_LIMITS,
   parseLearnV2BlueprintAliasCandidate,
   validateLearnV2BlueprintCandidate,
   type LearnV2BlueprintAssessmentContractVersion,
+  type LearnV2StructuredAssessmentContract,
 } from '../shared/learn-v2-blueprint'
-import { learnV2AssessmentContractV2Validator } from '../shared/learn-v2-mastery-ladder'
 import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../shared/learn-phase-e-capabilities'
 import { resolveProspectiveBlueprintAssessmentContractVersion } from './lib/learnV2BlueprintAssessmentPolicy'
 import { bindCommittedBlueprintConceptLineageInTx } from './lib/learnConceptLineage'
@@ -81,7 +84,7 @@ function sourcePolicyAllowsOrigin(intent: BlueprintIntent, origin: Doc<'learnSou
   return true
 }
 
-const assessmentContractV1Validator = v.object({
+const assessmentContractValidator = v.object({
   version: v.literal('learn-v2.assessment.v1'),
   kind: v.union(v.literal('machine_checkable'), v.literal('bounded_rubric')),
   responseFormat: v.union(v.literal('short_text'), v.literal('structured')),
@@ -93,11 +96,6 @@ const assessmentContractV1Validator = v.object({
     weightPercent: v.number(),
   })),
 })
-
-const assessmentContractValidator = v.union(
-  assessmentContractV1Validator,
-  learnV2AssessmentContractV2Validator,
-)
 
 const blueprintCandidateValidator = v.object({
   version: v.literal('learn-v2.blueprint-candidate.v1'),
@@ -1171,6 +1169,103 @@ export const blockBlueprintGeneration = internalMutation({
   },
 })
 
+export async function markBlueprintProviderDispatchStartedInTx(
+  ctx: MutationCtx,
+  args: {
+    tokenIdentifier: string
+    jobId: Id<'learnJobs'>
+    leaseToken: string
+    expectedRevision: number
+    supportingSourceSnapshotIds: Id<'learnSourceSnapshots'>[]
+    providerModel?: string
+    expectedAssessmentContractVersion?: LearnV2BlueprintAssessmentContractVersion
+  },
+): Promise<
+  | { status: 'running' }
+  | { status: 'blocked', reason: 'access_revoked' | 'source_input_unavailable' | 'source_set_changed' }
+> {
+  const job = await ctx.db.get(args.jobId)
+  if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) {
+    throw new Error('Blueprint generation lease unavailable')
+  }
+  if ((await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') {
+    throw new Error('Blueprint generation lease unavailable')
+  }
+  const now = Date.now()
+  if (job.status !== 'running' || job.revision !== args.expectedRevision
+    || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= now) {
+    throw new Error('Blueprint generation lease unavailable')
+  }
+  const uniqueSupportingIds = [...new Map(args.supportingSourceSnapshotIds.map(sourceId => [String(sourceId), sourceId])).values()]
+  if (uniqueSupportingIds.length > LEARN_V2_BLUEPRINT_LIMITS.maximumAcceptedSources) throw new Error('Blueprint supporting source set exceeds its limit')
+  if (args.providerModel !== undefined && !isLearnOpenWeightRoutingEnabled()) {
+    throw new Error('Blueprint generation lease unavailable')
+  }
+  const enforceLiveAuthority = args.expectedAssessmentContractVersion !== undefined
+    || HAS_APPROVED_LEARN_TEACHING_EPOCHS
+    || HAS_PHASE_E_CAPABILITIES
+    || job.teachingExecutionRef !== undefined
+  if (enforceLiveAuthority) {
+    const terminalizeDispatchRefusal = async (reason: 'access_revoked' | 'source_input_unavailable' | 'source_set_changed') => {
+      await ctx.db.patch(job._id, {
+        status: 'blocked',
+        terminalReason: reason,
+        revision: job.revision + 1,
+        leaseToken: undefined,
+        leaseExpiresAt: undefined,
+        checkpoint: undefined,
+        updatedAt: now,
+      })
+      return { status: 'blocked' as const, reason }
+    }
+    if (
+      (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier))
+      || !(await hasLearnV2Access(ctx, args.tokenIdentifier))
+    ) {
+      return await terminalizeDispatchRefusal('access_revoked')
+    }
+    if (!job.blueprintRevisionId) {
+      return await terminalizeDispatchRefusal('source_input_unavailable')
+    }
+    let learningVoid: Doc<'learningVoids'>
+    let blueprint: Doc<'learnBlueprintRevisions'>
+    try {
+      learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, job.learningVoidId)
+      blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, job.blueprintRevisionId)
+    }
+    catch {
+      return await terminalizeDispatchRefusal('source_input_unavailable')
+    }
+    if ((await resolveBlueprintJobContinuation(ctx, job, { learningVoid, blueprint })).kind === 'unavailable') {
+      return await terminalizeDispatchRefusal('source_input_unavailable')
+    }
+    if (
+      learningVoid.status !== 'source_review'
+      || blueprint.status !== 'source_review'
+      || learningVoid.revision !== job.expectedVoidRevision
+      || blueprint.recordRevision !== job.expectedBlueprintRecordRevision
+    ) {
+      return await terminalizeDispatchRefusal('source_set_changed')
+    }
+    const expectedContractVersion = args.expectedAssessmentContractVersion ?? LEARN_V2_ASSESSMENT_VERSION
+    const liveContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
+      job.teachingExecutionRef,
+      blueprint.teachingExecutionRef,
+      learningVoid.teachingExecutionRef,
+    ])
+    if (liveContractVersion !== expectedContractVersion) {
+      return await terminalizeDispatchRefusal('source_set_changed')
+    }
+  }
+  await ctx.db.patch(job._id, {
+    checkpoint: 'provider_dispatch_started',
+    dispatchSupportingSourceSnapshotIds: uniqueSupportingIds,
+    ...(args.providerModel !== undefined ? { providerModel: args.providerModel, modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}),
+    updatedAt: now,
+  })
+  return { status: 'running' as const }
+}
+
 export const markBlueprintProviderDispatchStarted = internalMutation({
   args: {
     tokenIdentifier: v.string(),
@@ -1181,29 +1276,7 @@ export const markBlueprintProviderDispatchStarted = internalMutation({
     providerModel: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE) {
-      throw new Error('Blueprint generation lease unavailable')
-    }
-    if ((await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') {
-      throw new Error('Blueprint generation lease unavailable')
-    }
-    if (job.status !== 'running' || job.revision !== args.expectedRevision
-      || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) {
-      throw new Error('Blueprint generation lease unavailable')
-    }
-    const uniqueSupportingIds = [...new Map(args.supportingSourceSnapshotIds.map(sourceId => [String(sourceId), sourceId])).values()]
-    if (uniqueSupportingIds.length > LEARN_V2_BLUEPRINT_LIMITS.maximumAcceptedSources) throw new Error('Blueprint supporting source set exceeds its limit')
-    if (args.providerModel !== undefined && !isLearnOpenWeightRoutingEnabled()) {
-      throw new Error('Blueprint generation lease unavailable')
-    }
-    await ctx.db.patch(job._id, {
-      checkpoint: 'provider_dispatch_started',
-      dispatchSupportingSourceSnapshotIds: uniqueSupportingIds,
-      ...(args.providerModel !== undefined ? { providerModel: args.providerModel, modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}),
-      updatedAt: Date.now(),
-    })
-    return { status: 'running' as const }
+    return await markBlueprintProviderDispatchStartedInTx(ctx, args)
   },
 })
 
@@ -1533,16 +1606,39 @@ export const executeBlueprintGeneration = internalAction({
         ? LEARN_V2_ASSESSMENT_V2_VERSION
         : LEARN_V2_ASSESSMENT_VERSION
     const useV2AssessmentSchema = expectedAssessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
-    await ctx.runMutation(internal.learnV2Blueprints.markBlueprintProviderDispatchStarted, {
-      tokenIdentifier: args.tokenIdentifier,
-      jobId: args.jobId,
-      leaseToken: lease.leaseToken,
-      expectedRevision: begun.revision,
-      supportingSourceSnapshotIds: providerSources
-        .filter(source => source.accepted && source.availability === 'available')
-        .map(source => source.sourceSnapshotId),
-      ...(useOpenWeightBlueprint ? { providerModel: model } : {}),
-    })
+    const supportingSourceSnapshotIds = providerSources
+      .filter(source => source.accepted && source.availability === 'available')
+      .map(source => source.sourceSnapshotId)
+    const dispatchResult: { status: string } = useV2AssessmentSchema
+      ? await ctx.runMutation(internal.learnV2Teaching.markTreatmentBlueprintProviderDispatchStarted, {
+          tokenIdentifier: args.tokenIdentifier,
+          jobId: args.jobId,
+          leaseToken: lease.leaseToken,
+          expectedRevision: begun.revision,
+          supportingSourceSnapshotIds,
+          assessmentContractVersion: LEARN_V2_ASSESSMENT_V2_VERSION,
+          ...(useOpenWeightBlueprint ? { providerModel: model } : {}),
+        })
+      : await ctx.runMutation(internal.learnV2Blueprints.markBlueprintProviderDispatchStarted, {
+          tokenIdentifier: args.tokenIdentifier,
+          jobId: args.jobId,
+          leaseToken: lease.leaseToken,
+          expectedRevision: begun.revision,
+          supportingSourceSnapshotIds,
+          ...(useOpenWeightBlueprint ? { providerModel: model } : {}),
+        })
+    if (dispatchResult.status !== 'running') {
+      if (dispatchResult.status === 'unavailable') {
+        await ctx.runMutation(internal.learnV2Blueprints.terminalizeBlueprintGeneration, {
+          tokenIdentifier: args.tokenIdentifier,
+          jobId: args.jobId,
+          expectedRevision: begun.revision,
+          leaseToken: lease.leaseToken,
+          reason: 'source_set_changed',
+        })
+      }
+      return { status: 'blocked' }
+    }
     let responseText: string
     let providerResponseId: string
     let providerResponseModel: string
@@ -1633,15 +1729,34 @@ export const executeBlueprintGeneration = internalAction({
       }),
     }
     try {
-      await ctx.runMutation(internal.learnV2Blueprints.commitBlueprintCandidate, {
-        tokenIdentifier: args.tokenIdentifier,
-        jobId: args.jobId,
-        leaseToken: lease.leaseToken,
-        expectedJobRevision: begun.revision,
-        candidate: resolvedCandidate,
-        providerResponseId,
-        providerResponseModel,
-      })
+      if (useV2AssessmentSchema) {
+        const committed: { status: string } = await ctx.runMutation(
+          internal.learnV2Teaching.commitTreatmentBlueprintCandidate,
+          {
+            tokenIdentifier: args.tokenIdentifier,
+            jobId: args.jobId,
+            leaseToken: lease.leaseToken,
+            expectedJobRevision: begun.revision,
+            candidate: resolvedCandidate as never,
+            providerResponseId,
+            providerResponseModel,
+          },
+        )
+        if (committed.status !== 'map_review') {
+          throw new Error('Blueprint v2 commit is unavailable')
+        }
+      }
+      else {
+        await ctx.runMutation(internal.learnV2Blueprints.commitBlueprintCandidate, {
+          tokenIdentifier: args.tokenIdentifier,
+          jobId: args.jobId,
+          leaseToken: lease.leaseToken,
+          expectedJobRevision: begun.revision,
+          candidate: resolvedCandidate as never,
+          providerResponseId,
+          providerResponseModel,
+        })
+      }
     }
     catch {
       await ctx.runMutation(internal.learnV2Blueprints.terminalizeBlueprintGeneration, {
@@ -1667,6 +1782,219 @@ async function existingMap(ctx: MutationCtx | QueryCtx, userId: string, blueprin
   return { milestones, objectives }
 }
 
+export type BlueprintCandidateCommitInput = {
+  version: 'learn-v2.blueprint-candidate.v1'
+  generatorVersion: string
+  milestones: Array<{
+    key: string
+    order: number
+    title: string
+    description?: string
+  }>
+  objectives: Array<{
+    key: string
+    milestoneKey: string
+    order: number
+    title: string
+    capability: string
+    estimatedMinutes: number
+    depth?: 'foundational' | 'working' | 'advanced'
+    coverage: 'strong' | 'partial' | 'gap'
+    gapReason?: string
+    sourceSnapshotIds: Id<'learnSourceSnapshots'>[]
+    gapSourceSnapshotIds?: Id<'learnSourceSnapshots'>[]
+    prerequisiteObjectiveKeys: string[]
+    assessmentContract: LearnV2StructuredAssessmentContract
+  }>
+}
+
+export async function commitBlueprintCandidateInTx(
+  ctx: MutationCtx,
+  args: {
+    tokenIdentifier: string
+    jobId: Id<'learnJobs'>
+    leaseToken: string
+    expectedJobRevision: number
+    providerResponseId?: string
+    providerResponseModel?: string
+    candidate: BlueprintCandidateCommitInput
+  },
+  options?: { allowV2AssessmentContract?: boolean },
+) {
+  const allowV2 = options?.allowV2AssessmentContract === true
+  assertPositiveRevision(args.expectedJobRevision, 'Expected job revision')
+  if ((args.providerResponseId === undefined) !== (args.providerResponseModel === undefined)) throw new Error('Blueprint provider provenance is incomplete')
+  const providerResponseId = args.providerResponseId === undefined ? undefined : boundedIntentText(args.providerResponseId).slice(0, 200)
+  const providerResponseModel = args.providerResponseModel === undefined ? undefined : boundedIntentText(args.providerResponseModel).slice(0, 200)
+  if (allowV2 && (await hasAccountDeletionTombstone(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
+  if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
+  const job = await ctx.db.get(args.jobId)
+  if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE || !job.blueprintRevisionId) throw new Error('Blueprint generation job not found')
+  if ((HAS_APPROVED_LEARN_TEACHING_EPOCHS || job.teachingExecutionRef !== undefined)
+    && (await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') {
+    throw new Error('Blueprint generation job not found')
+  }
+  const submittedCandidateDigest = await digest(args.candidate)
+  if (job.status === 'awaiting_approval') {
+    if (!job.candidateDigest || job.candidateDigest !== submittedCandidateDigest) throw new Error('Blueprint commit replay candidate mismatch')
+    return { jobId: job._id, blueprintRevisionId: job.blueprintRevisionId, status: 'map_review' as const, replayed: true }
+  }
+  if (job.revision !== args.expectedJobRevision) throw new Error('Blueprint generation job revision conflict')
+  if (job.status !== 'running' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Blueprint generation lease unavailable')
+  const learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, job.learningVoidId)
+  const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, job.blueprintRevisionId)
+  if ((await resolveBlueprintJobContinuation(ctx, job, { learningVoid, blueprint })).kind === 'unavailable') {
+    throw new Error('Blueprint generation job not found')
+  }
+  if (learningVoid.status !== 'source_review' || blueprint.status !== 'source_review') throw new Error('Blueprint is no longer ready for generation')
+  if (learningVoid.revision !== job.expectedVoidRevision || blueprint.recordRevision !== job.expectedBlueprintRecordRevision) throw new Error('Blueprint generation input revision conflict')
+  const sources = await acceptedSources(ctx, args.tokenIdentifier, blueprint)
+  const reviewed = await reviewedSources(ctx, args.tokenIdentifier, blueprint, sources)
+  const currentInputDigest = await generationInputDigest(ctx, args.tokenIdentifier, blueprint, blueprintIntent(blueprint), sources, reviewed)
+  if (currentInputDigest !== job.inputDigest) throw new Error('Blueprint generation source set changed')
+  const acceptedSourceIds = new Set(sources.map(source => String(source._id)))
+  let supportingSourceIds = job.dispatchSupportingSourceSnapshotIds?.map(String)
+  if (supportingSourceIds) {
+    if (supportingSourceIds.some(sourceId => !acceptedSourceIds.has(sourceId))) throw new Error('Blueprint supporting source set changed')
+  }
+  else {
+    supportingSourceIds = []
+    for (const source of sources) {
+      if ((await sourceGenerationProjection(ctx, args.tokenIdentifier, blueprint, source)).availability === 'available') {
+        supportingSourceIds.push(String(source._id))
+      }
+    }
+  }
+  const expectedAssessmentContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
+    job.teachingExecutionRef,
+    blueprint.teachingExecutionRef,
+    learningVoid.teachingExecutionRef,
+  ])
+  if (allowV2) {
+    if (
+      !HAS_PHASE_E_CAPABILITIES
+      || !LEARN_PHASE_E_CAPABILITIES.masteryLadder
+      || expectedAssessmentContractVersion !== LEARN_V2_ASSESSMENT_V2_VERSION
+    ) {
+      throw new Error('Blueprint v2 assessment contract is unavailable')
+    }
+  }
+  else if (expectedAssessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION) {
+    throw new Error('Blueprint candidate requires versioned v2 commit')
+  }
+  const candidate = validateLearnV2BlueprintCandidate(
+    args.candidate,
+    supportingSourceIds,
+    reviewed.map(source => String(source._id)),
+    { assessmentContractVersion: expectedAssessmentContractVersion },
+  )
+  const prior = await existingMap(ctx, args.tokenIdentifier, blueprint._id)
+  if (prior.milestones.length > 0 || prior.objectives.length > 0) throw new Error('Blueprint revision already has map content')
+
+  const milestoneIds = new Map<string, Id<'learnMilestones'>>()
+  for (const milestone of candidate.milestones) {
+    const milestoneId = await ctx.db.insert('learnMilestones', {
+      userId: args.tokenIdentifier,
+      blueprintRevisionId: blueprint._id,
+      stableKey: milestone.key,
+      order: milestone.order,
+      title: milestone.title,
+      description: milestone.description,
+    })
+    milestoneIds.set(milestone.key, milestoneId)
+  }
+  const fallbackV2Depth = deriveBlueprintV2ObjectiveDepth(blueprint.desiredDepth)
+  const objectiveIds = new Map<string, Id<'learnObjectives'>>()
+  for (const objective of candidate.objectives) {
+    const milestoneId = milestoneIds.get(objective.milestoneKey)
+    if (!milestoneId) throw new Error('Blueprint objective milestone disappeared')
+    const objectiveId = await ctx.db.insert('learnObjectives', {
+      userId: args.tokenIdentifier,
+      blueprintRevisionId: blueprint._id,
+      stableKey: objective.key,
+      milestoneId,
+      order: objective.order,
+      title: objective.title,
+      capability: objective.capability,
+      estimatedMinutes: objective.estimatedMinutes,
+      depth: objective.depth ?? (expectedAssessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION ? fallbackV2Depth : undefined),
+      coverage: objective.coverage,
+      gapReason: objective.gapReason,
+      assessmentContract: objective.assessmentContract,
+    })
+    objectiveIds.set(objective.key, objectiveId)
+    for (const sourceSnapshotId of objective.sourceSnapshotIds) {
+      await ctx.db.insert('learnObjectiveSources', {
+        userId: args.tokenIdentifier,
+        objectiveId,
+        sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>,
+        coverage: objective.coverage,
+      })
+    }
+    for (const sourceSnapshotId of objective.gapSourceSnapshotIds) {
+      await ctx.db.insert('learnObjectiveSources', {
+        userId: args.tokenIdentifier,
+        objectiveId,
+        sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>,
+        coverage: 'gap',
+      })
+    }
+  }
+  for (const objective of candidate.objectives) {
+    const objectiveId = objectiveIds.get(objective.key)
+    if (!objectiveId) throw new Error('Blueprint objective disappeared')
+    for (const prerequisiteKey of objective.prerequisiteObjectiveKeys) {
+      const prerequisiteObjectiveId = objectiveIds.get(prerequisiteKey)
+      if (!prerequisiteObjectiveId) throw new Error('Blueprint prerequisite disappeared')
+      await ctx.db.insert('learnObjectivePrerequisites', {
+        userId: args.tokenIdentifier,
+        blueprintRevisionId: blueprint._id,
+        objectiveId,
+        prerequisiteObjectiveId,
+      })
+    }
+  }
+
+  const now = Date.now()
+  if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity) {
+    await bindCommittedBlueprintConceptLineageInTx(ctx, args.tokenIdentifier, {
+      blueprintRevisionId: blueprint._id,
+      committedObjectiveIds: [...objectiveIds.values()],
+      objectiveCount: candidate.objectives.length,
+      maxCriteriaCount: Math.max(0, ...candidate.objectives.map(objective => objective.assessmentContract.criteria.length)),
+      now,
+    })
+  }
+  await ctx.db.patch(blueprint._id, {
+    status: 'map_review',
+    recordRevision: blueprint.recordRevision + 1,
+    generationInputDigest: currentInputDigest,
+    generationSupportingSourceSnapshotIds: supportingSourceIds.map(sourceId => sourceId as Id<'learnSourceSnapshots'>),
+    generatorVersion: expectedAssessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION
+      ? LEARN_V2_BLUEPRINT_GENERATOR_V2_VERSION
+      : candidate.generatorVersion,
+    generationProvider: providerResponseModel === undefined ? undefined : 'openrouter_via_cloudflare_ai_gateway',
+    generationModel: providerResponseModel,
+    generationRequestId: providerResponseId,
+    generatedAt: now,
+    updatedAt: now,
+  })
+  await ctx.db.patch(learningVoid._id, { status: 'map_review', revision: learningVoid.revision + 1, updatedAt: now })
+  await ctx.db.patch(job._id, {
+    status: 'awaiting_approval',
+    revision: job.revision + 1,
+    candidateDigest: submittedCandidateDigest,
+    providerResponseId,
+    providerResponseModel,
+    leaseToken: undefined,
+    leaseExpiresAt: undefined,
+    checkpoint: undefined,
+    terminalReason: undefined,
+    updatedAt: now,
+  })
+  return { jobId: job._id, blueprintRevisionId: blueprint._id, status: 'map_review' as const, replayed: false }
+}
+
 export const commitBlueprintCandidate = internalMutation({
   args: {
     tokenIdentifier: v.string(),
@@ -1678,167 +2006,7 @@ export const commitBlueprintCandidate = internalMutation({
     candidate: blueprintCandidateValidator,
   },
   handler: async (ctx, args) => {
-    assertPositiveRevision(args.expectedJobRevision, 'Expected job revision')
-    if ((args.providerResponseId === undefined) !== (args.providerResponseModel === undefined)) throw new Error('Blueprint provider provenance is incomplete')
-    const providerResponseId = args.providerResponseId === undefined ? undefined : boundedIntentText(args.providerResponseId).slice(0, 200)
-    const providerResponseModel = args.providerResponseModel === undefined ? undefined : boundedIntentText(args.providerResponseModel).slice(0, 200)
-    if (!(await hasLearnV2Access(ctx, args.tokenIdentifier))) throw new Error('Learn V2 access denied')
-    const job = await ctx.db.get(args.jobId)
-    if (!job || job.userId !== args.tokenIdentifier || job.type !== BLUEPRINT_JOB_TYPE || !job.blueprintRevisionId) throw new Error('Blueprint generation job not found')
-    if ((HAS_APPROVED_LEARN_TEACHING_EPOCHS || job.teachingExecutionRef !== undefined)
-      && (await resolveBlueprintJobContinuation(ctx, job)).kind === 'unavailable') {
-      throw new Error('Blueprint generation job not found')
-    }
-    const submittedCandidateDigest = await digest(args.candidate)
-    if (job.status === 'awaiting_approval') {
-      if (!job.candidateDigest || job.candidateDigest !== submittedCandidateDigest) throw new Error('Blueprint commit replay candidate mismatch')
-      return { jobId: job._id, blueprintRevisionId: job.blueprintRevisionId, status: 'map_review' as const, replayed: true }
-    }
-    if (job.revision !== args.expectedJobRevision) throw new Error('Blueprint generation job revision conflict')
-    if (job.status !== 'running' || job.leaseToken !== args.leaseToken || (job.leaseExpiresAt ?? 0) <= Date.now()) throw new Error('Blueprint generation lease unavailable')
-    const learningVoid = await requireLiveVoid(ctx, args.tokenIdentifier, job.learningVoidId)
-    const blueprint = await requireCurrentBlueprint(ctx, args.tokenIdentifier, job.blueprintRevisionId)
-    if ((await resolveBlueprintJobContinuation(ctx, job, { learningVoid, blueprint })).kind === 'unavailable') {
-      throw new Error('Blueprint generation job not found')
-    }
-    if (learningVoid.status !== 'source_review' || blueprint.status !== 'source_review') throw new Error('Blueprint is no longer ready for generation')
-    if (learningVoid.revision !== job.expectedVoidRevision || blueprint.recordRevision !== job.expectedBlueprintRecordRevision) throw new Error('Blueprint generation input revision conflict')
-    const sources = await acceptedSources(ctx, args.tokenIdentifier, blueprint)
-    const reviewed = await reviewedSources(ctx, args.tokenIdentifier, blueprint, sources)
-    const currentInputDigest = await generationInputDigest(ctx, args.tokenIdentifier, blueprint, blueprintIntent(blueprint), sources, reviewed)
-    if (currentInputDigest !== job.inputDigest) throw new Error('Blueprint generation source set changed')
-    const acceptedSourceIds = new Set(sources.map(source => String(source._id)))
-    let supportingSourceIds = job.dispatchSupportingSourceSnapshotIds?.map(String)
-    if (supportingSourceIds) {
-      if (supportingSourceIds.some(sourceId => !acceptedSourceIds.has(sourceId))) throw new Error('Blueprint supporting source set changed')
-    }
-    else {
-      supportingSourceIds = []
-      for (const source of sources) {
-        if ((await sourceGenerationProjection(ctx, args.tokenIdentifier, blueprint, source)).availability === 'available') {
-          supportingSourceIds.push(String(source._id))
-        }
-      }
-    }
-    const expectedAssessmentContractVersion = resolveProspectiveBlueprintAssessmentContractVersion([
-      job.teachingExecutionRef,
-      blueprint.teachingExecutionRef,
-      learningVoid.teachingExecutionRef,
-    ])
-    const candidate = validateLearnV2BlueprintCandidate(
-      args.candidate,
-      supportingSourceIds,
-      reviewed.map(source => String(source._id)),
-      { assessmentContractVersion: expectedAssessmentContractVersion },
-    )
-    const prior = await existingMap(ctx, args.tokenIdentifier, blueprint._id)
-    if (prior.milestones.length > 0 || prior.objectives.length > 0) throw new Error('Blueprint revision already has map content')
-
-    const milestoneIds = new Map<string, Id<'learnMilestones'>>()
-    for (const milestone of candidate.milestones) {
-      const milestoneId = await ctx.db.insert('learnMilestones', {
-        userId: args.tokenIdentifier,
-        blueprintRevisionId: blueprint._id,
-        stableKey: milestone.key,
-        order: milestone.order,
-        title: milestone.title,
-        description: milestone.description,
-      })
-      milestoneIds.set(milestone.key, milestoneId)
-    }
-    const fallbackV2Depth: 'foundational' | 'working' | 'advanced' =
-      blueprint.desiredDepth === 'overview'
-        ? 'foundational'
-        : blueprint.desiredDepth === 'deep'
-          ? 'advanced'
-          : 'working'
-    const objectiveIds = new Map<string, Id<'learnObjectives'>>()
-    for (const objective of candidate.objectives) {
-      const milestoneId = milestoneIds.get(objective.milestoneKey)
-      if (!milestoneId) throw new Error('Blueprint objective milestone disappeared')
-      const objectiveId = await ctx.db.insert('learnObjectives', {
-        userId: args.tokenIdentifier,
-        blueprintRevisionId: blueprint._id,
-        stableKey: objective.key,
-        milestoneId,
-        order: objective.order,
-        title: objective.title,
-        capability: objective.capability,
-        estimatedMinutes: objective.estimatedMinutes,
-        depth: objective.depth ?? (expectedAssessmentContractVersion === LEARN_V2_ASSESSMENT_V2_VERSION ? fallbackV2Depth : undefined),
-        coverage: objective.coverage,
-        gapReason: objective.gapReason,
-        assessmentContract: objective.assessmentContract,
-      })
-      objectiveIds.set(objective.key, objectiveId)
-      for (const sourceSnapshotId of objective.sourceSnapshotIds) {
-        await ctx.db.insert('learnObjectiveSources', {
-          userId: args.tokenIdentifier,
-          objectiveId,
-          sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>,
-          coverage: objective.coverage,
-        })
-      }
-      for (const sourceSnapshotId of objective.gapSourceSnapshotIds) {
-        await ctx.db.insert('learnObjectiveSources', {
-          userId: args.tokenIdentifier,
-          objectiveId,
-          sourceSnapshotId: sourceSnapshotId as Id<'learnSourceSnapshots'>,
-          coverage: 'gap',
-        })
-      }
-    }
-    for (const objective of candidate.objectives) {
-      const objectiveId = objectiveIds.get(objective.key)
-      if (!objectiveId) throw new Error('Blueprint objective disappeared')
-      for (const prerequisiteKey of objective.prerequisiteObjectiveKeys) {
-        const prerequisiteObjectiveId = objectiveIds.get(prerequisiteKey)
-        if (!prerequisiteObjectiveId) throw new Error('Blueprint prerequisite disappeared')
-        await ctx.db.insert('learnObjectivePrerequisites', {
-          userId: args.tokenIdentifier,
-          blueprintRevisionId: blueprint._id,
-          objectiveId,
-          prerequisiteObjectiveId,
-        })
-      }
-    }
-
-    const now = Date.now()
-    if (HAS_PHASE_E_CAPABILITIES && LEARN_PHASE_E_CAPABILITIES.conceptIdentity) {
-      await bindCommittedBlueprintConceptLineageInTx(ctx, args.tokenIdentifier, {
-        blueprintRevisionId: blueprint._id,
-        committedObjectiveIds: [...objectiveIds.values()],
-        objectiveCount: candidate.objectives.length,
-        maxCriteriaCount: Math.max(0, ...candidate.objectives.map(objective => objective.assessmentContract.criteria.length)),
-        now,
-      })
-    }
-    await ctx.db.patch(blueprint._id, {
-      status: 'map_review',
-      recordRevision: blueprint.recordRevision + 1,
-      generationInputDigest: currentInputDigest,
-      generationSupportingSourceSnapshotIds: supportingSourceIds.map(sourceId => sourceId as Id<'learnSourceSnapshots'>),
-      generatorVersion: candidate.generatorVersion,
-      generationProvider: providerResponseModel === undefined ? undefined : 'openrouter_via_cloudflare_ai_gateway',
-      generationModel: providerResponseModel,
-      generationRequestId: providerResponseId,
-      generatedAt: now,
-      updatedAt: now,
-    })
-    await ctx.db.patch(learningVoid._id, { status: 'map_review', revision: learningVoid.revision + 1, updatedAt: now })
-    await ctx.db.patch(job._id, {
-      status: 'awaiting_approval',
-      revision: job.revision + 1,
-      candidateDigest: submittedCandidateDigest,
-      providerResponseId,
-      providerResponseModel,
-      leaseToken: undefined,
-      leaseExpiresAt: undefined,
-      checkpoint: undefined,
-      terminalReason: undefined,
-      updatedAt: now,
-    })
-    return { jobId: job._id, blueprintRevisionId: blueprint._id, status: 'map_review' as const, replayed: false }
+    return await commitBlueprintCandidateInTx(ctx, args)
   },
 })
 

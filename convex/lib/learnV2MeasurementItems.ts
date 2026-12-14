@@ -6,6 +6,7 @@ import { measurementSupportPins, readMeasurementClaims, readMeasurementSupports 
 import { measurementLearnerResponse } from './learnV2MeasurementItemContract'
 import { LearnInputValidationError } from '../../shared/learn-v2-errors'
 import { LEARN_V2_ASSESSMENT_V2_VERSION } from '../../shared/learn-v2-blueprint'
+import { HAS_PHASE_E_CAPABILITIES, LEARN_PHASE_E_CAPABILITIES } from '../../shared/learn-phase-e-capabilities'
 import { LEARN_MEASUREMENT_ITEM_LIMITS as itemLimits, assertMeasurementEvidenceRows, MeasurementItemBoundsError } from '../../shared/learn-v2-measurement-item-limits'
 import { assertMeasurementScoringContract } from '../../server/utils/learn-v2-measurement-item-contract'
 import { ConvexError, getDocumentSize } from 'convex/values'
@@ -776,6 +777,15 @@ export async function publishInstructionalSessionCases(ctx: MutationCtx, userId:
 
   // Atomically commit new cases, advance the publication catalogue, and bind every new novelty
   // validation + corpus digest to the committed catalogue revision.
+  const shouldRebindPhaseEDelayed = pilotSpaceId === undefined
+    && HAS_PHASE_E_CAPABILITIES
+    && LEARN_PHASE_E_CAPABILITIES.masteryLadder
+  const priorCorpusDigest = shouldRebindPhaseEDelayed
+    ? await computeMeasurementCorpusDigest(catalog, compared.cases)
+    : undefined
+  const priorHarnessArtifactDigest = priorCorpusDigest !== undefined
+    ? await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: priorCorpusDigest })
+    : undefined
   const pendingValidations: Array<{ caseId: Id<'learnAssessmentCases'>, fingerprints: CaseFingerprints }> = []
   const committedNewCases: Array<Pick<Doc<'learnAssessmentCases'>, '_id' | 'scenarioFingerprint' | 'solutionFingerprint' | 'identityPolicyVersion' | 'usageClass' | 'reservedAt'>> = []
   for (const entry of planned) {
@@ -796,13 +806,16 @@ export async function publishInstructionalSessionCases(ctx: MutationCtx, userId:
     }
   }
   const committedRevision = await advancePublicationCatalog(ctx.db, catalog, pilotSpaceId)
-  if (!pendingValidations.length) return []
   const committedCatalog = { ...catalog, catalogRevision: committedRevision }
-  const committedCorpusDigest = await computeMeasurementCorpusDigest(committedCatalog, [
-    ...compared.cases.map(row => plannedUpdateIds.has(row._id) ? { ...row, usageClass: 'instructional' as const } : row),
-    ...committedNewCases,
-  ])
-  const harnessArtifactDigest = await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: committedCorpusDigest })
+  const committedCorpusDigest = (pendingValidations.length > 0 || shouldRebindPhaseEDelayed)
+    ? await computeMeasurementCorpusDigest(committedCatalog, [
+        ...compared.cases.map(row => plannedUpdateIds.has(row._id) ? { ...row, usageClass: 'instructional' as const } : row),
+        ...committedNewCases,
+      ])
+    : undefined
+  const harnessArtifactDigest = committedCorpusDigest !== undefined
+    ? await measurementDigest({ policy: MEASUREMENT_NOVELTY_VERSION, corpus: committedCorpusDigest })
+    : undefined
   const createdValidationIds: Id<'learnMeasurementValidations'>[] = []
   for (const { caseId, fingerprints: fp } of pendingValidations) {
     const identityValidationId = await ctx.db.insert('learnMeasurementValidations', {
@@ -816,15 +829,171 @@ export async function publishInstructionalSessionCases(ctx: MutationCtx, userId:
       validatorVersion: measurementItemAdapters.version,
       validatorModel: null,
       promptVersion: MEASUREMENT_PUBLICATION_VERSION,
-      harnessArtifactDigest,
+      harnessArtifactDigest: harnessArtifactDigest!,
       comparedCatalogRevision: committedRevision,
-      corpusDigest: committedCorpusDigest,
+      corpusDigest: committedCorpusDigest!,
       coverageWatermark: committedCatalog.historyCoverageWatermark,
     })
     await ctx.db.patch(caseId, { usageClass: 'instructional', identityValidationId })
     createdValidationIds.push(identityValidationId)
   }
+  if (
+    shouldRebindPhaseEDelayed
+    && priorCorpusDigest !== undefined
+    && priorHarnessArtifactDigest !== undefined
+    && committedCorpusDigest !== undefined
+    && harnessArtifactDigest !== undefined
+  ) {
+    const readyOpportunities = await ctx.db.query('learnAssessmentOpportunities')
+      .withIndex('by_userId_and_phase', q => q.eq('userId', userId).eq('phase', 'ready'))
+      .take(64)
+    const eligibleDelayedCaseIds = new Set<Id<'learnAssessmentCases'>>()
+    for (const opp of readyOpportunities) {
+      if (
+        opp.purpose.kind === 'retained_transfer'
+        && opp.assessmentPins.kind === 'session_application'
+        && opp.deliveryGrantId === undefined
+        && opp.submissionId === undefined
+        && !hasStoredPilotScope(opp)
+      ) {
+        eligibleDelayedCaseIds.add(opp.assessmentPins.caseId)
+      }
+    }
+    if (eligibleDelayedCaseIds.size > 0) {
+      const excludeCaseIds = new Set<Id<'learnAssessmentCases'>>([
+        ...plannedUpdateIds,
+        ...committedNewCases.map(row => row._id),
+      ])
+      await rebindUnaffectedSiblingInstructionalValidations(ctx, userId, {
+        priorCases: compared.cases.filter(row => eligibleDelayedCaseIds.has(row._id)),
+        priorCatalog: catalog,
+        priorCorpusDigest,
+        priorHarnessArtifactDigest,
+        committedCatalog,
+        committedCorpusDigest,
+        harnessArtifactDigest,
+        excludeCaseIds,
+        newFingerprints: planned.map(entry => entry.fingerprints),
+      })
+    }
+  }
   return createdValidationIds
+}
+
+export type NoveltyValidationScope = {
+  learningVoidId: Id<'learningVoids'>
+  blueprintRevisionId: Id<'learnBlueprintRevisions'>
+  blueprintRecordRevision: number
+  objectiveId: Id<'learnObjectives'>
+  assessmentContractVersion: string
+  assessmentContractDigest: string
+  depth: Doc<'learnMeasurementValidations'>['depth']
+}
+
+export async function verifyInstructionalNoveltyBinding(
+  ctx: ReadCtx,
+  userId: string,
+  catalog: Doc<'learnAssessmentCatalogs'> | null,
+  caseRow: Doc<'learnAssessmentCases'>,
+  validation: Doc<'learnMeasurementValidations'>,
+  scope: NoveltyValidationScope,
+): Promise<{ ok: true } | { ok: false, reasonCode: 'case_novelty_validation_mismatch' | 'case_novelty_validation_stale' }> {
+  const expectedSubjectDigest = await measurementDigest({
+    scenarioFingerprint: caseRow.scenarioFingerprint,
+    solutionFingerprint: caseRow.solutionFingerprint,
+  })
+  if (
+    validation.reasonCode !== 'instructional_holdout_checked'
+    || validation.learningVoidId !== scope.learningVoidId
+    || validation.blueprintRevisionId !== scope.blueprintRevisionId
+    || validation.blueprintRecordRevision !== scope.blueprintRecordRevision
+    || validation.objectiveId !== scope.objectiveId
+    || validation.assessmentContractVersion !== scope.assessmentContractVersion
+    || validation.assessmentContractDigest !== scope.assessmentContractDigest
+    || validation.depth !== scope.depth
+    || validation.subjectDigest !== expectedSubjectDigest
+    || validation.validatorVersion !== measurementItemAdapters.version
+    || validation.promptVersion !== MEASUREMENT_PUBLICATION_VERSION
+  ) {
+    return { ok: false, reasonCode: 'case_novelty_validation_mismatch' }
+  }
+  const expectedHarnessDigest = await measurementDigest({
+    policy: MEASUREMENT_NOVELTY_VERSION,
+    corpus: validation.corpusDigest,
+  })
+  if (validation.harnessArtifactDigest !== expectedHarnessDigest) {
+    return { ok: false, reasonCode: 'case_novelty_validation_stale' }
+  }
+  if (!catalog) {
+    return { ok: false, reasonCode: 'case_novelty_validation_stale' }
+  }
+  const liveCorpus = await readMeasurementCorpusDigestForCatalog(ctx, userId, catalog, caseRow.pilotSpaceId)
+  if (liveCorpus.status !== 'ok' || validation.corpusDigest !== liveCorpus.digest) {
+    return { ok: false, reasonCode: 'case_novelty_validation_stale' }
+  }
+  return { ok: true }
+}
+
+/**
+ * Safely rebinds sibling instructional novelty validations that were genuinely current
+ * immediately before a publication and have zero fingerprint overlap with the newly
+ * published case(s). Never launders already-stale, tampered, or colliding proofs.
+ */
+export async function rebindUnaffectedSiblingInstructionalValidations(
+  ctx: MutationCtx,
+  userId: string,
+  args: {
+    priorCases: readonly Doc<'learnAssessmentCases'>[]
+    priorCatalog: Pick<Doc<'learnAssessmentCatalogs'>, 'catalogRevision' | 'historyCoverageWatermark'>
+    priorCorpusDigest: string
+    priorHarnessArtifactDigest: string
+    committedCatalog: Pick<Doc<'learnAssessmentCatalogs'>, 'catalogRevision' | 'historyCoverageWatermark'>
+    committedCorpusDigest: string
+    harnessArtifactDigest: string
+    excludeCaseIds: ReadonlySet<Id<'learnAssessmentCases'>>
+    newFingerprints: readonly { scenarioFingerprint: string, solutionFingerprint: string }[]
+  },
+) {
+  if (!args.priorCases.length) return
+  for (const existingCase of args.priorCases) {
+    if (
+      args.excludeCaseIds.has(existingCase._id)
+      || existingCase.usageClass !== 'instructional'
+      || existingCase.reservedAt !== undefined
+      || !existingCase.identityValidationId
+    ) {
+      continue
+    }
+    const collidesWithNew = args.newFingerprints.some(fp =>
+      fp.scenarioFingerprint === existingCase.scenarioFingerprint
+      || fp.solutionFingerprint === existingCase.solutionFingerprint,
+    )
+    if (collidesWithNew) continue
+    const validation = await ctx.db.get(existingCase.identityValidationId)
+    if (
+      !validation
+      || validation.userId !== userId
+      || validation.evidenceStatus !== 'available'
+      || validation.invalidatedAt !== undefined
+      || validation.subject.kind !== 'case'
+      || validation.subject.caseId !== existingCase._id
+      || validation.check !== 'same_case_novelty'
+      || validation.decision !== 'pass'
+      || validation.reasonCode !== 'instructional_holdout_checked'
+      || validation.comparedCatalogRevision !== args.priorCatalog.catalogRevision
+      || validation.coverageWatermark !== args.priorCatalog.historyCoverageWatermark
+      || validation.corpusDigest !== args.priorCorpusDigest
+      || validation.harnessArtifactDigest !== args.priorHarnessArtifactDigest
+    ) {
+      continue
+    }
+    await ctx.db.patch(validation._id, {
+      comparedCatalogRevision: args.committedCatalog.catalogRevision,
+      corpusDigest: args.committedCorpusDigest,
+      harnessArtifactDigest: args.harnessArtifactDigest,
+      coverageWatermark: args.committedCatalog.historyCoverageWatermark,
+    })
+  }
 }
 
 export async function rebindInstructionalNoveltyValidations(

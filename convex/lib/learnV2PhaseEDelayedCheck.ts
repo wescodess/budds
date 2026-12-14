@@ -6,6 +6,7 @@ import {
   isObservedLearnModelCompatibleWithRequested,
   reconstructLearnModelRouteFromDispatchSnapshot,
   resolveLearnBaselineMasteryScorerModel,
+  resolveLearnJobProviderModel,
   resolveLearnModelRoute,
   snapshotLearnModelRouteForDispatch,
   type ResolvedLearnModelRoute,
@@ -31,7 +32,7 @@ import {
 } from '../../shared/learn-v2-blueprint'
 import { learnCasePromptsMatch } from '../../shared/learn-v2-case-prompt'
 import { learnAssessmentClockSchema } from '../../shared/learn-v2-delayed-check'
-import { LearnSessionContentInputError } from '../../shared/learn-v2-errors'
+import { LearnBlueprintAuthorityError, LearnSessionContentInputError } from '../../shared/learn-v2-errors'
 import { GENERATION_RESPONSE_INSTRUCTIONS, sha256LearnDigest } from '../../shared/learn-v2-learner-brief'
 import { LEARN_V2_MASTERY_LADDER_LIMITS } from '../../shared/learn-v2-mastery-ladder'
 import { localDateAt } from '../../shared/learn-v2-mastery'
@@ -51,8 +52,13 @@ import {
   type LearnV2HeldOutApplicationCandidate,
 } from '../../shared/learn-v2-session-content'
 import { getLiveFolder } from './folderAncestry'
+import { patchOrdinaryLearnCheckClosure } from './learnV2PilotCheckDisposition'
 import { defaultFollowUpWorkloadCapacityHook } from './learnV2ApplicationAuthority'
-import { materializeEarnedObligation, registerEarnedObligation } from './learnV2RevisionReplacement'
+import {
+  isLivePhaseDSessionContentProviderEnabled,
+  materializeEarnedObligation,
+  registerEarnedObligation,
+} from './learnV2RevisionReplacement'
 import { advancePublicationCatalog, normalizedInstructionalCaseFingerprints } from './learnV2ArtifactLineage'
 import { grantLearnAssessmentDeliveryForOwner, readLearnAssessmentStateForOwner } from './learnV2AssessmentDelivery'
 import { requireActiveBlueprint } from './learnV2BlueprintAuthority'
@@ -75,6 +81,7 @@ import {
   computeMeasurementCorpusDigest,
   measurementDigest,
   measurementItemAdapters,
+  rebindUnaffectedSiblingInstructionalValidations,
   requireMeasurementCapability,
   sessionMeasurementScope,
 } from './learnV2MeasurementItems'
@@ -91,6 +98,10 @@ const DELAYED_CHECK_SCHEDULING_POLICY_VERSION = 'learn-v2.phase-e-delayed-schedu
 const DELAYED_CHECK_PROTOCOL_VERSION = 'learn-v2.phase-e-mastery-ladder.v1'
 const DELAYED_CHECK_ELIGIBILITY_POLICY_VERSION = 'learn-v2.phase-e-delayed-check.v1'
 const MAX_EXISTING_CASES_READ = 256
+const MAX_PRIOR_PLAN_SESSIONS_READ = 64
+const MAX_PUBLISHED_HISTORY_READ = 64
+const MAX_SESSION_CONTENT_REVISIONS_READ = 16
+const MAX_CONTENT_BLOCKS_READ = 16
 
 const DELAYED_ENTAILMENT_VERIFIER_SCHEMA = {
   type: 'object',
@@ -370,7 +381,8 @@ export async function schedulePhaseEMasteryLadderDelayedFollowUpInTx(
     row.primaryObjectiveId === objective._id
     && row.placementKind === 'retained_review'
     && (row.status === 'planned' || row.status === 'ready')
-    && row.scheduledStartAt >= earliestStartAt,
+    && row.scheduledStartAt >= earliestStartAt
+    && sameStoredTeachingRef(row.teachingExecutionRef, input.teachingRef),
   ).sort((a, b) => a.scheduledStartAt - b.scheduledStartAt)
 
   const alreadyReady = matchingRetained.find(row => row.status === 'ready' && row.assessmentOpportunityId !== undefined)
@@ -390,6 +402,89 @@ export async function schedulePhaseEMasteryLadderDelayedFollowUpInTx(
         revision: expectedSessionRevision,
       })
       targetSession = (await getLearnSession(ctx, targetSession._id))!
+    }
+    const closeAt = Math.max(
+      earliestStartAt + 14 * 86_400_000,
+      targetSession.scheduledEndAt ?? (targetSession.scheduledStartAt + 60 * 60_000),
+    )
+    const [materializedObligations, unmaterializedObligations] = await Promise.all([
+      ctx.db.query('learnEarnedObligations')
+        .withIndex('by_userId_and_blueprintRevisionId_and_status', q =>
+          q.eq('userId', input.userId).eq('blueprintRevisionId', blueprint._id).eq('status', 'materialized'))
+        .take(64),
+      ctx.db.query('learnEarnedObligations')
+        .withIndex('by_userId_and_blueprintRevisionId_and_status', q =>
+          q.eq('userId', input.userId).eq('blueprintRevisionId', blueprint._id).eq('status', 'earned_unmaterialized'))
+        .take(64),
+    ])
+    const existingBound = materializedObligations.find(row =>
+      row.objectiveId === objective._id
+      && row.obligationKind === 'retained_check'
+      && (row.studySessionId === targetSession!._id || row.basisAttemptId === input.attemptId),
+    )
+    if (existingBound) {
+      if (existingBound.studySessionId !== targetSession._id) {
+        await materializeEarnedObligation(ctx, {
+          userId: input.userId,
+          obligationId: existingBound._id,
+          studySessionId: targetSession._id,
+          openAt: targetSession.scheduledStartAt,
+          closeAt,
+          now: input.now,
+        })
+      }
+      else if (existingBound.basisAttemptId !== input.attemptId || existingBound.openAt !== targetSession.scheduledStartAt || existingBound.closeAt !== closeAt) {
+        await ctx.db.patch(existingBound._id, {
+          basisAttemptId: input.attemptId,
+          openAt: targetSession.scheduledStartAt,
+          closeAt,
+          updatedAt: input.now,
+        })
+      }
+    }
+    else {
+      const existingUnmaterialized = unmaterializedObligations.find(row =>
+        row.objectiveId === objective._id
+        && row.obligationKind === 'retained_check'
+        && row.basisAttemptId === input.attemptId,
+      )
+      if (existingUnmaterialized) {
+        await materializeEarnedObligation(ctx, {
+          userId: input.userId,
+          obligationId: existingUnmaterialized._id,
+          studySessionId: targetSession._id,
+          openAt: targetSession.scheduledStartAt,
+          closeAt,
+          now: input.now,
+        })
+      }
+      else {
+        const { obligationId } = await registerEarnedObligation(ctx, {
+          userId: input.userId,
+          learningVoidId: voidRow._id,
+          blueprintRevisionId: blueprint._id,
+          objectiveId: objective._id,
+          studyPlanId: activePlan.studyPlanId,
+          obligationKind: 'retained_check',
+          status: 'earned_unmaterialized',
+          basisAttemptId: input.attemptId,
+          firstIndependentLocalDate: localDateAt(input.now, input.timezone),
+          timezone: input.timezone,
+          horizonDays,
+          openAt: earliestStartAt,
+          closeAt,
+          ...(input.teachingRef ? { teachingEpochPin: input.teachingRef } : {}),
+          now: input.now,
+        })
+        await materializeEarnedObligation(ctx, {
+          userId: input.userId,
+          obligationId,
+          studySessionId: targetSession._id,
+          openAt: targetSession.scheduledStartAt,
+          closeAt,
+          now: input.now,
+        })
+      }
     }
   }
   else {
@@ -724,6 +819,115 @@ export async function loadPhaseEDelayedTestOnlyInputForOwner(
   return { serialized, compatSources }
 }
 
+/**
+ * Live pre-dispatch authority check for Phase E delayed test-only jobs at BOTH Call 2
+ * (held-out prompt generation) and Call 3 (R4 entailment verification). Rechecks live
+ * Phase E capability policy, active void/folder/blueprint/plan, basis attempt, v2 rubric,
+ * measurement capability, and live T0 source rights/excerpts before ANY provider call.
+ */
+export async function verifyPhaseEDelayedTestOnlyDispatchAuthorityInTx(
+  ctx: MutationCtx,
+  args: {
+    userId: string
+    job: Doc<'learnJobs'>
+  },
+): Promise<{ ok: true } | { ok: false, reason: string }> {
+  const { userId, job } = args
+  if (!job.studySessionId) {
+    return { ok: false, reason: 'assessment_opportunity_unavailable' }
+  }
+  const session = await getLearnSession(ctx, job.studySessionId)
+  if (!session || session.userId !== userId) {
+    return { ok: false, reason: 'assessment_opportunity_unavailable' }
+  }
+  if (!isPhaseEDelayedTestOnlyJob(session, job)) {
+    return { ok: false, reason: 'assessment_opportunity_unavailable' }
+  }
+  const plan = await ctx.db.get(session.studyPlanRevisionId)
+  if (!plan || plan.userId !== userId || !plan.blueprintRevisionId) {
+    return { ok: false, reason: 'assessment_opportunity_unavailable' }
+  }
+  const [stable, blueprint, learningVoid] = await Promise.all([
+    ctx.db.get(plan.studyPlanId),
+    ctx.db.get(plan.blueprintRevisionId),
+    ctx.db.get(plan.learningVoidId),
+  ])
+  if (
+    !stable || stable.userId !== userId
+    || !blueprint || blueprint.userId !== userId
+    || !learningVoid || learningVoid.userId !== userId
+    || learningVoid.status === 'archived'
+  ) {
+    return { ok: false, reason: 'assessment_opportunity_unavailable' }
+  }
+  const folder = await getLiveFolder(ctx, userId, learningVoid.folderId)
+  if (!folder) {
+    return { ok: false, reason: 'evidence_unavailable' }
+  }
+  if (
+    (stable.activeRevisionId !== plan._id || plan.status !== 'accepted')
+    && !(await hasLearnSessionReflowAuthority(ctx, userId, session, plan))
+  ) {
+    return { ok: false, reason: 'assessment_opportunity_unavailable' }
+  }
+  if (blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision) {
+    return { ok: false, reason: 'assessment_opportunity_unavailable' }
+  }
+  try {
+    await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
+  }
+  catch (error) {
+    if (error instanceof LearnBlueprintAuthorityError) {
+      return { ok: false, reason: 'assessment_opportunity_unavailable' }
+    }
+    throw error
+  }
+  try {
+    await verifyPhaseEDelayedTestOnlyBasisAttempt(ctx, userId, session, blueprint)
+  }
+  catch (error) {
+    if (error instanceof LearnSessionContentInputError) {
+      return { ok: false, reason: error.message }
+    }
+    throw error
+  }
+  try {
+    await requireMeasurementCapability(ctx, userId)
+  }
+  catch (error) {
+    if (error instanceof MeasurementValidationError) {
+      return { ok: false, reason: 'unknown_history' }
+    }
+    throw error
+  }
+  const objective = await ctx.db.get(session.primaryObjectiveId)
+  if (!objective || objective.userId !== userId || objective.blueprintRevisionId !== blueprint._id || !objective.assessmentContract) {
+    return { ok: false, reason: 'objective_rubric_unavailable' }
+  }
+  try {
+    validateLearnV2AssessmentContractV2(objective.assessmentContract, 'delayed_check')
+  }
+  catch {
+    return { ok: false, reason: 'objective_rubric_unavailable' }
+  }
+  try {
+    await loadDelayedTestOnlyPrimaryEvidence(
+      ctx,
+      userId,
+      learningVoid._id,
+      objective._id,
+      job.dispatchSupportingSourceSnapshotIds ?? [],
+    )
+  }
+  catch (error) {
+    if (error instanceof LearnSessionContentInputError) {
+      return { ok: false, reason: error.message }
+    }
+    throw error
+  }
+  return { ok: true }
+}
+
 export async function executePhaseEDelayedTestOnlyPipeline(input: {
   tokenIdentifier: string
   delayedInput: PhaseEDelayedTestOnlySerializedInput
@@ -801,6 +1005,18 @@ export async function executePhaseEDelayedTestOnlyPipeline(input: {
   }
 
   // Isolated Call 2 ONLY: ZERO teaching blocks, ZERO Learner Brief, ZERO private rubric criteria.
+  if (
+    !HAS_PHASE_E_CAPABILITIES
+    || !LEARN_PHASE_E_CAPABILITIES.masteryLadder
+    || !LEARN_MEASUREMENT_CAPABILITIES.responses
+  ) {
+    await bridge.terminalize({
+      reason: 'assessment_opportunity_unavailable',
+      sessionStatus: 'blocked',
+      reconciliationState: 'not_required',
+    })
+    return { status: 'blocked' }
+  }
   let frozenAppGenResult: Extract<ReturnType<typeof buildFrozenHeldOutApplicationRequest>, { ok: true }> | null = null
   for (let routeAttempt = 0; routeAttempt < 4; routeAttempt++) {
     const providerModel = sessionContentRoute.model.trim()
@@ -971,6 +1187,20 @@ export async function executePhaseEDelayedTestOnlyPipeline(input: {
   }
 
   const candidateDigest = sha256LearnDigest(heldOut)
+  if (
+    !HAS_PHASE_E_CAPABILITIES
+    || !LEARN_PHASE_E_CAPABILITIES.masteryLadder
+    || !LEARN_MEASUREMENT_CAPABILITIES.responses
+  ) {
+    await bridge.terminalize({
+      reason: 'assessment_opportunity_unavailable',
+      sessionStatus: 'blocked',
+      reconciliationState: 'not_required',
+      providerRequestDigest: frozenAppGenResult.frozen.requestDigest,
+      candidateDigest,
+    })
+    return { status: 'blocked' }
+  }
   if (sessionContentRoute.mode !== 'legacy_passthrough' && !isLearnOpenWeightRoutingEnabled()) {
     await bridge.terminalize({
       reason: 'provider_unavailable',
@@ -1215,10 +1445,14 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
   const existingContent = await ctx.db.query('sessionContent')
     .withIndex('by_userId_and_studySessionId_and_revision', q =>
       q.eq('userId', args.tokenIdentifier).eq('studySessionId', input.session._id))
-    .take(2)
-  if (existingContent.length > 0) {
+    .take(MAX_SESSION_CONTENT_REVISIONS_READ + 1)
+  if (
+    existingContent.length > MAX_SESSION_CONTENT_REVISIONS_READ
+    || existingContent.some(row => row.status !== 'superseded')
+  ) {
     throw new LearnSessionContentInputError('Session content revision already exists')
   }
+  const nextContentRevision = existingContent.reduce((max, row) => Math.max(max, row.revision), 0) + 1
 
   let transientPrimary: Map<string, string> | undefined
   if (args.transientFolderEvidenceJson) {
@@ -1343,23 +1577,54 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
   )) {
     return await args.failAndTerminalize('novel_item_unavailable', 'blocked')
   }
-  // Cross-check prior published session prompts for this objective so delayed prompts never duplicate prior teaching/application cases.
-  const priorPlanSessions = await ctx.db.query('studySessions')
-    .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
-      q.eq('userId', args.tokenIdentifier).eq('studyPlanRevisionId', input.plan._id))
-    .take(64)
+  // Cross-check prior published session prompts for this objective with fail-closed overflow caps
+  // so delayed prompts never duplicate prior teaching/application cases and novelty is never
+  // certified when relevant published history exceeds the read cap.
+  const [priorPlanSessions, ownerPublishedContents] = await Promise.all([
+    ctx.db.query('studySessions')
+      .withIndex('by_userId_and_studyPlanRevisionId_and_scheduledStartAt', q =>
+        q.eq('userId', args.tokenIdentifier).eq('studyPlanRevisionId', input.plan._id))
+      .take(MAX_PRIOR_PLAN_SESSIONS_READ + 1),
+    ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_status', q =>
+        q.eq('userId', args.tokenIdentifier).eq('status', 'published'))
+      .take(MAX_PUBLISHED_HISTORY_READ + 1),
+  ])
+  if (
+    priorPlanSessions.length > MAX_PRIOR_PLAN_SESSIONS_READ
+    || ownerPublishedContents.length > MAX_PUBLISHED_HISTORY_READ
+  ) {
+    return await args.failAndTerminalize('novel_item_unavailable', 'blocked')
+  }
+  const priorContentIds = new Set<Id<'sessionContent'>>()
+  for (const row of ownerPublishedContents) {
+    if (row.objectiveId === objective._id && row.studySessionId !== input.session._id) {
+      priorContentIds.add(row._id)
+    }
+  }
   for (const priorSession of priorPlanSessions) {
     if (priorSession._id === input.session._id || priorSession.primaryObjectiveId !== objective._id) continue
-    const priorContent = await ctx.db.query('sessionContent')
+    const priorRevisions = await ctx.db.query('sessionContent')
       .withIndex('by_userId_and_studySessionId_and_revision', q =>
         q.eq('userId', args.tokenIdentifier).eq('studySessionId', priorSession._id))
-      .order('desc')
-      .first()
-    if (!priorContent) continue
+      .take(MAX_SESSION_CONTENT_REVISIONS_READ + 1)
+    if (priorRevisions.length > MAX_SESSION_CONTENT_REVISIONS_READ) {
+      return await args.failAndTerminalize('novel_item_unavailable', 'blocked')
+    }
+    for (const priorContent of priorRevisions) {
+      if (priorContent.status === 'published' || priorContent.status === 'superseded') {
+        priorContentIds.add(priorContent._id)
+      }
+    }
+  }
+  for (const priorContentId of priorContentIds) {
     const priorBlocks = await ctx.db.query('sessionContentBlocks')
       .withIndex('by_userId_and_sessionContentId_and_order', q =>
-        q.eq('userId', args.tokenIdentifier).eq('sessionContentId', priorContent._id))
-      .take(16)
+        q.eq('userId', args.tokenIdentifier).eq('sessionContentId', priorContentId))
+      .take(MAX_CONTENT_BLOCKS_READ + 1)
+    if (priorBlocks.length > MAX_CONTENT_BLOCKS_READ) {
+      return await args.failAndTerminalize('novel_item_unavailable', 'blocked')
+    }
     for (const block of priorBlocks) {
       if (
         (block.caseAlias && heldOut.surface.caseAlias && block.caseAlias === heldOut.surface.caseAlias)
@@ -1390,6 +1655,11 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
   }
 
   // Reserve unseen delayed assessment case with live catalog validation pin bound to the committed corpus.
+  const priorCorpusDigest = await computeMeasurementCorpusDigest(catalog, existingCases)
+  const priorHarnessArtifactDigest = await measurementDigest({
+    policy: MEASUREMENT_NOVELTY_VERSION,
+    corpus: priorCorpusDigest,
+  })
   const caseKey = await privacyDigest(['phase-e-delayed-case.v1', input.session._id, fingerprints.scenarioFingerprint])
   const caseId = await ctx.db.insert('learnAssessmentCases', {
     userId: args.tokenIdentifier,
@@ -1441,6 +1711,17 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
   await ctx.db.patch(caseId, {
     usageClass: 'instructional',
     identityValidationId,
+  })
+  await rebindUnaffectedSiblingInstructionalValidations(ctx, args.tokenIdentifier, {
+    priorCases: existingCases,
+    priorCatalog: catalog,
+    priorCorpusDigest,
+    priorHarnessArtifactDigest,
+    committedCatalog,
+    committedCorpusDigest,
+    harnessArtifactDigest,
+    excludeCaseIds: new Set<Id<'learnAssessmentCases'>>([caseId]),
+    newFingerprints: [fingerprints],
   })
 
   const surfaceManifestDigest = computeSurfaceManifestDigest([heldOut.surface])
@@ -1494,7 +1775,7 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
     studyPlanRevisionId: input.plan._id,
     blueprintRevisionId: input.blueprint._id,
     objectiveId: input.session.primaryObjectiveId,
-    revision: 1,
+    revision: nextContentRevision,
     status: 'published',
     contentVersion: LEARN_V2_PURPOSE_SESSION_CONTENT_VERSION,
     proseCoverageVersion: LEARN_V2_PROSE_COVERAGE_VERSION,
@@ -1623,7 +1904,7 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
       studySessionId: input.session._id,
       sessionRevision: nextSessionRevision,
       sessionContentId: contentId,
-      contentRevision: 1,
+      contentRevision: nextContentRevision,
       contentInputDigest,
       generatorVersion: LEARN_V2_GENERATOR_VERSION_V2,
     },
@@ -1668,7 +1949,7 @@ export async function commitPhaseEDelayedTestOnlyAtomically(
   const obligations = await ctx.db.query('learnEarnedObligations')
     .withIndex('by_userId_and_blueprintRevisionId_and_status', q =>
       q.eq('userId', args.tokenIdentifier).eq('blueprintRevisionId', input.blueprint._id).eq('status', 'materialized'))
-    .take(32)
+    .take(64)
   for (const obligation of obligations) {
     if (obligation.studySessionId === input.session._id && obligation.assessmentOpportunityId === undefined) {
       await ctx.db.patch(obligation._id, {
@@ -1864,4 +2145,448 @@ export async function startPhaseEDelayedTestOnlySessionInTx(
     createdAt: now,
   })
   return response
+}
+
+/**
+ * Re-prepares a Phase E delayed test-only `retained_review` session when its generation
+ * failed/blocked OR when its prepared opportunity's `#850` novelty proof became genuinely
+ * stale (`novel_item_unavailable`, ungranted & unsubmitted). Never resets an already-valid,
+ * granted, or submitted delayed check.
+ */
+export async function retryPhaseEDelayedTestOnlySessionInTx(
+  ctx: MutationCtx,
+  args: {
+    userId: string
+    session: Doc<'studySessions'>
+    plan: Doc<'studyPlanRevisions'>
+    root: Doc<'studyPlans'>
+    learningVoid: Doc<'learningVoids'>
+    blueprint: Doc<'learnBlueprintRevisions'>
+    expectedSessionRevision: number
+    idempotencyKey: string
+    requestFingerprint: string
+    teachingExecutionRef: StoredLearnTeachingExecutionRef
+    guard: VersionedTeachingTxGuard
+    scheduleDelayedJob: (jobId: Id<'learnJobs'>) => Promise<void>
+  },
+): Promise<{ status: 'pending', sessionRevision: number, jobId: Id<'learnJobs'> }> {
+  const { userId, session, plan, root, learningVoid, blueprint, teachingExecutionRef, guard } = args
+  if (
+    !HAS_PHASE_E_CAPABILITIES
+    || !LEARN_PHASE_E_CAPABILITIES.masteryLadder
+    || !LEARN_MEASUREMENT_CAPABILITIES.responses
+    || hasStoredPilotScope(session)
+    || session.placementKind !== 'retained_review'
+    || session.assessmentPurpose !== 'retained_transfer'
+    || session.basisAttemptId === undefined
+    || !resolvePhaseEMasteryLadderEpoch([teachingExecutionRef, session.teachingExecutionRef]).active
+  ) {
+    throw new LearnSessionContentInputError('Assessment generation cannot be retried')
+  }
+  if (session.revision !== args.expectedSessionRevision) {
+    throw new LearnSessionContentInputError('Study session is not retryable')
+  }
+  if (
+    (root.activeRevisionId !== plan._id || plan.status !== 'accepted')
+    && !(await hasLearnSessionReflowAuthority(ctx, userId, session, plan))
+  ) {
+    throw new LearnSessionContentInputError('Study session is not current')
+  }
+  if (blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision) {
+    throw new LearnSessionContentInputError('Active Blueprint pointer is unavailable')
+  }
+  await requireActiveBlueprint(ctx, userId, learningVoid, blueprint._id)
+  await verifyPhaseEDelayedTestOnlyBasisAttempt(ctx, userId, session, blueprint)
+  try {
+    await requireMeasurementCapability(ctx, userId)
+  }
+  catch {
+    throw new LearnSessionContentInputError('unknown_history')
+  }
+  if (!isLivePhaseDSessionContentProviderEnabled()) {
+    throw new LearnSessionContentInputError('provider_unavailable')
+  }
+
+  const now = Date.now()
+  let staleOpportunity: Doc<'learnAssessmentOpportunities'> | null = null
+  if (session.status === 'ready') {
+    if (!session.assessmentOpportunityId) {
+      throw new LearnSessionContentInputError('Study session is not retryable')
+    }
+    const opp = await ctx.db.get(session.assessmentOpportunityId)
+    if (
+      !opp
+      || opp.userId !== userId
+      || opp.purpose.kind !== 'retained_transfer'
+      || opp.phase !== 'ready'
+      || opp.deliveryGrantId !== undefined
+      || opp.submissionId !== undefined
+    ) {
+      throw new LearnSessionContentInputError('Study session is not retryable')
+    }
+    const state = await readLearnAssessmentStateForOwner(ctx, userId, opp._id, 'today', undefined, undefined, guard)
+    if (state.status !== 'unavailable' || !state.reasonCodes.includes('novel_item_unavailable')) {
+      throw new LearnSessionContentInputError('Study session is not retryable')
+    }
+    staleOpportunity = opp
+  }
+  else if (session.status !== 'blocked' && session.status !== 'generation_failed') {
+    throw new LearnSessionContentInputError('Study session is not retryable')
+  }
+
+  const objective = await ctx.db.get(session.primaryObjectiveId)
+  if (!objective || objective.userId !== userId || objective.blueprintRevisionId !== blueprint._id || !objective.assessmentContract) {
+    throw new LearnSessionContentInputError('objective_rubric_unavailable')
+  }
+  validateLearnV2AssessmentContractV2(objective.assessmentContract, 'delayed_check')
+
+  const priorJobs = await ctx.db.query('learnJobs')
+    .withIndex('by_userId_and_studySessionId_and_type_and_status', q =>
+      q.eq('userId', userId).eq('studySessionId', session._id).eq('type', 'session_content_generation'))
+    .order('desc')
+    .take(8)
+  if (priorJobs.some(row => ['queued', 'leased', 'running'].includes(row.status))) {
+    throw new LearnSessionContentInputError('Study session generation is already active')
+  }
+  let sourceIds: Id<'learnSourceSnapshots'>[] = priorJobs.find(row => (row.dispatchSupportingSourceSnapshotIds?.length ?? 0) > 0)?.dispatchSupportingSourceSnapshotIds ?? []
+  if (sourceIds.length === 0) {
+    const links = await ctx.db.query('learnObjectiveSources')
+      .withIndex('by_userId_and_objectiveId_and_sourceSnapshotId', q =>
+        q.eq('userId', userId).eq('objectiveId', objective._id))
+      .take(16)
+    sourceIds = links.filter(link => link.coverage !== 'gap').map(link => link.sourceSnapshotId)
+  }
+  await loadDelayedTestOnlyPrimaryEvidence(ctx, userId, learningVoid._id, objective._id, sourceIds)
+
+  if (staleOpportunity) {
+    const existingContents = await ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', userId).eq('studySessionId', session._id))
+      .take(MAX_SESSION_CONTENT_REVISIONS_READ)
+    for (const contentRow of existingContents) {
+      if (contentRow.status !== 'superseded') {
+        await ctx.db.patch(contentRow._id, { status: 'superseded' })
+      }
+    }
+    await patchOrdinaryLearnCheckClosure(ctx, staleOpportunity, {
+      phase: 'invalid',
+      revision: staleOpportunity.revision + 1,
+      reasonCode: 'novel_item_unavailable',
+    })
+    const obligations = await ctx.db.query('learnEarnedObligations')
+      .withIndex('by_userId_and_blueprintRevisionId_and_status', q =>
+        q.eq('userId', userId).eq('blueprintRevisionId', blueprint._id).eq('status', 'materialized'))
+      .take(64)
+    for (const obligation of obligations) {
+      if (obligation.studySessionId === session._id && obligation.assessmentOpportunityId === staleOpportunity._id) {
+        await ctx.db.patch(obligation._id, {
+          assessmentOpportunityId: undefined,
+          updatedAt: now,
+        })
+      }
+    }
+  }
+
+  const sessionRevision = session.revision + 1
+  await patchLearnSession(ctx, session._id, {
+    status: 'planned',
+    revision: sessionRevision,
+    assessmentOpportunityId: undefined,
+    auditReasonCode: undefined,
+  })
+  const idempotencyKey = `phase-e-delayed-check:${session._id}:${sessionRevision}`
+  const inputDigest = sha256LearnDigest({
+    sessionId: String(session._id),
+    objectiveId: String(objective._id),
+    sourceIds: sourceIds.map(String).sort(),
+    assessmentPurpose: 'retained_transfer',
+    sessionRevision,
+  })
+  const jobId = await ctx.db.insert('learnJobs', {
+    userId,
+    learningVoidId: learningVoid._id,
+    blueprintRevisionId: blueprint._id,
+    studyPlanRevisionId: plan._id,
+    studySessionId: session._id,
+    assessmentPurpose: 'retained_transfer',
+    type: 'session_content_generation',
+    status: 'queued',
+    revision: 1,
+    idempotencyKey,
+    requestFingerprint: inputDigest,
+    inputDigest,
+    expectedVoidRevision: learningVoid.revision,
+    expectedBlueprintRecordRevision: blueprint.recordRevision,
+    expectedSessionRevision: sessionRevision,
+    attempts: 0,
+    dispatchSupportingSourceSnapshotIds: sourceIds,
+    providerEnabled: true,
+    providerModel: resolveLearnJobProviderModel('R2_session_content', process.env.LEARN_V2_SESSION_CONTENT_MODEL),
+    ...(isLearnOpenWeightRoutingEnabled() ? { modelRoutingVersion: LEARN_MODEL_ROUTING_VERSION } : {}),
+    providerPolicyVersion: 'learn-v2.session-content-provider.v1',
+    reconciliationState: 'not_required',
+    teachingExecutionRef,
+    createdAt: now,
+    updatedAt: now,
+  })
+  await args.scheduleDelayedJob(jobId)
+  const response = { status: 'pending' as const, sessionRevision, jobId }
+  await ctx.db.insert('learnPlanCommandReceipts', {
+    userId,
+    learningVoidId: plan.learningVoidId,
+    idempotencyKey: args.idempotencyKey,
+    command: 'retrySessionContentGeneration',
+    requestFingerprint: args.requestFingerprint,
+    response: JSON.stringify(response),
+    teachingExecutionRef,
+    createdAt: now,
+  })
+  return response
+}
+
+export type TreatmentTodayResult =
+  | {
+    kind: 'ready'
+    sessionId: Id<'studySessions'>
+    sessionRevision: number
+    sessionStatus: 'ready' | 'in_progress'
+    contentRevision: number
+    placementKind: 'learning' | 'retained_review'
+    assessmentPurpose?: 'calibration' | 'independent_application' | 'retained_transfer' | 'measurement_cold' | 'measurement_delayed'
+    assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
+    objectiveId: Id<'learnObjectives'>
+    objectiveTitle: string
+    scheduledStartAt: number
+    scheduledEndAt: number | null
+    timezone: string
+    nextScheduledAt: number | null
+  }
+  | {
+    kind: 'blocked'
+    reason: string
+    sessionId: Id<'studySessions'>
+    sessionRevision: number
+    canRetryGeneration: boolean
+    nextScheduledAt: number | null
+  }
+  | {
+    kind: 'empty'
+    nextScheduledAt: number | null
+  }
+
+/**
+ * Versioned treatment Today discovery query backing `learnV2Teaching:getToday`.
+ * Keeps stamped treatment rows strictly isolated from ordinary `learnV2Today:getToday`
+ * while letting treatment learners discover due instructional and Phase E delayed
+ * test-only sessions (and surface retryable stale delayed preparations cleanly).
+ */
+export async function getTreatmentTodayInTx(
+  ctx: QueryCtx,
+  userId: string,
+  guard: VersionedTeachingTxGuard,
+): Promise<TreatmentTodayResult> {
+  const now = Date.now()
+  const rawSessions: Doc<'studySessions'>[] = []
+  for (const status of ['in_progress', 'ready', 'blocked', 'generation_failed'] as const) {
+    const rows = await ctx.db.query('studySessions')
+      .withIndex('by_userId_and_status_and_scheduledStartAt', q => q.eq('userId', userId).eq('status', status))
+      .take(64)
+    for (const row of rows) {
+      const current = row.hasCompactState ? await getLearnSession(ctx, row._id) : row
+      if (current && current.status === status && !hasStoredPilotScope(current)) {
+        rawSessions.push(current)
+      }
+    }
+  }
+
+  type ReadyCandidate = {
+    priority: number
+    session: Doc<'studySessions'>
+    contentRevision: number
+    objective: Doc<'learnObjectives'>
+    timezone: string
+    assessmentOpportunityId?: Id<'learnAssessmentOpportunities'>
+  }
+  const readyCandidates: ReadyCandidate[] = []
+  let blockedCandidate: {
+    priority: number
+    reason: string
+    session: Doc<'studySessions'>
+    canRetryGeneration: boolean
+  } | null = null
+  let nextScheduledAt: number | null = null
+  const recordNext = (ts: number) => {
+    if (ts > now && (nextScheduledAt === null || ts < nextScheduledAt)) {
+      nextScheduledAt = ts
+    }
+  }
+
+  for (const session of rawSessions) {
+    const plan = await ctx.db.get(session.studyPlanRevisionId)
+    if (!plan || plan.userId !== userId || !plan.blueprintRevisionId) continue
+    const [root, blueprint, objective, voidRow] = await Promise.all([
+      ctx.db.get(plan.studyPlanId),
+      ctx.db.get(plan.blueprintRevisionId),
+      ctx.db.get(session.primaryObjectiveId),
+      ctx.db.get(plan.learningVoidId),
+    ])
+    if (
+      !root || root.userId !== userId
+      || !blueprint || blueprint.userId !== userId
+      || !objective || objective.userId !== userId || objective.blueprintRevisionId !== blueprint._id
+      || !voidRow || voidRow.userId !== userId || voidRow.status === 'archived'
+    ) {
+      continue
+    }
+    const folder = await getLiveFolder(ctx, userId, voidRow.folderId)
+    if (!folder) continue
+    const decision = guard.resolveContinue({
+      rawRefs: [
+        voidRow.teachingExecutionRef,
+        blueprint.teachingExecutionRef,
+        root.teachingExecutionRef,
+        plan.teachingExecutionRef,
+        session.teachingExecutionRef,
+      ],
+      pilotAllows: !hasStoredPilotScope(voidRow)
+        && !hasStoredPilotScope(blueprint)
+        && !hasStoredPilotScope(root)
+        && !hasStoredPilotScope(plan)
+        && !hasStoredPilotScope(session)
+        && !hasStoredPilotScope(folder),
+    })
+    if (!decision.allowed) continue
+    if (
+      (root.activeRevisionId !== plan._id || plan.status !== 'accepted')
+      && !(await hasLearnSessionReflowAuthority(ctx, userId, session, plan))
+    ) {
+      continue
+    }
+    if (blueprint.status !== 'accepted' || plan.blueprintRecordRevision !== blueprint.recordRevision) continue
+    try {
+      await requireActiveBlueprint(ctx, userId, voidRow, blueprint._id)
+    }
+    catch {
+      continue
+    }
+
+    const timezone = session.timezone ?? plan.timezone ?? 'UTC'
+    if (session.status === 'blocked' || session.status === 'generation_failed') {
+      if (session.scheduledEndAt !== undefined && session.scheduledEndAt < now) continue
+      const isDelayed = session.placementKind === 'retained_review' && session.assessmentPurpose === 'retained_transfer'
+      const candidatePriority = isDelayed ? 1 : 2
+      if (!blockedCandidate || candidatePriority < blockedCandidate.priority || session.scheduledStartAt < blockedCandidate.session.scheduledStartAt) {
+        blockedCandidate = {
+          priority: candidatePriority,
+          reason: session.auditReasonCode ?? 'generation_failed',
+          session,
+          canRetryGeneration: true,
+        }
+      }
+      continue
+    }
+
+    const content = await ctx.db.query('sessionContent')
+      .withIndex('by_userId_and_studySessionId_and_revision', q =>
+        q.eq('userId', userId).eq('studySessionId', session._id))
+      .order('desc')
+      .first()
+    if (!content || content.status !== 'published') continue
+    const contentDecision = guard.resolveContinue({
+      rawRefs: [session.teachingExecutionRef, content.teachingExecutionRef],
+      pilotAllows: !hasStoredPilotScope(content),
+    })
+    if (!contentDecision.allowed) continue
+
+    if (isPhaseEDelayedTestOnlySession(session)) {
+      const opp = session.assessmentOpportunityId ? await ctx.db.get(session.assessmentOpportunityId) : null
+      if (!opp || opp.userId !== userId || opp.submissionId !== undefined) continue
+      if (now < opp.openAt) {
+        recordNext(opp.openAt)
+        continue
+      }
+      if (now >= opp.closeAt || (session.scheduledEndAt !== undefined && session.scheduledEndAt < now)) continue
+      const state = await readLearnAssessmentStateForOwner(ctx, userId, opp._id, 'today', undefined, undefined, guard)
+      if (state.status !== 'available') {
+        const canRetry = session.status === 'ready'
+          && opp.phase === 'ready'
+          && opp.deliveryGrantId === undefined
+          && state.status === 'unavailable'
+          && state.reasonCodes.includes('novel_item_unavailable')
+        const reason = state.status === 'unavailable' ? (state.reasonCodes[0] ?? 'assessment_unavailable') : 'assessment_unavailable'
+        if (!blockedCandidate || 1 < blockedCandidate.priority) {
+          blockedCandidate = {
+            priority: 1,
+            reason,
+            session,
+            canRetryGeneration: canRetry,
+          }
+        }
+        continue
+      }
+      readyCandidates.push({
+        priority: session.status === 'in_progress' ? 0 : 1,
+        session,
+        contentRevision: content.revision,
+        objective,
+        timezone,
+        assessmentOpportunityId: opp._id,
+      })
+      continue
+    }
+
+    if (session.status !== 'in_progress') {
+      if (session.scheduledEndAt !== undefined && session.scheduledEndAt < now) continue
+      const isDueToday = session.scheduledStartAt <= now
+        || localDateAt(session.scheduledStartAt, timezone) === localDateAt(now, timezone)
+      if (!isDueToday) {
+        recordNext(session.scheduledStartAt)
+        continue
+      }
+    }
+    readyCandidates.push({
+      priority: session.status === 'in_progress' ? 0 : 2,
+      session,
+      contentRevision: content.revision,
+      objective,
+      timezone,
+      ...(session.assessmentOpportunityId ? { assessmentOpportunityId: session.assessmentOpportunityId } : {}),
+    })
+  }
+
+  if (readyCandidates.length > 0) {
+    readyCandidates.sort((a, b) =>
+      a.priority - b.priority
+      || a.session.scheduledStartAt - b.session.scheduledStartAt
+      || String(a.session._id).localeCompare(String(b.session._id)),
+    )
+    const best = readyCandidates[0]!
+    return {
+      kind: 'ready',
+      sessionId: best.session._id,
+      sessionRevision: best.session.revision,
+      sessionStatus: best.session.status === 'in_progress' ? 'in_progress' : 'ready',
+      contentRevision: best.contentRevision,
+      placementKind: best.session.placementKind === 'retained_review' ? 'retained_review' : 'learning',
+      ...(best.session.assessmentPurpose ? { assessmentPurpose: best.session.assessmentPurpose } : {}),
+      ...(best.assessmentOpportunityId ? { assessmentOpportunityId: best.assessmentOpportunityId } : {}),
+      objectiveId: best.objective._id,
+      objectiveTitle: best.objective.title,
+      scheduledStartAt: best.session.scheduledStartAt,
+      scheduledEndAt: best.session.scheduledEndAt ?? null,
+      timezone: best.timezone,
+      nextScheduledAt,
+    }
+  }
+  if (blockedCandidate) {
+    return {
+      kind: 'blocked',
+      reason: blockedCandidate.reason,
+      sessionId: blockedCandidate.session._id,
+      sessionRevision: blockedCandidate.session.revision,
+      canRetryGeneration: blockedCandidate.canRetryGeneration,
+      nextScheduledAt,
+    }
+  }
+  return { kind: 'empty', nextScheduledAt }
 }

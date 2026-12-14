@@ -531,7 +531,7 @@ learnV2Assistance
 learnV2Blueprints
   beginBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
   blockBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
-  commitBlueprintCandidate [shared guard]: candidate.objectives.assessmentContract.essentialCriterionKeys -> identifier or key, candidate.objectives.gapSourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.milestoneKey -> identifier or key, candidate.objectives.prerequisiteObjectiveKeys -> identifier or key, candidate.objectives.sourceSnapshotIds -> learnSourceSnapshots, jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key
+  commitBlueprintCandidate [shared guard]: candidate.objectives.gapSourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.milestoneKey -> identifier or key, candidate.objectives.prerequisiteObjectiveKeys -> identifier or key, candidate.objectives.sourceSnapshotIds -> learnSourceSnapshots, jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key
   configureBlueprintIntent [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
   executeBlueprintGeneration [specific authority]: jobId -> learnJobs
   failBlueprintGeneration [shared guard]: jobId -> learnJobs, leaseToken -> identifier or key
@@ -884,6 +884,7 @@ learnV2Teaching
   authorizeAssistance [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key
   authorizePostSealPractice [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities, idempotencyKey -> identifier or key, target.responseSlotId -> learnResponseSlots
   beginTreatmentMasteryScoring [specific authority]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  commitTreatmentBlueprintCandidate [specific authority]: candidate.objectives.assessmentContract.essentialCriterionKeys -> identifier or key, candidate.objectives.gapSourceSnapshotIds -> learnSourceSnapshots, candidate.objectives.milestoneKey -> identifier or key, candidate.objectives.prerequisiteObjectiveKeys -> identifier or key, candidate.objectives.sourceSnapshotIds -> learnSourceSnapshots, jobId -> learnJobs, leaseToken -> identifier or key, providerResponseId -> identifier or key
   completeCalibration [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
   configureBlueprintIntent [shared guard]: blueprintRevisionId -> learnBlueprintRevisions, idempotencyKey -> identifier or key
   createBlueprintDraft [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
@@ -908,6 +909,7 @@ learnV2Teaching
   getResponseState [shared guard]: submissionId -> learnResponses, target.assessmentOpportunityId -> learnAssessmentOpportunities, target.responseSlotId -> learnResponseSlots
   getSessionContent [shared guard]: studySessionId -> studySessions
   getThreadDraft [shared guard]: threadId -> learningThreads
+  getToday [shared guard]
   getTreatmentCalibrationScoringInput [specific authority]: blueprintRevisionId -> learnBlueprintRevisions, jobId -> learnJobs, leaseToken -> identifier or key, objectiveId -> learnObjectives
   getTreatmentMasteryScoringInput [specific authority]: idempotencyKey -> identifier or key, jobId -> learnJobs, leaseToken -> identifier or key, studySessionId -> studySessions
   getTreatmentMasterySubmissionScoringState [specific authority]: submissionId -> learnResponses
@@ -919,6 +921,7 @@ learnV2Teaching
   listCalendarProposals [shared guard]
   markExpiredSessionsMissed [shared guard]: idempotencyKey -> identifier or key, learningVoidId -> learningVoids
   markStudySessionMissed [shared guard]: idempotencyKey -> identifier or key, studySessionId -> studySessions
+  markTreatmentBlueprintProviderDispatchStarted [specific authority]: jobId -> learnJobs, leaseToken -> identifier or key, supportingSourceSnapshotIds -> learnSourceSnapshots
   openPostSealPractice [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities
   projectSession [specific authority]: studySessionId -> studySessions
   publishPostSealFeedback [shared guard]: assessmentOpportunityId -> learnAssessmentOpportunities

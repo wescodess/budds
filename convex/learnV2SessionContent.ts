@@ -243,8 +243,10 @@ import {
   executePhaseEDelayedTestOnlyPipeline,
   isPhaseEDelayedTestOnlyJob,
   loadPhaseEDelayedTestOnlyInputForOwner,
+  retryPhaseEDelayedTestOnlySessionInTx,
   startPhaseEDelayedTestOnlySessionInTx,
   verifyPhaseEDelayedTestOnlyBasisAttempt,
+  verifyPhaseEDelayedTestOnlyDispatchAuthorityInTx,
   type PhaseEDelayedTestOnlySerializedInput,
 } from './lib/learnV2PhaseEDelayedCheck';
 
@@ -3338,7 +3340,7 @@ async function block(
   reconciliationState?: "not_required" | "required",
 ) {
   const now = Date.now();
-  if (job.briefSnapshotId !== undefined || isPhaseDTrackedJob(job)) {
+  if (job.briefSnapshotId !== undefined || job.assessmentPurpose === "retained_transfer" || isPhaseDTrackedJob(job)) {
     await invalidateStaleBriefOnTerminalFailure(ctx, job.userId, job.briefSnapshotId, reason, now);
     if (job.studySessionId) {
       const session = await getLearnSession(ctx, job.studySessionId);
@@ -3374,7 +3376,7 @@ async function blockGuarded(
   reconciliationState?: "not_required" | "required",
 ) {
   const now = Date.now();
-  if (job.briefSnapshotId !== undefined || isPhaseDTrackedJob(job)) {
+  if (job.briefSnapshotId !== undefined || job.assessmentPurpose === "retained_transfer" || isPhaseDTrackedJob(job)) {
     await invalidateStaleBriefOnTerminalFailure(ctx, job.userId, job.briefSnapshotId, reason, now);
     if (job.studySessionId) {
       const session = await getLearnSession(ctx, job.studySessionId);
@@ -4698,6 +4700,7 @@ export async function markSessionContentDispatchStartedInTx(
     guard !== undefined
     || job.teachingExecutionRef !== undefined
     || job.briefSnapshotId !== undefined
+    || job.assessmentPurpose === "retained_transfer"
     || isPhaseDTrackedJob(job)
     || routingEnabled
     || args.dispatchRouteSnapshotR2?.mode === "open_weight_default"
@@ -4761,6 +4764,23 @@ export async function markSessionContentDispatchStartedInTx(
       || Boolean(job.modelRoutingVersion))
   ) {
     throw new LearnSessionContentInputError("Session-content provider routing rolled back");
+  }
+  if (job.assessmentPurpose === "retained_transfer" && job.briefSnapshotId === undefined) {
+    const delayedAuthority = await verifyPhaseEDelayedTestOnlyDispatchAuthorityInTx(ctx, {
+      userId: args.tokenIdentifier,
+      job,
+    });
+    if (!delayedAuthority.ok) {
+      await handleDispatchMarkerRefusal(ctx, job, {
+        isInFlightReplay: isCall1InFlightReplay || isInFlightProviderDispatchCheckpoint(job.checkpoint),
+        reason: delayedAuthority.reason,
+        guard,
+        useGuardedBlock: true,
+        now,
+        reconciliationStateOnFresh: "not_required",
+      });
+      return { status: "blocked" as const, reason: delayedAuthority.reason };
+    }
   }
   if (routingEnabled && call1Transition === "fresh" && !job.providerRequestDigest) {
     const liveR2Route = resolveLearnModelRoute("R2_session_content", { legacyModel: "" });
@@ -5254,6 +5274,7 @@ export const markSessionContentDispatchStarted = internalMutation({
     if (
       job.teachingExecutionRef !== undefined
       || job.briefSnapshotId !== undefined
+      || job.assessmentPurpose === "retained_transfer"
       || isPhaseDTrackedJob(job)
       || routingEnabled
       || args.dispatchRouteSnapshotR2?.mode === "open_weight_default"
@@ -5286,7 +5307,7 @@ export const markSessionContentDispatchStarted = internalMutation({
         throw new LearnSessionContentInputError("access_revoked");
       }
     }
-    if (job.briefSnapshotId !== undefined && !isLivePhaseDProviderEnabled(job)) {
+    if ((job.briefSnapshotId !== undefined || job.assessmentPurpose === "retained_transfer") && !isLivePhaseDProviderEnabled(job)) {
       await handleDispatchMarkerRefusal(ctx, job, {
         isInFlightReplay: isCall1InFlightReplay || isInFlightProviderDispatchCheckpoint(job.checkpoint),
         reason: "provider_unavailable",
@@ -5311,6 +5332,21 @@ export const markSessionContentDispatchStarted = internalMutation({
         || Boolean(job.modelRoutingVersion))
     ) {
       throw new LearnSessionContentInputError("Session-content provider routing rolled back");
+    }
+    if (job.assessmentPurpose === "retained_transfer" && job.briefSnapshotId === undefined) {
+      const delayedAuthority = await verifyPhaseEDelayedTestOnlyDispatchAuthorityInTx(ctx, {
+        userId: args.tokenIdentifier,
+        job,
+      });
+      if (!delayedAuthority.ok) {
+        await handleDispatchMarkerRefusal(ctx, job, {
+          isInFlightReplay: isCall1InFlightReplay || isInFlightProviderDispatchCheckpoint(job.checkpoint),
+          reason: delayedAuthority.reason,
+          now,
+          reconciliationStateOnFresh: "not_required",
+        });
+        return { status: "blocked" as const, reason: delayedAuthority.reason };
+      }
     }
     if (routingEnabled && call1Transition === "fresh" && !job.providerRequestDigest) {
       const liveR2Route = resolveLearnModelRoute("R2_session_content", { legacyModel: "" });
@@ -5471,6 +5507,7 @@ export async function markSessionContentVerifierDispatchStartedInTx(
     guard !== undefined
     || job.teachingExecutionRef !== undefined
     || job.briefSnapshotId !== undefined
+    || job.assessmentPurpose === "retained_transfer"
     || isPhaseDTrackedJob(job)
     || routingEnabled
     || args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
@@ -5602,6 +5639,23 @@ export async function markSessionContentVerifierDispatchStartedInTx(
       return { status: "stale" as const, reason: "stale_brief_input" as const };
     }
   }
+  if (job.assessmentPurpose === "retained_transfer" && job.briefSnapshotId === undefined) {
+    const delayedAuthority = await verifyPhaseEDelayedTestOnlyDispatchAuthorityInTx(ctx, {
+      userId: args.tokenIdentifier,
+      job,
+    });
+    if (!delayedAuthority.ok) {
+      await handleDispatchMarkerRefusal(ctx, job, {
+        isInFlightReplay: isVerifierInFlightReplay,
+        reason: delayedAuthority.reason,
+        guard,
+        useGuardedBlock: true,
+        now,
+        reconciliationStateOnFresh: "not_required",
+      });
+      return { status: "blocked" as const, reason: delayedAuthority.reason };
+    }
+  }
   if (routingEnabled && verifierTransition === "fresh") {
     const liveR4Route = resolveLearnModelRoute("R4_entailment_verifier", { legacyModel: "" });
     const liveR4Snapshot = snapshotLearnModelRouteForDispatch(liveR4Route);
@@ -5684,6 +5738,7 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
     if (
       job.teachingExecutionRef !== undefined
       || job.briefSnapshotId !== undefined
+      || job.assessmentPurpose === "retained_transfer"
       || isPhaseDTrackedJob(job)
       || routingEnabled
       || args.dispatchRouteSnapshotR4?.mode === "open_weight_default"
@@ -5717,7 +5772,7 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
         throw new LearnSessionContentInputError("access_revoked");
       }
     }
-    if (job.briefSnapshotId !== undefined && !isLivePhaseDProviderEnabled(job)) {
+    if ((job.briefSnapshotId !== undefined || job.assessmentPurpose === "retained_transfer") && !isLivePhaseDProviderEnabled(job)) {
       await handleDispatchMarkerRefusal(ctx, job, {
         isInFlightReplay: isVerifierInFlightReplay || isInFlightProviderDispatchCheckpoint(job.checkpoint),
         reason: "provider_unavailable",
@@ -5803,6 +5858,21 @@ export const markSessionContentVerifierDispatchStarted = internalMutation({
           invalidateBriefOnInFlightReplay: true,
         });
         return { status: "stale" as const, reason: "stale_brief_input" as const };
+      }
+    }
+    if (job.assessmentPurpose === "retained_transfer" && job.briefSnapshotId === undefined) {
+      const delayedAuthority = await verifyPhaseEDelayedTestOnlyDispatchAuthorityInTx(ctx, {
+        userId: args.tokenIdentifier,
+        job,
+      });
+      if (!delayedAuthority.ok) {
+        await handleDispatchMarkerRefusal(ctx, job, {
+          isInFlightReplay: isVerifierInFlightReplay,
+          reason: delayedAuthority.reason,
+          now,
+          reconciliationStateOnFresh: "not_required",
+        });
+        return { status: "blocked" as const, reason: delayedAuthority.reason };
       }
     }
     if (routingEnabled && verifierTransition === "fresh") {
@@ -10733,7 +10803,28 @@ export async function retrySessionContentGenerationInTx(
   });
   if (!decision.allowed || !("teachingExecutionRef" in decision.patch)) return null;
   const teachingExecutionRef = decision.patch.teachingExecutionRef;
-  if (isTestOnlyMeasurementSession(session)) throw new LearnSessionContentInputError("Assessment generation cannot be retried");
+  if (isTestOnlyMeasurementSession(session)) {
+    return await retryPhaseEDelayedTestOnlySessionInTx(ctx, {
+      userId,
+      session,
+      plan,
+      root,
+      learningVoid,
+      blueprint,
+      expectedSessionRevision: args.expectedSessionRevision,
+      idempotencyKey: args.idempotencyKey,
+      requestFingerprint,
+      teachingExecutionRef,
+      guard,
+      scheduleDelayedJob: async (jobId) => {
+        await ctx.scheduler.runAfter(0, internal.learnV2Teaching.executeTreatmentSessionContentGeneration, {
+          tokenIdentifier: userId,
+          jobId,
+          expectedRevision: 1,
+        });
+      },
+    });
+  }
   if (session.revision !== args.expectedSessionRevision || !["blocked", "generation_failed"].includes(session.status))
     throw new LearnSessionContentInputError("Study session is not retryable");
   if (root.activeRevisionId !== plan._id || plan.status !== "accepted" || blueprint.status !== "accepted"

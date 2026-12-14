@@ -17,6 +17,7 @@ import { upgradeLegacyCourseInTx } from './learnV2Upgrade'
 import { createThreadDraftInTx, projectAdaptiveThreadDraft } from './learnAdaptiveDrafts'
 import { attachReadySessionLegacyInTx } from './learnAdaptiveCanvas'
 import {
+  blueprintCandidateV2Validator,
   blueprintDepthValidator,
   blueprintIntentOutcomeValidator,
   blueprintJobViewValidator,
@@ -25,10 +26,12 @@ import {
   blueprintSourcePolicyValidator,
   calendarProjectionSummaryValidator,
   calendarProposalSummaryValidator,
+  commitTreatmentBlueprintCandidateResultValidator,
   GOOGLE_CALENDAR_EVENTS_URL,
   GOOGLE_CALENDAR_FREE_BUSY_URL,
   learnDispatchSlotRouteSnapshotValidator,
   mapEditCandidateValidator,
+  markTreatmentBlueprintDispatchResultValidator,
   planChangeReasonValidator,
   projectSessionOutcomeValidator,
   rejectCalendarProposalResultValidator,
@@ -41,6 +44,7 @@ import {
   treatmentProjectionReservationValidator,
   treatmentSessionContentInputValidator,
   treatmentSessionContentTransitionResultValidator,
+  treatmentTodayResultValidator,
 } from './lib/learnV2TeachingSlice4Validators'
 import { APPROVED_LEARN_TEACHING_EPOCHS } from './lib/learnV2TeachingEpochRegistry'
 import {
@@ -418,6 +422,47 @@ export const startBlueprintGeneration = mutation({
   },
 })
 
+export const markTreatmentBlueprintProviderDispatchStarted = pilotInternalMutation({
+  allowTreatmentSessionJobs: true,
+  args: {
+    tokenIdentifier: v.string(),
+    jobId: v.id('learnJobs'),
+    leaseToken: v.string(),
+    expectedRevision: v.number(),
+    supportingSourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
+    providerModel: v.optional(v.string()),
+    assessmentContractVersion: v.literal('learn-v2.assessment.v2'),
+  },
+  returns: markTreatmentBlueprintDispatchResultValidator,
+  handler: async (ctx, { assessmentContractVersion, ...rest }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const { markBlueprintProviderDispatchStartedInTx } = await import('./learnV2Blueprints')
+    return await markBlueprintProviderDispatchStartedInTx(ctx, {
+      ...rest,
+      expectedAssessmentContractVersion: assessmentContractVersion,
+    })
+  },
+})
+
+export const commitTreatmentBlueprintCandidate = pilotInternalMutation({
+  allowTreatmentSessionJobs: true,
+  args: {
+    tokenIdentifier: v.string(),
+    jobId: v.id('learnJobs'),
+    leaseToken: v.string(),
+    expectedJobRevision: v.number(),
+    providerResponseId: v.optional(v.string()),
+    providerResponseModel: v.optional(v.string()),
+    candidate: blueprintCandidateV2Validator,
+  },
+  returns: commitTreatmentBlueprintCandidateResultValidator,
+  handler: async (ctx, args) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const { commitBlueprintCandidateInTx } = await import('./learnV2Blueprints')
+    return await commitBlueprintCandidateInTx(ctx, args, { allowV2AssessmentContract: true })
+  },
+})
+
 export const getBlueprintGenerationJob = query({
   args: {
     contract: learnTeachingContractValidator,
@@ -701,6 +746,27 @@ export const retrySessionContentGeneration = mutation({
     ])
     const result = await retrySessionContentGenerationInTx(ctx, rest, access.userId, createVersionedTeachingTxGuard(contract))
     return result ? { status: 'ok' as const, contract, result } : { status: 'unavailable' as const }
+  },
+})
+
+export const getToday = query({
+  args: {
+    contract: learnTeachingContractValidator,
+  },
+  returns: v.union(
+    unavailableValidator,
+    v.object({ status: v.literal('available'), contract: learnTeachingContractValidator, today: treatmentTodayResultValidator }),
+  ),
+  handler: async (ctx, { contract }) => {
+    if (APPROVED_LEARN_TEACHING_EPOCHS.length === 0) return { status: 'unavailable' as const }
+    const access = await learnV2Root(ctx)
+    if (!access || !hasApprovedTreatmentAccount(access.owner)) return { status: 'unavailable' as const }
+    const [{ getTreatmentTodayInTx }, { createVersionedTeachingTxGuard }] = await Promise.all([
+      import('./lib/learnV2PhaseEDelayedCheck'),
+      import('./lib/learnV2TeachingSlice4Guards'),
+    ])
+    const today = await getTreatmentTodayInTx(ctx, access.userId, createVersionedTeachingTxGuard(contract))
+    return { status: 'available' as const, contract, today }
   },
 })
 

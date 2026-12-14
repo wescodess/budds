@@ -1,4 +1,5 @@
 import { v } from 'convex/values'
+import { learnV2AssessmentContractV2Validator } from '../../shared/learn-v2-mastery-ladder'
 
 export const GOOGLE_CALENDAR_EVENTS_URL = 'https://www.googleapis.com/calendar/v3/calendars/primary/events'
 export const GOOGLE_CALENDAR_FREE_BUSY_URL = 'https://www.googleapis.com/calendar/v3/freeBusy'
@@ -374,4 +375,90 @@ export const treatmentSessionContentTransitionResultValidator = v.union(
   v.object({ kind: v.literal('ready'), sessionContentId: v.id('sessionContent') }),
   v.object({ kind: v.literal('generation_failed') }),
   v.object({ kind: v.literal('ok') }),
+)
+
+export const blueprintCandidateV2Validator = v.object({
+  version: v.literal('learn-v2.blueprint-candidate.v1'),
+  generatorVersion: v.string(),
+  milestones: v.array(v.object({
+    key: v.string(),
+    order: v.number(),
+    title: v.string(),
+    description: v.optional(v.string()),
+  })),
+  objectives: v.array(v.object({
+    key: v.string(),
+    milestoneKey: v.string(),
+    order: v.number(),
+    title: v.string(),
+    capability: v.string(),
+    estimatedMinutes: v.number(),
+    depth: v.optional(v.union(v.literal('foundational'), v.literal('working'), v.literal('advanced'))),
+    coverage: v.union(v.literal('strong'), v.literal('partial'), v.literal('gap')),
+    gapReason: v.optional(v.string()),
+    sourceSnapshotIds: v.array(v.id('learnSourceSnapshots')),
+    gapSourceSnapshotIds: v.optional(v.array(v.id('learnSourceSnapshots'))),
+    prerequisiteObjectiveKeys: v.array(v.string()),
+    assessmentContract: learnV2AssessmentContractV2Validator,
+  })),
+})
+
+export const markTreatmentBlueprintDispatchResultValidator = v.union(
+  v.object({ status: v.literal('unavailable') }),
+  v.object({ status: v.literal('running') }),
+  v.object({
+    status: v.literal('blocked'),
+    reason: v.union(
+      v.literal('access_revoked'),
+      v.literal('source_input_unavailable'),
+      v.literal('source_set_changed'),
+    ),
+  }),
+)
+
+export const commitTreatmentBlueprintCandidateResultValidator = v.union(
+  v.object({ status: v.literal('unavailable') }),
+  v.object({
+    status: v.literal('map_review'),
+    jobId: v.id('learnJobs'),
+    blueprintRevisionId: v.id('learnBlueprintRevisions'),
+    replayed: v.boolean(),
+  }),
+)
+
+export const treatmentTodayResultValidator = v.union(
+  v.object({
+    kind: v.literal('ready'),
+    sessionId: v.id('studySessions'),
+    sessionRevision: v.number(),
+    sessionStatus: v.union(v.literal('ready'), v.literal('in_progress')),
+    contentRevision: v.number(),
+    placementKind: v.union(v.literal('learning'), v.literal('retained_review')),
+    assessmentPurpose: v.optional(v.union(
+      v.literal('calibration'),
+      v.literal('independent_application'),
+      v.literal('retained_transfer'),
+      v.literal('measurement_cold'),
+      v.literal('measurement_delayed'),
+    )),
+    assessmentOpportunityId: v.optional(v.id('learnAssessmentOpportunities')),
+    objectiveId: v.id('learnObjectives'),
+    objectiveTitle: v.string(),
+    scheduledStartAt: v.number(),
+    scheduledEndAt: v.union(v.number(), v.null()),
+    timezone: v.string(),
+    nextScheduledAt: v.union(v.number(), v.null()),
+  }),
+  v.object({
+    kind: v.literal('blocked'),
+    reason: v.string(),
+    sessionId: v.id('studySessions'),
+    sessionRevision: v.number(),
+    canRetryGeneration: v.boolean(),
+    nextScheduledAt: v.union(v.number(), v.null()),
+  }),
+  v.object({
+    kind: v.literal('empty'),
+    nextScheduledAt: v.union(v.number(), v.null()),
+  }),
 )
